@@ -9,12 +9,15 @@ Model::Model(Config config, LoadOptions options, ModelWeights weights,
              std::vector<BoundWeight> bound, AuxiliaryReplicas replicas,
              FrontendResources resources, InstanceInfo info,
              artifact::MaterializedArtifact backing,
+             std::optional<artifact::MaterializedArtifact> draft_backing,
              std::optional<VisionOverlayLayout> vision_overlay,
-             std::shared_ptr<const CpuVisionWeights> cpu_vision)
-    : backing_(std::move(backing)), config_(std::move(config)), options_(options),
-      weights_(std::move(weights)), bound_(std::move(bound)), replicas_(std::move(replicas)),
+             std::shared_ptr<CpuVisionCache> cpu_vision, NativeExpertSources experts)
+    : backing_(std::move(backing)), draft_backing_(std::move(draft_backing)),
+      config_(std::move(config)), options_(options), weights_(std::move(weights)),
+      bound_(std::move(bound)), replicas_(std::move(replicas)),
       resources_(std::move(resources)), info_(std::move(info)),
-      vision_overlay_(std::move(vision_overlay)), cpu_vision_(std::move(cpu_vision)) {}
+      vision_overlay_(std::move(vision_overlay)), cpu_vision_(std::move(cpu_vision)),
+      experts_(std::move(experts)) {}
 
 Model::~Model() = default;
 

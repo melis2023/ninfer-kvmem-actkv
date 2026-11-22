@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/dspine/config.h"
 #include "models/load_options.h"
 #include "models/registry.h"
 
@@ -120,7 +121,11 @@ struct DraftConfig {
     std::optional<std::uint32_t> sliding_window;
     std::vector<std::uint32_t> target_layer_ids;
     std::uint32_t mask_token_id = 0;
+    bool causal = false;
     std::optional<DFlash2Config> dflash2;
+    // --spec dspine: the standalone drafter's config, which the fields above restate (every layer
+    // sliding, the trained window); its weights are not the model artifact's.
+    std::optional<dspine::Config> dspine;
 
     [[nodiscard]] std::uint32_t local_layer_count() const noexcept {
         return static_cast<std::uint32_t>(std::count(layer_types.begin(), layer_types.end(),
@@ -149,5 +154,9 @@ struct Config {
 // The config of an artifact's `vision` component, which another family that reuses this tower
 // parses too.
 [[nodiscard]] VisionConfig parse_vision_config(const artifact::Directory& directory);
+// Tensor parallelism: the share of the text model one of `ranks` ranks runs. The GDN key and value
+// heads and the dense FFN's intermediate rows are divided by `ranks`; attention and every other
+// width stay whole. Throws std::invalid_argument unless they divide and the FFN is dense.
+[[nodiscard]] TextConfig tensor_parallel_share(const TextConfig& text, std::size_t ranks);
 
 } // namespace ninfer::models::qwen3_5

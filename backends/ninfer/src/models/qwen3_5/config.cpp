@@ -1,12 +1,19 @@
 #include "models/qwen3_5/config.h"
 
 #include "artifact/schema.h"
+#include "models/draft_artifact.h"
+#include "models/draft_reader.h"
+#include "models/registry.h"
+#include "ninfer/ops/speculative_round.h"
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <limits>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ninfer::models::qwen3_5 {
 namespace {
@@ -213,13 +220,26 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
                      "num_key_value_heads", "head_dim", "num_hidden_layers",
                      "max_position_embeddings", "rms_norm_eps", "rope_parameters", "layer_types",
                      "dflash_config"},
-                    {"sliding_window"}, "draft config");
+                    {"sliding_window", "is_causal", "hidden_size", "vocab_size",
+                     "num_target_layers"},
+                    "draft config");
     if (architecture(value) != (dflash2 ? "DFlash2DraftModel" : "DFlashDraftModel") ||
         value.at("model_type") != "qwen3") {
         throw ArtifactError("draft architecture/model_type mismatch");
     }
+    // A standalone drafter states the target it was trained for, since no text component sits
+    // beside it to read that from; the embedded one leaves the three implicit.
+    const auto agrees = [&](const char* field, std::uint32_t wanted) {
+        if (value.contains(field) && dimension(value, field) != wanted) {
+            throw ArtifactError(std::string("draft ") + field + " differs from the target's");
+        }
+    };
+    agrees("hidden_size", target.hidden_size);
+    agrees("vocab_size", target.vocab_size);
+    agrees("num_target_layers", target.num_hidden_layers);
     DraftConfig out;
     out.attention = attention(value);
+    out.causal    = value.value("is_causal", false);
     if (out.attention.head_dim % 2) { throw ArtifactError("draft head dimension must be even"); }
     out.intermediate_size       = dimension(value, "intermediate_size");
     out.num_hidden_layers       = dimension(value, "num_hidden_layers");
@@ -250,9 +270,14 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
         require_members(config,
                         {"target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size",
                          "selector_rank", "selector_top_k"},
-                        {}, "DFlash2 config");
+                        {"block_size", "draft_block_causal", "selected_prefix_code_bridge",
+                         "selected_prefix_last_write_refine", "code_bridge_second_pass"},
+                        "DFlash2 config");
     } else {
-        require_members(config, {"target_layer_ids", "mask_token_id"}, {}, "DFlash config");
+        require_members(config, {"target_layer_ids", "mask_token_id"},
+                        {"block_size", "draft_block_causal", "selected_prefix_code_bridge",
+                         "selected_prefix_last_write_refine", "code_bridge_second_pass"},
+                        "DFlash config");
     }
     const auto& taps = config.at("target_layer_ids");
     if (!taps.is_array() || taps.empty()) {
@@ -282,6 +307,63 @@ DraftConfig draft(const Json& value, const TextConfig& target, bool dflash2) {
     return out;
 }
 
+// A DSpine drafter's config as the masked-draft machinery reads a DFlash2 one: every layer
+// sliding at the trained window, the same taps and mask token.
+DraftConfig draft(const dspine::Config& value) {
+    DraftConfig out;
+    out.attention               = {value.num_attention_heads, value.num_key_value_heads,
+                                   value.head_dim};
+    out.intermediate_size       = value.intermediate_size;
+    out.num_hidden_layers       = value.num_hidden_layers;
+    out.max_position_embeddings = value.max_position_embeddings;
+    out.rms_norm_eps            = value.rms_norm_eps;
+    out.rope_theta              = value.rope_theta;
+    out.layer_types.assign(value.num_hidden_layers, DraftAttentionKind::SlidingAttention);
+    out.sliding_window   = value.sliding_window;
+    out.target_layer_ids = value.target_layer_ids;
+    out.mask_token_id    = value.mask_token_id;
+    out.dspine           = value;
+    return out;
+}
+
+// --draft-model for DFlash: the drafter's own artifact instead of a component of the target's. The
+// target's geometry is what the drafter was trained against, so a config that disagrees is refused
+// here, where the error can name the field and both values, rather than as a shape mismatch while
+// the weights load or -- worse -- a silently wrong draft.
+const Json& standalone_draft(const artifact::Reader& reader, const TextConfig& target,
+                             bool dflash2) {
+    const auto expected = dflash2 ? DraftArtifactKind::DFlash2 : DraftArtifactKind::DFlash;
+    const auto label    = std::string(draft_artifact_name(expected));
+    if (draft_artifact_kind(reader.directory()) != expected) {
+        throw ArtifactError("--draft-model: not a " + label +
+                            " drafter artifact (its only component must be " + label +
+                            " with the matching architecture)");
+    }
+    const auto& component = reader.directory().component(label);
+    if (component.target) {
+        throw ArtifactError("--draft-model: a standalone " + label +
+                            " drafter must not target another component");
+    }
+    const auto& config  = component.config;
+    const auto mismatch = [&](const char* field, std::uint32_t found, std::uint32_t wanted) {
+        throw ArtifactError("--draft-model: the " + label + " drafter's " + field + " is " +
+                            std::to_string(found) + ", the target's " + std::to_string(wanted));
+    };
+    // A drafter states the geometry it was trained against; one converted before that became the
+    // convention states only its taps, which `draft` still checks against the target's layers.
+    for (const auto& [field, wanted] :
+         std::initializer_list<std::pair<const char*, std::uint32_t>>{
+             {"hidden_size", target.hidden_size},
+             {"vocab_size", target.vocab_size},
+             {"num_target_layers", target.num_hidden_layers}}) {
+        if (!config.contains(field)) { continue; }
+        if (const auto found = dimension(config, field); found != wanted) {
+            mismatch(field, found, wanted);
+        }
+    }
+    return config;
+}
+
 } // namespace
 
 VisionConfig parse_vision_config(const artifact::Directory& directory) {
@@ -291,6 +373,24 @@ VisionConfig parse_vision_config(const artifact::Directory& directory) {
 std::uint64_t GdnConfig::conv_channels() const {
     return artifact::checked_add(artifact::checked_mul(2, key_width(), "GDN key width"),
                                  value_width(), "GDN convolution channels");
+}
+
+TextConfig tensor_parallel_share(const TextConfig& text, std::size_t ranks) {
+    if (ranks < 2) { throw std::invalid_argument("tensor parallelism needs two or more devices"); }
+    const auto* dense = std::get_if<DenseConfig>(&text.ffn);
+    if (dense == nullptr) {
+        throw std::invalid_argument("tensor parallelism supports models with a dense FFN");
+    }
+    if (!text.gdn || text.gdn->linear_num_key_heads % ranks != 0 ||
+        text.gdn->linear_num_value_heads % ranks != 0 || dense->intermediate_size % ranks != 0) {
+        throw std::invalid_argument("--tensor-parallel " + std::to_string(ranks) +
+                                    " does not divide the GDN heads and FFN rows");
+    }
+    TextConfig out = text;
+    out.gdn->linear_num_key_heads /= static_cast<std::uint32_t>(ranks);
+    out.gdn->linear_num_value_heads /= static_cast<std::uint32_t>(ranks);
+    std::get<DenseConfig>(out.ffn).intermediate_size /= static_cast<std::uint32_t>(ranks);
+    return out;
 }
 
 std::uint64_t VisionConfig::patch_width() const {
@@ -313,10 +413,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             (options.vision || options.speculative != SpeculativeBackend::None)) {
             throw ArtifactError("CausalScoring loads the Text backbone only");
         }
-        // DSpine is exempt: its drafter is its own artifact (--draft-model), so the target needs no
-        // component for it.
         if (options.speculative != SpeculativeBackend::None &&
-            options.speculative != SpeculativeBackend::DSpine &&
             options.speculative_component().empty()) {
             throw ArtifactError("unknown speculative backend");
         }
@@ -339,8 +436,24 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         }
         if (options.speculative == SpeculativeBackend::DFlash ||
             options.speculative == SpeculativeBackend::DFlash2) {
-            out.draft = draft(companion(directory, options.speculative_component()).config,
-                              out.text, options.speculative == SpeculativeBackend::DFlash2);
+            const bool dflash2 = options.speculative == SpeculativeBackend::DFlash2;
+            if (options.draft_model.empty()) {
+                // The drafter rides in the target artifact as its dflash/dflash2 component.
+                out.draft = draft(companion(directory, options.speculative_component()).config,
+                                  out.text, dflash2);
+            } else {
+                // ... or comes from its own artifact, which the target need not carry at all.
+                const auto drafter = open_drafter(options.draft_model);
+                out.draft =
+                    draft(standalone_draft(*drafter, out.text, dflash2), out.text, dflash2);
+            }
+        }
+        if (options.speculative == SpeculativeBackend::DSpine) {
+            const auto drafter = dspine::read_config(options.draft_model);
+            dspine::check_target(drafter, out.text.hidden_size, out.text.vocab_size,
+                                 out.text.num_hidden_layers,
+                                 architecture_name(out.text.architecture));
+            out.draft = draft(drafter);
         }
         return out;
     } catch (const std::exception& error) {

@@ -103,6 +103,9 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
             add_tensor(builder, DType::FP32, {ops::kLogprobTopK, rows}, "logprob top values");
         layout.logprob_lse    = add_tensor(builder, DType::FP32, {rows}, "logprob lse");
         layout.logprob_active = add_tensor(builder, DType::I32, {1}, "logprob gather flag");
+        const auto readout    = static_cast<std::int32_t>(kMaximumReadoutTokens);
+        layout.readout_ids    = add_tensor(builder, DType::I32, {readout}, "readout token ids");
+        layout.readout_values = add_tensor(builder, DType::FP32, {readout}, "readout logprobs");
     }
     return layout;
 }
@@ -124,7 +127,6 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
     };
     tokens          = ingress_tensor(offsetof(OrdinaryDecodeIngress, tokens), DType::I32);
     cache_positions = ingress_tensor(offsetof(OrdinaryDecodeIngress, cache_positions), DType::I32);
-    logical_frontiers = ingress_tensor(offsetof(OrdinaryDecodeIngress, logical_frontiers), DType::I32);
     rope_positions  = ingress_tensor(offsetof(OrdinaryDecodeIngress, rope_positions), DType::I32);
     text_kv_table_rows =
         ingress_tensor(offsetof(OrdinaryDecodeIngress, text_kv_table_rows), DType::I32);
@@ -132,6 +134,8 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
         ingress_tensor(offsetof(OrdinaryDecodeIngress, state_source_slots), DType::I32);
     state_destination_slots =
         ingress_tensor(offsetof(OrdinaryDecodeIngress, state_destination_slots), DType::I32);
+    sample_positions =
+        ingress_tensor(offsetof(OrdinaryDecodeIngress, sample_positions), DType::I32);
     sampling = reinterpret_cast<const ops::SamplingConfig*>(
         static_cast<const unsigned char*>(ingress.data) +
         offsetof(OrdinaryDecodeIngress, sampling));
@@ -225,11 +229,17 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
             add_tensor(builder, DType::I32, {verify_columns, batch}, "DFlash proposal positions");
         decode.verify_positions = add_tensor(builder, DType::I32, {verify_columns, batch},
                                              "target verify cache positions");
-        if (layout.spec.backend == SpeculativeBackend::DFlash2) {
-            decode.candidate_ids = add_tensor(builder, DType::I32, {16, verify_columns - 1, batch},
-                                              "DFlash2 candidate ids");
-            decode.proposal_q    = add_tensor(builder, DType::FP32, {16, verify_columns - 1, batch},
-                                              "DFlash2 sampled proposal q");
+        // DFlash2 and DSpine (--spec dflash with a code bridge) both publish a
+        // candidate lattice and its sampled proposal distribution to the verifier.
+        if (is_sparse_draft_backend(layout.spec.backend)) {
+            decode.candidate_ids =
+                add_tensor(builder, DType::I32,
+                           {ops::kSparseSpeculativeCandidates, verify_columns - 1, batch},
+                           "DFlash candidate ids");
+            decode.proposal_q =
+                add_tensor(builder, DType::FP32,
+                           {ops::kSparseSpeculativeCandidates, verify_columns - 1, batch},
+                           "DFlash sampled proposal q");
         }
         decode.append_positions =
             add_tensor(builder, DType::I32, {verify_columns, batch}, "DFlash append positions");
@@ -429,6 +439,8 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
         ingress_tensor(offsetof(DFlashDecodeIngress, context_frontiers), DType::I32, {batch});
     draft_frontiers =
         ingress_tensor(offsetof(DFlashDecodeIngress, draft_frontiers), DType::I32, {batch});
+    draft_contexts =
+        ingress_tensor(offsetof(DFlashDecodeIngress, draft_contexts), DType::I32, {batch});
     draft_floors = ingress_tensor(offsetof(DFlashDecodeIngress, draft_floors), DType::I32, {batch});
     proposal_extents =
         ingress_tensor(offsetof(DFlashDecodeIngress, proposal_extents), DType::I32, {batch});
@@ -487,6 +499,8 @@ RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
         logprob_values       = layout.logprob_values.bind(backing);
         logprob_lse          = layout.logprob_lse.bind(backing);
         logprob_active       = layout.logprob_active.bind(backing);
+        readout_ids          = layout.readout_ids.bind(backing);
+        readout_values       = layout.readout_values.bind(backing);
     }
     if (layout.mtp) { mtp.emplace(backing, *layout.mtp); }
     if (layout.dflash_prefill) { dflash_prefill.emplace(backing, *layout.dflash_prefill); }
