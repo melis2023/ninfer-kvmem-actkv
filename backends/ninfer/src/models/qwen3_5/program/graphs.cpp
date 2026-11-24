@@ -249,8 +249,10 @@ void ProgramImpl::prepare_graphs() {
                     checked_i32(frontier, "graph representative DFlash context frontier");
                 dflash_host_ingress->draft_frontiers[row] =
                     checked_i32(frontier, "graph representative DFlash draft frontier");
-                dflash_host_ingress->proposal_valid_columns[row] =
-                    static_cast<std::int32_t>(draft_window + 1U);
+                // Copy families are captured at the wider ngram verify width. The
+                // representative ingress must mark that whole window valid so the
+                // captured target verification matches a live copy round.
+                dflash_host_ingress->proposal_valid_columns[row] = static_cast<std::int32_t>(width);
                 dflash_host_ingress->proposal_extents[row] = static_cast<std::int32_t>(extent);
                 dflash_host_ingress->target_valid_columns[row] =
                     static_cast<std::int32_t>(extent + 1U);
@@ -306,8 +308,8 @@ void ProgramImpl::prepare_graphs() {
                 ordinary_host_ingress->tokens[row] = 0;
                 ordinary_host_ingress->cache_positions[row] =
                     checked_i32(frontier, "graph representative ordinary position");
-                ordinary_host_ingress->logical_frontiers[row] =
-                    checked_i32(frontier, "graph representative ordinary RNG frontier");
+                ordinary_host_ingress->sample_positions[row] =
+                    checked_i32(frontier + 1U, "graph representative ordinary sample position");
                 ordinary_host_ingress->rope_positions[row] =
                     checked_i32(frontier, "graph representative ordinary RoPE position");
                 ordinary_host_ingress->text_kv_table_rows[row] = static_cast<std::int32_t>(row);
@@ -330,7 +332,7 @@ void ProgramImpl::prepare_graphs() {
                                         stage_runtime.get(),
                                         rope_yarn,
                                         fast_prefill_kernel,
-                                        mtp_attention_window,
+                                        mtp_attention_window, experts.get(),
                                         memory_candidate_statistics ? &*memory_candidate_statistics : nullptr};
     };
 
@@ -483,20 +485,19 @@ void ProgramImpl::prepare_graphs() {
         }
     }
     if (is_masked_draft_backend(speculative_backend)) {
-        for (const bool copy : {false, true}) {
-            if (copy && ngram_draft_window == 0) { continue; }
-            // Each family verifies at its own window, on the one frame viewed at that width. A
-            // batch>1 copy round also runs the drafter so rows without a copy keep their neural
-            // proposal.
-            const std::uint32_t family_window = copy ? ngram_draft_window : draft_window;
-            // KVMem sizes the device window to B+R, so DFlash profiles stay on that window and
-            // are validated against it, exactly like the ordinary and MTP families. Each captured
-            // profile uses its own frontier range as the envelope so the captured graph is
-            // identical to the envelope the runtime selects for that profile.
-            const std::uint32_t dflash_capacity =
-                kvmem_window_tokens ? kvmem_window_tokens : capacity;
-            DecodeGraphFamily& family         = copy ? ngram_graphs : dflash_graphs;
-            const std::uint32_t batch_limit   = copy && family_window > 15U ? 1U : max_concurrency;
+        // Adaptive width selects among 1..draft_window neural rounds, so each width needs its own
+        // graphs; a width is its own topology, since its kernels have other shapes.
+        const bool adaptive_width       = mtp_policy == MtpDraftPolicy::Adaptive;
+        const std::uint32_t first_width = adaptive_width ? 1U : draft_window;
+        // A width's planned classes stay below this stride, so no two widths share a class.
+        constexpr std::uint32_t kDflashClassesPerWidth = 64;
+        // Profiles and target KV use the compact device window. The cyclic draft attention
+        // still receives the logical capacity in its captured envelope.
+        const std::uint32_t dflash_capacity =
+            kvmem_window_tokens ? kvmem_window_tokens : capacity;
+        const auto capture_family = [&](bool copy, std::uint32_t family_window) {
+            DecodeGraphFamily& family       = copy ? ngram_graphs : dflash_graphs;
+            const std::uint32_t batch_limit = copy && family_window > 15U ? 1U : max_concurrency;
             const auto batch_one_profiles =
                 dflash_graph_profiles(speculative_backend, dflash_capacity, family_window, 1);
             validate_graph_profiles(batch_one_profiles, dflash_capacity - 1, "DFlash");
@@ -507,8 +508,8 @@ void ProgramImpl::prepare_graphs() {
                                                        *dflash_host_ingress,
                                                        *dflash_host_egress,
                                                        state_images->continuation_hidden_store()};
-            dflash_state.ngram                    = copy;
-            dflash_state.neural_proposal_drafts   = draft_window;
+            dflash_state.ngram                  = copy;
+            dflash_state.neural_proposal_drafts = copy ? draft_window : family_window;
             const GraphExecutionProfile code_warm = batch_one_profiles.front();
             const ops::CausalAttentionExecutionEnvelope code_warm_target{
                 1,
@@ -521,7 +522,8 @@ void ProgramImpl::prepare_graphs() {
                                            code_warm_target, nullptr);
             device.synchronize();
 
-            family.profiles.reserve(batch_one_profiles.size() * batch_limit);
+            family.profiles.reserve(family.profiles.size() +
+                                    batch_one_profiles.size() * batch_limit);
             for (std::uint32_t batch_size = 1; batch_size <= batch_limit; ++batch_size) {
                 const auto planned_profiles =
                     batch_size == 1 ? batch_one_profiles
@@ -534,9 +536,12 @@ void ProgramImpl::prepare_graphs() {
                     profile.batch_size             = batch_size;
                     profile.min_execution_frontier = planned.min;
                     profile.max_execution_frontier = planned.max;
-                    // Neural rounds select by frontier alone; copy rounds by their width.
-                    profile.verify_window = copy ? family_window : 0U;
+                    // Neural rounds select by frontier alone unless the controller picks the
+                    // width; copy rounds by their ngram window.
+                    profile.verify_window = copy ? family_window
+                                                 : (adaptive_width ? family_window : 0U);
                     profile.topology_class =
+                        (copy ? 0U : family_window * kDflashClassesPerWidth) +
                         planned.topology_class * max_concurrency + (batch_size - 1U);
                     const ops::CausalAttentionExecutionEnvelope target_envelope{
                         1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
@@ -549,74 +554,15 @@ void ProgramImpl::prepare_graphs() {
                         profile.definition);
                 }
             }
-        }
-
-        // P0-2: a bypassed request runs draftless rounds that skip the neural drafter and verify
-        // the anchor alone at width two. They are captured as their own family for the same reason
-        // the copy rounds are: a different width installs a different executable in the same
-        // topology slot, so mixing them with the neural family would make the two widths evict
-        // each other's graphs on every alternation.
-        {
-            const std::uint32_t family_window = 1U;
-            const std::uint32_t dflash_capacity =
-                kvmem_window_tokens ? kvmem_window_tokens : capacity;
-            const std::uint32_t batch_limit = max_concurrency;
-            const auto batch_one_profiles =
-                dflash_graph_profiles(speculative_backend, dflash_capacity, family_window, 1);
-            validate_graph_profiles(batch_one_profiles, dflash_capacity - 1, "DFlash draftless");
-            execution::DFlashBatchContext draftless_state{
-                execution_core(),
-                decoder->text_kv,
-                *dflash,
-                *io.dflash_decode,
-                *dflash_host_ingress,
-                *dflash_host_egress,
-                state_images->continuation_hidden_store()};
-            draftless_state.ngram                  = false;
-            draftless_state.neural_proposal_drafts = 0U;
-            const GraphExecutionProfile code_warm = batch_one_profiles.front();
-            const ops::CausalAttentionExecutionEnvelope code_warm_target{
-                1,
-                static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                    dflash_capacity,
-                    static_cast<std::uint64_t>(code_warm.max) + family_window + 1ULL))};
-            prepare_representative(code_warm.min, 1, family_window);
-            device.synchronize();
-            execution::dflash_decode_batch(draftless_state, 1, family_window,
-                                           dflash_envelopes(code_warm.min, code_warm.max, capacity),
-                                           code_warm_target, nullptr);
-            device.synchronize();
-
-            draftless_graphs.profiles.reserve(batch_one_profiles.size() * batch_limit);
-            for (std::uint32_t batch_size = 1; batch_size <= batch_limit; ++batch_size) {
-                const auto planned_profiles =
-                    batch_size == 1
-                        ? batch_one_profiles
-                        : dflash_graph_profiles(speculative_backend, dflash_capacity,
-                                                family_window, batch_size);
-                validate_graph_profiles(planned_profiles, dflash_capacity - 1, "DFlash draftless");
-                for (const GraphExecutionProfile planned : planned_profiles) {
-                    draftless_graphs.profiles.emplace_back();
-                    DecodeGraphProfile& profile    = draftless_graphs.profiles.back();
-                    profile.batch_size             = batch_size;
-                    profile.min_execution_frontier = planned.min;
-                    profile.max_execution_frontier = planned.max;
-                    // Like a copy round, a draftless round selects by its own width.
-                    profile.verify_window = family_window;
-                    profile.topology_class =
-                        planned.topology_class * max_concurrency + (batch_size - 1U);
-                    const ops::CausalAttentionExecutionEnvelope target_envelope{
-                        1, static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                               dflash_capacity,
-                               static_cast<std::uint64_t>(planned.max) + family_window + 1ULL))};
-
-                    execution::capture_dflash_decode_batch(
-                        draftless_state, static_cast<std::int32_t>(batch_size), family_window,
-                        dflash_envelopes(planned.min, planned.max, capacity), target_envelope,
-                        profile.definition);
-                }
+        };
+        if (adaptive_width) {
+            for (std::uint32_t width = first_width; width <= draft_window; ++width) {
+                capture_family(false, width);
             }
+        } else {
+            capture_family(false, draft_window);
         }
+        if (ngram_draft_window != 0) { capture_family(true, ngram_draft_window); }
     }
 
     const auto prepare_profile = [&](const DecodeGraphProfile& profile) {
@@ -631,9 +577,6 @@ void ProgramImpl::prepare_graphs() {
     }
     if (is_masked_draft_backend(speculative_backend)) {
         instantiate_graph_family(dflash_graphs, "DFlash", device, prepare_profile);
-    }
-    if (!draftless_graphs.profiles.empty()) {
-        instantiate_graph_family(draftless_graphs, "DFlash draftless", device, prepare_profile);
     }
     if (!ngram_graphs.profiles.empty()) {
         instantiate_graph_family(ngram_graphs, "ngram", device, prepare_profile);
