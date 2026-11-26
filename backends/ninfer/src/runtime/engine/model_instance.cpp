@@ -20,6 +20,7 @@
 #include "models/qwen3_5/execution/expert_runtime.h"
 #include "models/qwen3_5/expert_admission.h"
 #include "models/qwen3_5/measurement.h"
+#include "models/dspine/config.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/graph_probe.h"
 #include "runtime/contract/rope_scaling.h"
@@ -352,10 +353,12 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         const bool fixed_mtp = memory_mtp && options.speculative.mtp_policy == MtpDraftPolicy::Fixed;
         const bool adaptive_mtp = memory_mtp &&
             options.speculative.mtp_policy == MtpDraftPolicy::Adaptive;
-        // DFlash2 uses the native lane capacity; target/draft execution stays on one GPU.
+        // DFlash, DFlash2 and DSpine use the native lane capacity; target/draft execution stays on
+        // one GPU. A DSpine drafter keeps its own ring, which startup sizes against this window.
         const bool memory_dflash2 =
             (options.speculative.backend == SpeculativeBackend::DFlash2 ||
-             options.speculative.backend == SpeculativeBackend::DFlash) &&
+             options.speculative.backend == SpeculativeBackend::DFlash ||
+             options.speculative.backend == SpeculativeBackend::DSpine) &&
             options.max_concurrency <= kMaximumConcurrency && options.devices.size() <= 1 &&
             options.speculative.draft_tokens >= 1 && options.speculative.draft_tokens <= 15;
         const bool memory_ngram_supported = options.speculative.ngram_draft_tokens == 0 ||
@@ -397,7 +400,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
              options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
              options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value)) {
             throw std::invalid_argument("KVMem requires explicit B+R page-aligned "
-                "capacity per lane, nonzero global H, aligned prefill <= R, BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8, 1..8 text or resident/CPU-vision lanes, ordinary/fixed/adaptive MTP1..15 or single-GPU DFlash2 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
+                "capacity per lane, nonzero global H, aligned prefill <= R, BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8, 1..8 text or resident/CPU-vision lanes, ordinary/fixed/adaptive MTP1..15 or single-GPU DFlash/DFlash2/DSpine 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
                 "and disabled prefix cache");
         }
     }
@@ -633,7 +636,36 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .long_anchor_min_spacing_tokens = options.context_cache.long_anchor_min_spacing_tokens,
            .progress_anchor_tokens         = options.context_cache.progress_anchor_tokens,
            .grafts = models::qwen3_5::load_prompt_grafts(options.grafts, model->config().text)})),
-      capacity(options.max_context) {}
+      capacity(options.max_context) {
+    if (options.speculative.backend == SpeculativeBackend::DSpine) {
+        // The drafter is its own artifact beside the target. Read its config now so a malformed or
+        // mismatched drafter fails at startup with a message naming the file, not at the first
+        // draft.
+        const auto config = models::dspine::read_config(options.speculative.draft_model);
+        models::dspine::check_target(
+            config, static_cast<std::uint64_t>(model->config().text.hidden_size),
+            static_cast<std::uint64_t>(model->config().text.vocab_size),
+            static_cast<std::uint64_t>(model->config().text.num_hidden_layers), "Qwen3.5");
+        runtime::publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "dspine: %s loaded (%u layers, window %u, block %u, %zu taps, rank %u, code %u)",
+            options.speculative.draft_model.string().c_str(), config.num_hidden_layers,
+            config.sliding_window, config.block_size, config.target_layer_ids.size(),
+            config.rank, config.code_size);
+    }
+    if ((options.speculative.backend == SpeculativeBackend::DFlash ||
+         options.speculative.backend == SpeculativeBackend::DFlash2) &&
+        !options.speculative.draft_model.empty() && model->config().draft) {
+        // The drafter's weights came from its own artifact; say which one, since the target need
+        // not carry the component at all.
+        const auto& draft = *model->config().draft;
+        runtime::publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "dflash: %s loaded (%u layers, window %u, %zu taps)",
+            options.speculative.draft_model.string().c_str(), draft.num_hidden_layers,
+            draft.sliding_window, draft.target_layer_ids.size());
+    }
+}
 
 ModelInstance::~ModelInstance() = default;
 
@@ -851,11 +883,78 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     const auto retained_reader = std::make_shared<artifact::Reader>(options.artifact_path);
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
+    // A Trellis/NariQ coded artifact carries recurrent GDN state images that the decode CUDA Graph
+    // captures by physical slot. Replaying a graph that addresses a slot it did not capture faults
+    // with cudaErrorIllegalAddress. Two configurations are known to be safe (verified against the
+    // serve path; the CLI loads with context_cache.enabled=false and is always fine):
+    //   * graphs ON, context cache OFF (root state only) -- extra slots are simply never created;
+    //   * graphs OFF, context cache and/or KVMem ON -- eager decode reads slots at call time.
+    // KVMem re-creates the extra device states even after the context cache is dropped, so with
+    // KVMem the only safe choice is to turn graphs off as well.
+    bool has_trellis_weights = false;
+    for (const auto& object : reader.directory().objects) {
+        const auto* tensor = std::get_if<artifact::TensorObject>(&object);
+        if (tensor != nullptr && tensor->format.rfind("trellis", 0) == 0) {
+            has_trellis_weights = true;
+            break;
+        }
+    }
+    if (has_trellis_weights && options.use_cuda_graph) {
+        if (options.speculative.backend != SpeculativeBackend::None) {
+            // Root-only MTP is safe: the verify path skips its host slot read while a graph is
+            // being captured, and every round addresses root state slot 0. Extra slots still need
+            // eager decode; other spec backends keep the conservative eager path until validated.
+            // The context cache's checkpoints own state slots beside the root one, so a root-only
+            // MTP drops the cache instead of the graphs -- the same trade the None backend below
+            // makes. Only KVMem's paging window still forces eager decode.
+            const bool mtp_root_only =
+                options.speculative.backend == SpeculativeBackend::Mtp &&
+                options.kvmem.selected_tokens == 0;
+            if (!mtp_root_only) {
+                publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Warning, "%s",
+                                   "NariQ coded weights with speculative decoding and non-root "
+                                   "state slots: disabling CUDA Graphs");
+                options.use_cuda_graph = false;
+            } else if (options.context_cache.enabled) {
+                publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Warning, "%s",
+                                   "NariQ coded weights with MTP and CUDA Graphs: disabling the "
+                                   "context cache (root state only) to avoid illegal state-slot "
+                                   "access during graph replay");
+                options.context_cache.enabled                = false;
+                options.context_cache.host_state_slots       = 0;
+                options.context_cache.host_kv_capacity_bytes = 0;
+            }
+        } else if (options.kvmem.selected_tokens != 0) {
+            publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Warning, "%s",
+                               "NariQ coded weights with KVMem: disabling CUDA Graphs to avoid "
+                               "illegal state-slot access during graph replay");
+            options.use_cuda_graph = false;
+        } else if (options.context_cache.enabled) {
+            publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Warning, "%s",
+                               "NariQ coded weights with CUDA Graphs: disabling the device/host "
+                               "context cache (root state only) to avoid illegal state-slot access");
+            options.context_cache.enabled                = false;
+            options.context_cache.host_state_slots       = 0;
+            options.context_cache.host_kv_capacity_bytes = 0;
+        }
+    }
+    // A DSpine request without an explicit --kv-dspine-f16 runs the sliding window out of
+    // an FP16 hot ring sized to it: the ring covers every KV column the all-sliding verify
+    // reads (~302 MiB at 8192 on nine attention layers), and no other backend allocates one.
+    if (options.speculative.backend == SpeculativeBackend::DSpine &&
+        !options.kvmem.dspine_f16_explicit) {
+        options.kvmem.dspine_f16_tokens = 8192;
+        publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Info, "%s",
+                           "DSpine: FP16 hot ring 8192 tokens (default; --kv-dspine-f16 0 disables)");
+    }
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it
     // projects drafts onto a shortlist of the vocabulary instead of all of it.
     if (options.speculative.proposal_head == ProposalHead::Auto) {
+        // A standalone DSpine drafter reads the target's own full head; an optimized proposal
+        // head is a shortlist the drafter was not trained against.
         const bool stored = options.purpose == EnginePurpose::Generation &&
                             options.speculative.backend != SpeculativeBackend::None &&
+                            options.speculative.backend != SpeculativeBackend::DSpine &&
                             reader.directory().component("text").proposal.has_value();
         options.speculative.proposal_head = stored ? ProposalHead::Optimized : ProposalHead::Full;
     }
