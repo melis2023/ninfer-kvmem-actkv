@@ -148,16 +148,29 @@ void validate_paged_cache(const PagedKVBatchLayerView& cache,
 
 void validate_cyclic_cache(const CyclicKVCacheLayerView& cache,
                            KVCacheAppendPrefixExecutionEnvelope envelope) {
-    const bool registered_capacity = cache.capacity == 2048 || cache.capacity == 4096;
+    const bool registered_capacity =
+        cache.capacity == 2048 || cache.capacity == 4096 || cache.capacity == 8192;
     if (cache.num_kv_heads != kKVHeads || cache.head_dim != kHeadDim || !registered_capacity ||
         cache.padded_capacity < cache.capacity ||
         cache.padded_capacity >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         envelope.max_count > cache.capacity) {
-        throw std::invalid_argument("kv_cache_append_prefix: invalid cyclic cache");
+        throw std::invalid_argument(
+            "kv_cache_append_prefix: invalid cyclic cache cap=" +
+            std::to_string(cache.capacity) + " padded=" +
+            std::to_string(cache.padded_capacity) + " kv=" +
+            std::to_string(cache.num_kv_heads) + " head=" +
+            std::to_string(cache.head_dim) + " max=" +
+            std::to_string(envelope.max_count));
     }
     const auto padded = static_cast<std::int32_t>(cache.padded_capacity);
-    if (cache.k.dtype != DType::BF16 || cache.v.dtype != DType::BF16 || cache.k.ne[0] != kHeadDim ||
+    const DType expected = cache.storage == KvCacheStorage::Int8Group64 ? DType::I8
+                           : cache.storage == KvCacheStorage::Float16 ? DType::FP16
+                                                                      : DType::BF16;
+    if ((cache.storage != KvCacheStorage::BFloat16 &&
+         cache.storage != KvCacheStorage::Int8Group64 &&
+         cache.storage != KvCacheStorage::Float16) ||
+        cache.k.dtype != expected || cache.v.dtype != expected || cache.k.ne[0] != kHeadDim ||
         cache.k.ne[1] != padded || cache.k.ne[2] != kKVHeads || cache.v.ne[0] != kHeadDim ||
         cache.v.ne[1] != padded || cache.v.ne[2] != kKVHeads ||
         cache.v.ne[3] != cache.lane_capacity || cache.lane_capacity <= 0 ||
