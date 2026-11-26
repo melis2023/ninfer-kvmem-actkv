@@ -915,15 +915,6 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                                    "NariQ coded weights with speculative decoding and non-root "
                                    "state slots: disabling CUDA Graphs");
                 options.use_cuda_graph = false;
-                // The context cache's default 8 GiB pinned host KV arena is poison on a 16 GB
-                // card: Windows charges pinned host bytes against the device budget and the
-                // weights page out to shared memory (decode drops 10x). Every speculative
-                // backend gives up more to that arena than the prefix reuse it buys back.
-                if (options.context_cache.enabled) {
-                    options.context_cache.enabled                = false;
-                    options.context_cache.host_state_slots       = 0;
-                    options.context_cache.host_kv_capacity_bytes = 0;
-                }
             } else if (options.context_cache.enabled) {
                 publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Warning, "%s",
                                    "NariQ coded weights with MTP and CUDA Graphs: disabling the "
@@ -946,15 +937,6 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             options.context_cache.host_state_slots       = 0;
             options.context_cache.host_kv_capacity_bytes = 0;
         }
-    }
-    // A DSpine request without an explicit --kv-dspine-f16 runs the sliding window out of
-    // an FP16 hot ring sized to it: the ring covers every KV column the all-sliding verify
-    // reads (~302 MiB at 8192 on nine attention layers), and no other backend allocates one.
-    if (options.speculative.backend == SpeculativeBackend::DSpine &&
-        !options.kvmem.dspine_f16_explicit) {
-        options.kvmem.dspine_f16_tokens = 8192;
-        publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Info, "%s",
-                           "DSpine: FP16 hot ring 8192 tokens (default; --kv-dspine-f16 0 disables)");
     }
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it
     // projects drafts onto a shortlist of the vocabulary instead of all of it.
