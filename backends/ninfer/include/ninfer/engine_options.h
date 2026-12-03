@@ -3,7 +3,7 @@
 // Engine startup options: KV capacity, speculative decoding, diagnostics, the context cache,
 // model suspension, expert and n-gram residency, and EngineOptions itself.
 
-#include "ninfer/base.h"
+#include "ninfer/types.h"
 #include "ninfer/kv_cache_storage.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/startup.h"
