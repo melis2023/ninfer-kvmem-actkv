@@ -180,6 +180,47 @@ public:
                 throw std::logic_error("KVMem selected page has no native payload");
             selected.push_back(id);
         }
+        // Stable page order is what makes a slot-by-slot diff meaningful: the same logical
+        // page keeps the same physical slot across reselections, so the next restore can
+        // skip it instead of copying it back from the host.
+        std::sort(selected.begin(), selected.end());
+        // Slot order: retained pages keep their previous physical slot, recalled
+        // pages take a slot freed by eviction (or a new slot at the tail).
+        const auto slot_capacity = static_cast<std::size_t>(p.kvmem_window_tokens / page_tokens);
+        slot_pages_next = seq.window.slot_pages;
+        if (slot_pages_next.empty()) slot_pages_next.assign(slot_capacity, UINT32_MAX);
+        for (std::uint32_t slot = 0; slot < slot_pages_next.size(); ++slot) {
+            const auto id = slot_pages_next[slot];
+            if (id != UINT32_MAX &&
+                std::find(selected.begin(), selected.end(), id) == selected.end()) {
+                evicted_slots.push_back(slot);
+                slot_pages_next[slot] = UINT32_MAX;
+            }
+        }
+        std::vector<std::uint32_t> page_slot(count, UINT32_MAX);
+        for (std::uint32_t slot = 0; slot < slot_pages_next.size(); ++slot) {
+            const auto id = slot_pages_next[slot];
+            if (id != UINT32_MAX && id < count) page_slot[id] = slot;
+        }
+        slot_order.assign(selected.size(), UINT32_MAX);
+        for (std::size_t i = 0; i < selected.size(); ++i) {
+            const auto id = selected[i];
+            if (id < count && page_slot[id] != UINT32_MAX) {
+                slot_order[i] = page_slot[id];
+                continue;
+            }
+            auto free = std::find(slot_pages_next.begin(), slot_pages_next.end(), UINT32_MAX);
+            if (free == slot_pages_next.end()) {
+                if (slot_pages_next.size() >= slot_capacity) {
+                    throw std::logic_error("KVMem slot pool exhausted");
+                }
+                slot_pages_next.push_back(UINT32_MAX);
+                free = slot_pages_next.end() - 1;
+            }
+            const auto slot = static_cast<std::uint32_t>(free - slot_pages_next.begin());
+            slot_order[i] = slot;
+            slot_pages_next[slot] = id;
+        }
         if (seq.text_kv_valid % page_tokens &&
             (selected.empty() || selected.back() != seq.text_kv_valid / page_tokens)) {
             throw std::logic_error("KVMem partial append page must remain the last selected page");
@@ -448,6 +489,12 @@ public:
             seq.mtp_draft_count = 0;
         }
         seq.window.removed_tokens = seq.text_kv_valid - static_cast<std::uint32_t>(view.visible_tokens);
+        auto* addresses = p.text_kv_addresses.get();
+        const auto mapped = addresses->mapped_page_count(seq.kv->text);
+        addresses->ensure_slots(seq.kv->text);
+        std::vector<std::uint32_t> order(mapped);
+        for (std::uint32_t i = 0; i < mapped; ++i) order[i] = i;
+        addresses->publish_slots(seq.kv->text, order, p.compute_streams);
         seq.window.pages = std::move(selected);
         seq.window.stamp = view.stamp;
         ++seq.window.swaps;
@@ -508,6 +555,9 @@ private:
     kvmem::WorkingSetPlan plan;
     std::vector<KvmemHostRecord> pending;
     std::vector<std::uint32_t> spill_ids, spill_slots, selected;
+    std::vector<std::uint32_t> slot_order;      // selected[i] -> physical slot
+    std::vector<std::uint32_t> slot_pages_next; // slot -> logical page
+    std::vector<std::uint32_t> evicted_slots;   // slots freed by this selection
     std::vector<DeviceKVPageHandle> sources, mtp_sources;
     std::vector<std::uint64_t> mtp_source_epochs;
     std::vector<std::uint64_t> source_epochs;
@@ -870,6 +920,11 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
         if (count == 0) {
             core.push_back(0);
         } else {
+            // With keep on, sink and recent follow the prompt's real spans. The fixed token
+            // reservation remains the fallback when no dynamic span was published (raw prompt,
+            // fewer than eight messages, or keep off).
+            const bool decode_pressure =
+                reason == kvmem::SelectionReason::DecodePressure;
             if (kvmem_options.keep && !state.dynamic_sink_pages.empty()) {
                 for (const auto id : state.dynamic_sink_pages) {
                     if (id < count && core.size() < keep) core.push_back(id);
@@ -883,20 +938,30 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
                 if (id < count && core.size() < keep) core.push_back(id);
             std::sort(core.begin(), core.end());
             core.erase(std::unique(core.begin(), core.end()), core.end());
-            // The masked-draft floor retains a full draft ring of conditioning tokens, so the
-            // pages that back it must stay resident too. Keeping only one recent page (the
-            // default) makes the draft read evicted features once the budget fills and collapses
-            // acceptance. Sink/media pages are mandatory as well, so leave them room inside
-            // `keep`: pressure_selection() rejects any mandatory set larger than its budget,
-            // and a DSpine 128-page ring against an 8-page budget used to crash the worker.
-            const auto ring_pages = static_cast<std::uint32_t>(
-                (static_cast<std::uint64_t>(masked_draft_ring_capacity()) + page_tokens - 1U) /
-                page_tokens);
-            const auto room = static_cast<std::uint32_t>(
-                keep > core.size() ? keep - core.size() : 0U);
-            const auto recent_keep = std::min(
-                std::min(std::max(kvmem_options.recent_blocks(), ring_pages), keep), room);
-            for (std::uint32_t i = 0; i < recent_keep; ++i) core.push_back(count - 1 - i);
+            // Decode already appends the newest tokens at the window tail, so the
+            // request-level recent snapshot adds nothing there. Keep it for Query
+            // admission; decode falls back to the fixed tail page.
+            if (kvmem_options.keep && !decode_pressure &&
+                !state.dynamic_recent_pages.empty()) {
+                for (const auto id : state.dynamic_recent_pages) {
+                    if (id < count) core.push_back(id);
+                }
+            } else {
+                // The masked-draft floor retains a full draft ring of conditioning tokens, so the
+                // pages that back it must stay resident too. Keeping only one recent page (the
+                // default) makes the draft read evicted features once the budget fills and collapses
+                // acceptance. Sink/media pages are mandatory as well, so leave them room inside
+                // `keep`: pressure_selection() rejects any mandatory set larger than its budget,
+                // and a DSpine 128-page ring against an 8-page budget used to crash the worker.
+                const auto ring_pages = static_cast<std::uint32_t>(
+                    (static_cast<std::uint64_t>(masked_draft_ring_capacity()) + page_tokens - 1U) /
+                    page_tokens);
+                const auto room = static_cast<std::uint32_t>(
+                    keep > core.size() ? keep - core.size() : 0U);
+                const auto recent_keep = std::min(
+                    std::min(std::max(kvmem_options.recent_blocks(), ring_pages), keep), room);
+                for (std::uint32_t i = 0; i < recent_keep; ++i) core.push_back(count - 1 - i);
+            }
         }
         std::sort(core.begin(), core.end());
         core.erase(std::unique(core.begin(), core.end()), core.end());
@@ -1007,10 +1072,23 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
             pending = std::move(session);
             return prepare_window(sequence, begin, end, false, allow_pending, reason);
         }
-        kvmem::MemorySession session(backend);
-        session.prepare(backend->stamp(), selected, mandatory, budget);
-        while (session.advance() != kvmem::MemoryPhase::Ready) {}
-        session.publish();
+        try {
+            kvmem::MemorySession session(backend);
+            session.prepare(backend->stamp(), selected, mandatory, budget);
+            while (session.advance() != kvmem::MemoryPhase::Ready) {}
+            session.publish();
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "KVMEM_WINDOW_ERROR %s\n", error.what());
+            throw;
+        }
+        std::fprintf(stderr,
+            "KVMEM_RESELECT logical=%u blocks=%llu score_us=%lld select_us=%lld transfer_us=%lld "
+            "selected=%zu\n",
+            begin, static_cast<unsigned long long>(count), reselect_score_us,
+            reselect_select_us,
+            static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - plan_started).count()),
+            selected.size());
     }
     // Any host allocation/promotion that might spill belongs to the I/O job.
     // Checkpoint capture after this chunk only writes already-resident buffers.

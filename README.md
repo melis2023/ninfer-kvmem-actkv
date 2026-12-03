@@ -11,6 +11,273 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 **所有修补、测速与召回数据汇总在 [docs/CHANGELOG.md](docs/CHANGELOG.md)。**
 
+## 更新日志（2026-11-06）
+
+### 1. KVMem pressure 不再因 cold mandatory 页崩溃
+
+问题：长会话 + 历史 restore + 工具锚点时，pressure 重选会检查 mandatory 页（sink / system / tool schema / brief / DFlash2 recent ring）是否仍驻留。某个页被 swap 或 restore 后不在 `state.pages`，旧代码直接抛：
+
+```text
+KVMem pressure cannot recall a cold mandatory page
+```
+
+worker 退出，请求返回 HTTP 500。
+
+修复（`kvmem_window.cpp`）：
+
+- cold mandatory 页有完整 host archive 时，保留在 working set，让 `WindowMemoryBackend` restore
+- 没有持久副本时，从 mandatory 中降级丢弃并打日志，不再打崩 worker
+- 新增日志：`KVMEM_PRESSURE cold_mandatory=N recovered=N dropped=N`
+
+测试（200K 多轮工具调用，dsh OpenAI 协议）：
+
+| 请求 | prompt | prefill | decode | 结果 |
+|---|---:|---:|---:|---|
+| 第一轮 | 201,203 | 804.5 | 35.8 | HTTP 200 |
+| 第二轮 | 251,409 | 751.6 | 74.8 | HTTP 200，restore frontier 201,196 |
+
+```text
+cold_mandatory: none
+ERROR / FATAL / HTTP 500: none
+```
+
+测试脚本：`longctx_pressure.py`（dsh test 目录），按 dsh 的 assistant tool_calls + tool results 历史构造 200K+ prompt。
+
+### 2. NVFP4 草稿头实测
+
+本地找到三份 27B DFlash2 NVFP4 草稿：
+
+| 工件 | 格式 | 能否转换 |
+|---|---|---|
+| `dflash2-nvfp4-modelopt` | ModelOpt NVFP4 | 可以，原样导入 |
+| `yuanlin...NVFP4-drafter` | compressed-tensors NVFP4 | 可以，补 input divisor 兼容 |
+| `Qwen3.8-27B-DFlash2-NVFP4.gguf` | GGML type 40 | 不可以，布局与 ninfer 的 `block_scale_k16_m128x4_v1` 不同 |
+
+转换后草稿格式：
+
+```text
+QKV                    q8_g32_fp16
+gate/up                nvfp4
+attention/output       nvfp4
+mlp/down               nvfp4
+feature_projection     nvfp4
+selector hidden        nvfp4
+conv / norm / codebook bf16
+```
+
+64K 同条件对比（int8 KV，draft 4）：
+
+| 草稿 | prefill | decode | 接受率 | free |
+|---|---:|---:|---:|---:|
+| q3km | 319.0 | 51.0 | 32.3% | 421 MiB |
+| NVFP4 ModelOpt | 325.9 | 49.1 | 32.8% | 464 MiB |
+| NVFP4 yuanlin | 325.3 | 49.3 | 33.0% | 449 MiB |
+
+结论：
+
+```text
+NVFP4 草稿可用，但没有加速
+decode 慢 3.3%–3.7%
+接受率 +0.5–0.7pp，统计上不显著
+模型大 130 MiB，显存基本不变
+```
+
+原因与代码一致：draft 4 走 `tokens <= 4 -> C4 SIMT`，weight-only A16，权重 4.5 bpw，不走 NVGEMM。
+
+### 3. NVFP4 转换器兼容修复
+
+- `tools/convert/nvfp4.py`：`nvfp4_maxabs` 只检查当前矩阵的 activation policy，不再被其他组件的 A8/A4 误拒
+- `tools/convert/sources/compressed_tensors.py`：weight-only NVFP4 缺 `input_global_scale` 时返回 `None`
+- `tools/convert/methods.py`：`import_encoded` 跳过缺失的 input divisor
+
+### 4. WorkBuddy 工具成功锚点
+
+WorkBuddy 使用大写 `Read`/`Edit`/`Write`，并且同一文件会混用 `C:/...` 与 `C:\...`。旧分类只匹配小写，导致成功读取/修改没有进入 keep 锚点，长会话里模型会反复 Read 同一文件。
+
+修复：
+
+- 工具名统一转小写后再分类
+- 路径分隔符统一为 `/`
+- 新增 `memory_tool_successes`，按 `(tool, file)` 去重，只保留最新成功记录
+- keep 新增 4% B 的成功工具锚点，默认保留最近 2 条
+- `KVMEM_PROMPT_PIN` 增加 `tool_success=N`
+
+测试（WorkBuddy 风格 Read/Edit 历史）：
+
+```text
+tool_msgs=4
+tool_success=2
+HTTP 200
+```
+
+服务端只保证成功记录不被压缩，不能阻止客户端重复发起 Read；彻底去重仍需 WorkBuddy/agent 层缓存。
+
+## 更新日志（2026-11-04）
+
+### 1. 工具调用错误/修改锚点
+
+问题：dsh 在大文件 edit 失败后会反复读取同一文件，`old_string not found` / `file changed since it was read` 被上下文压缩掉，模型丢失失败原因，形成 read -> edit 失败 -> read 的循环。
+
+修复：
+
+- 工具消息分类：Call / Result / Error / Mutation / Read
+- Error 最近 2 条固定保留，cap 3% B
+- write/edit 成功结果最近 2 条固定保留，cap 3% B
+- 普通工具消息最近 4 条，cap 8% B
+- 同一文件 read 只保留最近一次，重复读取不再挤占上下文
+- `KVMEM_PROMPT_PIN` 增加 `tool_msgs`
+
+测试（dsh headless，飞机大战.html）：
+
+| 场景 | 工具序列 | 结果 |
+|---|---|---|
+| `lives: 3` -> `lives: 5` | read -> edit -> grep | 一次成功 |
+| `lives: 99` -> `lives: 5` | read -> grep -> edit 失败 -> edit 真实值成功 -> grep | 6 步完成，无重复 read |
+
+之前一次 30 分钟卡住是 dsh 沙箱权限（工作目录 `C:\WINDOWS\system32`，写 `I:\dsh` 被拒绝），不是 KVMem 问题。
+
+提交：`c693456`。
+
+## 更新日志（2026-11-02）
+
+### 1. DFlash2 草稿 KV 精度同步
+修复之前版本接受率低的问题，原因在于dflash2未做参数内kv精度同步，会导致智力降低，精度变差，接受率降低，暂只做了Int8。
+
+DFlash2 的 draft ring 之前硬编码 BF16，与 target 的 `--kv-dtype` 无关。
+新增 `--draft-kv-dtype`：
+
+```text
+bf16   默认，保持旧行为
+int8   draft ring 用 int8 G64，与 target 的 int8 KV 对齐
+```
+
+实现：
+
+```text
+CyclicKVCache 支持 KvCacheStorage + scale planes + BF16 shadow
+D128 int8 append kernel：量化写入 int8，同时写量化后的 BF16 shadow
+sliding_window_attention 直接读 shadow，不再每步解量化
+StateImage 同步 scales/shadow，restore 后重建 shadow
+```
+
+原理：
+
+```text
+draft 的 q 与 target 的 p 精度一致时，接受率上升
+BF16 draft  54.2%
+int8 draft  70.0%
+64K decode  72.8 -> 87.4 tok/s
+greedy 输出与 BF16 完全一致
+
+128K（prompt 163,048，int8 KV，budget 32k，ngram off）
+
+| draft | decode | 接受率 | prefill |
+|---|---|---|---|
+| 4 | 72.7 tok/s | 54.2% (13/24) | 333.3 |
+| 5 | 67.7 tok/s | 44.8% (13/29) | 329.4 |
+| 7 | 47.3 tok/s | 26.7% (12/45) | 333.1 |
+```
+
+### 2. Query replay 崩溃修复
+
+```text
+KVMem query replay has no complete exclusive checkpoint
+```
+
+原因：tool 续接恢复 fork 后的 StateImage 时，QueryReplay checkpoint 已不可用。
+
+修复：`rewind_memory_query` 在 checkpoint 缺失、StateImage 非独占或 fork 未 settle 时返回 false，回退普通 prefill，不再 500。
+
+### 3. ngram copy 收益仲裁恢复
+
+0.19 rebase 时丢失了旧 fork 的 `NgramCopySignal`，ngram 又回到“有匹配就 copy”的行为。
+
+问题：
+
+```text
+短匹配或不准确的 copy 也整轮走 ngram 宽验证
+DFlash2 被跳过，验证宽度从 4 变成 15/31
+copy 一直不中还继续 copy，比神经草稿慢
+```
+
+修复：
+
+```text
+expected_copy = (accepted / drafted) × match_length
+copy 条件     = expected_copy > neural_expected × 1.3
+前 2 轮无条件放行，用于建立样本
+连续 8 轮拒绝后强制探测一轮
+```
+
+实测（8K 复制，DFlash2 draft 4，int8）：
+
+| ngram | decode | ngram 接受 | 结果 |
+|---|---:|---:|---|
+| 0 | 100.6 tok/s | - | 基线 |
+| 15 | 264.5 tok/s | 289/289，20 轮 | 2.6× |
+
+128K 自由生成（prompt 163,065，输出 320 token）：
+
+| ngram | decode | copy 轮 |
+|---|---:|---:|
+| 0 | 42.8 tok/s | - |
+| 15 | 42.0 tok/s | 0 |
+
+128K 下 ngram 没有收益时不触发 copy，decode 与 ngram 0 基本一致；之前 20 token “OK” 测试的 20% 差异来自小样本轮数噪声，不是 ngram 兼容问题。
+
+### 4. DFlash2 草稿环 floor 修复
+
+0.19 rebase 时丢失了 floor 公式里的 `masked_draft_ring_capacity()`。KVMem 重选后只保留一个 recent page（64 token），而 DFlash2 草稿环的 conditioning 容量是 2048 token，接受率被压到 30% 左右。
+
+修复：
+
+```cpp
+floor = max(recent_blocks * 64, draft ring capacity)
+```
+
+覆盖三处：KVMem 重选、query restore、checkpoint restore。
+
+64K（prompt 80,566，输出 2000 token，greedy，ngram 0）：
+
+| | 接受率 | decode |
+|---|---:|---:|
+| 修复前 | 32.7% | 47.9 tok/s |
+| 修复后 | 39.2% | 56.6 tok/s |
+
+### 5. ngram graph 捕获 shadow 污染修复
+
+ngram 开启时，CUDA Graph 捕获会写入 DFlash2 draft ring 的 int8 shadow；捕获后的 `zero_all` 只清零 code，没有清 shadow。slot 被复用时，DFlash2 读到捕获时的 proposal token shadow，接受率从约 65% 掉到 23%。
+
+修复：`zero_slot` / `zero_all` 同步清零 `k_bf16` / `v_bf16` shadow，scales 保留。
+
+8K 鹈鹕骑车，int8 draft，draft 4，ngram 15，8000 token：
+
+| | decode | 接受率 | ngram |
+|---|---:|---:|---:|
+| 修复前 | 45.9 tok/s | 23.3% | 8 轮 |
+| 修复后 | 93.9 tok/s | 66.7% | 101 轮 |
+| no-graph 对照 | 84.9 tok/s | 64.2% | 90 轮 |
+
+### 6. DFlash2 恢复路径与 ngram 竞争修复
+
+- `clamp_masked_draft_floor`：重选/恢复后 floor 高于 conditioning frontier 时自愈，避免整环被 mask。
+- recent 保留页：budget 满时至少保留 draft ring 容量（2048 token / 32 页），避免 draft conditioning 页被换出。64K 复测仍是 39.2%，说明当前瓶颈是 target 远程检索页与 draft 只看最近 2048 token 的不一致，不是 recent 页不足。
+- ngram copy cursor：`NgramCopySignal` 拒绝 match 后清 `ngram_copy_source`，下一轮不再续旧 source。
+- StateImage 恢复：`copy_from_host` / `copy_from_host_segments` 后从 int8 code/scales 重建 BF16 shadow，覆盖 full / Rest-only / contiguous 三条路径。
+
+### 7. 最近工具调用锚点
+
+`--kvmem-keep` 现在会把最近 4 条 tool call / tool result 消息与工具定义一起固定保留：
+
+- assistant tool-call 消息（工具名 + 参数）
+- 对应的 tool result 消息
+- 默认 `tool_recent_messages = 4`，工具示例页 cap 为 `keep * 8%`
+- `KVMEM_PROMPT_PIN` 增加 `tool_msgs` 字段
+
+budget 满时，模型仍能看到上一次成功调用 `write` / `read` 的工具名和格式，降低 `bash` / `read_file` 等错误工具名和 `<tool_call>` 文本格式的概率。
+
+注意：这只保留工具调用示例，不解析 `<tool_call>` XML，也不做工具名别名；这些仍需 parser 容错/别名补丁。
+
 ## 更新日志（2026-10-31）
 
 ### 1. DFlash2 同步

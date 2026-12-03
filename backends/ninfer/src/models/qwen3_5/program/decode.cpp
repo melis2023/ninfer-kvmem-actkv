@@ -4,6 +4,8 @@
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/graph_execution.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
+#include "models/qwen3_5/program/speculative/mtp_trace.h"
+#include "models/qwen3_5/execution/token_dump.h"
 #include "core/nvtx.h"
 #include "core/device.h"
 #include "ninfer/ops/logprob_topk.h"
@@ -635,8 +637,8 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             DecodeGraphProfile& profile =
                 select_graph_profile(ordinary_graphs, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "ordinary batch");
-            executable = &install_graph_profile(ordinary_graphs, profile, "ordinary batch");
             envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
+            executable = &install_graph_profile(ordinary_graphs, profile, "ordinary batch");
         }
 
         bool logprobs = false;
@@ -661,6 +663,23 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             const StateImageSelectors selectors                 = state_selectors(sequence);
             ordinary_host_ingress->state_source_slots[row]      = selectors.source;
             ordinary_host_ingress->state_destination_slots[row] = selectors.destination;
+            // NINFER_TRACE_SLOTS=1: the indirect indices a captured decode graph reads back, so a
+            // replay-only fault can be told from a capture-time one. Host side, no sync.
+            static const bool trace_slots = [] {
+                const char* v = std::getenv("NINFER_TRACE_SLOTS");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            if (trace_slots) {
+                std::fprintf(stderr,
+                             "slots | row %zu | tok %d | cache %d | rope %d | kv %d | src %d | dst %d"
+                             " | sample %d | frontier %u\n",
+                             row, static_cast<int>(ordinary_host_ingress->tokens[row]),
+                             ordinary_host_ingress->cache_positions[row],
+                             ordinary_host_ingress->rope_positions[row],
+                             ordinary_host_ingress->text_kv_table_rows[row], selectors.source,
+                             selectors.destination,
+                             ordinary_host_ingress->sample_positions[row], frontier);
+            }
             ordinary_host_ingress->sampling[row]                = request.sampling_host;
             if (request.grammar) {
                 if (auto ready = take_next_mask(request, sequence, 0)) {
@@ -690,6 +709,7 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         mark_workspace_usage(workspace_plan.ordinary_round);
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
+        const auto launched = Clock::now();
         if (logprobs) { fetch_logprobs(static_cast<std::int32_t>(lanes.size())); }
         submit_range.reset();
         timing.begin_wait();
@@ -698,8 +718,22 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                                          static_cast<std::uint64_t>(lanes.size()));
             device.synchronize();
         }
+        // NINFER_TRACE_STEP=1: split a decode round into host submit, device wait and bookkeeping.
+        static const bool trace_step = [] {
+            const char* v = std::getenv("NINFER_TRACE_STEP");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        const auto waited = Clock::now();
         check_masks();
         timing.end_wait();
+        if (trace_step) {
+            const auto done = Clock::now();
+            const auto ms = [](auto span) {
+                return std::chrono::duration<double, std::milli>(span).count();
+            };
+            std::fprintf(stderr, "step | submit %.2f ms | wait %.2f ms | bookkeeping %.2f ms\n",
+                         ms(launched - start), ms(waited - launched), ms(done - waited));
+        }
 
         read_memory_candidates();
         const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
@@ -850,7 +884,11 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
         DecodeGraphExecutable* executable = nullptr;
         execution::MtpCausalAttentionEnvelopes envelopes =
             mtp_causal_attention_envelopes(maximum_frontier, verify_window, draft_window, attention_capacity);
-        if (use_cuda_graph) {
+        // The event trace runs the eager body so its cudaEvent sections actually execute;
+        // eager and replayed graphs issue the same kernel sequence. The token dump needs the
+        // same: its host readback lives inside the proposal, which a captured graph never runs.
+        if (use_cuda_graph && !execution::mtp_trace_requested() &&
+            !token_dump_enabled()) {
             DecodeGraphFamily& family = copy_round ? ngram_graphs : mtp_graphs;
             DecodeGraphProfile& profile =
                 select_graph_profile(family, static_cast<std::uint32_t>(lanes.size()),
@@ -935,13 +973,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
 
         schedule_state.execution.memory_statistics = memory_candidate_statistics ? &*memory_candidate_statistics : nullptr;
         mark_workspace_usage(workspace_plan.mtp_round);
-        const bool mtp_trace = [] {
-            static const bool on = [] {
-                const char* flag = std::getenv("NINFER_MTP_TRACE");
-                return flag && flag[0] == '1';
-            }();
-            return on;
-        }();
+        const bool mtp_trace = execution::mtp_trace_requested();
         const Clock::time_point mtp_trace_t0 = mtp_trace ? Clock::now() : Clock::time_point{};
         execution::mtp_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                     verify_window, draft_window, envelopes, executable);
@@ -962,6 +994,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                          static_cast<std::uint64_t>(lanes.size()));
             device.synchronize();
         }
+        if (mtp_trace) { execution::mtp_trace::report(verify_window); }
         check_masks();
         timing.end_wait();
 
