@@ -64,7 +64,36 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/moe_route/moe_route.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_bf16.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_gguf.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/silu_mul.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/target_logprobs.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/vision_pos_embed.cpp"
 )
+
+# The GGUF CPU expert products read ggml's i-quant grids (ggml-common.h only) and reproduce the
+# GPU's products bit for bit, so no compiler may fuse their multiplies and adds.
+set(gguf_cpu_no_contract "")
+if(NOT MSVC)
+  set(gguf_cpu_no_contract "-ffp-contract=off")
+endif()
+set_source_files_properties(
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu_avx2.cpp"
+  PROPERTIES INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu.cpp"
+  PROPERTIES COMPILE_OPTIONS "${gguf_cpu_no_contract}")
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set(gguf_cpu_expert_dir "${CMAKE_CURRENT_LIST_DIR}/moe_experts")
+  target_sources(ninfer_ops PRIVATE
+    "${gguf_cpu_expert_dir}/gguf_expert_cpu_avx2.cpp")
+  set_source_files_properties("${gguf_cpu_expert_dir}/gguf_expert_cpu.cpp"
+    PROPERTIES COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+  if(MSVC)
+    set_source_files_properties("${gguf_cpu_expert_dir}/gguf_expert_cpu_avx2.cpp"
+      PROPERTIES COMPILE_OPTIONS /arch:AVX2 COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+  else()
+    set_source_files_properties("${gguf_cpu_expert_dir}/gguf_expert_cpu_avx2.cpp"
+      PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+  endif()
+endif()
