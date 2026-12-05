@@ -7,7 +7,7 @@
   Host/磁盘归档其余 KV，用固定大小的注意力窗口换取 200K/262K 可用上下文。
 - **ActKV**：面向行动的检索保持策略（LRFU 历史排序等），提升长会话关键块召回。
 
-QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前往 kvmem 原作者，kvmem已经更新0.19，包含部分新pr提交，https://github.com/kvmem/kvmem/releases/tag/v0.19.0-rc1
+QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前往 kvmem 原作者，kvmem已经支持多个引擎，同步最新qwen4 35b moe模型，可自行前往下载，由于ninfer引擎对moe支持并不优秀，不推荐使用。
 
 **所有修补、测速与召回数据汇总在 [docs/CHANGELOG.md](docs/CHANGELOG.md)。**
 
