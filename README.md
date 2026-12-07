@@ -62,8 +62,7 @@ workers\ninfer\start-kvmem-ninfer-27b-gsq-dflash2.bat
 
 | 表 | 大小 | 用途 |
 |---|---:|---|
-| Qwen4-35B-A3B UD-Q4_K_M n-gram（Q8_0） | 20.27 GiB | GSQ IQ3_S / Q4_K_M 共用，PLE rows 匹配 |
-| APEX 内嵌表（IQ4_NL） | 11.52 GB | APEX 工件自带，不需要额外参数 |
+| Qwen4-35B-A3B UD-Q8_K_M n-gram（Q8_0） | 20.27 GiB | GSQ IQ3_S / Q8_K_M 共用，PLE rows 匹配 |
 
 GSQ 工件只带 n-gram 配置，不带表数据，需要显式传入：
 
