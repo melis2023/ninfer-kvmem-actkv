@@ -311,13 +311,15 @@ that reads no memory: a routed launch's work list, token map and expert rows are
 so such a kernel waits before it reads them. Attention over the KV cache
 stays an ordinary launch; it has no weights to stage and measured no faster as a dependent.
 
-The Gemma 4, Flint and Inkling 2 kernels and the GGUF vector products are compiled for every
-architecture of a build, so they use the form in `src/core/pdl_arch.cuh`: the grid dependency
+The Gemma 4, Flint, Inkling 2 and Flash-Next kernels and the GGUF vector products are compiled for
+every architecture of a build, so they use the form in `src/core/pdl_arch.cuh`: the grid dependency
 instructions exist only in the sm_90+ images, and `pdl::launch_arch()` adds the programmatic
 attribute only on an sm_90+ device, while the stream captures a CUDA Graph, inside a
-`pdl::ArchScope` (`src/core/pdl_scope.h`). Those three executors open the scope around their
-decode-graph capture; Qwen3.5-core, Flash-Next, Edge0 and DeepSeek-V4.1 open none, and their
-launches stay ordinary. Short kernels call `pdl::arch_enter_glue()`, the release rule of `enter()`;
+`pdl::ArchScope` (`src/core/pdl_scope.h`). Those four executors open the scope around their
+decode-graph captures (Flash-Next's also runs Qwen4-35B-A3B, Edge0 and dense Qwen4); Qwen3.5-core
+and DeepSeek-V4.1 open none, and their launches stay ordinary: with a scope around its decode
+capture, Qwen3.8-27B in IQ3_S decoded at 107.4 instead of 112.5 tok/s on an RTX 5090. Short kernels
+call `pdl::arch_enter_glue()`, the release rule of `enter()`;
 kernels that stream weights or the KV cache call `pdl::arch_enter()`, which only waits: the release
 instruction compiled into a GGUF expert product slowed it by about 15 % on an RTX 5090, also where
 its branch was not taken. A vector product launched as a dependent reads the first weight lines of
@@ -326,6 +328,30 @@ each warp's rows into L2 before it waits. On an RTX 5090 the scoped launches too
 and from 334.9 to 358.0 on Flint, with the same tokens. Behind kernels that release it only at their
 exit, the vector product's early start measured slower: Qwen3.8-27B decoded at 104.9 instead of
 105.7 tok/s.
+
+A chain of kernels that each stream weights uses three more forms of that file. Such a kernel loads
+its first weights with `pdl::arch_load_weights()` (immutable data, so ahead of the wait; the sm_90+
+images load through the coherent path, `ld.global.cg`, which measured 2.4% faster under the chain
+than the read-only path) and then calls `pdl::arch_wait_release()`: from there the preceding grid's
+writes are visible, and the next captured kernel may become resident and load its own weights while
+this one computes. A short kernel between two streaming ones calls `pdl::arch_release_wait()`, so
+the kernel after it loads its weights while the kernel before it still runs; the RMSNorm kernels do
+so outside the native routes, and without their release Qwen4-35B-A3B's NVFP4 conversion decoded at
+317.4-317.7 instead of 320.0 tok/s on an RTX 5090. What an earlier kernel of the step wrote is read
+after the wait, through `pdl::arch_coherent(pointer)` where the pointer is a kernel parameter.
+Flash-Next's decode kernels form such a chain: the hyper-connection products, the router, the Q8
+projections of up to eight tokens, the convolution, the recurrence and the expert kernels.
+
+`pdl::launch_arch_if()` makes the dependency a condition of the call, for a kernel whose early
+start pays only before some consumers. In a call of several tokens Flash-Next's router and its
+hyper-connection normalisation always start under the kernel before them; in a call of one token
+the router does so before the fused GGUF expert kernels, which wait for the routes before they read
+anything, and the normalisation before Q8_0 down rows. On an RTX 5090, Qwen4-35B-A3B decoded one
+token a step at 314.6 tok/s with the router as a dependent and 311.0 without on UD-IQ4_XS, and at
+334.3 and 338.3 on its NVFP4 conversion, whose tensor-core expert kernels load weights ahead of
+their wait; the normalisation as a dependent gave 315.9 against 319.7 before BF16 down rows and
+338.4 against 338.3 before Q8_0 ones. With MTP drafts, every launch as a dependent was 1.1-1.6%
+faster than the one-token choice.
 
 #### TMA pipeline stages
 

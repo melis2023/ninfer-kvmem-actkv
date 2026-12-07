@@ -59,9 +59,15 @@ struct RouteLogitUpdate {
     Tensor pass, remaining;
     float scale = 1.0F;
 };
+
+/**
+ * Inside a pdl::ArchScope the router's kernel starts under the kernel before it (core/pdl_arch.cuh)
+ * in a call of several tokens, and in a call of one token with `early`: for a caller whose next
+ * kernel waits for the routes before it reads anything. The results do not depend on it.
+ */
 void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                WorkspaceArena& workspace, Tensor& ids, Tensor& weights, Tensor& shared,
-               cudaStream_t stream, std::uint32_t* done = nullptr,
-               const ExpertRouteBias& held = {}, const RouteLogitUpdate* update = nullptr);
+               cudaStream_t stream, std::uint32_t* done = nullptr, const ExpertRouteBias& held = {},
+               const RouteLogitUpdate* update = nullptr, bool early = false);
 
 } // namespace ninfer::ops

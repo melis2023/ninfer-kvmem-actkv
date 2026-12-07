@@ -2,6 +2,7 @@
 
 #include "ops/common/bf16_vector.cuh"
 #include "core/pdl.cuh"
+#include "core/pdl_arch.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/linear_attention/gated_delta_net/common.cuh"
 #include "ops/linear_attention/gated_delta_net/launch.h"
@@ -718,6 +719,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
                                  const StateT* __restrict__ state_read,
                                  StateT* __restrict__ state_write, __nv_bfloat16* __restrict__ out,
                                  std::int32_t width, head_map heads, float scale) {
+    ninfer::pdl::arch_release_wait();
     const DirectAccess<StateT> access{q,     k,          v,   g,     beta, state_read,
                                       state_write, out, heads, width, scale};
     const RecurrentCoordinates coord = access.coordinates();

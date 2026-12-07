@@ -3,6 +3,7 @@
 #include "ops/linear/q8/q8_sliced_k_launch.cuh"
 #include "ops/linear/q8/q8_instances.cuh"
 #include "ops/linear/q8/q8_shapes.h"
+#include "ops/common/device_tier.h"
 
 namespace ninfer::ops::detail {
 namespace {
@@ -41,7 +42,14 @@ Q8Launch select_q8_general_launch(std::int32_t tokens, DType out) {
         if (tokens <= 64) return mma_fp32<MmaR32T64>;
         return mma_fp32<MmaR64T128>;
     }
-    if (tokens <= 4) return launch_q8_a16_simt_r4_t4_w2_g16_s2;
+    if (tokens <= 4) {
+        // A Blackwell card takes blocks of eight rows: the grid of a 2048-wide projection then
+        // fits the card at once, so the kernel after it reads its weights beside it
+        // (core/pdl_arch.cuh). Qwen4-35B-A3B on an RTX 5090: 0.6% a token at one column, 0.9-1.5%
+        // a drafted round; the sums differ from the four-row blocks' in their order.
+        return current_device_tier() == DeviceTier::Blackwell ? launch_q8_a16_simt_r8_t4
+                                                              : launch_q8_a16_simt_r4_t4_w2_g16_s2;
+    }
     if (tokens <= 16) return launch_q8_a16_sliced_r16_t16_w4_s2;
     if (tokens <= 32) return launch_q8_a16_sliced_r16_t32_w4_s2;
     if (tokens <= 64) return launch_q8_a16_mma_r32_t64;

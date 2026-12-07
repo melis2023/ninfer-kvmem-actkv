@@ -21,10 +21,11 @@ void launch_q8_a16_simt_slice(const Q8LinearOperands& operands, Output output, E
             operands.codes, operands.scales, output, epilogue, operands.rows, operands.k, tokens,
             operands.padded_k, token_begin));
     } else {
-        q8_a16_simt_kernel<Schedule, Full, FullK, Output, Epilogue, TriggerPdl, JoinPdl>
-            <<<grid, block, 0, stream>>>(x, operands.codes, operands.scales, output, epilogue,
-                                         operands.rows, operands.k, tokens, operands.padded_k,
-                                         token_begin);
+        pdl::launch_arch(
+            grid, block, 0, stream,
+            q8_a16_simt_kernel<Schedule, Full, FullK, Output, Epilogue, TriggerPdl, JoinPdl>, x,
+            operands.codes, operands.scales, output, epilogue, operands.rows, operands.k, tokens,
+            operands.padded_k, token_begin);
         CUDA_CHECK(cudaGetLastError());
     }
 }

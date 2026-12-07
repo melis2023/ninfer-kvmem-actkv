@@ -353,7 +353,8 @@ int run_case(const Case& c, std::uint32_t seed) {
         Tensor t_m(d_m.p, DType::BF16, {kHidden, tokens}),
             t_ids(d_ids.p, DType::I32, {kTopK, tokens}), t_w(d_w.p, DType::FP32, {kTopK, tokens}),
             t_s(d_s.p, DType::FP32, {tokens}), t_y(d_y.p, DType::FP32, {kHidden, tokens});
-        WorkspaceArena workspace(ops::moe_experts_gguf_workspace_bytes(tokens, c.scaled));
+        WorkspaceArena workspace(
+            ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, tokens, c.scaled));
         ops::moe_experts_gguf(t_m, t_ids, t_w, &t_s, banks, workspace, t_y, nullptr);
         check(cudaDeviceSynchronize(), "moe_experts_gguf");
         std::vector<float> got(std::size_t(kHidden) * tokens);
@@ -443,7 +444,8 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<DeviceBuffer> tables, fixed;
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
-                    ops::moe_experts_gguf_part_workspace_bytes(tokens, c.scaled));
+                    ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
+                                                               c.scaled));
                 for (std::size_t p = 0; p < n; ++p) {
                     const int begin = ends[p], end = ends[p + 1];
                     tables.push_back(gate.range_table(begin, end));
@@ -507,7 +509,8 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<DeviceBuffer> buffers, fixed;
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
-                    ops::moe_experts_gguf_part_workspace_bytes(tokens, c.scaled));
+                    ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
+                                                               c.scaled));
                 const auto table_of = [&](const DeviceBuffer& run) {
                     DeviceBuffer table(sizeof(void*));
                     table.copy_from_host(&run.p, sizeof(void*));
@@ -679,7 +682,8 @@ int run_case(const Case& c, std::uint32_t seed) {
                     if (second[p] < 0) { continue; }
                     const auto* x = reinterpret_cast<const std::uint16_t*>(m.data()) +
                                     (p / kTopK) * std::size_t(kHidden);
-                    const auto y = cpu_expert(gate, up, down, second[p], x);
+                    const auto y = cpu_expert(gate, up, down, second[p], x,
+                                              c.scaled ? scales.data() + 3 * second[p] : nullptr);
                     products.insert(products.end(), y.begin(), y.end());
                     pairs.push_back(std::int32_t(p));
                 }
@@ -875,7 +879,8 @@ int wide_call(const char* name, QType gate_up, QType down_format, std::uint32_t 
     d_ids.copy_from_host(ids.data(), ids.size() * 4);
     d_w.copy_from_host(weights.data(), weights.size() * 4);
     d_s.copy_from_host(shared.data(), shared.size() * 4);
-    WorkspaceArena workspace(ops::moe_experts_gguf_workspace_bytes(kTokens, false));
+    WorkspaceArena workspace(
+        ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, kTokens, false));
     const auto run = [&](int first, int tokens, void* y) {
         const auto at = [&](const DeviceBuffer& b, std::size_t per_token, std::size_t bytes) {
             return static_cast<std::uint8_t*>(b.p) + std::size_t(first) * per_token * bytes;

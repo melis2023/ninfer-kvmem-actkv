@@ -4,6 +4,7 @@
 
 #include "ops/common/math.cuh"
 #include "core/pdl.cuh"
+#include "core/pdl_arch.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
 
@@ -71,6 +72,7 @@ __launch_bounds__(Block) __global__
                                     std::int32_t input_d, std::int64_t rows, float eps,
                                     gguf::Q8Sink q8) {
     pdl::enter();
+    pdl::arch_release_wait();
     const int d = FixedD ? FixedD : input_d;
     static_assert(Block % kWarpSize == 0);
     constexpr int kWarpsPerBlock   = Block / kWarpSize;

@@ -105,10 +105,12 @@ void causal_conv1d_smallt_launch(const Tensor& x, const Tensor& weight, const Te
 
     const CausalConvContiguousOutput<__nv_bfloat16> out_map{static_cast<__nv_bfloat16*>(out.data),
                                                             C};
-    causal_conv1d_smallt_kernel<<<grid, block, 0, stream>>>(
+    ninfer::pdl::launch_arch(
+        dim3(static_cast<unsigned>(grid)), block, 0, stream,
+        causal_conv1d_smallt_kernel<CausalConvContiguousOutput<__nv_bfloat16>>,
         static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(weight.data),
         static_cast<const __nv_bfloat16*>(conv_state_in.data),
-        static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C, T);
+        static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C, T, CausalConvGating{});
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -169,11 +171,13 @@ void causal_conv1d_smallt_split_launch(const Tensor& x, const Tensor& weight,
     with_split_output(
         static_cast<__nv_bfloat16*>(out0.data), static_cast<__nv_bfloat16*>(out1.data),
         static_cast<__nv_bfloat16*>(out2.data), geometry, 1, [&](auto out_map) {
-            causal_conv1d_smallt_kernel<<<grid, block, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(x.data),
-                static_cast<const __nv_bfloat16*>(weight.data),
-                static_cast<const __nv_bfloat16*>(conv_state_in.data),
-                static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C, T, gates);
+            ninfer::pdl::launch_arch(dim3(static_cast<unsigned>(grid)), block, 0, stream,
+                                     causal_conv1d_smallt_kernel<decltype(out_map)>,
+                                     static_cast<const __nv_bfloat16*>(x.data),
+                                     static_cast<const __nv_bfloat16*>(weight.data),
+                                     static_cast<const __nv_bfloat16*>(conv_state_in.data),
+                                     static_cast<__nv_bfloat16*>(conv_state_out.data), out_map, C,
+                                     T, gates);
         });
     CUDA_CHECK(cudaGetLastError());
 }

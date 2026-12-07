@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/pdl.cuh"
+#include "core/pdl_arch.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/common/epilogue.cuh"
@@ -155,7 +156,6 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const std::int64_t group0 = static_cast<std::int64_t>(safe_row) * (padded_k / 32) + group_begin;
     const auto* code_row      = codes + group0 * 32;
     const auto* scale_row     = scales + group0 * 2;
-    const auto* warp_x        = x + group_begin * 32;
     auto& stage_codes         = shared.staging.codes;
     auto& stage_scales        = shared.staging.scales;
     float acc[T]              = {};
@@ -169,6 +169,10 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             cp_commit();
         }
     }
+    // The first stages' weights are in flight; the activations are the preceding kernel's. (A
+    // native join kernel reads activations that precede its producer and waits at its end.)
+    if constexpr (!JoinPdl) { pdl::arch_wait_release(); }
+    const auto* const warp_x = pdl::arch_coherent(x) + group_begin * 32;
 #pragma unroll 1
     for (int stage = 0; stage < stages; ++stage) {
         const int fetch = stage + S - 1;
@@ -199,9 +203,10 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 for (int token = 0; token < T; ++token) {
                     if (Full || token < active_tokens) {
                         const auto index = std::int64_t(token0 + token) * k + kk;
-                        acc[token]       = fmaf(w0, __bfloat162float(x[index]), acc[token]);
+                        const auto* const xs = pdl::arch_coherent(x);
+                        acc[token]           = fmaf(w0, __bfloat162float(xs[index]), acc[token]);
                         if (kk + 1 < k)
-                            acc[token] = fmaf(w1, __bfloat162float(x[index + 1]), acc[token]);
+                            acc[token] = fmaf(w1, __bfloat162float(xs[index + 1]), acc[token]);
                     }
                 }
             }

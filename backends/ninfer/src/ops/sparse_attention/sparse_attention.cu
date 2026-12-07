@@ -329,22 +329,46 @@ __global__ void __launch_bounds__(Group * 32)
                 value_words[3]    = vw.w;
             }
         } else {
-            const auto* k_pages = static_cast<const Element*>(planes.k);
-            const auto* v_pages = static_cast<const Element*>(planes.v);
-            for (int i = threadIdx.x; i < kTile * (kHeadDim / 2); i += kThreads) {
-                const int row = i / (kHeadDim / 2), pair = i % (kHeadDim / 2);
-                const int index = base + row;
-                unsigned kw = 0, vw = 0;
-                if (index < end) {
-                    const int p               = position_at(blocks, count, tail_begin, index);
-                    const std::int64_t offset =
-                        plane_offset<kHeadDim, Shift>(block_table, planes.heads, kv_head, p,
-                                                      2 * pair);
-                    kw = *reinterpret_cast<const unsigned*>(k_pages + offset);
-                    vw = *reinterpret_cast<const unsigned*>(v_pages + offset);
+            // A thread takes 16-byte pieces of the tile's rows and loads all of them before it
+            // stores one. A store to shared memory may alias the planes, so a load after it waits
+            // for it: a load and a store by turns cross the memory one latency at a time.
+            constexpr int kPieces    = kHeadDim / 8;
+            constexpr int kPerThread = (kTile * kPieces + kThreads - 1) / kThreads;
+            const auto* k_pages      = static_cast<const Element*>(planes.k);
+            const auto* v_pages      = static_cast<const Element*>(planes.v);
+            uint4 kw[kPerThread], vw[kPerThread];
+#pragma unroll
+            for (int n = 0; n < kPerThread; ++n) {
+                const int i   = static_cast<int>(threadIdx.x) + n * kThreads;
+                const int row = i / kPieces, piece = i % kPieces;
+                kw[n] = make_uint4(0, 0, 0, 0);
+                vw[n] = make_uint4(0, 0, 0, 0);
+                if (i < kTile * kPieces && base + row < end) {
+                    const int p               = position_at(blocks, count, tail_begin, base + row);
+                    const std::int64_t offset = plane_offset<kHeadDim, Shift>(
+                        block_table, planes.heads, kv_head, p, 8 * piece);
+                    kw[n] = *reinterpret_cast<const uint4*>(k_pages + offset);
+                    vw[n] = *reinterpret_cast<const uint4*>(v_pages + offset);
                 }
-                *reinterpret_cast<unsigned*>(&keys[row * kRowStride + 2 * pair])   = kw;
-                *reinterpret_cast<unsigned*>(&values[row * kRowStride + 2 * pair]) = vw;
+            }
+#pragma unroll
+            for (int n = 0; n < kPerThread; ++n) {
+                const int i = static_cast<int>(threadIdx.x) + n * kThreads;
+                if (i < kTile * kPieces) {
+                    const int row = i / kPieces, piece = i % kPieces;
+                    auto* key_words =
+                        reinterpret_cast<unsigned*>(&keys[row * kRowStride + 8 * piece]);
+                    auto* value_words =
+                        reinterpret_cast<unsigned*>(&values[row * kRowStride + 8 * piece]);
+                    key_words[0]   = kw[n].x;
+                    key_words[1]   = kw[n].y;
+                    key_words[2]   = kw[n].z;
+                    key_words[3]   = kw[n].w;
+                    value_words[0] = vw[n].x;
+                    value_words[1] = vw[n].y;
+                    value_words[2] = vw[n].z;
+                    value_words[3] = vw[n].w;
+                }
             }
         }
         __syncthreads();

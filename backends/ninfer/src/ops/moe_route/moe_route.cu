@@ -11,6 +11,7 @@
 
 #include "core/device_launch.h"
 #include "core/layout.h"
+#include "core/pdl_arch.cuh"
 #include "ops/common/device_tier.h"
 #include "ops/common/route_order.cuh"
 
@@ -331,8 +332,13 @@ __global__ void __launch_bounds__(kRowWarps * 32)
         const auto* w = reinterpret_cast<const uint4*>(
             row < experts ? router + static_cast<std::int64_t>(row) * G::kHidden : shared_gate);
 #pragma unroll
-        for (int i = 0; i < G::kVectorsPerLane; ++i) { wv[i] = __ldg(w + lane + 32 * i); }
+        for (int i = 0; i < G::kVectorsPerLane; ++i) {
+            wv[i] = ninfer::pdl::arch_load_weights(w + lane + 32 * i);
+        }
     }
+    // The router's rows are stored data: read ahead of the wait for the call's inputs.
+    ninfer::pdl::arch_wait_release();
+    m = ninfer::pdl::arch_coherent(m);
     if constexpr (Staged) {
         const auto* x =
             reinterpret_cast<const uint4*>(m + static_cast<std::int64_t>(t0) * G::kHidden);
@@ -456,7 +462,7 @@ std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts)
 void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                WorkspaceArena& workspace, Tensor& ids, Tensor& weights, Tensor& shared,
                cudaStream_t stream, std::uint32_t* done, const ExpertRouteBias& held,
-               const RouteLogitUpdate* update) {
+               const RouteLogitUpdate* update, bool early) {
     with_geometry(m.ne[0], ids.ne[0], [&]<class G>(G) {
         constexpr int kHidden = G::kHidden, kTopK = G::kTopK;
         require((m.dtype == DType::BF16 || m.dtype == DType::FP32) && m.is_contiguous() &&
@@ -528,9 +534,9 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                 auto* const kernel = staged
                                          ? moe_route_logits_kernel<G, Input, Select, true, Columns>
                                          : moe_route_logits_kernel<G, Input, Select, false, Columns>;
-                kernel<<<grid, kRowWarps * 32, 0, stream>>>(x, r, g, experts, tokens, logits_p,
-                                                            done, ids_p, weights_p, shared_p, held,
-                                                            lowrank);
+                ninfer::pdl::launch_arch_if(early || tokens > 1, grid, dim3(kRowWarps * 32), 0,
+                                            stream, kernel, x, r, g, experts, tokens, logits_p,
+                                            done, ids_p, weights_p, shared_p, held, lowrank);
             };
             if (tokens == 1) { return with.template operator()<1>(); }
             if (tokens == 2) { return with.template operator()<2>(); }

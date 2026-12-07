@@ -1,6 +1,7 @@
 #pragma once
 #include "core/device_launch.h"
 #include "core/pdl.cuh"
+#include "core/pdl_arch.cuh"
 #include "ops/common/math.h"
 #include "ops/common/token_slices.h"
 #include "ops/linear/q8/q8_a16_sliced_k_mma.cuh"
@@ -35,10 +36,19 @@ void launch_q8_a16_sliced_k_mma(const Q8LinearOperands& operands, Output output,
             constexpr auto kernel =
                 q8_a16_sliced_k_mma_kernel<Schedule, Full, Output, Epilogue, RowPolicy>;
             const int shared = q8_prepare_shared<Schedule::kSharedBytes, kernel>();
-            CUDA_CHECK(pdl::launch_with(
-                dependency,
-                {grid, dim3(Schedule::kThreads), static_cast<std::size_t>(shared), stream}, kernel,
-                operands, output, epilogue, row_policy, offset));
+#if defined(NINFER_PDL_ACTIVE)
+            if (dependency == pdl::Dependency::Programmatic) {
+                CUDA_CHECK(pdl::launch_with(
+                    dependency,
+                    {grid, dim3(Schedule::kThreads), static_cast<std::size_t>(shared), stream},
+                    kernel, operands, output, epilogue, row_policy, offset));
+                return;
+            }
+#endif
+            (void)dependency;
+            pdl::launch_arch(grid, dim3(Schedule::kThreads), static_cast<std::size_t>(shared),
+                             stream, kernel, operands, output, epilogue, row_policy, offset);
+            CUDA_CHECK(cudaGetLastError());
         };
         if (operands.rows % Schedule::kBlockRows == 0 && operands.k == operands.padded_k &&
             operands.k % Schedule::kBlockK == 0)

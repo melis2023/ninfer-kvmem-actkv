@@ -56,6 +56,20 @@ bool q8_route(RmsEpilogue epilogue, std::int32_t d, bool aligned2) {
     return d >= 64 && d <= 256 && d % 64 == 0 && !(d == 128 && epilogue == RmsEpilogue::Plain);
 }
 
+// The consumer launch: the native form where it is compiled, else the arch form
+// (core/pdl_arch.cuh), whose kernel releases its dependents before it waits.
+template <class... KernelArgs, class... CallArgs>
+cudaError_t consumer(const pdl::LaunchConfig& launch, void (*kernel)(KernelArgs...),
+                     CallArgs&&... args) {
+#if defined(NINFER_PDL_ACTIVE)
+    return pdl::launch_consumer(launch, kernel, std::forward<CallArgs>(args)...);
+#else
+    pdl::launch_arch(launch.grid, launch.block, launch.dynamic_smem_bytes, launch.stream, kernel,
+                     std::forward<CallArgs>(args)...);
+    return cudaGetLastError();
+#endif
+}
+
 template <RmsEpilogue Epilogue>
 void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tensor& out,
                     std::int32_t d, std::int64_t rows, float eps, bool aligned2,
@@ -156,14 +170,13 @@ void launch_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor* z, Tens
         constexpr int kBlock         = 512;
         constexpr int kWarpsPerBlock = kBlock / kWarpSize;
         const auto blocks = static_cast<unsigned int>((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
-        const auto run = [&]<bool Prefetch, bool Q>() {
-            CUDA_CHECK(pdl::launch_consumer({dim3(blocks), dim3(kBlock), 0, stream},
-                                            rmsnorm_warp_bf16x2_kernel<Epilogue, kBlock, Prefetch, 0, Q>,
-                                            reinterpret_cast<const __nv_bfloat162*>(x_bf16),
-                                            reinterpret_cast<const __nv_bfloat162*>(w_bf16),
-                                            reinterpret_cast<const __nv_bfloat162*>(z_bf16),
-                                            reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows,
-                                            eps, q8));
+        const auto run    = [&]<bool Prefetch, bool Q>() {
+            CUDA_CHECK(consumer({dim3(blocks), dim3(kBlock), 0, stream},
+                                rmsnorm_warp_bf16x2_kernel<Epilogue, kBlock, Prefetch, 0, Q>,
+                                reinterpret_cast<const __nv_bfloat162*>(x_bf16),
+                                reinterpret_cast<const __nv_bfloat162*>(w_bf16),
+                                reinterpret_cast<const __nv_bfloat162*>(z_bf16),
+                                reinterpret_cast<__nv_bfloat162*>(out_bf16), d, rows, eps, q8));
         };
         if constexpr (kGateOnGrid) {
             if (blocks > rms_prefetch_blocks()) {

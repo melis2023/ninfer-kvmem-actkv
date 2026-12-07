@@ -3,6 +3,7 @@
 // ninfer::ops - causal_conv1d kernel: depthwise causal k=4 with fused SiLU.
 // SiLU is computed as x / (1 + exp(-x)) in fp32, with no polynomial approximation.
 
+#include "core/pdl_arch.cuh"
 #include "ops/common/math.cuh"
 #include "ops/kernel/gdn_gating_math.cuh"
 #include "ops/launcher/causal_conv1d.h"
@@ -202,6 +203,7 @@ __global__ void causal_conv1d_smallt_kernel(const __nv_bfloat16* x, const __nv_b
                                             __nv_bfloat16* conv_state_out, Output out,
                                             std::int32_t C, std::int32_t T,
                                             detail::CausalConvGating gating = {}) {
+    ninfer::pdl::arch_release_wait();
     if (gating.n > 0 && blockIdx.x == gridDim.x - 1) {
         // The fused gating block: gdn_gating's elements, strided over this block's threads.
         const std::int64_t threads = static_cast<std::int64_t>(blockDim.x) * blockDim.y;

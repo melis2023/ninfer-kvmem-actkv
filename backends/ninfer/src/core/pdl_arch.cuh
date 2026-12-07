@@ -47,6 +47,51 @@ __device__ __forceinline__ void arch_enter_glue() {
 #endif
 }
 
+// A streaming kernel under launch_arch reads its first weights (immutable data) with
+// arch_load_weights, then calls arch_wait_release(): the preceding grid's writes are visible from
+// there on, and the next captured kernel may become resident and read its own weights while this
+// one computes. Data an earlier kernel of the step wrote is read through arch_coherent(pointer)
+// after the wait.
+__device__ __forceinline__ void arch_wait_release() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+// arch_release_wait(): a short kernel between two streaming ones. The next kernel may become
+// resident as soon as this one is, and so read its weights while the kernel before this one runs.
+__device__ __forceinline__ void arch_release_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
+// A 16-byte load of immutable data, issued where it is written (ahead of a later wait). The sm_90+
+// images read through the L1 cache's coherent path, which measured 2.4% faster under the chain than
+// the read-only path (Qwen4-35B-A3B on an RTX 5090) and equal outside it; older images keep __ldg.
+__device__ __forceinline__ uint4 arch_load_weights(const void* pointer) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    uint4 v;
+    asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(pointer));
+    return v;
+#else
+    return __ldg(static_cast<const uint4*>(pointer));
+#endif
+}
+
+// `pointer` without its kernel-parameter provenance in the sm_90+ images: loads through it are
+// coherent and stay behind the wait before them.
+template <class T>
+__device__ __forceinline__ T* arch_coherent(T* pointer) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm("" : "+l"(pointer));
+#endif
+    return pointer;
+}
 // Whether launches on the current device may become programmatic dependents: an sm_90+ device.
 [[nodiscard]] inline bool arch_device() {
     // Per device: 0 unknown, 1 before sm_90, 2 sm_90 or newer.
@@ -97,6 +142,23 @@ inline void launch_arch(dim3 grid, dim3 block, std::size_t smem, cudaStream_t st
         config.attrs    = &attribute;
         config.numAttrs = 1;
     }
+    (void)cudaLaunchKernelEx(&config, kernel, std::forward<CallArgs>(args)...);
+}
+
+// launch_arch where `dependent` holds, else a launch in stream order: for a kernel whose early
+// start pays only at some widths of a call.
+template <class... KernelArgs, class... CallArgs>
+inline void launch_arch_if(bool dependent, dim3 grid, dim3 block, std::size_t smem,
+                           cudaStream_t stream, void (*kernel)(KernelArgs...), CallArgs&&... args) {
+    if (dependent) {
+        launch_arch(grid, block, smem, stream, kernel, std::forward<CallArgs>(args)...);
+        return;
+    }
+    cudaLaunchConfig_t config{};
+    config.gridDim          = grid;
+    config.blockDim         = block;
+    config.dynamicSmemBytes = smem;
+    config.stream           = stream;
     (void)cudaLaunchKernelEx(&config, kernel, std::forward<CallArgs>(args)...);
 }
 

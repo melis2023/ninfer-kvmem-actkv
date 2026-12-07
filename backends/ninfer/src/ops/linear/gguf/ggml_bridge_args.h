@@ -95,6 +95,9 @@ struct MoeDecodeUpArgs {
     // first stage (0) every slot, the second (1) the slots it serves.
     MoeDecodeRecord* write_records = nullptr;
     int record_source              = 1;
+    // FP32 [experts][3] by expert id when given: the gate and up sums are multiplied by entries 0
+    // and 1 before SiLU and their product.
+    const float* scales = nullptr;
 };
 struct MoeDecodeDownArgs {
     int rows = 2560, k = 640; // the down projection's outputs and inputs
@@ -121,6 +124,9 @@ struct MoeDecodeDownArgs {
     const std::int8_t* qs          = nullptr;
     const half2* ds                = nullptr;
     const int* qsum                = nullptr;
+    // FP32 [experts][3] by expert id when given: a down sum is multiplied by entry 2 before its
+    // weight.
+    const float* scales = nullptr;
 };
 
 } // namespace ninfer::ops::gguf

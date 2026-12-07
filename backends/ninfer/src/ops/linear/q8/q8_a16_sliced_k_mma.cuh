@@ -10,6 +10,7 @@
 // activation and its B fragments and serve identity rows with the plain tile store only.
 
 #include "core/pdl.cuh"
+#include "core/pdl_arch.cuh"
 #include "ops/common/device_limits.h"
 #include "ops/common/mma.cuh"
 #include "ops/common/memory.cuh"
@@ -88,10 +89,13 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
                                                     Epilogue epilogue, RowPolicy row_policy = {},
                                                     int token_begin            = 0,
                                                     ColumnPolicy column_policy = {}) {
-    // Every kernel built on this streams its weights through the K loop: wait for the producer
-    // before reading anything else (a no-op unless the launch is a programmatic dependent), and let
-    // dependents launch once that loop is done.
+    // Every kernel built on this streams its weights through the K loop. The native form waits
+    // for the producer before reading anything else and lets dependents launch once that loop is
+    // done; the arch form (core/pdl_arch.cuh) stages its first codes, then waits and lets
+    // dependents become resident. Both are no-ops unless the launch is a programmatic dependent.
+#if defined(NINFER_PDL_ACTIVE)
     pdl::enter_streaming();
+#endif
     constexpr int ActiveCols        = Schedule::kTokenCapacity;
     const auto* __restrict__ x      = operands.x;
     const auto* __restrict__ codes  = operands.codes;
@@ -258,6 +262,9 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
     }
 
     stage_codes(0, 0);
+#if !defined(NINFER_PDL_ACTIVE)
+    pdl::arch_wait_release();
+#endif
     stage_x(0, 0);
     cp_commit();
     cp_wait<0>();

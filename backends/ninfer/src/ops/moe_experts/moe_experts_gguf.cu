@@ -30,16 +30,15 @@ namespace {
 
 // The implemented geometries: hidden 2560, experts 640 wide, ten a token (Qwen3.8-Flash-Next),
 // or hidden 2048, 512 wide, eight a token (Qwen4-35B-A3B). GgufMoeWeights::hidden selects one.
-// Workspace sizes take Flash-Next's, the larger in every dimension.
 struct Shape {
     int hidden, width, top;
 };
 constexpr Shape kFlashNext{2560, 640, 10};
 constexpr Shape kMoeA3B{2048, 512, 8};
-constexpr int kHidden  = kFlashNext.hidden; // workspace bounds
-constexpr int kWidth   = kFlashNext.width;
-constexpr int kExperts = 512;
-constexpr int kTopK    = kFlashNext.top;
+constexpr int kExperts = 512; // the most a routed bank holds
+// The bound of a shared expert run on its own, which Flash-Next's latent layers call.
+constexpr int kHidden = kFlashNext.hidden;
+constexpr int kWidth  = kFlashNext.width;
 // Wider calls take the matrix kernel (up to kGgufMoeSplitTokens, for their experts with more than
 // kGgufMoeVectorPairs pairs).
 constexpr int kVectorTokens = 8;
@@ -498,13 +497,15 @@ void run_shared_vector(const float* shared_weights, const void* activation, std:
 
 } // namespace
 
-std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens, bool scaled) {
-    require(tokens > 0, "tokens must be positive");
-    const std::int32_t pairs = tokens * kTopK;
+std::size_t moe_experts_gguf_workspace_bytes(std::int32_t hidden, std::int32_t experts,
+                                             std::int32_t tokens, bool scaled) {
+    require(tokens > 0 && experts > 0, "tokens and experts must be positive");
+    const Shape g            = shape_of(hidden);
+    const std::int32_t pairs = tokens * g.top;
     WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::U8,
-                       {static_cast<std::int32_t>(gguf::vector_activation_bytes(kHidden, tokens))});
-    (void)layout.alloc(DType::I64, {kHidden, tokens});
+    (void)layout.alloc(
+        DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(g.hidden, tokens))});
+    (void)layout.alloc(DType::I64, {g.hidden, tokens});
     (void)layout.alloc(DType::I32, {tokens});
     // The larger of the two banks' passes, which run one after the other in the same scope: the
     // routing (with its split in a wide call) and the middle, then gate and up (the vector path's
@@ -514,33 +515,33 @@ std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens, bool scaled) {
     const bool wide = tokens > kVectorTokens;
     (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(
                                       wide && tokens <= kGgufMoeSplitTokens
-                                          ? gguf::moe_split_routing_bytes(kExperts, pairs)
-                                          : gguf::moe_routing_bytes(kExperts, pairs))});
-    (void)layout.alloc(DType::BF16, {kWidth, pairs});
+                                          ? gguf::moe_split_routing_bytes(experts, pairs)
+                                          : gguf::moe_routing_bytes(experts, pairs))});
+    (void)layout.alloc(DType::BF16, {g.width, pairs});
     {
         auto planes = layout.scope();
-        (void)layout.alloc(DType::FP32, {kWidth, pairs});
-        if (scaled && !wide) { (void)layout.alloc(DType::FP32, {kWidth, pairs}); }
+        (void)layout.alloc(DType::FP32, {g.width, pairs});
+        if (scaled && !wide) { (void)layout.alloc(DType::FP32, {g.width, pairs}); }
         if (wide) {
             const auto activation_bytes =
-                static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(kHidden, pairs));
+                static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(g.hidden, pairs));
             (void)layout.alloc(DType::U8, {activation_bytes});
             (void)layout.alloc(DType::U8, {activation_bytes});
-            (void)layout.alloc(DType::FP32, {kWidth, pairs});
+            (void)layout.alloc(DType::FP32, {g.width, pairs});
         }
     }
     if (wide) {
         (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(
-                                          gguf::moe_matrix_activation_bytes(kWidth, pairs))});
-        (void)layout.alloc(DType::FP32, {kHidden, pairs});
+                                          gguf::moe_matrix_activation_bytes(g.width, pairs))});
+        (void)layout.alloc(DType::FP32, {g.hidden, pairs});
     } else if (scaled) {
-        (void)layout.alloc(DType::FP32, {kHidden, pairs});
+        (void)layout.alloc(DType::FP32, {g.hidden, pairs});
     }
     if (!wide || tokens <= kGgufMoeSplitTokens) {
         (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(
-                                          gguf::vector_activation_bytes(kWidth, pairs))});
+                                          gguf::vector_activation_bytes(g.width, pairs))});
     }
-    return std::max(layout.peak_bytes(1), moe_experts_gguf_decode_workspace_bytes(tokens));
+    return std::max(layout.peak_bytes(1), moe_experts_gguf_decode_workspace_bytes(hidden, tokens));
 }
 
 namespace {
@@ -691,30 +692,30 @@ Prepared prepared_at(void* base, std::int32_t k, std::int32_t columns) {
 } // namespace
 
 bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks, std::int32_t tokens) {
-    return known(banks.hidden) && banks.expert_scales == nullptr && tokens > 0 &&
+    return known(banks.hidden) && tokens > 0 &&
            tokens <= kVectorTokens && fusable(banks.gate, banks.up) &&
            down_fits(banks.down, shape_of(banks.hidden).width);
 }
 
-std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t tokens) {
-    // Flash-Next's geometry bounds Qwen4-35B-A3B's in every dimension.
+std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t hidden, std::int32_t tokens) {
+    const Shape g = shape_of(hidden);
     WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::BF16, {kWidth, tokens * kTopK});
-    (void)layout.alloc(DType::BF16, {kWidth, tokens});
-    (void)layout.alloc(DType::I64, {sum_words(kHidden, kWidth, tokens * kTopK, tokens)});
+    (void)layout.alloc(DType::BF16, {g.width, tokens * g.top});
+    (void)layout.alloc(DType::BF16, {g.width, tokens});
+    (void)layout.alloc(DType::I64, {sum_words(g.hidden, g.width, tokens * g.top, tokens)});
     (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(sizeof(gguf::MoeDecodeRecord)) *
-                                   tokens * kTopK});
-    (void)layout.alloc(DType::U8, {prepared_bytes(kHidden, tokens)});
-    (void)layout.alloc(DType::U8, {prepared_bytes(kWidth, tokens * kTopK)});
+                                   tokens * g.top});
+    (void)layout.alloc(DType::U8, {prepared_bytes(g.hidden, tokens)});
+    (void)layout.alloc(DType::U8, {prepared_bytes(g.width, tokens * g.top)});
     // A shared expert on the generic path: its activation, ids and the bank pass's workspace.
-    (void)layout.alloc(DType::U8,
-                       {static_cast<std::int32_t>(gguf::vector_activation_bytes(kHidden, tokens))});
+    (void)layout.alloc(
+        DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(g.hidden, tokens))});
     (void)layout.alloc(DType::I32, {tokens});
     (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(gguf::moe_routing_bytes(1, tokens))});
-    (void)layout.alloc(DType::BF16, {kWidth, tokens});
-    (void)layout.alloc(DType::FP32, {kWidth, tokens});
+    (void)layout.alloc(DType::BF16, {g.width, tokens});
+    (void)layout.alloc(DType::FP32, {g.width, tokens});
     (void)layout.alloc(DType::U8,
-                       {static_cast<std::int32_t>(gguf::vector_activation_bytes(kWidth, tokens))});
+                       {static_cast<std::int32_t>(gguf::vector_activation_bytes(g.width, tokens))});
     return layout.peak_bytes(1);
 }
 
@@ -871,6 +872,7 @@ GgufMoeDecode decode_begin(const Tensor& m, const Tensor& ids, const Tensor* sha
     up.middle_qsum       = middles.qsum;
     up.middle_transposed = gguf::moe_decode_transposed(detail::gguf_type(banks.down.format));
     up.group_done        = group_counts(out.fixed, g.hidden, tokens);
+    up.scales            = banks.expert_scales;
     // The shared expert after the preparation has zeroed the sum, on the side stream when given:
     // it reads only the inputs and adds into the sum, whose integer additions commute.
     if (shared != nullptr) {
@@ -1033,6 +1035,7 @@ void moe_experts_gguf_decode_missing(const GgufMoeDecode& state, const Tensor& m
     up.middle_transposed = gguf::moe_decode_transposed(detail::gguf_type(banks.down.format));
     up.group_done        = group_counts(state.fixed, state.hidden, state.tokens);
     up.write_records     = static_cast<gguf::MoeDecodeRecord*>(state.records);
+    up.scales            = banks.expert_scales;
     gguf::moe_decode_up(detail::gguf_type(banks.gate.format), up, decode_chunk(state.tokens), stream);
 }
 
@@ -1065,6 +1068,7 @@ void decode_down(const GgufMoeDecode& state, const Tensor& ids, const Tensor* mi
     down.weights   = static_cast<const float*>(weights.data);
     down.fixed     = state.fixed;
     down.tokens    = state.tokens;
+    down.scales    = banks.expert_scales;
     // The store runs as its own launch: one block finishing it serially was the call's tail.
     down.y         = nullptr;
     gguf::moe_decode_down(detail::gguf_type(banks.down.format), down, decode_chunk(state.tokens),
@@ -1137,13 +1141,13 @@ void moe_experts_add_scaled(const Tensor& expert, const Tensor& shared, Tensor& 
     CUDA_CHECK(cudaGetLastError());
 }
 
-std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t tokens, bool scaled) {
+std::size_t moe_experts_gguf_part_workspace_bytes(std::int32_t hidden, std::int32_t experts,
+                                                  std::int32_t tokens, bool scaled) {
     require(tokens > 0, "tokens must be positive");
     WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::I32, {kTopK, tokens});
-    (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(
-                                      std::max(moe_experts_gguf_workspace_bytes(tokens, scaled),
-                                               moe_experts_gguf_decode_workspace_bytes(tokens)))});
+    (void)layout.alloc(DType::I32, {shape_of(hidden).top, tokens});
+    (void)layout.alloc(DType::U8, {static_cast<std::int32_t>(moe_experts_gguf_workspace_bytes(
+                                      hidden, experts, tokens, scaled))});
     return layout.peak_bytes(1);
 }
 

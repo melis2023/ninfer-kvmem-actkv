@@ -19,6 +19,7 @@
 
 #include "core/device_launch.h"
 #include "core/layout.h"
+#include "core/pdl_arch.cuh"
 #include "ops/common/math.h"
 
 #include <cublas_v2.h>
@@ -142,6 +143,7 @@ __global__ void __launch_bounds__(G::kNormThreads)
                    const float* __restrict__ previous_inject, DirectWeight norm, float eps,
                    bool unit_offset, float* __restrict__ normalized,
                    __nv_bfloat16* __restrict__ normalized_bf16) {
+    ninfer::pdl::arch_release_wait();
     constexpr int kVectors  = G::kNormVectors;
     const int c             = blockIdx.x;
     const int t             = blockIdx.y;
@@ -279,9 +281,11 @@ __global__ void __launch_bounds__(kDownWarps * 32)
                            : inject + static_cast<std::int64_t>(row - G::kLowrank) * G::kWidth;
 #pragma unroll
         for (int i = 0; i < G::kDownVectors; ++i) {
-            w[r][i] = __ldg(reinterpret_cast<const uint4*>(weights + first + 8 * (lane + 32 * i)));
+            w[r][i] = ninfer::pdl::arch_load_weights(weights + first + 8 * (lane + 32 * i));
         }
     }
+    ninfer::pdl::arch_wait_release();
+    const float* const xn   = ninfer::pdl::arch_coherent(normalized);
     float acc[kDownRows][T] = {};
 #pragma unroll
     for (int i = 0; i < G::kDownVectors; ++i) {
@@ -289,7 +293,7 @@ __global__ void __launch_bounds__(kDownWarps * 32)
 #pragma unroll
         for (int j = 0; j < T; ++j) {
             float x[8];
-            load_f32x8(normalized + static_cast<std::int64_t>(j) * G::kWidth + k, x);
+            load_f32x8(xn + static_cast<std::int64_t>(j) * G::kWidth + k, x);
 #pragma unroll
             for (int r = 0; r < kDownRows; ++r) {
                 float v[8];
@@ -344,8 +348,11 @@ __global__ void __launch_bounds__(kStreams * 32)
     uint4 w[kVectors];
 #pragma unroll
     for (int i = 0; i < kVectors; ++i) {
-        w[i] = __ldg(reinterpret_cast<const uint4*>(weights + 8 * (part + kUpLanes * i)));
+        w[i] = ninfer::pdl::arch_load_weights(weights + 8 * (part + kUpLanes * i));
     }
+    ninfer::pdl::arch_wait_release();
+    normalized = ninfer::pdl::arch_coherent(normalized);
+    low        = ninfer::pdl::arch_coherent(low);
     for (int i = threadIdx.x; i < T * G::kLowrank / 4; i += kStreams * 32) {
         reinterpret_cast<float4*>(&staged[0][0])[i] = reinterpret_cast<const float4*>(low)[i];
     }
@@ -428,7 +435,7 @@ __device__ __forceinline__ Q8Run load_q8_run(const std::uint8_t* run, int lane) 
 #pragma unroll
     for (int i = 0; i < 3; ++i) {
         const int at = lane + 32 * i;
-        out.v[i]     = at < kQ8RunVectors ? __ldg(src + at) : uint4{};
+        out.v[i]     = at < kQ8RunVectors ? ninfer::pdl::arch_load_weights(src + at) : uint4{};
     }
     return out;
 }
@@ -465,10 +472,11 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
                            : inject + std::int64_t(row - G::kLowrank) * G::kDownQ8RowBytes;
         runs[r] = load_q8_run(base + std::int64_t(warp) * kQ8RunBytes, lane);
     }
+    ninfer::pdl::arch_wait_release();
 #pragma unroll
     for (int r = 0; r < G::kDownQ8Rows; ++r) { store_q8_run(runs[r], staged[warp][r], lane); }
     __syncwarp();
-    const float* x0 = normalized + warp * 32 * kQ8Values;
+    const float* x0              = ninfer::pdl::arch_coherent(normalized) + warp * 32 * kQ8Values;
     float acc[G::kDownQ8Rows][T] = {};
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
@@ -531,8 +539,11 @@ __global__ void __launch_bounds__(kStreams * 32)
 #pragma unroll
     for (int i = 0; i < kLoads; ++i) {
         const int at = lane + 32 * i;
-        v[i]         = at < G::kUpQ8Vectors ? __ldg(src + at) : uint4{};
+        v[i]         = at < G::kUpQ8Vectors ? ninfer::pdl::arch_load_weights(src + at) : uint4{};
     }
+    ninfer::pdl::arch_wait_release();
+    normalized = ninfer::pdl::arch_coherent(normalized);
+    low        = ninfer::pdl::arch_coherent(low);
     for (int i = threadIdx.x; i < T * G::kLowrank / 4; i += kStreams * 32) {
         reinterpret_cast<float4*>(&staged[0][0])[i] = reinterpret_cast<const float4*>(low)[i];
     }
@@ -662,22 +673,25 @@ struct NarrowRead {
 template <class G, int T>
 void narrow_products(const NarrowRead& a, cudaStream_t stream) {
     if (a.down_q8) {
-        hc_down_narrow_q8_kernel<G, T>
-            <<<div_up(a.rows, G::kDownQ8Rows), G::kDownQ8Warps * 32, 0, stream>>>(
-            a.normalized, static_cast<const std::uint8_t*>(a.down),
+        ninfer::pdl::launch_arch(
+            dim3(div_up(a.rows, G::kDownQ8Rows)), dim3(G::kDownQ8Warps * 32), 0, stream,
+            hc_down_narrow_q8_kernel<G, T>, a.normalized, static_cast<const std::uint8_t*>(a.down),
             static_cast<const std::uint8_t*>(a.inject), a.rows, a.low, a.inject_out);
     } else {
-        hc_down_narrow_kernel<G, T><<<div_up(a.rows, kDownRows), kDownWarps * 32, 0, stream>>>(
-            a.normalized, static_cast<const __nv_bfloat16*>(a.down),
+        ninfer::pdl::launch_arch(
+            dim3(div_up(a.rows, kDownRows)), dim3(kDownWarps * 32), 0, stream,
+            hc_down_narrow_kernel<G, T>, a.normalized, static_cast<const __nv_bfloat16*>(a.down),
             static_cast<const __nv_bfloat16*>(a.inject), a.rows, a.low, a.inject_out);
     }
     CUDA_CHECK(cudaGetLastError());
     if (a.up_q8) {
-        hc_up_mix_q8_kernel<G, T><<<G::kHidden / G::kUpQ8Rows, kStreams * 32, 0, stream>>>(
-            a.normalized, a.low, static_cast<const std::uint8_t*>(a.up), a.mixed);
+        ninfer::pdl::launch_arch(dim3(G::kHidden / G::kUpQ8Rows), dim3(kStreams * 32), 0, stream,
+                                 hc_up_mix_q8_kernel<G, T>, a.normalized, a.low,
+                                 static_cast<const std::uint8_t*>(a.up), a.mixed);
     } else {
-        hc_up_mix_kernel<G, T><<<G::kHidden / kUpRows, kStreams * 32, 0, stream>>>(
-            a.normalized, a.low, static_cast<const __nv_bfloat16*>(a.up), a.mixed);
+        ninfer::pdl::launch_arch(dim3(G::kHidden / kUpRows), dim3(kStreams * 32), 0, stream,
+                                 hc_up_mix_kernel<G, T>, a.normalized, a.low,
+                                 static_cast<const __nv_bfloat16*>(a.up), a.mixed);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -860,23 +874,25 @@ void require_write_inputs(const Tensor& y, const Tensor& inject_weights, std::in
 template <class G>
 void normalize(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
                const Tensor& norm, float eps, bool unit_offset, float* normalized,
-               __nv_bfloat16* normalized_bf16, cudaStream_t stream) {
+               __nv_bfloat16* normalized_bf16, bool early, cudaStream_t stream) {
     auto* xs = static_cast<float*>(stack.data);
     const auto norm_p = direct_weight(norm);
     const dim3 grid(kStreams, stack.ne[2]);
     if (y == nullptr) {
-        hc_norm_kernel<G, false, float><<<grid, G::kNormThreads, 0, stream>>>(
-            xs, nullptr, nullptr, norm_p, eps, unit_offset, normalized, normalized_bf16);
+        ninfer::pdl::launch_arch_if(early, grid, dim3(G::kNormThreads), 0, stream,
+                                    hc_norm_kernel<G, false, float>, xs, nullptr, nullptr, norm_p,
+                                    eps, unit_offset, normalized, normalized_bf16);
     } else if (y->dtype == DType::FP32) {
-        hc_norm_kernel<G, true><<<grid, G::kNormThreads, 0, stream>>>(
-            xs, static_cast<const float*>(y->data),
-            static_cast<const float*>(previous_inject->data), norm_p, eps, unit_offset, normalized,
-            normalized_bf16);
+        ninfer::pdl::launch_arch_if(
+            early, grid, dim3(G::kNormThreads), 0, stream, hc_norm_kernel<G, true, float>, xs,
+            static_cast<const float*>(y->data), static_cast<const float*>(previous_inject->data),
+            norm_p, eps, unit_offset, normalized, normalized_bf16);
     } else {
-        hc_norm_kernel<G, true><<<grid, G::kNormThreads, 0, stream>>>(
-            xs, static_cast<const __nv_bfloat16*>(y->data),
-            static_cast<const float*>(previous_inject->data), norm_p, eps, unit_offset, normalized,
-            normalized_bf16);
+        ninfer::pdl::launch_arch_if(early, grid, dim3(G::kNormThreads), 0, stream,
+                                    hc_norm_kernel<G, true, __nv_bfloat16>, xs,
+                                    static_cast<const __nv_bfloat16*>(y->data),
+                                    static_cast<const float*>(previous_inject->data), norm_p, eps,
+                                    unit_offset, normalized, normalized_bf16);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -950,7 +966,7 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         const __nv_bfloat16* down_w = operand(weights.down, G::kWidth, G::kLowrank);
         const __nv_bfloat16* up_w   = operand(weights.up, G::kLowrank, G::kWidth);
         normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset,
-                     normalized_p, xn16, stream);
+                     normalized_p, xn16, true, stream);
         if (has_inject && q8(weights.inject)) {
             hc_inject_q8_kernel<G><<<dim3(kStreams, chunks), G::kDownQ8Warps * 32, 0, stream>>>(
                 normalized_p, static_cast<const std::uint8_t*>(weights.inject.data), tokens,
@@ -977,8 +993,11 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    // The normalisation starts under the kernel before it (core/pdl_arch.cuh) in a call of several
+    // tokens and before Q8_0 rows; before BF16 rows a one-token call measured 1.2% slower with it
+    // (Qwen4-35B-A3B on an RTX 5090).
     normalize<G>(stack, y, previous_inject, *weights.norm, eps, weights.unit_offset, normalized_p,
-                 nullptr, stream);
+                 nullptr, tokens > 1 || q8(weights.down), stream);
     // The inject rows join the down GEMV when they share its format; an inject of the other
     // format (a BF16 prompt injection beside Q8_0 matrices) runs as the wide path's inject rows.
     const bool joined = has_inject && q8(weights.inject) == q8(weights.down);

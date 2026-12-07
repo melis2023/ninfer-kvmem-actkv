@@ -1956,6 +1956,9 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
     const int warp             = threadIdx.x >> 5;
     const int lane             = threadIdx.x & 31;
     const int row_begin        = blockIdx.x * kUpRows;
+    const bool scaled          = p.scales != nullptr;
+    const float gate_scale     = scaled ? p.scales[3 * expert] : 1.0f;
+    const float up_scale       = scaled ? p.scales[3 * expert + 1] : 1.0f;
     // An expert serves n of the call's columns; a chunk of fewer than T runs the narrower unrolling
     // (1, 2, 3 or 4 columns), so a verification's single-pair experts do the products of one column.
     // Each column's sums are the same whatever the unrolling.
@@ -2029,8 +2032,11 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
 #pragma unroll
             for (int j = 0; j < C; ++j) {
                 if (j >= m_cols) { break; }
+                // The multipliers as swiglu_kernel applies them (moe_experts_gguf).
                 p.middle[std::int64_t(pairs[c0 + j]) * p.rows + row] =
-                    __float2bfloat16(vec_silu(acc[pass][0][j]) * acc[pass][1][j]);
+                    scaled ? __float2bfloat16(vec_silu(acc[pass][0][j] * gate_scale) *
+                                              (acc[pass][1][j] * up_scale))
+                           : __float2bfloat16(vec_silu(acc[pass][0][j]) * acc[pass][1][j]);
             }
         }
     };
@@ -2161,6 +2167,8 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
         const int* s_base         = prepared ? p.qsum : qsum;
         const std::uint8_t* first =
             (source == 0 ? p.table_a : p.table_b)[expert_shared];
+        const bool scaled      = p.scales != nullptr;
+        const float down_scale = scaled ? p.scales[3 * expert_shared + 2] : 1.0f;
         const int warp                 = threadIdx.x >> 5;
         const int lane                 = threadIdx.x & 31;
         const int part                 = lane % kLanes; // the lane within its row's lanes
@@ -2239,9 +2247,10 @@ __launch_bounds__(kVecWarps * 32) __global__ void moe_decode_down_kernel(MoeDeco
                     for (int r = 0; r < kRows; ++r) {
                         const int row = row0 + r;
                         if (row >= p.rows) { break; }
+                        const float value = scaled ? acc[pass][r][j] * down_scale : acc[pass][r][j];
                         atomicAdd(p.fixed + std::int64_t(pair / p.per_token) * p.rows + row,
                                   static_cast<unsigned long long>(
-                                      fixed_product(acc[pass][r][j], p.weights[pair])));
+                                      fixed_product(value, p.weights[pair])));
                     }
                 }
             }
@@ -2347,7 +2356,7 @@ __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(M
     for (int y = 0; y < p.slots; ++y) { rounds = max(rounds, records[y].n); }
     for (int c = 0; c < rounds; ++c) {
         for (int y0 = 0; y0 < p.slots; y0 += kGroup) {
-            float acc[kGroup][kOwn];
+            float acc[kGroup][kOwn], down_scale[kGroup];
             int pair[kGroup];
             bool valid[kGroup];
 #pragma unroll
@@ -2355,6 +2364,8 @@ __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(M
                 const int y   = min(y0 + g, p.slots - 1);
                 valid[g]      = y0 + g < p.slots && c < records[y].n;
                 pair[g]       = valid[g] ? records[y].pairs[c] : 0;
+                down_scale[g] = p.scales != nullptr && valid[g]
+                                    ? p.scales[3 * records[y].expert + 2] : 1.0f;
                 const float2 dv = __half22float2(p.ds[pair[g] * slices + s]);
                 const int qs_sum = transposed<D>::value ? p.qsum[pair[g] * slices + s] : 0;
                 const auto* q    = reinterpret_cast<const int4*>(p.qs + pair[g] * kWidth + 32 * s);
@@ -2384,7 +2395,8 @@ __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(M
                 const float w   = p.weights[pair[g]];
 #pragma unroll
                 for (int r = 0; r < kOwn; ++r) {
-                    const auto f = static_cast<unsigned long long>(fixed_product(acc[g][r], w));
+                    const float value = p.scales != nullptr ? acc[g][r] * down_scale[g] : acc[g][r];
+                    const auto f = static_cast<unsigned long long>(fixed_product(value, w));
 #pragma unroll
                     for (int t = 0; t < T; ++t) {
                         if (t == token) { total[r][t] += f; }

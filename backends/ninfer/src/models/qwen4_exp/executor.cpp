@@ -10,6 +10,7 @@
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_view.h"
+#include "core/pdl_scope.h"
 #include "core/paged_kv_storage.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
@@ -55,6 +56,7 @@
 #include "ninfer/ops/sparse_attention.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/weight_input.h"
+#include "ops/common/device_tier.h"
 #include "ops/linear/gguf/gguf_linear.h"
 
 #include <algorithm>
@@ -887,6 +889,8 @@ struct RankState {
     // stream waits for before it replays the pass's graphs (fence_uploads).
     cudaEvent_t uploaded = nullptr;
     ops::GgufMoeSide side;        // the decode MoE's shared expert runs there concurrently
+    bool side_convolution = false; // this pass's convolution and recurrence run there
+    bool side_gate        = false; // a sparse-attention pass's output gate projects there
     // Activation planes (capacity: prefill_chunk tokens).
     float* stack            = nullptr;
     std::int32_t* ids       = nullptr;
@@ -2409,15 +2413,19 @@ struct Executor::Impl {
             static_cast<std::int32_t>(config.hc_count),
             static_cast<std::int32_t>(config.hidden_size),
             static_cast<std::int32_t>(config.hc_lowrank), t);
+        const auto hidden    = static_cast<std::int32_t>(config.hidden_size);
+        const auto experts   = static_cast<std::int32_t>(config.num_experts);
         if (!config.dense()) {
-            bytes = std::max(
-                {bytes, ops::moe_experts_gguf_workspace_bytes(t, config.expert_output_scales),
-                 ops::moe_route_workspace_bytes(t, static_cast<std::int32_t>(config.num_experts))});
+            bytes = std::max({bytes,
+                              ops::moe_experts_gguf_workspace_bytes(hidden, experts, t,
+                                                                    config.expert_output_scales),
+                              ops::moe_route_workspace_bytes(t, experts)});
         }
         if (tensor() && !config.dense()) {
             // A rank's experts' fixed-point part, held beside the part's own workspace.
             bytes = std::max(
-                bytes, ops::moe_experts_gguf_part_workspace_bytes(t, config.expert_output_scales) +
+                bytes, ops::moe_experts_gguf_part_workspace_bytes(hidden, experts, t,
+                                                                  config.expert_output_scales) +
                            round_up(std::uint64_t(config.hidden_size) * t * 8));
         }
         if (chunks > 1) { bytes = std::max(bytes, group_workspace(group_tokens(chunks))); }
@@ -2431,12 +2439,11 @@ struct Executor::Impl {
         if (mtp && rank == model.head_rank()) {
             planned.push_back(&mtp->layer);
             if (!config.dense()) {
+                const auto drafted = static_cast<std::int32_t>(model.mtp_config()->num_experts);
                 bytes = std::max(
-                    {bytes,
-                     ops::moe_route_workspace_bytes(
-                         t, static_cast<std::int32_t>(model.mtp_config()->num_experts)),
+                    {bytes, ops::moe_route_workspace_bytes(t, drafted),
                      // The MTP block's calls over cached experts only: their kept ids and weights.
-                     ops::moe_experts_gguf_workspace_bytes(t) +
+                     ops::moe_experts_gguf_workspace_bytes(hidden, drafted, t) +
                          2 * ((std::size_t(config.num_experts_per_tok) * t * 4 + 255) / 256 *
                               256)});
             }
@@ -4533,7 +4540,17 @@ struct Executor::Impl {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const GdnPlanes p    = gdn_planes(g, rank, t);
-        if (side_gate_inputs(g, t)) {
+        if (side_convolution(g, parts, t, loop)) {
+            // a and b on the side stream, then (gdn_part) the convolution and the recurrence
+            // there behind q/k/v, while z projects on this stream.
+            CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
+            CUDA_CHECK(cudaStreamWaitEvent(rank.side.stream, rank.side.fork));
+            project_columns({{&g.a, p.a}, {&g.b, p.b}}, rank.mixed, parts, ws, rank.side.stream);
+            project_columns({{&g.qkv, p.qkv}}, rank.mixed, parts, ws, s);
+            CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
+            project_columns({{&g.z, p.z}}, rank.mixed, parts, ws, s);
+            rank.side_convolution = true;
+        } else if (side_gate_inputs(g, t)) {
             // a and b, one BF16 GEMV launch without workspace, on the side stream while q/k/v and
             // z project on this one.
             CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
@@ -4597,6 +4614,27 @@ struct Executor::Impl {
                                 s);
     }
 
+    // Whether one decode column's convolution and recurrence run on the side stream beside the z
+    // projection (neither takes workspace at one column): Q8 or BF16 projections of one piece
+    // each. Qwen4-35B-A3B on an RTX 5090: 1.0% a token.
+    [[nodiscard]] bool side_convolution(const GdnPlan& g, std::span<const Part> parts,
+                                        std::int32_t t, const VisitPlan* loop) const {
+        return side_chains() && t == 1 && parts.size() == 1 && !verifying &&
+               branch_capture == nullptr && side_gate_inputs(g, t) && gates_in_convolution(loop) &&
+               !gguf_only(g.qkv) && !gguf_only(g.z) && g.qkv.pieces.size() == 1 &&
+               g.z.pieces.size() == 1;
+    }
+
+    // Whether a layer's independent chains run beside each other on the side stream: without
+    // tensor parallelism, on the tiers where they measured faster (Qwen4-35B-A3B with Q8
+    // projections, a token at one column: 3.5% on an RTX 5090, 2.2% on an RTX A6000). Turing and
+    // Volta cards, where they were not measured, run them in stream order.
+    [[nodiscard]] bool side_chains() const {
+        if (tensor()) { return false; }
+        const ops::DeviceTier tier = ops::current_device_tier();
+        return tier == ops::DeviceTier::Ampere || tier == ops::DeviceTier::Blackwell;
+    }
+
     // Whether a pass's gate inputs a and b project on the side stream: BF16 matrices of one piece
     // each, which linear_together runs as one GEMV launch without workspace up to 16 columns.
     static bool side_gate_inputs(const GdnPlan& g, std::int32_t t) {
@@ -4633,7 +4671,9 @@ struct Executor::Impl {
                   const Part& part, std::int32_t t) {
         const GdnPlan& g     = *plan.gdn;
         WorkspaceArena& ws   = *rank.workspace;
-        const cudaStream_t s = rank.stream;
+        const bool aside     = std::exchange(rank.side_convolution, false);
+        const cudaStream_t s = aside ? rank.side.stream : rank.stream;
+        if (aside) { CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.fork)); }
         const GdnPlanes p    = gdn_planes(g, rank, t);
         const auto n         = part.count;
         const auto column    = part.column;
@@ -4703,6 +4743,10 @@ struct Executor::Impl {
             Tensor ssm(state.ssm.data, DType::FP32, {dh, dh, nv});
             auto scope = ws.scope();
             ops::gated_delta_net(q3, k3, v3, gate, beta, scale, true, ws, ssm, o, s);
+        }
+        if (aside) {
+            CUDA_CHECK(cudaEventRecord(rank.side.join, s));
+            CUDA_CHECK(cudaStreamWaitEvent(rank.stream, rank.side.join));
         }
     }
 
@@ -4832,9 +4876,9 @@ struct Executor::Impl {
     // or a media prompt's; qsa_part, the KV append, indexer and attention of one part, which read
     // and advance its sequence's state; and qsa_output, the output gate and projection over every
     // column.
-    void qsa_project(const QsaPlan& a, RankState& rank, std::span<const Part> parts,
-                     std::int32_t t, void* index, const std::int32_t* rope,
-                     const VisitPlan* loop = nullptr) {
+    void qsa_project(const QsaPlan& a, RankState& rank, std::span<const Part> parts, std::int32_t t,
+                     void* index, const std::int32_t* rope, const VisitPlan* loop = nullptr,
+                     bool with_output = true) {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const QsaPlanes p    = qsa_planes(a, rank, t, index);
@@ -4843,12 +4887,38 @@ struct Executor::Impl {
         const auto nq        = query_heads(a);
         const auto kv_type   = kv_input_type();
         const auto kv_bytes  = dtype_size(kv_type);
-        project_columns({{&a.query, p.q},
-                         {&a.gate, p.gate},
-                         {&a.key, p.k, kv_type},
-                         {&a.value, p.v, kv_type},
-                         {&a.index, p.index}},
-                        rank.mixed, parts, ws, s);
+        if (const int side = qsa_side(a, t, loop, with_output); side != 0) {
+            // The output gate's projection is read only after the attention, so it runs on the
+            // side stream beside the chain to it; the key's and value's before it, beside the
+            // query's and the index's, where they are plain too.
+            const cudaStream_t aside = rank.side.stream;
+            CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
+            CUDA_CHECK(cudaStreamWaitEvent(aside, rank.side.fork));
+            if (side == 2) {
+                project_columns({{&a.key, p.k, kv_type}, {&a.value, p.v, kv_type}}, rank.mixed,
+                                parts, ws, aside);
+                CUDA_CHECK(cudaEventRecord(rank.side.join, aside));
+                project_columns({{&a.query, p.q}, {&a.index, p.index}}, rank.mixed, parts, ws, s);
+                CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
+                project_columns({{&a.gate, p.gate}}, rank.mixed, parts, ws, aside);
+            } else {
+                project_columns({{&a.gate, p.gate}}, rank.mixed, parts, ws, aside);
+                project_columns({{&a.query, p.q},
+                                 {&a.key, p.k, kv_type},
+                                 {&a.value, p.v, kv_type},
+                                 {&a.index, p.index}},
+                                rank.mixed, parts, ws, s);
+            }
+            CUDA_CHECK(cudaEventRecord(rank.side.join, aside));
+            rank.side_gate = true;
+        } else {
+            project_columns({{&a.query, p.q},
+                             {&a.gate, p.gate},
+                             {&a.key, p.k, kv_type},
+                             {&a.value, p.v, kv_type},
+                             {&a.index, p.index}},
+                            rank.mixed, parts, ws, s);
+        }
         if (loop != nullptr) { add_query_updates(a, rank, parts, t, index, *loop); }
         // The parts' columns; a media prompt's three-axis positions hold every column of the pass.
         const ColumnRun span = mrope ? ColumnRun{.column = 0, .count = t} : covered(parts);
@@ -4889,6 +4959,29 @@ struct Executor::Impl {
                               {span.count});
             ops::rmsnorm_rope(line, a.query_norm, a.key_norm, q3, k3, qo, ko, s);
         }
+    }
+
+    // Which of a sparse-attention pass's projections run on the side stream: 0 none, 1 the output
+    // gate's, 2 the key's and value's too. Q8 or BF16 matrices of one piece each, whose products
+    // take no workspace up to kVectorTokens columns, in a pass with an output and without a loop
+    // update of the query. Qwen4-35B-A3B on an RTX 5090: 1.8% a token at one column, 1.4% with MTP.
+    [[nodiscard]] int qsa_side(const QsaPlan& a, std::int32_t t, const VisitPlan* loop,
+                               bool with_output) const {
+        const auto plain = [](const Projection& p) {
+            if (p.pieces.size() != 1 || p.k % 8 != 0) { return false; }
+            const QType q = p.pieces.front().weight.weight.qtype;
+            return q == QType::Q8_G32_FP16 || q == QType::BF16;
+        };
+        if (!side_chains() || !with_output || t > kVectorTokens || branch_capture != nullptr ||
+            (loop != nullptr && loop->update(LoopLoraRole::Query) != nullptr) || !plain(a.gate)) {
+            return 0;
+        }
+        if (plain(a.key) && plain(a.value) && plain(a.query) && plain(a.index) &&
+            (loop == nullptr || (loop->update(LoopLoraRole::Key) == nullptr &&
+                                 loop->update(LoopLoraRole::Value) == nullptr))) {
+            return 2;
+        }
+        return 1;
     }
 
     // A loop visit's updates of a sparse-attention layer's query (with its output gate's rows),
@@ -5045,6 +5138,9 @@ struct Executor::Impl {
         const ColumnRun span = covered(parts);
         const Tensor gate(columns(p.gate, width, span.column, 2), DType::BF16, {width, span.count});
         Tensor flat(columns(p.attention, width, span.column, 2), DType::BF16, {width, span.count});
+        if (std::exchange(rank.side_gate, false)) {
+            CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
+        }
         ops::sigmoid_mul(gate, flat, s);
         for (const ColumnRun& group : projection_groups(parts, gguf_only(a.output))) {
             const Tensor in(columns(p.attention, width, group.column, 2), DType::BF16,
@@ -5069,7 +5165,7 @@ struct Executor::Impl {
                           : static_cast<std::byte*>(in.index) -
                                 std::size_t(plan.qsa->index.rows) * std::size_t(part.column) * 2;
         const VisitPlan* loop = plan.loop ? &*plan.loop : nullptr;
-        qsa_project(*plan.qsa, rank, parts, t, index, in.rope - part.column, loop);
+        qsa_project(*plan.qsa, rank, parts, t, index, in.rope - part.column, loop, !kv_only);
         qsa_part(*plan.qsa, state, rank, part, t, in, kv_only);
         if (!kv_only) { qsa_output(*plan.qsa, rank, parts, t, nullptr, loop); }
     }
@@ -5092,7 +5188,8 @@ struct Executor::Impl {
         if (plan.gdn) {
             gdn_project(*plan.gdn, rank, parts, t, loop);
         } else {
-            qsa_project(*plan.qsa, rank, parts, t, indexer_records(i, rank, 0), rank.rope, loop);
+            qsa_project(*plan.qsa, rank, parts, t, indexer_records(i, rank, 0), rank.rope, loop,
+                        !kv_only);
         }
         for (std::size_t k = 0; k < parts.size(); ++k) {
             const Part& part  = parts[k];
@@ -5318,16 +5415,19 @@ struct Executor::Impl {
 
     // ops::moe_route of `mixed` with the visit's router update, in a workspace scope of its own.
     void route_call(const LayerPlan& plan, const Tensor& mixed, RankState& rank, Tensor& ids,
-                    Tensor& weights, Tensor& shared, const ExpertRouteBias& held = {}) {
+                    Tensor& weights, Tensor& shared, const ExpertRouteBias& held = {},
+                    bool early = false) {
         auto scope        = rank.workspace->scope();
         const auto update = route_update(plan, mixed, *rank.workspace, rank.stream);
         ops::moe_route(mixed, plan.moe.router, plan.moe.shared_gate, *rank.workspace, ids, weights,
-                       shared, rank.stream, route_done(rank), held, update ? &*update : nullptr);
+                       shared, rank.stream, route_done(rank), held, update ? &*update : nullptr,
+                       early);
     }
 
     // Routes the `t` tokens in the rank's mixed plane: their experts into the call's route record,
     // their weights and the shared expert's gate into the rank's route planes.
-    void route(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index) {
+    void route(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index,
+               bool early = false) {
         const auto h   = static_cast<std::int32_t>(config.hidden_size);
         const auto top = static_cast<std::int32_t>(config.num_experts_per_tok);
         Tensor ids(route_records[index], DType::I32, {top, t});
@@ -5341,7 +5441,8 @@ struct Executor::Impl {
                     (!prompt_pass || options.hybrid_experts.route_bias_prompts)
                 ? misses->route_bias(expert_of(index), bias)
                 : ExpertRouteBias{};
-        route_call(plan, Tensor(rank.mixed, DType::BF16, {h, t}), rank, ids, weights, shared, held);
+        route_call(plan, Tensor(rank.mixed, DType::BF16, {h, t}), rank, ids, weights, shared, held,
+                   early);
     }
 
     // The low-rank updates `list` of the projections of one input, from its u: one launch per run
@@ -5482,7 +5583,11 @@ struct Executor::Impl {
             opened = ops::moe_experts_gguf_decode_open(mixed, m.banks(), ws, s, rank.side);
         }
         const ops::GgufMoeDecode* const open = opened ? &*opened : nullptr;
-        route(plan, rank, t, index);
+        // The fused decode kernels of device experts wait for the routes before they read
+        // anything, so a one-token router starts under the kernel before it (ops::moe_route):
+        // Qwen4-35B-A3B UD-IQ4_XS on an RTX 5090, 1.2% a token. (The later NVFP4 tensor-core form
+        // reads ahead of its wait and opts out; this tree has no such form.)
+        route(plan, rank, t, index, open != nullptr && !served_by_misses(t));
         if (m.native) {
             Tensor y(rank.y, DType::FP32, {h, t});
             if (hybrid) {
@@ -6467,6 +6572,7 @@ struct Executor::Impl {
             DecodeGraphDefinition definition;
             const Part part{.sequence = &sequence, .column = 0, .count = t};
             definition.capture(ranks[segment.rank].stream, [&] {
+                const pdl::ArchScope dependents;
                 run_segment(std::span(&part, 1), segment, t, std::uint32_t(t));
             });
             if (shape.graphs[i].ready()) {
@@ -6738,6 +6844,8 @@ struct Executor::Impl {
     // for latent experts, whose calls run in slices.
     [[nodiscard]] std::size_t group_workspace(std::uint32_t tokens) const {
         return gguf_experts() ? ops::moe_experts_gguf_workspace_bytes(
+                                    static_cast<std::int32_t>(config.hidden_size),
+                                    static_cast<std::int32_t>(config.num_experts),
                                     static_cast<std::int32_t>(tokens), config.expert_output_scales)
                               : 0;
     }
@@ -7912,7 +8020,10 @@ struct Executor::Impl {
         }
         if (shape.graphs.empty()) {
             DecodeGraphDefinition definition;
-            definition.capture(rank.stream, body);
+            definition.capture(rank.stream, [&] {
+                const pdl::ArchScope dependents;
+                body();
+            });
             shape.graphs.emplace_back().instantiate(definition);
         }
         shape.graphs.front().launch(rank.stream);
@@ -8658,7 +8769,10 @@ struct Executor::Impl {
                 DecodeGraphDefinition definition;
                 capturing_draft = true;
                 try {
-                    definition.capture(rank.stream, body);
+                    definition.capture(rank.stream, [&] {
+                        const pdl::ArchScope dependents;
+                        body();
+                    });
                 } catch (...) {
                     capturing_draft = false;
                     throw;
