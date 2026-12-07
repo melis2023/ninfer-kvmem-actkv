@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "ninfer/ops/attention_page_mass.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -57,7 +58,16 @@ void ProgramImpl::prepare_memory_statistics(SequenceState& sequence, std::uint32
         state.query_end = query_end;
     }
     if (state.query_begin != query_begin || state.query_end != query_end) {
-        throw std::logic_error("KVMem query range changed inside one prefill");
+        // A reused sequence can enter this prefill with the previous request's query span
+        // stored in its restored window. The key sums remain valid for the resident KV, but
+        // the query-relative accumulators describe the old span and must restart.
+        state.query_begin = query_begin;
+        state.query_end = query_end;
+        state.query_tokens = 0;
+        state.query_rows.clear();
+        if (!state.query_sum.empty()) {
+            std::fill(state.query_sum.begin(), state.query_sum.end(), 0.0F);
+        }
     }
     memory_statistics_ranges = {0, static_cast<std::int32_t>(capacity),
         static_cast<std::int32_t>(query_begin), static_cast<std::int32_t>(query_end)};

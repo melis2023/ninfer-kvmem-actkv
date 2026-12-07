@@ -11,6 +11,94 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 **所有修补、测速与召回数据汇总在 [docs/CHANGELOG.md](docs/CHANGELOG.md)。**
 
+## Qwen4-35B-A3B 支持（2026-12-07）
+
+### Qwen4 MoE 更新
+
+- `3979c57c`：MoE decode 与 workspace 优化
+- `c13957a2`：PDL dependent launch + side-stream chains
+- 128K 上下文 / 800 tokens，RTX 5060 Ti 16 GB：
+
+| 模型 / 配置 | decode |
+|---|---:|
+| GSQ IQ3_S + DFlash2 d4 min-p 0.7，cache 7600，prefill 2048 | **85.0 tok/s** |
+| GSQ IQ3_S，spec none | 54.1 tok/s |
+| Q4_K_M + DFlash2，cache 7600 | 50.7 tok/s |
+| Q4_K_M，spec none | 38.2–42.1 tok/s |
+
+GSQ IQ3_S 的专家在 pinned host 内存（11216 MiB）和磁盘（1296 MiB），GPU 只放 3.48 GiB 权重，16 GB 卡可以跑 128K。
+
+### GSQ IQ3_S 与 n-gram 表
+
+GSQ 工件只带 n-gram 配置，不带表数据，直接复用 Q4_K_M 的 Q8_0 表：
+
+```bat
+--ngram-table I:\model\apex\qwen4moe-ud-q4km-ngram.ninfer
+```
+
+GSQ 的 PLE rows 与 Q4_K_M 表匹配，启动日志会显示：
+
+```text
+n-gram table read from its table artifact
+```
+
+注意：Qwen4 MoE 的 DFlash2 只用自己的 drafter，**不支持 ngram copy proposals**（`--ngram-draft-tokens` 对其无效）。n-gram 表只用于 PLE / proposal head 查表。
+
+### 启动脚本
+
+```bat
+REM Qwen4-35B-A3B GSQ IQ3_S + DFlash2，128K，port 8080，API key sk123
+workers\ninfer\start-moe-qwen4moe-gsq-iq3s-dflash2.bat
+
+REM Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2，256K KVMem，port 18200
+workers\ninfer\start-kvmem-ninfer-27b-gsq-dflash2.bat
+```
+
+27B 脚本在 16 GB 卡上使用：
+
+```bat
+--device-state-slots 0
+```
+
+这会关闭额外的 device checkpoint 缓存，释放约 186.8 MiB；并发仍由 `--max-concurrency` 控制，默认 1。
+
+### 模型推荐
+
+| 模型 | 大小 | 显存 | 场景 |
+|---|---:|---:|---|
+| Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2 | 12.94 GiB | 16 GB | 27B 通用，256K KVMem |
+| Qwen4-35B-A3B GSQ IQ3_S + DFlash2 | 17.21 GiB | 16 GB（专家在 host/disk） | MoE 35B，128K，约 85 tok/s |
+| Qwen4-35B-A3B UD-Q4_K_M + DFlash2 | 17.21 GiB | 16 GB（专家在 host/disk） | 质量优先，约 51 tok/s |
+| Qwen4-35B-A3B APEX DFlash2 | 内嵌 n-gram | 16 GB+ | 免 `--ngram-table` |
+
+### n-gram 表推荐
+
+| 表 | 大小 | 用途 |
+|---|---:|---|
+| Qwen4-35B-A3B UD-Q4_K_M n-gram（Q8_0） | 20.27 GiB | GSQ IQ3_S / Q4_K_M 共用，PLE rows 匹配 |
+| APEX 内嵌表（IQ4_NL） | 11.52 GB | APEX 工件自带，不需要额外参数 |
+
+### 验证（2026-12-07，RTX 5060 Ti 16 GB）
+
+| 测试 | 结果 |
+|---|---|
+| 27B 192K needle（4 针） | 4/4 cold + 4/4 warm |
+| 27B 192K 项目测试（33 needle + 10 工具） | **33/33**，final strict 33/33，union 33/33 |
+| 27B 工具调用 | 240 次，跨工具 `send_alert` 14/14 |
+| 27B 鹈鹕骑车 HTML | 完整通过（8701 chars，4213 tokens） |
+| 35B GSQ 鹈鹕骑车 HTML | 完整通过（9604 chars，4628 tokens） |
+| 35B GSQ 启动 | 3.48 GiB GPU 权重 + 11216 MiB host experts + 1296 MiB disk |
+
+### KVMem 修复
+
+工具调用多轮复用时，旧 `window.statistics` 的 query span 与新请求不同，会触发：
+
+```text
+KVMem query range changed inside one prefill
+```
+
+修复（`memory_statistics.cpp`）：保留 key sums，重置 query 相关累积（`query_begin/end`、`query_tokens`、`query_rows`、`query_sum`），不再让 worker 崩溃。
+
 ## 更新日志（2026-11-06）
 
 ### 1. KVMem pressure 不再因 cold mandatory 页崩溃
