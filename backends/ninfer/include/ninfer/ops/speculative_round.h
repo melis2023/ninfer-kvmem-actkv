@@ -247,6 +247,19 @@ void proposal_expand_logits(const Tensor& subset, const std::int32_t* id_map, st
                             Tensor& expanded, cudaStream_t stream);
 
 /**
+ * Op: proposal_join_logits
+ *
+ * Math / indexing:
+ *   joined[i,t] = head[i,t] for 0<=i<R, and joined[R+i,t] = rows[i,t] for 0<=i<S, 0<=t<T.
+ *
+ * Shape / numeric / effects:
+ *   head [R,T], rows [S,T] and joined [R+S,T] are distinct contiguous BF16 matrices at 16-byte
+ *   boundaries, R and S positive multiples of 8. Exact copies; no workspace or other state.
+ */
+void proposal_join_logits(const Tensor& head, const Tensor& rows, Tensor& joined,
+                          cudaStream_t stream);
+
+/**
  * Op: proposal_select_sampled
  *
  * Math / indexing:

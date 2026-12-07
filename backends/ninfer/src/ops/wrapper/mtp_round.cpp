@@ -2,6 +2,7 @@
 #include "ops/launcher/mtp_round.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -87,6 +88,54 @@ void mtp_prepare_next_round(const Tensor& verify_ids, const Tensor& next_anchors
         verify_ids, next_anchors, accepted, updated_frontiers, remaining_budgets, licensed_counts,
         rope_deltas, alignment_ids, next_extents, ar_positions, ar_rope_positions, ar_valid_columns,
         proposal_drafts, max_context, stream);
+}
+
+void mtp_prepare_follow(const Tensor& licensed, const Tensor& count, std::int32_t anchor,
+                        std::int32_t position, std::int32_t rope_before, std::int32_t rope,
+                        std::int32_t length, std::int32_t token_domain, MtpFollowOutputs& out,
+                        cudaStream_t stream) {
+    constexpr const char* op = "mtp_prepare_follow";
+    const std::int32_t width = licensed.ne[0];
+    const std::int32_t steps = out.step_positions.ne[0];
+    if (width < 1 || width > 63 || steps < 1 || steps > 15) {
+        throw std::invalid_argument("mtp_prepare_follow: T must be 1..63 and P 1..15");
+    }
+    if (position < 1 || token_domain < 1 || anchor < 0 || anchor >= token_domain) {
+        throw std::invalid_argument("mtp_prepare_follow: invalid position, domain or anchor");
+    }
+    require_vector(licensed, DType::I32, width, op, "licensed");
+    require_vector(count, DType::I32, 1, op, "count");
+    require_vector(out.cell_ids, DType::I32, width + 1, op, "cell_ids");
+    require_vector(out.cell_positions, DType::I32, width + 1, op, "cell_positions");
+    require_vector(out.cell_rope, DType::I32, width + 1, op, "cell_rope");
+    require_vector(out.column, DType::I32, 1, op, "column");
+    require_vector(out.cells, DType::I32, 1, op, "cells");
+    require_vector(out.step_ids, DType::I32, std::max(out.step_ids.ne[0], 1), op, "step_ids");
+    require_vector(out.step_positions, DType::I32, steps, op, "step_positions");
+    require_vector(out.step_rope, DType::I32, steps, op, "step_rope");
+    if (out.step_keys.data != nullptr) {
+        require_vector(out.step_keys, DType::I32, steps, op, "step_keys");
+    }
+    detail::mtp_prepare_follow_launch(licensed, count, anchor, position, rope_before, rope, length,
+                                      token_domain, out, stream);
+}
+
+void take_columns(std::span<const ColumnTake> planes, const Tensor& column, cudaStream_t stream) {
+    if (planes.empty() || planes.size() > 8) {
+        throw std::invalid_argument("take_columns: 1 to 8 planes");
+    }
+    for (const ColumnTake& plane : planes) {
+        const auto aligned = [](const void* p) {
+            return p != nullptr && reinterpret_cast<std::uintptr_t>(p) % 16 == 0;
+        };
+        if (!aligned(plane.from) || !aligned(plane.to) || plane.bytes == 0 ||
+            plane.bytes % 16 != 0 || plane.bytes > 131072) {
+            throw std::invalid_argument("take_columns: a plane's columns are 16-byte aligned and "
+                                        "take a multiple of 16 bytes up to 128 KiB");
+        }
+    }
+    require_vector(column, DType::I32, 1, "take_columns", "column");
+    detail::take_columns_launch(planes, column, stream);
 }
 
 } // namespace ninfer::ops

@@ -183,6 +183,26 @@ int run() {
             }
     if (direct_skipped) { std::cout << "SKIP direct I/O: the file system has none\n"; }
 
+    // The page-cache warm-up: once, for buffered reads of a table that is not in memory whole,
+    // while the host has the reserve; rows read beside it and after it are the file's, and a reader
+    // that goes while it runs stops it.
+    for (const auto io : {NgramIo::Buffered, NgramIo::Mapped}) {
+        for (const auto residency : {NgramResidency::Disk, NgramResidency::Ram}) {
+            NgramTableReader reader(split_layout, {.residency = residency, .io = io, .depth = 5});
+            require(!reader.warm(~std::uint64_t{0}), "a warm-up without the reserve");
+#ifdef __linux__
+            const bool warms = io == NgramIo::Buffered && residency == NgramResidency::Disk;
+#else
+            const bool warms = false;
+#endif
+            require(reader.warm(0) == warms, "which readers warm up");
+            require(!reader.warm(0), "a second warm-up");
+            std::vector<std::uint8_t> out(ids.size() * kRowBytes);
+            reader.read_rows(ids, out);
+            require(out == expected, "rows read beside a warm-up differ from the file");
+        }
+    }
+
     // A small budget forces eviction rather than relying on enough room for the table. Exercise
     // duplicate reads, the split row, concurrent misses, and reuse after the files served them.
     for (const auto io : {NgramIo::Buffered, NgramIo::Direct, NgramIo::Mapped}) {

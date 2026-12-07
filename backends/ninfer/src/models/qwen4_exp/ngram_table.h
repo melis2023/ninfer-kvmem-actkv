@@ -84,6 +84,9 @@ public:
     // Waits for the batch submit() started, reading with the pool, and rethrows a failed read as
     // std::runtime_error.
     void wait();
+
+    // Whether the batch submit() started came from memory whole: wait() then waits for no read.
+    [[nodiscard]] bool in_memory() const noexcept { return misses_.empty(); }
     // submit() and wait().
     void read_rows(std::span<const std::uint64_t> row_ids, std::span<std::uint8_t> out);
 
@@ -102,6 +105,13 @@ public:
     void prefetch_deferred(std::span<const std::uint64_t> row_ids);
     static constexpr std::size_t kDeferredRows = 1 << 20;
 
+    // Reads the table once into the OS page cache, on a thread of its own at idle I/O priority, so
+    // that later rows come from memory: Linux, buffered reads, while the host keeps
+    // `reserve_bytes` available past the table. The pages stay the OS's to reclaim. Returns whether
+    // it started.
+    bool warm(std::uint64_t reserve_bytes);
+    static constexpr std::uint64_t kWarmReserve = 8ULL << 30;
+
     // The counters of every finished batch; any thread may read them.
     [[nodiscard]] NgramTableStats counters() const;
 
@@ -112,6 +122,7 @@ private:
     class Lookahead;
     class Hints;
     class Deferred;
+    class Warmer;
 
     // Reads `bytes` of the table at table offset `offset`, across segments, from the files.
     void read(std::uint64_t offset, std::uint8_t* destination, std::size_t bytes) const;
@@ -153,8 +164,9 @@ private:
 
     std::atomic<std::uint64_t> rows_{0}, resident_hits_{0}, batches_{0}, latency_ns_{0};
     std::array<std::atomic<std::uint64_t>, NgramTableStats::kLatencyBuckets> histogram_{};
-    // Last, so that its worker, which calls prefetch(), stops before any member it reads goes.
+    // Last, so that their threads stop before any member they read goes.
     std::unique_ptr<Deferred> deferred_;
+    std::unique_ptr<Warmer> warmer_;
 };
 
 } // namespace ninfer::models::qwen4_exp

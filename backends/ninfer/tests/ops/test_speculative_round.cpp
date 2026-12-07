@@ -1866,6 +1866,40 @@ int expand_case(int columns, bool fp32) {
     return failures;
 }
 
+// Two blocks of logit rows joined in each column, bit for bit (NaN payloads and -0 included).
+int join_case(int head_rows, int more_rows, int columns) {
+    const auto bits = [](std::size_t count, std::uint32_t seed) {
+        std::vector<std::uint16_t> values(count);
+        for (auto& value : values) {
+            seed  = seed * 1664525U + 1013904223U;
+            value = static_cast<std::uint16_t>(seed >> 16);
+        }
+        return values;
+    };
+    const auto head = bits(static_cast<std::size_t>(head_rows) * columns, 911U);
+    const auto more = bits(static_cast<std::size_t>(more_rows) * columns, 919U);
+    std::vector<std::uint16_t> expected;
+    for (int t = 0; t < columns; ++t) {
+        expected.insert(expected.end(), head.begin() + std::ptrdiff_t(t) * head_rows,
+                        head.begin() + std::ptrdiff_t(t + 1) * head_rows);
+        expected.insert(expected.end(), more.begin() + std::ptrdiff_t(t) * more_rows,
+                        more.begin() + std::ptrdiff_t(t + 1) * more_rows);
+    }
+    DeviceBuffer d_head = to_device(head), d_more = to_device(more);
+    GuardedDeviceBuffer d_joined(expected.size() * sizeof(std::uint16_t));
+    initialize(d_joined, std::vector<std::uint16_t>(expected.size(), 0xCDCD));
+    Tensor joined(d_joined.data(), DType::BF16, {head_rows + more_rows, columns});
+    ops::proposal_join_logits(Tensor(d_head.p, DType::BF16, {head_rows, columns}),
+                              Tensor(d_more.p, DType::BF16, {more_rows, columns}), joined, nullptr);
+    cuda_synchronize();
+    const std::string label = "proposal join " + std::to_string(head_rows) + "+" +
+                              std::to_string(more_rows) + " T=" + std::to_string(columns);
+    int failures = verify_exact((label + " output").c_str(),
+                                read<std::uint16_t>(d_joined, expected.size()), expected);
+    failures += d_joined.verify_guards((label + " guards").c_str());
+    return failures;
+}
+
 // A row that sample() draws (a temperature above zero, the smallest normal one included) takes its
 // draw; a greedy row (zero, negative or NaN temperature) keeps its token; nothing else is written.
 int select_sampled_case(int columns) {
@@ -1920,6 +1954,11 @@ int transforms_conformance() {
         failures += expand_case(columns, false);
         failures += expand_case(columns, true);
     }
+    for (const int columns : {1, 7, 56}) {
+        failures += join_case(32768, 512, columns);
+        failures += join_case(131072, 512, columns);
+    }
+    failures += join_case(8, 8, 3);
     for (const int columns : {1, 6, 32, 300}) { failures += select_sampled_case(columns); }
     return failures;
 }

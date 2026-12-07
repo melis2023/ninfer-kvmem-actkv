@@ -249,10 +249,11 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument(family + "'s MTP drafting has no --mtp-attention-window or "
                                     "n-gram archive");
     }
-    // The MTP block's drafts project through the artifact's proposal head when it stores one,
-    // unless --full-draft-head asks for the whole head; the DFlash2 drafter's with --lm-head-draft
-    // (on Qwen4-35B-A3B 2.5% slower on code, 1.7-2.4% faster on prose than the whole head), where
-    // its attachment gave it a Use of the head (scripts/pods/attach_dflash2.py).
+    // The drafts project through the artifact's proposal head, with the rows of the texts' own
+    // rare tokens beside it (draft_mentions.h), when it stores one, unless --full-draft-head asks
+    // for the whole head. The DFlash2 drafter's do where its attachment gave it a Use of that head
+    // (scripts/pods/attach_dflash2.py) and, under tensor parallelism, which has no such rows, only
+    // with --lm-head-draft: without them the head costs more acceptance than it saves time.
     const auto& directory      = reader.directory();
     const bool head_drafts     = mtp || dflash2;
     const bool stored_proposal = directory.component("text").proposal.has_value() &&
@@ -270,8 +271,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                   "--proposal)");
     }
     const bool proposal =
-        stored_proposal && (mtp ? speculative.proposal_head != ProposalHead::Full
-                                : dflash2 && speculative.proposal_head == ProposalHead::Optimized);
+        stored_proposal && (speculative.proposal_head == ProposalHead::Optimized ||
+                            (speculative.proposal_head == ProposalHead::Auto &&
+                             (mtp || (dflash2 && !options.tensor_parallel))));
     if (speculative.lookup_ngram != 0 && !drafts) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dflash2 or dspine");
     }
@@ -447,6 +449,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // host experts served with them on Windows (#357).
     executor.cuda_graphs = options.cuda_graph_mode != CudaGraphMode::Off;
     executor.sampled_drafts = options.gumbel_sampling;
+    // The controller of --adaptive-mtp picks each round's steps once the host has the run.
+    executor.follow_drafts            = speculative.mtp_policy != MtpDraftPolicy::Adaptive;
     executor.hybrid_experts = options.hybrid_experts;
     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
     executor.vision_residency         = options.enable_vision ? options.vision_residency
@@ -930,9 +934,13 @@ struct Qwen4ExpCore::Impl {
     // the round, and the licensed run (tokens, count, accepted drafts, last token); and every
     // slot's token counts before the round, which a round that keeps fewer tokens than it
     // licensed restores.
-    DeviceBuffer spec_drafts, spec_targets, spec_extents, spec_lengths, spec_licensed, spec_counts,
-        spec_accepted, spec_anchors, spec_columns, counts_backup;
+    // A verification round's inputs, which one copy brings (the rows' sampling, their drafts, live
+    // draft counts, lengths and first columns), and what one copy returns (the licensed runs, their
+    // lengths and the accepted drafts); host_spec holds both in the same order.
+    DeviceBuffer spec_inputs, spec_run, spec_targets, spec_anchors, counts_backup;
     std::unique_ptr<PinnedHostBuffer> host_spec;
+    // The licensed run's host copy, which the host reads while the next drafts run behind it.
+    std::optional<CudaCompletionEvent> spec_taken;
 
     // The context cache past the sequences (context_image_store.h): images of the prefixes they
     // give up (the state a turn closed at, and where a sequence ended), of shared prefixes and of
@@ -1049,18 +1057,16 @@ struct Qwen4ExpCore::Impl {
             const auto plane = [&](std::size_t count) {
                 return DeviceBuffer(rows * count * sizeof(std::int32_t));
             };
-            spec_drafts   = plane(verify_drafts);
+            const std::size_t inputs =
+                rows * (sizeof(ops::SamplingConfig) + (verify_drafts + 3) * sizeof(std::int32_t));
+            spec_inputs   = DeviceBuffer(inputs);
+            spec_run      = plane(width + 2);
             spec_targets  = plane(width);
-            spec_licensed = plane(width);
-            spec_extents  = plane(1);
-            spec_lengths  = plane(1);
-            spec_counts   = plane(1);
-            spec_accepted = plane(1);
             spec_anchors  = plane(1);
-            spec_columns  = plane(1);
             counts_backup = DeviceBuffer(rows * domain * sizeof(std::int32_t));
-            host_spec     = std::make_unique<PinnedHostBuffer>(rows * (verify_drafts + width + 5) *
-                                                               sizeof(std::int32_t));
+            host_spec     = std::make_unique<PinnedHostBuffer>(inputs + rows * (width + 2) *
+                                                                            sizeof(std::int32_t));
+            spec_taken.emplace(device.rank(instance.executor->head_rank()));
         }
         sample_workspace                 = std::make_unique<WorkspaceArena>(workspace);
         const ContextCacheOptions& cache = options.context_cache;
@@ -1777,6 +1783,7 @@ struct Qwen4ExpCore::Impl {
             forget(slot);
         }
         executor.set_loop_cd(s, !r.loop_cd_off);
+        executor.mention(r.prompt_tokens);
         slot.request     = request;
         slot.hold_tokens = 0;
         slot.last_used   = ++use_clock;
@@ -2944,6 +2951,7 @@ struct Qwen4ExpCore::Impl {
         if (accepted > 0) {
             r.generated.insert(r.generated.end(), tokens.begin(), tokens.begin() + accepted);
             r.budget->commit(accepted);
+            instance.executor->mention(tokens.first(accepted));
         }
         const TokenId token = tokens[accepted > 0 ? accepted - 1 : 0];
         std::optional<GenerationTimingObservation> timing;
@@ -3421,7 +3429,7 @@ struct Qwen4ExpCore::Impl {
         for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
         // The rows' sampling, each column of a structured row masked as its drafts before it leave
         // the grammar. A row whose grammar cannot serve samples unmasked and fails after the round.
-        auto* configs = static_cast<ops::SamplingConfig*>(host_sample->data());
+        auto* configs = static_cast<ops::SamplingConfig*>(host_spec->data());
         std::vector<std::string> mask_failures(b);
         bool masked = false;
         for (std::size_t j = 0; j < b; ++j) {
@@ -3464,30 +3472,25 @@ struct Qwen4ExpCore::Impl {
                                        b * w * mask_words() * sizeof(std::uint32_t),
                                        cudaMemcpyHostToDevice, stream));
         }
-        CUDA_CHECK(cudaMemcpyAsync(sample_config.p, configs, b * sizeof(ops::SamplingConfig),
-                                   cudaMemcpyHostToDevice, stream));
-        // Drafts, live draft counts and the tokens each request fed before the round.
-        auto* staged = static_cast<std::int32_t*>(host_spec->data());
+        // The rows' drafts, live draft counts, the tokens each request fed before the round and the
+        // rows' first columns follow their sampling in one copy.
+        auto* staged = reinterpret_cast<std::int32_t*>(configs + b);
         std::copy(proposed.begin(), proposed.end(), staged);
         for (std::size_t j = 0; j < b; ++j) {
-            staged[b * k + j]     = static_cast<std::int32_t>(draft_extents[j]);
-            staged[b * k + b + j] = static_cast<std::int32_t>(batch[j]->position);
+            staged[b * k + j]       = static_cast<std::int32_t>(draft_extents[j]);
+            staged[b * (k + 1) + j] = static_cast<std::int32_t>(batch[j]->position);
+            staged[b * (k + 2) + j] = starts[j];
         }
-        // Past the licensed run (b * (k + 2) + b * w + 2 * b): the rows' first columns.
-        auto* staged_starts = staged + b * (k + 4) + b * w;
-        std::copy(starts.begin(), starts.end(), staged_starts);
-        CUDA_CHECK(
-            cudaMemcpyAsync(spec_drafts.p, staged, b * k * 4, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(spec_extents.p, staged + b * k, b * 4, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(spec_lengths.p, staged + b * k + b, b * 4,
+        CUDA_CHECK(cudaMemcpyAsync(spec_inputs.p, configs,
+                                   b * (sizeof(ops::SamplingConfig) + (k + 3) * 4),
                                    cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(spec_columns.p, staged_starts, b * 4, cudaMemcpyHostToDevice,
-                                   stream));
         const auto rows_n         = static_cast<std::int32_t>(b);
         const Tensor logits       = executor.logits(static_cast<std::uint32_t>(verified_columns));
-        const auto* device_config = static_cast<const ops::SamplingConfig*>(sample_config.p);
-        const Tensor drafted(spec_drafts.p, DType::I32, {static_cast<std::int32_t>(k), rows_n});
+        const auto* device_config = static_cast<const ops::SamplingConfig*>(spec_inputs.p);
+        auto* const inputs =
+            reinterpret_cast<std::int32_t*>(static_cast<ops::SamplingConfig*>(spec_inputs.p) + b);
+        auto* const run_words = static_cast<std::int32_t*>(spec_run.p);
+        const Tensor drafted(inputs, DType::I32, {static_cast<std::int32_t>(k), rows_n});
         // The tokens' logprob records, from the distributions their columns are drawn from,
         // before the acceptance adds the round's tokens to the penalty counts.
         const bool gather     = std::any_of(rows.begin(), rows.end(),
@@ -3519,28 +3522,38 @@ struct Qwen4ExpCore::Impl {
         }
         Tensor targets(spec_targets.p, DType::I32, {verified_columns});
         ops::argmax(logits, targets, static_cast<std::int32_t>(domain), stream);
-        Tensor extents(spec_extents.p, DType::I32, {rows_n});
-        Tensor lengths(spec_lengths.p, DType::I32, {rows_n});
+        Tensor extents(inputs + b * k, DType::I32, {rows_n});
+        Tensor lengths(inputs + b * (k + 1), DType::I32, {rows_n});
         Tensor round_anchors(spec_anchors.p, DType::I32, {rows_n});
-        Tensor licensed(spec_licensed.p, DType::I32, {columns, rows_n});
-        Tensor counts(spec_counts.p, DType::I32, {rows_n});
-        Tensor accepted(spec_accepted.p, DType::I32, {rows_n});
+        Tensor licensed(run_words, DType::I32, {columns, rows_n});
+        Tensor counts(run_words + b * w, DType::I32, {rows_n});
+        Tensor accepted(run_words + b * (w + 1), DType::I32, {rows_n});
         {
             auto scope = sample_workspace->scope();
-            const Tensor column_starts(spec_columns.p, DType::I32, {rows_n});
+            const Tensor column_starts(inputs + b * (k + 2), DType::I32, {rows_n});
             ops::speculative_accept_coupled_drafts(
                 targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
                 accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
                 stream, &column_starts);
         }
-        auto* host = staged + b * (k + 2);
+        auto* host = staged + b * (k + 3);
         CUDA_CHECK(
-            cudaMemcpyAsync(host, spec_licensed.p, b * w * 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
-                                   stream));
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+            cudaMemcpyAsync(host, run_words, b * (w + 2) * 4, cudaMemcpyDeviceToHost, stream));
+        // A lone request's next drafts follow on the device, while the host takes the run. After a
+        // lookup's round the next one mostly proposes from the context again.
+        bool chained = false;
+        if (b == 1 && !adapts && lookups == 0) {
+            spec_taken->record(stream);
+            const ops::SamplingConfig sampler = runtime::draft_sampling(*rows.front().params);
+            chained =
+                executor.follow(sequences.front(), Tensor(run_words, DType::I32, {columns}), counts,
+                                static_cast<std::int32_t>(batch.front()->position), &sampler);
+        }
+        if (chained) {
+            spec_taken->synchronize();
+        } else {
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+        }
         instance.executor->raise_service_failure();
 
         // The output policy takes its part of each licensed run; the executor then keeps the tokens
@@ -3630,8 +3643,8 @@ struct Qwen4ExpCore::Impl {
                                            cudaMemcpyDeviceToDevice, stream));
                 // The run's tokens are still in the licensed plane, at the row's offset.
                 if (counted > 0) {
-                    const Tensor ids(static_cast<std::int32_t*>(spec_licensed.p) + j * w,
-                                     DType::I32, {static_cast<std::int32_t>(counted)});
+                    const Tensor ids(run_words + j * w, DType::I32,
+                                     {static_cast<std::int32_t>(counted)});
                     Tensor row_counts(static_cast<std::int32_t*>(token_counts.p) +
                                           std::size_t(r.slot) * domain,
                                       DType::I32, {static_cast<std::int32_t>(domain)});

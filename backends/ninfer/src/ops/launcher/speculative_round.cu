@@ -275,6 +275,17 @@ void proposal_expand_logits_launch(const Tensor& subset, const std::int32_t* id_
     CUDA_CHECK(cudaGetLastError());
 }
 
+void proposal_join_logits_launch(const Tensor& head, const Tensor& rows, Tensor& joined,
+                                 cudaStream_t stream) {
+    constexpr int kBlock    = 256;
+    const std::int64_t wide = (head.ne[0] + rows.ne[0]) / 8;
+    const std::int64_t grid = div_up(wide * joined.ne[1], std::int64_t{kBlock});
+    proposal_join_logits_kernel<<<static_cast<unsigned int>(grid), kBlock, 0, stream>>>(
+        static_cast<const uint4*>(head.data), static_cast<const uint4*>(rows.data),
+        static_cast<uint4*>(joined.data), head.ne[0] / 8, rows.ne[0] / 8, joined.ne[1]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void proposal_select_sampled_launch(Tensor& proposal_tokens, const Tensor& sampled,
                                     const SamplingConfig* configs, cudaStream_t stream) {
     constexpr int kBlock = 256;

@@ -28,6 +28,8 @@ namespace {
 
 constexpr std::int32_t kCandidates = 16;
 constexpr std::size_t kSlack       = 256; // per arena allocation
+// The widest context call that projects every layer's keys and values together.
+constexpr std::int32_t kContextTogether = 16;
 
 std::int32_t dim(std::uint64_t value) { return static_cast<std::int32_t>(value); }
 
@@ -117,22 +119,39 @@ void DFlash2Drafter::materialize(const DFlash2ContextCall& call, WorkspaceArena&
     Tensor context = work.alloc(DType::BF16, {h, columns});
     ops::rmsnorm(projected, p_.context_norm, config_.rms_norm_eps, false, context, stream);
     const Tensor flat_positions = call.positions.view({columns});
-    for (std::size_t l = 0; l < p_.layers.size(); ++l) {
-        auto layer_scope    = work.scope();
-        const auto& layer   = p_.layers[l];
-        Tensor key_raw      = work.alloc(DType::BF16, {d * kv, columns});
-        Tensor value        = work.alloc(DType::BF16, {d, kv, w, b});
-        Tensor value_flat   = value.view({d * kv, columns});
-        Tensor key          = work.alloc(DType::BF16, {d, kv, w, b});
-        project_together({{&layer.context_key, &key_raw}, {&layer.context_value, &value_flat}},
-                         context, work, stream);
+    // A round's few columns: every layer's keys and values come from one input, so their
+    // projections share launches. A prompt's columns take one layer's planes at a time.
+    const std::size_t together = columns <= kContextTogether ? p_.layers.size() : 1;
+    for (std::size_t first = 0; first < p_.layers.size(); first += together) {
+        auto layer_scope = work.scope();
+        std::vector<Tensor> keys, values;
+        std::vector<ops::LinearInto> into;
+        keys.reserve(together);
+        values.reserve(together);
+        into.reserve(2 * together);
+        for (std::size_t l = first; l < first + together; ++l) {
+            const auto& layer = p_.layers[l];
+            keys.push_back(work.alloc(DType::BF16, {d * kv, columns}));
+            values.push_back(work.alloc(DType::BF16, {d * kv, columns}));
+            into.push_back({.weight = &layer.context_key.weight,
+                            .out    = &keys.back(),
+                            .policy = layer.context_key.policy});
+            into.push_back({.weight = &layer.context_value.weight,
+                            .out    = &values.back(),
+                            .policy = layer.context_value.policy});
+        }
+        ops::linear_together(context, into, work, stream);
+        Tensor key      = work.alloc(DType::BF16, {d, kv, w, b});
         Tensor key_rows = key.view({d, kv * columns});
-        ops::rmsnorm(key_raw.view({d, kv * columns}), layer.key_norm, config_.rms_norm_eps, false,
-                     key_rows, stream);
-        Tensor rotated = key.view({d, kv, columns});
-        ops::rope(flat_positions, d, config_.rope_theta, rotated, stream);
-        ops::kv_cache_append_prefix(key, value, call.positions, call.counts, call.lanes,
-                                    {call.min_count, call.max_count}, ring_[l], stream);
+        Tensor rotated  = key.view({d, kv, columns});
+        for (std::size_t l = first; l < first + together; ++l) {
+            ops::rmsnorm(keys[l - first].view({d, kv * columns}), p_.layers[l].key_norm,
+                         config_.rms_norm_eps, false, key_rows, stream);
+            ops::rope(flat_positions, d, config_.rope_theta, rotated, stream);
+            ops::kv_cache_append_prefix(key, values[l - first].view({d, kv, w, b}), call.positions,
+                                        call.counts, call.lanes, {call.min_count, call.max_count},
+                                        ring_[l], stream);
+        }
     }
 }
 
@@ -296,14 +315,18 @@ std::size_t DFlash2Drafter::workspace_bytes(const DFlash2Operands& p, const DFla
     const std::uint64_t inner  = config.intermediate_size;
     const std::uint64_t groups = h / config.dflash2->conv_group_size;
     const std::uint64_t rank   = config.dflash2->selector_rank;
-    // materialize: the projected and normalized context, then one layer's K/V at a time.
+    // materialize: the projected and normalized context, then one layer's K/V at a time, or every
+    // layer's for a round's few columns.
     const auto c       = static_cast<std::uint64_t>(std::max(context_columns, 1));
     std::size_t linear = linear_bytes(p.feature_projection, dim(c));
     for (const auto& layer : p.layers) {
         linear = std::max({linear, linear_bytes(layer.context_key, dim(c)),
                            linear_bytes(layer.context_value, dim(c))});
     }
-    const std::size_t context = 2 * plane(h, c, 2) + 3 * plane(kv, c, 2) + linear;
+    const std::uint64_t few = std::min<std::uint64_t>(c, kContextTogether);
+    const std::size_t context =
+        2 * plane(h, c, 2) + linear +
+        std::max(3 * plane(kv, c, 2), (2 * p.layers.size() + 1) * plane(kv, few, 2));
     // propose at the widest block: the residual, a branch's planes and scratch, then the tail.
     const std::uint64_t cells = std::uint64_t(max_width) * max_batch;
     const std::uint64_t masks = std::uint64_t(max_width - 1) * max_batch;

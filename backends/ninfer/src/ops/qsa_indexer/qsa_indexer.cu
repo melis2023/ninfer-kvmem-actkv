@@ -12,6 +12,7 @@
 
 #include "core/device_launch.h"
 #include "core/layout.h"
+#include "core/pdl_arch.cuh"
 #include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/math.h"
@@ -115,22 +116,47 @@ __device__ void norm_rope_row(float* values, DirectWeight weight, float eps, boo
     __syncthreads();
 }
 
+// Writes a thread's value of the raw keys of the incomplete block after `kept` positions from
+// `first_position` on, each at slot position mod 4: from the projection, or for a position before
+// the call from the tail `from`, in place already when `to` is the same buffer.
+__device__ __forceinline__ void advance_tail(const __nv_bfloat16* projection, int first_position,
+                                             int kept, const float* from, float* to, int d) {
+    const int end   = first_position + kept;
+    const int start = end / kBlock * kBlock; // first position of the incomplete block
+    for (int position = from == to ? max(start, first_position) : start; position < end;
+         ++position) {
+        const int at = (position % kBlock) * kHeadDim + d;
+        to[at] =
+            position < first_position
+                ? from[at]
+                : __bfloat162float(projection[static_cast<std::int64_t>(position - first_position) *
+                                                  kProjection +
+                                              kHeads * kHeadDim + d]);
+    }
+}
+
 // One 128-thread CTA per block completing in the call: mean of its four raw keys (from the tail
 // or the projection), norm, rope at the block's first position. The grid covers every block a call
-// of `tokens` can complete; a CTA past the call's completed blocks has nothing to do.
+// of `tokens` can complete; a CTA past the call's completed blocks has nothing to do. With `next`
+// (a call of one CTA) the CTA then moves the tail over the call, as qsa_tail_kernel does.
 template <bool Yarn>
 __global__ void __launch_bounds__(kHeadDim)
-    qsa_pool_kernel(const __nv_bfloat16* __restrict__ projection, const int* __restrict__ first,
-                    int tokens, DirectWeight key_norm, float eps, bool unit_offset,
-                    const float* __restrict__ tail, int capacity, float* __restrict__ pooled,
-                    const QsaRope rope) {
+    qsa_pool_kernel(const __nv_bfloat16* projection, const int* first, int tokens,
+                    DirectWeight key_norm, float eps, bool unit_offset, const float* tail,
+                    float* next, int capacity, float* pooled, const QsaRope rope) {
     __shared__ float row[kHeadDim];
     __shared__ float reduce[4];
-    const int first_position = *first;
+    pdl::arch_enter_glue();
+    projection               = pdl::arch_coherent(projection);
+    tail                     = pdl::arch_coherent(tail);
+    const int first_position = *pdl::arch_coherent(first);
     const int block          = first_position / kBlock + static_cast<int>(blockIdx.x);
-    if (block >= (first_position + tokens) / kBlock || block >= capacity) { return; }
-    const int d     = threadIdx.x;
-    float sum       = 0.0f;
+    const int d              = threadIdx.x;
+    if (block >= (first_position + tokens) / kBlock || block >= capacity) {
+        if (next != nullptr) { advance_tail(projection, first_position, tokens, tail, next, d); }
+        return;
+    }
+    float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < kBlock; ++i) {
         const int position = block * kBlock + i;
@@ -140,26 +166,38 @@ __global__ void __launch_bounds__(kHeadDim)
                                                      kProjection +
                                                  kHeads * kHeadDim + d]);
     }
+    if (next != nullptr) { advance_tail(projection, first_position, tokens, tail, next, d); }
     row[d] = sum * 0.25f;
     __syncthreads();
     norm_rope_row<Yarn>(row, key_norm, eps, unit_offset, block * kBlock, d, reduce, rope);
     pooled[static_cast<std::int64_t>(block) * kHeadDim + d] = row[d];
 }
 
-// The raw keys of the incomplete block after the call, at slot position mod 4. Positions of that
-// block before the call are already in place.
-__global__ void qsa_tail_kernel(const __nv_bfloat16* __restrict__ projection,
-                                const int* __restrict__ first, int tokens,
-                                float* __restrict__ tail) {
-    const int first_position = *first;
-    const int last      = first_position + tokens - 1;
-    const int start     = (last + 1) / kBlock * kBlock; // first position of the incomplete block
-    const int d         = threadIdx.x;
-    for (int position = max(start, first_position); position <= last; ++position) {
-        tail[(position % kBlock) * kHeadDim + d] = __bfloat162float(
-            projection[static_cast<std::int64_t>(position - first_position) * kProjection +
-                       kHeads * kHeadDim + d]);
-    }
+__global__ void qsa_tail_kernel(const __nv_bfloat16* projection, const int* first, int tokens,
+                                float* tail) {
+    pdl::arch_enter_glue();
+    advance_tail(pdl::arch_coherent(projection), *pdl::arch_coherent(first), tokens, tail, tail,
+                 threadIdx.x);
+}
+
+// One CTA per indexer of a qsa_indexer_advance launch.
+constexpr int kAdvanceRows = 32;
+
+struct QsaAdvanceRows {
+    const __nv_bfloat16* projection[kAdvanceRows];
+    const float* from[kAdvanceRows];
+    float* to[kAdvanceRows];
+    int shift[kAdvanceRows];
+};
+
+__global__ void qsa_advance_kernel(const QsaAdvanceRows rows, const int* first, const int* kept,
+                                   int tokens) {
+    pdl::arch_enter_glue();
+    const int row = blockIdx.x;
+    const int m   = kept != nullptr ? min(max(*pdl::arch_coherent(kept), 0), tokens) : tokens;
+    advance_tail(pdl::arch_coherent(rows.projection[row]),
+                 *pdl::arch_coherent(first) + rows.shift[row], m,
+                 pdl::arch_coherent(rows.from[row]), rows.to[row], threadIdx.x);
 }
 
 // Orderable key of a non-negative or negative float: larger floats give larger keys.
@@ -486,12 +524,16 @@ __global__ void __launch_bounds__(kTileThreads, 1)
 // order), as orderable keys. A query that sees at most 512 blocks needs none.
 template <bool Yarn>
 __global__ void __launch_bounds__(kThreads)
-    qsa_score_kernel(const __nv_bfloat16* __restrict__ projection, const int* __restrict__ first,
-                     DirectWeight query_norm, float eps, bool unit_offset,
-                     const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
-                     int capacity, const QsaRope rope, unsigned* __restrict__ done) {
+    qsa_score_kernel(const __nv_bfloat16* projection, const int* first, DirectWeight query_norm,
+                     float eps, bool unit_offset, const float* pooled,
+                     unsigned* __restrict__ keys_workspace, int capacity, const QsaRope rope,
+                     unsigned* __restrict__ done) {
     __shared__ __align__(16) float query[kHeads * kHeadDim];
     __shared__ float reduce[kHeads][4];
+    pdl::arch_enter_glue();
+    projection         = pdl::arch_coherent(projection);
+    first              = pdl::arch_coherent(first);
+    pooled             = pdl::arch_coherent(pooled);
     const int t        = blockIdx.y;
     // A split selection's count of finished parts, from zero (qsa_split_select_kernel).
     if (done != nullptr && blockIdx.x == 0 && threadIdx.x == 0) done[t] = 0;
@@ -581,9 +623,12 @@ __device__ __forceinline__ void select_row(const unsigned* __restrict__ keys, in
 }
 
 __global__ void __launch_bounds__(kThreads)
-    qsa_select_kernel(const int* __restrict__ first, const unsigned* __restrict__ keys_workspace,
-                      int capacity, int* __restrict__ selected, int* __restrict__ counts) {
+    qsa_select_kernel(const int* first, const unsigned* keys_workspace, int capacity,
+                      int* __restrict__ selected, int* __restrict__ counts) {
     __shared__ RadixSelectStorage storage;
+    pdl::arch_enter_glue();
+    first            = pdl::arch_coherent(first);
+    keys_workspace   = pdl::arch_coherent(keys_workspace);
     const int t      = blockIdx.x;
     const int blocks = min((*first + t + 1) / kBlock, capacity);
     select_row(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks,
@@ -597,12 +642,14 @@ __global__ void __launch_bounds__(kThreads)
 // candidates run in block order, so ties keep the lower block. A query of at most 4,096 blocks is
 // selected whole by its first CTA.
 __global__ void __launch_bounds__(kThreads)
-    qsa_split_select_kernel(const int* __restrict__ first,
-                            const unsigned* __restrict__ keys_workspace, int capacity,
+    qsa_split_select_kernel(const int* first, const unsigned* keys_workspace, int capacity,
                             int* candidates, unsigned* __restrict__ done,
                             int* __restrict__ selected, int* __restrict__ counts) {
     __shared__ RadixSelectStorage storage;
     __shared__ bool last;
+    pdl::arch_enter_glue();
+    first          = pdl::arch_coherent(first);
+    keys_workspace = pdl::arch_coherent(keys_workspace);
     const int part = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
     const int blocks = min((*first + t + 1) / kBlock, capacity);
     const int parts  = (blocks + kPartBlocks - 1) / kPartBlocks;
@@ -759,6 +806,27 @@ QsaRope make_rope(const RopeYarn& yarn) {
     return rope;
 }
 
+void require_tail(const Tensor& tail) {
+    require(tail.dtype == DType::FP32 && tail.is_contiguous() && tail.data != nullptr &&
+                tail.ne[0] == kHeadDim && tail.ne[1] == kBlock - 1,
+            "tail must be contiguous FP32 [128, 3]");
+}
+
+// A call of `tokens` positions completes at most tokens / 4 + 1 blocks, wherever it starts.
+void launch_pool(const Tensor& projection, const int* first, const Tensor& key_norm, float eps,
+                 bool unit_offset, const RopeYarn& yarn, const Tensor& tail, float* next,
+                 Tensor& pooled, cudaStream_t stream) {
+    const QsaRope rope        = make_rope(yarn);
+    const std::int32_t tokens = projection.ne[1];
+    pdl::launch_arch(static_cast<unsigned>(tokens / kBlock + 1), kHeadDim, 0, stream,
+                     rope.scaled ? qsa_pool_kernel<true> : qsa_pool_kernel<false>,
+                     static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
+                     direct_weight(key_norm), eps, unit_offset,
+                     static_cast<const float*>(tail.data), next, pooled.ne[1],
+                     static_cast<float*>(pooled.data), rope);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace
 
 void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
@@ -769,21 +837,53 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
     require_norm(weights.key_norm, "key_norm must be BF16 or FP32 [128]");
     require(eps > 0.0f, "eps must be positive");
     require_pooled(pooled);
-    require(tail.dtype == DType::FP32 && tail.is_contiguous() && tail.data != nullptr &&
-                tail.ne[0] == kHeadDim && tail.ne[1] == kBlock - 1,
-            "tail must be contiguous FP32 [128, 3]");
-    const QsaRope rope        = make_rope(yarn);
+    require_tail(tail);
     const std::int32_t tokens = projection.ne[1];
-    // A call of `tokens` positions completes at most tokens / 4 + 1 blocks, wherever it starts.
-    auto* const pool_kernel = rope.scaled ? qsa_pool_kernel<true> : qsa_pool_kernel<false>;
-    pool_kernel<<<tokens / kBlock + 1, kHeadDim, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
-        direct_weight(*weights.key_norm), eps, weights.unit_offset,
-        static_cast<const float*>(tail.data), pooled.ne[1], static_cast<float*>(pooled.data), rope);
+    // A call of one CTA moves the tail too.
+    const bool fused = tokens < kBlock;
+    launch_pool(projection, first, *weights.key_norm, eps, weights.unit_offset, yarn, tail,
+                fused ? static_cast<float*>(tail.data) : nullptr, pooled, stream);
+    if (fused) { return; }
+    pdl::launch_arch(1, kHeadDim, 0, stream, qsa_tail_kernel,
+                     static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
+                     static_cast<float*>(tail.data));
     CUDA_CHECK(cudaGetLastError());
-    qsa_tail_kernel<<<1, kHeadDim, 0, stream>>>(static_cast<const __nv_bfloat16*>(projection.data),
-                                                first, tokens, static_cast<float*>(tail.data));
-    CUDA_CHECK(cudaGetLastError());
+}
+
+void qsa_indexer_pool(const Tensor& projection, const Tensor& first_position,
+                      const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
+                      const Tensor& tail, Tensor& pooled, cudaStream_t stream) {
+    require_projection(projection);
+    const int* first = require_position(first_position);
+    require_norm(weights.key_norm, "key_norm must be BF16 or FP32 [128]");
+    require(eps > 0.0f, "eps must be positive");
+    require_pooled(pooled);
+    require_tail(tail);
+    launch_pool(projection, first, *weights.key_norm, eps, weights.unit_offset, yarn, tail, nullptr,
+                pooled, stream);
+}
+
+void qsa_indexer_advance(std::span<const QsaTailAdvance> indexers, const Tensor& first_position,
+                         std::int32_t tokens, const Tensor* kept, cudaStream_t stream) {
+    const int* first = require_position(first_position);
+    require(tokens > 0, "tokens must be positive");
+    const int* count = kept != nullptr ? require_position(*kept) : nullptr;
+    for (std::size_t at = 0; at < indexers.size(); at += kAdvanceRows) {
+        const std::size_t n = std::min<std::size_t>(kAdvanceRows, indexers.size() - at);
+        QsaAdvanceRows rows{};
+        for (std::size_t i = 0; i < n; ++i) {
+            const QsaTailAdvance& row = indexers[at + i];
+            require(row.projection != nullptr && row.from != nullptr && row.to != nullptr,
+                    "an indexer to advance needs its projection and tails");
+            rows.projection[i] = static_cast<const __nv_bfloat16*>(row.projection);
+            rows.from[i]       = static_cast<const float*>(row.from);
+            rows.to[i]         = static_cast<float*>(row.to);
+            rows.shift[i]      = row.shift;
+        }
+        pdl::launch_arch(static_cast<unsigned>(n), kHeadDim, 0, stream, qsa_advance_kernel, rows,
+                         first, count, tokens);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t capacity,
@@ -870,11 +970,12 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                             static_cast<unsigned>(tokens));
             auto* const score_kernel =
                 rope.scaled ? qsa_score_kernel<true> : qsa_score_kernel<false>;
-            score_kernel<<<grid, kThreads, 0, stream>>>(
+            pdl::launch_arch(
+                grid, kThreads, 0, stream, score_kernel,
                 static_cast<const __nv_bfloat16*>(projection.data), first,
                 direct_weight(*weights.query_norm), eps, weights.unit_offset,
                 static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), capacity,
-                rope, split ? static_cast<unsigned*>(done.data) : nullptr);
+                rope, split ? static_cast<unsigned*>(done.data) : static_cast<unsigned*>(nullptr));
         } else {
             Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
             auto* const query_kernel =
@@ -902,14 +1003,14 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
     if (split) {
         const dim3 grid(static_cast<unsigned>(select_parts(capacity)),
                         static_cast<unsigned>(tokens));
-        qsa_split_select_kernel<<<grid, kThreads, 0, stream>>>(
-            first, static_cast<const unsigned*>(keys.data), capacity,
-            static_cast<int*>(candidates.data), static_cast<unsigned*>(done.data),
-            static_cast<int*>(selected.data), static_cast<int*>(counts.data));
+        pdl::launch_arch(grid, kThreads, 0, stream, qsa_split_select_kernel, first,
+                         static_cast<const unsigned*>(keys.data), capacity,
+                         static_cast<int*>(candidates.data), static_cast<unsigned*>(done.data),
+                         static_cast<int*>(selected.data), static_cast<int*>(counts.data));
     } else {
-        qsa_select_kernel<<<tokens, kThreads, 0, stream>>>(
-            first, static_cast<const unsigned*>(keys.data), capacity,
-            static_cast<int*>(selected.data), static_cast<int*>(counts.data));
+        pdl::launch_arch(static_cast<unsigned>(tokens), kThreads, 0, stream, qsa_select_kernel,
+                         first, static_cast<const unsigned*>(keys.data), capacity,
+                         static_cast<int*>(selected.data), static_cast<int*>(counts.data));
     }
     CUDA_CHECK(cudaGetLastError());
 }

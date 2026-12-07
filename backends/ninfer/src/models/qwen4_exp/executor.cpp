@@ -19,6 +19,7 @@
 #include "core/weight_view.h"
 #include "ninfer/ops/target_logprobs.h"
 #include "models/qwen4_exp/dflash2.h"
+#include "models/qwen4_exp/draft_mentions.h"
 #include "models/dspine/drafter.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_draft_prefetch.h"
@@ -43,6 +44,7 @@
 #include "ninfer/ops/loop.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/moe_route.h"
+#include "ninfer/ops/mtp_round.h"
 #include "ninfer/ops/ngram_rows.h"
 #include "ninfer/ops/ple_inject.h"
 #include "ninfer/ops/qsa_indexer.h"
@@ -1150,6 +1152,22 @@ struct Executor::Impl {
     DeviceBuffer mtp_draft_configs, mtp_draft_keys;
     std::unique_ptr<PinnedHostBuffer> mtp_draft_staging;
     cudaEvent_t mtp_staged       = nullptr;
+    // follow()'s operands on the head rank: its cells' and steps' ids, positions and keys
+    // (FollowPlanes), the indexer projection of its cells, a stack plane and a logits plane of its
+    // own, and the host copy of its result. `followed` is the follow commit() and draft() may take.
+    struct Follow {
+        const SequenceState* sequence = nullptr;
+        std::uint32_t position        = 0;
+        std::int32_t width            = 0;
+        std::int32_t length           = 0;
+        std::optional<ops::SamplingConfig> sampler;
+        bool committed = false;
+    };
+    DeviceBuffer follow_words, follow_index, follow_stack, follow_logits;
+    std::unique_ptr<PinnedHostBuffer> follow_result;
+    cudaEvent_t follow_done = nullptr;
+    cudaEvent_t follow_fork = nullptr, follow_join = nullptr;
+    Follow followed;
     std::uint32_t mtp_routes     = 0; // MTP route pairs recorded for the expert cache
     // While a draft chain is captured: its replays count no routes for the expert cache (the
     // catch-up passes after a commit still do).
@@ -1161,6 +1179,7 @@ struct Executor::Impl {
     std::optional<DFlash2Operands> dflash2_operands;
     MaskedDrafter drafter;
     Projection dflash2_head;
+    std::unique_ptr<DraftMentions> mentions; // beside a proposal head's rows
     // The rows of the head DFlash2's drafts take and, for the proposal head, the token of each.
     std::int32_t dflash2_head_rows       = 0;
     const std::int32_t* dflash2_head_ids = nullptr;
@@ -1212,6 +1231,7 @@ struct Executor::Impl {
     // The CUDA Graphs of one sequence's DFlash2 calls (dflash2_replay): a proposal per block
     // width, a context call per run length.
     std::array<PassGraphs, 17> dflash2_proposals, dflash2_contexts;
+    std::array<PassGraphs, 17> follow_graphs, sampled_follow_graphs;
     std::uint32_t pages          = 0; // KV pages per sequence and attention layer
     PagedKVStorageLayout kv_layout;   // the planes of every sparse-attention layer's KV
     std::uint32_t pooled_slots   = 0; // indexer blocks per sequence and attention layer
@@ -1644,6 +1664,8 @@ struct Executor::Impl {
         reset_chains(sampled_step_graphs);
         reset_chains(dflash2_proposals);
         reset_chains(dflash2_contexts);
+        reset_chains(follow_graphs);
+        reset_chains(sampled_follow_graphs);
         for (auto& rank : ranks) {
             RankBinding bind(device, rank.rank);
             if (rank.staged != nullptr) { cudaEventDestroy(rank.staged); }
@@ -1660,6 +1682,9 @@ struct Executor::Impl {
         if (mtp_staged != nullptr) {
             RankBinding bind(device, model.head_rank());
             cudaEventDestroy(mtp_staged);
+        if (follow_done != nullptr) { cudaEventDestroy(follow_done); }
+        if (follow_fork != nullptr) { cudaEventDestroy(follow_fork); }
+        if (follow_join != nullptr) { cudaEventDestroy(follow_join); }
         }
         for (cudaEvent_t staged : dflash2_staged) {
             if (staged == nullptr) { continue; }
@@ -2089,6 +2114,7 @@ struct Executor::Impl {
                 std::vector{model.input(w.proposal->head, "mtp/final_hidden")});
             plan.proposal_ids = static_cast<const std::int32_t*>(
                 direct(model, w.proposal->token_ids, {plan.proposal_rows}, DType::I32).data);
+            add_mentions(plan.proposal_rows, plan.proposal_ids);
         }
         plan.layer = make_layer_plan(w.layer, model.head_rank(), model.mtp_config()->num_experts);
         plan.final_mixer = make_hc(model, w.final_mixer, config);
@@ -2150,6 +2176,7 @@ struct Executor::Impl {
                 std::vector{model.input(w.proposal->head, "dflash2/final_hidden")});
             dflash2_head_ids = static_cast<const std::int32_t*>(
                 direct(model, w.proposal->token_ids, {dflash2_head_rows}, DType::I32).data);
+            add_mentions(dflash2_head_rows, dflash2_head_ids);
         } else {
             dflash2_head_rows = static_cast<std::int32_t>(config.vocab_size);
             dflash2_head      = make_projection(
@@ -2453,7 +2480,7 @@ struct Executor::Impl {
                  projection_workspace(mtp->fc_hidden,
                                       t * static_cast<std::int32_t>(config.hc_count)),
                  projection_workspace(mtp->head, static_cast<std::int32_t>(max_logit_rows)),
-                 mtp->proposal ? projection_workspace(*mtp->proposal,
+                 mtp->proposal ? draft_logits_workspace(*mtp->proposal,
                                                       static_cast<std::int32_t>(max_logit_rows))
                                : 0,
                  // A sampled draft step's sampler, beside the step's argmax pair for the prefetch;
@@ -2562,7 +2589,7 @@ struct Executor::Impl {
                 {bytes,
                  dspine::Drafter::proposal_workspace_bytes(
                      spine, DType::BF16, window, options.max_context, w, s,
-                     projection_workspace(dflash2_head, (w - 1) * s)),
+                     draft_logits_workspace(dflash2_head, (w - 1) * s)),
                  dspine::Drafter::context_workspace_bytes(
                      spine, window, static_cast<std::int32_t>(planned_feature_columns()), 1),
                  dspine::Drafter::context_workspace_bytes(spine, window, w, s),
@@ -2579,7 +2606,7 @@ struct Executor::Impl {
                                         static_cast<std::int32_t>(verify_width),
                                         static_cast<std::int32_t>(planned_feature_columns()),
                                         options.max_context,
-                                        projection_workspace(dflash2_head, masks)));
+                                        draft_logits_workspace(dflash2_head, masks)));
             if (tap_reads) {
                 // A tap's attention read of its feature columns and their mixed input
                 // (capture_tap).
@@ -3309,6 +3336,17 @@ struct Executor::Impl {
                 mtp_draft_staging = std::make_unique<PinnedHostBuffer>(config_bytes + key_bytes);
             }
             CUDA_CHECK(cudaEventCreateWithFlags(&mtp_staged, cudaEventDisableTiming));
+            if (follows()) {
+                const std::uint64_t follow_cells = options.draft_tokens + 2;
+                const std::uint64_t rows =
+                    mtp->proposal ? std::uint64_t(mtp->proposal_rows) : config.vocab_size;
+                allocate_follow(FollowPlanes::words(options.draft_tokens));
+                follow_index  = DeviceBuffer(index_rows * follow_cells * 2);
+                follow_stack  = DeviceBuffer(stack_width * follow_cells * 4);
+                follow_logits = DeviceBuffer(rows * 2);
+                memory.ranks[head].workspace_bytes +=
+                    follow_index.bytes + follow_stack.bytes + follow_logits.bytes;
+            }
         }
         if (table && options.ngram_read.residency != NgramResidency::Ram) {
             draft_prefetch = std::make_unique<NgramDraftPrefetch>(
@@ -3400,7 +3438,7 @@ struct Executor::Impl {
         }
         const auto head_projection = [this](const Tensor& hidden, Tensor& logits,
                                             WorkspaceArena& ws, cudaStream_t stream) {
-            project(dflash2_head, hidden, logits, ws, stream);
+            draft_logits(dflash2_head, hidden, logits, ws, stream);
         };
         if (options.dspine) {
             const dspine::Config& c = model.dspine()->config();
@@ -8441,6 +8479,322 @@ struct Executor::Impl {
         }
     }
 
+    // The rows of DraftMentions after a proposal head's, where the whole head lies on the head
+    // rank's device: `rows` and `ids` then count and name both.
+    void add_mentions(std::int32_t& rows, const std::int32_t*& ids) {
+        if (tensor()) { return; }
+        const Projection whole = make_projection(
+            std::vector{model.input(model.weights().output_head, "text/final_hidden")});
+        const auto domain = static_cast<std::int32_t>(model.resources().public_token_count);
+        if (whole.pieces.size() != 1 ||
+            !DraftMentions::takes(whole.pieces.front().weight.weight, rows, domain)) {
+            return;
+        }
+        mentions =
+            std::make_unique<DraftMentions>(whole.pieces.front().weight.weight, ids, rows, domain);
+        rows = mentions->rows();
+        ids  = mentions->ids();
+    }
+
+    // The rows mentioned since the last drafts, queued before the next ones.
+    void publish_mentions() {
+        if (!mentions) { return; }
+        RankBinding bind(device, model.head_rank());
+        mentions->publish(ranks[model.head_rank()].stream);
+    }
+
+    // `logits` (BF16 [rows, n]) <- the drafts' head `head` over `hidden` (BF16 [hidden, n]), then,
+    // past a proposal head's own rows, the mentioned tokens' rows.
+    void draft_logits(const Projection& head, const Tensor& hidden, Tensor& logits,
+                      WorkspaceArena& ws, cudaStream_t s) {
+        if (!mentions) { return project(head, hidden, logits, ws, s); }
+        auto scope           = ws.scope();
+        const std::int32_t n = hidden.ne[1];
+        Tensor listed = n == 1 ? Tensor(logits.data, DType::BF16, {head.rows, 1})
+                               : ws.alloc(DType::BF16, {head.rows, n});
+        Tensor said =
+            n == 1 ? Tensor(static_cast<std::byte*>(logits.data) + std::size_t(head.rows) * 2,
+                            DType::BF16, {DraftMentions::kRows, 1})
+                   : ws.alloc(DType::BF16, {DraftMentions::kRows, n});
+        project(head, hidden, listed, ws, s);
+        ops::linear(hidden, mentions->weight(), said, s);
+        if (n > 1) { ops::proposal_join_logits(listed, said, logits, s); }
+    }
+
+    // The workspace of draft_logits() over `n` columns.
+    [[nodiscard]] std::size_t draft_logits_workspace(const Projection& head, std::int32_t n) const {
+        const std::size_t bytes = projection_workspace(head, n);
+        return mentions ? bytes + round_up(std::uint64_t(head.rows) * n * 2) +
+                              round_up(std::uint64_t(DraftMentions::kRows) * n * 2)
+                        : bytes;
+    }
+
+    // Runs an MTP chain of one sequence, `body`, on the head rank's stream from its shape's graph
+    // (PassGraphs) with `graph`, else eagerly.
+    template <class Body>
+    void replay_chain(PassGraphs& shape, const SequenceState* sequence, bool graph,
+                      const Body& body) {
+        RankState& rank = ranks[model.head_rank()];
+        if (!graph || (shape.graphs.empty() && shape.runs++ == 0)) {
+            body();
+            return;
+        }
+        if (shape.graphs.empty() || shape.sequence != sequence) {
+            DecodeGraphDefinition definition;
+            capturing_draft = true;
+            try {
+                definition.capture(rank.stream, [&] {
+                    const pdl::ArchScope dependents;
+                    body();
+                });
+            } catch (...) {
+                capturing_draft = false;
+                throw;
+            }
+            capturing_draft = false;
+            if (shape.graphs.empty()) {
+                shape.graphs.emplace_back().instantiate(definition);
+            } else {
+                shape.graphs.front().update(definition);
+            }
+            shape.sequence = sequence;
+        }
+        shape.graphs.front().launch(rank.stream);
+    }
+
+    // ---- Drafts that follow a verification ------------------------------------------------------
+
+    // follow()'s words on the head rank for `drafts` drafts a round, each plane 16-byte aligned:
+    // its cells (up to drafts + 2) and steps, and last what the host reads: the column of the run's
+    // last token and the number of cells kept, the anchor with the drafts after it (a masked
+    // drafter's at kMasked), and the drafts' log-probabilities (its probabilities).
+    struct FollowPlanes {
+        static constexpr std::size_t kMasked = 4;
+        std::int32_t* ids                    = nullptr;
+        std::int32_t* positions              = nullptr;
+        std::int32_t* rope                   = nullptr;
+        std::int32_t* step_positions         = nullptr;
+        std::int32_t* step_rope              = nullptr;
+        std::int32_t* column                 = nullptr;
+        std::int32_t* cells                  = nullptr;
+        std::int32_t* step_ids               = nullptr;
+        float* logprobs                      = nullptr;
+
+        FollowPlanes(void* words, std::size_t drafts) {
+            auto* at        = static_cast<std::int32_t*>(words);
+            const auto take = [&](std::size_t n) { return std::exchange(at, at + plane(n)); };
+            ids             = take(drafts + 2);
+            positions       = take(drafts + 2);
+            rope            = take(drafts + 2);
+            step_positions  = take(drafts);
+            step_rope       = take(drafts);
+            column          = take(2);
+            cells           = column + 1;
+            step_ids        = take(kMasked + drafts);
+            logprobs        = reinterpret_cast<float*>(take(drafts));
+        }
+
+        [[nodiscard]] static constexpr std::size_t plane(std::size_t n) { return (n + 3) / 4 * 4; }
+
+        [[nodiscard]] static std::size_t result_words(std::size_t drafts) {
+            return plane(2) + plane(kMasked + drafts) + plane(drafts);
+        }
+
+        [[nodiscard]] static std::size_t words(std::size_t drafts) {
+            return 3 * plane(drafts + 2) + 2 * plane(drafts) + result_words(drafts);
+        }
+
+        // A masked drafter's live block width (kLanes) and the lanes of every sequence (kLanes
+        // each) follow the planes.
+        static constexpr std::size_t kLanes = 4;
+
+        [[nodiscard]] static std::int32_t* block_width(void* words, std::size_t drafts) {
+            return static_cast<std::int32_t*>(words) + FollowPlanes::words(drafts);
+        }
+    };
+
+    // Whether the next drafts of a lone sequence may follow its verification (follow()): the MTP
+    // block or the masked drafter in CUDA Graphs on one device that holds every expert.
+    [[nodiscard]] bool follows() const {
+        return (mtp || options.dflash2 || options.dspine) && options.follow_drafts &&
+               options.cuda_graphs && device.size() == 1 && !cache && !stream && !hybrid && !misses;
+    }
+
+    void allocate_follow(std::size_t words) {
+        follow_words  = DeviceBuffer(words * 4);
+        follow_result = std::make_unique<PinnedHostBuffer>(
+            FollowPlanes::result_words(options.draft_tokens) * 4);
+        CUDA_CHECK(cudaEventCreateWithFlags(&follow_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&follow_join, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&follow_done, cudaEventDisableTiming));
+        memory.ranks[model.head_rank()].workspace_bytes += follow_words.bytes;
+    }
+
+    // Whether follow() takes a verification of `width` tokens of `sequence`: a drafted round's,
+    // with room for the next round; with the MTP block its cells are one attention call of vector
+    // products, from a position with one RoPE axis, the MTP layer's KV on the device.
+    [[nodiscard]] bool followable(const SequenceState& sequence, std::uint32_t width) const {
+        if (!follows() || width < 2 || width > options.draft_tokens + 1 ||
+            !sequence.drafter_follows || sequence.position == 0 ||
+            sequence.position + width + options.draft_tokens + 1 > options.max_context) {
+            return false;
+        }
+        if (drafter) { return true; }
+        if (width + 1 > std::uint32_t(kVectorTokens) || sequence.mtp.map.table != nullptr) {
+            return false;
+        }
+        const std::size_t before = sequence.position - 1;
+        const std::int32_t rope  = rope_at(sequence, before, 0);
+        return rope_at(sequence, before, 1) == rope && rope_at(sequence, before, 2) == rope;
+    }
+
+    // Chains the next round's drafts to the last verify(), of one sequence, before the host knows
+    // the run it licenses (Executor::follow).
+    bool follow(std::uint32_t s, const Tensor& licensed, const Tensor& count, std::int32_t length,
+                const ops::SamplingConfig* sampler) {
+        (void)sampler;
+        SequenceState& sequence = sequences.at(s);
+        // This tree keeps the KVMem path; only the masked (DFlash2/DSpine) chain is ported.
+        // The MTP chain's QSA/MTP interfaces differ here, so MTP keeps the ordinary draft path.
+        if (!drafter) { return false; }
+        if (verified.size() != 1 || verified.front() != &sequence ||
+            licensed.ne[0] != verified_widths.front() ||
+            !followable(sequence, std::uint32_t(verified_widths.front()))) {
+            return false;
+        }
+        publish_mentions();
+        RankBinding bind(device, model.head_rank());
+        RankState& rank          = ranks[model.head_rank()];
+        const std::int32_t width = verified_widths.front();
+        const auto steps         = static_cast<std::int32_t>(options.draft_tokens);
+        CUDA_CHECK(cudaEventRecord(follow_fork, rank.stream));
+        const FollowPlanes f(follow_words.p, options.draft_tokens);
+        const auto words = [](std::int32_t* data, std::int32_t n) {
+            return Tensor(data, DType::I32, {n});
+        };
+        ops::MtpFollowOutputs out;
+        out.cell_ids       = words(f.ids, width + 1);
+        out.cell_positions = words(f.positions, width + 1);
+        out.cell_rope      = words(f.rope, width + 1);
+        out.column         = words(f.column, 1);
+        out.cells          = words(f.cells, 1);
+        out.step_ids       = words(f.step_ids, 1);
+        out.step_positions = words(f.step_positions, steps);
+        out.step_rope      = words(f.step_rope, steps);
+        const std::uint32_t position = sequence.position;
+        const std::int32_t before    = std::int32_t(position);
+        const std::int32_t rope      = std::int32_t(position) + 1;
+        ops::mtp_prepare_follow(licensed, count, sequence.verify_tokens.front(),
+                                std::int32_t(position), before, rope, length, domain, out,
+                                rank.stream);
+        replay_chain(follow_graphs.at(std::size_t(width)), &sequence, true,
+                     [&] { follow_masked(sequence, width); });
+        CUDA_CHECK(cudaMemcpyAsync(follow_result->data(), f.column,
+                                   FollowPlanes::result_words(options.draft_tokens) * 4,
+                                   cudaMemcpyDeviceToHost, rank.stream));
+        CUDA_CHECK(cudaEventRecord(follow_done, rank.stream));
+        followed = {.sequence = &sequence,
+                    .position = position,
+                    .width    = width,
+                    .length   = length,
+                    .sampler  = std::nullopt};
+        return true;
+    }
+
+    // The masked drafter's chain: the context of the run's tokens into the sequence's ring lane
+    // (its columns past the run are inert), then the block from the run's last token, greedy.
+    void follow_masked(SequenceState& sequence, std::int32_t width) {
+        RankState& rank = ranks[model.head_rank()];
+        const FollowPlanes f(follow_words.p, options.draft_tokens);
+        const auto k       = static_cast<std::int32_t>(options.draft_tokens);
+        const auto rows    = static_cast<std::int32_t>(drafter->taps() * config.hidden_size);
+        std::int32_t* live = FollowPlanes::block_width(follow_words.p, options.draft_tokens);
+        const auto words   = [](std::int32_t* data, std::int32_t n, std::int32_t b = 1) {
+            return Tensor(data, DType::I32, {n, b});
+        };
+        const Tensor lane = words(live + FollowPlanes::kLanes * (1 + sequence.slot), 1);
+        drafter->materialize({.features  = Tensor(features.p, DType::BF16, {rows, width, 1}),
+                              .positions = words(f.rope, width),
+                              .counts    = words(f.column, 1),
+                              .lanes     = lane,
+                              .min_count = 1,
+                              .max_count = std::uint32_t(width)},
+                             *rank.workspace, rank.stream);
+        drafter->propose({.anchors       = words(f.step_ids, 1),
+                          .frontiers     = words(f.step_rope, 1),
+                          .valid_columns = words(live, 1),
+                          .lanes         = lane,
+                          .configs    = static_cast<const ops::SamplingConfig*>(dflash2_configs.p),
+                          .batch      = 1,
+                          .width      = k + 1,
+                          .ids        = words(io.ids, k + 1),
+                          .positions  = words(io.positions, k + 1),
+                          .drafts     = words(f.step_ids + FollowPlanes::kMasked, k),
+                          .candidates = Tensor(io.candidates, DType::I32, {16, k, 1}),
+                          .proposal_q = Tensor(io.q, DType::FP32, {16, k, 1}),
+                          .confidence = Tensor(f.logprobs, DType::FP32, {k, 1})},
+                         *rank.workspace, rank.stream);
+    }
+
+    // The drafts a follow() chained to the sequence's last round, where they start from the round's
+    // last token: draft()'s result for `k` steps after `anchor`, else nothing.
+    std::optional<std::uint32_t> take_follow(const SequenceState& sequence, std::int32_t anchor,
+                                             std::span<std::int32_t> out,
+                                             std::span<std::uint32_t> extents, std::size_t k,
+                                             const ops::SamplingConfig* sampler,
+                                             std::int32_t length) {
+        const Follow from = std::exchange(followed, {});
+        if (from.sequence != &sequence || !from.committed) { return std::nullopt; }
+        CUDA_CHECK(ninfer::wait_for_event(follow_done));
+        const auto* words      = static_cast<const std::int32_t*>(follow_result->data());
+        const std::int32_t run = words[0];
+        // The result's planes start at `column`.
+        const FollowPlanes device_planes(follow_words.p, options.draft_tokens);
+        const std::int32_t* ids      = words + (device_planes.step_ids - device_planes.column);
+        const std::int32_t* proposed = ids + (drafter ? FollowPlanes::kMasked : 1);
+        const auto* logprobs =
+            reinterpret_cast<const float*>(words) +
+            (reinterpret_cast<std::int32_t*>(device_planes.logprobs) - device_planes.column);
+        const bool same_sampler =
+            from.sampler.has_value() == (sampler != nullptr) &&
+            (!sampler || (same_draws(*from.sampler, *sampler) && length == from.length + run));
+        if (sequence.position != from.position + std::uint32_t(run) || ids[0] != anchor ||
+            !same_sampler) {
+            return std::nullopt;
+        }
+        std::size_t ran = k;
+        // A masked drafter's confidences are probabilities.
+        if ((drafter ? options.draft_min_p > 0 : mtp_logprobs.p != nullptr) && !extents.empty()) {
+            const float floor = drafter ? options.draft_min_p : std::log(options.draft_min_p);
+            for (std::size_t i = 0; i < ran; ++i) {
+                if (!std::isfinite(logprobs[i])) {
+                    throw std::runtime_error("qwen4_exp: non-finite draft confidence");
+                }
+                if (logprobs[i] <= floor) { ran = i + 1; }
+            }
+        }
+        for (std::size_t i = 0; i < k; ++i) { out[i] = i < ran ? proposed[i] : -1; }
+        if (!extents.empty()) { extents[0] = static_cast<std::uint32_t>(ran); }
+        return static_cast<std::uint32_t>(ran);
+    }
+
+    // The sampler a draft draws with: a request's without penalties, counts and masks.
+    [[nodiscard]] static ops::SamplingConfig draft_sampler(ops::SamplingConfig c) {
+        c.presence_penalty  = 0.0F;
+        c.frequency_penalty = 0.0F;
+        c.token_counts      = nullptr;
+        c.token_mask        = nullptr;
+        c.token_mask_stride = 0;
+        c.non_finite_token  = 0;
+        return c;
+    }
+
+    [[nodiscard]] static bool same_draws(const ops::SamplingConfig& a,
+                                         const ops::SamplingConfig& b) {
+        return a.temperature == b.temperature && a.top_k == b.top_k && a.top_p == b.top_p &&
+               a.min_p == b.min_p && a.seed == b.seed && a.draw == b.draw;
+    }
+
     // mtp_head through the proposal head: its logits of the shortlisted tokens, whose argmax (and
     // second best) is mapped to public token ids. A sampled row draws over the public tokens from
     // the shortlist's logits (every other token's -inf), each token's draw keyed by its own id as
@@ -8454,7 +8808,7 @@ struct Executor::Impl {
         const std::int32_t n = mixed.ne[1], rows = mtp->proposal_rows;
         const std::int32_t* ids = mtp->proposal_ids;
         Tensor subset(rank.logits, DType::BF16, {rows, n});
-        project(*mtp->proposal, mixed, subset, ws, s);
+        draft_logits(*mtp->proposal, mixed, subset, ws, s);
         auto scope = ws.scope();
         if (second) {
             Tensor alternative(second, DType::I32, {n});
@@ -8669,7 +9023,10 @@ struct Executor::Impl {
             drafting.push_back(sequence);
         }
         if (drafter) {
-            draft_dflash2(drafting, anchors, out, extents, k);
+            if (b != 1 ||
+                !take_follow(*drafting.front(), anchors.front(), out, extents, k, nullptr, 0)) {
+                draft_dflash2(drafting, anchors, out, extents, k);
+            }
             return static_cast<std::uint32_t>(k);
         }
         RankBinding bind(device, model.head_rank());
@@ -8681,6 +9038,13 @@ struct Executor::Impl {
                                          [](const ops::SamplingConfig& c) {
                                              return c.temperature > 0.0F;
                                          });
+        if (b == 1) {
+            if (const auto ran = take_follow(*drafting.front(), anchors.front(), out, extents, k,
+                                             sampled ? &configs.front() : nullptr,
+                                             sampled ? verify_lengths.front() : 0)) {
+                return *ran;
+            }
+        }
         if (sampled) {
             auto* host_configs = static_cast<ops::SamplingConfig*>(mtp_draft_staging->data());
             auto* host_keys    = reinterpret_cast<std::int32_t*>(
@@ -8962,6 +9326,10 @@ struct Executor::Impl {
             verification_prefetch_pending = false;
             draft_prefetch->check();
         }
+        // A verification's next drafts ran in the chain that followed it (follow()); commit()
+        // only has to mark the chain as taken, so the next draft() returns it.
+        const bool chained = followed.sequence != nullptr && !followed.committed;
+        followed.committed = chained;
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
         const std::uint64_t index_rows =
             std::uint64_t(config.indexer_n_heads + 1) * config.indexer_head_dim;
@@ -9491,6 +9859,17 @@ std::uint32_t Executor::draft(std::span<const std::uint32_t> sequences,
                               std::span<const ops::SamplingConfig> configs,
                               std::span<const std::int32_t> lengths) {
     return impl_->draft(sequences, anchors, out, extents, steps, configs, lengths);
+}
+
+bool Executor::follow(std::uint32_t sequence, const Tensor& licensed, const Tensor& count,
+                      std::int32_t length, const ops::SamplingConfig* sampler) {
+    return impl_->follow(sequence, licensed, count, length, sampler);
+}
+
+void Executor::mention(std::span<const std::int32_t> tokens) {
+    if (!impl_->mentions) { return; }
+    impl_->mentions->mention(tokens);
+    impl_->publish_mentions();
 }
 
 void Executor::verify(std::span<const std::uint32_t> sequences,

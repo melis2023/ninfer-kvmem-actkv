@@ -721,6 +721,10 @@ struct Executor::Impl {
             delivery = std::make_unique<ExpertDelivery>(device.rank(0), model.expert_files(),
                                                         std::move(del_layers), dopts);
         }
+        // Last, when the host experts have their memory. Disk experts keep the page cache.
+        if (engram_reader && model.expert_residency() != ExpertResidency::Disk) {
+            (void)engram_reader->warm(qwen4_exp::NgramTableReader::kWarmReserve);
+        }
     }
 
     // Generic linear product: out[T][m.rows] (FP32) = x[T][m.k] (BF16) @ W.T

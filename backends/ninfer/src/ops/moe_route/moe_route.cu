@@ -1,12 +1,13 @@
-// ninfer::ops - the MoE router of Qwen3.8-Flash-Next and Qwen4-35B-A3B (contract in include/ninfer/ops/moe_route.h).
-// Two steps: the E + 1 logits (the experts and the shared gate) as a GEMV with one warp per row
-// and the router streamed in 16-byte vectors by every CTA of the device (or, for a BF16 input of
-// more than eight tokens, as cuBLAS tensor-core GEMMs with FP32 accumulation), then one warp per
-// token whose lanes sort their logits once and take top-k rounds of the lanes' best heads,
-// preferring the lower index on ties (softmax is monotonic). Given a completion counter, a call of up to eight tokens runs the
-// second step in the GEMV's last CTA instead of a launch of its own, with the same code. On
-// Blackwell code a call of up to four tokens stages its inputs in shared memory. A low-rank logit
-// update joins each expert logit as the GEMV stores it, or in a launch of its own after the GEMMs.
+// ninfer::ops - the MoE router of Qwen3.8-Flash-Next and Qwen4-35B-A3B (contract in
+// include/ninfer/ops/moe_route.h). Two steps: the E + 1 logits (the experts and the shared gate) as
+// a GEMV with one warp per row and the router streamed in 16-byte vectors by every CTA of the
+// device (or, for a BF16 input of more than eight tokens, as cuBLAS tensor-core GEMMs with FP32
+// accumulation), then one warp per token whose lanes sort their logits once and take top-k rounds
+// of the lanes' best heads, preferring the lower index on ties (softmax is monotonic). Given a
+// completion counter, a call of up to eight tokens runs the second step in the GEMV's last CTA
+// instead of a launch of its own, with the same code. On Blackwell such a call stages its inputs in
+// shared memory. A low-rank logit update joins each expert logit as the GEMV stores it, or in a
+// launch of its own after the GEMMs.
 #include "ninfer/ops/moe_route.h"
 
 #include "core/device_launch.h"
@@ -46,12 +47,14 @@ struct Geometry {
 };
 using FlashNext = Geometry<2560, 10>;
 using MoeA3B    = Geometry<2048, 8>;
-// A call of at most this many tokens reads its inputs into shared memory once per CTA, before the
-// products: every row's warp then reads them there instead of from L2 in its product loop, where
-// each of the lane's ten steps waited on its own input loads. More tokens read them from L2: on an
-// RTX 5090 staging took 1.2 us off the GEMV's 5.5 at one token and added 0.5 us at eight. Ampere
-// code reads them from L2 at every width: on an RTX 3090 staging added 0.45-1.1 us at one to four.
-constexpr int kStagedTokens = 4;
+// On Blackwell a call of up to eight tokens reads its inputs into shared memory once per CTA,
+// before the products, where they fit: every row's warp then reads them there instead of from L2 in
+// its product loop, where each of the lane's steps waited on its own input loads. On an RTX 5090
+// staging took 1.2 us off the GEMV's 5.5 at one token. From five tokens on the CTA holds eight rows
+// and selects eight tokens at once: Qwen4-35B-A3B's rounds of eight tokens ran 1.3% faster than
+// with four rows and inputs from L2 (0.3% of that without the staging). Ampere code reads the
+// inputs from L2 at every width: on an RTX 3090 staging added 0.45-1.1 us at one to four.
+constexpr int kStagedBytes = 40960;
 // The selection: one warp per token, eight logits per lane up to 256 experts, else sixteen.
 constexpr int kSelectWarps = 4;
 
@@ -309,15 +312,14 @@ __global__ void __launch_bounds__(kSelectWarps * 32)
 // input load is unconditional (a column past the chunk's last token reads that token again), so
 // the loads go out together instead of each step waiting on its own, and only the kept columns'
 // sums are reduced and stored. A column's sum is the same at every Columns.
-template <class G, typename Input, bool Select, bool Staged, int Columns>
-__global__ void __launch_bounds__(kRowWarps * 32)
+template <class G, typename Input, bool Select, bool Staged, int Columns, int Warps>
+__global__ void __launch_bounds__(Warps * 32)
     moe_route_logits_kernel(const Input* __restrict__ m, const __nv_bfloat16* __restrict__ router,
                             const __nv_bfloat16* __restrict__ shared_gate, int experts, int tokens,
                             float* __restrict__ logits, unsigned int* __restrict__ done,
                             int* __restrict__ ids, float* __restrict__ weights,
-                            float* __restrict__ shared, ExpertRouteBias held,
-                            LogitUpdate update) {
-    const int row    = blockIdx.x * kRowWarps + (threadIdx.x >> 5);
+                            float* __restrict__ shared, ExpertRouteBias held, LogitUpdate update) {
+    const int row    = blockIdx.x * Warps + (threadIdx.x >> 5);
     const int lane   = threadIdx.x & 31;
     const int t0     = blockIdx.y * kColumnChunk;
     const int count  = min(kColumnChunk, tokens - t0);
@@ -325,7 +327,7 @@ __global__ void __launch_bounds__(kRowWarps * 32)
     if (!Select && !Staged && !owned) { return; }
     // The staged inputs: count rows of G::kHidden values, 16-byte vectors.
     constexpr int kRowVectors = G::kHidden * static_cast<int>(sizeof(Input)) / 16;
-    __shared__ uint4 staged[Staged ? kStagedTokens * kRowVectors : 1];
+    __shared__ uint4 staged[Staged ? Columns * kRowVectors : 1];
     // Every weight load of the lane is in flight before the first product (and the staging).
     uint4 wv[G::kVectorsPerLane];
     if (owned) {
@@ -342,9 +344,7 @@ __global__ void __launch_bounds__(kRowWarps * 32)
     if constexpr (Staged) {
         const auto* x =
             reinterpret_cast<const uint4*>(m + static_cast<std::int64_t>(t0) * G::kHidden);
-        for (int v = threadIdx.x; v < count * kRowVectors; v += kRowWarps * 32) {
-            staged[v] = x[v];
-        }
+        for (int v = threadIdx.x; v < count * kRowVectors; v += Warps * 32) { staged[v] = x[v]; }
         __syncthreads();
     }
     if (owned) {
@@ -395,7 +395,7 @@ __global__ void __launch_bounds__(kRowWarps * 32)
         }
         __syncthreads();
         if (!last) { return; }
-        for (int t = threadIdx.x >> 5; t < count; t += kRowWarps) {
+        for (int t = threadIdx.x >> 5; t < count; t += Warps) {
             select_any<G>(logits + static_cast<std::int64_t>(t) * (experts + 1), experts, t,
                           lane, ids, weights, shared, held);
         }
@@ -522,22 +522,28 @@ void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
         auto* ids_p     = static_cast<int*>(ids.data);
         auto* weights_p = static_cast<float*>(weights.data);
         auto* shared_p  = static_cast<float*>(shared.data);
-        const dim3 grid(static_cast<unsigned>((experts + 1 + kRowWarps - 1) / kRowWarps),
-                        static_cast<unsigned>((tokens + kColumnChunk - 1) / kColumnChunk));
         // One column chunk with a counter: the GEMV's last CTA selects.
         const bool fused = done != nullptr && tokens <= kColumnChunk;
-        const bool staged =
-            tokens <= kStagedTokens && current_device_tier() == DeviceTier::Blackwell;
+        const bool stages =
+            tokens <= kColumnChunk && current_device_tier() == DeviceTier::Blackwell;
         const auto gemv = [&]<typename Input, bool Select>(const Input* x) {
             // The fewest columns that hold a chunk: a narrow call's loads are its own.
-            const auto with = [&]<int Columns>() {
-                auto* const kernel = staged
-                                         ? moe_route_logits_kernel<G, Input, Select, true, Columns>
-                                         : moe_route_logits_kernel<G, Input, Select, false, Columns>;
-                ninfer::pdl::launch_arch_if(early || tokens > 1, grid, dim3(kRowWarps * 32), 0,
-                                            stream, kernel, x, r, g, experts, tokens, logits_p,
-                                            done, ids_p, weights_p, shared_p, held, lowrank);
+            const auto with = [&]<int Columns, int Warps = kRowWarps>() {
+                constexpr bool kStages =
+                    Columns * kHidden * static_cast<int>(sizeof(Input)) <= kStagedBytes;
+                auto* const kernel =
+                    stages && kStages
+                        ? moe_route_logits_kernel<G, Input, Select, kStages, Columns, Warps>
+                        : moe_route_logits_kernel<G, Input, Select, false, Columns, Warps>;
+                const dim3 grid(static_cast<unsigned>((experts + 1 + Warps - 1) / Warps),
+                                static_cast<unsigned>((tokens + kColumnChunk - 1) / kColumnChunk));
+                ninfer::pdl::launch_arch_if(early || tokens > 1, grid, dim3(Warps * 32), 0, stream,
+                                            kernel, x, r, g, experts, tokens, logits_p, done, ids_p,
+                                            weights_p, shared_p, held, lowrank);
             };
+            if (tokens > 4 && stages) {
+                return with.template operator()<kColumnChunk, 2 * kRowWarps>();
+            }
             if (tokens == 1) { return with.template operator()<1>(); }
             if (tokens == 2) { return with.template operator()<2>(); }
             if (tokens <= 4) { return with.template operator()<4>(); }

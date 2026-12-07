@@ -121,24 +121,51 @@ __device__ __forceinline__ RawGatePair load_record_gate(const uint2* gate, std::
     return {bits, __uint_as_float(bits.x), __uint_as_float(bits.y)};
 }
 
-__device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][kQkPerLane],
-                                                     const float (&key)[kQkPerLane], float v_local,
-                                                     float g, float beta) {
-    const float alpha = expf(g);
-
+// The state tile's products with one key or query: the four rows' sums over the warp, row r's in
+// lanes 8r to 8r + 7. The additions are warp_sum's tree for each row (offsets 16, 8, 4, 2, 1); a
+// lane hands over the rows it does not keep, so the four sums take six shuffles instead of twenty.
+__device__ __forceinline__ float state_row_sums(const float (&state)[kDvPerWarp][kQkPerLane],
+                                                const float (&with)[kQkPerLane], int lane) {
+    static_assert(kDvPerWarp == 4 && kWarpSize == 32);
+    float partial[kDvPerWarp];
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
-        float partial = 0.0f;
+        partial[r] = 0.0f;
 #pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) { partial += state[r][c] * key[c]; }
-        partial = warp_sum<kWarpSize>(partial);
+        for (int c = 0; c < kQkPerLane; ++c) { partial[r] += state[r][c] * with[c]; }
+    }
+    const bool high = (lane & 16) != 0;
+    const float p0  = (high ? partial[2] : partial[0]) +
+                      __shfl_xor_sync(kFullWarpMask, high ? partial[0] : partial[2], 16);
+    const float p1  = (high ? partial[3] : partial[1]) +
+                      __shfl_xor_sync(kFullWarpMask, high ? partial[1] : partial[3], 16);
+    const bool odd  = (lane & 8) != 0;
+    const float sum = (odd ? p1 : p0) + __shfl_xor_sync(kFullWarpMask, odd ? p0 : p1, 8);
+    return warp_sum<8>(sum);
+}
 
-        const float v_r   = __shfl_sync(0xffffffff, v_local, r, kWarpSize);
-        const float delta = beta * (v_r - alpha * partial);
-
+// v_local: the value of state row `lane`, for the first kDvPerWarp lanes.
+__device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][kQkPerLane],
+                                                     const float (&key)[kQkPerLane], float v_local,
+                                                     float alpha, float beta, int lane) {
+    const float partial = state_row_sums(state, key, lane);
+    const float v_r     = __shfl_sync(kFullWarpMask, v_local, lane >> 3, kWarpSize);
+    const float owned   = beta * (v_r - alpha * partial);
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        const float delta = __shfl_sync(kFullWarpMask, owned, r * 8, kWarpSize);
 #pragma unroll
         for (int c = 0; c < kQkPerLane; ++c) { state[r][c] = alpha * state[r][c] + delta * key[c]; }
     }
+}
+
+// The readout of one normalized query: each row's value from the first lane that holds its sum.
+__device__ __forceinline__ void publish_readout(const float (&state)[kDvPerWarp][kQkPerLane],
+                                                const float (&query)[kQkPerLane],
+                                                __nv_bfloat16* output, std::uint32_t dv_base,
+                                                int lane, float scale) {
+    const float value = state_row_sums(state, query, lane);
+    if ((lane & 7) == 0) { output[dv_base + (lane >> 3)] = __float2bfloat16(value * scale); }
 }
 
 template <bool Normalize>
@@ -148,17 +175,7 @@ __device__ __forceinline__ void readout_and_store(float (&state)[kDvPerWarp][kQk
                                                   int lane, float scale) {
     RawQkLane q = load_raw_qk_lane(query, dqk_base);
     normalize_qk_lane<Normalize>(q.value, lane);
-
-    float attn_val = 0.0f;
-#pragma unroll
-    for (int r = 0; r < kDvPerWarp; ++r) {
-        float partial = 0.0f;
-#pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) { partial += state[r][c] * q.value[c]; }
-        partial = warp_sum<kWarpSize>(partial);
-        if (lane == r) { attn_val = partial; }
-    }
-    if (lane < kDvPerWarp) { output[dv_base + lane] = __float2bfloat16(attn_val * scale); }
+    publish_readout(state, q.value, output, dv_base, lane, scale);
 }
 
 struct RecurrentCoordinates {
@@ -206,30 +223,6 @@ struct OutputEffects {
         readout_and_store<NormalizeInputs>(state, access.query_ptr(coord, token),
                                            access.output_ptr(coord, token), coord.dqk_base,
                                            coord.dv_base, coord.lane, access.scale);
-    }
-};
-
-struct RecordEffects {
-    template <class Access>
-    __device__ __forceinline__ static void observe_key(const Access& access,
-                                                       const RecurrentCoordinates& coord,
-                                                       std::int32_t token, const RawQkLane& key) {
-        access.store_key(coord, token, key);
-    }
-
-    template <class Access>
-    __device__ __forceinline__ static void
-    observe_value_gate(const Access& access, const RecurrentCoordinates& coord, std::int32_t token,
-                       const RawValueLane& value, const RawGatePair& gate) {
-        access.store_value(coord, token, value);
-        access.store_gate(coord, token, gate);
-    }
-
-    template <bool NormalizeInputs, class Access>
-    __device__ __forceinline__ static void
-    publish_output(float (&state)[kDvPerWarp][kQkPerLane], const Access& access,
-                   const RecurrentCoordinates& coord, std::int32_t token) {
-        OutputEffects::publish_output<NormalizeInputs>(state, access, coord, token);
     }
 };
 
@@ -440,29 +433,45 @@ struct RecordAccess {
         return out + (column(coord, token) * heads.H_v + coord.value_head) * kStateDim;
     }
 
-    __device__ __forceinline__ void store_key(const RecurrentCoordinates& coord, std::int32_t token,
-                                              const RawQkLane& raw) const {
-        if (coord.state_tile == 0 && coord.warp == 0 &&
-            static_cast<int>(coord.value_head) % heads.group_size() == 0) {
-            __nv_bfloat16* destination =
-                key_record + (column(coord, token) * heads.H_qk + coord.qk_head) * kStateDim;
-            store_vec(destination + coord.dqk_base, raw.bits);
+    // The records of `count` staged tokens from `base` on, shared by the CTA's threads. One CTA
+    // writes a key head's rows and a value head's gates; each writes its own value rows.
+    __device__ __forceinline__ void store_keys(const RecurrentCoordinates& coord, std::int32_t base,
+                                               std::int32_t count, int tid, int threads,
+                                               const __nv_bfloat16 (&keys)[][kStateDim]) const {
+        if (coord.state_tile != 0 || static_cast<int>(coord.value_head) % heads.group_size() != 0) {
+            return;
+        }
+        constexpr int kChunks = kStateDim / 8;
+        for (int i = tid; i < count * kChunks; i += threads) {
+            const int token = i / kChunks;
+            const int chunk = (i - token * kChunks) * 8;
+            store_vec(key_record +
+                          (column(coord, base + token) * heads.H_qk + coord.qk_head) * kStateDim +
+                          chunk,
+                      load_vec<uint4>(&keys[token][chunk]));
         }
     }
 
-    __device__ __forceinline__ void store_value(const RecurrentCoordinates& coord,
-                                                std::int32_t token, const RawValueLane& raw) const {
-        if (coord.lane < kDvPerWarp) {
-            __nv_bfloat16* destination =
-                value_record + (column(coord, token) * heads.H_v + coord.value_head) * kStateDim;
-            destination[coord.dv_base + coord.lane] = raw.bits;
+    __device__ __forceinline__ void store_values(const RecurrentCoordinates& coord,
+                                                 std::int32_t base, std::int32_t count, int tid,
+                                                 int threads,
+                                                 const __nv_bfloat16 (&values)[][kBlockDv]) const {
+        constexpr int kChunks = kBlockDv / 8;
+        for (int i = tid; i < count * kChunks; i += threads) {
+            const int token = i / kChunks;
+            const int chunk = (i - token * kChunks) * 8;
+            store_vec(value_record +
+                          (column(coord, base + token) * heads.H_v + coord.value_head) * kStateDim +
+                          coord.state_tile * kBlockDv + chunk,
+                      load_vec<uint4>(&values[token][chunk]));
         }
     }
 
-    __device__ __forceinline__ void store_gate(const RecurrentCoordinates& coord,
-                                               std::int32_t token, const RawGatePair& raw) const {
-        if (coord.state_tile == 0 && coord.warp == 0 && coord.lane == 0) {
-            gate_record[column(coord, token) * heads.H_v + coord.value_head] = raw.bits;
+    __device__ __forceinline__ void store_gates(const RecurrentCoordinates& coord,
+                                                std::int32_t base, std::int32_t count, int tid,
+                                                const uint2* gates) const {
+        if (coord.state_tile == 0 && tid < count) {
+            gate_record[column(coord, base + tid) * heads.H_v + coord.value_head] = gates[tid];
         }
     }
 };
@@ -528,13 +537,17 @@ struct FoldAccess {
         }
     }
 
-    __device__ __forceinline__ RecurrentCoordinates coordinates() const {
-        const std::int32_t batch       = static_cast<std::int32_t>(blockIdx.y);
-        const std::int32_t layer_tile  = static_cast<std::int32_t>(blockIdx.z);
+    // Item `item` of a fold's tiles: value heads, then rows, then layers of eight state tiles.
+    __device__ __forceinline__ RecurrentCoordinates coordinates(std::int32_t item,
+                                                                std::int32_t active_rows) const {
+        const std::int32_t heads       = value_heads();
+        const std::int32_t rest        = item / heads;
+        const std::int32_t batch       = rest % active_rows;
+        const std::int32_t layer_tile  = rest / active_rows;
         const int lane                 = threadIdx.x;
         const int warp                 = threadIdx.y;
         const std::int32_t state_tile  = layer_tile & 7;
-        const std::uint32_t value_head = static_cast<std::uint32_t>(blockIdx.x);
+        const std::uint32_t value_head = static_cast<std::uint32_t>(item % heads);
         const auto group            = static_cast<std::uint32_t>(value_heads() / qk_heads());
         const std::uint32_t qk_head = value_head / group;
         const std::uint32_t dv_base =
@@ -687,7 +700,7 @@ run_recurrent_sequence(float (&state)[kDvPerWarp][kQkPerLane], const Access& acc
             load_value_lane(access.value_ptr(coord, token), coord.lane, coord.dv_base);
         Effects::observe_value_gate(access, coord, token, value, gate);
 
-        apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta);
+        apply_gdn_transition(state, key.value, value.value, expf(gate.g), gate.beta, coord.lane);
 
         if (token + 1 < valid) {
             key = load_raw_qk_lane(access.key_ptr(coord, token + 1), coord.dqk_base);
@@ -739,30 +752,29 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     store_state_tile(state, access.state_write_base(coord), coord);
 }
 
-// A record window's keys, queries, this CTA's value rows and gates, staged before the recurrence.
-// run_recurrent_sequence loads each token's inputs behind the previous token's record and output
-// stores, which the compiler may not reorder across, so every token paid a full load latency.
+// A record window's keys, queries, this CTA's value rows and gates, staged before the recurrence,
+// with each token's normalization factors and decay, which the CTA's warps form once for all.
 inline constexpr int kRecordMaxTokens = 16;
 
 struct RecordStage {
     __align__(16) __nv_bfloat16 key[kRecordMaxTokens][kStateDim];
     __align__(16) __nv_bfloat16 query[kRecordMaxTokens][kStateDim];
     __align__(16) __nv_bfloat16 value[kRecordMaxTokens][kBlockDv];
-    float g[kRecordMaxTokens];
-    float beta[kRecordMaxTokens];
+    uint2 gate[kRecordMaxTokens];
+    float key_factor[kRecordMaxTokens];
+    float query_factor[kRecordMaxTokens];
+    float alpha[kRecordMaxTokens];
 };
 
-__device__ __forceinline__ RawQkLane staged_qk_lane(const __nv_bfloat16 (&row)[kStateDim],
-                                                    std::uint32_t dqk_base) {
-    RawQkLane out;
-    out.bits        = *reinterpret_cast<const Bf16x4Pack*>(&row[dqk_base]);
-    const float2 lo = bf16x2_to_float2(out.bits.pair[0]);
-    const float2 hi = bf16x2_to_float2(out.bits.pair[1]);
-    out.value[0]    = lo.x;
-    out.value[1]    = lo.y;
-    out.value[2]    = hi.x;
-    out.value[3]    = hi.y;
-    return out;
+// normalize_qk_lane's factor of a staged key or query, in lane 0.
+__device__ __forceinline__ float staged_qk_factor(const __nv_bfloat16 (&row)[kStateDim],
+                                                  const RecurrentCoordinates& coord) {
+    const RawQkLane raw = load_raw_qk_lane(row, coord.dqk_base);
+    float sum           = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kQkPerLane; ++i) { sum += raw.value[i] * raw.value[i]; }
+    sum = warp_reduce_sum(sum);
+    return coord.lane == 0 ? rsqrtf(sum + kQkL2NormEps) : 0.0f;
 }
 
 template <bool Masked, class StateT>
@@ -776,6 +788,10 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     // round's ingress. The tile therefore loads before waiting on the projection that feeds q/k/v.
     load_state_tile(state, access.state_read_base(coord), coord);
     pdl::enter_streaming();
+    pdl::arch_release_wait();
+    access.q                   = pdl::arch_coherent(access.q);
+    access.k                   = pdl::arch_coherent(access.k);
+    access.v                   = pdl::arch_coherent(access.v);
     const std::int32_t valid   = access.active_columns(coord);
     const int tid              = coord.warp * kWarpSize + coord.lane;
     constexpr int kThreads     = kWarpSize * kNumWarps;
@@ -798,70 +814,71 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
             cp_async<16>(&stage.value[token][chunk], access.value_ptr(coord, base + token) +
                                                          coord.state_tile * kBlockDv + chunk);
         }
-        if (tid < count) {
-            const RawGatePair gate = access.load_gate(coord, base + tid);
-            stage.g[tid]           = gate.g;
-            stage.beta[tid]        = gate.beta;
-        }
+        if (tid < count) { stage.gate[tid] = access.load_gate(coord, base + tid).bits; }
         cp_commit();
         cp_wait<0>();
         __syncthreads();
 
-        // run_recurrent_sequence<true, RecordEffects> over the staged inputs, operation for
+        for (int token = coord.warp; token < count; token += kNumWarps) {
+            const float key_factor   = staged_qk_factor(stage.key[token], coord);
+            const float query_factor = staged_qk_factor(stage.query[token], coord);
+            if (coord.lane == 0) {
+                stage.key_factor[token]   = key_factor;
+                stage.query_factor[token] = query_factor;
+                stage.alpha[token]        = expf(__uint_as_float(stage.gate[token].x));
+            }
+        }
+        access.store_keys(coord, base, count, tid, kThreads, stage.key);
+        access.store_values(coord, base, count, tid, kThreads, stage.value);
+        access.store_gates(coord, base, count, tid, stage.gate);
+        __syncthreads();
+
+        // run_recurrent_sequence<true, OutputEffects> over the staged inputs, operation for
         // operation.
-        RawQkLane key = staged_qk_lane(stage.key[0], coord.dqk_base);
-        RecordEffects::observe_key(access, coord, base, key);
-        normalize_qk_lane<true>(key.value, coord.lane);
+#pragma unroll 1
         for (std::int32_t token = 0; token < count; ++token) {
-            const float g    = stage.g[token];
-            const float beta = stage.beta[token];
-            const RawGatePair gate{make_uint2(__float_as_uint(g), __float_as_uint(beta)), g, beta};
-            RawValueLane value{__float2bfloat16(0.0f), 0.0f};
-            if (coord.lane < kDvPerWarp) {
-                value.bits  = stage.value[token][coord.warp * kDvPerWarp + coord.lane];
-                value.value = __bfloat162float(value.bits);
-            }
-            RecordEffects::observe_value_gate(access, coord, base + token, value, gate);
-
-            apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta);
-
-            if (token + 1 < count) {
-                key = staged_qk_lane(stage.key[token + 1], coord.dqk_base);
-                RecordEffects::observe_key(access, coord, base + token + 1, key);
-                normalize_qk_lane<true>(key.value, coord.lane);
-            }
-
-            RawQkLane query = staged_qk_lane(stage.query[token], coord.dqk_base);
-            normalize_qk_lane<true>(query.value, coord.lane);
-            float attn_val = 0.0f;
+            RawQkLane key          = load_raw_qk_lane(stage.key[token], coord.dqk_base);
+            const float key_factor = stage.key_factor[token];
 #pragma unroll
-            for (int r = 0; r < kDvPerWarp; ++r) {
-                float partial = 0.0f;
-#pragma unroll
-                for (int c = 0; c < kQkPerLane; ++c) { partial += state[r][c] * query.value[c]; }
-                partial = warp_sum<kWarpSize>(partial);
-                if (coord.lane == r) { attn_val = partial; }
-            }
+            for (int i = 0; i < kQkPerLane; ++i) { key.value[i] *= key_factor; }
+            float value = 0.0f;
             if (coord.lane < kDvPerWarp) {
-                access.output_ptr(coord, base + token)[coord.dv_base + coord.lane] =
-                    __float2bfloat16(attn_val * access.scale);
+                value = __bfloat162float(stage.value[token][coord.warp * kDvPerWarp + coord.lane]);
             }
+            apply_gdn_transition(state, key.value, value, stage.alpha[token],
+                                 __uint_as_float(stage.gate[token].y), coord.lane);
+
+            RawQkLane query          = load_raw_qk_lane(stage.query[token], coord.dqk_base);
+            const float query_factor = stage.query_factor[token];
+#pragma unroll
+            for (int i = 0; i < kQkPerLane; ++i) { query.value[i] *= query_factor; }
+            publish_readout(state, query.value, access.output_ptr(coord, base + token),
+                            coord.dv_base, coord.lane, access.scale);
         }
     }
     zero_output_suffix(access, coord, valid, access.width);
 }
 
+// Blocks of the fold a multiprocessor. Each takes every gridDim.x-th tile, so that a fold of tens
+// of megabytes holds these blocks until it ends instead of queueing thousands: the kernels of other
+// streams (the drafter's of a chained round) start beside it.
+constexpr int kFoldBlocks = 4;
+
 template <class Geometry, class StateT>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
-    recurrent_fold_kernel(const __grid_constant__ FoldAccess<Geometry, StateT> access) {
-    const RecurrentCoordinates coord = access.coordinates();
-    const std::int32_t valid         = access.active_columns(coord);
-    if (valid == 0) { return; }
-    __align__(16) float state[kDvPerWarp][kQkPerLane];
-    load_state_tile(state, access.state_read_base(coord), coord);
-    run_recurrent_sequence<true, FoldEffects>(state, access, coord, valid);
-    access.store_final_state(coord, state);
-    access.publish_final_conv_history(coord, valid);
+    recurrent_fold_kernel(const __grid_constant__ FoldAccess<Geometry, StateT> access,
+                          std::int32_t active_rows, std::int32_t items) {
+    for (std::int32_t item = blockIdx.x; item < items;
+         item += static_cast<std::int32_t>(gridDim.x)) {
+        const RecurrentCoordinates coord = access.coordinates(item, active_rows);
+        const std::int32_t valid         = access.active_columns(coord);
+        if (valid == 0) { continue; }
+        __align__(16) float state[kDvPerWarp][kQkPerLane];
+        load_state_tile(state, access.state_read_base(coord), coord);
+        run_recurrent_sequence<true, FoldEffects>(state, access, coord, valid);
+        access.store_final_state(coord, state);
+        access.publish_final_conv_history(coord, valid);
+    }
 }
 
 } // namespace ninfer::ops::detail::gated_delta_net

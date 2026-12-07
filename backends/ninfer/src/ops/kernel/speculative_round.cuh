@@ -897,6 +897,18 @@ __global__ void proposal_remap_token_ids_kernel(std::int32_t* proposal_tokens,
     if (idx >= 0 && idx < n) { proposal_tokens[i] = id_map[idx]; }
 }
 
+// Eight BF16 logits a thread; `head_wide` and `rows_wide` count them in a column of each input.
+__global__ void proposal_join_logits_kernel(const uint4* head, const uint4* rows, uint4* joined,
+                                            std::int32_t head_wide, std::int32_t rows_wide,
+                                            std::int32_t columns) {
+    const std::int64_t e = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int wide       = head_wide + rows_wide;
+    if (e >= static_cast<std::int64_t>(wide) * columns) { return; }
+    const int t = static_cast<int>(e / wide), i = static_cast<int>(e % wide);
+    joined[e] = i < head_wide ? head[static_cast<std::int64_t>(t) * head_wide + i]
+                              : rows[static_cast<std::int64_t>(t) * rows_wide + (i - head_wide)];
+}
+
 // sample()'s greedy rows are those whose temperature is not above zero; every other row takes its
 // draw.
 __global__ void proposal_select_sampled_kernel(std::int32_t* proposal_tokens,

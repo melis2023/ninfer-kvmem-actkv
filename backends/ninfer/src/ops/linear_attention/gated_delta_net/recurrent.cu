@@ -2,11 +2,13 @@
 
 #include "core/device_launch.h"
 #include "core/pdl.cuh"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/linear_attention/gated_delta_net/recurrent.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <type_traits>
@@ -134,8 +136,12 @@ void launch_recurrent_record_typed(const Tensor& q, const Tensor& k, const Tenso
         state_slot_stride,
         scale,
     };
+#if defined(NINFER_PDL_ACTIVE)
     CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream},
                                     recurrent_record_kernel<Masked, StateT>, access));
+#else
+    pdl::launch_arch(grid, block, 0, stream, recurrent_record_kernel<Masked, StateT>, access);
+#endif
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -180,11 +186,11 @@ void launch_replay_fold_typed(const GdnReplayRecords& records,
         records.spec.value_heads,
         records.spec.conv_channels,
     };
-    const dim3 grid(static_cast<unsigned>(records.spec.value_heads),
-                    static_cast<unsigned>(active_rows),
-                    static_cast<unsigned>(records.spec.layers * (kStateDim / kBlockDv)));
-    const dim3 block(kWarpSize, kNumWarps, 1);
-    recurrent_fold_kernel<Geometry, StateT><<<grid, block, 0, stream>>>(access);
+    const std::int32_t items =
+        records.spec.value_heads * active_rows * records.spec.layers * (kStateDim / kBlockDv);
+    const int blocks = std::min(items, kFoldBlocks * current_device_multiprocessors(80));
+    recurrent_fold_kernel<Geometry, StateT>
+        <<<blocks, dim3(kWarpSize, kNumWarps, 1), 0, stream>>>(access, active_rows, items);
     CUDA_CHECK(cudaGetLastError());
 }
 

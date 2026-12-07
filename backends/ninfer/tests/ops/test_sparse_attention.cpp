@@ -12,6 +12,8 @@
 #include "core/device_launch.h"
 #include "core/paged_kv_storage.h"
 #include "ninfer/ops/kv_cache_append.h"
+#include "ninfer/ops/rmsnorm_rope.h"
+#include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/sparse_attention.h"
 #include "ops/kv_bf16p_host.h"
 #include "ops/kv_cache_e8_root_host.h"
@@ -29,6 +31,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -395,10 +398,115 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
                               " group=" + std::to_string(group);
     int failures = verify_reduction(label, from_device_bf16(d_out.data(), q.size()), expected,
                                     {4.0e-3, 1.0e-4, 2.0 * 3.90625e-3});
+    if (tokens <= 8) {
+        // The merge with an output gate writes the bytes of sigmoid_mul after the call above.
+        std::vector<float> gate(q.size());
+        fill_uniform(gate, seed + 4, -6.0f, 6.0f);
+        const auto gb = encode(gate);
+        GuardedDeviceBuffer d_gate(gb.size() * 2), d_gated(q.size() * 2);
+        d_gate.copy_from_host(gb.data(), d_gate.bytes());
+        Tensor flat(d_out.data(), DType::BF16, {kDim * q_heads, tokens});
+        ops::sigmoid_mul(Tensor(d_gate.data(), DType::BF16, {kDim * q_heads, tokens}), flat,
+                         nullptr);
+        Tensor t_gated(d_gated.data(), DType::BF16, {kDim, q_heads, tokens});
+        ops::sparse_softmax_attention(t_q, t_first, t_selected, t_counts, cache, scale, workspace,
+                                      t_gated, nullptr, {.data = d_gate.data()});
+        cuda_synchronize();
+        failures += verify_exact((label + " gated").c_str(),
+                                 from_device<std::uint16_t>(d_gated.data(), q.size()),
+                                 from_device<std::uint16_t>(d_out.data(), q.size()));
+        failures += d_gate.verify_guards(label.c_str()) + d_gated.verify_guards(label.c_str());
+    }
     for (auto* memory : {d_k.get(), d_v.get(), d_ks.get(), d_vs.get(), &d_q, &d_out, &d_selected,
                          &d_counts, &d_table, &d_first}) {
         failures += memory->verify_guards(label.c_str());
     }
+    return failures;
+}
+
+// sparse_attention_enter writes the queries and the cache rows of rmsnorm_rope and kv_cache_append,
+// byte for byte, over a page boundary too, and nothing else of the cache.
+int enter(int first_position, int tokens, int kv_heads, int group, std::uint32_t seed) {
+    const int q_heads = group * kv_heads, pages = (first_position + tokens + kPage - 1) / kPage;
+    const std::string label = "sparse attention entry p=" + std::to_string(first_position) +
+                              " T=" + std::to_string(tokens) + " heads=" + std::to_string(q_heads) +
+                              "/" + std::to_string(kv_heads);
+    const std::size_t plane = std::size_t(kDim) * kPage * kv_heads * pages;
+    const auto random       = [&](std::size_t count, float low, float high) {
+        std::vector<float> values(count);
+        fill_uniform(values, seed++, low, high);
+        std::vector<std::uint16_t> bits(count);
+        for (std::size_t i = 0; i < count; ++i) bits[i] = f32_to_bf16(values[i]);
+        return bits;
+    };
+    const std::size_t q_count = std::size_t(kDim) * q_heads * tokens,
+                      k_count = std::size_t(kDim) * kv_heads * tokens;
+    DeviceBuffer d_q          = to_device(random(q_count, -3.0f, 3.0f)),
+                 d_k          = to_device(random(k_count, -3.0f, 3.0f)),
+                 d_v          = to_device(random(k_count, -2.0f, 2.0f)),
+                 d_qn         = to_device(random(kDim, 0.2f, 1.8f)),
+                 d_kn         = to_device(random(kDim, 0.2f, 1.8f));
+    std::vector<std::int32_t> table(pages), positions(tokens), rope(tokens);
+    std::iota(table.rbegin(), table.rend(), 0);
+    std::iota(positions.begin(), positions.end(), first_position);
+    std::iota(rope.begin(), rope.end(), first_position + 11);
+    DeviceBuffer d_table = to_device(table), d_positions = to_device(positions),
+                 d_rope = to_device(rope);
+
+    struct Side {
+        GuardedDeviceBuffer k, v, q;
+        PagedKVLayerView cache{};
+
+        Side(std::size_t plane, std::size_t queries) : k(plane * 2), v(plane * 2), q(queries * 2) {
+            k.fill(0x5a);
+            v.fill(0x5a);
+            q.fill(0x5a);
+        }
+    };
+
+    Side apart(plane, q_count), joined(plane, q_count);
+    for (Side* side : {&apart, &joined}) {
+        side->cache.k_pages = Tensor(side->k.data(), DType::BF16, {kDim, kPage, kv_heads, pages});
+        side->cache.v_pages = Tensor(side->v.data(), DType::BF16, {kDim, kPage, kv_heads, pages});
+        side->cache.block_table  = Tensor(d_table.p, DType::I32, {pages});
+        side->cache.head_dim     = kDim;
+        side->cache.num_kv_heads = kv_heads;
+        side->cache.storage      = KvCacheStorage::BFloat16;
+    }
+    if (!ops::sparse_attention_enters(joined.cache, q_heads, tokens)) {
+        std::cout << "SKIP " << label << ": not on this device\n";
+        return 0;
+    }
+    const Tensor t_rope(d_rope.p, DType::I32, {tokens}), t_at(d_positions.p, DType::I32, {tokens}),
+        q_norm(d_qn.p, DType::BF16, {kDim}), k_norm(d_kn.p, DType::BF16, {kDim});
+    Tensor q(d_q.p, DType::BF16, {kDim, q_heads, tokens}),
+        k(d_k.p, DType::BF16, {kDim, kv_heads, tokens}),
+        v(d_v.p, DType::BF16, {kDim, kv_heads, tokens});
+    Tensor q_joined(joined.q.data(), DType::BF16, {kDim, q_heads, tokens});
+    ops::sparse_attention_enter({.rope_positions = &t_rope,
+                                 .positions      = &t_at,
+                                 .q_norm         = &q_norm,
+                                 .k_norm         = &k_norm,
+                                 .q              = &q,
+                                 .k              = &k,
+                                 .v              = &v},
+                                joined.cache, q_joined, nullptr);
+    DeviceBuffer d_key(k_count * 2);
+    Tensor q_apart(apart.q.data(), DType::BF16, {kDim, q_heads, tokens}),
+        key(d_key.p, DType::BF16, {kDim, kv_heads, tokens});
+    ops::rmsnorm_rope(t_rope, q_norm, k_norm, q, k, q_apart, key, nullptr);
+    ops::kv_cache_append(key, v, t_at, apart.cache, nullptr);
+    cuda_synchronize();
+    int failures    = 0;
+    const auto same = [&](const char* what, GuardedDeviceBuffer& a, GuardedDeviceBuffer& b) {
+        failures += verify_exact((label + what).c_str(),
+                                 from_device<std::uint16_t>(a.data(), a.bytes() / 2),
+                                 from_device<std::uint16_t>(b.data(), b.bytes() / 2));
+        failures += a.verify_guards(label.c_str());
+    };
+    same(" queries", joined.q, apart.q);
+    same(" keys", joined.k, apart.k);
+    same(" values", joined.v, apart.v);
     return failures;
 }
 
@@ -448,6 +556,12 @@ int main() {
         failures += run(storage, 6001, 24, 9153u, 4, 4);
         failures += run(storage, 2047, 9, 9154u, 2, 4);
         failures += run(storage, 6001, 8, 9155u, 1, 4);
+    }
+    for (const auto& [kv_heads, group] : {std::pair{2, 8}, std::pair{2, 12}, std::pair{4, 6}}) {
+        for (const int tokens : {1, 2, 3, 5, 8}) {
+            failures += enter(61, tokens, kv_heads, group, 9300u);
+            failures += enter(0, tokens, kv_heads, group, 9400u);
+        }
     }
     // Tensor-parallel shares of dense Qwen4's KV heads: three, two and one of them, so the merge
     // runs at 18, 12 and 6 query heads (and 12, 8 and 4 for query_group = 4).

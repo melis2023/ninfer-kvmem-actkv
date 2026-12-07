@@ -1,6 +1,9 @@
 #include "ninfer/ops/argmax.h"
 #include "core/device_launch.h"
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <type_traits>
 #include "ops/op_tester.h"
 
 #include <cstddef>
@@ -231,6 +234,90 @@ int run_top2(std::int32_t physical_rows, std::int32_t valid_rows, std::int32_t t
     return failures;
 }
 
+// argmax_logprobs against argmax's row and the FP64 log-softmax at it, through an id map and
+// without one: equal maxima (a column of one value among them), -inf rows, whole tiles of them
+// included, and a NaN, which leaves a NaN.
+template <typename Logit>
+int run_logprobs(std::int32_t physical_rows, std::int32_t valid_rows, std::int32_t tokens,
+                 bool mapped) {
+    constexpr bool kFp32 = std::is_same_v<Logit, float>;
+    const auto bits      = make_logits(physical_rows, tokens, valid_rows);
+    std::vector<float> values(bits.size());
+    for (std::size_t i = 0; i < bits.size(); ++i) { values[i] = bf16_to_f32(bits[i]); }
+    for (std::int32_t t = 1; t < tokens; t += 2) {
+        for (std::int32_t row = 0; row < valid_rows; ++row) {
+            if (row % 4096 < 2048 || row % 3 == 0) {
+                values[static_cast<std::size_t>(t) * physical_rows + row] =
+                    -std::numeric_limits<float>::infinity();
+            }
+        }
+        values[static_cast<std::size_t>(t) * physical_rows + valid_rows - 1] = 3.0f;
+    }
+    const std::int32_t poisoned = tokens > 2 ? tokens - 1 : -1;
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(valid_rows)), rows(tokens),
+        expected(tokens);
+    for (std::int32_t row = 0; row < valid_rows; ++row) { ids[row] = 7 + 3 * (valid_rows - row); }
+    std::vector<double> logprobs(tokens);
+    for (std::int32_t t = 0; t < tokens; ++t) {
+        const float* column = values.data() + static_cast<std::size_t>(t) * physical_rows;
+        rows[t] = static_cast<std::int32_t>(std::max_element(column, column + valid_rows) - column);
+        expected[t] = mapped ? ids[rows[t]] : rows[t];
+        double sum  = 0.0;
+        for (std::int32_t row = 0; row < valid_rows; ++row) {
+            sum += std::exp(double(column[row]) - double(column[rows[t]]));
+        }
+        logprobs[t] = -std::log(sum);
+    }
+    if (poisoned >= 0) {
+        values[static_cast<std::size_t>(poisoned) * physical_rows + valid_rows / 2] =
+            std::numeric_limits<float>::quiet_NaN();
+    }
+    std::vector<Logit> logits(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if constexpr (kFp32) {
+            logits[i] = values[i];
+        } else {
+            logits[i] = f32_to_bf16(values[i]);
+        }
+    }
+    GuardedDeviceBuffer d_logits(logits.size() * sizeof(Logit)), d_ids(ids.size() * 4),
+        d_out(static_cast<std::size_t>(tokens) * 4),
+        d_logprobs(static_cast<std::size_t>(tokens) * 4);
+    d_logits.copy_from_host(logits.data(), d_logits.bytes());
+    d_ids.copy_from_host(ids.data(), d_ids.bytes());
+    d_out.fill(0xcd);
+    d_logprobs.fill(0xcd);
+    const Tensor x(d_logits.data(), kFp32 ? DType::FP32 : DType::BF16, {physical_rows, tokens});
+    Tensor out(d_out.data(), DType::I32, {tokens}), p(d_logprobs.data(), DType::FP32, {tokens});
+    WorkspaceArena workspace(ops::argmax_logprobs_workspace_bytes(valid_rows, tokens));
+    ops::argmax_logprobs(x, mapped ? static_cast<const std::int32_t*>(d_ids.data()) : nullptr,
+                         valid_rows, out, p, workspace, nullptr);
+    cuda_synchronize();
+    const std::string label = std::string("argmax_logprobs ") + (kFp32 ? "fp32" : "bf16") +
+                              " rows=" + std::to_string(valid_rows) +
+                              " T=" + std::to_string(tokens) + (mapped ? " mapped" : "");
+    auto tokens_out = from_device<std::int32_t>(d_out.data(), static_cast<std::size_t>(tokens));
+    const auto got  = from_device<float>(d_logprobs.data(), static_cast<std::size_t>(tokens));
+    int failures    = 0;
+    for (std::int32_t t = 0; t < tokens; ++t) {
+        if (t == poisoned) {
+            tokens_out[t] = expected[t];
+            if (!std::isnan(got[t])) {
+                std::cerr << label << ": a NaN logit left " << got[t] << '\n';
+                ++failures;
+            }
+        } else if (!(std::abs(got[t] - logprobs[t]) <= 1.0e-4 * std::max(1.0, -logprobs[t]))) {
+            std::cerr << label << " column " << t << ": " << got[t] << " for " << logprobs[t]
+                      << '\n';
+            ++failures;
+        }
+    }
+    failures += verify_exact(label.c_str(), tokens_out, expected);
+    failures += d_logits.verify_guards(label.c_str()) + d_ids.verify_guards(label.c_str()) +
+                d_out.verify_guards(label.c_str()) + d_logprobs.verify_guards(label.c_str());
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -259,6 +346,14 @@ int main() {
         for (const auto tokens : {1, 8, 17}) {
             failures += run_top2(rows, rows == 248320 ? 248077 : rows, tokens);
         }
+    }
+    for (const bool mapped : {false, true}) {
+        for (const auto tokens : {1, 2, 5, 8}) {
+            failures += run_logprobs<std::uint16_t>(33280, 33280, tokens, mapped);
+            failures += run_logprobs<std::uint16_t>(248320, 248077, tokens, mapped);
+            failures += run_logprobs<float>(248320, 248077, tokens, mapped);
+        }
+        failures += run_logprobs<std::uint16_t>(511, 509, 3, mapped);
     }
     std::cout << (failures ? "FAIL" : "OK") << " argmax\n";
     return failures ? 1 : 0;

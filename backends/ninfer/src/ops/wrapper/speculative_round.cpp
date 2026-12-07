@@ -338,6 +338,25 @@ void proposal_expand_logits(const Tensor& subset, const std::int32_t* id_map, st
     detail::proposal_expand_logits_launch(subset, id_map, count, expanded, stream);
 }
 
+void proposal_join_logits(const Tensor& head, const Tensor& rows, Tensor& joined,
+                          cudaStream_t stream) {
+    constexpr const char* op = "proposal_join_logits";
+    for (const Tensor* x : {&head, &rows, static_cast<const Tensor*>(&joined)}) {
+        require_dtype(*x, DType::BF16, op, "logits");
+        if (x->ne[0] <= 0 || x->ne[0] % 8 != 0 || x->ne[1] != joined.ne[1] || x->ne[1] <= 0 ||
+            x->ne[2] != 1 || x->ne[3] != 1 || !x->is_contiguous() || x->data == nullptr ||
+            reinterpret_cast<std::uintptr_t>(x->data) % 16 != 0) {
+            throw std::invalid_argument("proposal_join_logits: contiguous [R,T] matrices of whole "
+                                        "8-row groups at 16-byte boundaries");
+        }
+    }
+    if (joined.ne[0] != head.ne[0] + rows.ne[0] || joined.data == head.data ||
+        joined.data == rows.data) {
+        throw std::invalid_argument("proposal_join_logits: joined must be a distinct [R+S,T]");
+    }
+    detail::proposal_join_logits_launch(head, rows, joined, stream);
+}
+
 void proposal_select_sampled(Tensor& proposal_tokens, const Tensor& sampled,
                              const SamplingConfig* configs, cudaStream_t stream) {
     constexpr const char* op = "proposal_select_sampled";

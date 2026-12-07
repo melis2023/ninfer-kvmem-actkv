@@ -90,4 +90,30 @@ void argmax_top2(const Tensor& logits, Tensor& first, Tensor& second,
     detail::argmax_second_launch(logits, first, second, valid_rows, stream);
 }
 
+void argmax_logprobs(const Tensor& logits, const std::int32_t* ids, std::int32_t valid_rows,
+                     Tensor& out, Tensor& logprobs, WorkspaceArena& workspace,
+                     cudaStream_t stream) {
+    if (!validate(logits, out, valid_rows)) { return; }
+    if (logprobs.dtype != DType::FP32 || logprobs.ne[0] != out.ne[0] || logprobs.ne[1] != 1 ||
+        logprobs.ne[2] != 1 || logprobs.ne[3] != 1 || logprobs.data == nullptr ||
+        logprobs.data == out.data) {
+        throw std::invalid_argument("argmax_logprobs: logprobs must be FP32 [logits.ne[1]]");
+    }
+    if (logits.ne[1] > 65535) { throw std::invalid_argument("argmax_logprobs: too many columns"); }
+    auto scope      = workspace.scope();
+    Tensor partials = workspace.alloc(
+        DType::FP32, {detail::kArgmaxPartialWords,
+                      detail::argmax_logprobs_tiles(logits.dtype, valid_rows), logits.ne[1]});
+    detail::argmax_logprobs_launch(logits, ids, valid_rows, out, logprobs,
+                                   static_cast<float*>(partials.data), stream);
+}
+
+std::size_t argmax_logprobs_workspace_bytes(std::int32_t valid_rows, std::int32_t columns) {
+    if (valid_rows <= 0 || columns <= 0) { return 0; }
+    return (std::size_t(detail::argmax_logprobs_tiles(DType::FP32, valid_rows)) *
+                std::size_t(columns) * detail::kArgmaxPartialWords * sizeof(float) +
+            255) &
+           ~std::size_t{255};
+}
+
 } // namespace ninfer::ops

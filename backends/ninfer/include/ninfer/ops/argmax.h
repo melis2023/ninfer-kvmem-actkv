@@ -1,7 +1,9 @@
 #pragma once
 
+#include "core/arena.h"
 #include "core/tensor.h"
 
+#include <cstddef>
 #include <cstdint>
 
 #include <cuda_runtime.h> // cudaStream_t
@@ -25,5 +27,21 @@ void argmax(const Tensor& logits, Tensor& out, std::int32_t valid_rows, cudaStre
 // Requires 2 <= valid_rows <= physical_rows. Inputs and outputs must not overlap. No workspace.
 void argmax_top2(const Tensor& logits, Tensor& first, Tensor& second,
                  std::int32_t valid_rows, cudaStream_t stream);
+
+// A draft head's token and its confidence, one per column: with r the row argmax() selects,
+//
+//   out[t] = ids[r] (device I32 [valid_rows]), or r without a map,
+//   logprobs[t] = l[r,t] - log(sum_{v < valid_rows} exp(l[v,t])),
+//
+// the FP32 approximation target_logprobs() defines, for logits that are finite or -inf with a
+// finite maximum; a NaN among them leaves a NaN. `logits` is contiguous BF16 or FP32
+// [physical_rows,T], `out` I32 [T] and `logprobs` FP32 [T]; inputs and outputs do not overlap. Two
+// launches.
+void argmax_logprobs(const Tensor& logits, const std::int32_t* ids, std::int32_t valid_rows,
+                     Tensor& out, Tensor& logprobs, WorkspaceArena& workspace, cudaStream_t stream);
+
+// The workspace of an argmax_logprobs call of at most these rows and columns.
+[[nodiscard]] std::size_t argmax_logprobs_workspace_bytes(std::int32_t valid_rows,
+                                                          std::int32_t columns);
 
 } // namespace ninfer::ops

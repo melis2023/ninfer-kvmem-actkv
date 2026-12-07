@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/ngram_table.h"
 #include "core/file_read_error.h"
+#include "core/host_memory.h"
 
 #include <algorithm>
 #include <bit>
@@ -30,6 +31,9 @@
 #    include <sys/stat.h>
 #    include <sys/uio.h>
 #    include <unistd.h>
+#    ifdef __linux__
+#        include <sys/syscall.h>
+#    endif
 #endif
 
 namespace ninfer::models::qwen4_exp {
@@ -39,6 +43,8 @@ namespace {
 constexpr std::uint64_t kAlign = 4096;
 // A residency's load reads the table in pieces of about this size, several at once.
 constexpr std::uint64_t kLoadChunk = 4ULL << 20;
+// warm() looks at the host's free memory again after this many bytes.
+constexpr std::uint64_t kWarmCheck = 1ULL << 30;
 // A load piece holding fewer hot rows than one per this many bytes reads them one by one.
 constexpr std::uint64_t kSparseLoad = 8192;
 // Direct row reads up to this size use a buffer each thread keeps.
@@ -686,6 +692,67 @@ private:
     bool stop_ = false;
     std::thread thread_;
 };
+
+// Reads the table once through the page cache, in file order, on a thread of idle I/O priority.
+class NgramTableReader::Warmer {
+public:
+    Warmer(const NgramTableReader& owner, std::uint64_t reserve)
+        : owner_(owner), reserve_(reserve), thread_([this] { run(); }) {}
+
+    ~Warmer() {
+        stop_.store(true, std::memory_order_relaxed);
+        thread_.join();
+    }
+
+    // Whether `bytes` more of page cache leave the host `reserve` bytes of available memory.
+    static bool fits(std::uint64_t bytes, std::uint64_t reserve) {
+        const auto available = available_host_memory_bytes();
+        return available && *available >= reserve && *available - reserve >= bytes;
+    }
+
+private:
+    void run() {
+#ifdef __linux__
+        // IOPRIO_WHO_PROCESS, this thread, IOPRIO_CLASS_IDLE: every other read goes first.
+        (void)::syscall(SYS_ioprio_set, 1, 0, 3 << 13);
+#endif
+        // Advisory, as hints are: a failed read leaves the rows to find it themselves.
+        try {
+            std::vector<std::uint8_t> piece(kLoadChunk);
+            std::uint64_t left = owner_.layout_.rows * owner_.layout_.row_bytes;
+            std::uint64_t next = left;
+            for (std::uint64_t at = 0; left > 0; at += kLoadChunk) {
+                if (stop_.load(std::memory_order_relaxed)) { return; }
+                if (left <= next) {
+                    if (!fits(left, reserve_)) { return; }
+                    next = left > kWarmCheck ? left - kWarmCheck : 0;
+                }
+                const std::uint64_t bytes = std::min<std::uint64_t>(left, kLoadChunk);
+                owner_.read(at, piece.data(), static_cast<std::size_t>(bytes));
+                left -= bytes;
+            }
+        } catch (...) {}
+    }
+
+    const NgramTableReader& owner_;
+    std::uint64_t reserve_;
+    std::atomic<bool> stop_{false};
+    std::thread thread_;
+};
+
+bool NgramTableReader::warm(std::uint64_t reserve_bytes) {
+#ifdef __linux__
+    if (warmer_ || options_.residency == NgramResidency::Ram || options_.io != NgramIo::Buffered ||
+        !Warmer::fits(layout_.rows * layout_.row_bytes, reserve_bytes)) {
+        return false;
+    }
+    warmer_ = std::make_unique<Warmer>(*this, reserve_bytes);
+    return true;
+#else
+    (void)reserve_bytes;
+    return false;
+#endif
+}
 
 NgramTableReader::NgramTableReader(NgramTableLayout layout, const NgramReadOptions& options)
     : layout_(std::move(layout)), options_(options) {

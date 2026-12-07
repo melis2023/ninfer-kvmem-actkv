@@ -809,6 +809,10 @@ struct Executor::Impl {
         allocate_expert_peers();
         if (split_by_room) { size_expert_ranges(); }
         if (!model.expert_banks().empty()) { plan_delivery(); }
+        // Last, when the host experts have their memory. Disk experts keep the page cache.
+        if (engram && model.expert_residency() != ExpertResidency::Disk) {
+            (void)engram->warm(qwen4_exp::NgramTableReader::kWarmReserve);
+        }
     }
 
     // ---- A DSpine drafter ----------------------------------------------------------------------

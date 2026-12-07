@@ -52,75 +52,61 @@ __device__ void block_sum(float (&values)[Count], float* shared) {
     __syncthreads();
 }
 
-// One block per token: the gate per stream (`gate`, [tokens][streams]) and the normalised
-// convolution input N ([tokens][streams * hidden]).
+// One block per token and stream: the stream's gate (`gate`, [tokens][streams]) and normalised
+// convolution input (N, [tokens][streams * hidden]).
 template <int kHidden>
 __global__ void __launch_bounds__(kThreads)
     ple_gate_kernel(const float* __restrict__ stack, const __nv_bfloat16* __restrict__ key,
                     const __nv_bfloat16* __restrict__ value, DirectWeight norm_key,
                     DirectWeight norm_query, DirectWeight norm_conv, float eps, bool unit_offset,
                     float* __restrict__ gate, float* __restrict__ normalized) {
-    constexpr int kWidth = kStreams * kHidden;
-    __shared__ float shared[16 * (kThreads / 32) + 16];
-    const int t                 = blockIdx.x;
-    const float* xs             = stack + static_cast<std::int64_t>(t) * kWidth;
-    const __nv_bfloat16* keys   = key + static_cast<std::int64_t>(t) * kWidth;
+    static_assert(kHidden % kThreads == 0);
+    constexpr int kValues = kHidden / kThreads; // a thread's values of the stream
+    constexpr int kWidth  = kStreams * kHidden;
+    __shared__ float shared[3 * (kThreads / 32) + 3];
+    const int c                 = blockIdx.x;
+    const int t                 = blockIdx.y;
+    const std::int64_t first    = static_cast<std::int64_t>(t) * kWidth + c * kHidden;
     const __nv_bfloat16* values = value + static_cast<std::int64_t>(t) * kHidden;
+    const float offset          = unit_offset ? 1.0f : 0.0f;
 
-    // Sums of squares of key and stack per stream, and of the value.
-    float squares[2 * kStreams + 1] = {};
-    for (int i = threadIdx.x; i < kWidth; i += kThreads) {
-        const int c   = i / kHidden;
-        const float k = __bfloat162float(keys[i]);
-        const float x = xs[i];
+    // Sums of squares of the key, the stack and the value.
+    float k[kValues], x[kValues], v[kValues];
+    float squares[3] = {};
 #pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            if (s == c) {
-                squares[s] += k * k;
-                squares[kStreams + s] += x * x;
-            }
-        }
-    }
-    for (int d = threadIdx.x; d < kHidden; d += kThreads) {
-        const float v = __bfloat162float(values[d]);
-        squares[2 * kStreams] += v * v;
+    for (int j = 0; j < kValues; ++j) {
+        const int d = threadIdx.x + j * kThreads;
+        k[j]        = __bfloat162float(key[first + d]);
+        x[j]        = stack[first + d];
+        v[j]        = __bfloat162float(values[d]);
+        squares[0] += k[j] * k[j];
+        squares[1] += x[j] * x[j];
+        squares[2] += v[j] * v[j];
     }
     block_sum(squares, shared);
-    float key_scale[kStreams], query_scale[kStreams];
-#pragma unroll
-    for (int c = 0; c < kStreams; ++c) {
-        key_scale[c]   = rsqrtf(squares[c] / kHidden + eps);
-        query_scale[c] = rsqrtf(squares[kStreams + c] / kHidden + eps);
-    }
-    const float value_mean_square = squares[2 * kStreams] / kHidden;
+    const float key_scale         = rsqrtf(squares[0] / kHidden + eps);
+    const float query_scale       = rsqrtf(squares[1] / kHidden + eps);
+    const float value_mean_square = squares[2] / kHidden;
 
-    float dots[kStreams] = {};
-    for (int i = threadIdx.x; i < kWidth; i += kThreads) {
-        const int c   = i / kHidden;
-        const float k =
-            __bfloat162float(keys[i]) * key_scale[c] * ((unit_offset ? 1.0f : 0.0f) + norm_key[i]);
-        const float q = xs[i] * query_scale[c] * ((unit_offset ? 1.0f : 0.0f) + norm_query[i]);
+    float dot[1] = {};
 #pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            if (s == c) dots[s] += k * q;
-        }
+    for (int j = 0; j < kValues; ++j) {
+        const int i   = c * kHidden + threadIdx.x + j * kThreads;
+        const float a = k[j] * key_scale * (offset + norm_key[i]);
+        const float q = x[j] * query_scale * (offset + norm_query[i]);
+        dot[0] += a * q;
     }
-    block_sum(dots, shared);
-    float gates[kStreams], conv_scale[kStreams];
+    block_sum(dot, shared);
+    const float s           = dot[0] * rsqrtf(static_cast<float>(kHidden));
+    const float signed_root = s == 0.0f ? 0.0f : copysignf(sqrtf(fmaxf(fabsf(s), 1e-6f)), s);
+    const float g           = sigmoid_f(signed_root);
+    // G = gate * value, so mean G^2 = gate^2 * mean value^2.
+    const float conv_scale = rsqrtf(g * g * value_mean_square + eps);
+    if (threadIdx.x == 0) gate[t * kStreams + c] = g;
 #pragma unroll
-    for (int c = 0; c < kStreams; ++c) {
-        const float s      = dots[c] * rsqrtf(static_cast<float>(kHidden));
-        const float signed_root = s == 0.0f ? 0.0f : copysignf(sqrtf(fmaxf(fabsf(s), 1e-6f)), s);
-        gates[c]           = sigmoid_f(signed_root);
-        // G = gate * value, so mean G^2 = gate^2 * mean value^2.
-        conv_scale[c] = rsqrtf(gates[c] * gates[c] * value_mean_square + eps);
-    }
-    if (threadIdx.x < kStreams) gate[t * kStreams + threadIdx.x] = gates[threadIdx.x];
-    for (int i = threadIdx.x; i < kWidth; i += kThreads) {
-        const int c = i / kHidden;
-        const float g = gates[c] * __bfloat162float(values[i - c * kHidden]);
-        normalized[static_cast<std::int64_t>(t) * kWidth + i] =
-            g * conv_scale[c] * ((unit_offset ? 1.0f : 0.0f) + norm_conv[i]);
+    for (int j = 0; j < kValues; ++j) {
+        const int d           = threadIdx.x + j * kThreads;
+        normalized[first + d] = g * v[j] * conv_scale * (offset + norm_conv[c * kHidden + d]);
     }
 }
 
@@ -197,7 +183,7 @@ void inject(Tensor& stack, const Tensor& key, const Tensor& value, const PleInje
     const auto bf16               = [](const Tensor* tensor) {
         return static_cast<const __nv_bfloat16*>(tensor->data);
     };
-    ple_gate_kernel<kHidden><<<tokens, kThreads, 0, stream>>>(
+    ple_gate_kernel<kHidden><<<dim3(kStreams, tokens), kThreads, 0, stream>>>(
         static_cast<const float*>(stack.data), bf16(&key), bf16(&value),
         direct_weight(*weights.norm_key), direct_weight(*weights.norm_query),
         direct_weight(*weights.norm_conv), eps, weights.unit_offset, static_cast<float*>(gate.data),

@@ -11,6 +11,14 @@
 
 namespace ninfer::ops {
 
+// The output gate of a call of up to eight queries: BF16 in `out`'s layout, whose values the merge
+// multiplies `out` by as ops::sigmoid_mul does after it; `ready`, when given, is the event the
+// merge waits for before it reads them.
+struct AttentionGate {
+    const void* data  = nullptr;
+    cudaEvent_t ready = nullptr;
+};
+
 /**
  * The sparse attention of Qwen3.8-Flash-Next and Qwen4 for one sequence: query p attends
  * only to the 4-token blocks its indexer selected (qsa_indexer_select) and to its own incomplete
@@ -42,6 +50,30 @@ namespace ninfer::ops {
 
 void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, const Tensor& selected,
                               const Tensor& counts, const PagedKVLayerView& cache, float scale,
-                              WorkspaceArena& workspace, Tensor& out, cudaStream_t stream);
+                              WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
+                              const AttentionGate& gate = {});
+
+/**
+ * What a call of up to eight consecutive positions of one sequence does before its attention:
+ * rmsnorm_rope(rope_positions, q_norm, k_norm, q, k) -> `q_out` and the key, then
+ * kv_cache_append(key, v, positions, cache), in one launch and with the bytes those calls write to
+ * `q_out` and to the cache. It takes a BF16 cache in pages of 64 positions with 16 query heads over
+ * 2 KV heads or 24 over 2 or 4 (sparse_attention_enters).
+ */
+struct SparseAttentionEntry {
+    const Tensor* rope_positions = nullptr; // I32 [tokens]
+    const Tensor* positions      = nullptr; // I32, the call's first position in its first word
+    const Tensor* q_norm         = nullptr; // BF16 [256]
+    const Tensor* k_norm         = nullptr;
+    const Tensor* q              = nullptr; // BF16 [256, q heads, tokens]
+    const Tensor* k              = nullptr; // BF16 [256, KV heads, tokens]
+    const Tensor* v              = nullptr;
+};
+
+[[nodiscard]] bool sparse_attention_enters(const PagedKVLayerView& cache, std::int32_t q_heads,
+                                           std::int32_t tokens);
+
+void sparse_attention_enter(const SparseAttentionEntry& entry, const PagedKVLayerView& cache,
+                            Tensor& q_out, cudaStream_t stream);
 
 } // namespace ninfer::ops

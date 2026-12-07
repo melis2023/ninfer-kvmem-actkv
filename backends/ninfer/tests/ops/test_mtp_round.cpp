@@ -152,6 +152,99 @@ int run_case(int k, int proposal_k, const std::vector<std::int32_t>& accepted) {
     return failures + invalid_failures;
 }
 
+// mtp_prepare_follow against its definition; `count` and the licensed ids may be out of range.
+int follow_case(const std::vector<std::int32_t>& licensed, std::int32_t count, int steps,
+                bool keys) {
+    constexpr int kAnchor = 7, kPosition = 41, kBefore = 30, kRope = 33, kLength = 900;
+    constexpr int kDomain = 1000;
+    const int width       = static_cast<int>(licensed.size());
+    const int run         = std::clamp(count, 1, width);
+    const auto token      = [&](int i) {
+        const std::int32_t y = licensed[std::size_t(i - 1)];
+        return y >= 0 && y < kDomain ? y : 0;
+    };
+    // cell ids, positions and RoPE positions, column, cells, step id, positions, RoPE, keys.
+    std::vector<std::int32_t> expected;
+    for (int i = 0; i <= width; ++i) {
+        expected.push_back(i == 0 ? kAnchor : (i <= run ? token(i) : 0));
+    }
+    for (int i = 0; i <= width; ++i) { expected.push_back(kPosition - 1 + i); }
+    for (int i = 0; i <= width; ++i) { expected.push_back(i == 0 ? kBefore : kRope + i - 1); }
+    expected.insert(expected.end(), {run, run + 1, token(run)});
+    for (int s = 0; s < steps; ++s) { expected.push_back(kPosition + run - 1 + s); }
+    for (int s = 0; s < steps; ++s) { expected.push_back(kRope + run - 1 + s); }
+    for (int s = 0; s < (keys ? steps : 0); ++s) { expected.push_back(kLength + run + s + 1); }
+    DeviceBuffer d_licensed = to_device(licensed);
+    DeviceBuffer d_count    = to_device(std::vector<std::int32_t>{count});
+    GuardedDeviceBuffer out(expected.size() * sizeof(std::int32_t));
+    out.fill(0xcd);
+    auto* at        = static_cast<std::int32_t*>(out.data());
+    const auto take = [&](int n) {
+        Tensor t(at, DType::I32, {n});
+        at += n;
+        return t;
+    };
+    ops::MtpFollowOutputs outputs;
+    outputs.cell_ids       = take(width + 1);
+    outputs.cell_positions = take(width + 1);
+    outputs.cell_rope      = take(width + 1);
+    outputs.column         = take(1);
+    outputs.cells          = take(1);
+    outputs.step_ids       = take(1);
+    outputs.step_positions = take(steps);
+    outputs.step_rope      = take(steps);
+    if (keys) { outputs.step_keys = take(steps); }
+    ops::mtp_prepare_follow(Tensor(d_licensed.p, DType::I32, {width}),
+                            Tensor(d_count.p, DType::I32, {1}), kAnchor, kPosition, kBefore, kRope,
+                            kLength, kDomain, outputs, nullptr);
+    cuda_synchronize();
+    const std::string label = "mtp follow T=" + std::to_string(width) +
+                              " count=" + std::to_string(count) + " P=" + std::to_string(steps);
+    return verify_exact(label.c_str(), from_device<std::int32_t>(out.data(), expected.size()),
+                        expected) +
+           out.verify_guards((label + " guards").c_str());
+}
+
+// take_columns: one plane read into a buffer of its own, one into its first column.
+int take_case(int column) {
+    constexpr int kColumns         = 5;
+    constexpr std::size_t kWords[] = {4, 10240, 1028};
+    std::vector<std::vector<std::int32_t>> planes;
+    std::vector<DeviceBuffer> buffers;
+    for (const std::size_t words : kWords) {
+        std::vector<std::int32_t> plane(words * kColumns);
+        for (std::size_t i = 0; i < plane.size(); ++i) {
+            plane[i] = static_cast<std::int32_t>(i * 2654435761U + words);
+        }
+        buffers.push_back(to_device(plane));
+        planes.push_back(std::move(plane));
+    }
+    GuardedDeviceBuffer first(kWords[0] * 4), last(kWords[2] * 4);
+    const ops::ColumnTake takes[] = {
+        {.from = buffers[0].p, .to = first.data(), .bytes = kWords[0] * 4},
+        {.from = buffers[1].p, .to = buffers[1].p, .bytes = kWords[1] * 4},
+        {.from = buffers[2].p, .to = last.data(), .bytes = kWords[2] * 4},
+    };
+    DeviceBuffer d_column = to_device(std::vector<std::int32_t>{column});
+    ops::take_columns(takes, Tensor(d_column.p, DType::I32, {1}), nullptr);
+    cuda_synchronize();
+    const auto taken = [&](std::size_t plane) {
+        const auto begin = planes[plane].begin() + std::ptrdiff_t(kWords[plane]) * column;
+        return std::vector<std::int32_t>(begin, begin + std::ptrdiff_t(kWords[plane]));
+    };
+    std::vector<std::int32_t> in_place     = planes[1];
+    const std::vector<std::int32_t> second = taken(1);
+    std::copy(second.begin(), second.end(), in_place.begin());
+    const std::string label = "take columns " + std::to_string(column);
+    return verify_exact(label.c_str(), from_device<std::int32_t>(first.data(), kWords[0]),
+                        taken(0)) +
+           verify_exact(label.c_str(), from_device<std::int32_t>(buffers[1].p, in_place.size()),
+                        in_place) +
+           verify_exact(label.c_str(), from_device<std::int32_t>(last.data(), kWords[2]),
+                        taken(2)) +
+           first.verify_guards(label.c_str()) + last.verify_guards(label.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -172,6 +265,20 @@ int main() {
             if (k <= 31) { failures += run_case(k, proposal_k, {0, k / 2, k, 0, 1, k, k / 2, k}); }
         }
     }
+
+    for (const int steps : {1, 2, 3, 15}) {
+        for (const int count : {-1, 1, 2, 3, 9}) {
+            failures += follow_case({11, 12, 13}, count, steps, steps != 2);
+        }
+        failures += follow_case({5}, 1, steps, true);
+        failures += follow_case({11, -1, 1000}, 2, steps, true);
+        failures += follow_case({11, 12, 1000}, 3, steps, true);
+        std::vector<std::int32_t> widest(63);
+        for (int i = 0; i < 63; ++i) { widest[std::size_t(i)] = 100 + i; }
+        failures += follow_case(widest, 40, steps, true);
+        failures += follow_case(widest, 63, steps, true);
+    }
+    for (const int column : {1, 2, 4}) { failures += take_case(column); }
 
     if (failures != 0) {
         std::cerr << "mtp_round failures=" << failures << '\n';
