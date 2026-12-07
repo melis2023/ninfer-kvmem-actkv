@@ -1,9 +1,7 @@
 // ninfer::ops - hadamard_transform launcher: one warp per (column, 1024-block), four warps per CTA.
 #include "ops/launcher/hadamard_transform.h"
 
-#include "ops/linear/t5/t5_project.h"
-
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/kernel/hadamard_producers.cuh"
 #include "ops/kernel/hadamard_transform.cuh"
 
@@ -35,7 +33,7 @@ void launch(const __nv_bfloat16* x, const __nv_bfloat16* signs, __nv_bfloat16* o
 } // namespace
 
 void silu_mul_hadamard_launch(const Tensor& plane, const Tensor& signs, Tensor& out,
-                              cudaStream_t stream) {
+                              cudaStream_t stream, void* vector_input, bool transposed) {
     const std::int32_t width             = out.ne[0];
     const std::int32_t blocks_per_column = width / kHadamardTransformBlock;
     const std::int64_t columns           = out.numel() / width;
@@ -43,17 +41,25 @@ void silu_mul_hadamard_launch(const Tensor& plane, const Tensor& signs, Tensor& 
     if (items > std::numeric_limits<unsigned>::max()) {
         throw std::overflow_error("silu_mul_hadamard: grid exceeds the CUDA launch limit");
     }
-    silu_mul_hadamard_quarter_kernel<<<static_cast<unsigned>(items),
-                                       kHadamardQuarterWarps * kWarpSize, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(plane.data),
-        static_cast<const __nv_bfloat16*>(signs.data), static_cast<__nv_bfloat16*>(out.data), items,
-        blocks_per_column);
+    const auto q8 = gguf::make_q8_sink(vector_input, width, static_cast<int>(columns), transposed);
+    const auto run = [&]<bool Quantize>() {
+        silu_mul_hadamard_quarter_kernel<Quantize>
+            <<<static_cast<unsigned>(items), kHadamardQuarterWarps * kWarpSize, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(plane.data),
+                static_cast<const __nv_bfloat16*>(signs.data),
+                static_cast<__nv_bfloat16*>(out.data), items, blocks_per_column, q8);
+    };
+    if (vector_input != nullptr) {
+        run.template operator()<true>();
+    } else {
+        run.template operator()<false>();
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void rmsnorm_hadamard_5120_launch(const Tensor& x, const Tensor& weight, float eps,
                                   bool unit_offset, const Tensor& signs, Tensor& out,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream, void* vector_input, bool transposed) {
     const std::int64_t rows = x.numel() / kRmsnormHadamardWidth;
     if (rows > std::numeric_limits<int>::max()) {
         throw std::overflow_error("rmsnorm_hadamard: row count exceeds the CUDA grid limit");
@@ -62,14 +68,26 @@ void rmsnorm_hadamard_5120_launch(const Tensor& x, const Tensor& weight, float e
     const auto* w2 = static_cast<const __nv_bfloat162*>(weight.data);
     const auto* s  = static_cast<const __nv_bfloat16*>(signs.data);
     auto* o        = static_cast<__nv_bfloat16*>(out.data);
+    const auto q8  = gguf::make_q8_sink(vector_input, kRmsnormHadamardWidth, static_cast<int>(rows),
+                                        transposed);
+    const auto run = [&]<RmsEpilogue Epilogue, bool Quantize>() {
+        if constexpr (Quantize) {
+            rmsnorm_hadamard_5120_group_kernel<Epilogue>
+                <<<dim3(static_cast<unsigned>(rows), kRmsnormHadamardWidth / kHadamardTransformBlock),
+                   kRmsnormHadamardGroupThreads, 0, stream>>>(x2, w2, s, o, rows, eps, q8);
+        } else {
+            rmsnorm_hadamard_5120_kernel<Epilogue, false>
+                <<<static_cast<unsigned>(rows), kRmsnormHadamardThreads, 0, stream>>>(x2, w2, s, o,
+                                                                                      rows, eps, q8);
+        }
+    };
+    const bool quantize = vector_input != nullptr;
     if (unit_offset) {
-        rmsnorm_hadamard_5120_kernel<RmsEpilogue::Offset>
-            <<<static_cast<unsigned>(rows), kRmsnormHadamardThreads, 0, stream>>>(x2, w2, s, o,
-                                                                                  rows, eps);
+        quantize ? run.template operator()<RmsEpilogue::Offset, true>()
+                 : run.template operator()<RmsEpilogue::Offset, false>();
     } else {
-        rmsnorm_hadamard_5120_kernel<RmsEpilogue::Plain>
-            <<<static_cast<unsigned>(rows), kRmsnormHadamardThreads, 0, stream>>>(x2, w2, s, o,
-                                                                                  rows, eps);
+        quantize ? run.template operator()<RmsEpilogue::Plain, true>()
+                 : run.template operator()<RmsEpilogue::Plain, false>();
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -77,37 +95,60 @@ void rmsnorm_hadamard_5120_launch(const Tensor& x, const Tensor& weight, float e
 void gated_rmsnorm_hadamard_d128_launch(const Tensor& x, const Tensor& weight, const Tensor& z,
                                         float eps, const Tensor& signs,
                                         std::int32_t heads_per_column, Tensor& out,
-                                        cudaStream_t stream) {
+                                        cudaStream_t stream, void* vector_input, bool transposed) {
     const std::int64_t rows = x.numel() / kGatedRmsnormHadamardHeadDim;
     const std::int64_t ctas = rows / kGatedRmsnormHadamardRowsPerCta;
     if (ctas > std::numeric_limits<unsigned>::max()) {
         throw std::overflow_error("gated_rmsnorm_hadamard: grid exceeds the CUDA launch limit");
     }
-    gated_rmsnorm_hadamard_d128_kernel<<<static_cast<unsigned>(ctas),
-                                         kGatedRmsnormHadamardRowsPerCta * kWarpSize, 0, stream>>>(
-        static_cast<const __nv_bfloat162*>(x.data), static_cast<const __nv_bfloat162*>(weight.data),
-        static_cast<const __nv_bfloat162*>(z.data), static_cast<const __nv_bfloat16*>(signs.data),
-        static_cast<__nv_bfloat16*>(out.data), heads_per_column, rows, eps);
+    const std::int32_t width = heads_per_column * kGatedRmsnormHadamardHeadDim;
+    const auto q8 = gguf::make_q8_sink(vector_input, width, static_cast<int>(out.numel() / width),
+                                       transposed);
+    const auto run = [&]<bool Quantize>() {
+        gated_rmsnorm_hadamard_d128_kernel<Quantize>
+            <<<static_cast<unsigned>(ctas), kGatedRmsnormHadamardRowsPerCta * kWarpSize, 0,
+               stream>>>(static_cast<const __nv_bfloat162*>(x.data),
+                         static_cast<const __nv_bfloat162*>(weight.data),
+                         static_cast<const __nv_bfloat162*>(z.data),
+                         static_cast<const __nv_bfloat16*>(signs.data),
+                         static_cast<__nv_bfloat16*>(out.data), heads_per_column, rows, eps, q8);
+    };
+    if (vector_input != nullptr) {
+        run.template operator()<true>();
+    } else {
+        run.template operator()<false>();
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
 void sigmoid_mul_hadamard_launch(const Tensor& gate, const Tensor& x, const Tensor& signs,
-                                 Tensor& out, cudaStream_t stream) {
+                                 Tensor& out, cudaStream_t stream, void* vector_input,
+                                 bool transposed) {
     const std::int32_t width             = signs.ne[0];
     const std::int32_t blocks_per_column = width / kHadamardTransformBlock;
-    const std::int64_t items             = x.numel() / width * blocks_per_column;
+    const std::int64_t columns           = x.numel() / width;
+    const std::int64_t items             = columns * blocks_per_column;
     if (items > std::numeric_limits<unsigned>::max()) {
         throw std::overflow_error("sigmoid_mul_hadamard: grid exceeds the CUDA launch limit");
     }
-    sigmoid_mul_hadamard_quarter_kernel<<<static_cast<unsigned>(items),
-                                          kHadamardQuarterWarps * kWarpSize, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(gate.data), static_cast<const __nv_bfloat16*>(x.data),
-        static_cast<const __nv_bfloat16*>(signs.data), static_cast<__nv_bfloat16*>(out.data), items,
-        blocks_per_column);
+    const auto q8 = gguf::make_q8_sink(vector_input, width, static_cast<int>(columns), transposed);
+    const auto run = [&]<bool Quantize>() {
+        sigmoid_mul_hadamard_quarter_kernel<Quantize>
+            <<<static_cast<unsigned>(items), kHadamardQuarterWarps * kWarpSize, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(gate.data),
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const __nv_bfloat16*>(signs.data),
+                static_cast<__nv_bfloat16*>(out.data), items, blocks_per_column, q8);
+    };
+    if (vector_input != nullptr) {
+        run.template operator()<true>();
+    } else {
+        run.template operator()<false>();
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
-void embedding_rotated_ternary_launch(const Tensor& ids, const Weight& table, const Tensor& signs,
+void embedding_rotated_t2_launch(const Tensor& ids, const Weight& table, const Tensor& signs,
                                  Tensor& out, cudaStream_t stream) {
     const std::int32_t width = out.ne[0];
     const std::int64_t items =
@@ -116,25 +157,31 @@ void embedding_rotated_ternary_launch(const Tensor& ids, const Weight& table, co
     if (ctas > std::numeric_limits<unsigned>::max()) {
         throw std::overflow_error("embedding_rotated: grid exceeds the CUDA launch limit");
     }
-    if (table.qtype == QType::T5_G128_FP16) {
-        t5_embedding(ids, table, signs, out, stream);
-        return;
+    embed_gather_t2_hadamard_kernel<kWarpsPerCta>
+        <<<static_cast<unsigned>(ctas), kWarpsPerCta * kWarpSize, 0, stream>>>(
+            static_cast<const std::int32_t*>(ids.data),
+            static_cast<const std::uint8_t*>(table.qdata), static_cast<const __half*>(table.scales),
+            static_cast<const __nv_bfloat16*>(signs.data), static_cast<__nv_bfloat16*>(out.data),
+            items, width);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void embedding_rotated_ptq1_launch(const Tensor& ids, const Weight& table, const Tensor& signs,
+                                   Tensor& out, cudaStream_t stream) {
+    const std::int32_t width = out.ne[0];
+    const std::int64_t items =
+        static_cast<std::int64_t>(ids.ne[0]) * (width / kHadamardTransformBlock);
+    const std::int64_t ctas = (items + kWarpsPerCta - 1) / kWarpsPerCta;
+    if (ctas > std::numeric_limits<unsigned>::max()) {
+        throw std::overflow_error("embedding_rotated: grid exceeds the CUDA launch limit");
     }
-    if (table.qtype == QType::PTQ1_G128_FP16) {
-        embed_gather_t2_hadamard_kernel<kWarpsPerCta, true>
-            <<<static_cast<unsigned>(ctas), kWarpsPerCta * kWarpSize, 0, stream>>>(
-                static_cast<const std::int32_t*>(ids.data),
-                static_cast<const std::uint8_t*>(table.qdata), static_cast<const __half*>(table.scales),
-                static_cast<const __nv_bfloat16*>(signs.data), static_cast<__nv_bfloat16*>(out.data),
-                items, width, static_cast<const std::uint8_t*>(table.qhigh));
-    } else {
-        embed_gather_t2_hadamard_kernel<kWarpsPerCta>
-            <<<static_cast<unsigned>(ctas), kWarpsPerCta * kWarpSize, 0, stream>>>(
-                static_cast<const std::int32_t*>(ids.data),
-                static_cast<const std::uint8_t*>(table.qdata), static_cast<const __half*>(table.scales),
-                static_cast<const __nv_bfloat16*>(signs.data), static_cast<__nv_bfloat16*>(out.data),
-                items, width);
-    }
+    const std::int64_t row_bytes = static_cast<std::int64_t>(width / 128) * 28;
+    embed_gather_ptq1_hadamard_kernel<kWarpsPerCta>
+        <<<static_cast<unsigned>(ctas), kWarpsPerCta * kWarpSize, 0, stream>>>(
+            static_cast<const std::int32_t*>(ids.data),
+            static_cast<const std::uint8_t*>(table.qdata), row_bytes,
+            static_cast<const __nv_bfloat16*>(signs.data), static_cast<__nv_bfloat16*>(out.data),
+            items, width);
     CUDA_CHECK(cudaGetLastError());
 }
 

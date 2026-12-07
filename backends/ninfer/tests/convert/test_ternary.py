@@ -1,36 +1,44 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
 
 from tools.artifact.codecs.row_split import decode_row_split_codes, encode_row_split
 from tools.convert import ternary
+from tools.convert.__main__ import SourceInputs
 from tools.convert.sources.gguf import (
-    TYPE_PQ2_0, TYPE_PTQ1_0, GGUFFile, encode_pq2_0, encode_ptq1_0, write_gguf,
+    TYPE_BF16,
+    TYPE_F32,
+    TYPE_PQ2_0,
+    TYPE_PTQ1_0,
+    GGUFFile,
+    encode_pq2_0,
+    encode_ptq1_0,
+    write_gguf,
 )
 
 
-def _pq2_0_file(tmp_path, rows: int, columns: int, seed: int, type_id=TYPE_PQ2_0):
+def _pq2_0_file(tmp_path, rows: int, columns: int, seed: int):
     generator = np.random.default_rng(seed)
     values = generator.integers(-1, 2, size=(rows, columns // 128, 128)).astype(np.int8)
     scales = generator.uniform(0.004, 0.03, size=(rows, columns // 128)).astype(
         np.float16
     )
-    pack = encode_pq2_0 if type_id == TYPE_PQ2_0 else encode_ptq1_0
-    blocks = pack(values, scales)
+    blocks = encode_pq2_0(values, scales)
     path = tmp_path / "sample.gguf"
     write_gguf(
         path,
         {"general.architecture": "qwen35"},
-        [("w", (rows, columns), type_id, blocks.tobytes())],
+        [("w", (rows, columns), TYPE_PQ2_0, blocks.tobytes())],
     )
     return path, values, scales
 
 
-@pytest.mark.parametrize("type_id", [TYPE_PQ2_0, TYPE_PTQ1_0])
-def test_ternary_source_passes_codes_through_and_decodes_exact_values(tmp_path, type_id):
-    path, values, scales = _pq2_0_file(tmp_path, 12, 256, 3, type_id)
+def test_ternary_source_passes_codes_through_and_decodes_exact_values(tmp_path):
+    path, values, scales = _pq2_0_file(tmp_path, 12, 256, 3)
     with GGUFFile(path) as gguf:
         source = ternary.ternary_source(gguf, "w", (12, 256), ternary.rows())
         words = source.read_encoded(2, 7)
@@ -64,21 +72,6 @@ def test_selected_rows_follow_the_row_map(tmp_path):
         )
 
 
-def test_native_ptq1_import_preserves_packed_bytes_and_selected_rows(tmp_path):
-    path, values, scales = _pq2_0_file(tmp_path, 12, 256, 41, TYPE_PTQ1_0)
-    order = np.array([11, 3, 8, 3], dtype=np.int64)
-    blocks = encode_ptq1_0(values, scales)[order]
-    with GGUFFile(path) as gguf:
-        source = ternary.ternary_source(gguf, "w", (4, 256), lambda b, e: order[b:e],
-                                        format=ternary.PTQ1)
-        words = source.read_encoded(0, 4)
-        assert words.packed and words.format == "ptq1_g128_fp16"
-        assert words.codes.numpy().tobytes() == blocks[:, :, :26].tobytes()
-        assert words.scales.numpy().tobytes() == blocks[:, :, 26:].tobytes()
-        expected = values[order].astype(np.float32) * scales[order, :, None].astype(np.float32)
-        assert torch.equal(source.rows(0, 4), torch.from_numpy(expected.reshape(4, 256)))
-
-
 def test_grouped_value_heads_pair_with_their_key_head():
     permutation = ternary.tiled_to_grouped_permutation()
     assert sorted(permutation.tolist()) == list(range(48))
@@ -105,3 +98,82 @@ def test_sign_auxiliary_is_a_bf16_vector():
     assert value.format == "bf16" and value.shape == (1024,)
     words = np.frombuffer(value.data, dtype="<u2")
     assert words[0] == 0x3F80 and words[1] == 0xBF80
+
+
+def test_ptq1_0_rows_keep_their_blocks_and_decode_exact_values(tmp_path):
+    generator = np.random.default_rng(7)
+    values = generator.integers(-1, 2, size=(10, 3, 128)).astype(np.int8)
+    scales = generator.uniform(0.004, 0.03, size=(10, 3)).astype(np.float16)
+    blocks = encode_ptq1_0(values, scales)
+    path = tmp_path / "ptq1.gguf"
+    write_gguf(
+        path,
+        {"general.architecture": "qwen35"},
+        [("w", (10, 384), TYPE_PTQ1_0, blocks.tobytes())],
+    )
+    order = np.array([8, 1, 4, 4, 0], dtype=np.int64)
+    with GGUFFile(path) as gguf:
+        source = ternary.ptq1_source(gguf, "w", (5, 384), lambda b, e: order[b:e])
+        rows = source.read_encoded(1, 4)
+        assert rows.format == "gguf_ptq1_0"
+        assert np.array_equal(
+            rows.codes.numpy(), blocks[order[1:4]].reshape(3, -1)
+        ), "the encoded rows are the stored blocks, byte for byte"
+        expected = values[order].astype(np.float32) * scales[order].astype(np.float32)[..., None]
+        assert torch.equal(source.rows(0, 5), torch.from_numpy(expected.reshape(5, 384)))
+
+
+def _control_file(tmp_path, type_id: int, words: np.ndarray):
+    path = tmp_path / "control.gguf"
+    write_gguf(
+        path,
+        {"general.architecture": "qwen35"},
+        [("c", (48, 2), type_id, words.tobytes())],
+    )
+    return path
+
+
+def test_gdn_controls_load_bf16_words_and_bf16_exact_f32_in_grouped_order(tmp_path):
+    generator = np.random.default_rng(11)
+    bf16 = generator.integers(0, 1 << 16, size=(48, 2), dtype=np.uint16)
+    bf16[(bf16 & 0x7F80) == 0x7F80] = 0x3F80  # no NaN or infinity
+    grouped = ternary.untile(bf16, 1)
+    for type_id, stored in (
+        (TYPE_BF16, bf16),
+        (TYPE_F32, bf16.astype(np.uint32) << 16),
+    ):
+        with GGUFFile(_control_file(tmp_path, type_id, stored)) as gguf:
+            values = ternary.control_source(gguf, "c").rows(0, 48)
+            assert values.dtype == torch.bfloat16
+            words = values.contiguous().view(torch.int16).numpy().view(np.uint16)
+            assert np.array_equal(words.reshape(48, 2), grouped)
+
+
+def test_gdn_controls_refuse_f32_values_bf16_cannot_hold(tmp_path):
+    words = np.full((48, 2), 0x3F800001, dtype=np.uint32)
+    with GGUFFile(_control_file(tmp_path, TYPE_F32, words)) as gguf:
+        with pytest.raises(ValueError, match="BF16 cannot hold exactly"):
+            ternary.control_source(gguf, "c")
+
+
+def test_expected_tensors_name_the_kind_and_the_mtp_block():
+    plain = ternary.expected_tensors("PTQ1_0")
+    assert plain["blk.0.ffn_gate.weight"][1] == "PTQ1_0"
+    assert plain["token_embd.weight"][1] == "PTQ1_0"
+    assert plain["blk.1.ssm_alpha.weight"][1] == ("BF16", "F32")
+    assert not any(name.startswith("blk.64.") for name in plain)
+    mtp = ternary.expected_tensors("PTQ1_0", mtp=True)
+    added = {name: kind for name, (_, kind) in mtp.items() if name not in plain}
+    assert len(added) == 15 and all(name.startswith("blk.64.") for name in added)
+    assert added["blk.64.nextn.eh_proj.weight"] == "blocks"
+    assert added["blk.64.attn_q.weight"] == "blocks"
+    assert added["blk.64.nextn.enorm.weight"] == "F32"
+    assert mtp["blk.64.attn_q.weight"][0] == (2 * ternary.ATTENTION_QUERY_ROWS, ternary.HIDDEN)
+
+
+def test_source_inputs_answer_membership_without_opening():
+    sources = SourceInputs(
+        object(), {"vision": Path("/nonexistent/mmproj.gguf")}, None, frozenset()
+    )
+    assert "vision" in sources and "base" in sources
+    assert "mtp" not in sources

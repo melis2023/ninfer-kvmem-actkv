@@ -6,9 +6,12 @@
 // launches the tile that the build's device code has and its shared memory holds, so this also
 // checks that both tiles run at all on the build's target. Each row is held against an FP64 softmax
 // of the unrounded inputs, at query counts inside one tile, across tile boundaries and past one
-// stream-k wave, and each launch is repeated and held to the first one's bits.
+// stream-k wave, and each launch is repeated and held to the first one's bits. Masks are causal
+// prefixes or sliding windows over a ring of slots whose rows wrap past its end, each run with and
+// without the windows flash_attention_windows derives from the mask (every slot a row sees inside
+// its tile's window, the window's blocks wrapping around the ring).
 
-#include "core/arena.h"
+#include "core/device_buffer.h"
 #include "ops/linear/gguf/ggml_fattn.h"
 
 #include <cuda_fp16.h>
@@ -39,8 +42,10 @@ constexpr double kPointwise   = 2e-2;
 // Identical launches after the first, held to its bits.
 constexpr int kReruns = 8;
 
+// Row t sits at position base + t. With `window` 0 it sees slots 0 .. base + t; otherwise the
+// positions of its last `window` (itself included), each at slot position mod slots.
 int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
-        int slots = 512, bool limit_kv = false, bool sinks = false) {
+        int slots = 512, bool limit_kv = false, bool sinks = false, int window = 0) {
     const int group = kQueryHeads / kv_heads;
     std::uniform_real_distribution<float> unit(-1.0f, 1.0f);
     std::vector<float> q(std::size_t(tokens) * kQueryHeads * head_dim);
@@ -49,12 +54,17 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
     std::vector<__half> v(k.size());
     for (__half& value : k) { value = __float2half(unit(rng)); }
     for (__half& value : v) { value = __float2half(unit(rng)); }
-    // Query row t sees slots 0 .. base + t.
+    const auto sees = [&](int t, int s) {
+        const int p = base + t;
+        if (window == 0) { return s <= p; }
+        const int back = ((p - s) % slots + slots) % slots; // positions back from p to slot s
+        return back < window && back <= p;
+    };
     std::vector<__half> mask(std::size_t(tokens) * slots);
     for (int t = 0; t < tokens; ++t) {
         for (int s = 0; s < slots; ++s) {
             mask[std::size_t(t) * slots + s] =
-                __float2half(s <= base + t ? 0.0f : -std::numeric_limits<float>::infinity());
+                __float2half(sees(t, s) ? 0.0f : -std::numeric_limits<float>::infinity());
         }
     }
     const float scale = 1.0f / std::sqrt(float(head_dim)) * 2.0f;
@@ -73,13 +83,30 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
         gguf::flash_attention_workspace_bytes(head_dim, kQueryHeads, kv_heads, tokens);
     DeviceBuffer workspace(std::max<std::size_t>(workspace_bytes, 256));
     const int tile_rows = gguf::flash_attention_tile_rows(head_dim);
-    std::vector<int> kv_max((tokens + tile_rows - 1) / tile_rows);
-    for (int tile = 0; tile < static_cast<int>(kv_max.size()); ++tile) {
-        const int visible = std::min(slots, base + std::min(tokens, (tile + 1) * tile_rows));
-        kv_max[tile] = std::min(slots, ((visible + 255) / 256) * 256);
+    DeviceBuffer d_windows(gguf::flash_attention_window_ints(head_dim, tokens) * sizeof(int));
+    gguf::flash_attention_windows(head_dim, d_mask.p, slots, tokens, slots,
+                                  static_cast<int*>(d_windows.p), nullptr);
+    // Every slot a row sees lies in its tile's window, whose first and last key blocks hold such
+    // a slot.
+    std::vector<int> windows(gguf::flash_attention_window_ints(head_dim, tokens));
+    d_windows.copy_to_host(windows.data(), windows.size() * sizeof(int));
+    int windows_wrong = 0;
+    {
+        const int batch  = gguf::flash_attention_key_block(head_dim);
+        const int blocks = slots / batch;
+        for (int tile = 0; tile * tile_rows < tokens; ++tile) {
+            const int first = windows[2 * tile], count = windows[2 * tile + 1];
+            std::vector<char> seen(blocks, 0), inside(blocks, 0);
+            for (int t = tile * tile_rows; t < std::min(tokens, (tile + 1) * tile_rows); ++t) {
+                for (int s = 0; s < slots; ++s) { seen[s / batch] |= sees(t, s); }
+            }
+            for (int i = 0; i < count; ++i) { inside[(first + i) % blocks] = 1; }
+            bool ok = first >= 0 && first < blocks && count >= 1 && count <= blocks &&
+                      seen[first] && seen[(first + count - 1) % blocks];
+            for (int b = 0; b < blocks; ++b) { ok = ok && (!seen[b] || inside[b]); }
+            windows_wrong += ok ? 0 : 1;
+        }
     }
-    DeviceBuffer d_kv_max(kv_max.size() * sizeof(int));
-    d_kv_max.copy_from_host(kv_max.data(), kv_max.size() * sizeof(int));
 
     gguf::FlashAttentionArgs args;
     args.head_dim        = head_dim;
@@ -97,7 +124,7 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
     args.mask_row_halves = slots;
     args.out             = static_cast<float*>(d_out.p);
     args.scale           = scale;
-    args.kv_max          = limit_kv ? static_cast<const int*>(d_kv_max.p) : nullptr;
+    args.windows         = limit_kv ? static_cast<const int*>(d_windows.p) : nullptr;
     args.sinks           = sinks ? static_cast<const float*>(d_sinks.p) : nullptr;
     gguf::flash_attention(args, workspace.p, workspace.bytes, nullptr);
     if (const cudaError_t status = cudaDeviceSynchronize(); status != cudaSuccess) {
@@ -127,9 +154,9 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
         for (int h = 0; h < kQueryHeads; ++h) {
             const int kv       = h / group;
             const float* q_row = q.data() + (std::size_t(t) * kQueryHeads + h) * head_dim;
-            const int visible  = std::min(slots, base + t + 1);
             double peak        = -std::numeric_limits<double>::infinity();
-            for (int s = 0; s < visible; ++s) {
+            for (int s = 0; s < slots; ++s) {
+                if (!sees(t, s)) { continue; }
                 const __half* k_row = k.data() + (std::size_t(kv) * slots + s) * head_dim;
                 double dot          = 0.0;
                 for (int d = 0; d < head_dim; ++d) {
@@ -141,7 +168,8 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
             if (sinks) { peak = std::max(peak, double(sink[h])); }
             double sum = sinks ? std::exp(double(sink[h]) - peak) : 0.0;
             std::fill(want.begin(), want.end(), 0.0);
-            for (int s = 0; s < visible; ++s) {
+            for (int s = 0; s < slots; ++s) {
+                if (!sees(t, s)) { continue; }
                 const double p      = std::exp(scores[s] - peak);
                 const __half* v_row = v.data() + (std::size_t(kv) * slots + s) * head_dim;
                 sum += p;
@@ -167,10 +195,11 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
             if (!(relative <= kRowRelative && pointwise <= kPointwise)) { ++failures; }
         }
     }
-    const bool ok = failures == 0 && reruns_differing == 0;
+    const bool ok = failures == 0 && reruns_differing == 0 && windows_wrong == 0;
     std::cout << (ok ? "OK" : "FAIL") << " width " << head_dim << ", " << kv_heads << " KV heads, "
-              << tokens << " queries after " << base << ", " << slots << " slots, kv_max="
-              << limit_kv << ", sinks=" << sinks << ", tile_rows=" << tile_rows
+              << tokens << " queries after " << base << ", " << slots << " slots, window="
+              << window << ", windows=" << limit_kv << " (" << windows_wrong << " wrong), sinks="
+              << sinks << ", tile_rows=" << tile_rows
               << ": worst row error " << worst_relative
               << ", worst point " << worst_point << " (" << failures << " rows over, "
               << reruns_differing << " of " << kReruns << " reruns differ)\n";
@@ -213,13 +242,23 @@ int main(int argc, char** argv) {
             failures += run(128, 2, 64, 0, rng, 512, false, true);
             failures += run(512, 2, 64, 0, rng);
             // Cross the 256-slot mask boundary and exercise the combine loop at long contexts.
-            // Both the full scan and kv_max must match the independent softmax, including tile tails.
+            // Both the full scan and the windows must match the independent softmax, including
+            // tile tails.
             for (const int slots : {256, 1024, 4096, 16384}) {
                 for (const bool limit_kv : {false, true}) {
                     failures += run(512, 2, 5, slots - 9, rng, slots, limit_kv);
                     failures += run(512, 2, 3, 253, rng, slots, limit_kv);
                     failures += run(128, 2, 5, slots - 9, rng, slots, limit_kv, true);
                 }
+            }
+            // Sliding windows over a staging ring (Flint's 512 at width 128 with sinks, Gemma's
+            // 1024 at width 256), a chunk whose rows wrap past the ring's end, with and without
+            // the windows.
+            for (const bool limit_kv : {false, true}) {
+                failures += run(128, 2, 130, 1000, rng, 768, limit_kv, true, 512);
+                failures += run(128, 2, 200, 3000, rng, 2816, limit_kv, true, 512);
+                failures += run(256, 8, 130, 2500, rng, 1536, limit_kv, false, 1024);
+                failures += run(256, 8, 70, 0, rng, 1536, limit_kv, false, 1024);
             }
             std::cout << (failures == 0 ? "OK" : "FAIL") << " GGUF flash attention\n";
             return failures == 0 ? 0 : 1;

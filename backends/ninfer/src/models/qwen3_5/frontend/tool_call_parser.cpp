@@ -313,8 +313,6 @@ Contract::Tool compile_tool_contract(const Json& definition) {
     const auto name = function->find("name");
     if (name == function->end() || !name->is_string()) { return contract; }
     contract.name = name->get<std::string>();
-    contract.strict = function->value("strict", false);
-    contract.schema_json = function->value("parameters", Json{{"type", "object"}}).dump();
 
     const auto strict = function->find("strict");
     const auto schema = function->find("parameters");
@@ -366,7 +364,6 @@ void append_tool_contract(Contract& contracts, const Json& definition) {
         contracts.tools.push_back(std::move(compiled));
         return;
     }
-    contracts.duplicate_names = true;
     if (existing->unambiguous && !same_contract(*existing, compiled)) {
         existing->parameters.clear();
         existing->unambiguous = false;
@@ -991,10 +988,7 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
     contract->tools.reserve(tool_jsons.size());
     for (const std::string& tool_json : tool_jsons) {
         const Json definition = Json::parse(tool_json, nullptr, false);
-        if (!definition.is_discarded()) {
-            append_tool_contract(*contract, definition);
-            if (!contract->tools.empty()) contract->tools.back().declaration_index = contract->tools.size() - 1;
-        }
+        if (!definition.is_discarded()) { append_tool_contract(*contract, definition); }
     }
     return contract;
 }
@@ -1027,25 +1021,8 @@ bool declares_unique_items(const Json& schema) {
 
 // A strict tool's arguments: its parameters, as the chat template frames them, under its schema.
 Json strict_arguments_format(const Contract::Tool& tool) {
-    StructuredOutputOptions schema;
-    schema.kind   = StructuredOutputKind::JsonSchema;
-    schema.schema = tool.schema_json;
-    schema.strict = true;
-    try {
-        text::validate_structured_output(schema);
-    } catch (const std::invalid_argument& error) {
-        throw std::invalid_argument("strict tool " + tool.name + ": " + error.what());
-    }
-    const Json parameters = Json::parse(text::normalize_json_schema(tool.schema_json));
-    if (!parameters.is_object() || parameters.value("type", std::string("object")) != "object") {
-        throw std::invalid_argument("strict tool " + tool.name +
-                                    ": parameters must be an object schema");
-    }
-    if (declares_unique_items(parameters)) {
-        throw std::invalid_argument("strict tool " + tool.name +
-                                    ": uniqueItems is not supported in strict tool arguments");
-    }
-    return Json{{"type", "qwen_xml_parameter"}, {"json_schema", parameters}};
+    return Json{{"type", "qwen_xml_parameter"},
+                {"json_schema", Json::parse(strict_tool_parameters_schema(tool))}};
 }
 
 // What one call to `tool` holds after its function opener `<function=NAME>`: its parameters, the
@@ -1093,6 +1070,28 @@ Json call_format(const Contract::Tool& tool) {
 }
 
 } // namespace
+
+std::string strict_tool_parameters_schema(const ToolCallOutputContract::Tool& tool) {
+    StructuredOutputOptions schema;
+    schema.kind   = StructuredOutputKind::JsonSchema;
+    schema.schema = tool.schema_json;
+    schema.strict = true;
+    try {
+        text::validate_structured_output(schema);
+    } catch (const std::invalid_argument& error) {
+        throw std::invalid_argument("strict tool " + tool.name + ": " + error.what());
+    }
+    const Json parameters = Json::parse(text::normalize_json_schema(tool.schema_json));
+    if (!parameters.is_object() || parameters.value("type", std::string("object")) != "object") {
+        throw std::invalid_argument("strict tool " + tool.name +
+                                    ": parameters must be an object schema");
+    }
+    if (declares_unique_items(parameters)) {
+        throw std::invalid_argument("strict tool " + tool.name +
+                                    ": uniqueItems is not supported in strict tool arguments");
+    }
+    return parameters.dump();
+}
 
 std::string structured_tool_call_format(const ToolCallOutputContract& contract) {
     Json alternatives = Json::array();
@@ -1268,10 +1267,6 @@ ParsedToolCallOutput parse_qwen_tool_call_output(const std::string& text,
 ToolCallOutputDecoder::ToolCallOutputDecoder(std::shared_ptr<const ToolCallOutputContract> contract,
                                              std::size_t max_tool_name_length)
     : contract_(std::move(contract)), max_tool_name_length_(max_tool_name_length) {
-    if (contract_ && contract_->constrained && !contract_->continuation.empty()) {
-        (void)feed(contract_->continuation);
-        return;
-    }
     if (contract_ == nullptr || contract_->forced_tool_name.empty()) { return; }
     const std::string& forced_tool_name = contract_->forced_tool_name;
     // The generation prompt ends with exactly this opener, so generation resumes inside the call
@@ -1355,92 +1350,6 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
     finished_ = true;
     if (!contract_) { return {}; }
 
-    if (contract_->constrained) {
-        Terminal out;
-        out.diagnostics.marker_seen = saw_tool_marker_;
-        std::string_view region = tool_region_;
-        std::size_t cursor = 0;
-        while (cursor < region.size()) {
-            const auto begin = region.find("<tool_call>\n<function=", cursor);
-            if (begin == std::string_view::npos) break;
-            if (out.tool_calls.empty()) out.content = std::string(region.substr(cursor, begin - cursor));
-            auto pos = begin + std::string_view("<tool_call>\n<function=").size();
-            const auto name_end = region.find(">\n", pos);
-            if (name_end == std::string_view::npos) break;
-            const auto name = region.substr(pos, name_end - pos);
-            const auto* tool = find_tool_contract(*contract_, name);
-            if (!tool) break;
-            pos = name_end + 2;
-            Json arguments = Json::object();
-            bool complete = true;
-            while (region.substr(pos).starts_with("<parameter=")) {
-                pos += std::string_view("<parameter=").size();
-                const auto key_end = region.find(">\n", pos);
-                if (key_end == std::string_view::npos) { complete = false; break; }
-                const std::string key(region.substr(pos, key_end - pos));
-                pos = key_end + 2;
-                // JSON arguments may contain delimiter bytes inside a quoted JSON string.
-                const auto* parameter = find_parameter_contract(*tool, key);
-                const bool json_value = parameter && parameter->encoding == Contract::Encoding::Json;
-                // Non-strict values retain best-effort normalization. For an empty value the
-                // opening framing newline may also precede its closing tag; never consume the
-                // following parameter as part of that value. Strict codecs keep canonical framing.
-                constexpr std::string_view empty_close = "</parameter>\n";
-                const auto after_empty_close = region.substr(pos +
-                    std::min(empty_close.size(), region.size() - pos));
-                const bool compact_empty =
-                    (!parameter || parameter->encoding == Contract::Encoding::NonStrict) &&
-                    region.substr(pos).starts_with(empty_close) &&
-                    (after_empty_close.starts_with("<parameter=") ||
-                     after_empty_close.starts_with("</function>\n</tool_call>"));
-                bool quoted = false, escaped = false;
-                std::size_t end = pos;
-                for (; !compact_empty && end < region.size(); ++end) {
-                    if (!quoted && region.substr(end).starts_with("\n</parameter>\n")) break;
-                    if (!json_value) continue;
-                    const char c = region[end];
-                    if (quoted) {
-                        if (escaped) escaped = false;
-                        else if (c == '\\') escaped = true;
-                        else if (c == '"') quoted = false;
-                    } else if (c == '"') quoted = true;
-                }
-                if (end == region.size()) { complete = false; break; }
-                const auto value = region.substr(pos, end - pos);
-                if (json_value) {
-                    auto parsed = Json::parse(value, nullptr, false);
-                    if (parsed.is_discarded()) { complete = false; break; }
-                    arguments[key] = std::move(parsed);
-                } else if (parameter && parameter->encoding == Contract::Encoding::RawString) {
-                    arguments[key] = std::string(value);
-                } else {
-                    const auto framed = "\n" + std::string(value) + "\n";
-                    auto normalized = normalize_parameter(framed, parameter);
-                    if (normalized.disposition == ParameterNormalization::Omitted) {
-                        ++out.diagnostics.empty_arguments_omitted;
-                    } else {
-                        if (normalized.disposition == ParameterNormalization::SchemaMismatch)
-                            ++out.diagnostics.schema_mismatch_arguments;
-                        arguments[key] = Json::parse(normalized.json_value);
-                    }
-                }
-                pos = end + (compact_empty ? empty_close.size()
-                                           : std::string_view("\n</parameter>\n").size());
-            }
-            constexpr std::string_view close = "</function>\n</tool_call>";
-            if (!complete || !region.substr(pos).starts_with(close)) break;
-            out.tool_calls.push_back({std::string(name), arguments.dump()});
-            cursor = pos + close.size();
-            if (!contract_->parallel) break;
-        }
-        if (!saw_tool_marker_) {
-            out.content = std::move(trailing_whitespace_);
-            out.content += pending_marker_;
-        }
-        tool_region_.clear(); trailing_whitespace_.clear(); pending_marker_.clear();
-        out.diagnostics.structured_call_count = static_cast<std::uint32_t>(out.tool_calls.size());
-        return out;
-    }
     // Only a turn the model ended itself recovers calls from its open thinking: an output,
     // context or cancellation cut leaves a call it was still deliberating over unexecuted, and a
     // stop string is the client's own end.

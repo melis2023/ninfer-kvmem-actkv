@@ -3,6 +3,7 @@
 #include "core/device_snapshot.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/execution/parameters.h"
+#include "models/qwen3_5/frontend/steering.h"
 #include "models/qwen3_5/program/runtime_types.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/kv_capacity.h"
@@ -18,6 +19,10 @@ namespace ninfer::runtime {
 // calibrating a device that has no measured profile.
 void install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device);
 
+// Refuses a route bias (HybridExpertOptions::route_bias) out of 0..1, with device experts or with
+// tensor parallelism, whose devices would each route by their own cache.
+void check_expert_route_bias(const EngineOptions& options);
+
 struct ModelInstance {
     using ModelContract = models::qwen3_5::RuntimeTypes;
 
@@ -25,6 +30,9 @@ struct ModelInstance {
     std::shared_ptr<core::ResidentMemorySession> residency;
     std::unique_ptr<models::qwen3_5::Model> model;
     const models::qwen3_5::execution::Parameters parameters;
+    // EngineOptions::lora_adapters and ::control_vectors, read against the model; null without
+    // either.
+    const std::shared_ptr<const models::qwen3_5::Steering> steering;
     models::qwen3_5::Frontend frontend;
     KvCapacityResolution kv_capacity_resolution;
     const std::uint32_t capacity;

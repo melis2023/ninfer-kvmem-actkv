@@ -26,6 +26,8 @@ inline constexpr std::uint32_t kDFlashVerifyMaximumWidth  = kDFlashVerifyMaximum
 struct RoundStateSpec {
     std::int32_t hidden          = 0;
     std::int32_t output_rows     = 0;
+    // Rows of a round. A speculative round holds at most kMaximumSpeculativeRows of them; under
+    // MTP the wider rounds are ordinary rounds that keep the MTP KV aligned.
     std::uint32_t batch_capacity = 1;
     // Drafts the neural drafter proposes per round.
     std::uint32_t draft_window = 0;
@@ -34,6 +36,12 @@ struct RoundStateSpec {
     std::uint32_t verify_window  = 0;
     SpeculativeBackend backend   = SpeculativeBackend::None;
     bool causal_scoring          = false;
+    // The head's logits: FP32 where its format writes the unrounded sums, else BF16.
+    DType logits_dtype = DType::BF16;
+    // LoopCD-Hidden (TextConfig::loop): its lanes (KV table rows) and a batched prefill's columns;
+    // zero lanes without.
+    std::uint32_t loop_lanes   = 0;
+    std::uint32_t loop_columns = 0;
 };
 
 // Stable pinned/device transfer format for ordinary decode. The full fixed-size object is copied
@@ -41,6 +49,7 @@ struct RoundStateSpec {
 struct OrdinaryDecodeIngress {
     std::array<TokenId, kMaximumConcurrency> tokens{};
     std::array<std::int32_t, kMaximumConcurrency> cache_positions{};
+    std::array<std::int32_t, kMaximumConcurrency> logical_frontiers{};
     std::array<std::int32_t, kMaximumConcurrency> rope_positions{};
     std::array<std::int32_t, kMaximumConcurrency> text_kv_table_rows{};
     std::array<std::int32_t, kMaximumConcurrency> state_source_slots{};
@@ -49,6 +58,10 @@ struct OrdinaryDecodeIngress {
     // speculative verification draws that position with too (speculative_accept_coupled_drafts).
     std::array<std::int32_t, kMaximumConcurrency> sample_positions{};
     std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+    // Under MTP: each row's MTP KV row and a valid column count of one, for the MTP layer's
+    // column at the round's position.
+    std::array<std::int32_t, kMaximumConcurrency> mtp_kv_table_rows{};
+    std::array<std::int32_t, kMaximumConcurrency> mtp_valid_columns{};
 };
 
 struct OrdinaryDecodeEgress {
@@ -58,80 +71,81 @@ struct OrdinaryDecodeEgress {
 // Stable pinned/device transfer formats for concurrent MTP decode. The arrays use the maximum
 // product domain; RoundState binds only the configured [K,C] and [K+1,C] prefixes.
 struct MtpDecodeIngress {
-    std::array<TokenId, kMaximumConcurrency> anchors{};
-    std::array<std::int32_t, kMaximumConcurrency> base_frontiers{};
-    std::array<std::int32_t, kMaximumConcurrency> logical_frontiers{};
-    std::array<std::int32_t, kMaximumConcurrency> remaining_budgets{};
-    std::array<std::int32_t, kMaximumConcurrency> current_extents{};
-    std::array<std::int32_t, kMaximumConcurrency> target_valid_columns{};
-    std::array<TokenId, kMaximumConcurrency * kMtpVerifyMaximumDrafts> current_drafts{};
-    std::array<std::int32_t, kMaximumConcurrency * kMtpVerifyMaximumWidth> target_rope_positions{};
-    std::array<std::int32_t, kMaximumConcurrency> text_kv_table_rows{};
-    std::array<std::int32_t, kMaximumConcurrency> mtp_kv_table_rows{};
-    std::array<std::int32_t, kMaximumConcurrency> state_source_slots{};
-    std::array<std::int32_t, kMaximumConcurrency> state_destination_slots{};
-    std::array<std::int32_t, kMaximumConcurrency> rope_deltas{};
-    std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+    std::array<TokenId, kMaximumSpeculativeRows> anchors{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> base_frontiers{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> remaining_budgets{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> current_extents{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> target_valid_columns{};
+    std::array<TokenId, kMaximumSpeculativeRows * kMtpVerifyMaximumDrafts> current_drafts{};
+    std::array<std::int32_t, kMaximumSpeculativeRows * kMtpVerifyMaximumWidth>
+        target_rope_positions{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> text_kv_table_rows{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> mtp_kv_table_rows{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> state_source_slots{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> state_destination_slots{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> rope_deltas{};
+    std::array<ops::SamplingConfig, kMaximumSpeculativeRows> sampling{};
+    // Each row's proposal sampler (runtime::draft_sampling of its request's).
+    std::array<ops::SamplingConfig, kMaximumSpeculativeRows> draft_sampling{};
 };
 
 struct MtpDecodeEgress {
-    std::array<TokenId, kMaximumConcurrency * kMtpVerifyMaximumWidth> licensed_tokens{};
-    std::array<std::int32_t, kMaximumConcurrency> licensed_counts{};
-    std::array<std::int32_t, kMaximumConcurrency> accepted_drafts{};
+    std::array<TokenId, kMaximumSpeculativeRows * kMtpVerifyMaximumWidth> licensed_tokens{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> licensed_counts{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> accepted_drafts{};
     // Step-major: all B rows for proposal step 0, followed by all B rows for step 1, etc.
-    std::array<TokenId, kMaximumConcurrency * kMtpDecodeMaximumDrafts> next_drafts{};
-    std::array<std::int32_t, kMaximumConcurrency> next_extents{};
+    std::array<TokenId, kMaximumSpeculativeRows * kMtpDecodeMaximumDrafts> next_drafts{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> next_extents{};
 };
 
 // Stable pinned/device transfer formats for one exact-B DFlash transaction. The proposal is
 // produced and verified in the same round, so no draft state crosses the round boundary.
 struct DFlashDecodeIngress {
-    std::array<TokenId, kMaximumConcurrency> anchors{};
-    std::array<std::int32_t, kMaximumConcurrency> execution_frontiers{};
-    std::array<std::int32_t, kMaximumConcurrency> context_frontiers{};
-    // Draft-side local-ring coordinates. DFlash (Full paged pool in the target's compact space)
-    // keeps the compact coordinate, but DFlash2 is cyclic-only: its rings are addressed by
-    // `position mod S` and are not moved by a KVMem window compaction, so it keeps logical
-    // positions. Using compact coordinates here makes `removed_tokens` shift every ring slot and
-    // collapses acceptance once the context crosses the B/R window.
-    std::array<std::int32_t, kMaximumConcurrency> draft_frontiers{};
-    std::array<std::int32_t, kMaximumConcurrency> proposal_extents{};
-    std::array<std::int32_t, kMaximumConcurrency> target_valid_columns{};
-    std::array<std::int32_t, kMaximumConcurrency> proposal_valid_columns{};
+    std::array<TokenId, kMaximumSpeculativeRows> anchors{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> execution_frontiers{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> context_frontiers{};
+    // The cyclic draft ring is addressed by absolute logical positions; KVMem reselection moves
+    // the target's compact coordinates but not these.
+    std::array<std::int32_t, kMaximumSpeculativeRows> draft_frontiers{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> draft_contexts{};
+    // Lowest logical ring position still live after a KVMem reselection; older slots are
+    // masked in the draft attention. DFlash2 and DSpine (all-sliding cyclic rings) consume
+    // it; a drafter with a full pool reads by row and keeps 0.
+    std::array<std::int32_t, kMaximumSpeculativeRows> draft_floors{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> proposal_extents{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> target_valid_columns{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> proposal_valid_columns{};
     // DFlash uses logical positions for its own attention. Target verification carries a separate
     // continuation RoPE position so multimodal rows retain their per-sequence rope_delta.
-    std::array<std::int32_t, kMaximumConcurrency * kDFlashVerifyMaximumWidth>
+    std::array<std::int32_t, kMaximumSpeculativeRows * kDFlashVerifyMaximumWidth>
         target_rope_positions{};
-    std::array<std::int32_t, kMaximumConcurrency> text_kv_table_rows{};
-    std::array<std::int32_t, kMaximumConcurrency> dflash_kv_table_rows{};
-    std::array<std::int32_t, kMaximumConcurrency> active_lanes{};
-    std::array<std::int32_t, kMaximumConcurrency> state_source_slots{};
-    std::array<std::int32_t, kMaximumConcurrency> state_destination_slots{};
-    std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> text_kv_table_rows{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> dflash_kv_table_rows{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> active_lanes{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> state_source_slots{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> state_destination_slots{};
+    std::array<ops::SamplingConfig, kMaximumSpeculativeRows> sampling{};
     // Rows whose proposal is the ngram copy payload below; other rows keep the neural drafter's
     // proposal. Read on the device, so one captured ngram-family graph serves every mixture.
-    std::array<std::int32_t, kMaximumConcurrency> copy_rows{};
-    // DFlash2: the lowest logical ring position still guaranteed live after a KVMem reselection;
-    // older slots are masked in the draft attention. DFlash keeps 0 (its Full pool reads by row).
-    std::array<std::int32_t, kMaximumConcurrency> draft_floors{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> copy_rows{};
     // Neural rounds copy only the prefix before ngram_tokens. Keep all controls above it;
     // proposal-only payloads below it preserve the existing vector-aligned offsets. The arrays
     // are column-major per row (row stride = the round's draft width k, <= verify maximum):
     //   ngram_tokens[row * k + step];
     //   candidates/q[row * k * slots + step * slots + slot].
-    std::array<TokenId, kMaximumConcurrency * kDFlashVerifyMaximumDrafts> ngram_tokens{};
-    std::array<TokenId,
-               kMaximumConcurrency * ops::kSparseSpeculativeCandidates * kDFlashVerifyMaximumDrafts>
+    std::array<TokenId, kMaximumSpeculativeRows * kDFlashVerifyMaximumDrafts> ngram_tokens{};
+    std::array<TokenId, kMaximumSpeculativeRows * ops::kSparseSpeculativeCandidates *
+                            kDFlashVerifyMaximumDrafts>
         ngram_candidates{};
-    std::array<float,
-               kMaximumConcurrency * ops::kSparseSpeculativeCandidates * kDFlashVerifyMaximumDrafts>
+    std::array<float, kMaximumSpeculativeRows * ops::kSparseSpeculativeCandidates *
+                          kDFlashVerifyMaximumDrafts>
         ngram_q{};
 };
 
 struct DFlashDecodeEgress {
-    std::array<TokenId, kMaximumConcurrency * kDFlashVerifyMaximumWidth> licensed_tokens{};
-    std::array<std::int32_t, kMaximumConcurrency> licensed_counts{};
-    std::array<std::int32_t, kMaximumConcurrency> accepted_drafts{};
+    std::array<TokenId, kMaximumSpeculativeRows * kDFlashVerifyMaximumWidth> licensed_tokens{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> licensed_counts{};
+    std::array<std::int32_t, kMaximumSpeculativeRows> accepted_drafts{};
 };
 
 struct OrdinaryDecodeStateLayout {
@@ -139,6 +153,8 @@ struct OrdinaryDecodeStateLayout {
     LayoutRegion egress;
     TensorRegion logits;
     TensorRegion hidden;
+    // Under MTP: the MTP layer's output of the aligning column, which no proposal reads.
+    std::optional<TensorRegion> mtp_hidden;
 };
 
 struct MtpPrefillStateLayout {
@@ -200,6 +216,8 @@ struct RoundStateLayout {
     TensorRegion logits;
     TensorRegion text_kv_table_row;
     TensorRegion backend_kv_table_row;
+    TensorRegion loop_lane_omega;
+    TensorRegion loop_column_rows;
     TensorRegion logprob_ids;
     TensorRegion logprob_values;
     TensorRegion logprob_lse;
@@ -218,6 +236,7 @@ struct OrdinaryDecodeState {
     DeviceSpan egress;
     Tensor tokens;
     Tensor cache_positions;
+    Tensor logical_frontiers;
     Tensor rope_positions;
     Tensor text_kv_table_rows;
     Tensor state_source_slots;
@@ -227,6 +246,10 @@ struct OrdinaryDecodeState {
     Tensor sampled_tokens;
     Tensor logits;
     Tensor hidden;
+    // Under MTP (mtp_hidden.data set): the MTP layer writes each row's KV at the round's position.
+    Tensor mtp_kv_table_rows;
+    Tensor mtp_valid_columns;
+    Tensor mtp_hidden;
 
     OrdinaryDecodeState() = default;
     OrdinaryDecodeState(DeviceSpan backing, const OrdinaryDecodeStateLayout& layout,
@@ -238,6 +261,8 @@ struct OrdinaryDecodeState {
 // address without making that activation part of the family round contract.
 [[nodiscard]] RoundStateLayout begin_round_state_layout(LayoutBuilder& builder,
                                                         const RoundStateSpec& spec);
+// The rows of a speculative round's frames: at most kMaximumSpeculativeRows.
+[[nodiscard]] std::uint32_t speculative_round_rows(const RoundStateSpec& spec) noexcept;
 void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layout);
 
 struct MtpPrefillState {
@@ -274,7 +299,8 @@ struct MtpDecodeState {
     Tensor state_source_slots;
     Tensor state_destination_slots;
     Tensor rope_deltas;
-    const ops::SamplingConfig* sampling = nullptr;
+    const ops::SamplingConfig* sampling       = nullptr;
+    const ops::SamplingConfig* draft_sampling = nullptr;
     Tensor licensed_tokens;
     Tensor licensed_counts;
     Tensor accepted_drafts;
@@ -315,6 +341,7 @@ struct DFlashDecodeState {
     Tensor execution_frontiers;
     Tensor context_frontiers;
     Tensor draft_frontiers;
+    Tensor draft_contexts;
     Tensor draft_floors;
     Tensor proposal_extents;
     Tensor target_valid_columns;
@@ -363,6 +390,11 @@ struct RoundState {
     Tensor logits;
     Tensor text_kv_table_row;
     Tensor backend_kv_table_row;
+    // LoopCD-Hidden's weight of each lane, FP32 [lanes] by KV table row (a request writes its own
+    // when it starts: zero with thinking off), and I32 [columns], the row of each column of a
+    // batched prefill. Empty without LoopCD.
+    Tensor loop_lane_omega;
+    Tensor loop_column_rows;
     // The logprob records a round gathers when a request asks for them: I32 and FP32
     // [kLogprobTopK, rows] and FP32 [rows], rows covering the widest round's [width, batch]; the
     // gather runs while the I32 [1] flag is nonzero.

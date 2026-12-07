@@ -22,7 +22,7 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     options.speculative.draft_tokens  = 3;
     options.speculative.proposal_head = ninfer::ProposalHead::Optimized;
     options.enable_vision             = true;
-    options.use_cuda_graph            = true;
+    options.cuda_graph_mode           = ninfer::CudaGraphMode::On;
     return options;
 }
 

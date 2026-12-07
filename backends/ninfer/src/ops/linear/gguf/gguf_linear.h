@@ -3,9 +3,12 @@
 // Products of GGUF block matrices (QType::GGUF_*, QuantLayout::GgufBlocks). Every product quantizes
 // its activation to ggml's q8_1 exactly as llama.cpp does -- that is the format's arithmetic, so it
 // happens whatever the Use's policy says -- and accumulates in FP32: ggml's vector kernel through
-// eight columns, its integer tensor-core kernel above.
+// eight columns (PTQ1_0's own kernels through gguf::vector_columns), its integer tensor-core kernel
+// above.
 
 #include "core/arena.h"
+#include "core/graph_branch.h"
+#include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -40,6 +43,10 @@ struct GgufProduct {
     float* f32            = nullptr;
     std::int32_t f32_rows = 0;
     gguf::GateActivation activation = gguf::GateActivation::Silu; // GateProduct only
+    // A BF16 Store product that reads the caller's quantized_x may run on this branch of the
+    // capture (gguf_vector_project), which the caller joins before it reads `out`; otherwise it
+    // runs in line.
+    GraphBranch* branch = nullptr;
 };
 
 // What a workspace query needs of a product: its format and [rows, k]. A gather of the input
@@ -57,20 +64,51 @@ struct GgufShape {
                                                        std::int32_t max_tokens);
 
 // Runs every product against one BF16 activation x [K,T], quantizing x once per activation layout
-// (and once more per distinct input gather).
+// (and once more per distinct input gather). A caller that already holds x's vector activation
+// (gguf::quantize_vector_activation of x without a gather, transposed where
+// gguf::vector_activation_transposed says so for the first product's type at T) passes it as
+// `quantized_x`; up to the products' gguf::vector_columns the products without a gather that read
+// that form then read it instead of a new one.
 void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
-                  WorkspaceArena& workspace, cudaStream_t stream);
+                  WorkspaceArena& workspace, cudaStream_t stream,
+                  const void* quantized_x = nullptr);
 
+// One product of gguf_vector_project: `weight` times a planar vector activation
+// (gguf::quantize_vector_activation, transposed where gguf::vector_activation_transposed says so)
+// into `out`.
+struct GgufVectorProduct {
+    const Weight* weight   = nullptr;
+    const void* activation = nullptr;
+    gguf::VectorOutput out;
+    GraphBranch* branch = nullptr; // a Store product's branch, as GgufProduct::branch
+};
+
+// gguf::vector_product for each product, t <= gguf::vector_columns of each: the stored products
+// between two whose epilogue reads an output (Accumulate, or a GateProduct's gate plane, which an
+// earlier product may write) run in any order, those of one block type, K and row size sharing
+// launches (up to gguf::kMaxVectorJobs), and on a capturing stream of an sm_90+ device each such
+// group is a parallel branch of the graph; a product whose epilogue reads an output runs alone,
+// after the ones before it. No product reads another's output as its activation. The products with
+// a `branch` are forked onto it (GraphBranch::fork) after the others, from the dependencies the
+// stream had at the call, so on a capturing stream the others' successors do not wait for them.
+void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32_t t,
+                         cudaStream_t stream);
+
+// `quantized_x`: x's vector activation, as gguf_project takes it.
 void gguf_linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& workspace,
-                 cudaStream_t stream);
+                 cudaStream_t stream, const void* quantized_x = nullptr);
+// `quantized_x`: x's vector activation, as gguf_project takes it.
 void gguf_linear_add(const Tensor& x, const Weight& w, Tensor& residual,
-                     WorkspaceArena& workspace, cudaStream_t stream);
+                     WorkspaceArena& workspace, cudaStream_t stream,
+                     const void* quantized_x = nullptr);
 
 // out = act(gate x) * (up x), act SiLU unless `activation` says GELU (tanh). `up` null means
 // `gate` is one [gate; up] parent of 2 * out rows.
+// `quantized_x`: x's vector activation, as gguf_project takes it.
 void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& out,
                  WorkspaceArena& workspace, cudaStream_t stream,
-                 gguf::GateActivation activation = gguf::GateActivation::Silu);
+                 gguf::GateActivation activation = gguf::GateActivation::Silu,
+                 const void* quantized_x = nullptr);
 // `up` null: `gate` is the one [gate; up] parent.
 [[nodiscard]] std::size_t gguf_swiglu_workspace_bytes(const GgufShape& gate, const GgufShape* up,
                                                       std::int32_t min_tokens,

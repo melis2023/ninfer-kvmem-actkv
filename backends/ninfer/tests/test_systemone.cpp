@@ -8,6 +8,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <iostream>
@@ -19,6 +20,7 @@ namespace {
 
 using namespace ninfer::serve;
 using Json = nlohmann::json;
+using ninfer::product::media_acquire::SourceKind;
 
 int failures = 0;
 
@@ -318,6 +320,16 @@ void prompts() {
                choice.sampling.presence_penalty == 0.0 && !choice.speculative_drafting,
            "one greedy token with the labels read out, no thinking, no graft, no penalties, no "
            "drafter");
+    expect(choice.raw_output, "a read whose model picks a stop token loses its record");
+    expect(choice.open_answer, "a read opens the answer it reads (Inkling 2's text block)");
+    {
+        // 27 options take two-digit labels: the second digit's reads resume from this read's
+        // endpoint, which a request publishes on an Engine with --spec only while it drafts.
+        DecisionQuestion two_digit = request.questions[0];
+        two_digit.options.resize(27, two_digit.options.back());
+        expect(make_decision_read(request, two_digit, {1, 2, 3}).speculative_drafting,
+               "a read of two-digit labels publishes no endpoint under --spec");
+    }
     const GenerationRequest noul = make_decision_read(request, request.questions[1], {1, 2, 3, 4});
     expect(user_text(noul).find(
                "Question: Reply within the hour?\nyes: money is moving\n"
@@ -463,9 +475,9 @@ void responses() {
 
     const DecisionRequest openai = parse_decisions_request(RequestJson::parse(kOpenAI));
     std::vector<DecisionAnswer> openai_answers(3);
-    openai_answers[0] = {.probabilities = {0.3, 0.7}, .label_mass = 1.0};
+    openai_answers[0] = {.probabilities = {0.3, 0.7}, .label_mass = 1.0, .argmax_is_label = true};
     openai_answers[1] = {.probabilities = {0.4, 0.6}, .label_mass = 0.5};
-    openai_answers[2] = {.probabilities = {0.8, 0.2}, .label_mass = 1.0};
+    openai_answers[2] = {.probabilities = {0.8, 0.2}, .label_mass = 1.0, .exact = false};
     const Json decision = Json::parse(make_decision_response(openai, openai_answers, 40, 3));
     expect(decision["object"] == "decision" && decision["answers"].is_array() &&
                decision["answers"].size() == 3 && decision["usage"]["total_tokens"] == 43,
@@ -486,6 +498,126 @@ void responses() {
                severity["probabilities"][1]["label"] == "broken" &&
                severity["probabilities"][1]["value"] == 1,
            "an unnamed score with labelled, indexed levels");
+    const Json& checks = decision["diagnostics"];
+    expect(checks.is_array() && checks.size() == 3 &&
+               checks[0]["argmax_is_label"] == true &&
+               close_to(checks[1]["label_mass"].get<double>(), 0.5) &&
+               checks[1]["argmax_is_label"] == false && checks[1]["readout"] == "exact" &&
+               checks[2]["readout"] == "top_k",
+           "OpenAI's diagnostics in question order");
+}
+
+// reasoning_margin: the fields, the request that reasons about a question, the read after the
+// reasoning, where the answer starts among the generated tokens, and what the response reports.
+void reasoning() {
+    const DecisionRequest plain = parse_systemone_request(RequestJson::parse(kSystemOne));
+    expect(plain.reasoning_margin == 0.0 &&
+               plain.reasoning_budget == kDefaultDecisionReasoningBudget,
+           "no reasoning unless asked, a default budget");
+    const DecisionRequest asked = parse_systemone_request(RequestJson::parse(
+        R"({"state": "s", "reasoning_margin": 0.4, "reasoning_budget": 256,
+            "questions": {"q": {"type": "noul", "instructions": "i"}}})"));
+    expect(close_to(asked.reasoning_margin, 0.4) && asked.reasoning_budget == 256,
+           "System One's reasoning margin and budget");
+    const DecisionRequest openai = parse_decisions_request(RequestJson::parse(
+        R"({"input": "s", "reasoning_margin": 1, "reasoning_budget": 65536,
+            "questions": [{"type": "predicate", "instructions": "i"}]})"));
+    expect(close_to(openai.reasoning_margin, 1.0) && openai.reasoning_budget == 65536,
+           "OpenAI's dialect takes them too");
+    // The parameter a System One request with `field` set is refused for.
+    const auto refused = [](const std::string& field) {
+        const std::string body = R"({"state": "s", )" + field +
+                                 R"(, "questions": {"q": {"type": "noul", "instructions": "i"}}})";
+        return systemone_refusal(body.c_str()).param;
+    };
+    for (const char* value : {"1.5", "-0.1", "\"0.2\""}) {
+        expect(refused(std::string(R"("reasoning_margin": )") + value) == "reasoning_margin",
+               "a reasoning margin outside 0 to 1 is refused");
+    }
+    for (const char* value : {"0", "65537", "2.5", "true"}) {
+        expect(refused(std::string(R"("reasoning_budget": )") + value) == "reasoning_budget",
+               "a reasoning budget outside 1 to 65536 tokens is refused");
+    }
+    expect(decisions_refusal(R"({"input": "s", "reasoning_budget": -1,
+                                 "questions": [{"type": "predicate", "instructions": "i"}]})")
+                   .param == "reasoning_budget",
+           "OpenAI's dialect refuses it too");
+
+    DecisionRequest request             = parse_systemone_request(RequestJson::parse(kSystemOne));
+    request.reasoning_budget            = 300;
+    const DecisionQuestion& team        = request.questions[0];
+    const GenerationRequest read        = make_decision_read(request, team, {65, 66});
+    const GenerationRequest reasons     = make_decision_reasoning(request, team);
+    const auto system_text = [](const GenerationRequest& r) {
+        return r.messages.at(0).content.at(0).text;
+    };
+    expect(reasons.messages.size() == read.messages.size() &&
+               system_text(reasons) == system_text(read) && user_text(reasons) == user_text(read),
+           "the reasoning asks the read's question in the read's words");
+    expect(reasons.enable_thinking == true && reasons.thinking_budget == 300u &&
+               reasons.max_tokens == 300 + static_cast<int>(kDecisionReasoningSlack) &&
+               reasons.logprobs && reasons.readout_tokens.empty() && !reasons.raw_output &&
+               !reasons.open_answer && reasons.speculative_drafting &&
+               reasons.sampling.temperature == 0.0,
+           "it reasons greedily within the budget and keeps its content tokens' records");
+    GenerationRequest chat;
+    ChatTurn said;
+    said.role = ninfer::ChatRole::User;
+    said.content.push_back(ContentPart{.kind = ContentKind::Text, .text = "An agent's turn"});
+    chat.messages.push_back(std::move(said));
+    chat.chat_template_kwargs_json = R"({"enable_thinking": false, "custom": 1})";
+    const GenerationRequest about  = make_decision_reasoning(request, team, &chat);
+    const Json kwargs              = Json::parse(about.chat_template_kwargs_json);
+    expect(!kwargs.contains("enable_thinking") && kwargs["custom"] == 1 &&
+               resolve_prompt_semantics(about, ServeOptions{}).enable_thinking == true,
+           "a conversation's own thinking switch yields to the reasoning's");
+    const GenerationRequest after = make_decision_reasoned_read(reasons, {65, 66});
+    expect(user_text(after) == user_text(read) && after.enable_thinking == true &&
+               !after.thinking_budget && after.max_tokens == 1 && after.raw_output &&
+               after.logprobs && after.readout_tokens == std::vector<ninfer::TokenId>({65, 66}) &&
+               !after.speculative_drafting,
+           "the read after the reasoning: its prompt, one token, the labels read out");
+
+    const auto content = [](std::vector<std::pair<ninfer::TokenId, std::string>> tokens) {
+        std::vector<ninfer::TokenLogprob> records(tokens.size());
+        for (std::size_t k = 0; k < tokens.size(); ++k) {
+            records[k].id    = tokens[k].first;
+            records[k].bytes = tokens[k].second;
+        }
+        return records;
+    };
+    // Reasoning 1 2, its close 3, the answer B (66), the stop token 9.
+    const std::vector<ninfer::TokenId> generated = {1, 2, 3, 66, 9};
+    expect(decision_reasoning_end(generated, content({{66, "B"}})) == std::optional<std::size_t>(3),
+           "the answer starts at its first content token, a stop token after it");
+    expect(decision_reasoning_end(std::vector<ninfer::TokenId>{1, 2, 3, 66},
+                                  content({{66, "B"}})) == std::optional<std::size_t>(3),
+           "or with no stop token");
+    expect(decision_reasoning_end(std::vector<ninfer::TokenId>{1, 2, 3, 7, 66, 9},
+                                  content({{7, "\n\n"}, {66, "B"}})) ==
+               std::optional<std::size_t>(4),
+           "white space before the answer belongs to the reasoning's end");
+    expect(decision_reasoning_end(std::vector<ninfer::TokenId>{66, 1, 66, 9},
+                                  content({{66, "B"}})) == std::optional<std::size_t>(2),
+           "the content is the tail, not an earlier equal token");
+    expect(!decision_reasoning_end(generated, {}) &&
+               !decision_reasoning_end(std::vector<ninfer::TokenId>{1, 7}, content({{7, " "}})) &&
+               !decision_reasoning_end(generated, content({{70, "C"}})),
+           "no answer: no content, only white space, or content the tokens do not end with");
+
+    std::vector<DecisionAnswer> answers(3);
+    answers[0] = {.probabilities = {0.1, 0.9}, .label_mass = 0.95, .argmax_is_label = true,
+                  .margin = 0.8, .reasoned = true, .reasoning_tokens = 412,
+                  .one_pass_probabilities = {0.55, 0.45}, .one_pass_margin = 0.1};
+    answers[1] = {.probabilities = {0.9, 0.1}, .label_mass = 0.5, .margin = 0.8};
+    answers[2] = {.probabilities = {0.2, 0.5, 0.3}, .label_mass = 1.0, .margin = 0.2};
+    const Json body = Json::parse(make_decision_response(request, answers, 120, 3));
+    const Json& reasoning = body["diagnostics"]["team"]["reasoning"];
+    expect(body["answers"]["team"]["choice"] == "shipping" && reasoning["tokens"] == 412 &&
+               close_to(reasoning["one_pass_probabilities"][0].get<double>(), 0.55) &&
+               close_to(reasoning["one_pass_margin"].get<double>(), 0.1) &&
+               !body["diagnostics"]["urgent"].contains("reasoning"),
+           "an answer read after reasoning reports its reasoning and its one-pass read");
 }
 
 } // namespace
@@ -537,10 +669,22 @@ void media() {
                 2,
         "a text request keeps its two parts");
 
-    expect(systemone_refusal(R"({"state": "s", "images": ["https://example.com/a.png"],
-                                 "questions": {"q": {"type": "noul", "instructions": "i"}}})")
-                   .param == "images[0]",
-           "System One takes data URLs only");
+    const auto sources = parse_systemone_request(RequestJson::parse(R"({
+        "images": ["https://example.com/a.png", "http://example.com/b.png"],
+        "questions": {"q": {"type": "noul", "instructions": "i"}}})"));
+    expect(sources.media.size() == 2 && sources.media[0].source.kind == SourceKind::Url &&
+               sources.media[1].source.kind == SourceKind::Url &&
+               sources.media[0].kind == ContentKind::Image,
+           "System One takes image URLs, which the server fetches under --media-urls");
+    for (const char* source : {"/tmp/a.png", "C:\\\\photos\\\\a.png", "a.png",
+                               "ftp://example.com/a.png", "file:///etc/passwd", ""}) {
+        const auto refusal = systemone_refusal(
+            (std::string(R"({"images": [")") + source +
+             R"("], "questions": {"q": {"type": "noul", "instructions": "i"}}})")
+                .c_str());
+        expect(refusal.status == 400 && refusal.param == "images[0]",
+               std::string("System One accepted the media source ") + source);
+    }
     expect(systemone_refusal(R"({"state": "s", "files": ["data:audio/wav;base64,AA=="],
                                  "questions": {"q": {"type": "noul", "instructions": "i"}}})")
                    .status == 501,
@@ -565,11 +709,17 @@ void media() {
                openai.media[1].source.value == "data:image/png;base64,Cw==" &&
                openai.state == "Which form is this?",
            "input_image parts in order; a message of images alone adds no text");
+    const DecisionRequest linked = parse_decisions_request(RequestJson::parse(R"({
+        "input": [{"role": "user", "content": [
+            {"type": "input_image", "image_url": "https://example.com/a.png"}]}],
+        "questions": [{"type": "predicate", "instructions": "i"}]})"));
+    expect(linked.media.size() == 1 && linked.media[0].source.kind == SourceKind::Url,
+           "OpenAI's input_image takes an HTTP(S) URL, which the server fetches under --media-urls");
     expect(decisions_refusal(R"({"input": [{"role": "user", "content": [
-                                   {"type": "input_image", "image_url": "https://example.com/a.png"}]}],
+                                   {"type": "input_image", "image_url": "/etc/passwd"}]}],
                                  "questions": [{"type": "predicate", "instructions": "i"}]})")
                    .param == "input[0].content[0].image_url",
-           "OpenAI's input_image takes a data URL");
+           "OpenAI's input_image took a local path");
     expect(decisions_refusal(R"({"input": [{"role": "user", "content": [
                                    {"type": "input_image", "file_id": "file-1"}]}],
                                  "questions": [{"type": "predicate", "instructions": "i"}]})")
@@ -581,14 +731,95 @@ void media() {
            "OpenAI's request has no images field");
 }
 
+namespace {
+
+void boxes() {
+    auto body           = RequestJson::parse(R"({"images":["data:image/png;base64,Bw=="],
+        "questions":{"target":{"type":"box","instructions":"Find the button"},
+                     "visible":{"type":"noul","instructions":"Is it visible?"}}})");
+    const auto defaults = parse_systemone_request(body);
+    expect(defaults.questions.size() == 5 && defaults.questions[0].options.size() == 101 &&
+               defaults.questions[3].box_edge == 3 &&
+               defaults.questions[4].type == DecisionType::Noul,
+           "a box expands into four coordinate distributions beside ordinary questions");
+    const auto labels = decision_labels(defaults.questions[0]);
+    expect(labels.texts.front() == "000" && labels.texts.back() == "100",
+           "the default box grid uses the existing multi-token label reader");
+    for (const auto* aggregate : {"mode", "mean", "median"}) {
+        body["questions"]["target"]["criteria"] = {{"step", 0.25}, {"aggregate", aggregate}};
+        const auto request                      = parse_systemone_request(body);
+        std::vector<DecisionAnswer> answers(5);
+        const std::array<std::size_t, 4> winners{4, 0, 3, 1};
+        for (std::size_t edge = 0; edge < winners.size(); ++edge) {
+            answers[edge].probabilities.assign(5, 0.0);
+            answers[edge].probabilities[winners[edge]] = 1.0;
+            answers[edge].label_mass                   = 0.9;
+        }
+        answers[4].probabilities = {0.8, 0.2};
+        answers[4].label_mass    = 0.9;
+        const auto response      = Json::parse(make_decision_response(request, answers, 50, 5));
+        const auto& target       = response["answers"]["target"];
+        expect(response["answers"].size() == 2 && target["aggregate"] == aggregate &&
+                   target["box"] ==
+                       Json({{"top", 0.0}, {"bottom", 1.0}, {"left", 0.25}, {"right", 0.75}}) &&
+                   target["confidence"] == 1.0 && target["edges"]["top"]["moved"] == true,
+               "coordinate estimates fold and sort without exposing internal question ids");
+        expect(close_to(response["answers"]["visible"]["confidence"], 0.72) &&
+                   response["usage"]["output_tokens"] == 5,
+               "box questions retain the existing noul confidence and usage contract");
+        for (std::size_t edge = 0; edge < 4; ++edge) { answers[edge].probabilities.assign(5, 0.2); }
+        const auto uniform = Json::parse(make_decision_response(request, answers, 50, 5));
+        expect(uniform["answers"]["target"]["confidence"] == 0.0,
+               "a uniform coordinate distribution has zero box confidence");
+        for (std::size_t edge = 0; edge < 4; ++edge) {
+            answers[edge].probabilities = {0.4, 0.0, 0.0, 0.0, 0.6};
+        }
+        const auto bimodal      = Json::parse(make_decision_response(request, answers, 50, 5));
+        const double coordinate = std::string_view(aggregate) == "mean" ? 0.5 : 1.0;
+        expect(bimodal["answers"]["target"]["box"]["top"] == coordinate,
+               "mean snaps 0.6 to the grid while mode and median select 1.0");
+    }
+    for (const auto& step : RequestJson::array({0, -0.1, 0.3, 0.001, "0.1", nullptr})) {
+        body["questions"]["target"]["criteria"] = {{"step", step}};
+        expect(systemone_refusal(body.dump().c_str()).status == 400,
+               "invalid box grids are refused");
+    }
+    body["questions"]["target"]["criteria"] = {{"aggregate", "first"}};
+    expect(systemone_refusal(body.dump().c_str()).status == 400,
+           "unknown box aggregation is refused");
+    body["questions"]["target"].erase("criteria");
+    body.erase("images");
+    body["state"] = "text alone";
+    expect(systemone_refusal(body.dump().c_str()).status == 400, "a box requires an image");
+    body["conversation"] = {
+        {"messages",
+         RequestJson::array({{{"role", "user"}, {"content", "An existing conversation"}}})}};
+    const auto conversational = parse_systemone_request(body);
+    GenerationRequest conversation;
+    ChatTurn turn;
+    turn.content.push_back(ContentPart{.kind = ContentKind::Image});
+    conversation.messages.push_back(std::move(turn));
+    validate_decision_media(conversational, &conversation);
+    bool refused                                       = false;
+    conversation.messages.front().content.front().kind = ContentKind::Video;
+    try {
+        validate_decision_media(conversational, &conversation);
+    } catch (const ApiException& error) { refused = error.error().status == 400; }
+    expect(refused, "a conversation with no still image cannot satisfy a box");
+}
+
+} // namespace
+
 int main() {
     try {
         systemone_parsing();
         decisions_parsing();
         prompts();
         media();
+        boxes();
         reading();
         responses();
+        reasoning();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

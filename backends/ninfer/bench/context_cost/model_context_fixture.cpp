@@ -4,9 +4,11 @@
 #include "artifact/reader.h"
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/host_kv_arena.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
+#include "core/pinned_memory.h"
 #include "ninfer/engine.h"
 
 #include <cuda_runtime.h>
@@ -498,7 +500,7 @@ PrefillSuiteResult measure_prefill(const ArtifactProfile& artifact,
     engine_options.kv_cache              = KvCacheStorage::BFloat16;
     engine_options.speculative.backend   = SpeculativeBackend::None;
     engine_options.enable_vision         = true;
-    engine_options.use_cuda_graph        = true;
+    engine_options.cuda_graph_mode       = ninfer::CudaGraphMode::On;
     engine_options.context_cache.enabled = false;
     engine_options.context_cache.host_state_slots       = 0;
     engine_options.context_cache.host_kv_capacity_bytes = 0;

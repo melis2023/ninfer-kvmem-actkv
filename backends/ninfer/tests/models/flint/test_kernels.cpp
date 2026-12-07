@@ -8,19 +8,25 @@
 //    K and V rows at their cache slots (ring, two sequences, a branch pass's own slots).
 //  - route and route_select: sigmoid scores of the top six logits renormalized, the expert
 //    grouping of the pairs, the decode and the tiled prompt logits; route_select's logits, experts
-//    and weights equal to route()'s bit for bit, its block count zero again after each launch.
+//    and weights equal to route()'s bit for bit (also with router rows repeated across warps,
+//    whose equal logits go to the lower id), its block count zero again after each launch and
+//    the expert sum it is given cleared; a decode call of 9 to 64 tokens routing each group of
+//    eight as a call of those alone does; with a NaN row (an overflowed hidden state), that token's
+//    experts 0..top_k-1, the other tokens' as without it.
 //  - rms_norm and ffn_combine with their BF16, q8_1 and FP32 rows; the weighted FP32 expert rows
 //    and the 2^-32 fixed-point sums.
 //  - build_mask of a prompt chunk (linear and ring) and of a branch pass, alone or after a
 //    prompt's last rows, ring_copy.
 //  - swiglu_rows, alone and with the route weights taking the power of two of a row whose 32-value
-//    sums pass the F16 limit; scale_columns and unscale_columns: the scaled values are the exact
-//    multiples, the limit holds after them, and h returns bit for bit.
+//    sums pass the F16 limit; swiglu_matrix: the bytes gguf::quantize_moe_matrix_activation writes
+//    over swiglu_rows's middles, for a down type of each schedule without F16 sums and NVFP4;
+//    scale_columns and unscale_columns: the scaled values are the exact multiples, the limit holds
+//    after them, and h returns bit for bit.
 //  - quantize_pairs: the decode middles' guard (the same powers of two, the rows within the limit
 //    and their weights untouched, a second stage's pass changing nothing) and q8_1 rows equal to
 //    ggml's quantization of the rows it leaves, F16 sums finite.
 
-#include "core/arena.h"
+#include "core/device_buffer.h"
 #include "models/flint/kernels.h"
 
 #include <cuda_bf16.h>
@@ -30,6 +36,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <random>
@@ -316,18 +323,25 @@ std::map<int, double> top_experts(const std::vector<float>& x, const std::vector
     return want;
 }
 
-void route(int tokens, bool select, std::mt19937& rng) {
+void route(int tokens, bool select, std::mt19937& rng, bool ties = false) {
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<float> x(std::size_t(tokens) * kHidden), router(std::size_t(kExperts) * kHidden);
     for (auto& v : x) { v = normal(rng); }
     for (auto& v : router) { v = 0.02f * normal(rng); }
+    // With `ties`, expert e's row is expert (e % 7)'s: equal logits across warps, lower id first.
+    for (int e = 7; ties && e < kExperts; ++e) {
+        std::copy_n(router.begin() + std::ptrdiff_t(e % 7) * kHidden, kHidden,
+                    router.begin() + std::ptrdiff_t(e) * kHidden);
+    }
     const int pairs = tokens * kTopK;
     DeviceBuffer dx(x.size() * 4), dr(router.size() * 4),
         logits(std::size_t(tokens) * kExperts * 4), ids(pairs * 4), weights(pairs * 4),
-        routing((kExperts + 1 + pairs + kExperts + 1) * 4), done(4);
+        routing((kExperts + 1 + pairs + kExperts + 1) * 4), done(4),
+        clear(std::size_t(tokens) * kHidden * 8);
     dx.copy_from_host(x.data(), x.size() * 4);
     dr.copy_from_host(router.data(), router.size() * 4);
     done.fill();
+    clear.fill(0xA5);
     auto* base = static_cast<std::int32_t*>(routing.p);
     if (select) {
         // Twice: the block count must be zero again after a launch.
@@ -337,7 +351,8 @@ void route(int tokens, bool select, std::mt19937& rng) {
                             static_cast<float*>(logits.p), static_cast<std::int32_t*>(ids.p),
                             static_cast<float*>(weights.p), base, base + kExperts + 1,
                             base + kExperts + 1 + pairs, base + kExperts + 1 + pairs + kExperts,
-                            static_cast<std::uint32_t*>(done.p), nullptr);
+                            static_cast<std::uint32_t*>(done.p), nullptr, {},
+                            static_cast<unsigned long long*>(clear.p));
         }
     } else {
         k::route(static_cast<const float*>(dx.p), kHidden, tokens, static_cast<const float*>(dr.p),
@@ -381,6 +396,10 @@ void route(int tokens, bool select, std::mt19937& rng) {
         std::uint32_t count_left = 1;
         done.copy_to_host(&count_left, 4);
         ok = ok && count_left == 0;
+        std::vector<unsigned long long> cleared(std::size_t(tokens) * kHidden, 1);
+        clear.copy_to_host(cleared.data(), cleared.size() * 8);
+        ok = ok && std::all_of(cleared.begin(), cleared.end(),
+                               [](unsigned long long v) { return v == 0; });
         // Every pair once, under its own expert; active experts ascending with their pairs.
         const std::int32_t* bounds = arrays.data();
         const std::int32_t* sorted = bounds + kExperts + 1;
@@ -402,7 +421,103 @@ void route(int tokens, bool select, std::mt19937& rng) {
         ok = ok && listed == count && int(seen.size()) == pairs && bounds[0] == 0 &&
              bounds[kExperts] == pairs;
     }
-    report(ok, std::string(select ? "route_select" : "route") + " T=" + std::to_string(tokens));
+    report(ok, std::string(select ? "route_select" : "route") + " T=" + std::to_string(tokens) +
+                   (ties ? " ties" : ""));
+}
+
+// A decode call of 9 to 64 tokens: each group of eight tokens gets the logits, experts and weights
+// a call of those tokens alone gets, bit for bit.
+void route_decode_rows(int tokens, std::mt19937& rng) {
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<float> x(std::size_t(tokens) * kHidden), router(std::size_t(kExperts) * kHidden);
+    for (auto& v : x) { v = normal(rng); }
+    for (auto& v : router) { v = 0.02f * normal(rng); }
+    const int pairs = tokens * kTopK;
+    DeviceBuffer dx(x.size() * 4), dr(router.size() * 4),
+        logits(std::size_t(tokens) * kExperts * 4), ids(pairs * 4), weights(pairs * 4);
+    dx.copy_from_host(x.data(), x.size() * 4);
+    dr.copy_from_host(router.data(), router.size() * 4);
+    k::route(static_cast<const float*>(dx.p), kHidden, tokens, static_cast<const float*>(dr.p),
+             kExperts, kTopK, static_cast<float*>(logits.p), static_cast<std::int32_t*>(ids.p),
+             static_cast<float*>(weights.p), nullptr, {}, true);
+    check(cudaDeviceSynchronize(), "route decode");
+    std::vector<float> got_l(std::size_t(tokens) * kExperts), got_w(pairs);
+    std::vector<std::int32_t> got_ids(pairs);
+    logits.copy_to_host(got_l.data(), got_l.size() * 4);
+    ids.copy_to_host(got_ids.data(), pairs * 4);
+    weights.copy_to_host(got_w.data(), pairs * 4);
+    bool ok = true;
+    for (int first = 0; first < tokens; first += 8) {
+        const int n = std::min(8, tokens - first);
+        DeviceBuffer l8(std::size_t(n) * kExperts * 4), i8(n * kTopK * 4), w8(n * kTopK * 4);
+        k::route(static_cast<const float*>(dx.p) + std::size_t(first) * kHidden, kHidden, n,
+                 static_cast<const float*>(dr.p), kExperts, kTopK, static_cast<float*>(l8.p),
+                 static_cast<std::int32_t*>(i8.p), static_cast<float*>(w8.p), nullptr);
+        check(cudaDeviceSynchronize(), "route group");
+        std::vector<float> want_l(std::size_t(n) * kExperts), want_w(n * kTopK);
+        std::vector<std::int32_t> want_ids(n * kTopK);
+        l8.copy_to_host(want_l.data(), want_l.size() * 4);
+        i8.copy_to_host(want_ids.data(), want_ids.size() * 4);
+        w8.copy_to_host(want_w.data(), want_w.size() * 4);
+        ok = ok &&
+             std::memcmp(want_l.data(), got_l.data() + std::size_t(first) * kExperts,
+                         want_l.size() * 4) == 0 &&
+             std::equal(want_ids.begin(), want_ids.end(), got_ids.begin() + first * kTopK) &&
+             std::memcmp(want_w.data(), got_w.data() + first * kTopK, want_w.size() * 4) == 0;
+    }
+    report(ok, "route decode T=" + std::to_string(tokens) + " as groups of eight");
+}
+
+// A NaN input row (an overflowed hidden state) through route() and route_select(): every expert
+// of its token ties at the lowest score, so the lower id wins and it selects experts
+// 0..top_k-1 (stale shared memory would leave other ids); the other tokens select as they do
+// without it.
+void route_nan(bool select, std::mt19937& rng) {
+    constexpr int kTokens = 3;
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<float> x(std::size_t(kTokens) * kHidden), router(std::size_t(kExperts) * kHidden);
+    for (auto& v : x) { v = normal(rng); }
+    for (auto& v : router) { v = 0.02f * normal(rng); }
+    const int pairs = kTokens * kTopK;
+    DeviceBuffer dx(x.size() * 4), dr(router.size() * 4),
+        logits(std::size_t(kTokens) * kExperts * 4), ids(pairs * 4), weights(pairs * 4),
+        routing((kExperts + 1 + pairs + kExperts + 1) * 4), done(4);
+    dr.copy_from_host(router.data(), router.size() * 4);
+    done.fill();
+    auto* base       = static_cast<std::int32_t*>(routing.p);
+    const auto route = [&](const std::vector<float>& input) {
+        dx.copy_from_host(input.data(), input.size() * 4);
+        if (select) {
+            k::route_select(static_cast<const float*>(dx.p), kHidden, kTokens,
+                            static_cast<const float*>(dr.p), kExperts, kTopK,
+                            static_cast<float*>(logits.p), static_cast<std::int32_t*>(ids.p),
+                            static_cast<float*>(weights.p), base, base + kExperts + 1,
+                            base + kExperts + 1 + pairs, base + kExperts + 1 + pairs + kExperts,
+                            static_cast<std::uint32_t*>(done.p), nullptr);
+        } else {
+            k::route(static_cast<const float*>(dx.p), kHidden, kTokens,
+                     static_cast<const float*>(dr.p), kExperts, kTopK,
+                     static_cast<float*>(logits.p), static_cast<std::int32_t*>(ids.p),
+                     static_cast<float*>(weights.p), nullptr);
+        }
+        check(cudaDeviceSynchronize(), "route NaN row");
+        std::vector<std::int32_t> got(pairs);
+        ids.copy_to_host(got.data(), pairs * 4);
+        return got;
+    };
+    const auto clean = route(x);
+    for (int i = 0; i < kHidden; ++i) { x[std::size_t(kHidden) + i] = std::nanf(""); }
+    const auto got = route(x);
+    bool ok = true;
+    for (int t = 0; t < kTokens; ++t) {
+        std::set<int> chosen;
+        for (int j = 0; j < kTopK; ++j) {
+            const int e = got[t * kTopK + j];
+            ok = ok && e >= 0 && e < kExperts && chosen.insert(e).second;
+            ok = ok && e == (t == 1 ? j : clean[t * kTopK + j]);
+        }
+    }
+    report(ok, std::string(select ? "route_select" : "route") + " NaN row");
 }
 
 // rms_norm, then ffn_combine adding the routed rows (weighted FP32 rows, or fixed-point sums) to
@@ -630,6 +745,53 @@ void swiglu(std::mt19937& rng) {
         }
     }
     report(worst < 8e-3, "swiglu_rows worst " + std::to_string(worst));
+}
+
+// swiglu_matrix against gguf::quantize_moe_matrix_activation over swiglu_rows's middles in a
+// routing's order (517 pairs of 256 experts), at a width of whole 256-value steps and one padded
+// past its last 32-value block, for down types of the D4 and D2S6 schedules and NVFP4, whose
+// activations are 4-bit on a Blackwell device.
+void swiglu_matrix(std::mt19937& rng) {
+    namespace gguf = ninfer::ops::gguf;
+    constexpr int pairs = 517, experts = 256;
+    std::normal_distribution<float> normal(0.0f, 3.0f);
+    std::uniform_int_distribution<int> expert(0, experts - 1);
+    for (const int width : {1024, 288}) {
+        std::vector<float> x(std::size_t(pairs) * 2 * width);
+        for (auto& v : x) { v = normal(rng); }
+        std::vector<std::int32_t> ids(pairs);
+        for (auto& id : ids) { id = expert(rng); }
+        DeviceBuffer dx(x.size() * 4), d_ids(ids.size() * 4),
+            middle(std::size_t(pairs) * width * 2), routes(gguf::moe_routing_bytes(experts, pairs));
+        dx.copy_from_host(x.data(), x.size() * 4);
+        d_ids.copy_from_host(ids.data(), ids.size() * 4);
+        const gguf::MoeRouting routing = gguf::moe_sort_routes(
+            static_cast<const std::int32_t*>(d_ids.p), pairs, experts, routes.p, nullptr);
+        k::swiglu_rows(static_cast<const float*>(dx.p), pairs, width,
+                       static_cast<__nv_bfloat16*>(middle.p), nullptr, nullptr);
+        for (const gguf::GgmlType down :
+             {gguf::GgmlType::Q8_0, gguf::GgmlType::Q6_K, gguf::GgmlType::IQ4_XS,
+              gguf::GgmlType::Q2_K, gguf::GgmlType::NVFP4}) {
+            const gguf::MoeMatrixActivation plan = gguf::moe_matrix_activation(down, width, true);
+            const std::size_t bytes = gguf::moe_matrix_activation_bytes(width, pairs);
+            DeviceBuffer want(bytes), got(bytes);
+            want.fill(0x5A);
+            got.fill(0x5A);
+            gguf::quantize_moe_matrix_activation(plan, static_cast<const __nv_bfloat16*>(middle.p),
+                                                 routing, pairs, 1, want.p, nullptr);
+            k::swiglu_matrix(static_cast<const float*>(dx.p), pairs, width, plan, routing, got.p,
+                             nullptr);
+            check(cudaDeviceSynchronize(), "swiglu_matrix");
+            std::vector<std::uint8_t> a(bytes), b(bytes);
+            want.copy_to_host(a.data(), bytes);
+            got.copy_to_host(b.data(), bytes);
+            report(a == b, "swiglu_matrix width " + std::to_string(width) + ", schedule " +
+                               (plan.fp4 ? std::string("nvfp4")
+                                         : std::to_string(gguf::matrix_activation_layout(down))) +
+                               (a == b ? ": the same bytes as" : ": DIFFERS from") +
+                               " quantize_moe_matrix_activation over swiglu_rows");
+        }
+    }
 }
 
 double largest_sum(const __nv_bfloat16* row, int n) {
@@ -876,7 +1038,11 @@ int main() {
         qkv(false, 0, {300, 301, 302, 300, 301}, rng, {300, 301, 302, 303, 304});
 
         for (const int tokens : {1, 3, 8}) { route(tokens, true, rng); }
+        for (const int tokens : {1, 8}) { route(tokens, true, rng, true); }
         for (const int tokens : {1, 8, 9, 100}) { route(tokens, false, rng); }
+        for (const int tokens : {9, 16, 37, 64}) { route_decode_rows(tokens, rng); }
+        route_nan(false, rng);
+        route_nan(true, rng);
 
         norms(1, false, rng);
         norms(5, true, rng);
@@ -897,6 +1063,7 @@ int main() {
         mask(0, 0, 1024, 513, true, 1);
         ring_copy(rng);
         swiglu(rng);
+        swiglu_matrix(rng);
         swiglu_guard(rng);
         pair_guard(rng);
         column_guard(rng);

@@ -115,7 +115,11 @@ def run_server(config: dict, plan: dict, texts: dict, out: Path, round_index: in
                     old, new = before.get("experts", {}), after.get("experts", {})
                     experts = {k: new[k] - old.get(k, 0) for k in new
                                if isinstance(new.get(k), (int, float))}
-                    text = response["choices"][0]["message"].get("content", "")
+                    message = response["choices"][0]["message"]
+                    text = message.get("content") or ""
+                    # A reply that the model reasons in (Inkling 2 opens reasoning itself) may
+                    # leave the content empty: the digest covers the reasoning too.
+                    reasoning = message.get("reasoning_content") or ""
                     sample = {"pass": repeat, "prompt": name, "wall": round(wall, 3),
                               "prompt_tokens": timings.get("prompt_n"),
                               "prefill_tok_s": timings.get("prompt_per_second"),
@@ -123,8 +127,9 @@ def run_server(config: dict, plan: dict, texts: dict, out: Path, round_index: in
                               "decode_tokens": timings.get("predicted_n"),
                               "decode_tok_s": timings.get("predicted_per_second"),
                               "experts": experts,
-                              "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
-                              "text": text}
+                              "text_sha256": hashlib.sha256(
+                                  (reasoning + "\0" + text).encode()).hexdigest(),
+                              "reasoning": reasoning, "text": text}
                     record["samples"].append(sample)
                     routes = max(experts.get("routes", 0), 1)
                     print(f"{label} r{round_index} p{repeat} {name:6s} prompt "

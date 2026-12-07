@@ -2,7 +2,9 @@
 
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
+#include "core/qtype.h"
 #include "ops/common/silu.h"
+#include "ops/sparse_moe/small_t/sparse_moe_small_t.h"
 #include "ops/sparse_moe/streamed_cpu_detail.h"
 
 #include <algorithm>
@@ -187,7 +189,7 @@ void stream_cpu_rows(const StreamCpuPlane& w, const StreamCpuInput& x, int row_b
         throw std::invalid_argument("streamed SparseMoe CPU rows: invalid operands");
     }
 #if defined(NINFER_CPU_EXPERT_X86)
-    if (gguf_cpu_backend_selected(backend) == GgufCpuBackend::Avx2) {
+    if (gguf_cpu_backend_avx2(backend)) {
         stream_cpu_detail::rows_avx2(w, x, row_begin, row_end, coefficients, y);
         return;
     }
@@ -206,20 +208,14 @@ namespace {
 constexpr int kHidden       = 2048;
 constexpr int kIntermediate = 512;
 constexpr int kTopK         = 8;
-constexpr int kMaxTokens    = 46; // kSparseMoeSmallTMax: the widest streamed Small-T call
+constexpr int kMaxTokens    = kSparseMoeStreamSmallTMax; // the widest streamed Small-T call
 // Rows per task are a multiple of 16 (64 bytes of FP32 outputs).
 constexpr int kRowQuantum = 16;
 
-template <class Job, class Side>
-void run(CpuSpinPool* pool, std::size_t count, Job&& job, Side&& side) {
-    if (pool) { return pool->run(count, job, side); }
-    side();
-    for (std::size_t i = 0; i < count; ++i) { job(i); }
-}
-
 template <class Job>
 void run(CpuSpinPool* pool, std::size_t count, Job&& job) {
-    run(pool, count, job, [] {});
+    if (pool) { return pool->run(count, job); }
+    for (std::size_t i = 0; i < count; ++i) { job(i); }
 }
 
 StreamCpuPlane plane(QType format, const std::vector<const std::byte*>& blobs,
@@ -275,7 +271,7 @@ ExpertCpuProducts::Done SparseMoeStreamCpu::compute(const Work& work) {
     const int pairs             = int(work.ids.size());
     const int tokens            = pairs / kTopK;
     if (pairs % kTopK != 0 || tokens < 1 || tokens > kMaxTokens) {
-        throw std::invalid_argument("streamed SparseMoe CPU: a call of 1 to 46 tokens");
+        throw std::invalid_argument("streamed SparseMoe CPU: a call of 1 to 64 tokens");
     }
     const auto* x     = reinterpret_cast<const std::uint16_t*>(work.inputs);
     const auto* alpha = reinterpret_cast<const float*>(work.inputs + std::size_t(tokens) * kHidden * 2);
@@ -336,8 +332,7 @@ ExpertCpuProducts::Done SparseMoeStreamCpu::compute(const Work& work) {
         job.input.load_bf16(j, x + std::size_t(job.pairs[std::size_t(j)] / kTopK) * kHidden);
     });
 
-    // Gate and up rows (the [gate; up] plane's first and second 512) while the calling thread runs
-    // work.side.
+    // Gate and up rows (the [gate; up] plane's first and second 512).
     std::vector<RowPart> parts;
     for (std::size_t i = 0; i < count; ++i) {
         parts.push_back(
@@ -345,18 +340,12 @@ ExpertCpuProducts::Done SparseMoeStreamCpu::compute(const Work& work) {
     }
     const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
     auto tasks                  = row_tasks(parts, threads, kRowQuantum);
-    const auto side             = [&] {
-        if (work.side) { work.side(); }
-    };
-    run(
-        work.pool, tasks.size(),
-        [&](std::size_t index) {
-            const RowTask& task = tasks[index];
-            Job& job            = jobs_[task.part];
-            stream_cpu_rows(job.gate_up, job.input, task.begin, task.end, nullptr, job.gate_up_out,
-                            backend_);
-        },
-        side);
+    run(work.pool, tasks.size(), [&](std::size_t index) {
+        const RowTask& task = tasks[index];
+        Job& job            = jobs_[task.part];
+        stream_cpu_rows(job.gate_up, job.input, task.begin, task.end, nullptr, job.gate_up_out,
+                        backend_);
+    });
     const auto rows_done = work.pool ? work.pool->finished() : Clock::now();
     const auto middle    = Clock::now();
     // The FP32 middle silu(gate) * up, as the d3 kernel stores it for d4, a pair a task.

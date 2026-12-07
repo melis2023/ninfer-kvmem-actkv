@@ -1,6 +1,7 @@
 # The portable launcher reads the same model catalog before it loads a CUDA backend.
 add_library(ninfer_model_catalog STATIC model_catalog.cpp)
 ninfer_internal_includes(ninfer_model_catalog)
+target_link_libraries(ninfer_model_catalog PUBLIC ninfer_product_launch_config)
 
 add_library(ninfer_serve STATIC
   http_transport.cpp
@@ -24,6 +25,7 @@ add_library(ninfer_serve STATIC
   anthropic_messages_http.cpp
   openai_responses_store.cpp
   translate.cpp
+  answer_now.cpp
   generation_service.cpp
   branch_memo.cpp
   request_events.cpp
@@ -40,7 +42,7 @@ add_library(ninfer_serve STATIC
   model_registry.cpp
 )
 ninfer_internal_includes(ninfer_serve)
-target_link_libraries(ninfer_serve PUBLIC kvmem PRIVATE ${CMAKE_DL_LIBS})
+target_link_libraries(ninfer_serve PRIVATE kvmem)
 target_link_libraries(ninfer_serve
   PUBLIC ninfer_engine ninfer_model_catalog Threads::Threads ninfer::json ninfer::httplib
   PRIVATE ninfer_media_acquire ninfer_product_logging ninfer_product_prompt_input
@@ -48,7 +50,14 @@ target_link_libraries(ninfer_serve
 
 # A WebUI is compiled in only from a local directory, never downloaded at configure time, so offline
 # and hermetic builds are unaffected. scripts/fetch-webui.sh unpacks llama.cpp's released WebUI into
-# such a directory.
+# such a directory. Its files compile in a library of their own that links nothing: Ninja runs a
+# target's custom command after every library the target links is built, and starts the target's
+# objects after the command. In ninfer_serve the generated source made each object of ninfer_serve
+# and of the products above it wait for the whole library closure, so a build of a few objects
+# (an object shard) compiled every library first.
+add_library(ninfer_webui_assets STATIC)
+ninfer_internal_includes(ninfer_webui_assets)
+target_link_libraries(ninfer_serve PRIVATE ninfer_webui_assets)
 set(NINFER_WEBUI_DIR "" CACHE PATH
     "Directory of built WebUI files (with index.html) to serve from ninfer-serve; empty embeds none")
 if(NINFER_WEBUI_DIR)
@@ -64,7 +73,7 @@ if(NINFER_WEBUI_DIR)
     DEPENDS ninfer_webui_embed ${NINFER_WEBUI_FILES}
     COMMENT "Embedding the WebUI from ${NINFER_WEBUI_DIR}"
     VERBATIM)
-  target_sources(ninfer_serve PRIVATE "${NINFER_WEBUI_SOURCE}")
+  target_sources(ninfer_webui_assets PRIVATE "${NINFER_WEBUI_SOURCE}")
 else()
-  target_sources(ninfer_serve PRIVATE webui_none.cpp)
+  target_sources(ninfer_webui_assets PRIVATE webui_none.cpp)
 endif()

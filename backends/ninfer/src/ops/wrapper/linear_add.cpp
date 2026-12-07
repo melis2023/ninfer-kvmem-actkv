@@ -1,6 +1,5 @@
-#include "ops/linear/t5/t5_project.h"
-
 #include "core/layout.h"
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
@@ -151,18 +150,13 @@ std::size_t linear_add_route_workspace_bytes(QType qtype, std::int32_t output_ro
         const detail::GgufShape shape{qtype, output_rows, input_rows};
         return detail::gguf_project_workspace_bytes({&shape, 1}, min_tokens, max_tokens);
     }
-    if (qtype == QType::T5_G128_FP16) {
-        if (output_rows <= 0) { throw std::invalid_argument("linear_add workspace: T5 rows must be positive"); }
-        return detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens);
-    }
-    if (is_ternary(qtype)) {
+    if (qtype == QType::T2_G128_FP16) {
         (void)linear_workspace_capacity_bytes(qtype, output_rows, input_rows, LinearPolicy::A16Only,
                                               min_tokens, max_tokens);
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc(DType::BF16, {output_rows, max_tokens});
         return std::max(layout.peak_bytes(1),
-                        detail::t2_a8_workspace_bytes(output_rows, input_rows, policy, max_tokens,
-                                                       qtype == QType::PTQ1_G128_FP16));
+                        detail::t2_a8_workspace_bytes(output_rows, input_rows, policy, max_tokens));
     }
     if (qtype == QType::BF16) {
         (void)detail::bf16_linear_add_select(output_rows, input_rows, min_tokens);
@@ -232,7 +226,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, Workspac
 }
 
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPolicy policy,
-                WorkspaceArena& ws, cudaStream_t stream) {
+                WorkspaceArena& ws, cudaStream_t stream, const void* vector_input) {
     validate_policy(policy);
     const std::int32_t t = x.ne[1];
     if (t <= 0) { throw std::invalid_argument("linear_add: T must be positive"); }
@@ -243,7 +237,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     }
 
     if (is_gguf(w.qtype)) {
-        detail::gguf_linear_add(x, w, residual_out, ws, stream);
+        detail::gguf_linear_add(x, w, residual_out, ws, stream, vector_input);
         return;
     }
 
@@ -257,12 +251,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
         return;
     }
 
-    if (w.qtype == QType::T5_G128_FP16) {
-        Tensor* outputs[]{&residual_out};
-        detail::t5_project(x, w, outputs, true, policy, &ws, stream);
-        return;
-    }
-    if (is_ternary(w.qtype)) {
+    if (w.qtype == QType::T2_G128_FP16) {
         if (detail::t2_a8_admits(policy) && detail::t2_a8_supported(w, t)) {
             detail::t2_a8_linear_add(x, w, residual_out, ws, stream);
             return;

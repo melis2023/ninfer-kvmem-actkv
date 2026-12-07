@@ -1,25 +1,22 @@
-#include "models/qwen3_5/program/structured_round.h"
+﻿#include "models/qwen3_5/program/structured_round.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/graph_execution.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
-#include "models/qwen3_5/program/speculative/mtp_trace.h"
-#include "models/qwen3_5/execution/token_dump.h"
 #include "core/nvtx.h"
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/prepare_ragged_prefix.h"
 #include "ninfer/ops/sampling.h"
-#include "models/qwen3_5/program/tool_open_mask.h"
 #include "ninfer/ops/scatter.h"
+#include "runtime/contract/draft_sampling.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
 #include <limits>
 #include <optional>
 #include <span>
@@ -46,11 +43,16 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
                          {}, state.execution.linear_attention, state.execution.io,
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
-                         &state.text_cache);
-        card.set_memory_statistics(state.execution.memory_statistics);
+                         &state.text_cache, state.mtp_cache);
         card.set_stage_runtime(state.execution.stages);
         card.set_expert_runtime(state.execution.experts);
+        card.set_read_ahead(state.execution.read_ahead);
+        card.set_steering(state.execution.steering);
         card.set_rope_yarn(state.execution.rope_yarn);
+        card.set_memory_statistics(state.execution.memory_statistics);
+        if (state.mtp_cache != nullptr) {
+            card.set_mtp_attention_window(state.execution.mtp_attention_window);
+        }
 
         Tensor tokens             = ordinary.tokens.slice(0, 0, batch_size);
         Tensor cache_positions    = ordinary.cache_positions.slice(0, 0, batch_size);
@@ -78,6 +80,19 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                     dimension(state.execution.parameters.model.resources().public_token_count),
                     ordinary.sampling, sample_positions, ops::kSamplePurposeDecode,
                     state.execution.work, state.execution.device.stream);
+        if (state.mtp_cache != nullptr) {
+            // The MTP layer's K and V at each row's position, from the sampled token and the
+            // target's hidden there, as a speculative round's alignment stores them for its
+            // accepted tokens: the next speculative round finds the MTP KV at the row's frontier.
+            const auto hidden_size = hidden.ne[0];
+            Tensor mtp_hidden      = ordinary.mtp_hidden.slice(1, 0, batch_size);
+            Tensor mtp_out         = mtp_hidden.view({hidden_size, 1, batch_size});
+            card.mtp_align_decode_batch(
+                sampled.view({1, batch_size}), hidden.view({hidden_size, 1, batch_size}),
+                cache_positions.view({1, batch_size}), rope_positions.view({1, batch_size}),
+                ordinary.mtp_valid_columns.slice(0, 0, batch_size),
+                ordinary.mtp_kv_table_rows.slice(0, 0, batch_size), envelope, mtp_out);
+        }
         CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, ordinary.egress.data,
                                    sizeof(qwen3_5::OrdinaryDecodeEgress), cudaMemcpyDeviceToHost,
                                    state.execution.device.stream));
@@ -168,6 +183,7 @@ void ProgramImpl::update_sampling(SequenceHandle handle,
     host.min_p                = sampling.min_p;
     host.presence_penalty     = sampling.presence_penalty;
     host.frequency_penalty    = sampling.frequency_penalty;
+    host.draw = sampling.gumbel ? ops::kSampleDrawGumbel : ops::kSampleDrawInverseCdf;
     // Penalties that start now count only the tokens sampled from here on.
     if ((host.presence_penalty != 0.0F || host.frequency_penalty != 0.0F) &&
         host.token_counts == nullptr) {
@@ -176,27 +192,26 @@ void ProgramImpl::update_sampling(SequenceHandle handle,
         CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), device.stream));
         host.token_counts = static_cast<std::int32_t*>(counts.data);
     }
-    Tensor config_lane = sampling_config.slice(1, static_cast<std::int32_t>(lane), 1);
-    CUDA_CHECK(cudaMemcpyAsync(config_lane.data, &host, sizeof(host), cudaMemcpyHostToDevice,
-                               device.stream));
+    upload_sampling(lane, request);
 }
 
-void ProgramImpl::ensure_suppressed_tool_open_mask(TokenId token) {
-    if (suppressed_tool_open_id == token && suppressed_tool_open_mask.p != nullptr) { return; }
-    const std::uint32_t domain = parameters.model.resources().public_token_count;
-    if (token < 0 || static_cast<std::uint32_t>(token) >= domain) {
-        throw std::logic_error("suppressed tool-open token is outside the public vocabulary");
+void ProgramImpl::upload_sampling(std::uint32_t lane, RequestControl& request) {
+    Tensor config_lane = sampling_config.slice(1, static_cast<std::int32_t>(lane), 1);
+    CUDA_CHECK(cudaMemcpyAsync(config_lane.data, &request.sampling_host,
+                               sizeof(request.sampling_host), cudaMemcpyHostToDevice,
+                               device.stream));
+    request.draft_sampling_host = runtime::draft_sampling(request.sampling_host);
+    if (draft_sampling_config.data != nullptr) {
+        Tensor draft_lane = draft_sampling_config.slice(1, static_cast<std::int32_t>(lane), 1);
+        CUDA_CHECK(cudaMemcpyAsync(draft_lane.data, &request.draft_sampling_host,
+                                   sizeof(request.draft_sampling_host), cudaMemcpyHostToDevice,
+                                   device.stream));
     }
-    const std::size_t words = (static_cast<std::size_t>(domain) + 31U) / 32U;
-    std::vector<std::uint32_t> host(words);
-    fill_forbidden_token_mask(host, static_cast<std::uint32_t>(token), domain);
-    suppressed_tool_open_mask = DeviceBuffer(words * sizeof(std::uint32_t));
-    suppressed_tool_open_mask.copy_from_host(host.data(), host.size() * sizeof(std::uint32_t));
-    suppressed_tool_open_id = token;
 }
 
 void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& request,
-                                   const ops::SamplingConfig& config) {
+                                   const ops::SamplingConfig& config,
+                                   std::span<const TokenId> penalized) {
     Tensor counts = token_counts.slice(1, static_cast<std::int32_t>(sequence.lane), 1)
                         .view({dimension(parameters.model.resources().public_token_count)});
     request.sampling_host     = config;
@@ -204,37 +219,40 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
         request.sampling_host.token_mask        = structured_round->device_mask(sequence.lane);
         request.sampling_host.token_mask_stride = structured_round->stride();
         structured_round->fill(sequence.lane, *request.grammar, device.stream);
-    } else if (request.suppressed_tool_open && *request.suppressed_tool_open >= 0 &&
-               static_cast<std::uint32_t>(*request.suppressed_tool_open) <
-                   parameters.model.resources().public_token_count) {
-        // One static column. Stride 0 makes every MTP draft column read it, so the ban does not
-        // allocate a grammar mask or change this request's draft eligibility.
-        ensure_suppressed_tool_open_mask(*request.suppressed_tool_open);
-        request.sampling_host.token_mask =
-            static_cast<const std::uint32_t*>(suppressed_tool_open_mask.p);
-        request.sampling_host.token_mask_stride = 0;
     }
+    request.mask_cost = {};
     request.next_mask.reset();
     request.speculative_stats = SpeculativeStats{
         .backend               = speculative_backend,
         .enabled               = speculative_backend != SpeculativeBackend::None,
         .draft_window          = draft_window,
         .accepted_per_position = std::vector<std::uint64_t>(widest_verify_window(), 0),
-        .adaptive              = mtp_controller.has_value(),
-        .rounds_per_window =
-            std::vector<std::uint64_t>(mtp_controller.has_value() ? draft_window : 0U, 0),
+        .adaptive              = mtp_controller.has_value() || masked_controller.has_value(),
+        .rounds_per_window     = std::vector<std::uint64_t>(
+            mtp_controller.has_value() || masked_controller.has_value() ? draft_window : 0U, 0),
     };
     request.mtp_signal.reset();
-    request.ngram_signal.reset();
+    if (masked_controller) { request.masked_signal = masked_controller->pooled(); }
     const bool penalties = request.sampling_host.presence_penalty != 0.0F ||
                            request.sampling_host.frequency_penalty != 0.0F;
-    if (penalties) { CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), device.stream)); }
+    if (penalties && penalized.empty()) {
+        CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), device.stream));
+    } else if (penalties) {
+        // The tokens a requeued request generated before its banned-word rewind, now the end of
+        // its prompt, stay counted. A copy from pageable memory returns once it is staged.
+        std::vector<std::int32_t> host(static_cast<std::size_t>(counts.numel()), 0);
+        for (const TokenId token : penalized) {
+            if (token < 0 || static_cast<std::size_t>(token) >= host.size()) {
+                throw std::invalid_argument("penalized token is outside the public token domain");
+            }
+            ++host[static_cast<std::size_t>(token)];
+        }
+        CUDA_CHECK(cudaMemcpyAsync(counts.data, host.data(), counts.bytes(),
+                                   cudaMemcpyHostToDevice, device.stream));
+    }
     request.sampling_host.token_counts =
         penalties ? static_cast<std::int32_t*>(counts.data) : nullptr;
-    Tensor config_lane = sampling_config.slice(1, static_cast<std::int32_t>(sequence.lane), 1);
-    CUDA_CHECK(cudaMemcpyAsync(config_lane.data, &request.sampling_host,
-                               sizeof(request.sampling_host), cudaMemcpyHostToDevice,
-                               device.stream));
+    upload_sampling(sequence.lane, request);
 }
 
 void ProgramImpl::arm_logprobs(bool any) {
@@ -291,7 +309,8 @@ std::int32_t ProgramImpl::arm_readout(std::span<const TokenId> ids) {
 void ProgramImpl::fetch_readout(std::int32_t count) {
     if (count <= 0) { return; }
     if (!readout_host) {
-        readout_host.emplace(kMaximumConcurrency * kMaximumReadoutTokens * sizeof(float));
+        // The device's readout plane: kMaximumReadoutTokens values (round_buffers.cpp).
+        readout_host.emplace(kMaximumReadoutTokens * sizeof(float));
     }
     CUDA_CHECK(cudaMemcpyAsync(readout_host->data(), io.readout_values.data,
                                static_cast<std::size_t>(count) * sizeof(float),
@@ -368,7 +387,8 @@ ProgramImpl::propose_ngram(std::span<const std::uint32_t> lanes,
 void ProgramImpl::take_ngram_index(RequestControl& request, PreparedPromptData& prompt) {
     // A prompt prepared for a request that does not draft carries none: that request reads one
     // token and proposes nothing, and request planning refuses a drafting request without one.
-    request.ngram          = std::move(prompt.ngram_index);
+    request.ngram.reset();
+    request.ngram_build    = std::move(prompt.ngram_index);
     request.ngram_indexed  = prompt.token_ids.size();
     request.ngram_snapshot = std::move(prompt.ngram_snapshot);
 }
@@ -384,6 +404,10 @@ NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
     const auto maximum = std::min({ngram_draft_window, remaining > 1 ? remaining - 1U : 0U, room});
     // The neural path still validates decode readiness. No draft fits an anchor-only tail.
     if (maximum == 0) { return {}; }
+    if (request.ngram_build) {
+        request.ngram = request.ngram_build->take();
+        request.ngram_build.reset();
+    }
     if (!request.ngram || request.ngram_indexed > ledger.size()) {
         throw std::logic_error("ngram committed history is not initialized");
     }
@@ -426,7 +450,6 @@ NgramProposer::Match ProgramImpl::propose_ngram_one(std::uint32_t lane,
 
 void ProgramImpl::record_ngram_round(RequestControl& request, const NgramProposer::Match& match,
                                      std::uint32_t drafted, std::uint32_t accepted) noexcept {
-    request.ngram_signal.observe(drafted, accepted);
     request.speculative_stats.ngram_rounds += 1;
     request.speculative_stats.ngram_drafted_tokens += drafted;
     request.speculative_stats.ngram_accepted_tokens += accepted;
@@ -439,10 +462,12 @@ void ProgramImpl::record_ngram_round(RequestControl& request, const NgramPropose
 
 void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> lanes,
                                                 std::span<const std::uint32_t> starts,
-                                                std::span<const std::uint32_t> counts) {
+                                                std::span<const std::uint32_t> counts,
+                                                std::span<const std::int32_t> destinations) {
     if (!is_masked_draft_backend(speculative_backend) || !dflash || !io.dflash_decode ||
         lanes.empty() || lanes.size() > max_concurrency || starts.size() != lanes.size() ||
-        counts.size() != lanes.size()) {
+        counts.size() != lanes.size() ||
+        (!destinations.empty() && destinations.size() != lanes.size())) {
         throw std::logic_error("DFlash context append has invalid membership");
     }
 
@@ -472,9 +497,9 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
             checked_i32(start, "DFlash append context frontier");
         dflash_host_ingress->execution_frontiers[row] =
             checked_i32(end, "DFlash append target frontier");
-        // The native append below reads the ring span, not the target frontiers: the ring is
-        // addressed by absolute position, so a zeroed span silently appends nothing and the
-        // draft keeps a hole for every token committed outside a draft round.
+        // The ring is addressed in absolute logical positions; the prefill/decode feature
+        // appends label it through these fields, while the target fields above stay compact
+        // for the verification's KV lookup.
         dflash_host_ingress->draft_contexts[row] =
             checked_i32(start, "DFlash append ring context");
         dflash_host_ingress->draft_frontiers[row] =
@@ -484,7 +509,8 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
         dflash_host_ingress->active_lanes[row]            = static_cast<std::int32_t>(lane);
         const StateImageSelectors selectors               = state_selectors(sequence);
         dflash_host_ingress->state_source_slots[row]      = selectors.source;
-        dflash_host_ingress->state_destination_slots[row] = selectors.destination;
+        dflash_host_ingress->state_destination_slots[row] =
+            destinations.empty() ? selectors.destination : destinations[row];
         // Context append writes only the draft caches. Target execution owns Main KV
         // coverage, including any uncommitted suffix that survives until the round is settled.
         // DFlash2 has only fixed cyclic state; DFlash also grows its Full backend KV here.
@@ -521,7 +547,8 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
     execution::DFlashAppendContext state{
         {device, parameters, work, state_images->linear(0),
          replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-         proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, mtp_attention_window, experts.get()},
+         proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, mtp_attention_window,
+         experts.get(), steering.get()},
         *dflash};
     mark_workspace_usage(workspace_plan.dflash_context);
     execution::dflash_append_context(state, features, positions, device_counts,
@@ -529,11 +556,17 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
                                      {minimum_count, maximum_count});
 }
 
+std::uint32_t ProgramImpl::speculative_extent(const RequestControl& request) noexcept {
+    return request.grammar && !request.mask_cost.speculates()
+               ? 0U
+               : std::numeric_limits<std::uint32_t>::max();
+}
+
 StructuredReadiness ProgramImpl::structured_readiness(SequenceHandle handle) {
     if (!structured_round || !valid_sequence(handle)) { return {}; }
     const std::uint32_t lane = ContractAccess::lane(handle).value;
     RequestControl& request  = requests[lane];
-    if (!request.grammar || speculative_backend != SpeculativeBackend::None) {
+    if (!request.grammar || request.mask_cost.speculates()) {
         request.next_mask.reset();
         return {};
     }
@@ -573,16 +606,25 @@ ProgramImpl::take_next_mask(RequestControl& request, const SequenceState& sequen
     return std::exchange(request.next_mask, nullptr);
 }
 
-void ProgramImpl::check_masks() {
-    if (structured_round) { structured_round->check(); }
+void ProgramImpl::observe_masks(std::span<const std::uint32_t> lanes) {
+    if (!structured_round) { return; }
+    structured_round->check();
+    for (const std::uint32_t lane : lanes) {
+        RequestControl& request = requests[lane];
+        if (request.grammar) { request.mask_cost.observe(structured_round->seconds(lane)); }
+    }
 }
 
-void ProgramImpl::validate_licensed_tokens(std::span<const TokenId> tokens) const {
-    for (const TokenId token : tokens) {
-        if (token < 0 || token >= dimension(parameters.model.resources().public_token_count)) {
-            throw std::runtime_error("target returned a token outside the public token domain");
+bool ProgramImpl::license_tokens(std::span<TokenId> tokens) const noexcept {
+    const auto limit = dimension(parameters.model.resources().public_token_count);
+    bool inside      = true;
+    for (TokenId& token : tokens) {
+        if (token < 0 || token >= limit) {
+            token  = 0;
+            inside = false;
         }
     }
+    return inside;
 }
 
 runtime::BatchedGeneratedRound
@@ -592,8 +634,12 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
     nvtx::ScopedRange round_range(nvtx::Name::DecodeOrdinaryRound, nvtx::Category::Decode,
                                   static_cast<std::uint64_t>(lanes.size()));
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
-    if (speculative_backend != SpeculativeBackend::None) {
-        throw std::logic_error("ordinary batch execution requires the ordinary backend");
+    // Under MTP, rounds of more rows than a speculative round holds run here and keep the MTP KV
+    // aligned.
+    const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
+    if ((speculative_backend != SpeculativeBackend::None && !mtp) || !io.ordinary ||
+        (mtp && (decoder->mtp_cache() == nullptr || !io.ordinary->mtp_hidden.data))) {
+        throw std::logic_error("ordinary batch execution requires the ordinary frame");
     }
     if (lanes.empty() || lanes.size() > max_concurrency || budgets.size() != lanes.size()) {
         throw std::invalid_argument("ordinary batch membership is invalid");
@@ -607,7 +653,9 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                 lanes.begin() + static_cast<std::ptrdiff_t>(row)) {
             throw std::invalid_argument("ordinary batch contains an invalid or duplicate lane");
         }
-        SequenceState& sequence = active_sequence(lane);
+        // A prefill's proposal copy lands before the round discards it.
+        if (mtp) { settle_initial_drafts(active_sequence(lane)); }
+        const SequenceState& sequence = active_sequence(lane);
         const RequestControl& request = requests[lane];
         if (request.lifecycle != Lifecycle::Active ||
             budgets[row].generated_tokens_remaining == 0 || !sequence.kv ||
@@ -616,12 +664,11 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             sequence.ledger_frontier != sequence.execution_frontier + 1 ||
             sequence.ledger.size() != sequence.ledger_frontier ||
             sequence.prefix_identity.size() != sequence.ledger_frontier ||
-            sequence.prefix_digests.size() != sequence.ledger_frontier) {
+            sequence.prefix_digests.size() != sequence.ledger_frontier ||
+            (mtp && (!sequence.kv->backend ||
+                     backend_kv_addresses->bound_row(*sequence.kv->backend) < 0 ||
+                     sequence.mtp_kv_valid != sequence.execution_frontier))) {
             throw std::logic_error("ordinary batch row is not decode-ready");
-        }
-        if (kvmem_window_tokens) {
-            prepare_window(sequence, sequence.execution_frontier, sequence.execution_frontier + 1,
-                false,false,kvmem::SelectionReason::DecodePressure);
         }
         maximum_frontier = std::max(maximum_frontier, compact_position(sequence, sequence.execution_frontier));
     }
@@ -633,12 +680,12 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable = nullptr;
         ops::CausalAttentionExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + 1};
-        if (use_cuda_graph) {
+        if (use_cuda_graph && !mtp && lanes.size() <= kMaximumGraphRows) {
             DecodeGraphProfile& profile =
                 select_graph_profile(ordinary_graphs, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "ordinary batch");
-            envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
             executable = &install_graph_profile(ordinary_graphs, profile, "ordinary batch");
+            envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
         }
 
         bool logprobs = false;
@@ -652,10 +699,6 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                 checked_i32(compact_position(sequence, frontier), "ordinary batch position");
             ordinary_host_ingress->sample_positions[row] =
                 checked_i32(frontier + 1U, "ordinary batch sample position");
-            if (kvmem_options.verify_transfers && frontier % 64 == 0) {
-                std::fprintf(stderr, "KVMEM_ACTIVE_KV route=ordinary logical=%u history=%d capacity=%u\n",
-                    frontier, ordinary_host_ingress->cache_positions[row], kvmem_window_tokens);
-            }
             ordinary_host_ingress->rope_positions[row] =
                 checked_i32(frontier, "ordinary batch RoPE position") + sequence.rope_delta;
             ordinary_host_ingress->text_kv_table_rows[row] =
@@ -663,24 +706,12 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             const StateImageSelectors selectors                 = state_selectors(sequence);
             ordinary_host_ingress->state_source_slots[row]      = selectors.source;
             ordinary_host_ingress->state_destination_slots[row] = selectors.destination;
-            // NINFER_TRACE_SLOTS=1: the indirect indices a captured decode graph reads back, so a
-            // replay-only fault can be told from a capture-time one. Host side, no sync.
-            static const bool trace_slots = [] {
-                const char* v = std::getenv("NINFER_TRACE_SLOTS");
-                return v != nullptr && v[0] != '\0' && v[0] != '0';
-            }();
-            if (trace_slots) {
-                std::fprintf(stderr,
-                             "slots | row %zu | tok %d | cache %d | rope %d | kv %d | src %d | dst %d"
-                             " | sample %d | frontier %u\n",
-                             row, static_cast<int>(ordinary_host_ingress->tokens[row]),
-                             ordinary_host_ingress->cache_positions[row],
-                             ordinary_host_ingress->rope_positions[row],
-                             ordinary_host_ingress->text_kv_table_rows[row], selectors.source,
-                             selectors.destination,
-                             ordinary_host_ingress->sample_positions[row], frontier);
-            }
             ordinary_host_ingress->sampling[row]                = request.sampling_host;
+            if (mtp) {
+                ordinary_host_ingress->mtp_kv_table_rows[row] =
+                    backend_kv_addresses->bound_row(*sequence.kv->backend);
+                ordinary_host_ingress->mtp_valid_columns[row] = 1;
+            }
             if (request.grammar) {
                 if (auto ready = take_next_mask(request, sequence, 0)) {
                     structured_round->adopt(sequence.lane, std::move(ready));
@@ -689,7 +720,7 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                 }
             }
             logprobs = logprobs || request.logprobs;
-            ensure_sequence_kv_mapped(sequence, frontier + 1, 0);
+            ensure_sequence_kv_mapped(sequence, frontier + 1, mtp ? frontier + 1 : 0);
         }
         if (structured_round) { structured_round->publish(); }
         arm_logprobs(logprobs);
@@ -698,18 +729,19 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get()},
+             mtp_attention_window, experts.get(), steering.get(), read_ahead.get()},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
             *ordinary_host_egress,
-            state_images->continuation_hidden_store()};
+            state_images->continuation_hidden_store(),
+            mtp ? decoder->mtp_cache() : nullptr};
 
-        schedule_state.execution.memory_statistics = memory_candidate_statistics ? &*memory_candidate_statistics : nullptr;
+        schedule_state.execution.memory_statistics =
+            memory_candidate_statistics ? &*memory_candidate_statistics : nullptr;
         mark_workspace_usage(workspace_plan.ordinary_round);
         execution::ordinary_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                          envelope, executable);
-        const auto launched = Clock::now();
         if (logprobs) { fetch_logprobs(static_cast<std::int32_t>(lanes.size())); }
         submit_range.reset();
         timing.begin_wait();
@@ -718,22 +750,8 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                                          static_cast<std::uint64_t>(lanes.size()));
             device.synchronize();
         }
-        // NINFER_TRACE_STEP=1: split a decode round into host submit, device wait and bookkeeping.
-        static const bool trace_step = [] {
-            const char* v = std::getenv("NINFER_TRACE_STEP");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
-        const auto waited = Clock::now();
-        check_masks();
+        observe_masks(lanes);
         timing.end_wait();
-        if (trace_step) {
-            const auto done = Clock::now();
-            const auto ms = [](auto span) {
-                return std::chrono::duration<double, std::milli>(span).count();
-            };
-            std::fprintf(stderr, "step | submit %.2f ms | wait %.2f ms | bookkeeping %.2f ms\n",
-                         ms(launched - start), ms(waited - launched), ms(done - waited));
-        }
 
         read_memory_candidates();
         const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
@@ -742,16 +760,23 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             RequestControl& request    = requests[lanes[row]];
             const std::uint32_t base_E = sequence.execution_frontier;
             const std::uint32_t base_S = sequence.ledger_frontier;
-            const TokenId token        = ordinary_host_egress->sampled_tokens[row];
-            validate_licensed_tokens(std::span<const TokenId>(&token, 1));
+            TokenId& token             = ordinary_host_egress->sampled_tokens[row];
+            if (!license_tokens(std::span<TokenId>(&token, 1))) { numerical_faults[row] = true; }
             // A round gathers every row when any of its requests asks; a row keeps a record only
             // for a request that asked.
             if (request.logprobs) {
                 round_logprobs[row] = fetched_logprob(static_cast<std::int32_t>(row), token);
             }
-            commit_memory_candidates(sequence, base_E, base_E + 1, static_cast<std::uint32_t>(row), 1);
+            commit_memory_candidates(sequence, base_E, base_E + 1,
+                                     static_cast<std::uint32_t>(row), 1);
             sequence.text_kv_valid = base_E + 1;
-            commit_sequence_kv(sequence, sequence.text_kv_valid, 0);
+            if (mtp) {
+                // The MTP KV holds the round's position; the next speculative round proposes anew.
+                sequence.mtp_kv_valid       = base_E + 1;
+                sequence.mtp_draft_count    = 0;
+                sequence.mtp_drafts_pending = false;
+            }
+            commit_sequence_kv(sequence, sequence.text_kv_valid, mtp ? sequence.mtp_kv_valid : 0);
             sequence.tail_hidden_valid = true;
             sequence.ledger.push_back(token);
             sequence.prefix_identity.append_generated(1, sequence.rope_delta);
@@ -802,6 +827,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
     }
 
     std::uint32_t maximum_frontier = 0;
+    const auto attention_capacity = kvmem_window_tokens ? kvmem_window_tokens : capacity;
     std::array<const MtpAdaptiveSignal*, kMaximumConcurrency> signals{};
     std::array<std::uint32_t, kMaximumConcurrency> available{};
     std::array<std::uint32_t, kMaximumConcurrency> room{};
@@ -814,7 +840,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             throw std::invalid_argument("MTP batch contains an invalid or duplicate lane");
         }
         settle_initial_drafts(active_sequence(lane));
-        SequenceState& sequence = active_sequence(lane);
+        const SequenceState& sequence = active_sequence(lane);
         const RequestControl& request = requests[lane];
         if (request.lifecycle != Lifecycle::Active ||
             budgets[row].generated_tokens_remaining == 0 || !sequence.kv || !sequence.kv->backend ||
@@ -829,11 +855,6 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             sequence.mtp_draft_count > draft_window) {
             throw std::logic_error("MTP batch row is not decode-ready");
         }
-        if (kvmem_window_tokens) {
-            prepare_window(sequence, sequence.execution_frontier,
-                std::min(capacity, sequence.execution_frontier +
-                    std::max(draft_window, ngram_draft_window) + draft_window),false,false,kvmem::SelectionReason::DecodePressure);
-        }
         maximum_frontier = std::max(maximum_frontier, compact_position(sequence, sequence.execution_frontier));
         signals[row]     = &request.mtp_signal;
         room[row]        = std::min(budgets[row].generated_tokens_remaining,
@@ -845,21 +866,8 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
     // A copy proposal for any row makes this a copy round, verified at the ngram window; rows
     // without one verify their neural drafts inside it. Otherwise a fixed policy verifies the
     // whole draft window, and adaptive MTP the width its controller selects, never below the
-    // narrowest width it captured. A match only wins the round while its measured yield beats
-    // that row's neural expected tokens; a rejected match falls back to the drafter.
-    std::vector<NgramProposer::Match> matches = propose_ngram(lanes, budgets);
-    for (std::size_t row = 0; row < lanes.size(); ++row) {
-        RequestControl& request = requests[lanes[row]];
-        const auto length       = static_cast<std::uint32_t>(matches[row].tokens.size());
-        if (length == 0) { continue; }
-        if (!request.ngram_signal.should_copy(
-                length, request.mtp_signal.expected_tokens(draft_window, available[row]))) {
-            matches[row].tokens.clear();
-            // A rejected match must not keep the previous copy cursor: the next round would
-            // continue a source the yield estimate just rejected.
-            request.ngram_copy_source = 0;
-        }
-    }
+    // narrowest width it captured.
+    const std::vector<NgramProposer::Match> matches = propose_ngram(lanes, budgets);
     const bool copy_round =
         std::any_of(matches.begin(), matches.end(),
                     [](const NgramProposer::Match& match) { return !match.tokens.empty(); });
@@ -873,10 +881,8 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                        mtp_minimum_adaptive_window(draft_window), draft_window);
     }
     const std::uint32_t width = verify_window + 1;
-    const auto attention_capacity = kvmem_window_tokens ? kvmem_window_tokens : capacity;
 
     const auto started = Clock::now();
-    const Clock::time_point mtp_trace_anchor = started;
     try {
         std::optional<nvtx::ScopedRange> submit_range;
         submit_range.emplace(nvtx::Name::DecodeMtpSubmit, nvtx::Category::Mtp,
@@ -884,18 +890,14 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
         DecodeGraphExecutable* executable = nullptr;
         execution::MtpCausalAttentionEnvelopes envelopes =
             mtp_causal_attention_envelopes(maximum_frontier, verify_window, draft_window, attention_capacity);
-        // The event trace runs the eager body so its cudaEvent sections actually execute;
-        // eager and replayed graphs issue the same kernel sequence. The token dump needs the
-        // same: its host readback lives inside the proposal, which a captured graph never runs.
-        if (use_cuda_graph && !execution::mtp_trace_requested() &&
-            !token_dump_enabled()) {
+        if (use_cuda_graph) {
             DecodeGraphFamily& family = copy_round ? ngram_graphs : mtp_graphs;
             DecodeGraphProfile& profile =
                 select_graph_profile(family, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "MTP batch", verify_window);
             executable = &install_graph_profile(family, profile, "MTP batch");
             envelopes  = mtp_causal_attention_envelopes(profile.max_execution_frontier,
-                                                        verify_window, draft_window, attention_capacity);
+                                                        verify_window, draft_window, capacity);
         }
 
         bool logprobs = false;
@@ -911,14 +913,11 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             const std::uint32_t extent        = std::min(
                 {row_copy ? static_cast<std::uint32_t>(match.tokens.size())
                           : sequence.mtp_draft_count,
-                 verify_window, max_by_budget, capacity - sequence.execution_frontier - 1});
+                 verify_window, max_by_budget, capacity - sequence.execution_frontier - 1,
+                 speculative_extent(request)});
             mtp_host_ingress->anchors[row]        = sequence.ledger.back();
-            mtp_host_ingress->base_frontiers[row] = checked_i32(compact_position(sequence, frontier), "MTP batch cache frontier");
-            mtp_host_ingress->logical_frontiers[row] = checked_i32(frontier, "MTP batch logical frontier");
-            if (kvmem_options.verify_transfers) {
-                std::fprintf(stderr, "KVMEM_ACTIVE_KV route=mtp logical=%u history=%d verify_columns=%u capacity=%u\n",
-                    frontier, mtp_host_ingress->base_frontiers[row], extent + 1, kvmem_window_tokens);
-            }
+            mtp_host_ingress->base_frontiers[row] =
+                checked_i32(compact_position(sequence, frontier), "MTP batch cache frontier");
             mtp_host_ingress->remaining_budgets[row] =
                 checked_i32(budgets[row].generated_tokens_remaining, "MTP batch remaining budget");
             mtp_host_ingress->current_extents[row]      = static_cast<std::int32_t>(extent);
@@ -940,8 +939,11 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             const StateImageSelectors selectors            = state_selectors(sequence);
             mtp_host_ingress->state_source_slots[row]      = selectors.source;
             mtp_host_ingress->state_destination_slots[row] = selectors.destination;
-            mtp_host_ingress->rope_deltas[row]             = sequence.rope_delta + checked_i32(sequence.window.removed_tokens, "MTP cache shift");
+            mtp_host_ingress->rope_deltas[row] =
+                sequence.rope_delta +
+                checked_i32(sequence.window.removed_tokens, "MTP cache shift");
             mtp_host_ingress->sampling[row]                = request.sampling_host;
+            mtp_host_ingress->draft_sampling[row]          = request.draft_sampling_host;
             logprobs = logprobs || request.logprobs;
             if (request.grammar) {
                 if (auto ready = take_next_mask(request, sequence, extent)) {
@@ -963,29 +965,20 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get()},
+             mtp_attention_window, experts.get(), steering.get()},
             decoder->text_kv,
             *decoder->mtp_cache(),
             frame,
             *mtp_host_ingress,
             *mtp_host_egress,
             state_images->continuation_hidden_store()};
+        schedule_state.sampled_drafts = gumbel_sampling;
+        schedule_state.execution.memory_statistics =
+            memory_candidate_statistics ? &*memory_candidate_statistics : nullptr;
 
-        schedule_state.execution.memory_statistics = memory_candidate_statistics ? &*memory_candidate_statistics : nullptr;
         mark_workspace_usage(workspace_plan.mtp_round);
-        const bool mtp_trace = execution::mtp_trace_requested();
-        const Clock::time_point mtp_trace_t0 = mtp_trace ? Clock::now() : Clock::time_point{};
         execution::mtp_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
                                     verify_window, draft_window, envelopes, executable);
-        if (mtp_trace) {
-            const auto submitted = Clock::now();
-            const auto ingress_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                        mtp_trace_t0 - mtp_trace_anchor).count();
-            const auto batch_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                      submitted - mtp_trace_t0).count();
-            std::fprintf(stderr, "MTP_TRACE window=%u ingress=%.3fms batch_submit=%.3fms\n",
-                         verify_window, double(ingress_ns) / 1e6, double(batch_ns) / 1e6);
-        }
         if (logprobs) { fetch_logprobs(static_cast<std::int32_t>(lanes.size() * width)); }
         submit_range.reset();
         timing.begin_wait();
@@ -994,10 +987,10 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                          static_cast<std::uint64_t>(lanes.size()));
             device.synchronize();
         }
-        if (mtp_trace) { execution::mtp_trace::report(verify_window); }
-        check_masks();
+        observe_masks(lanes);
         timing.end_wait();
 
+        read_memory_candidates();
         const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence       = active_sequence(lanes[row]);
@@ -1015,10 +1008,9 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                     capacity) {
                 throw std::runtime_error("MTP batch returned invalid row metadata");
             }
-            const std::span<const TokenId> row_tokens(mtp_host_egress->licensed_tokens.data() +
-                                                          row * width,
-                                                      static_cast<std::size_t>(count_i));
-            validate_licensed_tokens(row_tokens);
+            const std::span<TokenId> row_tokens(mtp_host_egress->licensed_tokens.data() + row * width,
+                                                static_cast<std::size_t>(count_i));
+            if (!license_tokens(row_tokens)) { numerical_faults[row] = true; }
             // The gather row of verification column c in batch row r is c + r * width.
             for (std::size_t c = 0; request.logprobs && c < row_tokens.size(); ++c) {
                 round_logprobs[row * width + c] =
@@ -1106,49 +1098,33 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
     // A copy proposal for any row makes this a copy round at the ngram window, on the frame
     // viewed at that width. At batch>1 the drafter also runs and the copy payload overlays it on
     // the device, so a row without a copy keeps its neural proposal; at batch one the copy alone
-    // is verified. A match only wins the round while its measured yield beats the row's neural
-    // expected tokens; a rejected match falls back to the drafter.
-    std::vector<NgramProposer::Match> matches = propose_ngram(lanes, budgets);
-    for (std::size_t row = 0; row < lanes.size(); ++row) {
-        RequestControl& request = requests[lanes[row]];
-        const auto length       = static_cast<std::uint32_t>(matches[row].tokens.size());
-        if (length == 0) { continue; }
-        const float neural = request.mtp_signal.expected_tokens(draft_window, draft_window);
-        if (!request.ngram_signal.should_copy(length, neural)) {
-            matches[row].tokens.clear();
-            request.ngram_copy_source = 0;
-        }
-    }
+    // is verified.
+    // Without a copy, adaptive MTP verifies the width its controller selects (the draft window or
+    // its half) and the drafter drafts at that width.
+    const std::vector<NgramProposer::Match> matches = propose_ngram(lanes, budgets);
     const bool copy_round =
         std::any_of(matches.begin(), matches.end(),
                     [](const NgramProposer::Match& match) { return !match.tokens.empty(); });
-    std::uint32_t verify_drafts = copy_round ? ngram_draft_window : draft_window;
-    // Adaptive width: a masked round proposes exactly the width it verifies, so a narrower round
-    // is genuinely cheaper. Price the selectable widths from the measured round costs; copy
-    // rounds keep their ngram window and do not consult the controller.
-    if (mtp_controller && !copy_round) {
-        std::array<const MtpAdaptiveSignal*, kMaximumConcurrency> signals{};
-        std::array<std::uint32_t, kMaximumConcurrency> available{};
+    std::uint32_t neural_drafts = draft_window;
+    if (masked_controller && !copy_round &&
+        std::all_of(lanes.begin(), lanes.end(),
+                    [this](std::uint32_t lane) { return lane < max_concurrency; })) {
+        std::array<const MaskedWidthSignal*, kMaximumConcurrency> signals{};
         std::array<std::uint32_t, kMaximumConcurrency> room{};
-        std::uint64_t cohort_key = 0;
         for (std::size_t row = 0; row < lanes.size(); ++row) {
-            const std::uint32_t lane = lanes[row];
-            signals[row]             = &requests[lane].mtp_signal;
-            available[row]           = draft_window;
-            room[row] = budgets[row].generated_tokens_remaining > 0
-                            ? static_cast<std::uint32_t>(budgets[row].generated_tokens_remaining)
-                            : 0U;
-            cohort_key ^= static_cast<std::uint64_t>(lane);
-            cohort_key *= 1099511628211ULL;
+            const SequenceState& sequence = active_sequence(lanes[row]);
+            signals[row]                  = &requests[lanes[row]].masked_signal;
+            room[row] = std::min(budgets[row].generated_tokens_remaining,
+                                 capacity > sequence.execution_frontier
+                                     ? capacity - sequence.execution_frontier
+                                     : 0U);
         }
-        verify_drafts =
-            std::clamp(mtp_controller->select(
-                           std::span<const MtpAdaptiveSignal* const>(signals.data(), lanes.size()),
-                           std::span<const std::uint32_t>(available.data(), lanes.size()),
-                           std::span<const std::uint32_t>(room.data(), lanes.size()), cohort_key),
-                       1U, draft_window);
+        neural_drafts = masked_controller->select(
+            std::span<const MaskedWidthSignal* const>(signals.data(), lanes.size()),
+            std::span<const std::uint32_t>(room.data(), lanes.size()));
     }
-    const bool drafter_runs = !copy_round || lanes.size() > 1;
+    const std::uint32_t verify_drafts = copy_round ? ngram_draft_window : neural_drafts;
+    const bool drafter_runs           = !copy_round || lanes.size() > 1;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         dflash_host_ingress->copy_rows[row] = !matches[row].tokens.empty() ? 1 : 0;
     }
@@ -1178,9 +1154,8 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                 lanes.begin() + static_cast<std::ptrdiff_t>(row)) {
             throw std::invalid_argument("DFlash batch contains an invalid or duplicate lane");
         }
-        SequenceState& sequence = active_sequence(lane);
+        const SequenceState& sequence = active_sequence(lane);
         const RequestControl& request = requests[lane];
-        clamp_masked_draft_floor(sequence);
         if (request.lifecycle != Lifecycle::Active ||
             budgets[row].generated_tokens_remaining == 0 || !sequence.kv ||
             text_kv_addresses->bound_row(sequence.kv->text) < 0 ||
@@ -1196,14 +1171,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             sequence.prefix_digests.size() != sequence.ledger_frontier) {
             throw std::logic_error("DFlash batch row is not decode-ready");
         }
-        // Reserve the complete verification width before binding compact target KV positions.
-        if (kvmem_window_tokens) {
-            prepare_window(sequence, sequence.execution_frontier,
-                           std::min(capacity, sequence.execution_frontier + width),false,false,kvmem::SelectionReason::DecodePressure);
-        }
-        // Graph selection follows compact target KV; the draft ring keeps logical positions.
-        maximum_frontier =
-            std::max(maximum_frontier, compact_position(sequence, sequence.execution_frontier));
+        maximum_frontier = std::max(maximum_frontier, compact_position(sequence, sequence.execution_frontier));
     }
     // Verification attention partitions each row by its full window, so the envelope covers the
     // window rather than the drafts a row actually carries: a round the output budget capped keeps
@@ -1224,9 +1192,9 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
         auto target_envelope                 = target_envelope_for(maximum_frontier);
         if (use_cuda_graph) {
             DecodeGraphFamily& family   = copy_round ? ngram_graphs : dflash_graphs;
-            DecodeGraphProfile& profile = select_graph_profile(
-                family, static_cast<std::uint32_t>(lanes.size()), maximum_frontier, "DFlash batch",
-                copy_round || mtp_controller ? verify_drafts : 0U);
+            DecodeGraphProfile& profile =
+                select_graph_profile(family, static_cast<std::uint32_t>(lanes.size()),
+                                     maximum_frontier, "DFlash batch", verify_drafts);
             executable = &install_graph_profile(family, profile, "DFlash batch");
             envelopes =
                 dflash_envelopes(profile.min_execution_frontier, profile.max_execution_frontier, capacity);
@@ -1244,50 +1212,34 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             const std::uint32_t proposed =
                 !matches[row].tokens.empty()
                     ? static_cast<std::uint32_t>(matches[row].tokens.size())
-                    : (drafter_runs ? (copy_round ? draft_window : verify_drafts) : 0U);
-            const std::uint32_t extent =
-                std::min({proposed, max_by_budget, capacity - frontier - 1U});
+                    : (drafter_runs ? neural_drafts : 0U);
+            const std::uint32_t extent = std::min(
+                {proposed, max_by_budget, capacity - frontier - 1U, speculative_extent(request)});
             dflash_host_ingress->anchors[row] = sequence.ledger.back();
-            // Target KV is rewritten into compact coordinates after a KVMem reselection,
-            // and the prefill feature sink appends the draft ring at those same compact
-            // positions. DFlash2 owns a logical ring; DFlash/DSpine must stay compact or
-            // decode would append newly committed features at logical slots the attention
-            // kernel never reads (under a swapped view, logical 1408 vs compact 640).
+            // Target KV is rewritten into compact coordinates after a KVMem reselection, and
+            // the prefill feature sink appends the draft ring at those same compact positions.
+            // DFlash2 owns a logical ring; DFlash/DSpine must stay compact or decode would
+            // append newly committed features at logical slots the attention kernel never
+            // reads (under a swapped view, logical 1408 vs compact 640).
             // target_rope_positions below stays logical for RoPE.
             const bool logical_draft = speculative_backend == SpeculativeBackend::DFlash2;
+            clamp_masked_draft_floor(sequence);
             dflash_host_ingress->execution_frontiers[row] =
                 checked_i32(compact_position(sequence, frontier), "DFlash batch frontier");
             dflash_host_ingress->context_frontiers[row] = checked_i32(
                 logical_draft ? sequence.dflash_context_frontier
                               : compact_position(sequence, sequence.dflash_context_frontier),
                 "DFlash context frontier");
-            // The ring is a dense cyclic buffer addressed by absolute positions: KVMem
-            // rebases the compact KV address on every reselection and the ring cannot follow.
+            // The ring is a dense cyclic buffer addressed by absolute positions: KVMem rebases
+            // the compact KV address on every reselection and the ring cannot follow.
             dflash_host_ingress->draft_frontiers[row] =
                 checked_i32(frontier, "draft ring frontier");
             dflash_host_ingress->draft_contexts[row] =
                 checked_i32(sequence.dflash_context_frontier, "draft ring context");
             dflash_host_ingress->draft_floors[row] =
                 checked_i32(sequence.dflash_context_floor, "draft ring floor");
-            if (std::getenv("NINFER_DSPINE_POSDUMP") != nullptr && row == 0) {
-                std::fprintf(stderr,
-                             "[posdump] decode frontier=%u compact_frontier=%u removed=%u "
-                             "ctx_frontier=%u floor=%u width=%u extent=%u append=%u %u %u %u "
-                             "anchor=%d ledger=%zu\n",
-                             frontier, compact_position(sequence, frontier),
-                             sequence.window.removed_tokens, sequence.dflash_context_frontier,
-                             sequence.dflash_context_floor, width, extent,
-                             frontier + std::min(0U, extent), frontier + std::min(1U, extent),
-                             frontier + std::min(2U, extent), frontier + std::min(3U, extent),
-                             static_cast<int>(dflash_host_ingress->anchors[row]),
-                             sequence.ledger.size());
-            }
-            // A copy round verifies at the ngram window, not the neural draft window.
-            // The target still has to compute valid attention/logits for every column the
-            // acceptance kernel may inspect. Keeping this at draft_window + 1 leaves the
-            // wider ngram columns invalid, so sparse acceptance can license tokens that
-            // were never actually verified.
-            dflash_host_ingress->proposal_valid_columns[row] = static_cast<std::int32_t>(width);
+            dflash_host_ingress->proposal_valid_columns[row] =
+                static_cast<std::int32_t>(neural_drafts + 1U);
             dflash_host_ingress->proposal_extents[row]       = static_cast<std::int32_t>(extent);
             dflash_host_ingress->target_valid_columns[row] = static_cast<std::int32_t>(extent + 1U);
             for (std::uint32_t column = 0; column < width; ++column) {
@@ -1330,18 +1282,17 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get()},
+             mtp_attention_window, experts.get(), steering.get()},
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,
             *dflash_host_ingress,
             *dflash_host_egress,
-            state_images->continuation_hidden_store(),
-            false,
-            0,
-            state_images->target_hot()};
+            state_images->continuation_hidden_store()};
         schedule_state.ngram                  = copy_round;
-        schedule_state.neural_proposal_drafts = copy_round ? draft_window : verify_drafts;
+        schedule_state.neural_proposal_drafts = neural_drafts;
+        schedule_state.execution.memory_statistics =
+            memory_candidate_statistics ? &*memory_candidate_statistics : nullptr;
 
         mark_workspace_usage(workspace_plan.dflash_round);
         execution::dflash_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
@@ -1354,9 +1305,10 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                                          static_cast<std::uint64_t>(lanes.size()));
             device.synchronize();
         }
-        check_masks();
+        observe_masks(lanes);
         timing.end_wait();
 
+        read_memory_candidates();
         const double seconds = std::chrono::duration<double>(Clock::now() - started).count();
         for (std::size_t row = 0; row < lanes.size(); ++row) {
             SequenceState& sequence       = active_sequence(lanes[row]);
@@ -1374,10 +1326,9 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                     capacity) {
                 throw std::runtime_error("DFlash batch returned invalid row metadata");
             }
-            const std::span<const TokenId> row_tokens(dflash_host_egress->licensed_tokens.data() +
-                                                          row * width,
-                                                      static_cast<std::size_t>(count_i));
-            validate_licensed_tokens(row_tokens);
+            const std::span<TokenId> row_tokens(dflash_host_egress->licensed_tokens.data() + row * width,
+                                                static_cast<std::size_t>(count_i));
+            if (!license_tokens(row_tokens)) { numerical_faults[row] = true; }
             for (std::size_t c = 0; request.logprobs && c < row_tokens.size(); ++c) {
                 round_logprobs[row * width + c] =
                     fetched_logprob(static_cast<std::int32_t>(row * width + c), row_tokens[c]);
@@ -1393,19 +1344,20 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                         1;
                 }
             }
-            // The adaptive controller prices the neural round; a copy round's payload is not a
-            // draft of this estimator.
-            if (mtp_controller && !copy_round) {
+            // The adaptive controller measures the neural drafter only.
+            if (masked_controller && !copy_round) {
                 request.speculative_stats.rounds_per_window[verify_drafts - 1U] += 1;
-                if (mtp_controller->transitioned()) {
+                if (masked_controller->transitioned()) {
                     request.speculative_stats.window_transitions += 1;
                 }
             }
             if (!matches[row].tokens.empty()) {
                 record_ngram_round(request, matches[row], extent,
                                    static_cast<std::uint32_t>(accepted_i));
-            } else if (mtp_controller && extent != 0) {
-                request.mtp_signal.observe(extent, static_cast<std::uint32_t>(accepted_i));
+            } else if (masked_controller && extent == verify_drafts) {
+                // A round its budget cut short says nothing of the width's survival.
+                masked_controller->observe_round(request.masked_signal, verify_drafts,
+                                                 static_cast<std::uint32_t>(accepted_i));
             }
             sequence.dflash_context_frontier = base_E;
             request.pending                  = PendingCandidate{
@@ -1419,9 +1371,9 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             request.lifecycle = Lifecycle::Pending;
             request.timings.decode_seconds += seconds;
         }
-        if (mtp_controller && !copy_round) {
-            mtp_controller->observe_execution(static_cast<std::uint32_t>(lanes.size()),
-                                              verify_drafts, seconds);
+        if (masked_controller && !copy_round) {
+            masked_controller->observe_execution(static_cast<std::uint32_t>(lanes.size()),
+                                                 verify_drafts, seconds);
         }
         return runtime::BatchedGeneratedRound{
             .tokens     = std::span<const TokenId>(dflash_host_egress->licensed_tokens.data(),
@@ -1451,10 +1403,16 @@ runtime::BatchedGeneratedRound
 ProgramImpl::decode_raw(std::span<const std::uint32_t> lanes,
                         std::span<const runtime::RoundBudget> budgets,
                         runtime::ExecutionTiming* failed_timing) {
+    numerical_faults.fill(false);
     if (speculative_backend == SpeculativeBackend::None) {
         return decode_ordinary_batch(lanes, budgets, failed_timing);
     }
     if (speculative_backend == SpeculativeBackend::Mtp) {
+        // A speculative round holds at most kMaximumSpeculativeRows rows; wider rounds are
+        // ordinary rounds that keep the MTP KV aligned.
+        if (lanes.size() > kMaximumSpeculativeRows) {
+            return decode_ordinary_batch(lanes, budgets, failed_timing);
+        }
         return decode_mtp_batch(lanes, budgets, failed_timing);
     }
     return decode_dflash_batch(lanes, budgets, failed_timing);
@@ -1463,7 +1421,7 @@ ProgramImpl::decode_raw(std::span<const std::uint32_t> lanes,
 runtime::ExecutionTiming ProgramImpl::resolve_non_speculative_pending(
     SequenceState& sequence, RequestControl& request, std::uint32_t accepted_tokens, bool terminal,
     std::optional<std::uint32_t> prefix_execution_split_after,
-    runtime::ExecutionTiming* failed_timing) {
+    std::optional<std::uint32_t> stop_hold_after, runtime::ExecutionTiming* failed_timing) {
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Post, failed_timing);
     if (request.lifecycle != Lifecycle::Pending) {
         throw std::logic_error("pending resolution requires a pending generated round");
@@ -1519,8 +1477,13 @@ runtime::ExecutionTiming ProgramImpl::resolve_non_speculative_pending(
         settle_state_fork(sequence);
     }
     trim_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));
+    // The round's one token begins a stop string's hold: the state has not read it yet.
+    if (stop_hold_after) {
+        timing.resume_submit();
+        stop_hold_copy(sequence);
+        timing.resume_post();
+    }
     if (terminal) { sequence.mtp_draft_count = 0; }
-    capture_memory_reconstruction_if_ready(sequence);
     request.lifecycle = terminal ? Lifecycle::Finishable : Lifecycle::Active;
     request.pending   = {};
     return timing.finish();
@@ -1528,3 +1491,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_non_speculative_pending(
 
 
 } // namespace ninfer::models::qwen3_5::detail
+
+
+
+
+

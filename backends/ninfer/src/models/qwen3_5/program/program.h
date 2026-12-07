@@ -205,6 +205,8 @@ public:
     // What each further device reserves (device 1 first). Empty on one device.
     [[nodiscard]] std::span<const std::size_t> extra_rank_reservation_bytes() const noexcept;
     [[nodiscard]] std::size_t workspace_capacity_bytes() const noexcept;
+    // Pages at the end of the Main and MTP pools that live in pinned host memory (KV host tier).
+    [[nodiscard]] std::uint32_t kv_host_pages() const noexcept;
     // The context-cache shape this plan was frozen with. An engaged host RAM budget has already
     // resolved the Host state slots, Host KV bytes and long-anchor count here, so a reader that
     // reports or enforces capacity must take them from the plan rather than from raw options.
@@ -230,7 +232,17 @@ public:
     SequencePlanner& operator=(const SequencePlanner&) = delete;
 
     [[nodiscard]] const runtime::SequenceCapacityCurve& capacity_curve() const noexcept;
-    [[nodiscard]] SequencePlan finalize(std::uint32_t main_page_groups) &&;
+    [[nodiscard]] SequencePlan finalize(std::uint32_t main_page_groups,
+                                        std::uint32_t kv_host_pages = 0) &&;
+    // The KV host tier's view of the layout: device bytes one Main page group adds across every
+    // pool that grows with it (Main and MTP), and how many page-major KV planes those pools hold,
+    // each of which may keep up to two partial granules of its host pages on the device. Zero
+    // planes when the plan cannot take a tier (several devices, or a head-major draft pool).
+    struct HostTierShape {
+        std::size_t page_bytes = 0;
+        std::size_t planes     = 0;
+    };
+    [[nodiscard]] HostTierShape host_tier_shape() const;
 
 public:
     explicit SequencePlanner(std::unique_ptr<detail::SequencePlannerImpl> impl) noexcept;
@@ -820,7 +832,8 @@ public:
           transaction_(std::exchange(other.transaction_, 0)), rows_(other.rows_),
           row_count_(std::exchange(other.row_count_, 0)), tokens_(other.tokens_),
           row_counts_(other.row_counts_), logprobs_(other.logprobs_),
-          row_stride_(other.row_stride_), timing_(other.timing_) {
+          row_stride_(other.row_stride_), timing_(other.timing_),
+          numerical_faults_(other.numerical_faults_) {
         other.tokens_     = {};
         other.row_counts_ = {};
         other.logprobs_   = {};
@@ -845,6 +858,11 @@ public:
 
     [[nodiscard]] std::uint32_t row_stride() const noexcept { return row_stride_; }
 
+    // The row's logits came out non-finite, or a token of its run lay outside the vocabulary (the
+    // run holds 0 there): its request ends with RequestErrorKind::NumericalFailure, released as a
+    // cancelled one's, and the other rows commit.
+    [[nodiscard]] bool numerical_fault(std::size_t row) const { return numerical_faults_.at(row); }
+
     [[nodiscard]] runtime::ExecutionTiming execution_timing() const noexcept { return timing_; }
 
 private:
@@ -857,6 +875,7 @@ private:
     std::span<const runtime::RawTokenLogprob> logprobs_;
     std::uint32_t row_stride_ = 0;
     runtime::ExecutionTiming timing_;
+    std::array<bool, kMaximumConcurrency> numerical_faults_{};
 
     friend struct detail::RuntimeContractAccess;
 };
@@ -1103,16 +1122,23 @@ public:
     // Replaces the sampling of an active sequence from its next round; the grammar mask and the
     // penalty counts carry over.
     void update_sampling(SequenceHandle sequence, const ResolvedSamplingParameters& sampling);
-    // With ordinary decoding, the next grammar mask computes ahead after the last commit; the
-    // Engine leaves that lane out of rounds until it is ready. Speculative rounds compute their
-    // masks alongside verification and do not change draft eligibility based on mask duration.
+    // A decode-ready sequence whose grammar masks are costly decodes without drafts, its next mask
+    // computing on a thread of its own from the first call after its last commit; the Engine
+    // leaves the lane out of rounds until it is ready, so its mask holds no other lane's round.
     [[nodiscard]] StructuredReadiness structured_readiness(SequenceHandle sequence);
     // Blocks until the open context transaction's submitted Host transfer completes, so an idle
     // worker resumes the transaction as soon as it can progress. Returns false, without
     // waiting, when no transfer is in flight. A failed transfer surfaces at the next progress.
     [[nodiscard]] bool wait_context_transfer() noexcept;
+    // The tokens a planned prefill step computes: EngineOptions::prefill_chunk, aligned to the
+    // attention's waves for an INT8-family KV cache. A request's service projection counts its
+    // prefill steps in this unit.
+    [[nodiscard]] std::uint32_t prefill_chunk() const noexcept;
+    // Runs one prefill step. `max_tokens` (0: none) cuts a text step below the planned chunk, as a
+    // capture frontier cuts it; a step through a media item runs as planned.
     [[nodiscard]] PrefillProgress
-    advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr);
+    advance_prefill(SequenceHandle sequence, runtime::ExecutionTiming* failed_timing = nullptr,
+                    std::uint32_t max_tokens = 0);
     // The columns and segments a sequence's next prefill step adds to a pass shared with other
     // sequences' last chunks; empty when its step must run alone (a media prompt, a capture or tap
     // inside the rest of the prompt, drafter work, more than one chunk left, ...). A branched read
@@ -1263,6 +1289,9 @@ public:
     // Device pages a prefetch could fill now: free ones and host-backed cached ones.
     [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept;
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
+    // The tensor-parallel exchange's routes (TensorParallelExchange::describe); empty without
+    // tensor parallelism.
+    [[nodiscard]] std::string tensor_parallel_routes() const;
     // Installs the Engine's calibrated machine model for hybrid admission choice and eviction.
     void set_hybrid_cost(const runtime::prefix_cache::CacheCostModel& cost);
     // Longest predicted wait for a prefilling sibling's snapshot that admission may choose over
@@ -1281,9 +1310,10 @@ public:
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     [[nodiscard]] ExpertResidencyStats expert_residency_stats() const;
     // Largest output budget for a prompt of `prompt_tokens` whose admission entitlement (main KV and
-    // any MTP/DFlash backend KV, draft window included) fits one lane's share of each pool, so that
-    // every configured lane can hold such a request at once; clamped to the remaining context. Reads
-    // only fixed startup capacities, so any thread may call it.
+    // any MTP/DFlash backend KV, draft window included) fits one lane's share of each pool beside
+    // the pages the context cache's snapshot tails take, so that every configured lane can hold
+    // such a request at once; clamped to the remaining context. Reads only fixed startup
+    // capacities, so any thread may call it.
     [[nodiscard]] std::uint32_t concurrent_output_budget(std::uint32_t prompt_tokens) const noexcept;
     void reset_memory_peaks() noexcept;
 
@@ -1305,7 +1335,8 @@ private:
 
     friend std::unique_ptr<Program> create_program(const execution::Parameters&, SequencePlan&&,
                                                    DeviceContext&, const StartupObserver&,
-                                                   std::unique_ptr<execution::NativeExpertRuntime>);
+                                                   std::unique_ptr<execution::NativeExpertRuntime>,
+                                                   const Steering*);
 };
 
 namespace detail {
@@ -1418,7 +1449,8 @@ struct RuntimeContractAccess {
     make_pending(const void* owner, std::uint64_t transaction, std::span<const SequenceHandle> rows,
                  std::span<const TokenId> tokens, std::span<const std::int32_t> row_counts,
                  std::span<const runtime::RawTokenLogprob> logprobs, std::uint32_t row_stride,
-                 runtime::ExecutionTiming timing) {
+                 runtime::ExecutionTiming timing,
+                 const std::array<bool, kMaximumConcurrency>& numerical_faults) {
         PendingBatch out;
         out.owner_       = owner;
         out.transaction_ = transaction;
@@ -1429,6 +1461,7 @@ struct RuntimeContractAccess {
         out.logprobs_   = logprobs;
         out.row_stride_ = row_stride;
         out.timing_     = timing;
+        out.numerical_faults_ = numerical_faults;
         return out;
     }
 
@@ -1464,11 +1497,6 @@ struct RuntimeContractAccess {
                                                     const EngineOptions& options,
                                                     std::uint32_t resident_main_pages = 0);
 
-// A temporary Program captures the configured graphs, then releases its arenas.
-// Allocation pressure returns no reading; execution errors must propagate.
-[[nodiscard]] std::optional<std::size_t> measure_cuda_graph_bytes(
-    const execution::Parameters&, DeviceContext&, const EngineOptions&);
-
 // Overlay Vision residency: sizes one encode window for these options, checks that the evictable
 // weight tail covers it and captures the weight pool's window mirror. Call once after load and
 // before sequence planning, so the pinned mirror is already charged when KV capacity resolves.
@@ -1480,9 +1508,11 @@ struct RuntimeContractAccess {
 [[nodiscard]] std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                                       SequencePlan&& plan, DeviceContext& device,
                                                       const StartupObserver& startup_observer);
+// `steering`, when given, holds the LoRA adapters and control vectors the plan was sized for.
 [[nodiscard]] std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                                       SequencePlan&& plan, DeviceContext& device,
                                                       const StartupObserver& startup_observer,
-                                                      std::unique_ptr<execution::NativeExpertRuntime> experts);
+                                                      std::unique_ptr<execution::NativeExpertRuntime> experts,
+                                                      const Steering* steering);
 
 } // namespace ninfer::models::qwen3_5

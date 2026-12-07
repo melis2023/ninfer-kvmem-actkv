@@ -1,5 +1,9 @@
-// Native Flash-Next experts against independently decoded stored words and complete FP64 math.
-#include "core/device.h"
+// Native experts against independently decoded stored words and complete FP64 math, at
+// Qwen3.8-Flash-Next's geometry (hidden 2560, experts 640 wide, ten of 512 a token) and
+// Qwen4-35B-A3B's (2048, 512, eight of 256).
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
+#include "core/qtype.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ops/op_tester.h"
 
@@ -17,7 +21,11 @@
 
 namespace {
 using namespace ninfer;
-constexpr int H = 2560, I = 640, TOP = 10, E = 512, DISTINCT = 3;
+int H = 2560, I = 640, TOP = 10, E = 512;
+constexpr int DISTINCT = 3;
+void use_geometry(int hidden, int width, int top, int experts) {
+    H = hidden, I = width, TOP = top, E = experts;
+}
 
 void check(cudaError_t status) {
     if (status != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(status)); }
@@ -184,7 +192,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                 for (int c = 0; c < H; ++c) { x[std::size_t(t) * H + c] = __float2bfloat16(input[t % 3][c]); }
                 shared[t] = t == 0 ? 0 : 0.1f + (t % 7) * 0.1f;
                 for (int slot = 0; slot < TOP; ++slot) {
-                    const int e = t == 0 && slot == 0 ? 511 : (t * 13 + slot * 51) % E;
+                    const int e = t == 0 && slot == 0 ? E - 1 : (t * 13 + slot * 51) % E;
                     ids[t * TOP + slot] = e;
                     weights[t * TOP + slot] = float(slot + 1) / 55;
                     for (int c = 0; c < H; ++c) {
@@ -201,16 +209,16 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                 tw(dw.p, DType::FP32, {TOP, tokens}), ts(ds.p, DType::FP32, {tokens}),
                 ty(dy.p, DType::FP32, {H, tokens});
             WorkspaceArena workspace(ops::moe_experts_native_workspace_bytes(tokens));
-            const auto execute = [&] { ops::moe_experts_native(tx, ti, tw, ts, banks, nullptr, workspace, ty, nullptr); };
+            const auto execute = [&] { ops::moe_experts_native(tx, ti, tw, &ts, banks, nullptr, workspace, ty, nullptr); };
             if (tokens == 1) {
                 const auto refused = [&](const ops::NativeMoeWeights& invalid) {
                     bool rejected = false;
-                    try { ops::moe_experts_native(tx, ti, tw, ts, invalid, nullptr, workspace, ty, nullptr); }
+                    try { ops::moe_experts_native(tx, ti, tw, &ts, invalid, nullptr, workspace, ty, nullptr); }
                     catch (const std::invalid_argument&) { rejected = true; }
                     require(rejected, "native expert accepted an unsupported bank contract");
                 };
                 auto invalid = banks;
-                invalid.experts = 9; refused(invalid);
+                invalid.experts = TOP - 1; refused(invalid); // fewer experts than a token routes
                 invalid = banks; invalid.gate.format = QType::GGUF_Q2_0; refused(invalid);
                 invalid = banks; invalid.shared_down.experts = nullptr; refused(invalid);
                 invalid = banks; invalid.up.format = QType::BF16;
@@ -221,11 +229,29 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
             dy.copy_to_host(actual.data(), dy.bytes);
             execute(); check(cudaDeviceSynchronize()); dy.copy_to_host(repeat.data(), dy.bytes);
             require(std::memcmp(actual.data(), repeat.data(), dy.bytes) == 0, "native expert repeat differs");
+            {
+                // No shared expert gives the bytes of a shared gate of zero, its banks unread.
+                DeviceBuffer zero_gate(shared.size() * 4);
+                zero_gate.fill(0);
+                const Tensor tz(zero_gate.p, DType::FP32, {tokens});
+                std::vector<float> zero(expected.size()), none(expected.size());
+                ops::moe_experts_native(tx, ti, tw, &tz, banks, nullptr, workspace, ty, nullptr);
+                check(cudaDeviceSynchronize()); dy.copy_to_host(zero.data(), dy.bytes);
+                auto unshared = banks;
+                unshared.shared_gate.experts = nullptr;
+                unshared.shared_up.experts = nullptr;
+                unshared.shared_down.experts = nullptr;
+                ops::moe_experts_native(tx, ti, tw, nullptr, unshared, nullptr, workspace, ty, nullptr);
+                check(cudaDeviceSynchronize()); dy.copy_to_host(none.data(), dy.bytes);
+                require(std::memcmp(zero.data(), none.data(), dy.bytes) == 0,
+                        "native experts without a shared expert differ from a gate of zero");
+                dy.copy_from_host(actual.data(), dy.bytes);
+            }
             if (tokens == 9 || tokens == 17 || tokens == 33) {
                 cudaStream_t stream; cudaGraph_t graph; cudaGraphExec_t executable;
                 check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
                 check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-                ops::moe_experts_native(tx, ti, tw, ts, banks, nullptr, workspace, ty, stream);
+                ops::moe_experts_native(tx, ti, tw, &ts, banks, nullptr, workspace, ty, stream);
                 check(cudaStreamEndCapture(stream, &graph));
                 check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
                 for (int replay = 0; replay < 3; ++replay) { check(cudaGraphLaunch(executable, stream)); }
@@ -243,7 +269,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
             }
             const double relative = std::sqrt(error / std::max(norm, 1e-30));
             const double gross = largest / std::max(peak, 1e-15);
-            std::cout << "native gu=" << int(gu) << " down=" << int(d) << " panel=" << panel
+            std::cout << "native H=" << H << " gu=" << int(gu) << " down=" << int(d) << " panel=" << panel
                       << " mixed=" << mixed << " a8=" << a8 << " T=" << tokens << " relative_l2=" << relative
                       << " max_over_peak=" << gross << '\n';
             require(relative < (a8 ? 0.04 : 0.001) && gross < (a8 ? 0.16 : 0.004),
@@ -265,7 +291,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                         partitioned.down.experts = static_cast<const Weight*>(empty_operands.p);
                     }
                     const auto partition = [&] {
-                        ops::moe_experts_native(tx, ti, tw, ts, partitioned, &parts, workspace, ty, nullptr);
+                        ops::moe_experts_native(tx, ti, tw, &ts, partitioned, &parts, workspace, ty, nullptr);
                     };
                     partition();
                     dy.copy_to_host(actual.data(), dy.bytes);
@@ -289,7 +315,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                     }
                     const double part_relative = std::sqrt(part_error / std::max(part_norm, 1e-30));
                     const double part_gross = part_largest / std::max(part_peak, 1e-15);
-                    std::cout << "native parts none=" << none << " T=" << tokens << " a8=" << a8
+                    std::cout << "native H=" << H << " parts none=" << none << " T=" << tokens << " a8=" << a8
                               << " panel=" << panel << " relative_l2=" << part_relative
                               << " max_over_peak=" << part_gross << '\n';
                     require(part_relative < (a8 ? 0.04 : 0.001) && part_gross < (a8 ? 0.16 : 0.004),
@@ -316,6 +342,15 @@ int main() try {
     run(QType::BF16, QType::BF16, false);
     run(QType::Q2_G64_FP16, QType::Q2_G64_FP16, false, true);
     run(QType::Q2_G64_FP16, QType::Q2_G64_FP16, true, true);
+    run(QType::BF16, QType::BF16, false, true);
+    use_geometry(2048, 512, 8, 256);
+    for (bool panel : {false, true}) {
+        run(QType::Q4_G64_FP16, QType::Q5_G64_FP16, panel);
+        run(QType::Q8_G32_FP16, QType::Q8_G32_FP16, panel);
+        run(QType::Q2_G64_FP16, QType::Q2_G64_FP16, panel, true);
+    }
+    run(QType::Q6_G64_FP16, QType::Q6_G64_FP16, true);
+    run(QType::BF16, QType::BF16, false);
     run(QType::BF16, QType::BF16, false, true);
     std::cout << "NATIVE_EXPERTS_PASS\n";
     return 0;

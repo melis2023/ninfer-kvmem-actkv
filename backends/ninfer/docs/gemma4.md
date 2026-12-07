@@ -1,9 +1,13 @@
-# Gemma 4 26B-A4B
+# Gemma 4 26B-A4B and 31B
 
-NInfer runs Google's Gemma 4 26B-A4B (`Gemma4ForConditionalGeneration`: the text model
-`Gemma4ForCausalLM` and its vision tower) from the official quantization-aware-trained GGUF release
-[`google/gemma-4-26B-A4B-it-qat-q4_0-gguf`](https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf).
-It is its own model family next to Qwen3.5 and Flash-Next: its own executor
+NInfer runs two of Google's Gemma 4 models (`Gemma4ForConditionalGeneration`: the text model
+`Gemma4ForCausalLM` and its vision tower) from the official quantization-aware-trained GGUF
+releases: the MoE 26B-A4B,
+[`google/gemma-4-26B-A4B-it-qat-q4_0-gguf`](https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf),
+and the dense 31B,
+[`google/gemma-4-31B-it-qat-q4_0-gguf`](https://huggingface.co/google/gemma-4-31B-it-qat-q4_0-gguf)
+([below](#gemma-4-31b)). This guide describes the 26B-A4B; the 31B runs the same way except where
+its section says otherwise. It is its own model family next to Qwen3.5 and Flash-Next: its own executor
 (`src/models/gemma4`) and Engine core (`src/runtime/engine/gemma4_core`), sharing the Qwen3.5
 frontend for tokenization, chat templates, output parsing and the serving protocols.
 
@@ -17,44 +21,100 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   final logit soft cap.
 - **The weights stay the release's blocks.** Every matrix is the GGUF's Q4_0 (the tied token table
   Q6_K), imported row for row without requantization (13.4 GiB) and multiplied by the GGUF kernels:
-  vector kernels for up to eight tokens, integer matrix kernels for prompt chunks, the expert
-  products over the routed experts only. A mixed-format GGUF of the same model (a Q4_K_M
+  vector kernels for up to eight tokens and, for host or disk experts the device cache does not hold
+  entirely, for decode and verification calls of 9 to 64 while the CPU computes a share of the
+  misses (the default), otherwise where they are no slower ([GGUF products](gguf.md#products)),
+  integer matrix kernels for prompt chunks and other wider calls, the
+  expert products over the routed experts only. A mixed-format GGUF of the same model (a Q4_K_M
   quantization with Q6_K values, Q5_0 or Q8_0 expert down projections) converts and runs the same
   way, each matrix in its own format.
 - **The full-attention cache holds values only.** Those blocks' keys are their values times the
   key norm's gamma, rotated: the cache keeps V (10 KiB per token for the five blocks) and the
   attention derives each key from it as it reads it, with the same rotations the keys were stored
   with.
-- **Every KV-cache format of the engine.** `--kv-dtype` keeps the caches in F16 (`bf16`, the
-  default) or in int8, fp8, rk8v4, nvfp4, k8v4, rk4v4, rk4v4-e8 or rk2v4-e8, the engine's own
-  codecs; see [below](#kv-cache-formats).
+- **Every quantized KV-cache format of the engine.** `--kv-dtype` keeps the caches in F16 (`bf16`, the
+  default, or `fp16`) or in int8, fp8, rk8v4, nvfp4, k8v4, rk4v4, rk4v4-e8 or rk2v4-e8, the engine's own
+  codecs; see [below](#kv-cache-formats). `bf16p` packs BF16 rows, so Gemma, whose plain cache
+  is F16, refuses it.
 - **Speculative decoding with the release's assistant.** The multi-token-prediction drafter Google
   publishes beside the model (`Gemma4AssistantForCausalLM`, four blocks of width 1024 that read the
   target's own KV cache) drafts up to seven tokens a round (`--spec mtp --draft-tokens N`); the
   target verifies them in one pass and every token it keeps is its own sample, so the output is
-  what plain decoding produces. See [below](#speculative-decoding-with-the-assistant).
+  what plain decoding produces. See [below](#speculative-decoding-with-the-assistant). With
+  `--gumbel-sampling` a sampled request drafts the assistant's own draws
+  ([coupled draws](cli.md#speculative-decoding)). The 31B also drafts with z-lab-layout DFlash and
+  DSpark drafters converted into its artifact (`--spec dflash`, `--spec dspark`; see
+  [below](#dflash-and-dspark-drafters-for-the-31b)).
 - **Images and video.** The release's vision tower (27 blocks of width 1152) turns each picture or
   video frame into soft tokens in the prompt, on the GPU, streamed from pinned host memory, or on
   CPU threads (`--vision-residency`); see [below](#images-and-video).
-- **Requests.** One to eight concurrent sequences (`--max-concurrency`), prompt chunks of 2048
+- **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2048
   tokens (1024 or 512 on a card without room for them, [below](#memory-and-context)), prefix
   reuse across turns and requests with host-memory images ([below](#prefix-reuse)), structured
   output, tool calls in Gemma's
   `<|tool_call>call:NAME{...}<tool_call|>` form returned as OpenAI tool calls (a forced
   `tool_choice` ends the generation prompt with Gemma's own opener, `<|tool_call>call:NAME{`, so
-  the model continues with the arguments; see [forced selection](serving.md#function-tools)),
+  the model continues with the arguments; see [forced selection](serving.md#function-tools); a
+  call the model opens before it closes its thought ends the thought and is returned as a call),
   streaming, reasoning in its own channel when thinking is on, and causal scoring
   (`ninfer-perplexity`).
+- **Tool history.** An assistant message with both text and `tool_calls` renders its text before
+  the calls, the order the model writes them in, and the model turn stays open after the tool
+  response. The release's template alone writes that text after the response and closes the turn,
+  so the next generation starts without a `<|turn>model` header and the answer opens with a stray
+  `thought` line. NInfer gives the template such a message as two messages of one turn; the
+  template itself is the release's. With `preserve_thinking`, a message with reasoning that a later
+  user message follows is left whole. Argument keys the model wraps in plain quotes lose them.
+- **Dependent launches.** On sm_90 and newer cards the decode graph launches each kernel as a
+  programmatic dependent of the one before it
+  ([programmatic dependent launch](maintainer/op-development.md#programmatic-dependent-launch)).
+  Greedy decode with MTP drafts on an RTX 5090 went from 371.1 to 382.7 tok/s with the same tokens.
+- **Dense MLP beside the routed experts.** A decode or verification call of up to 8 rows with
+  device experts runs the block's dense MLP on a second stream of its graph, beside the router and
+  the routed experts, and joins it before the FFN combine. Greedy decode of the 26B without drafts
+  went from 388.4 to 436.5 tok/s on an RTX 5090 and from 207.5 to 221.7 on an RTX 3090, with the
+  same tokens. With host or disk experts the dense MLP runs while the missing experts arrive
+  ([expert residency](#expert-residency)).
+- **Expert read-ahead.** With the experts on the GPU, a decode call of one row guesses each MoE
+  block's experts from the block before: its FFN combine also writes its output normalized for the
+  next block's router, which scores it on a side stream, and the next block reads its five likeliest
+  experts' rows into L2 while its attention runs. A card reads at most as many experts as a quarter
+  of its L2 holds, none below two, so an RTX 3090's 6 MiB reads none. The reads change no value.
+  Greedy decode of the 26B without drafts went from 424.1-424.5 to 437.4-437.5 tok/s on an RTX 5090
+  with the same tokens; reading 3, 4, 6, 7 or 8 experts ran 432.3, 434.2, 434.9, 432.4 and 430.4
+  tok/s against 436.9 for five.
+- **Router clears the expert sums.** The decode call's router kernel also zeroes the block's
+  fixed-point expert sums, so the graph has no memset node per MoE block. Greedy decode of the 26B
+  without drafts on an RTX 5090 went from 437.6 to 439.0-439.2 tok/s with the same tokens.
+- **Prompt chunks without logits.** A chunk before the prompt's last, or before a scoring call's
+  first scored position, runs its last block only up to the key/value store: that block's attention
+  output, MLP and experts feed only the head. The stored rows are those of the whole block, so
+  caches and logits keep their bits.
 - **Thinking.** Off unless asked for, as the release's chat template has it: a request turns it on
   with `chat_template_kwargs: {"enable_thinking": true}`, and the reasoning arrives as
-  `reasoning_content`. Gemma has no early-close control, so thinking budgets do not apply and the
-  [reasoning-loop guard](serving.md#openai-chat-completions) stops a looping reply under `conclude`
-  as under `stop`.
-- **Sampling defaults.** The release's `generation_config.json` (temperature 1.0, top-p 0.95) with
-  top-k held at the sampler's 20 candidates.
+  `reasoning_content`. A thinking budget (`--thinking-budget`, `--default-thinking-budget`, a
+  request's) counts the tokens of the thought channel the model opens; once reached, the engine
+  closes the channel with Qwen's early-close guidance and `<channel|>`, masks `<|channel>` for the
+  rest of the response, and the model answers. `--reasoning-loop conclude` closes it the same way
+  ([Serving](serving.md#openai-chat-completions)).
+- **Sampling defaults.** The release's `generation_config.json`: temperature 1.0, top-k 64, top-p
+  0.95.
 
 Not built for this family: DFlash and ngram copy drafts, pipeline stages over several GPUs, and of
-the context cache the shared paged KV pool, the disk tier and session slots.
+the context cache the shared paged KV pool. Several GPUs divide
+the routed experts of the MoE model instead (`--devices 0,1 --tensor-parallel`, experts on the
+devices; [expert parallelism](maintainer/pipeline-stages.md#expert-parallelism-of-the-other-moe-families)).
+
+Prompt chunks stage the matrix kernel's tiles through `cp.async` (`gguf_matrix/<format>` and
+`gguf_moe_matrix/<format>`, [device profiles](device-profiles.md#what-is-calibrated)) at every
+column tile, 16 to 128 columns, for the QAT release's Q4_0 projections and experts, and for the
+Q4_K, Q5_0, Q5_K and Q8_0 matrices of a mixed-format GGUF such as HauhauCS's, where the card's
+profile takes them. The 26B's 704-wide expert rows and the 2,112-wide rows of its dense MLP start
+on 4 bytes only; staged, they copy 4 bytes at a time. Experts need 16-byte aligned expert pointers
+(`MoeTable::aligned16`): device banks, and the delivery's banks and slots that bring host or disk
+experts to the device. The values are those of the synchronous loop. On an RTX 3090 (350 W) a
+3,655-token prompt of the QAT release prefills at 7.61-7.62k instead of 6.43-6.51k tokens/s with
+the synchronous loop, and a 296-token prompt at 3.35k instead of 3.19k, with the same perplexity.
 
 ## Converting
 
@@ -75,6 +135,24 @@ python -m tools.convert --model models/gemma4/hf --recipe gemma4_gguf \
 ```
 
 The conversion takes under three minutes and writes one 14.5 GB `.ninfer` file.
+
+The stored `tokenizer.json` carries Google's glitch-token remediation. The Gemma 4 releases share
+one tokenizer, and Google patched it in E2B, E4B and 12B
+([E2B-it #51](https://huggingface.co/google/gemma-4-E2B-it/discussions/51),
+[E4B-it #50](https://huggingface.co/google/gemma-4-E4B-it/discussions/50),
+[12B-it #55](https://huggingface.co/google/gemma-4-12B-it/discussions/55)) but not in 26B-A4B or
+31B: tokens whose embeddings collapsed to nearly one vector (`CYCLONEDB`, `drawingCodehint`) lose
+the BPE merges that build them, so their text encodes as trained subwords, and the one
+single-character token among them, `𡉺`, becomes `<glitch_pruned_249788>`, so the character falls
+back to its UTF-8 bytes. The converter applies the union of the three patches
+([`gemma4_glitch_tokens.json`](../tools/convert/gemma4_glitch_tokens.json): 298 merges of 260
+tokens and the one renamed token); applying one patch's list alone reproduces Google's file for that
+model byte for byte. In the 26B-A4B and 31B QAT token tables these 261 tokens sit in the same
+cluster: their cosine to its centroid is 0.869 to 0.999 (median 0.981 and 0.998), against a median of
+0.155 and 0.076 for random tokens. Token ids and the vocabulary stay; 257 of the 261 strings now
+encode differently (the other 4 were already encoded through other tokens), and 2.27 million tokens
+of WikiText, C++ and Markdown encode exactly as before. The artifact's provenance records the edit
+(`resource_edits`).
 
 The assistant joins as the artifact's `mtp` component from a llama.cpp `gemma4-assistant` GGUF.
 The QAT model takes the QAT assistant (Google's model card: a QAT target needs a QAT drafter);
@@ -154,8 +232,9 @@ does not fit is refused at startup with the numbers.
 ## KV-cache formats
 
 `--kv-dtype` selects the caches' storage. The 16-bit default keeps F16 rows (the prompt kernels'
-type). Every other format of the engine stores its codes and scales per 256-wide block with the
-engine's D256 codecs (`ops/kv_cache`), each block's codes and scales in two planes:
+type), which `bf16` and `fp16` both select. Every other format of the engine stores its codes and
+scales per 256-wide block in the engine's KV row codings (`ops/kv_cache/kv_row.h`, the same that
+Inkling 2's and Flint's 128-wide planes use), each block's codes and scales in two planes:
 
 | `--kv-dtype` | sliding blocks: keys | sliding blocks: values | full-attention plane |
 |---|---|---|---|
@@ -177,8 +256,9 @@ so it takes an unrotated coding at least as fine as the format's keys, or the pa
 for the 4-bit and 2-bit key formats.
 
 A decode step stores its rows into the planes and its attention decodes them as it loads each tile
-into shared memory. A prompt chunk still runs the F16 tensor-core attention: the window before it
-comes back from the sequence's ring, its own rows are stored and replaced by the values they
+into shared memory. A prompt chunk still runs the F16 tensor-core attention, each tile of query
+rows over only the key blocks its rows see (a sliding block's window in the staging ring, a full
+block's causal prefix): the window before it comes back from the sequence's ring, its own rows are stored and replaced by the values they
 represent, and a full-attention block's values come back from the plane up to the chunk's end, so a
 chunk attends to what its decode steps will read. Speculative verification, the assistant's drafts
 and prefix checkpoints read and copy the same planes.
@@ -219,7 +299,8 @@ The startup check counts everything that grows with the context or the sequences
 checkpoints, the prompt chunk's derived keys, F16 values and full-attention mask) and keeps 1.5 GiB
 for the rest of the workspace and the CUDA graphs. A card without that room (a 16 GB one with the
 assistant or the vision tower) prefills in 1,024- or 512-token chunks instead: the check then keeps
-512 MiB, and the chunk's planned workspace with 320 MiB beside it must fit what the caches leave.
+512 MiB, and the chunk's planned workspace with 320 MiB for the CUDA graphs beside it (256 MiB for
+kernel loading when the graphs are off) must fit what the caches leave.
 
 ### Quality and speed
 
@@ -297,11 +378,30 @@ keeps instead of prefilling those tokens again:
   the assistant. Requests with the same system prompt resume after it on any sequence, also when
   they arrive together, since a prompt that has not started prefilling looks for images again at
   its first chunk. A disposable request (a decision read) leaves no image of its end.
+- **Documents, files and slots.** A long last message also keeps a state inside it, where a later
+  prompt with the same document and another question resumes; images go to a disk tier, a prefix
+  cache file and session slot files ([Serving](serving.md#context-cache-of-the-other-families)).
 
-A sliding-window state cannot be cut back: the rings at a position hold the window before it, and
-each block's window reaches further back through the blocks below. A prompt therefore resumes only
-where a state was kept (a sequence's end, its checkpoint, a stored image), not at an arbitrary
-common prefix.
+A sliding-window state cannot be cut back at will: the rings at a position hold the window before
+it, and each block's window reaches further back through the blocks below. A prompt therefore
+resumes only where a state was kept (a sequence's end, its checkpoint, a stored image), not at an
+arbitrary common prefix. A sequence's own state can go back a little: a next prompt that departs
+from what the sequence read after its last prompt (a reply the template renders otherwise) resumes
+where it departs, the sequence taken back there, while its rings still hold that position's window.
+
+A turn that a stop string ends is the exception. Its state has read the tokens the cut removed, so
+the sequence goes back to where the stop string's match began, the state its visible text
+continues. With the assistant the rings hold 1,280 positions for a window of 1,024, so that
+position's window is still in them while the sequence has written at most 256 positions past it,
+less a round's drafts. Without the assistant the rings are as wide as the window: from the token
+that begins a match, each decode step first keeps the rows it overwrites (up to 32 steps, 6 MiB a
+sequence in F16), and the turn puts them back when the stop string ends it. The full-attention
+rows are kept by position. The next prompt resumes there when it repeats the reply's tokens, as a
+client that sends token ids does: on an RTX 4090, after a reply of 184 tokens that a stop string
+cut at its 179th, the next request reused 209 of its 217 tokens, as after a reply that its output
+limit ended there, with and without the assistant. A chat request with thinking off, the default,
+renders the reply anew after a generation prompt whose last tokens the history does not carry, so
+the next prompt resumes from the checkpoint at the last user turn whatever ended the reply.
 
 ## Measurements
 
@@ -351,6 +451,78 @@ gives. `--adaptive-mtp` lets the round width follow each request's draft surviva
 `--lookup-ngram N` proposes what followed the last N tokens' earlier occurrence instead of the
 assistant's guess when there is one.
 
+A [DSpine](maintainer/dspine.md) drafter trained for this model can take the assistant's place:
+`--spec dspine --draft-model PATH --draft-tokens N` (1 to 7) loads it, and the assistant stays
+unloaded. Its rounds verify the same way, and `--draft-min-p P` verifies through the first draft
+whose confidence is at or below P. No DSpine drafter for Gemma 4 is published yet.
+
+### DFlash and DSpark drafters for the 31B
+
+The 31B artifact can also carry z-lab-layout block drafters as its `dflash` and `dspark`
+components ([DFlash](maintainer/dflash.md#gemma-4)): `--spec dflash --draft-tokens N` or
+`--spec dspark --draft-tokens N` (1 to 7) drafts with one of them in the assistant's place, and
+the output stays the one plain decoding gives. Both drafters have five layers over six of the
+target's 60 blocks and draft from one forward pass a round; `dspark` adds a Markov head that
+conditions each draft on the previous one. Converting the heretic 31B in mradermacher's i1-IQ4_XS
+GGUF with manateelazycat's heretic DFlash drafter and Hikari07jp's DSpark drafter (trained on the
+original 31B). The heretic release's chat template is an older copy of Google's, without its
+fixes for tool-calling turns, so the template comes from the 31B release:
+
+```bash
+hf download coder3101/gemma-4-31B-it-heretic config.json tokenizer.json tokenizer_config.json \
+  generation_config.json --local-dir models/gemma4-31b-heretic/hf
+hf download google/gemma-4-31B-it chat_template.jinja \
+  --revision 842da3794eaa0b77d5f08bae87a17459d91ff475 --local-dir models/gemma4-31b-heretic/hf
+hf download mradermacher/gemma-4-31B-it-heretic-i1-GGUF gemma-4-31B-it-heretic.i1-IQ4_XS.gguf \
+  --local-dir models/gemma4-31b-heretic
+hf download manateelazycat/Gemma-4-31B-IT-Heretic-Draft-DFlash config.json model.safetensors \
+  --local-dir models/gemma4-31b-heretic/dflash
+hf download Hikari07jp/DSpark-Gemma-4-31B-draft config.json model.safetensors \
+  --local-dir models/gemma4-31b-heretic/dspark
+
+python -m tools.convert --model models/gemma4-31b-heretic/hf --recipe gemma4_gguf \
+  --components text,dflash,dspark \
+  --source gguf=models/gemma4-31b-heretic/gemma-4-31B-it-heretic.i1-IQ4_XS.gguf \
+  --source dflash=models/gemma4-31b-heretic/dflash --source dspark=models/gemma4-31b-heretic/dspark \
+  --name Gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark --device cpu \
+  --out models/gemma-4-31B-it-heretic-i1-IQ4_XS-dflash-dspark.ninfer
+
+ninfer models/gemma-4-31B-it-heretic-i1-IQ4_XS-dflash-dspark.ninfer --prompt "..." \
+  --spec dspark --draft-tokens 3
+```
+
+The conversion takes 87 seconds and writes one 18.9 GiB file, published as
+[WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-v3](https://huggingface.co/WaveCut/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-NInfer-v3):
+the GGUF's blocks as stored and each drafter's projections as Q8_G32 rows (1.5 GiB each). A run
+loads only the drafter it names: the weights take 15.6 GiB on the GPU without one, 17.1 GiB with
+DFlash and 17.3 GiB with DSpark (its Markov tables), and the drafter's rings, features and
+workspace 245 MiB at `--max-context 4096`.
+
+Five greedy answers of up to 256 tokens from the `ninfer` CLI on an RTX 3090 (`--no-thinking
+--max-context 4096`, a CUDA 13.4 build); every speculative answer is byte for byte the plain one:
+
+| Decode tok/s | plain | dflash, 7 drafts | dspark, 7 | dflash, 3 | dspark, 3 |
+|---|---:|---:|---:|---:|---:|
+| Python function with doctests | 45.1 | 113.3 | 111.8 | 95.3 | 100.3 |
+| Explanation of RoPE | 45.1 | 53.3 | 56.3 | 68.2 | 69.7 |
+| Translation into French and German | 45.3 | 48.2 | 46.7 | 58.5 | 56.4 |
+| Short story in Russian | 45.1 | 30.7 | 30.6 | 40.1 | 40.1 |
+| First 25 primes and their sum | 45.1 | 154.3 | 161.0 | 108.1 | 109.6 |
+
+A round costs about 47 ms with 7 drafts and 36 ms with 3, against 22 ms for one plain step: the
+target verifies 8 or 4 rows of IQ4_XS blocks in one pass. Seven drafts pay on code and other
+predictable text (5.2 to 7.5 tokens a round); on English prose the drafters keep 2.0 to 2.7
+tokens a round, where three drafts are faster. Both drafters were trained on English-heavy data:
+on the Russian story they keep 1.44 tokens a round, and plain decoding is faster. Five drafts fall
+between (dflash: 99.8, 58.7, 51.9, 33.1 and 130.3 tok/s in the table's order). With `--spec
+dspark`, `--draft-min-p P` ends a round after its first draft whose confidence is at or below P:
+at P 0.3 and 7 drafts the explanation decodes at 59.8 tok/s and the Russian story at 37.6, the
+others as without it. The command line refuses `--draft-min-p` with `--spec dflash`, and Gemma 4
+refuses `--draft-confidence` and `--draft-experts`, the DSpark options of DeepSeek-V4.1 and
+Inkling 2. Through `ninfer-serve`, a request with a tool and the follow-up after the tool's
+response return the same call and the same answer with `--spec none` and with either drafter at 3
+and 7 drafts.
+
 Ten chat requests one at a time to `ninfer-serve` (code in Python and C++, an explanation, a
 summary of a 1,000-token source excerpt, a factual question, a translation, a math word problem, a
 story, a Russian answer, and a 13,600-token source excerpt to describe), 384 generated tokens each,
@@ -398,10 +570,10 @@ grammar here. The mask of its next token is computed on a thread of its own from
 after the last accepted token, while the GPU runs the decode step that produces the token's
 logits: the step does not wait for the mask, and a row whose mask is late keeps its logits and is
 sampled once the mask is ready, while the other requests go on. With `--spec mtp` such a request
-also drafts when the usual context, output-budget and assistant-state checks allow it: a speculative
-round fills one mask per draft position in parallel while the verification runs. Mask duration
-does not disable drafts; slow masks can extend the speculative round's sampling wait.
-A single mask over 5 s, or a grammar with no admissible token, fails the request with an
+also drafts while its masks take at most 4 ms: a speculative round fills one mask per draft
+position in parallel while the verification runs. A request whose masks cost more decodes without
+drafts, its next mask starting as soon as a token is accepted, and drafts again once they are
+cheap. A single mask over 5 s, or a grammar with no admissible token, fails the request with an
 explicit error.
 
 String length bounds (`minLength`, `maxLength`) compile to a counted repetition whose masks do
@@ -410,9 +582,10 @@ with strings of `maxLength: 200` and `maxLength: 2800` compiles in 81 ms instead
 its masks inside the strings take 0.04 ms instead of 70-96 ms (one Apple M-series core; Gemma's
 262,144-token vocabulary was not measured).
 
-Every running request must make progress: one that neither computes a prompt chunk nor accepts a
-token for 120 s fails with `inference request made no progress for 120 s` instead of holding its
-sequence.
+Every decoding request must make progress: one that accepts no token for 120 s fails with
+`inference request made no progress for 120 s` instead of holding its sequence. A prompt that waits
+for its turn is not measured: prompts take their steps between decode rounds, text prompts several
+in one pass ([serving](serving.md#execution-behavior)).
 
 ## Images and video
 
@@ -494,6 +667,13 @@ dominate a small one. A follow-up turn over the same picture reuses it without e
   (`ninfer_gemma4_assistant_real_test`, given an artifact). The same test verifies the anchor and
   the drafts in one pass and decodes them one at a time on another sequence: the logits are equal
   bit for bit.
+- Shared prompt passes: `ninfer_gemma4_shared_prompt_real_test` (given an artifact) runs the prompts
+  of four sequences in one pass, one past the 1,024-position window, and again with one cut over two
+  passes. A pass repeats bit for bit, and each prompt reads the same bits beside other prompts of
+  the same lengths. The next decode step lies nearer each prompt run alone than any other prompt run
+  alone, and so do the passes' last logits, all but one in each check. With random tokens the 26B's
+  rows lie up to 17.4 logits from alone (one chunk against two of the same prompt: up to 8.1), the
+  31B's up to 1.3 (1.5).
 - End to end, [`tools/reference/gemma4.py`](../tools/reference/gemma4.py), an FP64 NumPy forward
   of the model over the exactly decoded GGUF, is the oracle. NInfer agrees with it within the
   activation-quantization noise llama.cpp shows against the same oracle: over a 147-token WikiText
@@ -525,15 +705,21 @@ dominate a small one. A follow-up turn over the same picture reuses it without e
 ## Expert residency
 
 `--expert-residency device` keeps the routed GGUF banks on the GPU. `host` keeps them in pinned host
-memory and `disk` in the artifact's files, read through the OS page cache. Both run all expert
-arithmetic on the GPU with the resident kernels and outputs: top-8 GeGLU, the 704-wide middle, the
-dense branch and the sandwich norms. A 12 GB card runs the model this way; the GPU holds 1.7 GiB of
-other weights instead of 13.7 GiB.
+memory and `disk` in the artifact's files, read through the OS page cache. Both run the experts
+with the resident kernels and outputs (top-8 GeGLU, the 704-wide middle, the dense branch and the
+sandwich norms) on the GPU, except the share of decode and verification misses that CPU threads
+compute (the CPU share below). A 12 GB card runs the model this way; the GPU holds 1.7 GiB of other
+weights instead of 13.7 GiB. Host experts the pinned block cannot hold (`--expert-host-mib`, or a
+host that cannot pin them all, such as Windows past about half its RAM) are read from the
+artifact's files as disk experts are, with the same results.
 
 ```sh
 ninfer /models/gemma4.ninfer --expert-residency host
 ninfer /models/gemma4.ninfer --expert-residency disk --expert-cache-mib 0
 ```
+
+With disk experts, `--expert-mirror` spreads the reads over a second drive and `--expert-direct`
+lets the drive write the experts into device memory ([disk expert reads](expert-disk-reads.md)).
 
 Experts reach the GPU through the shared transport (`core/expert_delivery`):
 
@@ -541,12 +727,30 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   land in a whole-layer bank laid out like the resident bank, each expert at its index, so
   consecutive experts arrive in one copy. Two banks let the next layer of a prompt chunk arrive
   while the current one computes (one bank where memory is short). Each prompt chunk needs nearly
-  every expert of every layer, so the expert bank crosses the bus about once per chunk; prompts take
-  the resident chunks of up to 2048 tokens. Between prompts the banks serve as cache slots: once two
-  passes have run without a prompt chunk, a decode or verification miss that the cache does not
-  admit enters a free slot of a lent bank, else the slot of its least routed expert the call does
-  not route, and stays there for later calls; the next prompt chunk reads those slots as misses and
-  takes back the bank it fills.
+  every expert of every layer, so a longer prompt runs its chunks in spans (below) and the expert
+  bank crosses the bus about once per span; prompts take the resident chunks of up to 2048 tokens.
+  Between prompts the banks serve as cache slots: once two passes have run without a prompt chunk,
+  a decode or verification miss that the cache does not admit enters a free slot of a lent bank,
+  else the slot of its least routed expert the call does not route, and stays there for later
+  calls; the next prompt chunk reads those slots as misses and takes back the bank it fills.
+- **Prompt spans.** A prompt step of host or disk experts runs up to eight chunks (16,384 tokens),
+  four or two, within `--max-context`, block by block: every chunk of the span passes a block
+  before any passes the next, so the block's bank is filled once for the span while the next
+  block's bank arrives. Each chunk computes the bits it would alone, so the outputs equal
+  chunk-by-chunk and resident execution. The span keeps its chunks' residual streams (FP32) and
+  normalized inputs (BF16) between blocks, 264 MiB for 16,384 tokens of the 26B. Beside the
+  automatic cache it borrows them from the cache while it runs and takes at most an eighth of the
+  cache and the banks together (a span the cache cannot lend to at that moment runs chunk by
+  chunk); beside a fixed `--expert-cache-mib` they stay in the workspace, at most half the memory
+  left. Where the cache would hold every expert a chunk copies nothing, so prompts run chunk by
+  chunk; so they do where a span's other chunks would copy less than its rows displace from the
+  automatic cache. The startup log names the span (`prompt chunks of 2048 tokens block by block in
+  spans of 16384 tokens`). A span is one prompt step: other requests decode before and after it,
+  not between its chunks, and a request is cancelled and reports its progress at its end. A step
+  that reaches an image or a video frame takes one chunk, a span runs alone (not in a [shared
+  prompt pass](serving.md#execution-behavior)), and a message checkpoint moves to a span's end
+  ([prefix reuse](serving.md#context-cache-of-the-other-families)). Measured: [prompt spans with
+  host and disk experts](performance.md#prompt-spans-with-host-and-disk-experts).
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode and
   verification route most, by the expert tier every MoE family with host or disk experts shares
   ([the expert cache](qwen3-8-flash-next.md#the-expert-cache)). Its slots form a pool for each size
@@ -554,34 +758,42 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   as any other, so a model of mixed formats spends no slot bytes on room its experts lack. A miss
   the GPU copies takes a free slot of its pool, or the slot of the coldest expert of that pool the
   call does not route when its routes beat that expert's, and every four decode passes a round
-  swaps the most routed missing experts in, copied behind the calls. A prompt chunk evicts nothing;
-  it promotes its most routed experts from the bank into free slots by device copies, up to each
-  layer's share of its pool, so a long prompt does not flush decode's working set. A routing profile
-  (`--expert-profile`, else the built-in one of the model family where the build has one) fills the
-  slots at startup. `0` keeps the banks only.
+  swaps the most routed missing experts in, copied behind the calls. A prompt chunk evicts nothing
+  itself: it promotes its most routed experts from the bank into free slots by device copies, up to
+  each layer's share of its pool, and its routes join the tier's counts scaled down to the sum a
+  decode settles to, so the first decode call after it swaps in the experts the prompt calls for
+  and a long prompt does not flush decode's working set. A routing profile (`--expert-profile`,
+  else the built-in one of the model family where the build has one) fills the slots at startup
+  and seeds the counts. `0` keeps the banks only.
 - **CPU share.** Of a decode or verification call's misses that neither the cache nor the layer's
   bank holds, CPU threads compute a share from the stored blocks while the GPU copies and runs the
-  rest (`--expert-dma-share`, `auto` by default: the split whose copies and CPU products end
-  soonest by earlier calls' times; `--expert-cpu-threads`, one pinned thread per physical core by
-  default, at most half the process's CPUs). The CPU computes GeGLU over the [gate; up] rows,
-  the BF16 middle quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same
-  2^-32 fixed-point sums ([the CPU share](qwen3-8-flash-next.md#the-cpu-share) describes the
-  arithmetic), so outputs do not depend on the split. Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K,
-  IQ4_NL, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS blocks have CPU products; other layers copy every miss.
-  An expert the CPU computed takes no slot; the cache's rounds decide whether it enters.
-- **Calls.** Vector decode and verification run the cached pairs while the rest arrive, then the
-  rest; both add to one fixed-point sum, so outputs equal resident execution bit for bit. Prompt
-  chunks wait for their experts and run the existing matrix path.
+  rest (`--expert-dma-share`, `auto` by default: the split whose copies and CPU products end soonest
+  by earlier calls' times; `--expert-cpu-threads`, one pinned thread per physical core by default,
+  at most half the process's CPUs). The CPU computes GeGLU over the [gate; up] rows, the BF16 middle
+  quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
+  fixed-point sums ([the CPU share](qwen3-8-flash-next.md#the-cpu-share) describes the arithmetic),
+  so outputs do not depend on the split. Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S,
+  IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS blocks have CPU products; other layers
+  copy every miss. An expert the CPU computed takes no slot; the cache's rounds decide whether it
+  enters. A decode or verification call of 9 to 64 tokens has a CPU share when its experts take the
+  vector kernels ([GGUF products](gguf.md#products)); a call on the matrix kernel copies every miss.
+- **Calls.** Vector decode and verification run the cached pairs, then the block's dense MLP
+  while the rest arrive, then the rest; both expert stages add to one fixed-point sum, so outputs
+  equal resident execution bit for bit. A prompt chunk runs the dense MLP while its experts
+  arrive, then the existing matrix path. On one RTX 3090 with a 4 GiB cache, running the dense MLP
+  in that gap instead of before the routing raised decode from 70.5-71.1 to 72.6-72.9 tok/s after
+  a 1,032-token prompt and from 71.9-72.3 to 73.8-74.2 after a 6,906-token one, with the same
+  text (2026-11-04).
 - **Growing KV.** With an automatic cache, the full-attention blocks' value planes and a prompt
   chunk's derived keys, F16 values and mask are backed only as far as their sequences reach (in
   256-position tiles, on devices with CUDA virtual memory management), and the cache takes the rest
   of the device. When the next positions need memory the device lacks beside its 320 MiB graph
-  reserve, the cache gives slots back: it keeps its most routed experts, moved by device copies into
-  the slots that stay, and the others leave. A reset sequence's rows go back to the device, and the
-  cache takes what is free beyond 256 MiB of headroom for the next positions. Startup still checks
-  that every sequence's whole context fits beside the layer banks, so a context never runs out of
-  memory: the cache can shrink to no slots. An explicit `--expert-cache-mib` and device experts keep
-  the whole KV allocated.
+  reserve (256 MiB for kernel loading when the graphs are off), the cache gives slots back: it keeps
+  its most routed experts, moved by device copies into the slots that stay, and the others leave. A
+  reset sequence's rows go back to the device, and the cache takes what is free beyond 256 MiB of
+  headroom for the next positions. Startup still checks that every sequence's whole context fits
+  beside the layer banks, so a context never runs out of memory: the cache can shrink to no slots.
+  An explicit `--expert-cache-mib` and device experts keep the whole KV allocated.
 
 On an RTX 4090 (450 W, PCIe 4.0 x16, CUDA 12.8) with the QAT artifact, host experts, four sequences
 of 131,072 positions and three drafts a round, 2026-10-20: commit `5ed86dff9`, which reserves every
@@ -607,3 +819,98 @@ the layer banks, metadata and pinned buffers; runtime expert counters start at z
 Disk residency uses two bounded pinned transfer halves and no application RAM cache. Flash-Next's
 `--expert-misses`, `--expert-tail-skip`, `--expert-prefill-buffers` and `--expert-cache-adaptive`
 do not apply. Gemma model suspend is unsupported, as with resident experts.
+
+## Gemma 4 31B
+
+The dense 31B converts and runs as the 26B-A4B does, with these differences:
+
+- **The model.** 60 blocks of hidden width 5376: five sliding-window blocks (window 1024, head
+  width 256, 32 query and 16 key/value heads) to every full-attention block (head width 512, 32
+  query heads over 4 key/value heads, keys used as values), each with a dense GeGLU MLP of width
+  21,504 and no routed experts. The weights are the GGUF's Q4_0 blocks with a Q6_K token table,
+  16.4 GiB on the GPU.
+- **Its own assistant.** Google's QAT assistant for the 31B (four blocks of width 1024 reading the
+  target's 5376-wide states), in Unsloth's Q4_0 GGUF (280 MB), drafts as the 26B's does.
+- **One GPU.** With no routed experts there is nothing to place in host memory or on disk and
+  nothing to divide: `--expert-residency host|disk` and `--tensor-parallel` refuse the model.
+- **Four times the cache.** Twice the sliding blocks with twice the key/value heads, and twice the
+  full-attention blocks with twice the heads: each sequence's sliding rings take 800 MiB in F16
+  (four times the [26B's](#memory-and-context), as for every `--kv-dtype`), and its full-attention
+  values 40,960 bytes per context token in F16.
+
+Converting with the assistant and the vision tower:
+
+```bash
+mkdir -p models/gemma4-31b/hf
+for f in config.json tokenizer.json tokenizer_config.json chat_template.jinja generation_config.json \
+         processor_config.json; do
+  curl -fsSL -o models/gemma4-31b/hf/$f https://huggingface.co/google/gemma-4-31B-it/resolve/main/$f
+done
+hf download google/gemma-4-31B-it-qat-q4_0-gguf gemma-4-31B_q4_0-it.gguf gemma-4-31B-it-mmproj.gguf \
+  --local-dir models/gemma4-31b
+hf download unsloth/gemma-4-31B-it-qat-GGUF mtp-gemma-4-31B-it.gguf --local-dir models/gemma4-31b
+
+python -m tools.convert --model models/gemma4-31b/hf --recipe gemma4_gguf --components text,mtp,vision \
+  --source gguf=models/gemma4-31b/gemma-4-31B_q4_0-it.gguf \
+  --source mtp=models/gemma4-31b/mtp-gemma-4-31B-it.gguf \
+  --source vision=models/gemma4-31b/gemma-4-31B-it-mmproj.gguf --name Gemma-4-31B-it-QAT-Q4_0-MTP \
+  --out models/gemma-4-31B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer --device cpu
+```
+
+The conversion takes about a minute and writes one 17.77 GiB file, published as
+[WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-v3](https://huggingface.co/WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-v3).
+
+The longest `--max-context` that `ninfer-serve` starts with for one sequence on the 24 GB RTX 3090,
+context cache on; the first five leave 0.29 to 0.32 GiB free after startup:
+
+| configuration | `--max-context` |
+|---|---:|
+| `--kv-dtype bf16` | 101,376 |
+| `--kv-dtype bf16 --spec mtp --draft-tokens 2` | 87,040 |
+| `--kv-dtype bf16 --vision` | 73,728 |
+| `--kv-dtype bf16 --spec mtp --draft-tokens 2 --vision` | 59,392 |
+| `--kv-dtype int8` | 179,200 |
+| `--kv-dtype rk4v4` | 262,144, the model's limit |
+
+Perplexity of the same eight 8,192-token windows of the NInfer source stream as
+[above](#quality-and-speed) (65,528 scored tokens), on an RTX 3090:
+
+| `--kv-dtype` | 31B | 26B-A4B |
+|---|---:|---:|
+| `bf16` | 11.922 | 21.061 |
+| `int8` | 11.899 | 21.170 |
+| `fp8` | 11.985 | 21.070 |
+| `rk8v4` | 11.796 | 20.281 |
+| `nvfp4` | 13.267 | 22.465 |
+| `k8v4` | 13.030 | 24.096 |
+| `rk4v4` | 12.118 | 20.419 |
+| `rk4v4-e8` | 12.063 | 19.472 |
+| `rk2v4-e8` | 20.360 | 21.937 |
+
+On the 31B `int8` and `fp8` stay within 0.6% of F16 and the formats with INT4 values within 1.6%
+(`rk8v4` 1.1% below it); NVFP4 values (`nvfp4`, `k8v4`) cost 9-11%, and 2-bit keys (`rk2v4-e8`)
+71%, where the 26B's cost 4%: take a 4-bit format as the 31B's smallest.
+
+Speed on the RTX 3090 (390 W, a CUDA 12.9 build): `ninfer_bench` prefills 2,048 and 8,192 tokens
+at 1,324 and 1,214 tok/s and decodes 42.3 tok/s on an empty context; with two drafts a round it
+decodes 61.8 tok/s after an 8,192-token prompt of the bench corpus (acceptance 0.51). Three greedy
+chat answers of 229 to 384 tokens decode at 42.1 to 42.2 tok/s plainly, 72.3 to 77.6 with one
+draft, 94.8 to 109.5 with two and 98.0 to 132.4 with three (acceptance 59% to 96%), each answer
+byte for byte the plain one. llama.cpp was not measured on the 31B.
+
+Numerical checks on the 31B artifact:
+
+- The row kernels (the norm, the attention residual and the MLP combine), which hold two float4s
+  a thread past width 4096, and the decode attention at the 31B's heads match FP64 oracles at
+  widths 5376 and 2816 (`ninfer_gemma4_kernels_test`); the KV formats, the vision kernels and the
+  CPU vision tower pass as for the 26B.
+- End to end, [`tools/reference/gemma4.py`](../tools/reference/gemma4.py) runs the dense blocks:
+  over the first 160 tokens of a WikiText window NInfer's NLL of the 159 targets is 1125.76 nats
+  against the FP64 oracle's 1128.34.
+- The assistant's three drafts after the greedy anchor of a 32-token prompt are the FP64 oracle's
+  (top-2 margins 11.8, 5.6 and 10.4 logits); verifying them in one pass gives the logits of
+  decoding them one at a time bit for bit; the prompt route and the decode route agree on all of
+  the last 256 greedy tokens past the sliding window (`ninfer_gemma4_assistant_real_test`).
+- The vision tower on a 1024 x 1024 picture (256 soft tokens): the device tower within 2.07%
+  relative RMS error of the FP64 oracle, every token's cosine at least 0.9965; the CPU tower within
+  0.17% and 0.999998 (`ninfer_gemma4_vision_real_test`).

@@ -1,5 +1,9 @@
+#include "core/device_buffer.h"
+#include "core/pinned_memory.h"
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/sparse_moe.h"
+#include "core/device.h"
 #include "core/expert_delivery.h"
 #include "core/layout.h"
 #include "models/qwen3_5/expert_layout.h"
@@ -7,6 +11,7 @@
 #include "ops/sparse_moe/streamed_cpu.h"
 
 #include "ops/common/device_route.h"
+#include "ops/common/device_tier.h"
 #include "ops/op_tester.h"
 #include "ops/sparse_moe/laboratory.h"
 #include "ops/sparse_moe/prefill/sparse_moe_prefill.h"
@@ -404,6 +409,91 @@ private:
     std::unique_ptr<DeviceBuffer> high_;
     DeviceBuffer scales_;
 };
+
+// Rows [first, first + rows) of a row-split bank, read where the bank holds them: an expert share's
+// part of the routed banks.
+Weight bank_rows(Weight whole, std::int32_t first, std::int32_t rows) {
+    const QuantGeometry geometry = quant_geometry(whole.qtype);
+    const std::size_t groups     = static_cast<std::size_t>(whole.k / geometry.group);
+    const auto offset = [&](const void* plane, std::size_t bytes_per_group) -> const void* {
+        return plane == nullptr ? nullptr
+                                : static_cast<const std::uint8_t*>(plane) +
+                                      static_cast<std::size_t>(first) * groups * bytes_per_group;
+    };
+    whole.qdata           = offset(whole.qdata, geometry.code_bytes_per_group);
+    whole.payload         = whole.qdata;
+    whole.qhigh           = offset(whole.qhigh, geometry.high_bytes_per_group);
+    whole.scales          = offset(whole.scales, sizeof(std::uint16_t));
+    whole.n               = rows;
+    whole.shape[0]        = rows;
+    whole.padded_shape[0] = rows;
+    whole.high_plane_bytes =
+        static_cast<std::size_t>(rows) * groups * geometry.high_bytes_per_group;
+    whole.payload_bytes =
+        static_cast<std::size_t>(rows) * groups *
+        (geometry.code_bytes_per_group + geometry.high_bytes_per_group + sizeof(std::uint16_t));
+    return whole;
+}
+
+// A divided expert's half of a row-split bank, gathered on the device plane by plane as the
+// artifact's selection gathers it: rows [begin, end) of every run of `period` rows (each expert's
+// gate rows and up rows), or columns [begin, end) of every row.
+struct HalfBank {
+    std::unique_ptr<DeviceBuffer> codes, high, scales;
+    Weight weight;
+};
+
+HalfBank half_bank(const Weight& whole, bool by_rows, std::int32_t period, std::int32_t begin,
+                   std::int32_t end) {
+    const QuantGeometry geometry = quant_geometry(whole.qtype);
+    const std::size_t groups     = static_cast<std::size_t>(whole.k / geometry.group);
+    const std::int32_t rows      = by_rows ? whole.n / period * (end - begin) : whole.n;
+    const std::int32_t columns   = by_rows ? whole.k : end - begin;
+    const std::size_t piece_groups = static_cast<std::size_t>(columns / geometry.group);
+    HalfBank out;
+    const auto gather = [&](const void* plane, std::size_t bytes_per_group) {
+        if (plane == nullptr || bytes_per_group == 0) { return std::unique_ptr<DeviceBuffer>{}; }
+        auto buffer = std::make_unique<DeviceBuffer>(static_cast<std::size_t>(rows) *
+                                                     piece_groups * bytes_per_group);
+        const std::size_t row_bytes = groups * bytes_per_group;
+        const auto* source          = static_cast<const std::uint8_t*>(plane);
+        if (by_rows) {
+            const std::size_t width = static_cast<std::size_t>(end - begin) * row_bytes;
+            cuda_check(cudaMemcpy2D(buffer->p, width, source + begin * row_bytes,
+                                    static_cast<std::size_t>(period) * row_bytes, width,
+                                    static_cast<std::size_t>(whole.n / period),
+                                    cudaMemcpyDeviceToDevice),
+                       "gather divided expert rows");
+        } else {
+            const std::size_t width = piece_groups * bytes_per_group;
+            cuda_check(cudaMemcpy2D(buffer->p, width,
+                                    source + static_cast<std::size_t>(begin / geometry.group) *
+                                                 bytes_per_group,
+                                    row_bytes, width, static_cast<std::size_t>(rows),
+                                    cudaMemcpyDeviceToDevice),
+                       "gather divided expert columns");
+        }
+        return buffer;
+    };
+    out.codes  = gather(whole.qdata, geometry.code_bytes_per_group);
+    out.high   = gather(whole.qhigh, geometry.high_bytes_per_group);
+    out.scales = gather(whole.scales, sizeof(std::uint16_t));
+    out.weight                  = whole;
+    out.weight.qdata            = out.codes->p;
+    out.weight.payload          = out.codes->p;
+    out.weight.qhigh            = out.high ? out.high->p : nullptr;
+    out.weight.scales           = out.scales->p;
+    out.weight.n                = rows;
+    out.weight.k                = columns;
+    out.weight.shape[0]         = rows;
+    out.weight.shape[1]         = columns;
+    out.weight.padded_shape[0]  = rows;
+    out.weight.padded_shape[1]  = columns;
+    out.weight.high_plane_bytes = out.high ? out.high->bytes : 0;
+    out.weight.payload_bytes =
+        out.codes->bytes + (out.high ? out.high->bytes : 0) + out.scales->bytes;
+    return out;
+}
 
 Weight dense_bf16_weight(void* data, std::int32_t rows, std::int32_t columns) {
     Weight result{};
@@ -875,13 +965,13 @@ public:
         if (streamed) {
             prepare_streaming(weights, cache_bytes);
             workspace_bytes = ops::detail::sparse_moe_stream_workspace_bytes(
-                tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype);
+                tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype, small_t_wide);
         }
         WorkspaceArena workspace(workspace_bytes);
         const auto execute = [&](cudaStream_t stream) {
             if (streamed) {
                 ops::detail::sparse_moe_stream(x, weights, destination, *delivery_, 0, workspace,
-                                               stream);
+                                               stream, 0.0F, small_t_wide);
             } else if (forced) {
                 ops::detail::sparse_moe_candidate(x, weights, ops::SparseMoeEpilogue::AddResidual,
                                                   destination, candidate, workspace, stream);
@@ -955,6 +1045,139 @@ public:
             std::cerr << label << ": workspace query/execution high-water mismatch\n";
             ++failures;
         }
+        return failures;
+    }
+
+    // Expert parallelism: experts [ends[r], ends[r + 1]) for each share r, the shared expert in the
+    // first, each through sparse_moe_share on its own rows of the banks. The partials are summed in
+    // share order and added to the residual with one BF16 rounding, as the tensor-parallel exchange
+    // does, and the result is held to the whole Op's oracle and criterion.
+    int run_shares(std::int32_t tokens, int first_pattern, std::span<const std::int32_t> ends) {
+        std::string label = std::string(profile_.name) + " T=" + std::to_string(tokens) + " shares";
+        for (const std::int32_t end : ends) { label += " " + std::to_string(end); }
+        const std::size_t values = static_cast<std::size_t>(kHidden) * tokens;
+        std::vector<float> input(values), residual(values);
+        std::vector<double> reference(values);
+        for (std::int32_t token = 0; token < tokens; ++token) {
+            const int pattern = (first_pattern + token) % static_cast<int>(kRoutePatterns.size());
+            const std::size_t at = static_cast<std::size_t>(token) * kHidden;
+            std::copy(inputs_[pattern].begin(), inputs_[pattern].end(), input.begin() + at);
+            std::copy(residuals_[pattern].begin(), residuals_[pattern].end(),
+                      residual.begin() + at);
+            std::copy(references_[pattern].begin(), references_[pattern].end(),
+                      reference.begin() + at);
+        }
+        const std::vector<std::uint16_t> input_bits = bf16_bits(input);
+        DeviceBuffer device_input                   = to_device(input_bits);
+        Tensor x(device_input.p, DType::BF16, {kHidden, tokens});
+        const Weight gate_up = routed_gate_.weight();
+        const Weight down    = routed_down_.weight();
+        std::vector<float> sum(values, 0.0f);
+        int failures = 0;
+        for (std::size_t share = 0; share + 1 < ends.size(); ++share) {
+            const std::int32_t begin = ends[share];
+            const std::int32_t count = ends[share + 1] - begin;
+            const bool shared        = share == 0;
+            ops::SparseMoeWeights weights{
+                dense_bf16_weight(device_router_.p, kExperts + 1, kHidden),
+                bank_rows(gate_up, begin * kExpertGateRows, count * kExpertGateRows),
+                bank_rows(down, begin * kHidden, count * kHidden),
+                shared ? shared_gate_.weight() : Weight{},
+                shared ? shared_down_device_.weight() : Weight{},
+            };
+            DeviceBuffer partial(values * sizeof(float));
+            partial.fill(0xff);
+            Tensor out(partial.p, DType::FP32, {kHidden, tokens});
+            const std::size_t workspace_bytes = ops::sparse_moe_share_workspace_capacity_bytes(
+                gate_up.qtype, down.qtype, tokens, tokens);
+            WorkspaceArena workspace(workspace_bytes);
+            ops::sparse_moe_share(x, weights, {begin, count, shared}, out, workspace, nullptr);
+            cuda_synchronize();
+            const std::vector<float> host = from_device<float>(partial, values);
+            for (std::size_t i = 0; i < values; ++i) { sum[i] += host[i]; }
+            if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
+                std::cerr << label << ": share workspace query/execution high-water mismatch\n";
+                ++failures;
+            }
+        }
+        std::vector<double> output(values);
+        for (std::size_t i = 0; i < values; ++i) {
+            output[i] = bf16_to_f32(f32_to_bf16(residual[i] + sum[i]));
+        }
+        failures += verify_reduction(label, output, reference, profile_.criterion(tokens));
+        failures +=
+            verify_exact((label + " input preservation").c_str(),
+                         from_device<std::uint16_t>(device_input, input_bits.size()), input_bits);
+        return failures;
+    }
+
+    // Two devices dividing every expert's intermediate columns: each holds every routed expert's
+    // and the shared expert's half (gate and up rows, down columns) and runs every selected path
+    // through sparse_moe_share at width 256. The two partials are summed in rank order and added
+    // to the residual with one BF16 rounding, and the result is held to the whole Op's oracle and
+    // criterion: the SwiGLU columns are the whole expert's, and only the association of the down
+    // product changes.
+    int run_halves(std::int32_t tokens, int first_pattern) {
+        const std::string label = std::string(profile_.name) + " T=" + std::to_string(tokens) +
+                                  " divided columns";
+        const std::size_t values = static_cast<std::size_t>(kHidden) * tokens;
+        std::vector<float> input(values), residual(values);
+        std::vector<double> reference(values);
+        for (std::int32_t token = 0; token < tokens; ++token) {
+            const int pattern = (first_pattern + token) % static_cast<int>(kRoutePatterns.size());
+            const std::size_t at = static_cast<std::size_t>(token) * kHidden;
+            std::copy(inputs_[pattern].begin(), inputs_[pattern].end(), input.begin() + at);
+            std::copy(residuals_[pattern].begin(), residuals_[pattern].end(),
+                      residual.begin() + at);
+            std::copy(references_[pattern].begin(), references_[pattern].end(),
+                      reference.begin() + at);
+        }
+        const std::vector<std::uint16_t> input_bits = bf16_bits(input);
+        DeviceBuffer device_input                   = to_device(input_bits);
+        Tensor x(device_input.p, DType::BF16, {kHidden, tokens});
+        constexpr std::int32_t kHalf = kIntermediate / 2;
+        std::vector<float> sum(values, 0.0f);
+        int failures = 0;
+        for (std::int32_t half = 0; half < 2; ++half) {
+            const std::int32_t begin = half * kHalf;
+            const HalfBank gate_up =
+                half_bank(routed_gate_.weight(), true, kIntermediate, begin, begin + kHalf);
+            const HalfBank down = half_bank(routed_down_.weight(), false, 0, begin, begin + kHalf);
+            const HalfBank shared_gate_up =
+                half_bank(shared_gate_.weight(), true, kIntermediate, begin, begin + kHalf);
+            const HalfBank shared_down =
+                half_bank(shared_down_device_.weight(), false, 0, begin, begin + kHalf);
+            ops::SparseMoeWeights weights{
+                dense_bf16_weight(device_router_.p, kExperts + 1, kHidden), gate_up.weight,
+                down.weight, shared_gate_up.weight, shared_down.weight};
+            DeviceBuffer partial(values * sizeof(float));
+            partial.fill(0xff);
+            Tensor out(partial.p, DType::FP32, {kHidden, tokens});
+            const std::size_t workspace_bytes = ops::sparse_moe_share_workspace_capacity_bytes(
+                gate_up.weight.qtype, down.weight.qtype, tokens, tokens);
+            WorkspaceArena workspace(workspace_bytes);
+            ops::sparse_moe_share(x, weights,
+                                  {.expert_begin  = 0,
+                                   .expert_count  = kExperts,
+                                   .shared_expert = true,
+                                   .intermediate  = kHalf},
+                                  out, workspace, nullptr);
+            cuda_synchronize();
+            const std::vector<float> host = from_device<float>(partial, values);
+            for (std::size_t i = 0; i < values; ++i) { sum[i] += host[i]; }
+            if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
+                std::cerr << label << ": share workspace query/execution high-water mismatch\n";
+                ++failures;
+            }
+        }
+        std::vector<double> output(values);
+        for (std::size_t i = 0; i < values; ++i) {
+            output[i] = bf16_to_f32(f32_to_bf16(residual[i] + sum[i]));
+        }
+        failures += verify_reduction(label, output, reference, profile_.criterion(tokens));
+        failures +=
+            verify_exact((label + " input preservation").c_str(),
+                         from_device<std::uint16_t>(device_input, input_bits.size()), input_bits);
         return failures;
     }
 
@@ -1076,6 +1299,8 @@ public:
     double stream_cpu_share_ = 0;
     // The share of a narrow streamed call's misses the CPU computes.
     double cpu_share = 0;
+    // A decode or verification call of experts that can miss: Small-T up to 64 columns.
+    bool small_t_wide = false;
 };
 
 int run_profile(const CodecProfile& profile, bool streamed = false) {
@@ -1115,8 +1340,12 @@ int run_profile(const CodecProfile& profile, bool streamed = false) {
                     fixture.cpu_share = share;
                     failures += fixture.run(tokens, index == 0 ? 1 : 0, tokens == 8, true, cache);
                     fixture.cpu_share = 0;
-                    // A call of fewer than 16 tokens routes under half the experts: narrow.
+                    // A call of fewer than 16 tokens routes under half the experts: narrow. The
+                    // prefill route passes the CPU no operands (NVFP4 from T=13 on Blackwell),
+                    // so only a Small-T call has a CPU share.
                     if (share == 1.0 && cache == 0 && tokens < 16 &&
+                        !ops::detail::sparse_moe_uses_prefill(tokens, profile.routed_gate_up,
+                                                              profile.routed_down) &&
                         fixture.delivery_->stats().cpu_pairs == 0) {
                         std::cerr << profile.name << " T=" << tokens << ": the CPU computed no pair\n";
                         ++failures;
@@ -1127,6 +1356,36 @@ int run_profile(const CodecProfile& profile, bool streamed = false) {
                         ++failures;
                     }
                 }
+            }
+            // A decode or verification call of experts that can miss: up to 64 columns run the
+            // Small-T arithmetic, held to the oracle (run()), and every cache and CPU share gives
+            // the same bits; below the prefill frontier that is the call above.
+            if (tokens <= ops::detail::kSparseMoeStreamSmallTMax &&
+                profile.routed_gate_up != QType::NVFP4) {
+                fixture.small_t_wide = true;
+                std::vector<double> wide;
+                for (const double share : {0.0, 0.5}) {
+                    for (const std::uint64_t cache : {0ULL, 16ULL << 20}) {
+                        fixture.cpu_share = share;
+                        failures += fixture.run(tokens, index == 0 ? 1 : 0, false, true, cache);
+                        fixture.cpu_share = 0;
+                        if (wide.empty()) { wide = fixture.last_output_; }
+                        if (fixture.last_output_ != wide) {
+                            std::cerr << profile.name << " T=" << tokens << " cache=" << cache
+                                      << " CPU share " << share
+                                      << ": wide Small-T output differs\n";
+                            ++failures;
+                        }
+                    }
+                }
+                const bool small_t = !ops::detail::sparse_moe_uses_prefill(
+                    tokens, profile.routed_gate_up, profile.routed_down);
+                if (small_t && wide != first) {
+                    std::cerr << profile.name << " T=" << tokens
+                              << ": wide Small-T differs from the streamed call below the frontier\n";
+                    ++failures;
+                }
+                fixture.small_t_wide = false;
             }
         } else {
             failures += fixture.run(tokens, index == 0 ? 1 : 0,
@@ -1177,14 +1436,38 @@ int run_candidates(const CodecProfile& profile) {
     return failures;
 }
 
+// The groupwise profiles' expert shares: splits that cut between selected experts, one that leaves
+// a share a single selected expert, and one whose middle share holds a single expert, and two
+// devices dividing every expert's intermediate columns, over decode, Small-T and prefill calls
+// including a sliced one.
+int run_shares(const CodecProfile& profile) {
+    SparseMoeFixture fixture(profile);
+    constexpr std::array<std::int32_t, 4> kThree{{0, 97, 200, 256}};
+    constexpr std::array<std::int32_t, 3> kLast{{0, 255, 256}};
+    constexpr std::array<std::int32_t, 4> kOne{{0, 17, 18, 256}};
+    int failures = 0;
+    for (const std::int32_t tokens : {1, 2, 5, 8, 16, 20, 32, 47, 64, 768, 4097}) {
+        failures += fixture.run_shares(tokens, tokens == 1 ? 1 : 0, kThree);
+        failures += fixture.run_halves(tokens, tokens == 1 ? 1 : 0);
+        if (tokens == 1 || tokens == 8 || tokens == 64) {
+            failures += fixture.run_shares(tokens, 0, kLast);
+            failures += fixture.run_shares(tokens, 2, kOne);
+        }
+    }
+    failures += fixture.verify_persistent_inputs();
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const bool wide_only = argc == 2 && std::string_view(argv[1]) == "--wide-only";
     const bool streamed = argc == 2 && std::string_view(argv[1]) == "--streaming";
     const bool candidates_only = argc == 2 && std::string_view(argv[1]) == "--candidates-only";
-    if (argc != 1 && !wide_only && !streamed && !candidates_only) {
-        std::cerr << "usage: " << argv[0] << " [--wide-only|--streaming|--candidates-only]\n";
+    const bool shares          = argc == 2 && std::string_view(argv[1]) == "--shares";
+    if (argc != 1 && !wide_only && !streamed && !candidates_only && !shares) {
+        std::cerr << "usage: " << argv[0]
+                  << " [--wide-only|--streaming|--candidates-only|--shares]\n";
         return 2;
     }
     if (cuda_unavailable()) {
@@ -1208,14 +1491,11 @@ int main(int argc, char** argv) {
          18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 768, 4097}};
     // NVFP4 walks both frontiers: its Small-T edge and first prefill T, where the activation stops
     // being represented, and then the prefill tile boundary and the internal slice. Its prefill
-    // route is W4A4 on Blackwell tensor cores, so an sm_8x build walks decode and Small-T only.
-#if defined(NINFER_SM8X_COMPAT) && !defined(NINFER_SM120_NVFP4)
-    constexpr std::array<std::int32_t, 3> kNvfp4Tokens{{1, 2, 12}};
-    constexpr bool kNvfp4Prefill = false;
-#else
+    // route is W4A4 on Blackwell tensor cores, so a card that does not run the 120a code (or a build
+    // without it) walks decode and Small-T only.
+    constexpr std::array<std::int32_t, 3> kNvfp4SmallTokens{{1, 2, 12}};
     constexpr std::array<std::int32_t, 7> kNvfp4Tokens{{1, 2, 12, 13, 64, 768, 4097}};
-    constexpr bool kNvfp4Prefill = true;
-#endif
+    const bool nvfp4_prefill = ops::current_device_blackwell();
     // A copy round verifies up to 64 columns of one request.
     constexpr std::array<std::int32_t, 7> kWideTokens{{32, 33, 46, 47, 48, 63, 64}};
     std::array<CodecProfile, 4> profiles{{
@@ -1226,7 +1506,10 @@ int main(int argc, char** argv) {
         {"sparse_moe q8+q8 a16", QType::Q8_G32_FP16, QType::Q8_G32_FP16, QType::Q8_G32_FP16,
          &kSparseMoeA16Tolerance, nullptr, 0, kQ8Q8Tokens, true},
         {"sparse_moe nvfp4", QType::NVFP4, QType::NVFP4, QType::NVFP4, &kSparseMoeNvfp4Tolerance,
-         &kSparseMoeA4Tolerance, 13, kNvfp4Tokens, true},
+         &kSparseMoeA4Tolerance, 13,
+         nvfp4_prefill ? std::span<const std::int32_t>(kNvfp4Tokens)
+                       : std::span<const std::int32_t>(kNvfp4SmallTokens),
+         true},
     }};
     if (wide_only) {
         for (CodecProfile& profile : profiles) { profile.token_cases = kWideTokens; }
@@ -1234,13 +1517,13 @@ int main(int argc, char** argv) {
 
     // One delivery call covers each call's columns: Small-T through its widest call (T=46 below
     // the Q4 frontier), the Q8 frontier at T=20, and grouped slices beyond.
-    constexpr std::array<std::int32_t, 13> stream_tokens{1, 2, 8, 9, 13, 20, 32, 46, 47, 64, 257, 768, 4097};
+    constexpr std::array<std::int32_t, 15> stream_tokens{1, 2, 8, 9, 13, 20, 32, 46, 47, 50, 63, 64, 257, 768, 4097};
     constexpr std::array<std::int32_t, 5> stream_nvfp4_small_tokens{1, 2, 8, 9, 12};
     if (streamed) {
         for (auto& profile : profiles) {
             // Expert delivery preserves the compiled arithmetic domain. NVFP4 prefill needs
             // Blackwell; other builds still cover decode, the delivery boundary and Small-T.
-            if (profile.routed_gate_up == QType::NVFP4 && !kNvfp4Prefill) {
+            if (profile.routed_gate_up == QType::NVFP4 && !nvfp4_prefill) {
                 profile.token_cases = stream_nvfp4_small_tokens;
             } else {
                 profile.token_cases = stream_tokens;
@@ -1248,13 +1531,20 @@ int main(int argc, char** argv) {
         }
     }
     int failures = 0;
+    if (shares) {
+        for (const CodecProfile& profile : profiles) {
+            if (profile.routed_gate_up != QType::NVFP4) { failures += run_shares(profile); }
+        }
+        std::cout << (failures == 0 ? "OK" : "FAIL") << " sparse_moe expert shares\n";
+        return failures == 0 ? 0 : 1;
+    }
     if (candidates_only) {
         for (const CodecProfile& profile : profiles) { failures += run_candidates(profile); }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " sparse_moe laboratory candidates\n";
         return failures == 0 ? 0 : 1;
     }
     for (const CodecProfile& profile : profiles) {
-        if (wide_only && profile.routed_gate_up == QType::NVFP4 && !kNvfp4Prefill) { continue; }
+        if (wide_only && profile.routed_gate_up == QType::NVFP4 && !nvfp4_prefill) { continue; }
         failures += run_profile(profile, streamed);
     }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " sparse_moe correctness\n";

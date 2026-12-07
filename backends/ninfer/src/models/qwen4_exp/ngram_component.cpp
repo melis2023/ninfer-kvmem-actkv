@@ -33,10 +33,11 @@ void require_equal(const std::filesystem::path& artifact, std::uint64_t actual,
 
 ops::NgramRowFormat row_format(const std::filesystem::path& artifact, const std::string& format) {
     if (format == "gguf_iq4_nl") { return ops::NgramRowFormat::Iq4Nl; }
+    if (format == "gguf_q8_0") { return ops::NgramRowFormat::Q8_0; }
     if (format == "bf16") { return ops::NgramRowFormat::Bf16; }
     if (format == "fp8_e4m3fn_row_fp16") { return ops::NgramRowFormat::Fp8E4M3RowScale; }
     throw ArtifactError(artifact.string() + ": the n-gram table is stored as " + format +
-                        "; the runtime decodes gguf_iq4_nl, bf16 and fp8_e4m3fn_row_fp16 rows");
+                        "; the runtime decodes gguf_iq4_nl, gguf_q8_0, bf16 and fp8_e4m3fn_row_fp16 rows");
 }
 
 // What a `ngram` component says about its table, checked against the model's text config.
@@ -76,7 +77,7 @@ Descriptor descriptor(const artifact::Reader& reader, const std::filesystem::pat
     require_equal(artifact, artifact::require_u64(c.at("heads_per_ngram"), "heads_per_ngram"),
                   config.ngram.heads_per_ngram, "heads_per_ngram");
     Descriptor out;
-    out.width = config.ple_embed_dim / config.ngram_heads();
+    out.width = config.ngram_width();
     out.rows  = expected.rows;
     require_equal(artifact, artifact::require_u64(c.at("row_width"), "row_width"), out.width,
                   "row_width");
@@ -115,8 +116,11 @@ NgramTableSource stored_rows(const artifact::Reader& reader, const std::filesyst
                             tensor.format + " but described as " + d.format);
     }
     NgramTableSource out;
+    out.table_format                = d.format;
+    out.table_digest                = d.digest;
     out.format                      = row_format(artifact, tensor.format);
-    out.layout.row_bytes            = ops::ngram_row_bytes(out.format);
+    out.layout.row_bytes =
+        ops::ngram_row_bytes(out.format, static_cast<std::uint32_t>(d.width));
     out.layout.rows                 = d.rows;
     const std::uint64_t table_bytes = out.layout.rows * out.layout.row_bytes;
     if (tensor.shape != artifact::Shape{d.rows, d.width} || part.begin != 0 ||
@@ -165,19 +169,22 @@ NgramTableSource ngram_table_source(const artifact::Reader& reader,
                 "--no-ngram-table runs the model without it, a non-standard experimental mode "
                 "that badly degrades the output");
         }
-        return stored_rows(reader, artifact, model, config, read_hot_profile);
+        NgramTableSource out = stored_rows(reader, artifact, model, config, read_hot_profile);
+        out.model_format     = model.format;
+        out.model_digest     = model.digest;
+        return out;
     }
     const artifact::Reader other(table);
     if (!other.directory().bindings.contains(kTableBinding)) {
         throw ArtifactError(table.string() + " stores no n-gram table");
     }
+    // Any table of the model's hash constants and geometry: the one the model names, the same table
+    // in another row format, or another table of that shape. Its values are not compared.
     const Descriptor theirs = descriptor(other, table, config);
-    if (theirs.digest != model.digest || theirs.format != model.format) {
-        throw ArtifactError(table.string() + " holds a different n-gram table (" + theirs.format +
-                            ", sha256 " + theirs.digest.substr(0, 16) + "...) than the model's (" +
-                            model.format + ", sha256 " + model.digest.substr(0, 16) + "...)");
-    }
-    return stored_rows(other, table, theirs, config, read_hot_profile);
+    NgramTableSource out    = stored_rows(other, table, theirs, config, read_hot_profile);
+    out.model_format        = model.format;
+    out.model_digest        = model.digest;
+    return out;
 }
 
 } // namespace ninfer::models::qwen4_exp

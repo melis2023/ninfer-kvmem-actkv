@@ -1,11 +1,12 @@
-// hyper_connection_read/write against an FP64 oracle of the Qwen3.8-Flash-Next gated residual, at
-// the model's shapes (4 streams, hidden 2560, lowrank 320) and decode, verify and prefill widths,
+// hyper_connection_read/write against an FP64 oracle of the Qwen4 family's gated residual, at the implemented shapes (4 streams with hidden 2560 and lowrank 320, 2048 and
+// 256, or 5120 and 640) and decode, verify and prefill widths,
 // with and without the inject rows (the final mixer has none), with BF16 and with Q8_0 matrices
-// (the oracle reads the values the blocks represent), eagerly and under graph replay; and
+// (the oracle reads the values the blocks represent) and with Q8_0 matrices beside a BF16 inject,
+// eagerly and under graph replay; and
 // hyper_connection_expand, which must widen the embedding into every stream exactly, and its MTP
 // form, which adds each stream's own term.
 #include "core/arena.h"
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ops/op_tester.h"
 
@@ -25,10 +26,17 @@ using namespace ninfer::test;
 namespace {
 
 constexpr int kStreams = 4;
-constexpr int kHidden  = 2560;
-constexpr int kLowrank = 320;
-constexpr int kWidth   = kStreams * kHidden;
 constexpr float kEps   = 1e-6f;
+// The geometry under test (main runs each implemented one).
+int kHidden  = 2560;
+int kLowrank = 320;
+int kWidth   = kStreams * kHidden;
+
+void use_geometry(int hidden, int lowrank) {
+    kHidden  = hidden;
+    kLowrank = lowrank;
+    kWidth   = kStreams * hidden;
+}
 
 std::vector<std::uint16_t> encode_bf16(const std::vector<float>& values) {
     std::vector<std::uint16_t> bits(values.size());
@@ -66,7 +74,7 @@ struct Oracle {
 
 Oracle oracle(const std::vector<float>& stack, const std::vector<float>& norm,
               const std::vector<float>& down, const std::vector<float>& up,
-              const std::vector<float>* inject, int tokens) {
+              const std::vector<float>* inject, int tokens, bool unit_offset = true) {
     Oracle out{std::vector<double>(static_cast<std::size_t>(tokens) * kHidden),
                std::vector<double>(static_cast<std::size_t>(tokens) * kStreams)};
     std::vector<double> xn(kWidth), low(kLowrank);
@@ -77,7 +85,8 @@ Oracle oracle(const std::vector<float>& stack, const std::vector<float>& norm,
             for (int d = 0; d < kHidden; ++d) sum += double(xs[c * kHidden + d]) * xs[c * kHidden + d];
             const double scale = 1.0 / std::sqrt(sum / kHidden + double(kEps));
             for (int d = 0; d < kHidden; ++d) {
-                xn[c * kHidden + d] = xs[c * kHidden + d] * scale * (1.0 + norm[c * kHidden + d]);
+                xn[c * kHidden + d] = xs[c * kHidden + d] * scale *
+                                      ((unit_offset ? 1.0 : 0.0) + norm[c * kHidden + d]);
             }
         }
         for (int r = 0; r < kLowrank; ++r) {
@@ -107,12 +116,16 @@ Oracle oracle(const std::vector<float>& stack, const std::vector<float>& norm,
     return out;
 }
 
-int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed,
-             bool fused = false, bool fp32_y = false, bool q8 = false) {
-    const std::string label = "hyper_connection T=" + std::to_string(tokens) +
+// bf16_inject: Q8_0 down and up beside a BF16 inject (a Basalt pack's prompt injection).
+int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool fused = false,
+             bool fp32_y = false, bool q8 = false, bool fp32_norm = false,
+             bool bf16_inject = false) {
+    const std::string label = "hyper_connection H=" + std::to_string(kHidden) +
+                              " T=" + std::to_string(tokens) +
                               (with_inject ? "" : " mixer") + (graph ? " graph" : "") +
                               (fused ? (fp32_y ? " write_read FP32" : " write_read BF16") : "") +
-                              (q8 ? " Q8_0" : "");
+                              (q8 ? " Q8_0" : "") + (fp32_norm ? " FP32 gamma" : "") +
+                              (bf16_inject ? " BF16 inject" : "");
     std::vector<float> stack(static_cast<std::size_t>(kWidth) * tokens), norm(kWidth),
         down(static_cast<std::size_t>(kLowrank) * kWidth), up(static_cast<std::size_t>(kWidth) * kLowrank),
         inject(static_cast<std::size_t>(kStreams) * kWidth), y(static_cast<std::size_t>(kHidden) * tokens);
@@ -126,12 +139,20 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed,
     fill_uniform(up, seed + 3, -0.1f, 0.1f);
     fill_uniform(inject, seed + 4, -0.03f, 0.03f);
     fill_uniform(y, seed + 5, -4.0f, 4.0f);
-    round_to_bf16(norm);
+    if (fp32_norm) {
+        for (auto& value : norm) value += 1.0f;
+    } else {
+        round_to_bf16(norm);
+    }
     std::vector<std::uint8_t> down_q8, up_q8, inject_q8;
     if (q8) {
-        down_q8   = encode_q8_0(down);
-        up_q8     = encode_q8_0(up);
-        inject_q8 = encode_q8_0(inject);
+        down_q8 = encode_q8_0(down);
+        up_q8   = encode_q8_0(up);
+        if (bf16_inject) {
+            round_to_bf16(inject);
+        } else {
+            inject_q8 = encode_q8_0(inject);
+        }
     } else {
         for (auto* v : {&down, &up, &inject}) round_to_bf16(*v);
     }
@@ -141,11 +162,13 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed,
     fill_uniform(previous, seed + 7, -0.5f, 2.0f);
     previous[0] = 0.0f;
 
-    const auto matrix_bytes = [&](const std::vector<float>& values) {
-        return q8 ? values.size() / 32 * 34 : values.size() * 2;
+    const auto matrix_bytes = [&](const std::vector<float>& values, bool matrix_q8) {
+        return matrix_q8 ? values.size() / 32 * 34 : values.size() * 2;
     };
-    GuardedDeviceBuffer d_stack(stack.size() * 4), d_norm(norm.size() * 2),
-        d_down(matrix_bytes(down)), d_up(matrix_bytes(up)), d_inject(matrix_bytes(inject)),
+    const bool inject_q8_format = q8 && !bf16_inject;
+    GuardedDeviceBuffer d_stack(stack.size() * 4), d_norm(norm.size() * (fp32_norm ? 4 : 2)),
+        d_down(matrix_bytes(down, q8)), d_up(matrix_bytes(up, q8)),
+        d_inject(matrix_bytes(inject, inject_q8_format)),
         d_mixed(static_cast<std::size_t>(kHidden) * tokens * 2),
         d_weights(static_cast<std::size_t>(kStreams) * tokens * 4),
         d_y(y.size() * (fp32_y ? 4 : 2));
@@ -154,11 +177,18 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed,
         const auto bits = encode_bf16(values);
         buffer.copy_from_host(bits.data(), buffer.bytes());
     };
-    copy_bf16(d_norm, norm);
+    if (fp32_norm)
+        d_norm.copy_from_host(norm.data(), d_norm.bytes());
+    else
+        copy_bf16(d_norm, norm);
     if (q8) {
         d_down.copy_from_host(down_q8.data(), d_down.bytes());
         d_up.copy_from_host(up_q8.data(), d_up.bytes());
-        d_inject.copy_from_host(inject_q8.data(), d_inject.bytes());
+        if (inject_q8_format) {
+            d_inject.copy_from_host(inject_q8.data(), d_inject.bytes());
+        } else {
+            copy_bf16(d_inject, inject);
+        }
     } else {
         copy_bf16(d_down, down);
         copy_bf16(d_up, up);
@@ -169,15 +199,20 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed,
     if (fused) { d_weights.copy_from_host(previous.data(), d_weights.bytes()); }
 
     Tensor t_stack(d_stack.data(), DType::FP32, {kHidden, kStreams, tokens});
-    Tensor t_norm(d_norm.data(), DType::BF16, {kWidth});
+    Tensor t_norm(d_norm.data(), fp32_norm ? DType::FP32 : DType::BF16, {kWidth});
     Tensor t_mixed(d_mixed.data(), DType::BF16, {kHidden, tokens});
     Tensor t_weights(d_weights.data(), DType::FP32, {kStreams, tokens});
     Tensor t_y(d_y.data(), fp32_y ? DType::FP32 : DType::BF16, {kHidden, tokens});
     const auto format = q8 ? ops::HyperConnectionMatrix::Format::Q8_0
                            : ops::HyperConnectionMatrix::Format::BF16;
-    const ops::HyperConnectionWeights weights{
-        &t_norm, {d_down.data(), format}, {d_up.data(), format},
-        {with_inject ? d_inject.data() : nullptr, format}};
+    const ops::HyperConnectionWeights weights{&t_norm,
+                                              {d_down.data(), format},
+                                              {d_up.data(), format},
+                                              {with_inject ? d_inject.data() : nullptr,
+                                               inject_q8_format
+                                                   ? ops::HyperConnectionMatrix::Format::Q8_0
+                                                   : ops::HyperConnectionMatrix::Format::BF16},
+                                              !fp32_norm};
     WorkspaceArena workspace(
         ops::hyper_connection_read_workspace_bytes(kStreams, kHidden, kLowrank, tokens));
 
@@ -244,7 +279,8 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed,
                                       from_device<float>(d_weights.data(), previous.size()), previous);
         }
     }
-    const Oracle expected = oracle(stack, norm, down, up, with_inject ? &inject : nullptr, tokens);
+    const Oracle expected =
+        oracle(stack, norm, down, up, with_inject ? &inject : nullptr, tokens, !fp32_norm);
     failures += verify_reduction(label + " mixed",
                                     from_device_bf16(d_mixed.data(), expected.mixed.size()),
                                     expected.mixed, {4.0e-3, 1.0e-6, 2.0 * 3.90625e-3});
@@ -347,8 +383,8 @@ int run_expand(int tokens, bool with_streams, std::uint32_t seed) {
                 want[i]             = double(x[static_cast<std::size_t>(t) * kHidden + d]) +
                                       (with_streams ? double(streams[i]) : 0.0);
             }
-    const std::string label =
-        std::string(with_streams ? "expand+streams" : "expand") + " T=" + std::to_string(tokens);
+    const std::string label = std::string(with_streams ? "expand+streams" : "expand") +
+                              " H=" + std::to_string(kHidden) + " T=" + std::to_string(tokens);
     int failures = 0;
     if (with_streams) {
         // One FP32 rounding of an exact sum of two widened BF16 values.
@@ -378,6 +414,7 @@ int main() {
         return 77;
     }
     int failures = 0;
+    use_geometry(2560, 320);
     // Every narrow width has its own kernels (1..8), then the wide path.
     for (const int tokens : {1, 2, 3, 6, 7, 8, 9, 16, 37}) {
         failures += run_case(tokens, true, false, 4100u + tokens);
@@ -405,14 +442,65 @@ int main() {
     failures += run_case(2, true, false, 4651u, true, false, true);
     failures += run_case(9, true, false, 4652u, true, true, true);
     failures += run_case(4, true, true, 4653u, true, false, true);
+    failures += run_case(1, true, false, 4660u, false, false, true, true);
+    failures += run_case(9, true, true, 4661u, true, true, true, true);
+    // Q8_0 down and up beside a BF16 inject: the narrow widths, the GEMM seam, a prefill
+    // interior and the fused write/read.
+    for (const int tokens : {1, 4, 8, 9, 300}) {
+        failures += run_case(tokens, true, false, 4670u + tokens, false, false, true, false, true);
+    }
+    failures += run_case(3, true, false, 4690u, true, true, true, false, true);
+    failures += run_case(5, true, true, 4691u, true, false, true, true, true);
     failures += run_expand(1, false, 4400u);
     failures += run_expand(7, false, 4401u);
     failures += run_expand(1, true, 4402u);
     failures += run_expand(9, true, 4403u);
+    // Hidden 5120 with lowrank 640 (dense Qwen4): every narrow width, the GEMM seam, a prefill
+    // interior, the fused write/read with both block-output dtypes, the final mixer, Q8_0 matrices
+    // beside BF16 and Q8_0 injects, graph replays and the expansions.
+    use_geometry(5120, 640);
+    for (const int tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 37}) {
+        failures += run_case(tokens, true, false, 5100u + tokens);
+        failures += run_case(tokens, true, false, 5200u + tokens, true, tokens % 2 == 1);
+    }
+    failures += run_case(1, false, false, 5300u);
+    failures += run_case(4, true, true, 5301u);
+    failures += run_case(9, true, true, 5302u, true, true);
+    failures += run_case(3, false, false, 5303u, true, false);
+    for (const int tokens : {1, 3, 8, 9, 37, 96}) {
+        failures += run_case(tokens, true, false, 5400u + tokens, false, false, true);
+        failures += run_case(tokens, true, false, 5500u + tokens, false, false, true, false, true);
+    }
+    failures += run_case(1, false, false, 5600u, false, false, true);
+    failures += run_case(2, true, false, 5601u, true, false, true);
+    failures += run_case(9, true, true, 5602u, true, true, true, true);
+    failures += run_case(5, true, true, 5603u, true, false, true, true, true);
+    failures += run_expand(1, false, 5700u);
+    failures += run_expand(9, true, 5701u);
+    // Hidden 2048 with lowrank 256 (Qwen4-35B-A3B): the narrow widths, the GEMM seam, a prefill
+    // interior, the fused write/read, Q8_0 matrices beside BF16 and Q8_0 injects, graph replays
+    // and the expansions.
+    use_geometry(2048, 256);
+    for (const int tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9, 37}) {
+        failures += run_case(tokens, true, false, 6100u + tokens);
+        failures += run_case(tokens, true, false, 6200u + tokens, true, tokens % 2 == 1);
+    }
+    failures += run_case(1, false, false, 6300u);
+    failures += run_case(4, true, true, 6301u);
+    failures += run_case(9, true, true, 6302u, true, true);
+    for (const int tokens : {1, 3, 8, 9, 37, 300}) {
+        failures += run_case(tokens, true, false, 6400u + tokens, false, false, true);
+        failures += run_case(tokens, true, false, 6500u + tokens, false, false, true, false, true);
+    }
+    failures += run_case(2, true, false, 6601u, true, false, true);
+    failures += run_case(9, true, true, 6602u, true, true, true, true);
+    failures += run_case(5, true, true, 6603u, true, false, true, true, true);
+    failures += run_expand(1, false, 6700u);
+    failures += run_expand(9, true, 6701u);
     // Refusals: an unsupported geometry and an inject output without inject rows.
     bool refused = false;
     try {
-        (void)ops::hyper_connection_read_workspace_bytes(4, 2048, 320, 1);
+        (void)ops::hyper_connection_read_workspace_bytes(4, 5120, 320, 1);
     } catch (const std::invalid_argument&) { refused = true; }
     failures += refused ? 0 : 1;
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " hyper_connection\n";

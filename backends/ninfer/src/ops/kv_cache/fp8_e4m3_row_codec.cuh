@@ -21,26 +21,23 @@ inline constexpr float kKVCacheFp8MaxFinite    = 448.0F;
 inline constexpr float kKVCacheFp8ScaleMinimum = 0x1p-24F;
 inline constexpr float kKVCacheFp8ScaleMaximum = 65504.0F;
 
-template <typename Geometry>
-__device__ __forceinline__ std::int64_t kv_cache_fp8_code_index(int physical_page, int kv_head,
-                                                                int d, int page_offset) {
-    return paged_kv_element_offset<kKVCacheFp8HeadDim, Geometry::KVHeads>(physical_page, kv_head,
-                                                                          page_offset, d);
+__device__ __forceinline__ std::int64_t
+kv_cache_fp8_code_index(int physical_page, int kv_head, int d, int page_offset, int kv_heads) {
+    return paged_kv_element_offset<kKVCacheFp8HeadDim>(physical_page, kv_head, page_offset, d,
+                                                       kv_heads);
 }
 
-template <typename Geometry>
 __device__ __forceinline__ std::int64_t kv_cache_fp8_scale_index(int physical_page, int kv_head,
-                                                                 int page_offset) {
-    return paged_kv_element_offset<kKVCacheFp8Groups, Geometry::KVHeads>(physical_page, kv_head,
-                                                                         page_offset, 0);
+                                                                 int page_offset, int kv_heads) {
+    return paged_kv_element_offset<kKVCacheFp8Groups>(physical_page, kv_head, page_offset, 0,
+                                                      kv_heads);
 }
 
-template <typename Geometry>
-__device__ __forceinline__ std::int64_t kv_cache_fp8_src_index(int kv_head, int d, int token) {
+__device__ __forceinline__ std::int64_t kv_cache_fp8_src_index(int kv_head, int d, int token,
+                                                               int kv_heads) {
     return static_cast<std::int64_t>(d) +
            static_cast<std::int64_t>(kKVCacheFp8HeadDim) *
-               (static_cast<std::int64_t>(kv_head) +
-                static_cast<std::int64_t>(Geometry::KVHeads) * token);
+               (static_cast<std::int64_t>(kv_head) + static_cast<std::int64_t>(kv_heads) * token);
 }
 
 struct KVCacheFp8QuantParams {
@@ -88,20 +85,17 @@ __device__ __forceinline__ __half2 kv_cache_fp8_code2_to_half2_x2m8(unsigned cod
 
 __device__ __forceinline__ __half2 kv_cache_fp8_dequant_code2_to_half2(std::uint16_t storage,
                                                                        __half scale) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    // Blackwell keeps its native packed conversions; the software expansion below
-    // avoids outlined conversions on pre-Blackwell devices.
-    return __hmul2(kv_cache_fp8_code2_to_half2(storage), __halves2half2(scale, scale));
-
-#else
     // The integer expansion above carries the code times 2^-8 exactly, so the 2^8 that the vendor
     // conversion applies rides in a second half2 operand instead: scaling by a power of two is
     // exact, and the final multiply rounds once, exactly where the converted code times the scale
-    // rounds. This is the sm70 path's form, applied where the vendor conversion is not free either.
+    // rounds. This is the sm70 path's form, applied where the vendor conversion is not free either:
+    // sm_89 and newer convert E4M3 pairs in one instruction and keep it.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    return __hmul2(kv_cache_fp8_code2_to_half2(storage), __halves2half2(scale, scale));
+#else
     const __half2 bias = __float2half2_rn(256.0F);
     return __hmul2(__hmul2(kv_cache_fp8_code2_to_half2_x2m8(storage), bias),
                    __halves2half2(scale, scale));
-
 #endif
 }
 
@@ -126,45 +120,34 @@ __device__ __forceinline__ int4 kv_cache_fp8_dequant_f16x8(const std::uint8_t* c
 // Blackwell-only mma.sync...kind::f8f6f4, so K needs a real (not just reinterpreted) wide copy.
 __device__ __forceinline__ int4 kv_cache_fp8_dequant_bf16x8(const std::uint8_t* codes,
                                                              __half scale) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    // Blackwell keeps its native packed conversions; the software expansion below
-    // avoids outlined conversions on pre-Blackwell devices.
-    const int2 raw         = load_vec<int2>(codes);
-    const std::uint16_t* c = reinterpret_cast<const std::uint16_t*>(&raw);
-    const float scale_f    = __half2float(scale);
-    unsigned packed[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        __nv_fp8x2_e4m3 value;
-        value.__x                   = c[i];
-        const float2 decoded        = static_cast<float2>(value);
-        const __nv_bfloat162 value2 =
-            __floats2bfloat162_rn(decoded.x * scale_f, decoded.y * scale_f);
-        packed[i] = *reinterpret_cast<const unsigned*>(&value2);
-    }
-    return make_int4(static_cast<int>(packed[0]), static_cast<int>(packed[1]),
-                     static_cast<int>(packed[2]), static_cast<int>(packed[3]));
-
-#else
     // The integer expansion carries the code times 2^-8 exactly, so the scale absorbs the 2^8
     // (exact, a power of two) and the product is the same FP32 value the vendor conversion feeds
     // the bf16 rounding. The K plane of k8v4 reads through here, and that path is issue-bound on
-    // the outlined E4M3 conversion the same way the nvfp4 codec was.
+    // the outlined E4M3 conversion the same way the nvfp4 codec was. sm_89 and newer keep the
+    // one-instruction vendor conversion.
     const int2 raw         = load_vec<int2>(codes);
     const std::uint16_t* c = reinterpret_cast<const std::uint16_t*>(&raw);
-    const float scale_f    = __half2float(scale) * 256.0F;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const float scale_f = __half2float(scale);
+#else
+    const float scale_f = __half2float(scale) * 256.0F;
+#endif
     unsigned packed[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+        __nv_fp8x2_e4m3 value;
+        value.__x            = c[i];
+        const float2 decoded = static_cast<float2>(value);
+#else
         const float2 decoded = __half22float2(kv_cache_fp8_code2_to_half2_x2m8(c[i]));
+#endif
         const __nv_bfloat162 value2 =
             __floats2bfloat162_rn(decoded.x * scale_f, decoded.y * scale_f);
         packed[i] = *reinterpret_cast<const unsigned*>(&value2);
     }
     return make_int4(static_cast<int>(packed[0]), static_cast<int>(packed[1]),
                      static_cast<int>(packed[2]), static_cast<int>(packed[3]));
-
-#endif
 }
 
 } // namespace ninfer::ops

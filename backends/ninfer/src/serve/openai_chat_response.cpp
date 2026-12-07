@@ -2,7 +2,6 @@
 
 #include "serve/generation_service.h"
 #include "serve/openai_common.h"
-#include "serve/kvmem_metrics.h"
 
 #include <nlohmann/json.hpp>
 
@@ -54,13 +53,13 @@ double tokens_per_second(std::uint32_t tokens, double milliseconds) {
     return milliseconds > 0.0 ? 1000.0 * static_cast<double>(tokens) / milliseconds : 0.0;
 }
 
-CompletionTimings make_completion_timings(std::uint32_t computed_tokens, std::uint32_t cached_tokens,
+CompletionTimings make_completion_timings(std::uint32_t prompt_tokens, std::uint32_t cached_tokens,
                                           std::uint32_t generated_tokens, double prompt_ms,
                                           double generation_ms, std::uint64_t draft_tokens = 0,
                                           std::uint64_t accepted_draft_tokens = 0) {
     CompletionTimings timings;
-    timings.cache_n             = cached_tokens;
-    timings.prompt_n            = computed_tokens;
+    timings.cache_n             = std::min(cached_tokens, prompt_tokens);
+    timings.prompt_n            = prompt_tokens - timings.cache_n;
     timings.prompt_ms           = finite_nonnegative(prompt_ms);
     timings.prompt_per_token_ms = milliseconds_per_token(timings.prompt_n, timings.prompt_ms);
     timings.prompt_per_second   = tokens_per_second(timings.prompt_n, timings.prompt_ms);
@@ -94,7 +93,8 @@ Json timings_json(const CompletionTimings& timings) {
 
 CompletionTimings outcome_timings(const GenerationOutcome& outcome) {
     return make_completion_timings(
-        outcome.metrics.computed_prefill_tokens, outcome.metrics.prefix_cache_hit_tokens,
+        static_cast<std::uint32_t>(std::max(0, outcome.prompt_tokens)),
+        outcome.metrics.prefix_cache_hit_tokens,
         static_cast<std::uint32_t>(std::max(0, outcome.completion_tokens)),
         outcome.metrics.prompt_wall_seconds * 1000.0,
         outcome.metrics.generation_wall_seconds * 1000.0, outcome.metrics.speculative_draft_tokens,
@@ -104,10 +104,8 @@ CompletionTimings outcome_timings(const GenerationOutcome& outcome) {
 CompletionTimings observation_timings(std::uint32_t prompt_tokens, std::uint32_t cached_tokens,
                                       const ninfer::GenerationTimingObservation& observation) {
     constexpr double kNanosecondsToMilliseconds = 1.0e-6;
-    // Output timing observations start only after the complete prompt has been accepted.
-    cached_tokens = std::min(cached_tokens, prompt_tokens);
     return make_completion_timings(
-        prompt_tokens - cached_tokens, cached_tokens, observation.generated_tokens,
+        prompt_tokens, cached_tokens, observation.generated_tokens,
         static_cast<double>(observation.prompt_elapsed_ns) * kNanosecondsToMilliseconds,
         static_cast<double>(observation.generation_elapsed_ns) * kNanosecondsToMilliseconds);
 }
@@ -237,7 +235,6 @@ std::string chunk(const OpenAIChatResponseIdentity& identity, Json delta, Json f
     if (include_usage) { payload["usage"] = nullptr; }
     if (!timings.is_null()) { payload["timings"] = std::move(timings); }
     add_slot_identity(payload, slot_identity);
-    if (slot_identity) payload["kvmem"] = kvmem_generation_metrics(*slot_identity);
     return event(std::move(payload));
 }
 
@@ -248,7 +245,6 @@ std::string usage_chunk(const OpenAIChatResponseIdentity& identity, const Comple
     payload["usage"]   = usage_json(usage);
     payload["timings"] = std::move(timings);
     add_slot_identity(payload, &outcome);
-    payload["kvmem"] = kvmem_generation_metrics(outcome);
     return event(std::move(payload));
 }
 
@@ -312,7 +308,6 @@ std::string make_chat_completion_response(const OpenAIChatResponseIdentity& iden
     payload["usage"]   = usage_json(usage_from(outcome));
     payload["timings"] = timings_json(outcome_timings(outcome));
     add_slot_identity(payload, &outcome);
-    payload["kvmem"] = kvmem_generation_metrics(outcome);
     return payload.dump();
 }
 
@@ -404,8 +399,10 @@ Json OpenAIChatStream::live_timings_json() const {
     return timings_json(observation_timings(prompt_tokens_, cached_tokens_, *live_timing_));
 }
 
+// Reasoning may follow content: a template that opens the text block in the prompt leaves the model
+// free to reason after it (Inkling 2), and Chat carries the two fields independently in any order.
 std::string OpenAIChatStream::reasoning_delta(const std::string& text) {
-    if (!started_ || finished_ || content_started_) {
+    if (!started_ || finished_) {
         throw std::logic_error("invalid OpenAI Chat reasoning delta state");
     }
     reasoning_ += text;
@@ -418,7 +415,6 @@ std::string OpenAIChatStream::content_delta(const std::string& text,
     if (!started_ || finished_) {
         throw std::logic_error("invalid OpenAI Chat content delta state");
     }
-    content_started_ = true;
     content_ += text;
     return chunk(identity_, Json{{"content", text}}, nullptr, include_usage_, live_timings_json(),
                  nullptr, logprobs.empty() ? Json(nullptr) : choice_logprobs(logprobs, top_logprobs_));
@@ -437,9 +433,6 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
     std::vector<std::string> events;
     const std::string reasoning_suffix = outcome.reasoning.substr(reasoning_.size());
     if (!reasoning_suffix.empty()) {
-        if (content_started_) {
-            throw std::logic_error("terminal reasoning appeared after streamed content");
-        }
         events.push_back(chunk(identity_, Json{{"reasoning_content", reasoning_suffix}}, nullptr,
                                include_usage_, output_timings));
     }

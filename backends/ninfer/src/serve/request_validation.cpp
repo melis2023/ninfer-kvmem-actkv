@@ -1,10 +1,13 @@
 #include "serve/request_validation.h"
 
+#include "text/bad_words.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <utility>
 
 namespace ninfer::serve {
@@ -23,25 +26,15 @@ void settle_image_details(std::vector<ChatTurn>& turns, const RequestLimits& lim
                           const std::string& param, const std::string& field) {
     for (ChatTurn& turn : turns) {
         for (ContentPart& part : turn.content) {
-            if (!part.unknown_image_detail) { continue; }
-            // KVMem's documented compatibility value retains its old auto preprocessing.
-            if (*part.unknown_image_detail != "original" && !limits.lenient_image_detail) {
-                bad_request(field + "='" + *part.unknown_image_detail +
+            if (part.unknown_image_detail.empty()) { continue; }
+            if (!limits.lenient_image_detail) {
+                bad_request(field + "='" + part.unknown_image_detail +
                                 "' is not one of 'auto', 'low' or 'high'",
                             param, "image_detail_not_supported");
             }
-            part.image_detail = ninfer::ImageDetail::Auto;
-            part.unknown_image_detail.reset();
+            part.unknown_image_detail.clear();
         }
     }
-}
-
-void parse_tool_constraints(const RequestJson& body, GenerationRequest& request) {
-    if (!body.contains("tool_constraints") || body.at("tool_constraints").is_null()) return;
-    const auto& mode = body.at("tool_constraints");
-    if (mode == "basic") request.tool_choice.constraints = ToolConstraintMode::Basic;
-    else if (mode == "auto") request.tool_choice.constraints = ToolConstraintMode::Automatic;
-    else bad_request("tool_constraints must be 'basic' or 'auto'", "tool_constraints");
 }
 
 std::optional<int> optional_int(const RequestJson& object, const char* key) {
@@ -81,6 +74,55 @@ std::optional<std::string> parse_graft_field(const RequestJson& body) {
     if (!body.contains("graft") || body.at("graft").is_null()) { return std::nullopt; }
     if (!body.at("graft").is_string()) { bad_request("graft must be a string or null", "graft"); }
     return body.at("graft").get<std::string>();
+}
+
+std::optional<std::vector<ninfer::LoraScale>> parse_lora_field(const RequestJson& body) {
+    if (!body.contains("lora") || body.at("lora").is_null()) { return std::nullopt; }
+    const RequestJson& entries = body.at("lora");
+    if (!entries.is_array()) { bad_request("lora must be an array", "lora"); }
+    if (entries.size() > ninfer::kMaximumLoraAdapters) {
+        bad_request("lora lists more adapters than a server loads", "lora");
+    }
+    std::vector<ninfer::LoraScale> out;
+    out.reserve(entries.size());
+    for (const RequestJson& entry : entries) {
+        if (!entry.is_object() || !entry.contains("id") || !entry.contains("scale")) {
+            bad_request("each lora entry must be an object with id and scale", "lora");
+        }
+        const RequestJson& id    = entry.at("id");
+        const RequestJson& scale = entry.at("scale");
+        if (!id.is_number_integer() || id.get<std::int64_t>() < 0 ||
+            id.get<std::int64_t>() >= static_cast<std::int64_t>(ninfer::kMaximumLoraAdapters)) {
+            bad_request("lora id must be the index of a loaded adapter", "lora");
+        }
+        if (!scale.is_number() || !std::isfinite(scale.get<double>())) {
+            bad_request("lora scale must be a finite number", "lora");
+        }
+        out.push_back(ninfer::LoraScale{.id    = static_cast<std::uint32_t>(id.get<std::int64_t>()),
+                                        .scale = static_cast<float>(scale.get<double>())});
+    }
+    return out;
+}
+
+std::vector<std::string> parse_bad_words_field(const RequestJson& body) {
+    if (!body.contains("bad_words") || body.at("bad_words").is_null()) { return {}; }
+    const RequestJson& field = body.at("bad_words");
+    if (!field.is_array()) {
+        bad_request("bad_words must be an array of strings", "bad_words", "invalid_bad_words");
+    }
+    std::vector<std::string> words;
+    words.reserve(field.size());
+    for (const RequestJson& value : field) {
+        if (!value.is_string()) {
+            bad_request("bad_words entries must be strings", "bad_words", "invalid_bad_words");
+        }
+        words.push_back(value.get<std::string>());
+    }
+    try {
+        return text::normalize_bad_words(words);
+    } catch (const std::invalid_argument& e) {
+        bad_request(e.what(), "bad_words", "invalid_bad_words");
+    }
 }
 
 std::optional<std::uint32_t> parse_thinking_budget_field(const RequestJson& body) {
@@ -136,7 +178,7 @@ std::string ascii_preview(std::string_view value, std::size_t limit) {
     return out;
 }
 
-std::optional<SamplingParams> parse_post_thinking(const RequestJson& body, double max_temperature) {
+std::optional<SamplingParams> parse_post_thinking(const RequestJson& body) {
     if (!body.contains("post_thinking") || body.at("post_thinking").is_null()) {
         return std::nullopt;
     }
@@ -158,12 +200,13 @@ std::optional<SamplingParams> parse_post_thinking(const RequestJson& body, doubl
         }
         return value;
     };
+    constexpr double kLargest = std::numeric_limits<float>::max();
     SamplingParams out;
-    out.temperature       = ranged("temperature", 0.0, max_temperature);
+    out.temperature       = ranged("temperature", 0.0, kLargest);
     out.top_p             = ranged("top_p", 0.0, 1.0);
     out.min_p             = ranged("min_p", 0.0, 1.0);
-    out.presence_penalty  = ranged("presence_penalty", -2.0, 2.0);
-    out.frequency_penalty = ranged("frequency_penalty", -2.0, 2.0);
+    out.presence_penalty  = ranged("presence_penalty", -kLargest, kLargest);
+    out.frequency_penalty = ranged("frequency_penalty", -kLargest, kLargest);
     out.top_k             = optional_int(object, "top_k");
     if (out.top_k && *out.top_k < 0) {
         bad_request("post_thinking.top_k must not be negative", "post_thinking.top_k");

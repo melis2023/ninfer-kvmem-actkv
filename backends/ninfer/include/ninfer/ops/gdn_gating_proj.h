@@ -2,7 +2,7 @@
 
 #include "core/weight.h"
 #include "core/arena.h"
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
@@ -12,8 +12,7 @@
 
 namespace ninfer::ops {
 
-// Positive hidden widths are multiples of 128 and head counts multiples of 16.
-// Each query covers every T in the inclusive
+// The geometry is the fixed implementation profile. Each query covers every T in the inclusive
 // interval; invalid profiles or intervals throw.
 [[nodiscard]] std::size_t gdn_gating_proj_workspace_capacity_bytes(std::int32_t heads,
                                                                    std::int32_t input_rows,
@@ -35,9 +34,8 @@ namespace ninfer::ops {
  *   g[h,t]    = -exp(A_log[h]) * softplus(a[h,t] + dt_bias[h])
  *   beta[h,t] = sigmoid(b[h,t]).
  *
- * `x` is contiguous BF16 [hidden,T]; both weights are contiguous BF16 [heads,hidden]; A_log and
- * dt_bias are contiguous FP32 [heads]; g and beta are distinct contiguous FP32 [heads,T].
- * Positive hidden widths are multiples of 128 and head counts multiples of 16. The numerical
+ * `x` is contiguous BF16 [5120,T]; both weights are contiguous BF16 [48,5120]; A_log and
+ * dt_bias are contiguous FP32 [48]; g and beta are distinct contiguous FP32 [48,T]. The numerical
  * contract accepts every positive T. The oracle evaluates the logical formula naively in FP64
  * from the represented inputs. Projection staging, accumulator precision, and any private
  * materialization are implementation choices. The FP32 outputs are promoted and compared directly
@@ -52,8 +50,10 @@ void gdn_gating_proj(const Tensor& x, const Weight& a_weight, const Weight& b_we
                      Tensor& beta, DeviceExecutionView execution);
 
 /**
- * Contiguous-parent storage form: BF16 ab_weight [2*heads,hidden], with A in rows
- * [0,heads) and B in [heads,2*heads), for the same geometry as the two-weight form.
+ * Registered contiguous-parent storage forms of gdn_gating_proj:
+ *
+ * - Qwen3.8-27B: BF16 `ab_weight [96,5120]`, with A in rows [0,48) and B in [48,96);
+ * - Qwen3.6-35B-A3B: BF16 `ab_weight [64,2048]`, with A in rows [0,32) and B in [32,64).
  *
  * The complete immutable parent is the public weight. Its halves are consumed as zero-copy views
  * and produce FP32 g/beta `[heads,T]` under the same logical formula and oracle. All other effects
@@ -82,29 +82,39 @@ void gdn_gating_proj(const Tensor& x, const Weight& ab_weight, const Tensor& A_l
  * boundary. A contiguous [hidden,W,B] block is presented as the matrix with T=W*B; each
  * column has its own norm and controls. DFlash2 target verification uses W=2..16, B=1..8
  * (T<=128), without restricting the positive-T matrix contract.
+ *
+ * A non-null `vector_input` also receives h as the GGUF vector products' q8_1 activation
+ * (gguf::vector_activation_bytes(hidden, T) bytes, 16-byte aligned), byte for byte what
+ * gguf::quantize_vector_activation writes from the stored h, so that the input projection reading it
+ * skips its own quantization; `transposed` writes the transposed form (ops::gguf_vector_input).
  */
 void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
                           const Weight& a_weight, const Weight& b_weight, const Tensor& A_log,
                           const Tensor& dt_bias, WorkspaceArena& ws, Tensor& h, Tensor& g,
-                          Tensor& beta, DeviceExecutionView execution);
+                          Tensor& beta, DeviceExecutionView execution,
+                          void* vector_input = nullptr, bool transposed = false);
 
-/** The contiguous-parent storage form described above. */
+/** The Qwen3.8-27B and Qwen3.6-35B-A3B contiguous-parent storage forms described above. */
 void gdn_norm_gating_proj(const Tensor& x, const Tensor& norm_weight, float eps,
                           const Weight& ab_weight, const Tensor& A_log, const Tensor& dt_bias,
                           WorkspaceArena& ws, Tensor& h, Tensor& g, Tensor& beta,
-                          DeviceExecutionView execution);
+                          DeviceExecutionView execution, void* vector_input = nullptr,
+                          bool transposed = false);
 
 
 /**
  * gdn_norm_gating_proj over the split A/B parents with h written in the rotated basis of the input
  * projection that consumes it: the forward hadamard_transform of h with `signs` (BF16 [5120],
  * +1/-1). g and beta come from the primal h exactly as in gdn_norm_gating_proj, and h is
- * bit-identical to that op followed by hadamard_transform. signs and h are 16-byte aligned.
+ * bit-identical to that op followed by hadamard_transform. signs and h are 16-byte aligned. A
+ * non-null `vector_input` receives the rotated h's q8_1 activation as gdn_norm_gating_proj writes
+ * the primal one.
  */
 void gdn_norm_gating_proj_rotated(const Tensor& x, const Tensor& norm_weight, float eps,
                                   const Weight& a_weight, const Weight& b_weight,
                                   const Tensor& A_log, const Tensor& dt_bias, const Tensor& signs,
                                   WorkspaceArena& ws, Tensor& h, Tensor& g, Tensor& beta,
-                                  DeviceExecutionView execution);
+                                  DeviceExecutionView execution, void* vector_input = nullptr,
+                                  bool transposed = false);
 
 } // namespace ninfer::ops

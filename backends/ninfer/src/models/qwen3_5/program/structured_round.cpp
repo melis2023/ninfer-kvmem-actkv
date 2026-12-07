@@ -1,5 +1,6 @@
 #include "models/qwen3_5/program/structured_round.h"
-#include "core/device.h"
+#include "core/device_launch.h"
+#include "core/device_wait.h"
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
@@ -19,7 +20,7 @@ StructuredRound::StructuredRound(Tensor masks, std::uint32_t vocab, std::uint32_
 }
 
 StructuredRound::~StructuredRound() {
-    if (upload_ != nullptr) { cudaStreamSynchronize(upload_); }
+    if (upload_ != nullptr) { ninfer::wait_for_stream(upload_); }
     if (uploaded_ != nullptr) { cudaEventDestroy(uploaded_); }
     if (upload_ != nullptr) { cudaStreamDestroy(upload_); }
 }
@@ -98,12 +99,6 @@ void CUDART_CB StructuredRound::collect(void* opaque) noexcept {
             job->wait();
             if (job->error()) {
                 if (!self.error_) { self.error_ = job->error(); }
-                continue;
-            }
-            if (const auto problem = runtime::grammar_mask_problem(*job); !problem.empty()) {
-                if (!self.error_) {
-                    self.error_ = std::make_exception_ptr(std::runtime_error(problem));
-                }
                 continue;
             }
             std::copy_n(job->masks(), job->columns() * self.words_,

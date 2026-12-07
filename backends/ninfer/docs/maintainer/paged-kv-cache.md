@@ -79,10 +79,11 @@ Speculative backends 在一个 Engine 内互斥，因此当前最多有两个 gr
 | MTP | MTP persistent K/V 与其 code/scale planes | MTP KV frontier |
 | Draft Full | selected draft 的 full-context K/V | draft context frontier |
 
-Main Text 与 MTP 使用 Engine 选择的 BF16、INT8-G64、FP8-E4M3FN-row256、NVFP4-G16 或 K8V4
+Main Text 与 MTP 使用 Engine 选择的 BF16、INT8-G64、FP8-E4M3FN-row256、NVFP4-G16、K8V4 或 BF16P
 KV profile；Draft Full 使用自己的 BF16 profile。`BFloat16` 名称下的物理 layout 为 BF16 K、BF16 V（对称），
 写入端不做 FP16 转换。K8V4 是封闭的非对称 profile，不是运行时 bit-width 组合：K 固定为
-FP8-E4M3FN-row256，V 固定为 NVFP4-G16。
+FP8-E4M3FN-row256，V 固定为 NVFP4-G16。BF16P 无损打包 BF16：每个 D256 行的 code plane 为 U8
+\(X=384\)，side plane 为 U8 \(X=8\)（`ops/kv_cache/bf16p_codec.cuh`）。
 
 `PagedKVStorageLayout` 将选定的 closed profile 解析为 K/V data/scale plane schema；target planner 按
 layer 展开该 schema 并确定 plane ordinal。Common pool implementation 仍只接收已展开的
@@ -186,6 +187,24 @@ Main 与 selected backend 的 Host replicas共用一个 startup-fixed pinned `Ho
 携带自己的 typed page layout。Host capacity 按实际 packed bytes 和 allocator extent geometry计费；
 它不扩大 Device active entitlement 或单 sequence context ceiling。
 
+### 3.6 Host tier（`--kv-host-mib`）
+
+Host tier 扩大 Main 与 MTP pool 的 Device capacity 本身，与 3.5 的 Host replicas 无关。启用时，
+`EvictableKVPool` 把每个 page-major plane 的末尾 `kv_host_pages` 个 page 所在的整 granule 用
+`cuMemCreate(CU_MEM_LOCATION_TYPE_HOST)` 的 pinned host memory 映射在同一 VA 上（`vmm::create_host`）；
+plane 的地址、block table 与 CUDA Graph 不变，kernel 经 PCIe 原地读写这些 page，因此输出与全部在
+Device 时逐位相同。跨越 device/host 边界的 granule 留在 Device，容量计算为此预留每个 plane 最多
+两个 granule（`2·granularity·planes`）。
+
+- `DeviceKVPagePool::set_host_tier(first_host_page)` 记录边界；`materialize` 优先放在
+  `device_page_limit()` 以下，Device page 用尽时才取 host page。
+- 借出（Vision window、expert cache 的 KV loan）只取 Device page：`device_free_runs` 截到边界，
+  `collect_loan_granules` 跳过 host granule，`EvictableKVPool::lease` 与 `release_granules` 拒绝它们。
+- 只支持一个 device、Device experts、无 DFlash full-attention pool（其 head-major plane 没有连续的
+  page 尾部），且仅 native Linux driver（Windows 与 WSL2 的 WDDM 把 pinned memory 计入 GPU 共享段）。
+- 一个 request 在 host page 上的 position 每个 decode step 都跨总线读一次，prompt chunk 的
+  attention 读得更多；实测代价见 [CLI](../cli.md#context-and-memory)。
+
 ---
 
 ## 4. Page group 与物理 layout
@@ -279,6 +298,7 @@ D256 Main/MTP profile 的单 token/head 物理 payload 为：
 | FP8-E4M3FN-row256 | 256 B + 2 B | 256 B + 2 B | 516 B |
 | NVFP4-G16 | 128 B + 16 B | 128 B + 16 B | 288 B |
 | K8V4 | 256 B + 2 B | 128 B + 16 B | 402 B |
+| BF16P | 384 B + 8 B | 384 B + 8 B | 784 B |
 
 K/V 的 code 和 scale planes 具有各自的 dtype、leading extent 和 group size；它们仍共享 page-group
 identity、frontier 和 lifetime。Capacity curve、Device/Host replica、continuation transfer 和 memory
@@ -809,25 +829,6 @@ as well as evicted pages. Its preparation therefore accounts for those additiona
 records in H; current completed records are reused. `verify_transfers` additionally checks
 native payload and recurrent-state bytes and is disabled for ordinary product execution.
 
-RAM-only execution owns one bounded CPU preparation worker when H is nonzero.
-An admitted request with a Host payload reservation prepares missing records for its
-next prompt chunk before the current GPU chunk. The next safe boundary joins and
-publishes those records before use. Existing RAM records keep their original owner
-borrows and writes; lookahead neither adds copy-on-write capacity nor changes zero
-initialization or H accounting. Cancellation waits for an already-started preparation
-to drain. Requests with no Host reservation keep their original path. RAM bulk
-transfers and decode/control scheduling remain synchronous, with the same GPU
-executor, workspace and Graphs; this worker performs only Host preparation.
-RAM record preparation is capped at the request's admitted history pages. A speculative
-device mapping can extend beyond the output limit; those extra positions do not consume
-Host history capacity, including when active requests exactly fill H.
-
-Admission's service projection counts worker-visible prefill steps on KVMem's
-canonical chunk grid, including resumed suffixes and query replay. The final
-prompt chunk leaves room in R for the initial MTP proposal and may require an
-extra step. Reserve that allowance across the whole suffix, including captures
-inside its final chunk; storage waits consume no compute service units.
-
 Durable KVMem records use ordinary pageable RAM. Program owns one reusable pinned transfer
 buffer, bounded by B+R native page payload bytes, rather than registering every history page
 with CUDA. Spill synchronizes into that buffer before copying bytes to the archive; restore
@@ -926,8 +927,8 @@ and prefills from the beginning. Named histories use Engine publication order, i
 high-water mark for active updates, so an older late finish cannot replace a newer update.
 A request with `update_session_index=false` does not consume or replace its named retained source.
 Cancellation may retain the earlier trusted checkpoint,
-never the partially generated endpoint. These histories are process-local, including when
-their records spill to SSD; restarting an Engine or process does not import them. The generic
+never the partially generated endpoint. Optional cold snapshots extend named text histories
+across process restarts; they do not enable cross-backend state transport. The generic
 MemoryBackend descriptor does not advertise a portable checkpoint codec.
 
 MTP native records contain both Main and MTP packed planes. They transfer only when their

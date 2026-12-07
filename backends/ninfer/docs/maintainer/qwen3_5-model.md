@@ -137,6 +137,19 @@ The mixer is gated GQA or GDN according to `layer_types`. Dense FFN is
 bias-free. Fusion may combine projection, activation, normalization and residual work while
 preserving the declared mathematical and observable precision boundaries.
 
+### Residual edits
+
+LoRA adapters and control vectors ([serving](../serving.md#lora-adapters-and-control-vectors),
+`frontend/steering.h`) edit the residual at its write sites: the token embedding, and each layer's
+mixer and FFN outputs. A direction adapter e with unit direction u_e turns a site's write o into
+`o - k_e * u_e * (u_e^T o)`, with `k_e` the request's scale times the adapter's factor at that site,
+every adapter measuring the same o. After layer l's FFN write the control vectors' sum for l is
+added. `ops::steer_residual` applies both in FP32 on the BF16 residual: a Measure step records
+`u_e^T x` before a write, and the Write step after it removes `k_e * u_e * (u_e^T x - measure)` and
+adds the vector, so the fused residual additions stay as they are; the embedding, which has no
+earlier residual, takes the removal directly. Each column reads its request's
+scales from the row of its lane, written at admission. The MTP and DFlash drafters run unedited.
+
 ### Gated full attention
 
 ```text
@@ -218,9 +231,13 @@ relationship. Router loss coefficients and training-only outputs add no inferenc
 
 `--expert-residency device` retains the fused resident SparseMoe path. `host` retains the native
 routed banks in pinned memory. `disk` leaves them in the artifact and records file extents for
-each expert plane. Both offload modes use the common `core/expert_delivery` byte transport.
+each expert plane. Both offload modes use the common `core/expert_delivery` byte transport; disk
+reads may stripe over a drive mirror or land in device memory directly
+([disk expert reads](../expert-disk-reads.md)).
 Shared experts and router weights remain resident and keep the same gated SwiGLU mathematics.
-Dense Qwen models reject host/disk expert residency.
+Dense Qwen models reject host/disk expert residency. Host planes the pinned block cannot hold
+(`Residency::PinnedOrFiles`: `--expert-host-mib`, the available memory, or on Windows and WSL2 the
+GPU's shared memory segment) keep file extents, as disk planes do.
 
 A Qwen slot has aliases for gate/up codes, high bits, scales and NVFP4 divisors, followed by the
 same down planes. RowSplit Q4/Q5/Q6 use group-64 FP16 scales; Q8 uses group-32 scales. Q5/Q6 high
@@ -236,7 +253,10 @@ into cache slots, and the rest of a wide call into a whole-layer bank laid out l
 bank (expert e of each plane at a fixed stride), with one host copy per run of consecutive experts
 within one pinned allocation. Two banks let the next layer of a wide call (half the layer's experts
 or more: a prompt slice, a wide verification) arrive while the current layer computes; one bank
-remains where memory is short.
+remains where memory is short. A wide call that comes with the CPU's operands (a decode or
+verification call on the Small-T arithmetic, a round of many requests) does not bring in the next
+layer: that layer's misses are split between the CPU and the bus by the measured times instead of
+the whole layer crossing the bus.
 
 Calls below the codec's prefill frontier (compiled at 47 columns for Q4/Q5 and Q4/Q6, 20 for Q8 and
 13 for NVFP4; a device profile may move it, see [SparseMoe policy
@@ -244,7 +264,13 @@ keys](../device-profiles.md#sparsemoe-policy-keys)) route, run the cached pairs 
 expert while the rest arrive, then run the delivered pairs; both phases write per-rank FP32 products
 that one rank-order sum reduces, adds to the residual and rounds to BF16. This is the resident
 Small-T arithmetic; the Op test holds the streamed Q4/Q5, Q4/Q6 and Q8 outputs to the resident bits
-at every tested call width. Wider calls take the resident grouped prefill route with per-expert raw
+at every tested call width. A decode or verification call of 47 to 64 columns (up to 64 requests)
+whose experts can miss (the cache has fewer slots than the experts delivered to its device) takes
+the same arithmetic past the frontier, NVFP4 excepted: its router scores each token as a call of at
+most 46 tokens does, so the cached pairs start while the rest arrive and the CPU may take a share,
+as below. Such a call's bits differ from a resident call of the same width, which takes the prefill
+route; host and disk experts give the same bits. Wider calls, prompt calls past the frontier and
+calls of experts the cache holds whole take the resident grouped prefill route with per-expert raw
 pointer addressing, after one delivery request per bounded native slice (up to 4096 token rows)
 covers every selected expert. NVFP4 keeps its admitted W4A4 path. Grouped streaming does not take
 the resident adaptive narrow-job shortcut; it takes the same frontier and tile width as resident
@@ -258,15 +284,17 @@ a narrow call's miss takes a free slot, or the slot of the coldest expert the ca
 when its routes beat that expert's, and every four decode passes a round swaps the most routed
 missing experts in, copied behind the calls. A routing profile (`--expert-profile`, else the
 built-in one of the model family where the build has one) fills the slots at startup. On one
-device the CPU computes a share of a narrow call's misses from their host bytes (a disk expert's
-read for the call) while the GPU runs the cached experts and the copies arrive
-(`ops/sparse_moe/streamed_cpu`, `--expert-dma-share`, by default the split whose copies and CPU
+device the CPU computes a share of the misses of a call on the Small-T arithmetic, narrow or wide,
+from their host bytes (a disk expert's read for the call) while the GPU runs the cached experts and
+the copies arrive (`ops/sparse_moe/streamed_cpu`, `--expert-dma-share`, by default the split whose copies and CPU
 products end soonest by earlier calls' times): each product row is the streamed d3/d4 kernels' warp
 arithmetic reproduced lane by lane (fused multiply-adds in lane order, the shfl_down tree,
 `ops::portable_silu`), so it is the GPU's bit for bit, and a placement kernel puts the rows into
-their pairs' slots before the merge. A wide call evicts nothing; it promotes its
+their pairs' slots before the merge. A wide call evicts nothing itself: it promotes its
 most routed experts from the bank into free slots by device copies, up to each layer's share of the
-cache, so a prompt does not flush the decode working set. `--expert-cache-mib 0` keeps the banks
+cache, and its routes join the tier's counts scaled down to the sum a decode settles to
+(`ExpertTier::prompt`), so the first narrow call after it swaps in the experts the prompt calls for
+(`ExpertTier::settle`) and a long prompt does not flush the decode working set. `--expert-cache-mib 0` keeps the banks
 only. Between prompts the layer banks serve as cache slots (`core/expert_delivery`): once two
 passes have run without a wide call, a narrow call's miss that the tier does not admit enters a free
 slot of a lent bank, else the slot of its least routed expert the call does not route, and stays
@@ -329,7 +357,7 @@ stored rotated is converted back to the primal basis by the converter.
 
 ## GGUF block checkpoints
 
-An artifact converted with `qwen3_5_dense_gguf` stores its text projections, token table, output head
+An artifact converted with `qwen3_8_27b_gguf` stores its text projections, token table, output head
 and MTP head in `gguf_*` formats, one ggml type per tensor, so the parts of a fused projection can
 differ in type. The execution layer keeps each GGUF part as its own weight
 (`ops::GgufProjectionWeights`): the GDN input projection lands q/k/v (output 0) and z (output 1)
@@ -344,8 +372,62 @@ heads), applied while the activation is quantized.
 
 Text prefill gathers embedding columns, replaces media placeholders with Vision outputs, and runs
 the configured blocks in chunks. It preserves state and positions across chunks. Final offset
-RMSNorm and the full output head produce the target distribution. Ordinary decode repeats this
+RMSNorm and the full output head produce the target distribution. The head writes its FP32 sums
+unrounded wherever its format can (BF16, GGUF, row-split Q4/Q5/Q6/Q8/T2, FP8 and NVFP4:
+`ops::linear_writes_fp32`), and the step, ordinary-decode, MTP and DFlash verification and scoring
+logits hold them, so the sampler, argmax, draft acceptance, logprobs and scoring read no BF16 ties;
+proposal heads keep their own choice (`fp32_proposal_logits`). Ordinary decode repeats this
 schedule for one new token. CUDA Graph replay uses the same selected model implementation.
+
+A one-column decode pass on one device whose sparse MoE layers keep their experts resident reads
+each layer's likeliest experts into L2 ahead of its MoE (`execution/expert_read_ahead`): once a
+layer has written the residual, a side stream normalizes it with the next layer's post-attention
+norm, scores it with that layer's router and keeps its best experts, which the next layer reads
+into L2 beside its mixer. It reads three NVFP4 or five group-wise experts, at most as many as a
+quarter of the card's L2 holds and none below two, so an RTX 3090 or RTX A5000 (6 MiB) reads none.
+The reads change no value. The decode down products take four hidden rows a block (two in NVFP4
+and one in the row-split planes before), sharing each activation load; every row's sum is the
+same. Greedy decode of Qwen3.6-35B-A3B without drafts, both orders, the same tokens: on an RTX 5090
+NVFP4 went from 399.8 to 407.2-408.2 tok/s and the official group-wise artifact from 400.9-401.3
+to 416.3-416.6; on an RTX A5000 (four rows only) the group-wise artifact went from 167.7-168.0 to
+169.8-170.4. On the RTX 5090, reading two to six experts ran 410.4, 410.9, 409.9, 409.9 and 407.4
+tok/s in NVFP4 against 408.2 reading none, and 415.0, 416.0, 417.4, 418.4 and 414.8 in the
+group-wise artifact against 409.8.
+
+The one-column GDN and attention output projections of Qwen3.6-35B-A3B (row-split Q8, 2048 rows
+by K = 4096, with the residual add) run the decode kernel, which issues all of a row's loads at
+once with the arithmetic of the SIMT slab kernel they took before, so the sums keep their bits.
+Greedy decode without drafts, both orders, the same tokens: on an RTX 5090 NVFP4 went from
+407.4-408.0 to 412.8-414.5 tok/s and the group-wise artifact from 415.8-416.6 to 422.0-422.3; on an
+RTX A5000 the group-wise artifact went from 169.7-170.0 to 173.3-173.4.
+
+The BF16 small-T attention partials stage their query rows in 16-byte copies, all issued before
+the page IDs are staged (element loads paid one L2 round trip per few elements before the first
+key tile could start); the scores are the same. Greedy decode without drafts, both orders, the same
+tokens: on an RTX 5090 Qwen3.6-35B-A3B NVFP4 went from 407.9-408.0 to 410.9-411.9 tok/s, its
+group-wise artifact from 416.5-416.7 to 420.0-420.9, Ternary Bonsai 2.5 27B from 189.0-189.1 to
+189.8-190.0 and the Qwen3.8-27B in IQ3_S from 107.6-107.9 to 107.9-108.0; on an RTX A5000 the
+group-wise artifact went from 169.9-170.5 to 171.6-172.0, Bonsai from 77.9-78.0 to 78.1-78.3 and
+the 27B ran 46.4-46.5 either way.
+
+The GDN norm and both controls of Qwen3.6-35B-A3B's decode and verification calls (up to 16
+columns) run one SIMT kernel: one CTA a head computes the RMS norm of its columns and both control
+projections, with no split partials or grid barrier, in place of the split-32 MMA route that did
+this before. The norm sums in another order, within the Op's criterion, so the greedy text differs
+from the earlier route's. Greedy decode without drafts, both orders, measured before the two
+changes above: on an RTX 5090 NVFP4 went from 404.1-407.1 to 417.5-417.7 tok/s and the group-wise
+artifact from 416.3-416.6 to 424.6-425.3; on an RTX A5000 the group-wise artifact went from
+169.3-169.7 to 172.3-172.4. With three MTP drafts the RTX 5090 ran NVFP4 at 608.0-620.0 tok/s
+against 587.7-588.7 (repeats of one setting vary by about 5%).
+
+A prompt chunk whose rows produce no logits (each chunk before the prompt's last, and a scoring
+call's chunks before its first scored position) runs its last layer only up to the key/value
+append: that layer's attention output, output projection and FFN feed only the head. A short chunk
+whose attention takes the small-T route, which appends inside its kernels, still runs that
+attention. A chunk runs whole when MTP follows the prompt (the MTP layer takes each row's final
+hidden state for its own KV) and when a DFlash feature, a prefix-cache tap or a checkpoint reads
+its final hidden state. The appended rows come from the same projections and kernels, so caches,
+states and logits keep their bits.
 
 MTP is a one-layer predictor conditioned on a final-normalized target hidden state h_t and the
 following token x_(t+1):
@@ -361,7 +443,14 @@ draft_logits = target_output_head(draft_hidden)
 
 The stem concatenates embedding first, hidden second. MTP has private stem, block, final norm and
 KV state. Its attention and Dense/MoE geometry come from Text. It can recursively propose several
-tokens using the previous MTP hidden output.
+tokens using the previous MTP hidden output. A proposal is the argmax of draft_logits; under
+`--gumbel-sampling` a sampled row's proposal is its Gumbel-max draw under the keys the target's
+verification uses for that position (a proposal head over a vocabulary subset first spreads its
+logits over the full vocabulary, with negative infinity elsewhere). A greedy row keeps the argmax
+in both modes. A subset head's argmax is taken over the subset, whose rows are in frequency order,
+so equal maxima select the more frequent token; the argmax over the spread logits would select the
+lower token id and give a greedy request other drafts, so the option draws only the sampled rows
+over the spread logits (`proposal_select_sampled`).
 
 For prompt tokens x_0 through x_n and the target's first generated token x_(n+1), MTP prefill uses:
 
@@ -432,10 +521,32 @@ The official tokenizer has 248,077 addressable IDs within 248,320 matrix rows. R
 rows are not assumed zero and do not become public tokens.
 
 Token spelling, special-token roles and EOS are derived from loaded resources. The frontend checks
-the tokenizer's supported BPE/normalization semantics and token-domain agreement. Template bytes
-select a compiled Qwen template; arbitrary Jinja execution is not implemented. Mode sampling
-presets are architecture-owned, with explicit application/request overrides. Resource loading
-does not infer execution identity from tokenizer filenames, release names or sampling values.
+the tokenizer's supported BPE/normalization semantics and token-domain agreement. The chat
+template runs in NInfer's Jinja engine (`third_party/llama-jinja`), compiled once when the model
+loads. Mode sampling presets are architecture-owned, with explicit application/request overrides.
+Resource loading does not infer execution identity from tokenizer filenames, release names or
+sampling values.
+
+### Request preparation
+
+Preparation renders the chat template over the request's messages and tokenizes the result. An
+agent client sends its whole conversation again with every request, and every family's frontend
+reuses the work of earlier requests:
+
+- The tokenizer keeps the tokens of each run of 64 bytes or more between added tokens, up to
+  64 MiB, and drops the least recently used first. A run with the same bytes as a kept one takes
+  its tokens without encoding, unless a requested boundary falls inside it or its tokens would
+  reach the request's token limit. A byte-level run that starts with the text of one of the 8 most
+  recently used kept runs of 4,096 normalized bytes or more takes that run's words up to a word end
+  that both texts decide alike, and encodes only the rest.
+- The template renders the conversation three times: the prompt, the history without the
+  generation prompt (where that prompt starts) and, when an assistant message follows the query,
+  the history before a new user turn (whether a next turn keeps it). The two probes run on their
+  own threads beside the prompt's render, under the request's deadline. A probe that cannot get a
+  thread renders after the prompt.
+- A template loop that scans the rest of the conversation from each message (Gemma 4's template
+  has two) costs time quadratic in the message count. The Jinja engine builds a loop's per-item
+  scope only for a filter test, and its loop object only when the body names `loop`.
 
 ## State and numerical boundaries
 
@@ -455,6 +566,21 @@ accepted prefix and continuation state, then publishes output. Greedy acceptance
 proposal token with the target argmax for that verify column. Sampling uses the defined proposal
 acceptance and correction distribution. This does not impose token or logits equality between
 different quantization, prefill or kernel paths.
+
+### Invariant attention
+
+Attention's split-KV routes choose their key splits from the call's window, width and batch, so
+the FP32 reduction of a column's keys, and its rounded output, depend on the calls it shares.
+`--invariant-attention` fixes that for the text attention: every call of 1 to 16 columns per
+sequence (64 for one sequence verifying a lookup window longer than 15), at any batch size, takes
+the small-T routes, each split covers the keys `[s * N, (s + 1) * N)`, and each storage runs one
+key tile and one reduction order. `N` is the fewest keys, a multiple of the 64-key page, that keep
+the engine's whole context within 85 splits (`causal_attention_invariant_segment_keys`), so every
+call of one engine uses the same segments. A column's attention output is then the same bytes at
+any decode width, verification window and batch. The other Ops keep their width-dependent routes,
+so logits can still differ between widths; MTP attention keeps its tuned splits. Workspace
+reserves for either schedule. The op tests (`--invariant-only`) compare widths 1, 3 and 8 and a
+batch of two byte for byte over every storage.
 
 Each floating-point Op is qualified against its independent mathematical oracle over represented
 public inputs. Packed weights are decoded with their stored scales. Exact transforms use exact

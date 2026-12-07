@@ -6,6 +6,62 @@ function(ninfer_internal_includes target)
     ${PROJECT_SOURCE_DIR}/src)
 endfunction()
 
+# Every translation unit under src/ compiles in exactly one target, whose component declares the
+# unit's compile settings and link requirements once; any other target links that target's
+# library. A second target that compiled a copy would have to repeat those requirements by hand,
+# and would build the unit differently or fail to link as soon as the owner changed them (a new
+# driver API call in src/core/device.cu, say). Called once, after every target exists.
+function(ninfer_check_source_owners)
+  set(src_root "${PROJECT_SOURCE_DIR}/src/")
+  set(pending "${PROJECT_SOURCE_DIR}")
+  set(units "")
+  while(pending)
+    list(POP_FRONT pending dir)
+    get_property(subdirs DIRECTORY "${dir}" PROPERTY SUBDIRECTORIES)
+    list(APPEND pending ${subdirs})
+    get_property(targets DIRECTORY "${dir}" PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(target IN LISTS targets)
+      get_target_property(target_dir ${target} SOURCE_DIR)
+      get_target_property(sources ${target} SOURCES)
+      if(NOT sources)
+        continue()
+      endif()
+      foreach(source IN LISTS sources)
+        if(source MATCHES "\\$<" OR NOT source MATCHES "\\.(c|cc|cpp|cxx|cu)$")
+          continue()
+        endif()
+        cmake_path(ABSOLUTE_PATH source BASE_DIRECTORY "${target_dir}" NORMALIZE
+          OUTPUT_VARIABLE path)
+        string(FIND "${path}" "${src_root}" at)
+        if(NOT at EQUAL 0)
+          continue()
+        endif()
+        string(MD5 key "${path}")
+        if(NOT DEFINED owners_${key})
+          list(APPEND units "${key}")
+          set(path_${key} "${path}")
+        endif()
+        list(APPEND owners_${key} ${target})
+      endforeach()
+    endforeach()
+  endwhile()
+  set(violations "")
+  foreach(key IN LISTS units)
+    list(REMOVE_DUPLICATES owners_${key})
+    list(LENGTH owners_${key} count)
+    if(count GREATER 1)
+      file(RELATIVE_PATH shown "${PROJECT_SOURCE_DIR}" "${path_${key}}")
+      list(JOIN owners_${key} ", " shown_owners)
+      list(APPEND violations "  ${shown}: ${shown_owners}")
+    endif()
+  endforeach()
+  if(violations)
+    list(JOIN violations "\n" violations)
+    message(FATAL_ERROR "A translation unit under src/ compiles in exactly one target; link that "
+      "target's library instead of compiling the unit again:\n${violations}")
+  endif()
+endfunction()
+
 # Device code is compressed in every fatbin: the INT8-family small-T attention alone instantiates
 # several hundred kernels per query width (route tiers x KV codings x batch and mask forms), and
 # uncompressed the ops archive passed the 2 GiB that a linked image can address with 32-bit
@@ -44,7 +100,7 @@ function(ninfer_cuda_archive target)
   if(WIN32)
     set_target_properties(${target} PROPERTIES CUDA_RUNTIME_LIBRARY Static)
   endif()
-  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+  target_compile_options(${target} PRIVATE
     "$<$<COMPILE_LANGUAGE:CUDA>:${NINFER_CUDA_FATBIN_OPTIONS}>")
   ninfer_prune_cuda_ptx(${target})
 endfunction()
@@ -56,32 +112,56 @@ function(ninfer_cuda_non_rdc_archive target)
   if(WIN32)
     set_target_properties(${target} PROPERTIES CUDA_RUNTIME_LIBRARY Static)
   endif()
-  target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
+  target_compile_options(${target} PRIVATE
     "$<$<COMPILE_LANGUAGE:CUDA>:${NINFER_CUDA_FATBIN_OPTIONS}>")
   ninfer_prune_cuda_ptx(${target})
+endfunction()
+
+# Links a static archive whole into a Windows DLL and exports the `expected` explicit
+# instantiations of the function template `symbol` it defines, and nothing else of it. Automatic
+# exports (WINDOWS_EXPORT_ALL_SYMBOLS) read only the DLL's own objects; CMake merges this
+# module-definition file into them. The archive's sources stay as every other build compiles them.
+# The archive's own link step writes the file. As the output of a custom command of the DLL, it
+# would make Ninja compile the archive before any object of a target that links the DLL.
+function(ninfer_export_archive_instantiations dll archive symbol expected)
+  get_filename_component(_ninfer_linker_dir "${CMAKE_LINKER}" DIRECTORY)
+  find_program(NINFER_DUMPBIN dumpbin HINTS "${_ninfer_linker_dir}" REQUIRED)
+  set(_ninfer_definitions "${CMAKE_CURRENT_BINARY_DIR}/${archive}_exports.def")
+  add_custom_command(TARGET ${archive} POST_BUILD
+    COMMAND ${CMAKE_COMMAND}
+      "-DDUMPBIN=${NINFER_DUMPBIN}"
+      "-DARCHIVE=$<TARGET_FILE:${archive}>"
+      "-DSYMBOL=${symbol}"
+      "-DEXPECTED=${expected}"
+      "-DOUTPUT=${_ninfer_definitions}"
+      -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ArchiveExports.cmake"
+    BYPRODUCTS "${_ninfer_definitions}"
+    VERBATIM)
+  target_sources(${dll} PRIVATE "${_ninfer_definitions}")
+  target_link_libraries(${dll} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${archive}>")
 endfunction()
 
 # Runtime DLL staging for the apps and tests.
 #
 # ninfer / ninfer-serve (and fully-linked test binaries) statically import the
-# FFmpeg + libcurl runtime DLLs (avutil/avcodec/avformat/swscale/swresample/libcurl
-# plus their own deps, e.g. z.dll). The vcpkg IMPORTED_LINK_DEPENDENT_LIBRARIES hook
+# FFmpeg runtime DLLs (avutil/avcodec/avformat/swscale/swresample plus their own
+# deps, e.g. z.dll). The vcpkg IMPORTED_LINK_DEPENDENT_LIBRARIES hook
 # does not reliably stage them into the output tree, and the Windows loader will not
 # search the vcpkg bin dir when the exe is launched directly -- it only searches the
 # exe's own directory, system dirs, and PATH. An unresolved import aborts the process
 # before main (0xC0000135). Stage the full closure next to each binary so it runs
 # standalone.
 
-# Collect the FFMPEG + libcurl runtime DLLs from the vcpkg bin tree into <out_var>.
+# Collect the FFmpeg runtime DLLs from the vcpkg bin tree into <out_var>.
 function(ninfer_runtime_dll_list out_var)
   set(_list "")
-  if(WIN32 AND NINFER_WINDOWS_KERNEL_DLL AND TARGET ninfer_ggml_quants_dll)
-    list(APPEND _list "$<TARGET_FILE:ninfer_ggml_quants_dll>")
+  if(WIN32 AND NINFER_WINDOWS_KERNEL_DLL AND TARGET ninfer_kernels)
+    list(APPEND _list "$<TARGET_FILE:ninfer_kernels>")
   endif()
   if(WIN32 AND DEFINED FFMPEG_VCPKG_TREE)
     foreach(_ninfer_dll_glob
       "avutil-*.dll" "avcodec-*.dll" "avformat-*.dll" "swscale-*.dll"
-      "swresample-*.dll" "libcurl*.dll" "z.dll")
+      "swresample-*.dll" "z.dll")
       file(GLOB _ninfer_dlls "${FFMPEG_VCPKG_TREE}/bin/${_ninfer_dll_glob}")
       list(APPEND _list ${_ninfer_dlls})
     endforeach()
@@ -103,10 +183,10 @@ function(ninfer_stage_runtime_dlls target)
   add_custom_command(TARGET ${target} POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
       ${_ninfer_rt_dlls} $<TARGET_FILE_DIR:${target}>
-    COMMENT "Staging runtime DLLs (ffmpeg/curl) next to ${target}")
+    COMMENT "Staging runtime DLLs (FFmpeg) next to ${target}")
 endfunction()
 
-# Stage the shared FFMPEG/curl closure once next to the test executables. All test
+# Stage the shared FFmpeg closure once next to the test executables. All test
 # exes share a single per-config runtime directory, so one copy serves every one of
 # them (anchored on any always-built test target for the directory).
 function(ninfer_stage_test_runtime_dlls anchor_target)
@@ -121,5 +201,5 @@ function(ninfer_stage_test_runtime_dlls anchor_target)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             ${_ninfer_test_rt_dlls}
             "$<TARGET_FILE_DIR:${anchor_target}>"
-    COMMENT "Staging runtime DLLs (ffmpeg/curl) next to test executables")
+    COMMENT "Staging runtime DLLs (FFmpeg) next to test executables")
 endfunction()

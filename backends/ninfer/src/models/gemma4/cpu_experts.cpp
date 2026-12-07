@@ -2,6 +2,7 @@
 
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
+#include "core/qtype.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 // After the bridge, which brings the CUDA host definitions fixed_point.cuh's qualifiers need.
 #include "ops/common/fixed_point.cuh"
@@ -22,16 +23,10 @@ namespace gguf = ops::gguf;
 // to the same sums.
 constexpr int kRowQuantum = 16;
 
-template <class Job, class Side>
-void run(CpuSpinPool* pool, std::size_t count, Job&& job, Side&& side) {
-    if (pool) { return pool->run(count, job, side); }
-    side();
-    for (std::size_t i = 0; i < count; ++i) { job(i); }
-}
-
 template <class Job>
 void run(CpuSpinPool* pool, std::size_t count, Job&& job) {
-    run(pool, count, job, [] {});
+    if (pool) { return pool->run(count, job); }
+    for (std::size_t i = 0; i < count; ++i) { job(i); }
 }
 
 } // namespace
@@ -71,7 +66,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     const int pairs  = int(work.ids.size());
     const int tokens = pairs / top_k_;
     if (pairs % top_k_ != 0 || tokens < 1 || tokens > kMaxTokens) {
-        throw std::invalid_argument("Gemma 4 CPU experts: a call of 1 to 8 tokens");
+        throw std::invalid_argument("Gemma 4 CPU experts: a call of 1 to 64 tokens");
     }
     const auto* base    = reinterpret_cast<const std::uint8_t*>(work.inputs);
     const auto* codes   = reinterpret_cast<const std::int8_t*>(base);
@@ -98,10 +93,10 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         }
         job.gate_up = reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]);
         job.down    = reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]);
-        if (job.input.k() != hidden_) { job.input = ops::GgufCpuActivation(kMaxTokens, hidden_); }
-        if (job.middle.k() != width_) { job.middle = ops::GgufCpuActivation(kMaxTokens, width_); }
-        job.input.load_q8_1(layer.gate_up, codes, ds, job.tokens);
         const std::size_t n = job.pairs.size();
+        job.input.fit(int(n), hidden_);
+        job.middle.fit(int(n), width_);
+        job.input.load_q8_1(layer.gate_up, codes, ds, job.tokens);
         job.middle.reset(layer.down, int(n));
         job.gate.resize(n * width_);
         job.up.resize(n * width_);
@@ -109,8 +104,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         job.rows.resize(n * hidden_);
     }
 
-    // Gate and up rows: the stored [gate; up] matrix's first and second `width` rows, while the
-    // calling thread runs work.side.
+    // Gate and up rows: the stored [gate; up] matrix's first and second `width` rows.
     std::vector<RowPart> parts;
     double cost = 0;
     for (std::size_t i = 0; i < count; ++i) {
@@ -121,23 +115,17 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     }
     const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
     auto tasks                  = row_tasks(parts, threads, kRowQuantum);
-    const auto side             = [&] {
-        if (work.side) { work.side(); }
-    };
-    run(
-        work.pool, tasks.size(),
-        [&](std::size_t index) {
-            const RowTask& task = tasks[index];
-            Job& job            = jobs_[task.part / 2];
-            const bool is_up    = (task.part & 1U) != 0;
-            const ops::GgufCpuMatrix w{
-                layer.gate_up,
-                job.gate_up + (is_up ? std::size_t(width_) * layer.gate_up_row_bytes : 0),
-                layer.gate_up_row_bytes, width_, hidden_};
-            ops::gguf_cpu_rows(w, job.input, task.begin, task.end,
-                               (is_up ? job.up : job.gate).data(), width_, backend_);
-        },
-        side);
+    run(work.pool, tasks.size(), [&](std::size_t index) {
+        const RowTask& task = tasks[index];
+        Job& job            = jobs_[task.part / 2];
+        const bool is_up    = (task.part & 1U) != 0;
+        const ops::GgufCpuMatrix w{
+            layer.gate_up,
+            job.gate_up + (is_up ? std::size_t(width_) * layer.gate_up_row_bytes : 0),
+            layer.gate_up_row_bytes, width_, hidden_};
+        ops::gguf_cpu_rows(w, job.input, task.begin, task.end,
+                           (is_up ? job.up : job.gate).data(), width_, backend_);
+    });
     const auto rows_done = work.pool ? work.pool->finished() : Clock::now();
     const auto middle    = Clock::now();
     // The BF16 middle, as the GPU stores it before quantizing it for the down rows, a pair a task.

@@ -3,7 +3,7 @@
 
 #include "ops/linear_add/q8/q8_linear_add_kernels_unified.h"
 #include "ops/linear/common/route_table.h"
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/common/math.h"
 #include "ops/linear/q8/q8_rowsplit_gemm_simt.cuh"
 
@@ -13,15 +13,15 @@
 namespace ninfer::ops::detail {
 namespace {
 
-constexpr int kRowsPerBlock = 8;
-constexpr int kStages       = 2;
-constexpr int kDecodeK      = 6144;
-constexpr int kDecodeGroups = kDecodeK / 32;
-
-template <int RowsPerCta>
+// One warp a row, all of the row's K / 256 phases issued at once: lane L takes the 8 values
+// [256 p + 8 L, 256 p + 8 L + 8) of phase p and its 32-value group's scale, accumulates the
+// phases in order and the warp sums the lanes. That is q8_rowsplit_gemm_simt_kernel's arithmetic
+// over its 1024-value slabs, operation for operation, without their staging.
+template <int RowsPerCta, int kDecodeK>
 __global__ __launch_bounds__(RowsPerCta * 32, 2) void q8_linear_add_decode_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, __nv_bfloat16* __restrict__ residual) {
+    constexpr int kDecodeGroups   = kDecodeK / 32;
     constexpr int kValuesPerLane  = 8;
     constexpr int kValuesPerPhase = 32 * kValuesPerLane;
     constexpr int kGroupsPerPhase = kValuesPerPhase / 32;
@@ -73,64 +73,48 @@ __global__ __launch_bounds__(RowsPerCta * 32, 2) void q8_linear_add_decode_kerne
     if (lane == 0) { residual[row] = __float2bfloat16_rn(__bfloat162float(residual[row]) + acc); }
 }
 
-template <int RowsPerCta>
-void launch_decode(const Tensor& x, const Weight& w, Tensor& residual_out, cudaStream_t stream) {
+template <int RowsPerCta, int kDecodeK>
+void launch_decode_k(const Tensor& x, const Weight& w, Tensor& residual_out, cudaStream_t stream) {
     static_assert((2048 % RowsPerCta) == 0);
-    // q8_linear_add_decode_kernel bakes K into kDecodeK: it walks exactly 6144 activations and
-    // strides both the code and scale rows by that same constant, taking no runtime K. Handing it
-    // the K=4096 geometry therefore reads 2048 BF16 past the end of x and indexes the weights with
-    // the wrong row stride, which surfaced as an all-NaN column rather than a failure. The sibling
-    // decode kernels in linear/ and linear_pair/ assert their own K; this one did not.
-    if (x.ne[0] != kDecodeK || w.k != kDecodeK || w.padded_shape[1] != kDecodeK) {
-        throw std::invalid_argument("q8 linear_add decode: kernel is specialised for K=6144");
+    // The kernel takes no runtime K: it walks exactly kDecodeK activations and strides both the
+    // code and scale rows by that constant, so another geometry would read past the end of x.
+    if (w.k != kDecodeK || w.padded_shape[1] != kDecodeK) {
+        throw std::invalid_argument("q8 linear_add decode: the weight's K is not the kernel's");
     }
     if (x.ne[1] != 1 || residual_out.ne[1] != 1) {
         throw std::invalid_argument("q8 linear_add decode: kernel requires a single column");
     }
-    q8_linear_add_decode_kernel<RowsPerCta><<<2048 / RowsPerCta, RowsPerCta * 32, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
-        static_cast<const std::uint8_t*>(w.scales), static_cast<__nv_bfloat16*>(residual_out.data));
+    q8_linear_add_decode_kernel<RowsPerCta, kDecodeK>
+        <<<2048 / RowsPerCta, RowsPerCta * 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
+            static_cast<const std::uint8_t*>(w.scales),
+            static_cast<__nv_bfloat16*>(residual_out.data));
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <int ColsPerTile, bool Full>
-void launch_tt(const __nv_bfloat16* x, const std::uint8_t* codes, const std::uint8_t* scales,
-               __nv_bfloat16* residual_out, std::int32_t rows, std::int32_t k, std::int32_t cols,
-               std::int32_t padded_k, std::int32_t full_slabs, cudaStream_t stream) {
-    constexpr int kThreads = kRowsPerBlock * 32;
-    const dim3 grid(static_cast<unsigned>(div_up(rows, kRowsPerBlock)),
-                    static_cast<unsigned>(div_up(cols, ColsPerTile)), 1u);
-    const Q8ContiguousOutput output{residual_out, rows};
-    q8_rowsplit_gemm_simt_kernel<Q8RowSplitSimtSchedule, ColsPerTile, kRowsPerBlock, kStages, Full,
-                                 Q8Epilogue::Residual><<<grid, kThreads, 0, stream>>>(
-        x, codes, scales, output, rows, k, cols, padded_k, full_slabs);
-}
-
-template <int ColsPerTile>
-void launch_variant(bool full, const Tensor& x, const Weight& w, Tensor& residual_out,
-                    cudaStream_t stream) {
-    const auto* xp       = static_cast<const __nv_bfloat16*>(x.data);
-    const bool aligned_x = (x.ne[0] % 8) == 0 && (reinterpret_cast<std::uintptr_t>(xp) & 0xfu) == 0;
-    const std::int32_t full_slabs = aligned_x ? x.ne[0] / 1024 : 0;
-    const auto* codes             = static_cast<const std::uint8_t*>(w.qdata);
-    const auto* scales            = static_cast<const std::uint8_t*>(w.scales);
-    auto* out                     = static_cast<__nv_bfloat16*>(residual_out.data);
-
-    if (full) {
-        launch_tt<ColsPerTile, true>(xp, codes, scales, out, residual_out.ne[0], x.ne[0], x.ne[1],
-                                     w.padded_shape[1], full_slabs, stream);
+// K = 4096 (Qwen3.6-35B-A3B's mixer outputs) or 6144.
+template <int RowsPerCta>
+void launch_decode(const Tensor& x, const Weight& w, Tensor& residual_out, cudaStream_t stream) {
+    if (x.ne[0] == 4096) {
+        launch_decode_k<RowsPerCta, 4096>(x, w, residual_out, stream);
+    } else if (x.ne[0] == 6144) {
+        launch_decode_k<RowsPerCta, 6144>(x, w, residual_out, stream);
     } else {
-        launch_tt<ColsPerTile, false>(xp, codes, scales, out, residual_out.ne[0], x.ne[0], x.ne[1],
-                                      w.padded_shape[1], full_slabs, stream);
+        throw std::invalid_argument("q8 linear_add decode: K must be 4096 or 6144");
     }
-    CUDA_CHECK(cudaGetLastError());
+}
+
+// Upstream's decode schedules over the unified templates are compiled for K = 6144 only.
+bool unified_decode(const Tensor& x) {
+    return x.ne[0] == 6144 &&
+           fused_route_table("unified/q8_linear_add", x.ne[1]) == LinearRouteTable::Unified;
 }
 
 } // namespace
 
 void q8_linear_add_decode_r4_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                     cudaStream_t stream) {
-    if (fused_route_table("unified/q8_linear_add", x.ne[1]) == LinearRouteTable::Unified) {
+    if (unified_decode(x)) {
         unified::q8_linear_add_decode_r4_launch(x, w, residual_out, stream);
         return;
     }
@@ -139,7 +123,7 @@ void q8_linear_add_decode_r4_launch(const Tensor& x, const Weight& w, Tensor& re
 
 void q8_linear_add_decode_r8_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                     cudaStream_t stream) {
-    if (fused_route_table("unified/q8_linear_add", x.ne[1]) == LinearRouteTable::Unified) {
+    if (unified_decode(x)) {
         unified::q8_linear_add_decode_r8_launch(x, w, residual_out, stream);
         return;
     }
@@ -148,29 +132,11 @@ void q8_linear_add_decode_r8_launch(const Tensor& x, const Weight& w, Tensor& re
 
 void q8_linear_add_decode_r16_launch(const Tensor& x, const Weight& w, Tensor& residual_out,
                                      cudaStream_t stream) {
-    if (fused_route_table("unified/q8_linear_add", x.ne[1]) == LinearRouteTable::Unified) {
+    if (unified_decode(x)) {
         unified::q8_linear_add_decode_r16_launch(x, w, residual_out, stream);
         return;
     }
     launch_decode<16>(x, w, residual_out, stream);
-}
-
-void q8_linear_add_simt_r8_c4_launch(bool full, const Tensor& x, const Weight& w,
-                                     Tensor& residual_out, cudaStream_t stream) {
-    if (fused_route_table("unified/q8_linear_add", x.ne[1]) == LinearRouteTable::Unified) {
-        unified::q8_linear_add_simt_r8_c4_launch(x, w, residual_out, stream);
-        return;
-    }
-    launch_variant<4>(full, x, w, residual_out, stream);
-}
-
-void q8_linear_add_simt_r8_c8_launch(bool full, const Tensor& x, const Weight& w,
-                                     Tensor& residual_out, cudaStream_t stream) {
-    if (fused_route_table("unified/q8_linear_add", x.ne[1]) == LinearRouteTable::Unified) {
-        unified::q8_linear_add_simt_r8_c8_launch(x, w, residual_out, stream);
-        return;
-    }
-    launch_variant<8>(full, x, w, residual_out, stream);
 }
 
 } // namespace ninfer::ops::detail

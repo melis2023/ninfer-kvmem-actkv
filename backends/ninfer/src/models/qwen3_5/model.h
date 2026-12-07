@@ -17,7 +17,7 @@
 
 namespace ninfer::models::qwen3_5 {
 
-class CpuVisionCache;
+struct CpuVisionWeights;
 
 struct InstanceInfo {
     std::string name;
@@ -86,16 +86,14 @@ public:
     // Model suspend: the weight arenas give their device memory back and later receive the same
     // bytes again from the artifact, at the same addresses, so every bound weight and captured
     // graph stays valid. The caller has drained every stream that reads them.
-    // A DSpine drafter's weights take part in every step, and so does an external DFlash drafter's.
+    // A DSpine drafter's weights take part in every step.
     [[nodiscard]] bool weights_suspendable() const noexcept {
-        return backing_.suspendable() && (!dspine_ || dspine_->backing().suspendable()) &&
-               (!draft_backing_ || draft_backing_->suspendable());
+        return backing_.suspendable() && (!dspine_ || dspine_->backing().suspendable());
     }
     [[nodiscard]] bool weights_resident() const noexcept { return backing_.device_backed(); }
     [[nodiscard]] std::uint64_t weight_backing_bytes() const noexcept {
         return backing_.device_backing_bytes() +
-               (dspine_ ? dspine_->backing().device_backing_bytes() : 0) +
-               (draft_backing_ ? draft_backing_->device_backing_bytes() : 0);
+               (dspine_ ? dspine_->backing().device_backing_bytes() : 0);
     }
     [[nodiscard]] std::vector<artifact::MaterializedArtifact::RankArena>
     device_weight_arenas() const {
@@ -103,20 +101,15 @@ public:
         if (dspine_) {
             for (const auto& arena : dspine_->backing().device_arenas()) { arenas.push_back(arena); }
         }
-        if (draft_backing_) {
-            for (const auto& arena : draft_backing_->device_arenas()) { arenas.push_back(arena); }
-        }
         return arenas;
     }
     void release_device_weights() {
         backing_.release_device_backing();
         if (dspine_) { dspine_->backing().release_device_backing(); }
-        if (draft_backing_) { draft_backing_->release_device_backing(); }
     }
     void restore_device_weight_backing(DeviceContext& device) {
         backing_.restore_device_backing(device);
         if (dspine_) { dspine_->backing().restore_device_backing(device); }
-        if (draft_backing_) { draft_backing_->restore_device_backing(device); }
     }
     artifact::MaterializationStats reload_device_weights(DeviceContext& device) {
         auto stats = backing_.upload_device_objects_again(device);
@@ -127,41 +120,27 @@ public:
             stats.h2d_bytes += drafter.h2d_bytes;
             stats.upload_seconds += drafter.upload_seconds;
         }
-        if (draft_backing_) {
-            const auto drafter = draft_backing_->upload_device_objects_again(device);
-            stats.file_bytes += drafter.file_bytes;
-            stats.read_bytes += drafter.read_bytes;
-            stats.h2d_bytes += drafter.h2d_bytes;
-            stats.upload_seconds += drafter.upload_seconds;
-        }
         return stats;
     }
 
-    // CPU Vision capability and lazy Host residency, independent of whether weights are loaded.
-    [[nodiscard]] const std::shared_ptr<CpuVisionCache>& cpu_vision() const noexcept {
+    // CPU Vision residency only: the tower decoded to host FP32, shared with every encode session.
+    [[nodiscard]] const std::shared_ptr<const CpuVisionWeights>& cpu_vision() const noexcept {
         return cpu_vision_;
     }
 
 private:
-    // Attaches a coded weight's side planes to its WeightInput: device planes through the replica
-    // helper, the descriptor straight from its host placement.
-    void attach_trellis(ops::WeightInput& result, const WeightUse& use) const;
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
                                                     const StartupObserver*,
                                                     const artifact::MaterializeOptions&);
     Model(Config config, LoadOptions options, ModelWeights weights, std::vector<BoundWeight> bound,
           AuxiliaryReplicas replicas, FrontendResources resources, InstanceInfo info,
           artifact::MaterializedArtifact backing,
-          std::optional<artifact::MaterializedArtifact> draft_backing,
           std::optional<VisionOverlayLayout> vision_overlay,
-          std::shared_ptr<CpuVisionCache> cpu_vision,
+          std::shared_ptr<const CpuVisionWeights> cpu_vision,
           NativeExpertSources experts);
 
     // Destroy all borrowers before backing. The caller keeps DeviceContext alive through cleanup.
     artifact::MaterializedArtifact backing_;
-    // --draft-model on DFlash: the drafter's own weights, in their own arena. Absent when the
-    // drafter rides in the target artifact or is a DSpine Model of its own.
-    std::optional<artifact::MaterializedArtifact> draft_backing_;
     Config config_;
     LoadOptions options_;
     ModelWeights weights_;
@@ -170,7 +149,7 @@ private:
     FrontendResources resources_;
     InstanceInfo info_;
     std::optional<VisionOverlayLayout> vision_overlay_;
-    std::shared_ptr<CpuVisionCache> cpu_vision_;
+    std::shared_ptr<const CpuVisionWeights> cpu_vision_;
     NativeExpertSources experts_;
     std::unique_ptr<dspine::Model> dspine_;
 };

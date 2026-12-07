@@ -4,8 +4,8 @@
 // adapters normalize before this layer and render IDs, usage, and response events after it.
 
 #include "ninfer/engine.h"
+#include "product/media_acquire/acquire.h"
 #include "serve/branch_memo.h"
-#include <nlohmann/json.hpp>
 #include "serve/request.h"
 #include "serve/serve_options.h"
 
@@ -60,8 +60,6 @@ struct GenerationMetrics {
     std::uint64_t ngram_archive_drafted_tokens  = 0;
     std::uint64_t ngram_archive_accepted_tokens = 0;
     NgramArchiveStats ngram_archive;
-    // Actual logical prefill progress, including partial progress on cancellation.
-    std::uint32_t computed_prefill_tokens     = 0;
     std::uint32_t prefix_cache_hit_tokens     = 0;
     ninfer::PrefixReusePath prefix_reuse_path = ninfer::PrefixReusePath::Root;
     ninfer::MaterializationDiagnostics materialization;
@@ -85,6 +83,8 @@ struct GenerationOutcome {
     int completion_tokens = 0;
     int reasoning_tokens  = 0;
     ninfer::ThinkingBudgetStats thinking;
+    ninfer::BadWordsStats bad_words;
+    std::uint32_t kv_parks = 0;
     ninfer::FinishReason finish_reason = ninfer::FinishReason::OutputLimit;
     std::optional<std::string> matched_stop_string;
     GenerationMetrics metrics;
@@ -123,7 +123,6 @@ struct HeldBranches {
 // request keeps its ingress/response lifetime reservation until the HTTP response is released and
 // is consumed exactly once by run().
 struct PreparedRequest {
-    std::function<void(const nlohmann::json&)> monitor_update;
     ninfer::GenerationHandle generation;
     ninfer::ResolvedSamplingParameters sampling;
     double prepare_seconds     = 0.0;
@@ -148,6 +147,8 @@ struct PreparedRequest {
     std::shared_ptr<RequestLifetime> lifetime;
     // Keeps the serving model loaded while the request lives: the router's lease on it.
     std::shared_ptr<void> model_hold;
+    // Keeps the reply in the server's answer-now registry while the request lives.
+    std::shared_ptr<void> answer_now_enrollment;
     // Set by submit_branches. Without `generation`, the memo held every read.
     std::optional<HeldBranches> held_branches;
 };
@@ -173,6 +174,13 @@ struct BranchRead {
 // The Engine configuration a serve invocation selects. Separate from the service so the mapping
 // from parsed options to what the Engine is actually started with can be checked without a model.
 [[nodiscard]] ninfer::EngineOptions make_engine_options(const ServeOptions& options);
+
+// The acquisition policy of one request media source within the request's remaining media bytes.
+// A URL is fetched only when `url_max_bytes` (--media-urls) is not 0, and up to that many bytes;
+// otherwise it is refused with 400 `media_urls_disabled`. The server reads no local files.
+[[nodiscard]] ninfer::product::media_acquire::Policy
+media_acquire_policy(const ninfer::product::media_acquire::Source& source,
+                     std::size_t remaining_bytes, std::size_t url_max_bytes);
 
 class GenerationService {
 public:
@@ -266,7 +274,9 @@ public:
     // Qwen3.5-core Engine runs the last prompt chunks of short ones in one shared prefill pass.
     [[nodiscard]] std::vector<PreparedRequest> submit_group(std::vector<StagedRequest> staged) const;
     // stage() of a read's request, its prompt continued by the read's tokens and its readout
-    // replaced by the read's.
+    // replaced by the read's. It drafts only when its request does, its prompt is not continued
+    // and the Engine publishes a read's endpoint only for a drafting request
+    // (read_endpoints_need_drafting): the reads that continue its prompt resume from it.
     [[nodiscard]] StagedRequest stage_read(const BranchRead& read,
                                            ninfer::GenerationObservationOptions observation,
                                            std::function<bool()> is_cancelled,
@@ -285,6 +295,14 @@ public:
                                                   const ContextCacheHints& context_cache) const;
 
     [[nodiscard]] bool runs_branches() const { return engine_->runs_branches(); }
+    // ninfer::Engine::read_endpoints_need_drafting.
+    [[nodiscard]] bool read_endpoints_need_drafting() const {
+        return engine_->read_endpoints_need_drafting();
+    }
+
+    // Snapshot each decision source once, before fanout, under the normal acquisition controls.
+    void acquire_read_media(std::span<ContentPart*> media, std::size_t maximum_bytes,
+                            std::function<bool()> is_cancelled) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;
 
@@ -298,6 +316,9 @@ public:
     void stop() noexcept { engine_->stop(); }
 
 private:
+    // Throws std::invalid_argument for an option the loaded family does not implement.
+    void refuse_family_options() const;
+
     enum class CacheParticipation : std::uint8_t {
         Disabled,
         ReadWrite,

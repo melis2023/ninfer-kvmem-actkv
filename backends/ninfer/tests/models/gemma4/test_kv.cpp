@@ -8,7 +8,7 @@
 
 #include "../../ops/kv_cache_e8_root_host.h"
 #include "../../ops/kv_cache_lloyd4_oracle.h"
-#include "core/arena.h"
+#include "core/device_buffer.h"
 #include "models/gemma4/kernels.h"
 #include "models/gemma4/kv_format.h"
 
@@ -100,7 +100,7 @@ std::vector<double> decode_block(KvCoding coding, const std::uint8_t* codes, con
             x[d] = e2m1(n) * e4m3(scales[d / 16]);
             break;
         }
-        case KvCoding::F16: break;
+        default: break;
         }
     }
     return x;
@@ -127,7 +127,7 @@ double error_bound(KvCoding c) {
     case KvCoding::Lloyd4:
     case KvCoding::Nvfp4G16: return 0.25;
     case KvCoding::RootE8: return 0.5;
-    case KvCoding::F16: break;
+    default: break;
     }
     return 0.0;
 }
@@ -135,6 +135,7 @@ double error_bound(KvCoding c) {
 const char* storage_name(KvCacheStorage s) {
     switch (s) {
     case KvCacheStorage::BFloat16: return "bf16";
+    case KvCacheStorage::Float16: return "fp16";
     case KvCacheStorage::Int8Group64: return "int8";
     case KvCacheStorage::Fp8E4M3Row256: return "fp8";
     case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64: return "rk8v4";
@@ -143,6 +144,8 @@ const char* storage_name(KvCacheStorage s) {
     case KvCacheStorage::RotatedLloyd4KeyInt4Value: return "rk4v4";
     case KvCacheStorage::RotatedInt4KeyInt4ValueE8: return "rk4v4-e8";
     case KvCacheStorage::RotatedE8RootKeyInt4Value: return "rk2v4-e8";
+    case KvCacheStorage::Bf16Packed: return "bf16p";
+    case KvCacheStorage::Mxfp8: return "mxfp8";
     }
     return "?";
 }

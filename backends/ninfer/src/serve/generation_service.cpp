@@ -1,10 +1,8 @@
 #include "serve/generation_service.h"
-#include "serve/openai_chat.h"
-#include "kvmem/monitor.hpp"
-#include "kvmem/monitor_rate.hpp"
 
 #include "product/media_acquire/acquire.h"
 #include "serve/console_log.h"
+#include "serve/reasoning_text.h"
 #include "serve/structured_output.h"
 #include "serve/translate.h"
 
@@ -93,8 +91,39 @@ ApiError request_error_to_api_error(const ninfer::RequestError& exception) {
         error.type   = "server_error";
         error.code   = "service_unavailable";
         break;
+    case ninfer::RequestErrorKind::NumericalFailure:
+        error.param.clear();
+        error.status = 500;
+        error.type   = "server_error";
+        error.code   = "numerical_failure";
+        break;
     }
     return error;
+}
+
+ninfer::product::media_acquire::Policy
+media_acquire_policy(const ninfer::product::media_acquire::Source& source,
+                     std::size_t remaining_bytes, std::size_t url_max_bytes) {
+    using ninfer::product::media_acquire::SourceKind;
+    ninfer::product::media_acquire::Policy policy;
+    policy.max_bytes = std::min(policy.max_bytes, remaining_bytes);
+    if (source.kind == SourceKind::Path) {
+        // No protocol parser yields one; the server never reads its own files for a client.
+        throw std::logic_error("the server reads no local media files");
+    }
+    if (source.kind == SourceKind::Url) {
+        if (url_max_bytes == 0) {
+            ApiError error;
+            error.status  = 400;
+            error.param   = "messages";
+            error.code    = "media_urls_disabled";
+            error.message = "this server fetches no media URLs: send the image or video as a "
+                            "data URL, or start the server with --media-urls SIZE";
+            throw ApiException(std::move(error));
+        }
+        policy.max_bytes = std::min(policy.max_bytes, url_max_bytes);
+    }
+    return policy;
 }
 
 namespace {
@@ -170,14 +199,14 @@ constexpr std::size_t kBranchMemoRecords = 8192;
 
 ninfer::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point deadline,
                                  const std::function<bool()>& is_cancelled,
-                                 std::size_t& remaining_bytes) {
+                                 std::size_t& remaining_bytes, std::size_t url_max_bytes) {
     if (remaining_bytes == 0) {
         throw_media_error(ninfer::product::media_acquire::Error(
             ninfer::product::media_acquire::ErrorKind::BudgetExceeded,
             "request media exceeds aggregate byte limit"));
     }
-    ninfer::product::media_acquire::Policy policy;
-    policy.max_bytes    = std::min(policy.max_bytes, remaining_bytes);
+    ninfer::product::media_acquire::Policy policy =
+        media_acquire_policy(part.source, remaining_bytes, url_max_bytes);
     policy.deadline     = deadline;
     policy.is_cancelled = is_cancelled;
     std::vector<std::uint8_t> source_bytes;
@@ -241,42 +270,21 @@ void check_preparation_control(Clock::time_point deadline,
 
 class ServiceOutputSink final : public ninfer::OutputSink {
 public:
-    explicit ServiceOutputSink(const StreamSink& sink, const PreparedRequest& prepared)
-        : sink_(&sink), monitor_(prepared.monitor_update), prompt_(prepared.prompt_tokens) {}
+    explicit ServiceOutputSink(const StreamSink& sink) : sink_(&sink) {}
 
     void start(ninfer::GenerationStart start) override {
-        prompt_ = start.prompt.prompt_tokens;
-        cached_ = start.reused_prompt_tokens;
-        if (monitor_) monitor_({{"status", "reading"}, {"prompt_tokens", prompt_}, {"cached_tokens", cached_}});
         if (sink_->on_start) { sink_->on_start(start); }
     }
 
     void progress(ninfer::PromptProgress progress) override {
-        cached_ = progress.reused_prompt_tokens;
-        if (monitor_) monitor_({{"status", "reading"}, {"prompt_tokens", progress.total_prompt_tokens}, {"cached_tokens", cached_}});
-        if (monitor_) monitor_({{"prompt_processed_tokens", progress.processed_prompt_tokens},
-            {"prefill_elapsed_ms", progress.elapsed_ns / 1e6}});
         if (sink_->on_progress) { sink_->on_progress(progress); }
     }
 
     void timing(ninfer::GenerationTimingObservation timing) override {
-        const auto native = completion_timings_json(prompt_, cached_, timing);
-        nlohmann::json values{{"status", "generating"}, {"generated_tokens", timing.generated_tokens},
-            {"decode_tps", native.at("predicted_per_second")},
-            {"decode_tps_mean", native.at("predicted_per_second")},
-            {"prefill_tps", native.at("prompt_per_second")}, {"prefill_ms", native.at("prompt_ms")},
-            {"ttft_ms", native.at("prompt_ms")}, {"ttft_scope", "execution"},
-            {"decode_ms", native.at("predicted_ms")}, {"prompt_new_tokens", prompt_ - cached_}};
-        values.update(rate_.sample(timing.generated_tokens, timing.generation_elapsed_ns, kvmem::monitor::now_ms()));
-        if (monitor_) monitor_(values);
         if (sink_->on_timing) { sink_->on_timing(timing); }
     }
 
     void publish(ninfer::OutputDelta delta) override {
-        if (monitor_ && !delta.text.empty()) {
-            const auto phase = delta.channel == ninfer::OutputChannel::Reasoning ? "thinking" : "answering";
-            if (phase_ != phase) { phase_ = phase; monitor_({{"phase", phase}}); }
-        }
         if (delta.channel == ninfer::OutputChannel::Reasoning) {
             if (!delta.text.empty() && sink_->on_reasoning) { sink_->on_reasoning(delta.text); }
             return;
@@ -287,10 +295,6 @@ public:
 
 private:
     const StreamSink* sink_ = nullptr;
-    std::function<void(const nlohmann::json&)> monitor_;
-    int prompt_ = 0, cached_ = 0;
-    kvmem::monitor_rate_window rate_;
-    std::string phase_;
 };
 
 } // namespace
@@ -304,23 +308,31 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.kv_capacity              = options.kv_capacity;
     engine_options.kvmem                    = options.kvmem;
     engine_options.max_concurrency          = options.max_concurrency;
+    engine_options.max_concurrency_auto     = options.max_concurrency_auto;
     engine_options.max_pending_requests     = options.max_pending_requests;
     engine_options.pending_timeout_ms       = options.pending_timeout_ms;
     engine_options.prefill_chunk            = options.prefill_chunk;
     engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
+    engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
+    engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
     engine_options.fast_prefill_kernel      = options.fast_prefill_kernel;
     engine_options.kv_cache                 = options.kv_cache;
+    engine_options.kv_cache_automatic       = options.kv_cache_automatic;
+    engine_options.loop_kv                  = options.loop_kv;
+    engine_options.loop_depth               = options.loop_depth;
     engine_options.enable_vision            = options.enable_vision;
     engine_options.grafts                   = options.grafts;
+    options.steering.apply(engine_options);
+    options.prompt_routes.apply(engine_options);
     engine_options.vision_residency         = options.vision_residency;
-    engine_options.cpu_vision_idle_seconds   = options.cpu_vision_idle_seconds;
     engine_options.vision_max_merged_tokens = options.vision_max_merged_tokens;
-    engine_options.use_cuda_graph           = options.use_cuda_graph;
+    engine_options.cuda_graph_mode          = options.cuda_graph_mode;
     engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
     engine_options.lm_head_q4               = options.lm_head_q4;
     engine_options.lm_head_q6               = options.lm_head_q6;
     engine_options.embedding_q4             = options.embedding_q4;
     engine_options.embedding_q6             = options.embedding_q6;
+    engine_options.embedding_residency      = options.embedding_residency;
     engine_options.mtp_experts_q4           = options.mtp_experts_q4;
     engine_options.gdn_state_fp16           = options.gdn_state_fp16;
     engine_options.rope_yarn                = options.rope_yarn;
@@ -345,14 +357,22 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.prefill_cublas           = options.prefill_cublas;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.speculative              = options.speculative;
+    engine_options.gumbel_sampling          = options.gumbel_sampling;
     engine_options.context_cache            = options.context_cache;
     engine_options.slot_auto_save.enabled   = options.auto_save_evicted;
     engine_options.devices                  = options.devices;
     engine_options.stage_layers             = options.stage_layers;
     engine_options.tensor_parallel          = options.tensor_parallel;
+    engine_options.tensor_split             = options.tensor_split;
+    engine_options.tensor_attention         = options.tensor_attention;
+    engine_options.expert_placement         = options.expert_placement;
+    engine_options.tensor_parallel_transport = options.tensor_parallel_transport;
+    engine_options.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
+    engine_options.invariant_attention      = options.invariant_attention;
     engine_options.expert_residency           = options.expert_residency;
     engine_options.ngram_table                = options.ngram_table;
     engine_options.kv_resident_positions      = options.kv_resident_positions;
+    engine_options.kv_host_tier               = options.kv_host_tier;
     engine_options.expert_cache_bytes         = options.expert_cache_bytes;
     engine_options.hybrid_experts             = options.hybrid_experts;
     engine_options.context_cost.preset_path = options.context_cost_presets;
@@ -392,11 +412,15 @@ GenerationService::GenerationService(
     engine_options.diagnostic_observer   = std::move(diagnostic_observer);
     engine_options.slot_auto_save.listener = std::move(auto_save_listener);
     engine_           = std::make_unique<ninfer::Engine>(std::move(engine_options));
+    // --max-concurrency auto: the count the Engine resolved.
+    options_.max_concurrency = engine_->options().max_concurrency;
+    refuse_family_options();
     // A request that says nothing about thinking gets its template's default. Qwen's templates
     // think unless told not to; Gemma 4's chat template keeps thinking off unless enable_thinking
     // asks for it, so without --no-thinking or a request flag a Gemma 4 server answers directly.
     // Flint's template has no switch: thinking on, the default, leaves reasoning to the model, and
-    // thinking off closes an empty reasoning block, after which it answers at once.
+    // thinking off closes an empty reasoning block, after which it answers at once. DeepSeek-V4.1's
+    // template thinks unless told not to, as Qwen's do.
     if (!options_.enable_thinking && engine_->load_summary().architecture == "Gemma4ForCausalLM") {
         options_.enable_thinking = false;
     }
@@ -405,6 +429,35 @@ GenerationService::GenerationService(
     count_capacity_ = std::make_shared<RequestCapacity>(
         static_cast<std::size_t>(options_.max_concurrency) + options_.max_pending_requests);
     branch_memo_ = std::make_shared<BranchMemo>(kBranchMemoRecords);
+}
+
+void GenerationService::refuse_family_options() const {
+    // Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Flash-Next (also dense Qwen4) keep context
+    // caches of their own, with a prefix cache file and session slots but not the hybrid prefix
+    // cache. Those options would start and do nothing.
+    const std::string architecture = engine_->load_summary().architecture;
+    const bool own_cache =
+        architecture == "Gemma4ForCausalLM" || architecture == "FlintForCausalLM" ||
+        architecture == "DeepseekV41ForCausalLM" || architecture == "HYV4FlashForCausalLM" ||
+        architecture == "Inkling2ForCausalLM" || architecture == "Qwen4ExpForCausalLM" ||
+        architecture == "Qwen4ForCausalLM";
+    const bool own_cache_file = own_cache && options_.hybrid_cache_flag == "--prefix-cache-file";
+    if (!own_cache && !options_.catalog_cache_flag.empty()) {
+        throw std::invalid_argument(options_.hybrid_cache_flag +
+                                    " configures the hybrid prefix cache, and " +
+                                    options_.catalog_cache_flag +
+                                    " selects the checkpoint catalog");
+    }
+    if (!options_.hybrid_cache_flag.empty() && !own_cache_file &&
+        engine_->options().context_cache.mode != ninfer::ContextCacheMode::Hybrid) {
+        throw std::invalid_argument(options_.hybrid_cache_flag +
+                                    " configures the hybrid prefix cache, which " + architecture +
+                                    " artifacts do not have");
+    }
+    if (!options_.slot_save_path.empty() && engine_->slot_states().empty()) {
+        throw std::invalid_argument("--slot-save-path saves session slots, which " + architecture +
+                                    " artifacts do not have");
+    }
 }
 
 std::size_t GenerationService::admitted_requests() const {
@@ -464,10 +517,6 @@ StagedRequest GenerationService::stage(const GenerationRequest& request,
                                        ninfer::GenerationObservationOptions observation,
                                        std::function<bool()> is_cancelled,
                                        ContextCacheHints context_cache) const {
-    if (consumer_mode == GenerationConsumerMode::Streaming) {
-        observation.live_timings = true;
-        observation.prompt_progress = true;
-    }
     return stage_impl(
         request, consumer_mode, observation, std::move(is_cancelled), std::move(context_cache),
         options_.allow_prefix_reuse ? CacheParticipation::ReadWrite : CacheParticipation::Disabled,
@@ -499,6 +548,33 @@ GenerationService::submit_group(std::vector<StagedRequest> staged) const {
     return prepared;
 }
 
+void GenerationService::acquire_read_media(std::span<ContentPart*> media, std::size_t maximum_bytes,
+                                           std::function<bool()> is_cancelled) const {
+    const auto lifetime    = acquire_request_lifetime(DeadlinePolicy::ClientPendingTimeout);
+    const auto interrupted = [&] {
+        return !engine_->is_available() || (is_cancelled && is_cancelled());
+    };
+    std::size_t remaining =
+        std::min({maximum_bytes, options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes});
+    try {
+        for (ContentPart* part : media) {
+            check_preparation_control(lifetime->deadline, interrupted);
+            auto acquired     = acquire_media(*part, lifetime->deadline, interrupted, remaining,
+                                              options_.media_url_max_bytes);
+            part->source.kind = ninfer::product::media_acquire::SourceKind::Bytes;
+            part->source.value.clear();
+            part->source.bytes      = std::move(acquired.bytes);
+            part->source.media_type = std::move(acquired.media_type);
+        }
+    } catch (const ApiException&) {
+        if (!engine_->is_available()) {
+            throw_request_error(ninfer::RequestError(ninfer::RequestErrorKind::Unavailable,
+                                                     "engine stopped during media acquisition"));
+        }
+        throw;
+    }
+}
+
 StagedRequest GenerationService::stage_read(const BranchRead& read,
                                             ninfer::GenerationObservationOptions observation,
                                             std::function<bool()> is_cancelled,
@@ -506,16 +582,21 @@ StagedRequest GenerationService::stage_read(const BranchRead& read,
     StagedRequest staged = stage(*read.request, GenerationConsumerMode::Aggregate, observation,
                                  std::move(is_cancelled), context_cache);
     if (!read.continuation.empty()) {
-        const std::span<const ninfer::TokenId> base = staged.submission.prompt.token_ids();
-        std::vector<ninfer::TokenId> tokens(base.begin(), base.end());
-        tokens.insert(tokens.end(), read.continuation.begin(), read.continuation.end());
-        staged.prepared.prompt_tokens = static_cast<int>(tokens.size());
         try {
-            staged.submission.prompt = engine_->prepare_tokens(std::move(tokens), true, false,
-                                                               read.request->speculative_drafting);
+            staged.submission.prompt =
+                engine_->append_read_tokens(std::move(staged.submission.prompt), read.continuation);
+            staged.prepared.prompt_tokens =
+                static_cast<int>(staged.submission.prompt.summary().prompt_tokens);
+        } catch (const ninfer::RequestError& exception) {
+            throw_request_error(exception);
         } catch (const std::out_of_range& exception) {
             throw_invalid_input(std::invalid_argument(exception.what()), "invalid_prompt");
         }
+    }
+    // A continued read resumes from the endpoint of the read whose prompt it continues and leaves
+    // none that a read resumes from; elsewhere the endpoint needs no drafting.
+    if (!read.continuation.empty() || !engine_->read_endpoints_need_drafting()) {
+        staged.submission.options.execution.speculative_drafting = false;
     }
     staged.submission.options.execution.readout_tokens = read.readout;
     return staged;
@@ -539,7 +620,8 @@ PreparedRequest GenerationService::submit_branches(std::span<const BranchRead> r
         tokens.insert(tokens.end(), continuation.begin(), continuation.end());
         try {
             // A branch's prompt only supplies its tokens: it drafts nothing.
-            return engine_->prepare_tokens(std::move(tokens), true, false, false);
+            return engine_->prepare_tokens(std::move(tokens), true, false, false,
+                                           base_request->lora);
         } catch (const std::out_of_range& exception) {
             throw_invalid_input(std::invalid_argument(exception.what()), "invalid_prompt");
         }
@@ -662,7 +744,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
             const bool anchor = cached && tokens.size() >= kRawPromptAnchorMinimumTokens;
             try {
                 prompt = engine_->prepare_tokens(std::move(tokens), cached, anchor,
-                                                 request.speculative_drafting);
+                                                 request.speculative_drafting, semantics.lora);
             } catch (const std::out_of_range& exception) {
                 // A token id outside the vocabulary is the client's input, not a server fault.
                 invalid_prompt(exception.what());
@@ -675,7 +757,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
             ninfer::PromptInput input =
                 to_prompt_input(request, semantics, [&](const ContentPart& part) {
                     return acquire_media(part, prepared.lifetime->deadline, is_cancelled,
-                                         remaining_media_bytes);
+                                         remaining_media_bytes, options_.media_url_max_bytes);
                 });
             std::vector<PromptCacheMarker> protocol_markers =
                 std::move(input.context_cache.markers);
@@ -707,8 +789,25 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
             prompt = engine_->prepare(std::move(input), control);
         }
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
-        prepared.enable_thinking = prompt.summary().starts_in_reasoning;
+        // Inkling 2 opens its thinking blocks itself, whatever the prompt ends with; Flint and
+        // Gemma 4 open their reasoning themselves while the template leaves thinking on. Their chat
+        // requests keep their thinking budget.
+        const ninfer::PromptSummary summary = prompt.summary();
+        prepared.enable_thinking = summary.starts_in_reasoning || summary.model_opens_reasoning;
+        if (summary.model_opens_reasoning && semantics.enable_thinking == false) {
+            // `enable_thinking: false` or a forced call set the lowest effort, at which Inkling may
+            // still open a thinking block: the budget and the loop guard hold for it as well.
+            request_options.execution.thinking.budget = request.thinking_budget
+                                                            ? request.thinking_budget
+                                                            : options_.default_thinking_budget;
+            request_options.execution.thinking.loop = options_.reasoning_loop;
+            prepared.thinking_budget                = request_options.execution.thinking.budget;
+        }
         if (!prepared.enable_thinking) {
+            // A reply that does not reason refuses an answer-now request.
+            if (request_options.execution.thinking.answer_now) {
+                request_options.execution.thinking.answer_now->mark_answering();
+            }
             request_options.execution.thinking.budget.reset();
             prepared.thinking_budget.reset();
             prepared.effective_thinking_budget.reset();
@@ -755,7 +854,8 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
             std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);
         ninfer::PromptInput input =
             to_prompt_input(request, semantics, [&](const ContentPart& part) {
-                return acquire_media(part, deadline, is_cancelled, remaining_media_bytes);
+                return acquire_media(part, deadline, is_cancelled, remaining_media_bytes,
+                                     options_.media_url_max_bytes);
             });
         check_preparation_control(deadline, is_cancelled);
         const PreparationControl control{
@@ -789,7 +889,8 @@ std::string GenerationService::render_prompt(const GenerationRequest& request,
             std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);
         ninfer::PromptInput input =
             to_prompt_input(request, semantics, [&](const ContentPart& part) {
-                return acquire_media(part, deadline, is_cancelled, remaining_media_bytes);
+                return acquire_media(part, deadline, is_cancelled, remaining_media_bytes,
+                                     options_.media_url_max_bytes);
             });
         const PreparationControl control{
             .deadline     = deadline,
@@ -811,7 +912,7 @@ std::string GenerationService::render_prompt(const GenerationRequest& request,
 GenerationOutcome GenerationService::run(PreparedRequest& prepared, const StreamSink* sink,
                                          std::function<bool()> is_cancelled) {
     std::unique_ptr<ServiceOutputSink> output_sink;
-    if (sink != nullptr) { output_sink = std::make_unique<ServiceOutputSink>(*sink, prepared); }
+    if (sink != nullptr) { output_sink = std::make_unique<ServiceOutputSink>(*sink); }
     ninfer::OutputSink* public_sink = output_sink.get();
     ninfer::CancellationView cancellation;
     if (is_cancelled || (sink != nullptr && sink->is_cancelled)) {
@@ -860,12 +961,19 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.tokens              = result.generated_token_ids;
     outcome.text                = std::move(result.content);
     outcome.reasoning           = std::move(result.reasoning);
+    // Non-streaming safety net for templates whose close marker was not
+    // recognized. Streaming must keep the Engine's reasoning/content split as
+    // published: rewriting it here would make the stream's final prefix check
+    // (and its reasoning/content ordering) invalid.
+    if (sink == nullptr) { split_leaked_thinking(outcome.reasoning, outcome.text); }
     outcome.content_logprobs    = std::move(result.content_logprobs);
     outcome.branches            = std::move(result.branches);
     outcome.prompt_tokens       = static_cast<int>(result.prompt.prompt_tokens);
     outcome.completion_tokens   = static_cast<int>(result.generated_token_ids.size());
     outcome.reasoning_tokens    = static_cast<int>(result.reasoning_tokens);
     outcome.thinking            = result.thinking;
+    outcome.bad_words           = result.bad_words;
+    outcome.kv_parks            = result.kv_parks;
     outcome.finish_reason       = result.finish_reason;
     outcome.matched_stop_string = std::move(result.matched_stop_string);
 
@@ -889,7 +997,6 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
         prepared.prepare_seconds +
         std::max(0.0, result.timings.total_seconds - result.timings.prepare_seconds);
     outcome.metrics.engine_timing                = result.engine_timing;
-    outcome.metrics.computed_prefill_tokens      = result.computed_prompt_tokens;
     outcome.metrics.prefix_cache_hit_tokens      = result.reused_prompt_tokens;
     outcome.id_slot                              = result.slot;
     outcome.session_digest                       = result.session_digest;

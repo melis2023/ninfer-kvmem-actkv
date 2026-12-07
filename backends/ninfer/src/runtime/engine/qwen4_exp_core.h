@@ -22,11 +22,14 @@
 #include "ninfer/request.h"
 #include "ninfer/types_fwd.h"
 #include "runtime/contract/request.h"
+#include "runtime/engine/session_slot_record.h"
 
 #include <chrono>
 #include <cstdint>
+#include <span>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace ninfer::runtime {
@@ -36,9 +39,18 @@ struct Qwen4ExpInstance {
     models::qwen3_5::Frontend frontend;
     std::unique_ptr<models::qwen4_exp::Executor> executor;
     std::uint32_t capacity = 0;
+    // Each sequence's snapshot buffers (Executor::size_snapshot), sized at startup before the
+    // automatic expert cache took the rest; the core's slots take them.
+    std::vector<models::qwen4_exp::SequenceSnapshot> snapshots;
+    // With the context cache, a second one per sequence: its state where a stop string's match
+    // began, which a turn the stop string ends goes back to.
+    std::vector<models::qwen4_exp::SequenceSnapshot> holds;
     // Free memory of the primary device once the weights were placed, and after startup.
     std::size_t free_after_weights = 0;
     std::size_t free_after_startup = 0;
+    // SHA-256 (hex) of the n-gram table the PLE layers read; empty without it. The table's values
+    // enter every layer's state, so a context store belongs to one table.
+    std::string ngram_table_digest;
 };
 
 struct ConstructedQwen4Exp {
@@ -86,6 +98,14 @@ public:
     Qwen4ExpCore& operator=(const Qwen4ExpCore&) = delete;
 
     void stop() noexcept;
+
+    // Session slots (session_slots.h): slot i is sequence i. Each runs between the worker's steps.
+    [[nodiscard]] SessionSlotRecord save_slot(std::uint32_t slot,
+                                              const std::string& expected_digest);
+    [[nodiscard]] std::pair<std::uint32_t, std::string>
+    restore_slot(std::uint32_t slot, std::span<const std::uint8_t> record);
+    std::uint32_t erase_slot(std::uint32_t slot, const std::string& expected_digest);
+    [[nodiscard]] std::vector<SlotState> slot_states() const;
 
     Submission submit(models::qwen3_5::PreparedPrompt prompt, PromptSummary prompt_summary,
                       double prepare_seconds, ResolvedRequestOptions options,

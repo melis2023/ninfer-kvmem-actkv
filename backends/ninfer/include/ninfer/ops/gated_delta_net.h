@@ -70,7 +70,7 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
 /**
  * One-token update for B independent state-pool slots. q/k are contiguous BF16 [128,Hqk,1,B],
  * v/out are BF16 [128,Hv,1,B], g/beta are FP32 [Hv,1,B], `ssm_states` is contiguous FP32
- * [128,128,Hv,Slots], and both selector tensors are contiguous device I32 [B]. B is in [1,8].
+ * [128,128,Hv,Slots], and both selector tensors are contiguous device I32 [B]. B is in [1,64].
  * Row b reads source_state_slots[b] and publishes the transition to
  * destination_state_slots[b]; selectors may be equal for an in-place row. Destination slots are
  * distinct across active rows. This form uses no arena allocation.
@@ -88,7 +88,8 @@ void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor
  * Evaluates B independent normalized Gated DeltaNet recurrences from absolute state-pool slots
  * without modifying any state. q/k are BF16 [128,Hq,T,B], v/out are BF16 [128,Hv,T,B], g/beta
  * are FP32 [Hv,T,B], and ssm_states is FP32 [128,128,Hv,S]. The ReplaySSM execution domain is
- * B=1..8 and T=2..16, plus B=1 and T=17..64, with Hq=16 and Hv in {16,32,48}.
+ * B=1..8 and T=1..16, plus B=1 and T=17..64, with Hq=16 and Hv in {32,48}. T=1 records a row
+ * verified at its anchor alone.
  * scale is 1/sqrt(128).
  *
  * valid_columns is empty for dense rows or device I32 [B], with every caller-supplied extent in

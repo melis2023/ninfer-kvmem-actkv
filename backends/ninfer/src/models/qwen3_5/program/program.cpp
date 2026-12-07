@@ -3,8 +3,7 @@
 #include "models/qwen3_5/program/graft_injection.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/program_impl.h"
-#include "core/resident_memory.h"
-#include <new>
+#include "models/qwen3_5/execution/stage_runtime.h"
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -46,6 +45,10 @@ std::size_t SequencePlan::workspace_capacity_bytes() const noexcept {
     return impl_ != nullptr ? impl_->workspace.capacity : 0;
 }
 
+std::uint32_t SequencePlan::kv_host_pages() const noexcept {
+    return impl_ != nullptr ? impl_->kv_host_pages : 0;
+}
+
 const ContextCacheOptions& SequencePlan::context_cache_options() const noexcept {
     static const ContextCacheOptions empty;
     return impl_ != nullptr ? impl_->context_cache : empty;
@@ -65,9 +68,35 @@ const runtime::SequenceCapacityCurve& SequencePlanner::capacity_curve() const no
     return impl_ != nullptr ? impl_->curve : empty;
 }
 
-SequencePlan SequencePlanner::finalize(std::uint32_t main_page_groups) && {
+SequencePlan SequencePlanner::finalize(std::uint32_t main_page_groups,
+                                      std::uint32_t kv_host_pages) && {
     if (impl_ == nullptr) { throw std::logic_error("sequence planner is empty"); }
-    return SequencePlan(detail::finalize_sequence_plan_impl(std::move(impl_), main_page_groups));
+    return SequencePlan(
+        detail::finalize_sequence_plan_impl(std::move(impl_), main_page_groups, kv_host_pages));
+}
+
+SequencePlanner::HostTierShape SequencePlanner::host_tier_shape() const {
+    if (impl_ == nullptr || impl_->minimum == nullptr) {
+        throw std::logic_error("sequence planner is empty");
+    }
+    const detail::SequencePlanImpl& plan = *impl_->minimum;
+    if (!plan.extra_rank_reservation_bytes.empty() ||
+        (plan.persistent.dflash && plan.persistent.dflash->full)) {
+        return {};
+    }
+    HostTierShape out;
+    const auto add = [&](const qwen3_5::PagedKVCacheLayout& cache) {
+        if (cache.pages.spec.geometry.device_plane_order != PagedKVPlaneOrder::PageMajor) { return; }
+        for (const DeviceKVPlaneLayout& plane : cache.pages.planes) {
+            const auto& shape = plane.storage.shape;
+            out.page_bytes += static_cast<std::size_t>(shape[0]) * static_cast<std::size_t>(shape[1]) *
+                              static_cast<std::size_t>(shape[2]) * dtype_size(plane.storage.dtype);
+            ++out.planes;
+        }
+    };
+    add(plan.persistent.decoder.text_kv);
+    if (plan.persistent.decoder.mtp_kv) { add(*plan.persistent.decoder.mtp_kv); }
+    return out;
 }
 
 RequestBasePlan::RequestBasePlan(std::unique_ptr<detail::RequestBasePlanImpl> impl) noexcept
@@ -463,9 +492,10 @@ StructuredReadiness Program::structured_readiness(SequenceHandle sequence) {
 bool Program::wait_context_transfer() noexcept { return impl_->wait_context_transfer(); }
 
 PrefillProgress Program::advance_prefill(SequenceHandle sequence,
-                                         runtime::ExecutionTiming* failed_timing) {
+                                         runtime::ExecutionTiming* failed_timing,
+                                         std::uint32_t max_tokens) {
     if (impl_->experts) { impl_->experts->check(); }
-    auto result = impl_->advance_prefill(sequence, failed_timing);
+    auto result = impl_->advance_prefill(sequence, failed_timing, max_tokens);
     if (impl_->experts) { impl_->experts->check(); }
     return result;
 }
@@ -475,6 +505,8 @@ Program::prefill_batch_unit(SequenceHandle sequence) const noexcept {
     return impl_->prefill_batch_unit(sequence);
 }
 
+std::uint32_t Program::prefill_chunk() const noexcept { return impl_->prefill_chunk; }
+
 std::uint32_t Program::prefill_batch_capacity() const noexcept { return impl_->prefill_chunk; }
 
 std::uint32_t Program::prefill_batch_segments() const noexcept {
@@ -482,7 +514,7 @@ std::uint32_t Program::prefill_batch_segments() const noexcept {
 }
 
 bool Program::runs_branched_reads() const noexcept {
-    return !impl_->kvmem_window_tokens && !impl_->stage_runtime && impl_->prefill_hidden.data != nullptr &&
+    return !impl_->stage_runtime && impl_->prefill_hidden.data != nullptr &&
            impl_->round_host.has_value();
 }
 
@@ -719,6 +751,12 @@ std::uint32_t Program::hybrid_prefetch_room() const noexcept {
 
 HybridPrefixCacheStats Program::hybrid_stats() const noexcept { return impl_->hybrid_stats(); }
 
+std::string Program::tensor_parallel_routes() const {
+    const auto& stages = impl_->stage_runtime;
+    return stages && stages->tensor_parallel ? stages->tensor_parallel->exchange->describe()
+                                             : std::string();
+}
+
 void Program::set_hybrid_cost(const runtime::prefix_cache::CacheCostModel& cost) {
     impl_->set_hybrid_cost(cost);
 }
@@ -803,7 +841,8 @@ std::size_t prepare_vision_overlay(const execution::Parameters& parameters, Devi
             "embedding, proposal head and MTP or drafter weights provide " +
             mib(pool->evictable_tail_bytes()) +
             "; lower --vision-max-merged, use --vision-residency resident, or drop a flag that "
-            "shrinks those weights (--embedding-q4/q6, --lm-head-q4/q6)");
+            "shrinks or moves those weights (--embedding-q4/q6, --embedding-residency host, "
+            "--lm-head-q4/q6)");
     }
     pool->capture_window_mirror(window, device.transfer_stream);
     return pool->window_capacity_bytes();
@@ -812,13 +851,14 @@ std::size_t prepare_vision_overlay(const execution::Parameters& parameters, Devi
 std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                         SequencePlan&& plan, DeviceContext& device,
                                         const StartupObserver& startup_observer) {
-    return create_program(parameters, std::move(plan), device, startup_observer, {});
+    return create_program(parameters, std::move(plan), device, startup_observer, {}, nullptr);
 }
 
 std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
                                         SequencePlan&& plan, DeviceContext& device,
                                         const StartupObserver& startup_observer,
-                                        std::unique_ptr<execution::NativeExpertRuntime> experts) {
+                                        std::unique_ptr<execution::NativeExpertRuntime> experts,
+                                        const Steering* steering) {
     if (plan.impl_ == nullptr) { throw std::invalid_argument("sequence plan is empty"); }
     if (plan.impl_->parameters != &parameters) {
         throw std::invalid_argument("sequence plan belongs to another model instance");
@@ -831,37 +871,10 @@ std::unique_ptr<Program> create_program(const execution::Parameters& parameters,
             parameters.model, device, reserved, plan.impl_->expert_cache_bytes);
     }
     auto impl = std::make_unique<detail::ProgramImpl>(parameters, *plan.impl_, device,
-                                                      startup_observer, std::move(experts));
+                                                      startup_observer, std::move(experts),
+                                                      steering);
     plan.impl_.reset();
     return std::unique_ptr<Program>(new Program(std::move(impl)));
-}
-
-std::optional<std::size_t> measure_cuda_graph_bytes(
-    const execution::Parameters& parameters, DeviceContext& device, const EngineOptions& options) {
-    if (!options.use_cuda_graph) { return std::nullopt; }
-    auto probe_options = options;
-    probe_options.cuda_graph_allowance_bytes = 0;
-    try {
-        auto plan = detail::make_graph_probe_plan(parameters, device, probe_options);
-        auto probe = create_program(parameters, SequencePlan(std::move(plan)), device,
-                                    StartupObserver{});
-        const auto measured = probe->memory_summary().cuda_graph_measured_bytes;
-        probe.reset();
-        device.synchronize();
-        return measured;
-    } catch (const CudaError& error) {
-        if (error.status() != cudaErrorMemoryAllocation) { throw; }
-        const auto pending = cudaGetLastError();
-        if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation) {
-            CUDA_CHECK(pending);
-        }
-    } catch (const core::VramCapacityError&) {
-        // The real planner retains the static allowance when the probe cannot fit.
-    } catch (const std::bad_alloc&) {
-        // Includes Host allocation pressure; all temporary owners have unwound.
-    }
-    device.synchronize();
-    return std::nullopt;
 }
 
 void Program::inject_graft(const PromptGraft& graft) {

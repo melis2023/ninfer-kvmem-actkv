@@ -3,7 +3,9 @@
 // Gemma 4's own elementwise, normalization, routing and decode-attention kernels. Activations are
 // token-major: an FP32 residual h[t][i], BF16 projection inputs x[t][k] (a [K, T] Tensor).
 
+#include "core/expert_route_bias.h"
 #include "models/gemma4/kv_format.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -219,21 +221,37 @@ void attn_residual(const AttnResidualArgs& args, cudaStream_t stream);
 // The router of the MoE block over its input rows x (attn_residual's router_x, FP32 [T][H]):
 // logits = router . x (FP32 router [E][H]); the top_k experts by softmax, their weights
 // renormalized over the top_k and multiplied by expert_scale. ids/weights [T][top_k]; logits is
-// FP32 scratch [T][E].
+// FP32 scratch [T][E]. With `held` (core/expert_route_bias.h), the top_k by softmax probability
+// plus held.bias for a held expert, weighted as without. A `decode` call of up to 64 tokens
+// computes each token's logits as a call of at most 8 tokens does (a prompt chunk's tiled product
+// rounds them differently).
 void route(const float* x, int hidden, int tokens, const float* router, const float* expert_scale,
            int experts, int top_k, float* logits, std::int32_t* ids, float* weights,
-           cudaStream_t stream);
+           cudaStream_t stream, const ExpertRouteBias& held = {}, bool decode = false);
+
+// route()'s logits alone: FP32 [T][E] = router . x for up to 64 tokens, as route() computes them
+// for a decode call.
+void route_logits(const float* x, int hidden, int tokens, const float* router, int experts,
+                  float* logits, cudaStream_t stream);
 
 // route() for at most 8 tokens, with the pairs also grouped by expert into the arrays of a
 // gguf::MoeRouting (bounds [E + 1], sorted [T * top_k], active [E], active_count [1]), as
-// moe_sort_routes would group them, without its separate launch.
+// moe_sort_routes would group them, without its separate launch. `clear`, when given, is set to
+// zero ([tokens][hidden]): the fixed-point sum the call's expert products then add into, cleared
+// without a memset of its own on the decode path.
 void route_select(const float* x, int hidden, int tokens, const float* router,
                   const float* expert_scale, int experts, int top_k, float* logits,
                   std::int32_t* ids, float* weights, std::int32_t* bounds, std::int32_t* sorted,
-                  std::int32_t* active, std::int32_t* active_count, cudaStream_t stream);
+                  std::int32_t* active, std::int32_t* active_count, cudaStream_t stream,
+                  const ExpertRouteBias& held = {}, unsigned long long* clear = nullptr);
 
 // out[p][r] = bf16(gelu_tanh(x[p][r]) * x[p][width + r]) for pairs p of [2 * width] FP32 rows.
 void geglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, cudaStream_t stream);
+// The same middles as the down product's matrix activation `out` of plan `plan`
+// (gguf::moe_matrix_activation of the down type over width): the bytes
+// gguf::quantize_moe_matrix_activation writes from geglu_rows's output in `routing`'s order.
+void geglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
+                  const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
 
 // sums[i] += products[i] for i < n when *flag is nonzero: the 2^-32 fixed-point sums of the
 // routed experts the CPU computed for a call (ExpertDelivery), added as the expert kernels add
@@ -265,6 +283,11 @@ struct FfnCombineArgs {
     const float* next_norm  = nullptr;
     __nv_bfloat16* next_out = nullptr;
     Q8Rows next_q; // next_out in q8_1 form, written when given (next_out may then be null)
+    // With next_norm, the next MoE block's router input guessed from the new h, as attn_residual
+    // computes router_x from the h its attention leaves: rms_norm(h) * guess_scale / sqrt(H), FP32
+    // [T][H] (ops/moe_expert_prefetch.h).
+    const float* guess_scale = nullptr;
+    float* guess_x           = nullptr;
 };
 void ffn_combine(const FfnCombineArgs& args, cudaStream_t stream);
 

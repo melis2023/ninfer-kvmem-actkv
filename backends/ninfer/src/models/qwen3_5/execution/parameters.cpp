@@ -1,5 +1,6 @@
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/execution/rotation.h"
+#include "core/qtype.h"
 
 #include "core/weight_view.h"
 
@@ -31,15 +32,9 @@ public:
     // rather than per format, because a registered route exists only for the profiles a kernel was
     // written for; any other projection keeps what its Use permits.
     void integer_route(LinearParameters& p, QType format, std::int32_t n, std::int32_t k) const {
-        if (model_.options().prefill_a8 && format == QType::T2_G128_FP16 &&
-            p.weight.qtype == QType::PTQ1_G128_FP16 && p.weight.n == n && p.weight.k == k &&
-            p.policy == ops::LinearPolicy::A16Only) {
-            p.policy = ops::LinearPolicy::AllowA8Int;
-            return;
-        }
 #if defined(NINFER_SM8X_COMPAT)
         if (!model_.options().prefill_a8) { return; }
-        if (p.policy == ops::LinearPolicy::A16Only && (p.weight.qtype == format || (is_ternary(format) && is_ternary(p.weight.qtype))) &&
+        if (p.policy == ops::LinearPolicy::A16Only && p.weight.qtype == format &&
             p.weight.n == n && p.weight.k == k) {
             // The cuBLAS route is a superset: it admits everything AllowA8Int does and adds the
             // materialise-and-call-cuBLAS path above its width gate, so the resolver still picks
@@ -57,24 +52,12 @@ public:
     void integer_route_pair(ops::ProjectionWeights& projection, QType first_format,
                             std::int32_t first_rows, QType second_format, std::int32_t second_rows,
                             std::int32_t input_rows) const {
-        if (model_.options().prefill_a8 && first_format == QType::T2_G128_FP16 &&
-            second_format == QType::T2_G128_FP16) {
-            auto* pair = std::get_if<ops::PairedProjectionWeights>(&projection);
-            if (pair != nullptr && pair->policy == ops::LinearPolicy::A16Only &&
-                pair->first.qtype == QType::PTQ1_G128_FP16 &&
-                pair->second.qtype == QType::PTQ1_G128_FP16 &&
-                pair->first.n == first_rows && pair->second.n == second_rows &&
-                pair->first.k == input_rows && pair->second.k == input_rows) {
-                pair->policy = ops::LinearPolicy::AllowA8Int;
-                return;
-            }
-        }
 #if defined(NINFER_SM8X_COMPAT)
         if (!model_.options().prefill_a8) { return; }
         auto* pair = std::get_if<ops::PairedProjectionWeights>(&projection);
         if (pair == nullptr || pair->policy != ops::LinearPolicy::A16Only) { return; }
-        if ((pair->first.qtype == first_format || (is_ternary(first_format) && is_ternary(pair->first.qtype))) && pair->first.n == first_rows &&
-            pair->first.k == input_rows && (pair->second.qtype == second_format || (is_ternary(second_format) && is_ternary(pair->second.qtype))) &&
+        if (pair->first.qtype == first_format && pair->first.n == first_rows &&
+            pair->first.k == input_rows && pair->second.qtype == second_format &&
             pair->second.n == second_rows && pair->second.k == input_rows) {
             // The split projections are the separable half of the trade, so they take the cuBLAS
             // policy only when both settings ask for it.
@@ -89,6 +72,56 @@ public:
 #endif
     }
 
+    // A tensor-parallel rank's share of a ternary projection -- its rows of gate and up, its
+    // columns of down and the mixer outputs -- or the whole projection. The small-T integer kernel
+    // reads both dimensions at launch time, so a share of whole 32-row tiles and 512-k slabs (the
+    // loader's cuts) takes it inside its band, and the prefill routes wherever the share keeps a
+    // registered input width; Linear picks per call. Into an FP32 partial or plane as into BF16.
+    void t2_share_route(LinearParameters& p, std::int32_t n, std::int32_t k) const {
+#if defined(NINFER_SM8X_COMPAT)
+        if (!model_.options().prefill_a8 || p.policy != ops::LinearPolicy::A16Only) { return; }
+        if (!t2_shape_or_share(p.weight, n, k)) { return; }
+        p.policy = model_.options().prefill_cublas ? ops::LinearPolicy::AllowPrefillCublas
+                                                   : ops::LinearPolicy::AllowA8Int;
+#else
+        (void)p;
+        (void)n;
+        (void)k;
+#endif
+    }
+
+    static bool t2_shape_or_share(const Weight& w, std::int32_t n, std::int32_t k) {
+        if (w.qtype != QType::T2_G128_FP16 || (w.n % 32) != 0 || (w.k % 512) != 0) { return false; }
+        const bool whole        = w.n == n && w.k == k;
+        const bool row_share    = w.k == k && w.n > 0 && w.n < n;
+        const bool column_share = w.n == n && w.k > 0 && w.k < k;
+        return whole || row_share || column_share;
+    }
+
+    // A rank's input projection bound as the parts its share is stored in (whole KV heads, or the
+    // GDN key heads with their value heads): ternary parts at the hidden width, in whole 32-row
+    // tiles, read one quantisation of the input (project_parts).
+    void t2_parts_route(ops::ProjectionWeights& projection, std::int32_t k) const {
+#if defined(NINFER_SM8X_COMPAT)
+        auto* parts = std::get_if<ops::PartProjectionWeights>(&projection);
+        if (parts == nullptr || parts->parts.empty() || !model_.options().prefill_a8 ||
+            parts->policy != ops::LinearPolicy::A16Only) {
+            return;
+        }
+        for (const auto& part : parts->parts) {
+            if (part.weight.qtype != QType::T2_G128_FP16 || part.weight.k != k ||
+                part.weight.n <= 0 || (part.weight.n % 32) != 0) {
+                return;
+            }
+        }
+        parts->policy = model_.options().prefill_cublas ? ops::LinearPolicy::AllowPrefillCublas
+                                                        : ops::LinearPolicy::AllowA8Int;
+#else
+        (void)projection;
+        (void)k;
+#endif
+    }
+
     // The NVFP4 int8 route is the W4A8 counterpart of the integer routes above: the stored E2M1
     // codes feed the s8 tensor cores with s8-quantised activations. --nvfp4-w4a8-int is its only
     // switch, and once registered the route serves every width (the wide mainloops pad their last
@@ -97,39 +130,88 @@ public:
     //
     // A card with native FP4 tensor cores stores AllowA4 for an NVFP4 weight, and there the flag
     // replaces that permission: W4A8 keeps activation precision the A4 route trades away, on an s8
-    // MMA every sm_80+ part runs. Registered per exact shape like the integer routes.
+    // MMA every sm_80+ part runs. Registered per shape like the integer routes, a tensor-parallel
+    // rank's share of the shape included (nvfp4_shape_or_share).
     void nvfp4_int8_route(LinearParameters& p, std::int32_t n, std::int32_t k) const {
         if (!model_.options().nvfp4_w4a8_int || model_.options().nvfp4_w4a16) { return; }
-        if ((p.policy == ops::LinearPolicy::A16Only || p.policy == ops::LinearPolicy::AllowA4) &&
-            p.weight.qtype == QType::NVFP4 && p.weight.n == n && p.weight.k == k) {
-            p.policy = ops::LinearPolicy::AllowNvfp4Int8;
+        if (p.policy != ops::LinearPolicy::A16Only && p.policy != ops::LinearPolicy::AllowA4) {
+            return;
         }
+        if (!nvfp4_shape_or_share(p.weight, n, k)) { return; }
+        // The family reads both dimensions at launch time and writes whichever dtype the result
+        // names, so a share is a shape it serves. Its alignment is the launcher's: rows a whole
+        // 128-tile, K a whole 64-group (four G16 blocks), which the loader's cuts give every share.
+        if ((p.weight.n % 128) != 0 || (p.weight.k % 64) != 0) { return; }
+        p.policy = ops::LinearPolicy::AllowNvfp4Int8;
     }
 
     // --nvfp4-w4a16 asks a native-FP4 card for the dequantising A16 routes instead of A4. On every
     // other card the permission was already lowered to A16Only while loading, so the flag is a
-    // no-op there: it only ever trades A4 away.
+    // no-op there: it only ever trades A4 away. A rank's share takes the general A16 route, which
+    // reads both dimensions at launch time.
     void nvfp4_w4a16_route(LinearParameters& p, std::int32_t n, std::int32_t k) const {
         if (!model_.options().nvfp4_w4a16) { return; }
-        if (p.policy == ops::LinearPolicy::AllowA4 && p.weight.qtype == QType::NVFP4 &&
-            p.weight.n == n && p.weight.k == k) {
+        if (p.policy == ops::LinearPolicy::AllowA4 && nvfp4_shape_or_share(p.weight, n, k)) {
             p.policy = ops::LinearPolicy::A16Only;
         }
     }
 
-    // The attention and GDN input projections reach their Op as one fused single parent on NVFP4.
+    // The attention and GDN input projections reach their Op as one fused single parent on NVFP4,
+    // or, for a tensor-parallel rank, as the parts its share is stored in. Both carriers hold the
+    // policy the Op reads, so the flag promotes whichever the rank was bound as; a part is a
+    // segment of the fused parent (whole KV heads, or the GDN key heads with their value heads), so
+    // its rows are a whole 128-row tile rather than the parent's exact extent.
     void nvfp4_int8_route_single(ops::ProjectionWeights& projection, std::int32_t n,
                                  std::int32_t k) const {
         if (auto* single = std::get_if<ops::SingleProjectionWeight>(&projection)) {
             nvfp4_int8_route(*single, n, k);
+            return;
         }
+        auto* parts = std::get_if<ops::PartProjectionWeights>(&projection);
+        if (parts == nullptr || parts->parts.empty()) { return; }
+        if (!model_.options().nvfp4_w4a8_int || model_.options().nvfp4_w4a16) { return; }
+        if (parts->policy != ops::LinearPolicy::A16Only &&
+            parts->policy != ops::LinearPolicy::AllowA4) {
+            return;
+        }
+        if (!nvfp4_parts(*parts, k)) { return; }
+        parts->policy = ops::LinearPolicy::AllowNvfp4Int8;
     }
 
     void nvfp4_w4a16_route_single(ops::ProjectionWeights& projection, std::int32_t n,
                                   std::int32_t k) const {
         if (auto* single = std::get_if<ops::SingleProjectionWeight>(&projection)) {
             nvfp4_w4a16_route(*single, n, k);
+            return;
         }
+        auto* parts = std::get_if<ops::PartProjectionWeights>(&projection);
+        if (parts == nullptr || parts->parts.empty() || !model_.options().nvfp4_w4a16) { return; }
+        if (parts->policy == ops::LinearPolicy::AllowA4 && nvfp4_parts(*parts, k)) {
+            parts->policy = ops::LinearPolicy::A16Only;
+        }
+    }
+
+    // A tensor-parallel rank binds a projection at its share of the divided dimension: gate and up
+    // rows, or the columns of down and the mixer outputs. The share need not divide the parent:
+    // --tensor-split sizes the ranks by measured bandwidth.
+    static bool nvfp4_shape_or_share(const Weight& w, std::int32_t n, std::int32_t k) {
+        if (w.qtype != QType::NVFP4) { return false; }
+        const bool whole        = w.n == n && w.k == k;
+        const bool column_share = w.k == k && w.n > 0 && w.n < n;
+        const bool row_share    = w.n == n && w.k > 0 && w.k < k;
+        return whole || column_share || row_share;
+    }
+
+    // Every part of a rank's input projection is NVFP4 at the full input width, in whole 128-row
+    // tiles; project_parts runs each through plain Linear under the parts' one policy.
+    static bool nvfp4_parts(const ops::PartProjectionWeights& parts, std::int32_t k) {
+        for (const auto& part : parts.parts) {
+            if (part.weight.qtype != QType::NVFP4 || part.weight.k != k || part.weight.n <= 0 ||
+                (part.weight.n % 128) != 0) {
+                return false;
+            }
+        }
+        return true;
     }
 
     LinearParameters linear(WeightId id) const {
@@ -142,17 +224,32 @@ public:
                             [&] { return ops::prepare_linear_weight(model_.input(id)); });
     }
 
-    // A ternary output or proposal head takes the integer route at decode, verify and draft widths
-    // like the text projections (any row count of whole 64-row blocks at the hidden width).
-    LinearParameters head(WeightUseId id) const {
+    // A ternary proposal head takes the integer route at decode, verify and draft widths like the
+    // text projections (any row count of whole 64-row blocks at the hidden width): it writes BF16
+    // logits. The target's head writes FP32 logits (target_logits_dtype), the unrounded sums the
+    // sampler, argmax and scoring read, from activations as they are: `target` keeps its Use's
+    // policy.
+    LinearParameters head(WeightUseId id, bool target = false) const {
         LinearParameters out = rotated_linear(id);
-        integer_route(out, QType::T2_G128_FP16, out.weight.n, 5120);
+        if (!target) { integer_route(out, QType::T2_G128_FP16, out.weight.n, 5120); }
         return out;
     }
 
-    LinearParameters head(WeightId id) const {
+    LinearParameters head(WeightId id, bool target = false) const {
         LinearParameters out = rotated_linear(id);
-        integer_route(out, QType::T2_G128_FP16, out.weight.n, 5120);
+        if (!target) { integer_route(out, QType::T2_G128_FP16, out.weight.n, 5120); }
+        return out;
+    }
+
+    // Each rank's rows of a divided head, read as the whole head is: through the Uses when the
+    // weights name them, else as the parameters themselves.
+    HeadShares head_shares(const HeadShareWeights& w, bool target = false) const {
+        HeadShares out;
+        for (std::size_t rank = 0; rank < w.shares.size(); ++rank) {
+            out.shares.push_back(w.uses.empty() ? head(w.shares[rank], target)
+                                                : head(w.uses[rank], target));
+        }
+        out.rows.assign(w.rows.begin(), w.rows.end());
         return out;
     }
 
@@ -191,11 +288,13 @@ public:
                is_gguf(input.weight.parts.front().parent->geometry.format);
     }
 
+    // GGUF gate and up, joined or two parents; or a tensor-parallel rank's rows of gate and up,
+    // two device objects of any format (ops::linear_swiglu's two-parent form).
     DenseParameters dense(const DenseWeights& w) const {
-        if (const auto gate = model_.rotated_input(w.gate); gguf(gate)) {
+        const auto gate = model_.rotated_input(w.gate);
+        const auto up   = model_.rotated_input(w.up);
+        if (const std::array inputs{gate, up}; gguf(gate) || !ops::joins(inputs)) {
             return with_context(model_.weight(w.gate).name, [&] {
-                const auto up = model_.rotated_input(w.up);
-                const std::array inputs{gate, up};
                 DenseParameters out;
                 if (ops::joins(inputs)) {
                     out.gate_up = ops::prepare_linear_swiglu_weight(gate, up);
@@ -203,17 +302,26 @@ public:
                     out.gate_up = ops::prepare_linear_weight(gate);
                     out.up      = ops::prepare_linear_weight(up);
                 }
-                out.down                  = rotated_linear(w.down);
+                out.down = rotated_linear(w.down);
+                // A tensor-parallel rank holds gate and up as two parents: its share of the 17408
+                // gate rows, and its share of down's 17408 columns. Promote on those parent shapes.
+                // The two-parent form runs gate and up through plain Linear into unrounded FP32
+                // planes under the gate's policy, so an int8 gate or up takes the family's FP32
+                // writer, which is exactly what that plane is.
+                nvfp4_w4a16_route(out.gate_up, 17408, 5120);
+                nvfp4_w4a16_route(out.down, 5120, 17408);
+                nvfp4_int8_route(out.gate_up, 17408, 5120);
+                nvfp4_int8_route(out.down, 5120, 17408);
+                if (out.up && out.up->weight.qtype == out.gate_up.weight.qtype) {
+                    t2_share_route(out.gate_up, 17408, 5120);
+                }
+                t2_share_route(out.down, 5120, 17408);
                 out.verify_gate_up_policy = out.gate_up.policy;
                 return out;
             });
         }
         DenseParameters out{with_context(model_.weight(w.gate).name,
-                                         [&] {
-                                             return ops::prepare_linear_swiglu_weight(
-                                                 model_.rotated_input(w.gate),
-                                                 model_.rotated_input(w.up));
-                                         }),
+                                         [&] { return ops::prepare_linear_swiglu_weight(gate, up); }),
                             rotated_linear(w.down)};
         integer_route(out.gate_up, QType::Q4_G64_FP16, 34816, 5120);
         // The Q4 down projection (Q4 imatrix recipes) reaches the same A8 add route as Q5.
@@ -238,9 +346,9 @@ public:
         return out;
     }
 
-    FfnParameters ffn(const BlockWeights& w) const {
-        if (const auto* d = std::get_if<DenseWeights>(&w.ffn)) { return dense(*d); }
-        const auto& moe = std::get<MoeWeights>(w.ffn);
+    FfnParameters ffn(const std::variant<DenseWeights, MoeWeights>& w) const {
+        if (const auto* d = std::get_if<DenseWeights>(&w)) { return dense(*d); }
+        const auto& moe = std::get<MoeWeights>(w);
         if (std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok != 8) {
             throw std::invalid_argument("SparseMoe implements top-8 routing");
         }
@@ -314,6 +422,30 @@ public:
             gate_up.push_back(model_.input(expert.up));
             down.push_back(model_.input(expert.down));
         }
+        if (moe.share) {
+            return with_context(model_.weight(moe.router).name, [&]() -> FfnParameters {
+                std::vector<ops::WeightInput> shared;
+                if (moe.share->shared_expert) {
+                    for (const WeightId id : {moe.shared.gate, moe.shared.up, moe.shared.down}) {
+                        shared.push_back(model_.input(id));
+                    }
+                }
+                const auto held = [&](std::size_t i) {
+                    return shared.empty() ? nullptr : &shared[i];
+                };
+                MoeShareParameters out;
+                out.weights = ops::prepare_sparse_moe_share_weights(
+                    model_.input(moe.router), model_.input(moe.shared_score), gate_up, down,
+                    held(0), held(1), held(2));
+                out.share = {.expert_begin  = static_cast<std::int32_t>(moe.share->expert_begin),
+                             .expert_count  = static_cast<std::int32_t>(moe.experts.size()),
+                             .shared_expert = moe.share->shared_expert,
+                             .intermediate  = moe.share->intermediate != 0
+                                                  ? static_cast<std::int32_t>(moe.share->intermediate)
+                                                  : 512};
+                return out;
+            });
+        }
         return with_context(model_.weight(moe.router).name, [&] {
             return ops::prepare_sparse_moe_weights(
                 model_.input(moe.router), model_.input(moe.shared_score), gate_up, down,
@@ -322,27 +454,45 @@ public:
         });
     }
 
+    // The routes a mixer's projections take, the same for one device's layer and for every
+    // tensor-parallel rank's share of it.
+    void attention_routes(LinearParameters& output, ops::ProjectionWeights& projection) const {
+        integer_route(output, QType::Q4_G64_FP16, 5120, 6144);
+        integer_route(output, QType::Q5_G64_FP16, 5120, 6144);
+        t2_share_route(output, 5120, 6144);
+        nvfp4_w4a16_route(output, 5120, 6144);
+        nvfp4_int8_route(output, 5120, 6144);
+        nvfp4_w4a16_route_single(projection, 14336, 5120);
+        nvfp4_int8_route_single(projection, 14336, 5120);
+        integer_route_pair(projection, QType::Q4_G64_FP16, 7168, QType::Q5_G64_FP16, 7168, 5120);
+        integer_route_pair(projection, QType::T2_G128_FP16, 7168, QType::T2_G128_FP16, 7168, 5120);
+        t2_parts_route(projection, 5120);
+    }
+
+    void gdn_routes(LinearParameters& output, ops::ProjectionWeights& projection) const {
+        integer_route(output, QType::Q4_G64_FP16, 5120, 6144);
+        integer_route(output, QType::Q5_G64_FP16, 5120, 6144);
+        t2_share_route(output, 5120, 6144);
+        nvfp4_w4a16_route(output, 5120, 6144);
+        nvfp4_int8_route(output, 5120, 6144);
+        nvfp4_w4a16_route_single(projection, 16384, 5120);
+        nvfp4_int8_route_single(projection, 16384, 5120);
+        integer_route_pair(projection, QType::Q4_G64_FP16, 4096, QType::Q5_G64_FP16, 12288, 5120);
+        integer_route_pair(projection, QType::T2_G128_FP16, 4096, QType::T2_G128_FP16, 12288, 5120);
+        t2_parts_route(projection, 5120);
+    }
+
     BlockParameters block(const BlockWeights& w) const {
         BlockParameters out;
         out.input_norm          = tensor(w.input_norm);
         out.post_attention_norm = tensor(w.post_attention_norm);
-        out.ffn                 = ffn(w);
+        out.ffn                 = ffn(w.ffn);
         if (const auto* a = std::get_if<AttentionWeights>(&w.mixer)) {
             LinearParameters attention_output = rotated_linear(a->output);
-            integer_route(attention_output, QType::Q4_G64_FP16, 5120, 6144);
-            integer_route(attention_output, QType::Q5_G64_FP16, 5120, 6144);
-            integer_route(attention_output, QType::T2_G128_FP16, 5120, 6144);
-            nvfp4_w4a16_route(attention_output, 5120, 6144);
-            nvfp4_int8_route(attention_output, 5120, 6144);
             ops::ProjectionWeights attention_projection = ops::prepare_attn_input_proj_weights(
                 model_.rotated_input(a->query), model_.rotated_input(a->key),
                 model_.rotated_input(a->gate), model_.rotated_input(a->value));
-            nvfp4_w4a16_route_single(attention_projection, 14336, 5120);
-            nvfp4_int8_route_single(attention_projection, 14336, 5120);
-            integer_route_pair(attention_projection, QType::Q4_G64_FP16, 7168, QType::Q5_G64_FP16,
-                               7168, 5120);
-            integer_route_pair(attention_projection, QType::T2_G128_FP16, 7168, QType::T2_G128_FP16,
-                               7168, 5120);
+            attention_routes(attention_output, attention_projection);
             out.mixer = AttentionParameters{std::move(attention_projection), tensor(a->query_norm),
                                             tensor(a->key_norm), std::move(attention_output)};
             out.projection_prefetch =
@@ -350,20 +500,10 @@ public:
         } else {
             const auto& g              = std::get<GdnWeights>(w.mixer);
             LinearParameters gdn_output = rotated_linear(g.output);
-            integer_route(gdn_output, QType::Q4_G64_FP16, 5120, 6144);
-            integer_route(gdn_output, QType::Q5_G64_FP16, 5120, 6144);
-            integer_route(gdn_output, QType::T2_G128_FP16, 5120, 6144);
-            nvfp4_w4a16_route(gdn_output, 5120, 6144);
-            nvfp4_int8_route(gdn_output, 5120, 6144);
             ops::ProjectionWeights gdn_projection = ops::prepare_gdn_input_proj_weights(
                 model_.rotated_input(g.query), model_.rotated_input(g.key),
                 model_.rotated_input(g.value), model_.rotated_input(g.z));
-            nvfp4_w4a16_route_single(gdn_projection, 16384, 5120);
-            nvfp4_int8_route_single(gdn_projection, 16384, 5120);
-            integer_route_pair(gdn_projection, QType::Q4_G64_FP16, 4096, QType::Q5_G64_FP16, 12288,
-                               5120);
-            integer_route_pair(gdn_projection, QType::T2_G128_FP16, 4096, QType::T2_G128_FP16,
-                               12288, 5120);
+            gdn_routes(gdn_output, gdn_projection);
             out.mixer = GdnParameters{
                 std::move(gdn_projection),
                 ops::prepare_gdn_gating_proj_weights(model_.input(g.a_projection),
@@ -379,26 +519,39 @@ public:
         return out;
     }
 
-    // A tensor-parallel rank's share of a layer. An attention layer's share has no mixer.
+    // A tensor-parallel rank's share of a layer. An attention layer's share has no mixer when the
+    // rank holds no KV heads.
     BlockParameters rank_block(const RankLayerWeights& w) const {
         BlockParameters out;
         out.input_norm          = tensor(w.input_norm);
         out.post_attention_norm = tensor(w.post_attention_norm);
-        out.ffn                 = dense(w.ffn);
+        out.ffn                 = ffn(w.ffn);
+        if (w.attention) {
+            const AttentionWeights& a         = *w.attention;
+            LinearParameters output           = rotated_linear(a.output);
+            ops::ProjectionWeights projection = ops::prepare_attn_input_proj_weights(
+                model_.rotated_input(a.query), model_.rotated_input(a.key),
+                model_.rotated_input(a.gate), model_.rotated_input(a.value));
+            attention_routes(output, projection);
+            out.mixer = AttentionParameters{std::move(projection), tensor(a.query_norm),
+                                            tensor(a.key_norm), std::move(output)};
+        }
         if (w.gdn) {
-            const GdnWeights& g = *w.gdn;
-            out.mixer           = GdnParameters{
-                ops::prepare_gdn_input_proj_weights(model_.rotated_input(g.query),
-                                                    model_.rotated_input(g.key),
-                                                    model_.rotated_input(g.value),
-                                                    model_.rotated_input(g.z)),
-                ops::prepare_gdn_gating_proj_weights(model_.input(g.a_projection),
-                                                     model_.input(g.b_projection)),
-                tensor(g.a_log),
-                tensor(g.dt_bias),
-                tensor(g.convolution),
-                tensor(g.norm),
-                rotated_linear(g.output)};
+            const GdnWeights& g               = *w.gdn;
+            LinearParameters output           = rotated_linear(g.output);
+            ops::ProjectionWeights projection = ops::prepare_gdn_input_proj_weights(
+                model_.rotated_input(g.query), model_.rotated_input(g.key),
+                model_.rotated_input(g.value), model_.rotated_input(g.z));
+            gdn_routes(output, projection);
+            out.mixer =
+                GdnParameters{std::move(projection),
+                              ops::prepare_gdn_gating_proj_weights(model_.input(g.a_projection),
+                                                                   model_.input(g.b_projection)),
+                              tensor(g.a_log),
+                              tensor(g.dt_bias),
+                              tensor(g.convolution),
+                              tensor(g.norm),
+                              std::move(output)};
         }
         return out;
     }
@@ -434,6 +587,36 @@ public:
         out.input_norm          = tensor(w.layer.input_norm);
         out.post_attention_norm = tensor(w.layer.post_attention_norm);
         out.final_norm          = tensor(w.final_norm);
+        out.ffn                 = ffn(w.layer.ffn);
+        for (const DenseWeights& share : w.rank_ffn) { out.rank_ffn.push_back(ffn(share)); }
+        out.output_head        = head(w.output_head_use);
+        out.output_head_shares = head_shares(w.output_head_shares);
+        if (!w.rank_attention.empty()) {
+            // Divided: each rank projects its heads through the text layers' attention form.
+            const auto share = [&](const AttentionWeights& s) {
+                return AttentionParameters{
+                    ops::prepare_attn_input_proj_weights(model_.input(s.query),
+                                                         model_.input(s.key),
+                                                         model_.input(s.gate),
+                                                         model_.input(s.value)),
+                    tensor(s.query_norm), tensor(s.key_norm), linear(s.output)};
+            };
+            out.rank_attention.push_back(share(a));
+            for (const AttentionWeights& s : w.rank_attention) {
+                out.rank_attention.push_back(share(s));
+            }
+            out.query_norm  = tensor(a.query_norm);
+            out.key_norm    = tensor(a.key_norm);
+            out.whole_key   = linear(w.whole_key);
+            out.whole_value = linear(w.whole_value);
+            out.rank_input_norm.push_back(out.input_norm);
+            out.rank_post_attention_norm.push_back(out.post_attention_norm);
+            for (std::size_t rank = 0; rank < w.rank_input_norm.size(); ++rank) {
+                out.rank_input_norm.push_back(tensor(w.rank_input_norm[rank]));
+                out.rank_post_attention_norm.push_back(tensor(w.rank_post_attention_norm[rank]));
+            }
+            return out;
+        }
         // A bank whose parts share no contiguous parent -- GGUF parts of different block types, or
         // mixed formats such as Q8 K/V beside BF16 Q/gate -- has no packed form, and the dense
         // rows below serve alone.
@@ -454,8 +637,6 @@ public:
         out.output      = linear(a.output);
         nvfp4_w4a16_route(out.output, 5120, 6144);
         nvfp4_int8_route(out.output, 5120, 6144);
-        out.ffn         = ffn(w.layer);
-        out.output_head = head(w.output_head_use);
         return out;
     }
 
@@ -567,28 +748,102 @@ private:
     const Model& model_;
 };
 
+// The loop adapter's operands for every visit: the stored parameters' FP32 views and, for a later
+// pass, the rows of its gate tables (LoopConfig::pass_slot, remaining_slot).
+LoopParameters loop_parameters(const Prepare& prepare, const LoopConfig& config,
+                               const LoopWeights& weights) {
+    const auto row = [&](WeightId table, std::uint32_t slot) {
+        const Tensor t = prepare.tensor(table);
+        return t.slice(1, static_cast<std::int32_t>(slot), 1).view({t.ne[0]});
+    };
+    const auto gate_row = [&](const LoopGateWeights& gate, std::uint32_t pass) {
+        return ops::LoopGateRow{prepare.tensor(gate.base), row(gate.pass, config.pass_slot(pass)),
+                                row(gate.remaining, config.remaining_slot(pass))};
+    };
+    LoopParameters out;
+    out.passes             = config.passes;
+    out.cd_omega           = config.cd_omega;
+    out.cd_reference_first = config.cd_reference_first;
+    out.cd_rms_match       = config.cd_rms_match;
+    out.visits.resize(config.visits.size());
+    const std::uint32_t last_core = config.core_end - 1;
+    for (std::size_t v = 0; v < config.visits.size(); ++v) {
+        const LoopVisit& visit       = config.visits[v];
+        LoopVisitParameters& visit_p = out.visits[v];
+        visit_p.pass                 = visit.pass;
+        const bool core = visit.layer >= config.core_begin && visit.layer < config.core_end;
+        if (!config.looping() || visit.layer < config.core_begin || visit.layer >= config.coda_end) {
+            continue;
+        }
+        const LoopLayerWeights& layer = weights.layers.at(visit.layer - config.core_begin);
+        if (core) {
+            visit_p.anchor     = visit.pass == 0 && visit.layer == config.core_begin;
+            visit_p.keep_first = visit.pass == 0 && visit.layer == last_core &&
+                                 config.cd_reference_first && config.passes >= 3;
+            visit_p.contrast   = visit.pass + 1 == config.passes && visit.layer == last_core &&
+                               config.cd_omega != 0;
+            if (visit.pass == 0) { continue; }
+            if (visit.layer == config.core_begin) {
+                visit_p.entry = LoopEntry{prepare.tensor(weights.state_norm),
+                                          prepare.tensor(weights.anchor_norm),
+                                          prepare.tensor(weights.down), prepare.tensor(weights.up),
+                                          gate_row(weights.state_gate, visit.pass),
+                                          gate_row(weights.mix_gate, visit.pass)};
+            }
+            const LoopMixerWeights& mixer = layer.mixer.value();
+            visit_p.mixer = LoopMixer{prepare.tensor(mixer.norm), prepare.tensor(mixer.down),
+                                      prepare.tensor(mixer.up), gate_row(mixer.kappa, visit.pass),
+                                      gate_row(mixer.gamma, visit.pass)};
+        }
+        for (std::size_t role = 0; role < kLoopLoraRoles; ++role) {
+            const auto& stored = layer.lora[role];
+            if (!stored) { continue; }
+            LoopLora& lora = visit_p.lora[role];
+            lora.down      = prepare.tensor(stored->down);
+            lora.up        = prepare.tensor(stored->up);
+            if (stored->up_gate.index != WeightId{}.index) {
+                lora.up_gate = prepare.tensor(stored->up_gate);
+            }
+            lora.gate.scale = config.lora_scale;
+            if (core) {
+                lora.gate.pass      = row(stored->pass_gate, config.pass_slot(visit.pass));
+                lora.gate.remaining = row(stored->remaining_gate, config.remaining_slot(visit.pass));
+            }
+            visit_p.updates = true;
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 Parameters::Parameters(const Model& source) : model(source) {
     const Prepare prepare(model);
     const auto& w        = model.weights();
     text.token_embedding = native_weight(model.weight(w.text.token_embedding).view);
-    text.output_head     = prepare.head(w.text.output_head_use);
-    if (is_ternary(text.token_embedding.qtype)) {
-        // A ternary checkpoint stores its token table rotated by the same hidden-width signs as
-        // every 5120-wide input, the output head's among them; the table has no Use of its own.
+    text.output_head        = prepare.head(w.text.output_head_use, true);
+    text.output_head_shares = prepare.head_shares(w.text.output_head_shares, true);
+    if (text.token_embedding.qtype == QType::T2_G128_FP16 ||
+        text.token_embedding.qtype == QType::GGUF_PTQ1_0) {
+        // A ternary checkpoint (PrismML's T2 or PTQ1_0 rows) stores its token table rotated by the
+        // same hidden-width signs as every 5120-wide input, the output head's among them; the
+        // table has no Use of its own.
         if (!rotated(text.output_head.hadamard_signs) ||
             text.output_head.hadamard_signs.ne[0] != text.token_embedding.k) {
-            throw std::invalid_argument(
-                "a T2 token embedding needs a rotated output head carrying the hidden-width signs");
+            throw std::invalid_argument("a ternary token embedding needs a rotated output head "
+                                        "carrying the hidden-width signs");
         }
         text.token_embedding_signs = text.output_head.hadamard_signs;
     }
     text.final_norm      = prepare.tensor(w.text.final_norm);
     text.rank_count = w.text.stages.stages();
     text.stage_begin.clear();
+    // With a loop adapter the layers below are its visits: a stage begins at its first layer's
+    // first visit.
+    const auto& loop_config = model.config().text.loop;
     for (std::size_t stage = 0; stage < w.text.stages.stages(); ++stage) {
-        text.stage_begin.push_back(w.text.stages.stage_begin(stage));
+        const std::uint32_t begin = w.text.stages.stage_begin(stage);
+        text.stage_begin.push_back(loop_config ? loop_config->first_visit_of(begin) : begin);
     }
     text.layers.reserve(w.text.layers.size());
     for (std::size_t i = 0; i < w.text.layers.size(); ++i) {
@@ -596,8 +851,23 @@ Parameters::Parameters(const Model& source) : model(source) {
                                            [&] { return prepare.block(w.text.layers[i]); }));
         text.layers.back().rank = w.text.stages.placement(static_cast<std::uint32_t>(i)).stage;
     }
+    if (const auto& loop = model.config().text.loop) {
+        text.loop = with_context("loop", [&] { return loop_parameters(prepare, *loop, *w.text.loop); });
+        for (std::size_t r = 0; r < w.text.rank_loop.size(); ++r) {
+            text.loop->rank_visits.push_back(
+                with_context("loop@" + std::to_string(r + 1), [&] {
+                    return loop_parameters(prepare, *loop, w.text.rank_loop[r]).visits;
+                }));
+        }
+        // Every visit runs its stored layer's operands.
+        std::vector<BlockParameters> stored = std::move(text.layers);
+        text.layers.clear();
+        text.layers.reserve(loop->visits.size());
+        for (const LoopVisit& visit : loop->visits) { text.layers.push_back(stored.at(visit.layer)); }
+    }
     if (!w.text.rank_layers.empty()) {
-        text.rank_count = w.text.rank_layers.size() + 1;
+        text.rank_count    = w.text.rank_layers.size() + 1;
+        text.tensor_shares = w.text.tensor_shares;
         text.rank_layers.resize(w.text.rank_layers.size());
         for (std::size_t r = 0; r < w.text.rank_layers.size(); ++r) {
             text.rank_layers[r].reserve(w.text.rank_layers[r].size());
@@ -606,6 +876,14 @@ Parameters::Parameters(const Model& source) : model(source) {
                     with_context("text/layers/" + std::to_string(i) + "@" + std::to_string(r + 1),
                                  [&] { return prepare.rank_block(w.text.rank_layers[r][i]); }));
                 text.rank_layers[r].back().rank = r + 1;
+            }
+            if (const auto& loop = model.config().text.loop) {
+                std::vector<BlockParameters> stored = std::move(text.rank_layers[r]);
+                text.rank_layers[r].clear();
+                text.rank_layers[r].reserve(loop->visits.size());
+                for (const LoopVisit& visit : loop->visits) {
+                    text.rank_layers[r].push_back(stored.at(visit.layer));
+                }
             }
         }
     }
@@ -620,8 +898,8 @@ Parameters::Parameters(const Model& source) : model(source) {
                              [&] { return prepare.draft(*w.draft); });
     }
     if (w.proposal) {
-        proposal =
-            ProposalParameters{prepare.head(w.proposal->head), std::nullopt, w.proposal->rows};
+        proposal = ProposalParameters{prepare.head(w.proposal->head), std::nullopt,
+                                      w.proposal->rows, prepare.head_shares(w.proposal->head_shares)};
         if (w.proposal->token_ids) { proposal->token_ids = prepare.tensor(*w.proposal->token_ids); }
     }
     dspine = model.dspine();

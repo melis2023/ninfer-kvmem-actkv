@@ -1,12 +1,14 @@
 #pragma once
 
-#include "core/device.h"
+#include "core/expert_disk.h"
+#include "core/expert_route_bias.h"
 #include "core/expert_tier.h"
+
+#include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -15,6 +17,8 @@
 
 namespace ninfer {
 
+struct RankContext;
+
 // A blob is copied without decoding or repacking. File extents concatenate in order.
 struct ExpertExtent {
     std::size_t file = 0;
@@ -22,6 +26,9 @@ struct ExpertExtent {
 };
 struct ExpertBlob {
     const void* pinned = nullptr;
+    // Where a kernel reads `pinned` in place (ExpertDeliveryOptions::copy_kernel): the device
+    // address of a registered block, which under WDDM may differ from the host's. Null: `pinned`.
+    const void* pinned_device = nullptr;
     // The base of the host allocation `pinned` lies in. Neighbouring pinned blobs of one nonzero
     // region are copied together; a copy never spans two allocations.
     std::uintptr_t pinned_region = 0;
@@ -42,7 +49,7 @@ struct ExpertDeliveryLayer {
 };
 class CpuSpinPool;
 
-// A family's CPU products of the routed experts a narrow call leaves to the CPU: computed from the
+// A family's CPU products of the routed experts a call leaves to the CPU: computed from the
 // experts' stored bytes in host memory for the call's inputs that begin() copied to the host, into
 // the products the family's second stage adds after await(). They reproduce the GPU's products bit
 // for bit, so how a call splits its misses never changes a result.
@@ -60,38 +67,41 @@ public:
         const std::byte* inputs = nullptr; // the device inputs begin() copied, in order
         std::byte* products     = nullptr; // ExpertCpuOptions::product_bytes
         CpuSpinPool* pool       = nullptr; // the service thread and its pinned workers
-        // Runs once on the calling thread while the pool starts the first rows: the call's
-        // copies, which so overlap the products.
-        std::function<void()> side;
     };
 
     struct Done {
         // The bytes of the product buffer the pairs used, from its start (at most
         // ExpertCpuOptions::product_bytes): only those reach the device.
         std::size_t bytes   = 0;
-        double microseconds = 0; // the products' time, side() left out
+        double microseconds = 0; // the products' time
     };
 
-    // Writes the products of the pairs routed to work.experts and runs work.side once. Runs on the
-    // delivery's service thread.
+    // Writes the products of the pairs routed to work.experts. Runs on the delivery's service
+    // thread, after the call's copies are issued.
     virtual Done compute(const Work& work) = 0;
 };
 
 struct ExpertCpuOptions {
     ExpertCpuProducts* products = nullptr; // null: the GPU copies every miss
     std::size_t input_bytes = 0, product_bytes = 0;
-    double share = 0;          // the share of a narrow call's missing experts the CPU computes
+    double share = 0;          // the share of a call's missing experts the CPU computes
     bool balance = false;      // instead, the split whose copies and products end soonest
     std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
 };
 
 struct ExpertDeliveryOptions {
     std::uint32_t pair_capacity = 0;
+    // The experts a token routes through a layer: a decode pass's routes, the scale of a routing
+    // profile's and a prompt's counts in the tier (ExpertTier::steady). 0: a profile and a prompt
+    // place experts only into free slots and leave the counts to the decode.
+    std::uint32_t top_k = 0;
     // Persistent cache only; the layer banks are separate. Both explicit and automatic cache keep
     // keep_free_bytes free after physical allocation rounding.
     std::optional<std::uint64_t> cache_bytes;
     std::uint64_t keep_free_bytes = 512ULL << 20;
     std::uint64_t staging_bytes = 128ULL << 20; // disk only, two pinned halves
+    // Disk only: a drive mirror and the direct path (core/expert_disk.h).
+    ExpertDiskReads disk{};
     // Whole-layer device windows that hold the experts the cache does not. Two let the next layer
     // of a wide call (a prompt chunk, a wide verification) arrive while the current one computes;
     // one halves their memory and gives that up. Two fall back to one when memory is short.
@@ -108,6 +118,16 @@ struct ExpertDeliveryOptions {
     // Which experts the cache holds once it is full (core/expert_tier.h), a pool per slot size.
     ExpertTierOptions tier{};
     ExpertCpuOptions cpu{};
+    // Whether the calls' copies and their post work's run as kernel launches on the delivery's copy
+    // streams that read their sources in place (core/mapped_host_copy.h, SegmentCopies) instead of
+    // the copy engine. Where a device's copies queue behind one another (serialized_copy_queue),
+    // a copy-engine copy could wait behind the copies a replayed graph queued after a layer's
+    // device-side wait for the call, and the wait would never end. Unset:
+    // copy_kernel_default(device_waits).
+    std::optional<bool> copy_kernel;
+    // Whether a replayed CUDA Graph may wait on the device for the calls (the owner captures
+    // graphs); without, only the host waits for them.
+    bool device_waits = true;
 };
 struct ExpertDeliveryStats {
     std::uint64_t requests = 0, routes = 0, hits = 0, misses = 0, evictions = 0;
@@ -182,23 +202,31 @@ struct ExpertDeliveryMemory {
 // largest bytes and tail): every layer holds about as many slots as any other whatever its
 // experts' size, and an expert enters only a slot of its own pool.
 //
-// Each call splits its routes into experts the persistent cache holds and the rest. A narrow call
-// (decode, verification) leaves a share of its missing experts to the CPU when the family computes
-// them there (ExpertCpuOptions): those cross no bus and take no slot. Its other misses enter a free
-// cache slot, else the slot of the coldest expert the call does not route when the expert tier
-// admits them, else a layer bank. The tier counts the narrow calls' routes; a call to a layer
+// Each call splits its routes into experts the persistent cache holds and the rest. A call that
+// comes with the CPU's operands (decode, verification) leaves a share of its missing experts to the
+// CPU when the family computes them there (ExpertCpuOptions): those cross no bus and take no slot.
+// A narrow call's other misses enter a free cache slot, else the slot of the coldest expert the
+// call does not route when the expert tier admits them, else a layer bank. The tier counts the narrow calls' routes; a call to a layer
 // below the last narrow call's ends a pass, and every few passes a round swaps the most routed
 // experts the cache lacks into the slots of the least routed ones, copied on a side stream a few
 // at a time after the calls' own work, each candidate's entries moved once its copy has landed.
-// A wide call (half the layer's experts or more: a prompt chunk) brings its misses into a layer
-// bank, laid out like a resident bank (expert e of blob b at a fixed stride) with one copy per run
-// of consecutive experts, starts the bank of the layer that followed it last time, and promotes its
-// most routed experts from the bank into free cache slots by device copies, up to the layer's
-// share; it evicts nothing and counts nothing, so a prompt does not push out the decode working set.
+// A wide call (half the layer's experts or more: a prompt chunk, a decode round of many requests)
+// brings its misses into a layer bank, laid out like a resident bank (expert e of blob b at a fixed
+// stride) with one copy per run of consecutive experts (repeated wide calls to one layer, a prompt
+// span's chunks, fill only what its bank lacks). One without the CPU's operands starts the bank of
+// the other layer whose wide call followed its last wide call (narrow calls between prompts do not
+// change that order); one with them leaves the next layer's misses to the CPU and the bus by the
+// measured split instead of bringing in the whole layer. A wide call promotes its most routed experts
+// from the bank by device copies: into free cache slots up to the layer's share, then, with top_k,
+// into the slots of colder experts under the tier's rule, its routes joining the tier's counts
+// scaled down to the decode's steady sum (ExpertTier::prompt). A prompt so places the cache its
+// reply starts with, and a long one never outweighs the reply's own routes.
 // While only narrow calls run, the banks are lent to the cache (ExpertDeliveryOptions::lend_banks):
 // a narrow call's miss that no cache slot takes enters a free slot of a lent bank, else the slot of
-// its least routed expert the call does not route, and stays there for later calls. A wide call
-// treats the lent slots as misses and takes back the bank it fills.
+// its least routed expert the call does not route, and stays there for later calls. A round
+// candidate that a narrow call routes from a lent slot moves to its cache slot only at a later call,
+// so no miss of the call takes the slot its cached pairs read. A wide call treats the lent slots as
+// misses and takes back the bank it fills.
 class ExpertDelivery {
 public:
     ExpertDelivery(const RankContext& rank, std::vector<std::filesystem::path> files,
@@ -235,6 +263,14 @@ public:
     void await(cudaStream_t stream);
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;
+    // The route bias `bias` toward layer `layer`'s experts in the cache or a lent bank (alias 0 of
+    // tables(layer)). A narrow call reads a lent expert as cached; a wide one copies it again.
+    [[nodiscard]] ExpertRouteBias route_bias(std::size_t layer, float bias) const;
+    // Whether every entry of alias `alias` in tables(layer) is a multiple of `bytes` (a power of
+    // two up to 256). Cache slots, lent slots and layer banks start at 256-byte boundaries, so the
+    // alias's offset and the bank stride of its blob decide.
+    [[nodiscard]] bool alias_aligned(std::size_t layer, std::size_t alias,
+                                     std::uint64_t bytes) const;
     void check() const;
     // Drain before suspend. Invalidate preserves allocations and graph addresses for restore.
     void drain();
@@ -246,7 +282,8 @@ public:
     [[nodiscard]] ExpertDeliveryMemory memory() const noexcept;
     // Once warm-up is done, before the first request: empties the cache, forgets the routes the
     // tier and the totals learned, and fills the slots with the most routed (layer, expert) pairs
-    // of `profile` ([layer][expert], a routing profile of these layers) over every layer.
+    // of `profile` ([layer][expert], a routing profile of these layers) over every layer; with
+    // top_k, the profile also seeds the tier's counts (ExpertTier::seed).
     void prime(const std::vector<std::vector<std::uint64_t>>* profile);
     // Every route the narrow calls took through each layer's experts since prime().
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;

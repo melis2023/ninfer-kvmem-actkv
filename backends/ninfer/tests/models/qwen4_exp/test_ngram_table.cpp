@@ -1,17 +1,24 @@
 // NgramTableReader returns the file's bytes for the rows a batch addresses in every residency (the
 // file, all of it in RAM, a profile's hot rows in RAM and the rest from the file) and every I/O
 // mode (buffered, direct, mapped), from a table in one file or split across two inside a row, and
-// counts the rows RAM served. It refuses a short file, a row past the table, a hot-row budget below
-// its index, and a profile naming a row twice or past the table; a row read that fails raises
-// FileReadError. A hot-row profile reads back as written and is refused for other hash constants.
-// Hints, including the batches of many pages a worker thread issues, leave demand reads unchanged.
+// counts the rows RAM served, whether the files serve a row the batch repeats once (dedupe) or each
+// time, also for a batch of thousands of rows from a table of more than 2^17 rows. It refuses a
+// short file, a row past the table, a hot-row budget below its index, and a profile naming a row
+// twice or past the table; a row read that fails raises FileReadError. A hot-row profile reads
+// back as written and is refused for other hash constants.
+// Hints, including the batches of many pages a worker thread issues, leave demand reads unchanged,
+// also while another thread hints and stages rows as the owner reads, as the draft prefetch's stream
+// callbacks do.
 #include "core/file_read_error.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_profile.h"
 #include "models/qwen4_exp/ngram_table.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -91,6 +98,8 @@ int run() {
     ids.push_back(kRows - 1);
     ids.push_back(2500);        // the row the split cuts
     ids.push_back(ids.front()); // a repeat
+    for (int i = 0; i < 40; ++i) ids.push_back(ids[std::size_t(i % 7)]); // repeats of a few rows
+    ids.push_back(2500);
     std::vector<std::uint8_t> expected;
     for (const auto id : ids) {
         expected.insert(expected.end(), payload.begin() + static_cast<std::ptrdiff_t>(id * kRowBytes),
@@ -110,15 +119,18 @@ int run() {
     for (const auto io : {NgramIo::Buffered, NgramIo::Direct, NgramIo::Mapped})
         for (const auto residency :
              {NgramResidency::Disk, NgramResidency::Ram, NgramResidency::RamHot})
-            for (const NgramTableLayout* table : {&layout, &split_layout}) {
-                NgramReadOptions options{.residency = residency, .io = io, .depth = 5};
+            for (const NgramTableLayout* table : {&layout, &split_layout})
+            for (const bool dedupe : {true, false}) {
+                NgramReadOptions options{
+                    .residency = residency, .io = io, .depth = 5, .dedupe = dedupe};
                 if (residency == NgramResidency::RamHot) {
                     options.budget_bytes = kIndexBytes + kHot * kRowBytes + kRowBytes - 1;
                     options.hot_rows     = profile;
                 }
                 const std::string name = "io " + std::to_string(int(io)) + ", residency " +
                                          std::to_string(int(residency)) + ", " +
-                                         std::to_string(table->segments.size()) + " file(s)";
+                                         std::to_string(table->segments.size()) + " file(s)" +
+                                         (dedupe ? ", dedupe" : "");
                 std::unique_ptr<NgramTableReader> reader;
                 try {
                     reader = std::make_unique<NgramTableReader>(*table, options);
@@ -138,6 +150,8 @@ int run() {
                 for (int pass = 0; pass < 2; ++pass) {
                     std::vector<std::uint8_t> out(ids.size() * kRowBytes);
                     reader->prefetch(ids);
+                    // The deferred hints run beside the reads of the same rows.
+                    reader->prefetch_deferred(ids);
                     if (pass == 0) {
                         reader->read_rows(ids, out);
                     } else {
@@ -164,6 +178,8 @@ int run() {
                                            name + ": a row past the table");
                 refused<std::out_of_range>([&] { reader->prefetch(std::span(&past, 1)); },
                                            name + ": prefetch past the table");
+                refused<std::out_of_range>([&] { reader->prefetch_deferred(std::span(&past, 1)); },
+                                           name + ": deferred prefetch past the table");
             }
     if (direct_skipped) { std::cout << "SKIP direct I/O: the file system has none\n"; }
 
@@ -178,6 +194,7 @@ int run() {
             const std::vector<std::uint64_t> repeated{0, 2500, kRows - 1, 7, 2500};
             std::vector<std::uint8_t> small(repeated.size() * kRowBytes);
             reader.prefetch(repeated);
+            reader.prefetch_deferred(repeated);
             require(reader.counters().rows == 0 && reader.resident_rows() == 0,
                     "prefetch neither counts a read nor admits a row");
             for (int pass = 0; pass < 2; ++pass) {
@@ -235,6 +252,38 @@ int run() {
         require(all == expected, "bounded staged hints changed demand output");
         // Destruction drains a still-running speculative read before closing files or buffers.
         reader.prefetch(hinted);
+    }
+
+    for (const auto io : {NgramIo::Buffered, NgramIo::Direct, NgramIo::Mapped}) {
+        if (io == NgramIo::Direct && direct_skipped) { continue; }
+        // The draft prefetch hints from a stream callback while the owner reads: a thread
+        // prefetches random rows as fast as it can while the owner's batches, with a demand cache
+        // that both sides consult, still return the file's bytes.
+        NgramTableReader reader(split_layout, {.io = io, .budget_bytes = 16384, .depth = 8});
+        std::atomic<bool> stop{false};
+        std::exception_ptr hint_failure;
+        std::thread hinter([&] {
+            try {
+                std::mt19937 local(4242u);
+                std::vector<std::uint64_t> rows(12);
+                while (!stop.load(std::memory_order_relaxed)) {
+                    for (auto& row : rows) { row = local() % kRows; }
+                    reader.prefetch(rows);
+                }
+            } catch (...) { hint_failure = std::current_exception(); }
+        });
+        std::vector<std::uint8_t> out(expected.size());
+        std::exception_ptr read_failure;
+        try {
+            for (int round = 0; round < 400; ++round) {
+                reader.read_rows(ids, out);
+                require(out == expected, "rows read while another thread hints differ from the file");
+            }
+        } catch (...) { read_failure = std::current_exception(); }
+        stop.store(true, std::memory_order_relaxed);
+        hinter.join();
+        if (read_failure) { std::rethrow_exception(read_failure); }
+        if (hint_failure) { std::rethrow_exception(hint_failure); }
     }
 
     {
@@ -326,6 +375,48 @@ int run() {
                                    "no reads in flight");
     std::filesystem::remove(path);
     std::filesystem::remove(second);
+
+    // A batch of thousands of rows that repeats some of them, from a table of more than 2^17
+    // rows: dedupe orders such a batch in more than one radix pass. The rows match the file's in
+    // every I/O mode, with and without dedupe.
+    {
+        constexpr std::uint32_t kWideRowBytes = 4;
+        constexpr std::uint64_t kWideRows     = (std::uint64_t{1} << 17) + 5;
+        const auto wide_path = directory / ("ninfer_ngram_table_wide_" +
+                                            std::to_string(std::random_device{}()) + ".bin");
+        std::vector<std::uint8_t> wide(kWideRows * kWideRowBytes);
+        for (auto& byte : wide) byte = static_cast<std::uint8_t>(random());
+        {
+            std::ofstream file(wide_path, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(wide.data()),
+                       static_cast<std::streamsize>(wide.size()));
+        }
+        const NgramTableLayout wide_layout{
+            {{wide_path, 0, kWideRows * kWideRowBytes}}, kWideRowBytes, kWideRows};
+        std::vector<std::uint64_t> batch;
+        for (int i = 0; i < 3000; ++i) batch.push_back(random() % kWideRows);
+        for (int i = 0; i < 1500; ++i) batch.push_back(batch[random() % batch.size()]);
+        batch.push_back(kWideRows - 1);
+        batch.push_back(0);
+        std::shuffle(batch.begin(), batch.end(), random);
+        std::vector<std::uint8_t> want;
+        for (const auto id : batch) {
+            want.insert(want.end(), wide.begin() + static_cast<std::ptrdiff_t>(id * kWideRowBytes),
+                        wide.begin() + static_cast<std::ptrdiff_t>((id + 1) * kWideRowBytes));
+        }
+        for (const auto io : {NgramIo::Buffered, NgramIo::Direct, NgramIo::Mapped}) {
+            if (io == NgramIo::Direct && direct_skipped) { continue; }
+            for (const bool dedupe : {true, false}) {
+                NgramTableReader reader(wide_layout, {.io = io, .depth = 5, .dedupe = dedupe});
+                std::vector<std::uint8_t> got(batch.size() * kWideRowBytes);
+                reader.read_rows(batch, got);
+                const std::string what = "io " + std::to_string(int(io)) + ", a wide batch" +
+                                         (dedupe ? ", dedupe" : "");
+                require(got == want, what + ": rows differ from the file");
+            }
+        }
+        std::filesystem::remove(wide_path);
+    }
 
     // A profile reads back as written and belongs to the hash it was counted for.
     const NgramHashConstants constants =

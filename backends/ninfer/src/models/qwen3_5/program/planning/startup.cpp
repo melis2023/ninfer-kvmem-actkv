@@ -1,5 +1,5 @@
 #include "models/qwen3_5/execution/attention.h"
-#include "kvmem/page_softmax_cuda.hpp"
+#include "models/qwen3_5/execution/dspine_head.h"
 #include "models/qwen3_5/execution/rotation.h"
 #include "models/qwen3_5/execution/ffn.h"
 #include "models/qwen3_5/execution/gdn.h"
@@ -8,18 +8,22 @@
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/planning/startup.h"
+#include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/workspace.h"
+#include "kvmem/page_softmax_cuda.hpp"
 #include "core/device.h"
 #include "core/host_kv_arena.h"
+#include "core/tensor_parallel.h"
 #include "ops/common/device_tier.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/logprob_topk.h"
+#include "ninfer/ops/loop.h"
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/linear_topk.h"
 #include "ninfer/ops/gdn_gating_proj.h"
@@ -49,6 +53,13 @@ using execution::dimension;
 namespace workspace = execution::workspace;
 
 constexpr std::size_t kMiB        = 1024ULL * 1024ULL;
+// The device memory reserved for one MTP or DFlash graph topology class per 64 text layers on the
+// measured capabilities (SequencePlanningInputs::measured_graph_price). Every class is instantiated
+// and uploaded at startup (graphs.cpp), so cuda_graph_measured_bytes over the classes a
+// configuration captures is their whole cost (2026-11-27, one to four requests, MTP 3, adaptive MTP
+// 4 and DFlash2 5): Qwen3.8-27B (64 layers) at most 14.5 MiB a class on sm_86 and 7 MiB on sm_120,
+// Qwen3.6-35B-A3B (40 layers, host experts) 2.5 MiB on sm_120.
+constexpr std::size_t kMeasuredDraftGraphClassBytes = 24ULL * kMiB;
 constexpr std::size_t kArenaAlign = 256ULL;
 
 enum class GdnWorkspacePath : std::uint8_t {
@@ -137,11 +148,12 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         throw std::logic_error("Qwen3.5 context cache options are not normalized");
     }
     const std::int32_t state_image_slots = checked_i32(
-        static_cast<std::uint64_t>(plan.max_concurrency) + *plan.context_cache.device_state_slots,
+        static_cast<std::uint64_t>(plan.max_concurrency) + *plan.context_cache.device_state_slots +
+            stop_hold_slots(plan.context_cache, plan.max_concurrency),
         "Qwen3.5 StateImage slot count exceeds int32");
     const auto effective_prefill_chunk =
         static_cast<std::int32_t>(std::min(plan.prefill_chunk, plan.capacity));
-    const std::uint32_t logical_pages  = page_count(plan.kvmem_window_tokens ? plan.kvmem_window_tokens : plan.capacity);
+    const std::uint32_t logical_pages  = page_count(plan.capacity);
     const std::uint32_t physical_pages = plan.main_page_groups;
     const std::uint64_t mtp_extra_pages =
         plan.features.mtp()
@@ -162,23 +174,39 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     LayoutBuilder& builder = builders.front();
 
     std::vector<std::size_t> attention_layer_rank;
+    std::vector<std::int32_t> kv_head_shares;
+    std::uint32_t kv_position_ranks = 0;
     std::vector<qwen3_5::StateImageShard> state_shards;
     if (ranks == 1) {
         state_shards.push_back({.rank = 0, .first_layer = 0, .layers = config.linear_attention_layers});
     } else if (parameters.text.tensor_parallel()) {
-        // Attention and its KV stay on rank 0; every rank holds its heads' share of every GDN
-        // layer's state.
-        for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
-            if (config.layer_types[layer] == MixerKind::FullAttention) {
-                attention_layer_rank.push_back(0);
+        // Every rank holds its KV heads' share of every attention layer's cache, or its pages'
+        // share under position-split attention, and its GDN heads' share of every GDN layer's
+        // state.
+        if (parameters.text.tensor_shares.front().attention_positions) {
+            if (plan.kv_storage == KvCacheStorage::Bf16Packed) {
+                throw std::invalid_argument(
+                    "--kv-dtype bf16p does not take --tensor-attention positions");
+            }
+            kv_position_ranks = static_cast<std::uint32_t>(ranks);
+        } else {
+            for (const auto& share : parameters.text.tensor_shares) {
+                if (share.kv_head_end > share.kv_head_begin) {
+                    kv_head_shares.push_back(
+                        static_cast<std::int32_t>(share.kv_head_end - share.kv_head_begin));
+                }
             }
         }
         for (std::size_t rank = 0; rank < ranks; ++rank) {
-            state_shards.push_back({.rank        = rank,
-                                    .first_layer = 0,
-                                    .layers      = config.linear_attention_layers,
-                                    .part        = static_cast<std::uint32_t>(rank),
-                                    .parts       = static_cast<std::uint32_t>(ranks)});
+            const TextConfig share =
+                qwen3_5::tensor_parallel_share(config, parameters.text.tensor_shares.at(rank));
+            state_shards.push_back(
+                {.rank          = rank,
+                 .first_layer   = 0,
+                 .layers        = config.linear_attention_layers,
+                 .part          = static_cast<std::uint32_t>(rank),
+                 .value_heads   = dimension(share.gdn->linear_num_value_heads),
+                 .conv_channels = dimension(share.gdn->conv_channels())});
         }
     } else {
         std::uint32_t gdn_index = 0;
@@ -197,22 +225,33 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         }
     }
 
+    // A divided MTP attention keeps each rank's KV heads of its cache on that rank, as a text
+    // layer's.
+    std::vector<std::int32_t> mtp_kv_head_shares;
+    if (plan.features.mtp() && parameters.mtp && !parameters.mtp->rank_attention.empty()) {
+        mtp_kv_head_shares = kv_head_shares;
+    }
     PersistentLayout out;
     out.decoder = qwen3_5::plan_decoder_state(
-        builder_pointers,
-        qwen3_5::DecoderStateSpec{
-            .full_attention_layers     = config.full_attention_layers,
-            .mtp_layers                = 1,
-            .capacity                  = plan.kvmem_window_tokens ? plan.kvmem_window_tokens : plan.capacity,
-            .kv_heads                  = dimension(config.attention->num_key_value_heads),
-            .attention_head_dim        = dimension(config.attention->head_dim),
-            .kv_storage                = plan.kv_storage,
-            .enable_mtp                = plan.features.mtp(),
-            .kv_table_rows             = static_cast<std::int32_t>(plan.max_concurrency),
-            .text_physical_page_groups = physical_pages,
-            .mtp_physical_page_groups  = mtp_physical_pages,
-            .text_layer_rank           = std::move(attention_layer_rank),
-        });
+        builder_pointers, qwen3_5::DecoderStateSpec{
+                              .full_attention_layers = config.full_attention_layers,
+                              .mtp_layers            = 1,
+                              .capacity              = plan.kvmem_window_tokens
+                                                           ? plan.kvmem_window_tokens
+                                                           : plan.capacity,
+                              .kv_heads = dimension(config.attention->num_key_value_heads),
+                              .attention_head_dim = dimension(config.attention->head_dim),
+                              .kv_storage         = plan.kv_storage,
+                              .enable_mtp         = plan.features.mtp(),
+                              .kv_table_rows      = static_cast<std::int32_t>(plan.max_concurrency),
+                              .text_physical_page_groups = physical_pages,
+                              .mtp_physical_page_groups  = mtp_physical_pages,
+                              .text_layer_rank           = std::move(attention_layer_rank),
+                              .text_kv_head_shares       = std::move(kv_head_shares),
+                              .text_kv_position_ranks    = kv_position_ranks,
+                              .mtp_kv_head_shares        = std::move(mtp_kv_head_shares),
+                              .invariant_attention       = plan.invariant_attention,
+                          });
     // The Program binds this pool's own planned geometry, so the Host page cost the RAM budget
     // trades against is priced from the plan rather than recovered from a constructed pool.
     out.host_kv_text_page_stride =
@@ -236,45 +275,15 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         const auto* draft =
             parameters.model.config().draft ? &*parameters.model.config().draft : nullptr;
         if (plan.features.masked_draft()) {
-            const std::uint32_t trained_window = draft->sliding_window.value_or(0U);
-            // The drafter can never see more history than KVMem's device window,
-            // but a full trained-window KV ring was allocated for every lane. At
-            // 8 lanes that is ~1 GiB of BF16 K/V no request can reach. The DSpine
-            // attention kernel bounds its scan by min(window, ring capacity)
-            // (dspine_bridge.cu), so a smaller physical ring is exact, not an
-            // approximation. Round UP to one of the capacities the cyclic-cache
-            // append kernel registers (kv_cache_append.cpp: 2048/4096/8192).
-            // With a normal window (>= trained_window) this is a no-op.
-            std::uint32_t ring_capacity =
-                draft->dspine ? dspine::ring_capacity(*draft->dspine, plan.capacity)
-                              : trained_window;
-            if (!draft->dspine && plan.kvmem_window_tokens &&
-                plan.kvmem_window_tokens < ring_capacity) {
-                const std::uint32_t window = plan.kvmem_window_tokens;
-                ring_capacity = window <= 2048U ? 2048U : (window <= 4096U ? 4096U : 8192U);
-            }
+            // DSpine's ring is the narrowest attention window that sees the whole context.
             state_image_spec.dflash_local = qwen3_5::DFlashLocalStateSpec{
                 .layers   = draft->local_layer_count(),
-                .capacity = ring_capacity,
+                .capacity = draft->dspine ? dspine::ring_capacity(*draft->dspine, plan.capacity)
+                                          : draft->sliding_window.value_or(0),
                 .kv_heads = dimension(draft->attention.num_key_value_heads),
                 .head_dim = dimension(draft->attention.head_dim),
-                // Quantized draft rings need the matching per-head layout; the default stays
-                // BF16 and --draft-kv-dtype int8 selects the synchronized path.
-                .storage  = plan.kvmem.draft_kv_storage,
             };
         }
-    }
-    if (plan.kvmem.dspine_f16_tokens != 0) {
-        // DSpine only: a separate FP16 ring for the most recent target KV tokens. It is part of
-        // the state image so the same allocator and slot discipline owns it; DFlash2/MTP never
-        // populate this field and never read it. The ring keeps the target's own attention
-        // geometry — for Qwen3.8-27B that is [256, 4] (head_dim 256), already the D256 form.
-        state_image_spec.target_hot = qwen3_5::TargetHotSpec{
-            .layers   = config.full_attention_layers,
-            .capacity = plan.kvmem.dspine_f16_tokens,
-            .kv_heads = dimension(config.attention->num_key_value_heads),
-            .head_dim = dimension(config.attention->head_dim),
-        };
     }
     out.state_images =
         qwen3_5::plan_state_image_device_pool(builder_pointers, state_shards, state_image_spec);
@@ -282,19 +291,30 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         // A stage records only the GDN layers it holds, in its own device's memory; a
         // tensor-parallel rank only its heads.
         for (std::size_t shard = 0; shard < state_shards.size(); ++shard) {
-            const auto parts              = static_cast<std::int32_t>(state_shards[shard].parts);
+            // A tensor-parallel shard's own heads and channels, else the whole layer's.
+            const StateImageShard& part = state_shards[shard];
+            const std::int32_t value_heads =
+                part.value_heads != 0
+                    ? part.value_heads
+                    : (config.gdn ? dimension(config.gdn->linear_num_value_heads) : 0);
+            const std::int32_t ratio =
+                config.gdn ? dimension(config.gdn->linear_num_value_heads /
+                                       config.gdn->linear_num_key_heads)
+                           : 1;
             GdnReplayRecordLayout records = plan_gdn_replay_records(
-                *builder_pointers[state_shards[shard].rank],
+                *builder_pointers[part.rank],
                 GdnReplayRecordSpec{
-                    .layers          = static_cast<std::int32_t>(state_shards[shard].layers),
-                    .record_capacity = static_cast<std::int32_t>(plan.max_concurrency),
+                    .layers          = static_cast<std::int32_t>(part.layers),
+                    // Only a speculative round, of at most kMaximumSpeculativeRows rows, keeps them.
+                    .record_capacity = static_cast<std::int32_t>(
+                        std::min(plan.max_concurrency, kMaximumSpeculativeRows)),
                     .width           = static_cast<std::int32_t>(widest_verify_window(plan) + 1U),
                     .conv_channels =
-                        (config.gdn ? dimension(config.gdn->conv_channels()) / parts : 0),
-                    .qk_heads =
-                        (config.gdn ? dimension(config.gdn->linear_num_key_heads) / parts : 0),
-                    .value_heads =
-                        (config.gdn ? dimension(config.gdn->linear_num_value_heads) / parts : 0),
+                        part.conv_channels != 0
+                            ? part.conv_channels
+                            : (config.gdn ? dimension(config.gdn->conv_channels()) : 0),
+                    .qk_heads    = value_heads / ratio,
+                    .value_heads = value_heads,
                     .key_dim     = (config.gdn ? dimension(config.gdn->linear_key_head_dim) : 0),
                     .value_dim   = (config.gdn ? dimension(config.gdn->linear_value_head_dim) : 0),
                 });
@@ -369,13 +389,19 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     }
 
     out.round = qwen3_5::begin_round_state_layout(
-        builder, qwen3_5::RoundStateSpec{.hidden         = dimension(config.hidden_size),
-                                         .output_rows    = dimension(config.vocab_size),
-                                         .batch_capacity = plan.max_concurrency,
-                                         .draft_window   = plan.draft_window,
-                                         .verify_window  = widest_verify_window(plan),
-                                         .backend        = plan.speculative_backend,
-                                         .causal_scoring = plan.causal_scoring});
+        builder, qwen3_5::RoundStateSpec{
+                     .hidden         = dimension(config.hidden_size),
+                     .output_rows    = dimension(config.vocab_size),
+                     .batch_capacity = plan.max_concurrency,
+                     .draft_window   = plan.draft_window,
+                     .verify_window  = widest_verify_window(plan),
+                     .backend        = plan.speculative_backend,
+                     .causal_scoring = plan.causal_scoring,
+                     .logits_dtype = execution::target_logits_dtype(parameters.text.output_head),
+                     .loop_lanes   = (parameters.text.loop && parameters.text.loop->contrasts()) ? plan.max_concurrency : 0U,
+                     .loop_columns = (parameters.text.loop && parameters.text.loop->contrasts())
+                                         ? static_cast<std::uint32_t>(stage_boundary_columns(plan))
+                                         : 0U});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
@@ -393,51 +419,69 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             stats.first_layer = first_layer;
             first_layer += stats.layers;
             if (!stats.layers) { continue; }
-            auto& local = builders[rank];
-            const auto layers = dimension(stats.layers);
-            stats.key_sums = add_tensor(local, DType::FP32,
+            auto& local        = builders[rank];
+            const auto layers  = dimension(stats.layers);
+            stats.key_sums     = add_tensor(
+                local, DType::FP32,
                 {dimension(config.attention->key_width()), buckets, layers}, "memory key sums");
-            stats.candidate_keys = add_tensor(local, DType::FP32,
+            stats.candidate_keys = add_tensor(
+                local, DType::FP32,
                 {dimension(config.attention->key_width()),
                  dimension((widest_verify_window(plan) + 1) * plan.max_concurrency), layers},
-                 "memory candidate keys");
-            stats.candidate_origin = add_tensor(local, DType::I32, {1}, "memory candidate origin");
-            const auto query_columns = plan.kvmem.query_meanq_cosine ? 1U :
-                std::min<std::uint32_t>(effective_prefill_chunk, plan.kvmem.query_max_tokens);
-            stats.query_values = add_tensor(local, plan.kvmem.query_meanq_cosine ? DType::FP32 : DType::BF16,
-                {dimension(config.attention->query_width()), dimension(query_columns), layers},
-                plan.kvmem.query_meanq_cosine ? "memory query sums" : "memory query rows");
-            const auto capture_columns=std::max<std::size_t>(effective_prefill_chunk,
-                (widest_verify_window(plan)+1U)*plan.max_concurrency);
-            stats.attention_queries=add_tensor(local,DType::BF16,
-                {dimension(config.attention->query_width()),dimension(capture_columns),3},"memory attention Q capture");
-            const auto sample_pages=dimension((plan.kvmem_window_tokens+63)/64);
-            stats.attention_rows=add_tensor(local,DType::I32,{64},"memory attention sample rows");
-            stats.attention_positions=add_tensor(local,DType::I32,{64},"memory attention causal ends");
-            stats.attention_scratch=add_tensor(local,DType::FP32,
-                {sample_pages,dimension(config.attention->num_attention_heads),64},"memory attention page LSE");
-            stats.attention_norms=add_tensor(local,DType::FP32,
-                {2,dimension(config.attention->num_attention_heads),64},"memory attention row norms");
-            stats.attention_output=add_tensor(local,DType::FP32,{sample_pages,64},"memory attention page mass");
+                "memory candidate keys");
+            stats.candidate_origin =
+                add_tensor(local, DType::I32, {1}, "memory candidate origin");
+            const auto query_columns =
+                plan.kvmem.query_meanq_cosine
+                    ? 1U
+                    : std::min<std::uint32_t>(effective_prefill_chunk,
+                                              plan.kvmem.query_max_tokens);
+            stats.query_sums =
+                add_tensor(local, DType::FP32,
+                           {dimension(config.attention->query_width()),
+                            dimension(query_columns), layers},
+                           plan.kvmem.query_meanq_cosine ? "memory query sums"
+                                                         : "memory query rows");
+            const auto sample_pages = dimension((plan.kvmem_window_tokens + 63) / 64);
+            const auto capture_columns = std::max<std::size_t>(
+                effective_prefill_chunk,
+                (widest_verify_window(plan) + 1U) * plan.max_concurrency);
+            stats.attention_queries = add_tensor(
+                local, DType::BF16,
+                {dimension(config.attention->query_width()), dimension(capture_columns), 3},
+                "memory attention Q capture");
+            stats.attention_rows =
+                add_tensor(local, DType::I32, {64}, "memory attention sample rows");
+            stats.attention_positions =
+                add_tensor(local, DType::I32, {64}, "memory attention causal ends");
+            stats.attention_scratch = add_tensor(
+                local, DType::FP32,
+                {sample_pages, dimension(config.attention->num_attention_heads), 64},
+                "memory attention page LSE");
+            stats.attention_norms = add_tensor(
+                local, DType::FP32,
+                {2, dimension(config.attention->num_attention_heads), 64},
+                "memory attention norms");
+            stats.attention_output = add_tensor(
+                local, DType::FP32, {sample_pages, 64}, "memory attention page mass");
             stats.ranges = add_tensor(local, DType::I32, {4}, "memory statistics ranges");
         }
         // Prefill sets the origin on rank 0; the stage control block carries it onward.
         out.memory_statistics.front().prefill_origin =
             add_tensor(builder, DType::I32, {1}, "memory logical prefill origin");
-        out.memory_statistics.front().attention_tokens=add_tensor(builder,DType::I32,
-            {dimension(std::max<std::size_t>(effective_prefill_chunk,(widest_verify_window(plan)+1U)*plan.max_concurrency))},
-            "memory consumed token capture");
         if (!plan.kvmem.query_meanq_cosine) {
-            const auto query_bytes=kvmem::PageSoftmaxCuda::workspace_bytes((plan.capacity+63U)/64U,
-                config.attention->num_attention_heads,config.attention->num_key_value_heads,config.attention->head_dim);
-            out.memory_query_workspace=add_tensor(builder,DType::U8,{dimension(query_bytes)},"memory page-softmax workspace");
+            const auto query_bytes = kvmem::PageSoftmaxCuda::workspace_bytes(
+                (plan.capacity + 63U) / 64U, config.attention->num_attention_heads,
+                config.attention->num_key_value_heads, config.attention->head_dim);
+            out.memory_query_workspace = add_tensor(
+                builder, DType::U8, {dimension(query_bytes)}, "memory page-softmax workspace");
         }
     }
     if (plan.causal_scoring) {
-        out.score_hidden =
-            add_tensor(builder, DType::BF16,
-                       {dimension(config.hidden_size), static_cast<std::int32_t>(kCausalScoreTile)},
-                       "causal score hidden staging");
+        const auto tile = static_cast<std::int32_t>(
+            causal_score_tile(execution::target_logits_dtype(parameters.text.output_head)));
+        out.score_hidden = add_tensor(builder, DType::BF16, {dimension(config.hidden_size), tile},
+                                      "causal score hidden staging");
     }
     qwen3_5::complete_round_state_layout(builder, out.round);
     if (!plan.causal_scoring) {
@@ -445,7 +489,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                                              {dimension(parameters.model.resources().public_token_count),
                                               static_cast<std::int32_t>(plan.max_concurrency)},
                                              "sampling token counts");
-        { // Every generation lane can receive an explicitly constrained tool request.
+        if (plan.structured_output) {
             out.grammar_masks =
                 add_tensor(builder, DType::I32,
                            {static_cast<std::int32_t>(
@@ -459,6 +503,47 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         out.sampling_config = add_tensor(
             builder, DType::I32, {config_words, static_cast<std::int32_t>(plan.max_concurrency)},
             "sampling config");
+        if (plan.features.mtp() && plan.gumbel_sampling) {
+            out.draft_sampling_config = add_tensor(
+                builder, DType::I32,
+                {config_words, static_cast<std::int32_t>(plan.max_concurrency)},
+                "MTP proposal sampling config");
+        }
+    }
+    if (plan.steering_adapters != 0 || plan.steering_vectors) {
+        // Every rank edits its replica or stage residual itself, so each holds its own copy.
+        const auto hidden  = dimension(config.hidden_size);
+        const auto columns = checked_i32(stage_boundary_columns(plan),
+                                         "steering pass columns exceed int32");
+        const auto adapters = static_cast<std::int32_t>(plan.steering_adapters);
+        for (std::size_t rank = 0; rank < ranks; ++rank) {
+            LayoutBuilder& rank_builder = *builder_pointers[rank];
+            SteeringRankLayout& layout  = out.steering.emplace_back();
+            if (adapters != 0) {
+                layout.directions   = add_tensor(rank_builder, DType::FP32, {hidden, adapters},
+                                                 "LoRA adapter directions");
+                layout.site_factors = add_tensor(
+                    rank_builder, DType::FP32,
+                    {adapters, static_cast<std::int32_t>(steering_sites(config.num_hidden_layers))},
+                    "LoRA adapter site factors");
+                layout.lane_scales =
+                    add_tensor(rank_builder, DType::FP32,
+                               {adapters, static_cast<std::int32_t>(plan.max_concurrency)},
+                               "LoRA adapter lane scales");
+                layout.measures = add_tensor(rank_builder, DType::FP32, {adapters, columns},
+                                             "LoRA adapter residual measures");
+                if (rank == 0) {
+                    layout.column_rows = add_tensor(rank_builder, DType::I32, {columns},
+                                                    "LoRA adapter column rows");
+                }
+            }
+            if (plan.steering_vectors) {
+                layout.vectors = add_tensor(
+                    rank_builder, DType::FP32,
+                    {hidden, static_cast<std::int32_t>(config.num_hidden_layers)},
+                    "control vectors");
+            }
+        }
     }
     out.bytes = builder.finish(kArenaAlign, "persistent layout");
     for (std::size_t rank = 1; rank < ranks; ++rank) {
@@ -486,10 +571,13 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
 }
 
 WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
-    auto plan = source_plan;
+    SequencePlanImpl plan = source_plan;
+    // KVMem keeps B+R device tokens: the execution workspace and graph profiles size on the
+    // window, not the logical max_context.
     if (plan.kvmem_window_tokens) { plan.capacity = plan.kvmem_window_tokens; }
-    const auto& parameters = *plan.parameters;
-    const auto& config     = parameters.model.config().text;
+    const auto& parameters   = *plan.parameters;
+    const auto& config       = parameters.model.config().text;
+    const DType logits_dtype = execution::target_logits_dtype(parameters.text.output_head);
 
     const std::uint32_t chunk_u32 = std::min(plan.prefill_chunk, plan.capacity);
     if (chunk_u32 == 0 ||
@@ -500,6 +588,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
     }
     const auto chunk  = static_cast<std::int32_t>(chunk_u32);
     const auto drafts = static_cast<std::int32_t>(plan.draft_window);
+    // The masked drafter's widest proposal (a copy round of several rows runs it at its width).
+    const auto proposal_drafts = static_cast<std::int32_t>(
+        masked_proposal_window(plan.draft_window, plan.ngram_draft_window, plan.max_concurrency));
     // A copy round verifies up to the widest window; the neural drafter still proposes drafts.
     const auto verify_drafts = static_cast<std::int32_t>(widest_verify_window(plan));
     const auto verify        = verify_drafts + 1;
@@ -510,19 +601,27 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
     }
     const std::int32_t narrowest_drafts =
         *std::min_element(round_widths.begin(), round_widths.end()) - 1;
-    const ops::CausalAttentionExecutionEnvelope text_envelope{1, plan.capacity};
+    // Invariant attention reductions plan every call's splits at the context's segment; a plan
+    // with them reserves for the tuned splits as well, which the MTP layer keeps.
+    const std::uint32_t segment_keys =
+        plan.invariant_attention ? ops::causal_attention_invariant_segment_keys(plan.capacity) : 0U;
+    const ops::CausalAttentionExecutionEnvelope text_envelope{
+        .min_visible_keys = 1, .max_visible_keys = plan.capacity,
+        .invariant_segment_keys = segment_keys};
     // Prefill chunks of 17 to 64 rows may take the chunked small-T route over a long context, and
     // wider ones run the selected prompt kernel, whose fast NVFP4 form may split keys into
     // workspace (see execution/text.cpp).
     const ops::CausalAttentionExecutionEnvelope prefill_envelope{
-        .min_visible_keys   = 1,
-        .max_visible_keys   = plan.capacity,
-        .fast_prompt_kernel = plan.fast_prefill_kernel,
-        .small_prefill      = true};
-    const ops::CausalAttentionExecutionEnvelope verify_envelope{.min_visible_keys = 1,
-                                                                .max_visible_keys = plan.capacity,
-                                                                .wide_verification =
-                                                                    plan.ngram_draft_window > 15};
+        .min_visible_keys       = 1,
+        .max_visible_keys       = plan.capacity,
+        .fast_prompt_kernel     = plan.fast_prefill_kernel,
+        .small_prefill          = true,
+        .invariant_segment_keys = segment_keys};
+    const ops::CausalAttentionExecutionEnvelope verify_envelope{
+        .min_visible_keys       = 1,
+        .max_visible_keys       = plan.capacity,
+        .wide_verification      = plan.ngram_draft_window > 15,
+        .invariant_segment_keys = segment_keys};
 
     const auto matrix  = [](WorkspaceLayoutBuilder& layout, DType dtype, std::int32_t rows,
                            std::int32_t tokens) { (void)layout.alloc(dtype, {rows, tokens}); };
@@ -534,7 +633,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
     const auto finish = [](const WorkspaceLayoutBuilder& layout) { return layout.peak_bytes(1); };
 
     const auto text_common_root = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens) {
-        (void)workspace::text_prefill_roots(layout, config, tokens, plan.features.vision ? 3 : (plan.kvmem_window_tokens ? 1 : 0),
+        (void)workspace::text_prefill_roots(layout, config, tokens,
+                                            plan.features.vision
+                                                ? 3
+                                                : (plan.kvmem_window_tokens ? 1 : 0),
                                             plan.features.vision ? tokens : 0,
                                             plan.features.host_staged_vision());
     };
@@ -544,6 +646,22 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                             p.hadamard_signs, p.weight.k, last,
                             ops::linear_workspace_capacity_bytes(
                                 p.weight.qtype, p.weight.n, p.weight.k, p.policy, first, last)));
+    };
+    // A divided head (tensor parallelism): every rank but 0 holds the hidden it receives and its
+    // rows, rank 0 one buffer of the widest rank's rows, each with its share's scratch. Every rank's
+    // scratch has rank 0's size, so one layout holds both.
+    const auto divided_head_scratch = [&](WorkspaceLayoutBuilder& layout,
+                                          const execution::HeadShares& head, DType dtype,
+                                          int first, int last) {
+        if (!head.divided()) { return; }
+        std::int64_t widest = 0;
+        for (std::size_t rank = 0; rank < head.shares.size(); ++rank) {
+            widest = std::max(widest, head.rows[rank + 1] - head.rows[rank]);
+        }
+        auto scope = layout.scope();
+        matrix(layout, DType::BF16, dimension(config.hidden_size), last);
+        matrix(layout, dtype, static_cast<std::int32_t>(widest), last);
+        for (const auto& share : head.shares) { linear_scratch(layout, share, first, last); }
     };
     const auto add_scratch = [&](WorkspaceLayoutBuilder& layout,
                                  const execution::LinearParameters& p, int first, int last,
@@ -564,9 +682,76 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                                  std::int32_t max_width,
                                  ops::CausalAttentionExecutionEnvelope envelope) {
         const bool wide_verification = wide_residual_verification(phase, min_width, max_width);
-        for (const auto& block : parameters.text.layers) {
-            {
+        // A tensor-parallel rank's share of a layer has attention only where the rank holds KV
+        // heads, and its mixer and FFN output projections write FP32 partials instead of adding to
+        // the residual.
+        const bool partial = parameters.text.tensor_parallel();
+        const bool positions =
+            partial && parameters.text.tensor_shares.front().attention_positions;
+        const auto residual_scratch = [&](const execution::LinearParameters& p) {
+            if (partial) {
+                linear_scratch(layout, p, first, last);
+            } else {
+                add_scratch(layout, p, first, last, wide_verification);
+            }
+        };
+        // A loop visit's low-rank update: u (FP32, at most 128 rank rows), held from before the
+        // projection it runs beside until the update lands.
+        const auto loop_update_u = [&] { (void)layout.alloc(DType::FP32, {128, last}); };
+        const auto plan_block = [&](const execution::BlockParameters& block, bool attention_runs,
+                                    const TextConfig& share,
+                                    const execution::LoopVisitParameters* visit) {
+            const bool updates = visit != nullptr && visit->updates;
+            if (visit != nullptr && visit->entry) {
+                scratch(layout, ops::loop_entry_workspace_bytes(visit->entry->down.ne[1], first,
+                                                                last));
+            }
+            if (visit != nullptr && visit->mixer) {
+                scratch(layout, ops::loop_mix_workspace_bytes(visit->mixer->down.ne[1], first, last));
+            }
+            if (attention_runs || std::holds_alternative<execution::GdnParameters>(block.mixer)) {
                 auto stage = layout.scope();
+                if (updates) {
+                    // The primal normed hidden, the controls or the primal gated attention, the
+                    // projected plane, the primal normed output and the inputs' u.
+                    const auto hidden = dimension(config.hidden_size);
+                    (void)workspace::matrix(layout, DType::BF16, hidden, last);
+                    (void)layout.alloc(DType::FP32, {128, last});
+                    if (std::holds_alternative<execution::AttentionParameters>(block.mixer)) {
+                        (void)workspace::matrix(layout, DType::BF16,
+                                                dimension(config.attention->query_width()), last);
+                        loop_update_u();
+                    } else {
+                        const auto& gdn = std::get<execution::GdnParameters>(block.mixer);
+                        const auto heads = dimension(config.gdn->linear_num_value_heads);
+                        (void)workspace::matrix(layout, DType::BF16, heads, last);
+                        (void)workspace::matrix(layout, DType::BF16, heads, last);
+                        {
+                            auto control = layout.scope();
+                            (void)workspace::matrix(layout, DType::BF16, 2 * heads, last);
+                            if (const auto* pair =
+                                    std::get_if<ops::PairedProjectionWeights>(&gdn.control)) {
+                                scratch(layout, std::max(ops::linear_workspace_capacity_bytes(
+                                                             pair->first.qtype, pair->first.n,
+                                                             pair->first.k, pair->policy, first,
+                                                             last),
+                                                         ops::linear_workspace_capacity_bytes(
+                                                             pair->second.qtype, pair->second.n,
+                                                             pair->second.k, pair->policy, first,
+                                                             last)));
+                            } else {
+                                linear_scratch(layout,
+                                               std::get<execution::LinearParameters>(gdn.control),
+                                               first, last);
+                            }
+                        }
+                        (void)workspace::gdn_prefill_conv(layout, config, last);
+                        scratch(layout, execution::gdn_projection_workspace_bytes(gdn, first, last));
+                        (void)workspace::matrix(layout, DType::BF16,
+                                                dimension(config.gdn->value_width()), last);
+                        loop_update_u();
+                    }
+                }
                 if (const auto* attention =
                         std::get_if<execution::AttentionParameters>(&block.mixer)) {
                     (void)workspace::text_attention_projection(layout, config, last);
@@ -577,11 +762,18 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                     (void)workspace::text_attention_results(layout, config, last);
                     scratch(layout,
                             ops::causal_softmax_attention_workspace_capacity_bytes(
-                                {dimension(config.attention->head_dim),
-                                 dimension(config.attention->num_attention_heads),
-                                 dimension(config.attention->num_key_value_heads)},
+                                {dimension(share.attention->head_dim),
+                                 dimension(share.attention->num_attention_heads),
+                                 dimension(share.attention->num_key_value_heads)},
                                 plan.kv_storage, envelope, batch_size, min_width, max_width));
-                    add_scratch(layout, attention->output, first, last, wide_verification);
+                    residual_scratch(attention->output);
+                    if (positions) {
+                        // The merge of a position-split rank's query heads, a pass of its own.
+                        auto merge = layout.scope();
+                        (void)workspace::matrix(layout, DType::BF16,
+                                                dimension(config.attention->query_width()), last);
+                        residual_scratch(attention->output);
+                    }
                 } else {
                     const auto& gdn = std::get<execution::GdnParameters>(block.mixer);
                     (void)workspace::gdn_control(layout, config, last);
@@ -608,40 +800,139 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                                             first, last));
                     }
                     (void)workspace::gdn_normalized_output(layout, config, last);
-                    add_scratch(layout, gdn.output, first, last, wide_verification);
+                    residual_scratch(gdn.output);
                 }
             }
             auto stage = layout.scope();
             (void)workspace::post_mixer_hidden(layout, config, last);
             const bool verify = phase == TextPhase::Verify;
-            scratch(layout, std::max(execution::ffn_workspace_bytes(block.ffn, first, last, false,
-                                                                    verify, wide_verification),
-                                     execution::ffn_workspace_bytes(block.ffn, first, last, false,
-                                                                    verify, false)));
+            if (const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn);
+                updates && dense != nullptr) {
+                // TextContext::loop_mlp: gate and up, the up update's u, the products' scratch,
+                // the activation and the down update's u.
+                const auto& gu           = dense->gate_up.weight;
+                const std::int32_t inter = dense->up ? gu.n : gu.n / 2;
+                (void)layout.alloc(DType::BF16, {2 * inter, last});
+                loop_update_u();
+                {
+                    auto call = layout.scope();
+                    linear_scratch(layout, dense->gate_up, first, last);
+                    if (dense->up) { linear_scratch(layout, *dense->up, first, last); }
+                }
+                (void)layout.alloc(DType::BF16, {inter, last});
+                loop_update_u();
+                residual_scratch(dense->down);
+                return;
+            }
+            scratch(layout,
+                    std::max(execution::ffn_workspace_bytes(block.ffn, first, last, false, verify,
+                                                            wide_verification, partial),
+                             execution::ffn_workspace_bytes(block.ffn, first, last, false, verify,
+                                                            false, partial)));
+        };
+        std::vector<TextConfig> shares;
+        for (const auto& share : parameters.text.tensor_shares) {
+            shares.push_back(qwen3_5::tensor_parallel_share(config, share));
+        }
+        if (positions) {
+            // Each rank keeps its query heads' gates from its attention to its merge for the whole
+            // pass (at most every head).
+            (void)workspace::matrix(layout, DType::BF16,
+                                    dimension(config.attention->query_width()), last);
+        }
+        const auto holds_attention = [&](std::size_t rank) {
+            return shares.empty() || shares[rank].attention->num_key_value_heads != 0;
+        };
+        // A loop adapter's pass states, held while the layers run (TextContext::run_stage_layers).
+        const execution::LoopParameters* const loop =
+            parameters.text.loop && parameters.text.loop->passes > 1 ? &*parameters.text.loop
+                                                                     : nullptr;
+        if (loop != nullptr) {
+            const auto hidden = dimension(config.hidden_size);
+            (void)workspace::matrix(layout, DType::BF16, hidden, last);
+            (void)workspace::matrix(layout, DType::BF16, hidden, last);
+            if (loop->cd_reference_first && loop->passes >= 3) {
+                (void)workspace::matrix(layout, DType::BF16, hidden, last);
+            }
+            // A narrow call's mixer products of a pass and their statistics
+            // (TextContext::loop_mixes_together).
+            const std::int32_t mix_rank = loop->pass_mixer_rank();
+            if (mix_rank != 0 && first <= execution::kLoopMixTogetherColumns) {
+                const std::int32_t columns = std::min(last, execution::kLoopMixTogetherColumns);
+                (void)layout.alloc(DType::FP32, {mix_rank, columns});
+                (void)layout.alloc(DType::FP32, {columns});
+            }
+        }
+        for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
+            plan_block(parameters.text.layers[layer], holds_attention(0),
+                       shares.empty() ? config : shares[0],
+                       loop != nullptr ? &loop->visits[layer] : nullptr);
+            // Every rank's scratch has rank 0's size, so it holds the largest share's needs.
+            for (std::size_t rank = 1; rank <= parameters.text.rank_layers.size(); ++rank) {
+                plan_block(parameters.text.rank_layers[rank - 1][layer], holds_attention(rank),
+                           shares[rank],
+                           loop != nullptr ? &loop->visit(rank, layer) : nullptr);
+            }
         }
         // A prompt chunk projects only its last column through the head; a verify round projects
-        // every column.
+        // every column, through the divided head under tensor parallelism.
         if (!plan.causal_scoring) {
             const std::int32_t head_last = phase == TextPhase::Prefill ? 1 : last;
             linear_scratch(layout, parameters.text.output_head, std::min(first, head_last),
                            head_last);
+            if (phase != TextPhase::Prefill) {
+                divided_head_scratch(layout, parameters.text.output_head_shares, logits_dtype,
+                                     first, last);
+            }
         }
     };
     const auto mtp_post_mixer = [&](WorkspaceLayoutBuilder& layout, int first, int last) {
         linear_scratch(layout, parameters.mtp->output, first, last);
-        scratch(layout, execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, true));
+        if (parameters.mtp->rank_ffn.empty()) {
+            scratch(layout, execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, true));
+            return;
+        }
+        // A divided FFN: each rank's sum, then its share's partial projection. Every rank's
+        // scratch has rank 0's size, so this holds the largest share's needs.
+        auto scope        = layout.scope();
+        std::size_t share = execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, false,
+                                                           false, false, true);
+        for (const auto& rank_ffn : parameters.mtp->rank_ffn) {
+            share = std::max(share, execution::ffn_workspace_bytes(rank_ffn, first, last, false,
+                                                                   false, false, true));
+        }
+        matrix(layout, DType::BF16, dimension(config.hidden_size), last);
+        scratch(layout, share);
     };
+    // A proposal's logits and the head's scratch; with --gumbel-sampling also the sampler's, after
+    // a subset head's logits are spread over the vocabulary beside the sampled rows' draws
+    // (TextContext::proposal_argmax).
     const auto proposal_scratch = [&](WorkspaceLayoutBuilder& layout, std::int32_t columns) {
+        const auto vocabulary = dimension(parameters.model.resources().public_token_count);
         if (plan.proposal_head == ProposalHead::Optimized) {
-            const auto& head = parameters.proposal->head;
-            matrix(layout, execution::fp32_proposal_logits(head) ? DType::FP32 : DType::BF16,
-                   dimension(parameters.proposal->rows), columns);
+            const auto& head  = parameters.proposal->head;
+            const DType dtype = execution::fp32_proposal_logits(head) ? DType::FP32 : DType::BF16;
+            matrix(layout, dtype, dimension(parameters.proposal->rows), columns);
             linear_scratch(layout, head, columns, columns);
-        } else {
-            if (execution::fp32_proposal_logits(parameters.mtp->output_head)) {
-                matrix(layout, DType::FP32, dimension(config.vocab_size), columns);
+            divided_head_scratch(layout, parameters.proposal->head_shares, dtype, columns, columns);
+            if (plan.gumbel_sampling) {
+                if (parameters.proposal->token_ids) {
+                    matrix(layout, DType::FP32, vocabulary, columns);
+                    (void)layout.alloc(DType::I32, {columns});
+                }
+                scratch(layout,
+                        ops::sampling_workspace_capacity_bytes(vocabulary, columns, columns));
             }
+        } else {
+            const bool fp32 = execution::fp32_proposal_logits(parameters.mtp->output_head);
+            if (fp32) { matrix(layout, DType::FP32, dimension(config.vocab_size), columns); }
             linear_scratch(layout, parameters.mtp->output_head, columns, columns);
+            divided_head_scratch(layout, parameters.mtp->output_head_shares,
+                                 fp32 ? DType::FP32 : DType::BF16, columns, columns);
+            if (plan.gumbel_sampling) {
+                scratch(layout,
+                        ops::sampling_workspace_capacity_bytes(vocabulary, columns, columns));
+            }
         }
     };
     const auto mtp_stem = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens,
@@ -649,15 +940,91 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
         (void)workspace::mtp_stem(layout, config, tokens, !preembedded);
         linear_scratch(layout, parameters.mtp->input_projection, 1, tokens);
     };
+    // A divided MTP attention (TextContext::mtp_divided_layer): the packed control tensors (cache
+    // and rope positions of up to three axes, table rows and valid columns), every other rank's
+    // copy of the stem output and of them and each rank's sums; then each rank's normalized input
+    // with its share's attention (`attend`) and output partial, and its FFN rows or rank 0's whole
+    // FFN. Every rank's scratch has rank 0's size, so one layout holds the largest share's needs.
+    const bool mtp_divided = plan.features.mtp() && !parameters.mtp->rank_attention.empty();
+    std::vector<TextConfig> mtp_shares;
+    if (mtp_divided) {
+        for (const auto& share : parameters.text.tensor_shares) {
+            mtp_shares.push_back(qwen3_5::tensor_parallel_share(config, share));
+        }
+    }
+    const auto mtp_divided_layer = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens,
+                                       std::int32_t columns, const auto& attend) {
+        auto scope = layout.scope();
+        const std::int32_t control =
+            4 * tokens + 2 * static_cast<std::int32_t>(plan.max_concurrency) + 8;
+        matrix(layout, DType::I32, control, 1);
+        matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
+        matrix(layout, DType::I32, control, 1);
+        if (columns != 0) { matrix(layout, DType::BF16, dimension(config.hidden_size), columns); }
+        {
+            auto step = layout.scope();
+            matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
+            for (std::size_t rank = 0; rank < parameters.mtp->rank_attention.size(); ++rank) {
+                auto share = layout.scope();
+                const execution::AttentionParameters& p = parameters.mtp->rank_attention[rank];
+                attend(layout, mtp_shares.at(rank), p);
+                if (columns != 0) { linear_scratch(layout, p.output, columns, columns); }
+            }
+        }
+        if (columns == 0) { return; }
+        auto step = layout.scope();
+        matrix(layout, DType::BF16, dimension(config.hidden_size), columns);
+        if (parameters.mtp->rank_ffn.empty()) {
+            scratch(layout,
+                    execution::ffn_workspace_bytes(parameters.mtp->ffn, columns, columns, true));
+            return;
+        }
+        std::size_t share = execution::ffn_workspace_bytes(parameters.mtp->ffn, columns, columns,
+                                                           false, false, false, true);
+        for (const auto& rank_ffn : parameters.mtp->rank_ffn) {
+            share = std::max(share, execution::ffn_workspace_bytes(rank_ffn, columns, columns,
+                                                                   false, false, false, true));
+        }
+        scratch(layout, share);
+    };
+    // A divided decode attention: a rank's projections, normalized q and k, windowed table and
+    // attention, as mtp_full_core's below for its heads.
+    const auto mtp_divided_decode = [&](WorkspaceLayoutBuilder& layout, std::int32_t width,
+                                        std::int32_t batch,
+                                        ops::CausalAttentionExecutionEnvelope envelope) {
+        const std::int32_t tokens = width * batch;
+        mtp_divided_layer(layout, tokens, tokens,
+                          [&](WorkspaceLayoutBuilder& share_layout, const TextConfig& share,
+                              const execution::AttentionParameters& p) {
+            (void)workspace::mtp_attention_projection(share_layout, share, tokens);
+            scratch(share_layout,
+                    execution::attention_projection_workspace_bytes(p, tokens, tokens));
+            (void)workspace::mtp_attention_results(share_layout, share, tokens);
+            if (plan.mtp_attention_window.keys != 0) {
+                (void)workspace::paged_kv_window(
+                    share_layout, static_cast<std::int32_t>(page_count(plan.capacity)), width,
+                    batch);
+            }
+            scratch(share_layout, ops::causal_softmax_attention_workspace_capacity_bytes(
+                                      {dimension(share.attention->head_dim),
+                                       dimension(share.attention->num_attention_heads),
+                                       dimension(share.attention->num_key_value_heads)},
+                                      plan.kv_storage, envelope, batch, width, width));
+        });
+    };
     const auto mtp_full_core = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens,
                                    ops::CausalAttentionExecutionEnvelope envelope) {
         auto core = layout.scope();
         mtp_stem(layout, tokens, false);
+        if (mtp_divided) {
+            mtp_divided_decode(layout, tokens, 1, envelope);
+            return;
+        }
         (void)workspace::mtp_attention_projection(layout, config, tokens);
         scratch(layout, execution::mtp_projection_workspace_bytes(parameters.mtp->projection,
                                                                   tokens, tokens));
         (void)workspace::mtp_attention_results(layout, config, tokens);
-        if (plan.mtp_attention_window != 0) {
+        if (plan.mtp_attention_window.keys != 0) {
             (void)workspace::paged_kv_window(
                 layout, static_cast<std::int32_t>(page_count(plan.capacity)), tokens, 1);
         }
@@ -683,6 +1050,38 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
     const auto mtp_prefill_chunk = [&](WorkspaceLayoutBuilder& layout, std::int32_t first,
                                        std::int32_t last, bool preembedded) {
         auto call = layout.scope();
+        if (mtp_divided) {
+            // Rank 0's whole K/V of the chunk with its normalized keys and the pack of a rank's
+            // heads (every other rank receives no more); then the last column's rope positions and
+            // its layer on every rank, the final norm's output being the caller's.
+            mtp_stem(layout, last, preembedded);
+            {
+                auto kv = layout.scope();
+                matrix(layout, DType::BF16, dimension(config.attention->key_width()), last);
+                matrix(layout, DType::BF16, dimension(config.attention->key_width()), last);
+                scratch(layout, execution::mtp_kv_rows_workspace_bytes(
+                                    parameters.mtp->whole_key, parameters.mtp->whole_value, first,
+                                    last));
+                matrix(layout, DType::BF16, dimension(config.attention->key_width()), last);
+                matrix(layout, DType::BF16, 2 * dimension(config.attention->key_width()), last);
+            }
+            matrix(layout, DType::I32, 3, 1);
+            mtp_divided_layer(layout, 1, 1,
+                              [&](WorkspaceLayoutBuilder& share_layout, const TextConfig& share,
+                                  const execution::AttentionParameters& p) {
+                (void)workspace::mtp_attention_projection(share_layout, share, 1);
+                scratch(share_layout, execution::attention_projection_workspace_bytes(p, 1, 1));
+                matrix(share_layout, DType::BF16, dimension(share.attention->query_width()), 1);
+                matrix(share_layout, DType::BF16, dimension(share.attention->query_width()), 1);
+                scratch(share_layout, ops::causal_softmax_attention_workspace_capacity_bytes(
+                                          {dimension(share.attention->head_dim),
+                                           dimension(share.attention->num_attention_heads),
+                                           dimension(share.attention->num_key_value_heads)},
+                                          plan.kv_storage, text_envelope, 1, 1, 1));
+            });
+            proposal_scratch(layout, 1);
+            return;
+        }
         matrix(layout, DType::BF16, dimension(config.hidden_size), 1);
         matrix(layout, DType::BF16, dimension(config.hidden_size), 1);
         {
@@ -734,7 +1133,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
         const auto lanes      = static_cast<std::int32_t>(plan.max_concurrency);
         auto tail             = text_prefill.scope();
         (void)text_prefill.alloc(DType::BF16, {dimension(config.hidden_size), rows});
-        (void)text_prefill.alloc(DType::BF16, {dimension(config.vocab_size), rows});
+        (void)text_prefill.alloc(logits_dtype, {dimension(config.vocab_size), rows});
         (void)text_prefill.alloc_bytes(sizeof(ops::SamplingConfig) *
                                        execution::kMaximumPrefillSegments);
         (void)text_prefill.alloc(DType::I32, {ops::kLogprobTopK, 1, rows});
@@ -743,7 +1142,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
         (void)text_prefill.alloc(DType::I32, {ops::kReadoutLogprobsMaximum, rows});
         (void)text_prefill.alloc(DType::FP32, {ops::kReadoutLogprobsMaximum, rows});
         (void)text_prefill.alloc(DType::I32, {rows});
-        (void)text_prefill.alloc(DType::BF16, {dimension(config.vocab_size), lanes});
+        (void)text_prefill.alloc(logits_dtype, {dimension(config.vocab_size), lanes});
         (void)text_prefill.alloc_bytes(sizeof(ops::SamplingConfig) *
                                        static_cast<std::size_t>(lanes));
         (void)text_prefill.alloc(DType::I32, {lanes});
@@ -755,11 +1154,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
 
     if (plan.causal_scoring) {
         WorkspaceLayoutBuilder causal_score;
-        matrix(causal_score, DType::BF16, dimension(config.vocab_size),
-               static_cast<std::int32_t>(kCausalScoreTile));
-        matrix(causal_score, DType::I32, 1, static_cast<std::int32_t>(kCausalScoreTile));
-        matrix(causal_score, DType::FP32, 1, static_cast<std::int32_t>(kCausalScoreTile));
-        linear_scratch(causal_score, parameters.text.output_head, 1, kCausalScoreTile);
+        const auto tile = static_cast<std::int32_t>(causal_score_tile(logits_dtype));
+        matrix(causal_score, logits_dtype, dimension(config.vocab_size), tile);
+        matrix(causal_score, DType::I32, 1, tile);
+        matrix(causal_score, DType::FP32, 1, tile);
+        linear_scratch(causal_score, parameters.text.output_head, 1, tile);
         out.causal_score = finish(causal_score);
     }
 
@@ -811,10 +1210,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
         out.mtp_round = std::max({accept, finish(mtp_batch), finish(mtp_ar), finish(mtp_proposal)});
         out.ordinary_round = std::max(out.ordinary_round, finish(mtp_align));
 
+        // Speculative rounds take at most kMaximumSpeculativeRows rows; the wider ordinary rounds
+        // add the MTP layer's alignment, one column per row.
+        const auto speculative_rows =
+            static_cast<std::int32_t>(std::min(plan.max_concurrency, kMaximumSpeculativeRows));
         for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
              ++batch) {
             std::size_t target_bytes = 0;
             for (const std::int32_t width : round_widths) {
+                if (batch > speculative_rows) { break; }
                 const std::int32_t aggregate = batch * width;
                 WorkspaceLayoutBuilder target;
                 matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
@@ -827,11 +1231,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                 const std::int32_t tokens = batch * width;
                 auto core                 = layout.scope();
                 mtp_stem(layout, tokens, false);
+                if (mtp_divided) {
+                    mtp_divided_decode(layout, width, batch, verify_envelope);
+                    return;
+                }
                 (void)workspace::mtp_attention_projection(layout, config, tokens);
                 scratch(layout, execution::mtp_projection_workspace_bytes(
                                     parameters.mtp->projection, tokens, tokens));
                 (void)workspace::mtp_attention_results(layout, config, tokens);
-                if (plan.mtp_attention_window != 0) {
+                if (plan.mtp_attention_window.keys != 0) {
                     (void)workspace::paged_kv_window(
                         layout, static_cast<std::int32_t>(page_count(plan.capacity)), width, batch);
                 }
@@ -844,6 +1252,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                 mtp_post_mixer(layout, tokens, tokens);
             };
 
+            if (batch > speculative_rows) {
+                WorkspaceLayoutBuilder ordinary_alignment;
+                mtp_decode_core(ordinary_alignment, 1);
+                out.ordinary_round = std::max(out.ordinary_round, finish(ordinary_alignment));
+                continue;
+            }
             WorkspaceLayoutBuilder alignment;
             mtp_decode_core(alignment, verify);
             WorkspaceLayoutBuilder ar;
@@ -871,11 +1285,29 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
             if (draft->dspine && parameters.dspine == nullptr) {
                 throw std::logic_error("--spec dspine plans without its drafter");
             }
-            const DType dspine_logits = execution::target_logits_dtype(parameters.text.output_head);
-            const auto dspine_head_bytes = [&](std::int32_t columns) {
+            const auto head_bytes = [&](std::int32_t columns) {
                 WorkspaceLayoutBuilder head;
                 linear_scratch(head, parameters.text.output_head, 1, columns);
-                return finish(head);
+                std::size_t bytes = finish(head);
+                // A proposal ranks its candidates in one pass where the Op takes the head.
+                if (const auto* ranked =
+                        execution::dspine_ranked_head(parameters, plan.proposal_head)) {
+                    const Weight& w = ranked->weight;
+                    bytes           = std::max(
+                        bytes, execution::rotated_workspace_bytes(
+                                   ranked->hadamard_signs, static_cast<std::int32_t>(w.k), columns,
+                                   ops::linear_topk_workspace_capacity_bytes(w.qtype, w.n, w.k, 1,
+                                                                             columns)));
+                } else if (plan.proposal_head == ProposalHead::Optimized) {
+                    // A proposal head of another form: its dense logits, ranked.
+                    const auto& proposal = parameters.proposal->head;
+                    WorkspaceLayoutBuilder dense;
+                    matrix(dense, DType::BF16, proposal.weight.n, columns);
+                    linear_scratch(dense, proposal, 1, columns);
+                    scratch(dense, ops::candidate_topk_workspace_capacity_bytes(columns));
+                    bytes = std::max(bytes, finish(dense));
+                }
+                return bytes;
             };
             const auto dflash_context_capacity = [&](std::int32_t width, std::int32_t batch,
                                                      bool compact_input) {
@@ -898,8 +1330,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                     (void)workspace::dflash_context(layout, config, *draft, local_width * batch);
                     linear_scratch(layout, parameters.draft->feature_projection,
                                    local_width * batch, local_width * batch);
-                    scratch(layout, ops::context_kv_materialize_workspace_capacity_bytes(
-                                        batch, local_width, local_width));
+                    if (draft->fused_dflash2(config.hidden_size)) {
+                        scratch(layout, ops::context_kv_materialize_workspace_capacity_bytes(
+                                            batch, local_width, local_width));
+                    } else {
+                        // The composed route appends layer by layer, as DFlash does.
+                        auto layer = layout.scope();
+                        (void)workspace::dflash_context_layer(layout, config, *draft,
+                                                              local_width * batch);
+                    }
                     return finish(layout);
                 }
                 (void)workspace::dflash_context(layout, config, *draft, tokens);
@@ -916,22 +1355,61 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                 const std::int32_t proposal_drafts = width - 1;
                 if (draft->dspine.has_value()) {
                     scratch(layout, dspine::Drafter::proposal_workspace_bytes(
-                                        *parameters.dspine, dspine_logits, dspine_ring,
+                                        *parameters.dspine, logits_dtype, dspine_ring,
                                         plan.capacity, width, batch,
-                                        dspine_head_bytes(proposal_drafts * batch)));
+                                        head_bytes(proposal_drafts * batch)));
                     return finish(layout);
                 }
                 matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
                 if (draft->dflash2.has_value()) {
-                    const auto prepare = [&] {
+                    const bool fused = draft->fused_dflash2(config.hidden_size);
+                    // The composed route (execution/draft.cpp) keeps a branch's coefficients beside
+                    // its prepared input and projects through Linear on both sides.
+                    const auto prepare = [&](bool attention_branch) {
                         (void)workspace::dflash2_branch(layout, config, *draft, width, batch);
-                        scratch(layout,
+                        if (fused) {
+                            scratch(
+                                layout,
                                 ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
                                     width, width, batch, batch));
+                            return;
+                        }
+                        matrix(layout, DType::FP32,
+                               dimension(2ULL * draft->dflash2->conv_kernel_size *
+                                         config.hidden_size / draft->dflash2->conv_group_size),
+                               tokens);
+                        auto inner = layout.scope();
+                        matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
+                        for (const auto& block : parameters.draft->layers) {
+                            linear_scratch(layout,
+                                           (attention_branch ? block.attention_conv
+                                                             : block.mlp_conv)
+                                               ->kernel_projection,
+                                           tokens, tokens);
+                        }
+                    };
+                    const auto finish_branch = [&](bool attention_branch) {
+                        if (fused) {
+                            for (const auto& block : parameters.draft->layers) {
+                                const auto& w = attention_branch ? block.output.weight
+                                                                 : block.mlp.down.weight;
+                                scratch(
+                                    layout,
+                                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+                                        w.qtype, w.k, width, width, batch, batch));
+                            }
+                            return;
+                        }
+                        auto inner = layout.scope();
+                        matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
+                        for (const auto& block : parameters.draft->layers) {
+                            linear_scratch(layout, attention_branch ? block.output : block.mlp.down,
+                                           tokens, tokens);
+                        }
                     };
                     {
                         auto attention = layout.scope();
-                        prepare();
+                        prepare(true);
                         matrix(layout, DType::BF16, dimension(draft->attention.query_width()),
                                tokens);
                         matrix(layout, DType::BF16, dimension(draft->attention.key_width()),
@@ -946,16 +1424,11 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                                              dimension(draft->attention.num_key_value_heads)},
                                             dimension(draft->sliding_window.value_or(0)),
                                             {0, plan.capacity}, width, width, batch));
-                        for (const auto& block : parameters.draft->layers) {
-                            const auto& w = block.output.weight;
-                            scratch(layout,
-                                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                                        w.qtype, w.k, width, width, batch, batch));
-                        }
+                        finish_branch(true);
                     }
                     {
                         auto mlp = layout.scope();
-                        prepare();
+                        prepare(false);
                         matrix(layout, DType::BF16, dimension(draft->intermediate_size), tokens);
                         for (const auto& block : parameters.draft->layers) {
                             const auto& p = block.mlp.gate_up;
@@ -965,12 +1438,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                                                     p.weight.qtype, p.weight.n, p.weight.k,
                                                     p.policy, tokens, tokens)));
                         }
-                        for (const auto& block : parameters.draft->layers) {
-                            const auto& w = block.mlp.down.weight;
-                            scratch(layout,
-                                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                                        w.qtype, w.k, width, width, batch, batch));
-                        }
+                        finish_branch(false);
                     }
                     const auto mask_columns = proposal_drafts * batch;
                     matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);
@@ -979,12 +1447,23 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                     const auto& head = plan.proposal_head == ProposalHead::Optimized
                                            ? parameters.proposal->head
                                            : parameters.draft->output_head;
-                    if (execution::rotated(head.hadamard_signs)) {
-                        matrix(layout, DType::BF16, dimension(config.hidden_size), mask_columns);
+                    if (fused) {
+                        if (execution::rotated(head.hadamard_signs)) {
+                            matrix(layout, DType::BF16, dimension(config.hidden_size),
+                                   mask_columns);
+                        }
+                        scratch(layout, ops::linear_topk_workspace_capacity_bytes(
+                                            head.weight.qtype, head.weight.n, head.weight.k,
+                                            mask_columns, mask_columns));
+                    } else {
+                        // The packed mask columns before the final norm, then the dense logits
+                        // with the head's scratch or the top-k's.
+                        scratch(layout, std::size_t(config.hidden_size) * mask_columns * 2);
+                        auto dense = layout.scope();
+                        matrix(layout, DType::BF16, head.weight.n, mask_columns);
+                        linear_scratch(layout, head, mask_columns, mask_columns);
+                        scratch(layout, ops::candidate_topk_workspace_capacity_bytes(mask_columns));
                     }
-                    scratch(layout, ops::linear_topk_workspace_capacity_bytes(
-                                        head.weight.qtype, head.weight.n, head.weight.k,
-                                        mask_columns, mask_columns));
                     matrix(layout, DType::BF16, dimension(draft->dflash2->selector_rank),
                            mask_columns);
                     linear_scratch(layout, parameters.draft->selector->hidden_projection,
@@ -1009,14 +1488,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                                           dimension(draft->attention.num_key_value_heads)},
                                          {0, plan.capacity}, width, width, batch)));
                     for (const auto& block : parameters.draft->layers) {
-                        if (draft->dspine) {
-                            // DSpine's 4096-column attention output runs as a plain
-                            // linear plus residual add, not the fused linear_add.
-                            matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
-                            linear_scratch(layout, block.output, tokens, tokens);
-                        } else {
-                            add_scratch(layout, block.output, tokens, tokens);
-                        }
+                        add_scratch(layout, block.output, tokens, tokens);
                     }
                 }
                 {
@@ -1033,24 +1505,6 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                     for (const auto& block : parameters.draft->layers) {
                         add_scratch(layout, block.mlp.down, tokens, tokens);
                     }
-                    if (draft->dspine && parameters.draft->dspine_bridge) {
-                        const auto& bridge = *parameters.draft->dspine_bridge;
-                        const auto hidden = dimension(config.hidden_size);
-                        const auto code   = static_cast<std::int32_t>(draft->dspine->code_size);
-                        const auto rank   = static_cast<std::int32_t>(draft->dspine->rank);
-                        matrix(layout, DType::BF16, hidden, tokens);
-                        matrix(layout, DType::BF16, hidden, tokens);
-                        matrix(layout, DType::FP32, 1, tokens);
-                        matrix(layout, DType::BF16, code, tokens);
-                        matrix(layout, DType::BF16, code, tokens);
-                        matrix(layout, DType::BF16, rank, tokens);
-                        matrix(layout, DType::BF16, rank, tokens);
-                        matrix(layout, DType::BF16, rank, tokens);
-                        matrix(layout, DType::BF16, rank, tokens);
-                        matrix(layout, DType::BF16, hidden, tokens);
-                        matrix(layout, DType::BF16, hidden, tokens);
-                        matrix(layout, DType::BF16, hidden, tokens);
-                    }
                 }
                 matrix(layout, DType::BF16, dimension(config.hidden_size), proposal_drafts * batch);
                 matrix(layout, DType::BF16, dimension(config.hidden_size), proposal_drafts * batch);
@@ -1065,16 +1519,6 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                                        ? parameters.proposal->head
                                        : parameters.draft->output_head;
                 linear_scratch(layout, head, proposal_drafts * batch, proposal_drafts * batch);
-                if (draft->dspine && parameters.draft->dspine_bridge) {
-                    const auto hidden = dimension(config.hidden_size);
-                    const auto rank   = static_cast<std::int32_t>(draft->dspine->rank);
-                    const auto refinement_columns = 16 * proposal_drafts * batch;
-                    matrix(layout, DType::I32, 16, proposal_drafts * batch);
-                    matrix(layout, DType::BF16, hidden, refinement_columns);
-                    matrix(layout, DType::BF16, rank, refinement_columns);
-                    matrix(layout, DType::FP32, hidden, refinement_columns);
-                    matrix(layout, DType::FP32, 2 * rank, refinement_columns);
-                }
                 return finish(layout);
             };
 
@@ -1085,9 +1529,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                 out.dflash_context = std::max(
                     out.dflash_context,
                     dspine::Drafter::prepare_workspace_bytes(
-                        *parameters.dspine, dspine_logits, concurrency, drafts + 1,
-                        dspine_head_bytes(dspine::Drafter::prepare_columns(
-                            *parameters.dspine, concurrency, drafts + 1))));
+                        *parameters.dspine, logits_dtype, concurrency, proposal_drafts + 1,
+                        head_bytes(dspine::Drafter::prepare_columns(
+                            *parameters.dspine, concurrency, proposal_drafts + 1))));
             }
             for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
                  ++batch) {
@@ -1109,9 +1553,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                         : ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(
                               dimension(parameters.model.resources().public_token_count),
                               narrowest_drafts, verify_drafts, batch, batch);
-                // A copy round above batch one also runs the drafter at its own window, and a
+                // A copy round above batch one also runs the drafter, at the copy window, and a
                 // round after a copy round appends up to the widest window of target features.
-                const std::size_t proposal = dflash_proposal_capacity(drafts + 1, batch);
+                const std::size_t proposal =
+                    dflash_proposal_capacity((batch > 1 ? proposal_drafts : drafts) + 1, batch);
                 const std::size_t gather   = ops::logprob_topk_workspace_capacity_bytes(
                     dimension(parameters.model.resources().public_token_count), batch * verify);
                 out.dflash_round =
@@ -1137,9 +1582,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                         "stage boundary workspace");
         // With a masked drafter a later stage also keeps a copy of each tapped layer's output until
         // it has crossed, and rank 0 receives them one at a time into one residual's room; the
-        // stage with the most taps sets the size.
+        // stage with the most taps sets the size. Tensor-parallel ranks tap rank 0's replica.
         const auto& draft = parameters.model.config().draft;
-        if (plan.features.masked_draft() && draft) {
+        if (plan.features.masked_draft() && draft && !parameters.text.tensor_parallel()) {
             std::size_t widest = 0;
             for (std::size_t stage = 1; stage < parameters.text.rank_count; ++stage) {
                 widest = std::max(
@@ -1207,13 +1652,33 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         throw std::invalid_argument("prefill_chunk must be a nonzero multiple of 128");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("max_concurrency must be in [1,8]");
+        throw std::invalid_argument("max_concurrency must be in [1," +
+                                    std::to_string(kMaximumConcurrency) + "]");
+    }
+    // Speculative rounds keep at most kMaximumSpeculativeRows rows: past eight requests a round of
+    // drafts costs more than the tokens it saves (docs/performance.md, "Several requests at once").
+    // MTP runs the wider rounds as ordinary rounds that keep its KV aligned; a masked drafter's
+    // context and slots serve at most that many requests.
+    if (is_masked_draft_backend(options.speculative.backend) &&
+        options.max_concurrency > kMaximumSpeculativeRows) {
+        throw std::invalid_argument("a block drafter (DFlash2, DSpine) runs at most " +
+                                    std::to_string(kMaximumSpeculativeRows) +
+                                    " requests at once; max_concurrency is " +
+                                    std::to_string(options.max_concurrency));
+    }
+    // A context lookup proposes within the drafter's window here; copies past it are n-gram
+    // proposals with a width of their own.
+    if (options.speculative.lookup_draft_tokens != 0) {
+        throw std::invalid_argument("Qwen3.5-family models look up the context within the "
+                                    "drafter's window (--draft-tokens) and copy past it with "
+                                    "--ngram-draft-tokens; --lookup-draft-tokens is for the other "
+                                    "families");
     }
     // Decode and verify rounds run the target's projections with the prefill's Linear policies, one
     // call over every lane's verify columns. The cuBLAS prefill route has to stay out of them -- it
     // would put a weight-sized scratch into every round workspace and change decode numerics -- so
     // the widest round sits at or below the floor no device profile moves its width gate past.
-    static_assert(kMaximumConcurrency * kMtpDecodeMaximumWidth <=
+    static_assert(std::max(kMaximumConcurrency, kMaximumSpeculativeRows * kMtpDecodeMaximumWidth) <=
                       static_cast<std::uint32_t>(ops::kCublasPrefillFloorTokens),
                   "the widest decode/verify round must stay below the cuBLAS prefill width gate");
     if (parameters.text.rank_count != device.size()) {
@@ -1224,14 +1689,19 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
                                     " but " + std::to_string(device.size()) +
                                     " devices are attached");
     }
-    const std::uint32_t logical_pages = page_count(options.kvmem.device_tokens()
-        ? options.kvmem.device_tokens() : options.max_context);
+    const std::uint32_t logical_pages =
+        page_count(options.kvmem.selected_tokens != 0
+                       ? static_cast<std::uint32_t>(options.kvmem.device_tokens())
+                       : options.max_context);
     const std::uint32_t minimum_pages = std::max(logical_pages, options.max_concurrency);
     const std::uint64_t maximum_pages64 =
         maximum_main_page_groups(options.max_concurrency, logical_pages, options.context_cache);
     switch (options.kv_capacity.mode) {
     case KvCapacityMode::Explicit: {
-        if (!options.kvmem.device_tokens() && options.kv_capacity.explicit_tokens < options.max_context) {
+        // KVMem's device capacity is its B+R window; --max-context bounds the logical context
+        // whose history the Host tier keeps.
+        if (options.kvmem.selected_tokens == 0 &&
+            options.kv_capacity.explicit_tokens < options.max_context) {
             throw std::invalid_argument("kv_capacity must be at least max_context");
         }
         const std::uint32_t requested_pages = page_count(options.kv_capacity.explicit_tokens);
@@ -1246,18 +1716,15 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
     default:
         throw std::invalid_argument("unknown kv_capacity policy");
     }
-    if (options.speculative.mtp_attention_window != 0 &&
+    if (options.speculative.mtp_attention_window.value_or(0) != 0 &&
         options.speculative.backend != SpeculativeBackend::Mtp) {
         throw std::invalid_argument("an MTP attention window requires the MTP backend");
     }
-    if (options.kvmem.dspine_f16_tokens != 0) {
-        if (options.speculative.backend != SpeculativeBackend::DSpine) {
-            throw std::invalid_argument("--kv-dspine-f16 requires --spec dspine");
-        }
-        if (options.kvmem.dspine_f16_tokens % 64 != 0 ||
-            options.kvmem.dspine_f16_tokens > 8192) {
-            throw std::invalid_argument("--kv-dspine-f16 must be a multiple of 64 up to 8192");
-        }
+    if (options.speculative.mtp_policy == MtpDraftPolicy::Adaptive &&
+        options.speculative.backend != SpeculativeBackend::Mtp &&
+        !is_masked_draft_backend(options.speculative.backend)) {
+        throw std::invalid_argument(
+            "--adaptive-mtp requires --spec mtp, dflash, dflash2 or dspine");
     }
     switch (options.speculative.backend) {
     case SpeculativeBackend::None:
@@ -1273,8 +1740,8 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             options.speculative.draft_tokens > kMaximumMtpDraftTokens) {
             throw std::invalid_argument("MTP draft window must be in [1,15]");
         }
-        if (options.speculative.mtp_attention_window != 0 &&
-            options.speculative.mtp_attention_window < options.speculative.draft_tokens + 1) {
+        if (options.speculative.mtp_attention_window.value_or(0) != 0 &&
+            *options.speculative.mtp_attention_window < options.speculative.draft_tokens + 1) {
             throw std::invalid_argument(
                 "MTP attention window must hold at least draft_tokens + 1 keys");
         }
@@ -1289,9 +1756,6 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         if (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 15) {
             throw std::invalid_argument("masked draft window must be in [1,15]");
         }
-        if (parameters.text.tensor_parallel()) {
-            throw std::invalid_argument("--tensor-parallel does not run a masked drafter");
-        }
         break;
     case SpeculativeBackend::DSpine: {
         const auto& draft = parameters.model.config().draft;
@@ -1304,11 +1768,20 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
             throw std::invalid_argument(
                 "the DSpine draft window must be in [1, min(15, block_size - 1)]");
         }
-        if (parameters.text.tensor_parallel()) {
-            throw std::invalid_argument("--tensor-parallel does not run a DSpine drafter");
+        // Copy rounds of several requests run the drafter at the copy window.
+        if (masked_proposal_window(options.speculative.draft_tokens,
+                                   options.speculative.ngram_draft_tokens,
+                                   options.max_concurrency) +
+                1 >
+            draft->dspine->block_size) {
+            throw std::invalid_argument(
+                "above one request, --ngram-draft-tokens with DSpine must be at most its "
+                "block_size - 1, the widest proposal its drafter makes");
         }
         break;
     }
+    case SpeculativeBackend::DSpark:
+        throw std::invalid_argument("--spec dspark drafts for DeepSeek-V4.1 only");
     }
     // 12.0 is admitted alongside the qualified capabilities: consumer Blackwell runs the same
     // warp-level mma.sync schedules this family is written against, with the same 100 KiB of shared
@@ -1344,9 +1817,18 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
          options.speculative.ngram_min_match > 64 ||
          (options.speculative.ngram_draft_tokens > 15 && options.max_concurrency != 1))) {
         throw std::invalid_argument(
-            "ngram requires MTP/DFlash/DFlash2/DSpine, K1..63 and match 4..64; the GDN "
-            "conv-record workspace admits at most 16 verification columns for a multi-request "
-            "batch, so K above 15 requires concurrency one");
+            "ngram requires MTP/DFlash/DFlash2/DSpine, K1..63 and match 4..64; the GDN conv-record "
+            "workspace admits at most 16 verification columns for a multi-request batch, so K "
+            "above 15 requires concurrency one");
+    }
+    // A copy round of a masked drafter verifies the drafter's proposal inside its own width
+    // (execution/draft.cpp), so its width is at least the draft window.
+    if (options.speculative.ngram_draft_tokens != 0 &&
+        options.speculative.backend != SpeculativeBackend::Mtp &&
+        options.speculative.ngram_draft_tokens < options.speculative.draft_tokens) {
+        throw std::invalid_argument(
+            "--ngram-draft-tokens must be at least --draft-tokens with a masked drafter: a copy "
+            "round verifies the drafter's proposal inside its own width");
     }
 }
 
@@ -1359,7 +1841,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->parameters          = inputs.parameters;
     impl->capacity            = inputs.capacity;
     impl->kvmem_window_tokens = inputs.kvmem_window_tokens;
-    impl->kvmem = inputs.kvmem;
+    impl->kvmem               = inputs.kvmem;
     impl->main_page_groups    = main_page_groups;
     impl->kv_capacity         = static_cast<std::uint32_t>(checked_i32(
         static_cast<std::uint64_t>(main_page_groups) * static_cast<std::uint32_t>(kPagedKVPageSize),
@@ -1367,6 +1849,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->max_concurrency     = inputs.max_concurrency;
     impl->prefill_chunk       = inputs.prefill_chunk;
     impl->fast_prefill_kernel = inputs.fast_prefill_kernel;
+    impl->invariant_attention = inputs.invariant_attention;
     impl->draft_window        = inputs.draft_window;
     impl->lookup_ngram        = inputs.lookup_ngram;
     impl->mtp_policy          = inputs.mtp_policy;
@@ -1381,9 +1864,12 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->use_cuda_graph      = inputs.use_cuda_graph;
     impl->causal_scoring      = inputs.causal_scoring;
     impl->structured_output   = inputs.structured_output;
+    impl->gumbel_sampling     = inputs.gumbel_sampling;
     impl->device              = inputs.device;
     impl->context_cache       = inputs.context_cache;
     impl->kv_storage          = inputs.kv_storage;
+    impl->steering_adapters   = inputs.steering_adapters;
+    impl->steering_vectors    = inputs.steering_vectors;
     impl->persistent          = persistent_layout(*impl);
     if (impl->context_cache.enabled && impl->context_cache.mode == ContextCacheMode::Hybrid) {
         // The whole Host budget is the hybrid slab pool that KV blocks and state snapshots share
@@ -1429,25 +1915,36 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             static_cast<std::int32_t>(text_attention.head_dim),
             static_cast<std::int32_t>(text_attention.num_attention_heads),
             static_cast<std::int32_t>(text_attention.num_key_value_heads)};
+        // On a measured capability every drafting class takes the measured price, scaled by the
+        // text layers past 64; elsewhere the earlier per-class allowances stand.
+        const std::size_t measured_draft_class =
+            kMeasuredDraftGraphClassBytes *
+            std::max<std::size_t>(impl->parameters->text.layers.size(), 64) / 64;
+        // KVMem keeps the logical capacity for admission but captures graphs and validates
+        // attention envelopes against the B+R device window.
+        const std::uint32_t graph_capacity =
+            impl->kvmem_window_tokens ? impl->kvmem_window_tokens : impl->capacity;
         if (impl->speculative_backend == SpeculativeBackend::None) {
             impl->graph_allowance_bytes = checked_mul(
                 graph_topology_allowance(
-                    ordinary_graph_profiles(impl->kvmem_window_tokens ? impl->kvmem_window_tokens : impl->capacity, attention_geometry, impl->kv_storage),
+                    ordinary_graph_profiles(graph_capacity, attention_geometry, impl->kv_storage),
                     [](GraphExecutionProfile) { return 12ULL * kMiB; },
                     "ordinary graph allowance"),
-                impl->max_concurrency, "ordinary exact-b graph allowance");
+                graph_rows(impl->max_concurrency), "ordinary exact-b graph allowance");
         } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {
             // Adaptive MTP captures one graph set per verification width it can select, and copy
-            // rounds one more at the ngram window for every batch size they admit.
+            // rounds one more at the ngram window, for every batch size of at most
+            // kMaximumGraphRows rows: a wider round runs ordinary and uncaptured.
             const auto family_allowance = [&](std::uint32_t verify_window) {
                 const auto profiles =
-                    mtp_graph_profiles(impl->kvmem_window_tokens ? impl->kvmem_window_tokens : impl->capacity, verify_window, impl->draft_window,
+                    mtp_graph_profiles(graph_capacity, verify_window, impl->draft_window,
                                        attention_geometry, impl->kv_storage);
                 return graph_topology_allowance(
                     profiles,
-                    [&](GraphExecutionProfile profile) {
+                    [&](GraphExecutionProfile profile) -> std::size_t {
+                        if (inputs.measured_graph_price) { return measured_draft_class; }
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
-                            impl->capacity, static_cast<std::uint64_t>(profile.max) +
+                            graph_capacity, static_cast<std::uint64_t>(profile.max) +
                                                 verify_window + impl->draft_window);
 #ifdef NINFER_SM8X_COMPAT
                         if (final_visible <= 4096) {
@@ -1472,11 +1969,12 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 per_batch_allowance = checked_add(
                     per_batch_allowance, family_allowance(verify_window), "MTP graph allowance");
             }
-            impl->graph_allowance_bytes = checked_mul(per_batch_allowance, impl->max_concurrency,
-                                                      "MTP exact-b graph allowance");
+            impl->graph_allowance_bytes =
+                checked_mul(per_batch_allowance, graph_rows(impl->max_concurrency),
+                            "MTP exact-b graph allowance");
             if (impl->ngram_draft_window != 0) {
                 const std::uint32_t copy_batches =
-                    impl->ngram_draft_window > 15U ? 1U : impl->max_concurrency;
+                    impl->ngram_draft_window > 15U ? 1U : graph_rows(impl->max_concurrency);
                 impl->graph_allowance_bytes =
                     checked_add(impl->graph_allowance_bytes,
                                 checked_mul(family_allowance(impl->ngram_draft_window),
@@ -1489,20 +1987,26 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             const auto class_allowance = [&](std::uint32_t batch_size, std::uint32_t window) {
                 const std::uint32_t width = window;
                 const auto profiles = dflash_graph_profiles(impl->speculative_backend,
-                                                            impl->capacity, width, batch_size);
+                                                            graph_capacity, width, batch_size);
                 return graph_topology_allowance(
                     profiles,
-                    [&](GraphExecutionProfile profile) {
+                    [&](GraphExecutionProfile profile) -> std::size_t {
+                        if (inputs.measured_graph_price) { return measured_draft_class; }
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
-                            impl->capacity, static_cast<std::uint64_t>(profile.max) + width + 1ULL);
+                            graph_capacity, static_cast<std::uint64_t>(profile.max) + width + 1ULL);
                         return (final_visible <= 4096 ? 64ULL : 96ULL) * kMiB;
                     },
                     "DFlash graph allowance");
             };
+            // Under adaptive MTP the neural rounds capture one set per width they may select.
+            const auto neural_windows = masked_neural_windows(
+                impl->draft_window, impl->mtp_policy == MtpDraftPolicy::Adaptive);
             for (std::uint32_t batch_size = 1; batch_size <= impl->max_concurrency; ++batch_size) {
-                impl->graph_allowance_bytes = checked_add(
-                    impl->graph_allowance_bytes, class_allowance(batch_size, impl->draft_window),
-                    "DFlash exact-b graph allowance");
+                for (const std::uint32_t window : neural_windows) {
+                    impl->graph_allowance_bytes =
+                        checked_add(impl->graph_allowance_bytes, class_allowance(batch_size, window),
+                                    "DFlash exact-b graph allowance");
+                }
                 if (impl->ngram_draft_window != 0) {
                     impl->graph_allowance_bytes =
                         checked_add(impl->graph_allowance_bytes,
@@ -1523,12 +2027,14 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     // persistent state. Its graph allowance is the primary device's scaled by the share of layers
     // it runs; the primary keeps the whole figure, which only over-reserves it a little.
     const auto& text = impl->parameters->text;
-    // A tensor-parallel exchange holds two FP32 partials of the widest pass on every rank.
+    // A tensor-parallel exchange holds two FP32 partials of the widest pass on every rank, with
+    // the buffers of the transports it may take.
     const std::size_t exchange_bytes =
         text.tensor_parallel()
-            ? checked_mul(stage_boundary_columns(*impl) * 2U * sizeof(float),
-                          static_cast<std::size_t>(impl->parameters->model.config().text.hidden_size),
-                          "tensor-parallel exchange")
+            ? TensorParallelExchange::device_bytes(
+                  tensor_parallel_slot_bytes(*impl), text.rank_count, inputs.peer_access,
+                  inputs.features.tensor_parallel_transport,
+                  inputs.features.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32)
             : 0U;
     impl->device_reservation_bytes =
         checked_add(impl->device_reservation_bytes, exchange_bytes, "tensor-parallel exchange");
@@ -1549,6 +2055,45 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
 }
 
 } // namespace
+
+std::size_t divided_head_link_bytes(const SequencePlanImpl& plan) {
+    const auto& parameters = *plan.parameters;
+    std::size_t widest     = 0;
+    const auto widest_of   = [&](const execution::HeadShares& head, DType dtype) {
+        for (std::size_t rank = 1; rank < head.shares.size(); ++rank) {
+            widest = std::max(widest, static_cast<std::size_t>(head.rows[rank + 1] - head.rows[rank]) *
+                                          dtype_size(dtype));
+        }
+    };
+    const auto draft_dtype = [](const execution::LinearParameters& head) {
+        return execution::fp32_proposal_logits(head) ? DType::FP32 : DType::BF16;
+    };
+    widest_of(parameters.text.output_head_shares,
+              execution::target_logits_dtype(parameters.text.output_head));
+    if (parameters.proposal) {
+        widest_of(parameters.proposal->head_shares, draft_dtype(parameters.proposal->head));
+    }
+    if (parameters.mtp) {
+        widest_of(parameters.mtp->output_head_shares, draft_dtype(parameters.mtp->output_head));
+    }
+    return checked_mul(widest,
+                       static_cast<std::size_t>(plan.max_concurrency) *
+                           (widest_verify_window(plan) + 1U),
+                       "divided head link");
+}
+
+std::size_t tensor_parallel_slot_bytes(const SequencePlanImpl& plan) {
+    const auto& text   = plan.parameters->model.config().text;
+    std::size_t values = static_cast<std::size_t>(text.hidden_size);
+    const auto& shares = plan.parameters->text.tensor_shares;
+    if (!shares.empty() && shares.front().attention_positions) {
+        values = std::max<std::size_t>(
+            values, ops::causal_attention_partial_elements(
+                        static_cast<std::int32_t>(text.attention->num_attention_heads), 1));
+    }
+    return checked_mul(static_cast<std::size_t>(stage_boundary_columns(plan)) * sizeof(float),
+                       values, "tensor-parallel exchange");
+}
 
 void resolve_host_cache_budget(ContextCacheOptions& cache, std::uint32_t private_capacity,
                                std::uint32_t shared_capacity, std::uint32_t capacity,
@@ -1633,13 +2178,32 @@ ops::RopeYarn planned_rope_yarn(const execution::Parameters& parameters,
         .yarn;
 }
 
+// An explicit --mtp-attention-window applies from the first position; auto applies
+// kAutomaticMtpAttentionWindow when MTP drafts and a context can pass its threshold.
+MtpAttentionWindow planned_mtp_attention_window(const EngineOptions& options) {
+    const auto& speculative = options.speculative;
+    if (speculative.backend != SpeculativeBackend::Mtp) { return {}; }
+    if (speculative.mtp_attention_window) { return {*speculative.mtp_attention_window, 0}; }
+    return options.max_context > kAutomaticMtpAttentionWindow.from ? kAutomaticMtpAttentionWindow
+                                                                     : MtpAttentionWindow{};
+}
+
+// Whether every device's capability has a measured drafting graph price
+// (kMeasuredDraftGraphClassBytes).
+bool measured_graph_price(const DeviceContext& device) {
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        const int capability = device.rank(rank).compute_capability();
+        if (capability != 86 && capability != 120) { return false; }
+    }
+    return true;
+}
+
 // Every chunk but a prompt's last one has the effective width, so it is chosen near the request
 // where the prompt-attention grid of this device leaves the least of a last wave idle.
 // NINFER_PREFILL_ALIGN=0 keeps the requested chunk.
 std::uint32_t effective_prefill_chunk(const execution::Parameters& parameters,
                                       const EngineOptions& options) {
     const std::uint32_t requested = std::min(options.prefill_chunk, options.max_context);
-    if (options.kvmem.device_tokens()) { return requested; }
     static const bool align = [] {
         const char* value = std::getenv("NINFER_PREFILL_ALIGN");
         return value == nullptr || value[0] != '0';
@@ -1664,6 +2228,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .max_concurrency            = options.max_concurrency,
         .prefill_chunk              = effective_prefill_chunk(parameters, options),
         .fast_prefill_kernel        = options.fast_prefill_kernel,
+        .invariant_attention        = options.invariant_attention,
         .draft_window               = options.speculative.draft_tokens,
         .lookup_ngram               = options.speculative.lookup_ngram,
         .mtp_policy                 = options.speculative.mtp_policy,
@@ -1673,20 +2238,26 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .kv_storage                 = options.kv_cache,
         .proposal_head = models::planned_proposal_head(options.speculative.proposal_head),
         .rope_yarn                  = planned_rope_yarn(parameters, options),
-        .mtp_attention_window       = options.speculative.mtp_attention_window,
+        .mtp_attention_window       = planned_mtp_attention_window(options),
         .features                   = models::load_options(options),
         .expert_cache_bytes         = options.expert_cache_bytes,
-        .use_cuda_graph             = options.use_cuda_graph,
+        .use_cuda_graph             = options.cuda_graph_mode == CudaGraphMode::On,
         .cuda_graph_allowance_bytes = options.cuda_graph_allowance_bytes,
+        .measured_graph_price       = measured_graph_price(device),
         .causal_scoring             = options.purpose == EnginePurpose::CausalScoring,
         .structured_output          = options.structured_output,
+        .gumbel_sampling            = options.gumbel_sampling,
         .device                     = options.device,
         .context_cache              = options.context_cache,
         .resident_main_pages        = resident_main_pages,
+        .peer_access                = device.peer_access(),
+        .steering_adapters          = static_cast<std::uint32_t>(options.lora_adapters.size()),
+        .steering_vectors           = !options.control_vectors.empty(),
     };
     inputs.kvmem_window_tokens = static_cast<std::uint32_t>(options.kvmem.device_tokens());
-    inputs.kvmem = options.kvmem;
-    const std::uint32_t logical_pages = page_count(inputs.kvmem_window_tokens ? inputs.kvmem_window_tokens : inputs.capacity);
+    inputs.kvmem               = options.kvmem;
+    const std::uint32_t logical_pages =
+        page_count(inputs.kvmem_window_tokens ? inputs.kvmem_window_tokens : inputs.capacity);
     // Injected graft prefixes hold their Main pages for good, on top of what requests use.
     const std::uint64_t minimum_pages64 =
         static_cast<std::uint64_t>(std::max(logical_pages, inputs.max_concurrency)) +
@@ -1714,6 +2285,48 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     for (const std::size_t bytes : planner->minimum->extra_rank_reservation_bytes) {
         planner->curve.extra_ranks.push_back({.minimum_device_reservation_bytes = bytes});
     }
+    // The Device state slots beyond one per lane: the hybrid cache's snapshot slots (at least one;
+    // a default count yields to the capacity asked for) or the catalog's checkpoint slots that
+    // --device-state-slots sets, beside the ones direct grafts hold for good. A plan with one slot
+    // fewer prices each.
+    const ContextCacheOptions& cache = inputs.context_cache;
+    if (cache.enabled && cache.device_state_slots) {
+        const bool hybrid          = cache.mode == ContextCacheMode::Hybrid;
+        const std::uint32_t slots  = *cache.device_state_slots;
+        const std::uint32_t pinned = hybrid ? 0U : count_direct_grafts(options.grafts);
+        const std::uint32_t fewest = hybrid ? 1U : 0U;
+        if (slots < pinned + fewest) {
+            throw std::logic_error("Qwen3.5 context cache options are not normalized");
+        }
+        runtime::SequenceCapacityCurve& curve = planner->curve;
+        curve.state_slots           = slots - pinned;
+        curve.minimum_state_slots   = fewest;
+        curve.state_slots_automatic = hybrid && cache.hybrid.fit_device_snapshot_slots;
+        curve.state_slot_option     = hybrid ? "--device-snapshot-slots" : "--device-state-slots";
+        if (curve.state_slots > fewest) {
+            SequencePlanningInputs fewer           = inputs;
+            fewer.context_cache.device_state_slots = slots - 1U;
+            if (hybrid) { fewer.context_cache.hybrid.device_snapshot_slots = slots - 1U; }
+            const auto smaller = build_sequence_candidate(fewer, minimum_pages);
+            const auto& larger = *planner->minimum;
+            if (smaller->device_reservation_bytes >= larger.device_reservation_bytes) {
+                throw std::logic_error("Qwen3.5 sequence layout has a nonpositive state slot stride");
+            }
+            curve.bytes_per_state_slot =
+                larger.device_reservation_bytes - smaller->device_reservation_bytes;
+            for (std::size_t rank = 0; rank < curve.extra_ranks.size(); ++rank) {
+                if (smaller->extra_rank_reservation_bytes[rank] >
+                    larger.extra_rank_reservation_bytes[rank]) {
+                    throw std::logic_error(
+                        "Qwen3.5 sequence layout has a negative state slot stride on a further "
+                        "device");
+                }
+                curve.extra_ranks[rank].bytes_per_state_slot =
+                    larger.extra_rank_reservation_bytes[rank] -
+                    smaller->extra_rank_reservation_bytes[rank];
+            }
+        }
+    }
     if (minimum_pages < maximum_pages) {
         auto adjacent = build_sequence_candidate(inputs, minimum_pages + 1U);
         if (adjacent->device_reservation_bytes <= planner->minimum->device_reservation_bytes) {
@@ -1733,22 +2346,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
 }
 
 std::unique_ptr<SequencePlanImpl>
-make_graph_probe_plan(const execution::Parameters& parameters, DeviceContext& device,
-                      const EngineOptions& options) {
-    auto planner = make_sequence_planner_impl(parameters, device, options, 0);
-    auto inputs = planner->inputs;
-    // Match the window used by prepare_graphs(), including the n-gram graph family.
-    // This is a full physical window, not one dummy page: graph preparation runs kernels.
-    if (inputs.kvmem_window_tokens && inputs.kvmem_window_tokens < inputs.capacity) {
-        inputs.capacity = inputs.kvmem_window_tokens;
-    }
-    const auto pages = std::max(page_count(inputs.capacity), inputs.max_concurrency);
-    return build_sequence_candidate(inputs, pages);
-}
-
-std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl> planner,
-                            std::uint32_t main_page_groups) {
+                            std::uint32_t main_page_groups, std::uint32_t kv_host_pages) {
     if (planner == nullptr || planner->minimum == nullptr) {
         throw std::invalid_argument("Qwen3.5 sequence planner is empty");
     }
@@ -1770,6 +2369,15 @@ finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl
                 "Qwen3.5 physical sequence layout is not affine in Main KV page capacity on a "
                 "further device");
         }
+    }
+    if (kv_host_pages != 0) {
+        if (kv_host_pages > main_page_groups || !plan->extra_rank_reservation_bytes.empty() ||
+            (plan->persistent.dflash && plan->persistent.dflash->full)) {
+            throw std::invalid_argument(
+                "the KV host tier needs one device, page-major KV pools and host pages within the "
+                "Main pool");
+        }
+        plan->kv_host_pages = kv_host_pages;
     }
     return plan;
 }

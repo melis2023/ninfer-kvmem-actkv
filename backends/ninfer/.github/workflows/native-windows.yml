@@ -21,6 +21,10 @@ on:
       count:
         type: number
         default: 8
+      version:
+        description: Release tag the binaries report; empty outside publication
+        type: string
+        default: ''
     secrets:
       HF_BUILD_CACHE_TOKEN:
         required: true
@@ -34,8 +38,9 @@ jobs:
     timeout-minutes: 350
     env:
       HF_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
-      HF_BUILD_CACHE_SEED_REF: ${{ vars.HF_BUILD_CACHE_SEED_REF }}
       HF_HUB_DISABLE_TELEMETRY: '1'
+      NINFER_VERSION: ${{ inputs.version }}
+      HF_CACHE_AGGREGATE: native-windows-cuda-${{ inputs.cuda }}-host-v2
       HF_CACHE_FAMILY: native-windows-cuda-${{ inputs.cuda }}-host-v2${{ inputs.phase == 'objects' && format('-shard-{0}', inputs.shard) || '' }}
       CCACHE_DIR: ${{ github.workspace }}/.cache/objects
       CCACHE_MAXSIZE: 8Gi
@@ -47,7 +52,10 @@ jobs:
         shell: pwsh
     steps:
       - name: Reserve time for cache upload
-        run: '"BUILD_DEADLINE=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 19800)" >> $env:GITHUB_ENV'
+        run: |
+          $start = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          "JOB_START=$start" >> $env:GITHUB_ENV
+          "BUILD_DEADLINE=$($start + 19800)" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
       - name: Parse PowerShell scripts
         run: |
@@ -106,15 +114,23 @@ jobs:
         id: object-cache
         timeout-minutes: 30
         run: |
-          $fallback = @('--fallback-family', 'native-windows-cuda-${{ inputs.cuda }}')
+          # Every phase starts from the aggregate of the last finished build, and on master also from
+          # the branch the head commit merged. A shard then adds its own snapshot and later saves
+          # only what differs from the aggregate; the package job adds every shard's snapshot over
+          # the aggregate's copies, which a hit in another build may have made newer.
+          $restore = @('.github/scripts/hf-build-cache.py', 'restore', '--directory', '.cache/objects', '--merged-branch')
           if ('${{ inputs.phase }}' -eq 'objects') {
-            $fallback = @('--fallback-family', 'native-windows-cuda-${{ inputs.cuda }}-host-v2') + $fallback
+            python @restore --family $env:HF_CACHE_AGGREGATE --baseline build-cache-baseline.tsv
+            if ($LASTEXITCODE -ne 0) { throw 'Aggregate cache restore failed' }
+            "HF_CACHE_BASELINE=$pwd/build-cache-baseline.tsv" >> $env:GITHUB_ENV
           }
-          python .github/scripts/hf-build-cache.py restore --directory .cache/objects --family $env:HF_CACHE_FAMILY @fallback
+          $own = @('--family', $env:HF_CACHE_FAMILY)
+          if ('${{ inputs.phase }}' -eq 'package') { $own += @('--baseline', 'build-cache-baseline.tsv') }
+          python @restore @own
           if ($LASTEXITCODE -ne 0) { throw 'Object cache restore failed' }
           if ('${{ inputs.phase }}' -eq 'package') {
             for ($shard = 0; $shard -lt ${{ inputs.count }}; $shard++) {
-              python .github/scripts/hf-build-cache.py restore --directory .cache/objects --family "native-windows-cuda-${{ inputs.cuda }}-host-v2-shard-$shard" --required
+              python @restore --family "$env:HF_CACHE_AGGREGATE-shard-$shard" --required --over-baseline build-cache-baseline.tsv
               if ($LASTEXITCODE -ne 0) { throw "Shard $shard cache restore failed" }
             }
           }
@@ -146,29 +162,49 @@ jobs:
           python .github/scripts/hf-build-cache.py restore
           --directory ~/AppData/Local/vcpkg/archives
           --family vcpkg-${{ steps.vcpkg.outputs.baseline }}-${{ hashFiles('vcpkg.json') }}-${{ inputs.cuda }}
-          --legacy-prefix windows-release-vcpkg-${{ steps.vcpkg.outputs.baseline }}-${{ hashFiles('vcpkg.json') }}
-      - name: Configure with real FFmpeg and curl libraries
+      - name: Configure with real FFmpeg libraries
         id: configure
         env:
           ARCHS: ${{ inputs.archs }}
         run: |
-          & .\.vcpkg\bootstrap-vcpkg.bat -disableMetrics
-          if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          # The build compiles Mbed TLS from its pinned release archive (cmake/MediaSources.cmake).
+          cmake '-DNINFER_MEDIA_SOURCES_DIR=third_party/media-sources' '-DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS' -P cmake/FetchMediaSources.cmake
+          if ($LASTEXITCODE -ne 0) { throw 'could not fetch the Mbed TLS release' }
+          # The bootstrap downloads vcpkg.exe from GitHub's releases, which can answer 504 for minutes.
+          foreach ($attempt in 0..5) {
+            & .\.vcpkg\bootstrap-vcpkg.bat -disableMetrics
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($attempt -eq 5) { throw 'vcpkg bootstrap failed' }
+            $delay = 10 * [math]::Pow(2, $attempt)
+            Write-Host "vcpkg bootstrap failed; retrying in $delay s"
+            Start-Sleep -Seconds $delay
+          }
           $dependencyFamily = ''
           if (${{ inputs.shard }} -eq 0) { $dependencyFamily = 'vcpkg-${{ steps.vcpkg.outputs.baseline }}-${{ hashFiles('vcpkg.json') }}-${{ inputs.cuda }}' }
-          python .github/scripts/run-cached-build.py --deadline-env BUILD_DEADLINE `
-            --checkpoint-directory ~/AppData/Local/vcpkg/archives `
-            --checkpoint-family "$dependencyFamily" `
-            --log build-release/configure.log -- cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release `
-            "-DCMAKE_TOOLCHAIN_FILE=$pwd/.vcpkg/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_HOST_TRIPLET=x64-windows `
-            "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH/bin/nvcc.exe" `
-            "-DCMAKE_CUDA_ARCHITECTURES=$env:ARCHS" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache `
-            -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PRUNE_PTX=ON -DNINFER_WINDOWS_KERNEL_DLL=ON -DNINFER_SHARED_RUNTIME=ON `
-            -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON
-          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          # vcpkg downloads its own CMake and Ninja from GitHub's releases while it configures and does
+          # not retry an HTTP error (ninja-win.zip, 2026-12-01): a configure whose log names a failed
+          # download runs again, 30 s and then 120 s later.
+          foreach ($attempt in 0..2) {
+            python .github/scripts/run-cached-build.py --deadline-env BUILD_DEADLINE `
+              --checkpoint-directory ~/AppData/Local/vcpkg/archives `
+              --checkpoint-family "$dependencyFamily" `
+              --log build-release/configure.log -- cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release `
+              "-DCMAKE_TOOLCHAIN_FILE=$pwd/.vcpkg/scripts/buildsystems/vcpkg.cmake" `
+              -DVCPKG_TARGET_TRIPLET=x64-windows -DVCPKG_HOST_TRIPLET=x64-windows `
+              "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH/bin/nvcc.exe" `
+              "-DCMAKE_CUDA_ARCHITECTURES=$env:ARCHS" -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
+              -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache `
+              -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PRUNE_PTX=ON -DNINFER_WINDOWS_KERNEL_DLL=ON -DNINFER_SHARED_RUNTIME=ON `
+              -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON
+            if ($LASTEXITCODE -eq 0) { break }
+            $download = Select-String -Path build-release/configure.log -Quiet `
+              -Pattern 'curl operation failed|failed to download'
+            if ($attempt -eq 2 -or -not $download) { throw 'CMake configure failed' }
+            $delay = @(30, 120)[$attempt]
+            Write-Host "CMake configure failed on a download; retrying in $delay s"
+            Start-Sleep -Seconds $delay
+          }
       # Keep completed vcpkg packages even if configuration or NInfer compilation fails.
       - name: Save completed vcpkg packages to HF
         if: always() && inputs.shard == 0 && steps.configure.outcome != 'skipped' && steps.dependency-cache.outcome == 'success'
@@ -195,7 +231,10 @@ jobs:
       - name: Prepare completed object cache for upload
         timeout-minutes: 2
         if: always() && steps.compiler-cache.outcome == 'success'
-        run: python .github/scripts/finish-compiler-cache.py --stats build-release/cache-stats.json
+        # A finished build keeps only the entries it used; an unfinished one keeps the restored rest.
+        run: >-
+          python .github/scripts/finish-compiler-cache.py --stats build-release/cache-stats.json
+          ${{ steps.build.outcome == 'success' && '--evict-unused-since "$env:JOB_START"' || '' }}
       - name: Save completed objects even after cancellation
         if: always() && steps.build.outcome != 'skipped' && steps.object-cache.outcome == 'success'
         timeout-minutes: ${{ job.status == 'cancelled' && 3 || 20 }}
@@ -206,6 +245,8 @@ jobs:
           $env:NINFER_BUILD_ROOT = "$pwd/build-release"
           python .github/scripts/run-cached-build.py --checkpoint-family= --log build-release/package.log -- pwsh -NoProfile -File scripts/package-release.ps1
       - uses: actions/upload-artifact@v7
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
         if: inputs.phase == 'package'
         with:
           name: native-windows-cuda-${{ inputs.cuda }}
@@ -218,12 +259,15 @@ jobs:
       - name: Preserve build diagnostics
         if: always()
         uses: actions/upload-artifact@v7
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
         with:
           name: windows-logs-${{ inputs.cuda }}-${{ inputs.phase }}-${{ inputs.shard }}
           include-hidden-files: true
           path: |
             build-cache-check/cache-stats.json
             build-release/*.log
+            build-release/.ninja_log
             build-release/object-shard.json
             build-release/cache-stats.json
             build-release/cache-progress.jsonl

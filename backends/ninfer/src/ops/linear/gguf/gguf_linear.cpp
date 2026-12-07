@@ -1,7 +1,11 @@
 #include "ops/linear/gguf/gguf_linear.h"
 
+#include "core/graph_branch.h"
 #include "core/layout.h"
+#include "core/qtype.h"
 #include "ops/linear/sm70/sm70_gemm.h"
+
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -24,7 +28,85 @@ std::int64_t row_bytes(const Weight& w) {
     return std::int64_t(w.k / block.elements) * block.bytes;
 }
 
-bool matrix_kernel(const Weight& w) { return gguf::has_matrix_kernel(gguf_type(w.qtype)); }
+// Whether a product of `rows` rows takes the integer matrix kernel. The kernel runs whole 128-row
+// tiles; a matrix of fewer or other rows (Qwen4-35B-A3B's Gated DeltaNet a and b projections, 32
+// value heads) takes the route of a type without the kernel, as does IQ1_M.
+bool matrix_kernel(QType qtype, std::int32_t rows) {
+    return gguf::has_matrix_kernel(gguf_type(qtype)) && rows % 128 == 0;
+}
+
+bool matrix_kernel(const Weight& w) { return matrix_kernel(w.qtype, w.n); }
+
+void check_capture(cudaError_t status, const char* what) {
+    if (status != cudaSuccess) {
+        throw std::runtime_error(std::string("gguf vector branches: ") + what + ": " +
+                                 cudaGetErrorString(status));
+    }
+}
+
+// Whether the current device is sm_90 or newer. Graph branches of the vector products pay there
+// (an RTX 5090: Qwen3.8-27B IQ3_S +1.5%, Inkling 2 +1.2% decode) and cost below it (an RTX 3090:
+// Inkling 2 -2.6% and -4.0% in the two orders).
+bool branches_pay() {
+    int device = 0, major = 0;
+    check_capture(cudaGetDevice(&device), "cudaGetDevice");
+    check_capture(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device),
+                  "cudaDeviceGetAttribute");
+    return major >= 9;
+}
+
+// Launches on a capturing stream of an sm_90+ device as parallel branches of its graph: each
+// branch starts from the nodes the stream's next node would have depended on, and after join() the
+// stream's next node depends on the last nodes of every branch. Elsewhere the branches run in
+// order.
+class CaptureBranches {
+public:
+    explicit CaptureBranches(cudaStream_t stream) : stream_(stream) {
+        active_ = capturing(stream) && branches_pay();
+        if (active_) { base_ = capture_dependencies(stream); }
+    }
+    [[nodiscard]] bool active() const noexcept { return active_; }
+    // Before each branch after the first.
+    void next() {
+        if (!active_) { return; }
+        keep_leaves();
+        set_capture_dependencies(stream_, base_);
+    }
+    void join() {
+        if (!active_) { return; }
+        keep_leaves();
+        std::sort(leaves_.nodes.begin(), leaves_.nodes.end());
+        leaves_.nodes.erase(std::unique(leaves_.nodes.begin(), leaves_.nodes.end()),
+                            leaves_.nodes.end());
+        set_capture_dependencies(stream_, leaves_);
+    }
+
+private:
+    void keep_leaves() {
+        const CaptureDependencies last = capture_dependencies(stream_);
+        leaves_.nodes.insert(leaves_.nodes.end(), last.nodes.begin(), last.nodes.end());
+    }
+
+    cudaStream_t stream_;
+    bool active_ = false;
+    CaptureDependencies base_, leaves_;
+};
+
+// Columns up to which a call of these products takes the vector kernels: the narrowest type's.
+std::int32_t vector_columns(std::span<const GgufProduct> products) {
+    int columns = gguf::kMaxTypeVectorColumns;
+    for (const auto& p : products) {
+        columns = std::min(columns, gguf::vector_columns(gguf_type(p.weight->qtype)));
+    }
+    return columns;
+}
+
+// A matrix product refused for its geometry (rows not whole 128-row tiles, for instance) names
+// the problem, so a report shows which projection it was.
+[[noreturn]] void refuse_matrix(const std::invalid_argument& e, const Weight& w, std::int32_t t) {
+    throw std::invalid_argument(std::string(e.what()) + ": [" + std::to_string(w.n) + ", " +
+                                std::to_string(w.k) + "] at T=" + std::to_string(t));
+}
 
 gguf::Epilogue bridge_epilogue(GgufEpilogue epilogue) {
     switch (epilogue) {
@@ -165,6 +247,12 @@ void sm70_project(const Tensor& x, std::span<const GgufProduct> products, Worksp
     }
 }
 
+// Whether the product's vector kernel at t columns reads the transposed activation (PTQ1_0's lane
+// kernel).
+bool transposed(const Weight& w, std::int32_t t) {
+    return gguf::vector_activation_transposed(gguf_type(w.qtype), t);
+}
+
 } // namespace
 
 gguf::GgmlType gguf_type(QType format) {
@@ -190,6 +278,9 @@ gguf::GgmlType gguf_type(QType format) {
         return gguf::GgmlType::Q5_0;
     case QType::GGUF_Q2_0:
         return gguf::GgmlType::Q2_0;
+    case QType::GGUF_MXFP4: return gguf::GgmlType::MXFP4;
+    case QType::GGUF_NVFP4: return gguf::GgmlType::NVFP4;
+    case QType::GGUF_PTQ1_0: return gguf::GgmlType::PTQ1_0;
     default: break;
     }
     throw std::invalid_argument("gguf: not a GGUF block format");
@@ -220,7 +311,7 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
             throw std::invalid_argument("gguf workspace: unsupported product geometry");
         }
         const auto type = gguf_type(shape.qtype);
-        if (gguf::has_matrix_kernel(type)) {
+        if (matrix_kernel(shape.qtype, shape.rows)) {
             const int layout = gguf::matrix_activation_layout(type);
             if (std::find(layouts.begin(), layouts.end(), layout) == layouts.end()) {
                 layouts.push_back(layout);
@@ -236,15 +327,19 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
     if (detail::sm70::takes(max_tokens)) {
         widest = sm70_project_bytes(activations, static_cast<std::int32_t>(rows), k, max_tokens);
     }
-    if (min_tokens <= gguf::kMaxVectorColumns) {
-        const std::int32_t t = std::min(max_tokens, gguf::kMaxVectorColumns);
+    std::int32_t vector = gguf::kMaxTypeVectorColumns;
+    for (const GgufShape& shape : shapes) {
+        vector = std::min(vector, gguf::vector_columns(gguf_type(shape.qtype)));
+    }
+    if (min_tokens <= vector) {
+        const std::int32_t t = std::min(max_tokens, vector);
         WorkspaceLayoutBuilder layout;
         for (std::size_t i = 0; i < activations; ++i) {
             (void)layout.alloc_bytes(gguf::vector_activation_bytes(k, t));
         }
         widest = std::max(widest, layout.peak_bytes(1));
     }
-    if (max_tokens > gguf::kMaxVectorColumns) {
+    if (max_tokens > vector) {
         const std::int32_t t = max_tokens;
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc_bytes(rows * t * sizeof(float));
@@ -262,8 +357,97 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
     return widest;
 }
 
+void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32_t t,
+                         cudaStream_t stream) {
+    for (const auto& p : products) {
+        require_gguf(*p.weight, "gguf vector product");
+        if (p.branch != nullptr && p.out.epilogue != gguf::Epilogue::Store) {
+            throw std::invalid_argument("gguf vector product: a branch takes Store products only");
+        }
+    }
+    if (std::any_of(products.begin(), products.end(),
+                    [](const GgufVectorProduct& p) { return p.branch != nullptr; })) {
+        const CaptureDependencies from =
+            capturing(stream) ? capture_dependencies(stream) : CaptureDependencies{};
+        std::vector<GgufVectorProduct> line, forked;
+        for (const auto& p : products) { (p.branch == nullptr ? line : forked).push_back(p); }
+        gguf_vector_project(line, t, stream);
+        while (!forked.empty()) {
+            GraphBranch* branch = forked.front().branch;
+            std::vector<GgufVectorProduct> mine, rest;
+            for (const auto& p : forked) { (p.branch == branch ? mine : rest).push_back(p); }
+            for (auto& p : mine) { p.branch = nullptr; }
+            branch->fork(stream, from, [&] { gguf_vector_project(mine, t, stream); });
+            forked.swap(rest);
+        }
+        return;
+    }
+    const auto same = [](const Weight& a, const Weight& b) {
+        return a.qtype == b.qtype && a.k == b.k && row_bytes(a) == row_bytes(b);
+    };
+    const auto launch = [&](const Weight& w, std::span<const gguf::VectorJob> jobs) {
+        for (std::size_t i = 0; i < jobs.size(); i += gguf::kMaxVectorJobs) {
+            const std::size_t n = std::min<std::size_t>(gguf::kMaxVectorJobs, jobs.size() - i);
+            gguf::vector_products(gguf_type(w.qtype), row_bytes(w), w.k, jobs.subspan(i, n), t,
+                                  stream);
+        }
+    };
+    struct Group {
+        const Weight* weight;
+        std::vector<gguf::VectorJob> jobs;
+        std::int64_t rows = 0;
+    };
+    std::vector<bool> taken(products.size(), false);
+    for (std::size_t begin = 0; begin < products.size();) {
+        // A product whose epilogue reads an output launches alone, in its place.
+        if (products[begin].out.epilogue != gguf::Epilogue::Store) {
+            const Weight& w = *products[begin].weight;
+            const gguf::VectorJob job{w.qdata, w.n, products[begin].activation, products[begin].out};
+            launch(w, {&job, 1});
+            ++begin;
+            continue;
+        }
+        // The Store products up to the next one write disjoint outputs and read only activations,
+        // so their order is free: those of one block type, K and row size share launches, and in a
+        // graph captured on an sm_90+ device the groups run as parallel branches, the fewest rows
+        // first.
+        std::size_t end = begin;
+        while (end < products.size() && products[end].out.epilogue == gguf::Epilogue::Store) {
+            ++end;
+        }
+        std::vector<Group> groups;
+        for (std::size_t first = begin; first < end; ++first) {
+            if (taken[first]) { continue; }
+            Group& group = groups.emplace_back(Group{products[first].weight, {}});
+            for (std::size_t i = first; i < end; ++i) {
+                const auto& p = products[i];
+                if (taken[i] || !same(*group.weight, *p.weight)) { continue; }
+                taken[i] = true;
+                group.jobs.push_back({p.weight->qdata, p.weight->n, p.activation, p.out});
+                group.rows += p.weight->n;
+            }
+        }
+        if (groups.size() == 1) {
+            launch(*groups.front().weight, groups.front().jobs);
+        } else {
+            // Branches start with the fewest rows; elsewhere the groups keep their order.
+            CaptureBranches branches(stream);
+            if (branches.active()) {
+                std::stable_sort(groups.begin(), groups.end(),
+                                 [](const Group& a, const Group& b) { return a.rows < b.rows; });
+            }
+            for (std::size_t g = 0; g < groups.size(); ++g) {
+                if (g > 0) { branches.next(); }
+                launch(*groups[g].weight, groups[g].jobs);
+            }
+            branches.join();
+        }
+        begin = end;
+    }
+}
+
 void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
-                  WorkspaceArena& workspace, cudaStream_t stream) {
+                  WorkspaceArena& workspace, cudaStream_t stream, const void* quantized_x) {
     require_activation(x, "gguf product");
     if (products.empty()) { return; }
     for (const auto& p : products) { require_product(x, p); }
@@ -277,25 +461,40 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
         return;
     }
 
-    if (t <= gguf::kMaxVectorColumns) {
+    if (t <= vector_columns(products)) {
         struct Activation {
             const std::int32_t* columns;
-            void* data;
+            bool transposed;
+            const void* data;
         };
         std::vector<Activation> activations;
+        if (quantized_x != nullptr) {
+            activations.push_back({nullptr, transposed(*products.front().weight, t), quantized_x});
+        }
+        std::vector<GgufVectorProduct> queued;
+        queued.reserve(products.size());
         for (const auto& p : products) {
-            const Weight& w = *p.weight;
-            auto found      = std::find_if(activations.begin(), activations.end(),
-                                           [&](const Activation& a) { return a.columns == w.input_columns; });
+            const Weight& w  = *p.weight;
+            const bool lanes = transposed(w, t);
+            auto found       = std::find_if(activations.begin(), activations.end(),
+                                            [&](const Activation& a) {
+                                                return a.columns == w.input_columns &&
+                                                       a.transposed == lanes;
+                                            });
             if (found == activations.end()) {
                 void* data = workspace.alloc_bytes(gguf::vector_activation_bytes(k, t)).data;
-                gguf::quantize_vector_activation(xb, k, t, w.input_columns, data, stream);
-                activations.push_back({w.input_columns, data});
+                gguf::quantize_vector_activation(xb, k, t, w.input_columns, data, stream, lanes);
+                activations.push_back({w.input_columns, lanes, data});
                 found = activations.end() - 1;
             }
-            gguf::vector_product(gguf_type(w.qtype), w.qdata, row_bytes(w), w.n, k, found->data,
-                                 t, output(p, 0), stream);
+            // Only the caller's activation outlives this call, as a branch needs it to.
+            GraphBranch* branch = found->data == quantized_x && p.f32 == nullptr &&
+                                          p.epilogue == GgufEpilogue::Store
+                                      ? p.branch
+                                      : nullptr;
+            queued.push_back({&w, found->data, output(p, 0), branch});
         }
+        gguf_vector_project(queued, t, stream);
         return;
     }
 
@@ -328,7 +527,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
         const bool direct = p.f32 != nullptr && p.epilogue == GgufEpilogue::Store;
         float* out        = direct ? p.f32 + p.row : plane;
         const std::int64_t stride = direct ? p.f32_rows : w.n;
-        if (gguf::has_matrix_kernel(type)) {
+        if (matrix_kernel(w)) {
             const int layout = gguf::matrix_activation_layout(type);
             auto found = std::find_if(activations.begin(), activations.end(), [&](const Activation& a) {
                 return a.layout == layout && a.columns == w.input_columns;
@@ -349,22 +548,28 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
                 activations.push_back({layout, w.input_columns, data});
                 found = activations.end() - 1;
             }
-            if (p.f32 == nullptr &&
-                (p.epilogue == GgufEpilogue::Store || p.epilogue == GgufEpilogue::Accumulate)) {
-                const gguf::VectorOutput destination = output(p, 0);
-                gguf::matrix_product_bf16(type, w.qdata, row_bytes(w), w.n, k, found->data, t,
-                                          destination.bf16, destination.column_stride, plane, fixup,
-                                          stream, p.epilogue == GgufEpilogue::Accumulate,
-                                          k % 256 != 0);
-                continue;
-            }
-            gguf::matrix_product(type, w.qdata, row_bytes(w), w.n, k, found->data, t, out, stride,
-                                 fixup, stream, k % 256 != 0);
+            try {
+                if (p.f32 == nullptr &&
+                    (p.epilogue == GgufEpilogue::Store || p.epilogue == GgufEpilogue::Accumulate)) {
+                    const gguf::VectorOutput destination = output(p, 0);
+                    gguf::matrix_product_bf16(type, w.qdata, row_bytes(w), w.n, k, found->data, t,
+                                              destination.bf16, destination.column_stride, plane,
+                                              fixup, stream,
+                                              p.epilogue == GgufEpilogue::Accumulate,
+                                              k % 256 != 0);
+                    continue;
+                }
+                gguf::matrix_product(type, w.qdata, row_bytes(w), w.n, k, found->data, t, out,
+                                     stride, fixup, stream, k % 256 != 0);
+            } catch (const std::invalid_argument& e) { refuse_matrix(e, w, t); }
         } else if (t <= kDequantizedVectorColumns) {
             for (std::int32_t first = 0; first < t; first += gguf::kMaxVectorColumns) {
                 const std::int32_t columns = std::min(gguf::kMaxVectorColumns, t - first);
+                // A pass that PTQ1_0's lane kernel takes (one column on sm_80 and newer, up to
+                // eight before) reads the transposed form.
                 gguf::quantize_vector_activation(xb + std::int64_t(first) * k, k, columns,
-                                                 w.input_columns, vector_activation, stream);
+                                                 w.input_columns, vector_activation, stream,
+                                                 transposed(w, columns));
                 gguf::vector_product(type, w.qdata, row_bytes(w), w.n, k, vector_activation,
                                      columns, output(p, first), stream);
             }
@@ -385,7 +590,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
 }
 
 void gguf_linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& workspace,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, const void* quantized_x) {
     GgufProduct product{&w, &out, 0, GgufEpilogue::Store};
     if (out.dtype == DType::FP32) {
         if (!out.is_contiguous() || out.ne[0] != w.n || out.ne[1] != x.ne[1]) {
@@ -394,13 +599,13 @@ void gguf_linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& 
         product.f32      = static_cast<float*>(out.data);
         product.f32_rows = out.ne[0];
     }
-    gguf_project(x, {&product, 1}, workspace, stream);
+    gguf_project(x, {&product, 1}, workspace, stream, quantized_x);
 }
 
 void gguf_linear_add(const Tensor& x, const Weight& w, Tensor& residual,
-                     WorkspaceArena& workspace, cudaStream_t stream) {
+                     WorkspaceArena& workspace, cudaStream_t stream, const void* quantized_x) {
     const GgufProduct product{&w, &residual, 0, GgufEpilogue::Accumulate};
-    gguf_project(x, {&product, 1}, workspace, stream);
+    gguf_project(x, {&product, 1}, workspace, stream, quantized_x);
 }
 
 std::size_t gguf_swiglu_workspace_bytes(const GgufShape& gate, const GgufShape* up,
@@ -418,7 +623,7 @@ std::size_t gguf_swiglu_workspace_bytes(const GgufShape& gate, const GgufShape* 
 
 void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& out,
                  WorkspaceArena& workspace, cudaStream_t stream,
-                 gguf::GateActivation activation) {
+                 gguf::GateActivation activation, const void* quantized_x) {
     require_activation(x, "gguf swiglu");
     require_gguf(gate, "gguf swiglu gate");
     const std::int32_t t    = x.ne[1];
@@ -431,11 +636,15 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
     Weight up_rows;
     if (up == nullptr) {
         if (gate.n != 2 * rows) { throw std::invalid_argument("gguf swiglu: parent is not [gate; up]"); }
-        if (t <= gguf::kMaxVectorColumns) {
-            void* vector_input =
-                workspace.alloc_bytes(gguf::vector_activation_bytes(gate.k, t)).data;
-            gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.data), gate.k, t,
-                                             gate.input_columns, vector_input, stream);
+        if (t <= gguf::vector_columns(gguf_type(gate.qtype))) {
+            const void* vector_input = quantized_x;
+            if (vector_input == nullptr || gate.input_columns != nullptr) {
+                void* own = workspace.alloc_bytes(gguf::vector_activation_bytes(gate.k, t)).data;
+                gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.data), gate.k,
+                                                 t, gate.input_columns, own, stream,
+                                                 transposed(gate, t));
+                vector_input = own;
+            }
             gguf::vector_swiglu(gguf_type(gate.qtype), gate.qdata, row_bytes(gate), rows, gate.k,
                                 vector_input, t, static_cast<__nv_bfloat16*>(out.data), rows,
                                 stream, activation);
@@ -463,7 +672,7 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
     products[1].epilogue   = GgufEpilogue::GateProduct;
     products[1].gate       = gate_plane;
     products[1].activation = activation;
-    gguf_project(x, products, workspace, stream);
+    gguf_project(x, products, workspace, stream, quantized_x);
 }
 
 void gguf_embedding(const Weight& table, const Tensor& ids, Tensor& out, cudaStream_t stream) {

@@ -4,6 +4,7 @@
 #include "core/arena.h"
 #include "core/tensor.h"
 #include "ninfer/ops/sparse_moe.h"
+#include "ops/sparse_moe/share.h"
 
 #include <cuda_runtime.h>
 
@@ -50,15 +51,21 @@ void sparse_moe_decode_launch_d3_small_t(const Tensor& x, const SparseMoeWeights
                                          const int* token_ids, float* token_activations,
                                          std::int32_t tokens, SparseMoeSmallTD3Schedule schedule,
                                          cudaStream_t stream,
-                                         const int* adaptive_route_jobs = nullptr);
+                                         const int* adaptive_route_jobs  = nullptr,
+                                         const SparseMoeShareArgs& share = {});
 void sparse_moe_decode_launch_d4_small_t(const SparseMoeWeights& weights, Tensor& destination,
                                          const int* token_ids, const float* token_alpha,
                                          const float* shared_scale, const float* token_activations,
                                          std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
                                          cudaStream_t stream,
-                                         const int* adaptive_route_jobs = nullptr);
+                                         const int* adaptive_route_jobs  = nullptr,
+                                         const SparseMoeShareArgs& share = {});
+// The D1 router scores of one column (sparse_moe_router_scores), without D1's shared-down warm-up.
+void sparse_moe_router_scores_launch(const Tensor& x, const Weight& router, float* scores,
+                                     cudaStream_t stream);
 void sparse_moe_decode_launch(const Tensor& x, const SparseMoeWeights& weights, Tensor& destination,
                               const SparseMoeDecodePlan& plan,
-                              const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream);
+                              const SparseMoeDecodeWorkspace& workspace, cudaStream_t stream,
+                              const SparseMoeShareArgs& share = {});
 
 } // namespace ninfer::ops::detail

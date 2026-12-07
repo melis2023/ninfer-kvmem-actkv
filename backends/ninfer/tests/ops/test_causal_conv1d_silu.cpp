@@ -1,4 +1,5 @@
 #include "ninfer/ops/causal_conv1d_silu.h"
+#include "ninfer/ops/gdn_gating.h"
 #include "ops/op_tester.h"
 
 #include <cuda_runtime.h>
@@ -20,9 +21,11 @@ using namespace ninfer::test;
 namespace {
 
 // CausalConv1dSiLU has one A16 convolution-reduction profile. Decode, small-T, sequence, prefill,
-// snapshot, and state-alias choices all qualify against this single normwise criterion.
+// snapshot, and state-alias choices all qualify against this single normwise criterion. The
+// relative L2 bound sits just above BF16 storage: the correctly rounded output of the 640-row q
+// slice of the uneven 640/640/1280 split at T = 1 measures 1.87e-3 against the FP64 oracle.
 constexpr ReductionCriterion kCausalConvA16Criterion{
-    /*relative_l2*/ 1.85e-3,
+    /*relative_l2*/ 2.0e-3,
     /*gross_absolute*/ 1.0e-3,
     /*gross_relative_to_max_reference*/ kBf16GrossRelativeFloor,
 };
@@ -52,20 +55,23 @@ struct LogicalInput {
     std::vector<float> weight;
 };
 
-LogicalInput make_input(std::int32_t C, std::int32_t T, std::uint32_t seed) {
+LogicalInput make_input(std::int32_t C, std::int32_t T, std::uint32_t seed,
+                        bool fp32_weight = false) {
     LogicalInput input{
         make_values(static_cast<std::size_t>(C) * static_cast<std::size_t>(T), seed, -3.0F, 3.0F),
         make_values(static_cast<std::size_t>(C) * 4U, seed + 1U, -1.0F, 1.0F),
     };
+    if (fp32_weight) fill_uniform(input.weight, seed + 1U, -1.0f, 1.0f);
 
     // Deterministic cancellation and sign cases remain logical inputs to the same oracle. They
     // catch tap-order mistakes without introducing a route-specific reference.
     const std::array<std::int32_t, 3> channels{0, C / 2, C - 1};
     for (const std::int32_t c : channels) {
-        input.weight[offset(c, 0, C)] = 1.0F;
-        input.weight[offset(c, 1, C)] = -1.0F;
-        input.weight[offset(c, 2, C)] = 1.0F;
-        input.weight[offset(c, 3, C)] = -1.0F;
+        const float magnitude         = fp32_weight ? 1.0009765625f : 1.0f;
+        input.weight[offset(c, 0, C)] = magnitude;
+        input.weight[offset(c, 1, C)] = -magnitude;
+        input.weight[offset(c, 2, C)] = magnitude;
+        input.weight[offset(c, 3, C)] = -magnitude;
         for (std::int32_t t = 0; t < T; ++t) {
             input.x[offset(c, t, C)] = (t & 1) == 0 ? 0.75F : -0.75F;
         }
@@ -298,8 +304,9 @@ int split_rejection_case(std::int32_t T) {
 // One registered geometry, one column count, one state form. `offset_pairs` shifts every
 // destination by one BF16 pair, which the contract admits and the arena never produces.
 int split_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim, std::int32_t value_dim,
-               std::int32_t T, bool alias_state, bool offset_pairs, std::uint32_t seed) {
-    const LogicalInput input       = make_input(C, T, seed);
+               std::int32_t T, bool alias_state, bool offset_pairs, std::uint32_t seed,
+               bool fp32_weight = false) {
+    const LogicalInput input       = make_input(C, T, seed, fp32_weight);
     const std::vector<float> state = make_state(C, seed + 2U);
     const OracleResult oracle      = causal_conv_oracle(input.x, input.weight, state, C, T, false);
     const std::vector<std::uint16_t> x_bits      = bf16_bits(input.x);
@@ -313,7 +320,8 @@ int split_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim, std::int3
     const std::size_t v_bytes = static_cast<std::size_t>(value_dim) * T * sizeof(std::uint16_t);
 
     GuardedDeviceBuffer x(x_bits.size() * sizeof(std::uint16_t));
-    GuardedDeviceBuffer weight(weight_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer weight(weight_bits.size() *
+                               (fp32_weight ? sizeof(float) : sizeof(std::uint16_t)));
     GuardedDeviceBuffer state_in(state_bits.size() * sizeof(std::uint16_t));
     GuardedDeviceBuffer state_out(state_bits.size() * sizeof(std::uint16_t));
     GuardedDeviceBuffer q(q_bytes + pad);
@@ -321,7 +329,9 @@ int split_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim, std::int3
     GuardedDeviceBuffer v(v_bytes + pad);
 
     x.copy_from_host(x_bits.data(), x.bytes());
-    weight.copy_from_host(weight_bits.data(), weight.bytes());
+    weight.copy_from_host(fp32_weight ? static_cast<const void*>(input.weight.data())
+                                      : weight_bits.data(),
+                          weight.bytes());
     state_in.copy_from_host(state_bits.data(), state_in.bytes());
     state_out.fill(0x5a);
     q.fill(kOutputPoison);
@@ -345,7 +355,7 @@ int split_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim, std::int3
     };
 
     Tensor tx(x.data(), DType::BF16, {C, T});
-    Tensor tw(weight.data(), DType::BF16, {C, 4});
+    Tensor tw(weight.data(), fp32_weight ? DType::FP32 : DType::BF16, {C, 4});
     Tensor ts_in(state_in.data(), DType::BF16, {C, 3});
     Tensor ts_out((alias_state ? state_in : state_out).data(), DType::BF16, {C, 3});
     Tensor tq(at(q), DType::BF16, {q_dim, T});
@@ -355,9 +365,9 @@ int split_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim, std::int3
     ops::causal_conv1d_silu_split(tx, tw, ts_in, ts_out, tq, tk, tv, nullptr);
     cuda_synchronize();
 
-    const std::string tag     = "causal_conv1d_silu_split C=" + std::to_string(C) +
-                                " T=" + std::to_string(T) + (alias_state ? " alias" : "") +
-                                (offset_pairs ? " offset" : "");
+    const std::string tag = "causal_conv1d_silu_split C=" + std::to_string(C) +
+                            " T=" + std::to_string(T) + (alias_state ? " alias" : "") +
+                            (offset_pairs ? " offset" : "") + (fp32_weight ? " FP32 weight" : "");
     const std::size_t q_count = static_cast<std::size_t>(q_dim) * static_cast<std::size_t>(T);
     const std::size_t k_count = static_cast<std::size_t>(k_dim) * static_cast<std::size_t>(T);
     const std::size_t v_count = static_cast<std::size_t>(value_dim) * static_cast<std::size_t>(T);
@@ -375,7 +385,12 @@ int split_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim, std::int3
     failures +=
         verify_bits(tag + " final state", (alias_state ? state_in : state_out).data(), final_bits);
     failures += verify_bits(tag + " x preserved", x.data(), x_bits);
-    failures += verify_bits(tag + " weight preserved", weight.data(), weight_bits);
+    if (fp32_weight)
+        failures +=
+            verify_exact((tag + " weight preserved").c_str(),
+                         from_device<float>(weight.data(), input.weight.size()), input.weight);
+    else
+        failures += verify_bits(tag + " weight preserved", weight.data(), weight_bits);
     if (!alias_state) {
         failures += verify_bits(tag + " initial state preserved", state_in.data(), state_bits);
     }
@@ -389,8 +404,90 @@ int split_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim, std::int3
     return failures;
 }
 
-int ordinary_case(std::int32_t C, std::int32_t T, StateCall call, std::uint32_t seed) {
-    const LogicalInput input       = make_input(C, T, seed);
+// The split entry with the GDN gates: its outputs, state and gates bit for bit those of the plain
+// split call followed by gdn_gating on the same inputs (both of which the cases above and
+// ninfer_gdn_gating_test qualify against their oracles), on both routes.
+int split_gating_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim,
+                      std::int32_t value_dim, std::int32_t T, std::int32_t heads, bool a_is_log,
+                      std::uint32_t seed) {
+    const LogicalInput input                     = make_input(C, T, seed, false);
+    const std::vector<float> state               = make_state(C, seed + 2U);
+    const std::vector<std::uint16_t> x_bits      = bf16_bits(input.x);
+    const std::vector<std::uint16_t> weight_bits = bf16_bits(input.weight);
+    const std::vector<std::uint16_t> state_bits  = bf16_bits(state);
+    const std::size_t n = static_cast<std::size_t>(heads) * static_cast<std::size_t>(T);
+    std::vector<float> a(n), b(n), a_log(heads), dt_bias(heads);
+    for (std::size_t i = 0; i < n; ++i) {
+        a[i] = std::sin(0.37F * float(i) + float(seed)) * 6.0F;
+        b[i] = std::cos(0.53F * float(i) + float(seed)) * 5.0F;
+    }
+    for (std::int32_t h = 0; h < heads; ++h) {
+        a_log[h]   = a_is_log ? 0.1F * float(h % 7) - 0.3F : -0.05F * float(h + 1);
+        dt_bias[h] = 0.25F * float(h % 5) - 0.5F;
+    }
+    const std::vector<std::uint16_t> a_bits = bf16_bits(a), b_bits = bf16_bits(b);
+    const std::size_t width = static_cast<std::size_t>(T) * sizeof(std::uint16_t);
+
+    GuardedDeviceBuffer x(x_bits.size() * 2), weight(weight_bits.size() * 2);
+    GuardedDeviceBuffer s1(state_bits.size() * 2), s2(state_bits.size() * 2);
+    GuardedDeviceBuffer q1(q_dim * width), k1(k_dim * width), v1(value_dim * width);
+    GuardedDeviceBuffer q2(q_dim * width), k2(k_dim * width), v2(value_dim * width);
+    GuardedDeviceBuffer da(n * 2), db(n * 2), dlog(heads * 4), dbias(heads * 4);
+    GuardedDeviceBuffer g1(n * 4), beta1(n * 4), g2(n * 4), beta2(n * 4);
+    x.copy_from_host(x_bits.data(), x.bytes());
+    weight.copy_from_host(weight_bits.data(), weight.bytes());
+    s1.copy_from_host(state_bits.data(), s1.bytes());
+    s2.copy_from_host(state_bits.data(), s2.bytes());
+    da.copy_from_host(a_bits.data(), da.bytes());
+    db.copy_from_host(b_bits.data(), db.bytes());
+    dlog.copy_from_host(a_log.data(), dlog.bytes());
+    dbias.copy_from_host(dt_bias.data(), dbias.bytes());
+    for (GuardedDeviceBuffer* out : {&q1, &k1, &v1, &q2, &k2, &v2, &g1, &beta1, &g2, &beta2}) {
+        out->fill(kOutputPoison);
+    }
+
+    Tensor tx(x.data(), DType::BF16, {C, T}), tw(weight.data(), DType::BF16, {C, 4});
+    Tensor ts1(s1.data(), DType::BF16, {C, 3}), ts2(s2.data(), DType::BF16, {C, 3});
+    Tensor tq1(q1.data(), DType::BF16, {q_dim, T}), tk1(k1.data(), DType::BF16, {k_dim, T});
+    Tensor tv1(v1.data(), DType::BF16, {value_dim, T});
+    Tensor tq2(q2.data(), DType::BF16, {q_dim, T}), tk2(k2.data(), DType::BF16, {k_dim, T});
+    Tensor tv2(v2.data(), DType::BF16, {value_dim, T});
+    const Tensor ta(da.data(), DType::BF16, {heads, T}), tb(db.data(), DType::BF16, {heads, T});
+    const Tensor tlog(dlog.data(), DType::FP32, {heads}), tbias(dbias.data(), DType::FP32, {heads});
+    Tensor tg1(g1.data(), DType::FP32, {heads, T}), tbeta1(beta1.data(), DType::FP32, {heads, T});
+    Tensor tg2(g2.data(), DType::FP32, {heads, T}), tbeta2(beta2.data(), DType::FP32, {heads, T});
+
+    const ops::GdnGatingOperands gating{.a        = &ta,
+                                        .b        = &tb,
+                                        .A_log    = &tlog,
+                                        .dt_bias  = &tbias,
+                                        .g        = &tg1,
+                                        .beta     = &tbeta1,
+                                        .a_is_log = a_is_log};
+    ops::causal_conv1d_silu_split(tx, tw, ts1, ts1, tq1, tk1, tv1, nullptr, &gating);
+    ops::causal_conv1d_silu_split(tx, tw, ts2, ts2, tq2, tk2, tv2, nullptr);
+    ops::gdn_gating(ta, tb, tlog, tbias, tg2, tbeta2, nullptr, a_is_log);
+    cuda_synchronize();
+
+    const std::string tag = "causal_conv1d_silu_split gating C=" + std::to_string(C) +
+                            " T=" + std::to_string(T) + " H=" + std::to_string(heads) +
+                            (a_is_log ? "" : " direct A");
+    const auto same       = [&](const std::string& what, GuardedDeviceBuffer& got,
+                                GuardedDeviceBuffer& want) {
+        const auto g = from_device<std::uint8_t>(got.data(), got.bytes());
+        const auto w = from_device<std::uint8_t>(want.data(), want.bytes());
+        return verify_exact((tag + " " + what).c_str(), g, w) +
+               verify_buffer_guards(tag + " " + what, got);
+    };
+    int failures = 0;
+    failures += same("q", q1, q2) + same("k", k1, k2) + same("v", v1, v2) + same("state", s1, s2);
+    failures += same("g", g1, g2) + same("beta", beta1, beta2);
+    return failures;
+}
+
+int ordinary_case(std::int32_t C, std::int32_t T, StateCall call, std::uint32_t seed,
+                  bool fp32_weight = false) {
+    const LogicalInput input       = make_input(C, T, seed, fp32_weight);
     const std::vector<float> state = make_state(C, seed + 2U);
     const OracleResult oracle      = causal_conv_oracle(input.x, input.weight, state, C, T, false);
     const std::vector<std::uint16_t> x_bits      = bf16_bits(input.x);
@@ -399,7 +496,8 @@ int ordinary_case(std::int32_t C, std::int32_t T, StateCall call, std::uint32_t 
     const std::vector<std::uint16_t> final_bits  = bf16_bits(oracle.final_state);
 
     GuardedDeviceBuffer x(x_bits.size() * sizeof(std::uint16_t));
-    GuardedDeviceBuffer weight(weight_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer weight(weight_bits.size() *
+                               (fp32_weight ? sizeof(float) : sizeof(std::uint16_t)));
     GuardedDeviceBuffer state_in(state_bits.size() * sizeof(std::uint16_t));
     std::unique_ptr<GuardedDeviceBuffer> state_out;
     if (call == StateCall::DistinctEntry) {
@@ -409,12 +507,14 @@ int ordinary_case(std::int32_t C, std::int32_t T, StateCall call, std::uint32_t 
     }
     GuardedDeviceBuffer output(x_bits.size() * sizeof(std::uint16_t));
     x.copy_from_host(x_bits.data(), x.bytes());
-    weight.copy_from_host(weight_bits.data(), weight.bytes());
+    weight.copy_from_host(fp32_weight ? static_cast<const void*>(input.weight.data())
+                                      : weight_bits.data(),
+                          weight.bytes());
     state_in.copy_from_host(state_bits.data(), state_in.bytes());
     output.fill(kOutputPoison);
 
     Tensor tx(x.data(), DType::BF16, {C, T});
-    Tensor tw(weight.data(), DType::BF16, {C, 4});
+    Tensor tw(weight.data(), fp32_weight ? DType::FP32 : DType::BF16, {C, 4});
     Tensor ts_in(state_in.data(), DType::BF16, {C, 3});
     Tensor ts_out(state_out == nullptr ? state_in.data() : state_out->data(), DType::BF16, {C, 3});
     Tensor tout(output.data(), DType::BF16, {C, T});
@@ -429,14 +529,20 @@ int ordinary_case(std::int32_t C, std::int32_t T, StateCall call, std::uint32_t 
     cuda_synchronize();
 
     const std::string tag = "causal_conv1d_silu C=" + std::to_string(C) +
-                            " T=" + std::to_string(T) + " " + call_name(call);
+                            " T=" + std::to_string(T) + " " + call_name(call) +
+                            (fp32_weight ? " FP32 weight" : "");
     int failures = 0;
     failures += verify_output(tag + " output", from_device_bf16(output.data(), x_bits.size()),
                               oracle.output);
     failures += verify_bits(tag + " final state",
                             state_out == nullptr ? state_in.data() : state_out->data(), final_bits);
     failures += verify_bits(tag + " x preserved", x.data(), x_bits);
-    failures += verify_bits(tag + " weight preserved", weight.data(), weight_bits);
+    if (fp32_weight)
+        failures +=
+            verify_exact((tag + " weight preserved").c_str(),
+                         from_device<float>(weight.data(), input.weight.size()), input.weight);
+    else
+        failures += verify_bits(tag + " weight preserved", weight.data(), weight_bits);
     if (call == StateCall::DistinctEntry) {
         failures += verify_bits(tag + " initial state preserved", state_in.data(), state_bits);
     }
@@ -593,10 +699,10 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
                           const std::vector<std::int32_t>& initial_slots,
                           const std::vector<std::int32_t>& snapshot_bases,
                           const std::vector<std::int32_t>& valid_columns, std::int32_t slots,
-                          std::uint32_t seed) {
+                          std::uint32_t seed, bool fp32_weight = false) {
     const std::int32_t batch        = static_cast<std::int32_t>(initial_slots.size());
     const bool masked               = !valid_columns.empty();
-    const LogicalInput input        = make_input(C, width * batch, seed);
+    const LogicalInput input        = make_input(C, width * batch, seed, fp32_weight);
     const std::size_t slot_elements = static_cast<std::size_t>(C) * 3U;
     const std::size_t row_elements  = static_cast<std::size_t>(C) * width;
 
@@ -635,7 +741,8 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
     const std::vector<std::uint16_t> expected_bits = bf16_bits(expected_states);
 
     GuardedDeviceBuffer x(x_bits.size() * sizeof(std::uint16_t));
-    GuardedDeviceBuffer weight(weight_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer weight(weight_bits.size() *
+                               (fp32_weight ? sizeof(float) : sizeof(std::uint16_t)));
     GuardedDeviceBuffer state(state_bits.size() * sizeof(std::uint16_t));
     GuardedDeviceBuffer initial(initial_slots.size() * sizeof(std::int32_t));
     GuardedDeviceBuffer bases(snapshot_bases.size() * sizeof(std::int32_t));
@@ -646,14 +753,16 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
     }
     GuardedDeviceBuffer output(x_bits.size() * sizeof(std::uint16_t));
     x.copy_from_host(x_bits.data(), x.bytes());
-    weight.copy_from_host(weight_bits.data(), weight.bytes());
+    weight.copy_from_host(fp32_weight ? static_cast<const void*>(input.weight.data())
+                                      : weight_bits.data(),
+                          weight.bytes());
     state.copy_from_host(state_bits.data(), state.bytes());
     initial.copy_from_host(initial_slots.data(), initial.bytes());
     bases.copy_from_host(snapshot_bases.data(), bases.bytes());
     output.fill(kOutputPoison);
 
     Tensor tx(x.data(), DType::BF16, {C, width, batch});
-    Tensor tw(weight.data(), DType::BF16, {C, 4});
+    Tensor tw(weight.data(), fp32_weight ? DType::FP32 : DType::BF16, {C, 4});
     Tensor tstate(state.data(), DType::BF16, {C, 3, slots});
     Tensor tvalid;
     if (masked) { tvalid = Tensor(valid->data(), DType::I32, {batch}); }
@@ -665,13 +774,18 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
 
     const std::string tag = "causal_conv1d_silu batched snapshot C=" + std::to_string(C) +
                             " W=" + std::to_string(width) + " B=" + std::to_string(batch) +
-                            (masked ? " masked" : " dense");
+                            (masked ? " masked" : " dense") + (fp32_weight ? " FP32 weight" : "");
     int failures = 0;
     failures += verify_output(tag + " output", from_device_bf16(output.data(), x_bits.size()),
                               expected_output);
     failures += verify_bits(tag + " all state slots", state.data(), expected_bits);
     failures += verify_bits(tag + " x preserved", x.data(), x_bits);
-    failures += verify_bits(tag + " weight preserved", weight.data(), weight_bits);
+    if (fp32_weight)
+        failures +=
+            verify_exact((tag + " weight preserved").c_str(),
+                         from_device<float>(weight.data(), input.weight.size()), input.weight);
+    else
+        failures += verify_bits(tag + " weight preserved", weight.data(), weight_bits);
     failures += verify_exact((tag + " initial selectors preserved").c_str(),
                              from_device<std::int32_t>(initial.data(), initial_slots.size()),
                              initial_slots);
@@ -721,6 +835,16 @@ int main() {
     // The peer 35B-A3B geometry is a separate real channel extent.
     constexpr std::int32_t kQwen35Channels = 8192;
     failures += ordinary_case(kQwen35Channels, 257, StateCall::InPlaceEntry, 3257U);
+    for (const std::int32_t T : {1, 7, 40}) {
+        failures += ordinary_case(kQwen35Channels, T, StateCall::InPlaceEntry, 3300U + T, true);
+        failures += ordinary_case(kQwen35Channels, T, StateCall::DistinctEntry, 3400U + T, true);
+        failures += split_case(kQwen35Channels, 2048, 2048, 4096, T, true, true, 3500U + T, true);
+        failures +=
+            batched_snapshot_case(kQwen35Channels, T, {T - 1}, {0}, {}, T + 1, 3600U + T, true);
+    }
+    failures +=
+        batched_snapshot_case(kQwen35Channels, 6, {5, 12}, {0, 6}, {6, 2}, 13, 3700U, true);
+    failures += batched_snapshot_case(kQwen35Channels, 6, {5, 12}, {0, 6}, {}, 13, 3701U, true);
 
     // Snapshot decode, small-T boundary/interior, sequence route, slot 0 initialization, and
     // continuation from selected slots. A nonzero destination base proves that snapshots are not
@@ -749,11 +873,16 @@ int main() {
                                6000U + static_cast<std::uint32_t>(T));
         failures += split_case(kQwen35Channels, 2048, 2048, 4096, T, false, false,
                                7000U + static_cast<std::uint32_t>(T));
-        // A 27B layer's share on each of two and four tensor-parallel ranks.
+        // Tensor-parallel shares, with the rows passed at run time: a 27B layer's half and quarter,
+        // and uneven shares of three key heads with nine value heads and of five with ten.
         failures += split_case(5120, 1024, 1024, 3072, T, false, false,
                                8000U + static_cast<std::uint32_t>(T));
         failures += split_case(2560, 512, 512, 1536, T, false, false,
                                9000U + static_cast<std::uint32_t>(T));
+        failures += split_case(1920, 384, 384, 1152, T, false, false,
+                               10000U + static_cast<std::uint32_t>(T));
+        failures += split_case(2560, 640, 640, 1280, T, false, false,
+                               11000U + static_cast<std::uint32_t>(T));
     }
 
     // The exact-alias state form, on both geometries, across every route boundary.
@@ -771,6 +900,17 @@ int main() {
                                6200U + static_cast<std::uint32_t>(T));
         failures += split_case(kQwen35Channels, 2048, 2048, 4096, T, false, true,
                                7200U + static_cast<std::uint32_t>(T));
+    }
+
+    // The split entry with the GDN gates: whole A3B and 27B layers and a tensor-parallel share,
+    // on the small-T route (one more block) and above it (gdn_gating after the convolution).
+    for (const std::int32_t T : {1, 2, 3, 8, 32, 33, 64}) {
+        failures += split_gating_case(kQwen35Channels, 2048, 2048, 4096, T, 32, true,
+                                      9500U + static_cast<std::uint32_t>(T));
+        failures += split_gating_case(kQwen27Channels, 2048, 2048, 6144, T, 48, true,
+                                      9600U + static_cast<std::uint32_t>(T));
+        failures += split_gating_case(2560, 640, 640, 1280, T, 10, false,
+                                      9700U + static_cast<std::uint32_t>(T));
     }
 
     // Argument rejection, on both sides of the route bound.

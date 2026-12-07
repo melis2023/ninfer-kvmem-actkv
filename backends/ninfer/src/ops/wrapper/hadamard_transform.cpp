@@ -3,7 +3,9 @@
 #include "ninfer/ops/gated_rmsnorm.h"
 #include "ninfer/ops/rmsnorm.h"
 
+#include "core/qtype.h"
 #include "ops/launcher/hadamard_transform.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cmath>
 #include <cstdint>
@@ -35,9 +37,27 @@ bool aligned16(const void* pointer) {
     return (reinterpret_cast<std::uintptr_t>(pointer) & 15U) == 0;
 }
 
+void require_vector_input(const char* op, const void* vector_input) {
+    if (vector_input != nullptr && !aligned16(vector_input)) {
+        throw std::invalid_argument(std::string(op) +
+                                    ": the q8 activation must be 16-byte aligned");
+    }
+}
+
+// A composed route's q8 activation, from the out it stored.
+void quantize_out(const Tensor& out, std::int32_t width, void* vector_input, bool transposed,
+                  cudaStream_t stream) {
+    if (vector_input == nullptr) { return; }
+    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(out.data), width,
+                                     static_cast<int>(out.numel() / width), nullptr, vector_input,
+                                     stream, transposed);
+}
+
 } // namespace
 
-void silu_mul_hadamard(const Tensor& plane, const Tensor& signs, Tensor& out, cudaStream_t stream) {
+void silu_mul_hadamard(const Tensor& plane, const Tensor& signs, Tensor& out, cudaStream_t stream,
+                       void* vector_input, bool transposed) {
+    require_vector_input("silu_mul_hadamard", vector_input);
     if (plane.dtype != DType::BF16 || signs.dtype != DType::BF16 || out.dtype != DType::BF16) {
         throw std::invalid_argument("silu_mul_hadamard: plane/signs/out must be BF16");
     }
@@ -72,7 +92,7 @@ void silu_mul_hadamard(const Tensor& plane, const Tensor& signs, Tensor& out, cu
     if (signs.data == plane.data || signs.data == out.data) {
         throw std::invalid_argument("silu_mul_hadamard: signs must not alias plane or out");
     }
-    detail::silu_mul_hadamard_launch(plane, signs, out, stream);
+    detail::silu_mul_hadamard_launch(plane, signs, out, stream, vector_input, transposed);
 }
 
 void hadamard_transform(const Tensor& x, const Tensor& signs, bool inverse, Tensor& out,
@@ -147,8 +167,10 @@ Tensor columns_view(const Tensor& tensor, std::int32_t width) {
 } // namespace
 
 void rmsnorm_hadamard(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
-                      const Tensor& signs, Tensor& out, cudaStream_t stream) {
+                      const Tensor& signs, Tensor& out, cudaStream_t stream, void* vector_input,
+                      bool transposed) {
     const std::int32_t width = require_rotation("rmsnorm_hadamard", signs, out);
+    require_vector_input("rmsnorm_hadamard", vector_input);
     if (x.ne[0] != width) {
         throw std::invalid_argument("rmsnorm_hadamard: x.ne[0] must equal the sign width");
     }
@@ -162,17 +184,21 @@ void rmsnorm_hadamard(const Tensor& x, const Tensor& weight, float eps, bool uni
         if (out_begin < x_begin + x.bytes() && x_begin < out_begin + out.bytes()) {
             throw std::invalid_argument("rmsnorm_hadamard: out must not overlap x");
         }
-        detail::rmsnorm_hadamard_5120_launch(x, weight, eps, unit_offset, signs, out, stream);
+        detail::rmsnorm_hadamard_5120_launch(x, weight, eps, unit_offset, signs, out, stream,
+                                             vector_input, transposed);
         return;
     }
     rmsnorm(x, weight, eps, unit_offset, out, stream);
     Tensor rows = columns_view(out, width);
     hadamard_transform(rows, signs, false, rows, stream);
+    quantize_out(out, width, vector_input, transposed, stream);
 }
 
 void gated_rmsnorm_hadamard(const Tensor& x, const Tensor& weight, const Tensor& z, float eps,
-                            const Tensor& signs, Tensor& out, cudaStream_t stream) {
+                            const Tensor& signs, Tensor& out, cudaStream_t stream,
+                            void* vector_input, bool transposed) {
     const std::int32_t width = require_rotation("gated_rmsnorm_hadamard", signs, out);
+    require_vector_input("gated_rmsnorm_hadamard", vector_input);
     const std::int32_t d     = x.ne[0];
     if (d <= 0 || width % d != 0) {
         throw std::invalid_argument(
@@ -193,18 +219,21 @@ void gated_rmsnorm_hadamard(const Tensor& x, const Tensor& weight, const Tensor&
                 throw std::invalid_argument("gated_rmsnorm_hadamard: out must not overlap x or z");
             }
         }
-        detail::gated_rmsnorm_hadamard_d128_launch(x, weight, z, eps, signs, heads, out, stream);
+        detail::gated_rmsnorm_hadamard_d128_launch(x, weight, z, eps, signs, heads, out, stream,
+                                                   vector_input, transposed);
         return;
     }
     Tensor rows = out.view({x.ne[0], x.ne[1], x.ne[2], x.ne[3]});
     gated_rmsnorm(x, weight, z, GateActivation::Silu, eps, rows, stream);
     Tensor columns = columns_view(out, width);
     hadamard_transform(columns, signs, false, columns, stream);
+    quantize_out(out, width, vector_input, transposed, stream);
 }
 
 void sigmoid_mul_hadamard(const Tensor& gate, const Tensor& x, const Tensor& signs, Tensor& out,
-                          cudaStream_t stream) {
+                          cudaStream_t stream, void* vector_input, bool transposed) {
     (void)require_rotation("sigmoid_mul_hadamard", signs, out);
+    require_vector_input("sigmoid_mul_hadamard", vector_input);
     if (gate.dtype != DType::BF16 || x.dtype != DType::BF16) {
         throw std::invalid_argument("sigmoid_mul_hadamard: gate/x must be BF16");
     }
@@ -226,7 +255,7 @@ void sigmoid_mul_hadamard(const Tensor& gate, const Tensor& x, const Tensor& sig
         x_begin < out_begin + out.bytes()) {
         throw std::invalid_argument("sigmoid_mul_hadamard: out must alias x exactly or not at all");
     }
-    detail::sigmoid_mul_hadamard_launch(gate, x, signs, out, stream);
+    detail::sigmoid_mul_hadamard_launch(gate, x, signs, out, stream, vector_input, transposed);
 }
 
 void embedding_rotated(const Tensor& ids, const Weight& table, const Tensor& signs, Tensor& out,
@@ -239,18 +268,21 @@ void embedding_rotated(const Tensor& ids, const Weight& table, const Tensor& sig
     if (out.ne[0] != width || out.ne[1] != ids.ne[0] || out.ne[2] != 1 || out.ne[3] != 1) {
         throw std::invalid_argument("embedding_rotated: out must be [K, T] with K the sign width");
     }
-    const bool ptq1 = table.qtype == QType::PTQ1_G128_FP16;
-    if (!is_ternary(table.qtype) || table.layout != QuantLayout::RowSplit ||
-        table.qdata == nullptr || table.scales == nullptr || table.k != width || table.n <= 0 ||
-        table.scale_dtype != DType::FP16 || !aligned4(table.qdata) ||
-        table.padded_shape[1] != width || table.group != 128 ||
-        (ptq1 ? table.qhigh == nullptr || table.high_plane_bytes == 0
-              : table.qhigh != nullptr || table.high_plane_bytes != 0)) {
-        throw std::invalid_argument(
-            "embedding_rotated: table must be a row-split t2_g128_fp16 [vocab, K] weight");
+    const bool t2 = table.qtype == QType::T2_G128_FP16 && table.layout == QuantLayout::RowSplit &&
+                    table.scales != nullptr && table.scale_dtype == DType::FP16;
+    const bool ptq1 =
+        table.qtype == QType::GGUF_PTQ1_0 && table.layout == QuantLayout::GgufBlocks;
+    if ((!t2 && !ptq1) || table.qdata == nullptr || table.k != width || table.n <= 0 ||
+        !aligned4(table.qdata)) {
+        throw std::invalid_argument("embedding_rotated: table must be a row-split t2_g128_fp16 or "
+                                    "a gguf_ptq1_0 [vocab, K] weight");
     }
     if (ids.ne[0] == 0) { return; }
-    detail::embedding_rotated_ternary_launch(ids, table, signs, out, stream);
+    if (t2) {
+        detail::embedding_rotated_t2_launch(ids, table, signs, out, stream);
+    } else {
+        detail::embedding_rotated_ptq1_launch(ids, table, signs, out, stream);
+    }
 }
 
 } // namespace ninfer::ops

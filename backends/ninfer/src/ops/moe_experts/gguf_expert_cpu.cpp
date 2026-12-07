@@ -1,5 +1,6 @@
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
+#include "core/qtype.h"
 #include "ops/common/silu.h"
 #include "ops/moe_experts/gguf_cpu_tables.h"
 
@@ -48,6 +49,13 @@ float round_to_half(float value) noexcept {
     const std::uint32_t rounded = (magnitude + 0xFFFU + ((magnitude >> 13) & 1U)) & ~0x1FFFU;
     if (rounded > 0x477FE000U) { return std::bit_cast<float>(sign | 0x7F800000U); } // past 65504
     return std::bit_cast<float>(sign | rounded);
+}
+
+float ue4m3_half(std::uint8_t x) noexcept {
+    if (x == 0 || x == 0x7F) { return 0.0F; }
+    const unsigned exponent = (x >> 3) & 15U, mantissa = x & 7U;
+    if (exponent == 0) { return float(mantissa) * 0x1p-10F; }
+    return std::bit_cast<float>(((exponent + 119U) << 23) | (mantissa << 20));
 }
 
 std::uint16_t float_to_bf16(float value) noexcept {
@@ -121,6 +129,21 @@ void decode_slice(QType format, const std::uint8_t* row, int slice, GgufCpuSlice
         }
         return;
     }
+    case QType::GGUF_NVFP4: {
+        // Four UE4M3 scale bytes, one per 16 values, then 32 bytes of E2M1 codes (ggml's values,
+        // doubled); a 64-value block is two slices. Value v of sub-block u is the low nibble of
+        // code byte 8 u + v for v < 8, the high nibble of code byte 8 u + v - 8 otherwise.
+        const std::uint8_t* block = row + std::size_t(slice / 2) * 36;
+        const int half            = slice % 2;
+        out.factor[0]             = ue4m3_half(block[2 * half]);
+        out.factor[1]             = ue4m3_half(block[2 * half + 1]);
+        for (int j = 0; j < 32; ++j) {
+            const int sub = 2 * half + j / 16, v = j % 16;
+            const unsigned byte = block[4 + 8 * sub + v % 8];
+            out.weights[j]      = kvalues_mxfp4[v < 8 ? byte & 15U : byte >> 4];
+        }
+        return;
+    }
     case QType::GGUF_Q2_0: {
         // A 64-value block is two slices; codes c in 0..3, value v at bits 2 (v % 4) of byte v / 4,
         // stand for c - 1.
@@ -162,6 +185,29 @@ void decode_slice(QType format, const std::uint8_t* row, int slice, GgufCpuSlice
         }
         return;
     }
+    case QType::GGUF_IQ1_M: {
+        // 32 grid-index bytes, 16 bytes of a nibble per eight values (three high index bits and
+        // the delta's sign), then four 16-bit words of four 3-bit scales each and a nibble of the
+        // block's binary16 multiplier. A weight is eight times the grid's value plus its delta of
+        // +-1/8: 8 c - 7 or 8 c - 9 for the grid's code c in 0..2; the factors carry the eighth.
+        std::uint16_t sc[4];
+        std::memcpy(sc, block + 48, 8);
+        const float d = half_to_float(std::uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0U) |
+                                                    ((sc[2] >> 4) & 0x0F00U) | (sc[3] & 0xF000U)));
+        const unsigned tmp     = unsigned(sc[sub / 2]) >> (6 * (sub % 2));
+        const std::uint8_t* qs = block + 4 * sub;
+        for (int l = 0; l < 4; ++l) {
+            const unsigned qhl = unsigned(block[32 + 2 * sub + l / 2]) >> (4 * (l % 2));
+            const auto* grid   = reinterpret_cast<const std::int8_t*>(iq1s_grid + (qs[l] | ((qhl & 7U) << 8)));
+            const int offset   = (qhl & 8U) != 0 ? 9 : 7;
+            for (int j = 0; j < 8; ++j) {
+                out.weights[8 * l + j] = static_cast<std::int8_t>(8 * (grid[j] + 1) - offset);
+            }
+        }
+        out.factor[0] = d * float(2 * (tmp & 7U) + 1) * 0.125F;
+        out.factor[1] = d * float(2 * ((tmp >> 3) & 7U) + 1) * 0.125F;
+        return;
+    }
     case QType::GGUF_Q6_K: {
         // 128 bytes of low nibbles, 64 of high bit pairs, 16 signed scales, then d. Slice u = 4 h
         // + q: the low (q < 2) or high nibbles of bytes 64 h + 32 (q % 2) ..., bits 2 q of bytes
@@ -177,6 +223,27 @@ void decode_slice(QType format, const std::uint8_t* row, int slice, GgufCpuSlice
         }
         out.factor[0] = d * float(scales[2 * q]);
         out.factor[1] = d * float(scales[2 * q + 1]);
+        return;
+    }
+    case QType::GGUF_Q3_K: {
+        // 32 bytes of high bits, 64 of low bit pairs, 12 bytes of 6-bit scales, then d. Slice u =
+        // 4 h + j: bits 2 j of bytes 32 + 32 h ... and bit 4 h + j of bytes 0 ... (value v's bits
+        // in byte v), standing for low + 4 high - 4; scales 8 h + 2 j (values 0..15) and
+        // 8 h + 2 j + 1 (16..31), less 32: the low nibble (scale k < 8) or high nibble of byte
+        // 96 + k % 8 and two bits 2 (k / 4) of byte 104 + k % 4.
+        const int h = sub / 4, j = sub % 4;
+        const float d = half_to_float(load16(block + 108));
+        const auto scale = [block](int k) {
+            return int(((block[96 + k % 8] >> (4 * (k / 8))) & 15U) |
+                       (((block[104 + k % 4] >> (2 * (k / 4))) & 3U) << 4)) - 32;
+        };
+        for (int v = 0; v < 32; ++v) {
+            const unsigned low  = (block[32 + 32 * h + v] >> (2 * j)) & 3U;
+            const unsigned high = (block[v] >> (4 * h + j)) & 1U;
+            out.weights[v]      = static_cast<std::int8_t>(int(low + 4 * high) - 4);
+        }
+        out.factor[0] = d * float(scale(8 * h + 2 * j));
+        out.factor[1] = d * float(scale(8 * h + 2 * j + 1));
         return;
     }
     default: break;
@@ -198,6 +265,48 @@ void decode_slice(QType format, const std::uint8_t* row, int slice, GgufCpuSlice
         }
         out.factor[0] = d * float(2 * (scale & 15U) + 1) * 0.125F;
         out.factor[1] = d * float(2 * (scale >> 4) + 1) * 0.125F;
+        return;
+    }
+    case QType::GGUF_IQ2_XS: {
+        // d, 32 16-bit words (a 9-bit grid index and a 7-bit sign index each), 8 scale bytes.
+        const std::uint8_t* qs = block + 2 + 8 * sub;
+        const unsigned scale   = block[66 + sub];
+        for (int l = 0; l < 4; ++l) {
+            const unsigned q     = load16(qs + 2 * l);
+            const unsigned signs = ksigns_iq2xs[q >> 9];
+            const auto* grid     = reinterpret_cast<const std::uint8_t*>(iq2xs_grid + (q & 511U));
+            for (int j = 0; j < 8; ++j) { out.weights[8 * l + j] = signed_by(grid[j], signs & (1U << j)); }
+        }
+        out.factor[0] = d * float(2 * (scale & 15U) + 1) * 0.125F;
+        out.factor[1] = d * float(2 * (scale >> 4) + 1) * 0.125F;
+        return;
+    }
+    case QType::GGUF_IQ2_XXS: {
+        // d, then per sub-block four grid-index bytes and a word of four 7-bit sign indices and a
+        // 4-bit scale.
+        const std::uint8_t* qs  = block + 2 + 8 * sub;
+        const std::uint32_t aux = load32(block + 6 + 8 * sub);
+        for (int l = 0; l < 4; ++l) {
+            const unsigned signs = ksigns_iq2xs[(aux >> (7 * l)) & 127U];
+            const auto* grid     = reinterpret_cast<const std::uint8_t*>(iq2xxs_grid + qs[l]);
+            for (int j = 0; j < 8; ++j) { out.weights[8 * l + j] = signed_by(grid[j], signs & (1U << j)); }
+        }
+        out.factor[0] = d * float(2 * (aux >> 28) + 1) * 0.125F;
+        return;
+    }
+    case QType::GGUF_IQ1_S: {
+        // d, 32 grid-index bytes, then per sub-block a 16-bit word of three high index bits per
+        // eight values, a 3-bit scale and the delta's sign. The weights are the grid's codes
+        // c = value + 1 (0..2), factor 1 the delta (+-1/8) less one.
+        const std::uint8_t* qs = block + 2 + 4 * sub;
+        const unsigned qh      = load16(block + 34 + 2 * sub);
+        for (int l = 0; l < 4; ++l) {
+            const auto* grid = reinterpret_cast<const std::int8_t*>(
+                iq1s_grid + (qs[l] | (((qh >> (3 * l)) & 7U) << 8)));
+            for (int j = 0; j < 8; ++j) { out.weights[8 * l + j] = static_cast<std::int8_t>(grid[j] + 1); }
+        }
+        out.factor[0] = d * float(2 * ((qh >> 12) & 7U) + 1);
+        out.factor[1] = (qh & 0x8000U) != 0 ? -1.125F : -0.875F;
         return;
     }
     case QType::GGUF_IQ3_XXS: {
@@ -262,8 +371,11 @@ void rows_scalar(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_beg
     const int tokens = x.tokens();
     const int slices = w.k / 32;
     const bool q2    = w.format == QType::GGUF_Q2_0;
-    const bool two   = w.format == QType::GGUF_IQ2_S;
-    const bool six   = w.format == QType::GGUF_Q6_K;
+    const bool two   = w.format == QType::GGUF_IQ2_S || w.format == QType::GGUF_IQ2_XS ||
+                     w.format == QType::GGUF_IQ1_M;
+    const bool delta = w.format == QType::GGUF_IQ1_S;
+    const bool six   = w.format == QType::GGUF_Q6_K || w.format == QType::GGUF_Q3_K ||
+                     w.format == QType::GGUF_NVFP4;
     const bool min   = w.format == QType::GGUF_Q4_K || w.format == QType::GGUF_Q5_K;
     std::vector<float> lanes(std::size_t(tokens) * 32);
     GgufCpuSlice slice;
@@ -283,6 +395,9 @@ void rows_scalar(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_beg
                 float product     = 0;
                 if (two) {
                     product = scale * std::fma(slice.factor[0], float(dot[0]), slice.factor[1] * float(dot[1]));
+                } else if (delta) {
+                    product = slice.factor[0] * std::fma(scale, float(dot[0] + dot[1]),
+                                                         slice.factor[1] * x.value_sums(t)[s]);
                 } else if (six) {
                     const float low  = slice.factor[0] * float(dot[0]);
                     const float high = slice.factor[1] * float(dot[1]);
@@ -309,6 +424,16 @@ void swiglu_scalar(const float* gate, const float* up, std::size_t count, std::u
 
 void geglu_scalar(const float* gate, const float* up, std::size_t count, std::uint16_t* out) {
     for (std::size_t i = 0; i < count; ++i) { out[i] = float_to_bf16(gelu_tanh(gate[i]) * up[i]); }
+}
+
+void clamped_swiglu_scalar(const float* gate, const float* up, std::size_t count, float scale,
+                           float limit, std::uint16_t* out) {
+    const auto bf16r = [](float v) { return std::bit_cast<float>(std::uint32_t(float_to_bf16(v)) << 16); };
+    for (std::size_t i = 0; i < count; ++i) {
+        const float g = std::min(bf16r(gate[i] * scale), limit);
+        const float u = std::min(std::max(bf16r(up[i] * scale), -limit), limit);
+        out[i]        = float_to_bf16(portable_silu(g) * u);
+    }
 }
 
 } // namespace gguf_cpu_detail
@@ -354,6 +479,66 @@ bool cpu_has_avx2() noexcept {
 #endif
 }
 
+bool cpu_has_avx_vnni() noexcept {
+#if defined(NINFER_CPU_EXPERT_X86) && defined(NINFER_GGUF_CPU_AVX_VNNI_BUILT) && \
+    (defined(__GNUC__) || defined(__clang__))
+    return cpu_has_avx2() && __builtin_cpu_supports("avxvnni");
+#elif defined(NINFER_CPU_EXPERT_X86) && defined(NINFER_GGUF_CPU_AVX_VNNI_BUILT) && defined(_MSC_VER)
+    // Leaf 7 subleaf 1 EAX bit 4.
+    if (!cpu_has_avx2()) { return false; }
+    int regs[4];
+    __cpuidex(regs, 7, 1);
+    return all_bits(static_cast<unsigned>(regs[0]), 1U << 4);
+#else
+    return false;
+#endif
+}
+
+bool cpu_has_avx512_vnni() noexcept {
+#if defined(NINFER_CPU_EXPERT_X86) && (defined(__GNUC__) || defined(__clang__))
+    return cpu_has_avx2() && __builtin_cpu_supports("avx512f") &&
+           __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni");
+#elif defined(NINFER_CPU_EXPERT_X86) && defined(_MSC_VER)
+    // XCR0 opmask and ZMM state; leaf 7 EBX AVX512F and AVX512VL, ECX AVX512_VNNI.
+    if (!cpu_has_avx2()) { return false; }
+    const CpuFeatures cpu = cpu_features();
+    int regs[4];
+    __cpuidex(regs, 7, 0);
+    return (cpu.xcr0 & 0xE6U) == 0xE6U && all_bits(cpu.leaf7_ebx, (1U << 16) | (1U << 31)) &&
+           all_bits(static_cast<unsigned>(regs[2]), 1U << 11);
+#else
+    return false;
+#endif
+}
+
+// AMD's CPUs, whose AVX-VNNI rows of some formats measured slower than Intel's (gguf_cpu_rows_backend).
+bool cpu_is_amd() noexcept {
+#if defined(NINFER_CPU_EXPERT_X86) && (defined(__GNUC__) || defined(__clang__))
+    static const bool amd = __builtin_cpu_is("amd");
+    return amd;
+#elif defined(NINFER_CPU_EXPERT_X86) && defined(_MSC_VER)
+    static const bool amd = [] {
+        int regs[4];
+        __cpuid(regs, 0);
+        char vendor[12];
+        std::memcpy(vendor, &regs[1], 4); // EBX, EDX, ECX: "AuthenticAMD"
+        std::memcpy(vendor + 4, &regs[3], 4);
+        std::memcpy(vendor + 8, &regs[2], 4);
+        return std::memcmp(vendor, "AuthenticAMD", 12) == 0;
+    }();
+    return amd;
+#else
+    return false;
+#endif
+}
+
+GgufCpuBackend automatic_backend() noexcept {
+    if (cpu_has_avx_vnni()) { return GgufCpuBackend::AvxVnni; }
+    if (cpu_has_avx512_vnni()) { return GgufCpuBackend::Avx512Vnni; }
+    if (cpu_has_avx2()) { return GgufCpuBackend::Avx2; }
+    return GgufCpuBackend::Scalar;
+}
+
 } // namespace
 
 bool gguf_cpu_supported(QType format) noexcept {
@@ -362,14 +547,20 @@ bool gguf_cpu_supported(QType format) noexcept {
     case QType::GGUF_Q4_0:
     case QType::GGUF_Q5_0:
     case QType::GGUF_Q8_0:
+    case QType::GGUF_Q3_K:
     case QType::GGUF_Q4_K:
     case QType::GGUF_Q5_K:
     case QType::GGUF_Q6_K:
     case QType::GGUF_IQ4_NL:
+    case QType::GGUF_IQ1_S:
+    case QType::GGUF_IQ1_M:
+    case QType::GGUF_IQ2_XXS:
+    case QType::GGUF_IQ2_XS:
     case QType::GGUF_IQ2_S:
     case QType::GGUF_IQ3_XXS:
     case QType::GGUF_IQ3_S:
-    case QType::GGUF_IQ4_XS: return true;
+    case QType::GGUF_IQ4_XS:
+    case QType::GGUF_NVFP4: return true;
     default: return false;
     }
 }
@@ -379,18 +570,53 @@ bool gguf_cpu_backend_available(GgufCpuBackend backend) noexcept {
     case GgufCpuBackend::Automatic:
     case GgufCpuBackend::Scalar: return true;
     case GgufCpuBackend::Avx2: return cpu_has_avx2();
+    case GgufCpuBackend::AvxVnni: return cpu_has_avx_vnni();
+    case GgufCpuBackend::Avx512Vnni: return cpu_has_avx512_vnni();
     }
     return false;
 }
 
 const char* gguf_cpu_backend_name(GgufCpuBackend backend) noexcept {
-    return gguf_cpu_backend_selected(backend) == GgufCpuBackend::Avx2 ? "avx2" : "scalar";
+    switch (gguf_cpu_backend_selected(backend)) {
+    case GgufCpuBackend::Avx2: return "avx2";
+    case GgufCpuBackend::AvxVnni: return "avx-vnni";
+    case GgufCpuBackend::Avx512Vnni: return "avx512-vnni";
+    default: return "scalar";
+    }
 }
 
 GgufCpuBackend gguf_cpu_backend_selected(GgufCpuBackend requested) noexcept {
     if (requested != GgufCpuBackend::Automatic) { return requested; }
-    if (cpu_has_avx2()) { return GgufCpuBackend::Avx2; }
-    return GgufCpuBackend::Scalar;
+    static const GgufCpuBackend automatic = automatic_backend();
+    return automatic;
+}
+
+bool gguf_cpu_backend_avx2(GgufCpuBackend backend) noexcept {
+    const GgufCpuBackend selected = gguf_cpu_backend_selected(backend);
+    return selected == GgufCpuBackend::Avx2 || selected == GgufCpuBackend::AvxVnni ||
+           selected == GgufCpuBackend::Avx512Vnni;
+}
+
+GgufCpuBackend gguf_cpu_rows_backend(QType format, GgufCpuBackend backend) noexcept {
+    const GgufCpuBackend selected = gguf_cpu_backend_selected(backend);
+    if (selected != GgufCpuBackend::AvxVnni && selected != GgufCpuBackend::Avx512Vnni) { return selected; }
+    // AVX2's rows for the formats whose vpdpbusd rows measured slower (ninfer_gguf_cpu_rows_bench,
+    // 2026-11-27, medians of three rounds of 1, 4 and 8 tokens on one thread and one a core): Q8_0
+    // by 6-10% on one thread of a Ryzen 9 9950X and no faster on a Ryzen 7 7700X or a Core i5-12600K;
+    // IQ2_XXS and IQ2_S by 1-4% for 4 and 8 tokens on the 9950X, faster on the 12600K; with
+    // AVX512-VNNI, whose unit the compiler builds with other register moves, the grid formats with
+    // sign bytes by 1.5-6% for one token on the 7700X.
+    bool avx2_rows = false;
+    switch (format) {
+    case QType::GGUF_Q8_0: avx2_rows = true; break;
+    case QType::GGUF_IQ2_XXS:
+    case QType::GGUF_IQ2_S: avx2_rows = selected == GgufCpuBackend::Avx512Vnni || cpu_is_amd(); break;
+    case QType::GGUF_IQ1_S:
+    case QType::GGUF_IQ2_XS:
+    case QType::GGUF_IQ3_S: avx2_rows = selected == GgufCpuBackend::Avx512Vnni; break;
+    default: break;
+    }
+    return avx2_rows ? GgufCpuBackend::Avx2 : selected;
 }
 
 GgufCpuActivation::GgufCpuActivation(int token_capacity, int k)
@@ -401,6 +627,11 @@ GgufCpuActivation::GgufCpuActivation(int token_capacity, int k)
     if (token_capacity <= 0 || k <= 0 || k % 32 != 0) {
         throw std::invalid_argument("GGUF CPU activation: k must be a positive multiple of 32");
     }
+}
+
+void GgufCpuActivation::fit(int tokens, int k) {
+    if (k_ == k && capacity_ >= tokens) { return; }
+    *this = GgufCpuActivation(std::max(8, int(std::bit_ceil(unsigned(std::max(tokens, 1))))), k);
 }
 
 // ggml's quantize_q8_1 as the GPU computes it (ggml_bridge_vec.cuh decode_quantize): per 32
@@ -516,8 +747,15 @@ void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_b
         throw std::invalid_argument("GGUF CPU expert: mismatched matrix, activation or rows");
     }
 #if defined(NINFER_CPU_EXPERT_X86)
-    if (gguf_cpu_backend_selected(backend) == GgufCpuBackend::Avx2) {
-        return gguf_cpu_detail::rows_avx2(w, x, row_begin, row_end, y, y_stride);
+    switch (gguf_cpu_rows_backend(w.format, backend)) {
+    case GgufCpuBackend::Avx2: return gguf_cpu_detail::rows_avx2(w, x, row_begin, row_end, y, y_stride);
+#    if defined(NINFER_GGUF_CPU_AVX_VNNI_BUILT)
+    case GgufCpuBackend::AvxVnni:
+        return gguf_cpu_detail::rows_avx_vnni(w, x, row_begin, row_end, y, y_stride);
+#    endif
+    case GgufCpuBackend::Avx512Vnni:
+        return gguf_cpu_detail::rows_avx512_vnni(w, x, row_begin, row_end, y, y_stride);
+    default: break;
     }
 #endif
     gguf_cpu_detail::rows_scalar(w, x, row_begin, row_end, y, y_stride);
@@ -526,7 +764,7 @@ void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_b
 void gguf_cpu_swiglu_bf16(const float* gate, const float* up, std::size_t count, std::uint16_t* out,
                           [[maybe_unused]] GgufCpuBackend backend) {
 #if defined(NINFER_CPU_EXPERT_X86)
-    if (gguf_cpu_backend_selected(backend) == GgufCpuBackend::Avx2) {
+    if (gguf_cpu_backend_avx2(backend)) {
         return gguf_cpu_detail::swiglu_avx2(gate, up, count, out);
     }
 #endif
@@ -536,11 +774,22 @@ void gguf_cpu_swiglu_bf16(const float* gate, const float* up, std::size_t count,
 void gguf_cpu_geglu_bf16(const float* gate, const float* up, std::size_t count, std::uint16_t* out,
                          [[maybe_unused]] GgufCpuBackend backend) {
 #if defined(NINFER_CPU_EXPERT_X86)
-    if (gguf_cpu_backend_selected(backend) == GgufCpuBackend::Avx2) {
+    if (gguf_cpu_backend_avx2(backend)) {
         return gguf_cpu_detail::geglu_avx2(gate, up, count, out);
     }
 #endif
     gguf_cpu_detail::geglu_scalar(gate, up, count, out);
+}
+
+void gguf_cpu_clamped_swiglu_bf16(const float* gate, const float* up, std::size_t count, float scale,
+                                  float limit, std::uint16_t* out,
+                                  [[maybe_unused]] GgufCpuBackend backend) {
+#if defined(NINFER_CPU_EXPERT_X86)
+    if (gguf_cpu_backend_avx2(backend)) {
+        return gguf_cpu_detail::clamped_swiglu_avx2(gate, up, count, scale, limit, out);
+    }
+#endif
+    gguf_cpu_detail::clamped_swiglu_scalar(gate, up, count, scale, limit, out);
 }
 
 } // namespace ninfer::ops

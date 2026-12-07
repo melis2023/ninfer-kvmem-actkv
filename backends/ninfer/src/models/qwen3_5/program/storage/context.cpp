@@ -1,13 +1,11 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
-#include "core/device.h"
+#include "core/device_launch.h"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
@@ -105,6 +103,7 @@ void ProgramImpl::invalidate_lane(std::uint32_t lane) noexcept {
     if (lane >= max_concurrency) { return; }
     ++lane_epochs[lane];
     if (lane_epochs[lane] == 0) { ++lane_epochs[lane]; }
+    stop_hold_release(lane);
 }
 
 SequenceState& ProgramImpl::active_sequence(std::uint32_t lane) {
@@ -252,7 +251,7 @@ void ProgramImpl::retire_continuation_slot(std::uint32_t index) noexcept {
     sequence.text_kv_valid           = 0;
     sequence.mtp_kv_valid            = 0;
     sequence.dflash_context_frontier = 0;
-    sequence.dflash_context_floor = 0;
+    sequence.dflash_context_floor    = 0;
     sequence.mtp_draft_count         = 0;
     sequence.mtp_drafts_pending      = false;
     sequence.tail_hidden_valid       = false;
@@ -958,7 +957,8 @@ ProgramImpl::shared_prefix_summary(const SharedPrefixState& shared) const {
 }
 
 PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
-                                             runtime::ExecutionTiming* failed_timing) {
+                                             runtime::ExecutionTiming* failed_timing,
+                                             std::uint32_t max_tokens) {
     if (pending_transaction_ || !valid_sequence(sequence)) {
         throw std::logic_error("prefill sequence capability is invalid");
     }
@@ -967,17 +967,9 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence,
         throw std::logic_error("prefill advance requires a prefilling sequence");
     }
     try {
-        runtime::PrefillStepResult step = advance_prefill_raw(lane, failed_timing);
+        runtime::PrefillStepResult step = advance_prefill_raw(lane, failed_timing, max_tokens);
         if (failed_timing != nullptr) { *failed_timing += step.timing; }
         return wrap_prefill(lane, std::move(step));
-    } catch (const kvmem::MemoryError&) {
-        // Engine owns resource settlement. Keep the sequence capability valid
-        // until it can abort this request outside any peer's open transaction.
-        throw;
-    } catch (const runtime::RequestResourceError&) {
-        // Deferred CPU Vision loading can fail before this unit executes. Like a storage
-        // failure, it is request-local: preserve ownership for the Engine's ordered abort.
-        throw;
     } catch (...) {
         const Clock::time_point cleanup_started = Clock::now();
         clear_execution_failure_lanes(std::span<const std::uint32_t>(&lane, 1));
@@ -1512,6 +1504,7 @@ const qwen3_5::PagedKVCache* ProgramImpl::backend_kv_cache() const noexcept {
 }
 
 std::uint32_t ProgramImpl::backend_kv_valid(const SequenceState& sequence) const noexcept {
+    if (!sequence.kv || !sequence.kv->backend) { return 0; }
     if (speculative_backend == SpeculativeBackend::Mtp) { return sequence.mtp_kv_valid; }
     if (speculative_backend == SpeculativeBackend::DFlash) {
         return sequence.dflash_context_frontier;
@@ -1593,7 +1586,7 @@ void ProgramImpl::unbind_sequence_kv(SequenceState& sequence) noexcept {
 
 void ProgramImpl::ensure_sequence_kv_lease(SequenceState& sequence, std::uint32_t main_tokens,
                                            std::uint32_t backend_tokens) {
-    if (kvmem_window_tokens || !context_cache.kv_lease_growth) { return; }
+    if (!context_cache.kv_lease_growth.value_or(false)) { return; }
     // Only a decode step may extend the lease: materialization during admission has to leave the
     // sequence holding exactly the entitlement its plan declared.
     RequestControl& request = requests[sequence.lane];
@@ -1776,9 +1769,15 @@ void ProgramImpl::ensure_sequence_kv_mapped(SequenceState& sequence, std::uint32
         throw std::logic_error("backend KV materialization requested without an allocation");
     }
     ensure_sequence_kv_lease(sequence, main_tokens, backend_tokens);
-    text_kv_addresses->ensure_mapped_to_tokens(sequence.kv->text, compact_position(sequence, main_tokens), compute_streams);
+    const auto mapped_tokens = [&](std::uint32_t tokens) {
+        const auto compact = compact_position(sequence, tokens);
+        return kvmem_window_tokens ? std::min(compact, kvmem_window_tokens) : compact;
+    };
+    text_kv_addresses->ensure_mapped_to_tokens(sequence.kv->text, mapped_tokens(main_tokens),
+                                               compute_streams);
     if (backend_tokens != 0) {
-        backend_kv_addresses->ensure_mapped_to_tokens(*sequence.kv->backend, compact_position(sequence, backend_tokens),
+        backend_kv_addresses->ensure_mapped_to_tokens(*sequence.kv->backend,
+                                                      mapped_tokens(backend_tokens),
                                                       compute_streams);
     }
 }
@@ -1789,9 +1788,13 @@ void ProgramImpl::commit_sequence_kv(SequenceState& sequence, std::uint32_t main
         (backend_tokens != 0 && !sequence.kv->backend)) {
         throw std::logic_error("KV commit request is outside the sequence bundle");
     }
-    text_kv_addresses->commit_frontier(sequence.kv->text, compact_position(sequence, main_tokens));
+    const auto mapped_tokens = [&](std::uint32_t tokens) {
+        const auto compact = compact_position(sequence, tokens);
+        return kvmem_window_tokens ? std::min(compact, kvmem_window_tokens) : compact;
+    };
+    text_kv_addresses->commit_frontier(sequence.kv->text, mapped_tokens(main_tokens));
     if (sequence.kv->backend) {
-        backend_kv_addresses->commit_frontier(*sequence.kv->backend, compact_position(sequence, backend_tokens));
+        backend_kv_addresses->commit_frontier(*sequence.kv->backend, mapped_tokens(backend_tokens));
     }
     if (hybrid_) { hybrid_publish_blocks(sequence); }
 }
@@ -1804,9 +1807,14 @@ void ProgramImpl::trim_sequence_kv(SequenceState& sequence, std::uint32_t main_t
     if (backend_tokens != 0 && !sequence.kv->backend) {
         throw std::logic_error("backend KV trim requested without an allocation");
     }
-    text_kv_addresses->destructive_truncate(sequence.kv->text, compact_position(sequence, main_tokens));
+    const auto mapped_tokens = [&](std::uint32_t tokens) {
+        const auto compact = compact_position(sequence, tokens);
+        return kvmem_window_tokens ? std::min(compact, kvmem_window_tokens) : compact;
+    };
+    text_kv_addresses->destructive_truncate(sequence.kv->text, mapped_tokens(main_tokens));
     if (sequence.kv->backend) {
-        backend_kv_addresses->destructive_truncate(*sequence.kv->backend, compact_position(sequence, backend_tokens));
+        backend_kv_addresses->destructive_truncate(*sequence.kv->backend,
+                                                   mapped_tokens(backend_tokens));
     }
 }
 
@@ -1907,7 +1915,7 @@ void ProgramImpl::ordered_reset(SequenceState& sequence) {
     sequence.text_kv_valid           = 0;
     sequence.mtp_kv_valid            = 0;
     sequence.dflash_context_frontier = 0;
-    sequence.dflash_context_floor = 0;
+    sequence.dflash_context_floor    = 0;
 }
 
 

@@ -1,14 +1,10 @@
 #include "serve/http_server.h"
-#include "serve/openai_chat.h"
-#include "serve/kvmem_metrics.h"
-#include "kvmem/monitor.hpp"
-#include "kvmem/monitor_hardware.hpp"
 #include "serve/slot_files.h"
 
+#include "core/gpu_telemetry.h"
 #include "product/logging/logging.h"
 #include "serve/anthropic_messages.h"
 #include "serve/http_transport.h"
-#include "serve/kvmem_status_json.h"
 #include "serve/mcp_proxy.h"
 #include "serve/openai_common.h"
 #include "serve/request_log.h"
@@ -18,13 +14,13 @@
 #include <spdlog/logger.h>
 
 #include <chrono>
-#include <cuda_runtime_api.h>
 #include <exception>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace ninfer::serve {
 namespace {
@@ -36,7 +32,7 @@ constexpr std::string_view kCorsAllowedHeaders =
 // API routes keep their own 404s. Every other GET path belongs to the WebUI, whose client-side
 // router owns paths the server has no file for.
 bool is_api_path(std::string_view path) {
-    return path.starts_with("/api/monitor/") || path == "/v1" || path.starts_with("/v1/") || path == "/health" || path == "/metrics" ||
+    return path == "/v1" || path.starts_with("/v1/") || path == "/health" || path == "/metrics" ||
            path == "/stats" || path == "/slots" || path == "/props" || path == "/models" ||
            path.starts_with("/models/") || path == "/completion" || path == "/completions" ||
            path == "/tokenize" || path == "/detokenize" || path == "/apply-template" ||
@@ -161,6 +157,7 @@ bool report_has_activity(const ThroughputReport& report) {
            report.current.host_state_occupied_slots != report.previous.host_state_occupied_slots ||
            report.current.device_main_kv_occupied_pages !=
                report.previous.device_main_kv_occupied_pages ||
+           report.current.device_kv_occupied_tokens != report.previous.device_kv_occupied_tokens ||
            report.current.device_main_kv_lease_pages !=
                report.previous.device_main_kv_lease_pages ||
            report.current.device_backend_kv_occupied_pages !=
@@ -199,9 +196,11 @@ const char* endpoint_name(std::string_view request_path) noexcept {
     if (path == "/v1/responses/input_tokens") { return "openai_responses_input_tokens"; }
     if (path == "/v1/messages") { return "anthropic_messages"; }
     if (path == "/v1/messages/count_tokens") { return "anthropic_count_tokens"; }
+    if (path == "/v1/answer_now") { return "answer_now"; }
     if (path == "/v1/load") { return "load"; }
     if (path == "/stats") { return "stats"; }
     if (path == "/slots" || path.starts_with("/slots/")) { return "slots"; }
+    if (path == "/shutdown") { return "shutdown"; }
     if (path == "/models" || path.starts_with("/models/")) { return "models"; }
     return "http_route";
 }
@@ -213,6 +212,57 @@ std::string response_request_id(const httplib::Response& response) {
 }
 
 } // namespace
+
+void HttpServer::offer_answer_now(GenerationRequest& generation) {
+    generation.answer_now = std::make_shared<ninfer::AnswerNowSignal>();
+}
+
+void HttpServer::enroll_answer_now(PreparedRequest& prepared, const GenerationRequest& generation,
+                                   const httplib::Response& res) {
+    prepared.answer_now_enrollment =
+        answer_now_.enroll(response_request_id(res), generation.answer_now);
+}
+
+// POST /v1/answer_now {"request_id": ...}: the reply with that response request id closes its
+// reasoning at the end of its next round and answers in the same response.
+void HttpServer::handle_answer_now(const httplib::Request& req, httplib::Response& res) {
+    std::string id;
+    try {
+        const auto body = parse_json_body(req);
+        const auto found = body.find("request_id");
+        if (found == body.end() || !found->is_string() || found->get<std::string>().empty()) {
+            ApiError error;
+            error.param   = "request_id";
+            error.message = "request_id must be the non-empty x-request-id or request-id of a "
+                            "running reply";
+            throw ApiException(error);
+        }
+        id = found->get<std::string>();
+    } catch (const ApiException& exception) {
+        write_openai_error(res, exception.error());
+        return;
+    }
+    ApiError error;
+    switch (answer_now_.request(id)) {
+    case AnswerNowRegistry::Outcome::Accepted:
+        res.set_content(nlohmann::json{{"request_id", id}, {"status", "accepted"}}.dump(),
+                        "application/json");
+        return;
+    case AnswerNowRegistry::Outcome::Answering:
+        error.status  = 409;
+        error.code    = "already_answering";
+        error.message = "the reply is past its reasoning or does not reason";
+        break;
+    case AnswerNowRegistry::Outcome::Unknown:
+        error.status  = 404;
+        error.type    = "not_found_error";
+        error.code    = "request_not_found";
+        error.message = "no running reply has this request id";
+        break;
+    }
+    error.param = "request_id";
+    write_openai_error(res, error);
+}
 
 bool requires_api_key(const std::string& api_key, bool webui_enabled,
                       const httplib::Request& request) {
@@ -310,8 +360,6 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
       request_jsonl_(options_.request_log_jsonl, options_.artifact_path, std::move(logger),
                      static_cast<std::uint64_t>(options_.request_log_max_mib) << 20U,
                      options_.request_log_keep) {
-    monitor_ = std::make_unique<kvmem::monitor>();
-    monitor_hardware_ = std::make_unique<kvmem::monitor_hardware>();
     if (options_.log_stats_panel && panel != nullptr && panel->enabled()) {
         console_stats_ = std::make_unique<ConsoleStatsPanel>(std::move(panel));
     }
@@ -357,24 +405,16 @@ void HttpServer::RequestLifecycle::response_failure(const RequestFailure& failur
     owner_->record_response_failure(context_.id, failure);
 }
 
-std::shared_ptr<HttpServer::RequestLifecycle> HttpServer::begin_request(RequestLogContext context, PreparedRequest& prepared) {
-    auto lifecycle = std::make_shared<RequestLifecycle>(*this, context);
-    const auto id = std::to_string(context.id);
-    prepared.monitor_update = [this, id](const nlohmann::json& values) { monitor_->update(id, values); };
-    monitor_->update(id, {{"prompt_tokens", prepared.prompt_tokens}, {"generated_tokens", 0}});
-    return lifecycle;
+std::shared_ptr<HttpServer::RequestLifecycle> HttpServer::begin_request(RequestLogContext context) {
+    return std::make_shared<RequestLifecycle>(*this, std::move(context));
 }
 
 void HttpServer::record_request_start(const RequestLogContext& context) {
-    monitor_->begin(context.protocol, std::to_string(context.id));
-    monitor_->update(std::to_string(context.id), {{"limit", context.requested_output_tokens}, {"model", context.model}});
     request_jsonl_.write_request_start(context);
     operational_log_.request_start(context);
 }
 
 void HttpServer::record_request_rejected(const RequestRejectionLogContext& context) {
-    monitor_->begin(context.protocol, std::to_string(context.id));
-    monitor_->finish(std::to_string(context.id), "error");
     request_jsonl_.write_request_rejected(context);
     metrics_.record_rejection();
     operational_log_.request_rejected(context);
@@ -386,8 +426,6 @@ void HttpServer::record_request_rejected(const RequestRejectionLogContext& conte
 
 void HttpServer::record_request_done(const RequestLogContext& context,
                                      const GenerationOutcome& outcome) {
-    monitor_->update(std::to_string(context.id), kvmem_monitor_outcome(outcome));
-    monitor_->finish(std::to_string(context.id), "completed");
     request_jsonl_.write_request_done(context, outcome);
     metrics_.record_done(outcome);
     operational_log_.request_done(context, outcome);
@@ -396,9 +434,6 @@ void HttpServer::record_request_done(const RequestLogContext& context,
 
 void HttpServer::record_request_failure(const RequestLogContext& context,
                                         const RequestFailure& failure) {
-    monitor_->update(std::to_string(context.id), {{"finish_reason",
-        failure.classification == RequestFailureClass::ClientDisconnected ? "disconnect" : "error"}});
-    monitor_->finish(std::to_string(context.id), failure.classification == RequestFailureClass::ClientDisconnected ? "disconnected" : "error");
     request_jsonl_.write_request_error(context, failure.machine_message);
     metrics_.record_failure();
     operational_log_.request_failure(context, failure);
@@ -406,7 +441,6 @@ void HttpServer::record_request_failure(const RequestLogContext& context,
 }
 
 void HttpServer::record_response_failure(std::uint64_t request_id, const RequestFailure& failure) {
-    monitor_->finish(std::to_string(request_id), failure.classification == RequestFailureClass::ClientDisconnected ? "disconnected" : "error");
     operational_log_.response_failure(request_id, failure);
 }
 
@@ -636,13 +670,6 @@ void HttpServer::register_routes() {
     server_.Get("/metrics", [this](const httplib::Request& req, httplib::Response& res) {
         handle_metrics(req, res);
     });
-    server_.Get("/api/monitor/snapshot", [this](const httplib::Request&, httplib::Response& res) {
-        auto data = monitor_->snapshot();
-        data["hardware"] = monitor_hardware_->snapshot();
-        data["backend"] = "ninfer";
-        res.set_header("Cache-Control", "no-store");
-        res.set_content(data.dump(), "application/json");
-    });
     server_.Get("/stats", [this](const httplib::Request& req, httplib::Response& res) {
         handle_stats(req, res);
     });
@@ -652,8 +679,19 @@ void HttpServer::register_routes() {
     register_post(R"(/slots/(\d+))", [this](const httplib::Request& req, httplib::Response& res) {
         handle_slot_action(req, res);
     });
+    // The supervisor's graceful stop: POST /shutdown runs the Ctrl+Break path, gated by its own
+    // --admin-token (not the API key). Registered only when a token is set, so the route is
+    // absent -- and the port answers 404 -- otherwise.
+    if (!options_.admin_token.empty()) {
+        register_post("/shutdown", [this](const httplib::Request& req, httplib::Response& res) {
+            handle_shutdown(req, res);
+        });
+    }
     server_.Get("/props", [this](const httplib::Request& req, httplib::Response& res) {
         handle_props(req, res);
+    });
+    server_.Get("/lora-adapters", [this](const httplib::Request& req, httplib::Response& res) {
+        handle_lora_adapters(req, res);
     });
     for (const char* base : {"/v1", "/v1/"}) {
         server_.Get(base, [this](const httplib::Request&, httplib::Response& res) {
@@ -746,6 +784,10 @@ void HttpServer::register_routes() {
                   [this](const httplib::Request& req, httplib::Response& res) {
                       handle_response_compact(req, res);
                   });
+    register_post(api_route_pattern("/answer_now"),
+                  [this](const httplib::Request& req, httplib::Response& res) {
+                      handle_answer_now(req, res);
+                  });
     register_post(api_route_pattern(R"(/responses/([^/]+)/cancel)"),
                   [this](const httplib::Request& req, httplib::Response& res) {
                       handle_response_cancel(req, res);
@@ -795,10 +837,8 @@ void HttpServer::handle_webui(const httplib::Request& req, httplib::Response& re
         return;
     }
     const bool gzip         = req.get_header_value("Accept-Encoding").find("gzip") != std::string::npos;
-    if (req.path == "/monitor") { res.set_redirect("/monitor/"); return; }
-    const std::string asset_path = req.path == "/monitor/" ? "/monitor/index.html" : req.path;
-    const WebUiAsset* asset = asset_path.size() > 1
-                                  ? find_webui_asset(std::string_view(asset_path).substr(1), gzip)
+    const WebUiAsset* asset = req.path.size() > 1
+                                  ? find_webui_asset(std::string_view(req.path).substr(1), gzip)
                                   : nullptr;
     if (asset == nullptr) { asset = find_webui_asset("index.html", gzip); }
     if (asset == nullptr) {
@@ -1043,13 +1083,70 @@ void HttpServer::handle_health(httplib::Response& res) const {
                     "application/json");
 }
 
+void HttpServer::handle_shutdown(const httplib::Request& req, httplib::Response& res) {
+    // The route exists only when --admin-token is set. When an engine API key is configured,
+    // pre_route has already required it on this request, so a caller then carries two keys: the
+    // engine key as the bearer and this token as x-api-key. Accept the token in either header;
+    // without an engine key the caller simply presents the token as the bearer.
+    const bool bearer_ok =
+        matches_bearer_credential(req.get_header_value("Authorization"), options_.admin_token);
+    const bool x_api_key_ok = req.get_header_value("x-api-key") == options_.admin_token;
+    if (!bearer_ok && !x_api_key_ok) {
+        ApiError error;
+        error.status  = 401;
+        error.type    = "invalid_request_error";
+        error.code    = "invalid_api_key";
+        error.message = "missing or invalid admin token";
+        write_openai_error(res, error);
+        return;
+    }
+    // Acknowledge, then stop off this thread: the stop closes the listener and tears the server
+    // down, and main() can then exit the process before this connection's response is flushed. A
+    // detached thread that fires the stop shortly after we return guarantees the 202 reaches the
+    // caller; the stop itself (cancel requests, save the prefix cache) outlives it either way.
+    res.status         = 202;
+    res.set_content(R"({"status":"stopping","message":"graceful stop requested; the server "
+                         "exits after cancelling requests and saving its prefix cache"})",
+                    "application/json");
+    std::function<void()> handler = shutdown_handler_;
+    if (handler) {
+        std::thread([handler = std::move(handler)] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            handler();
+        }).detach();
+    }
+}
+
 void HttpServer::handle_metrics(const httplib::Request& req, httplib::Response& res) const {
     try {
         const ModelRegistry::Lease lease = lease_query_model(req);
         res.set_header("Cache-Control", "no-store");
-        res.set_content(metrics_.render(model_facts(lease).capacity, load_sample(lease.service())),
-                        "text/plain; version=0.0.4; charset=utf-8");
+        const std::vector<ninfer::GpuReading> gpus = ninfer::read_gpu_telemetry();
+        res.set_content(
+            metrics_.render(model_facts(lease).capacity, load_sample(lease.service()), gpus),
+            "text/plain; version=0.0.4; charset=utf-8");
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
+}
+
+// llama.cpp's GET /lora-adapters: each adapter loaded with --lora, by the id a request's `lora`
+// names, with the scale a request that names none runs it at.
+void HttpServer::handle_lora_adapters(const httplib::Request& req, httplib::Response& res) const {
+    ModelRegistry::Lease lease;
+    try {
+        lease = lease_query_model(req);
+    } catch (const ApiException& exception) {
+        write_openai_error(res, exception.error());
+        return;
+    }
+    const product::SteeringFlags& steering = lease.service().options().steering;
+    nlohmann::json adapters                = nlohmann::json::array();
+    for (std::size_t id = 0; id < steering.lora_adapters.size(); ++id) {
+        const ninfer::LoraAdapterSource& adapter = steering.lora_adapters[id];
+        adapters.push_back({{"id", id},
+                            {"path", adapter.path.string()},
+                            {"scale", steering.lora_init_without_apply ? 0.0F : adapter.scale}});
+    }
+    res.set_content(adapters.dump(), "application/json");
 }
 
 void HttpServer::handle_props(const httplib::Request& req, httplib::Response& res) const {
@@ -1091,7 +1188,9 @@ void HttpServer::handle_props(const httplib::Request& req, httplib::Response& re
         {"model_alias", lease.model()},
         {"model_path", options.artifact_path},
         {"modalities", {{"vision", options.enable_vision}, {"audio", false}}},
-        {"build_info", "ninfer " + options_.build_version},
+        {"build_info",
+         "ninfer " + options_.build_version +
+             (options_.build_toolchain.empty() ? "" : " (" + options_.build_toolchain + ")")},
         {"is_sleeping", service.residency().state == ninfer::ModelResidency::Suspended},
         {"endpoint_slots", true},
         {"endpoint_props", true},
@@ -1099,56 +1198,9 @@ void HttpServer::handle_props(const httplib::Request& req, httplib::Response& re
         // The WebUI ungreys its "Use llama-server proxy" option from this flag alone.
         {"cors_proxy_enabled", options_.webui_mcp_proxy},
     };
-    props["backend"] = "ninfer";
-    kvmem::SpeculativeConfig spec;
-    if (options.speculative.backend == SpeculativeBackend::Mtp) spec.algorithm = kvmem::SpeculativeAlgorithm::Mtp;
-    if (options.speculative.backend == SpeculativeBackend::DFlash) spec.algorithm = kvmem::SpeculativeAlgorithm::DFlash;
-    if (options.speculative.backend == SpeculativeBackend::DFlash2) spec.algorithm = kvmem::SpeculativeAlgorithm::DFlash2;
-    spec.draft_tokens = options.speculative.draft_tokens;
-    spec.adaptive = options.speculative.mtp_policy == MtpDraftPolicy::Adaptive;
-    spec.ngram_draft_tokens = options.speculative.ngram_draft_tokens;
-    props["speculative"] = kvmem::speculative_json<nlohmann::json>(spec,
-        {{kvmem::SpeculativeAlgorithm::Mtp, 15, true, true, 8, 8, "embedded"},
-         {kvmem::SpeculativeAlgorithm::DFlash2, 15, false, true, kMaximumConcurrency, 1, "embedded"}}, metrics_.speculative_statistics());
-    const auto& execution = service.engine_options();
-    props["execution"] = {{"mode", execution.devices.size() > 1 ? "layer" : "single"},
-        {"devices", execution.devices.empty() ? std::vector<int>{execution.device} : execution.devices},
-        {"stage_layers", execution.stage_layers}, {"monitor_devices", facts.monitor_devices}};
-    if (options.enable_vision && options.vision_residency == VisionResidency::Cpu) {
-        const auto memory = service.memory_summary();
-        if (memory.vision_workspace && memory.vision_workspace->cpu_weights_lazy) {
-            const auto& vision = *memory.vision_workspace;
-            props["cpu_vision"] = {{"resident", vision.cpu_weight_bytes != 0}, {"loading", vision.cpu_weights_loading},
-                {"weight_bytes", vision.cpu_weight_bytes}, {"active_encoders", vision.cpu_weight_users},
-                {"load_count", vision.cpu_weight_loads}, {"unload_count", vision.cpu_weight_unloads},
-                {"last_load_seconds", vision.cpu_weight_last_load_seconds},
-                {"idle_timeout_seconds", vision.cpu_weight_idle_seconds}};
-        }
-    }
-    props["kvmem"] = {{"enabled", options.kvmem.selected_tokens != 0},
-        {"selected_tokens", options.kvmem.selected_tokens},
-        {"reserve_tokens", options.kvmem.reserve_tokens},
-        {"sink_tokens", options.kvmem.sink_tokens},
-        {"recent_tokens", options.kvmem.recent_tokens},
-        {"host_payload_budget_bytes", options.kvmem.host_bytes}};
-    if (options.kvmem.selected_tokens) {
-        props["kvmem"]["usage"] = kvmem_status_json(service.runtime_stats().kvmem);
-        props["kvmem"]["capabilities"] = {{"text_chat", true}, {"streaming", true},
-            {"history_reuse", options.allow_prefix_reuse}, {"original_positions", true},
-            {"disk_restore", false},
-            {"active_kv_tiering", true},
-            {"ssd_enabled", options.kvmem.disk_bytes != 0},
-            {"ssd_persistence", "process"},
-            {"speculative_decoding", options.speculative.backend != SpeculativeBackend::None},
-            {"mtp_drafts", options.speculative.draft_tokens}, {"multimodal", options.enable_vision},
-            {"ngram_drafts", options.speculative.ngram_draft_tokens},
-            {"ngram_min_match", options.speculative.ngram_min_match},
-            {"max_active_requests", options.max_concurrency},
-            {"retained_sessions_limit", options.kvmem.retained_sessions},
-            {"multi_gpu_mode", execution.devices.size() > 1 ? "layer" : "single"},
-            {"shared_host_history", true},
-            {"disk_budget_bytes", options.kvmem.disk_bytes},
-            {"cross_backend_kv_transfer", false}};
+    // --ui-config-file: the WebUI takes these as its defaults where the user changed nothing.
+    if (!options_.ui_settings.empty()) {
+        props["ui_settings"] = nlohmann::json::parse(options_.ui_settings);
     }
     res.set_content(props.dump(), "application/json");
 }
@@ -1160,8 +1212,9 @@ ModelDescription HttpServer::model_description(const ModelRegistry::Lease& lease
                          .vision        = facts.vision,
                          .metadata      = facts.metadata};
     if (const auto status = registry_->status(lease.model())) {
-        out.status  = model_state_name(status->state);
-        out.aliases = status->aliases;
+        out.status   = model_state_name(status->state);
+        out.aliases  = status->aliases;
+        out.draining = status->draining;
     }
     out.path = lease.service().options().artifact_path;
     return out;
@@ -1444,26 +1497,6 @@ HttpServer::ModelFacts HttpServer::model_facts(const ModelRegistry::Lease& lease
     }
     // memory_summary() takes the Engine execution lock: computed once per Engine instance.
     ModelFacts facts;
-    // Resolve CUDA-visible ordinals once for this loaded model. NVML ordinals are not
-    // equivalent when CUDA_VISIBLE_DEVICES reorders or hides physical devices.
-    const auto& execution = service.engine_options();
-    const auto devices = execution.devices.empty() ? std::vector<int>{execution.device} : execution.devices;
-    for (int ordinal : devices) {
-        nlohmann::json device = {{"name", "CUDA" + std::to_string(ordinal)}, {"uuid", nullptr}};
-        cudaDeviceProp properties{};
-        if (cudaGetDeviceProperties(&properties, ordinal) == cudaSuccess) {
-            std::string uuid = "GPU-";
-            constexpr char hex[] = "0123456789abcdef";
-            for (int i = 0; i < 16; ++i) {
-                if (i == 4 || i == 6 || i == 8 || i == 10) uuid += '-';
-                const auto byte = static_cast<unsigned char>(properties.uuid.bytes[i]);
-                uuid += hex[byte >> 4]; uuid += hex[byte & 15];
-            }
-            device["uuid"] = uuid;
-            device["name"] = properties.name;
-        }
-        facts.monitor_devices.push_back(std::move(device));
-    }
     facts.service                      = &service;
     facts.metadata                     = service.model_metadata();
     facts.vision                       = service.engine_options().enable_vision;

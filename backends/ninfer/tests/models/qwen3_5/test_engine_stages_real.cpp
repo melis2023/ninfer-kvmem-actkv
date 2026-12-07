@@ -113,7 +113,8 @@ ninfer::EngineOptions engine_options(const char* artifact, const Configuration& 
     options.kv_capacity   = ninfer::KvCapacityPolicy::explicit_capacity(2048);
     options.prefill_chunk = 512;
     options.kv_cache      = ninfer::KvCacheStorage::Int8Group64;
-    options.use_cuda_graph = configuration.cuda_graph;
+    options.cuda_graph_mode =
+        configuration.cuda_graph ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
     options.speculative.backend = configuration.speculative;
     if (configuration.speculative == ninfer::SpeculativeBackend::Mtp) {
         options.speculative.draft_tokens = 3;

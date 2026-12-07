@@ -1,3 +1,4 @@
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 #include "ops/dynamic_grouped_conv/q8/q8_dynamic_grouped_conv_add_plan.h"
@@ -8,7 +9,7 @@ namespace ninfer::ops::detail {
 namespace {
 struct Plan {
     Q8DynamicConvAddSchedule schedule;
-    std::size_t projected_bytes;      // the projected BF16 matrix this dispatch allocates
+    std::size_t workspace_bytes;
 };
 
 Plan resolve_plan(int input_rows, int width, int batch) {
@@ -19,8 +20,7 @@ Plan resolve_plan(int input_rows, int width, int batch) {
     const int columns = width * batch;
     using S           = Q8DynamicConvAddSchedule;
     const S schedule  = columns <= 88 ? S::TiledMma : S::MmaK128;
-    const std::size_t projected = static_cast<std::size_t>(5120) * columns * sizeof(std::uint16_t);
-    return {schedule, projected};
+    return {schedule, static_cast<std::size_t>(5120) * columns * sizeof(std::uint16_t)};
 }
 } // namespace
 
@@ -30,7 +30,7 @@ std::size_t q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
         max_batch > 8 || min_batch > max_batch)
         throw std::invalid_argument(
             "linear dynamic grouped conv add workspace: invalid W/B interval");
-    const auto projected = resolve_plan(input_rows, max_width, max_batch).projected_bytes;
+    const auto projected = resolve_plan(input_rows, max_width, max_batch).workspace_bytes;
     // The fused Q8 route needs only the projected matrix. Other formats use Linear with
     // caller-owned staging. The BF16 plane is a multiple of the arena's 256-byte alignment.
     return projected + (projection_type == QType::Q8_G32_FP16 ? 0 :
@@ -55,7 +55,7 @@ void q8_linear_dynamic_grouped_conv_add_dispatch(const Tensor& x, const Weight& 
                                                  cudaStream_t stream) {
     const Plan plan          = resolve_plan(x.ne[0], x.ne[1], x.ne[2]);
     auto scope               = workspace.scope();
-    const DeviceSpan storage = workspace.alloc_bytes(plan.projected_bytes);
+    const DeviceSpan storage = workspace.alloc_bytes(plan.workspace_bytes);
     Tensor projected(storage.data, DType::BF16, {5120, x.ne[1], x.ne[2]});
     q8_dynamic_grouped_conv_add_materialized_launch(plan.schedule, x, weight, base, delta, residual,
                                                     projected, stream);
@@ -66,7 +66,7 @@ void materialized_linear_dynamic_grouped_conv_add_dispatch(
     const Tensor& finish_delta, Tensor& residual, WorkspaceArena& workspace, cudaStream_t stream) {
     const Plan plan           = resolve_plan(x.ne[0], x.ne[1], x.ne[2]);
     auto scope                = workspace.scope();
-    const DeviceSpan storage  = workspace.alloc_bytes(plan.projected_bytes);
+    const DeviceSpan storage  = workspace.alloc_bytes(plan.workspace_bytes);
     const std::int32_t tokens = x.ne[1] * x.ne[2];
     Tensor projected(storage.data, DType::BF16, {5120, tokens});
     linear(x.view({x.ne[0], tokens}), projection_weight, projected, LinearPolicy::A16Only,

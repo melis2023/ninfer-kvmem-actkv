@@ -5,7 +5,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
-#include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_policy.h"
 
 #include <cuda_runtime.h>
 
@@ -14,12 +14,6 @@
 
 namespace ninfer::ops {
 
-/** Native ternary weights use T2_G128_FP16, PTQ1_G128_FP16 or T5_G128_FP16 RowSplit,
- * group 128 and FP16 multipliers. Exact packing and the T5 compute contract are defined in
- * docs/maintainer/tensor-formats.md. Split parents must use the same packing. PTQ1 has a high
- * plane; T2/T5 do not. T5 requires A8 permission and workspace, with per-group s8 activations
- * and positive K divisible by 1024; it has no A16 fallback. Public activations remain BF16.
- */
 /**
  * Returns the A16-only transient capacity required by LinearAdd for every T in the inclusive
  * [min_tokens,max_tokens] interval. The QType and dimensions are the fixed implementation profile.
@@ -79,7 +73,10 @@ namespace ninfer::ops {
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual, WorkspaceArena& ws,
                 cudaStream_t stream);
 
+// `vector_input`, when given, is x's GGUF q8_1 vector activation in the form ops::gguf_vector_input
+// names for `w`: a GGUF weight that reads it takes it instead of quantizing x. Other formats
+// ignore it.
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual, LinearPolicy policy,
-                WorkspaceArena& ws, cudaStream_t stream);
+                WorkspaceArena& ws, cudaStream_t stream, const void* vector_input = nullptr);
 
 } // namespace ninfer::ops

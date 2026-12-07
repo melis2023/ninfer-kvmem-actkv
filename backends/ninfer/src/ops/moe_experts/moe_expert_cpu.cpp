@@ -1,9 +1,11 @@
+#include "core/qtype.h"
 #include "ninfer/ops/moe_expert_cpu.h"
 #include "ops/moe_experts/cpu_projection.h"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <iterator>
 #include <stdexcept>
 
 #if defined(_MSC_VER) && defined(NINFER_CPU_EXPERT_X86)
@@ -12,6 +14,10 @@
 
 namespace ninfer::ops {
 namespace {
+// The implemented expert geometries, hidden and middle width: Qwen3.8-Flash-Next's and
+// Qwen4-35B-A3B's. The workspace holds the widest.
+struct Shape { int hidden, width; };
+constexpr Shape kShapes[] = {{2560, 640}, {2048, 512}};
 constexpr int kHidden = 2560, kWidth = 640;
 
 struct ScalarDot {
@@ -131,13 +137,20 @@ void moe_expert_cpu(std::span<const std::uint16_t> x, const CpuExpertWeights& we
                     CpuExpertWorkspace& workspace, std::span<float> y, CpuExpertBackend backend,
                     const std::atomic<bool>* cancelled) {
     if (cancelled && cancelled->load(std::memory_order_relaxed)) { throw CpuExpertCancelled(); }
-    if (x.empty() || x.size() % kHidden != 0 || y.size() != x.size() ||
-        x.size() / kHidden > workspace.capacity()) {
+    const int hidden = weights.gate.weight.k, width = weights.gate.weight.n;
+    if (std::none_of(std::begin(kShapes), std::end(kShapes), [&](Shape shape) {
+            return shape.hidden == hidden && shape.width == width;
+        })) {
+        throw std::invalid_argument("CPU expert: unsupported geometry (hidden 2560 with width 640, "
+                                    "or 2048 with 512)");
+    }
+    if (x.empty() || x.size() % hidden != 0 || y.size() != x.size() ||
+        x.size() / hidden > workspace.capacity()) {
         throw std::invalid_argument("CPU expert: input, output or workspace shape mismatch");
     }
-    validate(weights.gate, kWidth, kHidden);
-    validate(weights.up, kWidth, kHidden);
-    validate(weights.down, kHidden, kWidth);
+    validate(weights.gate, width, hidden);
+    validate(weights.up, width, hidden);
+    validate(weights.down, hidden, width);
     backend = choose(backend);
     if (!cpu_expert_backend_available(backend)) { throw std::invalid_argument("CPU expert: unsupported CPU backend"); }
     cpu_expert_detail::Project project = cpu_expert_detail::project_scalar;
@@ -145,7 +158,7 @@ void moe_expert_cpu(std::span<const std::uint16_t> x, const CpuExpertWeights& we
     if (backend == CpuExpertBackend::Avx2) { project = cpu_expert_detail::project_avx2; }
     if (backend == CpuExpertBackend::Avx512Vnni) { project = cpu_expert_detail::project_avx512; }
 #endif
-    const int tokens = static_cast<int>(x.size() / kHidden);
+    const int tokens = static_cast<int>(x.size() / hidden);
     for (std::size_t i = 0; i < x.size(); ++i) {
         workspace.input_[i] = std::bit_cast<float>(std::uint32_t(x[i]) << 16);
     }
@@ -156,7 +169,7 @@ void moe_expert_cpu(std::span<const std::uint16_t> x, const CpuExpertWeights& we
                                                workspace.input_scales_.data(), tokens, cancelled};
     project(weights.gate.weight, input, weights.gate.integer_a8, workspace.gate_.data());
     project(weights.up.weight, input, weights.up.integer_a8, workspace.middle_.data());
-    const std::size_t middle_count = std::size_t(tokens) * kWidth;
+    const std::size_t middle_count = std::size_t(tokens) * width;
     for (std::size_t i = 0; i < middle_count; ++i) {
         const float gate = workspace.gate_[i];
         workspace.middle_[i] *= gate / (1.0F + std::exp(-gate));

@@ -21,6 +21,9 @@ namespace {
 using Json = ninfer::serve::RequestJson;
 using namespace ninfer::serve;
 
+constexpr char kReasoningSummaryPlaceholder[] =
+    "Reasoning summary is not supported. (Ninfer: OpenAI Responses API)";
+
 int check(bool condition, const std::string& message) {
     if (condition) { return 0; }
     std::cerr << "FAIL: " << message << '\n';
@@ -294,54 +297,6 @@ int test_reasoning_encrypted_content_request() {
     return failures;
 }
 
-int test_image_details() {
-    int failures = 0;
-    for (const char* role : {"user", "assistant"}) {
-        const Json image = {{"type", "input_image"},
-                            {"image_url", "data:image/png;base64,AA=="},
-                            {"detail", "auto"},
-                            {"prompt_cache_breakpoint", Json{{"mode", "explicit"}}}};
-        const Json message = {{"id", "msg_image"}, {"type", "message"}, {"role", role},
-                              {"content", Json::array({image})}};
-        Json body = {{"model", "m"}, {"input", Json::array({message})}};
-        const auto baseline = parse_openai_responses_create_request(body, limits());
-        for (const Json detail : {Json("auto"), Json("original"), Json(nullptr)}) {
-            body["input"][0]["content"][0]["detail"] = detail;
-            const auto request = parse_openai_responses_create_request(body, limits());
-            const auto& part = request.prompt.input_turns[0].content[0];
-            failures += check(request.prompt.input_items == baseline.prompt.input_items &&
-                                  part.kind == ContentKind::Image &&
-                                  part.source.value == "data:image/png;base64,AA==" &&
-                                  part.cache_boundary_after.has_value(),
-                              "image detail canonicalizes to auto without changing media or cache markers");
-        }
-        for (const auto& [detail, expected] : {
-                std::pair{"low", ninfer::ImageDetail::Low},
-                std::pair{"high", ninfer::ImageDetail::High}}) {
-            body["input"][0]["content"][0]["detail"] = detail;
-            const auto request = parse_openai_responses_create_request(body, limits());
-            const auto& part = request.prompt.input_turns[0].content[0];
-            failures += check(part.image_detail == expected &&
-                                  part.source.value == "data:image/png;base64,AA==" &&
-                                  part.cache_boundary_after.has_value(),
-                              "standard image detail preserves its value, media and cache marker");
-        }
-        body["input"][0]["content"][0].erase("detail");
-        failures += check(parse_openai_responses_create_request(body, limits()).prompt.input_items ==
-                              baseline.prompt.input_items,
-                          "omitted image detail canonicalizes to auto");
-        for (const Json detail : {Json("medium"), Json("HIGH"), Json(""), Json(64), Json(true),
-                                  Json::object(), Json::array()}) {
-            body["input"][0]["content"][0]["detail"] = detail;
-            const auto error = api_error([&] { (void)parse_openai_responses_create_request(body, limits()); });
-            failures += check(error.status == 400 && error.param == "input" &&
-                                  (!detail.is_string() || error.code == "image_detail_not_supported"),
-                              "unknown or malformed image detail remains an HTTP 400 error");
-        }
-    }
-    return failures;
-}
-
 int test_typed_items_and_cache_markers() {
     const Json body = {
         {"model", "m"},
@@ -400,7 +355,7 @@ int test_typed_items_and_cache_markers() {
                               ninfer::ImageDetail::Low,
                       "typed multimodal tool output and explicit cache marker preserved");
     Json unknown_detail = body;
-    unknown_detail["input"][2]["output"][1]["detail"] = "unsupported";
+    unknown_detail["input"][2]["output"][1]["detail"] = "original";
     failures += check(api_error([&] {
                           (void)parse_openai_responses_create_request(unknown_detail, limits());
                       }).code == "image_detail_not_supported",
@@ -653,15 +608,17 @@ int test_assistant_item_boundaries_and_errors() {
                 Json{{"model", "m"}, {"input", std::move(input)}}, limits());
         });
     };
-    const ApiError reasoning_after_content = rejected(Json::array({first, reasoning}));
-    failures +=
-        check(reasoning_after_content.status == 400 &&
-                  reasoning_after_content.type == "invalid_request_error" &&
-                  reasoning_after_content.code == "invalid_assistant_history" &&
-                  reasoning_after_content.param == "input" &&
-                  reasoning_after_content.message.find(
-                      "reasoning cannot follow assistant message content") != std::string::npos,
-              "reasoning after assistant content did not fail precisely");
+    // Reasoning after content, and a second reasoning Item, join the turn's reasoning in order: a
+    // streamed response whose model reasoned after its content returns them that way.
+    const OpenAIResponsesCreateRequest late_reasoning = parse_openai_responses_create_request(
+        Json{{"model", "m"}, {"input", Json::array({reasoning, first, reasoning, second})}},
+        limits());
+    failures += check(late_reasoning.prompt.input_turns.size() == 1 &&
+                          late_reasoning.prompt.input_turns[0].reasoning_content ==
+                              "thoughtthought" &&
+                          late_reasoning.prompt.input_turns[0].content.size() == 2 &&
+                          late_reasoning.prompt.input_turns[0].content[1].text == "second",
+                      "reasoning after assistant content did not join the turn in order");
     const ApiError content_after_call = rejected(Json::array({call, first}));
     failures += check(content_after_call.code == "invalid_assistant_history" &&
                           content_after_call.message.find(
@@ -683,12 +640,11 @@ int test_assistant_item_boundaries_and_errors() {
                           joined.prompt.input_turns[0].content[0].text == "first " &&
                           joined.prompt.input_turns[0].reasoning_content == "thought\n\nthought",
                       "--lenient-assistant-history did not join text and reasoning after calls");
-    const ApiError duplicate_reasoning = rejected(Json::array({reasoning, reasoning}));
-    failures +=
-        check(duplicate_reasoning.code == "invalid_assistant_history" &&
-                  duplicate_reasoning.message.find(
-                      "reasoning cannot follow another reasoning Item") != std::string::npos,
-              "duplicate reasoning Items were silently overwritten");
+    const OpenAIResponsesCreateRequest two_reasoning = parse_openai_responses_create_request(
+        Json{{"model", "m"}, {"input", Json::array({reasoning, reasoning})}}, limits());
+    failures += check(two_reasoning.prompt.input_turns.size() == 1 &&
+                          two_reasoning.prompt.input_turns[0].reasoning_content == "thoughtthought",
+                      "a second reasoning Item overwrote the first");
     return failures;
 }
 
@@ -713,13 +669,9 @@ int test_tools_and_effective_subset() {
     const OpenAIResponsesCreateRequest request =
         parse_openai_responses_create_request(body, limits());
     int failures = 0;
-    failures += check(request.tools.size() == 2 && request.prompt.generation.tools.size() == 2 &&
-                          request.prompt.generation.tools[0].name == "weather" &&
-                          request.prompt.generation.tools[1].name == "clock" &&
-                          request.prompt.generation.tool_choice.mode == ToolChoiceMode::Auto &&
-                          request.prompt.generation.tool_choice.allowed_names ==
-                              std::vector<std::string>{"clock"},
-                      "allowed tools retain prompt declarations and carry a separate callable subset");
+    failures += check(request.tools.size() == 2 && request.prompt.generation.tools.size() == 1 &&
+                          request.prompt.generation.tools[0].name == "clock",
+                      "wire tool list and effective callable subset remain distinct");
 
     Json none           = body;
     none["tool_choice"] = "none";
@@ -745,28 +697,22 @@ int test_tools_and_effective_subset() {
 
     Json required           = body;
     required["tool_choice"] = "required";
-    const auto required_multiple = parse_openai_responses_create_request(required, limits());
-    failures += check(required_multiple.prompt.generation.tools.size() == 2 &&
-                          required_multiple.prompt.generation.tool_choice.mode == ToolChoiceMode::Required &&
-                          !required_multiple.prompt.generation.tool_choice.allowed_names,
-                      "required permits selection among all declared tools");
+    failures += check(api_error([&] {
+                          (void)parse_openai_responses_create_request(required, limits());
+                      }).code == "tool_choice_not_supported",
+                      "required over several tools stays rejected");
     required["tools"] = Json::array({clock});
     const OpenAIResponsesCreateRequest required_single =
         parse_openai_responses_create_request(required, limits());
-    failures += check(required_single.prompt.generation.tools.size() == 1 &&
-                          required_single.prompt.generation.tools[0].name == "clock" &&
-                          required_single.prompt.generation.tool_choice.mode == ToolChoiceMode::Required,
-                      "required with one declaration requires that tool");
+    failures += check(required_single.prompt.generation.tool_choice.forced_name == "clock",
+                      "required over a single callable tool did not force it");
 
     Json allowed_required                   = body;
     allowed_required["tool_choice"]["mode"] = "required";
     const OpenAIResponsesCreateRequest one_allowed =
         parse_openai_responses_create_request(allowed_required, limits());
-    failures += check(one_allowed.prompt.generation.tools.size() == 2 &&
-                          one_allowed.prompt.generation.tool_choice.mode == ToolChoiceMode::Required &&
-                          one_allowed.prompt.generation.tool_choice.allowed_names ==
-                              std::vector<std::string>{"clock"},
-                      "required allowed tools retain declarations and require the selected subset");
+    failures += check(one_allowed.prompt.generation.tool_choice.forced_name == "clock",
+                      "allowed_tools narrowed to one function did not force it");
 
     const Json ordered = Json::parse(
         R"({"model":"m","input":"probe","tools":[{"type":"function","name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}]})");
@@ -814,13 +760,11 @@ int test_namespace_tools() {
     failures += check(request.tools.size() == 2 && request.tools[0].at("type") == "namespace" &&
                           request.tools[0].at("tools")[0].at("name") == "now",
                       "wire namespace grouping is retained in the response echo");
-    failures += check(request.prompt.generation.tools.size() == 2 &&
+    failures += check(request.prompt.generation.tools.size() == 1 &&
                           request.prompt.generation.tools[0].name == "mcp__clock__now" &&
                           request.prompt.generation.tools[0].description ==
-                              "Clock service\n\nRead the current time" &&
-                          request.prompt.generation.tool_choice.allowed_names ==
-                              std::vector<std::string>{"mcp__clock__now"},
-                      "allowed namespace selection uses lowered identity and retains declaration context");
+                              "Clock service\n\nRead the current time",
+                      "allowed namespace function lowers to one Engine tool with shared context");
     failures +=
         check(request.tool_identities.at("mcp__clock__now").name == "now" &&
                   request.tool_identities.at("mcp__clock__now").wire_namespace == "mcp__clock",
@@ -969,21 +913,16 @@ int test_explicit_rejections() {
     int failures    = 0;
 
     Json value     = base;
-    const Json parameters = {{"type", "object"}, {"properties", Json::object()},
-                             {"additionalProperties", false}};
-    value["tools"] = Json::array({Json{{"type", "function"}, {"name", "f"}, {"strict", true},
-                                     {"parameters", parameters}}});
-    const auto strict_tool = parse_openai_responses_create_request(value, limits());
-    failures += check(strict_tool.prompt.generation.tools.size() == 1 &&
-                          strict_tool.prompt.generation.tools[0].strict &&
-                          Json::parse(strict_tool.prompt.generation.tools[0].input_schema_json) == parameters,
-                      "strict tool flag and parameter schema reach generation unchanged");
-    value["tools"][0]["strict"] = "true";
-    const auto invalid_strict = api_error([&] {
-        (void)parse_openai_responses_create_request(value, limits());
-    });
-    failures += check(invalid_strict.status == 400 && invalid_strict.param == "tools",
-                      "strict tool flag rejects non-boolean values");
+    value["tools"] = Json::array({Json{{"type", "function"}, {"name", "f"}, {"strict", true}}});
+    const auto strict = parse_openai_responses_create_request(value, limits());
+    failures += check(strict.prompt.generation.tools.at(0).strict,
+                      "a strict function lost its strict flag");
+    failures +=
+        check(api_code([&] {
+                  (void)drop_unavailable_constraints(strict.prompt.generation, false, false);
+              }) == "strict_tools_not_supported",
+              "a strict function ran unenforced on a server without grammar masks");
+
     value          = base;
     value["tools"] = Json::array({Json{{"type", "function"}, {"name", "f"}, {"async", false}}});
     failures += check(
@@ -1260,10 +1199,11 @@ int test_reasoning_summary_options() {
     OpenAIResponsesRuntimeValues runtime;
     const BuiltOpenAIResponse built =
         make_openai_response_object("resp_test", 1, request, runtime, sample_outcome());
+    // This line answers a requested summary with its placeholder item and echoes the style
+    // (test_response_object holds the item's content); the base reported none.
     failures += check(built.body.at("reasoning").at("summary") == "auto" &&
-                          built.body.at("output")[0].at("summary") == Json::array() &&
-                          built.body.at("output")[0].at("content")[0].at("text") == "thought",
-                      "a summary hint is echoed without masking the complete reasoning text");
+                          built.body.at("output")[0].at("summary").size() == 1,
+                      "a requested summary is echoed and answered with the placeholder");
     return failures;
 }
 
@@ -1282,7 +1222,10 @@ int test_response_object() {
         make_openai_response_object("resp_test", 123, request, runtime, sample_outcome());
     const Json& response = built.body;
     int failures         = 0;
-    const Json summary = Json::array();
+    // RequestJson keeps insertion order and compares objects in it; the response is built with
+    // sorted keys, so the expected parts are written in that order.
+    const Json summary =
+        Json::array({Json{{"text", kReasoningSummaryPlaceholder}, {"type", "summary_text"}}});
     failures += check(response.at("object") == "response" && response.at("status") == "completed" &&
                           response.at("completed_at").is_number_integer(),
                       "completed response has a completion timestamp");
@@ -1291,7 +1234,7 @@ int test_response_object() {
                   response.at("output")[0].at("summary") == summary &&
                   response.at("output")[0].at("content")[0].at("text") == "thought" &&
                   response.at("output")[0].at("encrypted_content") == "thought",
-              "empty summaries preserve complete reasoning in both replay fields");
+              "reasoning placeholders preserve raw reasoning in both replays");
     failures += check(response.at("max_output_tokens").is_null(),
                       "omitted output budget remains null in the response");
     failures += check(response.at("output").size() == 2 &&
@@ -1309,7 +1252,7 @@ int test_response_object() {
             response.at("usage").at("output_tokens_details").at("reasoning_tokens") == 3 &&
             response.at("usage").at("total_tokens") == 18 && built.output_history.size() == 1 &&
             built.output_history[0].reasoning_content == "thought",
-        "summary hints do not change usage or persisted reasoning history");
+        "summary placeholder does not enter usage or persisted reasoning history");
 
     const OpenAIResponsesCreateRequest omitted_request = parse_openai_responses_create_request(
         Json{{"model", "m"}, {"input", "hello"}, {"store", false}}, limits());
@@ -1452,10 +1395,11 @@ int test_sse_sequence_and_failures() {
     int failures                    = 0;
     std::uint64_t expected_sequence = 0;
     std::string text_deltas;
-    std::string reasoning_deltas;
+    std::string summary_deltas;
     std::string reasoning_id;
     std::vector<std::string> event_types;
-    const Json summary = Json::array();
+    const Json summary =
+        Json::array({Json{{"text", kReasoningSummaryPlaceholder}, {"type", "summary_text"}}});
     for (const std::string& event : wire) {
         failures += check(event.find("[DONE]") == std::string::npos,
                           "Responses stream does not use Chat [DONE]");
@@ -1475,16 +1419,26 @@ int test_sse_sequence_and_failures() {
             failures += check(payload.at("output_index") == 0 &&
                                   payload.at("item").at("id") == reasoning_id &&
                                   payload.at("item").at("summary") == summary &&
-                                  payload.at("item").at("content")[0].at("text") == "thought" &&
                                   payload.at("item").at("encrypted_content") == "thought",
-                              "reasoning output_item.done preserves raw text with an empty summary");
+                              "reasoning output_item.done carries the complete raw mirror");
         } else if (type.starts_with("response.reasoning_summary_")) {
-            failures += check(false, "unsupported summaries must not emit summary events");
-        } else if (type == "response.reasoning_text.delta") {
-            reasoning_deltas += payload.at("delta").get<std::string>();
-        } else if (type == "response.reasoning_text.done") {
-            failures += check(payload.at("text") == "thought",
-                              "completed reasoning text matches the streamed raw content");
+            failures +=
+                check(payload.at("item_id") == reasoning_id && payload.at("output_index") == 0 &&
+                          payload.at("summary_index") == 0,
+                      "reasoning summary events retain stable Item indices");
+            if (type == "response.reasoning_summary_part.added") {
+                failures +=
+                    check(payload.at("part") == Json{{"text", ""}, {"type", "summary_text"}},
+                          "reasoning summary part starts empty");
+            } else if (type == "response.reasoning_summary_text.delta") {
+                summary_deltas += payload.at("delta").get<std::string>();
+            } else if (type == "response.reasoning_summary_text.done") {
+                failures += check(payload.at("text") == kReasoningSummaryPlaceholder,
+                                  "reasoning summary text done carries the placeholder");
+            } else if (type == "response.reasoning_summary_part.done") {
+                failures += check(payload.at("part") == summary.at(0),
+                                  "reasoning summary part done carries the placeholder");
+            }
         }
         if (type == "response.output_text.delta") {
             text_deltas += payload.at("delta").get<std::string>();
@@ -1493,6 +1447,10 @@ int test_sse_sequence_and_failures() {
     const std::vector<std::string> expected_types = {"response.created",
                                                      "response.in_progress",
                                                      "response.output_item.added",
+                                                     "response.reasoning_summary_part.added",
+                                                     "response.reasoning_summary_text.delta",
+                                                     "response.reasoning_summary_text.done",
+                                                     "response.reasoning_summary_part.done",
                                                      "response.content_part.added",
                                                      "response.reasoning_text.delta",
                                                      "response.reasoning_text.done",
@@ -1507,14 +1465,13 @@ int test_sse_sequence_and_failures() {
                                                      "response.output_item.done",
                                                      "response.completed"};
     failures +=
-        check(event_types == expected_types && reasoning_deltas == "thought",
-              "SSE emits complete raw reasoning without placeholder summary events");
+        check(event_types == expected_types && summary_deltas == kReasoningSummaryPlaceholder,
+              "SSE emits the complete reasoning summary lifecycle in order");
     failures += check(
         parse_event(wire.front()).at("type") == "response.created" &&
             parse_event(wire.back()).at("type") == "response.completed" &&
             parse_event(wire.back()).at("response").at("reasoning").at("summary") == "detailed" &&
             parse_event(wire.back()).at("response").at("output")[0].at("summary") == summary &&
-            parse_event(wire.back()).at("response").at("output")[0].at("content")[0].at("text") == "thought" &&
             parse_event(wire.back())
                     .at("response")
                     .at("output")[0]
@@ -1583,6 +1540,116 @@ int test_sse_sequence_and_failures() {
     return failures;
 }
 
+// A model that reasons after its content (a template that opens the text block in the prompt):
+// the Items open and close in the order it wrote them, the terminal output holds the same Items,
+// and returning them restores the reasoning and the content.
+int test_sse_reasoning_after_content() {
+    const OpenAIResponsesCreateRequest request = parse_openai_responses_create_request(
+        Json{{"model", "m"},
+             {"input", "hello"},
+             {"include", Json::array({"reasoning.encrypted_content"})},
+             {"stream", true}},
+        limits());
+    int failures   = 0;
+    const auto run = [&](const std::vector<std::pair<bool, std::string>>& deltas,
+                         const GenerationOutcome& outcome) {
+        OpenAIResponsesEventStream encoder("resp_late", 123, request, {});
+        std::vector<std::string> wire = encoder.start();
+        for (const auto& [reasoning, text] : deltas) {
+            std::vector<std::string> next =
+                reasoning ? encoder.reasoning_delta(text) : encoder.content_delta(text);
+            wire.insert(wire.end(), next.begin(), next.end());
+        }
+        OpenAIResponsesStreamFinish finish = encoder.finish(outcome);
+        wire.insert(wire.end(), finish.events_before_terminal.begin(),
+                    finish.events_before_terminal.end());
+        wire.push_back(encoder.terminal(finish.response));
+        std::vector<Json> events;
+        for (const std::string& event : wire) { events.push_back(parse_event(event)); }
+        return events;
+    };
+    // The Items' order, each done Item's text, and whether one was added while another was open.
+    const auto items = [&](const std::vector<Json>& events) {
+        std::vector<Json> done;
+        bool overlapped = false;
+        int open        = -1;
+        for (const Json& event : events) {
+            if (event.at("type") == "response.output_item.added") {
+                overlapped = overlapped || open >= 0;
+                open       = event.at("output_index").get<int>();
+            } else if (event.at("type") == "response.output_item.done") {
+                overlapped = overlapped || event.at("output_index") != open;
+                open       = -1;
+                done.push_back(event.at("item"));
+            }
+        }
+        return std::pair{done, overlapped};
+    };
+    const auto text_of = [](const Json& item) {
+        return item.at("content").at(0).at("text").get<std::string>();
+    };
+
+    GenerationOutcome outcome = sample_outcome();
+    outcome.reasoning         = "first thought, second thought";
+    outcome.text              = "answer, amended";
+    const std::vector<Json> events =
+        run({{true, "first thought"}, {false, "answer"}, {true, ", second thought"},
+             {false, ", amended"}},
+            outcome);
+    const auto [done, overlapped] = items(events);
+    const Json output             = events.back().at("response").at("output");
+    failures += check(done.size() == 4 && !overlapped && done[0].at("type") == "reasoning" &&
+                          done[1].at("type") == "message" && done[2].at("type") == "reasoning" &&
+                          done[3].at("type") == "message" && text_of(done[0]) == "first thought" &&
+                          text_of(done[1]) == "answer" &&
+                          text_of(done[2]) == ", second thought" &&
+                          text_of(done[3]) == ", amended" &&
+                          done[2].at("encrypted_content") == ", second thought",
+                      "reasoning after content did not stream as Items in the model's order");
+    bool same_output = output.size() == done.size();
+    for (std::size_t i = 0; same_output && i < done.size(); ++i) {
+        same_output = output[i].at("id") == done[i].at("id") &&
+                      output[i].at("type") == done[i].at("type") &&
+                      text_of(output[i]) == text_of(done[i]);
+    }
+    failures += check(same_output, "the terminal output differs from the streamed Items");
+
+    Json input = Json::array({Json{{"type", "message"}, {"role", "user"}, {"content", "hello"}}});
+    for (const Json& item : output) { input.push_back(item); }
+    input.push_back(Json{{"type", "message"}, {"role", "user"}, {"content", "next"}});
+    const OpenAIResponsesCreateRequest returned =
+        parse_openai_responses_create_request(Json{{"model", "m"}, {"input", input}}, limits());
+    const ChatTurn& assistant = returned.prompt.input_turns.at(1);
+    std::string content;
+    for (const auto& part : assistant.content) { content += part.text; }
+    failures += check(returned.prompt.input_turns.size() == 3 &&
+                          assistant.reasoning_content == outcome.reasoning &&
+                          content == outcome.text,
+                      "returned Items did not restore the reasoning and the content");
+
+    // Content first, then the only reasoning: the message is the first Item.
+    GenerationOutcome late = sample_outcome();
+    late.reasoning         = "checked";
+    late.text              = "answer";
+    const auto [late_done, late_overlapped] = items(run({{false, "answer"}, {true, "checked"}}, late));
+    failures += check(late_done.size() == 2 && !late_overlapped &&
+                          late_done[0].at("type") == "message" &&
+                          late_done[1].at("type") == "reasoning" &&
+                          text_of(late_done[1]) == "checked",
+                      "reasoning after the only content did not follow the message Item");
+
+    // A held-back tail of each channel at the end joins the open Item of its kind first.
+    GenerationOutcome tails = sample_outcome();
+    tails.reasoning         = "thought";
+    tails.text              = "answer";
+    const auto [tail_done, tail_overlapped] = items(run({{true, "tho"}, {false, "ans"}}, tails));
+    failures += check(tail_done.size() == 3 && !tail_overlapped &&
+                          text_of(tail_done[0]) == "tho" && text_of(tail_done[1]) == "answer" &&
+                          text_of(tail_done[2]) == "ught",
+                      "terminal tails did not join the open Item first");
+    return failures;
+}
+
 int test_input_tokens_uses_shared_state_path() {
     OpenAIResponsesStore store(8, 1ULL << 20);
     store.put(stored_parent(
@@ -1613,6 +1680,26 @@ int test_input_tokens_uses_shared_state_path() {
     failures += check(nlohmann::json::parse(make_openai_response_input_tokens_body(9)) ==
                           nlohmann::json{{"object", "response.input_tokens"}, {"input_tokens", 9}},
                       "input token count response shape");
+    return failures;
+}
+
+// vLLM's bad_words on Responses: parsed like Chat Completions, never an unknown parameter, and
+// refused by input token counting, which does not generate.
+int test_bad_words_extension() {
+    Json body    = {{"model", "m"}, {"input", "hello"}, {"bad_words", Json::array({" <message"})}};
+    int failures = check(parse_openai_responses_create_request(body, limits())
+                                 .prompt.generation.bad_words == std::vector<std::string>{"<message"},
+                         "Responses bad_words were not parsed");
+    body["bad_words"] = Json::array({""});
+    failures += check(api_error([&] {
+                          (void)parse_openai_responses_create_request(body, limits());
+                      }).param == "bad_words",
+                      "an empty Responses bad_words entry was accepted");
+    Json counting = {{"model", "m"}, {"input", "hello"}, {"bad_words", Json::array({"<a"})}};
+    failures += check(api_error([&] {
+                          (void)parse_openai_responses_input_tokens_request(counting, limits());
+                      }).param == "bad_words",
+                      "input token count accepted bad_words");
     return failures;
 }
 
@@ -1666,30 +1753,33 @@ int test_graft_extension() {
     return failures;
 }
 
+int test_lora_extension() {
+    Json body = {{"model", "m"},
+                 {"input", "hello"},
+                 {"lora", Json::array({{{"id", 0}, {"scale", 1.5}}})}};
+    const auto lora = parse_openai_responses_create_request(body, limits()).prompt.generation.lora;
+    int failures    = check(lora && lora->size() == 1 && lora->front().id == 0 &&
+                                lora->front().scale == 1.5F,
+                            "Responses lora was not parsed");
+    body["lora"] = Json::object();
+    failures += check(api_error([&] {
+                          (void)parse_openai_responses_create_request(body, limits());
+                      }).param == "lora",
+                      "a non-array Responses lora was accepted");
+    return failures;
+}
+
 } // namespace
 
-int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--reasoning-only") {
-        const int failures = test_reasoning_encrypted_content_request() +
-                             test_reasoning_summary_options() + test_response_object() +
-                             test_sse_sequence_and_failures() +
-                             test_response_output_history_round_trip();
-        if (failures == 0) { std::cout << "OpenAI Responses reasoning tests passed\n"; }
-        return failures == 0 ? 0 : 1;
-    }
-    if (argc == 2 && std::string_view(argv[1]) == "--image-detail-only") {
-        const int failures = test_image_details() + test_typed_items_and_cache_markers() +
-                             test_response_output_history_round_trip();
-        if (failures == 0) { std::cout << "OpenAI Responses image detail tests passed\n"; }
-        return failures == 0 ? 0 : 1;
-    }
+int main() {
     int failures = 0;
     failures += test_graft_extension();
+    failures += test_lora_extension();
     failures += test_thinking_budget_extension();
+    failures += test_bad_words_extension();
     failures += test_basic_request_and_resolution();
     failures += test_budgets_and_nonsemantic_hints();
     failures += test_reasoning_encrypted_content_request();
-    failures += test_image_details();
     failures += test_typed_items_and_cache_markers();
     failures += test_contiguous_assistant_items();
     failures += test_response_output_history_round_trip();
@@ -1701,6 +1791,7 @@ int main(int argc, char** argv) {
     failures += test_prompt_cache_key_retention();
     failures += test_reasoning_summary_options();
     failures += test_response_object();
+    failures += test_sse_reasoning_after_content();
     failures += test_logprobs_response();
     failures += test_sse_sequence_and_failures();
     failures += test_input_tokens_uses_shared_state_path();

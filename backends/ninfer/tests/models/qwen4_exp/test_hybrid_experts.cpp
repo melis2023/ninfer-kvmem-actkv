@@ -1,5 +1,9 @@
 #include "models/qwen4_exp/hybrid_experts.h"
 #include "core/decode_graph.h"
+#include "core/device_buffer.h"
+#include "core/mapped_host_copy.h"
+#include "core/pinned_memory.h"
+#include "core/qtype.h"
 #include "ops/op_tester.h"
 
 #include <array>
@@ -15,7 +19,10 @@
 namespace {
 using namespace ninfer;
 using namespace ninfer::models::qwen4_exp;
-constexpr int H = 2560, I = 640, E = 16, TOP = 10;
+// The expert geometry under test: Qwen3.8-Flash-Next's (hidden 2560, ten 640-wide experts a
+// token), then Qwen4-35B-A3B's (2048, eight 512-wide).
+int H = 2560, I = 640, TOP = 10;
+constexpr int E = 16;
 
 void require(bool value, const char* message) {
     if (!value) { throw std::runtime_error(message); }
@@ -92,8 +99,11 @@ std::vector<double> oracle(const Projection& gate, const Projection& up, const P
     return out;
 }
 
+// `grown` slots are added after construction, as the automatic cache grows after the warm-up.
+// `mapped` takes the supervisor's operands through mapped memory and a kernel, the exchange of a
+// driver with one copy queue (Windows, WSL2); otherwise through queued copies.
 void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
-         unsigned cached, float share, bool adaptive) {
+         unsigned cached, float share, bool adaptive, bool mapped, unsigned grown = 0) {
     Projection gate(bits[0], I, H, panel, 17), up(bits[1], I, H, panel, 29),
                down(bits[2], H, I, panel, 41);
     Projection gate_b(bits[0], I, H, panel, 59), up_b(bits[1], I, H, panel, 73),
@@ -121,6 +131,7 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
     const ops::CpuExpertWeights operands{{memory(gate), a8}, {memory(up), a8}, {memory(down), a8}};
     const ops::CpuExpertWeights other{{memory(gate_b), a8}, {memory(up_b), a8}, {memory(down_b), a8}};
     HybridExpertLayer layer;
+    layer.top = TOP;
     for (int e = 0; e < E; ++e) { layer.experts.push_back(e % 2 ? other : operands); }
     layer.registered = direct;
     if (direct) {
@@ -134,8 +145,16 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
         if (!stall.load()) { return; }
         entered.store(true);
         while (!cancelled.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
-    });
+    }, mapped);
     require(hybrid.cache_bytes(0) == cached * slot, "hybrid cache ignored its byte budget");
+    if (grown) {
+        // The new slots take the most routed experts the cache lacks; the products below read them.
+        const auto added = hybrid.grow(std::vector<std::uint64_t>{grown * slot + slot / 2});
+        require(added.size() == 1 && added[0] == grown * slot &&
+                    hybrid.cache_bytes(0) == (cached + grown) * slot &&
+                    hybrid.stats().slots == cached + grown,
+                "hybrid growth adds whole slots");
+    }
 
     // A zero BF16 shared expert still exercises the actual shared GPU route and merge.
     DeviceBuffer zero(H * I * 2); zero.fill(0);
@@ -189,7 +208,7 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
         DecodeGraphExecutable graph;
         for (int repeat = 0; repeat < 3; ++repeat) {
             hybrid.begin(nullptr, true);
-            const auto call = [&] { hybrid.run(0, tx, ti, tw, ts, banks, tokens <= 16, workspace, ty); };
+            const auto call = [&] { hybrid.run(0, tx, ti, tw, &ts, banks, tokens <= 16, workspace, ty); };
             if (repeat == 0) { call(); }
             else {
                 if (!graph.ready()) {
@@ -269,10 +288,20 @@ int main() {
     std::cout << std::unitbuf;
     try {
         DeviceContext device;
-        run(device, {2, 2, 2}, true, false, 0, 0, false);
-        run(device, {2, 5, 4}, false, true, 4, 0.5F, false);
-        run(device, {5, 4, 5}, true, false, 0, 1, false);
-        run(device, {4, 4, 4}, true, true, 4, 0, true);
+        for (const bool mapped : {false, true}) {
+            // Under WDDM the queued exchange hung (#268) and the engine takes the mapped one there,
+            // so such a host runs the mapped exchange only.
+            if (!mapped && serialized_copy_queue()) { continue; }
+            run(device, {2, 2, 2}, true, false, 0, 0, false, mapped);
+            run(device, {2, 5, 4}, false, true, 4, 0.5F, false, mapped, 2);
+            run(device, {5, 4, 5}, true, false, 0, 1, false, mapped);
+            run(device, {4, 4, 4}, true, true, 4, 0, true, mapped);
+        }
+        H = 2048, I = 512, TOP = 8;
+        const bool mapped = serialized_copy_queue();
+        run(device, {2, 5, 4}, false, true, 4, 0.5F, false, mapped, 2);
+        run(device, {5, 4, 5}, true, false, 0, 1, false, mapped);
+        run(device, {4, 4, 4}, true, true, 4, 0, true, mapped);
         std::cout << "HYBRID_EXPERT_ORACLE_PASS\n";
         return 0;
     } catch (const std::exception& error) {

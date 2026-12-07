@@ -70,13 +70,14 @@ struct BenchOptions {
     bool fast_prefill_kernel    = false;
     std::uint32_t prefill_chunk = 0; // 0: the Engine's automatic chunk
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
-    KvmemOptions kvmem;
+    bool kv_cache_explicit      = false; // --kv-dtype given (else Inkling 2 stores MXFP8)
     SpeculativeOptions speculative;
     ExpertResidency expert_residency = ExpertResidency::Device;
+    EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
     std::optional<std::uint64_t> expert_cache_bytes;
     HybridExpertOptions hybrid_experts; // --expert-dma-share, --expert-cpu-threads
     int device            = 0;
-    bool use_cuda_graph   = true;
+    CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     bool prefill_a8       = true;
     bool prefill_cublas   = false;
     bool prefill_cublas_projections = true;
@@ -90,7 +91,6 @@ struct RepTiming {
     GenerationTimings timings;
     SpeculativeStats speculative;
     std::uint32_t generated_output_tokens = 0;
-    std::vector<TokenId> generated_token_ids;
 };
 
 struct TestResult {
@@ -124,6 +124,7 @@ struct BenchEnvironment {
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     SpeculativeOptions speculative;
     ExpertResidency expert_residency = ExpertResidency::Device;
+    EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
     // Routed-expert delivery counters over the whole run (warmups included), host/disk only.
     ExpertResidencyStats experts;
     bool use_cuda_graph                            = true;
@@ -147,6 +148,11 @@ void validate_prompt_lengths(const std::vector<BenchTest>& tests, std::size_t co
 std::vector<TokenId> load_corpus_ids(const std::string& path);
 std::vector<TokenId> prompt_slice(const std::vector<TokenId>& corpus, int n_prompt);
 std::string decode_path_name(bool use_cuda_graph, const SpeculativeOptions& speculative);
+// Records the decode route the Engine runs, from its resolved options (Engine::options()): without
+// --cuda-graph or --no-cuda-graph the Engine decides (host or disk experts on Windows and WSL2
+// decode eagerly). A run with decode tests primes the graph it runs.
+void record_decode_route(BenchEnvironment& env, const EngineOptions& engine,
+                         const std::vector<BenchTest>& tests);
 std::uint32_t decode_graph_prime_output_tokens(const SpeculativeOptions& speculative);
 std::uint32_t decode_graph_prime_required_context(const SpeculativeOptions& speculative);
 

@@ -83,7 +83,11 @@ int main(int argc, char** argv) {
         options.speculative.ngram_draft_tokens = ngram_k;
         options.speculative.proposal_head      = ninfer::ProposalHead::Optimized;
         if (argc > 2) { options.speculative.draft_tokens = std::stoul(argv[2]); }
-        if (argc > 3) { options.use_cuda_graph = std::stoi(argv[3]) != 0; }
+        if (argc > 3) {
+            const bool graphs       = std::stoi(argv[3]) != 0;
+            options.cuda_graph_mode =
+                graphs ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
+        }
         if (argc > 4 && std::stoi(argv[4]) == 0) {
             options.speculative.proposal_head = ninfer::ProposalHead::Full;
         }
@@ -102,7 +106,8 @@ int main(int argc, char** argv) {
         if (argc > 6) { options.speculative.ngram_min_match = std::stoul(argv[6]); }
         std::cout << "ngram=" << ngram_k << " artifact=" << artifact << " backend=" << backend
                   << " neural=" << options.speculative.draft_tokens
-                  << " graph=" << options.use_cuda_graph << " full_head="
+                  << " graph=" << (options.cuda_graph_mode == ninfer::CudaGraphMode::On)
+                  << " full_head="
                   << (options.speculative.proposal_head == ninfer::ProposalHead::Full)
                   << " codec=" << codec << std::endl;
         options.context_cache.device_state_slots                = 0;

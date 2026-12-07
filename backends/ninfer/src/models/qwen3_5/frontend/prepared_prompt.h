@@ -157,10 +157,11 @@ struct PreparedPromptData {
     std::vector<TokenId> ngram_boundaries;
     std::vector<NgramSourceView> ngram_archive_sources;
     std::shared_ptr<const NgramSnapshot> ngram_snapshot;
-    // The request's live ngram index over token_ids and ngram_sources, present whenever ngram
-    // drafting is enabled and the prompt was prepared for a drafting request. Preparation builds
-    // it so admission only moves it into the request.
-    std::unique_ptr<detail::NgramProposer> ngram_index;
+    // The build of the request's live ngram index over token_ids and ngram_sources, present
+    // whenever ngram drafting is enabled and the prompt was prepared for a drafting request.
+    // Preparation starts it; admission moves it into the request, whose first proposal waits for
+    // it.
+    std::shared_ptr<detail::NgramIndexBuild> ngram_index;
     // Hybrid prefix-cache lookup keys over token_ids (program/prefix/block_keys.h): one chained
     // hash per full 64-token block and, with media, one cumulative Vision key per block.
     std::vector<std::uint64_t> block_hashes;
@@ -191,7 +192,8 @@ struct PreparedPromptData {
     PreparedTapHints tap_hints;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output;
     std::string assistant_continuation;
-    bool starts_in_reasoning = false;
+    bool starts_in_reasoning   = false;
+    bool model_opens_reasoning = false;
     std::int32_t memory_think_open = -1, memory_think_close = -1;
     std::vector<TokenSpan> memory_messages;
     // Recent tool-call/result message spans. KVMem pins the tail of this list so the model keeps
@@ -221,6 +223,13 @@ struct PreparedPromptData {
     PrepareStats prepare;
     std::string graft_name;
     std::uint32_t graft_frontier = 0;
+    // The request's scale for each loaded LoRA adapter (frontend/steering.h), zero past them, and
+    // what the scales add to the prompt's cache identity: zero when every scale is zero.
+    std::array<float, kMaximumLoraAdapters> lora_scales{};
+    std::array<std::uint64_t, 2> lora_key{};
+    // A chat request with thinking off on a model whose loop adapter contrasts its last pass: it
+    // runs without LoopCD-Hidden, which lora_key carries.
+    bool loop_cd_off = false;
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;
 

@@ -1,12 +1,18 @@
 #include "options.h"
+#include "product/hub/hub.h"
 #include "product/kv_resident_options.h"
+#include "product/loop_depth_options.h"
+#include "product/loop_kv_options.h"
+#include "product/launch_config/launch_config.h"
+#include "product/option_layers.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
-#include "product/cuda_memory_options.h"
 #include "product/post_thinking_options.h"
 #include "product/reasoning_loop_options.h"
 #include "product/rope_yarn_options.h"
+#include "product/tensor_split_options.h"
 #include "product/speculative_options.h"
+#include "text/bad_words.h"
 
 #include <cerrno>
 #include <cmath>
@@ -14,6 +20,7 @@
 #include <limits>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 
@@ -113,6 +120,7 @@ float parse_float(const char* text, std::string_view label, float minimum, float
 
 KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "bf16") { return KvCacheStorage::BFloat16; }
+    if (text == "fp16") { return KvCacheStorage::Float16; }
     if (text == "int8") { return KvCacheStorage::Int8Group64; }
     if (text == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
     // RotorQuant rk8v4: rotated INT8 keys with a packed signed int4 value plane. Opt-in.
@@ -125,6 +133,10 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "rk2v4-e8") { return KvCacheStorage::RotatedE8RootKeyInt4Value; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
+    // bf16p: BF16 rows packed losslessly into 392 bytes (bf16p_codec.cuh). Opt-in.
+    if (text == "bf16p") { return KvCacheStorage::Bf16Packed; }
+    // mxfp8: E4M3 values over a power-of-two scale per 32 (Inkling 2, its default).
+    if (text == "mxfp8") { return KvCacheStorage::Mxfp8; }
     throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
 }
 
@@ -133,8 +145,20 @@ KvCapacityPolicy parse_kv_capacity(const char* text) {
     return KvCapacityPolicy::explicit_capacity(parse_u32(text, "kv-capacity"));
 }
 
+// Spellings of one setting: a later layer's option replaces an earlier layer's other spelling.
+constexpr product::SettingAlias kSettingAliases[] = {
+    {"device", "devices"},
+    {"vram-headroom-mib", "kv-headroom-mib"},
+    {"full-draft-head", "lm-head-draft"},
+    {"json-schema", "json"},
+    {"vision-offload", "vision-residency"},
+    {"vision-cpu", "vision-residency"},
+    {"lora-scaled", "lora"},
+    {"control-vector-scaled", "control-vector"},
+};
+
 ReasoningEffort parse_reasoning_effort(std::string_view text) {
-    if (text == "none") { return ReasoningEffort::None; }
+    if (text == "none" || text == "off") { return ReasoningEffort::None; }
     if (text == "minimal") { return ReasoningEffort::Minimal; }
     if (text == "high") { return ReasoningEffort::High; }
     if (text == "max") { return ReasoningEffort::Max; }
@@ -151,9 +175,15 @@ std::string usage_text(const char* argv0) {
            " <model.ninfer> (--prompt <text>|--messages <messages.json>) [options]\n"
            "\n"
            "Runs one generation: the answer streams to stdout, reasoning and diagnostics\n"
-           "to stderr.\n"
+           "to stderr.\n" +
+           std::string(ninfer::product::hub::kArtifactReferenceHelp) +
            "  --help, -h                    show this help and exit\n"
            "  --version                     print the build version and exit\n"
+           "  --config FILE                 read options from a launch configuration file\n"
+           "                                (`key = value` lines, docs/cli.md); repeatable,\n"
+           "                                each later file and the command line override\n"
+           "                                earlier ones; a file's `model` names the artifact\n"
+           "  Every switch below also takes a --no- form, which turns it off.\n"
            "\n"
            "INPUT\n"
            "  --prompt TEXT                 one user message\n"
@@ -167,7 +197,13 @@ std::string usage_text(const char* argv0) {
            "  --max-context N               context ceiling in tokens (default 2048)\n"
            "  --prefill-chunk N             prefill chunk in tokens, a multiple of 128\n"
            "                                (default 1024; 4096 for native MoE experts\n"
-           "                                in host memory or files)\n"
+           "                                in host memory or files; 2048 for\n"
+           "                                DeepSeek-V4.1); with an int8 or rk* KV cache\n"
+           "                                a Qwen3.5-core model runs the nearby multiple\n"
+           "                                of 128 that best fills the GPU's attention\n"
+           "                                waves (up to 256 more)\n" +
+           std::string(ninfer::product::kPrefillTailHelp) +
+           std::string(ninfer::product::kIq1mExpertsHelp) +
            "  --max-new N                   cap on generated tokens (default 128)\n"
            "  --device N                    CUDA device index (default 0)\n"
            "  --devices A,B,...             one pipeline stage per listed GPU, each owning\n"
@@ -178,55 +214,102 @@ std::string usage_text(const char* argv0) {
            "                                exercises the path on one GPU\n"
            "  --stage-layers A,B,...        layers per stage (default: split by each GPU's\n"
            "                                free memory)\n"
-           "  --tensor-parallel             the --devices share every layer: GDN heads and\n"
-           "                                dense FFN rows; attention, KV, head and MTP on\n"
-           "                                the first (dense Qwen3.5-core GGUF models)\n"
+           "  --tensor-parallel             the --devices share every layer: GDN heads, KV\n"
+           "                                heads, dense FFN rows or MoE experts; head and\n"
+           "                                MTP on the first (Qwen3.5-core models;\n"
+           "                                the other MoE families divide only their routed\n"
+           "                                experts)\n"
+           "  --tensor-split A,B,...        relative share of each --devices entry (default:\n"
+           "                                by each card's measured bandwidth and free memory)\n" +
+           std::string(ninfer::product::kTensorAttentionHelp) +
+           std::string(ninfer::product::kExpertPlacementHelp) +
+           std::string(ninfer::product::kTensorParallelTransportHelp) +
+           std::string(ninfer::product::kTensorParallelPartialsHelp) +
+           std::string(ninfer::product::kInvariantAttentionHelp) +
+           std::string(ninfer::product::kSteeringHelp) +
            "  --expert-residency device|host|disk  MoE experts on GPU (default), in pinned\n"
            "                                host memory, or in artifact files\n"
+           "  --embedding-residency device|host  token embedding on GPU (default) or in\n"
+           "                                mapped pinned host memory, read in place\n"
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma and Flint allow 0 (layer banks only).\n"
            "                                Flash-Next disk requires a nonzero cache\n" +
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs\n"
+           "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
+           "                                Windows and WSL2, which decode eagerly by default\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                a request runs, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"
            "\n"
            "KV CACHE\n"
            "  --kv-capacity N|auto          KV capacity in tokens (default --max-context);\n"
-           "                                auto follows --cuda-memory-policy\n"
-           "  --kv-headroom-mib N           default policy only: auto KV leaves free (default\n"
+           "                                auto sizes the pool from free memory\n"
+           "  --kv-headroom-mib N           memory --kv-capacity auto leaves free (default\n"
            "                                " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
            "); alias --vram-headroom-mib\n"
+           "  --kv-host-mib N|auto          Qwen3.5 family, one device, Linux: extend the KV\n"
+           "                                pool past the device by N MiB of pinned host\n"
+           "                                memory the GPU reads across the bus (default 0,\n"
+           "                                off); auto: enough for --max-context\n"
            "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
-           "                                rk4v4-e8, rk2v4-e8, nvfp4 or k8v4\n" +
-           std::string(product::kKvResidentHelp) +
+           "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
+           "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
+           "                                Inkling 2 (its default)\n" +
+           std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
+           std::string(product::kLoopDepthHelp) +
            "\n"
            "SPECULATIVE DECODING\n"
-           "  --spec none|mtp|dflash|dflash2|dspine\n"
-           "                                speculative decoding backend; without it the engine\n"
-           "                                chooses: a Qwen3.5 target drafts with the DSpine,\n"
-           "                                DFlash or DFlash2 artifact --draft-model names,\n"
-           "                                otherwise from its own dflash2 component (4 drafts);\n"
-           "                                Flash-Next and Gemma 4 host/disk experts use MTP\n"
-           "                                (3 drafts), else none\n"
-           "  --draft-tokens N              drafts per round, 1..15\n"
-           "  --draft-model FILE            a standalone dspine, dflash or dflash2 drafter\n"
-           "                                artifact (one component, targeting nothing), or the\n"
-           "                                release's drafter .gguf, which is read in place; given\n"
-           "                                without --spec it selects the backend it names\n"
-           "  --draft-min-p P              Flash-Next MTP confidence floor, 0..1 (default 0;\n"
-           "                                0.5 when the engine chooses MTP)\n"
+           "  --spec none|mtp|dflash|dflash2|dspark|dspine\n"
+           "                                speculative decoding backend (default: dflash2\n"
+           "                                with 4 drafts for Flash-Next host experts on one\n"
+           "                                device whose artifact has that drafter, mtp with\n"
+           "                                3 for those over pipeline stages or with only the\n"
+           "                                MTP block, for Edge0 device experts serving one\n"
+           "                                request at a time and for Gemma 4 host or disk\n"
+           "                                experts whose artifact has the drafter, dspark\n"
+           "                                with 3 adapting for Inkling 2 serving one\n"
+           "                                request at a time whose artifact has its\n"
+           "                                drafter, else none; dspark: the release's\n"
+           "                                DSpark drafter\n"
+           "                                (DeepSeek-V4.1, Inkling 2); dflash2 on Inkling 2:\n"
+           "                                incoai's DFlash2 drafter; dflash and dspark on\n"
+           "                                the Gemma 4 31B: the artifact's DFlash or DSpark\n"
+           "                                drafter;\n"
+           "                                dspine: the DSpine drafter --draft-model names)\n"
+           "  --draft-model PATH            dspine: the DSpine drafter artifact, trained for\n"
+           "                                this model\n"
+           "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
+           "                                Inkling 2 dflash2: 1..7, 7 the default;\n"
+           "                                dspark: up to its block of 5, the default, 7 for\n"
+           "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
+           "                                dspine: up to its block less one, 7 for Gemma 4,\n"
+           "                                Flint and DeepSeek-V4.1)\n"
+           "  --draft-min-p P               confidence floor 0..1 of Flash-Next MTP, DFlash2\n"
+           "                                or DSpine, of DSpine on Gemma 4, Flint or\n"
+           "                                DeepSeek-V4.1, of DSpark on Gemma 4 and of\n"
+           "                                DSpark or DFlash2 on Inkling 2: a round\n"
+           "                                ends after its first draft at or below P\n"
+           "                                (default 0 with --spec, 0.5 when\n"
+           "                                the engine chooses MTP or Inkling 2's DSpark,\n"
+           "                                0.7 when it chooses DFlash2)\n"
+           "  --draft-confidence C          dspark: verify drafts while their confidence is\n"
+           "                                at least C, 0..1 (default 0.5; 0 keeps every draft)\n"
+           "  --draft-experts N             dspark: each drafter block keeps its N most routed\n"
+           "                                experts on the GPU, 3..128 (0 keeps all; default 64\n"
+           "                                with the STQ drafter and host or disk experts,\n"
+           "                                else all)\n"
            "  --lm-head-draft               draft with the optimized proposal head, which\n"
            "                                the artifact must store (the default when it does)\n"
            "  --full-draft-head             draft with the full output head even when the\n"
            "                                artifact stores a proposal head\n"
-           "  --mtp-attention-window N      the MTP draft head attends to its first 64 keys\n"
+           "  --mtp-attention-window auto|N the MTP draft head attends to its first 64 keys\n"
            "                                and the newest N before its query, not the\n"
-           "                                whole history; verification is unchanged\n"
-           "                                (default 0: whole history)\n"
+           "                                whole history; verification is unchanged; 0\n"
+           "                                reads the whole history (default auto: Qwen3.5-\n"
+           "                                core models the newest 4096 from position 32768)\n"
            "  --ngram-draft-tokens 0..63    copy up to that many tokens per round from\n"
            "                                earlier prompt, tool-result or output text that\n"
            "                                the last --ngram-min-match tokens match,\n"
@@ -234,10 +317,16 @@ std::string usage_text(const char* argv0) {
            "                                --spec is set, 0 disables it\n"
            "  --ngram-min-match N           shortest match a copy is drawn from, 4..64\n"
            "                                (default 12)\n"
-           "  --lookup-ngram N              context-lookup drafting alongside --spec (Flint,\n"
-           "                                which has no drafter, without it): the last N\n"
-           "                                tokens are matched against the sequence so far\n"
-           "                                and what followed is proposed (default 0: off)\n"
+           "  --lookup-ngram N              context-lookup drafting: the last N tokens are\n"
+           "                                matched against the sequence so far and what\n"
+           "                                followed is proposed, alone (Flint, Hy4-Flash,\n"
+           "                                DeepSeek-V4.1, Inkling 2) or where the drafter's\n"
+           "                                proposal would be (default 0: off; without\n"
+           "                                --spec 8 on Flint and beside Qwen4-35B-A3B's MTP)\n"
+           "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
+           "                                from --draft-tokens: 1..15, 1..7 where a family\n"
+           "                                verifies at most 7 (default 7; 3 on Inkling 2,\n"
+           "                                DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "PRECISION & KERNELS (off by default)\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
@@ -277,43 +366,29 @@ std::string usage_text(const char* argv0) {
            "  --rope-scaling-original-context N\n"
            "                                the interpolation threshold (default: the\n"
            "                                model's native window)\n"
-           "  --cuda-memory-policy MODE    behavior when dedicated GPU memory is insufficient:\n"
-           "    default                     plan against CUDA-reported free memory; ordinary\n"
-           "                                driver behavior, no dedicated-residency guarantee\n"
-           "    mixed                       attempt requested allocations beyond CUDA free;\n"
-           "                                allow Windows to borrow system RAM for device data.\n"
-           "                                Placement is driver-managed, not forced to Shared;\n"
-           "                                inference may become much slower. Auto KV is capped\n"
-           "                                at one page-rounded context window per concurrent\n"
-           "                                request; allocation failure is reported, not retried\n"
-           "    strict                      require observed dedicated-VRAM residency; equals\n"
-           "                                strict-64-128 (64 MiB reserve, 128 MiB probe step)\n"
-           "    strict-RESERVE-STEP          customize both values in MiB; RESERVE >= 0,\n"
-           "                                STEP 1..16384. Example: strict-128-64. Reserve is\n"
-           "                                verified at startup, not permanently locked; step\n"
-           "                                controls probes, final device arenas stay contiguous\n"
-           "                                strict selects its required cache automatically.\n"
-           "                                mixed/strict: Windows single-GPU text, no WDDM mode.\n"
-           "  --use-alt-prefix-caching     hybrid device context cache\n"
-           "                                CLI uses no persistent Host retention tier\n"
            "  --wddm-evictable-budget       Windows builds: budget against dedicated\n"
            "                                memory, committing arenas at startup\n"
            "\n"
            "SAMPLING\n"
-           "  --temperature F               0..2\n"
+           "  --temperature F               0 or more\n"
            "  --top-p F                     0..1\n"
-           "  --top-k N                     0..20\n"
+           "  --top-k N                     0..64\n"
            "  --min-p F                     0..1\n"
-           "  --presence-penalty F          -2..2\n"
-           "  --frequency-penalty F         -2..2\n"
+           "  --presence-penalty F          any finite value\n"
+           "  --frequency-penalty F         any finite value\n"
            "  --seed N                      fixed random seed\n"
            "  --greedy                      force temperature 0 (exact argmax)\n"
+           "  --gumbel-sampling             draw sampled tokens by Gumbel-max over keyed\n"
+           "                                noise, and MTP-style and DSpark drafts as the\n"
+           "                                drafter's draws under the same noise: other\n"
+           "                                tokens than the default draw for the same seed\n"
+           "                                (default off)\n"
            "  --post-thinking               sample the answer of a thinking request with the\n"
            "                                post-thinking preset (temperature 0.2) from the\n"
            "                                token after its reasoning closes (default off)\n"
-           "  --post-thinking-temperature F 0..2; implies --post-thinking\n"
+           "  --post-thinking-temperature F 0 or more; implies --post-thinking\n"
            "  --post-thinking-top-p F       0..1; implies --post-thinking\n"
-           "  --post-thinking-top-k N       0..20; implies --post-thinking\n"
+           "  --post-thinking-top-k N       0..64; implies --post-thinking\n"
            "  --post-thinking-sampler temp=F,top_p=F,top_k=N[,min_p=F,presence=F,frequency=F]\n"
            "                                the same fields in one flag\n"
            "  --stop-token-id N             stop on this token id; repeatable\n"
@@ -322,7 +397,7 @@ std::string usage_text(const char* argv0) {
            "\n"
            "THINKING (off by default; an explicit effort or budget enables it)\n"
            "  --no-thinking                 disable thinking\n"
-           "  --reasoning-effort E          none, minimal, low, medium, high, xhigh or max\n"
+           "  --reasoning-effort E          none, off, minimal, low, medium, high, xhigh or max\n"
            "  --thinking-budget N           cap model-origin thinking tokens; inserted\n"
            "                                control tokens count toward --max-new\n"
            "  --reasoning-loop off|stop|conclude\n"
@@ -334,6 +409,8 @@ std::string usage_text(const char* argv0) {
            "OUTPUT\n"
            "  --json                        constrain the answer to a JSON object\n"
            "  --json-schema FILE            enforce a supported JSON schema\n"
+           "  --bad-word TEXT               never write this text anywhere in the reply\n"
+           "                                (vLLM's bad_words); repeatable\n"
            "  --raw-output                  print the raw generated text without framing\n"
            "  --print-token-ids             also print the generated token ids\n"
            "\n"
@@ -347,7 +424,6 @@ std::string usage_text(const char* argv0) {
            "                                with no device Vision memory, and caps\n"
            "                                --vision-max-merged at 256 unless given\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
-           "  --cpu-vision-idle-seconds N    Qwen CPU Vision unload after N idle seconds (300; 0 retains)\n"
            "  --vision-max-merged N         merged tokens of one media item (default 16384);\n"
            "                                larger media is downscaled\n"
            "\n"
@@ -363,33 +439,40 @@ std::string usage_text(const char* argv0) {
            "  individual fields.\n";
 }
 
-Options parse_options(int argc, char** argv) {
+namespace {
+
+// The options after the artifact path, as one list. With `spans` it only splits them into options
+// (product::parse_layered); without, it also validates them together.
+Options parse_arguments(const std::vector<std::string>& arguments,
+                        std::vector<product::OptionSpan>* spans) {
     Options options;
-    if (argc >= 2 && std::string_view(argv[1]) == "--version") {
-        options.version_requested = true;
-        return options;
-    }
-    if (argc >= 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
-        options.help_requested = true;
-        return options;
-    }
-    if (argc < 2) { throw std::invalid_argument(".ninfer model path is required"); }
-    options.artifact_path     = argv[1];
     bool kv_capacity_explicit = false;
     bool device_explicit      = false;
     bool ngram_width_explicit       = false;
     bool spec_explicit              = false;
+    bool kv_dtype_explicit          = false;
     bool vision_max_merged_explicit = false;
     std::optional<std::size_t> kv_headroom_mib;
-    const char* unsupported_prefix_flag = nullptr;
 
-    for (int i = 2; i < argc; ++i) {
-        const std::string_view arg(argv[i]);
+    product::OptionSpanRecorder recorder(spans);
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        recorder.begin(i);
+        const std::string_view arg(arguments[i]);
         const auto value = [&](std::string_view flag) -> const char* {
-            if (++i >= argc) { throw std::invalid_argument(std::string(flag) + " needs a value"); }
-            return argv[i];
+            if (++i >= arguments.size()) {
+                throw std::invalid_argument(std::string(flag) + " needs a value");
+            }
+            return arguments[i].c_str();
         };
 
+        if (ninfer::product::parse_steering_flag(
+                arg, [&]() -> const char* { return value(arg); }, options.steering)) {
+            continue;
+        }
+        if (ninfer::product::parse_prompt_route_option(arg, options.prompt_routes,
+                                                       [&] { return value(arg); })) {
+            continue;
+        }
         if (arg == "--prompt") {
             options.prompt = value(arg);
         } else if (arg == "--chat-template") {
@@ -410,6 +493,17 @@ Options parse_options(int argc, char** argv) {
                 throw std::invalid_argument(std::string(arg) + " is out of range");
             }
             kv_headroom_mib = static_cast<std::size_t>(mib);
+        } else if (arg == "--kv-host-mib") {
+            const char* tier = value(arg);
+            if (std::string_view(tier) == "auto") {
+                options.kv_host_tier = KvHostTier{.bytes = 0, .automatic = true};
+            } else {
+                const std::uint64_t mib = parse_u64(tier, "kv-host-mib");
+                if (mib > (std::numeric_limits<std::size_t>::max() >> 20)) {
+                    throw std::invalid_argument("--kv-host-mib is out of range");
+                }
+                options.kv_host_tier = KvHostTier{.bytes = static_cast<std::size_t>(mib << 20)};
+            }
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = parse_u32(value(arg), "prefill-chunk");
         } else if (arg == "--device") {
@@ -419,8 +513,22 @@ Options parse_options(int argc, char** argv) {
             options.devices = parse_device_list(value(arg));
         } else if (arg == "--stage-layers") {
             options.stage_layers = parse_stage_layers(value(arg));
-        } else if (arg == "--tensor-parallel") {
-            options.tensor_parallel = true;
+        } else if (product::switch_option(arg, "tensor-parallel",
+                                          [&](bool on) { options.tensor_parallel = on; })) {
+        } else if (arg == "--tensor-split") {
+            options.tensor_split = ninfer::product::parse_tensor_split(value(arg));
+        } else if (arg == "--tensor-attention") {
+            options.tensor_attention = ninfer::product::parse_tensor_attention(value(arg));
+        } else if (arg == "--expert-placement") {
+            options.expert_placement = ninfer::product::parse_expert_placement(value(arg));
+        } else if (arg == "--tensor-parallel-transport") {
+            options.tensor_parallel_transport =
+                ninfer::product::parse_tensor_parallel_transport(value(arg));
+        } else if (arg == "--tensor-parallel-prompt-partials") {
+            options.tensor_parallel_prompt_partials =
+                ninfer::product::parse_tensor_parallel_partials(value(arg));
+        } else if (product::switch_option(arg, "invariant-attention",
+                                          [&](bool on) { options.invariant_attention = on; })) {
         } else if (arg == "--expert-residency") {
             const std::string residency = value(arg);
             if (residency == "device") {
@@ -431,6 +539,15 @@ Options parse_options(int argc, char** argv) {
                 options.expert_residency = ninfer::ExpertResidency::Disk;
             } else {
                 throw std::invalid_argument("--expert-residency must be device, host or disk");
+            }
+        } else if (arg == "--embedding-residency") {
+            const std::string residency = value(arg);
+            if (residency == "device") {
+                options.embedding_residency = ninfer::EmbeddingResidency::Device;
+            } else if (residency == "host") {
+                options.embedding_residency = ninfer::EmbeddingResidency::Host;
+            } else {
+                throw std::invalid_argument("--embedding-residency must be device or host");
             }
         } else if (arg == "--expert-cache-mib") {
             const std::string mib = value(arg);
@@ -446,18 +563,25 @@ Options parse_options(int argc, char** argv) {
                                                      [&] { return value(arg); })) {
         } else if (product::parse_kv_resident_option(arg, options.kv_resident_positions,
                                                      [&] { return value(arg); })) {
+        } else if (product::parse_loop_kv_option(arg, options.loop_kv,
+                                                 [&] { return value(arg); })) {
+        } else if (product::parse_loop_depth_option(arg, options.loop_depth,
+                                                    [&] { return value(arg); })) {
         } else if (arg == "--kv-dtype") {
-            options.kv_cache = parse_kv_cache(value(arg));
+            options.kv_cache   = parse_kv_cache(value(arg));
+            kv_dtype_explicit  = true;
         } else if (arg == "--spec") {
             options.speculative.backend = product::parse_speculative_backend(value(arg));
             spec_explicit               = true;
-        } else if (arg == "--draft-model") {
-            options.speculative.draft_model = value(arg);
-            if (options.speculative.draft_model.empty()) {
-                throw std::invalid_argument("--draft-model must not be empty");
-            }
         } else if (arg == "--draft-tokens") {
             options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens");
+        } else if (arg == "--draft-model") {
+            options.speculative.draft_model = value(arg);
+        } else if (arg == "--draft-confidence") {
+            options.speculative.draft_confidence =
+                parse_float(value(arg), "draft-confidence", 0.0F, 1.0F);
+        } else if (arg == "--draft-experts") {
+            options.speculative.draft_experts = parse_u32(value(arg), "draft-experts", true);
         } else if (arg == "--draft-min-p") {
             options.speculative.draft_min_p = parse_float(value(arg), "draft-min-p", 0.0F, 1.0F);
         } else if (arg == "--ngram-draft-tokens") {
@@ -466,24 +590,27 @@ Options parse_options(int argc, char** argv) {
             ngram_width_explicit = true;
         } else if (arg == "--ngram-min-match") {
             options.speculative.ngram_min_match = parse_u32(value(arg), "ngram-min-match");
-        } else if (arg == "--lm-head-draft") {
-            options.speculative.proposal_head = ProposalHead::Optimized;
-        } else if (arg == "--full-draft-head") {
-            options.speculative.proposal_head = ProposalHead::Full;
-        } else if (arg == "--lm-head-q4") {
-            options.lm_head_q4 = true;
-        } else if (arg == "--lm-head-q6") {
-            options.lm_head_q6 = true;
-        } else if (arg == "--embedding-q4") {
-            options.embedding_q4 = true;
-        } else if (arg == "--embedding-q6") {
-            options.embedding_q6 = true;
-        } else if (arg == "--mtp-experts-q4") {
-            options.mtp_experts_q4 = true;
-        } else if (arg == "--gdn-state-fp16") {
-            options.gdn_state_fp16 = true;
-        } else if (arg == "--rope-yarn") {
-            options.rope_yarn = true;
+        } else if (product::switch_option(arg, "lm-head-draft", [&](bool on) {
+                       options.speculative.proposal_head =
+                           on ? ProposalHead::Optimized : ProposalHead::Auto;
+                   })) {
+        } else if (product::switch_option(arg, "full-draft-head", [&](bool on) {
+                       options.speculative.proposal_head = on ? ProposalHead::Full : ProposalHead::Auto;
+                   })) {
+        } else if (product::switch_option(arg, "lm-head-q4",
+                                          [&](bool on) { options.lm_head_q4 = on; })) {
+        } else if (product::switch_option(arg, "lm-head-q6",
+                                          [&](bool on) { options.lm_head_q6 = on; })) {
+        } else if (product::switch_option(arg, "embedding-q4",
+                                          [&](bool on) { options.embedding_q4 = on; })) {
+        } else if (product::switch_option(arg, "embedding-q6",
+                                          [&](bool on) { options.embedding_q6 = on; })) {
+        } else if (product::switch_option(arg, "mtp-experts-q4",
+                                          [&](bool on) { options.mtp_experts_q4 = on; })) {
+        } else if (product::switch_option(arg, "gdn-state-fp16",
+                                          [&](bool on) { options.gdn_state_fp16 = on; })) {
+        } else if (product::switch_option(arg, "rope-yarn",
+                                          [&](bool on) { options.rope_yarn = on; })) {
         } else if (arg == "--rope-yarn-factor") {
             options.rope_yarn_factor = product::parse_rope_yarn_factor(value(arg));
         } else if (arg == "--rope-scaling-factor") {
@@ -491,49 +618,52 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--rope-scaling-original-context") {
             options.rope_scaling_original_context =
                 product::parse_rope_scaling_original_context(value(arg));
-        } else if (arg == "--use-alt-prefix-caching") {
-            options.use_alt_prefix_caching = true;
-        } else if (arg == "--use-original-prefix-caching" || arg == "--no-prefix-reuse") {
-            unsupported_prefix_flag = argv[i];
-        } else if (arg == "--cuda-memory-policy") {
-            const auto policy = product::parse_cuda_memory_options(value(arg));
-            options.cuda_memory_policy = policy.policy;
-            options.cuda_vram_reserve_bytes = policy.reserve_bytes;
-            options.cuda_memory_probe_step_bytes = policy.probe_step_bytes;
-        } else if (arg == "--wddm-evictable-budget") {
-            options.wddm_evictable_budget = true;
-        } else if (arg == "--mlp-a8-decode") {
-            options.mlp_a8_decode = true;
-        } else if (arg == "--no-prefill-a8") {
-            options.prefill_a8 = false;
-        } else if (arg == "--nvfp4-w4a8-int") {
-            options.nvfp4_w4a8_int = true;
-        } else if (arg == "--nvfp4-w4a16") {
-            options.nvfp4_w4a16 = true;
+        } else if (product::switch_option(arg, "wddm-evictable-budget",
+                                          [&](bool on) { options.wddm_evictable_budget = on; })) {
+        } else if (product::switch_option(arg, "mlp-a8-decode",
+                                          [&](bool on) { options.mlp_a8_decode = on; })) {
+        } else if (product::switch_option(arg, "prefill-a8",
+                                          [&](bool on) { options.prefill_a8 = on; })) {
+        } else if (product::switch_option(arg, "nvfp4-w4a8-int",
+                                          [&](bool on) { options.nvfp4_w4a8_int = on; })) {
+        } else if (product::switch_option(arg, "nvfp4-w4a16",
+                                          [&](bool on) { options.nvfp4_w4a16 = on; })) {
         } else if (arg == "--lookup-ngram") {
             options.speculative.lookup_ngram = parse_u32(value("--lookup-ngram"), "lookup-ngram");
+        } else if (arg == "--lookup-draft-tokens") {
+            options.speculative.lookup_draft_tokens =
+                parse_u32(value("--lookup-draft-tokens"), "lookup-draft-tokens");
         } else if (arg == "--mtp-attention-window") {
+            const char* text = value(arg);
             options.speculative.mtp_attention_window =
-                parse_u32(value(arg), "mtp-attention-window", true);
-        } else if (arg == "--prefill-cublas") {
-            options.prefill_cublas = true;
-        } else if (arg == "--no-prefill-cublas-projections") {
-            options.prefill_cublas_projections = false;
-        } else if (arg == "--json" || arg == "--json-schema") {
+                std::string_view(text) == "auto"
+                    ? std::nullopt
+                    : std::optional(parse_u32(text, "mtp-attention-window", true));
+        } else if (product::switch_option(arg, "prefill-cublas",
+                                          [&](bool on) { options.prefill_cublas = on; })) {
+        } else if (product::switch_option(arg, "prefill-cublas-projections", [&](bool on) {
+                       options.prefill_cublas_projections = on;
+                   })) {
+        } else if (product::switch_option(arg, "json", [&](bool on) {
+                       if (on && options.structured_output.kind != StructuredOutputKind::None) {
+                           throw std::invalid_argument("choose exactly one structured output mode");
+                       }
+                       options.structured_output.kind =
+                           on ? StructuredOutputKind::JsonObject : StructuredOutputKind::None;
+                       options.structured_output.schema.clear();
+                   })) {
+        } else if (arg == "--json-schema") {
             if (options.structured_output.kind != StructuredOutputKind::None) {
                 throw std::invalid_argument("choose exactly one structured output mode");
             }
-            options.structured_output.kind = arg == "--json" ? StructuredOutputKind::JsonObject
-                                                             : StructuredOutputKind::JsonSchema;
-            if (arg == "--json-schema") {
-                std::ifstream schema(value(arg));
-                if (!schema) { throw std::invalid_argument("cannot read JSON schema file"); }
-                options.structured_output.schema.assign(std::istreambuf_iterator<char>(schema), {});
-            }
-        } else if (arg == "--raw-output") {
-            options.raw_output = true;
-        } else if (arg == "--print-token-ids") {
-            options.print_token_ids = true;
+            options.structured_output.kind = StructuredOutputKind::JsonSchema;
+            std::ifstream schema(value(arg));
+            if (!schema) { throw std::invalid_argument("cannot read JSON schema file"); }
+            options.structured_output.schema.assign(std::istreambuf_iterator<char>(schema), {});
+        } else if (product::switch_option(arg, "raw-output",
+                                          [&](bool on) { options.raw_output = on; })) {
+        } else if (product::switch_option(arg, "print-token-ids",
+                                          [&](bool on) { options.print_token_ids = on; })) {
         } else if (arg == "--log-colours") {
             const std::string_view mode = value(arg);
             if (mode == "on") {
@@ -543,18 +673,16 @@ Options parse_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--log-colours accepts on or off");
             }
-        } else if (arg == "--no-thinking") {
-            options.enable_thinking = false;
+        } else if (product::switch_option(arg, "thinking",
+                                          [&](bool on) { options.enable_thinking = on; })) {
         } else if (arg == "--thinking-budget") {
             options.thinking_budget = parse_u32(value(arg), "thinking-budget");
         } else if (arg == "--reasoning-loop") {
             options.reasoning_loop = ninfer::product::parse_reasoning_loop_action(value(arg));
         } else if (arg == "--reasoning-effort") {
             options.reasoning_effort = parse_reasoning_effort(value(arg));
-        } else if (arg == "--vision") {
-            options.enable_vision = true;
-        } else if (arg == "--cpu-vision-idle-seconds") {
-            options.cpu_vision_idle_seconds = parse_u32(value(arg), "cpu-vision-idle-seconds", true);
+        } else if (product::switch_option(arg, "vision",
+                                          [&](bool on) { options.enable_vision = on; })) {
         } else if (arg == "--vision-residency") {
             const std::string_view mode = value(arg);
             if (mode == "resident") {
@@ -566,10 +694,11 @@ Options parse_options(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--vision-residency must be resident, overlay or cpu");
             }
-        } else if (arg == "--vision-cpu") {
-            // The gzenz fork's switch for Vision on CPU threads.
-            options.enable_vision    = true;
-            options.vision_residency = VisionResidency::Cpu;
+        } else if (product::switch_option(arg, "vision-cpu", [&](bool on) {
+                       // The gzenz fork's switch for Vision on CPU threads.
+                       if (on) { options.enable_vision = true; }
+                       options.vision_residency = on ? VisionResidency::Cpu : VisionResidency::Resident;
+                   })) {
         } else if (arg == "--vision-offload") {
             // The Wallawalla47 fork's switch for the same overlay residency.
             const std::string_view mode = value(arg);
@@ -586,8 +715,11 @@ Options parse_options(int argc, char** argv) {
             if (options.vision_max_merged_tokens < 64 || options.vision_max_merged_tokens > 16384) {
                 throw std::invalid_argument("--vision-max-merged must be in [64, 16384]");
             }
-        } else if (arg == "--no-cuda-graph") {
-            options.use_cuda_graph = false;
+        } else if (product::switch_option(arg, "cuda-graph",
+                                          [&](bool on) {
+                                              options.cuda_graph_mode =
+                                                  on ? CudaGraphMode::On : CudaGraphMode::Off;
+                                          })) {
         } else if (arg == "--gpu-clock-floor") {
             options.gpu_clock_floor_mhz = parse_u32(value(arg), "gpu-clock-floor");
             if (options.gpu_clock_floor_mhz == 0 || options.gpu_clock_floor_mhz > 5000) {
@@ -599,6 +731,8 @@ Options parse_options(int argc, char** argv) {
                 throw std::invalid_argument("--stop-token-id exceeds the token domain");
             }
             options.stop_token_ids.push_back(static_cast<TokenId>(token));
+        } else if (arg == "--bad-word") {
+            options.bad_words.push_back(value(arg));
         } else if (arg == "--stop" || arg == "--reasoning-stop") {
             std::string text = value(arg);
             if (text.empty()) {
@@ -609,27 +743,39 @@ Options parse_options(int argc, char** argv) {
                 .channel = arg == "--stop" ? OutputChannel::Content : OutputChannel::Reasoning,
             });
         } else if (arg == "--temperature") {
-            options.sampling.temperature = parse_float(value(arg), "temperature", 0.0F, 2.0F);
+            options.sampling.temperature = parse_float(value(arg), "temperature", 0.0F,
+                                                       std::numeric_limits<float>::max());
         } else if (arg == "--top-p") {
             options.sampling.top_p = parse_float(value(arg), "top-p", 0.0F, 1.0F);
         } else if (arg == "--top-k") {
             const std::uint32_t top_k = parse_u32(value(arg), "top-k", true);
-            if (top_k > 20) { throw std::invalid_argument("--top-k must be in [0,20]"); }
+            if (top_k > static_cast<std::uint32_t>(kSamplingTopKCap)) {
+                throw std::invalid_argument("--top-k must be in [0," +
+                                            std::to_string(kSamplingTopKCap) + "]");
+            }
             options.sampling.top_k = static_cast<std::int32_t>(top_k);
         } else if (arg == "--min-p") {
             options.sampling.min_p = parse_float(value(arg), "min-p", 0.0F, 1.0F);
         } else if (arg == "--presence-penalty") {
             options.sampling.presence_penalty =
-                parse_float(value(arg), "presence-penalty", -2.0F, 2.0F);
+                parse_float(value(arg), "presence-penalty", -std::numeric_limits<float>::max(),
+                            std::numeric_limits<float>::max());
         } else if (arg == "--frequency-penalty") {
             options.sampling.frequency_penalty =
-                parse_float(value(arg), "frequency-penalty", -2.0F, 2.0F);
+                parse_float(value(arg), "frequency-penalty", -std::numeric_limits<float>::max(),
+                            std::numeric_limits<float>::max());
         } else if (arg == "--seed") {
             options.sampling.seed = parse_u64(value(arg), "seed");
-        } else if (arg == "--greedy") {
-            options.greedy = true;
-        } else if (arg == "--post-thinking") {
-            if (!options.post_thinking_sampling) { options.post_thinking_sampling.emplace(); }
+        } else if (product::switch_option(arg, "greedy", [&](bool on) { options.greedy = on; })) {
+        } else if (product::switch_option(arg, "gumbel-sampling",
+                                          [&](bool on) { options.gumbel_sampling = on; })) {
+        } else if (product::switch_option(arg, "post-thinking", [&](bool on) {
+                       if (!on) {
+                           options.post_thinking_sampling.reset();
+                       } else if (!options.post_thinking_sampling) {
+                           options.post_thinking_sampling.emplace();
+                       }
+                   })) {
         } else if (arg == "--post-thinking-temperature" || arg == "--post-thinking-top-p" ||
                    arg == "--post-thinking-top-k") {
             const std::string_view key = arg == "--post-thinking-temperature" ? "temp"
@@ -646,6 +792,8 @@ Options parse_options(int argc, char** argv) {
             throw std::invalid_argument("unknown argument: " + std::string(arg));
         }
     }
+    recorder.finish(arguments.size());
+    if (recorder.splitting()) { return options; }
 
     if (!kv_capacity_explicit) {
         options.kv_capacity = KvCapacityPolicy::explicit_capacity(options.max_context);
@@ -653,74 +801,69 @@ Options parse_options(int argc, char** argv) {
     if (!options.devices.empty() && device_explicit) {
         throw std::invalid_argument("--device and --devices are mutually exclusive");
     }
-    if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault &&
-        (options.wddm_evictable_budget || options.enable_vision || options.devices.size() > 1)) {
-        throw std::invalid_argument(
-            "--cuda-memory-policy mixed/strict requires one GPU, text-only inference and "
-            "ordinary CUDA allocation (no --wddm-evictable-budget)");
-    }
-    if (unsupported_prefix_flag != nullptr) {
-        throw std::invalid_argument(
-            std::string(unsupported_prefix_flag) +
-            (options.cuda_memory_policy == CudaMemoryPolicy::StrictVram
-                 ? " conflicts with --cuda-memory-policy strict, which enables hybrid prefix caching"
-                 : " is not supported by ninfer CLI"));
-    }
-    if (options.cuda_memory_policy == CudaMemoryPolicy::StrictVram) {
-        options.use_alt_prefix_caching = true;
-    } else {
-        options.cuda_vram_reserve_bytes = 0;
-        options.cuda_memory_probe_step_bytes = 0;
-    }
-    if (options.use_alt_prefix_caching && options.devices.size() > 1) {
-        throw std::invalid_argument("--use-alt-prefix-caching requires one GPU");
-    }
     if (!options.stage_layers.empty() && options.devices.size() < 2) {
-        throw std::invalid_argument("--stage-layers needs --devices naming more than one device");
+        throw product::OptionConflict(
+            {"stage-layers", "devices"}, "--stage-layers needs --devices naming more than one device");
     }
     if (options.tensor_parallel && options.devices.size() < 2) {
-        throw std::invalid_argument("--tensor-parallel needs --devices naming more than one device");
+        throw product::OptionConflict({"tensor-parallel", "devices"},
+                                      "--tensor-parallel needs --devices naming more than one device");
     }
+    ninfer::product::check_tensor_split(options.tensor_split, options.devices.size(),
+                                        options.tensor_parallel);
+    ninfer::product::check_tensor_attention(options.tensor_attention, options.tensor_parallel);
+    ninfer::product::check_expert_placement(options.expert_placement, options.tensor_parallel);
+    ninfer::product::check_tensor_parallel_transport(options.tensor_parallel_transport,
+                                                     options.tensor_parallel);
+    ninfer::product::check_tensor_parallel_partials(options.tensor_parallel_prompt_partials,
+                                                    options.tensor_parallel);
     if (kv_headroom_mib.has_value()) {
-        if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault) {
-            throw std::invalid_argument("--kv-headroom-mib is available only with --cuda-memory-policy default");
-        }
         if (options.kv_capacity.mode != KvCapacityMode::Automatic) {
-            throw std::invalid_argument("--kv-headroom-mib requires --kv-capacity auto");
+            throw product::OptionConflict({"kv-headroom-mib", "kv-capacity"},
+                                          "--kv-headroom-mib requires --kv-capacity auto");
         }
         options.kv_capacity = KvCapacityPolicy::automatic(*kv_headroom_mib << 20);
-    } else if (options.kv_capacity.mode == KvCapacityMode::Automatic &&
-               options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault) {
-        options.kv_capacity = KvCapacityPolicy::automatic(options.cuda_vram_reserve_bytes);
     }
 
     const bool has_prompt   = !options.prompt.empty();
     const bool has_messages = !options.messages_path.empty();
     if (has_prompt == has_messages) {
-        throw std::invalid_argument("pass exactly one of --prompt or --messages");
+        throw product::OptionConflict({"prompt", "messages"},
+                                      "pass exactly one of --prompt or --messages");
     }
     if (options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
     }
     if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
         options.kv_capacity.explicit_tokens < options.max_context) {
-        throw std::invalid_argument("--kv-capacity must be at least --max-context");
+        throw product::OptionConflict({"kv-capacity", "max-context"},
+                                      "--kv-capacity must be at least --max-context");
     }
     product::apply_default_ngram_draft_tokens(options.speculative, ngram_width_explicit);
     product::apply_automatic_speculation(options.speculative, spec_explicit);
+    options.kv_cache_automatic = !kv_dtype_explicit;
     product::validate_speculative_cli_options(options.speculative);
     if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
-        throw std::invalid_argument("--vision-residency overlay or cpu requires --vision");
+        throw product::OptionConflict({"vision-residency", "vision"},
+                                      "--vision-residency overlay or cpu requires --vision");
     }
     // A CPU encode grows with the square of an item's patches: 256 merged tokens (about 512x512
     // pixels) keeps one to a few seconds.
     if (options.vision_residency == VisionResidency::Cpu && !vision_max_merged_explicit) {
         options.vision_max_merged_tokens = 256;
     }
+    if (!options.bad_words.empty()) {
+        try {
+            (void)text::normalize_bad_words(options.bad_words);
+        } catch (const std::invalid_argument& e) {
+            throw std::invalid_argument(std::string("--bad-word: ") + e.what());
+        }
+    }
     if (options.structured_output.kind != StructuredOutputKind::None) {
         if (options.raw_output || !options.stop_strings.empty() ||
             !options.stop_token_ids.empty()) {
-            throw std::invalid_argument(
+            throw product::OptionConflict(
+                {"json", "raw-output", "stop", "reasoning-stop", "stop-token-id"},
                 "structured output requires decoded text and default stops");
         }
         if (!options.reasoning_effort && !options.thinking_budget) {
@@ -729,20 +872,44 @@ Options parse_options(int argc, char** argv) {
     }
     if (options.enable_thinking == false && options.reasoning_effort &&
         *options.reasoning_effort != ReasoningEffort::None) {
-        throw std::invalid_argument("--reasoning-effort cannot be combined with --no-thinking");
+        throw product::OptionConflict({"reasoning-effort", "thinking"},
+                                      "--reasoning-effort cannot be combined with --no-thinking");
     }
     if (options.reasoning_effort == ReasoningEffort::None) options.enable_thinking = false;
     if (options.enable_thinking == false && options.thinking_budget) {
-        throw std::invalid_argument("--thinking-budget cannot be combined with --no-thinking");
+        throw product::OptionConflict({"thinking-budget", "thinking"},
+                                      "--thinking-budget cannot be combined with --no-thinking");
     }
     if (options.enable_thinking == false &&
         options.reasoning_loop != ninfer::ReasoningLoopAction::Off) {
-        throw std::invalid_argument("--reasoning-loop cannot be combined with --no-thinking");
+        throw product::OptionConflict({"reasoning-loop", "thinking"},
+                                      "--reasoning-loop cannot be combined with --no-thinking");
     }
     if (options.greedy) {
         options.sampling.temperature = 0.0F;
         if (options.post_thinking_sampling) { options.post_thinking_sampling->temperature = 0.0F; }
     }
+    return options;
+}
+
+} // namespace
+
+Options parse_options(int argc, char** argv) {
+    const product::CommandLine command_line =
+        product::read_command_line(argc, argv, product::PositionalArtifact::Taken);
+    Options options;
+    if (command_line.version) {
+        options.version_requested = true;
+        return options;
+    }
+    if (command_line.help) {
+        options.help_requested = true;
+        return options;
+    }
+    if (!command_line.artifact) { throw std::invalid_argument(".ninfer model path is required"); }
+    options = product::parse_layered(command_line.layer_arguments(), kSettingAliases,
+                                     parse_arguments);
+    options.artifact_path = *command_line.artifact;
     return options;
 }
 

@@ -1,5 +1,9 @@
 #include "core/arena.h"
-#include "core/resident_memory.h"
+
+#include "core/device_buffer.h"
+#include "core/device_wait.h"
+#include "core/pinned_memory.h"
+#include "core/wddm_budget.h"
 
 #include <cuda_runtime.h>
 
@@ -42,14 +46,14 @@ std::uintptr_t align_up_addr(std::uintptr_t addr, std::size_t align) {
 
 void free_device(void*& ptr) noexcept {
     if (ptr != nullptr) {
-        log_cuda_error("cudaFree", cudaFree(ptr));
+        log_cuda_error("cudaFree", ninfer::free_device_memory(ptr));
         ptr = nullptr;
     }
 }
 
 void free_pinned(void*& ptr) noexcept {
     if (ptr != nullptr) {
-        log_cuda_error("cudaFreeHost", cudaFreeHost(ptr));
+        log_cuda_error("cudaFreeHost", ninfer::free_host_memory(ptr));
         ptr = nullptr;
     }
 }
@@ -78,11 +82,6 @@ bool wddm_evictable_budget() noexcept {
 
 DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
     if (bytes == 0) { return; }
-    resident_session_ = core::current_resident_memory();
-    if (resident_session_) {
-        p = resident_session_->allocate_device(bytes);
-        return;
-    }
 
     void* ptr             = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, bytes);
@@ -92,13 +91,9 @@ DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
     p = ptr;
 }
 
-DeviceBuffer::~DeviceBuffer() {
-    if (resident_session_) { resident_session_->free_device(p); }
-    else { free_device(p); }
-}
+DeviceBuffer::~DeviceBuffer() { free_device(p); }
 
-DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
-    : p(other.p), bytes(other.bytes), resident_session_(std::move(other.resident_session_)) {
+DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept : p(other.p), bytes(other.bytes) {
     other.p     = nullptr;
     other.bytes = 0;
 }
@@ -106,9 +101,7 @@ DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
     if (this == &other) { return *this; }
 
-    if (resident_session_) { resident_session_->free_device(p); }
-    else { free_device(p); }
-    resident_session_ = std::move(other.resident_session_);
+    free_device(p);
     p     = other.p;
     bytes = other.bytes;
 
@@ -117,22 +110,13 @@ DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
     return *this;
 }
 
-// The same contract for a fill: CUDA documents `cudaMemset` on device memory as asynchronous with
-// respect to the host, and it completes on the legacy stream, which a non-blocking stream does not
-// wait for. Unlike `copy_from_host` below this one has *not* been observed to race on this box --
-// tests/test_device_buffer_visibility.cu exercises it 90 times per run and has never caught it, so
-// on this driver the memset appears to complete before the call returns. That is an implementation
-// detail rather than a guarantee, and the sync costs nothing on a path every caller uses at setup,
-// so make the contract explicit rather than depend on the observation.
+// `fill_and_wait` waits for the legacy stream that `cudaMemset` runs on, so the zeros are visible
+// to the non-blocking streams the caller uses next.
 void DeviceBuffer::fill(int byte_value) {
     if (bytes == 0) { return; }
-    const cudaError_t err = cudaMemset(p, byte_value, bytes);
+    const cudaError_t err = ninfer::fill_and_wait(p, byte_value, bytes);
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaMemset failed", err));
-    }
-    const cudaError_t sync = cudaStreamSynchronize(nullptr);
-    if (sync != cudaSuccess) {
-        throw std::runtime_error(cuda_error_message("fill completion sync failed", sync));
     }
 }
 
@@ -142,7 +126,7 @@ void DeviceBuffer::fill(int byte_value) {
 // completed". That trailing DMA rides the legacy stream, and a stream created with
 // `cudaStreamNonBlocking` -- which is every stream `DeviceContext` owns -- is exempt from the
 // legacy stream's implicit ordering. So work enqueued on one of those streams immediately after
-// this call can, and does, read the destination before the copy lands.
+// a bare `cudaMemcpy` can, and does, read the destination before the copy lands.
 //
 // Measured on this RTX 3090 with a faithful replica of the sequence
 // tests/ops/test_attn_input_proj.cpp runs at graph replay phase 1 -- a 1,146,880-byte pageable
@@ -151,22 +135,18 @@ void DeviceBuffer::fill(int byte_value) {
 // *otherwise idle* GPU. Copies at or below ~256 KiB never raced; every size above it did.
 // tests/test_device_buffer_visibility.cu is that experiment, reduced.
 //
-// Synchronizing the legacy stream here costs one round trip on a path that is load-time setup in
-// every caller, and makes the method mean what its name says: on return, the bytes are visible to
-// any stream. Callers wanting an overlapped copy should use an explicitly stream-ordered one
-// (`cudaMemcpy2DAsync`, as the paged-KV and state-image pools already do) rather than this.
+// `copy_and_wait` therefore synchronizes the legacy stream after the copy: on return, the bytes
+// are visible to any stream. Callers wanting an overlapped copy should use an explicitly
+// stream-ordered one (`cudaMemcpy2DAsync`, as the paged-KV and state-image pools already do)
+// rather than this.
 void DeviceBuffer::copy_from_host(const void* source, std::size_t count, std::size_t byte_offset) {
     require_range(byte_offset, count, "host-to-device copy");
     if (count == 0) { return; }
     void* destination     = static_cast<std::uint8_t*>(p) + byte_offset;
-    const cudaError_t err = cudaMemcpy(destination, source, count, cudaMemcpyHostToDevice);
+    const cudaError_t err =
+        ninfer::copy_and_wait(destination, source, count, cudaMemcpyHostToDevice);
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaMemcpy host-to-device failed", err));
-    }
-    const cudaError_t sync = cudaStreamSynchronize(nullptr);
-    if (sync != cudaSuccess) {
-        throw std::runtime_error(
-            cuda_error_message("host-to-device copy completion sync failed", sync));
     }
 }
 
@@ -175,7 +155,8 @@ void DeviceBuffer::copy_to_host(void* destination, std::size_t count,
     require_range(byte_offset, count, "device-to-host copy");
     if (count == 0) { return; }
     const void* source    = static_cast<const std::uint8_t*>(p) + byte_offset;
-    const cudaError_t err = cudaMemcpy(destination, source, count, cudaMemcpyDeviceToHost);
+    const cudaError_t err =
+        ninfer::copy_and_wait(destination, source, count, cudaMemcpyDeviceToHost);
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaMemcpy device-to-host failed", err));
     }
@@ -216,25 +197,17 @@ DeviceArena::DeviceArena(std::size_t capacity_bytes) {
         throw std::invalid_argument("DeviceArena capacity must be nonzero");
     }
 
-    resident_session_ = core::current_resident_memory();
-    if (resident_session_) {
-        base_ = resident_session_->allocate_device(capacity_bytes);
-        owned_base_ = base_;
-        cap_ = capacity_bytes;
-        return;
-    }
     void* ptr             = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, capacity_bytes);
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaMalloc failed", err));
     }
-    // Under the evictable budget, commit the pages now so WDDM makes room at startup; the wait
-    // orders the fill before uploads on the non-blocking load stream.
+    // Under the evictable budget, commit the pages now so WDDM makes room at startup; the fill
+    // completes before uploads on the non-blocking load stream.
     if (core::wddm_evictable_budget()) {
-        const cudaError_t fill = cudaMemset(ptr, 0, capacity_bytes);
-        const cudaError_t done = fill == cudaSuccess ? cudaDeviceSynchronize() : fill;
+        const cudaError_t done = ninfer::fill_and_wait(ptr, 0, capacity_bytes);
         if (done != cudaSuccess) {
-            log_cuda_error("cudaFree", cudaFree(ptr));
+            log_cuda_error("cudaFree", ninfer::free_device_memory(ptr));
             throw std::runtime_error(cuda_error_message("cudaMemset failed", done));
         }
     }
@@ -253,16 +226,12 @@ DeviceArena::DeviceArena(DeviceSpan storage)
 }
 
 DeviceArena::~DeviceArena() {
-    if (owns_) {
-        if (resident_session_) { resident_session_->free_device(owned_base_); }
-        else { free_device(owned_base_); }
-    }
+    if (owns_) { free_device(owned_base_); }
 }
 
 DeviceArena::DeviceArena(DeviceArena&& other) noexcept
     : base_(other.base_), cap_(other.cap_), off_(other.off_), peak_(other.peak_),
-      owns_(other.owns_), owned_base_(other.owned_base_),
-      resident_session_(std::move(other.resident_session_)), ranks_(std::move(other.ranks_)),
+      owns_(other.owns_), owned_base_(other.owned_base_), ranks_(std::move(other.ranks_)),
       active_rank_(other.active_rank_) {
     other.base_        = nullptr;
     other.cap_         = 0;
@@ -277,11 +246,7 @@ DeviceArena::DeviceArena(DeviceArena&& other) noexcept
 DeviceArena& DeviceArena::operator=(DeviceArena&& other) noexcept {
     if (this == &other) { return *this; }
 
-    if (owns_) {
-        if (resident_session_) { resident_session_->free_device(owned_base_); }
-        else { free_device(owned_base_); }
-    }
-    resident_session_ = std::move(other.resident_session_);
+    if (owns_) { free_device(owned_base_); }
     base_       = other.base_;
     cap_        = other.cap_;
     off_        = other.off_;
@@ -427,12 +392,6 @@ ScopedArenaRank::~ScopedArenaRank() noexcept {
 
 PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
     if (size_bytes == 0) { throw std::invalid_argument("PinnedHostBuffer size must be nonzero"); }
-    resident_session_ = core::current_resident_memory();
-    if (resident_session_) {
-        data_ = resident_session_->allocate_host(size_bytes);
-        size_ = size_bytes;
-        return;
-    }
 
     // A pending error from an earlier call is returned by whatever runs next, so read and clear it
     // first. Without this, a failure here can be somebody else's error wearing this message.
@@ -490,25 +449,27 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
     size_ = size_bytes;
 }
 
-PinnedHostBuffer::~PinnedHostBuffer() {
-    if (resident_session_) { resident_session_->free_host(data_); }
-    else { free_pinned(data_); }
-}
+PinnedHostBuffer::~PinnedHostBuffer() { free_pinned(data_); }
 
-HostMemoryRegistration::HostMemoryRegistration(void* data, std::size_t bytes) {
+HostMemoryRegistration::HostMemoryRegistration(void* data, std::size_t bytes, bool mapped) {
     if (!data || !bytes) { throw std::invalid_argument("host registration needs a nonempty allocation"); }
-    const cudaError_t error = cudaHostRegister(data, bytes, cudaHostRegisterPortable);
+    const unsigned flags = cudaHostRegisterPortable | (mapped ? cudaHostRegisterMapped : 0U);
+    const cudaError_t error = cudaHostRegister(data, bytes, flags);
     if (error != cudaSuccess) {
+        // The exception carries the refusal; left as the thread's last error, it would fail the
+        // next unrelated cudaGetLastError check, such as a kernel launch's, after a caller that
+        // stops pinning at the first refused part (HostPages::pin_prefix) has moved on.
+        (void)cudaGetLastError();
         throw std::runtime_error(cuda_error_message("cudaHostRegister failed", error));
     }
     data_ = data;
 }
 HostMemoryRegistration::~HostMemoryRegistration() {
-    if (data_) { log_cuda_error("cudaHostUnregister", cudaHostUnregister(data_)); }
+    if (data_) { log_cuda_error("cudaHostUnregister", ninfer::unregister_host_memory(data_)); }
 }
 
 PinnedHostBuffer::PinnedHostBuffer(PinnedHostBuffer&& other) noexcept
-    : data_(other.data_), size_(other.size_), resident_session_(std::move(other.resident_session_)) {
+    : data_(other.data_), size_(other.size_) {
     other.data_ = nullptr;
     other.size_ = 0;
 }
@@ -516,9 +477,7 @@ PinnedHostBuffer::PinnedHostBuffer(PinnedHostBuffer&& other) noexcept
 PinnedHostBuffer& PinnedHostBuffer::operator=(PinnedHostBuffer&& other) noexcept {
     if (this == &other) { return *this; }
 
-    if (resident_session_) { resident_session_->free_host(data_); }
-    else { free_pinned(data_); }
-    resident_session_ = std::move(other.resident_session_);
+    free_pinned(data_);
     data_ = other.data_;
     size_ = other.size_;
 

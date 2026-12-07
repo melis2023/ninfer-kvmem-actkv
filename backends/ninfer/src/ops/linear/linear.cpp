@@ -1,13 +1,12 @@
-#include "ops/linear/t5/t5_project.h"
-
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 
 #include "ops/linear/bf16/bf16_dispatch.h"
+#include "ops/linear/bf16/bf16_vector.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
-#include "ops/linear/ptq1/ptq1_dispatch.h"
 #include "ops/linear/q4/q4_dispatch.h"
 #include "ops/linear/q5/q5_dispatch.h"
 #include "ops/linear/q6/q6_dispatch.h"
@@ -24,6 +23,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ninfer::ops {
 namespace {
@@ -58,10 +58,9 @@ void validate_linear_policy(LinearPolicy policy) {
 void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& out,
                                LinearPolicy policy) {
     if (x.dtype != DType::BF16 ||
-        (out.dtype != DType::BF16 &&
-         !(out.dtype == DType::FP32 && (w.qtype == QType::BF16 || is_gguf(w.qtype))))) {
-        throw std::invalid_argument(
-            "linear: x must be BF16 and out BF16 (or FP32 for BF16 and GGUF weights)");
+        (out.dtype != DType::BF16 && !(out.dtype == DType::FP32 && linear_writes_fp32(w.qtype)))) {
+        throw std::invalid_argument("linear: x must be BF16 and out BF16 (or FP32 for BF16, GGUF, "
+                                    "row-split Q4/Q5/Q6/Q8/T2, FP8 and NVFP4 weights)");
     }
     (void)checked_numel(x, "x");
     (void)checked_numel(out, "out");
@@ -86,21 +85,26 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
     validate_linear_policy(policy);
 }
 
-// The sm_70 routes take every dense format; without an arena, the widths that need none.
-// The sm_70 routes take every dense format, but not the NVFP4 int8 family: that policy is the
-// caller telling this Op which kernels it wants, and sm_70's FP16 route is not one of them.
-bool sm70_route(const Tensor& x, const Weight& w, const Tensor& out, LinearPolicy policy,
+// The sm_70 routes take every dense format, into BF16 or an FP32 partial sum; they are this Op's
+// only routes that read the panel layout. Without an arena, the widths that need none. The NVFP4
+// int8 family is excluded: that policy is the caller telling this Op which kernels it wants, and
+// sm_70's FP16 route is not one of them.
+bool sm70_route(const Tensor& x, const Weight& w, LinearPolicy policy,
                 const WorkspaceArena* workspace) {
-    return policy != LinearPolicy::AllowNvfp4Int8 && out.dtype == DType::BF16 &&
-           detail::sm70::covers(w, x.ne[1]) &&
+    return policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(w, x.ne[1]) &&
            (workspace != nullptr || detail::sm70::direct_tokens(x.ne[1]));
 }
 
 void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-                     WorkspaceArena* workspace, cudaStream_t stream) {
-    if (sm70_route(x, w, out, policy, workspace)) {
-        const detail::sm70::Destination all{
-            static_cast<__nv_bfloat16*>(out.data), w.n, 0, 0, w.n, false};
+                     WorkspaceArena* workspace, cudaStream_t stream,
+                     const void* vector_input = nullptr) {
+    if (sm70_route(x, w, policy, workspace)) {
+        detail::sm70::Destination all{nullptr, w.n, 0, 0, w.n, false};
+        if (out.dtype == DType::FP32) {
+            all.fp32 = static_cast<float*>(out.data);
+        } else {
+            all.data = static_cast<__nv_bfloat16*>(out.data);
+        }
         if (workspace == nullptr) {
             detail::sm70::project_for(detail::sm70::prepare_direct(x), w, {&all, 1}, stream);
             return;
@@ -115,7 +119,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         if (workspace == nullptr) {
             throw std::invalid_argument("linear: a GGUF weight needs the workspace overload");
         }
-        detail::gguf_linear(x, w, out, *workspace, stream);
+        detail::gguf_linear(x, w, out, *workspace, stream, vector_input);
         return;
     }
     switch (w.qtype) {
@@ -131,21 +135,9 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     case QType::Q8_G32_FP16:
         detail::q8_dispatch(x, w, out, policy, stream);
         return;
-    case QType::T5_G128_FP16: {
-        Tensor* outputs[]{&out};
-        detail::t5_project(x, w, outputs, false, policy, workspace, stream);
-        return;
-    }
-    case QType::PTQ1_G128_FP16:
-        if (workspace != nullptr && detail::t2_a8_admits(policy) && detail::t2_a8_supported(w, x.ne[1])) {
-            detail::t2_a8_linear(x, w, out, *workspace, stream);
-            return;
-        }
-        detail::ptq1_dispatch(x, w, out, policy, stream);
-        return;
     case QType::T2_G128_FP16:
-        if (workspace != nullptr && detail::t2_a8_admits(policy) &&
-            detail::t2_a8_supported(w, x.ne[1])) {
+        if (workspace != nullptr && (out.dtype == DType::BF16 || out.dtype == DType::FP32) &&
+            detail::t2_a8_admits(policy) && detail::t2_a8_supported(w, x.ne[1])) {
             detail::t2_a8_linear(x, w, out, *workspace, stream);
             return;
         }
@@ -188,13 +180,6 @@ std::size_t linear_route_workspace_bytes(QType qtype, std::int32_t output_rows,
         (void)detail::select_q8_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_q8_launch(output_rows, input_rows, max_tokens, policy);
         return 0;
-    case QType::T5_G128_FP16:
-        if (output_rows <= 0) { throw std::invalid_argument("linear workspace: T5 rows must be positive"); }
-        return detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens);
-    case QType::PTQ1_G128_FP16:
-        detail::validate_ptq1_shape(output_rows, input_rows, min_tokens, policy);
-        detail::validate_ptq1_shape(output_rows, input_rows, max_tokens, policy);
-        return detail::t2_a8_workspace_bytes(output_rows, input_rows, policy, max_tokens, true);
     case QType::T2_G128_FP16:
         (void)detail::select_t2_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_t2_launch(output_rows, input_rows, max_tokens, policy);
@@ -242,14 +227,95 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
 }
 
 void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-            WorkspaceArena& workspace, cudaStream_t stream) {
+            WorkspaceArena& workspace, cudaStream_t stream, const void* vector_input) {
     validate_linear_semantics(x, w, out, policy);
-    dispatch_linear(x, w, out, policy, &workspace, stream);
+    dispatch_linear(x, w, out, policy, &workspace, stream, vector_input);
 }
 
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     validate_linear_semantics(x, w, out, LinearPolicy::A16Only);
     dispatch_linear(x, w, out, LinearPolicy::A16Only, nullptr, stream);
+}
+
+void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
+                     cudaStream_t stream) {
+    std::vector<detail::Bf16VectorProduct> vector;
+    // The GGUF problems without an input gather, grouped by block type and by whether their rows
+    // are whole 128-row tiles (the matrix kernels' condition): each group runs as one gguf_project,
+    // which quantizes x once for all of its products and needs no more workspace than the group's
+    // largest problem alone.
+    std::vector<std::vector<detail::GgufProduct>> gguf;
+    const bool sm70_gguf = detail::sm70::takes(x.ne[1]);
+    for (const LinearInto& into : list) {
+        const Weight& w = *into.weight;
+        validate_linear_semantics(x, w, *into.out, into.policy);
+        if (w.qtype == QType::BF16 && !sm70_route(x, w, into.policy, &workspace) &&
+            detail::bf16_dispatch_vector(x, w, *into.out, into.policy)) {
+            vector.push_back({.weight = into.weight, .out = into.out});
+            continue;
+        }
+        if (is_gguf(w.qtype) && w.input_columns == nullptr && !sm70_gguf &&
+            !sm70_route(x, w, into.policy, &workspace)) {
+            detail::GgufProduct product{.weight = &w, .out = into.out};
+            if (into.out->dtype == DType::FP32) {
+                product.f32      = static_cast<float*>(into.out->data);
+                product.f32_rows = into.out->ne[0];
+            }
+            const auto group = std::find_if(gguf.begin(), gguf.end(), [&](const auto& g) {
+                const Weight& first = *g.front().weight;
+                return first.qtype == w.qtype && (first.n % 128 == 0) == (w.n % 128 == 0);
+            });
+            if (group == gguf.end()) {
+                gguf.push_back({product});
+            } else {
+                group->push_back(product);
+            }
+            continue;
+        }
+        dispatch_linear(x, w, *into.out, into.policy, &workspace, stream);
+    }
+    for (const auto& group : gguf) { detail::gguf_project(x, group, workspace, stream); }
+    if (!vector.empty()) { detail::bf16_general_vector_together(x, vector, stream); }
+}
+
+bool linear_writes_fp32(QType format) noexcept {
+    switch (format) {
+    case QType::BF16:
+    case QType::Q4_G64_FP16:
+    case QType::Q5_G64_FP16:
+    case QType::Q6_G64_FP16:
+    case QType::Q8_G32_FP16:
+    case QType::T2_G128_FP16:
+    case QType::FP8_E4M3FN_ROW_BF16:
+    case QType::NVFP4:
+        return true;
+    default:
+        return is_gguf(format);
+    }
+}
+
+GgufVectorInput gguf_vector_input(const Weight& w, std::int32_t tokens) {
+    if (!is_gguf(w.qtype) || tokens <= 0 || w.input_columns != nullptr ||
+        detail::sm70::takes(tokens)) {
+        return GgufVectorInput::None;
+    }
+    const gguf::GgmlType type = detail::gguf_type(w.qtype);
+    if (tokens > gguf::vector_columns(type)) { return GgufVectorInput::None; }
+    return gguf::vector_activation_transposed(type, tokens) ? GgufVectorInput::Transposed
+                                                            : GgufVectorInput::Planar;
+}
+
+LinearShareUnits linear_share_units(QType format) noexcept {
+    switch (format) {
+    case QType::T2_G128_FP16:
+        return {32, detail::kT2RuntimeShapeK};
+    case QType::FP8_E4M3FN_ROW_BF16:
+        return detail::kFp8ShareUnits;
+    case QType::NVFP4:
+        return detail::kNvfp4ShareUnits;
+    default:
+        return {};
+    }
 }
 
 } // namespace ninfer::ops

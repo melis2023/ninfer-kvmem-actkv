@@ -8,6 +8,9 @@
 #include "core/device.h"
 #include "core/expert_delivery.h"
 #include "core/startup.h"
+#include "models/dflash/drafter.h"
+#include "models/dspine/model.h"
+#include "models/expert_parallel.h"
 #include "models/gemma4/config.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
@@ -19,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::artifact {
@@ -39,7 +43,9 @@ struct AttentionWeights {
 
 struct MoeWeights {
     WeightId router, router_scale, expert_scale, pre_norm, post_norm;
-    std::optional<WeightId> gate_up, down; // resident banks only
+    std::optional<WeightId> gate_up, down; // resident banks only, without expert parallelism
+    // Expert parallelism: each rank's rows of the two banks (its experts), by rank.
+    std::vector<WeightId> gate_up_shares, down_shares;
     WeightId mlp_post_norm; // post_feedforward_layernorm_1 of the dense branch
 };
 
@@ -107,6 +113,31 @@ struct LoadOptions {
     // Binds the artifact's `vision` component, which must then exist, in this placement.
     VisionPlacement vision = VisionPlacement::None;
     ExpertResidency experts = ExpertResidency::Device;
+    // Host experts: at most this many bytes pinned, the rest read from the artifact's files
+    // (--expert-host-mib); unset, as many as the host can pin.
+    std::optional<std::uint64_t> expert_host_bytes;
+    // Expert parallelism (`--tensor-parallel`): each device rank's relative share of every MoE
+    // block's routed experts; empty for one device. Everything else stays on rank 0, and the
+    // experts must be device resident.
+    std::vector<double> expert_split;
+    // With expert_split, a routing profile's counts of each MoE block's experts (one row per
+    // block, in block order): each block's most routed go to rank 0, the next to rank 1, and so on
+    // (models::place_experts). Empty: each rank a run of consecutive experts.
+    std::vector<std::vector<std::uint64_t>> expert_counts;
+    // Loads the standalone DSpine drafter artifact at this path (--spec dspine --draft-model) on
+    // rank 0, the head's device; empty for none. It excludes the assistant.
+    std::filesystem::path dspine;
+    // Binds the artifact's `dflash` or `dspark` drafter component, which must then exist
+    // (--spec dflash, --spec dspark), on rank 0; empty for none. It excludes the assistant and a
+    // DSpine drafter.
+    std::string dflash;
+};
+
+// A DFlash or DSpark drafter the artifact carries (LoadOptions::dflash).
+struct DFlashDrafter {
+    std::string component;
+    dflash::Config config;
+    dflash::Operands operands;
 };
 
 class Model {
@@ -118,12 +149,32 @@ public:
     [[nodiscard]] const TextConfig& config() const noexcept { return config_; }
     [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
     [[nodiscard]] ExpertResidency expert_residency() const noexcept { return expert_residency_; }
+
+    // Expert parallelism: whether the routed experts are divided over the ranks, and the experts
+    // (ascending ids) rank `rank` holds of MoE block `block` (blocks in order, from 0).
+    [[nodiscard]] bool expert_parallel() const noexcept { return !expert_owners_.empty(); }
+    [[nodiscard]] std::span<const std::uint32_t> experts_held(std::size_t block,
+                                                              std::size_t rank) const {
+        return expert_owners_.at(block).at(rank);
+    }
+    [[nodiscard]] const ExpertOwners& expert_owners() const noexcept { return expert_owners_; }
     [[nodiscard]] std::span<const ExpertBanks> expert_banks() const noexcept { return expert_banks_; }
     [[nodiscard]] std::uint64_t expert_pinned_bytes() const noexcept {
         std::uint64_t bytes = 0;
         for (const auto& bank : expert_banks_) {
             for (const auto& expert : bank.delivery.experts) {
                 for (const auto& blob : expert) { if (blob.pinned) { bytes += blob.bytes; } }
+            }
+        }
+        return bytes;
+    }
+
+    // Bytes of host experts the pinned block could not hold, read from the artifact's files.
+    [[nodiscard]] std::uint64_t expert_file_bytes() const noexcept {
+        std::uint64_t bytes = 0;
+        for (const auto& bank : expert_banks_) {
+            for (const auto& expert : bank.delivery.experts) {
+                for (const auto& blob : expert) { if (!blob.pinned) { bytes += blob.bytes; } }
             }
         }
         return bytes;
@@ -149,6 +200,13 @@ public:
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
+    // The standalone DSpine drafter when the model was loaded with one (LoadOptions::dspine).
+    [[nodiscard]] const dspine::Model* dspine() const noexcept { return dspine_.get(); }
+    // The artifact's DFlash or DSpark drafter when the model was loaded with one
+    // (LoadOptions::dflash).
+    [[nodiscard]] const DFlashDrafter* dflash() const noexcept {
+        return dflash_ ? &*dflash_ : nullptr;
+    }
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
         return backing_.stats();
     }
@@ -178,8 +236,11 @@ private:
     FrontendResources resources_;
     InstanceInfo info_;
     ExpertResidency expert_residency_ = ExpertResidency::Device;
+    ExpertOwners expert_owners_;
     std::vector<ExpertBanks> expert_banks_;
     std::vector<std::filesystem::path> expert_files_;
+    std::unique_ptr<dspine::Model> dspine_;
+    std::optional<DFlashDrafter> dflash_;
 };
 
 // Whether the artifact's text component is Gemma 4.
@@ -188,9 +249,19 @@ private:
 [[nodiscard]] bool has_assistant(const artifact::Reader& reader);
 // Whether it also holds the vision tower.
 [[nodiscard]] bool has_vision(const artifact::Reader& reader);
+// Whether it also holds a DFlash drafter component of this name (`dflash` or `dspark`).
+[[nodiscard]] bool has_dflash(const artifact::Reader& reader, std::string_view component);
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,
                                                 const StartupObserver* observer = nullptr);
+
+// Expert parallelism's split of the routed experts when none is given: by `speed`, within each
+// rank's `free_bytes` beside what the load of `options` puts on it (models::default_expert_split),
+// a DSpine or DFlash drafter on rank 0 included.
+[[nodiscard]] std::vector<double> default_expert_split(const artifact::Reader& reader,
+                                                       const LoadOptions& options,
+                                                       std::span<const std::uint64_t> free_bytes,
+                                                       std::span<const double> speed);
 
 } // namespace ninfer::models::gemma4

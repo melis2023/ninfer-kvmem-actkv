@@ -1,4 +1,6 @@
-// Complete CPU SwiGLU against FP64 from independently decoded physical weight bytes.
+// Complete CPU SwiGLU against FP64 from independently decoded physical weight bytes, at
+// Qwen3.8-Flash-Next's expert geometry (hidden 2560, width 640) and Qwen4-35B-A3B's (2048, 512).
+#include "core/qtype.h"
 #include "ninfer/ops/moe_expert_cpu.h"
 
 #include <algorithm>
@@ -14,7 +16,7 @@
 namespace {
 using namespace ninfer;
 using namespace ninfer::ops;
-constexpr int H = 2560, I = 640;
+int H = 2560, I = 640; // the geometry of the current cases
 
 void require(bool ok, const char* message) {
     if (!ok) { throw std::runtime_error(message); }
@@ -213,6 +215,21 @@ int main() try {
     run_case(QType::Q5_G64_FP16, QType::Q4_G64_FP16, QType::Q8_G32_FP16, false);
     run_case(QType::BF16, QType::Q2_G64_FP16, QType::Q8_G32_FP16, true);
     run_case(QType::BF16, QType::BF16, QType::BF16, false);
+    H = 2048;
+    I = 512;
+    run_case(QType::Q4_G64_FP16, QType::Q4_G64_FP16, QType::Q5_G64_FP16, true);
+    run_case(QType::Q2_G64_FP16, QType::Q6_G64_FP16, QType::Q8_G32_FP16, false);
+    run_case(QType::BF16, QType::BF16, QType::BF16, false);
+    {
+        // A geometry neither model has: hidden 2048 with Flash-Next's width.
+        Bank gate(QType::BF16, 640, 2048, false, 3), up(QType::BF16, 640, 2048, false, 5),
+            down(QType::BF16, 2048, 640, false, 7);
+        CpuExpertWeights weights{{gate.weight, false}, {up.weight, false}, {down.weight, false}};
+        CpuExpertWorkspace workspace(1);
+        std::vector<std::uint16_t> x(2048);
+        std::vector<float> y(2048);
+        refused([&] { moe_expert_cpu(x, weights, workspace, y); });
+    }
     std::cout << "CPU_EXPERT_ORACLE_PASS\n";
     return 0;
 } catch (const std::exception& error) {

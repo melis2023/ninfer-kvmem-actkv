@@ -1,5 +1,6 @@
 #include "serve/translate.h"
 #include "serve/request_json.h"
+#include "serve/reasoning_text.h"
 #include "product/prompt_input/prompt_input.h"
 
 #include <nlohmann/json.hpp>
@@ -11,6 +12,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -65,8 +67,8 @@ ninfer::SamplingOverrides resolve_sampling_overrides(const SamplingParams& reque
         !finite(sampling.presence_penalty) || !finite(sampling.frequency_penalty)) {
         invalid_sampling("sampling parameters must be finite", "sampling");
     }
-    if (sampling.temperature && (*sampling.temperature < 0.0F || *sampling.temperature > 2.0F)) {
-        invalid_sampling("temperature must be in [0,2]", "temperature");
+    if (sampling.temperature && *sampling.temperature < 0.0F) {
+        invalid_sampling("temperature must not be negative", "temperature");
     }
     if (sampling.top_p && (*sampling.top_p < 0.0F || *sampling.top_p > 1.0F)) {
         invalid_sampling("top_p must be in [0,1]", "top_p");
@@ -77,14 +79,6 @@ ninfer::SamplingOverrides resolve_sampling_overrides(const SamplingParams& reque
     if (sampling.top_k) { sampling.top_k = clamp_request_top_k(*sampling.top_k); }
     if (sampling.min_p && (*sampling.min_p < 0.0F || *sampling.min_p > 1.0F)) {
         invalid_sampling("min_p must be in [0,1]", "min_p");
-    }
-    if (sampling.presence_penalty &&
-        (*sampling.presence_penalty < -2.0F || *sampling.presence_penalty > 2.0F)) {
-        invalid_sampling("presence_penalty must be in [-2,2]", "presence_penalty");
-    }
-    if (sampling.frequency_penalty &&
-        (*sampling.frequency_penalty < -2.0F || *sampling.frequency_penalty > 2.0F)) {
-        invalid_sampling("frequency_penalty must be in [-2,2]", "frequency_penalty");
     }
     if (server.greedy) { sampling.temperature = 0.0F; }
     return sampling;
@@ -119,7 +113,7 @@ resolve_post_thinking_overrides(const std::optional<SamplingParams>& request,
 
 std::vector<const ToolDefinition*> effective_tools(const GenerationRequest& request) {
     std::vector<const ToolDefinition*> tools;
-
+    if (!request.uses_tools()) { return tools; }
     tools.reserve(request.tools.size());
     for (const ToolDefinition& tool : request.tools) { tools.push_back(&tool); }
     return tools;
@@ -128,6 +122,76 @@ std::vector<const ToolDefinition*> effective_tools(const GenerationRequest& requ
 // The members follow the order the Qwen templates were trained on, name, description and
 // parameters; `strict` is the server's enforcement flag for the output contract, and the frontend
 // leaves it out of the rendered prompt.
+// Agent harnesses often echo an assistant reasoning part by putting
+// "<think>...</think>" into the visible message text. Qwen chat templates wrap
+// reasoning themselves, so an echoed block becomes a second, sometimes
+// unclosed, <think> and the conversation never reaches a clean finish.
+// Normalize it here, centrally for every protocol route, before rendering.
+std::string trim_space(std::string_view value) {
+    constexpr std::string_view spaces = " \t\r\n";
+    const auto first = value.find_first_not_of(spaces);
+    if (first == std::string_view::npos) return {};
+    const auto last = value.find_last_not_of(spaces);
+    return std::string(value.substr(first, last - first + 1));
+}
+
+std::string take_think_block(std::string & text) {
+    const size_t open = find_think_tag(text, 0, false);
+    if (open == std::string::npos) return {};
+    const size_t gt = text.find('>', open);
+    const size_t body = gt == std::string::npos ? text.size() : gt + 1;
+    const size_t close = find_think_tag(text, body, true);
+    if (close == std::string::npos) {
+        text.erase(open, body - open); // stray opener: drop it, keep the answer
+        const auto answer = text.find_first_not_of(" \t\r\n");
+        if (answer == std::string::npos) {
+            text.clear();
+        } else {
+            text.erase(0, answer);
+        }
+        return {};
+    }
+    const size_t close_gt = text.find('>', close);
+    const size_t after = close_gt == std::string::npos ? text.size() : close_gt + 1;
+    std::string reasoning = trim_space(std::string_view(text).substr(body, close - body));
+    text.erase(open, after - open);
+    const auto answer = text.find_first_not_of(" \t\r\n");
+    if (answer == std::string::npos) {
+        text.clear();
+    } else {
+        text.erase(0, answer);
+    }
+    return reasoning;
+}
+
+void normalize_assistant_thinking(ninfer::ChatMessage & message) {
+    if (message.role != ChatRole::Assistant) return;
+    ninfer::MessagePart * first_text = nullptr;
+    for (auto & part : message.parts) {
+        if (part.kind == ninfer::MessagePartKind::Text) { first_text = &part; break; }
+    }
+    std::string extracted = first_text ? take_think_block(first_text->text) : std::string();
+    if (!extracted.empty() && message.reasoning_content.empty()) {
+        message.reasoning_content = std::move(extracted);
+    }
+    // A previous turn may have been served before the reasoning/answer split
+    // was repaired: its "answer" is still sitting after </think> in reasoning.
+    std::string answer = first_text ? std::move(first_text->text) : std::string();
+    split_leaked_thinking(message.reasoning_content, answer);
+    if (first_text) {
+        first_text->text = std::move(answer);
+    } else if (!answer.empty()) {
+        ninfer::MessagePart part;
+        part.kind = ninfer::MessagePartKind::Text;
+        part.text = std::move(answer);
+        message.parts.push_back(std::move(part));
+    }
+    strip_think_tags(message.reasoning_content);
+    for (auto & part : message.parts) {
+        if (part.kind == ninfer::MessagePartKind::Text) strip_think_tags(part.text);
+    }
+}
+
 std::string render_tool_definition(const ToolDefinition& tool) {
     using Json  = RequestJson;
     Json schema = Json::parse(tool.input_schema_json);
@@ -230,11 +294,13 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         .requested_preserve_thinking = preserve,
         .chat_template_kwargs_json   = kwargs.dump(),
     };
+    result.structured_output_instruction = server.structured_output_instruction;
     // The server's default effort yields to everything the request decides: its own thinking
     // switch, a forced call, and an assistant prefill.
     std::optional<RequestedReasoningEffort> applied = effort;
     if (!applied && server.default_reasoning_effort && result.enable_thinking != false &&
         !(thinking && *server.default_reasoning_effort == RequestedReasoningEffort::None) &&
+        request.tool_choice.forced_name.empty() &&
         request.continuation != ninfer::PromptContinuationMode::ContinueFinalAssistant) {
         applied = server.default_reasoning_effort;
     }
@@ -260,6 +326,31 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
                                   "unknown_graft");
         }
         result.graft = graft;
+    }
+    if (request.lora) {
+        for (const ninfer::LoraScale& entry : *request.lora) {
+            if (entry.id >= server.steering.lora_adapters.size()) {
+                invalid_prompt_option("lora id " + std::to_string(entry.id) +
+                                          " is not an adapter loaded on this server",
+                                      "lora", "unknown_lora_adapter");
+            }
+        }
+        result.lora = request.lora;
+    }
+    if (!request.tool_choice.forced_name.empty() && result.enable_thinking != false) {
+        // The call opener is written into the generation prompt, and a thinking prompt ends
+        // inside the reasoning block, where the opener has no place. Reasoning that only a
+        // default turned on (the server's, or the chat template's when nothing is set) yields to
+        // the forced call, so clients that never mention reasoning can force a function;
+        // reasoning the request itself asks for is refused rather than silently dropped.
+        const bool reasoning_requested =
+            thinking.value_or(false) || (effort && *effort != RequestedReasoningEffort::None);
+        if (reasoning_requested) {
+            invalid_prompt_option("a forced tool_choice cannot be combined with reasoning that "
+                                  "the request enables",
+                                  "tool_choice", "tool_choice_not_supported");
+        }
+        result.enable_thinking = false;
     }
     if (request.continuation == ninfer::PromptContinuationMode::ContinueFinalAssistant &&
         result.enable_thinking == true) {
@@ -345,6 +436,7 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
                 }
             }
         }
+        normalize_assistant_thinking(message);
         input.messages.push_back(std::move(message));
         if (turn.cache_boundary_after) {
             if (input.messages.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -365,8 +457,10 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.preserve_thinking                = semantics.preserve_thinking;
     input.options.chat_template_kwargs_json        = semantics.chat_template_kwargs_json;
     input.options.graft                            = semantics.graft;
+    input.options.lora                             = semantics.lora;
     input.options.add_vision_id                    = false;
     input.options.speculative_drafting             = request.speculative_drafting;
+    input.options.open_answer                      = request.open_answer;
     const std::vector<const ToolDefinition*> tools = effective_tools(request);
     input.options.tool_jsons.reserve(tools.size());
     for (std::size_t index = 0; index < tools.size(); ++index) {
@@ -380,7 +474,7 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
             });
         }
     }
-
+    if (request.uses_tools()) { input.options.forced_tool_name = request.tool_choice.forced_name; }
     input.context_cache.allow_engine_automatic_shared_prefixes =
         request.allow_engine_automatic_shared_prefixes;
     if (request.private_cache_boundary_at_prompt_end && !input.messages.empty()) {
@@ -391,7 +485,9 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
         };
         input.context_cache.markers.insert(input.context_cache.markers.begin(), automatic);
     }
-    product::apply_structured_output_instruction(input, request.structured_output);
+    if (semantics.structured_output_instruction) {
+        product::apply_structured_output_instruction(input, request.structured_output);
+    }
     return input;
 }
 
@@ -434,12 +530,6 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.requested_output_tokens = static_cast<std::uint32_t>(request.max_tokens);
     options.execution.allow_prefix_reuse      = allow_prefix_reuse;
     options.execution.structured_output       = request.structured_output;
-    options.tool_choice = request.tool_choice;
-    options.tool_choice.parallel = request.parallel_tool_calls && request.tool_choice.parallel;
-    if (!request.tool_choice.forced_name.empty()) {
-        options.tool_choice.mode = ToolChoiceMode::Required;
-        options.tool_choice.allowed_names = std::vector<std::string>{request.tool_choice.forced_name};
-    }
     if (semantics.enable_thinking != false) {
         options.execution.thinking.budget =
             request.thinking_budget ? request.thinking_budget : server.default_thinking_budget;
@@ -447,6 +537,7 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
         // path a reached thinking budget uses.
         options.execution.thinking.loop = server.reasoning_loop;
     }
+    options.execution.thinking.answer_now  = request.answer_now;
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.execution.post_thinking_sampling =
         resolve_post_thinking_overrides(request.post_thinking, server);
@@ -462,16 +553,12 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
             options.execution.post_thinking_sampling->presence_penalty = 0.0F;
         }
     }
+    options.execution.bad_words      = request.bad_words;
     options.execution.logprobs       = request.logprobs;
     options.execution.readout_tokens = request.readout_tokens;
     options.execution.speculative_drafting = request.speculative_drafting;
-    options.output.raw                     = false;
+    options.output.raw                     = request.raw_output;
     options.output.preserve_special_tokens =
-        (request.tools.empty() || (request.tool_choice.constraints == ToolConstraintMode::Automatic &&
-        request.tool_choice.mode == ToolChoiceMode::Auto && request.parallel_tool_calls &&
-        request.tool_choice.parallel && !request.tool_choice.allowed_names &&
-        request.tool_choice.forced_name.empty() &&
-        std::none_of(request.tools.begin(), request.tools.end(), [](const auto& tool) { return tool.strict; }))) &&
         request.structured_output.kind == StructuredOutputKind::None &&
         (request.uses_tools() || request.has_tool_history());
     options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);

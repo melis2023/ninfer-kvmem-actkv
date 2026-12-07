@@ -21,7 +21,7 @@ ninfer::EngineOptions base_engine_options(const char* artifact) {
     options.kv_capacity    = ninfer::KvCapacityPolicy::explicit_capacity(128);
     options.prefill_chunk  = 128;
     options.kv_cache       = ninfer::KvCacheStorage::BFloat16;
-    options.use_cuda_graph = false;
+    options.cuda_graph_mode = ninfer::CudaGraphMode::Off;
     options.enable_vision  = false;
     return options;
 }
@@ -34,7 +34,7 @@ ninfer::EngineOptions dflash_engine_options(const char* artifact, ninfer::Propos
     options.speculative.backend       = ninfer::SpeculativeBackend::DFlash;
     options.speculative.draft_tokens  = 3;
     options.speculative.proposal_head = proposal;
-    options.use_cuda_graph            = true;
+    options.cuda_graph_mode           = ninfer::CudaGraphMode::On;
     options.context_cache.device_state_slots = 2;
     return options;
 }

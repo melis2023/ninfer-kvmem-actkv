@@ -1,6 +1,5 @@
-#include "ops/linear/t5/t5_project.h"
-
 #include "core/layout.h"
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/linear.h"
@@ -14,6 +13,7 @@
 #include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/linear/sm70/sm70_integer.h"
 #include "ops/linear/sm70/sm70_project.h"
+#include "ops/linear/t2/t2_a8.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_int8_grouped.cuh"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
@@ -67,14 +67,7 @@ std::size_t linear_swiglu_route_workspace_bytes(QType qtype, std::int32_t gate_u
         const detail::GgufShape parent{qtype, gate_up_rows, input_rows};
         return detail::gguf_swiglu_workspace_bytes(parent, nullptr, min_tokens, max_tokens);
     }
-    if (qtype == QType::T5_G128_FP16) {
-        if (gate_up_rows <= 0) { throw std::invalid_argument("linear_swiglu workspace: T5 rows must be positive"); }
-        WorkspaceLayoutBuilder layout;
-        (void)layout.alloc(DType::BF16, {gate_up_rows, max_tokens});
-        (void)layout.alloc_bytes(detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens));
-        return layout.peak_bytes(1);
-    }
-    if (is_ternary(qtype)) {
+    if (qtype == QType::T2_G128_FP16) {
         (void)linear_workspace_capacity_bytes(qtype, gate_up_rows, input_rows,
                                               LinearPolicy::A16Only, min_tokens, max_tokens);
         WorkspaceLayoutBuilder layout;
@@ -171,14 +164,15 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
 }
 
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
-                   WorkspaceArena& ws, cudaStream_t stream) {
+                   WorkspaceArena& ws, cudaStream_t stream, const void* vector_input) {
     validate_policy(policy);
     if (x.dtype != DType::BF16 || out.dtype != DType::BF16) {
         throw std::invalid_argument("linear_swiglu: x/out must be BF16");
     }
     const std::int32_t t   = x.ne[1];
     if (is_gguf(gate_up_weight.qtype)) {
-        detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream);
+        detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream,
+                            gguf::GateActivation::Silu, vector_input);
         return;
     }
     const bool large_shape = x.ne[0] == 5120 && out.ne[0] == 17408 && gate_up_weight.n == 34816 &&
@@ -213,11 +207,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         gate_up_weight.qhigh == nullptr && gate_up_weight.high_plane_bytes == 0 && common_row_split;
     const bool nvfp4_weight = large_shape && gate_up_weight.qtype == QType::NVFP4;
     const bool fp8_weight   = large_shape && gate_up_weight.qtype == QType::FP8_E4M3FN_ROW_BF16;
-    const bool t2_weight    = large_shape && is_ternary(gate_up_weight.qtype) &&
-                              (gate_up_weight.qtype != QType::PTQ1_G128_FP16
-                                   ? gate_up_weight.qhigh == nullptr && gate_up_weight.high_plane_bytes == 0
-                                   : gate_up_weight.qhigh != nullptr && gate_up_weight.high_plane_bytes != 0) &&
-                              common_row_split;
+    const bool t2_weight    = large_shape && gate_up_weight.qtype == QType::T2_G128_FP16 &&
+                              gate_up_weight.qhigh == nullptr &&
+                              gate_up_weight.high_plane_bytes == 0 && common_row_split;
     if (!q4_weight && !q8_weight && !nvfp4_weight && !fp8_weight && !t2_weight) {
         throw std::invalid_argument("linear_swiglu: unsupported weight");
     }
@@ -233,14 +225,10 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
 
     if (t2_weight) {
         // Ternary rows project gate and up into one plane; SwiGLU is a separate elementwise pass
-        // over its two halves. T5 uses the artifact's A8 permission; older formats retain A16.
+        // over its two halves. A16 by construction.
         auto scope     = ws.scope();
         Tensor gate_up = ws.alloc(DType::BF16, {gate_up_weight.n, t});
-        if (gate_up_weight.qtype == QType::T5_G128_FP16) {
-            linear(x, gate_up_weight, gate_up, policy, ws, stream);
-        } else {
-            linear(x, gate_up_weight, gate_up, stream);
-        }
+        linear(x, gate_up_weight, gate_up, stream);
         const Tensor gate = gate_up.slice(0, 0, out.ne[0]);
         const Tensor up   = gate_up.slice(0, out.ne[0], out.ne[0]);
         silu_mul(gate, up, out, stream);
@@ -301,13 +289,59 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
     linear_swiglu(x, gate_up_weight, out, LinearPolicy::A16Only, ws, stream);
 }
 
+namespace {
+
+// Two parents of a format whose Linear writes FP32 at any shape (a tensor-parallel rank's rows of
+// gate and up): each product unrounded, then SwiGLU rounds once, as the one-parent routes do.
+bool fp32_pair(QType gate, QType up) {
+    const auto packed = [](QType format) { return !is_gguf(format) && linear_writes_fp32(format); };
+    return packed(gate) && packed(up);
+}
+
+} // namespace
+
 void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_weight, Tensor& out,
-                   LinearPolicy policy, WorkspaceArena& ws, cudaStream_t stream) {
+                   LinearPolicy policy, WorkspaceArena& ws, cudaStream_t stream,
+                   const void* vector_input) {
     validate_policy(policy);
-    if (!is_gguf(gate_weight.qtype) || !is_gguf(up_weight.qtype)) {
-        throw std::invalid_argument("linear_swiglu: the two-parent form is registered for GGUF");
+    if (is_gguf(gate_weight.qtype) && is_gguf(up_weight.qtype)) {
+        detail::gguf_swiglu(x, gate_weight, &up_weight, out, ws, stream,
+                            gguf::GateActivation::Silu, vector_input);
+        return;
     }
-    detail::gguf_swiglu(x, gate_weight, &up_weight, out, ws, stream);
+    if (!fp32_pair(gate_weight.qtype, up_weight.qtype)) {
+        throw std::invalid_argument(
+            "linear_swiglu: the two-parent form takes GGUF, BF16, row-split Q4/Q5/Q6/Q8/T2, FP8 or "
+            "NVFP4 parents");
+    }
+    if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || gate_weight.n != up_weight.n ||
+        gate_weight.k != up_weight.k || x.ne[0] != gate_weight.k || out.ne[0] != gate_weight.n ||
+        out.ne[1] != x.ne[1]) {
+        throw std::invalid_argument("linear_swiglu: invalid two-parent shapes");
+    }
+    // One column through Q4 parents: both rows of a pair in one pass, as the one-parent GEMV.
+    if (x.ne[1] == 1 && !detail::sm70::covers(gate_weight, 1) &&
+        detail::q4_linear_swiglu_two_parent_gemv_supported(gate_weight, up_weight) &&
+        x.is_contiguous() && out.is_contiguous() && aligned_to(x.data, 16)) {
+        detail::q4_linear_swiglu_two_parent_gemv_launch(x, gate_weight, up_weight, out, stream);
+        return;
+    }
+    auto scope  = ws.scope();
+    Tensor gate = ws.alloc(DType::FP32, {gate_weight.n, x.ne[1]});
+    Tensor up   = ws.alloc(DType::FP32, {up_weight.n, x.ne[1]});
+    // Ternary rows on the integer route: x quantised once for both parents, which share one launch
+    // inside the small-T band.
+    if (gate_weight.qtype == QType::T2_G128_FP16 && up_weight.qtype == QType::T2_G128_FP16 &&
+        !detail::sm70::covers(gate_weight, x.ne[1]) && detail::t2_a8_admits(policy) &&
+        detail::t2_a8_supported(gate_weight, x.ne[1]) &&
+        detail::t2_a8_supported(up_weight, x.ne[1]) && x.is_contiguous()) {
+        detail::t2_a8_linear_pair(x, gate_weight, up_weight, gate, up, ws, stream);
+        silu_mul(gate, up, out, stream);
+        return;
+    }
+    linear(x, gate_weight, gate, policy, ws, stream);
+    linear(x, up_weight, up, policy, ws, stream);
+    silu_mul(gate, up, out, stream);
 }
 
 std::size_t linear_swiglu_pair_workspace_capacity_bytes(QType gate_qtype, QType up_qtype,
@@ -318,7 +352,18 @@ std::size_t linear_swiglu_pair_workspace_capacity_bytes(QType gate_qtype, QType 
                                                         std::int32_t max_tokens) {
     validate_policy(policy);
     if (!is_gguf(gate_qtype) || !is_gguf(up_qtype)) {
-        throw std::invalid_argument("linear_swiglu workspace: the two-parent form is GGUF only");
+        if (!fp32_pair(gate_qtype, up_qtype) || min_tokens <= 0 || max_tokens < min_tokens) {
+            throw std::invalid_argument("linear_swiglu workspace: unsupported two-parent form");
+        }
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc(DType::FP32, {rows, max_tokens});
+        (void)layout.alloc(DType::FP32, {rows, max_tokens});
+        (void)layout.alloc_bytes(std::max(
+            linear_workspace_capacity_bytes(gate_qtype, rows, input_rows, policy, min_tokens,
+                                            max_tokens),
+            linear_workspace_capacity_bytes(up_qtype, rows, input_rows, policy, min_tokens,
+                                            max_tokens)));
+        return layout.peak_bytes(1);
     }
     const detail::GgufShape gate{gate_qtype, rows, input_rows};
     const detail::GgufShape up{up_qtype, rows, input_rows};

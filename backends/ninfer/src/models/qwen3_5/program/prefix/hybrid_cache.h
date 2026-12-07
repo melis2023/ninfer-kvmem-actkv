@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/arena.h"
+#include "core/host_pages.h"
 #include "core/startup.h"
 #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
 #include "models/qwen3_5/program/storage/kv_store.h"
@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -146,13 +147,19 @@ public:
     [[nodiscard]] StateImageHandle image(runtime::prefix_cache::SnapshotRef snapshot) const;
 
     // ---- Host write-through (§9.3) --------------------------------------------------------------
-    // Copies a Device-resident snapshot (image and tail) to Host slabs. Returns false when there is
-    // no Host tier or no slabs could be freed. The snapshot is pinned until the copy completes.
+    // Copies a Device-resident snapshot (image and tail) to Host slabs, evicting nothing worth
+    // more than it and never `keep` (the lane's newest superseded tap, §9.3). Returns false when
+    // there is no Host tier or no slabs could be freed. The snapshot is pinned until the copy
+    // completes.
     bool start_snapshot_host_write(runtime::prefix_cache::SnapshotRef snapshot,
-                                   cudaStream_t producer, cudaStream_t transfer);
-    // Copies every Device-only node of `nodes` to a Host slab in one batch. Nodes are pinned until
-    // the copy completes. Stops early when the Host tier cannot free a slab.
+                                   runtime::prefix_cache::SnapshotRef keep, cudaStream_t producer,
+                                   cudaStream_t transfer);
+    // Copies every Device-only node of `nodes` to a Host slab in one batch, evicting anything but
+    // `keep` (the lane's newest superseded tap, §9.3) and no retained snapshot with a GDSF
+    // priority above `claim` (the lane's snapshots, PrefixCacheIndex::retained_priority). Nodes
+    // are pinned until the copy completes. Stops early when the Host tier cannot free a slab.
     void start_block_host_writes(std::span<const runtime::prefix_cache::NodeRef> nodes,
+                                 runtime::prefix_cache::SnapshotRef keep, double claim,
                                  cudaStream_t producer, cudaStream_t transfer);
     // Publishes every completed Host write. Non-blocking.
     void poll();
@@ -306,7 +313,7 @@ private:
     // can fail or stall on Windows (WDDM) where several smaller ones succeed. A slab never
     // crosses chunks, and every copy record carries its chunk as its group, so a strided copy
     // run never spans two chunks (two records of different chunks would otherwise form a run).
-    std::vector<PinnedHostBuffer> host_chunks_;
+    std::vector<std::unique_ptr<HostPages>> host_chunks_;
     std::uint32_t slabs_per_chunk_ = 0;
     cudaStream_t restore_stream_   = nullptr;
     std::vector<std::optional<HybridBlockPages>> blocks_;

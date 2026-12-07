@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -114,8 +115,7 @@ struct Observed {
 // constrained engine is first forced to evict the snapshot image and most of its blocks, so the
 // same snapshot comes back through the Host slabs. Both restores carry identical bytes and resume
 // at the same frontier with the same chunking, so greedy generation must match token for token.
-int exercise_restore_exact(const char* artifact, ninfer::SpeculativeBackend backend,
-                           bool fixed_fixture = true) {
+int exercise_restore_exact(const char* artifact, ninfer::SpeculativeBackend backend) {
     const std::vector<ninfer::TokenId> first = synthetic_tokens(1500, 1);
     std::vector<ninfer::TokenId> second(first.begin(), first.begin() + 1400);
     const std::vector<ninfer::TokenId> suffix = synthetic_tokens(300, 2);
@@ -125,11 +125,6 @@ int exercise_restore_exact(const char* artifact, ninfer::SpeculativeBackend back
     const std::vector<ninfer::TokenId> pressure = synthetic_tokens(3900, 3);
 
     const auto run = [&](ninfer::EngineOptions options, bool apply_pressure) {
-        // The general admission scenario accepts an ordinary full MTP head and
-        // measures the captured frontier instead of assuming a fixture's tap layout.
-        if (!fixed_fixture && backend == ninfer::SpeculativeBackend::Mtp) {
-            options.speculative.proposal_head = ninfer::ProposalHead::Full;
-        }
         ninfer::Engine engine(std::move(options));
         (void)engine.generate(engine.prepare_tokens(first), greedy(8));
         if (apply_pressure) { (void)engine.generate(engine.prepare_tokens(pressure), greedy(4)); }
@@ -145,16 +140,9 @@ int exercise_restore_exact(const char* artifact, ninfer::SpeculativeBackend back
     // flexible prompt-tail tap, realized at its start.
     constexpr std::uint32_t kExpectedReuse = 2 * kPrefillChunk;
     int failures                           = 0;
-    if (fixed_fixture && (device.reused != kExpectedReuse || host.reused != kExpectedReuse)) {
+    if (device.reused != kExpectedReuse || host.reused != kExpectedReuse) {
         std::cerr << "restore-exact: reused device=" << device.reused << " host=" << host.reused
                   << ", expected the prompt-tail snapshot at " << kExpectedReuse << '\n';
-        ++failures;
-    }
-    if (!fixed_fixture && (device.reused == 0 || device.reused > 1400 ||
-                           device.reused % kBlock != 0 || host.reused != device.reused)) {
-        std::cerr << "restore-admission: Device/Host frontier must match, be block-aligned, "
-                     "and remain inside the shared 1400-token prefix; device="
-                  << device.reused << " host=" << host.reused << '\n';
         ++failures;
     }
     if (device.stats.hybrid_host_image_restores != 0 ||
@@ -570,6 +558,241 @@ int exercise_turns(const char* artifact, std::size_t host_bytes) {
     return failures;
 }
 
+// A turn that a stop string ends leaves its state past the visible text: the model has read the
+// tokens the cut removed. The lane keeps the state from where the stop string's match began, so
+// the next turn, whose prompt repeats the visible text, resumes inside the reply instead of at the
+// previous prompt's end, and answers as an Engine that computes the whole prompt.
+int exercise_stop_string(const char* artifact, ninfer::SpeculativeBackend backend) {
+    const char* name = backend == ninfer::SpeculativeBackend::Mtp ? "stop-string-mtp" : "stop-string";
+    const ninfer::ChatMessage system = text_message(
+        ninfer::ChatRole::System, "You are a storyteller. Write plain prose without lists.");
+    const ninfer::ChatMessage first_user = text_message(
+        ninfer::ChatRole::User,
+        "Tell a long story about a lighthouse keeper who repairs clocks. Use many short sentences.");
+    const ninfer::ChatMessage next_user =
+        text_message(ninfer::ChatRole::User, "Continue the story with what happened at dawn.");
+    const auto options = [&] {
+        ninfer::EngineOptions out = hybrid_options(artifact, backend, 8192, 1ULL << 30, 0);
+        out.context_cache.hybrid.device_snapshot_slots.reset();
+        return out;
+    };
+    const auto request = [](std::uint32_t outputs) {
+        ninfer::RequestOptions out      = greedy(outputs);
+        out.stop.include_model_defaults = true;
+        return out;
+    };
+
+    // The reply without a stop string gives a stop string that first matches three quarters in.
+    std::string whole;
+    {
+        ninfer::Engine engine(options());
+        whole = engine.generate(engine.prepare(conversation({system, first_user})), request(240))
+                    .content;
+    }
+    constexpr std::size_t kStopBytes = 14;
+    std::optional<std::size_t> cut;
+    for (std::size_t at = whole.size() * 3 / 4; at + kStopBytes <= whole.size(); ++at) {
+        const std::string_view candidate = std::string_view(whole).substr(at, kStopBytes);
+        const bool ascii = std::all_of(candidate.begin(), candidate.end(), [](char byte) {
+            return static_cast<unsigned char>(byte) < 0x80U;
+        });
+        if (ascii && whole.find(candidate) == at) {
+            cut = at;
+            break;
+        }
+    }
+    if (!cut) {
+        std::cerr << name << ": the reply of " << whole.size() << " bytes has no usable stop string\n";
+        return 1;
+    }
+    const std::string stop = whole.substr(*cut, kStopBytes);
+
+    ninfer::Engine engine(options());
+    ninfer::RequestOptions stopped = request(240);
+    stopped.stop.strings.push_back(ninfer::StopString{.text = stop});
+    const ninfer::GenerationResult first =
+        engine.generate(engine.prepare(conversation({system, first_user})), stopped);
+    const std::vector<ninfer::ChatMessage> turns{
+        system, first_user, text_message(ninfer::ChatRole::Assistant, first.content), next_user};
+    const ninfer::GenerationResult second =
+        engine.generate(engine.prepare(conversation(turns)), request(12));
+    const ninfer::RuntimeStats stats = engine.runtime_stats();
+
+    ninfer::Engine fresh(options());
+    const ninfer::GenerationResult reference =
+        fresh.generate(fresh.prepare(conversation(turns)), request(12));
+
+    int failures = 0;
+    if (first.finish_reason != ninfer::FinishReason::StopString ||
+        first.content != whole.substr(0, *cut)) {
+        std::cerr << name << ": the first turn did not end at the stop string (" << first.content.size()
+                  << " bytes, expected " << *cut << ")\n";
+        ++failures;
+    }
+    // The checkpoint lies at most one draft window before the cut, and the cut some sixty tokens
+    // before the reply's end: well past the previous prompt's end, where the turn resumed before.
+    const std::uint32_t generated = static_cast<std::uint32_t>(first.generated_token_ids.size());
+    if (generated < 150U ||
+        second.reused_prompt_tokens < first.prompt.prompt_tokens + generated - 24U ||
+        second.reused_prompt_tokens >= second.prompt.prompt_tokens) {
+        std::cerr << name << ": the next turn reused " << second.reused_prompt_tokens << " of "
+                  << second.prompt.prompt_tokens << " tokens after a prompt of "
+                  << first.prompt.prompt_tokens << " and a reply of " << generated << " tokens\n";
+        ++failures;
+    }
+    if (stats.hybrid_endpoints_created == 0) {
+        std::cerr << name << ": the stopped turn published no endpoint\n";
+        ++failures;
+    }
+    if (second.generated_token_ids != reference.generated_token_ids) {
+        std::cerr << name << ": the resumed turn answers differently from a computed prompt\n";
+        ++failures;
+    }
+    std::cout << name << ": reply " << generated << " tokens, next turn reused "
+              << second.reused_prompt_tokens << " of " << second.prompt.prompt_tokens << "\n";
+    return failures;
+}
+
+// Cancels the request once it has generated `tokens` tokens.
+class CancelAfterTokensSink final : public ninfer::OutputSink {
+public:
+    explicit CancelAfterTokensSink(std::uint32_t tokens) : tokens_(tokens) {}
+
+    void start(ninfer::GenerationStart) override {}
+
+    void progress(ninfer::PromptProgress) override {}
+
+    void timing(ninfer::GenerationTimingObservation timing) override {
+        if (timing.generated_tokens >= tokens_) { reached_.store(true, std::memory_order_release); }
+    }
+
+    void publish(ninfer::OutputDelta) override {}
+
+    [[nodiscard]] bool reached() const noexcept { return reached_.load(std::memory_order_acquire); }
+
+private:
+    std::uint32_t tokens_;
+    std::atomic<bool> reached_{false};
+};
+
+// One lane over a KV pool exactly its context (--kv-capacity equal to --max-context), serving
+// requests without an output limit: each receives the derived budget. The generation-opener tap
+// lies inside a page, so it copies its tail into a page of its own, and a repeat of the prompt
+// resuming there keeps that page pinned while it copies the tail again. The budget leaves those
+// pages free, so the repeat resumes at the opener instead of prefilling the prompt again. Each
+// request generates past the opener's page before it is cancelled, so the tap publishes while the
+// lane holds its whole entitlement.
+int exercise_full_pool(const char* artifact) {
+    ninfer::EngineOptions options =
+        hybrid_options(artifact, ninfer::SpeculativeBackend::None, 4096, 1ULL << 30, 2);
+    const std::uint32_t context = options.max_context;
+    ninfer::Engine engine(std::move(options));
+
+    std::string system = "You maintain the runbook of a small storage cluster.";
+    for (int step = 0; step < 50; ++step) {
+        system += " Step " + std::to_string(step) + ": check node " + std::to_string(step % 7) +
+                  ", record its free space, and escalate when it falls below the threshold.";
+    }
+    const std::vector<ninfer::ChatMessage> messages{
+        text_message(ninfer::ChatRole::System, system),
+        text_message(ninfer::ChatRole::User, "Summarize the runbook in one paragraph.")};
+
+    struct Run {
+        std::uint32_t budget = 0;
+        ninfer::GenerationResult result;
+    };
+    const auto run = [&] {
+        ninfer::PreparedPrompt prompt = engine.prepare(conversation(messages));
+        Run out{.budget = engine.concurrent_output_budget(prompt), .result = {}};
+        CancelAfterTokensSink sink(kBlock + 16U);
+        out.result = engine
+                         .submit(std::move(prompt), greedy(out.budget),
+                                 ninfer::OutputConsumerMode::Streaming,
+                                 ninfer::GenerationObservationOptions{.live_timings = true})
+                         .wait(&sink, ninfer::CancellationView([&sink] { return sink.reached(); }));
+        return out;
+    };
+    const Run first  = run();
+    const Run second = run();
+
+    int failures            = 0;
+    const std::uint32_t n   = first.result.prompt.prompt_tokens;
+    const std::uint32_t end = first.budget + n - 1U;
+    if (end + kBlock > context) {
+        std::cerr << "full-pool: the derived budget " << first.budget << " for " << n
+                  << " prompt tokens left less than a page of the " << context << "-token pool\n";
+        ++failures;
+    }
+    if (first.result.generated_token_ids.size() <= kBlock) {
+        std::cerr << "full-pool: the first request ended after "
+                  << first.result.generated_token_ids.size()
+                  << " tokens, before its opener's page filled\n";
+        ++failures;
+    }
+    if (second.result.reused_prompt_tokens + 64U + 16U < n ||
+        second.result.reused_prompt_tokens >= n) {
+        std::cerr << "full-pool: the repeat reused " << second.result.reused_prompt_tokens << " of "
+                  << n << " prompt tokens; expected the generation opener\n";
+        ++failures;
+    }
+    const ninfer::RuntimeStats stats = engine.runtime_stats();
+    if (stats.hybrid_taps_created == 0 || stats.hybrid_snapshot_hits == 0) {
+        std::cerr << "full-pool: taps=" << stats.hybrid_taps_created
+                  << " skipped=" << stats.hybrid_taps_skipped
+                  << " hits=" << stats.hybrid_snapshot_hits << '\n';
+        ++failures;
+    }
+    return failures;
+}
+
+// Parking (docs/serving.md, "Parking"): two requests whose growing Device KV leases the pool
+// cannot both extend. The younger parks, the older finishes, and the younger resumes from the
+// cache and finishes too: both reach their output limit, nothing ends early, the older request is
+// never parked, and the park shows in the younger one's result and in the runtime stats.
+int exercise_lease_park(const char* artifact) {
+    constexpr std::uint32_t kOutput = 4600;
+    // 140 pages: both admissions (a 100-token prompt and a 4096-token window each, 66 pages)
+    // fit, but not both leases past their windows.
+    ninfer::EngineOptions options =
+        hybrid_options(artifact, ninfer::SpeculativeBackend::None, 140 * kBlock, 1ULL << 30, 4);
+    options.max_context                   = 8192;
+    options.max_concurrency               = 2;
+    options.max_pending_requests          = 2;
+    options.context_cache.kv_lease_growth = true;
+    ninfer::Engine engine(std::move(options));
+    ninfer::GenerationHandle older =
+        engine.submit(engine.prepare_tokens(synthetic_tokens(100, 21)), greedy(kOutput));
+    ninfer::GenerationHandle younger =
+        engine.submit(engine.prepare_tokens(synthetic_tokens(100, 22)), greedy(kOutput));
+    const ninfer::GenerationResult first  = older.wait();
+    const ninfer::GenerationResult second = younger.wait();
+    const ninfer::RuntimeStats stats      = engine.runtime_stats();
+    int failures                          = 0;
+    for (const auto* result : {&first, &second}) {
+        if (result->generated_token_ids.size() != kOutput ||
+            result->finish_reason != ninfer::FinishReason::OutputLimit) {
+            std::cerr << "lease-park: a request ended after " << result->generated_token_ids.size()
+                      << " of " << kOutput << " tokens (finish reason "
+                      << static_cast<int>(result->finish_reason) << ")\n";
+            ++failures;
+        }
+    }
+    if (stats.kv_lease_cut_requests != 0 || stats.kv_lease_parked_requests == 0 ||
+        first.kv_parks != 0 || second.kv_parks == 0 || stats.parked_requests != 0) {
+        std::cerr << "lease-park: cut=" << stats.kv_lease_cut_requests
+                  << " parked=" << stats.kv_lease_parked_requests
+                  << " older_parks=" << first.kv_parks << " younger_parks=" << second.kv_parks
+                  << " still_parked=" << stats.parked_requests << '\n';
+        ++failures;
+    }
+    if (second.kv_parks != 0 && second.reused_prompt_tokens != 0) {
+        std::cerr << "lease-park: the younger request reports " << second.reused_prompt_tokens
+                  << " reused prompt tokens; its first admission reused none\n";
+        ++failures;
+    }
+    return failures;
+}
+
 // Typed decision reads (src/serve/systemone.cpp) without the drafter: one-token reads of one
 // state, Disposable, with explicit boundaries after the system turn and after the state part, on
 // an Engine drafting with `backend`. The drafter never changes what the target computes, so the
@@ -899,6 +1122,57 @@ int exercise_vision(const char* artifact) {
         std::cerr << "vision: generation did not complete\n";
         ++failures;
     }
+
+    // A media item shorter than a block: a single-frame clip after a paragraph of the user's text,
+    // which puts the generation opener far enough from the system boundary to be tapped. The clip's
+    // tokens are placeholders and a snapshot's tail is compared as tokens alone, so no frontier in
+    // the block the clip begins in may be a resume point: a second clip of the same shape under the
+    // same text would otherwise resume past the first clip's rows. Each round's system text is
+    // about sixteen tokens longer, which moves the clip through its block, so in some rounds the
+    // clip and the rest of the prompt share one block.
+    std::string preface = "Before the clip, some context for the description.";
+    for (int sentence = 0; sentence < 8; ++sentence) {
+        preface += " Note " + std::to_string(sentence) + ": the viewer cannot see the screen.";
+    }
+    const auto clip_prompt = [&](const std::vector<std::uint8_t>& frame) {
+        ninfer::ChatMessage user;
+        user.role = ninfer::ChatRole::User;
+        user.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = preface, .media = {}});
+        ninfer::MessagePart media;
+        media.kind              = ninfer::MessagePartKind::Media;
+        media.media.kind        = ninfer::MediaKind::Video;
+        media.media.bytes       = frame;
+        media.media.media_type  = "image/x-portable-pixmap";
+        media.media.source_name = "single-frame.ppm";
+        user.parts.push_back(std::move(media));
+        user.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = "Describe the clip.", .media = {}});
+        return conversation({text_message(ninfer::ChatRole::System, system), std::move(user)});
+    };
+    const std::vector<std::uint8_t> first_frame  = gradient_ppm(64, 0);
+    const std::vector<std::uint8_t> second_frame = gradient_ppm(64, 97);
+    // The vision end marker, the question and the generation opener follow the clip.
+    constexpr std::uint32_t kAfterClip = 8;
+    for (int round = 0; round < 4; ++round) {
+        system += " Further: one two three four five six seven eight nine ten eleven twelve.";
+        ninfer::PreparedPrompt prepared = engine.prepare(clip_prompt(first_frame));
+        const auto clip_tokens = static_cast<std::uint32_t>(prepared.preparation_stats().vision_tokens);
+        const ninfer::GenerationResult first_clip = engine.generate(std::move(prepared), greedy(4));
+        const ninfer::GenerationResult other_clip =
+            engine.generate(engine.prepare(clip_prompt(second_frame)), greedy(4));
+        std::cout << "vision: clip of " << clip_tokens << " tokens in a prompt of "
+                  << first_clip.prompt.prompt_tokens << "; a different clip reused "
+                  << other_clip.reused_prompt_tokens << '\n';
+        if (clip_tokens == 0 || other_clip.prompt.prompt_tokens != first_clip.prompt.prompt_tokens ||
+            other_clip.reused_prompt_tokens + clip_tokens + kAfterClip >
+                first_clip.prompt.prompt_tokens) {
+            std::cerr << "vision: a different clip of " << clip_tokens << " tokens reused "
+                      << other_clip.reused_prompt_tokens << " of "
+                      << other_clip.prompt.prompt_tokens << " tokens\n";
+            ++failures;
+        }
+    }
     return failures;
 }
 
@@ -917,8 +1191,9 @@ int main() {
     }
     const char* selected            = std::getenv("NINFER_HYBRID_REAL_SCENARIO");
     const std::string_view scenario = selected != nullptr && *selected != '\0' ? selected : "all";
-    constexpr std::array<std::string_view, 16> kScenarios{"all",
-                                                          "restore-admission",
+    constexpr std::array<std::string_view, 19> kScenarios{"all",
+                                                          "stop-string",
+                                                          "stop-string-mtp",
                                                           "restore-exact",
                                                           "restore-exact-mtp",
                                                           "restore-exact-dflash2",
@@ -932,7 +1207,9 @@ int main() {
                                                           "persist",
                                                           "turns-protocol",
                                                           "coalesce",
-                                                          "interleaved"};
+                                                          "interleaved",
+                                                          "full-pool",
+                                                          "lease-park"};
     if (std::find(kScenarios.begin(), kScenarios.end(), scenario) == kScenarios.end()) {
         std::cerr << "unknown NINFER_HYBRID_REAL_SCENARIO " << scenario << '\n';
         return 1;
@@ -940,10 +1217,6 @@ int main() {
     int failures = 0;
     try {
         const bool all = scenario == "all";
-        if (scenario == "restore-admission") {
-            failures += exercise_restore_exact(artifact, ninfer::SpeculativeBackend::None, false);
-            failures += exercise_restore_exact(artifact, ninfer::SpeculativeBackend::Mtp, false);
-        }
         if (all || scenario == "restore-exact") {
             failures += exercise_restore_exact(artifact, ninfer::SpeculativeBackend::None);
         }
@@ -968,8 +1241,16 @@ int main() {
         if (all || scenario == "turns") { failures += exercise_turns(artifact, 1ULL << 30); }
         if (all || scenario == "turns-device-only") { failures += exercise_turns(artifact, 0); }
         if (all || scenario == "vision") { failures += exercise_vision(artifact); }
+        if (all || scenario == "stop-string") {
+            failures += exercise_stop_string(artifact, ninfer::SpeculativeBackend::None);
+        }
+        if (all || scenario == "stop-string-mtp") {
+            failures += exercise_stop_string(artifact, ninfer::SpeculativeBackend::Mtp);
+        }
         if (all || scenario == "persist") { failures += exercise_persist(artifact); }
         if (all || scenario == "interleaved") { failures += exercise_interleaved(artifact); }
+        if (all || scenario == "full-pool") { failures += exercise_full_pool(artifact); }
+        if (all || scenario == "lease-park") { failures += exercise_lease_park(artifact); }
         if (all || scenario == "coalesce") {
             failures += exercise_coalesce(artifact, 6 * kPrefillChunk, true);
             failures += exercise_coalesce(artifact, 3000, false);

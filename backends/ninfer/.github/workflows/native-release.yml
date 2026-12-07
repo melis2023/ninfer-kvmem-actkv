@@ -20,18 +20,18 @@ on:
         options: [full, package]
         default: full
       linux_runner:
-        description: Linux runner (the temporary runner must already provide Debian 13)
+        description: Linux runner (configured follows the NINFER_LINUX_RUNNER repository variable; the temporary runner must already provide Debian 13)
         type: choice
-        options: [github-hosted, ninfer-native-debian13]
-        default: github-hosted
+        options: [configured, github-hosted, ninfer-native-debian13]
+        default: configured
 
 permissions:
   contents: read
 
-env:
-  HF_BUILD_CACHE_SEED_REF: ${{ vars.HF_BUILD_CACHE_SEED_REF }}
-
-# A newer commit cancels old builds. Cleanup saves completed object-cache entries.
+# A newer commit cancels the running build of its branch: building a superseded revision wastes
+# runners. The cancelled object jobs save what they compiled (and their periodic checkpoints keep
+# the rest), so the newer run starts from those objects; only units in flight compile again.
+# Master compares with the published release, so a cancelled build hides no source change.
 # Publication uses a draft and checks master again before moving latest.
 concurrency:
   group: native-release-${{ github.ref }}
@@ -66,14 +66,32 @@ jobs:
     if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    # Listing draft releases, whose tags reserve daily numbers, needs write access.
     permissions:
-      contents: read
+      contents: write
       actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      linux_runner: ${{ steps.runner.outputs.label }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
+      # A push follows the repository variable NINFER_LINUX_RUNNER, which names a temporary runner
+      # while one is registered; a dispatch may choose either runner.
+      - name: Choose the Linux runner
+        id: runner
+        env:
+          CHOICE: ${{ inputs.linux_runner || 'configured' }}
+          CONFIGURED: ${{ vars.NINFER_LINUX_RUNNER }}
+        run: |
+          label="$CHOICE"
+          [[ "$label" != configured ]] || label="${CONFIGURED:-github-hosted}"
+          case "$label" in
+            github-hosted|ninfer-native-debian13) echo "label=$label" >> "$GITHUB_OUTPUT" ;;
+            *) echo "Unknown Linux runner: $label" >&2; exit 1 ;;
+          esac
       - name: Check publication scope
         env:
           PUBLISH: ${{ inputs.publish }}
@@ -83,10 +101,18 @@ jobs:
             echo 'Publication requires both Linux and Windows artifacts.' >&2
             exit 1
           fi
-      - name: Wait for the previous run to finish cache cleanup
+      # The binaries report the tag they will be published under; publish checks it again.
+      - name: Allocate the release tag
+        id: version
+        if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.publish)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3.11 .github/scripts/wait-previous-builds.py
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > releases.json
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/" > release-refs.json
+          read -r tag _ < <(python3.11 .github/scripts/native-release-tag.py \
+            --releases releases.json --refs release-refs.json --revision "$GITHUB_SHA")
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
 
   windows-objects:
     needs: validate
@@ -110,14 +136,14 @@ jobs:
       packages: ${{ matrix.toolkit.packages }}
       phase: objects
       shard: ${{ matrix.shard }}
+      version: ${{ needs.validate.outputs.version }}
     secrets:
       HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
 
   windows:
     needs: [validate, windows-objects]
     if: >-
-      ${{ always() && !cancelled() && needs.validate.result == 'success' &&
-          inputs.platforms != 'linux' &&
+      ${{ always() && !cancelled() && needs.validate.result == 'success' && inputs.platforms != 'linux' &&
           (needs.windows-objects.result == 'success' ||
            (inputs.windows_phase == 'package' && needs.windows-objects.result == 'skipped')) }}
     strategy:
@@ -136,12 +162,40 @@ jobs:
       archs: ${{ matrix.toolkit.archs }}
       packages: ${{ matrix.toolkit.packages }}
       phase: package
+      version: ${{ needs.validate.outputs.version }}
     secrets:
       HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
 
-  linux:
+  # Hosted runners compile the objects in eight shards per Toolkit, as Windows does; a rented
+  # runner (the validate job's linux_runner) compiles, links and packages in one job.
+  linux-objects:
     needs: validate
-    if: inputs.platforms != 'windows'
+    if: inputs.platforms != 'windows' && needs.validate.outputs.linux_runner != 'ninfer-native-debian13'
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        toolkit:
+          - cuda: '12.9.2'
+            archs: '70;75;80;86;89'
+          - cuda: '13.4.3'
+            archs: '75;80;86;89;120a'
+    uses: ./.github/workflows/native-linux.yml
+    with:
+      cuda: ${{ matrix.toolkit.cuda }}
+      archs: ${{ matrix.toolkit.archs }}
+      phase: objects
+      shard: ${{ matrix.shard }}
+      version: ${{ needs.validate.outputs.version }}
+    secrets: inherit
+
+  linux:
+    needs: [validate, linux-objects]
+    if: >-
+      ${{ always() && !cancelled() && needs.validate.result == 'success' && inputs.platforms != 'windows' &&
+          (needs.linux-objects.result == 'success' ||
+           (needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && needs.linux-objects.result == 'skipped')) }}
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -155,13 +209,17 @@ jobs:
     with:
       cuda: ${{ matrix.cuda }}
       archs: ${{ matrix.archs }}
-      runner: ${{ inputs.linux_runner == 'ninfer-native-debian13' && 'ninfer-native-debian13' || 'ubuntu-24.04' }}
-      jobs: ${{ inputs.linux_runner == 'ninfer-native-debian13' && 32 || 4 }}
+      runner: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'ninfer-native-debian13' || 'ubuntu-24.04' }}
+      jobs: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 32 || 4 }}
+      phase: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'full' || 'package' }}
+      version: ${{ needs.validate.outputs.version }}
     secrets: inherit
 
   universal-linux:
     name: Assemble universal linux package
     needs: linux
+    # A rented runner skips the object-shard ancestor.
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -191,6 +249,8 @@ jobs:
           python3.11 -m pip install --disable-pip-version-check huggingface_hub==1.17.0
           python3.11 .github/scripts/archive-linux-artifact.py
       - uses: actions/upload-artifact@v7
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
         with:
           name: native-linux-universal
           path: |
@@ -201,6 +261,8 @@ jobs:
           compression-level: 0
           retention-days: 7
       - uses: actions/upload-artifact@v7
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
         if: always()
         with:
           name: universal-linux-logs
@@ -234,6 +296,8 @@ jobs:
           --log universal-package.log -- python3.11 scripts/assemble-universal-release.py
           --input native-input --output dist --platform windows-x64 --revision "${{ github.sha }}"
       - uses: actions/upload-artifact@v7
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
         with:
           name: native-windows-universal
           path: |
@@ -244,6 +308,8 @@ jobs:
           compression-level: 0
           retention-days: 7
       - uses: actions/upload-artifact@v7
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
         if: always()
         with:
           name: universal-windows-logs
@@ -253,6 +319,7 @@ jobs:
   containers:
     name: Docker images from Linux artifacts
     needs: linux
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
     uses: ./.github/workflows/docker.yml
     permissions:
       contents: read
@@ -262,8 +329,14 @@ jobs:
       publish: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.publish) }}
 
   publish:
-    needs: [windows, linux, universal-windows, universal-linux]
-    if: github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.publish)
+    needs: [validate, windows, linux, universal-windows, universal-linux]
+    # Package-only runs skip the object-shard ancestor, which the implicit success() would count.
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/master' &&
+          (github.event_name == 'push' || inputs.publish) &&
+          needs.validate.result == 'success' && needs.windows.result == 'success' &&
+          needs.linux.result == 'success' && needs.universal-windows.result == 'success' &&
+          needs.universal-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -280,4 +353,5 @@ jobs:
       - name: Publish verified assets from this commit
         env:
           GH_TOKEN: ${{ github.token }}
+          NINFER_VERSION: ${{ needs.validate.outputs.version }}
         run: .github/scripts/publish-native-release.sh

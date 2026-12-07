@@ -1,7 +1,7 @@
 // The DSpine code bridge and serial refinement kernels (ninfer/ops/dspine.h states each formula).
 #include "ops/dspine/launch.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/sampling_device.cuh"
 

@@ -1,5 +1,6 @@
 ninfer_add_test(ninfer_ngram_proposer_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_proposer.cpp")
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_proposer.cpp"
+  LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_ngram_archive_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_archive.cpp"
@@ -51,8 +52,24 @@ ninfer_add_test(ninfer_gemma4_output_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma_output.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
 
+# NINFER_BAD_WORDS_TOKENIZER: a release's tokenizer directory; skipped without one.
+ninfer_add_test(ninfer_bad_words_tokenizer_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bad_words_tokenizer.cpp"
+  LIBRARIES ninfer_engine ninfer_core ninfer_text ninfer::json)
+set_tests_properties(ninfer_bad_words_tokenizer_test PROPERTIES SKIP_RETURN_CODE 77)
+
 ninfer_add_test(ninfer_flint_frontend_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_flint_frontend.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+
+ninfer_add_test(ninfer_deepseek_frontend_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_deepseek_frontend.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+
+ninfer_add_test(ninfer_inkling_frontend_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_inkling_frontend.cpp"
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
 
@@ -68,6 +85,11 @@ ninfer_add_test(ninfer_qwen3_5_chat_template_media_positions_test
 
 ninfer_add_test(ninfer_qwen3_5_graft_loader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_graft_loader.cpp"
+  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+
+# LoRA adapter and control vector loading, request scales and their cache identity (CPU only).
+ninfer_add_test(ninfer_qwen3_5_steering_loader_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_steering_loader.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
 
 # The reasoning-loop guard's repeated-passage measure (CPU only).
@@ -140,6 +162,11 @@ ninfer_add_test(ninfer_qwen3_5_vision_cpu_real_test
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_qwen3_5_vision_cpu_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+ninfer_add_test(ninfer_qwen3_5_vision_overlay_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_overlay_real.cpp"
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen3_5_vision_overlay_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
 ninfer_add_test(ninfer_qwen3_5_vision_workspace_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_workspace.cpp"
   LIBRARIES ninfer_model_runtime ninfer_engine)
@@ -175,6 +202,14 @@ ninfer_add_test(ninfer_qwen3_5_stages_real_test
 
 set_tests_properties(
   ninfer_qwen3_5_stages_real_test
+  PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_qwen3_5_loop_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_loop_real.cpp"
+  LIBRARIES ninfer_engine)
+
+set_tests_properties(
+  ninfer_qwen3_5_loop_real_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_qwen3_5_suspend_real_test
@@ -230,9 +265,3 @@ ninfer_add_test(ninfer_qwen3_5_structured_round_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_structured_round.cpp"
   LIBRARIES ninfer_model_runtime ninfer_core)
 set_tests_properties(ninfer_qwen3_5_structured_round_test PROPERTIES SKIP_RETURN_CODE 77)
-
-# Lazy CPU Vision ownership, timed idle release, failure retry, and concurrent first users.
-ninfer_add_test(ninfer_cpu_vision_cache_test STANDALONE
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cpu_vision_cache.cpp"
-  LIBRARIES ninfer_model_loading)
-ninfer_stage_runtime_dlls(ninfer_cpu_vision_cache_test)

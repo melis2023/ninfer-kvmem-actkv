@@ -783,7 +783,6 @@ std::vector<ParsedTool> parse_tool_definitions(const Json& body) {
 }
 
 void lower_tools(const Json& body, GenerationRequest& request) {
-    parse_tool_constraints(body, request);
     const ToolSelection selection       = parse_tool_choice(body);
     std::vector<ParsedTool> definitions = parse_tool_definitions(body);
     const auto named                    = [&](const ParsedTool& tool) {
@@ -835,13 +834,19 @@ void lower_tools(const Json& body, GenerationRequest& request) {
         request.tools.push_back(std::move(tool.definition));
     }
 
-    // Anthropic named choices can repeat the selected tool unless parallel use is disabled.
+    // A forced choice is executed by writing the call opener into the generation prompt, and that
+    // opener carries the tool name. `any` over several tools leaves the name to the model, which
+    // NInfer cannot constrain, so it is advisory: the tools stay offered under automatic selection.
+    // Qwen Code sends it for every JSON side query (permission classifier, session title,
+    // next-speaker check), which a 400 would break.
     if (selection.kind == ToolSelectionKind::Named) {
         request.tool_choice.forced_name = selection.name;
-    } else if (selection.kind == ToolSelectionKind::Any) {
-        request.tool_choice.mode = ToolChoiceMode::Required;
+    } else if (selection.kind == ToolSelectionKind::Any && request.tools.size() == 1) {
+        request.tool_choice.forced_name = request.tools.front().name;
     }
 
+    // Honoured as parallel_tool_calls=false is on the OpenAI endpoints: decoding is not
+    // constrained, so the response keeps the first call and drops the rest.
     if (selection.disable_parallel) { request.parallel_tool_calls = false; }
 }
 
@@ -878,11 +883,13 @@ void parse_thinking(const Json& body, GenerationRequest& request) {
 
     if (thinking.contains("display") && !thinking.at("display").is_null()) {
         if (!thinking.at("display").is_string()) {
-            bad_request("thinking.display must be 'summarized' or 'omitted'", "thinking");
+            bad_request("thinking.display must be 'summarized', 'omitted', or 'updates'",
+                        "thinking");
         }
         const std::string display = thinking.at("display").get<std::string>();
-        if (display != "summarized" && display != "omitted") {
-            bad_request("thinking.display must be 'summarized' or 'omitted'", "thinking");
+        if (display != "summarized" && display != "omitted" && display != "updates") {
+            bad_request("thinking.display must be 'summarized', 'omitted', or 'updates'",
+                        "thinking");
         }
         if (no_thinking) {
             bad_request("thinking.display is valid only when thinking is adaptive or enabled",
@@ -891,10 +898,14 @@ void parse_thinking(const Json& body, GenerationRequest& request) {
     }
 }
 
+// `updates` hides the reasoning as `omitted` does and returns only the progress notes a Claude model
+// writes between tool calls. A Qwen or Gemma template writes no such notes, so the display is
+// `omitted`'s: empty Thinking text, the reasoning in the signature.
 bool thinking_display_omitted(const Json& body) {
     if (!body.contains("thinking") || !body.at("thinking").is_object()) { return false; }
     const Json& thinking = body.at("thinking");
-    return thinking.contains("display") && thinking.at("display") == "omitted";
+    return thinking.contains("display") &&
+           (thinking.at("display") == "omitted" || thinking.at("display") == "updates");
 }
 
 void parse_effort(const Json& body, GenerationRequest& request, ParsePurpose purpose) {
@@ -921,6 +932,11 @@ void parse_effort(const Json& body, GenerationRequest& request, ParsePurpose pur
         bad_request("output_config.effort is not a recognized effort value",
                     "output_config.effort");
     }
+    // Effort is independent of the thinking switch in the Messages API: with thinking disabled it
+    // still governs overall output spend, and clients such as Claude Code send both. A Qwen or
+    // Gemma template has no effort without thinking, so a validated effort is dropped there rather
+    // than turning thinking back on or conflicting with it.
+    if (request.enable_thinking == false) { return; }
     request.reasoning_effort = *effort;
 }
 
@@ -936,14 +952,14 @@ void parse_generation_fields(const Json& body, GenerationRequest& request) {
             request.stop_strings.push_back(value.get<std::string>());
         }
     }
+    request.bad_words = parse_bad_words_field(body);
 
     request.sampling.temperature = optional_number(body, "temperature");
     request.sampling.top_p       = optional_number(body, "top_p");
     request.sampling.top_k       = optional_int(body, "top_k");
-    request.post_thinking        = parse_post_thinking(body, 1.0);
-    if (request.sampling.temperature &&
-        (*request.sampling.temperature < 0.0 || *request.sampling.temperature > 1.0)) {
-        bad_request("temperature must be in [0,1]", "temperature");
+    request.post_thinking        = parse_post_thinking(body);
+    if (request.sampling.temperature && *request.sampling.temperature < 0.0) {
+        bad_request("temperature must not be negative", "temperature");
     }
     if (request.sampling.top_p &&
         (*request.sampling.top_p < 0.0 || *request.sampling.top_p > 1.0)) {
@@ -1054,6 +1070,7 @@ void parse_common_prompt(const Json& body, GenerationRequest& request, ParsePurp
         request.preserve_thinking = body.at("preserve_thinking").get<bool>();
     }
     request.graft = parse_graft_field(body);
+    request.lora  = parse_lora_field(body);
 }
 
 } // namespace

@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops {
 
@@ -133,9 +134,9 @@ speculative_store_accept_result(const std::int32_t* row_drafts, std::int32_t k, 
 // `column_token(i)` returns the token this round would license at column i, so the caller decides
 // where that comes from -- target ids for the target-token routes, workspace.dist_idx for the
 // sampling-workspace ones.
-template <typename ColumnToken>
+template <typename Logit, typename ColumnToken>
 __device__ __forceinline__ bool
-speculative_commit_span_is_finite(const __nv_bfloat16* row_logits, std::int32_t accepted_count,
+speculative_commit_span_is_finite(const Logit* row_logits, std::int32_t accepted_count,
                                   std::int32_t physical_rows, ColumnToken column_token) {
     for (int column = 0; column <= accepted_count; ++column) {
         if (!sampling_selected_logit_is_finite(
@@ -204,10 +205,12 @@ __device__ __forceinline__ void speculative_sparse_warp_store(const int* drafts,
 // `logits` is the same verify-logit block the dense greedy path checks, laid out
 // [row][column][physical_rows]; `physical_rows` is its innermost stride. It is read only to test
 // the committed span for finiteness, so the greedy routes all refuse a NaN column alike.
-__device__ __forceinline__ void speculative_sparse_warp_greedy(
-    const int* target_tokens, const __nv_bfloat16* logits, const int* drafts, int* lengths,
-    int* anchors, int* licensed_tokens, int* licensed_counts, int* accepted, int row, int extent,
-    int k, int physical_rows) {
+template <typename Logit>
+__device__ __forceinline__ void
+speculative_sparse_warp_greedy(const int* target_tokens, const Logit* logits, const int* drafts,
+                               int* lengths, int* anchors, int* licensed_tokens,
+                               int* licensed_counts, int* accepted, int row, int extent, int k,
+                               int physical_rows) {
     const int lane = threadIdx.x & 31;
     // A copy round verifies up to 63 drafts, so the columns take one ballot per 32. The first
     // rejection wins, and `a` stays warp-uniform.
@@ -223,8 +226,7 @@ __device__ __forceinline__ void speculative_sparse_warp_greedy(
     // `a` and `terminal` are warp-uniform -- `a` comes from ballots, `terminal` from a uniform
     // load -- so every lane computes the same answer here. That is deliberate: the alternative is
     // computing it on one lane and shuffling, which costs more than the redundant load.
-    const __nv_bfloat16* row_logits =
-        logits + static_cast<std::int64_t>(row) * (k + 1) * physical_rows;
+    const Logit* row_logits = logits + static_cast<std::int64_t>(row) * (k + 1) * physical_rows;
     // One lane per column of the committed span, so the span costs one ballot per 32 columns
     // rather than the sequential loop the single-threaded routes need.
     bool span_is_finite = true;
@@ -240,21 +242,24 @@ __device__ __forceinline__ void speculative_sparse_warp_greedy(
                                   licensed_counts, accepted, span_is_finite);
 }
 
+template <typename Logit>
 __global__ __launch_bounds__(256) void speculative_accept_sparse_warp_greedy_kernel(
-    const int* target_tokens, const __nv_bfloat16* logits, const int* drafts,
-    const int* current_extents, int* lengths, int* anchors, int* licensed_tokens,
-    int* licensed_counts, int* accepted, int k, int physical_rows) {
+    const int* target_tokens, const Logit* logits, const int* drafts, const int* current_extents,
+    int* lengths, int* anchors, int* licensed_tokens, int* licensed_counts, int* accepted, int k,
+    int physical_rows) {
     const int row    = threadIdx.x / 32;
     const int extent = min(k, max(0, current_extents[row]));
     speculative_sparse_warp_greedy(target_tokens, logits, drafts, lengths, anchors, licensed_tokens,
                                    licensed_counts, accepted, row, extent, k, physical_rows);
 }
 
-__device__ __forceinline__ void speculative_sparse_warp_accept(
-    SamplingWorkspace workspace, const __nv_bfloat16* logits, const int* drafts,
-    const int* candidate_ids, const float* proposal_q, const SamplingConfig& cfg, int k, int row,
-    int extent, bool greedy, int* lengths, int* anchors, int* licensed_tokens, int* licensed_counts,
-    int* accepted, int physical_rows) {
+template <typename Logit>
+__device__ __forceinline__ void
+speculative_sparse_warp_accept(SamplingWorkspace workspace, const Logit* logits, const int* drafts,
+                               const int* candidate_ids, const float* proposal_q,
+                               const SamplingConfig& cfg, int k, int row, int extent, bool greedy,
+                               int* lengths, int* anchors, int* licensed_tokens,
+                               int* licensed_counts, int* accepted, int physical_rows) {
     const int lane       = threadIdx.x & 31;
     const int old_length = lengths[row];
     int a                = extent;
@@ -302,8 +307,7 @@ __device__ __forceinline__ void speculative_sparse_warp_accept(
     bool terminal_is_finite;
     if (greedy) {
         terminal = workspace.dist_idx[sampling_dist_offset(a, 0)];
-        const __nv_bfloat16* row_logits =
-            logits + static_cast<std::int64_t>(row) * (k + 1) * physical_rows;
+        const Logit* row_logits = logits + static_cast<std::int64_t>(row) * (k + 1) * physical_rows;
         // The whole committed span, one lane per column and one ballot per 32 columns, for the
         // reason given at speculative_commit_span_is_finite: a matched column whose logits are all
         // NaN matched by accident. The tokens come from dist_idx here rather than from target ids,
@@ -320,39 +324,58 @@ __device__ __forceinline__ void speculative_sparse_warp_accept(
             }
         }
     } else {
-        const int n  = workspace.dist_support[a];
-        int token    = 0;
-        float weight = 0.0f;
-        if (lane < n) {
-            const int at = sampling_dist_offset(a, lane);
-            token        = workspace.dist_idx[at];
-            weight       = workspace.dist_prob[at];
-            if (a < extent) {
-                const int q_at = (row * k + a) * kSparseSpeculativeCandidates;
-                weight         = fmaxf(weight - speculative_sparse_probability(candidate_ids + q_at,
-                                                                               proposal_q + q_at, token),
-                                       0.0f);
-            }
-        }
-        float cdf = weight;
+        // Up to kSamplerCandidateCap (64) candidates, two per lane: ranks lane and lane + 32.
+        static_assert(kSamplerCandidateCap <= 64, "the residual draw holds two candidates per lane");
+        const int n = workspace.dist_support[a];
+        int token[2]     = {0, 0};
+        float weight[2]  = {0.0f, 0.0f};
+        float cdf[2]     = {0.0f, 0.0f};
+        float carry      = 0.0f;
 #pragma unroll
-        for (int offset = 1; offset < 32; offset *= 2) {
-            const float earlier = __shfl_up_sync(0xffffffffU, cdf, offset);
-            if (lane >= offset) cdf += earlier;
+        for (int half = 0; half < 2; ++half) {
+            const int rank = half * 32 + lane;
+            if (rank < n) {
+                const int at = sampling_dist_offset(a, rank);
+                token[half]  = workspace.dist_idx[at];
+                weight[half] = workspace.dist_prob[at];
+                if (a < extent) {
+                    const int q_at = (row * k + a) * kSparseSpeculativeCandidates;
+                    weight[half]   = fmaxf(weight[half] -
+                                               speculative_sparse_probability(
+                                                   candidate_ids + q_at, proposal_q + q_at, token[half]),
+                                           0.0f);
+                }
+            }
+            cdf[half] = weight[half];
+#pragma unroll
+            for (int offset = 1; offset < 32; offset *= 2) {
+                const float earlier = __shfl_up_sync(0xffffffffU, cdf[half], offset);
+                if (lane >= offset) cdf[half] += earlier;
+            }
+            cdf[half] += carry;
+            carry = __shfl_sync(0xffffffffU, cdf[half], 31);
         }
-        const float mass = __shfl_sync(0xffffffffU, cdf, 31);
+        const float mass = carry;
         const int purpose =
             a < extent ? kSamplePurposeSpeculativeCorrection : kSamplePurposeSpeculativeBonus;
-        const float u           = sampling_uniform(cfg.seed, old_length + a + 1, purpose, 0);
-        const float goal        = u * mass;
-        const unsigned positive = __ballot_sync(0xffffffffU, lane < n && weight > 0.0f);
-        const unsigned candidates =
-            __ballot_sync(0xffffffffU, lane < n && weight > 0.0f && goal < cdf);
-        const int selected = !(mass > 0.0f) ? 0
-                             : candidates   ? __ffs(candidates) - 1
-                             : positive     ? 31 - __clz(positive)
-                                            : 0;
-        terminal           = __shfl_sync(0xffffffffU, token, selected);
+        const float u    = sampling_uniform(cfg.seed, old_length + a + 1, purpose, 0);
+        const float goal = u * mass;
+        unsigned positive[2];
+        unsigned candidates[2];
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const bool live    = half * 32 + lane < n && weight[half] > 0.0f;
+            positive[half]     = __ballot_sync(0xffffffffU, live);
+            candidates[half]   = __ballot_sync(0xffffffffU, live && goal < cdf[half]);
+        }
+        const int selected = !(mass > 0.0f)  ? 0
+                             : candidates[0] ? __ffs(candidates[0]) - 1
+                             : candidates[1] ? 32 + __ffs(candidates[1]) - 1
+                             : positive[1]   ? 32 + 31 - __clz(positive[1])
+                             : positive[0]   ? 31 - __clz(positive[0])
+                                             : 0;
+        terminal           = __shfl_sync(0xffffffffU, selected < 32 ? token[0] : token[1],
+                                         selected & 31);
         // mass is the residual probability the selection drew from, and the stochastic branch does
         // write dist_prob, so this one is real. A NaN column makes mass NaN, and `!(mass > 0.0f)`
         // above already forces `selected` to 0 -- committing lane 0's token would be exactly the
@@ -361,6 +384,13 @@ __device__ __forceinline__ void speculative_sparse_warp_accept(
     }
     speculative_sparse_warp_store(drafts, k, row, a, terminal, lengths, anchors, licensed_tokens,
                                   licensed_counts, accepted, terminal_is_finite);
+}
+
+// The first verification column of `row` in the logits and target tokens: its column start when
+// the rows are packed at their own widths, row * cols in the uniform layout.
+__device__ __forceinline__ std::int64_t speculative_row_column(const std::int32_t* column_starts,
+                                                               int row, int cols) {
+    return column_starts != nullptr ? column_starts[row] : static_cast<std::int64_t>(row) * cols;
 }
 
 // Commits the round's accepted tokens plus one correction/bonus token, then
@@ -376,23 +406,24 @@ __device__ __forceinline__ void speculative_sparse_warp_accept(
 // p_i(draft). Launch with a single block of kSamplerBlock threads; only thread 0
 // performs the sequential accept/commit while the whole block cooperates on the
 // per-column truncated-distribution build.
+template <typename Logit>
 __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_coupled_drafts_kernel(
-    const std::int32_t* target_tokens, const __nv_bfloat16* logits, const std::int32_t* drafts,
+    const std::int32_t* target_tokens, const Logit* logits, const std::int32_t* drafts,
     const std::int32_t* current_extents, std::int32_t* lengths, std::int32_t* anchors,
     std::int32_t* licensed_tokens, std::int32_t* licensed_counts, std::int32_t* accepted,
     const SamplingConfig* configs, std::int32_t token_domain, std::int32_t physical_rows,
-    std::int32_t k) {
+    std::int32_t k, const std::int32_t* column_starts) {
     const int tid                   = threadIdx.x;
     const int row                   = static_cast<int>(blockIdx.x);
     const int cols                  = k + 1;
     int extent                      = current_extents[row];
     extent                          = extent < 0 ? 0 : (extent > k ? k : extent);
     const SamplingConfig cfg        = configs[row];
-    const std::int32_t* row_targets = target_tokens + row * cols;
+    const std::int64_t first_column = speculative_row_column(column_starts, row, cols);
+    const std::int32_t* row_targets = target_tokens + first_column;
     const std::int32_t* row_drafts  = drafts + row * k;
     std::int32_t* row_tokens        = licensed_tokens + row * cols;
-    const __nv_bfloat16* row_logits =
-        logits + static_cast<std::int64_t>(row) * cols * physical_rows;
+    const Logit* row_logits         = logits + first_column * physical_rows;
     const bool penalties =
         cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f || cfg.token_mask != nullptr;
 
@@ -416,8 +447,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_coupled_draf
     __shared__ float cand_val[kSamplerCandidateCap];
     __shared__ int cand_idx[kSamplerCandidateCap];
     __shared__ float prob[kSamplerCandidateCap];
-    __shared__ float merge_val[kSamplerBlock * kSamplerFastCandidates];
-    __shared__ int merge_idx[kSamplerBlock * kSamplerFastCandidates];
+    __shared__ SamplingBlockTopKStorage block_storage;
     __shared__ int n_support;
     __shared__ int a_sh;
     __shared__ int done_sh;
@@ -451,8 +481,8 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_coupled_draf
             float best_value        = -CUDART_INF_F;
             int best_index          = INT_MAX;
             for (int v = tid; v < token_domain; v += blockDim.x) {
-                const float value = sampling_adjusted_logit(__bfloat162float(row_logits[base + v]),
-                                                            v, cfg, row_drafts, i);
+                const float value = sampling_adjusted_logit(sampling_logit(row_logits[base + v]), v,
+                                                            cfg, row_drafts, i);
                 if (sampling_better(value, v, best_value, best_index)) {
                     best_value = value;
                     best_index = v;
@@ -507,15 +537,15 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_coupled_draf
             sampling_build_truncated_small(row_logits, base, token_domain, cfg, red_val, red_idx,
                                            cand_val, cand_idx, prob, &n_support, row_drafts, i);
         } else {
-            sampling_build_truncated_block_fast(row_logits, base, token_domain, cfg, merge_val,
-                                                merge_idx, cand_val, cand_idx, prob, &n_support,
-                                                row_drafts, i);
+            sampling_build_truncated_block_fast(row_logits, base, token_domain, cfg,
+                                                block_storage, cand_val, cand_idx, prob,
+                                                &n_support, row_drafts, i);
         }
         // The loop leaves at the barrier below once the row is decided, so no thread reads the
         // shared flag here while thread 0 may be writing it.
         if (tid == 0) {
-            const float u = sampling_uniform(cfg.seed, L_sh + i + 1, kSamplePurposeDecode, 0u);
-            const int t   = cand_idx[sampling_pick_rank(prob, n_support, u)];
+            const int t = cand_idx[sampling_pick(cfg, prob, cand_idx, n_support, L_sh + i + 1,
+                                                 kSamplePurposeDecode)];
             if (i < extent && t == row_drafts[i]) {
                 a_sh = i + 1; // the draft is the column's own draw: keep verifying
             } else {
@@ -537,11 +567,12 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_coupled_draf
     }
 }
 
+template <typename Logit>
 __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_topk_kernel(
-    const __nv_bfloat16* logits, const std::int32_t* drafts, const std::int32_t* current_extents,
+    const Logit* logits, const std::int32_t* drafts, const std::int32_t* current_extents,
     const SamplingConfig* configs, std::int32_t token_domain, std::int32_t physical_rows,
     std::int32_t cols, std::int32_t k, SamplingWorkspace workspace,
-    std::size_t workspace_row_stride) {
+    std::size_t workspace_row_stride, const std::int32_t* column_starts) {
     pdl::enter();
     const int row     = static_cast<int>(blockIdx.z);
     const int col     = static_cast<int>(blockIdx.y);
@@ -564,21 +595,27 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     __shared__ unsigned long long greedy_warp_keys[kSamplerBlock / 32];
 
     const int cap                  = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
-    const std::int64_t base        = (static_cast<std::int64_t>(row) * cols + col) * physical_rows;
+    const std::int64_t base =
+        (speculative_row_column(column_starts, row, cols) + col) * physical_rows;
     const std::int32_t* row_drafts = drafts + row * k;
     const int tile_start           = partial * kSamplerPartialTileItems;
-    if (!penalties) {
-        unsigned int keys[kSamplerItemsPerThread];
+    // BF16 logits order as 16 bits beside a tile index, which halves the keys the tile sort moves;
+    // FP32 logits take the 64-bit keys of the penalty route below.
+    if constexpr (std::is_same_v<Logit, __nv_bfloat16>) {
+        if (!penalties) {
+            unsigned int keys[kSamplerItemsPerThread];
 #pragma unroll
-        for (int item = 0; item < kSamplerItemsPerThread; ++item) {
-            const int tile_index = item * blockDim.x + threadIdx.x;
-            const int v          = tile_start + tile_index;
-            keys[item] =
-                v < token_domain ? sampling_bf16_tile_sort_key(logits[base + v], tile_index) : 0u;
+            for (int item = 0; item < kSamplerItemsPerThread; ++item) {
+                const int tile_index = item * blockDim.x + threadIdx.x;
+                const int v          = tile_start + tile_index;
+                keys[item] = v < token_domain
+                                 ? sampling_bf16_tile_sort_key(logits[base + v], tile_index)
+                                 : 0u;
+            }
+            sampling_store_bf16_tile_topk(keys, cap, tile_start, workspace, col, partial,
+                                          topk_storage.bf16);
+            return;
         }
-        sampling_store_bf16_tile_topk(keys, cap, tile_start, workspace, col, partial,
-                                      topk_storage.bf16);
-        return;
     }
 
     unsigned long long keys[kSamplerItemsPerThread];
@@ -589,9 +626,9 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     for (int item = 0; item < kSamplerItemsPerThread; ++item) {
         const int v = tile_start + item * blockDim.x + threadIdx.x;
         if (v < token_domain) {
-            const __nv_bfloat16 raw = logits[base + v];
-            keys[item]              = sampling_sort_key(
-                sampling_adjusted_logit(__bfloat162float(raw), v, cfg, row_drafts, col), v);
+            keys[item] = sampling_sort_key(
+                sampling_adjusted_logit(sampling_logit(logits[base + v]), v, cfg, row_drafts, col),
+                v);
         } else {
             keys[item] = 0ull;
         }
@@ -612,15 +649,15 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     sampling_store_tile_topk(keys, cap, workspace, col, partial, topk_storage.fp32);
 }
 
-template <bool SparseProposal>
+template <typename Logit, bool SparseProposal>
 __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group_finalize_kernel(
-    const std::int32_t* target_tokens, const __nv_bfloat16* logits, const std::int32_t* drafts,
+    const std::int32_t* target_tokens, const Logit* logits, const std::int32_t* drafts,
     const std::int32_t* candidate_ids, const float* proposal_q, const std::int32_t* current_extents,
     std::int32_t* lengths, std::int32_t* anchors, std::int32_t* licensed_tokens,
     std::int32_t* licensed_counts, std::int32_t* accepted, const SamplingConfig* configs,
     std::int32_t token_domain, std::int32_t cols, std::int32_t partial_blocks,
     std::int32_t group_count, std::int32_t physical_rows, SamplingWorkspace workspace,
-    std::size_t workspace_row_stride) {
+    std::size_t workspace_row_stride, const std::int32_t* column_starts) {
     pdl::enter();
     const int row   = static_cast<int>(blockIdx.z);
     const int group = static_cast<int>(blockIdx.x);
@@ -631,7 +668,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     extent          = extent < 0 ? 0 : (extent > k ? k : extent);
     if (col > extent) { return; }
     const SamplingConfig cfg        = configs[row];
-    const std::int32_t* row_targets = target_tokens + row * cols;
+    const std::int64_t first_column = speculative_row_column(column_starts, row, cols);
+    const std::int32_t* row_targets = target_tokens + first_column;
     const std::int32_t* row_drafts  = drafts + row * k;
     std::int32_t* row_tokens        = licensed_tokens + row * cols;
     if (token_domain <= kSamplerTileItems) { return; }
@@ -656,8 +694,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 // Spelled `true` rather than `!SparseProposal` because the double negative
                 // reads as if it could disable the counts here, which it cannot.
                 static_assert(!SparseProposal, "dense finalize path only");
-                const __nv_bfloat16* row_logits =
-                    logits + static_cast<std::int64_t>(row) * cols * physical_rows;
+                const Logit* row_logits = logits + first_column * physical_rows;
                 speculative_store_accept_result<true>(
                     row_drafts, k, row, a, t_star, lengths, anchors, row_tokens, licensed_counts,
                     accepted, &cfg,
@@ -672,13 +709,12 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
 
     workspace = speculative_workspace_row(workspace, workspace_row_stride, row);
 
-    __shared__ SamplingTileTopKStorage topk_storage;
+    __shared__ SamplingMergeStorage merge_storage;
     __shared__ float cand_val[kSamplerCandidateCap];
     __shared__ int cand_idx[kSamplerCandidateCap];
     __shared__ float prob[kSamplerCandidateCap];
     __shared__ int n_support;
     __shared__ int is_last_group;
-    unsigned long long keys[kSamplerGroupItemsPerThread];
 
     const int cap = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
     // The preceding partial launch initializes all caller-owned counters. CUDA
@@ -688,20 +724,9 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     int group_partials    = partial_blocks - group_begin;
     if (group_partials < 0) { group_partials = 0; }
     if (group_partials > kSamplerPartialsPerGroup) { group_partials = kSamplerPartialsPerGroup; }
-    const int group_n = group_partials * cap;
-#pragma unroll
-    for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
-        const int p = item * blockDim.x + tid;
-        if (p < group_n) {
-            const int partial = group_begin + p / cap;
-            const int j       = p - (p / cap) * cap;
-            const int off     = sampling_partial_offset(workspace, col, partial, j);
-            keys[item]        = workspace.partial_keys[off];
-        } else {
-            keys[item] = 0ull;
-        }
-    }
-    sampling_store_tile_topk(keys, cap, workspace, col, partial_blocks + group, topk_storage);
+    sampling_merge_workspace_lists(workspace, col, group_begin, group_partials, cap,
+                                   merge_storage);
+    sampling_store_merged(workspace, col, partial_blocks + group, cap, merge_storage);
     __syncthreads();
 
     if (tid == 0) {
@@ -712,27 +737,11 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     __syncthreads();
     if (!is_last_group) { return; }
 
-    const int final_n = group_count * cap;
-#pragma unroll
-    for (int item = 0; item < kSamplerGroupItemsPerThread; ++item) {
-        const int p = item * blockDim.x + tid;
-        if (p < final_n) {
-            const int partial = partial_blocks + p / cap;
-            const int j       = p - (p / cap) * cap;
-            const int off     = sampling_partial_offset(workspace, col, partial, j);
-            keys[item]        = workspace.partial_keys[off];
-        } else {
-            keys[item] = 0ull;
-        }
-    }
-    sampling_store_tile_topk(keys, cap, workspace, col, partial_blocks + group, topk_storage);
-    __syncthreads();
-
+    sampling_merge_workspace_lists(workspace, col, partial_blocks, group_count, cap,
+                                   merge_storage);
     if (tid < cap) {
-        const int off = sampling_partial_offset(workspace, col, partial_blocks + group, tid);
-        const unsigned long long key = workspace.partial_keys[off];
-        cand_val[tid]                = sampling_key_float(key);
-        cand_idx[tid]                = sampling_key_index(key);
+        cand_val[tid] = sampling_key_float(merge_storage.merged[tid]);
+        cand_idx[tid] = sampling_key_index(merge_storage.merged[tid]);
     }
     __syncthreads();
 
@@ -804,8 +813,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                     // Spelled `true` rather than `!SparseProposal` because the double negative
                     // reads as if it could disable the counts here, which it cannot.
                     static_assert(!SparseProposal, "dense finalize path only");
-                    const __nv_bfloat16* row_logits =
-                        logits + static_cast<std::int64_t>(row) * cols * physical_rows;
+                    const Logit* row_logits = logits + first_column * physical_rows;
                     speculative_store_accept_result<true>(
                         row_drafts, k, row, a, tstar, lengths, anchors, row_tokens, licensed_counts,
                         accepted, &cfg,
@@ -841,8 +849,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                     const int n            = workspace.dist_support[i];
                     const int* dist_idx    = workspace.dist_idx + sampling_dist_offset(i, 0);
                     const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
-                    const float u = sampling_uniform(cfg.seed, L + i + 1, kSamplePurposeDecode, 0u);
-                    const int t   = dist_idx[sampling_pick_rank(dist_prob, n, u)];
+                    const int t = dist_idx[sampling_pick(cfg, dist_prob, dist_idx, n, L + i + 1,
+                                                         kSamplePurposeDecode)];
                     if (i < extent && t == row_drafts[i]) {
                         a = i + 1;
                         continue;
@@ -887,6 +895,35 @@ __global__ void proposal_remap_token_ids_kernel(std::int32_t* proposal_tokens,
     if (i >= proposal_count) { return; }
     const int idx = proposal_tokens[i];
     if (idx >= 0 && idx < n) { proposal_tokens[i] = id_map[idx]; }
+}
+
+// sample()'s greedy rows are those whose temperature is not above zero; every other row takes its
+// draw.
+__global__ void proposal_select_sampled_kernel(std::int32_t* proposal_tokens,
+                                               const std::int32_t* sampled,
+                                               const SamplingConfig* configs, std::int32_t count) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= count) { return; }
+    if (configs[b].temperature > 0.0f) { proposal_tokens[b] = sampled[b]; }
+}
+
+__global__ void proposal_fill_logits_kernel(float* expanded, std::int64_t elements) {
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    for (std::int64_t e = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         e < elements; e += stride) {
+        expanded[e] = -CUDART_INF_F;
+    }
+}
+
+template <class Logit>
+__global__ void proposal_scatter_logits_kernel(const Logit* subset, const std::int32_t* id_map,
+                                               std::int32_t n, std::int32_t rows,
+                                               float* expanded) {
+    const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int t = static_cast<int>(blockIdx.y);
+    if (i >= n) { return; }
+    expanded[static_cast<std::int64_t>(t) * rows + id_map[i]] =
+        sampling_logit(subset[static_cast<std::int64_t>(t) * n + i]);
 }
 
 } // namespace ninfer::ops

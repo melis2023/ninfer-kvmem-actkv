@@ -24,7 +24,6 @@ public:
     void truncate(std::size_t tokens);
 
     [[nodiscard]] std::size_t size() const noexcept { return token_types_.size(); }
-    [[nodiscard]] std::size_t allocated_bytes() const noexcept;
 
     [[nodiscard]] bool matches(const PreparedPromptData& prompt, std::size_t count) const;
     [[nodiscard]] bool equals(const ResidentPrefixIdentity& other) const;
@@ -44,10 +43,14 @@ public:
     [[nodiscard]] const std::vector<std::uint32_t>& rewrite_execution_frontiers() const noexcept {
         return rewrite_execution_frontiers_;
     }
+    [[nodiscard]] const std::array<std::uint64_t, 2>& lora_key() const noexcept {
+        return lora_key_;
+    }
     void restore(std::vector<std::uint8_t> token_types,
                  std::array<std::vector<std::int32_t>, 3> positions,
                  std::vector<VisionItem> vision_items,
-                 std::vector<std::uint32_t> rewrite_execution_frontiers);
+                 std::vector<std::uint32_t> rewrite_execution_frontiers,
+                 std::array<std::uint64_t, 2> lora_key);
 
 private:
     friend struct KvmemSnapshotCodec;
@@ -55,6 +58,8 @@ private:
     std::array<std::vector<std::int32_t>, 3> positions_;
     std::vector<VisionItem> vision_items_;
     std::vector<std::uint32_t> rewrite_execution_frontiers_;
+    // PreparedPromptData::lora_key: every resident position was computed under these scales.
+    std::array<std::uint64_t, 2> lora_key_{};
 };
 
 // One rolling digest per token frontier. This is only a content shortlist: exact token and

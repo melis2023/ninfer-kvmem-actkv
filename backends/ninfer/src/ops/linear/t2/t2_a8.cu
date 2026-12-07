@@ -1,7 +1,9 @@
 // T2G128 row-split weights with int8 activations. Three registered input widths (the hidden 5120,
 // the attention/GDN mixer output 6144 and the MLP intermediate 17408) and any row count that is a
-// whole number of 128-row blocks (64 with NINFER_T2_A8_TILE=off). Inside the small-T band (T <= 192
-// by default, in launches of at most 32 columns) the ternary small-T kernel of t2_small_t_i8.cuh,
+// whole number of 128-row blocks (64 with NINFER_T2_A8_TILE=off); inside the small-T band also any
+// whole 32-row, 512-column share of them (a tensor-parallel rank's rows or columns), the kernel
+// reading both dimensions at launch time. Inside the small-T band (T <= 192 by default, in launches
+// of at most 32 columns) the ternary small-T kernel of t2_small_t_i8.cuh,
 // where the A16 kernels are tensor-rate bound at every width; from t2_a8_min_tokens() up the tile
 // GEMM of t2_prefill_i8.cuh, with T padded to a multiple of 64 and its own activation contract (one
 // binary16 scale per token and 128-wide group). NINFER_T2_A8_TILE=off puts the shared prefill GEMM
@@ -9,7 +11,8 @@
 
 #include "ops/linear/t2/t2_a8.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
+#include "core/qtype.h"
 #include "ops/common/device_route.h"
 #include "ops/common/rowsplit_a8_mma.cuh"
 #include "ops/linear/t2/t2_prefill_i8.cuh"
@@ -146,6 +149,18 @@ using SmallScheduleR16C16W1 = T2SmallTI8Schedule<8, 1, 2, 2, 4, 1>;
 using SmallScheduleR32C16   = T2SmallTI8Schedule<4, 1, 2, 2, 4, 2>;
 using SmallScheduleR16C32   = T2SmallTI8Schedule<8, 1, 4, 2, 3, 2>;
 using SmallScheduleR32C16K8 = T2SmallTI8Schedule<8, 2, 2, 2, 4, 2>;
+// One pass over the weights for 33 to 64 columns (a decode round of that many requests) where a
+// profile names one; the compiled route launches 32 columns at a time, which measured 2.5-6.9%
+// faster on the RTX 3090 at 40-64 columns than r32c64 in Ternary Bonsai 2's decode. A 40-, 48- or
+// 56-column launch reads the weights once for a round of up to that many requests where the
+// compiled route reads them twice: 32 columns and the rest. They split K as the 32-column
+// schedule does, so their columns' sums are its bits.
+using SmallScheduleR32C40   = T2SmallTI8Schedule<4, 1, 5, 2, 3, 2>;
+using SmallScheduleR32C48   = T2SmallTI8Schedule<4, 1, 6, 2, 2, 2>;
+using SmallScheduleR32C56   = T2SmallTI8Schedule<4, 1, 7, 2, 2, 2>;
+using SmallScheduleR32C64   = T2SmallTI8Schedule<4, 1, 8, 2, 2, 2>;
+using SmallScheduleR32C64W1 = T2SmallTI8Schedule<4, 1, 8, 2, 2, 1>;
+using SmallScheduleR16C64W1 = T2SmallTI8Schedule<8, 1, 8, 2, 2, 1>;
 
 // The span's schedule by profile name; false when the name is unknown or cannot take the span.
 template <class Epilogue>
@@ -172,6 +187,12 @@ bool small_named(std::string_view schedule, const T2A8Activations& x, SmallColum
     if (schedule == "r32c16") { return take.template operator()<SmallScheduleR32C16>(); }
     if (schedule == "r16c32") { return take.template operator()<SmallScheduleR16C32>(); }
     if (schedule == "r32c16k8") { return take.template operator()<SmallScheduleR32C16K8>(); }
+    if (schedule == "r32c40") { return take.template operator()<SmallScheduleR32C40>(); }
+    if (schedule == "r32c48") { return take.template operator()<SmallScheduleR32C48>(); }
+    if (schedule == "r32c56") { return take.template operator()<SmallScheduleR32C56>(); }
+    if (schedule == "r32c64") { return take.template operator()<SmallScheduleR32C64>(); }
+    if (schedule == "r32c64w1") { return take.template operator()<SmallScheduleR32C64W1>(); }
+    if (schedule == "r16c64w1") { return take.template operator()<SmallScheduleR16C64W1>(); }
     return false;
 }
 
@@ -184,16 +205,40 @@ std::string small_route_key(const Weight& first, const Weight* second, std::int3
 
 // Launches of at most 32 columns each: from 33 columns the weights stream once per launch, and six
 // launches (192 columns) still beat the A16 route and the prefill GEMM's 256-column tile on the
-// text-layer shapes (the padded GEMM reloads its activation columns in every 64-row CTA).
+// text-layer shapes (the padded GEMM reloads its activation columns in every 64-row CTA). A
+// profile may name a 64-column schedule for the widths 33..64 of what is left, which takes them in
+// one launch.
 template <class Epilogue>
 void small_route(const T2A8Activations& x, const SmallParent<Epilogue>& first,
                  const SmallParent<Epilogue>* second, cudaStream_t stream) {
     const std::string key =
         small_route_key(*first.weight, second != nullptr ? second->weight : nullptr, x.input_rows);
-    for (std::int32_t col0 = 0; col0 < x.tokens; col0 += kT2I8LaunchColumns) {
-        const SmallColumns span{col0, std::min(kT2I8LaunchColumns, x.tokens - col0)};
+    for (std::int32_t col0 = 0; col0 < x.tokens;) {
+        const std::int32_t left = x.tokens - col0;
+        if (left > kT2I8LaunchColumns) {
+            const SmallColumns wide{col0, std::min(kT2I8WideLaunchColumns, left)};
+            const std::string_view routed = device_route_schedule(key, wide.cols);
+            if (!routed.empty() && small_named(routed, x, wide, first, second, stream)) {
+                col0 += wide.cols;
+                continue;
+            }
+        }
+        const SmallColumns span{col0, std::min(kT2I8LaunchColumns, left)};
+        col0 += span.cols;
         const std::string_view routed = device_route_schedule(key, span.cols);
         if (!routed.empty() && small_named(routed, x, span, first, second, stream)) { continue; }
+        // A share whose K is an odd number of 512-k slabs takes the one-word schedules of the same
+        // row tiles at 8 and 16 columns (the 32-column schedule already slabs 512).
+        if (x.input_rows % SmallSchedule8::kSlabK != 0) {
+            if (span.cols <= 8) {
+                small_gemm<SmallScheduleR16C8W1>(x, span, first, second, stream);
+            } else if (span.cols <= 16) {
+                small_gemm<SmallScheduleR16C16W1>(x, span, first, second, stream);
+            } else {
+                small_gemm<SmallSchedule32>(x, span, first, second, stream);
+            }
+            continue;
+        }
         if (span.cols <= 8) {
             small_gemm<SmallSchedule8>(x, span, first, second, stream);
         } else if (span.cols <= 16) {
@@ -225,6 +270,18 @@ struct SplitStoreEpilogue {
             second[static_cast<std::size_t>(token) * second_rows + (row - split) + second_offset] =
                 __float2bfloat16(value);
         }
+    }
+};
+
+// An unrounded FP32 product: a tensor-parallel rank's partial sum, which the ranks add before
+// rounding, or one parent of a rank's gate and up rows, which SwiGLU rounds once.
+struct StoreFp32Epilogue {
+    static constexpr bool kPaired = false;
+    float* dst;
+    std::int32_t dst_rows;
+
+    __device__ void operator()(std::int32_t row, std::int32_t token, float value) const {
+        dst[static_cast<std::size_t>(token) * dst_rows + row] = value;
     }
 };
 
@@ -314,23 +371,6 @@ bool tile_rows_fast(std::int32_t output_rows, std::int32_t columns) {
 
 template <std::int32_t kCols, class Epilogue>
 void tile_gemm(const T2A8Activations& x, const Weight& w, Epilogue epilogue, cudaStream_t stream) {
-    if (w.qtype == QType::PTQ1_G128_FP16) {
-        // PTQ1_0's tile: its own schedule (128 rows, a single-buffered int8 plane), and the raw high
-        // plane handed to the kernel -- the only argument the T2 instantiation does not take.
-        using C                      = T2PrefillI8Ptq1;
-        const std::int32_t columns   = tile_columns(x.tokens);
-        const std::string key = "ptq1_i8_tile/" + std::to_string(w.n) + "x" + std::to_string(w.k);
-        const bool rows_fast = device_route_schedule(key, x.tokens) == "rows";
-        const unsigned column_blocks = static_cast<unsigned>(columns / C::kColumns);
-        const unsigned row_blocks    = static_cast<unsigned>(w.n / C::kRows);
-        const dim3 grid = rows_fast ? dim3(row_blocks, column_blocks) : dim3(column_blocks, row_blocks);
-        t2_prefill_i8_kernel<kCols, Epilogue, true><<<grid, C::kThreads, 0, stream>>>(
-            static_cast<const std::uint8_t*>(w.qdata), static_cast<const __half*>(w.scales), x.codes,
-            x.scales, columns, x.tokens, rows_fast, epilogue,
-            static_cast<const std::uint8_t*>(w.qhigh));
-        CUDA_CHECK(cudaGetLastError());
-        return;
-    }
     using C                    = T2PrefillI8;
     const std::int32_t columns = tile_columns(x.tokens);
     const bool rows_fast       = tile_rows_fast(w.n, columns);
@@ -345,14 +385,13 @@ void tile_gemm(const T2A8Activations& x, const Weight& w, Epilogue epilogue, cud
 
 template <class Epilogue>
 void project(const T2A8Activations& x, const Weight& w, Epilogue epilogue, cudaStream_t stream) {
-    if ((w.qtype == QType::PTQ1_G128_FP16) != x.ptq1_tile ||
-        w.k != x.input_rows || !t2_a8_supported(w, x.tokens)) {
+    if (w.k != x.input_rows || !t2_a8_supported(w, x.tokens)) {
         throw std::invalid_argument("t2 a8: unsupported profile");
     }
-    if (!x.ptq1_tile && route(x.tokens) == Route::SmallT) {
+    if (route(x.tokens) == Route::SmallT) {
         return small_route<Epilogue>(x, {&w, epilogue}, nullptr, stream);
     }
-    if (x.ptq1_tile || prefill_tile()) {
+    if (prefill_tile()) {
         by_width(w.k, [&]<std::int32_t kCols>() { tile_gemm<kCols>(x, w, epilogue, stream); });
         return;
     }
@@ -365,7 +404,7 @@ template <class Epilogue>
 void run(const Tensor& x, const Weight& w, Epilogue epilogue, WorkspaceArena& workspace,
          cudaStream_t stream) {
     auto scope = workspace.scope();
-    project(t2_a8_quantize(x, workspace, stream, w.qtype == QType::PTQ1_G128_FP16), w, epilogue, stream);
+    project(t2_a8_quantize(x, workspace, stream), w, epilogue, stream);
 }
 
 void require_plane(const Tensor& plane, std::int32_t tokens, const char* label) {
@@ -414,25 +453,46 @@ bool t2_a8_shape_supported(std::int32_t output_rows, std::int32_t input_rows) {
            (input_rows == 5120 || input_rows == 6144 || input_rows == 17408);
 }
 
-bool t2_a8_supported(const Weight& w, std::int32_t tokens) {
-    const bool ptq1 = w.qtype == QType::PTQ1_G128_FP16;
-    const bool admitted = ptq1 ? w.group == 128 && w.group_size == 128 &&
-                                     w.scale_dtype == DType::FP16 &&
-                                     tokens >= kPtq1TileMinTokens &&
-                                     w.qhigh != nullptr && w.high_plane_bytes != 0
-                              : w.qtype == QType::T2_G128_FP16 && route(tokens) != Route::None;
-    return admitted && w.layout == QuantLayout::RowSplit && w.qdata != nullptr &&
-           w.scales != nullptr && w.padded_shape[1] == w.k &&
-           (ptq1 ? ptq1_a8_shape_supported(w.n, w.k) : t2_a8_shape_supported(w.n, w.k));
+bool t2_a8_small_shape_supported(std::int32_t output_rows, std::int32_t input_rows) {
+    return output_rows > 0 && output_rows % kT2A8SmallRows == 0 && input_rows > 0 &&
+           input_rows % kT2A8SmallK == 0;
 }
 
-std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tokens, bool ptq1_tile) {
-    if (ptq1_tile) {
-        if (max_tokens < kPtq1TileMinTokens) { return 0; }
-        WorkspaceLayoutBuilder layout;
-        (void)t2_a8_layout_activations(layout, input_rows, max_tokens, true);
-        return layout.peak_bytes(1);
+bool t2_a8_supported(const Weight& w, std::int32_t tokens) {
+    if (w.qtype != QType::T2_G128_FP16 || w.layout != QuantLayout::RowSplit || w.qdata == nullptr ||
+        w.scales == nullptr) {
+        return false;
     }
+    switch (route(tokens)) {
+    case Route::SmallT:
+        return t2_a8_shape_supported(w.n, w.k) || t2_a8_small_shape_supported(w.n, w.k);
+    case Route::Prefill:
+        return t2_a8_shape_supported(w.n, w.k);
+    case Route::None:
+        break;
+    }
+    return false;
+}
+
+namespace {
+
+// The planes of every width up to max_tokens that the small-T kernel takes (the default band and
+// what a device profile routes to it).
+std::size_t small_activation_bytes(std::int32_t input_rows, std::int32_t max_tokens) {
+    const auto round    = [](std::size_t value) { return (value + 255) / 256 * 256; };
+    std::int32_t widest = 0;
+    for (std::int32_t tokens = 1; tokens <= std::min(max_tokens, kT2I8MaxColumns); ++tokens) {
+        if (route(tokens) == Route::SmallT) { widest = tokens; }
+    }
+    if (widest == 0) { return 0; }
+    return round(static_cast<std::size_t>(widest) * static_cast<std::size_t>(input_rows)) +
+           round(static_cast<std::size_t>(kT2I8MaxColumns) *
+                 static_cast<std::size_t>(input_rows / a8::kGroup) * sizeof(__half));
+}
+
+} // namespace
+
+std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tokens) {
     const auto round  = [](std::size_t value) { return (value + 255) / 256 * 256; };
     std::size_t bytes = 0;
     if (max_tokens >= t2_a8_min_tokens() && prefill_tile()) {
@@ -482,21 +542,19 @@ std::size_t t2_a8_activation_bytes(std::int32_t input_rows, std::int32_t max_tok
 }
 
 std::size_t t2_a8_workspace_bytes(std::int32_t output_rows, std::int32_t input_rows,
-                                  LinearPolicy policy, std::int32_t max_tokens, bool ptq1_tile) {
-    if (!t2_a8_admits(policy) || !(ptq1_tile ? ptq1_a8_shape_supported(output_rows, input_rows)
-                                           : t2_a8_shape_supported(output_rows, input_rows))) { return 0; }
-    return t2_a8_activation_bytes(input_rows, max_tokens, ptq1_tile);
+                                  LinearPolicy policy, std::int32_t max_tokens) {
+    if (!t2_a8_admits(policy)) { return 0; }
+    if (t2_a8_shape_supported(output_rows, input_rows)) {
+        return t2_a8_activation_bytes(input_rows, max_tokens);
+    }
+    if (t2_a8_small_shape_supported(output_rows, input_rows)) {
+        return small_activation_bytes(input_rows, max_tokens);
+    }
+    return 0;
 }
 
 bool t2_a8_layout_activations(WorkspaceLayoutBuilder& layout, std::int32_t input_rows,
-                              std::int32_t tokens, bool ptq1_tile) {
-    if (ptq1_tile) {
-        if (tokens < kPtq1TileMinTokens) { return false; }
-        const auto columns = static_cast<std::size_t>(tile_columns(tokens));
-        (void)layout.alloc_bytes(columns * input_rows);
-        (void)layout.alloc_bytes(columns * (input_rows / T2PrefillI8::kGroupK) * sizeof(__half));
-        return true;
-    }
+                              std::int32_t tokens) {
     const Route taken = route(tokens);
     if (taken == Route::None) { return false; }
     const bool tile          = taken == Route::Prefill && prefill_tile();
@@ -512,17 +570,19 @@ bool t2_a8_layout_activations(WorkspaceLayoutBuilder& layout, std::int32_t input
     return true;
 }
 
-T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaStream_t stream, bool ptq1_tile) {
+T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaStream_t stream) {
     const std::int32_t input_rows = x.ne[0];
     const std::int32_t tokens     = x.ne[1];
+    const bool registered         = t2_a8_shape_supported(T2PrefillI8::kRows, input_rows);
+    const bool small = route(tokens) == Route::SmallT &&
+                       (registered || t2_a8_small_shape_supported(kT2A8SmallRows, input_rows));
     if (x.dtype != DType::BF16 || x.data == nullptr || !x.is_contiguous() || x.ne[2] != 1 ||
-        x.ne[3] != 1 || (ptq1_tile ? tokens < kPtq1TileMinTokens
-                                                : route(tokens) == Route::None) ||
-        !(ptq1_tile ? ptq1_a8_shape_supported(T2PrefillI8Ptq1::kRows, input_rows)
-                    : t2_a8_shape_supported(T2PrefillI8::kRows, input_rows))) {
-        throw std::invalid_argument("t2 a8: x must be a contiguous BF16 [K, T] of a registered K");
+        x.ne[3] != 1 || route(tokens) == Route::None || !(registered || small)) {
+        throw std::invalid_argument(
+            "t2 a8: x must be a contiguous BF16 [K, T] of a registered K, or of a whole number of "
+            "512-k slabs inside the small-T band");
     }
-    if (!ptq1_tile && route(tokens) == Route::SmallT) {
+    if (route(tokens) == Route::SmallT) {
         const DeviceSpan codes  = workspace.alloc_bytes(static_cast<std::size_t>(tokens) *
                                                         static_cast<std::size_t>(input_rows));
         const DeviceSpan scales = workspace.alloc_bytes(
@@ -538,9 +598,9 @@ T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaS
             reinterpret_cast<const __nv_bfloat16*>(x.data), input_rows, tokens, code_data,
             scale_data);
         CUDA_CHECK(cudaGetLastError());
-        return {code_data, scale_data, tokens, input_rows, ptq1_tile};
+        return {code_data, scale_data, tokens, input_rows};
     }
-    if (ptq1_tile || prefill_tile()) {
+    if (prefill_tile()) {
         using C                    = T2PrefillI8;
         const std::int32_t columns = tile_columns(tokens);
         const std::size_t count    = static_cast<std::size_t>(columns);
@@ -556,7 +616,7 @@ T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaS
                     scale_data);
             CUDA_CHECK(cudaGetLastError());
         });
-        return {code_data, scale_data, tokens, input_rows, ptq1_tile};
+        return {code_data, scale_data, tokens, input_rows};
     }
     const std::size_t columns = static_cast<std::size_t>(a8::padded_tokens(tokens));
     const DeviceSpan codes  = workspace.alloc_bytes(columns * static_cast<std::size_t>(input_rows));
@@ -567,7 +627,7 @@ T2A8Activations t2_a8_quantize(const Tensor& x, WorkspaceArena& workspace, cudaS
     dispatch(input_rows, tokens, [&]<std::int32_t kCols, int NT>() {
         quantize<kCols, NT>(x, tokens, code_data, scale_data, stream);
     });
-    return {code_data, scale_data, tokens, input_rows, ptq1_tile};
+    return {code_data, scale_data, tokens, input_rows};
 }
 
 void t2_a8_project_split(const T2A8Activations& x, const Weight& w, Tensor& first,
@@ -581,7 +641,7 @@ void t2_a8_project_split_pair(const T2A8Activations& x, const T2A8Split& a, cons
                               cudaStream_t stream) {
     const SplitStoreEpilogue first  = split_epilogue(x, a);
     const SplitStoreEpilogue second = split_epilogue(x, b);
-    if (x.ptq1_tile || route(x.tokens) != Route::SmallT) {
+    if (route(x.tokens) != Route::SmallT) {
         project(x, a.weight, first, stream);
         project(x, b.weight, second, stream);
         return;
@@ -597,8 +657,49 @@ void t2_a8_project_split_pair(const T2A8Activations& x, const T2A8Split& a, cons
 
 void t2_a8_linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& workspace,
                   cudaStream_t stream) {
+    if (out.dtype == DType::FP32) {
+        run(x, w, StoreFp32Epilogue{static_cast<float*>(out.data), w.n}, workspace, stream);
+        return;
+    }
     run(x, w, a8::StoreEpilogue{reinterpret_cast<__nv_bfloat16*>(out.data), w.n, 0}, workspace,
         stream);
+}
+
+void t2_a8_project_rows(const T2A8Activations& x, const Weight& w, Tensor& out,
+                        std::int32_t row_offset, cudaStream_t stream) {
+    require_plane(out, x.tokens, "destination");
+    if (row_offset < 0 || row_offset + w.n > out.ne[0]) {
+        throw std::invalid_argument("t2 a8: rows exceed their destination");
+    }
+    project(x, w,
+            a8::StoreEpilogue{reinterpret_cast<__nv_bfloat16*>(out.data), out.ne[0], row_offset},
+            stream);
+}
+
+void t2_a8_linear_pair(const Tensor& x, const Weight& gate, const Weight& up, Tensor& gate_out,
+                       Tensor& up_out, WorkspaceArena& workspace, cudaStream_t stream) {
+    const std::int32_t tokens = x.ne[1];
+    for (const Tensor* plane : {&gate_out, &up_out}) {
+        if (plane->dtype != DType::FP32 || plane->data == nullptr || plane->ne[0] != gate.n ||
+            plane->ne[1] != tokens || plane->ne[2] != 1 || plane->ne[3] != 1) {
+            throw std::invalid_argument("t2 a8 pair: outputs must be FP32 [rows, T] planes");
+        }
+    }
+    if (gate.n != up.n || gate.k != up.k || !t2_a8_supported(gate, tokens) ||
+        !t2_a8_supported(up, tokens)) {
+        throw std::invalid_argument("t2 a8 pair: unsupported profile");
+    }
+    auto scope                = workspace.scope();
+    const T2A8Activations act = t2_a8_quantize(x, workspace, stream);
+    const StoreFp32Epilogue gate_store{static_cast<float*>(gate_out.data), gate.n};
+    const StoreFp32Epilogue up_store{static_cast<float*>(up_out.data), up.n};
+    if (route(tokens) == Route::SmallT) {
+        const SmallParent<StoreFp32Epilogue> other{&up, up_store};
+        small_route<StoreFp32Epilogue>(act, {&gate, gate_store}, &other, stream);
+        return;
+    }
+    project(act, gate, gate_store, stream);
+    project(act, up, up_store, stream);
 }
 
 void t2_a8_linear_add(const Tensor& x, const Weight& w, Tensor& residual, WorkspaceArena& workspace,

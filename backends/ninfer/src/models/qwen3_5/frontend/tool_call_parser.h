@@ -49,8 +49,6 @@ struct ToolCallOutputContract {
         std::string name;
         std::vector<Parameter> parameters;
         bool unambiguous = true;
-        // Declared `strict: true`: its arguments are generated under its parameters' JSON Schema
-        // (schema_json) rather than as free text.
         bool strict = false;
         std::string schema_json;
         std::size_t declaration_index = 0;
@@ -90,9 +88,6 @@ private:
     std::uint32_t fence_len_ = 0;    // the open fence's opening run length
     std::uint32_t ticks_     = 0;    // backticks of the current paragraph's finished lines
 };
-[[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
-select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& declarations,
-                          const ToolChoice& choice);
 
 struct ParsedToolCallOutput {
     bool is_tool_call_response = false;
@@ -118,6 +113,11 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
 [[nodiscard]] std::string structured_tool_call_format(const ToolCallOutputContract& contract);
 
 [[nodiscard]] bool has_strict_tools(const ToolCallOutputContract& contract) noexcept;
+
+// A strict tool's parameters' JSON Schema, normalized, under which its arguments are generated. A
+// schema strict arguments cannot honor (unsupported, not an object, or uniqueItems, which only the
+// final-response path enforces) throws std::invalid_argument.
+[[nodiscard]] std::string strict_tool_parameters_schema(const ToolCallOutputContract::Tool& tool);
 
 // For a response without a structured final format: free text in which every tool call follows
 // the envelope above, starting inside the forced call when the prompt opened one. An XGrammar

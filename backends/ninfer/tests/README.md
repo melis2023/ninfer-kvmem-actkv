@@ -1,10 +1,5 @@
 # Tests
 
-The local `ninfer_nvfp4_routing_*` checks cover default W4A8 admission at the MTP
-projection shape and family isolation under four scoped overrides. Each override
-runs in a separate process. `ninfer_nvfp4_mode_binding` additionally checks native
-snapshot isolation for explicit W4A16/W4A8 modes, and skips without a model fixture.
-
 The retained tests protect current `.ninfer`, numerical operator, model, runtime-transaction,
 benchmark-report, and external protocol behavior. Repository verification principles are defined in
 [`../AGENTS.md`](../AGENTS.md); Op contract and CUDA implementation guidance is in
@@ -19,6 +14,9 @@ benchmark-report, and external protocol behavior. Repository verification princi
 - `reference/` — bounded checkpoint range fetch, exact subset bytes and hash manifests;
 - `models/qwen3_5/` — config/binding, frontend, state/context stores, workspace, MTP alignment and
   opt-in real Engine integration;
+- `models/dspine/` — the DSpine drafter and its lane runtime over a converted drafter of random
+  weights, against an FP64 evaluation of the drafter (needs NumPy, safetensors and PyTorch, else
+  skipped);
 - `ops/` — semantic Op qualification with independent mathematical or state-transition oracles;
   Linear and fused Linear suites are separated by their supported weight/activation paths;
 - root C++ tests — core storage, runtime admission/resource policy, public API, serving protocols,
@@ -27,12 +25,6 @@ benchmark-report, and external protocol behavior. Repository verification princi
   consumer.
 
 Tests are grouped by observable risk, not by mirroring every source file or class.
-The standalone `ninfer_memory_frontend --tool-output-only` checks explicit basic tool publication,
-default auto parsing without a grammar, default none text-only publication, none with JSON,
-continuation/truncation and unconstrained quoted-marker handling.
-`ninfer_tool_constraints_test` covers grammar selection, strict codecs, non-strict normalization
-and protocol translation. `ninfer_tool_call_parser_test` retains the supported free-generation
-decoder checks used by `tool_constraints:"auto"` when no explicit constraint requires the grammar.
 `CMakeLists.txt` includes explicit registrations from `cmake/`, `artifact/`, `models/qwen3_5/`
 and `ops/`. Registration helpers live in `cmake/NinferTests.cmake`; included manifests keep
 executables and CTest working directories under `build/tests/`.
@@ -113,6 +105,13 @@ Invoke it unqualified so `PATH` resolves it:
 compute-sanitizer --tool initcheck --error-exitcode 9 \
   build/tests/ninfer_tests ninfer_softmax_attention_test
 ```
+
+A build with `-DNINFER_CUDA_LINEINFO=ON` gives each report the source file and line; a default build
+names the kernel and the SASS offset only.
+
+A wait that the sanitizer stretches past 120 s ends the test with the device stall message; set
+`NINFER_DEVICE_STALL_SECONDS=0` ([Device stall watch](../docs/cli.md#device-stall-watch)) for long
+runs.
 
 **Use the compute-sanitizer of the toolkit that built the binary.** With several toolkits installed,
 an older copy (2024.1.0, from CUDA 12.4) was seen to print its banner and `ERROR SUMMARY: 0 errors`,
@@ -204,6 +203,35 @@ NINFER_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
   ctest --test-dir build -R ninfer_qwen3_5_score_real_test --output-on-failure
 ```
 
+The loop adapter test (`docs/looped-qwen.md`) takes a dense base and the overlay. It checks greedy
+tokens byte for byte: CUDA Graphs against eager execution (plain, MTP, DFlash2 where the artifact
+carries a drafter), also for four requests admitted together, pipeline stages cut at
+layers 24 and 40 against one device, one pass with the adapter against the base model, and with
+two or more `NINFER_TEST_DEVICE_IDS` tensor parallelism with graphs against eager execution; every
+row continues a prompt from the context cache:
+
+```bash
+NINFER_TEST_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer \
+NINFER_TEST_LOOP_ADAPTER=$PWD/out/looped-qwen3.8-27b-adapter.ninfer NINFER_TEST_DEVICE_IDS=0,1 \
+  ctest --test-dir build -R ninfer_qwen3_5_loop_real_test --output-on-failure
+```
+
+`ninfer_deepseek_v41_loop_real_test` takes a DeepSeek-V4.1 artifact and a loop adapter overlay
+([Looped DeepSeek-V4.1](../docs/looped-qwen.md#looped-deepseek-v41)), the experts from the
+artifact's files (`NINFER_DEEPSEEK_EXPERTS=host` pins them). It compares tokens and logits exactly:
+one pass and, with `NINFER_DEEPSEEK_LOOP_ZERO` (an overlay with zero entry gates and up matrices),
+two and three passes against the base model; CUDA Graphs against eager execution; a restored
+snapshot, a verification's rows and the exact prefill tail against the runs they stand for; LoopCD
+off against the adapter without it; and through the Engine a prompt with thinking off, alone and
+after a LoopCD state in the context cache:
+
+```bash
+NINFER_DEEPSEEK_ARTIFACT=$PWD/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-ninfer-v3.ninfer \
+NINFER_DEEPSEEK_ENGRAM_TABLE=$PWD/models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer \
+NINFER_DEEPSEEK_LOOP_ADAPTER=$PWD/models/Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3.ninfer \
+  ctest --test-dir build -R ninfer_deepseek_v41_loop_real_test --output-on-failure
+```
+
 Run the 35B-A3B MoE route independently:
 
 ```bash
@@ -213,7 +241,17 @@ NINFER_TEST_ARTIFACT=$PWD/out/qwen3_6_35b_a3b.ninfer \
 
 Qwen3.8-Flash-Next runs end to end from a converted GSQ-RCO release. The generate test answers
 fact prompts and a 4,463-token needle, decodes three sequences as one batch and from a restored
-snapshot, and, where decode replays CUDA graphs, checks every token against eager decode.
+snapshot, and, where decode replays CUDA graphs, checks every token against eager decode;
+sequences that take single steps in turn, which moves the graphs they share at every step, must
+decode exactly as each did alone. With the MTP block it also decodes by speculative rounds, one
+sequence and two at once, the two also with each row verifying its own number of drafts (none to
+all), as the Engine packs a batch, and in turn, rounds alternating between them; after plain
+steps of two sequences at once, which advance the MTP block without drafts, the rounds' drafts
+must survive at least half as often as after a prompt. With host or disk experts on one device, a
+prompt span that keeps the state at a cut inside it (as the Engine passes a shared prefix) must
+give the logits of two calls split there bit for bit, plain, with MTP and with DFlash2, a state
+equal byte for byte to the snapshot between the calls, and continue from that state and from its
+image as the two calls did.
 `NINFER_QWEN4_EXP_EXPERTS` picks `device`, `host` or `disk`, `NINFER_QWEN4_EXP_DEVICES` the pipeline
 devices, and `NINFER_QWEN4_EXP_EXPERT_CACHE_MIB` the device expert cache of host or disk experts
 (a 24 GB card's on a larger one); a model stored without its n-gram table takes the table artifact
@@ -243,8 +281,45 @@ NINFER_FLASH_NEXT_DEVICES=0,1 \
 ```
 
 `NINFER_FLASH_NEXT_CACHE_ONLY=1` runs the image spill/restore/isolation regression alone.
+`NINFER_FLASH_NEXT_MEDIA_ONLY=1` runs the media prompt cache regression alone (needs an artifact
+with Vision): a follow-up turn resumes past its image without encoding it again, a new image is
+encoded alone after the reused prefix, a changed image is not reused, a restarted Engine restores
+the media prefix from disk and continues as the live one did, and media requests draft with MTP;
+`NINFER_FLASH_NEXT_EXPERTS=host|disk` places the experts. On two 24 GB GPUs the Vision tower does
+not fit beside every expert at the test's options; place the experts on the host there.
+`NINFER_FLASH_NEXT_SHARED_ONLY=1` runs the shared-prefix regression alone (the full run runs it
+last but one): a second conversation with the first one's 1,100-token system message resumes from
+the state kept at its end and decodes as on a fresh Engine, and with host or disk experts on one
+device (`NINFER_FLASH_NEXT_EXPERTS`, `NINFER_FLASH_NEXT_DEVICES=0`) the first prompt's step passes
+the system message's end instead of ending there, its question being wider than a narrow chunk;
+with host experts the second conversation's short question, on a fresh Engine, is a step of its
+own.
+`NINFER_FLASH_NEXT_TENSOR_PARALLEL_ONLY=1` runs the tensor-parallel regression alone (the full
+run ends with it when `NINFER_FLASH_NEXT_DEVICES` lists two or more devices): a 1,100-token prompt
+of three chunks prefills with `--tensor-parallel` over those devices and decodes 8 tokens, whose
+first is that of the same devices as pipeline stages wherever theirs leads by more than 0.1. Native
+experts refuse tensor parallelism; the test then reports the refusal.
+`NINFER_FLASH_NEXT_CONFIDENCE_ONLY=1` runs the draft-confidence checks alone, one request at a time
+on GPU 0 with host experts; `NINFER_FLASH_NEXT_CONFIDENCE_BATCHED=1` adds three concurrent requests
+whose rows verify at their own widths (with logprobs, at the round's width), with host experts when
+`NINFER_FLASH_NEXT_DEVICES` names one device and resident on two. Each request is reported as SAME
+or DIFF against plain batched decoding: with host experts a verification of more than eight columns
+in all runs the general expert products, whose rounding differs from the decode products, so a near
+tie may resolve otherwise. Three `--adaptive-mtp` requests at once must draft and finish. On one
+device it then runs eight requests at once on the automatic expert cache, host experts drafting as
+the Engine chooses and disk experts without drafts (as it chooses for them) and with three a round,
+and requires the device memory taken after startup (`AUTO_CACHE ... grown_after_startup_mib`) to
+stay within the 384 MiB the cache leaves free.
 `NINFER_FLASH_NEXT_SAMPLING_ONLY=1` repeats the seeded K=1 request over three sequence slots,
 with and without CUDA graphs, and reports the first differing token's top-logprob records.
+`NINFER_FLASH_NEXT_LOOP_ADAPTER=PATH` runs every mode with a loop adapter overlay
+([Looped Qwen3.8-Flash-Next](../docs/looped-qwen.md#looped-qwen38-flash-next));
+`NINFER_FLASH_NEXT_LOOP_PASSES` and `NINFER_FLASH_NEXT_LOOP_CD_OMEGA` set its passes and LoopCD
+weight. `NINFER_FLASH_NEXT_LOOP_ONLY=1` runs the loop checks alone, comparing tokens and log
+probabilities exactly: one pass against the base model, CUDA Graphs against eager execution, and
+three passes with LoopCD 0.15 against 0, where a prompt with thinking off is unchanged (alone, beside
+a prompt with thinking on in one batch, and after that prompt in the context cache, which it does
+not resume from) and a prompt with thinking on changes.
 On Linux, `ninfer_qwen4_exp_peer_copy_order_test` repeats that workload while delaying alternate
 copies of the first prompt chunk's MTP embeddings from GPU 0 to GPU 1. It checks that the next
 chunk cannot overwrite the source before the peer copy consumes it. The delay fixture assumes
@@ -283,13 +358,80 @@ requests decoded as one batch and a JSON grammar's mask all reach the records, t
 array, string or integer root constrain the answer from its first token, and that a request
 without them gathers none. `NINFER_LOGPROBS_ARTIFACT` names the artifact, and the test is skipped
 without it; `NINFER_LOGPROBS_NGRAM_TABLE` names a Qwen3.8-Flash-Next table artifact,
-`NINFER_LOGPROBS_SPECULATIVE=mtp` or `dflash2` verifies the tokens in speculative rounds, and
+`NINFER_LOGPROBS_SPECULATIVE=mtp`, `dflash2` or `dspine` verifies the tokens in speculative rounds
+(`NINFER_LOGPROBS_DRAFT_MODEL` names the DSpine drafter), and
 `NINFER_LOGPROBS_CONTEXT_CACHE=hybrid` admits every request through the hybrid prefix cache.
 `NINFER_LOGPROBS_DEVICES=0,1` selects a two-GPU layer pipeline:
 
 ```bash
 NINFER_LOGPROBS_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer NINFER_LOGPROBS_SPECULATIVE=dflash2 \
   ctest --test-dir build -R ninfer_engine_logprobs_real_test --output-on-failure
+```
+
+`ninfer_engine_stop_string_real_test` checks, for any model family, that a stop string changes no
+token of the turn it ends, that the next turn resumes from the state where the stop string's match
+began, and that this state is the one a turn limited to the reply's tokens before the match leaves
+(without drafts the next turn's tokens are equal). The stop string is a piece of the reply that
+begins at a space after a word where the reply has one, so the next prompt tokenizes the visible
+text before it as the turn did. The test measures how far the next prompt repeats the turn's tokens:
+where a template renders the reply anew (Flint and Gemma 4 with thinking off), no state of the
+reply continues it and the test only reports the reuse. `NINFER_STOP_ARTIFACT` names
+the artifact, and the test is skipped without it; `NINFER_STOP_NGRAM_TABLE` names a table artifact
+(`off` runs the model without its table, as `--no-ngram-table`),
+`NINFER_STOP_SPECULATIVE=mtp`, `dflash`, `dflash2`, `dspark`, `dspine` or `lookup` decodes the
+reply in speculative rounds (`NINFER_STOP_DRAFTS` tokens; `NINFER_STOP_DRAFT_MODEL` names the
+DSpine drafter), `NINFER_STOP_EXPERTS=host` or `disk` places the
+routed experts, `NINFER_STOP_CONTEXT_CACHE=hybrid` selects the hybrid prefix cache,
+`NINFER_STOP_KV=int8` an int8 KV cache, `NINFER_STOP_DEVICES=0,1` the devices (pipeline stages, or
+tensor parallelism with `NINFER_STOP_TENSOR_PARALLEL=1`),
+`NINFER_STOP_THINKING=1` leaves thinking as the template has it and `on` turns it on, `NINFER_STOP_CONTINUE=1` continues
+the stopped reply as the final assistant message in place of a new user turn,
+`NINFER_STOP_PROMPT` replaces the first user message, `NINFER_STOP_TOKENS` sets the turn's output
+limit (240), `NINFER_STOP_REASONING=1` puts the reply's reasoning in the next request's history,
+`NINFER_STOP_RAW=1` sends the next request as raw tokens (the prompt's, the reply's before the match
+and a few new ones, which repeats the reply under any template) and
+`NINFER_STOP_BYTES` sets the stop string's length (14 bytes; 48 spans several rounds of drafts):
+
+```bash
+NINFER_STOP_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer NINFER_STOP_CONTEXT_CACHE=hybrid \
+  NINFER_STOP_SPECULATIVE=mtp ctest --test-dir build -R ninfer_engine_stop_string_real_test \
+  --output-on-failure
+```
+
+`ninfer_engine_departure_real_test` checks, for the families with an Engine core of their own, a
+conversation whose requests each change it before their last message: the second request departs
+from the first inside an earlier message and keeps the state before that departure, and the third,
+which departs from the second after it and too far back for a rewind, resumes at that state rather
+than at the system prompt. `NINFER_DEPARTURE_ARTIFACT` names the artifact, and the test is skipped
+without it; `NINFER_DEPARTURE_NGRAM_TABLE` names a table artifact (`off` runs the model without its
+table) and `NINFER_DEPARTURE_EXPERTS=host` or `disk` places the routed experts:
+
+```bash
+NINFER_DEPARTURE_ARTIFACT=$PWD/out/inkling2.ninfer NINFER_DEPARTURE_EXPERTS=host \
+  ctest --test-dir build -R ninfer_engine_departure_real_test --output-on-failure
+```
+
+`ninfer_engine_bad_words_real_test` checks vLLM's `bad_words` on a real model of any family: of two
+equal greedy replies, the second (which resumes the prompt from the same cached state as the next
+request) is asked again with a string of it banned; the banned reply agrees with it up to the token
+that holds the string's first byte, draws another token there and never holds the string; a fresh
+request whose prompt carries the banned reply's tokens through the redrawn one continues as the
+banned reply did (the test prints the agreeing tokens, with no criterion: prefill and decode round
+differently); sampled replies and a reply asked to copy prompt markup never hold a chat bot's 43 tag
+openers (the test prints what the model writes instead), nor do `NINFER_BAD_WORDS_CONCURRENCY` (8)
+sampled copying replies at once. It prints both replies' times, and decode tok/s with and without
+the openers at one request and at `NINFER_BAD_WORDS_CONCURRENCY` requests, interleaved, with no
+criterion. `NINFER_BAD_WORDS_ARTIFACT` names the artifact, and the test is skipped without it;
+`NINFER_BAD_WORDS_SPECULATIVE` (with `NINFER_BAD_WORDS_DRAFTS`, 2), `NINFER_BAD_WORDS_DRAFT_MODEL`,
+`NINFER_BAD_WORDS_NGRAM_TABLE`, `NINFER_BAD_WORDS_EXPERTS`, `NINFER_BAD_WORDS_DEVICES` and
+`NINFER_BAD_WORDS_THINKING=on` work as the stop-string test's variables do
+(`NINFER_BAD_WORDS_NGRAM_TABLE=off` included), `NINFER_BAD_WORDS_KV=int8` or `rk8v4` selects the KV
+format and `NINFER_BAD_WORDS_TOKENS` each reply's limit (256):
+
+```bash
+NINFER_BAD_WORDS_ARTIFACT=$PWD/out/gemma4_26b.ninfer NINFER_BAD_WORDS_SPECULATIVE=mtp \
+  NINFER_BAD_WORDS_KV=rk8v4 ctest --test-dir build -R ninfer_engine_bad_words_real_test \
+  --output-on-failure
 ```
 
 Without `NINFER_TEST_ARTIFACT`, CTest marks these real Engine tests as skipped. Run GPU integration
@@ -420,155 +562,6 @@ boundary preservation. `--concurrency 8 --draft-tokens 15 --modes dflash2` exerc
 the largest draft and batch dimensions. A separate DFlash-capable artifact can use `--modes dflash`.
 The server is terminated on success or failure. An occupied test port causes the test to stop.
 
-
-The old/new Qwen3.8 binding matrix uses `out/qwen3_8_27b_old.ninfer` and
-`out/qwen3_8_27b_nvfp4_old.ninfer` for the legacy inventories, and the canonical filenames above
-for the companion artifacts. The legacy paths may be overridden with
-`NINFER_QWEN3_8_27B_OLD_WEIGHTS` and `NINFER_QWEN3_8_27B_NVFP4_OLD_WEIGHTS`.
-
-## KVMem canonical-input fallback
-
-`ninfer_p4_history` accepts the `input-fallback` mode with the usual artifact,
-KV format, execution mode, output file and MTP width arguments:
-
-```powershell
-./build/tests/ninfer_p4_history.exe C:/models/model.ninfer rk8v4 graph C:/work/fallback.tokens 4 input-fallback
-```
-
-The fixture exceeds the physical window, crosses a controlled thinking-close
-boundary, then discards generated answers and appends synthetic tool records.
-It checks input-prefix reuse on successive turns, repeated input and cancellation
-recovery, with exact native transfers and bounded Host/device occupancy. Width 0
-checks ordinary generation; width 4 also enables ngram proposals.
-
-The generic history fixture also cancels during prefill and retries. Cancellation may retain an
-earlier complete LCP checkpoint: reuse must not exceed the completed input frontier, and the
-transfer verifier must confirm its prefix identity and native KV/GDN state. Zero reuse is not
-required. Mode `stochastic` uses temperature 0.7 and seed 42 for restored/recovered MTP sampling
-after physical KV compaction; it exercises logical sampling positions independently of cache slots.
-
-The old `input-fallback-disk-*` modes are retired: KVMem SSD records are
-process-local and are not imported after restart. These mode names now fail
-before model loading instead of asserting obsolete persistent-snapshot behavior.
-
-## KVMem process-local SSD lifecycle
-
-Build `ninfer_memory_disk`, then run the parent repository's two-process runner:
-
-```powershell
-python tests/ninfer_memory_disk.py --binary build/tests/ninfer_memory_disk.exe --model C:/models/model-mtp.ninfer --output-dir C:/work/ssd-lifecycle --drafts 4 --kv int8 --execution graph
-```
-
-Paths in this command are relative to the parent KVMem repository. The executable
-also accepts `artifact drafts kv-format cache-dir eager|graph [ngram-width] [fixed|adaptive]`
-for one process. The obsolete `cold`/`hit` CLI and duplicate `ninfer_memory_disk_final`
-target are removed. Each run sizes H from the artifact's native KV records, then
-requires live SSD reads and writes; an entirely RAM-resident run cannot pass.
-Native transfer verification checks KV/state bytes. The fixture checks cold start,
-same-process reuse, cancellation recovery, explicit clear, H/D limits, active
-resource release and spill-file cleanup. The runner starts two separate processes
-in the same directory: both must begin with zero imported history. Unrelated files
-must survive unchanged. Logs from both processes remain in the output directory.
-
-This is lifecycle coverage, not a model-answer-quality or performance benchmark.
-`ninfer_active_kv_ssd` retains the RAM/SSD token comparison; `ninfer_ssd_failure`
-and the common storage tests cover actual I/O failures. Persistent snapshot
-corruption and format-mismatch restart assertions no longer apply to KVMem.
-
-## KVMem NVFP4 integration
-
-The source accepts `nvfp4` with KVMem and fixed MTP1..4. On 2026-10-04 the focused
-codec, Attention, page payload, options and MTP graph-profile tests passed on the
-RTX 5050 Laptop. Sparse/reordered/cross-page cases passed for eager and graph.
-Bonsai ordinary, MTP1 eager and MTP4 CUDA Graph execution also passed at B128/R128,
-including Host restoration/reuse, 129-token reserve crossing, output limits 1..5
-and HTTP cancellation/recovery. MTP used the existing D3D12/WDDM build/runtime option,
-FP16 GDN and disabled ngram; the default CUDA budget rejected the Q8 MTP load.
-On the same date, RTX 5060 Ti / IQ3S completed 229 numerical, functional, quality
-and fault-injection cases: ordinary/MTP1..4 eager/Graph, retained sessions, C2/C4
-text, resident vision, cold snapshots and 8K/32K/64K/128K NVFP4 retrieval. Three
-independent B32768/R16384 MTP4 Graph service starts and long-input HTTP reuse,
-output limits and cancellation also passed under the default CUDA policy. Exact
-commands, failed attempts and test corrections are in the local integration
-[qualification report](../../../docs/nvfp4-kvmem-validation-20261004.md).
-This qualifies the tested source/build/model combination, not an existing package.
-Use an explicit text+MTP artifact and a free GPU selected by UUID. Functional
-tests can use either local card; performance comparisons use the RTX 5060 Ti.
-Keep ngram and lookup-ngram disabled for this qualification.
-
-`ninfer_attention_page_mass` also qualifies the NVFP4 page-feedback specialization
-against a dense FP64 oracle from public BF16 Q and independently decoded stored K.
-Its G16 scales vary across groups, heads and tokens, including zero, subnormals and
-the largest finite positive E4M3 scale. Cases cover 64 sampled rows, both 24/4 and
-8/2 query/KV head layouts, reordered pages, partial/hidden page tails, and a
-577-page single-query context. Pair decoding and shared scales retain FP32
-accumulation; numerical agreement is required, not bitwise agreement with the
-previous reduction order. The other eight KV formats remain in the same oracle.
-
-Build the affected targets with eight jobs. The existing
-`ninfer_p1_options`, serve-options and Windows launcher tests cover NVFP4
-ordinary/MTP1..4, 1..4 text lanes, resident vision, cold snapshots and rejected
-combinations. `ninfer_p1_payload` adds an independent four-layer Main/MTP byte
-layout in both device plane orders; `ninfer_p1_sparse nvfp4` checks fragmented,
-reordered compact mappings against FP64 attention over independently decoded
-stored codes/scales, including widths 1..5, 13, 53 and 63..65 in eager/graph execution.
-NVFP4 future unwritten K/V scales contain NaNs, so the 90 cases also check that
-masked tile tails cannot contaminate valid outputs.
-The 8K quality fixture checks same-seed token equality separately for cold
-prefill and cached short-suffix execution, then changes the seed on the cached
-route. Cold-versus-cached equality is reported, not required: IQ3S INT8 MTP4
-produces two different but individually repeatable sampled outputs. Native
-payload/state transfers and greedy access-code recovery remain exact checks;
-numerical route changes do not promise identical stochastic token choices.
-`ninfer_kvmem_nvfp4_tests` bundles the native append, Attention, MTP graph-profile
-and serve-options tests for focused runs. Pass each program name to this executable;
-the codec and Attention programs accept `--nvfp4-only`.
-
-Real-model fixture commands below show parameter syntax; the report records
-the executed paths, commands and outcomes:
-
-```powershell
-# Repeat fixed drafts 0..4 and both execution modes; the last argument keeps ngram off.
-./build/tests/ninfer_p4_history.exe C:/models/model-mtp.ninfer nvfp4 graph C:/work/history.tokens 4 input-fallback 0
-# Optional final "wddm" uses the existing NINFER_D3D12_RESIDENCY build capability.
-./build/tests/ninfer_p4_history.exe C:/models/model-mtp.ninfer nvfp4 eager C:/work/history.tokens 1 input-fallback 0 wddm
-./build/tests/ninfer_memory_sessions.exe C:/models/model-mtp.ninfer 4 nvfp4 eager
-# RAM admission boundary: artifact drafts KV execution concurrency (1 or 2).
-./build/tests/ninfer_memory_ram_budget.exe C:/models/model-mtp.ninfer 4 int8 graph 2
-./build/tests/ninfer_memory_concurrency.exe C:/models/model-mtp.ninfer 4 4 512 nvfp4 graph
-./build/tests/ninfer_memory_concurrency.exe C:/models/model-mtp.ninfer 4 2 52 nvfp4 eager
-# Eight mixed text/image requests: independent archives, colors, cancellation, reuse and image replacement.
-./build/tests/ninfer_memory_concurrency.exe C:/models/model-vision-mtp.ninfer 3 8 1024 int8 graph adaptive C:/work/red.png C:/work/blue.png cpu 1024
-./build/tests/ninfer_memory_disk.exe C:/models/model-mtp.ninfer 4 nvfp4 C:/work/nvfp4-disk graph 0 fixed
-# Requires an artifact with resident vision and the existing red/blue image fixtures.
-./build/tests/ninfer_memory_vision.exe C:/models/model-vision-mtp.ninfer 4 kvmem C:/work/red.png C:/work/blue.png nvfp4 graph
-```
-
-History covers repeated requests, edits, cancellation, endpoint/input-fallback
-rewinds and output truncation. Sessions scale their existing INT8 Host-pressure
-quota by native payload size; concurrency keeps an explicit actual MiB quota and
-uses a format-adjusted pressure threshold. For the IQ3S fixture, 96 MiB queues
-the INT8 requests, while NVFP4 needs 52 MiB to keep the same pressure: 96 MiB can
-admit two NVFP4 requests. Check native Main/MTP payload and GDN
-state equality with `verify_transfers`, committed mean-K/frontiers, no active page
-leaks and bounded Host usage. `ninfer_memory_ram_budget` sizes H from the artifact's
-native page reservation and exactly fills it with one or two active requests. It
-checks output limits around a 64-token page boundary, compares greedy output with
-the same execution under a roomy budget, verifies native transfers, and reuses the
-Engine after each batch to detect failures or leaked reservations. In particular,
-MTP must not allocate Host pages for speculative positions beyond the output limit.
-The same regression includes 129/257-token concurrent outputs and MTP prefill tails
-that require an extra worker step. Both must finish within the admitted service
-projection. `ninfer_prefill_service_work_test` independently enumerates prefill
-steps across chunk, reuse, capture, reserve and initial-proposal boundaries.
-The historical cold-snapshot qualification included
-cancellation, explicit clear, corruption/truncation and format-mismatch restart.
-Those persistence checks are superseded by the process-local SSD lifecycle above;
-the historical reports remain evidence for their original versions. Capacity was
-separately verified with IQ3S MTP4 at 32K/16K on the 5060 Ti; Bonsai without MTP
-was verified at 20K/10K on the 5050. Bonsai Q8 MTP under the default CUDA budget
-does not fit that 8GB card, so the low-memory WDDM passes are recorded separately.
-
 ## Container build cache
 
 Check the Dockerfile's incremental-build and configuration-invalidation behavior without compiling
@@ -606,6 +599,21 @@ ctest --test-dir build -R '^ninfer_(structured_output|unicode_scalar_output)_tes
 python3 tests/text/native_schema_oracle.py --emit-corpus corpus.jsonl --report oracle.json
 build/tests/ninfer_native_schema_probe < corpus.jsonl > native.jsonl
 python3 tests/text/native_schema_oracle.py --native-results native.jsonl --report comparison.json
+```
+
+`ninfer_bad_words_test` checks banned words (`bad_words`) on a synthetic vocabulary against a
+substring oracle: random token walks with and without drafts, words that overlap or hold one
+another, special tokens, the combination with a grammar, and the error when the bans leave no
+token. `ninfer_bad_words_tokenizer_test` checks the same bans over a release's vocabulary (Gemma
+4's, for one): it prints how the tokenizer splits a chat bot's tag openers and compares the whole
+mask with the oracle after texts that end in most of a word. `NINFER_BAD_WORDS_TOKENIZER` names a
+directory with the release's `tokenizer.json`, `tokenizer_config.json` and
+`generation_config.json`, and the test is skipped without it:
+
+```bash
+ctest --test-dir build -R '^ninfer_bad_words_test$' --output-on-failure
+NINFER_BAD_WORDS_TOKENIZER=$HOME/models/gemma-4-26b-a4b-it ctest --test-dir build \
+  -R ninfer_bad_words_tokenizer_test --output-on-failure
 ```
 
 These host tests establish supported grammar semantics. Actual tokenizer,
@@ -685,158 +693,3 @@ The physical selection disables device-profile calibration (`device_profile=off`
 correctness gate. It does not qualify device-profile performance. The runner must record distinct
 GPU UUIDs for CUDA devices 0 and 1. A `0,0` result does not qualify two physical GPUs. On `sm_75`,
 use the pinned groupwise Qwen3.6 artifact; NVFP4 expert banks are not supported.
-## KVMem K8V4 compact qualification
-
-K8V4 reuses native FP8 K / NVFP4 V CUDA kernels. The independent payload oracle
-checks three Main layers plus one MTP layer in both page orders, including the
-FP16 row K scale and raw E4M3 group V scales. Sparse Attention uses FP8-quantized
-rotated Q, represented K/V cast boundaries and inverse Hadamard; future K FP16
-and V E4M3 scales are poisoned with NaNs under causal/tile masks.
-
-The existing focused bundle supports `ninfer_kv_cache_append_test --k8v4-only`
-and `ninfer_softmax_attention_test --k8v4-only`; use `ninfer_p1_sparse k8v4` for
-fragmented/reordered pages, widths 1..5, 13, 53, 63..65 and eager/Graph masking.
-The options and Windows launcher checks cover ordinary/MTP1..4, lane budgets,
-vision/cold settings and rejected combinations for both NVFP4 and K8V4.
-
-The 2026-10-04 real IQ3S/5060 Ti qualification deliberately uses 26 processes:
-12 history, sessions, C4 normal/pressure, resident vision, five cold-disk runs
-(including an NVFP4 mismatch seed), two fallback cold runs, 8K/32K quality and
-one 32K/16K MTP4 Graph serving start. All ngram/lookup paths are disabled. Each
-process can issue several requests; foundational numerical cases are counted
-separately and no unrelated suite is repeated. Commands, scope and timings are
-in the [report](../../../docs/k8v4-kvmem-validation-20261004.md).
-
-
-## KVMem parameter-extension qualification
-
-The 2026-10-04 follow-up reused the existing fixtures with 12 configurations, three native
-diagnostic launches and 18 model launches total, retaining all four failed attempts.
-`ninfer_p4_history` accepts a final `adaptive` or
-`fast` argument in its existing feature slot. `ninfer_memory_concurrency` accepts optional
-`fast`; `ninfer_memory_vision` accepts `resident|cpu`, then optional `query-only|native-boundary`.
-The query slice checks replay, repeated reuse, multiple query images, cancellation and recovery;
-the boundary slice checks one native request whose first visual column starts at the unit boundary.
-The focused Attention bundle
-supports `--rk8v4-only`; `NINFER_PROMPT_FAST=1` qualifies its existing fast prompt route
-against the independent represented-input oracle. `--int8-prompt-only` covers both routes.
-
-The chat endpoint fixture honors model stop tokens and compares reuse with the actual
-generated prefix, allowing its bounded template closure. Forcing a visible assistant response
-past EOS into new role tokens does not create a reconstructible chat prefix. Other history
-checks retain their exact output-budget assertions. Details and supported bounds are in the
-parent [report](../../../docs/parameter-admission-validation-20261004.md).
-
-## KVMem adaptive-combination follow-up
-
-The focused follow-up uses ten model processes on IQ3S/RTX 5060 Ti, reusing
-existing numerical evidence. The final feature slot in `ninfer_p4_history` and
-`ninfer_memory_concurrency` accepts `adaptive-fast`; concurrency also accepts
-`adaptive`. The ngram fixture accepts a final `adaptive` after its MTP draft
-width. Vision accepts `adaptive` after `resident|cpu` and `query-only`;
-disk accepts it after `ngram-width short|long eager|graph`.
-Each fixture checks the adaptive observation and records its window histogram;
-existing reuse, isolation, exact ngram greedy comparisons, cancellation,
-resource retirement and transfer assertions remain active. Disk cold and hit
-are separate processes sharing one dedicated directory. Fast prefill remains
-INT8/RK8V4 text-only without cold disk. Ngram supports one text or INT8/NVFP4 resident/CPU Vision lane, max63;
-That follow-up qualified one resident/CPU image lane; cold snapshots require profile off.
-The new bounds and measured configurations are recorded in the parent
-[report](../../../docs/adaptive-combinations-validation-20261005.md).
-
-## KVMem images with ngram
-
-`ninfer_memory_vision` accepts `all|query-only|native-boundary`, then
-`fixed|adaptive`, then an optional ngram width. `copy-compare` runs only the
-cold/restored copy pair, including ngram-off or native controls. A nonzero width adds real image
-and text copy requests with positive wide-draft acceptance, exact cold/restored
-greedy and seeded-sampling comparisons, cancellation/recovery, output limits
-and edited-prefix rejection. Copy requests honor model stop tokens; the existing
-fixed-length color fixtures keep their original termination policy. Transfer
-verification logs must prove query replay, not merely a long input or an enabled
-flag. The parent [qualification report](../../../docs/vision-ngram-validation-20261005.md)
-records the initial two admitted configurations, the K8V4 observation and controls.
-The current [all-KV qualification](../../../docs/vision-ngram-all-kv-validation-20261006.md)
-records the subsequent admission of all five KV formats and concurrent checks.
-
-## KVMem image concurrency (2026-10-06)
-
-The Engine, serving CLI and Windows launcher now admit 1..8 text or resident/CPU
-image lanes. Ngram widths 1..15 also admit 1..8 lanes with MTP. Valid requested
-widths 16..63 automatically reduce to 15 at startup with C2..8, with a warning;
-C1 preserves those widths. Image ngram admits all nine native KV profiles (including FP8, RK4V4,
-RK4V4-E8 and RK2V4-E8). CPU image encoding remains
-serialized; active image and text requests share the native compact decode batch.
-The launcher's default image limit is 1024 merged tokens.
-
-`ninfer_memory_concurrency` accepts the optional four final arguments
-`red.png blue.png resident|cpu vision-tokens [selected-tokens]`, after the KV, Graph and feature
-arguments. The feature can be `fixed` for ordinary or fixed-MTP execution.
-Image fixtures use B1536/R128 by default; two actual 1024-token images require
-a larger selection budget, for example a final `2560`. Preparation logs record
-the actual vision-token count separately from the configured per-image limit.
-The fixture mixes red images, blue images and text, with distinct access codes,
-then checks lane isolation, cancellation, restored peers, image replacement
-under the same source name, compact batching, configured active lanes, global
-Host admission and resource retirement. The current build and validation limits
-are recorded in the parent [report](../../../docs/vision-concurrency-validation-20261006.md).
-
-For text SSD pressure checks, the optional final `disk-MiB` argument creates a process-local spill
-directory. Cold asynchronous reads may prevent short replies from overlapping; the cold phase
-checks output isolation, quotas, exact transfers and successful writes. Restored phases still
-require real compact batches, cancellation isolation and SSD reads. Every phase must retire active
-Main/MTP pages and reservations; engine shutdown must remove its spill files.
-
-`ninfer_memory_ngram` now accepts `fixed|adaptive` after the MTP draft count,
-then an optional concurrency in 2..8, then optional `red.png blue.png resident|cpu`.
-Its concurrent route mixes distinct exact Python copies with a free-form neural
-lane, requires positive copy acceptance and compact batching, and checks full
-configured overlap after restore, exact cold/restored/recovered copy tokens,
-cancellation isolation, global Host bounds and retirement of Main/MTP pages.
-The image route uses a 1024-token limit with 512x512 color fixtures.
-Text copies use B768/R128 so the complete copy query survives selection of
-the longer history. Image copies use B1536/R128. The optional environment
-`NINFER_NGRAM_TEST_COLORS_ONLY=1` runs only the color diagnostic and prints
-`MEMORY_NGRAM_COLORS_ONLY PASS`; it does not qualify concurrent copying.
-MTP/ngram Graph families now eagerly warm every batch shape before capture,
-including GGUF linear routes that first need cuBLAS above 64 verify columns.
-
-## Additional KVMem KV profiles (2026-10-06)
-
-`ninfer_p1_payload` covers the independently specified FP8, RK4V4, RK4V4-E8 and
-RK2V4-E8 Main/MTP plane schemas in page-major and head-major order.
-`ninfer_p1_sparse <format>` checks each against the existing independent represented-value
-attention oracle across 90 sparse/page-boundary/eager/Graph cases. RK4V4 selects the
-maintained packed-key `CachePlan` fixture. E8 profiles additionally require exact
-fused/standalone append byte parity; numerical criteria are unchanged.
-The Engine/serving/launcher tests admit all nine profiles, retain unknown-format
-rejection and preserve disabled cold snapshots and the fast-prefill restrictions.
-Representative real-model history, concurrent image/ngram and cancellation evidence
-is in the [additional KV report](../../../docs/other-kv-admission-validation-20261006.md).
-
-## KVMem fast-prefill admission (2026-10-06)
-
-`ninfer_p1_sparse <format> fast` selects INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8
-and checks 36 cases per format (T65/127/128/129, sparse/permuted pages, offset0/63,
-eager/Graph). It asserts that the native route selects prompt Attention and the fast
-kernel, then applies the existing independent represented-value oracle and cache/guard checks.
-`NINFER_TEST_FAST_PREFILL=1` explicitly sets `EngineOptions.fast_prefill_kernel`
-in `ninfer_memory_vision` and `ninfer_memory_ngram`; 0 disables it and other values reject.
-The fixtures publish the setting as `MEMORY_FEATURE fast_prefill=1`. Normal test defaults
-remain off. Parameter tests admit the five fast profiles with C1..8 resident/CPU images
-and MTP/ngram while preserving rejection of unsupported KV, concurrent prefill and cold disk.
-Cold prefills are serialized, so `ninfer_memory_ngram` records their actual overlap without
-requiring it. Each of the three restored phases still requires full configured concurrency
-and more decode row-rounds than decode rounds; exact token/byte/resource checks remain unchanged.
-See the [fast-prefill report](../../../docs/fast-prefill-admission-validation-20261006.md).
-
-Native PTQ1 qualification: `ninfer_linear_ptq1_test` and `ninfer_linear_ptq1_a8_test` compare
-public Linear against the CPU FP64 oracle over real Bonsai shapes, route boundaries and graph
-replay. `ninfer_attn_input_proj_test --ptq1-only`, `ninfer_gdn_input_proj_test --ptq1-only`, and
-`ninfer_hadamard_transform_test --ptq1-only` cover native split parents and rotated embeddings.
-`python -m pytest tests/artifact/test_ptq1.py` verifies the codec against the GGUF reference,
-including all canonical base-3 bytes, scales and invalid group geometry.
-
-Build this focused set with `cmake --build build --parallel 8 --target ninfer_ptq1_tests`;
-run a program with `build/tests/ninfer_ptq1_tests <program> [args]` (Windows: `.exe`).
-The bundle also includes the existing T2 A16/A8 suites for regression checks.

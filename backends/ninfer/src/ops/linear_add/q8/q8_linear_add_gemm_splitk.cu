@@ -3,7 +3,7 @@
 
 #include "ops/linear_add/q8/q8_linear_add_kernels_unified.h"
 #include "ops/linear/common/route_table.h"
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/linear/q8/q8_ksplit_mma.cuh"
 #include "ops/linear/q8/q8_ksplit_grouped_mma.cuh"
 
@@ -71,18 +71,12 @@ constexpr auto kK4096ProjectionLaunchers = make_projection_launchers<4096>(
 constexpr auto kK6144ProjectionLaunchers = make_projection_launchers<6144>(
     std::make_index_sequence<kLastExactCols - kFirstExactCols + 1>{});
 
-// decode_r16 is specialised for K=6144 and takes no runtime K, so it must never see the K=4096
-// geometry -- that is exactly why kK4096Routes sends T=1 to the SIMT schedule while kK6144Routes
-// sends it to DecodeR16. The sm_86 tail paths below slice tokens into kLastExactCols groups and can
-// leave a single-column tail (T = 33, 65, 97 for this shape), so they have to make the same choice
-// the route table does instead of always reaching for the decode kernel.
+// The sm_86 tail paths below slice tokens into kLastExactCols groups and can leave a single-column
+// tail (T = 33, 65, 97): it takes the one-column route of both K tables, the decode kernel, which
+// is compiled for each K.
 void launch_single_column_tail(const Tensor& x, const Weight& weight, Tensor& residual_out,
                                cudaStream_t stream) {
-    if (weight.k == 6144) {
-        q8_linear_add_decode_r16_launch(x, weight, residual_out, stream);
-        return;
-    }
-    q8_linear_add_simt_r8_c4_launch(/*full=*/false, x, weight, residual_out, stream);
+    q8_linear_add_decode_r16_launch(x, weight, residual_out, stream);
 }
 
 template <int Hidden, int TileCols, int KSplits, int NGroups, int MinBlocks>

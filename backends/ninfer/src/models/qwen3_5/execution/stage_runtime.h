@@ -88,18 +88,34 @@ struct StageRuntime {
     std::uint32_t next_slot = 0;
 
     // Tensor parallelism (`--tensor-parallel`) instead of stages: every rank runs a share of each
-    // layer's GDN heads and dense FFN rows, and the ranks add their output projections' FP32
-    // partials into identical replicas of the residual through `exchange`. Attention, the KV cache,
-    // the embedding, the head and MTP stay on rank 0, whose attention output reaches the other
-    // replicas through the same exchange. `state[r]` and `replay[r]` are rank r's shares of every
-    // GDN layer, `control[r - 1]` and `forward[r - 1]` carry the control tensors and the incoming
-    // residual from rank 0 to rank r, and `back` is absent.
+    // layer's GDN heads, KV heads and dense FFN rows or experts, and the ranks add their output
+    // projections' FP32 partials into identical replicas of the residual through `exchange`. The
+    // embedding, the shared expert and MTP's stem stay on rank 0, while the ranks divide MTP's
+    // attention (with its KV) and dense FFN as a layer's where they cut there; decode divides the
+    // heads' rows over the ranks. `state[r]` and
+    // `replay[r]` are rank r's shares of every GDN layer, `control[r - 1]` and `forward[r - 1]`
+    // carry the control tensors and the incoming residual (or the hidden a divided head projects)
+    // from rank 0 to rank r, and `back` is absent.
     struct TensorParallel {
-        // A rank's share of the model: the GDN heads and dense FFN rows divided by the ranks.
-        TextConfig shard;
+        TensorParallel() noexcept {}
+        // shares[r] is rank r's GDN heads, KV heads and dense FFN rows or experts, and shards[r]
+        // the model as that share sees it.
+        std::vector<TensorShare> shares;
+        std::vector<TextConfig> shards;
         std::unique_ptr<TensorParallelExchange> exchange;
         // joined[r - 1] joins rank r's stream back into rank 0's at the end of a pass.
         std::vector<CudaCompletionEvent> joined;
+        // heads[r - 1] carries rank r's rows of a divided head's projection to rank 0, alternating
+        // slots per projection (`next_head_slot`); empty when no head is divided.
+        std::vector<StageLink> heads;
+        std::uint32_t next_head_slot = 0;
+        // The exchange slot the next exchange takes: they alternate from pass to pass and through
+        // the MTP layer's divided attention and FFN, so consecutive exchanges in one capture never
+        // share a slot.
+        std::size_t next_exchange = 0;
+        // How a prompt chunk's partials cross between the devices
+        // (`--tensor-parallel-prompt-partials`); every other exchange keeps them in FP32.
+        TensorParallelPartials prompt_partials = TensorParallelPartials::Fp32;
     };
     std::optional<TensorParallel> tensor_parallel;
 };

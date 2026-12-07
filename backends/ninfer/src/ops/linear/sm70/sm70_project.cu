@@ -1,7 +1,8 @@
 #include "ops/linear/sm70/sm70_project.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "core/layout.h"
+#include "core/qtype.h"
 #include "ops/common/math.cuh"
 #include "ops/linear/sm70/sm70_dequantize.h"
 #include "ops/linear/sm70/sm70_epilogue.cuh"
@@ -101,7 +102,12 @@ void project(const Activation& x, const Weight& w, std::span<const Destination> 
                 std::int32_t columns) {
                 DestinationEpilogue epilogue;
                 for (Destination d : destinations) {
-                    d.data += static_cast<std::size_t>(first) * d.leading;
+                    const std::size_t skip = static_cast<std::size_t>(first) * d.leading;
+                    if (d.fp32 != nullptr) {
+                        d.fp32 += skip;
+                    } else {
+                        d.data += skip;
+                    }
                     epilogue.set[epilogue.count++] = d;
                 }
                 epilogue.factor = row_factor(w);

@@ -14,9 +14,15 @@ ninfer_add_test(ninfer_wide_math_test
 ninfer_add_test(ninfer_multi_gpu_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_multi_gpu.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../test_stage_plan.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/../test_tensor_split.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/../test_peer_preflight.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../test_kv_cache_ranks.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../test_stage_link.cu"
           "${CMAKE_CURRENT_LIST_DIR}/../test_tensor_parallel.cu"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_io_priority_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_io_priority.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_arena_ranks_test
@@ -69,12 +75,23 @@ ninfer_add_test(ninfer_file_read_queue_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_file_read_queue.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_expert_direct_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_direct.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_disk_kv_bridge_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_disk_kv_bridge.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_device_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device.cu"
   LIBRARIES ninfer_ops)
+
+# Forks a child per case; a child the watch fails to end hangs until the timeout.
+ninfer_add_test(ninfer_device_wait_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_wait.cu"
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_device_wait_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120
+  ENVIRONMENT_MODIFICATION "NINFER_DEVICE_STALL_SECONDS=unset:")
 
 set_tests_properties(ninfer_device_test PROPERTIES
   ENVIRONMENT_MODIFICATION "NINFER_CUDA_SYNC=unset:")
@@ -89,6 +106,10 @@ endforeach()
 add_test(NAME ninfer_device_sync_invalid_test COMMAND ${device_test_command} --invalid-sync)
 set_tests_properties(ninfer_device_sync_invalid_test PROPERTIES
   ENVIRONMENT "NINFER_CUDA_SYNC=invalid")
+# Two devices; a process of its own, since every other case makes device 0 current first.
+add_test(NAME ninfer_device_new_thread_binding_test
+  COMMAND ${device_test_command} --new-thread-binding)
+set_tests_properties(ninfer_device_new_thread_binding_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # A present-but-empty NINFER_CUDA_SYNC is only reachable through CTest's ENVIRONMENT property on
 # POSIX. On Windows, CTest sets test-process environment variables the way `_putenv` /
@@ -152,9 +173,18 @@ ninfer_add_test(ninfer_structured_output_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_structured_output.cpp"
   LIBRARIES ninfer_text ninfer::json)
 
+ninfer_add_test(ninfer_bad_words_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_bad_words.cpp"
+  LIBRARIES ninfer_text)
+
 ninfer_add_test(ninfer_unicode_scalar_output_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_unicode_scalar_output.cpp"
   LIBRARIES ninfer_text ninfer::json)
+
+ninfer_add_test(ninfer_nfc_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../text/test_nfc.cpp"
+  LIBRARIES ninfer_text)
+target_include_directories(ninfer_nfc_test PRIVATE ${PROJECT_SOURCE_DIR}/third_party)
 
 add_executable(ninfer_native_schema_probe "${CMAKE_CURRENT_LIST_DIR}/../text/native_schema_probe.cpp")
 target_link_libraries(ninfer_native_schema_probe PRIVATE ninfer_text ninfer::json)

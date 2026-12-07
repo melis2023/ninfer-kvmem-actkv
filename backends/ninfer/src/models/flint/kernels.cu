@@ -1,7 +1,12 @@
 #include "models/flint/kernels.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
+#include "core/pdl_arch.cuh"
+#include "ops/common/route_order.cuh"
+#include "ops/common/route_rank.cuh"
+#include "ops/kv_cache/row128_codec.cuh"
 #include "ops/common/silu.h"
+#include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -136,13 +141,16 @@ int row_threads(int hidden) {
 __global__ void rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                 int hidden, float eps, __nv_bfloat16* __restrict__ out, Q8Rows q8,
                                 float* __restrict__ f32) {
+    ninfer::pdl::arch_enter_glue();
     const int q      = hidden >> 2, i = threadIdx.x;
     const std::int64_t row = std::int64_t(blockIdx.x) * hidden;
     const float4 v   = i < q ? ld4(x + row, i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // The weight is loaded before the reduction, whose barriers would hold the load behind it.
+    const float4 wv  = i < q ? ld4(w, i) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     const float inv  = rsqrtf(block_sum(dot4(v, v)) / float(hidden) + eps);
     float4 y         = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (i < q) {
-        y = mul4(scale4(v, inv), ld4(w, i));
+        y = mul4(scale4(v, inv), wv);
         if (out != nullptr) { store_bf16x4(out + row + 4 * i, y); }
         if (f32 != nullptr) { reinterpret_cast<float4*>(f32 + row)[i] = y; }
     }
@@ -152,6 +160,7 @@ __global__ void rms_norm_kernel(const float* __restrict__ x, const float* __rest
 // Block (t, head): Hq query heads then Hkv key/value heads; D/2 threads, thread i the pair
 // (i, i + D/2).
 __global__ void qkv_post_kernel(QkvArgs a) {
+    ninfer::pdl::arch_enter_glue();
     const int t      = blockIdx.x;
     const int head   = blockIdx.y;
     const int d      = a.head_dim;
@@ -191,6 +200,7 @@ __global__ void qkv_post_kernel(QkvArgs a) {
 
 __global__ void build_mask_kernel(__half* mask, int tokens, int slots, int first, int ring,
                                   int window, const std::int32_t* __restrict__ starts, int shared) {
+    ninfer::pdl::arch_enter_glue();
     const int s = blockIdx.x * blockDim.x + threadIdx.x;
     const int t = blockIdx.y;
     if (s >= slots) { return; }
@@ -223,6 +233,7 @@ __global__ void build_mask_kernel(__half* mask, int tokens, int slots, int first
 
 // Block (position, head): the position's K and V rows, 16-byte words.
 __global__ void ring_copy_kernel(RingCopyArgs a) {
+    ninfer::pdl::arch_enter_glue();
     const int p = a.begin + blockIdx.x, h = blockIdx.y;
     const std::int64_t src = h * a.src_head_stride + std::int64_t(p % a.src_ring) * a.head_dim;
     const std::int64_t dst = h * a.dst_head_stride + std::int64_t(p % a.dst_ring) * a.head_dim;
@@ -233,6 +244,7 @@ __global__ void ring_copy_kernel(RingCopyArgs a) {
 }
 
 __global__ void f32_to_bf16_kernel(const float* in, __nv_bfloat16* out, std::int64_t n) {
+    ninfer::pdl::arch_enter_glue();
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) { out[i] = __float2bfloat16(in[i]); }
 }
@@ -255,21 +267,45 @@ __device__ __forceinline__ int decode_active_splits(int keys, int splits) {
 // The sums of 16 per-lane values v[k] over the warp, by halving exchanges: afterwards lanes 2j and
 // 2j + 1 both hold the total of key (lane & 16 ? 8 : 0) + (lane & 8 ? 4 : 0) + (lane & 4 ? 2 : 0) +
 // (lane & 2 ? 1 : 0).
-__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+// One exchange of key_reduce16: lanes with bit 2 Width send v[i] and keep v[i + Width], the others
+// the reverse, for i < Width.
+template <int Width>
+__device__ __forceinline__ void key_exchange(float (&v)[16], int lane) {
+    const bool upper = (lane & (2 * Width)) != 0;
 #pragma unroll
-    for (int width = 8, offset = 16; width >= 1; width >>= 1, offset >>= 1) {
-        const bool upper = (lane & offset) != 0;
-#pragma unroll
-        for (int i = 0; i < width; ++i) {
-            const float send = upper ? v[i] : v[i + width];
-            const float keep = upper ? v[i + width] : v[i];
-            v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, offset);
-        }
+    for (int i = 0; i < Width; ++i) {
+        const float send = upper ? v[i] : v[i + Width];
+        const float keep = upper ? v[i + Width] : v[i];
+        v[i]             = keep + __shfl_xor_sync(0xFFFFFFFFu, send, 2 * Width);
     }
+}
+
+// Each width a template argument: as a loop variable, the inner loop's trip count was unknown when
+// the compiler unrolled it, so it stayed a loop over v in local memory.
+__device__ __forceinline__ float key_reduce16(float (&v)[16], int lane) {
+    key_exchange<8>(v, lane);
+    key_exchange<4>(v, lane);
+    key_exchange<2>(v, lane);
+    key_exchange<1>(v, lane);
     return v[0] + __shfl_xor_sync(0xFFFFFFFFu, v[0], 1);
 }
 
+// A plane row's codes and scales.
+__device__ __forceinline__ const std::uint8_t* row_codes(const KvPlaneView& p, int sequence,
+                                                         int head, int slot) {
+    return p.codes + sequence * p.code_seq + head * p.code_head + std::int64_t(slot) * p.code_row;
+}
+
+__device__ __forceinline__ const std::uint8_t* row_scales(const KvPlaneView& p, int sequence,
+                                                          int head, int slot) {
+    return p.scales + sequence * p.scale_seq + head * p.scale_head +
+           std::int64_t(slot) * p.scale_row;
+}
+
+// KC, VC: the key and value codings, F16 for the F16 caches.
+template <KvCoding KC, KvCoding VC>
 __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(DecodeAttentionArgs a) {
+    ninfer::pdl::arch_enter();
     const int b        = blockIdx.x; // rows fastest: a verification's rows read the same keys
     const int kv_head  = blockIdx.y;
     const int split    = blockIdx.z;
@@ -302,7 +338,9 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
 
     const std::int64_t base = std::int64_t(sequence) * a.seq_stride +
                               std::int64_t(kv_head) * a.head_stride;
-    // One 16-byte word of K and one of V per thread and tile: row w / 16, words w % 16.
+    // One 16-byte word of K and one of V per thread and tile: row w / 16, words w % 16. A plane's
+    // next tile stays in registers as its stored bits while the warps read the current one, and is
+    // decoded as it enters shared memory.
     constexpr int kWords = kD / 8;
     static_assert(kTile * kWords == kDecodeThreads, "one word per thread and matrix");
     const int r = threadIdx.x / kWords, c = threadIdx.x % kWords;
@@ -312,9 +350,18 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
         if (r < count) {
             const int p    = tile + r;
             const int slot = a.ring != 0 ? p % a.ring : p;
-            const std::int64_t at = base + std::int64_t(slot) * kD + c * 8;
-            k_next = *reinterpret_cast<const uint4*>(a.k_cache + at);
-            v_next = *reinterpret_cast<const uint4*>(a.v_cache + at);
+            if constexpr (KC == KvCoding::F16) {
+                const std::int64_t at = base + std::int64_t(slot) * kD + c * 8;
+                k_next = *reinterpret_cast<const uint4*>(a.k_cache + at);
+                v_next = *reinterpret_cast<const uint4*>(a.v_cache + at);
+            } else {
+                k_next = ops::kv128::chunk_bits<KC>(row_codes(a.k_plane, sequence, kv_head, slot),
+                                                    row_scales(a.k_plane, sequence, kv_head, slot),
+                                                    c);
+                v_next = ops::kv128::chunk_bits<VC>(row_codes(a.v_plane, sequence, kv_head, slot),
+                                                    row_scales(a.v_plane, sequence, kv_head, slot),
+                                                    c);
+            }
         }
     };
     // After the score butterfly lanes 2j and 2j + 1 hold key `lane_key`.
@@ -323,8 +370,16 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
     if (lo < hi) { fetch(lo, min(kTile, hi - lo)); }
     for (int tile = lo; tile < hi; tile += kTile) {
         const int count = min(kTile, hi - tile);
-        *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = k_next;
-        *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = v_next;
+        if constexpr (KC == KvCoding::F16) {
+            *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = k_next;
+        } else {
+            *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = ops::kv128::chunk_decode<KC>(k_next);
+        }
+        if constexpr (VC == KvCoding::F16) {
+            *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = v_next;
+        } else {
+            *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = ops::kv128::chunk_decode<VC>(v_next);
+        }
         __syncthreads();
         if (tile + kTile < hi) { fetch(tile + kTile, min(kTile, hi - tile - kTile)); }
         float part[kTile];
@@ -382,6 +437,7 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
 constexpr int kCombineThreads = kD; // at least the largest split count
 
 __global__ void decode_combine_kernel(DecodeAttentionArgs a) {
+    ninfer::pdl::arch_enter_glue();
     const int head = blockIdx.x, b = blockIdx.y;
     const int d    = threadIdx.x;
     const std::int64_t rows  = std::int64_t(a.batch) * a.query_heads * a.splits;
@@ -438,59 +494,157 @@ __global__ void decode_combine_kernel(DecodeAttentionArgs a) {
     }
 }
 
+// ---- Quantized KV planes ------------------------------------------------------------------------
+
+constexpr int kStoreWarps = 4; // warps per block, one (row, head) each
+
+template <KvCoding C>
+__launch_bounds__(kStoreWarps * 32) __global__ void kv_store_kernel(KvStoreArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int unit = blockIdx.x * kStoreWarps + warp;
+    if (unit >= a.rows * a.heads) { return; }
+    const int head     = unit % a.heads;
+    const int r        = unit / a.heads;
+    const int slot     = a.dst_slots != nullptr ? a.dst_slots[r] : a.dst_first + r;
+    const int sequence = a.sequences != nullptr ? a.sequences[r] : a.sequence;
+    const __half* src  = a.src + head * a.src_head_stride + std::int64_t(a.src_first + r) * kD;
+    float x[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { x[i] = __half2float(src[lane + 32 * i]); }
+    if (a.dst.rotated) {
+        ops::kv128::hadamard128(x, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { x[i] = __fmul_rn(x[i], ops::kv128::kRotatedRowScale); }
+    }
+    ops::kv128::encode_row<C>(x, const_cast<std::uint8_t*>(row_codes(a.dst, sequence, head, slot)),
+                              const_cast<std::uint8_t*>(row_scales(a.dst, sequence, head, slot)),
+                              lane);
+}
+
+// Thread (slot, head, chunk): one 16-byte word of eight decoded values.
+template <KvCoding C>
+__global__ void kv_load_kernel(KvLoadArgs a) {
+    ninfer::pdl::arch_enter();
+    constexpr int kChunks = kD / 8;
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t n = std::int64_t(a.end - a.begin) * a.heads * kChunks;
+    if (i >= n) { return; }
+    const int c    = int(i % kChunks);
+    const int head = int(i / kChunks % a.heads);
+    const int slot = a.begin + int(i / kChunks / a.heads);
+    *reinterpret_cast<uint4*>(a.dst + head * a.dst_head_stride + std::int64_t(slot) * kD + 8 * c) =
+        ops::kv128::chunk_word<C>(row_codes(a.src, a.sequence, head, slot),
+                                  row_scales(a.src, a.sequence, head, slot), c);
+}
+
 // ---- Routing ------------------------------------------------------------------------------------
 
-// Router logits of a prompt chunk, a tiled FP32 product: block (expert tile, token tile) computes
-// kRouteTileT tokens x kRouteTileE experts over K steps of kRouteTileK staged in shared memory;
-// thread (row group ty, expert tx) keeps kRouteTileT / 8 token sums of one expert.
-constexpr int kRouteTileT = 64, kRouteTileE = 32, kRouteTileK = 32;
+// Router logits of a prompt chunk, a tiled FP32 product. Block (expert tile, token tile) computes
+// kRouteTileT tokens x kRouteTileE experts in rounds of kRouteSplit K tiles of kRouteTileK: each
+// group of 64 threads takes one tile of the round, 4 tokens x 4 experts a thread (tokens tq + 8i,
+// experts eq + 8j), and leaves its tile's sums in shared memory, where every logit takes the
+// round's tiles in K order. The next round's inputs load while a round computes.
+constexpr int kRouteTileT = 32, kRouteTileE = 32, kRouteTileK = 32, kRouteSplit = 4;
+constexpr int kRouteThreads = kRouteSplit * 64;
+constexpr int kRouteLd      = kRouteTileK + 4; // 16-byte rows; eight rows' float4s use all banks
 constexpr int kRouteTokens = 8; // decode: the small kernel below covers up to this many tokens
+// A decode or verification call of up to this many tokens runs the small kernel in groups of
+// kRouteTokens: the tiled kernel's few blocks take a router read each and leave most SMs idle.
+constexpr int kRouteDecodeTokens = 64;
 
-__global__ void route_logits_kernel(const float* __restrict__ x, int hidden, int tokens,
-                                    const float* __restrict__ router, int experts,
-                                    float* __restrict__ logits) {
-    __shared__ float xs[kRouteTileT][kRouteTileK + 1];
-    __shared__ float rs[kRouteTileE][kRouteTileK + 1];
-    const int tx = threadIdx.x & 31, ty = threadIdx.x >> 5; // 8 warps
-    const int e0 = blockIdx.x * kRouteTileE, t0 = blockIdx.y * kRouteTileT;
-    constexpr int kPer = kRouteTileT / 8;
-    // Routing turns on near ties, so each K tile's partial sum enters a compensated total: the
-    // logits keep the accuracy of the decode kernel's lane-split sums.
-    float acc[kPer] = {}, err[kPer] = {};
-    for (int k0 = 0; k0 < hidden; k0 += kRouteTileK) {
-        for (int i = threadIdx.x; i < kRouteTileT * kRouteTileK; i += 256) {
-            const int r = i / kRouteTileK, c = i % kRouteTileK;
-            const int t = t0 + r, kk = k0 + c;
-            xs[r][c] = t < tokens && kk < hidden ? x[std::int64_t(t) * hidden + kk] : 0.0f;
+__global__ void __launch_bounds__(kRouteThreads)
+    route_logits_kernel(const float* __restrict__ x, int hidden, int tokens,
+                        const float* __restrict__ router, int experts, float* __restrict__ logits) {
+    ninfer::pdl::arch_enter_glue();
+    static_assert(kRouteTileT == 32 && kRouteTileE == 32 && kRouteTileK == 32,
+                  "8 x 8 threads of 4 x 4 logits a group");
+    constexpr int kRound = kRouteSplit * kRouteTileK;                 // K values a round
+    constexpr int kLoads = kRouteTileT * kRound / 4 / kRouteThreads;  // float4s a thread stages
+    constexpr int kOwn   = kRouteTileT * kRouteTileE / kRouteThreads; // logits a thread totals
+    __shared__ __align__(16) float xs[kRouteSplit][kRouteTileT][kRouteLd];
+    __shared__ __align__(16) float rs[kRouteSplit][kRouteTileE][kRouteLd];
+    float* const sums = &xs[0][0][0]; // [kRouteSplit][kRouteTileT][kRouteLd], once xs is read
+    const int group = int(threadIdx.x) / 64, tq = int(threadIdx.x) % 8, eq = int(threadIdx.x) / 8 % 8;
+    const int t0 = int(blockIdx.y) * kRouteTileT, e0 = int(blockIdx.x) * kRouteTileE;
+    const int tiles = (hidden + kRouteTileK - 1) / kRouteTileK;
+    float4 xr[kLoads], rr[kLoads];
+    const auto fetch = [&](int round) {
+#pragma unroll
+        for (int f = 0; f < kLoads; ++f) {
+            const int i = f * kRouteThreads + int(threadIdx.x), row = i / (kRound / 4);
+            const int k = round * kRound + 4 * (i % (kRound / 4));
+            const int t = t0 + row, e = e0 + row;
+            xr[f] = t < tokens && k < hidden
+                        ? *reinterpret_cast<const float4*>(x + std::int64_t(t) * hidden + k)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            rr[f] = e < experts && k < hidden
+                        ? *reinterpret_cast<const float4*>(router + std::int64_t(e) * hidden + k)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
-        for (int i = threadIdx.x; i < kRouteTileE * kRouteTileK; i += 256) {
-            const int r = i / kRouteTileK, c = i % kRouteTileK;
-            const int e = e0 + r, kk = k0 + c;
-            rs[r][c] = e < experts && kk < hidden ? router[std::int64_t(e) * hidden + kk] : 0.0f;
+    };
+    // Routing turns on near ties, so each K tile's 32-term sum enters a compensated total: the
+    // logits keep the accuracy of the decode kernel's lane-split sums.
+    float acc[kOwn] = {}, err[kOwn] = {};
+    fetch(0);
+    for (int round = 0; round * kRouteSplit < tiles; ++round) {
+#pragma unroll
+        for (int f = 0; f < kLoads; ++f) {
+            const int i = f * kRouteThreads + int(threadIdx.x), row = i / (kRound / 4);
+            const int q = i % (kRound / 4); // float4 of the round: tile q / 8, column 4 (q % 8)
+            *reinterpret_cast<float4*>(&xs[q / 8][row][4 * (q % 8)]) = xr[f];
+            *reinterpret_cast<float4*>(&rs[q / 8][row][4 * (q % 8)]) = rr[f];
         }
         __syncthreads();
-        float part[kPer] = {};
-#pragma unroll 8
-        for (int c = 0; c < kRouteTileK; ++c) {
-            const float w = rs[tx][c];
+        if ((round + 1) * kRouteSplit < tiles) { fetch(round + 1); }
+        float part[4][4] = {};
 #pragma unroll
-            for (int i = 0; i < kPer; ++i) { part[i] = fmaf(xs[ty * kPer + i][c], w, part[i]); }
+        for (int c = 0; c < kRouteTileK; c += 4) {
+            float4 xv[4], wv[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xv[i] = *reinterpret_cast<const float4*>(&xs[group][tq + 8 * i][c]);
+                wv[i] = *reinterpret_cast<const float4*>(&rs[group][eq + 8 * i][c]);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    part[i][j] = fmaf(xv[i].x, wv[j].x, part[i][j]);
+                    part[i][j] = fmaf(xv[i].y, wv[j].y, part[i][j]);
+                    part[i][j] = fmaf(xv[i].z, wv[j].z, part[i][j]);
+                    part[i][j] = fmaf(xv[i].w, wv[j].w, part[i][j]);
+                }
+            }
         }
+        __syncthreads();
 #pragma unroll
-        for (int i = 0; i < kPer; ++i) {
-            const float y = part[i] - err[i];
-            const float t = acc[i] + y;
-            err[i]        = (t - acc[i]) - y;
-            acc[i]        = t;
+        for (int i = 0; i < 4; ++i) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                sums[(group * kRouteTileT + tq + 8 * i) * kRouteLd + eq + 8 * j] = part[i][j];
+            }
+        }
+        __syncthreads();
+        const int live = min(kRouteSplit, tiles - round * kRouteSplit);
+#pragma unroll
+        for (int m = 0; m < kOwn; ++m) {
+            const int o = m * kRouteThreads + int(threadIdx.x);
+            for (int s = 0; s < live; ++s) {
+                const float p = sums[(s * kRouteTileT + o / kRouteTileE) * kRouteLd + o % kRouteTileE];
+                const float y = p - err[m];
+                const float t = acc[m] + y;
+                err[m]        = (t - acc[m]) - y;
+                acc[m]        = t;
+            }
         }
         __syncthreads();
     }
-    const int e = e0 + tx;
-    if (e >= experts) { return; }
 #pragma unroll
-    for (int i = 0; i < kPer; ++i) {
-        const int t = t0 + ty * kPer + i;
-        if (t < tokens) { logits[std::int64_t(t) * experts + e] = acc[i]; }
+    for (int m = 0; m < kOwn; ++m) {
+        const int o = m * kRouteThreads + int(threadIdx.x);
+        const int t = t0 + o / kRouteTileE, e = e0 + o % kRouteTileE;
+        if (t < tokens && e < experts) { logits[std::int64_t(t) * experts + e] = acc[m]; }
     }
 }
 
@@ -531,25 +685,40 @@ __device__ __forceinline__ void router_row(const float* __restrict__ x, int hidd
     }
 }
 
+// Block (e, g) computes expert e's logits of the g-th kRouteTokens tokens, so each token's logits
+// are the ones a call of at most kRouteTokens tokens computes, whatever the call's width.
 __global__ void route_logits_small_kernel(const float* __restrict__ x, int hidden, int tokens,
                                           const float* __restrict__ router, int experts,
                                           float* __restrict__ logits) {
-    router_row(x, hidden, tokens, router, experts, blockIdx.x, logits);
+    ninfer::pdl::arch_enter_glue();
+    const int first = int(blockIdx.y) * kRouteTokens;
+    router_row(x + std::int64_t(first) * hidden, hidden, min(tokens - first, kRouteTokens), router,
+               experts, blockIdx.x, logits + std::int64_t(first) * experts);
 }
 
 constexpr int kTopkMaxExperts = 256;
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
+// An expert's selection value: its logit, or with a route bias (core/expert_route_bias.h) its
+// sigmoid score plus held.bias when the device holds it.
+__device__ __forceinline__ float route_selection(float logit, int e, const ExpertRouteBias& held) {
+    return held.enabled() ? sigmoid(logit) + expert_route_bonus(held, e) : logit;
+}
+
 // One block per token, one thread per expert: each expert's rank among the logits (larger first,
-// lower id on ties) selects the top_k; their sigmoid scores renormalized over the top_k.
+// lower id on ties; with `held`, among route_selection()) selects the top_k; their sigmoid scores
+// renormalized over the top_k.
 __global__ void route_topk_kernel(const float* __restrict__ logits, int experts, int top_k,
-                                  std::int32_t* __restrict__ ids, float* __restrict__ weights) {
+                                  std::int32_t* __restrict__ ids, float* __restrict__ weights,
+                                  ExpertRouteBias held) {
+    ninfer::pdl::arch_enter_glue();
     __shared__ float v[kTopkMaxExperts];
     __shared__ float chosen[8];
     __shared__ int chosen_id[8];
     const int t = blockIdx.x, e = threadIdx.x;
-    if (e < experts) { v[e] = logits[std::int64_t(t) * experts + e]; }
+    const float logit = e < experts ? ops::route_order(logits[std::int64_t(t) * experts + e]) : 0.0f;
+    if (e < experts) { v[e] = route_selection(logit, e, held); }
     __syncthreads();
     if (e < experts) {
         const float mine = v[e];
@@ -559,7 +728,7 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int experts,
             rank += (other > mine || (other == mine && j < e)) ? 1 : 0;
         }
         if (rank < top_k) {
-            chosen[rank]    = sigmoid(mine);
+            chosen[rank]    = sigmoid(logit);
             chosen_id[rank] = e;
         }
     }
@@ -572,52 +741,52 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int experts,
     }
 }
 
-// The rank of `mine`, expert e's logit, among values[0, kTopkMaxExperts) (larger first, lower id on
-// equal values), as route_topk_kernel ranks it: the values past the experts are -inf, which never
-// rank before an expert. Unrolled float4 reads keep a lone block's loads in flight.
-__device__ __forceinline__ int rank_among(const float* values, float mine, int e) {
-    const float4* v4 = reinterpret_cast<const float4*>(values);
-    int rank         = 0;
-#pragma unroll
-    for (int j4 = 0; j4 < kTopkMaxExperts / 4; ++j4) {
-        const float4 o = v4[j4];
-        const int j    = 4 * j4;
-        rank += (o.x > mine) | ((o.x == mine) & (j < e));
-        rank += (o.y > mine) | ((o.y == mine) & (j + 1 < e));
-        rank += (o.z > mine) | ((o.z == mine) & (j + 2 < e));
-        rank += (o.w > mine) | ((o.w == mine) & (j + 3 < e));
-    }
-    return rank;
-}
-
 // Decode routing after the logits, by one block of kTopkMaxExperts threads: each token's top_k as
-// route_topk_kernel picks them, then the pairs grouped by expert as moe_sort_routes lists them
-// (bounds, pairs per expert, active experts ascending). Other blocks wrote the logits: they are
-// read from L2.
+// route_topk_kernel picks them (ranked among each warp's best top_k, ops/common/route_rank.cuh),
+// then the pairs grouped by expert as moe_sort_routes lists them (bounds, pairs per expert, active
+// experts ascending). Other blocks wrote the logits: they are read from L2.
 __device__ void select_routes(const float* logits, int tokens, int experts, int top_k,
                               std::int32_t* __restrict__ ids, float* __restrict__ weights,
                               std::int32_t* __restrict__ bounds, std::int32_t* __restrict__ sorted,
                               std::int32_t* __restrict__ active,
-                              std::int32_t* __restrict__ active_count) {
-    __shared__ __align__(16) float v[kTopkMaxExperts];
+                              std::int32_t* __restrict__ active_count,
+                              const ExpertRouteBias& held) {
+    constexpr int kWarps = kTopkMaxExperts / 32;
+    __shared__ float cand[kRouteTokens][kWarps * 8];
+    __shared__ int cand_id[kRouteTokens][kWarps * 8];
     __shared__ float chosen[kRouteTokens * 8];
     __shared__ int chosen_id[kRouteTokens * 8];
     __shared__ int cursor[kTopkMaxExperts];
-    __shared__ int warp_total[kTopkMaxExperts / 32][2];
+    __shared__ int warp_total[kWarps][2];
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
-    for (int t = 0; t < tokens; ++t) {
-        v[e] = e < experts ? __ldcg(logits + std::int64_t(t) * experts + e) : -INFINITY;
-        __syncthreads();
-        if (e < experts) {
-            const float mine = v[e];
-            const int rank   = rank_among(v, mine, e);
+    float logit[kRouteTokens], mine[kRouteTokens];
+    int in_warp[kRouteTokens];
+#pragma unroll
+    for (int t = 0; t < kRouteTokens; ++t) {
+        if (t >= tokens) { break; }
+        logit[t] =
+            e < experts ? ops::route_order(__ldcg(logits + std::int64_t(t) * experts + e)) : 0.0f;
+        mine[t] = e < experts ? route_selection(logit[t], e, held) : -INFINITY;
+        in_warp[t] = ops::warp_route_rank(mine[t]);
+        if (in_warp[t] < top_k) {
+            cand[t][warp * top_k + in_warp[t]]    = mine[t];
+            cand_id[t][warp * top_k + in_warp[t]] = e;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < kRouteTokens; ++t) {
+        if (t >= tokens) { break; }
+        if (e < experts && in_warp[t] < top_k) {
+            const int rank =
+                ops::candidate_route_rank(cand[t], cand_id[t], kWarps * top_k, mine[t], e);
             if (rank < top_k) {
-                chosen[t * top_k + rank]    = sigmoid(mine);
+                chosen[t * top_k + rank]    = sigmoid(logit[t]);
                 chosen_id[t * top_k + rank] = e;
             }
         }
-        __syncthreads();
     }
+    __syncthreads();
     const int pairs = tokens * top_k;
     if (e < pairs) {
         const int base = (e / top_k) * top_k;
@@ -676,8 +845,14 @@ __global__ void route_decode_kernel(const float* __restrict__ x, int hidden, int
                                     std::int32_t* __restrict__ sorted,
                                     std::int32_t* __restrict__ active,
                                     std::int32_t* __restrict__ active_count,
-                                    unsigned* __restrict__ done) {
+                                    unsigned* __restrict__ done, ExpertRouteBias held,
+                                    unsigned long long* __restrict__ clear, int clear_count) {
+    ninfer::pdl::arch_enter_glue();
     __shared__ bool last;
+    for (int i = int(blockIdx.x * blockDim.x + threadIdx.x); i < clear_count;
+         i += int(gridDim.x * blockDim.x)) {
+        clear[i] = 0;
+    }
     router_row(x, hidden, tokens, router, experts, blockIdx.x, logits);
     __threadfence();
     __syncthreads();
@@ -686,7 +861,7 @@ __global__ void route_decode_kernel(const float* __restrict__ x, int hidden, int
     if (!last) { return; }
     __threadfence();
     select_routes(logits, tokens, experts, top_k, ids, weights, bounds, sorted, active,
-                  active_count);
+                  active_count, held);
     if (threadIdx.x == 0) { *done = 0; }
 }
 
@@ -695,6 +870,7 @@ constexpr int kGuardThreads = 128;
 // One block per pair. A warp's step covers 32 aligned values, the span of one F16 sum.
 __global__ void swiglu_rows_kernel(const float* __restrict__ x, int width,
                                    __nv_bfloat16* __restrict__ out, float* __restrict__ weights) {
+    ninfer::pdl::arch_enter_glue();
     const std::int64_t p = blockIdx.x;
     const float* row     = x + p * 2 * width;
     __nv_bfloat16* o     = out + p * width;
@@ -714,9 +890,27 @@ __global__ void swiglu_rows_kernel(const float* __restrict__ x, int width,
     if (threadIdx.x == 0) { weights[p] *= ldexpf(1.0f, k); }
 }
 
+// swiglu_rows_kernel's middles of pair p without weights, values i0 .. i0 + 3, for
+// quantize_moe_glu_activation.
+struct SwigluMiddle {
+    const float* __restrict__ x;
+    int width;
+
+    __device__ __forceinline__ float4 operator()(int p, int i0) const {
+        const float* row = x + std::int64_t(p) * 2 * width;
+        const float4 g   = *reinterpret_cast<const float4*>(row + i0);
+        const float4 u   = *reinterpret_cast<const float4*>(row + width + i0);
+        const auto one   = [](float a, float b) {
+            return __bfloat162float(__float2bfloat16(ops::portable_silu(a) * b));
+        };
+        return make_float4(one(g.x, u.x), one(g.y, u.y), one(g.z, u.z), one(g.w, u.w));
+    }
+};
+
 // One block per column.
 __global__ void scale_columns_kernel(__nv_bfloat16* __restrict__ x, int rows,
                                      float* __restrict__ h, int h_rows, float* __restrict__ scale) {
+    ninfer::pdl::arch_enter_glue();
     const std::int64_t c   = blockIdx.x;
     __nv_bfloat16* column  = x + c * rows;
     float largest          = 0.0f;
@@ -737,6 +931,7 @@ __global__ void scale_columns_kernel(__nv_bfloat16* __restrict__ x, int rows,
 // One block of `width` threads per pair: each warp's 32 values are one F16 sum's.
 __global__ void quantize_pairs_kernel(__nv_bfloat16* __restrict__ middle, int width,
                                       float* __restrict__ weights, Q8Rows out) {
+    ninfer::pdl::arch_enter_glue();
     __shared__ float largest[32];
     __shared__ int exponent;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -769,6 +964,7 @@ __global__ void quantize_pairs_kernel(__nv_bfloat16* __restrict__ middle, int wi
 
 __global__ void unscale_columns_kernel(float* __restrict__ h, int h_rows,
                                        const float* __restrict__ scale) {
+    ninfer::pdl::arch_enter_glue();
     const float s = scale[blockIdx.x];
     if (s == 1.0f) { return; }
     float* hc = h + std::int64_t(blockIdx.x) * h_rows;
@@ -777,15 +973,20 @@ __global__ void unscale_columns_kernel(float* __restrict__ h, int h_rows,
 
 __global__ void add_fixed_kernel(unsigned long long* sums, const unsigned long long* products,
                                  const std::int32_t* flag, std::int64_t n) {
+    ninfer::pdl::arch_enter_glue();
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n || *flag == 0) { return; }
     sums[i] += products[i];
 }
 
 __global__ void ffn_combine_kernel(FfnCombineArgs a) {
+    ninfer::pdl::arch_enter_glue();
     const int q = a.hidden >> 2, i = threadIdx.x;
     const std::int64_t row = std::int64_t(blockIdx.x) * a.hidden;
     const float4 zero      = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // The norm's weight is loaded before the reduction, whose barriers would hold the load.
+    const float4 w_next    = i < q ? ld4(a.next_norm, i) : zero;
+    const float4 w_guess   = i < q && a.guess_x != nullptr ? ld4(a.guess_scale, i) : zero;
     float4 h               = zero;
     if (i < q) {
         h = ld4(a.h + row, i);
@@ -800,9 +1001,12 @@ __global__ void ffn_combine_kernel(FfnCombineArgs a) {
         reinterpret_cast<float4*>(a.h + row)[i] = h;
     }
     const float inv  = rsqrtf(block_sum(dot4(h, h)) / float(a.hidden) + a.eps);
-    const float4 nxt = i < q ? mul4(scale4(h, inv), ld4(a.next_norm, i)) : zero;
+    const float4 nxt = i < q ? mul4(scale4(h, inv), w_next) : zero;
     if (i < q && a.next_out != nullptr) { store_bf16x4(a.next_out + row + 4 * i, nxt); }
     if (a.next_q.qs != nullptr) { store_q8x4(a.next_q, a.hidden, blockIdx.x, i, nxt, i < q); }
+    if (i < q && a.guess_x != nullptr) {
+        reinterpret_cast<float4*>(a.guess_x + row)[i] = mul4(scale4(h, inv), w_guess);
+    }
 }
 
 } // namespace
@@ -810,35 +1014,37 @@ __global__ void ffn_combine_kernel(FfnCombineArgs a) {
 void rms_norm(const float* x, const float* w, int hidden, int tokens, float eps,
               __nv_bfloat16* out, cudaStream_t stream, Q8Rows q, float* f32) {
     if (tokens <= 0) { return; }
-    rms_norm_kernel<<<tokens, row_threads(hidden), 0, stream>>>(x, w, hidden, eps, out, q, f32);
+    ninfer::pdl::launch_arch(tokens, row_threads(hidden), 0, stream, rms_norm_kernel, x, w, hidden,
+                             eps, out, q, f32);
     check_launch("rms_norm");
 }
 
 void qkv_post(const QkvArgs& args, cudaStream_t stream) {
     if (args.head_dim != kD) { throw std::invalid_argument("flint qkv_post: head width must be 128"); }
     const dim3 grid(args.tokens, args.query_heads + args.kv_heads, 1);
-    qkv_post_kernel<<<grid, args.head_dim / 2, 0, stream>>>(args);
+    ninfer::pdl::launch_arch(grid, args.head_dim / 2, 0, stream, qkv_post_kernel, args);
     check_launch("qkv_post");
 }
 
 void build_mask(__half* mask, int tokens, int slots, int first, int ring, int window,
                 cudaStream_t stream, const std::int32_t* starts, int shared) {
     const dim3 grid(blocks_for(slots, 256), tokens, 1);
-    build_mask_kernel<<<grid, 256, 0, stream>>>(mask, tokens, slots, first, ring, window, starts,
-                                                shared);
+    ninfer::pdl::launch_arch(grid, 256, 0, stream, build_mask_kernel, mask, tokens, slots, first,
+                             ring, window, starts, shared);
     check_launch("build_mask");
 }
 
 void ring_copy(const RingCopyArgs& a, cudaStream_t stream) {
     if (a.end <= a.begin) { return; }
     if (a.head_dim % 8 != 0) { throw std::invalid_argument("flint ring_copy: head width"); }
-    ring_copy_kernel<<<dim3(a.end - a.begin, a.kv_heads, 1), 64, 0, stream>>>(a);
+    ninfer::pdl::launch_arch(dim3(a.end - a.begin, a.kv_heads, 1), 64, 0, stream, ring_copy_kernel,
+                             a);
     check_launch("ring_copy");
 }
 
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream) {
     if (n <= 0) { return; }
-    f32_to_bf16_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(in, out, n);
+    ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, f32_to_bf16_kernel, in, out, n);
     check_launch("f32_to_bf16");
 }
 
@@ -854,43 +1060,117 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
         throw std::invalid_argument("flint decode attention: width 128, eight query heads per KV "
                                     "head, sinks and 1..128 splits");
     }
-    decode_attention_kernel<<<dim3(args.batch, args.kv_heads, args.splits), kDecodeThreads, 0,
-                              stream>>>(args);
+    const dim3 grid(args.batch, args.kv_heads, args.splits);
+    const KvCoding kc = args.k_plane.coding, vc = args.v_plane.coding;
+    if (kc == KvCoding::F16 && vc == KvCoding::F16) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::F16, KvCoding::F16>, args);
+    } else if (args.ring != 0) {
+        throw std::invalid_argument("flint decode attention: quantized planes are linear caches");
+    } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int8G64) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int8G64>,
+                                 args);
+    } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int4G32) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int4G32>,
+                                 args);
+    } else if (kc == KvCoding::Lloyd4 && vc == KvCoding::Int4G32) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Lloyd4, KvCoding::Int4G32>,
+                                 args);
+    } else {
+        throw std::invalid_argument("flint decode attention: no kernel for these KV codings");
+    }
     check_launch("decode_attention");
-    decode_combine_kernel<<<dim3(args.query_heads, args.batch, 1), kCombineThreads, 0, stream>>>(
-        args);
+    ninfer::pdl::launch_arch(dim3(args.query_heads, args.batch, 1), kCombineThreads, 0, stream,
+                             decode_combine_kernel, args);
     check_launch("decode_combine");
 }
 
+void kv_store(const KvStoreArgs& args, cudaStream_t stream) {
+    const int units = args.rows * args.heads;
+    if (units <= 0) { return; }
+    const dim3 grid((units + kStoreWarps - 1) / kStoreWarps), block(kStoreWarps * 32);
+    switch (args.dst.coding) {
+    case KvCoding::Int8G64:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Int8G64>, args);
+        break;
+    case KvCoding::Int4G32:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Int4G32>, args);
+        break;
+    case KvCoding::Lloyd4:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Lloyd4>, args);
+        break;
+    default: throw std::invalid_argument("flint kv_store: not a Flint plane coding");
+    }
+    check_launch("kv_store");
+}
+
+void kv_load(const KvLoadArgs& args, cudaStream_t stream) {
+    const std::int64_t n = std::int64_t(args.end - args.begin) * args.heads * (kD / 8);
+    if (n <= 0) { return; }
+    const unsigned grid = blocks_for(n, 256);
+    switch (args.src.coding) {
+    case KvCoding::Int8G64:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Int8G64>, args);
+        break;
+    case KvCoding::Int4G32:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Int4G32>, args);
+        break;
+    case KvCoding::Lloyd4:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Lloyd4>, args);
+        break;
+    default: throw std::invalid_argument("flint kv_load: not a Flint plane coding");
+    }
+    check_launch("kv_load");
+}
+
+void route_logits(const float* x, int hidden, int tokens, const float* router, int experts,
+                  float* logits, cudaStream_t stream) {
+    if (tokens > kRouteDecodeTokens || hidden % 4 != 0) {
+        throw std::invalid_argument("flint route_logits: at most 64 tokens over whole float4s");
+    }
+    const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
+    ninfer::pdl::launch_arch(grid, kRouteSmallThreads, 0, stream, route_logits_small_kernel, x,
+                             hidden, tokens, router, experts, logits);
+    check_launch("route logits");
+}
+
 void route(const float* x, int hidden, int tokens, const float* router, int experts, int top_k,
-           float* logits, std::int32_t* ids, float* weights, cudaStream_t stream) {
+           float* logits, std::int32_t* ids, float* weights, cudaStream_t stream,
+           const ExpertRouteBias& held, bool decode) {
     if (top_k > 8 || top_k > experts || experts > kTopkMaxExperts || hidden % 4 != 0) {
         throw std::invalid_argument("flint route: at most 8 of 256 experts over whole float4s");
     }
-    if (tokens <= kRouteTokens) {
-        route_logits_small_kernel<<<experts, kRouteSmallThreads, 0, stream>>>(x, hidden, tokens,
-                                                                             router, experts, logits);
+    if (tokens <= kRouteTokens || (decode && tokens <= kRouteDecodeTokens)) {
+        const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
+        ninfer::pdl::launch_arch(grid, kRouteSmallThreads, 0, stream, route_logits_small_kernel, x,
+                                 hidden, tokens, router, experts, logits);
     } else {
         const dim3 grid(blocks_for(experts, kRouteTileE), blocks_for(tokens, kRouteTileT), 1);
-        route_logits_kernel<<<grid, 256, 0, stream>>>(x, hidden, tokens, router, experts, logits);
+        ninfer::pdl::launch_arch(grid, kRouteThreads, 0, stream, route_logits_kernel, x, hidden,
+                                 tokens, router, experts, logits);
     }
     check_launch("route logits");
-    route_topk_kernel<<<tokens, (experts + 31) / 32 * 32, 0, stream>>>(logits, experts, top_k, ids,
-                                                                       weights);
+    ninfer::pdl::launch_arch(tokens, (experts + 31) / 32 * 32, 0, stream, route_topk_kernel, logits,
+                             experts, top_k, ids, weights, held);
     check_launch("route top-k");
 }
 
 void route_select(const float* x, int hidden, int tokens, const float* router, int experts,
                   int top_k, float* logits, std::int32_t* ids, float* weights, std::int32_t* bounds,
                   std::int32_t* sorted, std::int32_t* active, std::int32_t* active_count,
-                  std::uint32_t* done, cudaStream_t stream) {
+                  std::uint32_t* done, cudaStream_t stream, const ExpertRouteBias& held,
+                  unsigned long long* clear) {
     if (tokens > kRouteTokens || top_k > 8 || top_k > experts || experts > kTopkMaxExperts ||
         hidden % 4 != 0) {
         throw std::invalid_argument("flint route_select: at most 8 tokens, 8 of 256 experts");
     }
-    route_decode_kernel<<<experts, kTopkMaxExperts, 0, stream>>>(
-        x, hidden, tokens, router, experts, top_k, logits, ids, weights, bounds, sorted, active,
-        active_count, done);
+    ninfer::pdl::launch_arch(experts, kTopkMaxExperts, 0, stream, route_decode_kernel, x, hidden,
+                             tokens, router, experts, top_k, logits, ids, weights, bounds, sorted,
+                             active, active_count, done, held, clear,
+                             clear != nullptr ? tokens * hidden : 0);
     check_launch("route_select");
 }
 
@@ -898,15 +1178,27 @@ void swiglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, float
                  cudaStream_t stream) {
     if (width % 32 != 0) { throw std::invalid_argument("flint swiglu_rows: width % 32 != 0"); }
     if (pairs <= 0 || width <= 0) { return; }
-    swiglu_rows_kernel<<<pairs, kGuardThreads, 0, stream>>>(x, width, out, weights);
+    ninfer::pdl::launch_arch(pairs, kGuardThreads, 0, stream, swiglu_rows_kernel, x, width, out,
+                             weights);
     check_launch("swiglu_rows");
+}
+
+void swiglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
+                   const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+    if (width % 32 != 0 || plan.k != width) {
+        throw std::invalid_argument("flint swiglu_matrix: whole 32-value groups of the plan's K");
+    }
+    if (pairs <= 0) { return; }
+    ops::gguf::quantize_moe_glu_activation(plan, routing, pairs, SwigluMiddle{x, width}, out,
+                                           stream);
 }
 
 void scale_columns(__nv_bfloat16* x, int rows, int columns, float* h, int h_rows, float* scale,
                    cudaStream_t stream) {
     if (rows % 32 != 0) { throw std::invalid_argument("flint scale_columns: rows % 32 != 0"); }
     if (columns <= 0) { return; }
-    scale_columns_kernel<<<columns, kGuardThreads, 0, stream>>>(x, rows, h, h_rows, scale);
+    ninfer::pdl::launch_arch(columns, kGuardThreads, 0, stream, scale_columns_kernel, x, rows, h,
+                             h_rows, scale);
     check_launch("scale_columns");
 }
 
@@ -916,27 +1208,30 @@ void quantize_pairs(__nv_bfloat16* middle, int pairs, int width, float* weights,
         throw std::invalid_argument("flint quantize_pairs: whole 32-value groups, at most 1024");
     }
     if (pairs <= 0) { return; }
-    quantize_pairs_kernel<<<pairs, width, 0, stream>>>(middle, width, weights, out);
+    ninfer::pdl::launch_arch(pairs, width, 0, stream, quantize_pairs_kernel, middle, width, weights,
+                             out);
     check_launch("quantize_pairs");
 }
 
 void unscale_columns(float* h, int h_rows, int columns, const float* scale, cudaStream_t stream) {
     if (columns <= 0) { return; }
-    unscale_columns_kernel<<<columns, kGuardThreads, 0, stream>>>(h, h_rows, scale);
+    ninfer::pdl::launch_arch(columns, kGuardThreads, 0, stream, unscale_columns_kernel, h, h_rows,
+                             scale);
     check_launch("unscale_columns");
 }
 
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,
                std::int64_t n, cudaStream_t stream) {
     if (n <= 0) { return; }
-    add_fixed_kernel<<<blocks_for(n, 256), 256, 0, stream>>>(
-        sums, static_cast<const unsigned long long*>(products), flag, n);
+    ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, add_fixed_kernel, sums,
+                             static_cast<const unsigned long long*>(products), flag, n);
     check_launch("add_fixed");
 }
 
 void ffn_combine(const FfnCombineArgs& args, cudaStream_t stream) {
     if (args.next_norm == nullptr) { throw std::invalid_argument("flint ffn_combine: next norm"); }
-    ffn_combine_kernel<<<args.tokens, row_threads(args.hidden), 0, stream>>>(args);
+    ninfer::pdl::launch_arch(args.tokens, row_threads(args.hidden), 0, stream, ffn_combine_kernel,
+                             args);
     check_launch("ffn_combine");
 }
 

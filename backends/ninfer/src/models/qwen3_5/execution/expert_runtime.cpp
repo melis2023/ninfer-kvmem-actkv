@@ -8,9 +8,10 @@
 namespace ninfer::models::qwen3_5::execution {
 
 NativeExpertRuntime::NativeExpertRuntime(const Model& model, DeviceContext& device,
-                                           std::span<const std::uint64_t> keep_free_by_rank,
-                                           std::optional<std::uint64_t> cache_bytes,
-                                           NativeExpertProfile profile, NativeExpertCpu cpu)
+                                         std::span<const std::uint64_t> keep_free_by_rank,
+                                         std::optional<std::uint64_t> cache_bytes,
+                                         NativeExpertProfile profile, NativeExpertCpu cpu,
+                                         const ExpertDiskReads& disk, bool device_waits)
     : profile_(std::move(profile)) {
     const auto& source = model.expert_sources();
     if (profile_.counts && profile_.counts->size() != source.layers.size()) {
@@ -38,15 +39,22 @@ NativeExpertRuntime::NativeExpertRuntime(const Model& model, DeviceContext& devi
     }
     ranks_.resize(device.size());
     cpu_.resize(device.size());
+    delivered_experts_.assign(device.size(), 0);
+    for (std::size_t rank = 0; rank < layers.size(); ++rank) {
+        for (const auto& layer : layers[rank]) { delivered_experts_[rank] += layer.experts.size(); }
+    }
     elastic_ = device.size() == 1 && vmm::granularity(device.rank(0).device) != 0;
     for (std::size_t rank = 0; rank < layers.size(); ++rank) {
         if (layers[rank].empty()) { continue; }
         ExpertDeliveryOptions options;
         options.pair_capacity = ops::detail::kSparseMoeStreamPairs;
+        options.top_k = std::get<MoeConfig>(model.config().text.ffn).num_experts_per_tok;
         options.suspendable = model.weights_suspendable();
         if (cache_bytes) { options.cache_bytes = *cache_bytes / device.size(); }
         options.keep_free_bytes = expert_add(keep_free_by_rank[rank], 512ULL << 20);
         options.elastic = elastic_;
+        options.disk            = disk;
+        options.device_waits    = device_waits;
         const bool computes = std::any_of(cpu_layers[rank].begin(), cpu_layers[rank].end(),
                                           ops::detail::SparseMoeStreamCpu::computes);
         // One device only: every stage's delivery would start its own CPU pool.
@@ -109,6 +117,10 @@ ExpertDelivery& NativeExpertRuntime::layer(std::size_t index) const {
 }
 std::size_t NativeExpertRuntime::local_layer(std::size_t index) const {
     return handles_.at(index).local;
+}
+bool NativeExpertRuntime::can_miss(std::size_t index) const {
+    const std::size_t rank = handles_.at(index).rank;
+    return std::uint64_t(ranks_.at(rank)->memory().cache_slots) < delivered_experts_.at(rank);
 }
 ExpertDeliveryMemory NativeExpertRuntime::memory(std::size_t rank) const noexcept {
     return rank < ranks_.size() && ranks_[rank] ? ranks_[rank]->memory() : ExpertDeliveryMemory{};

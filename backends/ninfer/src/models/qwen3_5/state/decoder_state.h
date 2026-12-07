@@ -25,9 +25,23 @@ struct DecoderStateSpec {
     std::int32_t kv_table_rows              = 1;
     std::uint32_t text_physical_page_groups = 0;
     std::uint32_t mtp_physical_page_groups  = 0;
-    // The rank holding each full-attention layer's KV planes; empty puts every layer on rank 0. The
-    // MTP cache always lives on rank 0.
+    // The rank holding each full-attention layer's KV planes; empty puts every layer on rank 0.
     std::vector<std::size_t> text_layer_rank;
+    // Tensor parallelism: how many of every full-attention layer's KV heads each rank holds, in
+    // rank order (ranks [0, size) each hold a non-empty contiguous run). Empty keeps every head of
+    // a layer on its `text_layer_rank` rank.
+    std::vector<std::int32_t> text_kv_head_shares;
+    // Position-split attention (--tensor-attention positions): every full-attention layer has
+    // planes on ranks [0, size), each holding every KV head of the physical pages p with
+    // p % size == its rank. Zero (or one) keeps the head shares or layer ranks above.
+    std::uint32_t text_kv_position_ranks = 0;
+    // Tensor parallelism dividing MTP's attention: how many of its KV heads each rank holds, as
+    // `text_kv_head_shares`. Empty keeps the MTP cache whole on rank 0.
+    std::vector<std::int32_t> mtp_kv_head_shares;
+    // Invariant attention reductions over the text cache (--invariant-attention): its attention
+    // calls split their keys into fixed segments for the capacity
+    // (ops::causal_attention_invariant_segment_keys).
+    bool invariant_attention = false;
 };
 
 struct PagedKVCacheLayout {
@@ -39,6 +53,12 @@ struct PagedKVCacheLayout {
     std::int32_t kv_heads     = 0;
     std::int32_t head_dim     = 0;
     KvCacheStorage storage    = KvCacheStorage::BFloat16;
+    // Tensor parallelism: each rank's KV heads of every layer; empty when one rank holds a layer.
+    std::vector<std::int32_t> head_shares;
+    // Position-split attention: the ranks whose planes divide every layer's pages; 0 otherwise.
+    std::uint32_t position_ranks = 0;
+    // Invariant attention reductions: the keys of one split, 0 for the tuned splits.
+    std::uint32_t attention_segment_keys = 0;
 
     [[nodiscard]] std::size_t payload_bytes() const noexcept { return pages.payload_bytes(); }
 };
@@ -52,7 +72,8 @@ public:
     [[nodiscard]] bool valid() const noexcept { return cache_ != nullptr; }
 
     [[nodiscard]] std::uint32_t max_context() const noexcept;
-    [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer) const;
+    // `rank`: a tensor-parallel rank's heads of the layer; 0 otherwise.
+    [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer, std::size_t rank = 0) const;
 
 private:
     friend class PagedKVCache;
@@ -91,14 +112,35 @@ public:
 
     [[nodiscard]] PagedKVCacheView execution_view(const KVExecutionRowLease& row) const;
 
-    [[nodiscard]] PagedKVBatchLayerView batch_layer_view(std::uint32_t layer) const;
+    // `rank`: a tensor-parallel rank's heads of the layer; 0 otherwise.
+    [[nodiscard]] PagedKVBatchLayerView batch_layer_view(std::uint32_t layer,
+                                                         std::size_t rank = 0) const;
     // The rank holding this layer's KV planes, which is also the rank whose block table it reads.
+    // With tensor parallelism every rank in `head_shares()` holds some of them; this is rank 0.
     [[nodiscard]] std::size_t layer_rank(std::uint32_t layer) const;
+
+    // Tensor parallelism: each rank's KV heads of every layer; empty otherwise.
+    [[nodiscard]] std::span<const std::int32_t> head_shares() const noexcept {
+        return head_shares_;
+    }
+
+    // Position-split attention: the ranks whose planes divide every layer's pages (each rank's
+    // views give its page stride and residue); 0 otherwise.
+    [[nodiscard]] std::uint32_t position_ranks() const noexcept { return position_ranks_; }
+
+    // Invariant attention reductions: the keys of one split every attention call over this cache
+    // takes (CausalAttentionExecutionEnvelope::invariant_segment_keys); 0 for the tuned splits.
+    [[nodiscard]] std::uint32_t attention_segment_keys() const noexcept {
+        return attention_segment_keys_;
+    }
 
 private:
     friend class PagedKVCacheView;
-    [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer,
-                                              const KVExecutionRowHandle* row) const;
+    [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer, const KVExecutionRowHandle* row,
+                                              std::size_t rank) const;
+    // A rank's plane of a layer: `kind` 0 K, 1 V, 2 K scales, 3 V scales.
+    [[nodiscard]] std::size_t plane_index(std::uint32_t layer, std::size_t rank,
+                                          std::size_t kind) const;
 
     DeviceKVPagePool pages_;
     KVExecutionTablePool execution_tables_;
@@ -107,6 +149,9 @@ private:
     std::int32_t kv_heads_     = 0;
     std::int32_t head_dim_     = 0;
     KvCacheStorage storage_    = KvCacheStorage::BFloat16;
+    std::vector<std::int32_t> head_shares_;
+    std::uint32_t position_ranks_         = 0;
+    std::uint32_t attention_segment_keys_ = 0;
 };
 
 struct DecoderStateLayout {

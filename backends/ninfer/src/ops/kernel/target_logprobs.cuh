@@ -1,8 +1,10 @@
 #pragma once
 
 // Implements: include/ninfer/ops/target_logprobs.h
-// Match: contiguous BF16 [physical_rows,C], I32 [C], and FP32 [C].
-// Algorithm assumptions: one 256-thread CTA performs a single-pass online logsumexp per column.
+// Match: contiguous BF16 or FP32 [physical_rows,C], I32 [C], and FP32 [C].
+// Algorithm assumptions: one CTA per column (1,024 threads for at most kTargetLogprobsWideColumns
+// columns, 256 otherwise) performs a single-pass online logsumexp: 16-byte loads, several in flight
+// per thread, each group of loaded values rescaling the running sum once.
 
 #include "ops/common/warp.cuh"
 
@@ -13,7 +15,16 @@
 
 namespace ninfer::ops {
 
-inline constexpr int kTargetLogprobsBlock = 256;
+inline constexpr int kTargetLogprobsBlock       = 256;
+inline constexpr int kTargetLogprobsWideBlock   = 1024;
+inline constexpr int kTargetLogprobsWideColumns = 32;
+
+// Logits are BF16, or FP32 where the head writes its unrounded sums.
+__device__ __forceinline__ float logprob_logit(__nv_bfloat16 value) {
+    return __bfloat162float(value);
+}
+
+__device__ __forceinline__ float logprob_logit(float value) { return value; }
 
 template <int BlockSize>
 __device__ __forceinline__ float target_logprobs_block_max(float value) {
@@ -38,27 +49,85 @@ __device__ __forceinline__ float target_logprobs_block_max(float value) {
     return result;
 }
 
-template <int BlockSize>
+// One logit into a thread's running maximum and sum. A -inf logit (a token the distribution
+// excludes, see target_logprobs.h) adds nothing; it is skipped, as expf(-inf - -inf) would
+// NaN-poison a sum that has seen no finite value yet.
+__device__ __forceinline__ void target_logprobs_add(float value, float& maximum, float& sum) {
+    if (value == -CUDART_INF_F) { return; }
+    const float next = fmaxf(maximum, value);
+    if (next > maximum) { sum *= expf(maximum - next); }
+    maximum = next;
+    sum += expf(value - maximum);
+}
+
+// Unroll 16-byte vectors of logits into the running maximum and sum, rescaling the sum once. Once
+// the maximum is finite, an excluded (-inf) logit's expf(-inf) adds exactly 0.
+template <int Unroll, typename Logit>
+__device__ __forceinline__ void target_logprobs_add_vectors(const uint4 (&vectors)[Unroll],
+                                                            float& maximum, float& sum) {
+    constexpr int kPerVector = 16 / static_cast<int>(sizeof(Logit));
+    float values[Unroll * kPerVector];
+#pragma unroll
+    for (int u = 0; u < Unroll; ++u) {
+        if constexpr (sizeof(Logit) == 2) {
+            const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&vectors[u]);
+#pragma unroll
+            for (int j = 0; j < kPerVector / 2; ++j) {
+                const float2 pair                     = __bfloat1622float2(pairs[j]);
+                values[u * kPerVector + 2 * j]     = pair.x;
+                values[u * kPerVector + 2 * j + 1] = pair.y;
+            }
+        } else {
+            const auto* floats = reinterpret_cast<const float*>(&vectors[u]);
+#pragma unroll
+            for (int j = 0; j < kPerVector; ++j) { values[u * kPerVector + j] = floats[j]; }
+        }
+    }
+    float group = -CUDART_INF_F;
+#pragma unroll
+    for (int i = 0; i < Unroll * kPerVector; ++i) { group = fmaxf(group, values[i]); }
+    if (group == -CUDART_INF_F) { return; }
+    const float next = fmaxf(maximum, group);
+    sum *= expf(maximum - next);
+    maximum   = next;
+    float add = 0.0f;
+#pragma unroll
+    for (int i = 0; i < Unroll * kPerVector; ++i) { add += expf(values[i] - next); }
+    sum += add;
+}
+
+template <int BlockSize, typename Logit>
 __launch_bounds__(BlockSize) __global__
-    void target_logprobs_kernel(const __nv_bfloat16* logits, const std::int32_t* target_ids,
-                                float* output, std::int32_t valid_rows,
-                                std::int32_t physical_rows) {
+    void target_logprobs_kernel(const Logit* logits, const std::int32_t* target_ids, float* output,
+                                std::int32_t valid_rows, std::int32_t physical_rows) {
+    constexpr int kPerVector = 16 / static_cast<int>(sizeof(Logit));
+    constexpr int kUnroll    = 4;
     const std::int32_t column = static_cast<std::int32_t>(blockIdx.x);
-    const std::int64_t base   = static_cast<std::int64_t>(column) * physical_rows;
+    const Logit* row_logits   = logits + static_cast<std::int64_t>(column) * physical_rows;
+    const int thread          = static_cast<int>(threadIdx.x);
 
     float local_max = -CUDART_INF_F;
     float local_sum = 0.0f;
-    // Requires finite logits (see target_logprobs.h): -inf before any finite value in a
-    // thread's subsequence NaN-poisons local_sum through expf(-inf - -inf).
-    for (std::int32_t row = static_cast<std::int32_t>(threadIdx.x); row < valid_rows;
-         row += BlockSize) {
-        const float value   = __bfloat162float(logits[base + row]);
-        const float new_max = fmaxf(local_max, value);
-        if (new_max > local_max) {
-            local_sum *= expf(local_max - new_max);
-        }
-        local_max = new_max;
-        local_sum += expf(value - local_max);
+    // Rows before the column's first 16-byte boundary, the vectors, then the remaining rows.
+    const auto address = reinterpret_cast<std::uintptr_t>(row_logits);
+    const std::int32_t head =
+        min(valid_rows, static_cast<std::int32_t>(((16U - (address & 15U)) & 15U) / sizeof(Logit)));
+    if (thread < head) { target_logprobs_add(logprob_logit(row_logits[thread]), local_max, local_sum); }
+    const auto* vectors         = reinterpret_cast<const uint4*>(row_logits + head);
+    const std::int32_t count    = (valid_rows - head) / kPerVector;
+    std::int32_t vector         = thread;
+    for (; vector + (kUnroll - 1) * BlockSize < count; vector += kUnroll * BlockSize) {
+        uint4 loaded[kUnroll];
+#pragma unroll
+        for (int u = 0; u < kUnroll; ++u) { loaded[u] = __ldg(vectors + vector + u * BlockSize); }
+        target_logprobs_add_vectors<kUnroll, Logit>(loaded, local_max, local_sum);
+    }
+    for (; vector < count; vector += BlockSize) {
+        const uint4 loaded[1] = {__ldg(vectors + vector)};
+        target_logprobs_add_vectors<1, Logit>(loaded, local_max, local_sum);
+    }
+    for (std::int32_t row = head + count * kPerVector + thread; row < valid_rows; row += BlockSize) {
+        target_logprobs_add(logprob_logit(row_logits[row]), local_max, local_sum);
     }
     const float maximum = target_logprobs_block_max<BlockSize>(local_max);
 
@@ -66,7 +135,7 @@ __launch_bounds__(BlockSize) __global__
     __shared__ float warp_sums[BlockSize / kWarpSize];
     const float sum = block_reduce_sum<BlockSize>(local_sum, warp_sums);
     if (threadIdx.x == 0) {
-        const float target = __bfloat162float(logits[base + target_ids[column]]);
+        const float target = logprob_logit(row_logits[target_ids[column]]);
         output[column]     = target - maximum - logf(sum);
     }
 }

@@ -32,6 +32,7 @@
   "make_ngram_vocab_size_divisible_by": 128,
   "ple_conv_kernel_size": 4,
   "tie_word_embeddings": false,
+  "gdn_gate_silu": false,
   "rms_norm_eps": 9.999999974752427e-07,
   "eos_token_id": 248044,
   "ngram_seed": 1234,

@@ -8,10 +8,12 @@
 #include "ninfer/observability/execution.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <new>
 #include <optional>
 #include <stdexcept>
@@ -26,6 +28,10 @@ enum class SamplingMode : std::uint8_t {
     Thinking,
     NonThinking,
 };
+
+// The sampler keeps at most this many candidates. A request top_k above it is clamped to it; zero
+// means no explicit limit, the same as the cap.
+inline constexpr std::int32_t kSamplingTopKCap = 64;
 
 // Immutable model-owned values used when a request does not override a sampling field. Seed is
 // deliberately excluded: it is an execution choice rather than a model recommendation.
@@ -71,6 +77,11 @@ struct ResolvedSamplingParameters {
     float presence_penalty  = 0.0F;
     float frequency_penalty = 0.0F;
     std::uint64_t seed      = 0;
+    // The sampled token is the one with the largest log probability plus a Gumbel noise keyed by
+    // its id, instead of the one whose cumulative probability first passes one keyed uniform
+    // (EngineOptions::gumbel_sampling). Both draw from the same distribution; for the same seed
+    // they give different tokens.
+    bool gumbel = false;
 };
 
 enum class OutputChannel : std::uint8_t {
@@ -92,15 +103,51 @@ struct StopPolicy {
 };
 
 // What the reasoning-loop guard does when the open thinking keeps repeating itself (every 512
-// thinking tokens: the last 2,048 characters repeat a period of at most 64 characters, or the share
+// thinking tokens: the last 1,024 characters repeat a period of at most 64 characters, or the share
 // of the last 2,000 words inside a 12-word passage seen three times reaches 25 %).
 enum class ReasoningLoopAction : std::uint8_t {
     Off,      // no check
     Stop,     // end the request there (FinishReason::OutputLimit)
     Conclude, // inject the thinking-close control (as a reached thinking budget does) and let the
-              // model answer; Stop when early close is unavailable (always on Gemma 4 and
-              // Flint) or the remaining output budget cannot hold the control span and one more
-              // token
+              // model answer; Stop when the frontend has no close control or the remaining
+              // output budget cannot hold the control span and one more token
+};
+
+// A caller's live request to close a running request's reasoning now and answer ("answer now").
+// Any thread may call request(); the request's output session reads it at the end of each round
+// and, while reasoning is open, injects the thinking-close control as a reached thinking budget
+// does. The session marks the signal answering once it commits the first output after reasoning,
+// or the first output of a reply that does not reason; a later request() is then refused.
+class AnswerNowSignal {
+public:
+    enum class State : std::uint8_t {
+        Waiting,   // no request yet; the reply may still reason
+        Requested, // the reply concludes at the end of its next round in reasoning
+        Answering, // the reply is past its reasoning: a request is refused
+    };
+
+    // True when the request is accepted: the reply had not started answering.
+    bool request() noexcept {
+        State expected = State::Waiting;
+        return state_.compare_exchange_strong(expected, State::Requested,
+                                              std::memory_order_acq_rel) ||
+               expected == State::Requested;
+    }
+
+    [[nodiscard]] bool requested() const noexcept {
+        return state_.load(std::memory_order_acquire) == State::Requested;
+    }
+
+    [[nodiscard]] State state() const noexcept { return state_.load(std::memory_order_acquire); }
+
+    // The output session's mark: a request() that has not arrived yet is refused.
+    void mark_answering() noexcept {
+        State expected = State::Waiting;
+        state_.compare_exchange_strong(expected, State::Answering, std::memory_order_acq_rel);
+    }
+
+private:
+    std::atomic<State> state_{State::Waiting};
 };
 
 struct ThinkingControlOptions {
@@ -114,6 +161,10 @@ struct ThinkingControlOptions {
     // Whether canonical early-close guidance and control tokens can be inserted.
     bool early_close_available = true;
     ReasoningLoopAction loop   = ReasoningLoopAction::Off;
+    // The caller's answer-now signal, or none. It concludes like ReasoningLoopAction::Conclude: a
+    // request whose remaining output budget cannot hold the control span and one more token, or
+    // whose frontend has no close control, keeps reasoning.
+    std::shared_ptr<AnswerNowSignal> answer_now;
 };
 
 enum class StructuredOutputKind : std::uint8_t {
@@ -141,6 +192,12 @@ struct StructuredOutputOptions {
 
 struct ExecutionOptions {
     StructuredOutputOptions structured_output;
+    // vLLM's bad_words: strings the generated text never contains, whatever tokens would spell
+    // them. Each loses its leading ASCII whitespace; at most 128 distinct non-empty strings of at
+    // most 256 bytes. The text is the bytes of the generated tokens, separated at each special
+    // token. Sampling masks every token that would complete a string, in every speculative
+    // column. Requires an Engine started with structured_output, whose masks carry the bans.
+    std::vector<std::string> bad_words;
     SamplingOverrides sampling;
     // Present on a thinking request: from the token after the model closes its reasoning block,
     // sampling switches to these values, omitted ones taken from the post-thinking preset and an
@@ -188,17 +245,7 @@ struct NgramSessionHints {
     // prior generated proposals must not reuse the random draws that produced them.
 };
 
-enum class ToolChoiceMode : std::uint8_t { Auto, None, Required };
-enum class ToolConstraintMode : std::uint8_t { Automatic, Basic };
-struct ToolChoice {
-    ToolChoiceMode mode = ToolChoiceMode::Auto;
-    std::optional<std::vector<std::string>> allowed_names;
-    bool parallel = true;
-    ToolConstraintMode constraints = ToolConstraintMode::Automatic;
-};
-
 struct RequestOptions {
-    ToolChoice tool_choice;
     ExecutionOptions execution;
     StopPolicy stop;
     OutputOptions output;
@@ -369,6 +416,15 @@ enum class PromptContinuationMode : std::uint8_t {
     ContinueFinalAssistant,
 };
 
+// The most LoRA adapters one Engine loads (EngineOptions::lora_adapters).
+inline constexpr std::size_t kMaximumLoraAdapters = 8;
+
+// One loaded LoRA adapter's scale for a request: `id` indexes EngineOptions::lora_adapters.
+struct LoraScale {
+    std::uint32_t id = 0;
+    float scale      = 0.0F;
+};
+
 struct PromptOptions {
     PromptContinuationMode continuation = PromptContinuationMode::NewAssistantTurn;
     std::optional<bool> enable_thinking;
@@ -383,9 +439,19 @@ struct PromptOptions {
     // Function the caller selected. Its call opener is appended to the generation prompt, so the
     // answer can only continue inside that call. Requires a new assistant turn with thinking off.
     std::string forced_tool_name;
+    // The generation prompt opens the answer itself, for a read of its first token (a typed
+    // decision, a rerank judgement): Inkling 2, whose model writes each block's header itself,
+    // gets its text block's header and opener. The other families' prompts already end where the
+    // answer starts when thinking is off. A new assistant turn without a forced call.
+    bool open_answer = false;
     // Name of an EngineOptions::grafts entry to place in front of the rendered prompt; empty for
     // none. The rendered prompt should carry no system turn of its own: the graft already holds one.
     std::string graft;
+    // The request's LoRA adapters (EngineOptions::lora_adapters, by index), as llama.cpp's `lora`
+    // field: each listed adapter runs at its scale and every other at zero. Unset runs each at its
+    // EngineOptions scale. The scales belong to the prompt's cache identity: a cached prefix
+    // serves only requests that run the same adapters at the same scales.
+    std::optional<std::vector<LoraScale>> lora;
     // The request drafts (ExecutionOptions::speculative_drafting). False prepares no n-gram
     // proposal index or sources: a request that does not draft reads one token.
     bool speculative_drafting = true;
@@ -499,6 +565,9 @@ enum class RequestErrorKind : std::uint8_t {
     QueueTimeout,
     Cancelled,
     Unavailable,
+    // The model's logits came out non-finite, or it selected a token outside its vocabulary: the
+    // request ends, and the Engine goes on serving.
+    NumericalFailure,
 };
 
 class RequestError final : public std::invalid_argument {
@@ -513,7 +582,10 @@ private:
 };
 
 struct PromptSummary {
-    bool starts_in_reasoning    = false;
+    bool starts_in_reasoning = false;
+    // The chat prompt leaves reasoning to the model, which opens it itself: Inkling 2's thinking
+    // blocks, Flint's <think> and Gemma 4's thought channel while the template has thinking on.
+    bool model_opens_reasoning  = false;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
 };
@@ -657,9 +729,6 @@ struct GenerationResult {
     std::uint32_t reasoning_tokens = 0;
     FinishReason finish_reason     = FinishReason::None;
     std::optional<std::string> matched_stop_string;
-    // Logical uncached prompt tokens accepted at completed prefill boundaries.
-    // Excludes reused prefixes and internal replay; may be partial or zero on cancellation.
-    std::uint32_t computed_prompt_tokens = 0;
     std::uint32_t reused_prompt_tokens = 0;
     PrefixReusePath prefix_reuse_path  = PrefixReusePath::Root;
     MaterializationDiagnostics materialization;
@@ -672,6 +741,10 @@ struct GenerationResult {
     SpeculativeStats speculative;
     NgramArchiveStats ngram_archive;
     ThinkingBudgetStats thinking;
+    BadWordsStats bad_words;
+    // Times the request was parked because the Device KV pool could not extend its lease: its
+    // sequence ended and it queued again where it stood.
+    std::uint32_t kv_parks = 0;
     // Engine::submit_branches: one record per branch, in order; empty for every other request.
     std::vector<BranchResult> branches;
 };

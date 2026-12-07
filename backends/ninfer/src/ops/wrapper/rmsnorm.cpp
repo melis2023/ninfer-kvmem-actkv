@@ -48,10 +48,14 @@ void require_same_shape(const Tensor& a, const Tensor& b, const char* b_label) {
 namespace {
 
 void rmsnorm_impl(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
-                  const Tensor* z, bool sigmoid_gate, Tensor& out, cudaStream_t stream) {
-    if (x.dtype != DType::BF16 || weight.dtype != DType::BF16 || out.dtype != DType::BF16 ||
-        (z != nullptr && z->dtype != DType::BF16)) {
-        throw std::invalid_argument("rmsnorm: x/weight/z/out must be BF16");
+                  const Tensor* z, bool sigmoid_gate, Tensor& out, cudaStream_t stream,
+                  void* vector_input = nullptr, std::int32_t vector_k = 0,
+                  bool transposed = false) {
+    if ((x.dtype != DType::BF16 && x.dtype != DType::FP32) || out.dtype != x.dtype ||
+        (weight.dtype != DType::BF16 && weight.dtype != DType::FP32) ||
+        (z != nullptr && (x.dtype != DType::BF16 || z->dtype != DType::BF16))) {
+        throw std::invalid_argument(
+            "rmsnorm: x/out must share BF16 or FP32; gating requires BF16; weight BF16 or FP32");
     }
     if (!(eps > 0.0f) || !std::isfinite(eps)) {
         throw std::invalid_argument("rmsnorm: eps must be positive and finite");
@@ -83,7 +87,8 @@ void rmsnorm_impl(const Tensor& x, const Tensor& weight, float eps, bool unit_of
         throw std::invalid_argument("rmsnorm: x/weight/z/out data must be non-null");
     }
 
-    detail::rmsnorm_launch(x, weight, eps, unit_offset, z, sigmoid_gate, out, stream);
+    detail::rmsnorm_launch(x, weight, eps, unit_offset, z, sigmoid_gate, out, stream,
+                           vector_input, vector_k, transposed);
 }
 
 } // namespace
@@ -91,6 +96,21 @@ void rmsnorm_impl(const Tensor& x, const Tensor& weight, float eps, bool unit_of
 void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset, Tensor& out,
              cudaStream_t stream) {
     rmsnorm_impl(x, weight, eps, unit_offset, nullptr, false, out, stream);
+}
+
+bool rmsnorm_quantize_supported(const Tensor& weight, bool unit_offset, bool gated) {
+    return weight.dtype == DType::BF16 &&
+           detail::rmsnorm_q8_route(weight.ne[0], unit_offset, gated);
+}
+
+void rmsnorm_quantize(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
+                      const Tensor* z, Tensor& out, void* vector_input, std::int32_t k,
+                      cudaStream_t stream, bool transposed) {
+    if (vector_input == nullptr) {
+        throw std::invalid_argument("rmsnorm_quantize: the q8 activation must be non-null");
+    }
+    rmsnorm_impl(x, weight, eps, z == nullptr && unit_offset, z, false, out, stream, vector_input,
+                 k, transposed);
 }
 
 void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, GateActivation gate,

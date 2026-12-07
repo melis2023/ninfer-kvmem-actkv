@@ -1,18 +1,24 @@
 #include "guarded_main.h"
 #include "ninfer/engine.h"
 
+#include <cuda_runtime.h>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 // Opt-in public Engine regression: text + MTP, with an embedded or named companion ngram table.
 // The full model needs two 24 GiB cards; NINFER_FLASH_NEXT_DEVICES defaults to 0,1.
+// NINFER_FLASH_NEXT_LOOP_ADAPTER runs every check with a loop adapter overlay
+// (NINFER_FLASH_NEXT_LOOP_PASSES and NINFER_FLASH_NEXT_LOOP_CD_OMEGA set its run).
 namespace {
 int failures = 0;
 int target_differences = 0, batch_differences = 0;
@@ -51,6 +57,15 @@ ninfer::EngineOptions options(const char* artifact, std::uint32_t drafts = 0) {
     if (drafts) {
         o.speculative.backend = ninfer::SpeculativeBackend::Mtp;
         o.speculative.draft_tokens = drafts;
+    }
+    if (const char* adapter = std::getenv("NINFER_FLASH_NEXT_LOOP_ADAPTER"); adapter && *adapter) {
+        o.loop_depth.adapter = adapter;
+        if (const char* passes = std::getenv("NINFER_FLASH_NEXT_LOOP_PASSES")) {
+            o.loop_depth.passes = static_cast<std::uint32_t>(std::stoul(passes));
+        }
+        if (const char* omega = std::getenv("NINFER_FLASH_NEXT_LOOP_CD_OMEGA")) {
+            o.loop_depth.cd_omega = std::stof(omega);
+        }
     }
     return o;
 }
@@ -120,7 +135,7 @@ public:
 void sampling_test(const char* artifact) {
     for (bool graphs : {true, false}) {
         auto o = options(artifact, 1);
-        o.use_cuda_graph = graphs;
+        o.cuda_graph_mode = graphs ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
         ninfer::Engine engine(o);
         auto requests = cases();
         for (std::size_t c = 0; c < 5; ++c) {
@@ -195,11 +210,15 @@ void cache_test(const char* artifact) {
     {
         ninfer::Engine engine(cached);
         (void)engine.generate(engine.prepare_tokens(first), r);
+        // Another prompt takes the sequence, which keeps the first prompt's state in the store: a
+        // prompt that continues from the end of the sequence's last prompt resumes there in place
+        // and stores no image of it.
+        (void)engine.generate(engine.prepare_tokens(pressure), r);
         const auto live = engine.generate(engine.prepare_tokens(extended), r);
-        check(live.reused_prompt_tokens == first.size(), "live comparison uses the same 700-token prefix");
+        check(live.reused_prompt_tokens == first.size(),
+              "the first Engine resumes from the stored 700-token prefix");
         prefix_reference = live.generated_token_ids;
         std::cout << "CACHE_LIVE_EQUALS_COLD " << (prefix_reference == enabled_reference) << '\n';
-        (void)engine.generate(engine.prepare_tokens(pressure), r);
     }
     std::size_t files = 0;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) {
@@ -248,6 +267,244 @@ void cache_test(const char* artifact) {
     }
     std::filesystem::remove_all(directory);
     std::cout << "disk cache: " << files << " images; failures=" << failures << '\n';
+}
+
+// A PPM image of a gradient that `seed` varies.
+std::vector<std::uint8_t> gradient_ppm(int width, int height, int seed) {
+    const std::string header =
+        "P6\n" + std::to_string(width) + ' ' + std::to_string(height) + "\n255\n";
+    std::vector<std::uint8_t> ppm(header.begin(), header.end());
+    for (int index = 0; index < width * height; ++index) {
+        ppm.push_back(static_cast<std::uint8_t>((index + seed) & 0xff));
+        ppm.push_back(static_cast<std::uint8_t>((index * 3 + seed) & 0xff));
+        ppm.push_back(static_cast<std::uint8_t>((index * 7) & 0xff));
+    }
+    return ppm;
+}
+
+// A conversation whose user turn i shows images[i] (nothing when it is empty) and asks the turn's
+// question, with the answers so far.
+ninfer::PromptInput media_conversation(const std::vector<std::vector<std::uint8_t>>& images,
+                                       const std::vector<ninfer::GenerationResult>& answers) {
+    static constexpr std::array<const char*, 3> kQuestions{
+        "Describe the colours and the pattern of this image in two sentences.",
+        "Give one more detail about the image.",
+        "Compare the two images."};
+    ninfer::PromptInput input;
+    for (std::size_t turn = 0; turn < images.size(); ++turn) {
+        ninfer::ChatMessage user;
+        user.role = ninfer::ChatRole::User;
+        if (!images[turn].empty()) {
+            ninfer::MessagePart image;
+            image.kind              = ninfer::MessagePartKind::Media;
+            image.media.kind        = ninfer::MediaKind::Image;
+            image.media.bytes       = images[turn];
+            image.media.media_type  = "image/x-portable-pixmap";
+            image.media.source_name = "turn" + std::to_string(turn) + ".ppm";
+            user.parts.push_back(std::move(image));
+        }
+        user.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = kQuestions.at(turn), .media = {}});
+        input.messages.push_back(std::move(user));
+        if (turn < answers.size()) {
+            ninfer::ChatMessage assistant;
+            assistant.role              = ninfer::ChatRole::Assistant;
+            assistant.reasoning_content = answers[turn].reasoning;
+            assistant.parts.push_back(ninfer::MessagePart{
+                .kind = ninfer::MessagePartKind::Text, .text = answers[turn].content, .media = {}});
+            input.messages.push_back(std::move(assistant));
+        }
+    }
+    input.options.enable_thinking = false;
+    return input;
+}
+
+// Media prompts in the context cache: a follow-up turn resumes past the image without encoding it
+// again, a new image is encoded alone after the reused prefix, a changed image is not reused, a
+// restarted Engine restores a media prefix from disk as the live one ran, and media requests draft
+// with MTP. NINFER_FLASH_NEXT_EXPERTS=host|disk places the experts.
+void media_cache_test(const char* artifact) {
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("ninfer-flash-media-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directory(directory);
+    auto o = options(artifact, 4);
+    o.enable_vision = true;
+    o.max_concurrency = 1;
+    o.context_cache.enabled = true;
+    // One image fits the host budget, so older ones go to disk.
+    o.context_cache.host_cache_budget_bytes = 192ULL << 20;
+    o.context_cache.disk_kv_path = directory;
+    o.context_cache.disk_kv_restore = true;
+    if (const char* experts = std::getenv("NINFER_FLASH_NEXT_EXPERTS")) {
+        const std::string_view place(experts);
+        if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
+        if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
+    }
+    const auto r = request(24);
+    const auto a = gradient_ppm(512, 384, 0), b = gradient_ppm(384, 256, 91);
+    auto changed = a;
+    changed[changed.size() - 2] ^= 0x33U;
+    const auto report = [](const char* label, const ninfer::GenerationResult& result) {
+        std::cout << "MEDIA " << label << " prompt=" << result.prompt.prompt_tokens
+                  << " reused=" << result.reused_prompt_tokens
+                  << " vision_s=" << result.timings.vision_seconds
+                  << " prefill_s=" << result.timings.prefill_seconds
+                  << " rounds=" << result.speculative.rounds
+                  << " drafted=" << result.speculative.drafted_tokens
+                  << " accepted=" << result.speculative.accepted_tokens << '\n';
+    };
+    ninfer::GenerationResult first, again;
+    {
+        ninfer::Engine engine(o);
+        first = engine.generate(engine.prepare(media_conversation({a}, {})), r);
+        report("first", first);
+        check(first.prompt.has_media && first.generated_token_ids.size() == 24,
+              "a media request completes");
+        check(first.speculative.rounds > 0, "a media request drafts with MTP");
+        const auto followup = media_conversation({a, {}}, {first});
+        const auto second = engine.generate(engine.prepare(followup), r);
+        report("second", second);
+        check(second.reused_prompt_tokens > 0 && second.timings.vision_seconds == 0.0,
+              "a follow-up turn resumes past its image without encoding it again");
+        again = engine.generate(engine.prepare(followup), r);
+        report("again", again);
+        check(again.reused_prompt_tokens > 0 && again.timings.vision_seconds == 0.0,
+              "the same turn resumes from its own closure");
+        // Another prompt takes the sequence, which keeps the turn's closure in the store for the
+        // restarted Engine below: a prompt that continues the sequence's last one resumes there in
+        // place and stores no image of the closure it passes.
+        (void)engine.generate(engine.prepare_tokens(tokens(64, 5)), r);
+        const auto third =
+            engine.generate(engine.prepare(media_conversation({a, {}, b}, {first, second})), r);
+        report("third", third);
+        check(third.reused_prompt_tokens > 0 && third.timings.vision_seconds > 0.0,
+              "a new image is encoded after the reused prefix");
+        const auto miss = engine.generate(
+            engine.prepare(media_conversation({changed, {}, b}, {first, second})), r);
+        report("miss", miss);
+        check(miss.reused_prompt_tokens == 0 && miss.timings.vision_seconds > 0.0,
+              "a changed image is not reused but encoded");
+    }
+    std::size_t files = 0;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(directory)) {
+        files += entry.path().extension() == ".img" ? 1 : 0;
+    }
+    check(files > 0, "media images spill to disk");
+    {
+        ninfer::Engine engine(o);
+        const auto restored = engine.generate(
+            engine.prepare(media_conversation({a, {}}, {first})), r);
+        report("restored", restored);
+        check(restored.reused_prompt_tokens == again.reused_prompt_tokens &&
+                  restored.timings.vision_seconds == 0.0,
+              "a restarted Engine restores the media prefix from disk");
+        check(restored.generated_token_ids == again.generated_token_ids,
+              "the disk-restored media prefix continues as the live one");
+    }
+    std::filesystem::remove_all(directory);
+    std::cout << "MEDIA_CACHE files=" << files << " failures=" << failures << '\n';
+}
+
+// The prompt steps a streaming request reports: the prompt tokens processed after each.
+class PromptSteps final : public ninfer::OutputSink {
+public:
+    void start(ninfer::GenerationStart) override {}
+    void progress(ninfer::PromptProgress progress) override {
+        processed.push_back(progress.processed_prompt_tokens);
+    }
+    void timing(ninfer::GenerationTimingObservation) override {}
+    void publish(ninfer::OutputDelta) override {}
+    std::vector<std::uint32_t> processed;
+};
+
+// A system prompt's state in the context cache: two conversations share a system message of
+// about 1,100 tokens, and the second resumes from the state the first kept at its end and decodes
+// as it does on an Engine that never saw the first. With host or disk experts on one device the
+// first request's step passes the frontier rather than ending there, since its question fills a
+// chunk wider than the narrow ones (more than 64 tokens), so its prompt goes in one step up to its
+// turn's closure; with host experts, whose CPU share takes prompt chunks of up to 64 tokens, the
+// second's short question alone on a fresh Engine is a narrow step of its own after the frontier.
+// NINFER_FLASH_NEXT_EXPERTS=host|disk places the experts.
+void shared_prefix_test(const char* artifact) {
+    auto o = options(artifact, 4);
+    o.max_concurrency = 1;
+    o.context_cache.enabled = true;
+    o.context_cache.host_cache_budget_bytes = 1ULL << 30;
+    bool spans = false, host = false;
+    if (const char* experts = std::getenv("NINFER_FLASH_NEXT_EXPERTS")) {
+        const std::string_view place(experts);
+        if (place == "host") { o.expert_residency = ninfer::ExpertResidency::Host; }
+        if (place == "disk") { o.expert_residency = ninfer::ExpertResidency::Disk; }
+        spans = (place == "host" || place == "disk") && o.devices.size() == 1;
+        host  = spans && place == "host";
+    }
+    std::string system = "You keep the weather log of a mountain station.\n";
+    for (int i = 0; i < 60; ++i) {
+        system += "Day " + std::to_string(i + 1) + ": wind " + std::to_string((i * 7) % 31) +
+                  " km/h from the " + (i % 3 == 0 ? "north" : i % 3 == 1 ? "west" : "south") +
+                  ", " + std::to_string((i * 13) % 17) + " degrees.\n";
+    }
+    const auto conversation = [&](const char* question) {
+        ninfer::PromptInput input;
+        input.messages.push_back(ninfer::ChatMessage{
+            .role  = ninfer::ChatRole::System,
+            .parts = {ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = system}}});
+        input.messages.push_back(ninfer::ChatMessage{
+            .role  = ninfer::ChatRole::User,
+            .parts = {
+                ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = question}}});
+        input.options.enable_thinking = false;
+        return input;
+    };
+    const auto first = conversation(
+        "Go through the log above one day at a time. For every day, compare its wind speed with "
+        "the speeds of the day before it and the day after it, note where the wind came from, "
+        "and keep the temperature in mind. When you have gone through all sixty days, tell me "
+        "which single day had the strongest wind, how strong it was, from which direction it "
+        "came, how warm it was on that day, and whether the day before or the day after was "
+        "calmer. Answer in one plain sentence without a list, and do not repeat the log.");
+    const auto second = conversation("On how many days did the wind come from the west?");
+    auto r = request(24);
+    r.execution.allow_prefix_reuse = true;
+    ninfer::GenerationResult resumed, fresh;
+    PromptSteps steps, fresh_steps;
+    {
+        ninfer::Engine engine(o);
+        auto handle = engine.submit(engine.prepare(first), r, ninfer::OutputConsumerMode::Streaming,
+                                    {.prompt_progress = true});
+        const auto opened = handle.wait(&steps);
+        check(opened.reused_prompt_tokens == 0 && opened.generated_token_ids.size() == 24,
+              "the first conversation prefills from scratch");
+        resumed = engine.generate(engine.prepare(second), r);
+    }
+    {
+        ninfer::Engine engine(o);
+        auto handle = engine.submit(engine.prepare(second), r,
+                                    ninfer::OutputConsumerMode::Streaming,
+                                    {.prompt_progress = true});
+        fresh = handle.wait(&fresh_steps);
+    }
+    const std::uint32_t frontier = resumed.reused_prompt_tokens;
+    check(frontier > 0 &&
+              resumed.prefix_reuse_path == ninfer::PrefixReusePath::SharedStablePrefix,
+          "the second conversation resumes from the system prompt's state");
+    check(fresh.reused_prompt_tokens == 0 &&
+              resumed.generated_token_ids == fresh.generated_token_ids,
+          "the resumed conversation decodes as on a fresh Engine");
+    const auto stops = [&](const PromptSteps& sink) {
+        return std::find(sink.processed.begin(), sink.processed.end(), frontier) !=
+               sink.processed.end();
+    };
+    if (spans) { check(!stops(steps), "the first prompt's step passes the frontier"); }
+    if (host) {
+        check(stops(fresh_steps), "a narrow question after the frontier is a step of its own");
+    }
+    std::cout << "SHARED_PREFIX frontier=" << frontier << " spans=" << spans << " steps=";
+    for (const auto processed : steps.processed) { std::cout << processed << ','; }
+    std::cout << " fresh_steps=";
+    for (const auto processed : fresh_steps.processed) { std::cout << processed << ','; }
+    std::cout << " failures=" << failures << '\n';
 }
 
 void ngram_cache_test(const char* artifact) {
@@ -373,17 +630,22 @@ void hybrid_test(const char* artifact) {
 
 // At floor one, a wider draft chain must stop after, and verify exactly, the same first draft as
 // K=1. Repeated requests exercise the per-step graphs' capture and replay, width-specific
-// verification graphs, logprob strides and recovery. Without --spec, host experts draft
-// kAutomaticDraftTokens a round with the floor kAutomaticDraftMinP.
+// verification graphs, logprob strides and recovery. Without --spec, host experts draft with the
+// DFlash2 drafter of an artifact that carries one (Qwen4-35B-A3B keeps its MTP block),
+// kAutomaticDFlash2Tokens a round with the floor kAutomaticDFlash2MinP, else with the MTP block,
+// kAutomaticDraftTokens a round with the floor kAutomaticDraftMinP; --draft-min-p sets another
+// floor (zero: the whole window). DFlash2 drafts at most seven tokens a round.
 void draft_confidence_test(const char* artifact) {
     const auto input = tokens(128, 47);
     std::vector<ninfer::TokenId> one_draft;
+    bool carries_dflash2 = false;
     struct Case {
         unsigned drafts;
-        float floor;
+        std::optional<float> floor;
         bool automatic;
     };
-    for (const Case c : std::vector<Case>{{1, 0, false}, {4, 1, false}, {0, 0, true}, {4, 0, false}}) {
+    for (const Case c : std::vector<Case>{
+             {1, 0.0F, false}, {4, 1.0F, false}, {0, std::nullopt, true}, {0, 0.0F, true}}) {
         auto o = options(artifact, c.drafts);
         o.devices = {0};
         o.max_concurrency = 1;
@@ -395,12 +657,18 @@ void draft_confidence_test(const char* artifact) {
         ninfer::Engine engine(o);
         const auto& resolved = engine.options().speculative;
         const unsigned drafts = resolved.draft_tokens;
-        const float floor     = resolved.draft_min_p;
+        const float floor     = resolved.draft_min_p.value_or(0.0F);
         if (c.automatic) {
-            check(resolved.backend == ninfer::SpeculativeBackend::Mtp &&
-                      drafts == ninfer::SpeculativeOptions::kAutomaticDraftTokens &&
-                      floor == ninfer::SpeculativeOptions::kAutomaticDraftMinP,
-                  "host experts draft with the automatic width and floor");
+            using ninfer::SpeculativeOptions;
+            const bool dflash2 = resolved.backend == ninfer::SpeculativeBackend::DFlash2;
+            carries_dflash2    = carries_dflash2 || dflash2;
+            check((dflash2 || resolved.backend == ninfer::SpeculativeBackend::Mtp) &&
+                      drafts == (dflash2 ? SpeculativeOptions::kAutomaticDFlash2Tokens
+                                         : SpeculativeOptions::kAutomaticDraftTokens) &&
+                      floor == c.floor.value_or(dflash2 ? SpeculativeOptions::kAutomaticDFlash2MinP
+                                                        : SpeculativeOptions::kAutomaticDraftMinP),
+                  "host experts draft with the automatic drafter's width, and its floor unless "
+                  "one is set");
         }
         auto r = request(64);
         r.execution.logprobs = true;
@@ -414,7 +682,7 @@ void draft_confidence_test(const char* artifact) {
             check(result.generated_token_ids == expected && expected.size() == 64 &&
                       result.finish_reason == ninfer::FinishReason::OutputLimit,
                   "draft confidence repeats with width-specific graphs");
-            check(result.speculative.rounds > 0, "confidence check actually ran MTP");
+            check(result.speculative.rounds > 0, "confidence check actually drafted");
             if (floor == 1) {
                 check(result.generated_token_ids == one_draft,
                       "floor one agrees with K=1 including committed recurrent/MTP state");
@@ -442,38 +710,350 @@ void draft_confidence_test(const char* artifact) {
                   "variable-width generation recovers after cancellation");
         }
     }
-    // Different confidence prefixes share a compact physical verification width. Exercise
-    // its per-sequence offsets and live extents on the resident two-device path as well.
+    if (carries_dflash2) {
+        auto o                = options(artifact, 8);
+        o.devices             = {0};
+        o.expert_residency    = ninfer::ExpertResidency::Host;
+        o.speculative.backend = ninfer::SpeculativeBackend::DFlash2;
+        bool refused          = false;
+        try {
+            ninfer::Engine invalid(o);
+        } catch (const std::exception& error) {
+            refused = std::string_view(error.what()).find("1 to 7") != std::string_view::npos;
+        }
+        check(refused, "--spec dflash2 refuses eight drafts a round");
+    }
+    // Different confidence prefixes and output budgets verify their rows packed at their own
+    // widths, down to the anchor alone; a request that gathers logprobs keeps every row at the
+    // round's width. Both layouts run on the configured devices (one with host experts, as the
+    // automatic drafting runs, or the resident two-device path) and are compared with plain
+    // batched decoding of the same prompts.
     const char* batched = std::getenv("NINFER_FLASH_NEXT_CONFIDENCE_BATCHED");
     if (batched && std::string_view(batched) == "1") {
+        const auto batched_options = [&](std::uint32_t drafts) {
+            auto o = options(artifact, drafts);
+            if (o.devices.size() == 1) {
+                o.expert_residency   = ninfer::ExpertResidency::Host;
+                o.expert_cache_bytes = std::uint64_t{4} << 30;
+            }
+            return o;
+        };
+        const auto run = [](ninfer::Engine& engine, const ninfer::RequestOptions& r) {
+            std::vector<ninfer::GenerationHandle> pending;
+            for (unsigned j = 0; j < 3; ++j) {
+                pending.push_back(
+                    engine.submit(engine.prepare_tokens(tokens(64 + 16 * j, 47 + j)), r));
+            }
+            std::array<ninfer::GenerationResult, 3> results;
+            for (unsigned j = 0; j < 3; ++j) { results[j] = pending[j].wait(); }
+            return results;
+        };
+        auto with_logprobs = request(32);
+        with_logprobs.execution.logprobs = true;
+        std::array<ninfer::GenerationResult, 3> plain;
+        {
+            ninfer::Engine engine(batched_options(0));
+            plain = run(engine, with_logprobs);
+        }
         for (const float floor : {1.0F, 0.3F}) {
-            auto o = options(artifact, 4);
-            o.devices = {0, 1};
+            auto o = batched_options(4);
             o.speculative.draft_min_p = floor;
             ninfer::Engine engine(o);
-            std::array<std::vector<ninfer::TokenId>, 3> expected;
-            auto r = request(32);
-            r.execution.logprobs = true;
-            for (unsigned repeat = 0; repeat < 2; ++repeat) {
-                std::vector<ninfer::GenerationHandle> pending;
-                for (unsigned j = 0; j < 3; ++j) {
-                    pending.push_back(engine.submit(engine.prepare_tokens(tokens(64 + 16 * j, 47 + j)), r));
-                }
-                for (unsigned j = 0; j < 3; ++j) {
-                    const auto result = pending[j].wait();
-                    if (repeat == 0) { expected[j] = result.generated_token_ids; }
-                    check(result.generated_token_ids == expected[j] && expected[j].size() == 32,
-                          "batched confidence prefixes preserve sequence state and repeat");
-                    check(result.speculative.rounds > 0, "batched confidence check ran MTP");
-                    if (floor == 1) {
-                        check(result.speculative.accepted_per_position[1] == 0,
-                              "batched floor one accepted past its confidence prefix");
+            for (const bool logprobs : {false, true}) {
+                auto r = request(32);
+                r.execution.logprobs = logprobs;
+                std::array<std::vector<ninfer::TokenId>, 3> expected;
+                for (unsigned repeat = 0; repeat < 2; ++repeat) {
+                    const auto results = run(engine, r);
+                    for (unsigned j = 0; j < 3; ++j) {
+                        const auto& result = results[j];
+                        if (repeat == 0) { expected[j] = result.generated_token_ids; }
+                        check(result.generated_token_ids == expected[j] && expected[j].size() == 32,
+                              "batched confidence prefixes preserve sequence state and repeat");
+                        check(result.speculative.rounds > 0, "batched confidence check ran MTP");
+                        if (floor == 1) {
+                            check(result.speculative.accepted_per_position[1] == 0,
+                                  "batched floor one accepted past its confidence prefix");
+                        }
+                        std::cout << "DRAFT_CONFIDENCE_BATCHED floor=" << floor
+                                  << " rows=" << (logprobs ? "uniform" : "packed")
+                                  << " repeat=" << repeat << " sequence=" << j
+                                  << " rounds=" << result.speculative.rounds
+                                  << " drafted=" << result.speculative.drafted_tokens
+                                  << " accepted=" << result.speculative.accepted_tokens << '\n';
                     }
                 }
+                // With host experts a verification of more than eight columns in all runs the
+                // general expert products, whose rounding differs from the decode products of
+                // plain decoding, so a near tie may resolve otherwise. A difference names its
+                // first token and, for a content token, both candidates' log probabilities under
+                // plain decoding.
+                for (unsigned j = 0; j < 3; ++j) {
+                    const auto& reference = plain[j].generated_token_ids;
+                    std::cout << (expected[j] == reference ? "SAME" : "DIFF")
+                              << " plain versus " << (logprobs ? "uniform" : "packed")
+                              << " rows, floor=" << floor << " sequence=" << j;
+                    const auto at = static_cast<std::size_t>(
+                        std::mismatch(reference.begin(), reference.end(), expected[j].begin(),
+                                      expected[j].end()).first - reference.begin());
+                    // Content records skip the tokens outside the content.
+                    const ninfer::TokenLogprob* found = nullptr;
+                    for (std::size_t i = 0, next = 0;
+                         i <= at && i < reference.size() && next < plain[j].content_logprobs.size();
+                         ++i) {
+                        const bool content = plain[j].content_logprobs[next].id == reference[i];
+                        if (i == at && content) { found = &plain[j].content_logprobs[next]; }
+                        next += content ? 1 : 0;
+                    }
+                    if (at < reference.size()) {
+                        std::cout << ", from token " << at << ": plain " << reference[at];
+                    }
+                    if (found != nullptr && at < expected[j].size()) {
+                        const auto& record = *found;
+                        std::cout << " at " << record.logprob << ", speculative " << expected[j][at]
+                                  << " at ";
+                        const auto top = std::find(record.top_ids.begin(), record.top_ids.end(),
+                                                    expected[j][at]);
+                        if (top == record.top_ids.end()) {
+                            std::cout << "none of the top " << record.top_ids.size();
+                        } else {
+                            const auto at = std::size_t(top - record.top_ids.begin());
+                            std::cout << record.top_values[at];
+                        }
+                    }
+                    std::cout << '\n';
+                }
+            }
+        }
+        // --adaptive-mtp picks a lone request's width; a round of several requests drafts as the
+        // automatic drafting does, at most kAutomaticDraftTokens steps (of the four configured).
+        // The controller's widths depend on what ran before, so the outputs are compared with
+        // plain decoding only for the record.
+        {
+            auto o                   = batched_options(4);
+            o.speculative.mtp_policy = ninfer::MtpDraftPolicy::Adaptive;
+            ninfer::Engine engine(o);
+            const auto results = run(engine, request(32));
+            for (unsigned j = 0; j < 3; ++j) {
+                const auto& result = results[j];
+                check(result.generated_token_ids.size() == 32 && result.speculative.rounds > 0,
+                      "adaptive batched requests draft and finish");
+                std::cout << (result.generated_token_ids == plain[j].generated_token_ids ? "SAME"
+                                                                                         : "DIFF")
+                          << " plain versus adaptive, sequence=" << j
+                          << " rounds=" << result.speculative.rounds << " by width";
+                for (const auto rounds : result.speculative.rounds_per_window) {
+                    std::cout << ' ' << rounds;
+                }
+                std::cout << " drafted=" << result.speculative.drafted_tokens
+                          << " accepted=" << result.speculative.accepted_tokens << '\n';
+            }
+        }
+        // The automatic cache with eight requests at once: host experts drafting as the Engine
+        // chooses, disk experts without drafts as it chooses for them and with three a round
+        // under --spec mtp. What the core and the requests allocate after startup stays within
+        // the margin the cache leaves free (kGrowthMargin, 384 MiB).
+        if (batched_options(0).devices.size() == 1) {
+            constexpr double kGrowthMarginMiB = 384;
+            struct Run {
+                ninfer::ExpertResidency residency;
+                std::uint32_t drafts; // 0: as the Engine chooses
+            };
+            for (const Run run : {Run{ninfer::ExpertResidency::Host, 0},
+                                  Run{ninfer::ExpertResidency::Disk, 0},
+                                  Run{ninfer::ExpertResidency::Disk, 3}}) {
+                const bool disk        = run.residency == ninfer::ExpertResidency::Disk;
+                auto o                 = options(artifact, run.drafts);
+                o.expert_residency     = run.residency;
+                o.speculative.automatic = run.drafts == 0;
+                o.max_concurrency      = 8;
+                o.max_pending_requests = 8;
+                o.kv_capacity          = ninfer::KvCapacityPolicy::explicit_capacity(8 * 4096);
+                o.context_cache.enabled = true;
+                ninfer::Engine engine(o);
+                const bool drafting =
+                    engine.options().speculative.backend != ninfer::SpeculativeBackend::None;
+                check(drafting == (!disk || run.drafts > 0),
+                      "the Engine drafts for host experts, for disk experts only under --spec");
+                const auto startup = engine.memory_summary();
+                auto r = request(48);
+                r.execution.allow_prefix_reuse = true;
+                std::vector<ninfer::GenerationHandle> pending;
+                for (unsigned j = 0; j < 8; ++j) {
+                    pending.push_back(engine.submit(
+                        engine.prepare_tokens(tokens(j % 2 ? 1500 : 200, 61 + j)), r));
+                }
+                bool finished = true;
+                std::uint64_t rounds = 0;
+                for (auto& handle : pending) {
+                    const auto result = handle.wait();
+                    finished = finished && result.generated_token_ids.size() == 48;
+                    rounds += result.speculative.rounds;
+                }
+                std::size_t free = 0, total = 0;
+                check(cudaMemGetInfo(&free, &total) == cudaSuccess, "device memory is readable");
+                const double grown =
+                    (double(startup.available_after_startup_bytes) - double(free)) / 1048576.0;
+                const auto drafts = drafting ? engine.options().speculative.draft_tokens : 0;
+                std::cout << "AUTO_CACHE residency=" << (disk ? "disk" : "host")
+                          << " drafts=" << drafts
+                          << " cache_mib=" << startup.expert_cache_bytes / 1048576
+                          << " grown_after_startup_mib=" << grown << " rounds=" << rounds << '\n';
+                check(finished && (rounds > 0) == drafting,
+                      "eight requests finish with the automatic cache, drafting as configured");
+                check(grown <= kGrowthMarginMiB,
+                      "the core and the requests allocate within the automatic cache's margin");
             }
         }
     }
     std::cout << "DRAFT_CONFIDENCE_DONE failures=" << failures << '\n';
+}
+
+// A prompt of three chunks with tensor parallelism over the listed devices (device experts): it
+// prefills a chunk at a time on every device, and its first greedy token is that of the same
+// devices as pipeline stages (one device's arithmetic) wherever theirs leads by more than 0.1.
+// Native experts refuse tensor parallelism; the refusal is reported, not failed.
+void tensor_parallel_test(const char* artifact) {
+    auto staged = options(artifact);
+    if (staged.devices.size() < 2) { return; }
+    staged.max_concurrency = 1;
+    auto divided            = staged;
+    divided.tensor_parallel = true;
+    const auto long_prompt  = tokens(1100, 4);
+    auto r                  = request(8);
+    r.execution.logprobs    = true;
+    ninfer::GenerationResult parallel;
+    try {
+        ninfer::Engine engine(divided);
+        parallel = engine.generate(engine.prepare_tokens(long_prompt), r);
+    } catch (const std::invalid_argument& error) {
+        std::cout << "TENSOR_PARALLEL_REFUSED " << error.what() << '\n';
+        return;
+    }
+    check(parallel.generated_token_ids.size() == 8 &&
+              parallel.finish_reason == ninfer::FinishReason::OutputLimit,
+          "tensor parallelism prefills a prompt of three chunks");
+    ninfer::Engine engine(staged);
+    const auto stages = engine.generate(engine.prepare_tokens(long_prompt), r);
+    if (stages.content_logprobs.empty() || parallel.generated_token_ids.empty()) { return; }
+    const auto& top  = stages.content_logprobs.front();
+    const float lead = top.top_values[0] - top.top_values[1];
+    std::cout << "TENSOR_PARALLEL first=" << parallel.generated_token_ids.front()
+              << " stages=" << stages.generated_token_ids.front() << " lead=" << lead << '\n';
+    if (lead > 0.1F) {
+        check(parallel.generated_token_ids.front() == stages.generated_token_ids.front(),
+              "tensor parallelism's first token is the stages'");
+    }
+}
+
+// Both results' tokens, log probabilities and top alternatives are the same.
+bool same_logprobs(const ninfer::GenerationResult& a, const ninfer::GenerationResult& b) {
+    if (a.generated_token_ids != b.generated_token_ids ||
+        a.content_logprobs.size() != b.content_logprobs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.content_logprobs.size(); ++i) {
+        const auto &x = a.content_logprobs[i], &y = b.content_logprobs[i];
+        if (x.id != y.id || x.logprob != y.logprob || x.top_ids != y.top_ids ||
+            x.top_values != y.top_values) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The loop adapter (NINFER_FLASH_NEXT_LOOP_ADAPTER, NINFER_FLASH_NEXT_LOOP_ONLY=1): one pass is the
+// base model bit for bit; the passes run the same with and without CUDA Graphs; with LoopCD a
+// prompt with thinking off runs without it -- alone, beside a prompt that runs with it in one
+// batch, and after such a prompt's state in the context cache -- while a prompt with thinking on
+// takes it. Log probabilities cover content tokens only, so a prompt with thinking on closes its
+// reasoning after a budget of four tokens and answers.
+void loop_test(const char* artifact) {
+    auto r          = request(32);
+    r.execution.logprobs = true;
+    auto thought                       = r;
+    thought.execution.thinking.budget  = 4;
+    const auto for_prompt = [&](bool thinking) -> const ninfer::RequestOptions& {
+        return thinking ? thought : r;
+    };
+    const auto run = [&](ninfer::EngineOptions o, bool thinking) {
+        ninfer::Engine engine(o);
+        return engine.generate(engine.prepare(prompt(thinking)), for_prompt(thinking));
+    };
+    auto base = options(artifact);
+    base.loop_depth = {};
+    auto one = options(artifact);
+    one.loop_depth.passes = 1;
+    one.loop_depth.cd_omega.reset();
+    const auto plain = run(base, false);
+    check(same_logprobs(plain, run(one, false)), "one pass is the base model");
+
+    auto looped = options(artifact);
+    looped.cuda_graph_mode = ninfer::CudaGraphMode::On;
+    const auto graphs = run(looped, false);
+    looped.cuda_graph_mode = ninfer::CudaGraphMode::Off;
+    check(same_logprobs(graphs, run(looped, false)), "the passes run the same without graphs");
+    std::cout << "loop adapter's passes differ_from_base=" << !same_logprobs(plain, graphs) << '\n';
+
+    // LoopCD: three passes, omega 0.15 against omega 0.
+    auto contrasted = options(artifact);
+    contrasted.loop_depth.passes   = 3;
+    contrasted.loop_depth.cd_omega = 0.15F;
+    auto uncontrasted = contrasted;
+    uncontrasted.loop_depth.cd_omega = 0.0F;
+    const auto off_alone = run(uncontrasted, false);
+    check(same_logprobs(off_alone, run(contrasted, false)),
+          "a prompt with thinking off runs without LoopCD");
+    const auto on_without = run(uncontrasted, true);
+    const auto on_with    = run(contrasted, true);
+    std::cout << "loopcd thinking=on changes_tokens="
+              << (on_with.generated_token_ids != on_without.generated_token_ids)
+              << " changes_logprobs=" << !same_logprobs(on_with, on_without)
+              << " content_tokens=" << on_with.content_logprobs.size() << '\n';
+    check(!on_with.content_logprobs.empty(), "the prompt with thinking on answers within its budget");
+    check(!same_logprobs(on_with, on_without), "a prompt with thinking on takes LoopCD");
+    {
+        // One batch: the prompt with thinking off beside one with it on, against the same batch
+        // without LoopCD; its column reads its own lane's weight.
+        const auto batch = [&](const ninfer::EngineOptions& o) {
+            ninfer::Engine engine(o);
+            auto on  = engine.submit(engine.prepare(prompt(true)), thought);
+            auto off = engine.submit(engine.prepare(prompt(false)), r);
+            const auto a = on.wait();
+            return std::pair{a, off.wait()};
+        };
+        const auto [on_a, off_a] = batch(contrasted);
+        const auto [on_b, off_b] = batch(uncontrasted);
+        check(same_logprobs(off_a, off_b), "a batch's prompt with thinking off runs without LoopCD");
+        check(!same_logprobs(on_a, on_b), "the prompt with thinking on beside it takes LoopCD");
+    }
+    {
+        // The context cache: the prompt with thinking off shares all but the last tokens with the
+        // one before it, whose states ran with LoopCD, and resumes from none of them.
+        auto cached = contrasted;
+        cached.context_cache.enabled = true;
+        cached.max_concurrency        = 1;
+        auto reuse                    = r;
+        reuse.execution.allow_prefix_reuse = true;
+        // The cache cuts a prompt's chunks at its anchors: the comparison runs with it on.
+        ninfer::GenerationResult alone;
+        {
+            ninfer::Engine engine(cached);
+            alone = engine.generate(engine.prepare(prompt(false)), reuse);
+        }
+        auto reuse_thought                         = thought;
+        reuse_thought.execution.allow_prefix_reuse = true;
+        ninfer::Engine engine(cached);
+        (void)engine.generate(engine.prepare(prompt(true)), reuse_thought);
+        const auto after = engine.generate(engine.prepare(prompt(false)), reuse);
+        check(after.reused_prompt_tokens == 0, "a LoopCD state serves no prompt with thinking off");
+        check(same_logprobs(after, alone), "the prompt with thinking off runs as alone");
+        const auto again = engine.generate(engine.prepare(prompt(false)), reuse);
+        check(again.reused_prompt_tokens > 0,
+              "a prompt with thinking off resumes from one with thinking off");
+        std::cout << "loopcd cache reused=" << again.reused_prompt_tokens
+                  << " equals_cold=" << same_logprobs(again, alone) << '\n';
+    }
 }
 
 int run_test() {
@@ -508,6 +1088,28 @@ int run_test() {
     if (const char* cache_only = std::getenv("NINFER_FLASH_NEXT_CACHE_ONLY");
         cache_only && std::string_view(cache_only) == "1") {
         cache_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* media_only = std::getenv("NINFER_FLASH_NEXT_MEDIA_ONLY");
+        media_only && std::string_view(media_only) == "1") {
+        media_cache_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* shared_only = std::getenv("NINFER_FLASH_NEXT_SHARED_ONLY");
+        shared_only && std::string_view(shared_only) == "1") {
+        shared_prefix_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* loop_only = std::getenv("NINFER_FLASH_NEXT_LOOP_ONLY");
+        loop_only && std::string_view(loop_only) == "1") {
+        const char* adapter = std::getenv("NINFER_FLASH_NEXT_LOOP_ADAPTER");
+        if (!adapter || !*adapter) { return 77; }
+        loop_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* parallel_only = std::getenv("NINFER_FLASH_NEXT_TENSOR_PARALLEL_ONLY");
+        parallel_only && std::string_view(parallel_only) == "1") {
+        tensor_parallel_test(artifact);
         return failures ? 1 : 0;
     }
     auto requests = cases();
@@ -582,6 +1184,10 @@ int run_test() {
                               requests[c].execution.requested_output_tokens,
                           label + " consumes exactly its output budget");
                 }
+                // A structured request decodes a step without drafts while its grammar masks take
+                // longer than a verification hides (runtime::kSpeculativeMaskSeconds, wall-clock
+                // time), so its widths, and its tokens at a near tie, repeat only on a host whose
+                // CPUs other work does not hold.
                 const auto repeated = engine.generate(engine.prepare(prompt()), requests[c]);
                 check(repeated.generated_token_ids == result.generated_token_ids &&
                           repeated.content == result.content &&
@@ -646,6 +1252,8 @@ int run_test() {
         std::cout << "MTP K=" << k << " rounds=" << rounds << " failures=" << failures << '\n';
     }
     cache_test(artifact);
+    shared_prefix_test(artifact);
+    tensor_parallel_test(artifact);
     std::cout << "ENGINE_QUALIFICATION target_differences=" << target_differences
               << " batch_differences=" << batch_differences << " failures=" << failures << '\n';
     return failures ? 1 : 0;

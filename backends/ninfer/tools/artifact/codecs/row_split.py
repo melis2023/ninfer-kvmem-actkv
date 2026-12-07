@@ -87,12 +87,6 @@ def _unpack_two_bit(packed: torch.Tensor, group_size: int) -> torch.Tensor:
 def _pack_codes(
     codes: torch.Tensor, spec: QuantFormat
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if spec.name == "t5_g128_fp16":
-        from .t5 import pack
-        return pack(codes), torch.empty((codes.shape[0], 0), dtype=torch.uint8, device=codes.device)
-    if spec.name == "ptq1_g128_fp16":
-        from .ptq1 import pack
-        return pack(codes)
     if spec.bits == 2:
         return (
             _pack_two_bit(codes + spec.code_bias),
@@ -128,6 +122,8 @@ def encode_row_split(
     spec = _format(format)
     if not isinstance(spec, QuantFormat):
         raise ValueError("row-split encoding requires a grouped quantized format")
+    if spec.name == "mxfp8":
+        raise ValueError("mxfp8 rows are E4M3 codes with E8M0 scales: write them packed")
     geometry = row_split_geometry(spec, shape)
     expected_codes = (geometry.n, geometry.groups_per_row, spec.group_size)
     expected_scales = (geometry.n, geometry.groups_per_row)
@@ -139,8 +135,8 @@ def encode_row_split(
         raise ValueError("codes and scales must be on the same device")
     if spec.code_bias and bool(((codes < spec.qmin) | (codes > spec.qmax)).any()):
         raise ValueError("Q2 codes must be in [-1, 2]")
-    if (spec.code_bias or spec.name in ("ptq1_g128_fp16", "t5_g128_fp16")) and not bool(torch.isfinite(scales).all()):
-        raise ValueError("grouped scales must be finite binary16 words")
+    if spec.code_bias and not bool(torch.isfinite(scales).all()):
+        raise ValueError("Q2 scales must be finite binary16 words")
     grouped = codes.reshape(-1, spec.group_size)
     base, high = _pack_codes(grouped, spec)
     planes = RowPlanes(
@@ -410,13 +406,6 @@ def _unpack_codes(
     scales = planes.scale.view(torch.float16).reshape(
         geometry.n, geometry.groups_per_row
     )
-    if spec.name == "t5_g128_fp16":
-        from .t5 import unpack
-        return scales, unpack(planes.base).reshape(geometry.n, geometry.groups_per_row, spec.group_size)
-    if spec.name == "ptq1_g128_fp16":
-        from .ptq1 import unpack
-        return scales, unpack(planes.base, planes.high).reshape(
-            geometry.n, geometry.groups_per_row, spec.group_size)
     if spec.bits == 8:
         codes = planes.base.view(torch.int8).reshape(
             geometry.n, geometry.groups_per_row, spec.group_size
@@ -472,6 +461,8 @@ def decode_row_split_codes(
     spec = _format(format)
     if not isinstance(spec, QuantFormat):
         raise ValueError("row-split decoding requires a grouped quantized format")
+    if spec.name == "mxfp8":
+        raise ValueError("mxfp8 rows hold E4M3 codes, not signed integer codes")
     geometry = row_split_geometry(spec, shape)
     planes = _planes_on_device(source, geometry, torch.device(device))
     return _unpack_codes(planes, spec, geometry)
@@ -570,7 +561,14 @@ def dequantize_row_split(
     geometry = row_split_geometry(spec, shape)
     target = torch.device(device)
     planes = _planes_on_device(source, geometry, target)
-    if dtype == torch.bfloat16 and spec.name not in ("ptq1_g128_fp16", "t5_g128_fp16"):
+    if spec.name == "mxfp8":
+        assert isinstance(planes.base, torch.Tensor)
+        assert isinstance(planes.scale, torch.Tensor)
+        codes = planes.base.view(torch.float8_e4m3fn).reshape(geometry.n, -1, spec.group_size)
+        exponents = planes.scale.view(torch.uint8).reshape(geometry.n, -1, 1).to(torch.int32)
+        physical = torch.ldexp(codes.float(), exponents - 127).reshape(geometry.n, geometry.k_pad)
+        return physical[:, : geometry.k].to(dtype)
+    if dtype == torch.bfloat16:
         byte_indices, shifts = _high_indices(
             target.type, target.index, spec.bits, spec.group_size
         )

@@ -6,21 +6,26 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/gdn_replay_records.h"
+#include "core/graph_branch.h"
 #include "core/linear_attention_state.h"
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
-#include "ninfer/ops/softmax_attention.h"
+#include "ninfer/ops/softmax_attention_envelope.h"
 #include "ninfer/ops/sparse_moe.h"
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/execution/rotation.h"
 #include "models/qwen3_5/execution/stage_runtime.h"
+#include "models/qwen3_5/execution/steering.h"
+#include "ninfer/ops/steer_residual.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <stdexcept>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -29,6 +34,7 @@
 namespace ninfer::models::qwen3_5::execution {
 
 class NativeExpertRuntime;
+class ExpertReadAhead;
 
 using Phase = qwen3_5::TextPhase;
 
@@ -41,9 +47,21 @@ struct NullTap {
     static constexpr bool enabled = false;
 };
 
+// An exact prefix-cache tap inside a prefill chunk (TextContext::set_gdn_taps): the state after
+// the tokens before `frontier` goes to `state_slot`, and the final-norm hidden of the token before
+// it to `hidden`.
+struct GdnTap {
+    std::uint32_t frontier = 0;
+    std::int32_t state_slot = 0;
+    Tensor* hidden          = nullptr;
+};
+inline constexpr std::size_t kMaximumGdnTaps = 4;
+
 struct PrefillChunkResult {
     std::uint32_t processed_tokens = 0;
     bool finalized                 = false;
+    // The chunk wrote the states of the in-pass taps (TextContext::set_gdn_taps).
+    bool tapped = false;
     runtime::ExecutionTiming timing;
 };
 
@@ -125,20 +143,40 @@ public:
     ~TextContext();
 
     void set_expert_runtime(NativeExpertRuntime* experts) noexcept { experts_ = experts; }
+    // Present on one device whose MoE layers keep resident experts: a one-column pass reads each
+    // MoE layer's guessed experts into L2 beside its mixer (ExpertReadAhead).
+    void set_read_ahead(ExpertReadAhead* read_ahead) noexcept { read_ahead_ = read_ahead; }
 
     TextContext(const TextContext&)            = delete;
     TextContext& operator=(const TextContext&) = delete;
 
-    void set_proposal_head(const LinearParameters* weight, const std::int32_t* ids,
-                           int count) noexcept {
-        proposal_head_     = weight;
-        proposal_head_ids_ = ids;
-        proposal_head_n_   = count;
+    // `shares` divides `weight` over the tensor-parallel ranks (see project_head), or nullptr.
+    void set_proposal_head(const LinearParameters* weight, const std::int32_t* ids, int count,
+                           const HeadShares* shares = nullptr) noexcept {
+        proposal_head_        = weight;
+        proposal_head_ids_    = ids;
+        proposal_head_n_      = count;
+        proposal_head_shares_ = shares;
     }
 
     void set_memory_statistics(const MemoryStatistics* value) noexcept { statistics_ = value; }
     void set_sampling(const ops::SamplingConfig* config) noexcept { sampling_config_ = config; }
     void set_cache_position_shift(std::uint32_t shift) noexcept { cache_position_shift_ = shift; }
+
+    // Proposals drawn from the drafter's own distribution instead of its argmax: `configs` holds a
+    // device SamplingConfig per proposal column (runtime::draft_sampling; a greedy row keeps the
+    // argmax). Null keeps every proposal an argmax.
+    void set_proposal_sampling(const ops::SamplingConfig* configs) noexcept {
+        proposal_configs_ = configs;
+    }
+
+    // The next proposals' keys: column b draws with (seed, positions[b] + offset,
+    // kSamplePurposeDecode), the key of the target's own draw for the position it proposes, so the
+    // two draws agree wherever the distributions do. `positions` is a device I32 [columns].
+    void set_proposal_key(const Tensor& positions, std::int32_t offset) noexcept {
+        proposal_key_positions_ = positions;
+        proposal_key_offset_    = offset;
+    }
 
     // The typed readout a finalizing chunk performs on its sampled token's logits: the first
     // `count` ids of io.readout_ids, read into io.readout_values; zero reads nothing.
@@ -153,10 +191,16 @@ public:
 
     // Keys before its first query that the MTP draft attention reads past its one-page sink;
     // zero reads the whole history.
-    void set_mtp_attention_window(std::uint32_t keys) noexcept { mtp_attention_window_ = keys; }
+    void set_mtp_attention_window(MtpAttentionWindow window) noexcept {
+        mtp_attention_window_ = window;
+    }
 
     // Present when the model is split over several devices; see StageRuntime.
     void set_stage_runtime(StageRuntime* runtime) noexcept { stage_runtime_ = runtime; }
+
+    // Present when LoRA adapters or control vectors are loaded: the text layers then edit the
+    // residual after the embedding and after each write to it (ops::steer_residual).
+    void set_steering(const SteeringView* steering) noexcept { steering_ = steering; }
 
     void set_prefill_split_frontier(std::int64_t position) noexcept {
         prefill_split_frontier_ = position;
@@ -167,6 +211,26 @@ public:
 
     void set_rewrite_checkpoint_hidden_output(Tensor* output) noexcept {
         rewrite_checkpoint_hidden_output_ = output;
+    }
+
+    // Lets a prompt chunk run the model's last layer as K/V only when nothing reads the chunk's
+    // final hidden state: it samples no token, ends before the prompt does, and feeds no MTP
+    // prompt, in-pass tap hidden, checkpoint hidden or drafter feature of that layer. The layer
+    // then appends its K/V rows and skips its attention, output projection and FFN; every cache
+    // byte stays as the whole layer writes it. A caller that reads prefill_hidden after such a
+    // chunk (causal scoring, forced tokens) leaves it off.
+    void set_last_layer_kv_only(bool allowed) noexcept { last_layer_kv_only_allowed_ = allowed; }
+
+    // Exact prefix-cache taps inside the next chunk, in frontier order, without splitting the
+    // pass: each Gated DeltaNet layer runs its convolution and recurrence up to each frontier into
+    // that tap's slot and continues from there. A text chunk on one device whose columns hold
+    // every frontier takes them all; otherwise it takes none (PrefillChunkResult::tapped).
+    void set_gdn_taps(std::span<const GdnTap> taps) {
+        if (taps.size() > kMaximumGdnTaps) {
+            throw std::invalid_argument("TextContext: too many in-pass taps");
+        }
+        std::copy(taps.begin(), taps.end(), gdn_taps_.begin());
+        gdn_tap_count_ = taps.size();
     }
 
     // One event per model layer: the next pass over the layer stack waits for each layer's event
@@ -230,11 +294,20 @@ public:
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
                              ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                              Tensor& logits, Tensor& target_tokens, DFlashFeatureSink& sink);
+    // `draft_hidden`: `hidden` is the MTP head's own output of the step before (a draft chain),
+    // not the target's.
     void mtp_forward_decode_batch(const Tensor& ids, const Tensor& hidden,
                                   const Tensor& cache_positions, const Tensor& rope_positions,
                                   const Tensor& valid_columns, const Tensor& kv_table_rows,
                                   ops::CausalAttentionExecutionEnvelope envelope,
-                                  Tensor& mtp_hidden);
+                                  Tensor& mtp_hidden, bool draft_hidden = false);
+    // An ordinary round's alignment: the MTP layer's K and V at each row's one column, which the
+    // next speculative round attends to. A divided layer runs whole (mtp_hidden is its scratch).
+    void mtp_align_decode_batch(const Tensor& ids, const Tensor& hidden,
+                                const Tensor& cache_positions, const Tensor& rope_positions,
+                                const Tensor& valid_columns, const Tensor& kv_table_rows,
+                                ops::CausalAttentionExecutionEnvelope envelope,
+                                Tensor& mtp_hidden);
     void mtp_propose_batch(const Tensor& hidden, Tensor& logits, Tensor& draft_tokens);
     void mtp_forward_batch(const Tensor& ids, const Tensor& hidden, const Tensor& positions,
                            ops::CausalAttentionExecutionEnvelope envelope, Tensor& mtp_hidden,
@@ -245,22 +318,69 @@ public:
                              const Tensor& position, ops::CausalAttentionExecutionEnvelope envelope,
                              Tensor& mtp_hidden, Tensor& logits, Tensor& draft_token);
 private:
-    void capture_attention_tokens(const Tensor&);
     [[nodiscard]] bool mtp_enabled() const noexcept {
         return mtp_kv_.valid() || batch_mtp_kv_ != nullptr;
     }
-    // A DSpine drafter keeps a dense cyclic ring, which KVMem's compact rebasing cannot follow:
-    // its ring is addressed by absolute positions, unlike DFlash/DFlash2's compact one.
-    [[nodiscard]] bool dspine_draft() const noexcept {
-        const auto& draft = parameters_.model.config().draft;
-        return draft.has_value() && draft->dspine.has_value();
-    }
 
-    void attn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase);
+    // `kv_only` appends the layer's K/V rows and returns before its attention output.
+    void attn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase,
+                  bool kv_only = false);
+    // Position-split attention's second half on a rank: the merge of every rank's partial for its
+    // query heads, gated by the gates attn_mix kept, and its share of the output projection.
+    void attn_merge_output(const BlockParameters& weights, Tensor& x,
+                           std::span<const float* const> partials, const Tensor& gate,
+                           Phase phase);
     void gdn_mix(const BlockParameters& weights, Tensor& x, int index, Phase phase);
     void mlp_tail(const BlockParameters& weights, Tensor& x, Phase phase,
                   const ops::SparseMoeHints& hints);
+    // The main model's token embedding of `ids` into x, with the adapters' edit of it.
+    void embed_input(const Tensor& ids, Tensor& x, cudaStream_t stream);
+    // One steering step over x on the rank the context is bound to: `site` names the adapters'
+    // factors (frontend/steering.h); `layer` adds that layer's control vector to a Write, -1 none.
+    void steer(ops::SteerResidualStep step, std::uint32_t site, std::int32_t layer, Tensor& x);
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;
+    // The running visit's low-rank update of `role` (TextConfig::loop), or null.
+    [[nodiscard]] const LoopLora* loop_update(LoopLoraRole role) const noexcept {
+        return loop_visit_ != nullptr ? loop_visit_->update(role) : nullptr;
+    }
+    // u = [A_0; A_1; ...] input, FP32 [sum of ranks, T] in the workspace, for the roles' updates
+    // that read `input` (null roles skipped); `offsets` receives each role's first rank row.
+    Tensor loop_project(const Tensor& input, std::span<const LoopLora* const> roles,
+                        std::span<std::int32_t> offsets);
+    // destination += up (g .* u[offset, offset + rank)) for one role's update.
+    void loop_expand(const Tensor& u, std::int32_t offset, const LoopLora& lora, const Tensor& up,
+                     Tensor& destination);
+    // An output projection's update x += B (g .* A input): loop_output_begin() captures the
+    // product A input beside the projection, before it runs; loop_output_finish() joins the
+    // product and adds the update after it. A null role does nothing.
+    struct LoopOutput {
+        const LoopLora* lora = nullptr;
+        Tensor u;
+        GraphBranch branch;
+    };
+    [[nodiscard]] LoopOutput loop_output_begin(const Tensor& input, const LoopLora* lora);
+    void loop_output_finish(LoopOutput& update, Tensor& x);
+    // A narrow call's pass mixes from u computed at its entry: loop_mixes_begin forks the pass's
+    // products (ops::loop_mix_project) beside the entry, and loop_mix joins them before its first
+    // mixer and lands each mixer from its rows (ops::loop_mix_apply). Without u (a wide call, no
+    // mixers) loop_mix runs each mixer whole (ops::loop_mix).
+    struct LoopMixesTogether {
+        Tensor u, stats;
+        GraphBranch branch;
+        bool joined       = true;
+        std::int32_t next = 0;
+    };
+    [[nodiscard]] LoopMixesTogether loop_mixes_together(const LoopParameters& loop,
+                                                        std::int32_t columns);
+    void loop_mixes_begin(LoopMixesTogether& mixes, const LoopParameters& loop, std::size_t rank,
+                          std::size_t layer, const Tensor& previous);
+    void loop_mix(LoopMixesTogether& mixes, const LoopMixer& mixer, Tensor& x,
+                  const Tensor& previous);
+    // A Dense FFN with the visit's updates of up and down, unfused (mlp_tail).
+    void loop_mlp(const BlockParameters& weights, Tensor& x, Phase phase);
+    // LoopCD-Hidden of the last pass's output against `reference`, by each column's lane
+    // (RoundState::loop_lane_omega).
+    void loop_contrast(Tensor& x, const Tensor& reference);
 
     // Per-request width of a bound sequence batch; an unbatched call is one row of all columns.
     [[nodiscard]] std::int32_t row_width(std::int32_t columns) const noexcept {
@@ -283,13 +403,15 @@ private:
     // The GDN and FFN geometry of the rank a pass is issuing: a tensor-parallel share, or the model.
     [[nodiscard]] const TextConfig& layer_config() const noexcept {
         return stage_runtime_ != nullptr && stage_runtime_->tensor_parallel
-                   ? stage_runtime_->tensor_parallel->shard
+                   ? stage_runtime_->tensor_parallel->shards[tensor_rank_]
                    : config_;
     }
     // A mixer's output projection: added to the residual, or in a tensor-parallel pass written to
-    // the rank's FP32 partial, which the exchange adds.
+    // the rank's FP32 partial, which the exchange adds. `vector_input`: input's GGUF q8_1 vector
+    // activation in the form ops::gguf_vector_input names, which the residual projection reads.
     void project_residual(const Tensor& input, const LinearParameters& p, Tensor& x,
-                          InputBasis basis, bool wide_verification);
+                          InputBasis basis, bool wide_verification,
+                          const void* vector_input = nullptr);
     // The Linear Attention state pool holding GDN layer `layer`, and its index within that pool.
     struct GdnStateRef {
         LinearAttentionStatePool* pool;
@@ -313,11 +435,29 @@ private:
                                   ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                                   Tensor& logits, Tensor& target_tokens, Tap& tap);
 
+    // `ah`, where given, takes the attention's input; a divided attention normalizes on each rank.
     void mtp_forward_stem(const Tensor& ids, const Tensor& hidden, const Tensor* input_embeddings,
-                          Tensor& x, Tensor& ah);
+                          Tensor& x, Tensor* ah);
     void mtp_forward_tail(Tensor& x, const Tensor& ah, const Tensor& positions,
                           const Tensor& rope_positions,
                           ops::CausalAttentionExecutionEnvelope envelope, Tensor& mtp_hidden);
+    // Adds the MTP layer's FFN of `mh` [hidden, T] to its residual `x`. Under tensor parallelism
+    // with the FFN divided (MtpParameters::rank_ffn), every rank projects its rows of it.
+    void mtp_ffn(const Tensor& mh, Tensor& x);
+    // Under tensor parallelism with the attention divided (MtpParameters::rank_attention): the MTP
+    // layer after its stem output `x` [hidden, T], over its last `columns` columns (none: only the
+    // attention's K/V). `control` are rank 0's int32 tensors the attention reads, which every rank
+    // receives; `attend(rank, share, ah, control)` runs on the rank's device and returns its gated
+    // attention output [its query width, columns] for input `ah`.
+    template <class Attend>
+    void mtp_divided_layer(Tensor& x, std::span<const Tensor* const> control,
+                           std::int32_t columns, const Attend& attend);
+    // The divided keys and values of an MTP prompt chunk `ah` [hidden, T] (mtp_prefill_chunk).
+    void mtp_divided_prefill_kv(const Tensor& ah, const Tensor& positions,
+                                const Tensor& rope_positions);
+    // The divided decode attention of mtp_forward_tail.
+    void mtp_divided_tail(Tensor& x, const Tensor& positions, const Tensor& rope_positions,
+                          ops::CausalAttentionExecutionEnvelope envelope);
     void window_mtp_attention(PagedKVBatchLayerView& view, Tensor& table_rows, Tensor& positions,
                               const Tensor& valid_columns);
     void mtp_forward_core(const Tensor& ids, const Tensor& hidden, const Tensor& positions,
@@ -329,6 +469,12 @@ private:
                            ops::CausalAttentionExecutionEnvelope envelope, bool final_chunk,
                            Tensor* final_hidden, Tensor* logits, Tensor* draft_token);
     void proposal_argmax(const Tensor& hidden, Tensor& logits, Tensor& proposal_tokens);
+    // Projects `hidden` [hidden, columns] through the vocabulary head `whole` into `logits`
+    // [rows, columns] (a column window of a wider buffer is fine). Under tensor parallelism with
+    // `shares` divided, every rank projects its own rows of the head instead and rank 0 gathers
+    // them into `logits`.
+    void project_head(const Tensor& hidden, const LinearParameters& whole,
+                      const HeadShares* shares, Tensor& logits);
 
     struct MultimodalPrefill {
         std::span<const int> token_ids;
@@ -363,6 +509,7 @@ private:
     DeviceContext& ctx_;
     const Parameters& parameters_;
     NativeExpertRuntime* experts_ = nullptr;
+    ExpertReadAhead* read_ahead_  = nullptr;
     const TextConfig& config_;
     WorkspaceArena& work_;
     qwen3_5::PagedKVCacheView kv_;
@@ -390,6 +537,11 @@ private:
     std::int32_t active_sequence_width_                                            = 0;
     // Non-empty during prefill_final_batch: a prefill pass's sequences, column range by range.
     std::span<const SegmentBinding> active_segments_;
+    // During prefill_final_batch: each column's KV table row, the lane its steering scales are read
+    // from.
+    const Tensor* active_column_rows_                                              = nullptr;
+    // A later pipeline stage's or tensor-parallel rank's copy of RoundState::loop_lane_omega.
+    const Tensor* active_loop_lane_omega_                                          = nullptr;
     std::int32_t rope_delta_                                                       = 0;
     std::int32_t linear_state_source_slot_                                         = 0;
     std::int32_t linear_state_destination_slot_                                    = 0;
@@ -397,6 +549,14 @@ private:
     const GdnReplayRecords* replay_records_   = nullptr;
     std::int64_t prefill_split_frontier_      = -1;
     Tensor* rewrite_checkpoint_hidden_output_ = nullptr;
+    bool last_layer_kv_only_allowed_          = false;
+    // The running prefill pass runs the model's last layer as K/V only.
+    bool kv_only_pass_ = false;
+    std::array<GdnTap, kMaximumGdnTaps> gdn_taps_{};
+    std::size_t gdn_tap_count_ = 0;
+    // The running chunk's tap columns; gdn_live_taps_ == 0 runs none.
+    std::array<std::int32_t, kMaximumGdnTaps> gdn_tap_columns_{};
+    std::size_t gdn_live_taps_ = 0;
     std::uint32_t mtp_proposal_extent_        = 0;
     std::span<const cudaEvent_t> layer_ready_;
 
@@ -404,19 +564,33 @@ private:
     const Tensor* final_norm_                   = nullptr;
     const LinearParameters* lm_head_            = nullptr;
     const LinearParameters* proposal_head_      = nullptr;
+    const HeadShares* proposal_head_shares_     = nullptr;
     const std::int32_t* proposal_head_ids_      = nullptr;
     int proposal_head_n_                        = 0;
     const ops::SamplingConfig* sampling_config_ = nullptr;
+    const ops::SamplingConfig* proposal_configs_ = nullptr;
+    Tensor proposal_key_positions_;
+    std::int32_t proposal_key_offset_           = 0;
     std::int32_t readout_count_                 = 0;
     std::function<void()> first_token_hook_;
     ops::RopeYarn rope_yarn_;
-    std::uint32_t mtp_attention_window_         = 0;
+    MtpAttentionWindow mtp_attention_window_;
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
+    const SteeringView* steering_               = nullptr;
+    // The MTP stem's hidden is the head's own previous output, not the target's (a draft chain).
+    bool mtp_draft_hidden_                      = false;
+    // The visit run_stage_layers is issuing when it carries low-rank updates.
+    const LoopVisitParameters* loop_visit_      = nullptr;
     // A tensor-parallel pass: the rank whose share is being issued, and where its output
     // projections write their FP32 partial instead of adding to the residual.
     std::size_t tensor_rank_  = 0;
     Tensor* residual_partial_ = nullptr;
+    // A position-split attention pass: where the rank's attention writes its FP32 partial output
+    // (ops::causal_attention_partial_elements) and where it keeps its query heads' gates [256,
+    // heads, T] for attn_merge_output, in place of the output projection.
+    float* attention_partial_ = nullptr;
+    Tensor* attention_gate_   = nullptr;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

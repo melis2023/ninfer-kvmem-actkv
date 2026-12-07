@@ -375,6 +375,9 @@ Capacity_{DeviceState}=C+H
 \]
 
 前 \(C\) 份容量形成 active guarantee，全部 slots 仍由同一个 Program pool 管理，不与 lane 固定配对。
+running request 持有的 private checkpoint（rewrite checkpoint、long anchors）直到请求结束都不受 pressure
+回收；新增这样一份 Device image 的 capture 必须为每个空闲 lane 留出一份 image（\(held+1+free\_lanes\le C+H\)），
+否则改为 Host snapshot，没有 Host State 时跳过。\(H<C\) 时（catalog 默认超过 8 个请求）每个 lane 仍能被 admit。
 Host State 以完整 image 和独立 slot 容量计费。
 
 State transition 的语义只有：
@@ -470,6 +473,18 @@ TerminalPending request 继续持有 `SequenceHandle` 和完整 reservation，�
 若 Finish 无法形成合法保留终态，必须采用 Discard。Optional capture 可以通过同一 pressure graph 改变
 inactive owners，但只有严格优于 private-only baseline 的完整终态才会提交；否则跳过 shared publication，
 不阻塞 active request，也不改变同一 frontier 原本可执行的 private capture。
+
+**Stop string 截断的 turn。** Stop string 的匹配若开始于较早的 round、在之后的 round 才结束 turn，
+live state 已经读入被截掉的 token，任何后续 prompt 都无法延续它。Program 因此在 terminal commit 把
+sequence 退回到匹配开始处：每个 lane 在 catalog 之外另有一个 Device StateImage
+（`models::stop_hold_slots`，不计入 `PhysicalCapacity`，也不参与 pressure），匹配开始的 round 把当时的
+state 写入其中（无 draft 的 round 复制 lane 的 image；MTP、DFlash 和 DFlash2 round 以该列数多做一次
+replay fold，DFlash/DFlash2 还复制 lane 的 draft context 并把匹配之前 token 的 feature 追加进去）。
+Terminal commit 把它复制回 active image，并把 ledger、prefix identity 和 KV extent 截到该 frontier，
+随后 Finish 按普通 endpoint 发布。Sequence 在该 frontier 之后还有 checkpoint、或 image 被共享时保持
+原样。显式 KV 容量放不下时，启动会放弃这些 image 并给出诊断
+（`ContextCacheOptions::stop_hold_images`）。匹配在同一 round 内开始并结束的 turn 不需要 image：
+Engine 只提交匹配之前的 token。
 
 ### 6.3 Persistent backfill proof
 

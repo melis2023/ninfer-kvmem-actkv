@@ -24,9 +24,13 @@ if ($LASTEXITCODE -ne 0 -or $CudaVersionText -notmatch 'release (\d+\.\d+),') {
 }
 $CudaVersion = $Matches[1]
 $CudaMajor = $CudaVersion.Split('.')[0]
-$Version = (Get-Content -LiteralPath (Join-Path $RepoRoot 'VERSION') -Raw).Trim()
-if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$') { throw 'VERSION is not a valid release-notes identifier' }
-$ReleaseNotes = Join-Path $RepoRoot "RELEASE_NOTES_$($Version.Split('-')[0]).md"
+# The release tag the binaries report, from the header the build stamped into them.
+$Stamp = Get-Content -LiteralPath (Join-Path $BuildRoot 'generated\ninfer_build_id.h') -Raw
+if ($Stamp -notmatch '#define NINFER_VERSION "([^"]*)"') { throw 'The build id header records no version' }
+$Version = $Matches[1]
+if ($env:NINFER_VERSION -and $Version -ne $env:NINFER_VERSION) {
+    throw "The build reports $Version, not the release tag $env:NINFER_VERSION"
+}
 $Revision = (& git -C $RepoRoot rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the source revision' }
 $SourceState = @(& git -C $RepoRoot status --porcelain --untracked-files=no)
@@ -65,7 +69,7 @@ Copy-Item -Path (Join-Path $BuildRoot "portable\backends\cuda$CudaMajor\*.dll") 
 Copy-Item -LiteralPath (Join-Path $BuildRoot "portable\backends\cuda$CudaMajor\architectures.txt") -Destination $BackendRoot
 $RecordedArchs = ((Get-Content -LiteralPath (Join-Path $BackendRoot 'architectures.txt') -Raw).Trim() -split '\s+') -join ';'
 if ($RecordedArchs -ne ($Archs -join ';')) { throw 'Backend architecture metadata differs from the build' }
-# Include the vcpkg runtime closure, including dependencies of FFmpeg and curl.
+# Include the vcpkg runtime closure, including the dependencies of FFmpeg.
 $DllDirectories = @()
 $VcpkgEntry = @($Cache | Where-Object { $_ -match '^VCPKG_INSTALLED_DIR:[^=]+=' })
 if ($VcpkgEntry.Count -eq 1) {
@@ -84,14 +88,13 @@ foreach ($name in "cublas64_$CudaMajor.dll", "cublasLt64_$CudaMajor.dll") {
     Copy-Item -LiteralPath $found[0] -Destination $BackendRoot
 }
 Copy-Item -LiteralPath $Eula -Destination (Join-Path $BackendRoot 'NVIDIA-CUDA-EULA.txt')
-foreach ($file in 'VERSION', 'LICENSE') { Copy-Item -LiteralPath (Join-Path $RepoRoot $file) -Destination $ProductRoot }
-if (Test-Path -LiteralPath $ReleaseNotes) {
-    Copy-Item -LiteralPath $ReleaseNotes -Destination $ProductRoot
-}
+Copy-Item -LiteralPath (Join-Path $RepoRoot 'LICENSE') -Destination $ProductRoot
 Copy-Item -LiteralPath (Join-Path $RepoRoot 'docs\release-archive-windows.md') -Destination (Join-Path $ProductRoot 'README.md')
 foreach ($script in 'run.bat', 'download-model.bat') {
     Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\$script") -Destination $ProductRoot
 }
+# Launch configurations for the published models (docs/recipes.md).
+Copy-Item -LiteralPath (Join-Path $RepoRoot 'configs') -Destination $ProductRoot -Recurse
 # Preserve dependency notices from the triplet used by the build.
 if ($VcpkgEntry.Count -eq 1) {
     $share = Join-Path $VcpkgInstalled "$(Read-Cache 'VCPKG_TARGET_TRIPLET')\share"
@@ -100,14 +103,34 @@ if ($VcpkgEntry.Count -eq 1) {
         Copy-Item -LiteralPath $notice.FullName -Destination (Join-Path $ProductRoot "LICENSE-$name.txt")
     }
 }
+# Mbed TLS is compiled into the binaries from its pinned release (cmake/NinferMbedTLS.cmake).
+Copy-Item -LiteralPath (Join-Path $BuildRoot 'third_party\mbedtls\LICENSE') -Destination (Join-Path $ProductRoot 'LICENSE-mbedtls.txt')
 $Cuobjdump = Join-Path $CudaRoot 'bin\cuobjdump.exe'
+# The Windows loader refuses an image whose SizeOfImage passes 0x77000000 (1904 MiB): LoadLibrary
+# then fails with error 193 although the file is well below the linker's 2 GiB.
+$MaximumImageBytes = 0x77000000
+function Read-ImageBytes([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    try {
+        $reader = [IO.BinaryReader]::new($stream)
+        $stream.Position = 0x3C
+        $header = $reader.ReadUInt32()
+        $stream.Position = $header
+        if ($reader.ReadUInt32() -ne 0x4550) { throw "No PE signature: $Path" }
+        $stream.Position = $header + 24
+        if ($reader.ReadUInt16() -ne 0x20B) { throw "Not a PE32+ image: $Path" }
+        $stream.Position = $header + 24 + 56
+        return $reader.ReadUInt32()
+    } finally { $stream.Dispose() }
+}
 $DeviceModules = @('ninfer-runtime.dll')
-if ($KernelDll) { $DeviceModules += 'ninfer_ggml_quants.dll' }
+if ($KernelDll) { $DeviceModules += 'ninfer_kernels.dll' }
 foreach ($module in $DeviceModules) {
     $exe = Join-Path $BackendRoot $module
-    if ((Get-Item -LiteralPath $exe).Length -ge 2GB) { throw "PE device module exceeds 2 GiB: $module" }
     if (-not (Test-Path -LiteralPath $exe)) { throw "Missing device module: $exe" }
-    Write-Host "Device module: $module; bytes: $((Get-Item -LiteralPath $exe).Length)"
+    $imageBytes = Read-ImageBytes $exe
+    Write-Host "Device module: $module; bytes: $((Get-Item -LiteralPath $exe).Length); image bytes: $imageBytes of $MaximumImageBytes"
+    if ($imageBytes -gt $MaximumImageBytes) { throw "PE image of $module maps $imageBytes bytes; Windows loads at most $MaximumImageBytes" }
     if (Get-Command dumpbin -ErrorAction SilentlyContinue) {
         & dumpbin /headers $exe
         if ($LASTEXITCODE -ne 0) { throw "Cannot inspect PE headers for $exe" }
@@ -146,7 +169,7 @@ foreach ($product in $Products) {
 @{ source_revision = $Revision; modified_sources = [bool]$SourceState.Count; version = $Version;
    cuda = $CudaVersion; cuda_compiler = $CudaVersionText; architectures = $Archs; platform = 'windows-x64';
    cuda_archive_ptx_pruned = ((Read-Cache 'NINFER_CUDA_PRUNE_PTX') -eq 'ON');
-   ggml_kernel_dll = $KernelDll; layout = 'shared-runtime-v1'; commands = $Commands;
+   kernel_dll = $KernelDll; layout = 'shared-runtime-v1'; commands = $Commands;
    validation = 'Device images present; all launchers passed --help without Toolkit on PATH. GPU inference was not tested.'
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ProductRoot 'BUILD-INFO.json') -Encoding utf8
 $innerHashes = Get-ChildItem -LiteralPath $ProductRoot -File -Recurse | Sort-Object FullName | ForEach-Object {

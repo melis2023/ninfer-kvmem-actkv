@@ -1,10 +1,10 @@
-#include "ops/linear/t5/t5_project.h"
-
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/linear.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/part_projection.h"
 #include "ops/linear/sm70/sm70_dequantize.h"
 #include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/linear/sm70/sm70_integer.h"
@@ -53,16 +53,12 @@ void require_matrix(const Tensor& tensor, std::int32_t rows, std::int32_t cols, 
 void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, const char* label) {
     const bool no_high   = weight.qhigh == nullptr && weight.high_plane_bytes == 0;
     const bool q4_planes = qtype != QType::Q4_G64_FP16 || no_high;
-    const bool ternary = is_ternary(qtype);
-    const bool t2_planes = !ternary ||
-        (weight.qtype != QType::PTQ1_G128_FP16 ? no_high
-         : (weight.qhigh != nullptr && weight.high_plane_bytes != 0));
+    const bool t2_planes = qtype != QType::T2_G128_FP16 || no_high;
     const bool q5_planes =
         qtype != QType::Q5_G64_FP16 || (weight.qhigh != nullptr && weight.high_plane_bytes != 0);
-    const std::int32_t group = ternary ? 128 : 64;
+    const std::int32_t group = qtype == QType::T2_G128_FP16 ? 128 : 64;
     // The panel layout is RowSplit's bytes permuted (sm_70 loads, read by its routes).
-    if ((weight.qtype != qtype && !(ternary && is_ternary(weight.qtype))) ||
-        !is_row_split(weight.layout) ||
+    if (weight.qtype != qtype || !is_row_split(weight.layout) ||
         weight.scale_dtype != DType::FP16 ||
         weight.group_size != static_cast<std::uint32_t>(group) || weight.group != group ||
         !t2_planes || weight.ndim != 2 || weight.n != rows || weight.k != 5120 ||
@@ -349,10 +345,9 @@ void require_split_profile(const Tensor& x, const Weight& query_key_weight,
 bool t2_pair_project(const Tensor& x, const Weight& query_key_weight,
                      const Weight& gate_value_weight, Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
                      LinearPolicy policy, WorkspaceArena* workspace, cudaStream_t stream) {
-    const bool qk = is_ternary(query_key_weight.qtype);
-    if (qk != is_ternary(gate_value_weight.qtype) ||
-        (qk && query_key_weight.qtype != gate_value_weight.qtype)) {
-        throw std::invalid_argument("attn_input_proj: the two ternary parents must share one format");
+    const bool qk = query_key_weight.qtype == QType::T2_G128_FP16;
+    if (qk != (gate_value_weight.qtype == QType::T2_G128_FP16)) {
+        throw std::invalid_argument("attn_input_proj: the two parents must share the T2 format");
     }
     if (!qk) { return false; }
     constexpr std::int32_t kQRows  = 6144;
@@ -365,13 +360,6 @@ bool t2_pair_project(const Tensor& x, const Weight& query_key_weight,
     require_matrix(v, kKvRows, cols, "v");
     require_rowsplit(query_key_weight, QType::T2_G128_FP16, kQRows + kKvRows, "query/key weight");
     require_rowsplit(gate_value_weight, QType::T2_G128_FP16, kQRows + kKvRows, "gate/value weight");
-    if (query_key_weight.qtype == QType::T5_G128_FP16) {
-        Tensor* first[]{&q, &k};
-        Tensor* second[]{&gate, &v};
-        detail::t5_project(x, query_key_weight, first, false, policy, workspace, stream);
-        detail::t5_project(x, gate_value_weight, second, false, policy, workspace, stream);
-        return true;
-    }
     if (workspace != nullptr && detail::sm70::covers(query_key_weight, cols) &&
         detail::sm70::covers(gate_value_weight, cols)) {
         sm70_split(x, query_key_weight, {&q, &k}, &gate_value_weight, {&gate, &v}, policy,
@@ -383,7 +371,7 @@ bool t2_pair_project(const Tensor& x, const Weight& query_key_weight,
         detail::t2_a8_supported(gate_value_weight, cols)) {
         // One quantisation of x and one pass over each parent, split into its two destinations.
         auto scope             = workspace->scope();
-        const auto activations = detail::t2_a8_quantize(x, *workspace, stream, query_key_weight.qtype == QType::PTQ1_G128_FP16);
+        const auto activations = detail::t2_a8_quantize(x, *workspace, stream);
         detail::t2_a8_project_split_pair(activations, {query_key_weight, q, 0, kQRows, k, 0},
                                          {gate_value_weight, gate, 0, kQRows, v, 0}, stream);
         return true;
@@ -453,7 +441,7 @@ std::size_t split_route_bytes(QType query_key_qtype, std::int32_t query_key_rows
                               QType gate_value_qtype, std::int32_t gate_value_rows,
                               std::int32_t input_rows, LinearPolicy policy, std::int32_t min_tokens,
                               std::int32_t max_tokens) {
-    if (is_ternary(query_key_qtype) || is_ternary(gate_value_qtype)) {
+    if (query_key_qtype == QType::T2_G128_FP16 || gate_value_qtype == QType::T2_G128_FP16) {
         if (query_key_qtype != gate_value_qtype || query_key_rows != 7168 ||
             gate_value_rows != 7168 || input_rows != 5120) {
             throw std::invalid_argument("attn_input_proj workspace: unregistered T2 pair");
@@ -461,7 +449,7 @@ std::size_t split_route_bytes(QType query_key_qtype, std::int32_t query_key_rows
         std::size_t bytes = 0;
         for (const std::int32_t rows : {6144, 1024}) {
             bytes = std::max(bytes,
-                             linear_workspace_capacity_bytes(query_key_qtype, rows, input_rows,
+                             linear_workspace_capacity_bytes(QType::T2_G128_FP16, rows, input_rows,
                                                              policy, min_tokens, max_tokens));
         }
         return bytes;
@@ -639,39 +627,36 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tens
 
 namespace {
 
-void require_gguf_attention(const GgufProjectionWeights& weights, std::int32_t hidden,
+void require_part_attention(const PartProjectionWeights& weights, std::int32_t hidden,
                             std::int32_t query_rows, std::int32_t kv_rows) {
+    const bool gguf = detail::gguf_parts(weights);
     std::array<std::int64_t, 4> covered{};
     for (const auto& part : weights.parts) {
-        detail::require_gguf(part.weight, "attn_input_proj GGUF part");
+        if (gguf) { detail::require_gguf(part.weight, "attn_input_proj GGUF part"); }
         const std::int32_t limit = part.output < 2 ? query_rows : kv_rows;
         if (part.weight.k != hidden || part.output < 0 || part.output > 3 || part.row < 0 ||
             part.row + part.weight.n > limit) {
-            throw std::invalid_argument("attn_input_proj: GGUF part outside the attention profile");
+            throw std::invalid_argument("attn_input_proj: part outside the attention profile");
         }
         covered[part.output] += part.weight.n;
     }
     if (covered[0] != query_rows || covered[1] != query_rows || covered[2] != kv_rows ||
         covered[3] != kv_rows) {
-        throw std::invalid_argument("attn_input_proj: GGUF parts do not cover q/gate/k/v");
+        throw std::invalid_argument("attn_input_proj: parts do not cover q/gate/k/v");
     }
 }
 
 } // namespace
 
-std::size_t attn_input_proj_workspace_capacity_bytes(const GgufProjectionWeights& weights,
+std::size_t attn_input_proj_workspace_capacity_bytes(const PartProjectionWeights& weights,
                                                      std::int32_t min_tokens,
                                                      std::int32_t max_tokens) {
-    std::vector<detail::GgufShape> shapes;
-    for (const auto& part : weights.parts) {
-        shapes.push_back({part.weight.qtype, part.weight.n, part.weight.k});
-    }
-    return detail::gguf_project_workspace_bytes(shapes, min_tokens, max_tokens);
+    return detail::project_parts_workspace_bytes(weights, min_tokens, max_tokens);
 }
 
-void attn_input_proj(const Tensor& x, const GgufProjectionWeights& weights, Tensor& q,
+void attn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& q,
                      Tensor& gate, Tensor& k, Tensor& v, WorkspaceArena& workspace,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, const void* vector_input, GraphBranch* gate_branch) {
     const std::int32_t cols = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
     const std::int32_t query_rows = q.ne[0];
@@ -681,18 +666,10 @@ void attn_input_proj(const Tensor& x, const GgufProjectionWeights& weights, Tens
     require_matrix(gate, query_rows, cols, "gate");
     require_matrix(k, kv_rows, cols, "k");
     require_matrix(v, kv_rows, cols, "v");
-    require_gguf_attention(weights, x.ne[0], query_rows, kv_rows);
-    Tensor* outputs[] = {&q, &gate, &k, &v};
-    std::vector<detail::GgufProduct> products;
-    products.reserve(weights.parts.size());
-    for (const auto& part : weights.parts) {
-        detail::GgufProduct product;
-        product.weight = &part.weight;
-        product.out    = outputs[part.output];
-        product.row    = part.row;
-        products.push_back(product);
-    }
-    detail::gguf_project(x, products, workspace, stream);
+    require_part_attention(weights, x.ne[0], query_rows, kv_rows);
+    Tensor* const outputs[]       = {&q, &gate, &k, &v};
+    GraphBranch* const branches[] = {nullptr, gate_branch, nullptr, nullptr};
+    detail::project_parts(x, weights, outputs, workspace, stream, vector_input, branches);
 }
 
 } // namespace ninfer::ops

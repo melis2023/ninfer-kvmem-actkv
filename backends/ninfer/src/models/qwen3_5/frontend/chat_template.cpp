@@ -1,15 +1,21 @@
 #include "models/qwen3_5/frontend/chat_template.h"
 
+#include "models/qwen3_5/frontend/deepseek_output.h"
 #include "models/qwen3_5/frontend/flint_output.h"
 #include "models/qwen3_5/frontend/gemma_output.h"
+#include "models/qwen3_5/frontend/hy4_output.h"
+#include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
 #include "text/unicode.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <future>
 #include <map>
 #include <stdexcept>
+#include <system_error>
 
 namespace ninfer::models::qwen3_5::frontend {
 namespace {
@@ -54,6 +60,17 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
     case ToolCallSyntax::Flint:
         // <tool_call> is a token of Flint's vocabulary; the arguments follow the name directly.
         return {.head = std::string(kFlintCallOpen), .tail = {}};
+    case ToolCallSyntax::DeepSeek:
+        // The calls block after the closed reasoning, then the call's invoke tag; its parameters
+        // follow on the next line.
+        return {.head = std::string(kDeepSeekCallsSeparator) + std::string(kDeepSeekCallsOpen) +
+                        "\n" + std::string(kDeepSeekInvokeOpen),
+                .tail = "\">\n"};
+    case ToolCallSyntax::Inkling:
+        // A call block's header names the function; the model writes the call's JSON after it.
+        return {.head = std::string(kInklingHeader), .tail = kInklingCallOpen};
+    case ToolCallSyntax::Hy4:
+        return {.head = std::string(kHy4CallsOpen) + std::string(kHy4CallOpen), .tail = {}};
     }
     throw std::invalid_argument("invalid tool call syntax");
 }
@@ -64,7 +81,6 @@ struct ContentSource {
     std::vector<std::uint32_t> part_tags;
     std::vector<std::optional<std::size_t>> part_media;
     std::uint32_t reasoning_tag = 0;
-    std::uint32_t tool_calls_tag = 0;
 };
 
 // Thinking efforts in ascending order; bit i of an accepted-effort mask stands for entry i.
@@ -89,17 +105,23 @@ std::string_view accepted_effort(std::string_view requested, std::uint8_t accept
     return requested;
 }
 
-// Renders a one-message thinking chat once per effort. A template that cannot render the probe
-// without an effort says nothing about its efforts, so every effort stays accepted.
-std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
-                                    const Json& special_tokens) {
+struct ProbedEfforts {
+    std::uint8_t accepted = 0x3f;
+    CompiledChatTemplate::DisableEffort disable = CompiledChatTemplate::DisableEffort::None;
+};
+
+// Renders a one-message chat once per effort to learn which thinking efforts and which disable
+// keyword ("none", "off", or omitted) the template accepts without raising. A template that cannot
+// render the probe without an effort says nothing about its efforts, so every effort stays accepted.
+ProbedEfforts probe_accepted_efforts(const text::JinjaTemplate& compiled,
+                                     const Json& special_tokens) {
     std::vector<std::string> control_variables;
     for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
     const text::TemplateRenderOptions execution{.control_variables = control_variables};
     const Json messages = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
-    const auto renders  = [&](std::optional<std::string_view> effort) {
+    const auto renders  = [&](bool enable_thinking, std::optional<std::string_view> effort) {
         Json context               = Json::object();
-        context["enable_thinking"] = true;
+        context["enable_thinking"] = enable_thinking;
         if (effort) context["reasoning_effort"] = *effort;
         context["continue_final_message"] = false;
         context["messages"]               = messages;
@@ -111,12 +133,42 @@ std::uint8_t probe_accepted_efforts(const text::JinjaTemplate& compiled,
         } catch (const std::exception&) { return false; }
     };
     constexpr std::uint8_t kAll = (1U << kThinkingEfforts.size()) - 1U;
-    if (!renders(std::nullopt)) return kAll;
-    std::uint8_t accepted = 0;
+    ProbedEfforts out{.accepted = kAll, .disable = CompiledChatTemplate::DisableEffort::None};
+    if (!renders(true, std::nullopt)) return out;
+    out.accepted = 0;
     for (std::size_t i = 0; i < kThinkingEfforts.size(); ++i) {
-        if (renders(kThinkingEfforts[i])) accepted |= static_cast<std::uint8_t>(1U << i);
+        if (renders(true, kThinkingEfforts[i])) out.accepted |= static_cast<std::uint8_t>(1U << i);
     }
-    return accepted;
+    if (renders(false, "none")) {
+        out.disable = CompiledChatTemplate::DisableEffort::None;
+    } else if (renders(false, "off")) {
+        out.disable = CompiledChatTemplate::DisableEffort::Off;
+    } else if (renders(false, "no_think")) {
+        out.disable = CompiledChatTemplate::DisableEffort::NoThink;
+    } else if (renders(false, std::nullopt)) {
+        out.disable = CompiledChatTemplate::DisableEffort::Omit;
+    }
+    return out;
+}
+
+// Renders a one-message generation prompt with thinking off: Qwen4's template closes an empty
+// reasoning block there as `<think></think>`, Qwen3.5's as `<think>\n\n</think>\n\n`.
+ReasoningLayout probe_reasoning_layout(const text::JinjaTemplate& compiled,
+                                       const Json& special_tokens) {
+    std::vector<std::string> control_variables;
+    for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
+    const text::TemplateRenderOptions execution{.control_variables = control_variables};
+    Json context                      = Json::object();
+    context["enable_thinking"]        = false;
+    context["continue_final_message"] = false;
+    context["messages"] = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
+    context["add_generation_prompt"] = true;
+    context.update(special_tokens);
+    try {
+        return compiled.render(context, execution).text.ends_with("<think></think>")
+                   ? ReasoningLayout::Compact
+                   : ReasoningLayout::Spaced;
+    } catch (const std::exception&) { return ReasoningLayout::Spaced; }
 }
 
 void merge_option(Json& context, std::string_view key, const Json& value) {
@@ -128,7 +180,8 @@ void merge_option(Json& context, std::string_view key, const Json& value) {
 }
 
 Json template_parameters(const ChatRenderOptions& options, const Json& special_tokens,
-                         std::uint8_t accepted_efforts) {
+                         std::uint8_t accepted_efforts,
+                         CompiledChatTemplate::DisableEffort disable_effort) {
     Json context = options.chat_template_kwargs_json.empty()
                        ? Json::object()
                        : Json::parse(options.chat_template_kwargs_json);
@@ -153,7 +206,13 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (options.reasoning_effort) {
         const auto name = reasoning_effort_name(*options.reasoning_effort);
         if (name.empty()) throw std::invalid_argument("invalid reasoning effort");
-        merge_option(context, "reasoning_effort", name);
+        // Treat "off" in chat_template_kwargs as the same disable intent as ReasoningEffort::None.
+        if (*options.reasoning_effort == ReasoningEffort::None &&
+            context.contains("reasoning_effort") && context["reasoning_effort"] == "off") {
+            context["reasoning_effort"] = name;
+        } else {
+            merge_option(context, "reasoning_effort", name);
+        }
     }
     if (options.add_vision_id) merge_option(context, "add_vision_id", true);
     for (const char* name : {"enable_thinking", "preserve_thinking", "add_vision_id"}) {
@@ -164,22 +223,41 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (context.contains("reasoning_effort")) {
         const auto& effort = context["reasoning_effort"];
         if (!effort.is_string() ||
-            (effort != "none" && effort != "minimal" && effort != "low" && effort != "medium" &&
-             effort != "high" && effort != "xhigh" && effort != "max")) {
+            (effort != "none" && effort != "off" && effort != "no_think" && effort != "minimal" &&
+             effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" &&
+             effort != "max")) {
             throw std::invalid_argument("invalid reasoning_effort template parameter");
         }
-        const bool thinking = effort != "none";
+        const bool thinking = effort != "none" && effort != "off" && effort != "no_think";
         if (context.contains("enable_thinking") && context["enable_thinking"] != thinking) {
             throw std::invalid_argument("reasoning_effort conflicts with enable_thinking");
         }
-        // The protocol's 'none' is an explicit disable. Other efforts retain template defaults and
-        // render as the nearest effort the template accepts.
+        // The protocol's 'none'/'off'/'no_think' is an explicit disable mapped to the template's
+        // own disable vocabulary. Other efforts retain template defaults and render as the nearest
+        // effort the template accepts.
         if (!thinking) {
             context["enable_thinking"] = false;
+            switch (disable_effort) {
+            case CompiledChatTemplate::DisableEffort::None:
+                context["reasoning_effort"] = "none";
+                break;
+            case CompiledChatTemplate::DisableEffort::Off:
+                context["reasoning_effort"] = "off";
+                break;
+            case CompiledChatTemplate::DisableEffort::NoThink:
+                context["reasoning_effort"] = "no_think";
+                break;
+            case CompiledChatTemplate::DisableEffort::Omit:
+                context.erase("reasoning_effort");
+                break;
+            }
         } else {
             const std::string requested = effort.get<std::string>();
             context["reasoning_effort"] = accepted_effort(requested, accepted_efforts);
         }
+    } else if (disable_effort == CompiledChatTemplate::DisableEffort::NoThink &&
+               context.contains("enable_thinking") && context["enable_thinking"] == false) {
+        context["reasoning_effort"] = "no_think";
     }
     context.update(special_tokens);
     return context;
@@ -224,6 +302,23 @@ bool real_user(const ChatMessage& message) {
     return !(body.starts_with("<tool_response>") && body.ends_with("</tool_response>"));
 }
 
+// Whether an assistant message follows the request's query (its last real user message, or
+// without one its last tool result): render_as then probes a next user turn.
+bool assistant_after_query(const std::vector<ChatMessage>& messages) {
+    std::optional<std::size_t> query;
+    for (std::size_t i = messages.size(); i > 0; --i) {
+        if (real_user(messages[i - 1])) {
+            query = i - 1;
+            break;
+        }
+        if (!query && messages[i - 1].role == ChatRole::Tool) query = i - 1;
+    }
+    return query && std::any_of(messages.begin() + static_cast<std::ptrdiff_t>(*query) + 1,
+                                messages.end(), [](const ChatMessage& message) {
+                                    return message.role == ChatRole::Assistant;
+                                });
+}
+
 } // namespace
 
 bool ChatMessage::has_media() const noexcept {
@@ -235,7 +330,10 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
                                                    Json special_tokens) {
     CompiledChatTemplate result(text::JinjaTemplate(std::string(source), std::move(source_name)),
                                 std::move(special_tokens));
-    result.accepted_efforts_ = probe_accepted_efforts(result.compiled_, result.special_tokens_);
+    const ProbedEfforts probed = probe_accepted_efforts(result.compiled_, result.special_tokens_);
+    result.accepted_efforts_   = probed.accepted;
+    result.disable_effort_     = probed.disable;
+    result.reasoning_layout_   = probe_reasoning_layout(result.compiled_, result.special_tokens_);
     return result;
 }
 
@@ -265,7 +363,16 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     check_preparation_control(control, "chat template");
     const bool continuation =
         options.continuation == PromptContinuationMode::ContinueFinalAssistant;
-    Json context = template_parameters(options, special_tokens_, accepted_efforts_);
+    Json context =
+        template_parameters(options, special_tokens_, accepted_efforts_, disable_effort_);
+    if (context.value("enable_thinking", true) == false && !context.contains("reasoning_effort")) {
+        if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
+            // Inkling's template has no thinking switch: its effort level 0 is the model's own.
+            context["reasoning_effort"] = "none";
+        } else if (disable_effort_ == DisableEffort::Off) {
+            context["reasoning_effort"] = "off";
+        }
+    }
     if (continuation) {
         const auto& final = messages.back();
         if (final.role != ChatRole::Assistant || final.has_media() ||
@@ -285,7 +392,31 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         regions.push_back({std::move(pointer), id});
         return id;
     };
+    // Gemma 4's template writes an assistant message's calls and their responses before its text,
+    // then closes the turn: text the model wrote before a call reads as its answer to the response,
+    // and a prompt that ends there has no model turn to write in. Such a message goes to the
+    // template as two messages of one model turn, the text first. Kept thinking of an earlier turn
+    // renders only on a message with calls, so that message stays whole.
+    const auto text_before_calls = [&](std::size_t index) {
+        const ChatMessage& message = messages[index];
+        if (options.tool_call_syntax != ToolCallSyntax::Gemma ||
+            message.role != ChatRole::Assistant || message.tool_calls.empty()) {
+            return false;
+        }
+        const bool shown =
+            message.has_media() ||
+            std::any_of(message.parts.begin(), message.parts.end(), [](const ChatPart& part) {
+                return part.text.find_first_not_of(" \t\r\n\f\v") != std::string::npos;
+            });
+        if (!shown) return false;
+        return message.reasoning_content.empty() || !context.value("preserve_thinking", false) ||
+               std::none_of(messages.begin() + static_cast<std::ptrdiff_t>(index) + 1,
+                            messages.end(),
+                            [](const ChatMessage& later) { return later.role == ChatRole::User; });
+    };
     std::vector<ContentSource> sources(messages.size());
+    // The template messages that the first n input messages became.
+    std::vector<std::size_t> context_ends(messages.size() + 1);
     std::vector<Modality> media;
     for (std::size_t i = 0; i < messages.size(); ++i) {
         const auto& message = messages[i];
@@ -297,7 +428,7 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         Json value{{"role", message.role == ChatRole::Developer && developer_as_system
                                 ? role_name(ChatRole::System)
                                 : role_name(message.role)}};
-        const auto pointer = "/messages/" + std::to_string(i);
+        const auto pointer = "/messages/" + std::to_string(context["messages"].size());
         auto& origin       = sources[i];
         if (!message.has_media()) {
             std::string content;
@@ -331,7 +462,6 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         }
         if (!message.tool_calls.empty()) {
             value["tool_calls"] = Json::array();
-            origin.tool_calls_tag = tag(pointer + "/tool_calls");
             for (const auto& call : message.tool_calls) {
                 value["tool_calls"].push_back(
                     {{"id", call.id},
@@ -344,7 +474,17 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
             }
         }
         if (!message.tool_call_id.empty()) value["tool_call_id"] = message.tool_call_id;
-        context["messages"].push_back(std::move(value));
+        if (text_before_calls(i)) {
+            Json calls{{"role", value["role"]},
+                       {"content", ""},
+                       {"tool_calls", std::move(value["tool_calls"])}};
+            value.erase("tool_calls");
+            context["messages"].push_back(std::move(value));
+            context["messages"].push_back(std::move(calls));
+        } else {
+            context["messages"].push_back(std::move(value));
+        }
+        context_ends[i + 1] = context["messages"].size();
     }
     std::vector<std::uint32_t> tool_tags;
     if (!options.tool_jsons.empty()) {
@@ -381,8 +521,55 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
             throw std::invalid_argument("a forced tool call requires declared tools");
         }
     }
+    // Two probes render the whole conversation again and read only `context`: the history without
+    // the generation prompt (where that prompt starts) and, when an assistant message follows the
+    // query, the history before a new user turn (whether a next turn keeps it). They run on their
+    // own threads beside the main render, under the request's deadline; leaving this function
+    // stops a probe still running, one that the layout turned out not to need. A probe that cannot
+    // start a thread renders here when it is needed.
+    const auto next_turn_context = [&] {
+        Json probe = context;
+        probe["messages"].push_back({{"role", "user"}, {"content", ""}});
+        probe["add_generation_prompt"] = false;
+        return probe;
+    };
+    auto next_turn_options    = execution;
+    next_turn_options.regions = {};
+    std::atomic<bool> stop_probes{false};
+    const PreparationControl probe_control{
+        .deadline     = control.deadline,
+        .cancellation = CancellationView(
+            [&stop_probes] { return stop_probes.load(std::memory_order_relaxed); }),
+    };
+    const auto start_probe = [&](Json probe, text::TemplateRenderOptions probe_options) {
+        probe_options.checkpoint = [&probe_control] {
+            check_preparation_control(probe_control, "chat template");
+        };
+        try {
+            return std::async(std::launch::async, [this, probe = std::move(probe),
+                                                   probe_options = std::move(probe_options)] {
+                return compiled_.render(probe, probe_options);
+            });
+        } catch (const std::system_error&) { return std::future<text::TemplateOutput>{}; }
+    };
+    std::future<text::TemplateOutput> history_render, next_turn_render;
+    if (!continuation && options.add_generation_prompt) {
+        Json probe                     = context;
+        probe["add_generation_prompt"] = false;
+        history_render                 = start_probe(std::move(probe), execution);
+    }
+    if (!continuation && assistant_after_query(messages)) {
+        next_turn_render = start_probe(next_turn_context(), next_turn_options);
+    }
+
+    // Destroyed before the futures, whose destructors wait for their probes.
+    const struct StopProbes {
+        std::atomic<bool>& stop;
+
+        ~StopProbes() { stop.store(true, std::memory_order_relaxed); }
+    } stop_on_exit{stop_probes};
     auto output = compiled_.render(context, execution);
-    auto layout = inspect_prompt_layout(output, media);
+    auto layout = inspect_prompt_layout(output, media, reasoning_layout_);
     if (continuation) {
         const auto content = unique_output_region(output, sources.back().tag);
         if (!content || layout.messages.empty())
@@ -403,17 +590,22 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         if (!output.literal_spans.empty())
             output.literal_spans.back().end =
                 std::min(output.literal_spans.back().end, output.text.size());
-        layout = inspect_prompt_layout(output, media);
+        layout = inspect_prompt_layout(output, media, reasoning_layout_);
     }
     RenderedChat result;
-    result.starts_in_reasoning          = layout.starts_in_reasoning;
-    result.media_placeholders           = layout.media_placeholders;
-    result.rewrite_execution_boundaries = layout.execution_boundaries;
-    result.message_boundaries.resize(messages.size() + 1);
-    result.cache_boundaries.resize(options.cache_markers.size());
-    // The union of the rendered tool-definition regions. A template that folds tools into the
-    // system preamble without input provenance leaves this empty; KVMem then falls back to the
-    // positional sink.
+    result.starts_in_reasoning = layout.starts_in_reasoning;
+    // Inkling decides itself whether to think, at every effort (its effort 0 may still open a
+    // thinking block). Flint and Gemma 4 open their reasoning in a new turn while the template
+    // has thinking on: Flint's has no switch (thinking off closes an empty block), Gemma's
+    // thinks only when asked.
+    const bool new_turn = !continuation && options.add_generation_prompt;
+    if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
+        result.model_opens_reasoning = true;
+    } else if (options.tool_call_syntax == ToolCallSyntax::Flint) {
+        result.model_opens_reasoning = new_turn && context.value("enable_thinking", true);
+    } else if (options.tool_call_syntax == ToolCallSyntax::Gemma) {
+        result.model_opens_reasoning = new_turn && context.value("enable_thinking", false);
+    }
     if (!tool_tags.empty()) {
         std::optional<text::ByteSpan> tools;
         const auto include_tool = [&](text::ByteSpan bytes) {
@@ -431,6 +623,10 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         }
         result.tools_region = tools;
     }
+    result.media_placeholders           = layout.media_placeholders;
+    result.rewrite_execution_boundaries = layout.execution_boundaries;
+    result.message_boundaries.resize(messages.size() + 1);
+    result.cache_boundaries.resize(options.cache_markers.size());
 
     // Only requested/structural boundaries need proof, independent of history length.
     std::map<std::size_t, std::optional<std::size_t>> prefix_cache;
@@ -438,12 +634,18 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         if (count > messages.size()) return std::nullopt;
         if (const auto it = prefix_cache.find(count); it != prefix_cache.end()) return it->second;
         std::optional<std::size_t> boundary;
-        Json probe = context;
-        probe["messages"].erase(probe["messages"].begin() + static_cast<std::ptrdiff_t>(count),
-                                probe["messages"].end());
-        probe["add_generation_prompt"] = false;
         try {
-            const auto rendered = compiled_.render(probe, execution);
+            text::TemplateOutput rendered;
+            if (count == messages.size() && history_render.valid()) {
+                rendered = history_render.get();
+            } else {
+                Json probe = context;
+                probe["messages"].erase(probe["messages"].begin() +
+                                            static_cast<std::ptrdiff_t>(context_ends[count]),
+                                        probe["messages"].end());
+                probe["add_generation_prompt"] = false;
+                rendered                       = compiled_.render(probe, execution);
+            }
             if (same_prefix(output, rendered, rendered.text.size()))
                 boundary = rendered.text.size();
         } catch (const RequestError&) {
@@ -472,7 +674,6 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         };
         for (const auto& region : output.regions) {
             if (region.tag == origin.tag || region.tag == origin.reasoning_tag ||
-                region.tag == origin.tool_calls_tag ||
                 std::find(origin.part_tags.begin(), origin.part_tags.end(), region.tag) !=
                     origin.part_tags.end()) {
                 include({region.begin, region.end});
@@ -566,17 +767,20 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     }
     // Select a recovery point from the template's observed serialization. A single ordinary
     // next-turn probe distinguishes retained history from a rewritten open turn, including
-    // templates whose defaults or aliases differ from the typed request hint. This only chooses
-    // the checkpoint to retain: subsequent requests still require exact token/state identity.
+    // templates whose defaults or aliases differ from the typed request hint. A history assistant
+    // whose turn is still open (Gemma 4's tool calls, answered inside the model's turn) is probed
+    // too: where a next turn keeps it, the prompt's end is the checkpoint. The generation prompt's
+    // own open turn is not history. This only chooses the checkpoint to retain: subsequent
+    // requests still require exact token/state identity.
     bool retain_open_turn = context.value("preserve_thinking", false);
-    if (first_tail_assistant && layout.messages[*first_tail_assistant].closed) {
-        Json probe = context;
-        probe["messages"].push_back({{"role", "user"}, {"content", ""}});
-        probe["add_generation_prompt"] = false;
-        auto probe_options             = execution;
-        probe_options.regions          = {};
+    if (first_tail_assistant &&
+        (layout.messages[*first_tail_assistant].closed ||
+         layout.messages[*first_tail_assistant].begin <
+             generation_begin.value_or(output.text.size()))) {
         try {
-            const auto next_turn     = compiled_.render(probe, probe_options);
+            const auto next_turn = next_turn_render.valid()
+                                       ? next_turn_render.get()
+                                       : compiled_.render(next_turn_context(), next_turn_options);
             const auto history_bytes = generation_begin.value_or(output.text.size());
             retain_open_turn         = same_prefix(next_turn, output, history_bytes);
         } catch (const RequestError&) { throw; } catch (const std::invalid_argument&) {
@@ -647,6 +851,16 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         // role-marker format: after it Flint answers at once.
         output.text.append(kFlintThinkOpen);
         output.text.append(kFlintThinkClose);
+    }
+    if (options.open_answer && options.tool_call_syntax == ToolCallSyntax::Inkling) {
+        // Inkling's template has no generation prompt, and the model writes each block's header
+        // itself: a read of the answer's first token reads it after a text block's opener.
+        if (continuation || !options.add_generation_prompt || !options.forced_tool_name.empty()) {
+            throw std::invalid_argument("an opened answer requires a new assistant turn without "
+                                        "a forced call");
+        }
+        output.text.append(kInklingHeader);
+        output.text.append(kInklingText);
     }
     if (!options.forced_tool_name.empty()) {
         // The syntax's call opens with the function name; everything the model produces after

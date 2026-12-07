@@ -1,16 +1,21 @@
-#include "kvmem/spill_io.hpp"
+#include "core/device_wait.h"
 #include "models/qwen3_5/program/structured_round.h"
 #include "models/qwen3_5/program/program_impl.h"
-#include "models/qwen3_5/load/vision_cpu_cache.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/execution/linear.h"
+#include "models/qwen3_5/execution/dspine_head.h"
+#include "models/qwen3_5/program/planning/graph_profiles.h"
+#include "ninfer/ops/candidate_selector.h"
+#include "ninfer/ops/linear_topk.h"
+#include "ninfer/ops/speculative_round.h"
 #include "core/evictable_kv_pool.h"
 #include "core/host_kv_clamp.h"
+#include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/device.h"
-#include "core/resident_memory.h"
 #include <cuda_runtime.h>
+#include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/target_logprobs.h"
 
 #include <algorithm>
@@ -42,13 +47,56 @@ std::uint32_t normalized_private_capacity(const ContextCacheOptions& options) {
     return *options.max_private_continuations;
 }
 
+// Granules of the persistent arena that hold only the KV host tier's pages: in every page-major
+// plane of the Main and MTP pools, the whole granules inside its last `host_pages` pages. A
+// granule shared with a device page, or with the next plane, stays device memory.
+std::vector<std::size_t> kv_host_granules(const SequencePlanImpl& plan, std::size_t granularity) {
+    std::vector<std::size_t> out;
+    const auto add = [&](const qwen3_5::PagedKVCacheLayout& cache) {
+        if (cache.pages.spec.geometry.device_plane_order != PagedKVPlaneOrder::PageMajor) {
+            throw std::invalid_argument("the KV host tier needs page-major KV pools");
+        }
+        const std::uint32_t pages = cache.pages.spec.page_group_count;
+        if (plan.kv_host_pages > pages) {
+            throw std::logic_error("KV host tier pages exceed a pool");
+        }
+        for (const DeviceKVPlaneLayout& plane : cache.pages.planes) {
+            if (plane.rank != 0 || plane.geometry.page_stride != 1) {
+                throw std::invalid_argument("the KV host tier needs one device");
+            }
+            const auto& shape = plane.storage.shape;
+            const std::size_t page_bytes =
+                static_cast<std::size_t>(shape[0]) * static_cast<std::size_t>(shape[1]) *
+                static_cast<std::size_t>(shape[2]) * dtype_size(plane.storage.dtype);
+            const std::size_t offset = plane.storage.region.offset;
+            const std::size_t begin  = offset + (pages - plan.kv_host_pages) * page_bytes;
+            const std::size_t end    = offset + static_cast<std::size_t>(pages) * page_bytes;
+            for (std::size_t granule = (begin + granularity - 1) / granularity;
+                 granule < end / granularity; ++granule) {
+                out.push_back(granule);
+            }
+        }
+    };
+    add(plan.persistent.decoder.text_kv);
+    if (plan.persistent.decoder.mtp_kv) { add(*plan.persistent.decoder.mtp_kv); }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
 // The persistent arena is virtual memory whose free KV granules can fund a Vision window (overlay
-// Vision residency) or an elastic expert cache (host or disk experts on one device). The lendable
-// prefix ends past the last page-major KV plane.
+// Vision residency) or an elastic expert cache (host or disk experts on one device), and whose KV
+// host tier granules are pinned host memory. The lendable prefix ends past the last page-major KV
+// plane.
 std::unique_ptr<EvictableKVPool> make_kv_arena(DeviceContext& device,
                                                const execution::Parameters& parameters,
                                                const SequencePlanImpl& plan, bool expert_loan) {
     const std::size_t granularity = EvictableKVPool::device_granularity(device);
+    if (plan.kv_host_pages != 0 &&
+        (granularity == 0 || plan.persistent.lendable_kv_end_bytes == 0)) {
+        throw std::invalid_argument(
+            "the KV host tier needs CUDA virtual memory management on the device");
+    }
     if (granularity == 0 || plan.persistent.lendable_kv_end_bytes == 0) { return nullptr; }
     const std::size_t lendable = plan.persistent.lendable_kv_end_bytes / granularity * granularity;
     std::size_t window = 0;
@@ -61,12 +109,15 @@ std::unique_ptr<EvictableKVPool> make_kv_arena(DeviceContext& device,
         // runs: every window then borrows the weight tail.
         window = pool->window_capacity_bytes() <= lendable ? pool->window_capacity_bytes() : 0;
     }
-    if (window == 0 && !expert_loan) { return nullptr; }
+    std::vector<std::size_t> host_granules;
+    if (plan.kv_host_pages != 0) { host_granules = kv_host_granules(plan, granularity); }
+    if (window == 0 && !expert_loan && host_granules.empty()) { return nullptr; }
     return std::make_unique<EvictableKVPool>(
         device, EvictableKVPool::Config{
                     .arena_bytes           = plan.persistent.bytes,
                     .lendable_prefix_bytes = plan.persistent.lendable_kv_end_bytes,
                     .window_capacity_bytes = window,
+                    .host_granules         = std::move(host_granules),
                 });
 }
 
@@ -151,6 +202,7 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
 
     const std::uint64_t columns = stage_boundary_columns(plan);
     const std::size_t hidden = static_cast<std::size_t>(parameters.model.config().text.hidden_size);
+    // Tests run the staged boundary protocol between ranks on one card.
     const bool force_staged  = [] {
         const char* value = std::getenv("NINFER_FORCE_STAGED_LINKS");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
@@ -169,12 +221,27 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
         for (std::size_t rank = 1; rank < stages; ++rank) {
             runtime->forward.emplace_back(device, 0, rank, residual);
         }
-        auto& tp = runtime->tensor_parallel.emplace();
-        tp.shard = qwen3_5::tensor_parallel_share(parameters.model.config().text, stages);
-        tp.exchange = std::make_unique<TensorParallelExchange>(
-            device, TensorParallelExchangeOptions{.slot_bytes   = columns * hidden * sizeof(float),
-                                                  .force_staged = force_staged});
+        auto& tp  = runtime->tensor_parallel.emplace();
+        tp.shares = text.tensor_shares;
+        for (const TensorShare& share : tp.shares) {
+            tp.shards.push_back(
+                qwen3_5::tensor_parallel_share(parameters.model.config().text, share));
+        }
+        tp.prompt_partials = plan.features.tensor_parallel_prompt_partials;
+        tp.exchange        = std::make_unique<TensorParallelExchange>(
+            device,
+            TensorParallelExchangeOptions{.slot_bytes = tensor_parallel_slot_bytes(plan),
+                                          .transport  = plan.features.tensor_parallel_transport,
+                                          .rounded_partials = tp.prompt_partials});
         for (std::size_t rank = 1; rank < stages; ++rank) { tp.joined.emplace_back(device.rank(rank)); }
+        // A divided head's rows come back to rank 0, each rank's logits over its own link.
+        if (const std::size_t head_bytes = divided_head_link_bytes(plan); head_bytes != 0) {
+            const StageLinkOptions heads{
+                .slot_bytes = head_bytes, .slots = 2, .force_staged = force_staged};
+            for (std::size_t rank = 1; rank < stages; ++rank) {
+                tp.heads.emplace_back(device, rank, 0, heads);
+            }
+        }
         return runtime;
     }
     for (std::size_t stage = 0; stage + 1 < stages; ++stage) {
@@ -244,13 +311,16 @@ std::vector<DeviceArena> make_rank_workspaces(DeviceContext& device,
 
 ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const SequencePlanImpl& plan,
                          DeviceContext& device_in, const StartupObserver& startup_observer,
-                         std::unique_ptr<execution::NativeExpertRuntime> expert_runtime)
+                         std::unique_ptr<execution::NativeExpertRuntime> expert_runtime,
+                         const Steering* steering_source)
     : parameters(parameters_in), device(device_in), capacity(plan.capacity),
-      kv_capacity(plan.kv_capacity),
-      kvmem_window_tokens(plan.kvmem_window_tokens),
+      kv_capacity(plan.kv_capacity), kvmem_window_tokens(plan.kvmem_window_tokens),
       kvmem_options(plan.kvmem),
-      memory_payload_storage(plan.kvmem.host_bytes, plan.kvmem.disk_bytes
-          ? std::make_shared<kvmem::SpillFile>(plan.kvmem.disk_path, plan.kvmem.disk_bytes) : nullptr),
+      memory_payload_storage(plan.kvmem.host_bytes,
+                            plan.kvmem.disk_bytes
+                                ? std::make_shared<kvmem::SpillFile>(plan.kvmem.disk_path,
+                                                                     plan.kvmem.disk_bytes)
+                                : nullptr),
       memory_retained_budget(plan.kvmem.host_bytes),
       max_concurrency(plan.max_concurrency),
       context_cache(plan.context_cache),
@@ -263,7 +333,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       proposal_head(plan.proposal_head), rope_yarn(plan.rope_yarn),
       mtp_attention_window(plan.mtp_attention_window), vision_enabled(plan.features.vision),
       use_cuda_graph(plan.use_cuda_graph), causal_scoring(plan.causal_scoring),
-      kv_payload_bytes(plan.persistent.kv_payload_bytes),
+      gumbel_sampling(plan.gumbel_sampling),
+      kv_payload_bytes(plan.persistent.kv_payload_bytes), kv_host_pages(plan.kv_host_pages),
       graph_allowance_bytes(plan.graph_allowance_bytes), workspace_plan(plan.workspace),
       kv_arena(make_kv_arena(device_in, parameters_in, plan,
                              expert_runtime && expert_runtime->elastic() && device_in.size() == 1)),
@@ -284,12 +355,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       experts(std::move(expert_runtime)),
       round_host(plan.causal_scoring ? std::nullopt
                                      : std::make_optional<PinnedHostBuffer>(
-                                           kMaximumConcurrency * sizeof(TokenId))),
+                                           std::size_t(plan.max_concurrency) * sizeof(TokenId))),
       score_logprobs_host(plan.causal_scoring ? std::make_optional<PinnedHostBuffer>(
-                                                    kCausalScoreTile * sizeof(float))
+                                                    kCausalScoreMaximumTile * sizeof(float))
                                               : std::nullopt),
       ordinary_host(
-          !plan.causal_scoring && plan.speculative_backend == SpeculativeBackend::None
+          !plan.causal_scoring && (plan.speculative_backend == SpeculativeBackend::None ||
+                                   (plan.speculative_backend == SpeculativeBackend::Mtp &&
+                                    plan.max_concurrency > kMaximumSpeculativeRows))
               ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::OrdinaryDecodeIngress) +
                                                      sizeof(qwen3_5::OrdinaryDecodeEgress))
               : std::nullopt),
@@ -307,14 +380,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       context_transfer_timers_{CudaEventTimer(device_in, device_in.transfer_stream),
                                CudaEventTimer(device_in, device_in.transfer_stream),
                                CudaEventTimer(device_in, device_in.transfer_stream)} {
-    // The Program destructor does not run if its constructor throws. Synchronize before members
-    // unwind, so queued initialization/Graph work cannot retain pointers to freed arena backing.
-    struct StartupSyncGuard {
-        DeviceContext& device;
-        ~StartupSyncGuard() noexcept {
-            try { device.synchronize(); } catch (...) {}
-        }
-    } startup_sync{device};
     if (&parameters != plan.parameters || parameters.model.options() != plan.features) {
         throw std::invalid_argument("Program parameters do not match the frozen sequence plan");
     }
@@ -380,6 +445,16 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     };
 
     decoder = std::make_unique<qwen3_5::DecoderState>(backings, plan.persistent.decoder);
+    if (plan.kv_host_pages != 0) {
+        // Requests take device pages first; the tier's pages hold only what the device cannot.
+        for (DeviceKVPagePool* pool :
+             {&decoder->text_kv.page_pool(),
+              decoder->mtp_kv ? &decoder->mtp_kv->page_pool() : nullptr}) {
+            if (pool != nullptr) {
+                pool->set_host_tier(pool->capacity_pages() - plan.kv_host_pages);
+            }
+        }
+    }
     text_host_kv_page_stride =
         plan_host_kv_page_layout(decoder->text_kv.page_pool().geometry()).page_stride;
     text_kv_pages = std::make_unique<LogicalKVPageStore>(
@@ -430,7 +505,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     state_images = std::make_unique<qwen3_5::StateImageDevicePool>(backings,
                                                                     plan.persistent.state_images);
-    if (context_cache.enabled && plan.context_cache.host_state_slots != 0) {
+    if (plan.context_cache.host_state_slots != 0) {
         const std::uint64_t host_state_bytes =
             static_cast<std::uint64_t>(state_images->host_layout().image_bytes) *
             context_cache.host_state_slots;
@@ -440,14 +515,23 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             state_images->host_layout(), context_cache.host_state_slots);
         host_state_phase.complete(host_state_bytes, host_state_bytes);
     }
+    // The pool's last slots are the lanes' stop-string hold images, outside the catalog.
+    stop_hold_slots_ = stop_hold_slots(context_cache, max_concurrency);
+    if (state_images->slot_count() <= 0 ||
+        stop_hold_slots_ >= static_cast<std::uint32_t>(state_images->slot_count())) {
+        throw std::logic_error("Qwen3.5 StateImage pool does not cover its stop-string holds");
+    }
+    stop_hold_free_ = stop_hold_slots_ >= 64U ? ~0ULL : (1ULL << stop_hold_slots_) - 1ULL;
+    const std::uint32_t catalog_state_slots =
+        static_cast<std::uint32_t>(state_images->slot_count()) - stop_hold_slots_;
     const std::uint64_t logical_state_capacity =
-        static_cast<std::uint64_t>(state_images->slot_count()) +
-        (host_state_images ? context_cache.host_state_slots : 0U);
+        static_cast<std::uint64_t>(catalog_state_slots) + context_cache.host_state_slots;
     if (logical_state_capacity > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("Qwen3.5 logical StateImage capacity exceeds uint32");
     }
     state_store = std::make_unique<StateImageStore>(
-        *state_images, host_state_images.get(), static_cast<std::uint32_t>(logical_state_capacity));
+        *state_images, host_state_images.get(), static_cast<std::uint32_t>(logical_state_capacity),
+        catalog_state_slots);
     pressure_private_owner_scratch_.resize(continuation_capacity);
     pressure_shared_owner_scratch_.resize(shared_prefix_capacity);
     pressure_private_drop_scratch_.resize(continuation_capacity);
@@ -473,6 +557,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         replay_fold.has_value() != replay_records.has_value()) {
         throw std::logic_error("ReplaySSM records do not match the sequence plan");
     }
+    if (device.size() == 1) {
+        read_ahead = execution::ExpertReadAhead::plan(parameters, device.device);
+    }
     if (parameters.text.split_execution()) {
         stage_runtime = make_stage_runtime(device, parameters, *state_images, plan);
         if (replay_records) {
@@ -494,7 +581,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             dspine::Target target{
                 .hidden = config.hidden_size,
                 .vocab  = config.vocab_size,
-                .layers = config.num_hidden_layers,
+                .layers = config.stored_layers(),
                 .domain = static_cast<std::int32_t>(
                     parameters.model.resources().public_token_count),
                 .logits = execution::target_logits_dtype(text.output_head),
@@ -506,10 +593,54 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                                 cudaStream_t stream) {
                     execution::project(hidden, text.output_head, logits, arena, stream);
                 }};
+            // Candidates in one pass where linear_topk takes the head. The proposal head of another
+            // form projects dense logits, ranks them and maps its rows to token ids, as DFlash2's.
+            const auto* ranked   = execution::dspine_ranked_head(parameters, proposal_head);
+            const bool shortlist = proposal_head == ProposalHead::Optimized;
+            if (ranked != nullptr || shortlist) {
+                const execution::LinearParameters& head =
+                    shortlist ? parameters.proposal->head : text.output_head;
+                const Tensor* rows =
+                    shortlist && parameters.proposal->token_ids ? &*parameters.proposal->token_ids
+                                                                : nullptr;
+                const auto valid = static_cast<std::int32_t>(
+                    parameters.model.resources().public_token_count);
+                target.head_topk = [ranked, &head, rows, valid](const Tensor& hidden, Tensor& ids,
+                                                                Tensor& scores,
+                                                                WorkspaceArena& arena,
+                                                                cudaStream_t stream) {
+                    auto scope = arena.scope();
+                    if (ranked != nullptr) {
+                        const Tensor input = execution::rotated_input(
+                            hidden, ranked->hadamard_signs, arena, stream);
+                        if (rows != nullptr) {
+                            ops::linear_topk(input, ranked->weight, *rows, ids, scores, arena,
+                                             stream);
+                        } else {
+                            ops::linear_topk(input, ranked->weight, valid, ids, scores, arena,
+                                             stream);
+                        }
+                        return;
+                    }
+                    Tensor logits = arena.alloc(DType::BF16, {head.weight.n, hidden.ne[1]});
+                    execution::project(hidden, head, logits, arena, stream);
+                    ops::candidate_topk(logits, rows != nullptr ? head.weight.n : valid, ids,
+                                        scores, arena, stream);
+                    if (rows != nullptr) {
+                        Tensor every = ids.view({ids.ne[0] * ids.ne[1]});
+                        ops::proposal_remap_token_ids(
+                            every, static_cast<const std::int32_t*>(rows->data), head.weight.n,
+                            stream);
+                    }
+                };
+            }
+            // Its widest proposal: a copy round of several rows runs it at the copy window.
+            const std::uint32_t proposal =
+                masked_proposal_window(draft_window, ngram_draft_window, max_concurrency);
             dspine_drafter.emplace(*drafter, std::move(target), dflash->dspine_head_write,
                                    local->capacity(), capacity,
                                    static_cast<std::int32_t>(max_concurrency),
-                                   static_cast<std::int32_t>(draft_window + 1U));
+                                   static_cast<std::int32_t>(proposal + 1U));
             RankBinding bind(device, 0);
             work.reset();
             dspine_drafter->prepare(work, device.stream);
@@ -529,37 +660,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             *backend_kv_pages, backend->execution_tables(), address_capacity,
             backend->execution_tables().logical_page_capacity());
     }
-    if (kvmem_window_tokens) {
-        const auto policy=kvmem::CheckpointPolicy::environment();
-        if(policy.enabled) {
-            const auto budget=policy.host_bytes*max_concurrency;
-            const auto staging=kvmem_options.disk_bytes ? state_images->host_layout().image_bytes : 0;
-            memory_checkpoint_pool->configure(budget>staging ? budget-staging : 0,1);
-        }
-    }
-    if (kvmem_options.disk_bytes) {
-        const auto page_bytes = text_host_kv_page_stride + backend_host_kv_page_stride;
-        const auto pages = std::uint64_t(kvmem_window_tokens / 64) * max_concurrency;
-        if (!page_bytes || pages > kvmem_options.host_bytes / page_bytes)
-            throw std::invalid_argument("KVMem SSD requires H to hold one native B+R transfer window per lane");
-        const auto headroom = pages * page_bytes;
-        // The working windows reserve space for unpublished destinations. Enabling
-        // a small SSD cannot reduce the history that already fits entirely in H.
-        memory_retained_budget = std::max(kvmem_options.host_bytes,
-            kvmem_options.host_bytes + kvmem_options.disk_bytes - headroom);
-        const auto state_bytes = state_images->host_layout().image_bytes;
-        memory_io = std::make_unique<kvmem::StorageIoQueue>(
-            std::max<std::size_t>(2, 2 * max_concurrency) + 2, 2 * headroom + 2 * state_bytes,
-            std::min<std::size_t>(2, max_concurrency));
-        memory_transfer_storage = kvmem::HostKvStorage(2 * headroom);
-        memory_state_staging = kvmem::HostKvStorage(state_bytes);
-    } else if (kvmem_window_tokens && kvmem_options.host_bytes) {
+    if (kvmem_window_tokens && kvmem_options.host_bytes) {
         // Prepare zero-filled RAM records off the GPU executor. The queue is bounded;
         // payload allocations still consume the existing request Host reservation.
         const auto page_bytes = text_host_kv_page_stride + backend_host_kv_page_stride;
-        const auto headroom = std::uint64_t(kvmem_window_tokens / 64) * max_concurrency * page_bytes;
+        const auto headroom =
+            std::uint64_t(kvmem_window_tokens / 64) * max_concurrency * page_bytes;
         memory_io = std::make_unique<kvmem::StorageIoQueue>(
-            std::max<std::size_t>(2, max_concurrency + 1), headroom, 1);
+            std::max<std::size_t>(2, max_concurrency + 1), 4 * headroom, 1);
     }
     pressure_text_page_scratch_.resize(text_kv_pages->capacity());
     pressure_text_selected_pages_.reserve(text_kv_pages->capacity());
@@ -567,10 +675,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         pressure_backend_page_scratch_.resize(backend_kv_pages->capacity());
         pressure_backend_selected_pages_.reserve(backend_kv_pages->capacity());
     }
-    // The host KV arena belongs to the prefix cache. A disabled cache still carries the struct's
-    // default 8 GiB capacity, and on Windows pinned host bytes are charged against the device
-    // budget, so allocating it beside KVMem (whose own H tier is separate) starves the weights.
-    if (context_cache.enabled && context_cache.host_kv_capacity_bytes != 0) {
+    if (context_cache.host_kv_capacity_bytes != 0) {
         std::vector<HostKVPageLayout> layouts;
         layouts.push_back(plan_host_kv_page_layout(decoder->text_kv.page_pool().geometry()));
         if (const qwen3_5::PagedKVCache* backend = backend_kv_cache()) {
@@ -679,7 +784,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         throw std::logic_error("MTP decode frame does not match the sequence plan");
     }
     if (io.ordinary.has_value() !=
-        (!causal_scoring && speculative_backend == SpeculativeBackend::None)) {
+        (!causal_scoring && (speculative_backend == SpeculativeBackend::None ||
+                             (speculative_backend == SpeculativeBackend::Mtp &&
+                              max_concurrency > kMaximumSpeculativeRows)))) {
         throw std::logic_error("ordinary decode frame does not match the sequence plan");
     }
     if (io.dflash_prefill.has_value() != is_masked_draft_backend(speculative_backend)) {
@@ -692,66 +799,63 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (!plan.persistent.memory_statistics.empty()) {
         const auto& config = parameters.model.config().text;
         if (plan.persistent.memory_query_workspace) {
-            const auto query_workspace=plan.persistent.memory_query_workspace->bind(backing);
-            memory_query_scorer=std::make_unique<kvmem::PageSoftmaxCuda>(device.rank(0).device,
-                query_workspace.data,query_workspace.bytes(),(capacity+63U)/64U,
-                config.attention->num_attention_heads,config.attention->num_key_value_heads,config.attention->head_dim);
+            const auto workspace = plan.persistent.memory_query_workspace->bind(backing);
+            memory_query_scorer = std::make_unique<kvmem::PageSoftmaxCuda>(
+                device.rank(0).device, workspace.data, workspace.bytes(),
+                (capacity + 63U) / 64U, config.attention->num_attention_heads,
+                config.attention->num_key_value_heads, config.attention->head_dim);
         }
         memory_statistics.emplace();
-        memory_statistics->key_width = config.attention->key_width();
+        memory_statistics->key_width   = config.attention->key_width();
         memory_statistics->query_width = config.attention->query_width();
-        memory_statistics->layers = config.full_attention_layers;
-        memory_statistics->mean_query = kvmem_options.query_meanq_cosine;
-        memory_statistics->query_columns = memory_statistics->mean_query ? 1U :
-            std::min({plan.prefill_chunk, plan.capacity, kvmem_options.query_max_tokens});
-        memory_statistics->columns = (std::min(plan.prefill_chunk, plan.capacity) + 126U) / 64U;
+        memory_statistics->query_columns =
+            kvmem_options.query_meanq_cosine
+                ? 1U
+                : std::min({plan.prefill_chunk, plan.capacity, kvmem_options.query_max_tokens});
+        memory_statistics->layers      = config.full_attention_layers;
+        memory_statistics->columns     = (std::min(plan.prefill_chunk, plan.capacity) + 126U) / 64U;
         memory_statistics->ranks.resize(device.size());
         memory_candidate_statistics = *memory_statistics;
-        memory_candidate_statistics->columns = (detail::widest_verify_window(plan) + 1U) * plan.max_concurrency;
+        memory_candidate_statistics->columns =
+            (widest_verify_window() + 1U) * max_concurrency;
         memory_statistics_host = std::make_unique<PinnedHostBuffer>(
             memory_statistics->key_bytes() + memory_statistics->query_bytes());
-        memory_candidate_host = std::make_unique<PinnedHostBuffer>(
-            memory_candidate_statistics->key_bytes());
+        memory_candidate_host =
+            std::make_unique<PinnedHostBuffer>(memory_candidate_statistics->key_bytes());
         memory_statistics_ranges = {0, static_cast<std::int32_t>(capacity), 0, 0};
         for (std::size_t rank = 0; rank < device.size(); ++rank) {
             const auto& layout = plan.persistent.memory_statistics[rank];
-            auto& stats = memory_statistics->ranks[rank];
-            auto& candidates = memory_candidate_statistics->ranks[rank];
+            auto& stats        = memory_statistics->ranks[rank];
+            auto& candidates   = memory_candidate_statistics->ranks[rank];
             stats.first_layer = candidates.first_layer = layout.first_layer;
-            candidates.block_tokens = 1;
-            if(rank==0) stats.attention_tokens=layout.attention_tokens.bind(backings[rank]);
-            candidates.attention_tokens=stats.attention_tokens;
+            candidates.block_tokens                     = 1;
             if (!layout.layers) { continue; }
-            stats.key_sums = layout.key_sums.bind(backings[rank]);
-            stats.query_values = layout.query_values.bind(backings[rank]);
+            stats.key_sums        = layout.key_sums.bind(backings[rank]);
+            stats.query_sums      = layout.query_sums.bind(backings[rank]);
             stats.attention_queries = layout.attention_queries.bind(backings[rank]);
-            stats.attention_rows=layout.attention_rows.bind(backings[rank]);
-            stats.attention_positions=layout.attention_positions.bind(backings[rank]);
-            stats.attention_scratch=layout.attention_scratch.bind(backings[rank]);
-            stats.attention_norms=layout.attention_norms.bind(backings[rank]);
-            stats.attention_output=layout.attention_output.bind(backings[rank]);
-            stats.ranges = layout.ranges.bind(backings[rank]);
-            candidates.key_sums = layout.candidate_keys.bind(backings[rank]);
-            candidates.query_values = stats.query_values;
-            candidates.attention_queries = stats.attention_queries;
-            candidates.attention_tokens = stats.attention_tokens;
-            candidates.attention_rows=stats.attention_rows;
-            candidates.attention_positions=stats.attention_positions;
-            candidates.attention_scratch=stats.attention_scratch;
-            candidates.attention_norms=stats.attention_norms;
-            candidates.attention_output=stats.attention_output;
-            candidates.ranges = stats.ranges;
-            candidates.candidate_origin = layout.candidate_origin.bind(backings[rank]);
+            stats.attention_rows = layout.attention_rows.bind(backings[rank]);
+            stats.attention_positions = layout.attention_positions.bind(backings[rank]);
+            stats.attention_scratch = layout.attention_scratch.bind(backings[rank]);
+            stats.attention_norms = layout.attention_norms.bind(backings[rank]);
+            stats.attention_output = layout.attention_output.bind(backings[rank]);
+            stats.ranges          = layout.ranges.bind(backings[rank]);
+            stats.candidate_origin = layout.candidate_origin.bind(backings[rank]);
+            candidates.key_sums        = layout.candidate_keys.bind(backings[rank]);
+            candidates.query_sums      = stats.query_sums;
+            candidates.ranges          = stats.ranges;
+            candidates.candidate_origin = stats.candidate_origin;
             DeviceBinding binding(device.rank(rank).device);
             const auto stream = device.stream_for_rank(rank);
             CUDA_CHECK(cudaMemcpyAsync(stats.ranges.data, memory_statistics_ranges.data(),
-                sizeof(memory_statistics_ranges), cudaMemcpyHostToDevice, stream));
+                                       sizeof(memory_statistics_ranges), cudaMemcpyHostToDevice,
+                                       stream));
             CUDA_CHECK(cudaMemsetAsync(candidates.candidate_origin.data, 0,
-                sizeof(std::int32_t), stream));
+                                       sizeof(std::int32_t), stream));
         }
         memory_statistics->ranks.front().prefill_origin =
             plan.persistent.memory_statistics.front().prefill_origin.bind(backing);
     }
+    bind_steering(plan, steering_source, backings);
     if (plan.persistent.score_hidden) {
         score_hidden = plan.persistent.score_hidden->bind(backing);
     }
@@ -761,13 +865,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (plan.persistent.sampling_config) {
         sampling_config = plan.persistent.sampling_config->bind(backing);
     }
+    if (plan.persistent.draft_sampling_config) {
+        draft_sampling_config = plan.persistent.draft_sampling_config->bind(backing);
+    }
     if (plan.persistent.grammar_masks) {
         structured_round = std::make_unique<qwen3_5::StructuredRound>(
             plan.persistent.grammar_masks->bind(backing),
             parameters.model.resources().public_token_count, widest_verify_window() + 1U,
-            max_concurrency,
-            speculative_backend == SpeculativeBackend::DFlash ||
-                speculative_backend == SpeculativeBackend::DFlash2);
+            max_concurrency, is_masked_draft_backend(speculative_backend));
         io.structured = structured_round.get();
     }
     active_continuations.fill(continuation_capacity);
@@ -788,6 +893,13 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
 
     set_device_i32(io.text_kv_table_row, 0);
     if (!causal_scoring) { set_device_i32(io.backend_kv_table_row, 0); }
+    if (io.loop_lane_omega.data != nullptr) {
+        // Until a request takes a lane its row runs the model's weight.
+        const std::vector<float> omega(static_cast<std::size_t>(io.loop_lane_omega.ne[0]),
+                                       parameters.text.loop->cd_omega);
+        CUDA_CHECK(ninfer::copy_and_wait(io.loop_lane_omega.data, omega.data(),
+                                         omega.size() * sizeof(float), cudaMemcpyHostToDevice));
+    }
 
     host_tokens = round_host ? static_cast<TokenId*>(round_host->data()) : nullptr;
     if (ordinary_host) {
@@ -826,28 +938,40 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         CUDA_CHECK(cudaMemsetAsync(token_counts.data, 0, token_counts.bytes(), device.stream));
         CUDA_CHECK(
             cudaMemsetAsync(sampling_config.data, 0, sampling_config.bytes(), device.stream));
+        if (draft_sampling_config.data != nullptr) {
+            CUDA_CHECK(cudaMemsetAsync(draft_sampling_config.data, 0,
+                                       draft_sampling_config.bytes(), device.stream));
+        }
     }
     device.synchronize();
-    if (mtp_policy == MtpDraftPolicy::Adaptive &&
-        (speculative_backend == SpeculativeBackend::Mtp ||
-         is_masked_draft_backend(speculative_backend))) {
+    if (speculative_backend == SpeculativeBackend::Mtp && mtp_policy == MtpDraftPolicy::Adaptive) {
         mtp_controller.emplace();
-        // A masked drafter's verify cost barely varies with the width (the target forward is
-        // memory-bound), so below three drafts a round keeps almost its cost while committing
-        // fewer tokens; and a move must clear a wider score margin, or measured jitter flips the
-        // width. The MTP programmes keep their upstream numbers.
-        const bool mtp_backend = speculative_backend == SpeculativeBackend::Mtp;
-        mtp_controller->reset(draft_window, 3U, mtp_backend ? 0U : draft_window,
-                              mtp_backend ? 1.01F : 1.03F);
+        mtp_controller->reset(draft_window);
+    }
+    if (is_masked_draft_backend(speculative_backend) && mtp_policy == MtpDraftPolicy::Adaptive) {
+        const auto windows = masked_neural_windows(draft_window, true);
+        if (windows.size() == 2) {
+            masked_controller.emplace();
+            masked_controller->reset(windows[1], windows[0]);
+        }
+    }
+    // CUDA would otherwise load an attention width's module inside the first request that reaches
+    // it, behind a context synchronization.
+    if (const auto& attention = parameters.model.config().text.attention) {
+        const ops::AttentionHeadGeometry geometry{
+            .head_dim    = execution::dimension(attention->head_dim),
+            .query_heads = execution::dimension(attention->num_attention_heads),
+            .kv_heads    = execution::dimension(attention->num_key_value_heads),
+        };
+        ops::causal_softmax_attention_load_modules(
+            geometry, kv_storage, false,
+            static_cast<std::int32_t>(std::max(prefill_chunk, widest_verify_window() + 1U)));
+        if (speculative_backend == SpeculativeBackend::Mtp) {
+            ops::causal_softmax_attention_load_modules(geometry, kv_storage, true, 1);
+        }
     }
     if (use_cuda_graph) {
         StartupPhaseScope graph_phase(startup_observer, StartupPhase::CudaGraphPrepare);
-        const auto residency = core::current_resident_memory();
-        std::size_t dedicated_before = 0;
-        if (residency) {
-            residency->check("before Graph preparation");
-            dedicated_before = residency->stats().dedicated_bytes;
-        }
         const std::size_t free_before = device.free_bytes();
         prepare_graphs();
         device.synchronize();
@@ -857,15 +981,6 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             free_after == 0 ? std::nullopt
                             : std::optional<std::size_t>(
                                   free_before > free_after ? free_before - free_after : 0);
-        if (residency) {
-            // WDDM clamps CUDA free at zero once the process is over budget. Use
-            // the process's observed dedicated delta so Graph usage does not
-            // falsely become zero precisely when capacity is being stretched.
-            residency->check("after Graph preparation");
-            const auto dedicated_after = residency->stats().dedicated_bytes;
-            graph_measured_bytes = dedicated_after > dedicated_before
-                ? dedicated_after - dedicated_before : 0;
-        }
         graph_phase.complete();
     }
     work.reset();
@@ -886,6 +1001,94 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
 }
 
+void ProgramImpl::bind_steering(const SequencePlanImpl& plan, const Steering* source,
+                                std::span<const DeviceSpan> backings) {
+    const bool loaded = source != nullptr && !source->empty();
+    if (plan.persistent.steering.empty()) {
+        if (loaded) { throw std::invalid_argument("the sequence plan holds no loaded steering"); }
+        return;
+    }
+    if (!loaded || source->adapters.size() != plan.steering_adapters ||
+        source->layer_vectors.empty() == plan.steering_vectors ||
+        plan.persistent.steering.size() != backings.size()) {
+        throw std::invalid_argument("loaded steering does not match the sequence plan");
+    }
+    const auto& config       = parameters.model.config().text;
+    const std::size_t hidden = config.hidden_size;
+    const std::size_t sites  = steering_sites(config.num_hidden_layers);
+    const std::size_t count  = source->adapters.size();
+    // Column-major images of the device tensors (execution::SteeringRank).
+    std::vector<float> directions(hidden * count);
+    std::vector<float> factors(count * sites);
+    std::vector<float> scales(count * max_concurrency);
+    for (std::size_t e = 0; e < count; ++e) {
+        const DirectionAdapter& adapter = source->adapters[e];
+        std::copy(adapter.direction.begin(), adapter.direction.end(),
+                  directions.begin() + static_cast<std::ptrdiff_t>(e * hidden));
+        for (std::size_t site = 0; site < sites; ++site) {
+            factors[site * count + e] = adapter.site_factors[site];
+        }
+        // Until a request takes a lane its row runs the default scales.
+        for (std::size_t lane = 0; lane < max_concurrency; ++lane) {
+            scales[lane * count + e] = adapter.default_scale;
+        }
+    }
+    const auto upload = [](const Tensor& tensor, std::span<const float> values) {
+        if (tensor.bytes() != values.size_bytes()) {
+            throw std::logic_error("planned steering tensor does not match the loaded steering");
+        }
+        CUDA_CHECK(ninfer::copy_and_wait(tensor.data, values.data(), values.size_bytes(),
+                                         cudaMemcpyHostToDevice));
+    };
+    steering                 = std::make_unique<execution::SteeringView>();
+    steering->adapters       = static_cast<std::int32_t>(count);
+    steering->steered_layers = source->steered_layers;
+    for (std::size_t rank = 0; rank < backings.size(); ++rank) {
+        const SteeringRankLayout& layout = plan.persistent.steering[rank];
+        execution::SteeringRank& out     = steering->ranks.emplace_back();
+        if (count != 0) {
+            out.directions   = layout.directions->bind(backings[rank]);
+            out.site_factors = layout.site_factors->bind(backings[rank]);
+            out.lane_scales  = layout.lane_scales->bind(backings[rank]);
+            out.measures     = layout.measures->bind(backings[rank]);
+            if (layout.column_rows) { out.column_rows = layout.column_rows->bind(backings[rank]); }
+            upload(out.directions, directions);
+            upload(out.site_factors, factors);
+            upload(out.lane_scales, scales);
+        }
+        if (!source->layer_vectors.empty()) {
+            out.vectors = layout.vectors->bind(backings[rank]);
+            upload(out.vectors, source->layer_vectors);
+        }
+    }
+}
+
+void ProgramImpl::write_lane_scales(const SequenceState& sequence,
+                                    const PreparedPromptData& prompt) {
+    if (io.loop_lane_omega.data != nullptr) {
+        const std::int32_t row = text_kv_addresses->bound_row(sequence.kv->text);
+        if (row < 0 || row >= io.loop_lane_omega.ne[0]) {
+            throw std::logic_error("a sequence's KV table row has no LoopCD lane");
+        }
+        // A request with thinking off runs without LoopCD-Hidden.
+        const float omega = prompt.loop_cd_off ? 0.0F : parameters.text.loop->cd_omega;
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(io.loop_lane_omega.data) + row, &omega,
+                                   sizeof(omega), cudaMemcpyHostToDevice, device.stream));
+    }
+    if (!steering || steering->adapters == 0) { return; }
+    const std::int32_t row = text_kv_addresses->bound_row(sequence.kv->text);
+    if (row < 0 || static_cast<std::uint32_t>(row) >= max_concurrency) {
+        throw std::logic_error("a sequence's KV table row has no adapter scales");
+    }
+    const auto count = static_cast<std::size_t>(steering->adapters);
+    for (std::size_t rank = 0; rank < steering->ranks.size(); ++rank) {
+        float* destination = static_cast<float*>(steering->ranks[rank].lane_scales.data) +
+                             static_cast<std::size_t>(row) * count;
+        CUDA_CHECK(cudaMemcpyAsync(destination, prompt.lora_scales.data(), count * sizeof(float),
+                                   cudaMemcpyHostToDevice, device.stream_for_rank(rank)));
+    }
+}
+
 void ProgramImpl::lend_kv_to_experts() {
     if (!kv_expert_loan) { return; }
     // At least this many pages move at once, so a lend (which drains the expert service) stays
@@ -896,14 +1099,14 @@ void ProgramImpl::lend_kv_to_experts() {
 
 void ProgramImpl::synchronize_transfer_streams() const {
     for (std::size_t rank = 0; rank < transfer_streams.size(); ++rank) {
-        (void)cudaStreamSynchronize(transfer_streams[rank]);
+        (void)ninfer::wait_for_stream(transfer_streams[rank]);
     }
 }
 
 ProgramImpl::~ProgramImpl() noexcept {
     for (std::size_t rank = 0; rank < transfer_streams.size(); ++rank) {
-        (void)cudaStreamSynchronize(transfer_streams[rank]);
-        (void)cudaStreamSynchronize(compute_streams[rank]);
+        (void)ninfer::wait_for_stream(transfer_streams[rank]);
+        (void)ninfer::wait_for_stream(compute_streams[rank]);
     }
 }
 
@@ -952,8 +1155,10 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
 
     std::vector<float> output;
     output.reserve(token_count_size - first_target);
+    const DType logits_dtype       = execution::target_logits_dtype(parameters.text.output_head);
+    const std::uint32_t score_tile = causal_score_tile(logits_dtype);
     std::vector<TokenId> staged_targets;
-    staged_targets.reserve(kCausalScoreTile);
+    staged_targets.reserve(score_tile);
     std::uint32_t staged_columns = 0;
 
     try {
@@ -974,14 +1179,14 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
         const std::int32_t state_slot = state_store->physical_slot(*state);
         const auto flush              = [&] {
             if (staged_columns == 0) { return; }
-            if (staged_columns != staged_targets.size() || staged_columns > kCausalScoreTile) {
+            if (staged_columns != staged_targets.size() || staged_columns > score_tile) {
                 throw std::logic_error("causal score staging has an invalid shape");
             }
             work.reset();
             mark_workspace_usage(workspace_plan.causal_score);
             const auto columns = static_cast<std::int32_t>(staged_columns);
             Tensor logits      = work.alloc(
-                DType::BF16, {dimension(parameters.model.config().text.vocab_size), columns});
+                logits_dtype, {dimension(parameters.model.config().text.vocab_size), columns});
             Tensor target_ids = work.alloc(DType::I32, {columns});
             Tensor logprobs   = work.alloc(DType::FP32, {columns});
             Tensor hidden     = score_hidden->slice(1, 0, columns);
@@ -1007,7 +1212,9 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
             execution::PrefillContext schedule_state{
                 {device, parameters, work, state_images->linear(0), nullptr, io, prefill_hidden,
                  prefill_chunk, proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-                 mtp_attention_window, experts.get()},
+                 mtp_attention_window,
+                 experts.get(), steering.get(), nullptr,
+                 memory_statistics ? &*memory_statistics : nullptr},
                 decoder->text_kv.execution_view(text_kv_addresses->execution_row(*address)),
                 {},
                 decoder->text_kv,
@@ -1020,6 +1227,9 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
                 state_slot,
                 0,
                 0};
+            // A chunk before the first scored predictor only extends the context: nothing reads
+            // its final hidden rows.
+            schedule_state.last_layer_kv_only = cursor + nominal <= scored_predictor_begin;
             mark_workspace_usage(workspace_plan.text_prefill);
             const execution::PrefillChunkResult result = execution::prefill_text_chunk(
                 schedule_state, std::span<const TokenId>(prompt.token_ids), nominal, std::nullopt,
@@ -1035,7 +1245,7 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
             std::uint32_t selected = std::max(chunk_begin, scored_predictor_begin);
             while (selected < cursor) {
                 const std::uint32_t available = cursor - selected;
-                const std::uint32_t room      = kCausalScoreTile - staged_columns;
+                const std::uint32_t room      = score_tile - staged_columns;
                 const std::uint32_t count     = std::min(available, room);
                 Tensor source =
                     prefill_hidden.slice(1, static_cast<std::int32_t>(selected - chunk_begin),
@@ -1049,7 +1259,7 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
                 }
                 selected += count;
                 staged_columns += count;
-                if (staged_columns == kCausalScoreTile) { flush(); }
+                if (staged_columns == score_tile) { flush(); }
             }
         }
         flush();
@@ -1102,76 +1312,16 @@ runtime::ContextTransferObservation ProgramImpl::context_transfer_observation(
 
 MemorySummary ProgramImpl::memory_summary() const noexcept {
     MemorySummary out;
-    if (kvmem_window_tokens) {
-        auto& memory = out.kvmem;
-        memory.enabled = true;
-        memory.selected_tokens = kvmem_options.selected_tokens;
-        memory.reserve_tokens = kvmem_options.reserve_tokens;
-        memory.retained_sessions_limit = kvmem_options.retained_sessions;
-        for (const auto& request : requests)
-            if (request.lifecycle != Lifecycle::Empty) ++memory.active_sessions;
-        memory.host_payload_budget_bytes = kvmem_options.host_bytes;
-        memory.transfer_staging_bytes = (memory_kv_staging ? memory_kv_staging->size() : 0) +
-            memory_transfer_storage.charged_bytes() + memory_state_staging.charged_bytes();
-        if (memory_idle_transfer && memory_idle_transfer->source.use_count() == 1)
-            memory.transfer_staging_bytes += memory_idle_transfer->source->size();
-        memory.statistics_staging_bytes =
-            (memory_statistics_host ? memory_statistics_host->size() : 0) +
-            (memory_candidate_host ? memory_candidate_host->size() : 0);
-        memory.checkpoint_bytes += memory_checkpoint_pool->allocated_bytes();
-        memory.resident_pages = text_kv_pages->physical_pool().allocated_pages();
-        memory.mtp_resident_pages = backend_kv_pages
-            ? backend_kv_pages->physical_pool().allocated_pages() : 0;
-        memory.history_hits = memory_history_hits;
-        memory.history_misses = memory_history_misses;
-        memory.history_evictions = memory_history_evictions;
-        const auto disk = memory_payload_storage.io_stats();
-        memory.disk_hits = disk.reads;
-        memory.disk_writes = disk.writes;
-        memory.disk_errors = disk.errors;
-        memory.disk_read_bytes = disk.read_bytes;
-        memory.disk_written_bytes = disk.written_bytes;
-        memory.disk_payload_bytes = memory_payload_storage.disk_bytes();
-        memory.disk_payload_budget_bytes = kvmem_options.disk_bytes;
-        memory.retained_payload_budget_bytes = memory_retained_budget;
-        for (const auto& request : requests) memory.active_payload_reservation_bytes += request.memory_payload_reservation;
-        std::vector<const KvmemPrefixCheckpoint*> seen;
-        const auto collect = [&](const KvmemWindowState& window) {
-            // Moves into the history directory leave scalar fields behind until lane
-            // retirement. Ownership of statistics identifies the live history.
-            if (!window.statistics) return;
-            memory.statistics_bytes += window.statistics->allocated_bytes();
-            memory.evaluated_tokens = std::max(memory.evaluated_tokens, window.statistics_frontier);
-            memory.history_swaps += window.swaps;
-            memory.history_spilled_bytes += window.spilled_bytes;
-            memory.history_restored_bytes += window.restored_bytes;
-            for (const auto kind : checkpoint_kinds(window)) {
-                if (const auto* checkpoint = memory_checkpoint(window, kind);
-                    checkpoint && std::find(seen.begin(), seen.end(), checkpoint) == seen.end()) {
-                    seen.push_back(checkpoint);
-                    memory.checkpoint_bytes += checkpoint->metadata_bytes();
-                    memory.checkpoint_tokens = std::max(memory.checkpoint_tokens,
-                        static_cast<std::uint32_t>(checkpoint->prefix.size()));
-                }
-            }
-        };
-        for (const auto& sequence : continuation_states) collect(sequence.window);
-        for (const auto& history : memory_histories) {
-            if (!history) continue;
-            ++memory.retained_sessions;
-            collect(*history);
-        }
-        if(memory_coverage_transfer && std::find(seen.begin(),seen.end(),memory_coverage_transfer->checkpoint.get())==seen.end())
-            memory.checkpoint_bytes+=memory_coverage_transfer->checkpoint->metadata_bytes();
-        memory.host_payload_bytes = memory_payload_storage.charged_bytes();
-    }
     out.device          = device.device;
     out.max_context     = capacity;
     out.kv_capacity     = kv_capacity;
     out.kv_cache        = kv_storage;
     const auto& weights = parameters.model.storage_stats();
-    out.weights = ArenaMemorySummary{weights.device_capacity_bytes, weights.device_capacity_bytes,
-                                     weights.device_capacity_bytes};
+    // A DSpine drafter's weights load beside the model's on its first device.
+    const std::size_t model_weight_bytes =
+        weights.device_capacity_bytes +
+        (parameters.dspine != nullptr ? parameters.dspine->device_bytes() : 0U);
+    out.weights = ArenaMemorySummary{model_weight_bytes, model_weight_bytes, model_weight_bytes};
     out.sequence =
         ArenaMemorySummary{persistent.capacity(), persistent.used(), persistent.peak_used()};
     std::size_t active_handoff_bytes = 0;
@@ -1205,18 +1355,6 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
                              : (workspace_plan.vision_resident ? VisionResidency::Resident
                                                                : VisionResidency::Overlay),
         };
-        if (const auto& cpu = parameters.model.cpu_vision()) {
-            const auto summary = cpu->summary();
-            auto& vision = *out.vision_workspace;
-            vision.cpu_weights_lazy = true;
-            vision.cpu_weights_loading = summary.loading;
-            vision.cpu_weight_bytes = summary.bytes;
-            vision.cpu_weight_users = summary.users;
-            vision.cpu_weight_loads = summary.loads;
-            vision.cpu_weight_unloads = summary.unloads;
-            vision.cpu_weight_last_load_seconds = summary.last_load_seconds;
-            vision.cpu_weight_idle_seconds = parameters.model.options().cpu_vision_idle_seconds;
-        }
         if (const EvictableWeightPool* const pool = parameters.model.weight_pool();
             !workspace_plan.vision_resident && pool != nullptr) {
             out.vision_workspace->window_capacity_bytes = pool->window_capacity_bytes();
@@ -1238,6 +1376,8 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.cuda_graph_allowance_bytes   = graph_allowance_bytes;
     out.cuda_graph_measured_bytes    = graph_measured_bytes;
     out.kv_payload_bytes             = kv_payload_bytes;
+    out.kv_host_tier_bytes           = kv_arena ? kv_arena->host_bytes() : 0;
+    out.kv_host_tier_pages           = kv_host_pages;
     out.host_state_image_bytes       = state_images->host_layout().image_bytes;
     out.host_kv_page_group_bytes     = text_host_kv_page_stride;
     out.host_cache_budget_bytes      = context_cache.host_cache_budget_bytes.value_or(0);

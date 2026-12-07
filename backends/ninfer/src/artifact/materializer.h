@@ -3,8 +3,10 @@
 #include "artifact/schema.h"
 #include "artifact/selection.h"
 #include "core/arena.h"
+#include "core/host_pages.h"
 #include "core/device.h"
 #include "core/evictable_weight_pool.h"
+#include "core/pinned_memory.h"
 #include "core/vmm.h"
 #include "core/weight_view.h"
 #include "ninfer/startup.h"
@@ -32,6 +34,7 @@ struct DevicePlacement {
     std::size_t rank = 0;
     // Zero bytes reserved right after the object (Binder::device_tail), written by every upload.
     std::uint64_t tail = 0;
+    bool replica = false;
     // Set when the row-split object is permuted into the panel layout after every upload
     // (Binder::panel_device); the device parent then carries QuantLayout::RowSplitPanel.
     bool panel = false;
@@ -39,15 +42,18 @@ struct DevicePlacement {
     // the artifact's objects, and the bytes are `selection` of `source`.
     std::optional<ObjectHandle> source;
     std::optional<ObjectSelection> selection;
-    bool replica = false;
 };
 
-// Offset inside the one page-locked Host block (Residency::Pinned).
+// Offset inside the one page-locked Host block (Residency::Pinned), or inside the mapped Host
+// block (Residency::Mapped).
 struct PinnedPlacement {
     ObjectHandle object;
     std::uint64_t offset    = 0;
     std::uint64_t bytes     = 0;
     std::uint64_t alignment = 256;
+    // Residency::PinnedOrFiles: the object may stay in the artifact's files. Such placements
+    // follow every other one in the pinned block.
+    bool files_fallback = false;
 };
 
 struct HostPlacement {
@@ -73,8 +79,10 @@ struct MaterializationPlan {
     std::uint64_t evictable_tail_offset = 0;
     std::uint64_t evictable_tail_bytes  = 0;
     std::uint64_t pinned_capacity_bytes = 0;
+    std::uint64_t mapped_capacity_bytes = 0;
     std::vector<DevicePlacement> device_objects;
     std::vector<PinnedPlacement> pinned_objects;
+    std::vector<PinnedPlacement> mapped_objects;
     std::vector<HostPlacement> host_objects;
 
     [[nodiscard]] std::size_t device_rank_count() const noexcept {
@@ -86,6 +94,21 @@ struct MaterializationPlan {
     }
 };
 
+// Kept free of the GPU's shared memory segment for what startup pins after the weights, where the
+// platform reports what that segment can still lock (pinnable_host_memory_bytes).
+inline constexpr std::uint64_t kPinnedHeadroomBytes = 4ULL << 30;
+
+// What ended the pinned block of Residency::PinnedOrFiles objects.
+enum class PinnedBlockEnd : std::uint8_t {
+    Complete,  // it holds every such object, or there is none
+    Cap,       // MaterializeOptions::files_after_bytes
+    Available, // the host's available memory, MaterializationStats::pinned_block_limit_bytes
+    Pinnable,  // what the GPU's shared memory segment can still lock, pinned_block_limit_bytes,
+               // less kPinnedHeadroomBytes
+    Refused,   // the host refused to pin the next part, and up to kPinnedHeadroomBytes of the
+               // parts before it went back
+};
+
 struct MaterializationStats {
     std::uint64_t file_bytes = 0; // Declared container file set, including framing.
     std::uint64_t read_bytes = 0; // Actual payload reads, including direct-I/O alignment.
@@ -95,10 +118,17 @@ struct MaterializationStats {
     std::vector<std::uint64_t> device_capacity_by_rank;
     std::uint64_t retained_host_bytes   = 0;
     std::uint64_t owned_value_bytes     = 0;
-    std::uint64_t pinned_bytes          = 0; // pinned block plus separately registered Host objects
+    std::uint64_t pinned_bytes          = 0; // pinned and mapped blocks plus registered Host objects
+    std::uint64_t mapped_bytes          = 0; // the mapped block alone
     std::uint64_t peak_staging_bytes    = 0;
     std::size_t device_object_count     = 0;
     std::size_t pinned_object_count     = 0;
+    // Residency::PinnedOrFiles objects the pinned block does not hold, which stay in the files.
+    std::uint64_t files_bytes           = 0;
+    std::size_t files_object_count      = 0;
+    PinnedBlockEnd pinned_block_end     = PinnedBlockEnd::Complete;
+    std::uint64_t pinned_block_limit_bytes = 0; // the memory figure that ended it, if any
+    std::size_t mapped_object_count     = 0;
     std::size_t host_object_count       = 0;
     double upload_seconds               = 0;
 };
@@ -110,6 +140,14 @@ struct MaterializeOptions {
     // if a path is replaced meanwhile.
     bool suspendable = false;
     std::shared_ptr<const Reader> retained_reader;
+    // At most this many bytes of Residency::PinnedOrFiles objects are pinned; the rest stay in the
+    // artifact's files (--expert-host-mib). It replaces the estimate of what the GPU's shared memory
+    // segment can still lock: the host's available memory and its first refusal still end the
+    // block. Unset: as many as the host can pin, within that estimate less kPinnedHeadroomBytes.
+    std::optional<std::uint64_t> files_after_bytes;
+    // Appended to the refusal when a device's weights need more than its free memory: what the
+    // caller's options could keep off that device (its routed experts, for example).
+    std::string device_shortage_hint;
 };
 
 class MaterializedArtifact {
@@ -127,7 +165,16 @@ public:
     [[nodiscard]] std::span<const std::byte> host_bytes(ObjectHandle handle) const;
     [[nodiscard]] bool has_device(ObjectHandle handle) const noexcept;
     [[nodiscard]] const WeightParent& pinned_parent(ObjectHandle handle) const;
+    // Whether the pinned block holds the object (a Residency::PinnedOrFiles object may stay in the
+    // artifact's files).
+    [[nodiscard]] bool pinned(ObjectHandle handle) const noexcept;
     [[nodiscard]] std::span<const std::byte> pinned_block() const noexcept;
+    // Device address for a subrange within a single registration of the pinned host block.
+    // nullptr means the input is not in that block; crossing registration boundaries is rejected.
+    [[nodiscard]] const void* pinned_device_alias(const void* data, std::size_t bytes) const;
+    // A Residency::Mapped object: its data addresses the primary device's mapping of the mapped
+    // Host block, which only device code may dereference.
+    [[nodiscard]] const WeightParent& mapped_parent(ObjectHandle handle) const;
     // Present when the device backing was supplied by an eviction pool.
     [[nodiscard]] EvictableWeightPool* weight_pool() const noexcept { return pool_.get(); }
 
@@ -167,6 +214,7 @@ private:
         std::size_t device_rank = 0;
         std::map<std::size_t, WeightParent> replicas;
         std::optional<WeightParent> pinned;
+        std::optional<WeightParent> mapped;
         std::optional<WeightParent> host;
         std::vector<std::byte> host_data;
         // Unregister before freeing host_data. Moving ObjectStorage keeps the vector's address.
@@ -186,7 +234,9 @@ private:
     // a single-device load holds exactly one entry, which is the only one an offload-free model
     // ever touches.
     std::vector<std::unique_ptr<DeviceArena>> arenas_;
-    std::unique_ptr<PinnedHostBuffer> pinned_;
+    std::unique_ptr<HostPages> pinned_;
+    // Never released by a model suspend: a captured graph keeps reading it at the same address.
+    std::unique_ptr<HostPages> mapped_;
     std::vector<ObjectStorage> objects_;
     MaterializationStats stats_;
 };

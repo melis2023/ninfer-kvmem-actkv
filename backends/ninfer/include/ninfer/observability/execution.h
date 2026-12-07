@@ -32,8 +32,7 @@ struct GenerationTimings {
     std::uint32_t overlay_exclusive_windows = 0;
     double decode_seconds      = 0.0;
     // Request wall phases at committed model-state boundaries. Prompt begins when admission and
-    // its exact reuse choice are published and ends at the first accepted output token, or
-    // at termination when prefill is cancelled before output. Generation
+    // its exact reuse choice are published and ends at the first accepted output token. Generation
     // spans the first through last accepted output token and therefore has N-1 token intervals.
     double prompt_wall_seconds     = 0.0;
     double generation_wall_seconds = 0.0;
@@ -96,6 +95,23 @@ struct ThinkingBudgetStats {
     bool loop_detected                 = false;
     std::uint32_t loop_thinking_tokens = 0;
     float loop_coverage                = 0.0F;
+    // The caller's answer-now request closed the reasoning after this many model-origin thinking
+    // tokens (ThinkingControlOptions::answer_now).
+    bool answer_now                          = false;
+    std::uint32_t answer_now_thinking_tokens = 0;
+};
+
+// Banned words (ExecutionOptions::bad_words): the rewinds a request made and what they cost it.
+// A rewind drops the generated tokens from the position where a banned string began, and that
+// position is drawn again. `dropped_tokens` counts the tokens the rounds had generated at or after
+// each rewind's position. `rewind_seconds` is the delay the rewinds added to the reply: for each
+// rewind, the wall time from the round that generated the first dropped token to the round that
+// committed the token drawn again at its position (with the requeue and prefill a Qwen3.5-core
+// rewind runs).
+struct BadWordsStats {
+    std::uint32_t rewinds        = 0;
+    std::uint64_t dropped_tokens = 0;
+    double rewind_seconds        = 0.0;
 };
 
 enum class PrefixReusePath : std::uint8_t {

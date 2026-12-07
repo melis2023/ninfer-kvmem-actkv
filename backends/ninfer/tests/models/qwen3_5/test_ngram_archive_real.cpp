@@ -105,7 +105,8 @@ int main(int argc, char** argv) {
         options.max_concurrency = concurrency;
         options.prefill_chunk   = 1024;
         options.kv_cache        = ninfer::KvCacheStorage::Nvfp4Group16;
-        options.use_cuda_graph  = argc < 3 || std::stoi(argv[2]) != 0;
+        const bool graphs       = argc < 3 || std::stoi(argv[2]) != 0;
+        options.cuda_graph_mode = graphs ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
         if (concurrency > 1) {
             options.context_cache.device_state_slots        = 2;
             options.context_cache.host_state_slots          = 8;

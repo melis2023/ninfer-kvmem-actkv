@@ -2,9 +2,11 @@
 
 #include "core/device.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <optional>
+#include <string>
 
 namespace ninfer {
 namespace handshake {
@@ -25,8 +27,9 @@ public:
 
     // `sequence`: a zeroed device word the owner keeps for the handshake's lifetime, the last
     // request's sequence. Only the device writes it; resume() restores it after its backing was
-    // replaced.
-    CudaHostHandshake(const RankContext& rank, std::uint32_t* sequence);
+    // replaced. `owner` names the worker in a stall message of the device (host_service_watch.h),
+    // with the mailbox's sequences and the worker's last phase().
+    CudaHostHandshake(const RankContext& rank, std::uint32_t* sequence, std::string owner);
     ~CudaHostHandshake();
     CudaHostHandshake(const CudaHostHandshake&) = delete;
     CudaHostHandshake& operator=(const CudaHostHandshake&) = delete;
@@ -45,11 +48,22 @@ public:
     [[nodiscard]] bool retired(std::uint32_t sequence) const noexcept;
     void release(std::uint32_t sequence) noexcept;
     [[nodiscard]] std::size_t pinned_bytes() const noexcept;
+    // What the worker does from now on, named in a stall message with the seconds since; a string
+    // literal or another string that outlives the handshake.
+    void phase(const char* name) noexcept;
 
 private:
+    [[nodiscard]] std::string describe() const;
+
     void* host_ = nullptr;
     void* device_ = nullptr;
     std::uint32_t* sequence_ = nullptr;
+    // The CUDA device whose requests this answers: each answer counts as host-service progress
+    // for a wait on that device (note_host_service_progress).
+    int ordinal_ = 0;
+    std::string owner_;
+    std::atomic<const char*> phase_{"waiting for a request"};
+    std::atomic<std::int64_t> phase_since_ns_{0};
 };
 
 } // namespace ninfer

@@ -8,6 +8,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tarfile
 import tempfile
 
 
@@ -83,6 +84,12 @@ def runtime_packages(binary, env, driver_stub, cuda_root, bundle):
     dependencies = output('ldd', str(binary), env=env)
     if 'not found' in dependencies:
         raise RuntimeError(f'Unresolved libraries for {binary}:\n{dependencies}')
+    # FFmpeg and dav1d are linked in (cmake/NinferFFmpeg.cmake); a shared copy would tie the package
+    # to one distribution's SONAMEs.
+    media = re.findall(r'lib(?:avcodec|avformat|avutil|avfilter|avdevice|swscale|swresample|dav1d)'
+                       r'\.so\S*', dependencies)
+    if media:
+        raise RuntimeError(f"{binary} links {', '.join(sorted(set(media)))} dynamically")
     packages = set()
     for library in re.findall(r'=> (/\S+)', dependencies):
         path = Path(library)
@@ -143,8 +150,13 @@ def main():
             raise RuntimeError(f'Missing release product: {source}')
     if products[str(config)].read_text().split() != arches:
         raise RuntimeError('Backend architecture metadata differs from the build')
-    version = (repo / 'VERSION').read_text().strip()
-    notes = repo / f"RELEASE_NOTES_{version.split('-')[0]}.md"
+    # The release tag the binaries report, from the header the build stamped into them.
+    stamp = re.search(r'#define NINFER_VERSION "([^"]*)"', (build / 'generated/ninfer_build_id.h').read_text())
+    if not stamp:
+        raise RuntimeError('The build id header records no version')
+    version = stamp[1]
+    if os.environ.get('NINFER_VERSION') and version != os.environ['NINFER_VERSION']:
+        raise RuntimeError(f"The build reports {version}, not the release tag {os.environ['NINFER_VERSION']}")
     dist = repo / 'dist'
     dist.mkdir(exist_ok=True)
     package = dist / name
@@ -204,14 +216,26 @@ def main():
         run(str(package / command), '--version', env=clean_env, timeout=60)
     (package / 'packages').mkdir()
     (package / 'packages/multi.txt').write_text(''.join(f'{p}\n' for p in sorted(packages)))
+    # The runtime links FFmpeg (LGPL 2.1 or later), dav1d and Mbed TLS statically: ship each exact
+    # release archive with its licence beside the binaries.
+    media = json.loads((build / 'third_party/media/sources.json').read_text())
+    (package / 'sources').mkdir()
+    for library, source in sorted(media.items()):
+        archive = Path(source['archive'])
+        if digest(archive) != source['sha256']:
+            raise RuntimeError(f'{archive} is not the pinned {library} release')
+        shutil.copy2(archive, package / 'sources' / archive.name)
+        with tarfile.open(archive) as release:
+            (package / f'LICENSE-{library}.txt').write_bytes(release.extractfile(source['license']).read())
+        source['archive'] = f'sources/{archive.name}'
     for source, destination in (
-        (repo / 'LICENSE', 'LICENSE'), (repo / 'VERSION', 'VERSION'),
+        (repo / 'LICENSE', 'LICENSE'),
         (repo / 'docs/release-archive-linux.md', 'README.md'),
         (repo / 'scripts/run.sh', 'run.sh'), (repo / 'scripts/download-model.sh', 'download-model.sh'),
     ):
         shutil.copy2(source, package / destination)
-    if notes.is_file():
-        shutil.copy2(notes, package / notes.name)
+    # Launch configurations for the published models (docs/recipes.md).
+    shutil.copytree(repo / 'configs', package / 'configs')
     distro = dict(line.split('=', 1) for line in Path('/etc/os-release').read_text().splitlines()
                   if '=' in line)
     if distro.get('ID', '').strip('"') == 'debian' and distro.get('VERSION_ID', '').strip('"') == '13':
@@ -224,6 +248,8 @@ def main():
                 cuda=cuda, cuda_compiler=compiler_version, architectures=arches,
                 layout='shared-runtime-v1', commands=commands, platform='linux-x64', os_release=distro, glibc=output('getconf', 'GNU_LIBC_VERSION'),
                 runtime_packages=sorted(packages),
+                media_libraries={library: {key: source[key] for key in ('version', 'sha256', 'archive', 'options')}
+                                 for library, source in sorted(media.items())},
                 validation='Device images and packaged CUDA dependency closure checked; all commands passed --help '
                 'without a driver. Runtime help captured with a temporary driver stub. GPU inference was not tested.')
     (package / 'BUILD-INFO.json').write_text(json.dumps(info, indent=2) + '\n')

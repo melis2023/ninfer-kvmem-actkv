@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -61,15 +63,6 @@ qb::BenchOptions parse_for_test(std::vector<std::string> arguments) {
 
 int test_cli_contract() {
     int failures                  = 0;
-    const auto memory = parse_for_test({"ninfer_bench", "--weights", "model.ninfer",
-        "--kvmem-budget", "2048", "--kvmem-gen-reserve", "512",
-        "--kvmem-host-mib", "256", "--kvmem-lrfu"});
-    failures += expect(memory.kvmem.device_tokens() == 2560 &&
-                           memory.kvmem.host_bytes == (256ULL << 20) && memory.kvmem.lrfu,
-                       "benchmark uses shared KVMem capacity and policy settings");
-    failures += expect(parse_for_test({"ninfer_bench", "--weights", "model.ninfer"})
-                           .kvmem.selected_tokens == 0,
-                       "benchmark defaults to the native route");
     const qb::BenchOptions parsed = parse_for_test({
         "ninfer_bench",
         "--weights",
@@ -117,7 +110,8 @@ int test_cli_contract() {
     failures += expect(parsed.speculative.draft_tokens == 5, "MTP window");
     failures += expect(parsed.speculative.proposal_head == ninfer::ProposalHead::Optimized,
                        "optimized proposal head");
-    failures += expect(parsed.device == 1 && !parsed.use_cuda_graph, "device and graph settings");
+    failures += expect(parsed.device == 1 && parsed.cuda_graph_mode == ninfer::CudaGraphMode::Off,
+                       "device and graph settings");
     failures += expect(parsed.profile_measured, "profile-measured flag");
     failures +=
         expect(parsed.output == qb::OutputFormat::Json && parsed.output_file == "report.json",
@@ -251,13 +245,16 @@ int test_cli_contract() {
                        "cuBLAS prefill or context lookup on by default");
     const qb::BenchOptions route =
         parse_for_test({"ninfer_bench", "--weights", "model.ninfer", "--spec", "mtp",
-                        "--draft-tokens", "3", "--lookup-ngram", "5", "--prefill-cublas",
-                        "--no-prefill-cublas-projections"});
+                        "--draft-tokens", "3", "--lookup-ngram", "5", "--lookup-draft-tokens",
+                        "12", "--prefill-cublas", "--no-prefill-cublas-projections"});
     failures += expect(route.prefill_cublas && !route.prefill_cublas_projections &&
                            route.speculative.lookup_ngram == 5 &&
+                           route.speculative.lookup_draft_tokens == 12 &&
+                           route.speculative.draft_tokens == 3 &&
                            route.speculative.backend == ninfer::SpeculativeBackend::Mtp,
                        "benchmark cuBLAS prefill and context-lookup controls");
-    for (const char* flag : {"--prefill-cublas", "--no-prefill-cublas-projections", "--lookup-ngram"}) {
+    for (const char* flag : {"--prefill-cublas", "--no-prefill-cublas-projections", "--lookup-ngram",
+                             "--lookup-draft-tokens"}) {
         failures += expect(qb::usage_text("ninfer_bench").find(flag) != std::string::npos,
                            std::string("benchmark help omits ") + flag);
     }
@@ -383,7 +380,6 @@ std::vector<qb::TestResult> sample_results() {
     tg.reps[0].speculative.ngram_rounds          = 1;
     tg.reps[0].speculative.ngram_drafted_tokens  = 5;
     tg.reps[0].speculative.ngram_accepted_tokens = 5;
-    tg.reps[0].timings.generation_wall_seconds = 0.51;
     return {std::move(pp), std::move(tg)};
 }
 
@@ -529,9 +525,6 @@ int test_report_contract() {
     failures += expect(tg.at("reps").at(0).at("decode_engine_tokens") == 6, "rep engine tokens");
     failures += expect_near(tg.at("reps").at(0).at("timings").at("decode_seconds").get<double>(),
                             0.5, "rep GenerationTimings");
-    failures += expect_near(tg.at("reps").at(0).at("timings")
-                               .at("generation_wall_seconds").get<double>(),
-                            0.51, "generation wall time stays distinct from Program decode time");
     failures += expect(tg.at("reps").at(0).at("speculative").at("drafted_tokens") == 5,
                        "rep SpeculativeStats");
     return failures;
@@ -579,6 +572,77 @@ int test_human_and_csv_reports() {
     return failures;
 }
 
+
+// The reports name the decode route the Engine runs (its resolved options), not the requested mode:
+// an Engine that resolved Auto to eager (host or disk experts on Windows and WSL2) decodes eagerly.
+int test_engine_decode_route() {
+    int failures = 0;
+    failures += expect_string(qb::decode_path_name(false, {}), "eager", "eager decode route");
+    failures += expect_string(qb::decode_path_name(true, {}), "cuda_graph", "graph decode route");
+    const auto results = sample_results();
+    const std::vector<qb::BenchTest> tests{{qb::TestKind::Prefill, 512, 0, "pp512"},
+                                           {qb::TestKind::Decode, 0, 3, "tg3"}};
+    ninfer::EngineOptions engine;
+    engine.cuda_graph_mode   = ninfer::CudaGraphMode::On;
+    qb::BenchEnvironment env = sample_environment();
+    qb::record_decode_route(env, engine, tests);
+    failures += expect(env.use_cuda_graph, "an Engine running graphs");
+    failures += expect_u32(env.decode_graph_prime_output_tokens, 65, "graph prime outputs");
+    failures += expect(qb::format_table(env, results).find("decode_path=mtp_cuda_graph") !=
+                           std::string::npos,
+                       "table names the graph route");
+    qb::record_decode_route(env, engine, {{qb::TestKind::Prefill, 512, 0, "pp512"}});
+    failures += expect_u32(env.decode_graph_prime_output_tokens, 0, "prefill primes no graph");
+
+    engine.cuda_graph_mode = ninfer::CudaGraphMode::Off;
+    env                   = sample_environment();
+    qb::record_decode_route(env, engine, tests);
+    failures += expect(!env.use_cuda_graph && env.decode_graph_prime_output_tokens == 0,
+                       "an Engine without graphs primes none");
+    env.decode_graph_primed = false;
+    const std::string table = qb::format_table(env, results);
+    failures += expect(table.find("decode_path=mtp_eager graph_prime=n/a") != std::string::npos &&
+                           table.find("cuda_graph") == std::string::npos,
+                       "table names the eager route");
+    const Json report =
+        Json::parse(qb::format_json(env, "ninfer_bench --weights model.ninfer", results));
+    failures += expect(report.at("config").at("decode_path") == "mtp_eager" &&
+                           report.at("config").at("use_cuda_graph") == false &&
+                           report.at("config").at("decode_graph_prime").at("primed") == false,
+                       "JSON names the eager route");
+    const std::string csv = qb::format_csv(env, results);
+    failures += expect(csv.find(",mtp_eager,") != std::string::npos &&
+                           csv.find("cuda_graph,") == std::string::npos,
+                       "CSV names the eager route");
+    return failures;
+}
+
+
+// --config: the artifact as `weights`, and short spellings overriding a file's long keys.
+int test_launch_configuration() {
+    int failures         = 0;
+    const auto directory = std::filesystem::temp_directory_path() / "ninfer_bench_config_test";
+    std::filesystem::create_directories(directory);
+    const auto file = (directory / "bench.ini").string();
+    std::ofstream(file) << "weights = from-file.ninfer\nn-prompt = 512,2048\ncuda-graph = false\n";
+    const auto from_file = parse_for_test({"ninfer_bench", "--config", file});
+    failures += expect(from_file.artifact_path == "from-file.ninfer" &&
+                           from_file.n_prompt == std::vector<int>({512, 2048}) &&
+                           from_file.cuda_graph_mode == ninfer::CudaGraphMode::Off,
+                       "a configuration file's options did not reach ninfer_bench");
+    const auto overridden = parse_for_test({"ninfer_bench", "--config", file, "-p", "128",
+                                            "--weights", "cli.ninfer", "--cuda-graph"});
+    failures += expect(overridden.artifact_path == "cli.ninfer" &&
+                           overridden.n_prompt == std::vector<int>({128}) &&
+                           overridden.cuda_graph_mode == ninfer::CudaGraphMode::On,
+                       "-p, --weights and --cuda-graph must replace the file's settings");
+    std::ofstream(file) << "model = from-file.ninfer\n";
+    failures += expect_throws<std::invalid_argument>(
+        [&] { (void)parse_for_test({"ninfer_bench", "--config", file}); },
+        "a model key in a ninfer_bench configuration");
+    std::filesystem::remove_all(directory);
+    return failures;
+}
 } // namespace
 
 int main() {
@@ -587,5 +651,7 @@ int main() {
     failures += test_measurement_contract();
     failures += test_report_contract();
     failures += test_human_and_csv_reports();
+    failures += test_engine_decode_route();
+    failures += test_launch_configuration();
     return failures == 0 ? 0 : fail("ninfer_bench support contract failed");
 }

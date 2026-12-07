@@ -5,7 +5,10 @@
 #include "ninfer/kv_cache_storage.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/request.h"
+#include "product/launch_config/launch_config.h"
 #include "product/logging/logging.h"
+#include "product/prompt_route_options.h"
+#include "product/steering_options.h"
 #include "serve/request.h"
 
 #include <cstddef>
@@ -30,6 +33,9 @@ struct ServeOptions {
     // `<VERSION>+<build id>` of this binary, set by ninfer-serve from its build stamp (not a flag):
     // GET /health, the X-NInfer-Version header, /props build_info and the server_start record.
     std::string build_version;
+    // The CUDA compiler release and architectures of this binary (`nvcc 13.4.92, 86`), from the
+    // same stamp: ninfer-serve --version, the startup log and /props build_info.
+    std::string build_toolchain;
     std::string artifact_path;
     std::filesystem::path chat_template_path;
     std::string host = "127.0.0.1";
@@ -38,6 +44,11 @@ struct ServeOptions {
     // worker of their own (0 = off).
     int stats_port = 0;
     std::string api_key;                          // empty => no auth
+    // --admin-token: the credential of the admin routes, of which POST /shutdown -- the HTTP form
+    // of the Ctrl+Break graceful stop (listener close, requests cancelled, prefix cache saved,
+    // exit) -- is the first. A request must carry the token as a bearer or x-api-key.
+    // Empty => no admin route is registered.
+    std::string admin_token;
     std::optional<std::string> model_id_override; // unset => artifact metadata.name
     std::string request_log_jsonl;                // empty => structured request logging disabled
     // --request-log-max-mib: rotate the request log at this size (0 keeps one unbounded file),
@@ -48,8 +59,14 @@ struct ServeOptions {
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(8192);
     KvmemOptions kvmem;
     std::optional<std::size_t> kv_headroom_mib;
+    KvHostTier kv_host_tier;           // --kv-host-mib
     std::uint32_t max_concurrency      = 1;
+    // --max-concurrency auto: max_concurrency is the most requests, and the Engine lowers it to
+    // the most that fit (EngineOptions::max_concurrency_auto).
+    bool max_concurrency_auto          = false;
+    // Default max(16, max_concurrency) unless --max-pending-requests gives it.
     std::uint32_t max_pending_requests = 16;
+    bool max_pending_requests_given    = false;
     // Admission waits behind the active set, so the deadline has to cover the generation
     // time of the requests ahead in the FIFO. One 1K-token response already runs past 15 s
     // at C1 on an RTX 3090, and a 6.5K-token one past 100 s; a 30 s deadline expired those
@@ -57,6 +74,9 @@ struct ServeOptions {
     std::uint32_t pending_timeout_ms   = 600000;
     std::uint32_t prefill_chunk        = 0; // 0: the Engine's automatic chunk
     std::uint32_t decode_rounds_per_prefill = 0;
+    std::uint32_t prefill_stall_budget_ms   = 0;
+    // `--prefill-stall-budget-ms round`; unset follows the request count (EngineOptions).
+    std::optional<bool> prefill_stall_round_budget;
     bool fast_prefill_kernel           = false;
     std::filesystem::path context_cost_presets;
     std::string device_profile = "auto";
@@ -64,6 +84,8 @@ struct ServeOptions {
     std::uint32_t log_stats_interval_ms    = 5000; // 0 disables periodic Engine throughput logs
     std::size_t max_request_bytes          = kDefaultMaxRequestBytes;
     std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;
+    // --media-urls: the largest media URL a request may make the server fetch; 0 refuses URLs.
+    std::size_t media_url_max_bytes        = 0;
     std::size_t media_live_bytes           = kDefaultMediaLiveBytes;
     std::uint32_t media_preprocess_threads = 0;
     std::size_t response_store_max_records = kDefaultResponseStoreRecords;
@@ -77,6 +99,13 @@ struct ServeOptions {
     std::vector<std::uint32_t> stage_layers;
     // The `devices` share every layer instead (tensor parallelism).
     bool tensor_parallel = false;
+    // The relative size of each device's tensor-parallel share. Empty lets the engine choose.
+    std::vector<double> tensor_split;
+    TensorAttention tensor_attention = TensorAttention::Heads;
+    ExpertPlacement expert_placement = ExpertPlacement::Contiguous;
+    TensorParallelTransport tensor_parallel_transport = TensorParallelTransport::Auto;
+    TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
+    bool invariant_attention         = false;
     // Qwen3.8-Flash-Next: where the expert banks live, and where its n-gram table comes from.
     ExpertResidency expert_residency = ExpertResidency::Device;
     std::optional<std::uint64_t> expert_cache_bytes;
@@ -84,19 +113,30 @@ struct ServeOptions {
     NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
+    bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
+    LoopKvCache loop_kv                    = LoopKvCache::PerPass; // Inkling 2: --loop-kv
+    LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-omega, --loop-cd-ref
     SpeculativeOptions speculative;
     bool ngram_native_sessions = false;
     ContextCacheOptions context_cache;
+    // The option that named the hybrid prefix cache (--use-alt-prefix-caching or one of its
+    // settings, --prefix-cache-file only when no other does); empty when it is the default. A
+    // family without the hybrid cache refuses it, except --prefix-cache-file in the families with
+    // an Engine core of their own, which save their own cache to it.
+    std::string hybrid_cache_flag;
+    // The option that selected the checkpoint catalog beside --prefix-cache-file, which only the
+    // families with an Engine core of their own then accept.
+    std::string catalog_cache_flag;
     bool enable_vision      = false;
     VisionResidency vision_residency       = VisionResidency::Resident;
-    std::uint32_t cpu_vision_idle_seconds = 300; // 0: retain lazily loaded Qwen CPU Vision weights
     std::uint32_t vision_max_merged_tokens = 16384;
-    bool use_cuda_graph     = true;
+    CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4         = false;
     bool lm_head_q6         = false;
     bool embedding_q4       = false;
     bool embedding_q6       = false;
+    EmbeddingResidency embedding_residency = EmbeddingResidency::Auto;
     bool mtp_experts_q4     = false;
     bool gdn_state_fp16     = false;
     bool rope_yarn          = false;
@@ -120,9 +160,14 @@ struct ServeOptions {
     // zero keeps it loaded. Both modes.
     std::uint32_t sleep_idle_seconds  = 0;
     std::uint32_t unload_idle_seconds = 0;
-    // The arguments after the artifact path, router options removed: what router mode starts each
-    // model with.
-    std::vector<std::string> model_arguments;
+    // Router: seconds a request waits for room before the least recently used busy model stops
+    // taking requests and makes way once its own are done (zero: never), and the seconds a model
+    // stays loaded before it may be made to.
+    std::uint32_t models_switch_seconds = 30;
+    std::uint32_t models_hold_seconds   = 60;
+    // The option layers after the artifact path (configuration files, then the command line),
+    // router options removed: what router mode starts each model with.
+    std::vector<product::ArgumentLayer> model_layers;
 
     [[nodiscard]] bool router() const noexcept { return models_dir || models_preset; }
     bool mlp_a8_decode      = false;
@@ -160,6 +205,12 @@ struct ServeOptions {
     // --default-graft NAME: graft applied to a request that states none ("graft": "" opts out).
     // Empty means no default; otherwise it names an entry of `grafts`.
     std::string default_graft;
+    // --lora, --lora-scaled, --lora-init-without-apply, --control-vector, --control-vector-scaled
+    // and --control-vector-layer-range: the adapters a request's `lora` names by index, and the
+    // control vectors every request runs with.
+    product::SteeringFlags steering;
+    // --prefill-tail and --iq1m-experts.
+    product::PromptRouteFlags prompt_routes;
     std::optional<std::uint32_t> default_thinking_budget;
     // --reasoning-loop off|stop|conclude: the reasoning-loop guard for every thinking request,
     // constrained ones included (off by default).
@@ -182,6 +233,9 @@ struct ServeOptions {
     // --webui-mcp-proxy: relay the WebUI's MCP traffic at /cors-proxy. It reaches any http host it
     // is given, so it stays off unless asked for by name.
     bool webui_mcp_proxy = false;
+    // --ui-config-file: the file's JSON object of WebUI settings, compact; /props reports it as
+    // ui_settings, which llama.cpp's WebUI applies as its defaults. Empty without the option.
+    std::string ui_settings;
     bool structured_output = false; // accept JSON/JSON Schema constrained requests
     bool concurrent_prefill = false; // admit to free lanes while other requests prefill
     // --recover-invariant-failures: a worker logic_error fails the active requests, not the Engine.
@@ -189,6 +243,9 @@ struct ServeOptions {
     // --unconstrained-response-format: without structured_output, generate a JSON or JSON Schema
     // request unconstrained instead of refusing it, for clients that always send a format.
     bool unconstrained_response_format = false;
+    // --no-structured-output-instruction: a request with a response format keeps its messages as
+    // sent, without the leading format instruction; the token grammar alone enforces the format.
+    bool structured_output_instruction = true;
     // --assistant-prefill: a Chat Completions request whose last message is the assistant's
     // continues that message in place, as /v1/messages always does.
     bool assistant_prefill = false;
@@ -204,11 +261,16 @@ struct ServeOptions {
     // them a request opts in with its own `post_thinking` object.
     std::optional<SamplingOverrides> post_thinking_overrides;
     bool greedy                 = false; // --greedy: force temperature 0 (exact argmax)
+    bool gumbel_sampling        = false; // --gumbel-sampling (EngineOptions::gumbel_sampling)
     product::LogLevel log_level = product::LogLevel::Info;
 
     // Exact process argv for the server-start record. Secret-bearing option values are redacted
     // while parsing; this is provenance only and never affects execution.
     std::vector<std::string> startup_argv;
+    // The options the server was parsed from after its configuration files and command line were
+    // merged (product/option_layers.h), secrets redacted: the server-start record and a router's
+    // /models report them.
+    std::vector<std::string> effective_arguments;
 };
 
 // Parse-time limits. A request that omits max_tokens / max_completion_tokens / max_output_tokens
@@ -223,7 +285,10 @@ struct ServeOptions {
                          .lenient_image_detail      = options.lenient_image_detail};
 }
 
+// argv, with its --config files (product::read_command_line).
 ServeOptions parse_serve_options(int argc, char** argv);
+// One run's artifact and option layers: a router's model.
+ServeOptions parse_serve_options(const product::CommandLine& command_line);
 std::string resolve_public_model_id(const ServeOptions& options,
                                     std::string_view artifact_model_name);
 std::string serve_usage_text(const char* argv0);

@@ -1,12 +1,30 @@
 #include "artifact/binder.h"
+#include "artifact/file_io.h"
+#include "artifact/framing.h"
 #include "artifact/reader.h"
 #include "artifact/fixture.h"
+#include "core/qtype.h"
 #include "core/weight_view.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <cstring>
+#include <exception>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(__linux__)
+#    include <unistd.h>
+#endif
 
 namespace {
 
@@ -144,6 +162,99 @@ void geometry_and_views() {
             "per-use native parameters changed the parent");
 }
 
+// A load reads host-kept objects with several threads on one direct handle, and an artifact may
+// end inside a block. Every read returns its whole range, the last one the bytes up to EOF.
+void concurrent_direct_reads() {
+    constexpr std::size_t kPieceBytes = 64 * 1024;
+    constexpr std::size_t kPieces     = 48;
+    constexpr std::size_t kTailBytes  = 1280;
+    constexpr std::size_t kRounds     = 8;
+    constexpr std::size_t kThreads    = 8;
+    Fixture fixture;
+    const auto path = fixture.directory / "direct.bin";
+    std::vector<std::byte> bytes(kPieces * kPieceBytes + kTailBytes);
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        bytes[i] = std::byte((i * 131 + i / kPayloadAlignment) & 255);
+    }
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        require(out.good(), "direct read fixture was not written");
+    }
+    const InputFile file(path);
+    std::atomic<std::size_t> next{0};
+    std::mutex mutex;
+    std::exception_ptr failure;
+    std::vector<std::thread> threads;
+    for (std::size_t t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&] {
+            try {
+                const auto release = [](std::byte* data) {
+                    ::operator delete(data, std::align_val_t{kPayloadAlignment});
+                };
+                const std::unique_ptr<std::byte, decltype(release)> staging(
+                    static_cast<std::byte*>(
+                        ::operator new(kPieceBytes, std::align_val_t{kPayloadAlignment})),
+                    release);
+                for (std::size_t index; (index = next++) < kRounds * (kPieces + 1);) {
+                    const auto begin    = index % (kPieces + 1) * kPieceBytes;
+                    const auto expected = std::min(kPieceBytes, bytes.size() - begin);
+                    const auto received = file.read_direct(begin, {staging.get(), kPieceBytes});
+                    require(received == expected &&
+                                std::memcmp(staging.get(), bytes.data() + begin, expected) == 0,
+                            "a concurrent direct read returned other bytes");
+                }
+            } catch (...) {
+                const std::lock_guard lock(mutex);
+                if (!failure) { failure = std::current_exception(); }
+            }
+        });
+    }
+    for (auto& thread : threads) { thread.join(); }
+    if (failure) { std::rethrow_exception(failure); }
+}
+
+// A file system without O_DIRECT (tmpfs, which holds /dev/shm on Linux) reads through the page
+// cache: the same bytes, the last read up to EOF.
+void direct_reads_without_o_direct() {
+#if defined(__linux__)
+    const std::filesystem::path directory = "/dev/shm";
+    if (!std::filesystem::is_directory(directory)) { return; }
+    const auto path = directory / ("ninfer-reader-test-" + std::to_string(::getpid()) + ".bin");
+    constexpr std::size_t kPieceBytes = 16 * 1024;
+    std::vector<std::byte> bytes(2 * kPieceBytes + 700);
+    for (std::size_t i = 0; i < bytes.size(); ++i) { bytes[i] = std::byte((i * 29 + 7) & 255); }
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        require(out.good(), "tmpfs fixture was not written");
+    }
+    try {
+        const InputFile file(path);
+        const auto release = [](std::byte* data) {
+            ::operator delete(data, std::align_val_t{kPayloadAlignment});
+        };
+        const std::unique_ptr<std::byte, decltype(release)> staging(
+            static_cast<std::byte*>(
+                ::operator new(kPieceBytes, std::align_val_t{kPayloadAlignment})),
+            release);
+        for (std::size_t begin = 0; begin < bytes.size(); begin += kPieceBytes) {
+            const auto expected = std::min(kPieceBytes, bytes.size() - begin);
+            const auto received = file.read_direct(begin, {staging.get(), kPieceBytes});
+            require(received == expected &&
+                        std::memcmp(staging.get(), bytes.data() + begin, expected) == 0,
+                    "a direct read on tmpfs returned other bytes");
+        }
+    } catch (...) {
+        std::filesystem::remove(path);
+        throw;
+    }
+    std::filesystem::remove(path);
+#endif
+}
+
 void invalid_directories() {
     Fixture fixture;
     const auto bad = [&](auto mutate) {
@@ -209,13 +320,98 @@ void invalid_directories() {
 #endif
 }
 
+// An overlay's components replace the base's of the same names with their bindings and uses, its
+// objects read from its own file after the base's payload, and the identity covers both files.
+void overlays() {
+    Fixture base;
+    base.root["components"]["mtp"]      = {{"config", {{"source", "base"}}}, {"target", "text"}};
+    base.root["bindings"]["mtp/weight"] = {{"object", "divisors"}};
+    base.root["uses"].push_back({{"parameter", "mtp/weight"}, {"input", "mtp/hidden"}});
+    base.write(true);
+    Fixture overlay;
+    const auto tensor = [](const char* id, std::uint64_t offset) {
+        return Json{{"id", id},
+                    {"kind", "tensor"},
+                    {"shape", {2}},
+                    {"format", "fp32"},
+                    {"layout", "contiguous_le_v1"},
+                    {"offset", offset},
+                    {"bytes", 8}};
+    };
+    overlay.root = {
+        {"components",
+         {{"mtp", {{"config", {{"source", "overlay"}}}, {"target", "text"}}},
+          {"loop", {{"config", Json::object()}, {"target", "text"}}}}},
+        {"objects", Json::array({tensor("divisors", 0), tensor("gate", 256)})},
+        {"bindings",
+         {{"mtp/weight", {{"object", "divisors"}}}, {"loop/gate", {{"object", "gate"}}}}},
+        {"uses", Json::array({{{"parameter", "loop/gate"}, {"input", "loop/x"}}})},
+        {"files", Json::array({{{"path", nullptr}, {"payload_bytes", 264}}})},
+        {"metadata", {{"overlay", true}}}};
+    overlay.payload.assign(overlay.payload.size(), std::byte{0});
+    put_word(overlay.payload, 0, 0x3f800000, 4);
+    put_word(overlay.payload, 4, 0x40a00000, 4);
+    put_word(overlay.payload, 256, 0x40c00000, 4);
+    put_word(overlay.payload, 260, 0x40e00000, 4);
+    overlay.write();
+    const std::vector<std::filesystem::path> layers{overlay.entry};
+
+    const Reader plain(base.entry);
+    const Reader merged(base.entry, layers);
+    const auto& directory = merged.directory();
+    require(directory.components.size() == 4 && directory.components.contains("loop") &&
+                directory.component("mtp").config.at("source") == "overlay",
+            "overlay components did not replace the base's");
+    require(!directory.uses.contains({"mtp/weight", "mtp/hidden"}) &&
+                directory.uses.contains({"loop/gate", "loop/x"}),
+            "replaced component kept its uses or the overlay lost its own");
+    const auto weight = merged.read_object(directory.bindings.at("mtp/weight").parts[0].object);
+    const auto gate   = merged.read_object(directory.bindings.at("loop/gate").parts[0].object);
+    require(std::equal(weight.begin(), weight.end(), overlay.payload.begin()) &&
+                std::equal(gate.begin(), gate.end(), overlay.payload.begin() + 256),
+            "overlay objects read the wrong bytes");
+    const auto q5 = merged.read_object(merged.find("q5"));
+    require(std::equal(q5.begin(), q5.end(), base.payload.begin() + 256),
+            "base object changed under an overlay");
+    require(merged.artifact_id() != plain.artifact_id() &&
+                merged.artifact_id() == Reader(base.entry, layers).artifact_id(),
+            "overlay identity is not distinct and deterministic");
+    require(merged.file_bytes() > plain.file_bytes(), "overlay file bytes not counted");
+
+    rejects([&] { Reader alone(overlay.entry); }, "overlay opened as an artifact");
+    const std::vector<std::filesystem::path> artifact{base.entry};
+    rejects([&] { Reader twice(base.entry, artifact); }, "artifact attached as an overlay");
+    const auto bad_overlay = [&](auto mutate, const char* message) {
+        Json root = overlay.root;
+        mutate(root);
+        overlay.write(false, root.dump());
+        rejects([&] { Reader bad(base.entry, layers); }, message);
+    };
+    bad_overlay([](Json& root) { root["components"]["loop"]["target"] = "audio"; },
+                "overlay target missing from the base accepted");
+    bad_overlay([](Json& root) { root["components"]["loop"].erase("target"); },
+                "overlay component without a target accepted");
+    bad_overlay([](Json& root) { root["bindings"]["text/extra"] = {{"object", "gate"}}; },
+                "overlay binding outside its components accepted");
+    bad_overlay(
+        [](Json& root) {
+            root["uses"].push_back({{"parameter", "text/head"}, {"input", "mtp/final_hidden"}});
+        },
+        "overlay use outside its components accepted");
+    bad_overlay([](Json& root) { root["metadata"]["overlay"] = 1; },
+                "non-boolean overlay flag accepted");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         file_set_and_bindings();
         geometry_and_views();
+        concurrent_direct_reads();
+        direct_reads_without_o_direct();
         invalid_directories();
+        overlays();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {
             Reader reader(argv[1]);

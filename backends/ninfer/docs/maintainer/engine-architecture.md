@@ -23,7 +23,8 @@ Generation purpose 的 NInfer Engine 固定运行：
 
 - 一张 GPU，或 Linux 上按层切成最多八个 pipeline stage 的多张 GPU（见第 8 节）；
 - 一个常驻模型实例；
-- 启动时确定的 `max_concurrency=1..8`；
+- 启动时确定的 `max_concurrency=1..64`（`auto` 在权重加载后取能放下的最大值；speculative 后端与
+  自带 Engine core 的家族为 `1..8`）；
 - 一个有界 FIFO 等待队列（等待中的单 token 读取请求之间按剩余工作量交换位置，见 5.2）；
 - 不抢占已经激活的请求；
 - 每个 decode round 将全部 decode-ready 请求组成一个紧凑批次。
@@ -53,7 +54,16 @@ inactive cache 的保留而丢失完成能力。
 `Qwen3_5MoeForCausalLM`；训练实例和物理权重分配作为数据进入对应实现。Qwen3.8-Flash-Next
 （`Qwen4ExpForCausalLM`，`models/qwen4_exp`）是第二个显式模型族：它有自己的 load、executor 和
 Engine core（`runtime/engine/qwen4_exp_core`），共享 Qwen3.5 的 Frontend 与 Vision tower，并通过同一个
-公共 `ninfer::Engine` 服务请求。
+公共 `ninfer::Engine` 服务请求。Gemma 4 26B-A4B（`Gemma4ForCausalLM`，`models/gemma4`）、Flint
+（`FlintForCausalLM`，`models/flint`）、DeepSeek-V4.1-Flash（`DeepseekV41ForCausalLM`，
+`models/deepseek_v41`）与 Inkling 2 Mini（`Inkling2ForCausalLM`，`models/inkling2`，引擎中第一个
+循环 Transformer：24 个存储层按 48 次访问执行）是另外四个显式模型族：各自拥有 load、executor 与
+Engine core（`runtime/engine/gemma4_core`、`flint_core`、`deepseek_v41_core`、`inkling2_core`），
+以各自的方言共享 Qwen3.5 的 Frontend，只在一个 GPU 上运行。
+这五个 Engine core 的上下文缓存共用 `runtime/engine/context_image_store.h`：序列整体状态在 pinned
+host 内存中的 image、磁盘层、prefix cache 文件和长消息内的 checkpoint，executor 只提供
+`image_bytes`、`save_image`、`load_image`；会话 slot 的保存、恢复与清除在
+`runtime/engine/session_slots.h`，由 worker 在两步之间执行。
 
 V3 artifact 保存配置、物理对象、逻辑参数的 Binding、使用位置的 Use，以及 Frontend 资源。
 Converter 负责源映射、量化或保值导入、融合存储、packing 和 layout 转换；loader 根据实际绑定
@@ -80,12 +90,6 @@ flowchart LR
 [数值格式](tensor-formats.md)和[存储布局](storage-layouts.md)。
 
 ---
-
-CPU Vision 的 Host 权重驻留由 Qwen Model 拥有：启动只验证绑定和格式，实际编码的 CPU worker
-取得不可变权重读租约时才读取并解码；多个编码器共享一次加载。最后一个租约释放后开始空闲计时，
-独立的 Host 回收线程在超时后释放权重，即使没有后续请求也会运行。该线程不调用 CUDA、不修改
-Program 或请求状态；活动租约阻止卸载，失败加载不发布部分权重。模型卸载停止并等待回收线程，
-已有租约独立拥有不可变数据直到最后一个读者释放。编码结果只保留 embedding，不继续持有权重。
 
 ## 2. 四个执行边界
 
@@ -410,6 +414,13 @@ Scheduler 保证：
   一组 request（先为整组预留容量，任一成员出错则整组都不入队），worker 因此在同一 boundary
   看到整组，而不是先启动第一个、其余在它的 pass 期间才到达（serve 的 decision read 与 rerank
   window 即如此提交）；
+- Gemma 4、Flint、Inkling 2 与 DeepSeek-V4.1 的 Engine core 同样共享 prompt pass：剩余 prompt
+  最短的请求的 prefill step 按同一顺序带上其它正在 prefill 的纯文本 prompt 的下一步，合计不超过
+  `prefill_chunk`；不结束其 prompt 的 step 可截到剩余空间（至少 64 token）。executor 的
+  `forward_pieces` 让投影、norm、router、expert 与 head 一次处理所有行，KV、窗口环、卷积与循环
+  状态、Engram 历史和 attention 则按各自的序列运行；一行的算术随 pass 的宽度而定，与多请求的
+  decode step 相同。带 media 或分支的 prompt、DSpine drafter（Inkling 2 还有 DFlash2）、
+  DeepSeek 的 prefill tail 与 host/disk expert 的 prompt span 单独运行；
 - 已有 decode work 不会被连续 prefill 饿死：只要有 decode work，每个 prefill unit 之前先运行
   `decode_rounds_per_prefill` 个 decode（或 control）unit（按该 unit 的 token 数相对一个 chunk
   成比例，至少一个；`0` 为 `prefill_chunk / 64`，`1` 为严格交替），短 prompt 因此一轮之后即可
@@ -588,6 +599,39 @@ ResourceManager 清空，以错误完成 active lanes 与 materializing request�
 接缝：`arm_worker_failures(N)` 让随后 N 个 prefill unit 在 Program 执行后抛出，使恢复必须释放持有
 live KV 与 State 的 lane；未启用时每个 prefill unit 只多一次 relaxed atomic load。
 
+数值失败（logits 非有限，sampler 返回 `ops::kSamplerNonFiniteToken`，或 licensed token 超出公开词表）
+不是 Engine 缺陷，也不终止服务。到达 MoE router 的 NaN（溢出的 hidden state）按 `ops::route_order` 当作最小的
+有限分数，仍选出范围内互不相同的 expert，于是 NaN 沿 residual 到达 logits，而不是以越界 expert id 让设备
+出错。decode round 中 Program 把该行的越界 token 置为 0 并在
+`PendingBatch::numerical_fault(row)` 上报告；`commit_pending` 以 `RequestErrorKind::NumericalFailure`
+结束该行的请求，其 sequence 按取消的方式释放（接受 0 个 token），其余行照常提交：该 sequence 此前发布
+的状态都由更早的有限 logits 担保。prompt 末尾的第一个 token 非有限时没有这样的担保（该次 prefill
+写入的 KV、State 与途中采集的前缀快照都可能已被污染），Program 抛出 `runtime::NumericalFault`，worker
+走与 out-of-memory 相同的恢复并以 `NumericalFailure` 完成 active 请求；context transaction 期间的
+decode 行失败也走这条路。GGUF 家族的 core（Flash-Next、Gemma 4、Flint、DeepSeek、Inkling 2）没有 Engine 级
+恢复：它们只结束该请求，并在 prompt 阶段失败时丢弃所有是该 prompt 前缀的已存前缀映像。验证接缝
+`arm_decode_numerical_faults(N)` 与 `arm_prefill_numerical_faults(N)` 位于同一头文件。
+
+设备停止完成工作时 CUDA 不报告任何错误，等待它的线程永远停在驱动里。`core/device_wait.h` 用两种监视
+结束这样的进程。其一监视每个线程的设备等待：`src/` 中等待设备的代码一律调用 `wait_for_stream`、
+`wait_for_event`、`wait_for_device`、`copy_and_wait`、`copy_between_devices_and_wait`、`fill_and_wait`；
+可能隐式等待设备的调用经由 `free_device_memory`（`cudaFree`）、`free_host_memory`、
+`unregister_host_memory`、`launch_graph`（launch 队列已满时等待）与 `DeviceWaitScope`（`vmm::unmap`、
+`vmm::set_access`）。`copy_and_wait`、`copy_between_devices_and_wait` 与 `fill_and_wait` 在 CUDA 调用之后还等待
+legacy stream：pageable 拷入、设备间拷贝与设备 memset 在调用返回时未必落地，而 `DeviceContext` 的
+non-blocking stream 不与 legacy stream 同步。Engine 的 worker 与调用方线程（suspend、resume、slot 操作、score）持有
+`DeviceWaitWatch`，以名字出现在消息中；其他线程（例如加载模型的启动线程）以操作系统线程号出现。其二是
+设备探针：`DeviceContext` 的每个 rank 持有其设备的探针，进程内一个线程每 5 s 在独立的最高优先级 stream
+上提交一次 4 字节拷入、单线程 kernel 与拷回。探针不依赖任何线程的等待，因此也覆盖空闲的服务器、因
+launch 队列已满而停在 kernel launch 中的线程，以及 pageable 内存的异步拷贝。探针的 stream、event、内存
+与 kernel 在第一个持有者的线程上创建并先运行一次，此后不再分配或加载任何东西。等待或探针持续停止限值
+（`DeviceWaitWatch::kStallLimit`，120 s；`NINFER_DEVICE_STALL_SECONDS` 可改，0 关闭两者），且期间该设备
+的 host service（`CudaHostHandshake` 与 Flash-Next expert misses 服务的应答）没有任何进展时，进程打印
+线程或设备与等待种类后 `std::abort()`，与 CUDA 错误的处理相同；只有新进程才能恢复设备。检查线程自身
+停顿 2 s 以上（停止信号、调试器、暂停的容器）时，所有等待与探针重新计时。两种监视都看不到的只剩一种
+情形：只有一个 stream 停止，而停在它上面的线程正处于未包装的隐式等待（kernel launch 或 pageable
+拷贝）中。
+
 ---
 
 ## 8. 物理执行的顶层约束
@@ -597,7 +641,8 @@ live KV 与 State 的 lane；未启用时每个 prefill unit 只多一次 relaxe
 - Program 在启动时建立固定数量的 control/state/table resources；
 - growing KV 由共享 paged pools 支持，active request 持有完整增长 reservation；
 - 一个 GPU execution unit 内 State/KV mapping 保持稳定；
-- CUDA Graph 按合法 exact-`B` topology 建立，request identity 和 page IDs 是稳定输入数据，不是 graph key；
+- CUDA Graph 按合法 exact-`B` topology 建立（`B<=8`；更宽的 ordinary decode round 直接 launch kernels），
+  request identity 和 page IDs 是稳定输入数据，不是 graph key；
 - ordinary decode 不运行 catalog scan、pressure search 或后台 replica scan；
 - workspace 是 Program 启动时统一规划的 backing，Vision、Text 和 speculative schedule 按互斥 lifetime
   使用其内部区域；
@@ -653,6 +698,8 @@ checkpoint catalog。
 | Program 规划、存储与事务 | `src/models/qwen3_5/program/` |
 | Frontend 与模型状态布局 | `src/models/qwen3_5/frontend/`, `state/` |
 | Qwen3.8-Flash-Next 模型族与其 Engine core | `src/models/qwen4_exp/`, `src/runtime/engine/qwen4_exp_core.*` |
+| Gemma 4、Flint、DeepSeek-V4.1-Flash、Inkling 2 模型族与其 Engine core | `src/models/gemma4/`, `src/models/flint/`, `src/models/deepseek_v41/`, `src/models/inkling2/`, `src/runtime/engine/{gemma4,flint,deepseek_v41,inkling2}_core.*` |
+| 这五个模型族的上下文缓存与会话 slot | `src/runtime/engine/context_image_store.h`, `src/runtime/engine/session_slots.h` |
 | 每卡 route profile 与 calibration | `src/runtime/engine/device_profile.*`, `src/calibration/`, `src/ops/common/device_route.*` |
 | device primitives, tensors/views, checked layouts, arenas, graph RAII, physical KV, raw transfers | `src/core/` |
 | generic `.ninfer` framing, descriptors, binding primitives, materialization | `src/artifact/` |
@@ -723,13 +770,12 @@ captures D2H draft transfer and a host function that starts the lanes' jobs from
 verification, then a host function that collects the jobs and the H2D mask transfer before the
 acceptance. Host functions call no CUDA API; they capture exceptions for rethrow after stream
 synchronization and before any token can be published. All node addresses belong to Program and
-outlive graph replay. Mask duration never clips the speculative extent. Draft availability,
-the configured speculative policy, output budget and context capacity still bound it. Slow masks
-can hold the speculative round at sampling. For ordinary decoding, the Engine asks
-`Program::structured_readiness` for every decode-ready lane before a round; its job starts at
-the committed ledger frontier, and the lane sits out rounds until that job is ready. The ordinary
-round adopts the finished job. A failed or over-budget ordinary readiness job ends its request
-with an explicit error.
+outlive graph replay. A structured lane whose last masks took over 4 ms verifies no drafts (its
+extent is zero) until they are cheap again. Its next mask then computes ahead: the Engine asks
+`Program::structured_readiness` for every decode-ready lane before a round, which starts the
+lane's job at its committed ledger frontier and leaves the lane out of rounds until the job is
+ready; the round adopts the finished job instead of starting one. A job that fails, or runs over
+5 s, ends that request with an explicit error.
 
 Draft frames are compact at each round's actual proposal width, which may be narrower than the
 maximum ngram/copy window. D2H staging must preserve the fixed host-row pitch used by the grammar

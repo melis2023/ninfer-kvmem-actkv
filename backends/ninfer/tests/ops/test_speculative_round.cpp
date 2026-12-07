@@ -2,6 +2,7 @@
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include <string_view>
 
 #include <algorithm>
@@ -34,6 +35,41 @@ std::vector<T> read(const GuardedDeviceBuffer& buffer, std::size_t count) {
 
 DeviceBuffer device_config(const ops::SamplingConfig& config) {
     return to_device(std::vector<ops::SamplingConfig>{config});
+}
+
+// The acceptance cases' logits run as BF16, or with --fp32-logits as FP32 holding the same values.
+bool g_fp32_logits = false;
+
+DType logits_dtype() { return g_fp32_logits ? DType::FP32 : DType::BF16; }
+
+std::size_t logit_bytes() { return g_fp32_logits ? sizeof(float) : sizeof(std::uint16_t); }
+
+std::vector<float> logit_values(const std::vector<std::uint16_t>& bits) {
+    std::vector<float> values(bits.size());
+    for (std::size_t i = 0; i < bits.size(); ++i) { values[i] = bf16_to_f32(bits[i]); }
+    return values;
+}
+
+DeviceBuffer upload_logits(const std::vector<std::uint16_t>& bits) {
+    return g_fp32_logits ? to_device(logit_values(bits)) : to_device(bits);
+}
+
+void copy_logits(DeviceBuffer& device, const std::vector<std::uint16_t>& bits) {
+    if (g_fp32_logits) {
+        const std::vector<float> values = logit_values(bits);
+        device.copy_from_host(values.data(), values.size() * sizeof(float));
+    } else {
+        device.copy_from_host(bits.data(), bits.size() * sizeof(std::uint16_t));
+    }
+}
+
+// The device logits as BF16 bits; FP32 logits hold BF16 values, so the conversion is exact.
+std::vector<std::uint16_t> download_logits(const DeviceBuffer& device, std::size_t count) {
+    if (!g_fp32_logits) { return from_device<std::uint16_t>(device, count); }
+    const std::vector<float> values = from_device<float>(device, count);
+    std::vector<std::uint16_t> bits(count);
+    for (std::size_t i = 0; i < count; ++i) { bits[i] = f32_to_bf16(values[i]); }
+    return bits;
 }
 
 int prepare_verify_case(int k, int batch) {
@@ -210,7 +246,7 @@ struct AcceptExpected {
 constexpr int kSparsePhysicalRows = 248320;
 constexpr int kSparseTokenDomain  = 248077;
 constexpr int kSparseCandidates   = 16;
-constexpr int kTargetCandidateCap = 20;
+constexpr int kTargetCandidateCap = 64;
 
 struct SparseAcceptSuite {
     const int kSparseDrafts;
@@ -525,7 +561,7 @@ struct SparseAcceptSuite {
                                        initial_lengths, host_configs, token_counts, mtp_onehot);
 
         DeviceBuffer d_target_tokens                    = to_device(target_tokens);
-        DeviceBuffer d_logits                           = to_device(logits);
+        DeviceBuffer d_logits                           = upload_logits(logits);
         DeviceBuffer d_drafts                           = to_device(drafts);
         DeviceBuffer d_candidate_ids                    = to_device(candidate_ids);
         DeviceBuffer d_proposal_q                       = to_device(proposal_q);
@@ -560,7 +596,7 @@ struct SparseAcceptSuite {
         d_accepted.fill(0xab);
 
         Tensor target_tensor(d_target_tokens.p, DType::I32, {kSparseColumns, kSparseBatch});
-        Tensor logits_tensor(d_logits.p, DType::BF16,
+        Tensor logits_tensor(d_logits.p, logits_dtype(),
                              {kSparsePhysicalRows, kSparseColumns, kSparseBatch});
         Tensor drafts_tensor(d_drafts.p, DType::I32, {kSparseDrafts, kSparseBatch});
         Tensor candidate_tensor(d_candidate_ids.p, DType::I32,
@@ -676,8 +712,7 @@ struct SparseAcceptSuite {
                                         replay_q[base + (rank + 1) % 16] = 0.25f;
                                     }
                         }
-                        d_logits.copy_from_host(replay_logits.data(),
-                                                replay_logits.size() * sizeof(std::uint16_t));
+                        copy_logits(d_logits, replay_logits);
                         d_proposal_q.copy_from_host(replay_q.data(),
                                                     replay_q.size() * sizeof(float));
                     }
@@ -699,10 +734,9 @@ struct SparseAcceptSuite {
                         next_lengths, host_configs, token_counts, mtp_onehot);
                     failures += check_result(wanted, " replay " + std::to_string(pass));
                     if (change_inputs) {
-                        failures += verify_exact(
-                            "replay logits readonly",
-                            from_device<std::uint16_t>(d_logits, current_logits.size()),
-                            current_logits);
+                        failures += verify_exact("replay logits readonly",
+                                                 download_logits(d_logits, current_logits.size()),
+                                                 current_logits);
                         failures += verify_exact("replay q readonly",
                                                  from_device<float>(d_proposal_q, current_q.size()),
                                                  current_q);
@@ -717,8 +751,8 @@ struct SparseAcceptSuite {
             }
             cuda_check(cudaStreamDestroy(stream), "destroy sparse graph stream");
         }
-        failures += verify_exact("sparse logits readonly",
-                                 from_device<std::uint16_t>(d_logits, logits.size()), logits);
+        failures += verify_exact("sparse logits readonly", download_logits(d_logits, logits.size()),
+                                 logits);
         failures +=
             verify_exact("sparse targets readonly",
                          from_device<int>(d_target_tokens, target_tokens.size()), target_tokens);
@@ -932,7 +966,7 @@ struct SparseAcceptSuite {
             const int kind        = (row + kSparseDrafts + variant) % 4;
             auto& cfg             = configs[row];
             cfg.temperature       = (kind == 1 || kind == 2) ? 0.0f : 0.75f;
-            cfg.top_k             = kind == 3 ? 13 : 20;
+            cfg.top_k             = kind == 3 ? 13 : kind == 0 ? 0 : 20;
             cfg.top_p             = kind == 3 ? 0.78f : 1.0f;
             cfg.min_p             = kind == 3 ? 0.3f : 0.0f;
             cfg.presence_penalty  = kind == 1 || kind == 3 ? 0.5f : 0.0f;
@@ -1188,7 +1222,7 @@ int execute_accept_case(const std::string& label, const std::vector<std::int32_t
                         const AcceptExpected& expected) {
     const int k              = static_cast<int>(drafts.size());
     DeviceBuffer d_targets   = to_device(target_tokens);
-    DeviceBuffer d_logits    = to_device(logits_bits);
+    DeviceBuffer d_logits    = upload_logits(logits_bits);
     DeviceBuffer d_drafts    = to_device(drafts);
     DeviceBuffer d_counts    = to_device(initial_token_counts);
     config.token_counts      = static_cast<std::int32_t*>(d_counts.p);
@@ -1208,7 +1242,7 @@ int execute_accept_case(const std::string& label, const std::vector<std::int32_t
     initialize(d_accepted, std::vector<std::int32_t>{-13});
 
     Tensor targets(d_targets.p, DType::I32, {k + 1});
-    Tensor logits(d_logits.p, DType::BF16, {physical_rows, k + 1});
+    Tensor logits(d_logits.p, logits_dtype(), {physical_rows, k + 1});
     Tensor draft_tensor(d_drafts.p, DType::I32, {k});
     Tensor extent(d_extent.p, DType::I32, {1});
     Tensor length(d_length.data(), DType::I32, {1});
@@ -1239,7 +1273,7 @@ int execute_accept_case(const std::string& label, const std::vector<std::int32_t
         verify_exact((label + " target tokens unchanged").c_str(),
                      from_device<std::int32_t>(d_targets, target_tokens.size()), target_tokens);
     failures += verify_exact((label + " logits unchanged").c_str(),
-                             from_device<std::uint16_t>(d_logits, logits_bits.size()), logits_bits);
+                             download_logits(d_logits, logits_bits.size()), logits_bits);
     failures += verify_exact((label + " drafts unchanged").c_str(),
                              from_device<std::int32_t>(d_drafts, drafts.size()), drafts);
     failures += verify_exact((label + " config unchanged").c_str(),
@@ -1368,7 +1402,7 @@ int deterministic_sampling_case() {
 // terminal is sample()'s draw of the bonus column; a draft replaced at `mismatch` ends the round
 // there with that column's own draw. Both Ops must make the same draw from the same column on
 // every route they pick for the domain.
-int coupled_sample_case(int token_domain, int k, int mismatch) {
+int coupled_sample_case(int token_domain, int k, int mismatch, std::int32_t draw) {
     const std::int32_t initial_length = 700;
     std::vector<std::uint16_t> logits(static_cast<std::size_t>(token_domain) * (k + 1));
     std::uint64_t state = 0x9E3779B97F4A7C15ull ^ static_cast<std::uint64_t>(token_domain * 64 + k);
@@ -1385,8 +1419,9 @@ int coupled_sample_case(int token_domain, int k, int mismatch) {
     config.top_p       = 0.95f;
     config.min_p       = 0.01f;
     config.seed        = 0xC0FFEEull + static_cast<std::uint64_t>(k);
+    config.draw        = draw;
 
-    DeviceBuffer d_logits = to_device(logits);
+    DeviceBuffer d_logits = upload_logits(logits);
     DeviceBuffer d_config = device_config(config);
     DeviceBuffer d_out    = to_device<std::int32_t>({0});
     WorkspaceArena workspace(
@@ -1394,9 +1429,9 @@ int coupled_sample_case(int token_domain, int k, int mismatch) {
     std::vector<std::int32_t> drawn(static_cast<std::size_t>(k + 1));
     for (int column = 0; column <= k; ++column) {
         DeviceBuffer d_position = to_device<std::int32_t>({initial_length + column + 1});
-        const Tensor rows(static_cast<std::uint16_t*>(d_logits.p) +
-                              static_cast<std::size_t>(column) * token_domain,
-                          DType::BF16, {token_domain, 1});
+        const Tensor rows(static_cast<std::uint8_t*>(d_logits.p) +
+                              static_cast<std::size_t>(column) * token_domain * logit_bytes(),
+                          logits_dtype(), {token_domain, 1});
         Tensor out(d_out.p, DType::I32, {1});
         const Tensor position(d_position.p, DType::I32, {1});
         ops::sample(rows, out, token_domain, static_cast<const ops::SamplingConfig*>(d_config.p),
@@ -1413,7 +1448,8 @@ int coupled_sample_case(int token_domain, int k, int mismatch) {
     const auto expected = accept_state_oracle(
         drafts, accepted, drawn[static_cast<std::size_t>(accepted)], initial_length);
     return execute_accept_case("coupled sample() drafts domain=" + std::to_string(token_domain) +
-                                   " K=" + std::to_string(k) + " A=" + std::to_string(accepted),
+                                   " K=" + std::to_string(k) + " A=" + std::to_string(accepted) +
+                                   (draw == ops::kSampleDrawGumbel ? " gumbel" : ""),
                                std::vector<std::int32_t>(static_cast<std::size_t>(k + 1), 0),
                                logits, token_domain, drafts, initial_length, token_domain, config,
                                std::vector<std::int32_t>(static_cast<std::size_t>(token_domain), 0),
@@ -1542,7 +1578,7 @@ int batched_sampling_workspace_stride_case() {
     }
 
     DeviceBuffer d_targets = to_device(winners);
-    DeviceBuffer d_logits  = to_device(logits);
+    DeviceBuffer d_logits  = upload_logits(logits);
     DeviceBuffer d_drafts  = to_device(drafts);
     DeviceBuffer d_extents = to_device<std::int32_t>({k, k});
     DeviceBuffer d_lengths = to_device<std::int32_t>({100, 200});
@@ -1558,7 +1594,7 @@ int batched_sampling_workspace_stride_case() {
     DeviceBuffer d_configs = to_device(configs);
 
     Tensor targets(d_targets.p, DType::I32, {columns, batch});
-    Tensor logits_tensor(d_logits.p, DType::BF16, {physical_rows, columns, batch});
+    Tensor logits_tensor(d_logits.p, logits_dtype(), {physical_rows, columns, batch});
     Tensor draft_tensor(d_drafts.p, DType::I32, {k, batch});
     Tensor extents(d_extents.p, DType::I32, {batch});
     Tensor lengths(d_lengths.p, DType::I32, {batch});
@@ -1586,6 +1622,76 @@ int batched_sampling_workspace_stride_case() {
                              from_device<std::int32_t>(d_lengths, batch), {102, 204});
     failures += verify_exact("speculative sampling B=2 anchors",
                              from_device<std::int32_t>(d_anchors, batch), {20, 33});
+    return failures;
+}
+
+// Rows packed at their own widths (column_starts) license what the uniform layout does: row 0
+// verifies one draft in two columns, row 1 three in four, on the greedy and the sampled routes and
+// on both sides of the single-block domain.
+int packed_columns_case(bool sampled, int token_domain) {
+    const int physical_rows = token_domain;
+    constexpr int k         = 3;
+    constexpr int batch     = 2;
+    constexpr int columns   = k + 1;
+    const std::vector<std::int32_t> widths{2, 4};
+    const std::vector<std::int32_t> starts{0, 2};
+    const std::vector<std::int32_t> drafts{10, 11, 12, 30, 31, 32};
+    const std::vector<std::int32_t> winners{10, 20, 30, 31, 32, 33};
+    std::vector<std::uint16_t> logits(static_cast<std::size_t>(physical_rows) * winners.size(),
+                                      f32_to_bf16(-20.0f));
+    for (std::size_t c = 0; c < winners.size(); ++c) {
+        logits[c * physical_rows + static_cast<std::size_t>(winners[c])] = f32_to_bf16(20.0f);
+    }
+    const int packed = static_cast<int>(winners.size());
+    DeviceBuffer d_targets = to_device(winners);
+    DeviceBuffer d_logits  = upload_logits(logits);
+    DeviceBuffer d_drafts  = to_device(drafts);
+    DeviceBuffer d_starts  = to_device(starts);
+    DeviceBuffer d_extents = to_device<std::int32_t>({widths[0] - 1, widths[1] - 1});
+    DeviceBuffer d_lengths = to_device<std::int32_t>({100, 200});
+    DeviceBuffer d_anchors = to_device<std::int32_t>({-1, -1});
+    DeviceBuffer d_licensed(static_cast<std::size_t>(columns) * batch * sizeof(std::int32_t));
+    DeviceBuffer d_counts(static_cast<std::size_t>(batch) * sizeof(std::int32_t));
+    DeviceBuffer d_accepted(static_cast<std::size_t>(batch) * sizeof(std::int32_t));
+    ops::SamplingConfig config{};
+    if (sampled) {
+        config.temperature = 1.0f;
+        config.top_k       = 1;
+    }
+    const std::vector<ops::SamplingConfig> configs{config, config};
+    DeviceBuffer d_configs = to_device(configs);
+    Tensor targets(d_targets.p, DType::I32, {packed});
+    Tensor logits_tensor(d_logits.p, logits_dtype(), {physical_rows, packed});
+    Tensor draft_tensor(d_drafts.p, DType::I32, {k, batch});
+    Tensor column_starts(d_starts.p, DType::I32, {batch});
+    Tensor extents(d_extents.p, DType::I32, {batch});
+    Tensor lengths(d_lengths.p, DType::I32, {batch});
+    Tensor anchors(d_anchors.p, DType::I32, {batch});
+    Tensor licensed(d_licensed.p, DType::I32, {columns, batch});
+    Tensor counts(d_counts.p, DType::I32, {batch});
+    Tensor accepted(d_accepted.p, DType::I32, {batch});
+    const std::size_t workspace_bytes =
+        ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(token_domain, k, k, batch,
+                                                                       batch);
+    WorkspaceArena workspace(std::max<std::size_t>(workspace_bytes, 256));
+    ops::speculative_accept_coupled_drafts(
+        targets, logits_tensor, draft_tensor, extents, lengths, anchors, licensed, counts, accepted,
+        token_domain, static_cast<const ops::SamplingConfig*>(d_configs.p), workspace, nullptr,
+        &column_starts);
+    cuda_synchronize();
+    const std::string label = std::string("speculative packed rows ") +
+                              (sampled ? "sampled" : "greedy") + " domain " +
+                              std::to_string(token_domain);
+    using Ids         = std::vector<std::int32_t>;
+    const auto expect = [&](const char* what, const Ids& got, const Ids& want) {
+        return verify_exact((label + what).c_str(), got, want);
+    };
+    int failures = expect(" licensed", from_device<std::int32_t>(d_licensed, columns * batch),
+                          Ids{10, 20, 0, 0, 30, 31, 32, 33});
+    failures += expect(" counts", from_device<std::int32_t>(d_counts, batch), Ids{2, 4});
+    failures += expect(" accepted", from_device<std::int32_t>(d_accepted, batch), Ids{1, 3});
+    failures += expect(" lengths", from_device<std::int32_t>(d_lengths, batch), Ids{102, 204});
+    failures += expect(" anchors", from_device<std::int32_t>(d_anchors, batch), Ids{20, 33});
     return failures;
 }
 
@@ -1704,6 +1810,97 @@ int remap_case(int token_count) {
     return failures;
 }
 
+// A subset head's logits spread over the vocabulary: each mapped row's value exactly (BF16 widened,
+// FP32 copied), -infinity at every other row, every column, nothing outside the output.
+int expand_case(int columns, bool fp32) {
+    constexpr int map_size   = 131072;
+    constexpr int vocabulary = 248320;
+    std::vector<std::int32_t> id_map(map_size);
+    for (int i = 0; i < map_size; ++i) {
+        // 65537 is prime to 248320: distinct ids, spread over the whole vocabulary.
+        id_map[static_cast<std::size_t>(i)] = static_cast<std::int32_t>(
+            (65537ULL * static_cast<std::uint64_t>(i) + 11ULL) % vocabulary);
+    }
+    const std::size_t count = static_cast<std::size_t>(map_size) * columns;
+    std::vector<std::uint32_t> values(count);
+    std::uint64_t state = 0x2545F4914F6CDD1DULL ^ static_cast<std::uint64_t>(columns);
+    for (auto& value : values) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        // Finite values of both signs; BF16 keeps the high half.
+        const float x = (static_cast<float>(state >> 40) / 16777216.0F - 0.5F) * 64.0F;
+        std::memcpy(&value, &x, sizeof(value));
+        if (!fp32) { value &= 0xFFFF0000U; }
+    }
+    std::vector<std::uint32_t> expected(static_cast<std::size_t>(vocabulary) * columns,
+                                        0xFF800000U);
+    for (int t = 0; t < columns; ++t) {
+        for (int i = 0; i < map_size; ++i) {
+            expected[static_cast<std::size_t>(t) * vocabulary +
+                     static_cast<std::size_t>(id_map[static_cast<std::size_t>(i)])] =
+                values[static_cast<std::size_t>(t) * map_size + static_cast<std::size_t>(i)];
+        }
+    }
+    DeviceBuffer d_map = to_device(id_map);
+    DeviceBuffer d_subset;
+    if (fp32) {
+        d_subset = to_device(values);
+    } else {
+        std::vector<std::uint16_t> halves(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            halves[i] = static_cast<std::uint16_t>(values[i] >> 16);
+        }
+        d_subset = to_device(halves);
+    }
+    GuardedDeviceBuffer d_expanded(expected.size() * sizeof(float));
+    initialize(d_expanded, std::vector<std::uint32_t>(expected.size(), 0x7FC00001U));
+    const Tensor subset(d_subset.p, fp32 ? DType::FP32 : DType::BF16, {map_size, columns});
+    Tensor expanded(d_expanded.data(), DType::FP32, {vocabulary, columns});
+    ops::proposal_expand_logits(subset, static_cast<const std::int32_t*>(d_map.p), map_size,
+                                expanded, nullptr);
+    cuda_synchronize();
+    const std::string label = std::string("proposal expand ") + (fp32 ? "FP32" : "BF16") +
+                              " T=" + std::to_string(columns);
+    int failures = verify_exact((label + " output").c_str(),
+                                read<std::uint32_t>(d_expanded, expected.size()), expected);
+    failures += d_expanded.verify_guards((label + " guards").c_str());
+    return failures;
+}
+
+// A row that sample() draws (a temperature above zero, the smallest normal one included) takes its
+// draw; a greedy row (zero, negative or NaN temperature) keeps its token; nothing else is written.
+int select_sampled_case(int columns) {
+    const float quiet_nan = std::numeric_limits<float>::quiet_NaN();
+    const float smallest  = std::numeric_limits<float>::min();
+    const std::array<float, 6> temperatures{0.0F, 0.7F, -1.0F, 1.0F, quiet_nan, smallest};
+    std::vector<ops::SamplingConfig> configs(static_cast<std::size_t>(columns));
+    std::vector<std::int32_t> tokens(configs.size()), sampled(configs.size()),
+        expected(configs.size());
+    for (int b = 0; b < columns; ++b) {
+        const auto i           = static_cast<std::size_t>(b);
+        configs[i].temperature = temperatures[i % temperatures.size()];
+        configs[i].seed        = 1000ULL + static_cast<unsigned long long>(b);
+        tokens[i]              = (7919 * b + 3) % 248320;
+        sampled[i]             = (104729 * b + 11) % 248320;
+        expected[i]            = configs[i].temperature > 0.0F ? sampled[i] : tokens[i];
+    }
+    DeviceBuffer d_configs = to_device(configs);
+    DeviceBuffer d_sampled = to_device(sampled);
+    GuardedDeviceBuffer d_tokens(tokens.size() * sizeof(std::int32_t));
+    initialize(d_tokens, tokens);
+    Tensor token_tensor(d_tokens.data(), DType::I32, {columns});
+    const Tensor sampled_tensor(d_sampled.p, DType::I32, {columns});
+    ops::proposal_select_sampled(token_tensor, sampled_tensor,
+                                 static_cast<const ops::SamplingConfig*>(d_configs.p), nullptr);
+    cuda_synchronize();
+    const std::string label = "proposal select sampled B=" + std::to_string(columns);
+    int failures            = verify_exact((label + " in-place output").c_str(),
+                                           read<std::int32_t>(d_tokens, tokens.size()), expected);
+    failures += verify_exact((label + " draws unchanged").c_str(),
+                             from_device<std::int32_t>(d_sampled, sampled.size()), sampled);
+    failures += d_tokens.verify_guards((label + " guards").c_str());
+    return failures;
+}
+
 int transforms_conformance() {
     int failures = 0;
     for (int k = 1; k <= 31; ++k)
@@ -1719,6 +1916,11 @@ int transforms_conformance() {
     failures += remap_case(1);
     failures += remap_case(15);
     failures += remap_case(120);
+    for (const int columns : {1, 3, 16}) {
+        failures += expand_case(columns, false);
+        failures += expand_case(columns, true);
+    }
+    for (const int columns : {1, 6, 32, 300}) { failures += select_sampled_case(columns); }
     return failures;
 }
 
@@ -1755,7 +1957,7 @@ int onehot_distribution_case(int k, bool graph, bool mtp_onehot = false, int for
         ids[i] = static_cast<int>(i % 16);
         q[i]   = i % 16 == 0 ? 1.0F : 0.0F;
     }
-    auto d_logits = to_device(logits);
+    auto d_logits = upload_logits(logits);
     auto d_ids    = to_device(ids);
     auto d_q      = to_device(q);
     auto d_zero   = to_device(zero);
@@ -1780,7 +1982,7 @@ int onehot_distribution_case(int k, bool graph, bool mtp_onehot = false, int for
     counts.fill(0);
     accepted.fill(0);
     Tensor target(d_zero.p, DType::I32, {width, batch});
-    Tensor target_logits(d_logits.p, DType::BF16, {kSparsePhysicalRows, width, batch});
+    Tensor target_logits(d_logits.p, logits_dtype(), {kSparsePhysicalRows, width, batch});
     Tensor drafts(d_drafts.p, DType::I32, {k, batch});
     Tensor candidates(d_ids.p, DType::I32, {16, k, batch});
     Tensor proposal_q(d_q.p, DType::FP32, {16, k, batch});
@@ -1973,6 +2175,12 @@ int main(int argc, char** argv) {
         std::cout << "speculative_round: SKIP (CUDA unavailable)\n";
         return 77;
     }
+    // A leading --fp32-logits runs the selected cases on FP32 logits.
+    if (argc >= 2 && std::string_view(argv[1]) == "--fp32-logits") {
+        g_fp32_logits = true;
+        --argc;
+        ++argv;
+    }
 
     if (argc == 2 && std::string_view(argv[1]) == "--wide-accept") {
         int failures     = 0;
@@ -2083,7 +2291,7 @@ int main(int argc, char** argv) {
         return failures == 0 ? 0 : 1;
     }
     if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--transforms-only")) {
-        std::cerr << "usage: ninfer_speculative_round_test "
+        std::cerr << "usage: ninfer_speculative_round_test [--fp32-logits] "
                      "[--transforms-only|--ngram-only|--onehot-distribution|--mtp-onehot|--mtp-"
                      "distribution|--ngram-negative-penalties|--wide-accept|--wide-distribution]\n";
         return 2;
@@ -2144,11 +2352,16 @@ int main(int argc, char** argv) {
     for (int domain : {64, 257, 248077}) {
         for (int k : {1, 5, 15}) {
             for (int mismatch : {-1, 0, k / 2}) {
-                failures += coupled_sample_case(domain, k, mismatch);
+                for (const std::int32_t draw : {ops::kSampleDrawInverseCdf, ops::kSampleDrawGumbel}) {
+                    failures += coupled_sample_case(domain, k, mismatch, draw);
+                }
             }
         }
     }
     failures += batched_sampling_workspace_stride_case();
+    for (const bool sampled : {false, true}) {
+        for (const int domain : {200, 257}) { failures += packed_columns_case(sampled, domain); }
+    }
     std::size_t sparse_peak = 0;
     for (int k = 1; k <= 31; ++k) {
         for (int batch = 1; batch <= 8; ++batch) {

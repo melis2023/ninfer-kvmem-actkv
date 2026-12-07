@@ -7,4 +7,6 @@ SECTIONS
 {
   .nv_fatbin : { *(.nv_fatbin) }
 }
-INSERT AFTER .lrodata;
+/* Unlike GNU ld, LLD may omit .lrodata entirely.
+   Use .bss as a common anchor for both linkers. */
+INSERT AFTER .bss;

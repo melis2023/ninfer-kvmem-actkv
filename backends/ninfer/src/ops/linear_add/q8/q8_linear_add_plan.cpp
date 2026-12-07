@@ -20,7 +20,7 @@ struct RouteSpec {
 };
 
 constexpr std::array<RouteSpec, 5> kK4096Routes{{
-    {1, 1, Q8LinearAddScheduleId::SimtR8C4},
+    {1, 1, Q8LinearAddScheduleId::DecodeR16},
     {2, 48, Q8LinearAddScheduleId::SplitKMmaExactT},
     {49, 128, Q8LinearAddScheduleId::MediumSplitK},
     {129, 640, Q8LinearAddScheduleId::MmaR32C128},
@@ -157,8 +157,6 @@ std::int32_t schedule_rows(Q8LinearAddScheduleId schedule) {
     case Q8LinearAddScheduleId::DecodeR16:
     case Q8LinearAddScheduleId::MediumSplitK:
         break;
-    case Q8LinearAddScheduleId::SimtR8C4:
-        return 8;
     case Q8LinearAddScheduleId::MmaR32C64:
     case Q8LinearAddScheduleId::MmaR32C80:
     case Q8LinearAddScheduleId::MmaR32C96:
@@ -208,8 +206,6 @@ std::int32_t schedule_cols(Q8LinearAddScheduleId schedule) {
     case Q8LinearAddScheduleId::DecodeR16:
     case Q8LinearAddScheduleId::MediumSplitK:
         break;
-    case Q8LinearAddScheduleId::SimtR8C4:
-        return 4;
     case Q8LinearAddScheduleId::MmaR32C64:
     case Q8LinearAddScheduleId::MmaR48C64:
     case Q8LinearAddScheduleId::MmaR64C64:
@@ -262,8 +258,6 @@ const char* q8_linear_add_schedule_name(Q8LinearAddScheduleId schedule) noexcept
         return "linear_add.q8.splitk8.mma.r16.exact_t.residual";
     case Q8LinearAddScheduleId::MediumSplitK:
         return "linear_add.q8.medium_splitk.residual";
-    case Q8LinearAddScheduleId::SimtR8C4:
-        return "linear_add.q8.simt.r8.c4.slab1024.s2.code_ca.scale_pair32";
     case Q8LinearAddScheduleId::MmaR32C64:
         return "linear_add.q8.mma.r32.c64.residual";
     case Q8LinearAddScheduleId::MmaR32C80:
@@ -319,8 +313,7 @@ const char* q8_linear_add_schedule_name(Q8LinearAddScheduleId schedule) noexcept
 }
 
 bool q8_linear_add_schedule_uses_mma(Q8LinearAddScheduleId schedule) noexcept {
-    return schedule != Q8LinearAddScheduleId::DecodeR16 &&
-           schedule != Q8LinearAddScheduleId::SimtR8C4;
+    return schedule != Q8LinearAddScheduleId::DecodeR16;
 }
 
 bool q8_linear_add_admits(const Q8LinearAddProblem& problem) noexcept {
@@ -384,9 +377,6 @@ void q8_linear_add_execute_plan(const Q8LinearAddPlan& plan, const Tensor& x, co
             case Q8LinearAddScheduleId::DecodeR16:
             case Q8LinearAddScheduleId::MediumSplitK:
                 break;
-            case Q8LinearAddScheduleId::SimtR8C4:
-                q8_linear_add_simt_r8_c4_launch(full, x_slice, w, residual_slice, stream);
-                return;
             case Q8LinearAddScheduleId::MmaR32C64:
                 q8_linear_add_mma_r32_c64_launch(full, x_slice, w, residual_slice, stream);
                 return;

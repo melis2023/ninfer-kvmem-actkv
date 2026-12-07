@@ -227,6 +227,23 @@ Target 引用须能找到对应组件，其数学关联由架构 binder 检查�
 组件声明表示产物提供它。启动选项决定本次启用的组件；text、所选组件及其实际共享数据参与
 加载。Writer 对所声明组件的数据完整性负责，binder 对启动所选功能检查数学与数据需求。
 
+### 4.3 组件覆盖层（overlay）
+
+`metadata.overlay` 为 `true` 的产物是组件覆盖层：它不能单独加载，只能附加到一个基础产物上
+（当前为 loop 适配器，`--loop-adapter`，见[Looped Qwen3.8-27B](../looped-qwen.md#running)）。
+`metadata.overlay` 若出现，必须是布尔值。覆盖层另有以下约束：
+
+1. 只有一个文件，没有续卷。
+2. 每个组件都有 target，且 target 不在覆盖层自身之中；它在附加时于基础产物中解析，
+   缺失则失败。
+3. 每个 binding 和 Use 的参数都属于覆盖层自己的组件（以 `组件 ID/` 开头）。
+
+Reader 按顺序合并每个覆盖层：先删除基础产物中同名的组件及其 bindings 和 Uses，再加入覆盖层的
+组件、bindings 和 Uses。覆盖层对象的 ID 加上 `overlay<i>:` 前缀，其逻辑 payload 接在基础
+payload（按 4096 对齐）之后，文件记录使用覆盖层的绝对路径。合并后产物的 artifact_id 由基础
+产物与各覆盖层的 artifact_id 依次组合而成，因此以产物身份为键的缓存把两者区分开；续卷 header
+仍与入口自身的 artifact_id 核对。以普通产物方式打开覆盖层，或把普通产物当作覆盖层附加，都会失败。
+
 ## 5. 物理对象
 
 ### 5.1 Tensor 对象
@@ -317,15 +334,17 @@ group size、scale 类型和解码规则直接由该 codec 定义。
 | bf16 | Bfloat16 原始 word |
 | fp32 | IEEE binary32 原始 word |
 | int32 | 有符号 32-bit 整数 |
+| fp16 | IEEE binary16 原始 word |
+| uint16 | 无符号 16-bit word |
 | q2_g64_fp16 | Offset codes `0..3` represent `[-1,2]`，G64，signed finite FP16 multiplier |
 | q4_g64_fp16 | Signed 4-bit codes，G64，FP16 multiplier |
 | q5_g64_fp16 | Signed 5-bit codes，G64，FP16 multiplier |
 | q6_g64_fp16 | Signed 6-bit codes，G64，FP16 multiplier |
 | q8_g32_fp16 | Codes `[-127,127]`，G32，FP16 multiplier |
 | t2_g128_fp16 | Ternary codes `[-1,1]`，2-bit two's complement，G128，FP16 multiplier |
-| ptq1_g128_fp16 | Native Prism base-3 ternary packing，G128，FP16 multiplier |
 | nvfp4 | E2M1 codes、G16 E4M3FN block scale、FP32 weight divisor |
 | fp8_e4m3fn_row_bf16 | E4M3FN codes，每行一个 BF16 multiplier |
+| mxfp8 | E4M3FN codes，每 32 列一个 E8M0 exponent byte |
 
 量化名字末尾的 FP16/BF16 表示 scale 类型。激活计算许可在 uses 中表达。
 Code 范围、特殊浮点值、舍入与精确重建按[数值合同](tensor-formats.md)解释。
@@ -338,8 +357,8 @@ Code 范围、特殊浮点值、舍入与精确重建按[数值合同](tensor-fo
 
 | 名称 | 当前允许的 format / shape | 对象对齐 |
 |---|---|---:|
-| contiguous_le_v1 | bf16/fp32/int32，rank 0..16 | 256 |
-| row_split_k128_v1 | q2_g64_fp16、q4_g64_fp16、q5_g64_fp16、q6_g64_fp16、q8_g32_fp16、t2_g128_fp16、ptq1_g128_fp16，正 rank-2 `[N,K]` | 256 |
+| contiguous_le_v1 | bf16/fp32/int32/fp16/uint16，rank 0..16 | 256 |
+| row_split_k128_v1 | q2_g64_fp16、q4_g64_fp16、q5_g64_fp16、q6_g64_fp16、q8_g32_fp16、t2_g128_fp16、mxfp8，正 rank-2 `[N,K]` | 256 |
 | block_scale_k16_m128x4_v1 | nvfp4，`N%128=0`、`K%64=0` | 256 |
 | row_scale_v1 | fp8_e4m3fn_row_bf16，正 rank-2 `[N,K]` | 256 |
 | raw_bytes_v1 | Resource，非空字节串 | 1 |
@@ -576,6 +595,11 @@ I/O 层可将这些段继续切成传输块，按原偏移写入同一个目标�
 不参与复制；跨文件数据通过上述范围映射交给 materializer。
 
 Materializer 按实际使用的 parent 去重，安排 device/host backing，再取得 typed view。
+留在 host 的字节（pinned 块中的对象，以及尚未读取的 Host/Registered 对象）先于 device 对象读取：
+各段合并为 4096-byte 对齐的区间，切成 16 MiB 的块，由 8 个线程各自用对齐的 staging 做 direct
+I/O 读取，再复制到目标位置，不经过 page cache。Pinned 块是普通匿名页（`HostPages`），由这些
+复制在多个线程上缺页分配，读完后整体注册一次；`cudaHostAlloc` 在单线程上清零并锁定同样大小的
+内存要慢数倍。Device 对象经 pinned staging 以 direct I/O 上传。
 辅助 scalar、索引等需要 owning Host 值的用途可以按 Binding 读取对应元素区间，保持其数值类型。
 Reader 的 JSON 与符号索引用于冷加载，运行时使用解析后的引用与直接调用。
 

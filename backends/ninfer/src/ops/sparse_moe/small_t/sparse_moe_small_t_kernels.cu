@@ -1,7 +1,7 @@
 #include "ops/sparse_moe/small_t/sparse_moe_small_t.h"
 #include "ops/sparse_moe/streamed.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "core/pdl.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
@@ -11,6 +11,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 
@@ -81,7 +82,8 @@ constexpr int kS2Threads = 128;
 __global__ void sparse_moe_small_t_s2_kernel(const float* __restrict__ partial_scores,
                                              int* __restrict__ token_ids,
                                              float* __restrict__ token_alpha,
-                                             float* __restrict__ shared_scale) {
+                                             float* __restrict__ shared_scale,
+                                             ExpertRouteBias held) {
     __shared__ float scores[kRouterRows];
     __shared__ float selected_logits[kTopK];
     const int tid   = static_cast<int>(threadIdx.x);
@@ -102,7 +104,7 @@ __global__ void sparse_moe_small_t_s2_kernel(const float* __restrict__ partial_s
 
     if (tid < 32) {
         sparse_moe_select_top8_warp(scores, token_ids + token * kTopK, token_alpha + token * kTopK,
-                                    shared_scale + token, selected_logits);
+                                    shared_scale + token, selected_logits, held);
     }
 }
 
@@ -116,28 +118,30 @@ void launch_s1(const __nv_bfloat16* x, const __nv_bfloat16* router, float* parti
 }
 
 void launch_s2(const float* partial_scores, int* token_ids, float* token_alpha, float* shared_scale,
-               std::int32_t tokens, cudaStream_t stream) {
+               std::int32_t tokens, cudaStream_t stream, const ExpertRouteBias& held = {}) {
     CUDA_CHECK(pdl::launch_dependent(
         {dim3(static_cast<unsigned int>(tokens)), dim3(kS2Threads), 0, stream},
-        sparse_moe_small_t_s2_kernel, partial_scores, token_ids, token_alpha, shared_scale));
+        sparse_moe_small_t_s2_kernel, partial_scores, token_ids, token_alpha, shared_scale, held));
 }
 
 void launch_s3_tiled(const Tensor& x, const SparseMoeWeights& weights,
                      const SparseMoeSmallTPlan& plan, const SparseMoeSmallTWorkspace& workspace,
-                     cudaStream_t stream) {
-    sparse_moe_decode_launch_d3_small_t(
-        x, weights, static_cast<const int*>(workspace.token_ids.data),
-        static_cast<float*>(workspace.scratch.data), plan.tokens, plan.d3_schedule, stream);
+                     cudaStream_t stream, const SparseMoeShareArgs& share) {
+    sparse_moe_decode_launch_d3_small_t(x, weights,
+                                        static_cast<const int*>(workspace.token_ids.data),
+                                        static_cast<float*>(workspace.scratch.data), plan.tokens,
+                                        plan.d3_schedule, stream, nullptr, share);
 }
 
 void launch_s4_tiled(const SparseMoeWeights& weights, Tensor& destination,
                      const SparseMoeSmallTPlan& plan, const SparseMoeSmallTWorkspace& workspace,
-                     cudaStream_t stream) {
-    sparse_moe_decode_launch_d4_small_t(
-        weights, destination, static_cast<const int*>(workspace.token_ids.data),
-        static_cast<const float*>(workspace.token_alpha.data),
-        static_cast<const float*>(workspace.shared_scale.data),
-        static_cast<const float*>(workspace.scratch.data), plan.tokens, plan.d4_schedule, stream);
+                     cudaStream_t stream, const SparseMoeShareArgs& share) {
+    sparse_moe_decode_launch_d4_small_t(weights, destination,
+                                        static_cast<const int*>(workspace.token_ids.data),
+                                        static_cast<const float*>(workspace.token_alpha.data),
+                                        static_cast<const float*>(workspace.shared_scale.data),
+                                        static_cast<const float*>(workspace.scratch.data),
+                                        plan.tokens, plan.d4_schedule, stream, nullptr, share);
 }
 
 template <class Launch>
@@ -289,28 +293,39 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 } // namespace
 
 void sparse_moe_stream_route(const Tensor& x, const Weight& router,
-                              const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream) {
-    if (x.ne[1] < 1 || x.ne[1] > kSparseMoeSmallTMax) {
-        throw std::invalid_argument("streamed SparseMoe routes one to 46 columns per call");
+                              const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream,
+                              const ExpertRouteBias& held) {
+    if (x.ne[1] < 1 || x.ne[1] > kSparseMoeStreamSmallTMax) {
+        throw std::invalid_argument("streamed SparseMoe routes one to 64 columns per call");
     }
     if (x.ne[1] == 1) {
-        sparse_moe_stream_decode_route(x, router, workspace, stream);
+        sparse_moe_stream_decode_route(x, router, workspace, stream, held);
         return;
     }
-    dispatch_tokens(x.ne[1], [&]<int Tokens>() {
-        launch_s1<Tokens>(static_cast<const __nv_bfloat16*>(x.data),
-                          static_cast<const __nv_bfloat16*>(router.qdata),
-                          static_cast<float*>(workspace.scratch.data), stream);
-    });
+    // S1 sums each token's scores alone, so groups of at most kSparseMoeSmallTMax tokens give every
+    // token the bits of a call of its group.
+    const auto* input  = static_cast<const __nv_bfloat16*>(x.data);
+    auto* partials     = static_cast<float*>(workspace.scratch.data);
+    const auto columns = static_cast<std::int32_t>(x.ne[1]);
+    for (std::int32_t first = 0; first < columns; first += kSparseMoeSmallTMax) {
+        const std::int32_t group = std::min(kSparseMoeSmallTMax, columns - first);
+        const std::int64_t token = first;
+        dispatch_tokens(group, [&]<int Tokens>() {
+            launch_s1<Tokens>(input + token * kHidden,
+                              static_cast<const __nv_bfloat16*>(router.qdata),
+                              partials + token * kRouterRows * kRouterPartitions, stream);
+        });
+    }
     launch_s2(static_cast<const float*>(workspace.scratch.data),
               static_cast<int*>(workspace.token_ids.data),
               static_cast<float*>(workspace.token_alpha.data),
-              static_cast<float*>(workspace.shared_scale.data), x.ne[1], stream);
+              static_cast<float*>(workspace.shared_scale.data), x.ne[1], stream, held);
 }
 
 void sparse_moe_small_t_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoeSmallTPlan& plan,
-                               const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream) {
+                               const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream,
+                               const SparseMoeShareArgs& share) {
     dispatch_tokens(plan.tokens, [&]<int Tokens>() {
         launch_s1<Tokens>(static_cast<const __nv_bfloat16*>(x.data),
                           static_cast<const __nv_bfloat16*>(weights.router_shared_gate.qdata),
@@ -320,8 +335,8 @@ void sparse_moe_small_t_launch(const Tensor& x, const SparseMoeWeights& weights,
               static_cast<int*>(workspace.token_ids.data),
               static_cast<float*>(workspace.token_alpha.data),
               static_cast<float*>(workspace.shared_scale.data), plan.tokens, stream);
-    launch_s3_tiled(x, weights, plan, workspace, stream);
-    launch_s4_tiled(weights, destination, plan, workspace, stream);
+    launch_s3_tiled(x, weights, plan, workspace, stream, share);
+    launch_s4_tiled(weights, destination, plan, workspace, stream, share);
 }
 
 } // namespace ninfer::ops::detail

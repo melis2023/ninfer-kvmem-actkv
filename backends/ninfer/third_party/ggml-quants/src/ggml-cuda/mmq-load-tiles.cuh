@@ -184,6 +184,101 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// NInfer: PTQ1_0 (ggml-org/llama.cpp#29676). Eight lanes take a block: lanes 0-3 a word of qs[0..15]
+// (elements 16 t + 4 g ..), lanes 4-5 a word of qs[16..23] (elements 80 + 8 t + 4 g ..), lane 6 the
+// qh bytes (elements 120..127); each walks its word's five base-3 digits in 16-bit lanes, so a
+// multiply by three cannot carry between bytes, and writes the signed bytes in value order.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_ptq1_0(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+
+#if defined(TURING_MMA_AVAILABLE)
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_Q8_0, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(TURING_MMA_AVAILABLE)
+
+    constexpr int blocks_per_iter   = MMQ_ITER_K / QK_PTQ1_0;
+    constexpr int threads_per_block = 8;
+    constexpr int threads_per_row   = blocks_per_iter * threads_per_block;
+    constexpr int nrows             = warp_size / threads_per_row;
+
+    const int txi  = threadIdx.x % threads_per_row;
+    const int kbx  = txi / threads_per_block;
+    const int lane = txi % threads_per_block;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_ptq1_0 * bxi = (const block_ptq1_0 *) x + kbx0 + i*stride + kbx;
+#if defined(TURING_MMA_AVAILABLE)
+        int * row = x_qs + i*sram_stride + kbx*(QK_PTQ1_0/4);
+#else
+        int * row = x_qs + i*(2*MMQ_TILE_NE_K + 1) + kbx*(QK_PTQ1_0/4);
+#endif // defined(TURING_MMA_AVAILABLE)
+
+        // Every lane runs the same five-digit walk on its own word; only the stores differ.
+        const uint32_t packed    = get_int_b4(bxi->qs, lane < 7 ? lane : 6);
+        uint32_t       v_lo      = __byte_perm(packed, 0, 0x4140); // bytes 0, 1 in 16-bit lanes
+        uint32_t       v_hi      = __byte_perm(packed, 0, 0x4342); // bytes 2, 3
+        const bool     full_lane = lane < 6;
+        v_hi = full_lane ? v_hi : v_lo;                             // lane 6 walks qh0, qh1 twice
+        const int dst_base   = lane < 4 ? lane : 16 + lane;         // lanes 4, 5 -> words 20, 21
+        const int dst_stride = lane < 4 ? 4 : 2;
+        int q[5];
+#pragma unroll
+        for (int t = 0; t < 5; ++t) {
+            const uint32_t w_lo = v_lo * 3;
+            const uint32_t w_hi = v_hi * 3;
+            v_lo = w_lo & 0x00FF00FF;
+            v_hi = w_hi & 0x00FF00FF;
+            q[t] = ptq1_0_trits_to_signed(__byte_perm(w_lo, w_hi, 0x7531));
+            if (full_lane) {
+                row[dst_base + t*dst_stride] = q[t];
+            }
+        }
+        if (lane == 6) {
+            // q[t] = {qh0 digit t, qh1 digit t, the same again}; elements 120 + 2 t + h.
+            row[30] = __byte_perm(q[0], q[1], 0x5410);
+            row[31] = __byte_perm(q[2], q[3], 0x5410);
+        }
+    }
+
+    constexpr int scale_entries_per_block = QK_PTQ1_0 / QK8_1;
+    constexpr int scale_entries_per_row   = blocks_per_iter * scale_entries_per_block;
+    constexpr int rows_per_warp           = warp_size / scale_entries_per_row;
+    const int     ksx                     = threadIdx.x % scale_entries_per_row;
+    const int     scale_block             = ksx / scale_entries_per_block;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps*rows_per_warp) {
+        int i = i0 + threadIdx.y*rows_per_warp + threadIdx.x/scale_entries_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_ptq1_0 * bxi = (const block_ptq1_0 *) x + kbx0 + i*stride + scale_block;
+
+#if defined(TURING_MMA_AVAILABLE)
+        x_df[i*sram_stride                           + ksx] = bxi->d;
+#else
+        x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + ksx] = bxi->d;
+#endif // defined(TURING_MMA_AVAILABLE)
+    }
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q4_0(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
@@ -1091,6 +1186,79 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         x_ds[i*sram_stride             + kqsx] = make_half2(d1q, d1q*delta);
 #else
         x_ds[i*(MMQ_TILE_NE_K/4) + i/4 + kqsx] = make_half2(d1q, d1q*delta);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+}
+
+// NInfer: IQ1_M, which llama.cpp multiplies on MMVQ only, tiled as IQ2_S. A 32-value sub-block's
+// four grid rows of eight values g in {-1, 0, 1} shifted by -/+1/8 (bit 3 of the row's qh nibble)
+// are stored as the int8 values 8g -/+ 1, and each 16 values' scale as d (2s + 1) / 8: the integers
+// and scales of NInfer's vector kernel (Decoder<GGML_TYPE_IQ1_M>, ggml_bridge_vec.cuh). The two
+// routes differ in the activation's scale per 32 values (binary16 there, FP32 in this D4 layout)
+// and in the order of their FP32 sums.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq1_m(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_IQ1_M, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    constexpr int threads_per_row = MMQ_ITER_K / 32; // one 32-value sub-block each
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_iq1_m * bxi = (const block_iq1_m *) x + kbx0 + i*stride;
+
+        const int       qs_packed = get_int_b2(bxi->qs, kqsx); // 56-byte blocks: 2-byte aligned
+        const uint8_t * qs        = (const uint8_t *) &qs_packed;
+        const int       qh        = bxi->qh[2*kqsx] | (bxi->qh[2*kqsx + 1] << 8);
+
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const int qhl    = qh >> (4*l);
+            const int grid   = iq1s_grid_gpu[qs[l] | ((qhl & 0x07) << 8)];
+            const int offset = (qhl & 0x08) ? 0x09090909 : 0x07070707;
+            const int v0     = __vsub4((grid & 0x0F0F0F0F) << 3, offset);
+            const int v1     = __vsub4(((grid >> 4) & 0x0F0F0F0F) << 3, offset);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 0)] = v0;
+            x_qs[i*sram_stride + 8*kqsx + (2*l + 1)] = v1;
+#else
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 0)] = v0;
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + (2*l + 1)] = v1;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        }
+
+        const uint16_t * sc = (const uint16_t *) bxi->scales;
+        iq1m_scale_t scale;
+        scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        const float d   = __half2float(scale.f16);
+        const int   tmp = sc[kqsx/2] >> (6*(kqsx%2));
+        const float d0  = d * float(2*(tmp & 7) + 1) * 0.125f;
+        const float d1  = d * float(2*((tmp >> 3) & 7) + 1) * 0.125f;
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_df[i*sram_stride                             + 2*kqsx+0] = d0;
+        x_df[i*sram_stride                             + 2*kqsx+1] = d1;
+#else
+        x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + 2*kqsx+0] = d0;
+        x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + 2*kqsx+1] = d1;
 #endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     }
 }

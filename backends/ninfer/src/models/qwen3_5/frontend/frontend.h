@@ -13,12 +13,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace ninfer::models::qwen3_5 {
+
+struct Steering;
 
 [[nodiscard]] ModelSamplingDefaults default_sampling(Architecture architecture);
 
@@ -55,6 +58,12 @@ struct FrontendOptions {
     std::uint32_t progress_anchor_tokens = 0;
     // Hidden prompt prefixes a request may select through PromptOptions::graft.
     std::vector<PromptGraft> grafts;
+    // The loaded LoRA adapters and control vectors; null without either. A request's
+    // PromptOptions::lora scales the adapters.
+    std::shared_ptr<const Steering> steering;
+    // The model's loop adapter contrasts its last pass (LoopCD-Hidden): a chat prompt with
+    // thinking off runs without it (PreparedPromptData::loop_cd_off).
+    bool loop_cd = false;
 };
 
 struct FrontendResources;
@@ -120,10 +129,19 @@ public:
                                          const PreparationControl& control = {}) const;
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input,
                                              const PreparationControl& control = {}) const;
-    [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
-                                                bool allow_prefix_identity = true,
-                                                bool anchor_prompt_end     = false,
-                                                bool speculative_drafting  = true) const;
+    [[nodiscard]] PreparedPrompt
+    prepare_tokens(std::vector<TokenId> token_ids, bool allow_prefix_identity = true,
+                   bool anchor_prompt_end = false, bool speculative_drafting = true,
+                   const std::optional<std::vector<LoraScale>>& lora = std::nullopt) const;
+    [[nodiscard]] PreparedPrompt append_read_tokens(PreparedPrompt prompt,
+                                                    std::span<const TokenId> tokens) const;
+    // A copy of `prompt` followed by `generated`, the tokens a request generated after it, for the
+    // request to run again from there (a banned-word rewind). It keeps the prompt's media, cache
+    // hints and drafting sources, takes the n-gram archive view of `archive` (the request's
+    // binding, or null), and adds a resume point at its own end.
+    [[nodiscard]] PreparedPrompt continue_prompt(const PreparedPrompt& prompt,
+                                                 std::span<const TokenId> generated,
+                                                 const NgramArchive::Request* archive) const;
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text,
                                                      bool parse_special = true) const;
     [[nodiscard]] std::string token_bytes(TokenId token) const;
@@ -136,7 +154,7 @@ public:
                         const OutputOptions& output               = {},
                         const ThinkingControlOptions& thinking    = {},
                         const StructuredOutputOptions& structured = {},
-                        const ToolChoice& tool_choice = {}) const;
+                        std::span<const std::string> bad_words    = {}) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
     // Publishes the resolved long-anchor count. Startup builds the frontend before the sequence

@@ -10,6 +10,7 @@
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/linear/gguf/q8_1_value.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -140,12 +141,15 @@ hadamard_quarter_low_bits(float (&v)[8], const __nv_bfloat16* __restrict__ signs
 
 // The forward transform of one block held by four warps (v = the warp's 256 BF16-rounded inputs,
 // block_signs/out_block at the block's start), `barrier` synchronising the four warps: the signs,
-// the ten butterfly stages, the normalisation and the store.
-template <class Barrier>
+// the ten butterfly stages, the normalisation and the store. Quantize also writes the stored block
+// into q8 as values first.. of column `column`: each warp stores 32 consecutive pairs of every
+// 256-value quarter, so each half of it holds one 32-value block (gguf::quantize_q8_1_pair).
+template <bool Quantize, class Barrier>
 __device__ __forceinline__ void
 hadamard_quarter_forward_store(float (&v)[8], const __nv_bfloat16* __restrict__ block_signs,
                                __nv_bfloat16* __restrict__ out_block, HadamardQuarterShared& shared,
-                               int warp, int lane, Barrier barrier) {
+                               int warp, int lane, Barrier barrier, const gguf::Q8Sink& q8,
+                               int column, int first) {
     hadamard_quarter_low_bits(v, block_signs + warp * kWarpSize * 8, lane);
     *reinterpret_cast<float4*>(&shared.v[warp][lane * 8])     = make_float4(v[0], v[1], v[2], v[3]);
     *reinterpret_cast<float4*>(&shared.v[warp][lane * 8 + 4]) = make_float4(v[4], v[5], v[6], v[7]);
@@ -174,13 +178,20 @@ hadamard_quarter_forward_store(float (&v)[8], const __nv_bfloat16* __restrict__ 
             }
         }
     }
+    float2 stored[kHadamardQuarterWarps];
+    int at[kHadamardQuarterWarps];
+    int columns[kHadamardQuarterWarps];
 #pragma unroll
     for (int r = 0; r < kHadamardQuarterWarps; ++r) {
         const __nv_bfloat162 packed =
             __floats2bfloat162_rn(__fmul_rn(t[r][0], kHadamardTransformNormalizer),
                                   __fmul_rn(t[r][1], kHadamardTransformNormalizer));
         *reinterpret_cast<__nv_bfloat162*>(out_block + r * kWarpSize * 8 + e) = packed;
+        stored[r]  = __bfloat1622float2(packed);
+        at[r]      = first + r * kWarpSize * 8 + e;
+        columns[r] = column;
     }
+    if constexpr (Quantize) { q8.pairs(stored, at, columns); }
 }
 
 template <bool SignsAfter, int WarpsPerCta>

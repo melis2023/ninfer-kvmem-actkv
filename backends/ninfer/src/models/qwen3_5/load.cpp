@@ -1,26 +1,26 @@
 #include "models/qwen3_5/load.h"
 
+#include "artifact/materializer.h"
 #include "artifact/reader.h"
 #include "core/dtype.h"
 #include "core/evictable_weight_pool.h"
-#include "core/paged_kv_cache.h"
+#include "core/host_memory.h"
+#include "core/mapped_host_copy.h"
+#include "core/paged_kv_view.h"
 #include "core/paged_kv_storage.h"
 #include "core/stage_plan.h"
-#include "models/dspine/config.h"
-#include "models/dspine/model.h"
-#include "models/draft_reader.h"
+#include "core/tensor_split.h"
 #include "models/qwen3_5/load/bindings.h"
-#include "models/qwen3_5/load/vision_cpu_cache.h"
-#include "ninfer/ops/gated_delta_net.h"
+#include "models/qwen3_5/load/vision_cpu.h"
 
 #include <algorithm>
-#include <array>
-#include <cstdlib>
-#include <memory>
-#include <optional>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
-#include <string_view>
+#include <string>
 #include <utility>
+#include <vector>
 
 namespace ninfer::models::qwen3_5 {
 
@@ -31,15 +31,9 @@ struct LoadPlan::Impl {
     ModelWeights weights;
     std::vector<loading::PendingWeight> pending;
     artifact::MaterializationPlan materialization;
-    // --draft-model on DFlash: the drafter's own artifact, its parameters and its plan. The drafter
-    // materializes as a second backing beside the target's; a DSpine drafter keeps its own Model
-    // instead (models/dspine), since it runs its own pipeline.
-    std::shared_ptr<artifact::Reader> draft_reader;
-    std::vector<loading::PendingWeight> draft_pending;
-    artifact::MaterializationPlan draft_materialization;
     FrontendResources resources;
     InstanceInfo info;
-    std::shared_ptr<CpuVisionCache> cpu_vision;
+    std::shared_ptr<const CpuVisionWeights> cpu_vision;
 };
 
 LoadPlan::LoadPlan(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -66,6 +60,25 @@ std::span<const WeightUse> LoadPlan::uses(WeightId id) const {
     return impl_->pending.at(id.index).uses;
 }
 
+namespace {
+
+// Every pass of a looping core runs on one device: a pipeline stage may begin at the core's first
+// layer or after its last, never inside it.
+void check_loop_stages(const LoopConfig& loop, const StagePlan& stages) {
+    for (std::size_t stage = 1; stage < stages.stages(); ++stage) {
+        const std::uint32_t begin = stages.stage_begin(stage);
+        if (loop.splits_core(begin)) {
+            throw std::invalid_argument(
+                "--stage-layers: stage " + std::to_string(stage) + " begins at layer " +
+                std::to_string(begin) + ", inside the loop core (layers " +
+                std::to_string(loop.core_begin) + "-" + std::to_string(loop.core_end - 1) +
+                "), whose passes run on one device");
+        }
+    }
+}
+
+} // namespace
+
 std::vector<ops::DeviceTier> rank_tiers(const DeviceContext& device) {
     std::vector<ops::DeviceTier> tiers;
     tiers.reserve(device.size());
@@ -80,23 +93,6 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->artifact_path = std::move(artifact_path);
-    // The GDN value heads are stored either interleaved (older packs: h / group) or in HF's
-    // repeat order (h % H_qk). Coded NariQ artifacts carry the HF order; the historical ninfer-v3
-    // packs carry the interleaved one. An artifact may state the layout itself; an environment
-    // override exists for A/B runs.
-    {
-        const auto& metadata = reader.directory().metadata;
-        bool interleave      = !metadata.contains("trellis.version");
-        if (metadata.contains("gdn.head_layout")) {
-            interleave = metadata.at("gdn.head_layout").get<std::string>() == "repeat_interleave";
-        }
-        if (const char* forced = std::getenv("NINFER_GDN_HEAD_LAYOUT"); forced != nullptr) {
-            const std::string_view value(forced);
-            if (value == "repeat_interleave") { interleave = true; }
-            else if (value == "repeat") { interleave = false; }
-        }
-        ops::set_gdn_head_interleave(interleave);
-    }
     out->config  = parse_config(reader.directory(), options);
     artifact::Binder binder(reader);
     out->resources = loading::bind_resources(binder, out->config);
@@ -109,6 +105,11 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         !std::holds_alternative<MoeConfig>(text.ffn)) {
         throw std::invalid_argument("--expert-residency host/disk requires a MoE model");
     }
+    if (options.tensor_parallel && text.loop &&
+        options.tensor_attention == TensorAttention::Positions) {
+        throw std::invalid_argument(
+            "a loop adapter divides attention by KV heads: --tensor-attention heads");
+    }
     if (options.ranks > 1 && options.overlay_vision()) {
         // Overlay borrows weight memory from the primary device's evictable tail; a later stage
         // holds whole layers and nothing a Vision window could take. The two residency schemes are
@@ -117,9 +118,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         throw std::invalid_argument(
             "--vision-residency overlay and a multi-device --devices split cannot be combined");
     }
-    out->weights.text =
-        loading::bind_text(bindings, text, options,
-                           loading::plan_stage_plan(text.num_hidden_layers, options));
+    StagePlan stages = loading::plan_stage_plan(text.stored_layers(), options);
+    if (text.loop) { check_loop_stages(*text.loop, stages); }
+    out->weights.text = loading::bind_text(bindings, text, options, std::move(stages));
     if (options.overlay_vision() && !out->config.vision) {
         throw std::invalid_argument("--vision-residency overlay requires a Vision artifact");
     }
@@ -127,20 +128,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         throw std::invalid_argument("--vision-residency cpu requires a Vision artifact");
     }
     if (options.cpu_vision()) {
-        if (out->artifact_path.empty()) {
-            throw std::invalid_argument("CPU Vision lazy loading requires the artifact entry path");
-        }
-        loading::validate_cpu_vision(binder, *out->config.vision, text);
-        out->cpu_vision = std::make_shared<CpuVisionCache>(
-            [path = std::filesystem::absolute(out->artifact_path), id = reader.artifact_id(),
-             vision = *out->config.vision, target = text] {
-                artifact::Reader source(path);
-                if (source.artifact_id() != id) {
-                    throw artifact::ArtifactError("CPU Vision artifact changed since model loading");
-                }
-                artifact::Binder source_bindings(source);
-                return loading::load_cpu_vision(source_bindings, vision, target);
-            }, std::chrono::seconds(options.cpu_vision_idle_seconds));
+        out->cpu_vision = loading::load_cpu_vision(
+            binder, *out->config.vision, static_cast<std::int32_t>(text.hidden_size));
     } else if (out->config.vision) {
         out->weights.vision = loading::bind_vision(
             bindings, *out->config.vision, text.hidden_size,
@@ -154,10 +143,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     }
     std::pair<std::size_t, std::size_t> draft_parameters{bindings.weights.size(),
                                                          bindings.weights.size()};
-    // A DSpine drafter is its own artifact, which materialize_model loads beside this one, and a
-    // DFlash drafter given as --draft-model binds further down, once every target-side pass has
-    // run: none of them may read a handle numbered by another artifact.
-    if (out->config.draft && !out->config.draft->dspine && options.draft_model.empty()) {
+    // A DSpine drafter is its own artifact, which materialize_model loads beside this one.
+    if (out->config.draft && !out->config.draft->dspine) {
         out->weights.draft =
             loading::bind_draft(bindings, *out->config.draft, text, out->weights.text,
                                 std::string(options.speculative_component()));
@@ -190,54 +177,28 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
                                                 draft_parameters);
     }
     out->weights.text.output_head_use =
-        out->weights.text.output_head_bands.empty()
-            ? bindings.use(out->weights.text.output_head, "text/final_hidden")
-            : WeightUseId{};
+        bindings.use(out->weights.text.output_head, "text/final_hidden");
+    auto& head_shares = out->weights.text.output_head_shares;
+    for (const WeightId share : head_shares.shares) {
+        head_shares.uses.push_back(bindings.use(share, "text/final_hidden"));
+    }
     if (out->weights.mtp) {
-        // A banded coded target has no single output head; the MTP block shares the target's
-        // banded head, so its own handle stays empty.
         out->weights.mtp->output_head_use =
-            out->weights.mtp->output_head == WeightId{}
-                ? WeightUseId{}
-                : bindings.use(out->weights.mtp->output_head, "mtp/final_hidden");
+            bindings.use(out->weights.mtp->output_head, "mtp/final_hidden");
+        // Drafts without a proposal head project the output head's shares through MTP's input.
+        if (!out->weights.proposal && !head_shares.shares.empty()) {
+            auto& drafts = out->weights.mtp->output_head_shares;
+            drafts.shares = head_shares.shares;
+            drafts.rows   = head_shares.rows;
+            for (const WeightId share : drafts.shares) {
+                drafts.uses.push_back(bindings.use(share, "mtp/final_hidden"));
+            }
+        }
     }
     if (out->weights.draft) {
         out->weights.draft->output_head_use =
             bindings.use(out->weights.draft->output_head,
                          std::string(options.speculative_component()) + "/final_hidden");
-    }
-    // --draft-model on DFlash: the drafter's weights come from its own artifact, so they bind
-    // through a second binder and materialize as a second backing. Its embedding and head are the
-    // target's, which is why bind_draft takes the text weights either way.
-    if (out->config.draft && !out->config.draft->dspine && !options.draft_model.empty()) {
-        const std::string component(options.speculative_component());
-        out->draft_reader = open_drafter(options.draft_model);
-        artifact::Binder draft_binder(*out->draft_reader);
-        loading::Bindings draft_bindings(draft_binder, options);
-        out->weights.draft = loading::bind_draft(draft_bindings, *out->config.draft, text,
-                                                 out->weights.text, component);
-        // The drafter sits on rank 0, the head's device, where the round runs it.
-        if (rank_tiers.empty()) {
-            rank_tiers.assign(options.ranks, ops::current_device_tier());
-        }
-        const std::array tiers{rank_tiers.front()};
-        loading::apply_rank_policies(draft_bindings, tiers);
-        if (out->weights.proposal) { out->weights.draft->output_head = out->weights.proposal->head; }
-        // A target that never carried a drafter declares no use for the drafter's hidden state, so
-        // the head reads it through the text's own use instead.
-        const std::string head_input = component + "/final_hidden";
-        // A banded head has no single `text/output_head` parameter and no Use of its own: the
-        // banded Op gathers the rows itself. Leave the handle empty instead of asking the binder
-        // for parameter SIZE_MAX.
-        out->weights.draft->output_head_use =
-            out->weights.draft->output_head == WeightId{}
-                ? WeightUseId{}
-                : bindings.use(out->weights.draft->output_head,
-                               bindings.has_use(out->weights.draft->output_head, head_input)
-                                   ? head_input
-                                   : std::string("text/final_hidden"));
-        out->draft_pending         = std::move(draft_bindings.weights);
-        out->draft_materialization = std::move(draft_binder).finish();
     }
     out->pending         = std::move(bindings.weights);
     out->materialization = std::move(binder).finish(
@@ -259,81 +220,101 @@ constexpr std::uint64_t kStageFixedBytes = 1536ULL << 20;
 // What rank 0 needs on top: the round buffers, logits and sampling state that stay with the head.
 constexpr std::uint64_t kHeadStageFixedBytes = 1024ULL << 20;
 
+// A parameter's share of its stored objects: a part that is a range of a grouped parent (the [gate;
+// up] rows of an MLP, a GDN block's projections) counts only its elements' share of the parent.
 std::uint64_t parameter_bytes(const artifact::Reader& reader, const loading::Bindings& bindings,
                               WeightId id) {
     if (bindings.at(id).reference.residency != artifact::Residency::Device) { return 0; }
     std::uint64_t total = 0;
     for (const auto& part : bindings.at(id).reference.binding.parts) {
-        total += reader.geometry(part.object).bytes;
+        const auto& geometry = reader.geometry(part.object);
+        total += geometry.elements == 0 || part.end <= part.begin
+                     ? geometry.bytes
+                     : static_cast<std::uint64_t>(static_cast<long double>(geometry.bytes) *
+                                                  (part.end - part.begin) / geometry.elements);
     }
     return total;
 }
 
-// An external drafter's attributes number their weights from zero, inside its own artifact; in the
-// model's table they follow the target's, so each moves by one offset. Its token embedding and
-// output head are the target's and stay put, as does the head's Use. An unset handle keeps its
-// sentinel instead of wrapping.
-void shift_draft_ids(DraftWeights& draft, std::size_t offset) {
-    const auto move = [offset](WeightId& id) {
-        if (id.index != WeightId{}.index) { id.index += offset; }
+// The device bytes of what the head stage (rank 0 under tensor parallelism) holds beside its layers
+// or its share: the embedding, the head and the final norm, and as selected a resident Vision
+// tower, MTP's layer, a DFlash drafter's own weights and the proposal head the drafts project onto.
+// Binds them into `bindings` only to size them. `mtp_ffn` and `mtp_attention` take the parts of
+// MTP's layer that are a dense FFN and the attention's query, gate and output projections, which
+// tensor parallelism divides; it divides the K and V rows too, which rank 0 keeps whole besides.
+std::uint64_t head_stage_bytes(const artifact::Reader& reader, loading::Bindings& bindings,
+                               const Config& config, const TextWeights& weights,
+                               const LoadOptions& options, std::uint64_t* proposal_head = nullptr,
+                               std::uint64_t* mtp_ffn = nullptr,
+                               std::uint64_t* mtp_attention = nullptr) {
+    const auto& text       = config.text;
+    std::uint64_t out      = parameter_bytes(reader, bindings, weights.token_embedding) +
+                             parameter_bytes(reader, bindings, weights.output_head) +
+                             parameter_bytes(reader, bindings, weights.final_norm);
+    const auto bound_since = [&](std::size_t first) {
+        std::uint64_t bytes = 0;
+        for (std::size_t index = first; index < bindings.weights.size(); ++index) {
+            bytes += parameter_bytes(reader, bindings, WeightId{index});
+        }
+        return bytes;
     };
-    move(draft.feature_projection);
-    move(draft.context_norm);
-    move(draft.final_norm);
-    for (auto& layer : draft.layers) {
-        move(layer.input_norm);
-        move(layer.post_attention_norm);
-        move(layer.attention.query);
-        move(layer.attention.key);
-        move(layer.attention.value);
-        move(layer.attention.context_key);
-        move(layer.attention.context_value);
-        move(layer.attention.query_norm);
-        move(layer.attention.key_norm);
-        move(layer.attention.output);
-        move(layer.mlp.gate);
-        move(layer.mlp.up);
-        move(layer.mlp.down);
-        if (layer.attention_conv) {
-            move(layer.attention_conv->base_kernel);
-            move(layer.attention_conv->kernel_projection);
+    if (config.vision && options.vision && !options.host_staged_vision()) {
+        // A resident Vision tower runs where the embedding is.
+        const std::size_t first = bindings.weights.size();
+        (void)loading::bind_vision(bindings, *config.vision, text.hidden_size,
+                                   artifact::Residency::Device);
+        out += bound_since(first);
+    }
+    if (config.mtp) {
+        // MTP's own parameters; it shares the target's embedding and head.
+        const std::size_t first = bindings.weights.size();
+        const MtpWeights mtp    = loading::bind_mtp(bindings, text, weights);
+        out += bound_since(first);
+        if (const auto* dense = std::get_if<DenseWeights>(&mtp.layer.ffn); dense && mtp_ffn) {
+            *mtp_ffn = parameter_bytes(reader, bindings, dense->gate) +
+                       parameter_bytes(reader, bindings, dense->up) +
+                       parameter_bytes(reader, bindings, dense->down);
         }
-        if (layer.mlp_conv) {
-            move(layer.mlp_conv->base_kernel);
-            move(layer.mlp_conv->kernel_projection);
+        if (mtp_attention != nullptr) {
+            const auto& attention = std::get<AttentionWeights>(mtp.layer.mixer);
+            *mtp_attention = 0;
+            for (const WeightId id : {attention.query, attention.gate, attention.output}) {
+                *mtp_attention += parameter_bytes(reader, bindings, id);
+            }
         }
     }
-    if (draft.selector) {
-        move(draft.selector->hidden_projection);
-        move(draft.selector->predecessor_codebook);
-        move(draft.selector->successor_codebook);
+    if (config.draft && config.draft->dspine) {
+        // A DSpine drafter's own artifact and the table it derives from the head.
+        out += dspine::weight_bytes(options.draft_model) +
+               dspine::head_write_bytes(*config.draft->dspine);
+    } else if (config.draft && options.masked_draft()) {
+        // The drafter shares the target's embedding and head, so only what it binds anew counts.
+        const std::size_t first = bindings.weights.size();
+        (void)loading::bind_draft(bindings, *config.draft, text, weights,
+                                  std::string(options.speculative_component()));
+        out += bound_since(first);
     }
-    if (draft.dspine_bridge) {
-        auto& bridge = *draft.dspine_bridge;
-        move(bridge.codebook);
-        move(bridge.early_read_weights);
-        move(bridge.feature_write_weights);
-        move(bridge.gate_weight);
-        move(bridge.gate_bias);
-        move(bridge.out_weight);
-        move(bridge.prev_weight);
-        move(bridge.predecessor_gate_weight);
-        move(bridge.read_weight);
+    const auto& proposal = reader.directory().component("text").proposal;
+    if (options.proposal_enabled() && proposal) {
+        // Sized only: plan_load checks the head's rows against the tokenizer's public tokens.
+        const std::size_t first = bindings.weights.size();
+        const ProposalWeights bound = loading::bind_proposal(
+            bindings, *proposal, text, options, std::numeric_limits<std::uint32_t>::max());
+        if (proposal_head != nullptr) {
+            *proposal_head = parameter_bytes(reader, bindings, bound.head);
+        }
+        out += bound_since(first);
     }
+    return out;
 }
 
-// The Uses an external drafter's parameters carry may name auxiliary weights of its own artifact
-// (a Hadamard sign vector, an input gather), and those handles move by the same offset.
-void shift_draft_uses(std::vector<BoundWeight>& draft, std::size_t offset) {
-    const auto move = [offset](std::optional<WeightId>& id) {
-        if (id && id->index != WeightId{}.index) { id->index += offset; }
-    };
-    for (auto& weight : draft) {
-        for (auto& use : weight.uses) {
-            move(use.hadamard_signs);
-            move(use.input_columns);
-        }
-    }
+// KV bytes per token of MTP's layer, which keeps every KV head on the head stage; 0 without MTP.
+std::uint64_t mtp_kv_bytes_per_token(const Config& config, KvCacheStorage kv_storage) {
+    if (!config.mtp || !config.text.attention) { return 0; }
+    const auto& attention = *config.text.attention;
+    const PagedKVStorageLayout storage =
+        paged_kv_storage_layout(kv_storage, static_cast<std::int32_t>(attention.head_dim));
+    return std::uint64_t(attention.num_key_value_heads) * storage.physical_bytes_per_token_head();
 }
 
 } // namespace
@@ -352,17 +333,26 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
     artifact::Binder binder(reader);
     loading::Bindings bindings(binder, options);
     const TextWeights weights =
-        loading::bind_text(bindings, text, options, StagePlan(text.num_hidden_layers));
+        loading::bind_text(bindings, text, options, StagePlan(text.stored_layers()));
 
+    // A looping core is one unit of the split: its layers' visits each hold KV or state, and
+    // every pass runs on the stage that holds it (check_loop_stages).
+    const LoopConfig* const loop = text.loop && text.loop->looping() ? &*text.loop : nullptr;
     std::vector<LayerCost> layers;
     layers.reserve(weights.layers.size());
-    std::uint64_t layer_bytes_total = 0;
     for (std::size_t layer = 0; layer < weights.layers.size(); ++layer) {
         LayerCost cost;
         for (const WeightId id : loading::layer_weights(weights.layers[layer])) {
             cost.weight_bytes += parameter_bytes(reader, bindings, id);
         }
-        if (text.layer_types[layer] == MixerKind::FullAttention && text.attention) {
+        if (weights.loop) {
+            for (const WeightId id : loading::loop_layer_weights(
+                     *weights.loop, *text.loop, static_cast<std::uint32_t>(layer))) {
+                cost.weight_bytes += parameter_bytes(reader, bindings, id);
+            }
+        }
+        if (text.stored_layer_type(static_cast<std::uint32_t>(layer)) == MixerKind::FullAttention &&
+            text.attention) {
             // One page group of this layer: every plane of a page, for every KV head, as stored.
             const PagedKVStorageLayout storage = paged_kv_storage_layout(
                 sizing.kv_storage, static_cast<std::int32_t>(text.attention->head_dim));
@@ -380,68 +370,38 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
                 dtype_size(options.gdn_state_fp16 ? DType::FP16 : DType::FP32);
             cost.state_bytes = sizing.state_slots * (conv_bytes + recurrent_bytes);
         }
-        layer_bytes_total += cost.weight_bytes;
+        if (loop != nullptr && layer >= loop->core_begin && layer < loop->core_end) {
+            cost.kv_bytes_per_page_group *= loop->passes;
+            cost.state_bytes *= loop->passes;
+        }
         layers.push_back(cost);
     }
+    // The solver's units: the core's layers merged into one.
+    const std::uint32_t merged = loop != nullptr ? loop->core_layers() - 1 : 0;
+    if (loop != nullptr) {
+        LayerCost& core = layers[loop->core_begin];
+        for (std::uint32_t layer = loop->core_begin + 1; layer < loop->core_end; ++layer) {
+            core.weight_bytes += layers[layer].weight_bytes;
+            core.kv_bytes_per_page_group += layers[layer].kv_bytes_per_page_group;
+            core.state_bytes += layers[layer].state_bytes;
+        }
+        layers.erase(layers.begin() + loop->core_begin + 1, layers.begin() + loop->core_end);
+    }
 
-    // The head stage keeps the embedding, the head and the final norm; a resident Vision tower, MTP's
-    // layer, or a DFlash drafter's layers and feature projection, sit with them.
-    std::uint64_t head_bytes = parameter_bytes(reader, bindings, weights.token_embedding) +
-                               parameter_bytes(reader, bindings, weights.output_head) +
-                               parameter_bytes(reader, bindings, weights.final_norm);
-    if (config.mtp && options.speculative == SpeculativeBackend::Mtp) {
-        head_bytes += layer_bytes_total / std::max<std::size_t>(layers.size(), 1);
-    }
-    if (config.vision && options.vision && !options.host_staged_vision()) {
-        // A resident Vision tower runs where the embedding is.
-        const std::size_t first = bindings.weights.size();
-        (void)loading::bind_vision(bindings, *config.vision, text.hidden_size,
-                                   artifact::Residency::Device);
-        for (std::size_t index = first; index < bindings.weights.size(); ++index) {
-            head_bytes += parameter_bytes(reader, bindings, WeightId{index});
-        }
-    }
-    if (config.draft && config.draft->dspine) {
-        // A DSpine drafter's own artifact and the table it derives from the head.
-        head_bytes += dspine::weight_bytes(options.draft_model) +
-                      dspine::head_write_bytes(*config.draft->dspine);
-    } else if (config.draft && options.masked_draft()) {
-        // The drafter shares the target's embedding and head, so only what it binds anew counts.
-        const std::string component(options.speculative_component());
-        if (options.draft_model.empty()) {
-            const std::size_t first = bindings.weights.size();
-            (void)loading::bind_draft(bindings, *config.draft, text, weights, component);
-            for (std::size_t index = first; index < bindings.weights.size(); ++index) {
-                head_bytes += parameter_bytes(reader, bindings, WeightId{index});
-            }
-        } else {
-            // An external drafter's own objects, sized against the container that stores them.
-            const auto drafter_reader = open_drafter(options.draft_model);
-            artifact::Binder drafter_binder(*drafter_reader);
-            loading::Bindings drafter_bindings(drafter_binder, options);
-            const std::size_t first = drafter_bindings.weights.size();
-            (void)loading::bind_draft(drafter_bindings, *config.draft, text, weights, component);
-            for (std::size_t index = first; index < drafter_bindings.weights.size(); ++index) {
-                head_bytes += parameter_bytes(*drafter_reader, drafter_bindings, WeightId{index});
-            }
-        }
-    }
-    // A resident Vision tower sits on the primary device too. An overlay tower is pinned on the
-    // host and borrows the head's evictable tail, which `head_bytes` already counts.
-    if (config.vision && options.vision && !options.host_staged_vision()) {
-        const std::size_t first = bindings.weights.size();
-        (void)loading::bind_vision(bindings, *config.vision, text.hidden_size, artifact::Residency::Device);
-        for (std::size_t index = first; index < bindings.weights.size(); ++index) {
-            head_bytes += parameter_bytes(reader, bindings, WeightId{index});
-        }
-    }
+    // The head stage keeps the embedding, the head, the final norm and what drafts and Vision add,
+    // and MTP's KV for every page group. Automatic KV capacity keeps headroom free on every device.
+    const std::uint64_t head_bytes = head_stage_bytes(reader, bindings, config, weights, options);
+    const std::uint64_t mtp_kv     = static_cast<std::uint64_t>(kPagedKVPageSize) *
+                                     mtp_kv_bytes_per_token(config, sizing.kv_storage);
+    const std::uint64_t headroom   = sizing.automatic_kv ? sizing.kv_headroom_bytes : 0;
 
     std::vector<StageBudget> budgets;
     budgets.reserve(free_bytes.size());
     for (std::size_t stage = 0; stage < free_bytes.size(); ++stage) {
-        budgets.push_back({.available_bytes = free_bytes[stage],
-                           .fixed_bytes     = kStageFixedBytes +
-                                          (stage == 0 ? kHeadStageFixedBytes + head_bytes : 0)});
+        budgets.push_back(
+            {.available_bytes = free_bytes[stage] > headroom ? free_bytes[stage] - headroom : 0,
+             .fixed_bytes = kStageFixedBytes + (stage == 0 ? kHeadStageFixedBytes + head_bytes : 0),
+             .kv_bytes_per_page_group = stage == 0 ? mtp_kv : 0});
     }
     // The estimates above are rough. When they say nothing fits, deal the layers out evenly and let
     // the Program's exact planning accept the split or report which device runs out.
@@ -449,15 +409,405 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
         try {
             return solve_stage_plan(layers, budgets).plan;
         } catch (const std::runtime_error&) {
-            return StagePlan::even(text.num_hidden_layers, free_bytes.size());
+            return StagePlan::even(static_cast<std::uint32_t>(layers.size()), free_bytes.size());
         }
     }();
     std::vector<std::uint32_t> counts;
     counts.reserve(plan.stages());
     for (std::size_t stage = 0; stage < plan.stages(); ++stage) {
-        counts.push_back(plan.stage_layers(stage));
+        // The stage holding the merged core holds its every layer.
+        const bool core = loop != nullptr && plan.stage_begin(stage) <= loop->core_begin &&
+                          loop->core_begin < plan.stage_end(stage);
+        counts.push_back(plan.stage_layers(stage) + (core ? merged : 0));
     }
     return counts;
+}
+
+namespace {
+
+// What a tensor-parallel split divides and what it leaves whole, in device bytes.
+struct SplitSizes {
+    std::uint64_t divided = 0; // GDN and KV heads and FFN rows or experts, with their state and KV
+    std::uint64_t every   = 0; // what each rank holds whole: norms, GDN gating, the router
+    std::uint64_t first   = 0; // rank 0 alone: embedding, head, shared expert, MTP's KV
+};
+
+std::uint64_t gdn_state_bytes(const TextConfig& text, const LoadOptions& options,
+                              std::uint32_t state_slots) {
+    if (!text.gdn) { return 0; }
+    const auto& gdn = *text.gdn;
+    const std::uint64_t conv_bytes =
+        gdn.conv_channels() * (gdn.linear_conv_kernel_dim - 1) * dtype_size(DType::BF16);
+    const std::uint64_t recurrent_bytes =
+        static_cast<std::uint64_t>(gdn.linear_key_head_dim) * gdn.linear_value_head_dim *
+        gdn.linear_num_value_heads * dtype_size(options.gdn_state_fp16 ? DType::FP16 : DType::FP32);
+    return std::uint64_t(text.linear_attention_layers) * state_slots *
+           (conv_bytes + recurrent_bytes);
+}
+
+std::uint64_t attention_kv_bytes(const TextConfig& text, const StageSizing& sizing,
+                                 std::uint64_t kv_heads) {
+    if (!text.attention) { return 0; }
+    const PagedKVStorageLayout storage = paged_kv_storage_layout(
+        sizing.kv_storage, static_cast<std::int32_t>(text.attention->head_dim));
+    return sizing.kv_tokens * text.full_attention_layers * kv_heads *
+           storage.physical_bytes_per_token_head();
+}
+
+SplitSizes split_sizes(const artifact::Reader& reader, LoadOptions options,
+                       const StageSizing& sizing) {
+    // Bind the text model whole on one device purely to size its parts.
+    options.ranks = 1;
+    options.tensor_parallel = false;
+    options.tensor_split.clear();
+    options.stage_layers.clear();
+    const Config config = parse_config(reader.directory(), options);
+    const auto& text    = config.text;
+    artifact::Binder binder(reader);
+    loading::Bindings bindings(binder, options);
+    const TextWeights weights =
+        loading::bind_text(bindings, text, options, StagePlan(text.stored_layers()));
+    const auto bytes = [&](WeightId id) { return parameter_bytes(reader, bindings, id); };
+
+    SplitSizes out;
+    for (std::size_t layer = 0; layer < weights.layers.size(); ++layer) {
+        const BlockWeights& block = weights.layers[layer];
+        out.every += bytes(block.input_norm) + bytes(block.post_attention_norm);
+        if (const auto* gdn = std::get_if<GdnWeights>(&block.mixer)) {
+            out.divided += bytes(gdn->query) + bytes(gdn->key) + bytes(gdn->value) +
+                           bytes(gdn->z) + bytes(gdn->convolution) + bytes(gdn->output);
+            out.every += bytes(gdn->a_projection) + bytes(gdn->b_projection) +
+                         bytes(gdn->a_log) + bytes(gdn->dt_bias) + bytes(gdn->norm);
+        } else {
+            const auto& attention = std::get<AttentionWeights>(block.mixer);
+            out.divided += bytes(attention.query) + bytes(attention.key) +
+                           bytes(attention.gate) + bytes(attention.value) +
+                           bytes(attention.output);
+            out.every += bytes(attention.query_norm) + bytes(attention.key_norm);
+        }
+        if (const auto* dense = std::get_if<DenseWeights>(&block.ffn)) {
+            out.divided += bytes(dense->gate) + bytes(dense->up) + bytes(dense->down);
+            continue;
+        }
+        // Expert parallelism: every rank routes, rank 0 holds the shared expert.
+        const auto& moe   = std::get<MoeWeights>(block.ffn);
+        const auto expert = [&](const DenseWeights& e) {
+            return bytes(e.gate) + bytes(e.up) + bytes(e.down);
+        };
+        std::uint64_t experts = 0;
+        for (const DenseWeights& e : moe.experts) { experts += expert(e); }
+        out.every += bytes(moe.router) + bytes(moe.shared_score);
+        out.first += expert(moe.shared);
+        out.divided += experts;
+    }
+    out.divided += gdn_state_bytes(text, options, sizing.state_slots);
+    if (text.attention) {
+        out.divided += attention_kv_bytes(text, sizing, text.attention->num_key_value_heads);
+    }
+    // Rank 0 also holds the head stage's parts.
+    std::uint64_t proposal_head = 0;
+    std::uint64_t mtp_ffn       = 0;
+    std::uint64_t mtp_attention = 0;
+    out.first += head_stage_bytes(reader, bindings, config, weights, options, &proposal_head,
+                                  &mtp_ffn, &mtp_attention);
+    // Every rank holds its rows of the heads besides, which decode projects divided, and of MTP's
+    // dense FFN instead of rank 0 the whole. Its attention and KV divide as a text layer's do;
+    // position-split attention keeps them whole on rank 0. (The divided K and V rows rank 0 keeps
+    // whole besides are small and not counted.)
+    if (!options.lm_head_q4 && !options.lm_head_q6) { out.divided += bytes(weights.output_head); }
+    out.divided += proposal_head;
+    out.first -= mtp_ffn;
+    out.divided += mtp_ffn;
+    const std::uint64_t mtp_kv = sizing.kv_tokens * mtp_kv_bytes_per_token(config, sizing.kv_storage);
+    if (options.tensor_attention == TensorAttention::Positions) {
+        out.first += mtp_kv;
+    } else {
+        out.first -= mtp_attention;
+        out.divided += mtp_attention + mtp_kv;
+    }
+    return out;
+}
+
+// What `options.tensor_split` places on each rank of what the split divides: the device weights
+// plan_load gives the rank, and the KV cache and GDN state of its heads. Only differences between
+// two splits mean anything; what every rank or rank 0 holds whole is the same in both.
+struct RankBytes {
+    std::vector<std::uint64_t> bytes;
+    // The part of `bytes` that is the KV cache of the rank's attention heads.
+    std::vector<std::uint64_t> kv;
+    std::vector<TensorShare> shares;
+};
+
+RankBytes rank_bytes(const artifact::Reader& reader, const LoadOptions& options,
+                     const StageSizing& sizing, const std::filesystem::path& artifact_path,
+                     const std::vector<ops::DeviceTier>& rank_tiers) {
+    const LoadPlan plan = plan_load(reader, options, artifact_path, rank_tiers);
+    const auto& text    = plan.config().text;
+    RankBytes out;
+    out.shares = plan.weights().text.tensor_shares;
+    // MTP's KV divides with its attention, by the same heads.
+    const bool mtp_divided = plan.weights().mtp && !plan.weights().mtp->rank_attention.empty();
+    const std::uint64_t mtp_kv_head =
+        mtp_divided ? sizing.kv_tokens * mtp_kv_bytes_per_token(plan.config(), sizing.kv_storage) /
+                          text.attention->num_key_value_heads
+                    : 0;
+    for (std::size_t rank = 0; rank < out.shares.size(); ++rank) {
+        const TensorShare& share = out.shares[rank];
+        const TextConfig part    = tensor_parallel_share(text, share);
+        out.kv.push_back(attention_kv_bytes(text, sizing, share.kv_head_end - share.kv_head_begin) +
+                         mtp_kv_head * (share.kv_head_end - share.kv_head_begin));
+        out.bytes.push_back(plan.materialization().device_capacity(rank) +
+                            gdn_state_bytes(part, options, sizing.state_slots) + out.kv.back());
+    }
+    return out;
+}
+
+} // namespace
+
+bool host_embedding_suits(const artifact::Reader& reader, const LoadOptions& options) {
+    if (options.embedding_q4 || options.embedding_q6 || options.overlay_vision() ||
+        serialized_copy_queue()) {
+        return false;
+    }
+    const auto& bindings = reader.directory().bindings;
+    const auto embedding = bindings.find("text/token_embedding");
+    const auto head      = bindings.find("text/output_head");
+    if (embedding == bindings.end() || head == bindings.end()) { return false; }
+    std::uint64_t bytes = 0;
+    for (const auto& part : embedding->second.parts) {
+        for (const auto& other : head->second.parts) {
+            if (part.object.index == other.object.index) { return false; }
+        }
+        bytes += reader.geometry(part.object).bytes;
+    }
+    // Host experts pin their bytes and disk experts read them through the page cache: the table
+    // takes host memory only where every routed expert still fits beside it, so it pushes none of
+    // them out of the pinned block or the cache.
+    if (options.expert_residency != ExpertResidency::Device) {
+        std::vector<std::size_t> seen;
+        for (const auto& [name, binding] : bindings) {
+            if (!name.starts_with("text/layers/") || name.find("/moe/experts/") == std::string::npos) {
+                continue;
+            }
+            for (const auto& part : binding.parts) {
+                if (std::find(seen.begin(), seen.end(), part.object.index) != seen.end()) { continue; }
+                seen.push_back(part.object.index);
+                bytes += reader.geometry(part.object).bytes;
+            }
+        }
+    }
+    const std::optional<std::uint64_t> available = available_host_memory_bytes();
+    return available && *available >= bytes &&
+           *available - bytes >= artifact::kPinnedHeadroomBytes;
+}
+
+std::vector<double> default_tensor_split(const artifact::Reader& reader, LoadOptions options,
+                                         const StageSizing& sizing,
+                                         std::span<const std::uint64_t> free_bytes,
+                                         std::span<const double> speed) {
+    if (free_bytes.size() < 2 || speed.size() != free_bytes.size()) {
+        throw std::invalid_argument("a tensor split needs the free bytes and speed of each rank");
+    }
+    const SplitSizes sizes = split_sizes(reader, std::move(options), sizing);
+    if (sizes.divided == 0) { return std::vector<double>(speed.begin(), speed.end()); }
+
+    // Automatic KV capacity keeps headroom free on every device, and its KV shrinks to what fits.
+    const std::uint64_t headroom = sizing.automatic_kv ? sizing.kv_headroom_bytes : 0;
+    std::vector<double> capacity(free_bytes.size());
+    for (std::size_t rank = 0; rank < free_bytes.size(); ++rank) {
+        const std::uint64_t whole = headroom + sizes.every + (rank == 0 ? sizes.first : 0);
+        capacity[rank] = free_bytes[rank] > whole
+                             ? static_cast<double>(free_bytes[rank] - whole) /
+                                   static_cast<double>(sizes.divided)
+                             : 0.0;
+    }
+    return fill_shares(speed, capacity, sizing.automatic_kv);
+}
+
+std::optional<std::vector<double>>
+refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
+                   const StageSizing& sizing, std::span<const std::int64_t> spare,
+                   std::span<const double> speed, const std::filesystem::path& artifact_path,
+                   const std::vector<ops::DeviceTier>& rank_tiers) {
+    const std::size_t ranks = options.tensor_split.size();
+    if (ranks < 2 || spare.size() != ranks || speed.size() != ranks) {
+        throw std::invalid_argument(
+            "a tensor split refit needs the split, spare and speed of each rank");
+    }
+    const double divided = static_cast<double>(split_sizes(reader, options, sizing).divided);
+    if (divided == 0.0) { return std::nullopt; }
+    double total = 0.0;
+    for (const double weight : options.tensor_split) { total += weight; }
+    // The share each rank may take: its own and the spare it kept.
+    std::vector<double> room(ranks);
+    double rooms = 0.0;
+    for (std::size_t rank = 0; rank < ranks; ++rank) {
+        room[rank] = std::max(0.0, options.tensor_split[rank] / total +
+                                       static_cast<double>(spare[rank]) / divided);
+        rooms += room[rank];
+    }
+    LoadOptions candidate  = options;
+    candidate.tensor_split = fill_shares(speed, room, sizing.automatic_kv);
+    const bool same = std::ranges::equal(
+        candidate.tensor_split, options.tensor_split,
+        [&](double a, double b) { return std::abs(a - b / total) <= 1e-9; });
+    if (same) { return std::nullopt; }
+    // The rooms add up to one exactly when the spares do to zero: only then can a split hold the KV
+    // asked for, and each candidate must then fit every rank.
+    const bool fits = rooms >= 1.0;
+    const auto place = [&](const LoadOptions& at) {
+        return rank_bytes(reader, at, sizing, artifact_path, rank_tiers);
+    };
+    const RankBytes loaded = place(options);
+    RankBytes placed;
+    // What each rank lacks beside the candidate's shares (zero where it fits).
+    const auto lacking = [&](const RankBytes& at) {
+        std::vector<double> out(ranks);
+        for (std::size_t rank = 0; rank < ranks; ++rank) {
+            out[rank] = std::max(0.0, (static_cast<double>(at.bytes[rank]) -
+                                       static_cast<double>(loaded.bytes[rank])) -
+                                          static_cast<double>(spare[rank]));
+        }
+        return out;
+    };
+    const auto fit = [&](const std::vector<double>& lack) {
+        return std::ranges::all_of(lack, [](double bytes) { return bytes == 0.0; });
+    };
+    bool fitted = false;
+    if (fits) {
+        // A share ends at the nearest end the weights allow, so a candidate can put up to half a
+        // unit (a GDN key head of every layer, an FFN tile) back on a rank, or take one more off.
+        // Shrink the rooms of the ranks that would lack bytes until a candidate fits, then bisect
+        // between the last rooms that did not fit (at first the loaded shares, when a rank fell
+        // short there) and the ones that did, so no rank gives up a unit it has room for.
+        placed                         = place(candidate);
+        std::vector<double> short_room = room;
+        if (std::ranges::any_of(spare, [](std::int64_t bytes) { return bytes < 0; })) {
+            for (std::size_t rank = 0; rank < ranks; ++rank) {
+                short_room[rank] = options.tensor_split[rank] / total;
+            }
+        }
+        std::vector<double> lack = lacking(placed);
+        for (int round = 0; round < 16 && !fit(lack); ++round) {
+            short_room = room;
+            for (std::size_t rank = 0; rank < ranks; ++rank) {
+                if (lack[rank] > 0.0) {
+                    room[rank] = std::max(0.0, room[rank] - (lack[rank] / divided + 1.0 / 4096.0));
+                }
+            }
+            candidate.tensor_split = fill_shares(speed, room, sizing.automatic_kv);
+            placed                 = place(candidate);
+            lack                   = lacking(placed);
+        }
+        if (fit(lack) && short_room != room) {
+            std::vector<double> fitting = room;
+            for (int step = 0; step < 8; ++step) {
+                std::vector<double> middle(ranks);
+                for (std::size_t rank = 0; rank < ranks; ++rank) {
+                    middle[rank] = (short_room[rank] + fitting[rank]) / 2.0;
+                }
+                LoadOptions probe  = options;
+                probe.tensor_split = fill_shares(speed, middle, sizing.automatic_kv);
+                RankBytes at       = place(probe);
+                if (fit(lacking(at))) {
+                    fitting   = std::move(middle);
+                    candidate = std::move(probe);
+                    placed    = std::move(at);
+                } else {
+                    short_room = std::move(middle);
+                }
+            }
+        }
+        fitted = fit(lack);
+    }
+    if (!fitted) {
+        // An explicit capacity that no split holds fails at startup whatever the shares.
+        if (!sizing.automatic_kv) { return std::nullopt; }
+        // Automatic capacity shrinks the KV until the rank short of the largest part of its own KV
+        // fits, so the shortfall is best shared in proportion to each rank's KV. A share moves
+        // whole units, and a step past where the heads end moves a whole head of every layer, so
+        // the search steps from the best split measured so far toward the one that would share
+        // the shortfall out: it doubles a step that moved no unit and halves one that left the
+        // binding rank short of no less.
+        const auto short_of = [&](const RankBytes& at, std::size_t rank) {
+            return (static_cast<double>(at.bytes[rank]) -
+                    static_cast<double>(loaded.bytes[rank])) -
+                   static_cast<double>(spare[rank]);
+        };
+        const auto binding = [&](const RankBytes& at) {
+            double out = -std::numeric_limits<double>::infinity();
+            for (std::size_t rank = 0; rank < ranks; ++rank) {
+                out = std::max(out, short_of(at, rank) /
+                                        std::max(1.0, static_cast<double>(at.kv[rank])));
+            }
+            return out;
+        };
+        const auto normalized = [](std::vector<double> split) {
+            double sum = 0.0;
+            for (double& share : split) {
+                share = std::max(0.0, share);
+                sum += share;
+            }
+            for (double& share : split) { share /= sum; }
+            return split;
+        };
+        const auto toward = [&](const std::vector<double>& split, const RankBytes& at) {
+            double shortfall = 0.0;
+            double kv        = 0.0;
+            for (std::size_t rank = 0; rank < ranks; ++rank) {
+                shortfall += short_of(at, rank);
+                kv += static_cast<double>(at.kv[rank]);
+            }
+            const double part = shortfall / std::max(1.0, kv);
+            std::vector<double> out(ranks);
+            for (std::size_t rank = 0; rank < ranks; ++rank) {
+                out[rank] = split[rank] - (short_of(at, rank) -
+                                           part * static_cast<double>(at.kv[rank])) /
+                                              divided;
+            }
+            return normalized(std::move(out));
+        };
+        std::vector<double> best(ranks);
+        for (std::size_t rank = 0; rank < ranks; ++rank) {
+            best[rank] = options.tensor_split[rank] / total;
+        }
+        placed                     = loaded;
+        const double before        = binding(loaded);
+        double best_shortfall      = before;
+        std::vector<double> target = toward(best, loaded);
+        double step                = 1.0;
+        for (int round = 0; round < 8; ++round) {
+            std::vector<double> trial(ranks);
+            for (std::size_t rank = 0; rank < ranks; ++rank) {
+                trial[rank] = best[rank] + step * (target[rank] - best[rank]);
+            }
+            LoadOptions probe  = options;
+            probe.tensor_split = normalized(std::move(trial));
+            RankBytes at       = place(probe);
+            if (const double now = binding(at); now < best_shortfall) {
+                best_shortfall = now;
+                best           = probe.tensor_split;
+                placed         = std::move(at);
+                target         = toward(best, placed);
+                step           = 1.0;
+            } else if (at.shares == placed.shares) {
+                step *= 2.0;
+            } else {
+                step /= 2.0;
+            }
+        }
+        // The binding rank's part times the tokens asked for is the KV it lacks: a gain short of
+        // one page leaves the capacity where it is, and a split that holds less than the fewest
+        // tokens capacity starts with does not start.
+        const auto tokens = static_cast<double>(sizing.kv_tokens);
+        if ((before - best_shortfall) * tokens < static_cast<double>(kPagedKVPageSize) ||
+            (1.0 - best_shortfall) * tokens < static_cast<double>(sizing.minimum_kv_tokens)) {
+            return std::nullopt;
+        }
+        candidate.tensor_split = std::move(best);
+    }
+    if (placed.shares == loaded.shares) { return std::nullopt; }
+    return candidate.tensor_split;
 }
 
 std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
@@ -486,30 +836,15 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                     });
     }
     const auto& reader = *data->materialization.source;
+    artifact::MaterializeOptions settled = materialize;
+    settled.device_shortage_hint         = loading::device_experts_hint(
+        data->options.expert_residency, std::holds_alternative<MoeConfig>(data->config.text.ffn));
     auto backing = artifact::materialize(reader,
                                          std::move(data->materialization), device, observer,
-                                         std::move(pool), materialize);
+                                         std::move(pool), settled);
     auto experts = loading::expert_sources(reader, data->pending, data->weights, backing,
                                             data->options, data->artifact_path);
     auto bound   = loading::resolve_weights(std::move(data->pending), backing);
-    // --draft-model on DFlash: the drafter's own arena, materialized beside the target's. Its
-    // weights land after the target's in the model's weight table, so every handle the drafter
-    // already holds moves by that offset once; its embedding and head keep the target's.
-    std::optional<artifact::MaterializedArtifact> draft_backing;
-    if (data->draft_reader) {
-        draft_backing.emplace(artifact::materialize(
-            *data->draft_reader, std::move(data->draft_materialization), device, observer,
-            nullptr,
-            artifact::MaterializeOptions{
-                .suspendable     = materialize.suspendable,
-                .retained_reader = materialize.suspendable ? data->draft_reader : nullptr}));
-        auto draft               = loading::resolve_weights(std::move(data->draft_pending),
-                                                            *draft_backing);
-        const std::size_t offset = bound.size();
-        shift_draft_ids(*data->weights.draft, offset);
-        shift_draft_uses(draft, offset);
-        for (auto& weight : draft) { bound.push_back(std::move(weight)); }
-    }
     std::optional<VisionOverlayLayout> vision_overlay;
     if (data->options.overlay_vision()) {
         vision_overlay =
@@ -521,8 +856,8 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     auto model            = std::unique_ptr<Model>(
         new Model(std::move(data->config), data->options, std::move(data->weights),
                   std::move(bound), std::move(replicas), std::move(data->resources),
-                  std::move(data->info), std::move(backing), std::move(draft_backing),
-                  std::move(vision_overlay), std::move(data->cpu_vision), std::move(experts)));
+                  std::move(data->info), std::move(backing), std::move(vision_overlay),
+                  std::move(data->cpu_vision), std::move(experts)));
     if (dspine) {
         // On the head's device, where the drafts' embedding, head and round state are.
         model->dspine_ = dspine::load_model(

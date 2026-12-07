@@ -7,10 +7,18 @@
 #include "product/logging/logging.h"
 #include "product/logging/pretty_format.h"
 #include "product/logging/startup_log.h"
+#include "product/hub/hub.h"
 #include "product/kv_resident_options.h"
+#include "product/loop_depth_options.h"
+#include "product/loop_kv_options.h"
+#include "product/launch_config/launch_config.h"
+#include "product/option_layers.h"
+#include "product/tensor_split_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
 #include "product/rope_yarn_options.h"
+#include "product/prompt_route_options.h"
+#include "product/steering_options.h"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/logger.h>
@@ -57,11 +65,23 @@ struct Options {
     // Qwen3.8-Flash-Next: a pipeline over several devices, host-resident experts and their
     // device cache, and where the n-gram table comes from.
     std::vector<int> devices;
+    // The devices share every layer (`--tensor-parallel`), each its `--tensor-split` share.
+    bool tensor_parallel = false;
+    std::vector<double> tensor_split;
+    ninfer::TensorAttention tensor_attention = ninfer::TensorAttention::Heads;
+    ninfer::ExpertPlacement expert_placement = ninfer::ExpertPlacement::Contiguous;
+    ninfer::TensorParallelTransport tensor_parallel_transport =
+        ninfer::TensorParallelTransport::Auto;
+    ninfer::TensorParallelPartials tensor_parallel_prompt_partials =
+        ninfer::TensorParallelPartials::Fp32;
+    bool invariant_attention                 = false;
     ninfer::ExpertResidency expert_residency = ninfer::ExpertResidency::Device;
     std::optional<std::uint64_t> expert_cache_bytes;
     ninfer::HybridExpertOptions hybrid_experts;
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident;
+    ninfer::LoopKvCache loop_kv = ninfer::LoopKvCache::PerPass; // Inkling 2: --loop-kv
+    ninfer::LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-*
 #if defined(NINFER_SM8X_COMPAT)
     // FP8 E4M3 KV attention has no SM86 implementation, so the upstream default would fail at
     // engine construction on this fork. INT8 group-64 is the qualified quantized profile here.
@@ -69,11 +89,18 @@ struct Options {
 #else
     ninfer::KvCacheStorage kv = ninfer::KvCacheStorage::Fp8E4M3Row256;
 #endif
+    // --kv-dtype given: without it Inkling 2 scores its MXFP8 default (EngineOptions).
+    bool kv_explicit = false;
     bool quick                          = false;
     bool lm_head_q4                     = false;
     bool lm_head_q6                     = false;
     bool embedding_q4                   = false;
     bool embedding_q6                   = false;
+    ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Device;
+    // LoRA adapters (at their scales) and control vectors the scored model runs with.
+    ninfer::product::SteeringFlags steering;
+    // --iq1m-experts (scoring computes every row, so the prefill tail does not apply).
+    ninfer::product::PromptRouteFlags prompt_routes;
     bool mtp_experts_q4                 = false;
     bool gdn_state_fp16                 = false;
     bool rope_yarn                      = false;
@@ -95,19 +122,36 @@ struct Options {
 std::string usage_text() {
     return "usage: ninfer-perplexity <model.ninfer> "
            "(--corpus <manifest.json> [--quick] | --text <utf8-file>)\n"
+           "       (<model.ninfer> may also be OWNER/REPO or OWNER/REPO:FILE, a Hugging Face\n"
+           "        repository's artifact, fetched once into the Hub's cache)\n"
            "       [--context N] [--stride N | --disjoint] [--device N | --devices A,B,...]\n"
+           "       [--tensor-parallel] [--tensor-split A,B,...]\n"
+           "       [--tensor-attention heads|positions] [--invariant-attention]\n"
+           "       [--expert-placement contiguous|hot]\n"
+           "       [--tensor-parallel-transport auto|host|peer-read|peer-write]\n"
+           "       [--tensor-parallel-prompt-partials fp32|bf16|int8]\n"
            "       [--expert-residency device|host|disk] [--expert-cache-mib N|auto]\n"
            "       [--expert-dma-share F] [--expert-cpu-threads N] [--expert-cache-adaptive]\n"
            "       [--expert-misses staged|mapped] [--expert-tail-skip N]\n"
-           "       [--expert-prefill-buffers 1|2]\n"
+           "       [--expert-prefill-buffers 1|2] [--expert-host-mib N] [--expert-route-bias B]\n"
            "       [--ngram-table PATH] [--ngram-residency disk|ram|ram-hot] [--ngram-lock]\n"
            "       [--ngram-io buffered|direct|mmap] [--ngram-io-depth N] [--ngram-ram-mib N]\n"
-           "       [--ngram-hot-profile PATH] [--no-ngram-table]\n"
+           "       [--ngram-hot-profile PATH] [--no-ngram-table] [--ngram-dedupe on|off]\n"
+           "       [--iq1m-experts matrix|vector]\n"
            "       [--kv-resident N|all|auto]   (Qwen3.8-Flash-Next)\n"
-           "       [--kv-dtype bf16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4] [--output "
+           "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
+           "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
+           "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
+           "                                    (LoopCD scores every token)\n"
+           "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8] "
+           "[--output "
            "<directory>]\n"
            "       [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
            "[--gdn-state-fp16]\n"
+           "       [--embedding-residency device|host]\n"
+           "       [--lora FNAME[,...]] [--lora-scaled FNAME:SCALE[,...]]\n"
+           "       [--control-vector FNAME[,...]] [--control-vector-scaled FNAME:SCALE[,...]]\n"
+           "       [--control-vector-layer-range START END]   (Qwen3.5-core models)\n"
            "       [--mlp-a8-decode] [--no-prefill-a8] [--rope-yarn] [--rope-yarn-factor F]\n"
            "       [--rope-scaling-factor F [--rope-scaling-original-context N]]\n"
            "       (--mlp-a8-decode is inert here: the route it enables is verify-phase"
@@ -120,7 +164,10 @@ std::string usage_text() {
            "       (--prefill-cublas scores through the cuBLAS prefill route, which is how its\n"
            "        perplexity cost is measured; the projections flag keeps the attention and GDN\n"
            "        input projections off it)\n"
-           "       [--log-level trace|debug|info|warning|error|critical|off]\n";
+           "       [--log-level trace|debug|info|warning|error|critical|off]\n"
+           "       [--config FILE]...  options from a launch configuration file (docs/cli.md);\n"
+           "        later files and the command line override earlier ones, a file's `model`\n"
+           "        names the artifact, and every switch also takes a --no- form\n";
 }
 
 [[noreturn]] void usage_error(std::string_view message) {
@@ -137,43 +184,56 @@ Integer parse_integer(std::string_view text, const char* label) {
     return value;
 }
 
-Options parse_options(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--help") {
-        return Options{.help_requested = true};
-    }
-    if (argc < 2 || std::string_view(argv[1]).starts_with("--")) {
-        usage_error("artifact path is required");
-    }
+// Spellings of one setting: a later layer's option replaces an earlier layer's other spelling.
+constexpr ninfer::product::SettingAlias kSettingAliases[] = {
+    {"device", "devices"},
+    {"lora-scaled", "lora"},
+    {"control-vector-scaled", "control-vector"},
+};
+
+// The options after the artifact path, as one list. With `spans` it only splits them into options
+// (ninfer::product::parse_layered); without, it also validates them together.
+Options parse_arguments(const std::vector<std::string>& arguments,
+                        std::vector<ninfer::product::OptionSpan>* spans) {
     Options out;
-    out.artifact = argv[1];
-    for (int i = 2; i < argc; ++i) {
-        const std::string_view option = argv[i];
+    ninfer::product::OptionSpanRecorder recorder(spans);
+    for (std::size_t i = 0; i < arguments.size(); ++i) {
+        recorder.begin(i);
+        const std::string_view option = arguments[i];
         const auto value              = [&](const char* label) -> std::string_view {
-            if (++i >= argc) { usage_error(std::string(label) + " requires a value"); }
-            return argv[i];
+            if (++i >= arguments.size()) { usage_error(std::string(label) + " requires a value"); }
+            return arguments[i];
         };
+        if (ninfer::product::parse_steering_flag(
+                option, [&, label = std::string(option)] { return value(label.c_str()); },
+                out.steering)) {
+            continue;
+        }
         if (option == "--corpus") {
             out.corpus = std::filesystem::path(value("--corpus"));
         } else if (option == "--text") {
             out.text = std::filesystem::path(value("--text"));
-        } else if (option == "--quick") {
-            out.quick = true;
+        } else if (ninfer::product::switch_option(option, "quick",
+                                                   [&](bool on) { out.quick = on; })) {
         } else if (option == "--context") {
             out.context = parse_integer<std::uint32_t>(value("--context"), "context");
         } else if (option == "--stride") {
             out.stride = parse_integer<std::uint32_t>(value("--stride"), "stride");
-        } else if (option == "--disjoint") {
-            out.disjoint = true;
+        } else if (ninfer::product::switch_option(option, "disjoint",
+                                                   [&](bool on) { out.disjoint = on; })) {
         } else if (option == "--device") {
             out.device = parse_integer<int>(value("--device"), "device");
-        } else if (option == "--fast-prefill-kernel") {
-            out.fast_prefill_kernel = true;
-        } else if (option == "--nvfp4-w4a8-int") {
-            out.nvfp4_w4a8_int = true;
+        } else if (ninfer::product::switch_option(option, "fast-prefill-kernel",
+                                                   [&](bool on) { out.fast_prefill_kernel = on; })) {
+        } else if (ninfer::product::switch_option(option, "nvfp4-w4a8-int",
+                                                   [&](bool on) { out.nvfp4_w4a8_int = on; })) {
         } else if (option == "--kv-dtype") {
             const std::string_view dtype = value("--kv-dtype");
+            out.kv_explicit              = true;
             if (dtype == "bf16") {
                 out.kv = ninfer::KvCacheStorage::BFloat16;
+            } else if (dtype == "fp16") {
+                out.kv = ninfer::KvCacheStorage::Float16;
             } else if (dtype == "int8") {
                 out.kv = ninfer::KvCacheStorage::Int8Group64;
             } else if (dtype == "fp8") {
@@ -190,24 +250,38 @@ Options parse_options(int argc, char** argv) {
                 out.kv = ninfer::KvCacheStorage::Nvfp4Group16;
             } else if (dtype == "k8v4") {
                 out.kv = ninfer::KvCacheStorage::Fp8KeyNvfp4Value;
+            } else if (dtype == "bf16p") {
+                out.kv = ninfer::KvCacheStorage::Bf16Packed;
+            } else if (dtype == "mxfp8") {
+                out.kv = ninfer::KvCacheStorage::Mxfp8;
             } else {
-                usage_error("--kv-dtype must be bf16, int8, fp8, rk8v4, rk4v4, rk4v4-e8, "
-                            "rk2v4-e8, nvfp4, or k8v4");
+                usage_error("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, fp8, rk8v4, rk4v4, "
+                            "rk4v4-e8, "
+                            "rk2v4-e8, nvfp4, k8v4, bf16p or mxfp8 (Inkling 2)");
             }
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
-        } else if (option == "--lm-head-q4") {
-            out.lm_head_q4 = true;
-        } else if (option == "--lm-head-q6") {
-            out.lm_head_q6 = true;
-        } else if (option == "--embedding-q4") {
-            out.embedding_q4 = true;
-        } else if (option == "--embedding-q6") {
-            out.embedding_q6 = true;
-        } else if (option == "--mtp-experts-q4") {
-            out.mtp_experts_q4 = true;
-        } else if (option == "--gdn-state-fp16") {
-            out.gdn_state_fp16 = true;
+        } else if (ninfer::product::switch_option(option, "lm-head-q4",
+                                                   [&](bool on) { out.lm_head_q4 = on; })) {
+        } else if (ninfer::product::switch_option(option, "lm-head-q6",
+                                                   [&](bool on) { out.lm_head_q6 = on; })) {
+        } else if (ninfer::product::switch_option(option, "embedding-q4",
+                                                   [&](bool on) { out.embedding_q4 = on; })) {
+        } else if (ninfer::product::switch_option(option, "embedding-q6",
+                                                   [&](bool on) { out.embedding_q6 = on; })) {
+        } else if (option == "--embedding-residency") {
+            const std::string residency(value("--embedding-residency"));
+            if (residency == "device") {
+                out.embedding_residency = ninfer::EmbeddingResidency::Device;
+            } else if (residency == "host") {
+                out.embedding_residency = ninfer::EmbeddingResidency::Host;
+            } else {
+                throw std::invalid_argument("--embedding-residency must be device or host");
+            }
+        } else if (ninfer::product::switch_option(option, "mtp-experts-q4",
+                                                   [&](bool on) { out.mtp_experts_q4 = on; })) {
+        } else if (ninfer::product::switch_option(option, "gdn-state-fp16",
+                                                   [&](bool on) { out.gdn_state_fp16 = on; })) {
         } else if (option == "--devices") {
             const std::string list(value("--devices"));
             std::size_t begin = 0;
@@ -217,6 +291,24 @@ Options parse_options(int argc, char** argv) {
                     parse_integer<int>(list.substr(begin, end - begin), "devices"));
                 begin = end + 1;
             }
+        } else if (ninfer::product::switch_option(option, "tensor-parallel",
+                                                   [&](bool on) { out.tensor_parallel = on; })) {
+        } else if (option == "--tensor-split") {
+            out.tensor_split = ninfer::product::parse_tensor_split(value("--tensor-split"));
+        } else if (option == "--tensor-attention") {
+            out.tensor_attention =
+                ninfer::product::parse_tensor_attention(value("--tensor-attention"));
+        } else if (option == "--expert-placement") {
+            out.expert_placement =
+                ninfer::product::parse_expert_placement(value("--expert-placement"));
+        } else if (option == "--tensor-parallel-transport") {
+            out.tensor_parallel_transport = ninfer::product::parse_tensor_parallel_transport(
+                value("--tensor-parallel-transport"));
+        } else if (option == "--tensor-parallel-prompt-partials") {
+            out.tensor_parallel_prompt_partials = ninfer::product::parse_tensor_parallel_partials(
+                value("--tensor-parallel-prompt-partials"));
+        } else if (ninfer::product::switch_option(option, "invariant-attention",
+                                                   [&](bool on) { out.invariant_attention = on; })) {
         } else if (option == "--expert-residency") {
             const std::string residency(value("--expert-residency"));
             if (residency == "device") {
@@ -240,10 +332,16 @@ Options parse_options(int argc, char** argv) {
                        option, out.hybrid_experts, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_ngram_table_option(
                        option, out.ngram_table, [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_prompt_route_option(
+                       option, out.prompt_routes, [&] { return value(option.data()); }, false)) {
         } else if (ninfer::product::parse_kv_resident_option(
                        option, out.kv_resident, [&] { return value(option.data()); })) {
-        } else if (option == "--rope-yarn") {
-            out.rope_yarn = true;
+        } else if (ninfer::product::parse_loop_kv_option(
+                       option, out.loop_kv, [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_loop_depth_option(
+                       option, out.loop_depth, [&] { return value(option.data()); })) {
+        } else if (ninfer::product::switch_option(option, "rope-yarn",
+                                                   [&](bool on) { out.rope_yarn = on; })) {
         } else if (option == "--rope-yarn-factor") {
             out.rope_yarn_factor =
                 ninfer::product::parse_rope_yarn_factor(value("--rope-yarn-factor"));
@@ -254,28 +352,58 @@ Options parse_options(int argc, char** argv) {
             out.rope_scaling_original_context =
                 ninfer::product::parse_rope_scaling_original_context(
                     value("--rope-scaling-original-context"));
-        } else if (option == "--mlp-a8-decode") {
-            out.mlp_a8_decode = true;
-        } else if (option == "--no-prefill-a8") {
-            out.prefill_a8 = false;
-        } else if (option == "--prefill-cublas") {
-            out.prefill_cublas = true;
-        } else if (option == "--no-prefill-cublas-projections") {
-            out.prefill_cublas_projections = false;
+        } else if (ninfer::product::switch_option(option, "mlp-a8-decode",
+                                                   [&](bool on) { out.mlp_a8_decode = on; })) {
+        } else if (ninfer::product::switch_option(option, "prefill-a8",
+                                                   [&](bool on) { out.prefill_a8 = on; })) {
+        } else if (ninfer::product::switch_option(option, "prefill-cublas",
+                                                   [&](bool on) { out.prefill_cublas = on; })) {
+        } else if (ninfer::product::switch_option(option, "prefill-cublas-projections",
+                                                   [&](bool on) { out.prefill_cublas_projections = on; })) {
         } else if (option == "--log-level") {
             out.log_level = ninfer::product::parse_log_level(value("--log-level"));
         } else {
             usage_error("unknown option: " + std::string(option));
         }
     }
+    recorder.finish(arguments.size());
+    if (recorder.splitting()) { return out; }
     if (out.corpus.has_value() == out.text.has_value()) {
-        usage_error("exactly one of --corpus and --text is required");
+        throw ninfer::product::OptionConflict({"corpus", "text"},
+                                              "exactly one of --corpus and --text is required");
     }
-    if (out.quick && !out.corpus) { usage_error("--quick requires --corpus"); }
-    if (out.context < 2 ||
-        (!out.disjoint && (out.stride == 0 || out.stride >= out.context))) {
-        usage_error("context/stride must satisfy context>=2 and 1<=stride<context");
+    if (out.quick && !out.corpus) {
+        throw ninfer::product::OptionConflict({"quick", "corpus"}, "--quick requires --corpus");
     }
+    if (out.context < 2) { usage_error("--context must be at least 2"); }
+    if (!out.disjoint && (out.stride == 0 || out.stride >= out.context)) {
+        throw ninfer::product::OptionConflict(
+            {"stride", "context", "disjoint"},
+            "context/stride must satisfy context>=2 and 1<=stride<context");
+    }
+    if (out.tensor_parallel && out.devices.size() < 2) {
+        throw ninfer::product::OptionConflict(
+            {"tensor-parallel", "devices"},
+            "--tensor-parallel needs --devices naming more than one device");
+    }
+    ninfer::product::check_tensor_split(out.tensor_split, out.devices.size(), out.tensor_parallel);
+    ninfer::product::check_tensor_attention(out.tensor_attention, out.tensor_parallel);
+    ninfer::product::check_expert_placement(out.expert_placement, out.tensor_parallel);
+    ninfer::product::check_tensor_parallel_transport(out.tensor_parallel_transport,
+                                                     out.tensor_parallel);
+    ninfer::product::check_tensor_parallel_partials(out.tensor_parallel_prompt_partials,
+                                                    out.tensor_parallel);
+    return out;
+}
+
+Options parse_options(int argc, char** argv) {
+    const ninfer::product::CommandLine command_line = ninfer::product::read_command_line(
+        argc, argv, ninfer::product::PositionalArtifact::Taken);
+    if (command_line.help) { return Options{.help_requested = true}; }
+    if (!command_line.artifact) { usage_error("artifact path is required"); }
+    Options out = ninfer::product::parse_layered(command_line.layer_arguments(), kSettingAliases,
+                                                 parse_arguments);
+    out.artifact = *command_line.artifact;
     return out;
 }
 
@@ -284,7 +412,7 @@ std::string kv_name(ninfer::KvCacheStorage value) {
     case ninfer::KvCacheStorage::BFloat16:
         return "bf16";
     case ninfer::KvCacheStorage::Float16:
-        return "f16";
+        return "fp16";
     case ninfer::KvCacheStorage::Int8Group64:
         return "int8-g64";
     case ninfer::KvCacheStorage::Fp8E4M3Row256:
@@ -301,6 +429,10 @@ std::string kv_name(ninfer::KvCacheStorage value) {
         return "nvfp4";
     case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
+    case ninfer::KvCacheStorage::Bf16Packed:
+        return "bf16p";
+    case ninfer::KvCacheStorage::Mxfp8:
+        return "mxfp8";
     }
     throw std::logic_error("unknown KV dtype");
 }
@@ -380,17 +512,33 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.purpose          = ninfer::EnginePurpose::CausalScoring;
     engine_options.device           = options.device;
     engine_options.devices                       = options.devices;
+    engine_options.tensor_parallel               = options.tensor_parallel;
+    engine_options.tensor_split                  = options.tensor_split;
+    engine_options.tensor_attention              = options.tensor_attention;
+    engine_options.expert_placement              = options.expert_placement;
+    engine_options.tensor_parallel_transport     = options.tensor_parallel_transport;
+    engine_options.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
+    engine_options.invariant_attention           = options.invariant_attention;
     engine_options.expert_residency              = options.expert_residency;
     engine_options.expert_cache_bytes            = options.expert_cache_bytes;
     engine_options.hybrid_experts                = options.hybrid_experts;
+    // Scoring runs prompt chunks: a route bias then shapes every scored token, as it shapes each
+    // token a reply generates.
+    engine_options.hybrid_experts.route_bias_prompts = options.hybrid_experts.route_bias > 0;
     engine_options.ngram_table                   = options.ngram_table;
     engine_options.kv_resident_positions         = options.kv_resident;
     engine_options.max_context      = options.context;
     engine_options.kv_cache         = options.kv;
+    engine_options.kv_cache_automatic = !options.kv_explicit;
+    engine_options.loop_kv          = options.loop_kv;
+    engine_options.loop_depth       = options.loop_depth;
     engine_options.lm_head_q4       = options.lm_head_q4;
     engine_options.lm_head_q6       = options.lm_head_q6;
     engine_options.embedding_q4     = options.embedding_q4;
     engine_options.embedding_q6     = options.embedding_q6;
+    engine_options.embedding_residency = options.embedding_residency;
+    options.steering.apply(engine_options);
+    options.prompt_routes.apply(engine_options);
     engine_options.mtp_experts_q4   = options.mtp_experts_q4;
     engine_options.gdn_state_fp16   = options.gdn_state_fp16;
     engine_options.rope_yarn        = options.rope_yarn;
@@ -589,7 +737,16 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"windows", options.disjoint ? "disjoint" : "sliding"},
           {"prefill_chunk_tokens", 1024},
           {"score_tile_tokens", 1024},
-          {"kv_dtype", kv_name(kv)}}},
+          {"kv_dtype", kv_name(kv)},
+          {"loop_kv", ninfer::product::loop_kv_name(options.loop_kv)},
+          {"loop_adapter", options.loop_depth.adapter.empty()
+                               ? nlohmann::json(nullptr)
+                               : nlohmann::json(options.loop_depth.adapter.string())},
+          {"loop_passes", options.loop_depth.passes},
+          {"loop_cd_omega", options.loop_depth.cd_omega ? nlohmann::json(*options.loop_depth.cd_omega)
+                                                         : nlohmann::json("auto")},
+          {"loop_cd_ref", ninfer::product::loop_cd_reference_name(options.loop_depth.cd_reference)},
+          {"loop_cd_mode", ninfer::product::loop_cd_mode_name(options.loop_depth.cd_mode)}}},
         {"timing",
          {{"load_seconds", load.load_seconds},
           {"read_and_tokenize_seconds", preflight_seconds},
@@ -656,9 +813,17 @@ int main(int argc, char** argv) {
          .level        = options.log_level,
          .presentation = ninfer::product::LogPresentation::Tool});
     const std::shared_ptr<spdlog::logger> logger = logging.logger();
-    logger->info("build {}", NINFER_BUILD_ID);
+    logger->info("build {} ({})", NINFER_BUILD_ID, NINFER_TOOLCHAIN);
     ninfer::product::StartupLogRenderer startup_log(logging);
     try {
+        // OWNER/REPO[:FILE] names an artifact on the Hugging Face Hub, fetched into its cache.
+        options.artifact = ninfer::product::hub::resolve_artifact(
+            options.artifact.string(), [&](const std::string& line) { logger->info("{}", line); });
+        if (!options.loop_depth.adapter.empty()) {
+            options.loop_depth.adapter = ninfer::product::hub::resolve_artifact(
+                options.loop_depth.adapter.string(),
+                [&](const std::string& line) { logger->info("{}", line); });
+        }
         return run(options, logger, startup_log, logging.terminal_progress());
     } catch (const std::exception& error) {
         logging.terminal_progress()->clear();

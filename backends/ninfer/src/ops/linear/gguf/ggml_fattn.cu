@@ -242,7 +242,7 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
     launch.kernel<<<dim3(g.blocks, 1, 1), block, launch.shared, stream>>>(
         reinterpret_cast<const char*>(a.q), static_cast<const char*>(a.k),
         static_cast<const char*>(a.v), static_cast<const char*>(a.mask),
-        reinterpret_cast<const char*>(a.sinks), a.kv_max, a.out,
+        reinterpret_cast<const char*>(a.sinks), a.windows, a.out,
         meta, a.scale, 0.0f, 1.0f, 1.0f, 1u, 0.0f, D, ne01, a.query_heads, 1, nb01, nb02, nb03, D,
         a.slots, a.kv_heads, 1, static_cast<std::int32_t>(a.row_bytes),
         static_cast<std::int32_t>(a.head_bytes), a.head_bytes * a.kv_heads,
@@ -274,6 +274,60 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
     check(cudaGetLastError(), "flash attention fixup launch");
 }
 
+
+// Block x is tile x of `rows` query rows: warp w marks key block b (b = w, w + warps, ...) live
+// when a row of the tile has a slot of it other than -inf, then thread 0 takes the longest
+// ring-ordered run of dead blocks and leaves the window that skips it.
+__global__ void mask_windows_kernel(const half* __restrict__ mask, std::int64_t row_halves,
+                                    int tokens, int rows, int batch, int blocks,
+                                    int2* __restrict__ windows) {
+    extern __shared__ unsigned char live[];
+    const int r0 = int(blockIdx.x) * rows, r1 = min(r0 + rows, tokens);
+    const int lane = int(threadIdx.x) % 32, warps = int(blockDim.x) / 32;
+    for (int b = int(threadIdx.x) / 32; b < blocks; b += warps) {
+        bool seen = false;
+        for (int r = r0; r < r1 && !seen; ++r) {
+            const half* row = mask + r * row_halves + std::int64_t(b) * batch;
+            bool mine = false;
+            for (int s = 8 * lane; s < batch; s += 8 * 32) {
+                // Eight halves, all -inf (0xFC00) or not.
+                const uint4 v = *reinterpret_cast<const uint4*>(row + s);
+                mine = mine || (v.x & v.y & v.z & v.w) != 0xFC00FC00u ||
+                       (v.x | v.y | v.z | v.w) != 0xFC00FC00u;
+            }
+            seen = __any_sync(0xFFFFFFFFu, mine);
+        }
+        if (lane == 0) { live[b] = seen; }
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) { return; }
+    int best = 0, best_end = 0, run = 0;
+    for (int i = 0; i < 2 * blocks; ++i) {
+        run = live[i < blocks ? i : i - blocks] ? 0 : run + 1;
+        if (run > best && run <= blocks) {
+            best     = run;
+            best_end = i + 1;
+        }
+    }
+    // Every block dead (a tile without a visible slot) keeps them all, as without windows.
+    windows[blockIdx.x] = best >= blocks ? make_int2(0, blocks)
+                                         : make_int2(best_end % blocks, blocks - best);
+}
+
+template <int D, DeviceTier Tier>
+void windows_for(const void* mask, std::int64_t row_halves, int tokens, int slots, int* windows,
+                 cudaStream_t stream) {
+    const Launch& launch = launch_for<D, Tier>();
+    const int rows       = Shape<D, Tier>::ncols1;
+    const int blocks     = slots / launch.nbatch_fa;
+    if (slots % launch.nbatch_fa != 0 || launch.nbatch_fa % 8 != 0 || blocks > 48 * 1024) {
+        throw std::invalid_argument("gguf flash attention windows: unsupported slot count");
+    }
+    mask_windows_kernel<<<(tokens + rows - 1) / rows, 256, std::size_t(blocks), stream>>>(
+        static_cast<const half*>(mask), row_halves, tokens, rows, launch.nbatch_fa, blocks,
+        reinterpret_cast<int2*>(windows));
+    check(cudaGetLastError(), "flash attention windows launch");
+}
 } // namespace
 
 std::size_t flash_attention_workspace_bytes(int head_dim, int query_heads, int kv_heads,
@@ -306,6 +360,49 @@ int flash_attention_tile_rows(int head_dim) {
         return with_current_tier([]<DeviceTier Tier>() { return Shape<512, Tier>::ncols1; });
     default:
         break;
+    }
+    throw std::invalid_argument("gguf flash attention: head width must be 128, 256 or 512");
+}
+
+int flash_attention_key_block(int head_dim) {
+    switch (head_dim) {
+    case 128:
+        return with_current_tier([]<DeviceTier Tier>() { return launch_for<128, Tier>().nbatch_fa; });
+    case 256:
+        return with_current_tier([]<DeviceTier Tier>() { return launch_for<256, Tier>().nbatch_fa; });
+    case 512:
+        return with_current_tier([]<DeviceTier Tier>() { return launch_for<512, Tier>().nbatch_fa; });
+    default:
+        break;
+    }
+    throw std::invalid_argument("gguf flash attention: head width must be 128, 256 or 512");
+}
+
+std::size_t flash_attention_window_ints(int head_dim, int tokens) {
+    const int rows = flash_attention_tile_rows(head_dim);
+    return 2 * std::size_t((tokens + rows - 1) / rows);
+}
+
+void flash_attention_windows(int head_dim, const void* mask, std::int64_t mask_row_halves,
+                             int tokens, int slots, int* windows, cudaStream_t stream) {
+    if (mask == nullptr || windows == nullptr || tokens <= 0 || slots <= 0 ||
+        mask_row_halves < slots || mask_row_halves % 8 != 0) {
+        throw std::invalid_argument("gguf flash attention windows: invalid arguments");
+    }
+    switch (head_dim) {
+    case 128:
+        return with_current_tier([&]<DeviceTier Tier>() {
+            windows_for<128, Tier>(mask, mask_row_halves, tokens, slots, windows, stream);
+        });
+    case 256:
+        return with_current_tier([&]<DeviceTier Tier>() {
+            windows_for<256, Tier>(mask, mask_row_halves, tokens, slots, windows, stream);
+        });
+    case 512:
+        return with_current_tier([&]<DeviceTier Tier>() {
+            windows_for<512, Tier>(mask, mask_row_halves, tokens, slots, windows, stream);
+        });
+    default: break;
     }
     throw std::invalid_argument("gguf flash attention: head width must be 128, 256 or 512");
 }

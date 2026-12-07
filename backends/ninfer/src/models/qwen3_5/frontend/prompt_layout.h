@@ -20,8 +20,11 @@ struct PromptLayout {
     bool starts_in_reasoning = false;
 };
 
-[[nodiscard]] PromptLayout inspect_prompt_layout(const text::TemplateOutput& rendered,
-                                                 std::span<const Modality> media);
+// `reasoning` is how the template writes an assistant turn's reasoning block, which places a Qwen
+// turn's execution boundaries after its opener and after its close.
+[[nodiscard]] PromptLayout
+inspect_prompt_layout(const text::TemplateOutput& rendered, std::span<const Modality> media,
+                      ReasoningLayout reasoning = ReasoningLayout::Spaced);
 [[nodiscard]] std::optional<text::ByteSpan>
 unique_output_region(const text::TemplateOutput& rendered, std::uint32_t tag);
 [[nodiscard]] std::optional<std::size_t> source_boundary(const text::TemplateOutput& rendered,

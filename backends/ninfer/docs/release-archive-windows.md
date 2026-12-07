@@ -5,8 +5,8 @@ under `scripts/`, and
 [docs/build-windows.md](https://github.com/iamwavecut/ninfer-all/blob/master/docs/build-windows.md)
 is the fuller guide. Links here are absolute on purpose: the archive ships no `docs/` directory.
 
-Check `BUILD-INFO.json` for the exact source commit, CUDA version and device images.
-`VERSION` records the source snapshot's version field. Matching `RELEASE_NOTES_*.md` are included when present.
+Check `BUILD-INFO.json` for the version (the release tag), exact source commit, CUDA version and
+device images.
 
 Download **all** `.7z.*` volumes for one package into the same directory. Use 7-Zip to extract
 `.7z.001`. The `cuda12.9-13.4` package contains both backends. Do not flatten or merge their subdirectories. The outer `SHA256SUMS-*.txt`
@@ -22,11 +22,11 @@ checks the downloaded volumes. The inner `SHA256SUMS.txt` checks the extracted f
   - local packages carry the architectures selected by their builder
 - Microsoft Visual C++ 2022 runtime
 
-Everything else is in the archive: the FFmpeg and libcurl DLLs, and NVIDIA's cuBLAS runtime
+Everything else is in the archive: the FFmpeg DLLs, and NVIDIA's cuBLAS runtime
 (`cublas64_12.dll` and `cublasLt64_12.dll`, or their CUDA 13 counterparts). You do **not** need the CUDA Toolkit installed.
-Packages built with `ggml_kernel_dll: true` in `BUILD-INFO.json` also require the included
-`ninfer_ggml_quants.dll`. Keep it in its backend directory; it contains NInfer's GGML CUDA kernels
-for the package's full architecture set.
+Packages built with `kernel_dll: true` in `BUILD-INFO.json` also require the included
+`ninfer_kernels.dll`. Keep it in its backend directory; it contains NInfer's GGML and INT8
+attention CUDA kernels for the package's full architecture set.
 
 **Licensing.** NInfer is Apache-2.0 (`LICENSE`). The two cuBLAS DLLs are NVIDIA's, not part of NInfer:
 they are redistributed under the terms of the NVIDIA CUDA Toolkit EULA (`backends/cuda12/NVIDIA-CUDA-EULA.txt` or `backends/cuda13/NVIDIA-CUDA-EULA.txt`,
@@ -86,17 +86,18 @@ API key blank.
 | `ninfer-serve.exe` | the server: OpenAI- and Anthropic-compatible HTTP APIs |
 | `ninfer.exe` | one-shot CLI generation, for smoke tests and scripting |
 | `ninfer_bench.exe` | throughput benchmark against the public Engine route |
-| `backends/cuda*/ninfer_ggml_quants.dll` | GGML CUDA kernels when `ggml_kernel_dll` is enabled |
+| `backends/cuda*/ninfer_kernels.dll` | GGML and INT8 attention CUDA kernels when `kernel_dll` is enabled |
 | `backends/cuda*/ninfer-runtime.dll` | shared Engine and command implementations |
 | `help/*.txt` | command help without loading CUDA |
 | `ninfer-calibrate.exe`, `ninfer-perplexity.exe`, `ninfer-ngram-profile.exe` | calibration, scoring and n-gram tools |
 | `download-model.bat` | pinned, resumable artifact downloads with verification |
 | `run.bat` | serving profiles: `run.bat <model> [profile]`, or double-click it to pick a model |
-| `backends/cuda*/*.dll` | the FFmpeg and libcurl runtime dependencies, and NVIDIA's cuBLAS for the selected CUDA version |
+| `configs\*.ini` | [launch configuration files](cli.md#launch-configuration-files) of the [launch recipes](recipes.md): `ninfer-serve.exe --config configs\<file>.ini` |
+| `backends/cuda*/*.dll` | the FFmpeg runtime dependencies, and NVIDIA's cuBLAS for the selected CUDA version |
 | `backends/cuda*/NVIDIA-CUDA-EULA.txt` | the licence under which the two cuBLAS DLLs are redistributed |
 | `SHA256SUMS.txt` | checksums for the package files, including subdirectories |
 | `BUILD-INFO.json` | source, Toolkit, device images and validation scope |
-| `LICENSE-*.txt` | dependency notices from vcpkg |
+| `LICENSE-*.txt` | dependency notices from vcpkg, and `LICENSE-mbedtls.txt` for Mbed TLS, which the executables link statically for HTTPS media URLs |
 
 ## Overrides
 

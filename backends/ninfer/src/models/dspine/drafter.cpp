@@ -1,11 +1,10 @@
 #include "models/dspine/drafter.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "core/nvtx.h"
-#include "core/weight.h"
+#include "core/qtype.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/dspine.h"
-#include "ninfer/ops/dspine_bridge.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/linear.h"
@@ -22,10 +21,7 @@
 #include "ninfer/ops/sliding_window_attention.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -237,30 +233,6 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
     for (const auto& layer : ring) { require(layer.capacity == window_, "the ring's capacity"); }
     nvtx::ScopedRange range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash,
                             static_cast<std::uint64_t>(columns));
-    // Temporary path-A latency breakdown (NINFER_DSPINE_PROFILE=1; pair with
-    // --no-cuda-graph, stream syncs cannot run inside a capture). Remove after
-    // the hotspot pass.
-    const bool prof = std::getenv("NINFER_DSPINE_PROFILE") != nullptr;
-    double p_prefix = 0.0, p_attn = 0.0, p_mlp = 0.0, p_bridge = 0.0;
-    double p_head = 0.0, p_refine = 0.0;
-    const auto prof_now = [] {
-        return std::chrono::duration<double, std::milli>(
-                   std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-    };
-    double p_mark = prof ? prof_now() : 0.0;
-    const auto prof_sync = [&] {
-        if (prof) { CUDA_CHECK(cudaStreamSynchronize(stream)); }
-        p_mark = prof_now();
-    };
-    const auto prof_add = [&](double& sink) {
-        if (prof) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            const double now = prof_now();
-            sink += now - p_mark;
-            p_mark = now;
-        }
-    };
     auto scope       = work.scope();
     Tensor ids       = work.alloc(DType::I32, {w, b});
     Tensor positions = work.alloc(DType::I32, {w, b});
@@ -279,7 +251,6 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
     Tensor normed_flat   = normed.view({h, columns});
     target_.embed(ids.view({columns}), residual_flat, stream);
     ops::rmsnorm(residual_flat, p.layers.front().input_norm, eps, false, normed_flat, stream);
-    prof_add(p_prefix);
     const ops::SlidingWindowAttentionExecutionEnvelope envelope{0, max_context_};
     const float scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(d)));
     const bool norm_rope = fused_norm_rope(c, w, b);
@@ -287,7 +258,6 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
         const auto& layer = p.layers[l];
         const bool last   = l + 1 == p.layers.size();
         nvtx::ScopedRange layer_range(nvtx::Name::DFlashLayer, nvtx::Category::DFlash, l);
-        prof_sync();
         {
             // Attention over the normalized input, causal inside the block.
             auto branch   = work.scope();
@@ -322,22 +292,10 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
                 ops::rope(flat_positions, d, c.rope_theta, q_heads, k_heads, stream);
             }
             Tensor attended = work.alloc(DType::BF16, {d, hq, w, b});
-            // The bridge's rows are its own block, so a query row sees the rows at or before it;
-            // no KVMem floor applies here (min_positions stays null).
-            if (ring[l].storage == KvCacheStorage::Float16) {
-                // --draft-kv-dtype f16: the dedicated DSpine kernel reads the ring natively
-                // instead of the generic sliding-window kernel's BF16 context.
-                ops::dspine_causal_attention(
-                    q, key, value, positions, call.valid_columns, Tensor{}, call.lanes, ring[l].k,
-                    ring[l].v, static_cast<std::int32_t>(ring[l].capacity),
-                    static_cast<std::int32_t>(ring[l].padded_capacity),
-                    static_cast<std::int32_t>(window_), scale, attended, stream);
-            } else {
-                ops::sliding_window_attention(q, key, value, positions, call.valid_columns,
-                                              call.lanes, Tensor{}, {d, hq, kv}, window_, scale,
-                                              ring[l], envelope, work, attended, stream,
-                                              ops::SlidingWindowMask::Causal);
-            }
+            ops::sliding_window_attention(q, key, value, positions, call.valid_columns,
+                                          call.lanes, {d, hq, kv}, window_,
+                                          ops::SlidingWindowMask::Causal, scale, ring[l],
+                                          envelope, work, attended, stream);
             const Tensor attended_flat = attended.view({d * hq, columns});
             if (fused_add(layer.output)) {
                 ops::linear_add(attended_flat, layer.output.weight, residual_flat,
@@ -348,7 +306,6 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
                 ops::residual_add(output, residual_flat, stream);
             }
         }
-        prof_add(p_attn);
         {
             // The MLP over the post-attention norm; the residual then holds the bridge's raw row.
             auto branch    = work.scope();
@@ -374,7 +331,6 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
                 ops::residual_add(down, residual_flat, stream);
             }
         }
-        prof_add(p_mlp);
         {
             // The bridge's write, and the next layer's (or the final) norm of its output.
             auto branch       = work.scope();
@@ -395,7 +351,6 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
             ops::dspine_bridge_finish(residual, rms, delta, next, eps, residual, normed,
                                       last ? &denominator : nullptr, stream);
         }
-        prof_add(p_bridge);
     }
     // The mask columns' final hidden, packed row after row: the head's candidates, then the
     // refinement's walk over them.
@@ -418,7 +373,6 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
         Tensor candidates = call.candidates;
         ops::candidate_topk(logits, target_.domain, candidates, scores, work, stream);
     }
-    prof_add(p_head);
     Tensor drafts     = call.drafts;
     Tensor proposal_q = call.proposal_q;
     Tensor confidence = call.confidence;
@@ -426,14 +380,6 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
                      p.sender_table, p.gate_bias, call.anchors, call.frontiers, call.configs,
                      drafts, proposal_q, confidence.data != nullptr ? &confidence : nullptr, work,
                      stream);
-    prof_add(p_refine);
-    if (prof) {
-        std::fprintf(stderr,
-                     "[draft-prof-A] prefix %.2f layers %.2f (attn %.2f mlp %.2f bridge %.2f) "
-                     "head %.2f refine %.2f ms | k=%d cols=%d\n",
-                     p_prefix, p_attn + p_mlp + p_bridge, p_attn, p_mlp, p_bridge,
-                     p_head, p_refine, static_cast<int>(k), static_cast<int>(columns));
-    }
 }
 
 std::int32_t Drafter::prepare_columns(const Model& model, std::int32_t max_batch,

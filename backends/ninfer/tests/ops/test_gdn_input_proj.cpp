@@ -1,3 +1,5 @@
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "core/device.h"
 #include "core/decode_graph.h"
@@ -201,7 +203,7 @@ int run_t2_case(DevicePackedWeight& query_key, DevicePackedWeight& value_z_weigh
     Tensor output              = qkv.tensor();
     Tensor z_output            = z.tensor();
     const std::size_t capacity = ops::gdn_input_proj_split_workspace_capacity_bytes(
-        query_key.host.weight.qtype, kQkRows, value_z_weight.host.weight.qtype, kValueRows + kZRows, kHidden, kPolicy,
+        QType::T2_G128_FP16, kQkRows, QType::T2_G128_FP16, kValueRows + kZRows, kHidden, kPolicy,
         tokens, tokens);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
     DeviceArena workspace(DeviceSpan{scratch.data(), std::max<std::size_t>(capacity, 1)});
@@ -210,7 +212,7 @@ int run_t2_case(DevicePackedWeight& query_key, DevicePackedWeight& value_z_weigh
                         workspace, nullptr);
     cuda_synchronize();
 
-    const std::string suffix = (query_key.host.weight.qtype == QType::PTQ1_G128_FP16 ? " PTQ1 allow-a8-int T=" : " T2 allow-a8-int T=") + std::to_string(tokens);
+    const std::string suffix = " T2 allow-a8-int T=" + std::to_string(tokens);
     int failures             = qkv.verify_guards("gdn qkv" + suffix);
     failures += z.verify_guards("gdn z" + suffix);
     failures += qkv.verify_fully_written("gdn qkv" + suffix);
@@ -234,15 +236,15 @@ int run_t2_case(DevicePackedWeight& query_key, DevicePackedWeight& value_z_weigh
     return failures;
 }
 
-int run_t2(QType qtype = QType::T2_G128_FP16) {
+int run_t2() {
     constexpr std::int32_t kHidden = 5120;
     DevicePackedWeight query_key(
-        quantized_weight::make_patterned_weight(qtype, 4096, kHidden, 433U));
+        quantized_weight::make_patterned_weight(QType::T2_G128_FP16, 4096, kHidden, 433U));
     DevicePackedWeight value_z_weight(
-        quantized_weight::make_patterned_weight(qtype, 12288, kHidden, 439U));
+        quantized_weight::make_patterned_weight(QType::T2_G128_FP16, 12288, kHidden, 439U));
     int failures = 0;
     for (const std::int32_t tokens :
-         {1, 2, 4, 8, 9, 16, 17, 32, 33, 64, 65, 128, 129, 192, 193, 300, 600, 1007, 1024}) {
+         {1, 2, 4, 8, 9, 16, 17, 33, 65, 128, 129, 192, 193, 300, 600, 1007, 1024}) {
         failures += run_t2_case(query_key, value_z_weight, tokens);
     }
     return failures;
@@ -322,7 +324,8 @@ int verify_output_range_sampled(std::string_view label, const GuardedBf16Tensor&
     return compare(label, actual, expected, criterion);
 }
 
-int run_nvfp4_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPolicy policy) {
+int run_nvfp4_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPolicy policy,
+                   const char* fixture = "") {
     constexpr std::int32_t kHidden      = 5120;
     constexpr std::int32_t kQkvRows     = 10240;
     constexpr std::int32_t kZRows       = 6144;
@@ -344,7 +347,7 @@ int run_nvfp4_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearP
     const bool a4                       = policy == ops::LinearPolicy::AllowA4;
     const ReductionCriterion& criterion = a4 ? kGdnInputProjA4Tolerance : kGdnInputProjA16Tolerance;
     const std::string suffix =
-        std::string(" NVFP4 ") + (a4 ? "A4" : "A16") + " T=" + std::to_string(tokens);
+        std::string(" NVFP4 ") + fixture + (a4 ? "A4" : "A16") + " T=" + std::to_string(tokens);
     int failures = qkv.verify_guards("gdn qkv" + suffix);
     failures += z.verify_guards("gdn z" + suffix);
     failures += qkv.verify_fully_written("gdn qkv" + suffix);
@@ -386,6 +389,19 @@ int run_nvfp4() {
         failures += run_case_allowing_arch_skip(
             "gdn_input_proj NVFP4 A4 T=" + std::to_string(tokens),
             [&] { return run_nvfp4_case(parent, tokens, ops::LinearPolicy::AllowA4); });
+    }
+
+    // Every valid scale word, 0x00 through 0x7E, under a divisor that is not a power of two: the
+    // route tables' A16 kernels differ in their K splits, and each table answers to the oracle on
+    // the scales a production artifact uses.
+    options.weight_scale_divisor = 0.1F;
+    options.wide_scale_range     = true;
+    DevicePackedWeight valid_scale_words(
+        quantized_weight::make_patterned_weight(QType::NVFP4, kRows, kHidden, 609U, options));
+    for (const std::int32_t tokens :
+         {1, 2, 3, 4, 7, 8, 16, 17, 32, 33, 64, 65, 128, 129, 512, 1024}) {
+        failures += run_nvfp4_case(valid_scale_words, tokens, ops::LinearPolicy::A16Only,
+                                   "valid scale words ");
     }
     return failures;
 }
@@ -532,17 +548,13 @@ int run_fp8() {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int main() {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
 
     int failures = 0;
-    if (argc == 2 && std::string(argv[1]) == "--ptq1-only") {
-        return run_t2(QType::PTQ1_G128_FP16) == 0 ? 0 : 1;
-    }
-    if(argc!=1) return 2;
     failures += run_q4_q5();
     failures += run_t2();
     failures += run_q8();

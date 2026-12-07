@@ -66,23 +66,22 @@ struct PagedKVStorageLayout {
     case KvCacheStorage::BFloat16:
         return symmetric({DType::BF16, head_dim, DType::U8, 0});
     case KvCacheStorage::Float16:
-        return symmetric({DType::FP16, head_dim, DType::U8, 0});
-    case KvCacheStorage::Int8Group64:
-        // INT8-G64: one FP16 scale per 64 values. 256 is the target's full-attention dim; 128
-        // is the DFlash2 draft ring.
-        if (head_dim % 64 == 0) {
-            return symmetric({DType::I8, head_dim, DType::FP16, head_dim / 64});
+        if (head_dim == kD256KVCacheHeadDim) {
+            return symmetric({DType::FP16, head_dim, DType::U8, 0});
         }
+        break;
+    case KvCacheStorage::Int8Group64:
+        if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::I8, 256, DType::FP16, 4}); }
         break;
     case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
         // RotorQuant rk8v4 (this fork only): the key plane is the same rotated INT8 coding as
         // Int8Group64; the value plane packs two signed 4-bit codes per byte (U8, half the
         // leading extent) with a finer 32-value scale group, so its scale plane is twice as wide.
-        if (head_dim % 64 == 0) {
+        if (head_dim == kD256KVCacheHeadDim) {
             return {storage,
                     head_dim,
-                    {DType::I8, head_dim, DType::FP16, head_dim / 64},
-                    {DType::U8, head_dim / 2, DType::FP16, head_dim / 32}};
+                    {DType::I8, head_dim, DType::FP16, 4},
+                    {DType::U8, head_dim / 2, DType::FP16, 8}};
         }
         break;
     case KvCacheStorage::RotatedLloyd4KeyInt4Value:
@@ -114,6 +113,10 @@ struct PagedKVStorageLayout {
     case KvCacheStorage::Nvfp4Group16:
         if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::U8, 128, DType::U8, 16}); }
         break;
+    case KvCacheStorage::Bf16Packed:
+        // 384 bytes of codes and exponent nibbles and an 8-byte side record a row.
+        if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::U8, 384, DType::U8, 8}); }
+        break;
     case KvCacheStorage::Fp8KeyNvfp4Value:
         if (head_dim == kD256KVCacheHeadDim) {
             return {storage,
@@ -121,6 +124,9 @@ struct PagedKVStorageLayout {
                     {DType::FP8_E4M3FN, 256, DType::FP16, 1},
                     {DType::U8, 128, DType::U8, 16}};
         }
+        break;
+    case KvCacheStorage::Mxfp8:
+        // Inkling 2's own planes (models/inkling2/kv_format.h); no paged form.
         break;
     }
     throw std::invalid_argument("unsupported paged KV-cache storage geometry");

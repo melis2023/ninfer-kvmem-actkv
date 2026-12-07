@@ -1,8 +1,8 @@
 #include "core/decode_graph.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
+#include "core/device_wait.h"
 #include "core/nvtx.h"
-#include "core/resident_memory.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -131,7 +131,6 @@ void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
     // other kernels than the planner foresaw (cuBLAS chooses its kernels per call, which sm_70's wide
     // projections use), so the executable is instantiated from the definition instead. The failed
     // update leaves the executable as it was and its error is not sticky.
-    if (err != cudaSuccess && err != cudaErrorGraphExecUpdateFailure && core::current_resident_memory()) { CUDA_CHECK(err); }
     if (err == cudaErrorGraphExecUpdateFailure) {
         (void)cudaGetLastError();
         instantiate(definition);
@@ -152,7 +151,7 @@ void DecodeGraphExecutable::launch(cudaStream_t stream) {
     // This range executes for every replay; ranges in the captured body execute only at capture.
     nvtx::ScopedRange launch_range(nvtx::Name::CudaGraphLaunch, nvtx::Category::Graph);
     if (!ready()) { throw std::logic_error("cannot launch an empty CUDA Graph executable"); }
-    CUDA_CHECK(cudaGraphLaunch(exec_, stream));
+    CUDA_CHECK(ninfer::launch_graph(exec_, stream));
 }
 
 bool DecodeGraphExecutable::ready() const noexcept { return exec_ != nullptr; }

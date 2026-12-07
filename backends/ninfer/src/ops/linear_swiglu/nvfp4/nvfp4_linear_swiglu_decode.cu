@@ -1,7 +1,7 @@
 #include "core/weight.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_plan.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/common/math.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/linear/nvfp4/nvfp4_config.h"
@@ -46,12 +46,9 @@ __global__ __launch_bounds__(
     const int parent_rows[Schedule::kRowsPerWarp] = {gate_row, gate_row + kIntermediate};
 
     float accumulators[Schedule::kRowsPerWarp][Schedule::kAccumulatorChains] = {};
-    compute_nvfp4_rows<Geometry, Schedule>(x, codes, scales, shared,
-                                           inverse_weight_divisor * 32768.0F,
-                                           // folds the decoder's 2^14 rescale and the table's
-                                           // half scale (bit-exact)
-                                           parent_rows, warp * Schedule::kRowsPerWarp, lane,
-                                           accumulators);
+    compute_nvfp4_rows<Geometry, Schedule>(
+        x, codes, scales, shared, inverse_weight_divisor * kNvfp4A16CoefficientFold, parent_rows,
+        warp * Schedule::kRowsPerWarp, lane, accumulators);
 
     float gate = 0.0F;
     float up   = 0.0F;

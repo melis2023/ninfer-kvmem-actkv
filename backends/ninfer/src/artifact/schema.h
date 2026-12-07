@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
@@ -110,8 +111,13 @@ struct Directory {
     [[nodiscard]] const Component& component(std::string_view name) const;
 };
 
+// An artifact stands alone. An overlay (metadata `overlay: true`) is one file of components that
+// target components of the base artifact the Reader attaches it to; each target is resolved there.
+enum class DirectoryRole { Artifact, Overlay };
+
 [[nodiscard]] Json parse_json(std::string_view text, std::string_view label);
-[[nodiscard]] Directory parse_directory(const Json& root, std::string_view entry_name);
+[[nodiscard]] Directory parse_directory(const Json& root, std::string_view entry_name,
+                                        DirectoryRole role = DirectoryRole::Artifact);
 
 // Shared cold-data primitives. Architecture config parsers use these without moving their
 // field sets or mathematical constraints into the container schema.

@@ -1,9 +1,9 @@
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 
 #include "ops/dynamic_grouped_conv/bf16/bf16_dynamic_grouped_conv_prepare_plan.h"
 #include "ops/dynamic_grouped_conv/q8/q8_dynamic_grouped_conv_add_plan.h"
-#include "ops/linear/nvfp4/nvfp4_format.h"
 
 #include <array>
 #include <cmath>
@@ -199,12 +199,9 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
                                                        finish_delta, workspace, stream);
 }
 
-std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(QType projection_type,
-                                                                     std::int32_t input_rows,
-                                                                     std::int32_t min_width,
-                                                                     std::int32_t max_width,
-                                                                     std::int32_t min_batch_size,
-                                                                     std::int32_t max_batch_size) {
+std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+    QType projection_type, std::int32_t input_rows, std::int32_t min_width,
+    std::int32_t max_width, std::int32_t min_batch_size, std::int32_t max_batch_size) {
     return detail::q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
         projection_type, input_rows, min_width, max_width, min_batch_size, max_batch_size);
 }
@@ -229,15 +226,6 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
     require_tensor(finish_delta, DType::BF16, kGroups, kTaps, width, batch_size, kAddOp,
                    "finish_delta");
     require_tensor(residual, DType::BF16, kHidden, width, batch_size, 1, kAddOp, "residual");
-    if (projection_weight.qtype == QType::NVFP4) {
-        if (projection_weight.n != kHidden || projection_weight.k != input_rows)
-            throw std::invalid_argument("linear dynamic grouped conv add: invalid projection_weight");
-        (void)detail::validate_nvfp4_weight(projection_weight, kAddOp);
-        require_finish_nonoverlap(x, projection_weight, base_kernel, finish_delta, residual, workspace);
-        detail::materialized_linear_dynamic_grouped_conv_add_dispatch(
-            x, projection_weight, base_kernel, finish_delta, residual, workspace, stream);
-        return;
-    }
     if (materialized_projection(projection_weight, input_rows)) {
         require_finish_nonoverlap(x, projection_weight, base_kernel, finish_delta, residual,
                                   workspace);

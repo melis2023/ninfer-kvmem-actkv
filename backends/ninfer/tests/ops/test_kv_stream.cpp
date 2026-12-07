@@ -11,8 +11,10 @@
 // calls followed by kv_stream_evict, and single steps replayed from a captured graph whose
 // position, inputs and selections change between replays.
 #include "core/arena.h"
-#include "core/device.h"
+#include "core/device_buffer.h"
+#include "core/device_launch.h"
 #include "core/paged_kv_storage.h"
+#include "core/pinned_memory.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/kv_stream.h"
 #include "ninfer/ops/sparse_attention.h"
@@ -39,6 +41,8 @@ constexpr int kDim = 256, kQHeads = 24, kKvHeads = 2, kTop = 512, kPage = 64, kB
 const char* storage_name(KvCacheStorage storage) {
     switch (storage) {
     case KvCacheStorage::BFloat16: return "bf16";
+    case KvCacheStorage::Float16:
+        return "fp16";
     case KvCacheStorage::Int8Group64: return "int8";
     case KvCacheStorage::Fp8E4M3Row256: return "fp8";
     case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64: return "rk8v4";
@@ -180,8 +184,9 @@ struct Layer {
 // Device inputs of one call of up to 16 (narrow) or `wide` tokens at fixed addresses.
 struct Inputs {
     DeviceBuffer k, v, positions, first, selected, counts, q;
+
     explicit Inputs(int capacity)
-        : k(std::size_t(capacity) * kKvHeads * kDim * 2), v(k.bytes),
+        : k(std::size_t(capacity) * kKvHeads * kDim * sizeof(float)), v(k.bytes),
           positions(std::size_t(capacity) * 4), first(4),
           selected(std::size_t(kTop) * ops::kKvStreamMaxTokens * 4),
           counts(std::size_t(ops::kKvStreamMaxTokens) * 4),
@@ -211,8 +216,13 @@ public:
         }
         std::vector<std::int32_t> positions(static_cast<std::size_t>(t));
         std::iota(positions.begin(), positions.end(), position_);
-        CUDA_CHECK(cudaMemcpyAsync(in_.k.p, kb.data(), kb.size() * 2, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(in_.v.p, vb.data(), vb.size() * 2, cudaMemcpyHostToDevice, stream));
+        const bool half = layer_.storage == KvCacheStorage::Float16;
+        CUDA_CHECK(cudaMemcpyAsync(in_.k.p, half ? static_cast<const void*>(k.data()) : kb.data(),
+                                   k.size() * (half ? sizeof(float) : 2), cudaMemcpyHostToDevice,
+                                   stream));
+        CUDA_CHECK(cudaMemcpyAsync(in_.v.p, half ? static_cast<const void*>(v.data()) : vb.data(),
+                                   v.size() * (half ? sizeof(float) : 2), cudaMemcpyHostToDevice,
+                                   stream));
         CUDA_CHECK(cudaMemcpyAsync(in_.positions.p, positions.data(), positions.size() * 4,
                                    cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(in_.first.p, &position_, 4, cudaMemcpyHostToDevice, stream));
@@ -220,8 +230,9 @@ public:
     }
 
     void append_kernels(int t, const PagedKVLayerView& cache, cudaStream_t stream) {
-        const Tensor k(in_.k.p, DType::BF16, {kDim, kKvHeads, t});
-        const Tensor v(in_.v.p, DType::BF16, {kDim, kKvHeads, t});
+        const auto dtype = layer_.storage == KvCacheStorage::Float16 ? DType::FP32 : DType::BF16;
+        const Tensor k(in_.k.p, dtype, {kDim, kKvHeads, t});
+        const Tensor v(in_.v.p, dtype, {kDim, kKvHeads, t});
         const Tensor positions(in_.positions.p, DType::I32, {t});
         ops::kv_cache_append(k, v, positions, cache, stream);
     }
@@ -402,7 +413,8 @@ int main() {
     std::uint32_t seed = 7300;
     for (const KvCacheStorage storage :
          {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-          KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, KvCacheStorage::Nvfp4Group16}) {
+          KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, KvCacheStorage::Nvfp4Group16,
+          KvCacheStorage::Float16}) {
         for (const Plan& plan : plans) { failures += run(storage, plan, seed++); }
     }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " kv_stream\n";

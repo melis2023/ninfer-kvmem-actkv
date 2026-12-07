@@ -114,6 +114,7 @@ retained `model-inputs.json` as job inputs; stage HF authentication first. It om
 `/workspace/ccache` and travels between rentals through the private bucket `WaveCut/ninfer-cache`
 (`ccache/cuda<release>-sm<arch>-<distribution>-<machine>.tar`): `build.sh` pulls it into a new pod
 before the first compile and pushes it after every build (`NINFER_CCACHE_PUSH=0` skips the push).
+A push replaces the key's archive, so the bucket holds one cache per key.
 `NINFER_CUDA_ARCH` selects the build's target and its cache (default `86`), and `NINFER_BUILD_DIR`
 its tree.
 Both steps need the credential `hf_archive.py --stage-auth` leaves at `/run/ninfer-hf/token`;
@@ -130,14 +131,15 @@ python3.11 scripts/pods/harness.py start build scripts/pods/build.sh --after boo
 `serve_ab.py PLAN.json --out DIR` runs ninfer-serve configurations interleaved: round r starts at
 configuration r mod n, each start passes over the prompts `repeat` times, and every request is
 greedy with EOS ignored. It records decode and prefill rates, time to first token, the expert
-cache's hits and bytes moved, and each answer's digest, and writes a per-configuration summary with
-ranges and the change against the first configuration. Servers run in their own process group and
-are ended on exit or SIGTERM, so `stop-job` leaves none behind. Stage the plan and any prompt files
-with `--input`.
+cache's hits and bytes moved, and each answer's digest over its reasoning and its content, and
+writes a per-configuration summary with ranges and the change against the first configuration.
+Servers run in their own process group and are ended on exit or SIGTERM, so `stop-job` leaves none
+behind. Stage the plan and any prompt files with `--input`.
 
 `residency_check.sh` (MODEL and TABLE in the environment) scores the first 40 KB of the WikiText
 stream with host and with disk experts and fails unless the two agree exactly. Run it after any
-change to the expert cache, the misses, the slot pool or the prefetch.
+change to the expert cache, the misses, the slot pool or the prefetch; `ARGS='--devices 0,1'` runs
+both on two pipeline stages, which a change to their copy streams or events also needs.
 
 ## Flash-Next qualification routines
 
@@ -146,7 +148,7 @@ job script for `start`; the `compare_*.py` scripts read finished jobs' results l
 
 | routines | what they check |
 |---|---|
-| `mtp_assemble_local.sh`, `mtp_qualify.sh`, `mtp_vision.sh`, `mtp_publish.sh`, `mtp_release.sh` | attaching Unsloth's MTP block to the published models without touching their other objects, host/disk MTP repetition, the media fallback, and the verified public update |
+| `mtp_assemble_local.sh`, `mtp_qualify.sh`, `mtp_vision.sh`, `mtp_publish.sh`, `mtp_release.sh` | attaching Unsloth's MTP block to the published models without touching their other objects, host/disk MTP repetition, media requests drafting, and the verified public update |
 | `ngram_corpus_build.py`, `ngram_profile_broad.py`, `ngram_profile_native_check.sh`, `ngram_profile_attach.sh`, `ngram_profile_engine.sh`, `ngram_profile_publish.sh` | the broad hot-row profile: corpus sampling, per-group held-out hits, byte equality with the C++ profiler, attaching it to the table, Engine RAM hits |
 | `ngram_cpu_checks.sh`, `ngram_row_cache_checks.sh`, `ngram_default_check.sh`, `ngram_profile_checks.sh`, `compare_ngram_cache.py` | the row reader's OS queue (io_uring, with the positioned-read fallback), exact rows, failure and eviction, the opt-in row cache; `ngram_cpu_checks.sh` needs no GPU and runs in a plain Linux container |
 | `hc_build.sh`, `hc_oracles.sh`, `hc_checks.sh` | the hyper-connection kernels against their oracles and the paired HC benchmark |
@@ -189,8 +191,10 @@ Keep model deletion separate from upload; a failed backup does not authorize del
 Large artifact work that needs no GPU runs on a CPU Pod: `runpod_cpu.py create` provisions a 4-vCPU
 Pod with a temporary volume (select `.local/pods/runpod-cpu/pod.json` with `NINFER_POD_STATE`), the
 same harness deploys and runs on it, and `runpod_cpu.py destroy` deletes only that Pod and volume
-once a local `cleanup-approved.json` receipt authorizes it. Model weights stay on the remote Linux
-host; the release scripts refuse macOS and paths outside `/workspace`, hash-check every source,
+once a local `cleanup-approved.json` receipt authorizes it. The script uses REST v2 through
+`~/runpod/pod-lib.sh`; its local guard stops the Pod two hours after creation, and `stop`,
+`destroy` and the guard itself remove its launchd job on macOS. Model weights stay on the remote
+Linux host; the release scripts refuse macOS and paths outside `/workspace`, hash-check every source,
 read back every output object before uploading it, and record the local SHA-256, the remote hash
 and the size before deleting temporary copies. A successful upload does not establish GPU
 qualification.

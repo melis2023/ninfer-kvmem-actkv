@@ -68,7 +68,8 @@ void hadamard_transform(const Tensor& x, const Tensor& signs, bool inverse, Tens
  * Workspace:
  *   None. No persistent state side effect.
  */
-void silu_mul_hadamard(const Tensor& plane, const Tensor& signs, Tensor& out, cudaStream_t stream);
+void silu_mul_hadamard(const Tensor& plane, const Tensor& signs, Tensor& out, cudaStream_t stream,
+                       void* vector_input = nullptr, bool transposed = false);
 
 
 /**
@@ -93,13 +94,21 @@ void silu_mul_hadamard(const Tensor& plane, const Tensor& signs, Tensor& out, cu
  *
  * Effects: writes all of out; inputs and signs are preserved (x only when out does not alias it).
  * No workspace or persistent state.
+ *
+ * A non-null `vector_input` (here and in silu_mul_hadamard) also receives out as the GGUF vector
+ * products' q8_1 activation of [K, columns] (gguf::vector_activation_bytes, 16-byte aligned, not
+ * overlapping out), transposed where `transposed` says so (ops::gguf_vector_input): byte for byte
+ * what gguf::quantize_vector_activation writes from the stored out.
  */
 void rmsnorm_hadamard(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
-                      const Tensor& signs, Tensor& out, cudaStream_t stream);
+                      const Tensor& signs, Tensor& out, cudaStream_t stream,
+                      void* vector_input = nullptr, bool transposed = false);
 void gated_rmsnorm_hadamard(const Tensor& x, const Tensor& weight, const Tensor& z, float eps,
-                            const Tensor& signs, Tensor& out, cudaStream_t stream);
+                            const Tensor& signs, Tensor& out, cudaStream_t stream,
+                            void* vector_input = nullptr, bool transposed = false);
 void sigmoid_mul_hadamard(const Tensor& gate, const Tensor& x, const Tensor& signs, Tensor& out,
-                          cudaStream_t stream);
+                          cudaStream_t stream, void* vector_input = nullptr,
+                          bool transposed = false);
 
 
 /**
@@ -108,10 +117,10 @@ void sigmoid_mul_hadamard(const Tensor& gate, const Tensor& x, const Tensor& sig
  * Gathers rows of a Hadamard-rotated ternary table and restores them to the primal basis:
  *   out[b*1024+i, t] = 2^-5 * signs[b*1024+i] * sum_j H[i][j] * table[ids[t], b*1024+j]
  * i.e. the inverse hadamard_transform of each dequantised row. `table` is a row-split
- * t2_g128_fp16, ptq1_g128_fp16 or t5_g128_fp16 [vocab, K] weight, `signs` BF16 [K] of +1 / -1 (K a multiple of 1024), `ids` I32 [T]
- * with every id in [0, vocab), `out` BF16 [K, T]; signs and out are 16-byte aligned. The
- * dequantised values enter the transform unrounded, so out carries one BF16 rounding. No workspace
- * or persistent state.
+ * t2_g128_fp16 or a gguf_ptq1_0 [vocab, K] weight (its qdata 4-byte aligned), `signs` BF16 [K] of
+ * +1 / -1 (K a multiple of 1024), `ids` I32 [T] with every id in [0, vocab), `out` BF16 [K, T];
+ * signs and out are 16-byte aligned. The dequantised values enter the transform unrounded, so out
+ * carries one BF16 rounding. No workspace or persistent state.
  */
 void embedding_rotated(const Tensor& ids, const Weight& table, const Tensor& signs, Tensor& out,
                        cudaStream_t stream);

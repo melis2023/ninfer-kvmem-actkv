@@ -2,9 +2,14 @@
 
 #include "artifact/binder.h"
 #include "artifact/reader.h"
+#include "core/qtype.h"
+#include "core/tensor_split.h"
+#include "core/weight_view.h"
+#include "models/expert_parallel.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/load/bindings.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <array>
 #include <string>
@@ -45,7 +50,7 @@ FrontendResources bind_resources(artifact::Binder& binder, const TextConfig& con
 
 void tail(Bindings& b, WeightId id) {
     for (const auto& part : b.at(id).reference.binding.parts) {
-        if (is_gguf(b.binder.reader().geometry(part.object).format)) {
+        if (is_gguf(b.binder.geometry(part.object).format)) {
             b.binder.device_tail(part.object, kRowTail);
         }
     }
@@ -82,9 +87,12 @@ std::vector<ExpertBlob> expert_blobs(const artifact::Reader& reader,
         blob.bytes = rows * row_bytes;
         blob.zero_tail = kRowTail;
         const auto offset = start + e * blob.bytes;
-        if (reference.residency == artifact::Residency::Pinned) {
+        // A host expert the pinned block could not hold is read from the files, as on disk.
+        if (reference.residency == artifact::Residency::PinnedOrFiles &&
+            backing.pinned(part.object)) {
             const auto* parent = backing.pinned_parent(part.object).data;
             blob.pinned = parent + offset;
+            blob.pinned_device = backing.pinned_device_alias(blob.pinned, std::size_t(blob.bytes));
             blob.pinned_region = reinterpret_cast<std::uintptr_t>(parent);
         } else {
             const auto logical = reader.directory().tensor(part.object).offset + offset;
@@ -120,6 +128,29 @@ ops::WeightInput Model::input(WeightId id) const {
     return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
 }
 
+std::vector<double> default_expert_split(const artifact::Reader& reader, const LoadOptions& options,
+                                         std::span<const std::uint64_t> free_bytes,
+                                         std::span<const double> speed) {
+    // A DSpine drafter and its head-write table sit on rank 0 too.
+    std::vector<std::uint64_t> rank_free(free_bytes.begin(), free_bytes.end());
+    if (!options.dspine.empty() && !rank_free.empty()) {
+        const std::uint64_t drafter = dspine::weight_bytes(options.dspine) +
+                                      dspine::head_write_bytes(dspine::read_config(options.dspine));
+        rank_free.front() -= std::min(rank_free.front(), drafter);
+    }
+    return models::default_expert_split(
+        reader,
+        [&](std::string_view name) {
+            return name.starts_with("text/") || (options.assistant && name.starts_with("mtp/")) ||
+                   (options.vision == VisionPlacement::Device && name.starts_with("vision/")) ||
+                   (!options.dflash.empty() && name.starts_with(options.dflash + "/"));
+        },
+        [](std::string_view name) {
+            return name.ends_with("/moe/gate_up") || name.ends_with("/moe/down");
+        },
+        rank_free, speed);
+}
+
 bool is_gemma4(const artifact::Reader& reader) {
     const auto& components = reader.directory().components;
     const auto text        = components.find("text");
@@ -138,12 +169,56 @@ bool has_vision(const artifact::Reader& reader) {
     return is_gemma4(reader) && reader.directory().components.contains("vision");
 }
 
+bool has_dflash(const artifact::Reader& reader, std::string_view component) {
+    if (!is_gemma4(reader) || (component != "dflash" && component != "dspark")) { return false; }
+    const auto& components = reader.directory().components;
+    const auto found       = components.find(std::string(component));
+    if (found == components.end()) { return false; }
+    const auto& config = found->second.config;
+    return config.is_object() && config.contains("architectures") &&
+           config.at("architectures").is_array() && config.at("architectures").size() == 1 &&
+           config.at("architectures")[0] == "Gemma4DFlashDraftModel";
+}
+
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
                                   DeviceContext& device, const StartupObserver* observer) {
     if (!is_gemma4(reader)) {
         throw artifact::ArtifactError("the artifact's text component is not Gemma4ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory().component("text").config);
+    if (!options.dspine.empty()) {
+        if (options.assistant) {
+            throw std::invalid_argument("Gemma 4 drafts with one drafter: its assistant or a DSpine "
+                                        "drafter");
+        }
+        dspine::check_target(dspine::read_config(options.dspine), config.hidden_size,
+                             config.vocab_size, config.num_hidden_layers, "Gemma 4");
+    }
+    std::optional<dflash::Config> dflash_config;
+    if (!options.dflash.empty()) {
+        if (options.assistant || !options.dspine.empty()) {
+            throw std::invalid_argument("Gemma 4 drafts with one drafter: its assistant, a DSpine "
+                                        "drafter or its " + options.dflash + " drafter");
+        }
+        if (!has_dflash(reader, options.dflash)) {
+            throw artifact::ArtifactError(
+                "the artifact holds no Gemma 4 " + options.dflash + " drafter (convert with "
+                "--components text," + options.dflash + " --source " + options.dflash + "=DIR)");
+        }
+        const dflash::Config& fc = dflash_config.emplace(
+            dflash::parse_config(reader.directory().component(options.dflash).config));
+        // Tap position p is block p's output: the hidden state after it.
+        dflash::check_target(fc, config.hidden_size, config.vocab_size, config.num_hidden_layers,
+                             "Gemma 4");
+        if ((fc.markov_rank != 0) != (options.dflash == "dspark")) {
+            throw artifact::ArtifactError("Gemma 4 " + options.dflash + ": a dspark drafter has "
+                                          "the Markov head, a dflash drafter none");
+        }
+        if (fc.logit_softcap != config.final_logit_softcapping) {
+            throw artifact::ArtifactError("Gemma 4 " + options.dflash + ": the drafter's soft cap "
+                                          "is not the model's");
+        }
+    }
     const bool vision = options.vision != VisionPlacement::None;
     if (vision && !has_vision(reader)) {
         throw artifact::ArtifactError(
@@ -155,6 +230,31 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     const bool offload = options.experts != ExpertResidency::Device;
     if (offload && !config.moe) {
         throw artifact::ArtifactError("Gemma 4: expert residency requires an MoE model");
+    }
+    // Expert parallelism: rank r holds owners[block][r] of every MoE block.
+    ExpertOwners owners;
+    if (!options.expert_split.empty()) {
+        if (!config.moe) {
+            throw std::invalid_argument("--tensor-parallel divides Gemma 4's experts over the "
+                                        "devices: it needs an MoE model");
+        }
+        if (offload) {
+            throw std::invalid_argument("--tensor-parallel divides Gemma 4's experts over the "
+                                        "devices: it needs --expert-residency device");
+        }
+        if (options.expert_split.size() != device.size() || device.size() < 2) {
+            throw std::invalid_argument("expert parallelism needs one share per device rank");
+        }
+        owners = place_experts(config.num_experts, config.num_hidden_layers,
+                               split_shares(config.num_experts,
+                                            unit_positions(config.num_experts, 1),
+                                            options.expert_split),
+                               options.expert_counts);
+    } else if (!options.expert_counts.empty()) {
+        throw std::invalid_argument("Gemma 4: an expert placement needs expert parallelism");
+    } else if (device.size() != 1) {
+        throw std::invalid_argument("Gemma 4 runs on one device, or divides its experts over "
+                                    "several with --tensor-parallel");
     }
     std::vector<std::array<artifact::ParameterReference, 2>> expert_references;
     const std::uint64_t h = config.hidden_size;
@@ -200,7 +300,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             moe.expert_scale  = b.direct(m + "expert_scale", {e}, QType::FP32);
             if (offload) {
                 const auto residency = options.experts == ExpertResidency::Host
-                                           ? artifact::Residency::Pinned : artifact::Residency::Values;
+                                           ? artifact::Residency::PinnedOrFiles
+                                           : artifact::Residency::Values;
                 expert_references.push_back({
                     binder.parameter(m + "gate_up", {e * 2 * w, h}, residency),
                     binder.parameter(m + "down", {e * h, w}, residency)});
@@ -212,6 +313,18 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                         throw artifact::ArtifactError(use.first +
                             ": streamed GGUF experts require an activation policy and no auxiliaries");
                     }
+                }
+            } else if (!owners.empty()) {
+                for (std::size_t r = 0; r < device.size(); ++r) {
+                    const auto held    = owners[i][r];
+                    const auto gate_up = qwen3_5::loading::expert_rows(held, 2 * w);
+                    const auto down    = qwen3_5::loading::expert_rows(held, h);
+                    moe.gate_up_shares.push_back(
+                        b.piece(m + "gate_up", {e * 2 * w, h}, {m + "input"}, {}, r, gate_up));
+                    moe.down_shares.push_back(
+                        b.piece(m + "down", {e * h, w}, {m + "product"}, {}, r, down));
+                    tail(b, moe.down_shares.back());
+                    tail(b, moe.gate_up_shares.back());
                 }
             } else {
                 moe.gate_up = b.parameter(m + "gate_up", {e * 2 * w, h}, {m + "input"});
@@ -313,6 +426,54 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         vision_parts.weights   = std::move(vw_);
         vision_parts.placement = options.vision;
     }
+    // A DFlash or DSpark drafter on rank 0: its projections in the formats the converter chose,
+    // its norms and Markov tables BF16.
+    struct DFlashLayerIds {
+        WeightId input_norm, post_attention_norm, query_norm, key_norm;
+        WeightId query, key, value, output, gate, up, down;
+    };
+    struct DFlashIds {
+        WeightId context_norm, final_norm, feature_projection;
+        std::optional<WeightId> markov_embedding, markov_output;
+        std::vector<DFlashLayerIds> layers;
+    };
+    std::optional<DFlashIds> dflash_ids;
+    if (dflash_config) {
+        const dflash::Config& fc = *dflash_config;
+        const std::uint64_t dq = fc.query_width(), dkv = fc.key_width();
+        const std::uint64_t inner = fc.intermediate_size;
+        const auto bf16 = [&](const std::string& name, artifact::Shape shape) {
+            return b.direct(name, std::move(shape), QType::BF16);
+        };
+        DFlashIds& ids = dflash_ids.emplace();
+        const std::string n = options.dflash + "/";
+        ids.context_norm    = bf16(n + "context_norm", {h});
+        ids.final_norm      = bf16(n + "final_norm", {h});
+        ids.feature_projection =
+            b.parameter(n + "feature_projection", {h, std::uint64_t(fc.taps()) * h},
+                        {n + "target_features"});
+        if (fc.markov_rank != 0) {
+            ids.markov_embedding = bf16(n + "markov/embedding", {fc.vocab_size, fc.markov_rank});
+            ids.markov_output    = bf16(n + "markov/output", {fc.vocab_size, fc.markov_rank});
+        }
+        for (std::uint32_t i = 0; i < fc.num_hidden_layers; ++i) {
+            const std::string p = n + "layers/" + std::to_string(i) + "/";
+            const std::string a = p + "attention/";
+            DFlashLayerIds layer;
+            layer.input_norm          = bf16(p + "input_norm", {h});
+            layer.post_attention_norm = bf16(p + "post_attention_norm", {h});
+            layer.query_norm          = bf16(a + "query_norm", {fc.head_dim});
+            layer.key_norm            = bf16(a + "key_norm", {fc.head_dim});
+            layer.query  = b.parameter(a + "query", {dq, h}, {p + "attention_input"});
+            layer.key    = b.parameter(a + "key", {dkv, h}, {p + "attention_input"});
+            layer.value  = b.parameter(a + "value", {dkv, h}, {p + "attention_input"});
+            layer.output = b.parameter(a + "output", {h, dq}, {a + "output_input"});
+            layer.gate   = b.parameter(p + "mlp/gate", {inner, h}, {p + "mlp_input"});
+            layer.up     = b.parameter(p + "mlp/up", {inner, h}, {p + "mlp_input"});
+            layer.down   = b.parameter(p + "mlp/down", {h, inner}, {p + "mlp_product"});
+            ids.layers.push_back(layer);
+        }
+    }
     InstanceInfo info;
     info.name            = reader.directory().metadata.value("name", std::string("Gemma 4"));
     info.metadata_json   = reader.directory().metadata.dump();
@@ -320,7 +481,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.artifact_id     = reader.artifact_id();
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
-    auto backing = artifact::materialize(reader, std::move(materialization), device, observer);
+    auto backing =
+        artifact::materialize(reader, std::move(materialization), device, observer, nullptr,
+                              {.files_after_bytes    = options.expert_host_bytes,
+                               .device_shortage_hint = qwen3_5::loading::device_experts_hint(
+                                   options.experts, config.moe)});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
     std::vector<ExpertBanks> expert_banks;
     for (const auto& reference : expert_references) {
@@ -344,11 +509,56 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                             std::move(resources), std::move(info),
                                             std::move(backing)));
     model->expert_residency_ = options.experts;
+    model->expert_owners_    = std::move(owners);
     model->expert_banks_ = std::move(expert_banks);
-    if (options.experts == ExpertResidency::Disk) {
+    if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {
         for (const auto& file : reader.directory().files) {
             model->expert_files_.push_back(file.path ? options.artifact.parent_path() / *file.path
                                                      : options.artifact);
+        }
+    }
+    if (!options.dspine.empty()) {
+        model->dspine_ = dspine::load_model(options.dspine, device, observer);
+    }
+    if (dflash_ids) {
+        const auto tensor = [&](WeightId id, std::initializer_list<std::int32_t> extents) {
+            const Tensor t = weight_tensor(model->weight(id).view, extents);
+            if (t.dtype != DType::BF16) {
+                throw artifact::ArtifactError(model->weight(id).name + ": must be BF16");
+            }
+            return t;
+        };
+        const auto linear = [&](WeightId id) {
+            return ops::prepare_linear_weight(model->input(id));
+        };
+        DFlashDrafter& drafter = model->dflash_.emplace();
+        drafter.component      = options.dflash;
+        drafter.config         = std::move(*dflash_config);
+        const dflash::Config& fc = drafter.config;
+        const auto hh = std::int32_t(h), d = std::int32_t(fc.head_dim);
+        dflash::Operands& p  = drafter.operands;
+        p.context_norm       = tensor(dflash_ids->context_norm, {hh});
+        p.final_norm         = tensor(dflash_ids->final_norm, {hh});
+        p.feature_projection = linear(dflash_ids->feature_projection);
+        if (dflash_ids->markov_embedding) {
+            const auto rank = std::int32_t(fc.markov_rank), rows = std::int32_t(fc.vocab_size);
+            p.markov_embedding = tensor(*dflash_ids->markov_embedding, {rank, rows});
+            p.markov_output    = tensor(*dflash_ids->markov_output, {rank, rows});
+        }
+        for (const auto& lw : dflash_ids->layers) {
+            dflash::LayerOperands l;
+            l.input_norm          = tensor(lw.input_norm, {hh});
+            l.post_attention_norm = tensor(lw.post_attention_norm, {hh});
+            l.query_norm          = tensor(lw.query_norm, {d});
+            l.key_norm            = tensor(lw.key_norm, {d});
+            l.query               = linear(lw.query);
+            l.key                 = linear(lw.key);
+            l.value               = linear(lw.value);
+            l.output              = linear(lw.output);
+            l.gate                = linear(lw.gate);
+            l.up                  = linear(lw.up);
+            l.down                = linear(lw.down);
+            p.layers.push_back(std::move(l));
         }
     }
     return model;

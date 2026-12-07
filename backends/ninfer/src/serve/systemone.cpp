@@ -7,7 +7,9 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -19,6 +21,7 @@ namespace {
 
 using Json    = RequestJson;
 using OutJson = nlohmann::ordered_json;
+constexpr std::array kBoxEdges{"top", "bottom", "left", "right"};
 
 // The system turn of every read. It keeps the reply's first token on the labels: on a 27B chat
 // model the labels' probability mass rose from 0.6-0.9 to 0.98-0.99 with it.
@@ -80,11 +83,19 @@ void refuse_media(const Json& body, std::initializer_list<const char*> keys) {
     }
 }
 
-// An image or video given as a data URL; audio is not read.
-ContentPart data_url_media(const Json& value, const std::string& param) {
-    if (!value.is_string()) { bad_request(param + " must be a data URL string", param); }
+// An image or video data URL, or an image's HTTP(S) URL, which the server fetches only when
+// started with --media-urls (the acquisition refuses it otherwise); audio is not read.
+ContentPart media_source(const Json& value, const std::string& param) {
+    if (!value.is_string()) { bad_request(param + " must be a data URL or an HTTP(S) URL", param); }
     const std::string& url = value.get_ref<const std::string&>();
     ContentPart part;
+    if (url.starts_with("http://") || url.starts_with("https://")) {
+        part.kind         = ContentKind::Image;
+        part.type_raw     = "image_url";
+        part.source.kind  = ninfer::product::media_acquire::SourceKind::Url;
+        part.source.value = url;
+        return part;
+    }
     if (url.starts_with("data:image/")) {
         part.kind     = ContentKind::Image;
         part.type_raw = "image_url";
@@ -94,7 +105,8 @@ ContentPart data_url_media(const Json& value, const std::string& param) {
     } else if (url.starts_with("data:audio/")) {
         not_implemented("audio is not supported: decisions read text, images and video", param);
     } else {
-        bad_request(param + " must be an image or video data URL (data:image/...;base64,...)",
+        bad_request(param + " must be an image or video data URL (data:image/...;base64,...) or an "
+                            "image's HTTP(S) URL",
                     param);
     }
     part.source.kind  = ninfer::product::media_acquire::SourceKind::Data;
@@ -102,16 +114,16 @@ ContentPart data_url_media(const Json& value, const std::string& param) {
     return part;
 }
 
-// System One's `files` or `images`: an array of data URLs.
+// System One's `files` or `images`: an array of media sources.
 void append_media_array(const Json& body, const char* key, std::vector<ContentPart>& media) {
     if (!present(body, key)) { return; }
     const Json& values = body.at(key);
     if (!values.is_array()) {
-        bad_request(std::string(key) + " must be an array of data URLs", key);
+        bad_request(std::string(key) + " must be an array of media sources", key);
     }
     for (std::size_t index = 0; index < values.size(); ++index) {
         media.push_back(
-            data_url_media(values[index], std::string(key) + "[" + std::to_string(index) + "]"));
+            media_source(values[index], std::string(key) + "[" + std::to_string(index) + "]"));
     }
 }
 
@@ -158,8 +170,8 @@ void take_state_media(Json& state, std::vector<ContentPart>& media) {
             }
             const Json& url = entry.at("image_url");
             media.push_back(
-                data_url_media(url.is_object() && url.contains("url") ? url.at("url") : url,
-                               scope + ".image_url"));
+                media_source(url.is_object() && url.contains("url") ? url.at("url") : url,
+                             scope + ".image_url"));
         }
         content = std::move(kept);
     }
@@ -173,10 +185,11 @@ DecisionType parse_type(const Json& question, const std::string& param, Decision
     const std::string type = question.at("type").get<std::string>();
     if (type == "choice") { return DecisionType::Choice; }
     if (type == "score") { return DecisionType::Score; }
+    if (dialect == DecisionDialect::SystemOne && type == "box") { return DecisionType::Box; }
     if (dialect == DecisionDialect::SystemOne && type == "noul") { return DecisionType::Noul; }
     if (dialect == DecisionDialect::OpenAI && type == "predicate") { return DecisionType::Noul; }
     bad_request(field + " must be " +
-                    (dialect == DecisionDialect::SystemOne ? "choice, noul or score"
+                    (dialect == DecisionDialect::SystemOne ? "choice, noul, score or box"
                                                            : "predicate, choice or score"),
                 field);
 }
@@ -202,6 +215,8 @@ std::vector<DecisionOption> parse_criteria(const Json& question, DecisionType ty
     const std::string field = param + ".criteria";
     std::vector<DecisionOption> options;
     switch (type) {
+    case DecisionType::Box:
+        throw std::logic_error("box criteria must be expanded before parsing label options");
     case DecisionType::Choice: {
         if (!present(question, "criteria") || !question.at("criteria").is_object()) {
             bad_request(field + " must map each option to its description or null", field);
@@ -356,6 +371,27 @@ double parse_recheck_margin(const Json& body) {
     return value.get<double>();
 }
 
+double parse_reasoning_margin(const Json& body) {
+    if (!present(body, "reasoning_margin")) { return 0.0; }
+    const Json& value = body.at("reasoning_margin");
+    if (!value.is_number() || value.get<double>() < 0.0 || value.get<double>() > 1.0) {
+        bad_request("reasoning_margin must be a number from 0 to 1", "reasoning_margin");
+    }
+    return value.get<double>();
+}
+
+std::uint32_t parse_reasoning_budget(const Json& body) {
+    if (!present(body, "reasoning_budget")) { return kDefaultDecisionReasoningBudget; }
+    const Json& value = body.at("reasoning_budget");
+    if (!value.is_number_integer() || value.get<std::int64_t>() < 1 ||
+        value.get<std::int64_t>() > kMaximumDecisionReasoningBudget) {
+        bad_request("reasoning_budget must be an integer from 1 to " +
+                        std::to_string(kMaximumDecisionReasoningBudget),
+                    "reasoning_budget");
+    }
+    return static_cast<std::uint32_t>(value.get<std::int64_t>());
+}
+
 void require_question_count(std::size_t count, const char* param) {
     if (count == 0) { bad_request(std::string(param) + " must hold at least one question", param); }
     if (count > kMaximumDecisionQuestions) {
@@ -365,7 +401,7 @@ void require_question_count(std::size_t count, const char* param) {
     }
 }
 
-// OpenAI's input: its text, and its input_image parts (data URLs) appended to `media` in order.
+// OpenAI's input: its text, and its input_image parts appended to `media` in order.
 std::string openai_input(const Json& input, std::vector<ContentPart>& media) {
     if (input.is_string()) { return input.get<std::string>(); }
     if (!input.is_array() || input.empty()) {
@@ -409,7 +445,7 @@ std::string openai_input(const Json& input, std::vector<ContentPart>& media) {
                         bad_request(part_scope + " must contain image_url", part_scope);
                     }
                     ContentPart image =
-                        data_url_media(entry.at("image_url"), part_scope + ".image_url");
+                        media_source(entry.at("image_url"), part_scope + ".image_url");
                     if (present(entry, "detail")) {
                         const std::optional<ninfer::ImageDetail> detail =
                             entry.at("detail").is_string()
@@ -497,7 +533,7 @@ DecisionRequest parse_systemone_request(const Json& body) {
     refuse_unknown_fields(body,
                           {"model", "state", "files", "images", "questions", "instructions",
                            "chat_template_kwargs", "joint", "recheck_margin", "conversation",
-                           "layout", "runoff"},
+                           "layout", "runoff", "reasoning_margin", "reasoning_budget"},
                           "");
     if (present(body, "joint")) {
         if (!body.at("joint").is_boolean()) {
@@ -523,9 +559,11 @@ DecisionRequest parse_systemone_request(const Json& body) {
         take_state_media(state, out.media);
         out.state = required_text(Json{{"state", std::move(state)}}, "state", "state");
     }
-    out.recheck_margin = parse_recheck_margin(body);
-    out.layout         = parse_layout(body, out.conversation.has_value());
-    out.runoff         = parse_runoff(body);
+    out.recheck_margin   = parse_recheck_margin(body);
+    out.reasoning_margin = parse_reasoning_margin(body);
+    out.reasoning_budget = parse_reasoning_budget(body);
+    out.layout           = parse_layout(body, out.conversation.has_value());
+    out.runoff           = parse_runoff(body);
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
         bad_request("runoff reads each option alone, after the state: use state_first", "layout");
     }
@@ -558,10 +596,78 @@ DecisionRequest parse_systemone_request(const Json& body) {
         parsed.id           = id;
         parsed.type         = parse_type(question, param, DecisionDialect::SystemOne);
         parsed.instructions = required_text(question, "instructions", param + ".instructions");
+        if (parsed.type == DecisionType::Box) {
+            const Json criteria =
+                present(question, "criteria") ? question.at("criteria") : Json::object();
+            if (!criteria.is_object()) {
+                bad_request(param + ".criteria must be an object", param);
+            }
+            refuse_unknown_fields(criteria, {"step", "aggregate"}, param + ".criteria.");
+            if (criteria.contains("aggregate")) {
+                if (!criteria.at("aggregate").is_string()) {
+                    bad_request("aggregate must be mode, mean or median",
+                                param + ".criteria.aggregate");
+                }
+                parsed.aggregate = criteria.at("aggregate").get<std::string>();
+            }
+            if (parsed.aggregate != "mode" && parsed.aggregate != "mean" &&
+                parsed.aggregate != "median") {
+                bad_request("aggregate must be mode, mean or median",
+                            param + ".criteria.aggregate");
+            }
+            const Json step_json = criteria.value("step", Json(0.01));
+            if (!step_json.is_number()) {
+                bad_request("step must be numeric", param + ".criteria.step");
+            }
+            const double step      = step_json.get<double>();
+            const double intervals = std::round(1.0 / step);
+            if (!std::isfinite(step) || step <= 0 || !std::isfinite(intervals) || intervals < 1 ||
+                intervals >= kMaximumDecisionOptions || std::abs(intervals * step - 1.0) > 1e-12) {
+                bad_request("step must divide 0..1 into 2 to 255 coordinates",
+                            param + ".criteria.step");
+            }
+            for (std::size_t k = 0; k <= static_cast<std::size_t>(intervals); ++k) {
+                const double value = static_cast<double>(k) / intervals;
+                parsed.options.push_back({.value       = Json(value),
+                                          .text        = Json(value).dump(),
+                                          .description = std::nullopt});
+            }
+            for (std::size_t edge = 0; edge < kBoxEdges.size(); ++edge) {
+                auto coordinate     = parsed;
+                coordinate.box_edge = edge;
+                coordinate.instructions +=
+                    "\nSelect the " + std::string(kBoxEdges[edge]) +
+                    " edge of the requested object's bounding box in the image. Coordinates "
+                    "run from 0 to 1 across the whole image: top/bottom measure downward, "
+                    "left/right measure rightward. Select the label for the normalized coordinate.";
+                out.questions.push_back(std::move(coordinate));
+            }
+            continue;
+        }
         parsed.options      = parse_criteria(question, parsed.type, param);
         out.questions.push_back(std::move(parsed));
     }
+    require_question_count(out.questions.size(), "questions (four reads per box)");
+    if (!out.conversation) { validate_decision_media(out); }
     return out;
+}
+
+void validate_decision_media(const DecisionRequest& request,
+                             const GenerationRequest* conversation) {
+    const auto image = [](const ContentPart& part) { return part.kind == ContentKind::Image; };
+    bool has_image   = std::any_of(request.media.begin(), request.media.end(), image);
+    if (conversation) {
+        for (const ChatTurn& turn : conversation->messages) {
+            has_image |= std::any_of(turn.content.begin(), turn.content.end(), image);
+        }
+    }
+    if (has_image) { return; }
+    for (const DecisionQuestion& question : request.questions) {
+        if (question.type == DecisionType::Box) {
+            bad_request("a box requires an image in images, files, state or conversation",
+                        "questions." + question.id);
+        }
+    }
 }
 
 DecisionRequest parse_decisions_request(const Json& body) {
@@ -569,7 +675,8 @@ DecisionRequest parse_decisions_request(const Json& body) {
     refuse_media(body, {"images", "files", "audio", "videos"});
     refuse_unknown_fields(body,
                           {"model", "input", "questions", "safety_identifier", "recheck_margin",
-                           "conversation", "layout", "runoff"},
+                           "conversation", "layout", "runoff", "reasoning_margin",
+                           "reasoning_budget"},
                           "");
     DecisionRequest out;
     out.dialect = DecisionDialect::OpenAI;
@@ -580,9 +687,11 @@ DecisionRequest parse_decisions_request(const Json& body) {
     out.conversation = parse_conversation(body);
     if (!present(body, "input") && !out.conversation) { bad_request("input is required", "input"); }
     if (present(body, "input")) { out.state = openai_input(body.at("input"), out.media); }
-    out.recheck_margin = parse_recheck_margin(body);
-    out.layout         = parse_layout(body, out.conversation.has_value());
-    out.runoff         = parse_runoff(body);
+    out.recheck_margin   = parse_recheck_margin(body);
+    out.reasoning_margin = parse_reasoning_margin(body);
+    out.reasoning_budget = parse_reasoning_budget(body);
+    out.layout           = parse_layout(body, out.conversation.has_value());
+    out.runoff           = parse_runoff(body);
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
         bad_request("runoff reads each option alone, after the state: use state_first", "layout");
     }
@@ -623,6 +732,7 @@ DecisionLabels decision_labels(const DecisionQuestion& question) {
         labels.option.push_back(option);
     };
     switch (question.type) {
+    case DecisionType::Box:
     case DecisionType::Choice:
         if (question.options.size() <= kMaximumLetterOptions) {
             for (std::size_t k = 0; k < question.options.size(); ++k) {
@@ -656,6 +766,7 @@ std::string question_options(const DecisionQuestion& question) {
     const std::vector<std::string> labels = shown_labels(question);
     std::string text;
     switch (question.type) {
+    case DecisionType::Box:
     case DecisionType::Choice:
         text += "Options:\n";
         for (std::size_t k = 0; k < question.options.size(); ++k) {
@@ -684,6 +795,7 @@ std::string question_options(const DecisionQuestion& question) {
 std::string question_reply(const DecisionQuestion& question) {
     const std::vector<std::string> labels = shown_labels(question);
     switch (question.type) {
+    case DecisionType::Box:
     case DecisionType::Choice:
         return labels.front().size() == 1
                    ? "Reply with a single letter (" + label_span(labels) + ") and nothing else."
@@ -767,11 +879,73 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
     out.sampling.frequency_penalty = 0.0;
     out.logprobs                   = true;
     out.readout_tokens             = std::move(label_tokens);
-    // One token drafts nothing; --spec's drafter would only run over the prompt.
-    out.speculative_drafting = false;
+    // A read whose most likely token is a stop token still has its record.
+    out.raw_output  = true;
+    out.open_answer = true;
+    // One token drafts nothing, and --spec's drafter would only run over the prompt. The reads of
+    // a wide label's next digits resume from this read's endpoint, which a Qwen3.5-core Engine
+    // with --spec publishes only for a drafting request: such a read is prepared for drafting, and
+    // GenerationService::stage_read keeps the drafter only where the endpoint needs it.
+    out.speculative_drafting = decision_labels(question).width > 1;
     // The server's default graft would be a hidden prefix the question does not expect.
     out.graft = std::string();
     return out;
+}
+
+GenerationRequest make_decision_reasoning(const DecisionRequest& request,
+                                          const DecisionQuestion& question,
+                                          const GenerationRequest* conversation) {
+    GenerationRequest out = make_decision_read(request, question, {}, conversation);
+    // A conversation's own thinking switch would conflict with this one.
+    if (!out.chat_template_kwargs_json.empty()) {
+        Json kwargs = Json::parse(out.chat_template_kwargs_json);
+        if (kwargs.is_object() && kwargs.erase("enable_thinking") != 0) {
+            out.chat_template_kwargs_json = kwargs.dump();
+        }
+    }
+    out.enable_thinking   = true;
+    out.thinking_budget   = request.reasoning_budget;
+    out.max_tokens        = static_cast<int>(request.reasoning_budget + kDecisionReasoningSlack);
+    out.top_logprobs      = 0;
+    out.readout_tokens.clear();
+    // The model writes its reasoning, and on Inkling 2 the answer block's header, itself.
+    out.raw_output           = false;
+    out.open_answer          = false;
+    out.speculative_drafting = true;
+    return out;
+}
+
+GenerationRequest make_decision_reasoned_read(const GenerationRequest& reasoning,
+                                              std::vector<ninfer::TokenId> label_tokens) {
+    // The prompt renders from the messages and thinking alone, so it is the reasoning request's.
+    GenerationRequest out = reasoning;
+    out.thinking_budget.reset();
+    out.max_tokens           = 1;
+    out.readout_tokens       = std::move(label_tokens);
+    out.raw_output           = true;
+    out.speculative_drafting = false;
+    return out;
+}
+
+std::optional<std::size_t> decision_reasoning_end(std::span<const ninfer::TokenId> generated,
+                                                  std::span<const ninfer::TokenLogprob> content) {
+    const auto blank = [](const std::string& bytes) {
+        return std::all_of(bytes.begin(), bytes.end(), [](char c) {
+            return c == ' ' || c == '\n' || c == '\t' || c == '\r';
+        });
+    };
+    std::size_t lead = 0;
+    while (lead < content.size() && blank(content[lead].bytes)) { ++lead; }
+    if (lead == content.size() || content.size() > generated.size()) { return std::nullopt; }
+    // The content ends the generated tokens, but for stop and closing tokens after it.
+    for (std::size_t start = generated.size() - content.size() + 1; start-- > 0;) {
+        bool same = true;
+        for (std::size_t k = 0; k < content.size() && same; ++k) {
+            same = generated[start + k] == content[k].id;
+        }
+        if (same) { return start + lead; }
+    }
+    return std::nullopt;
 }
 
 std::vector<DecisionReadNode>
@@ -1076,17 +1250,115 @@ std::string make_decision_response(const DecisionRequest& request,
     body["created"] = unix_time_now();
     body["model"]   = request.model;
     OutJson rendered    = system_one ? OutJson::object() : OutJson::array();
-    OutJson diagnostics = OutJson::object();
+    // By question id for System One; in question order for OpenAI's dialect, like its answers.
+    OutJson diagnostics = system_one ? OutJson::object() : OutJson::array();
+    // A read's label mass, argmax and readout; after reasoning, also the tokens before the answer
+    // and the answer read without reasoning (its probabilities in the question's option order).
+    const auto read_detail = [](const DecisionAnswer& read) {
+        OutJson detail = {{"label_mass", read.label_mass},
+                          {"argmax_is_label", read.argmax_is_label},
+                          {"readout", read.exact ? "exact" : "top_k"}};
+        if (read.reasoned) {
+            detail["reasoning"] = {{"tokens", read.reasoning_tokens},
+                                   {"one_pass_probabilities", read.one_pass_probabilities},
+                                   {"one_pass_margin", read.one_pass_margin}};
+        }
+        return detail;
+    };
     for (std::size_t q = 0; q < answers.size(); ++q) {
         const DecisionQuestion& question = request.questions[q];
         const DecisionAnswer& answer     = answers[q];
+        if (question.type == DecisionType::Box) {
+            if (!system_one || question.box_edge != 0 || q + kBoxEdges.size() > answers.size()) {
+                throw std::logic_error("incomplete box answer");
+            }
+            OutJson box = OutJson::object(), edges = OutJson::object(), detail = OutJson::object();
+            std::array<double, 4> selected{};
+            double confidence = 1.0;
+            for (std::size_t edge = 0; edge < kBoxEdges.size(); ++edge) {
+                const auto& coordinate = request.questions[q + edge];
+                const auto& read       = answers[q + edge];
+                const auto& ps         = read.probabilities;
+                if (coordinate.type != DecisionType::Box || coordinate.box_edge != edge ||
+                    coordinate.id != question.id || ps.size() != coordinate.options.size() ||
+                    ps.size() < 2) {
+                    throw std::logic_error("box reads do not match their coordinates");
+                }
+                double total = 0.0;
+                for (const double p : ps) {
+                    if (!std::isfinite(p) || p < 0 || p > 1) {
+                        throw std::logic_error("invalid box probability");
+                    }
+                    total += p;
+                }
+                if (std::abs(total - 1.0) > 1e-8) {
+                    throw std::logic_error("invalid box distribution");
+                }
+                const auto mode =
+                    static_cast<std::size_t>(std::max_element(ps.begin(), ps.end()) - ps.begin());
+                const auto value = [&](std::size_t i) {
+                    return coordinate.options[i].value.get<double>();
+                };
+                double mean = 0.0, cumulative = 0.0, spread = 0.0, uniform = 0.0;
+                std::size_t median = ps.size() - 1;
+                bool found         = false;
+                for (std::size_t i = 0; i < ps.size(); ++i) {
+                    mean += ps[i] * value(i);
+                    cumulative += ps[i];
+                    if (!found && cumulative >= 0.5) {
+                        median = i;
+                        found  = true;
+                    }
+                    spread += ps[i] * std::abs(value(i) - value(mode));
+                    uniform += std::abs(value(i) - 0.5) / ps.size();
+                }
+                std::size_t nearest = 0;
+                for (std::size_t i = 1; i < ps.size(); ++i) {
+                    if (std::abs(value(i) - mean) < std::abs(value(nearest) - mean)) {
+                        nearest = i;
+                    }
+                }
+                selected[edge]       = value(question.aggregate == "mean"     ? nearest
+                                             : question.aggregate == "median" ? median
+                                                                              : mode);
+                box[kBoxEdges[edge]] = selected[edge];
+                confidence = std::min(confidence, std::clamp(1.0 - spread / uniform, 0.0, 1.0));
+                edges[kBoxEdges[edge]]  = {{"probability", ps[mode]},
+                                           {"modal", value(mode)},
+                                           {"mean", value(nearest)},
+                                           {"median", value(median)}};
+                detail[kBoxEdges[edge]] = read_detail(read);
+            }
+            // Sort crossed edges for a valid rectangle, while reporting the model's original edges.
+            if (selected[0] > selected[1]) { std::swap(box["top"], box["bottom"]); }
+            if (selected[2] > selected[3]) { std::swap(box["left"], box["right"]); }
+            for (std::size_t edge = 0; edge < kBoxEdges.size(); ++edge) {
+                edges[kBoxEdges[edge]]["moved"] =
+                    selected[edge] != box[kBoxEdges[edge]].get<double>();
+            }
+            rendered[question.id]    = {{"type", "box"},
+                                        {"aggregate", question.aggregate},
+                                        {"box", std::move(box)},
+                                        {"confidence", confidence},
+                                        {"edges", std::move(edges)}};
+            diagnostics[question.id] = std::move(detail);
+            q += kBoxEdges.size() - 1;
+            continue;
+        }
+        if (answer.probabilities.size() != question.options.size() ||
+            answer.probabilities.empty()) {
+            throw std::logic_error("decision probabilities do not match the options");
+        }
         const auto best                  = static_cast<std::size_t>(
             std::max_element(answer.probabilities.begin(), answer.probabilities.end()) -
             answer.probabilities.begin());
         const double confidence = answer.probabilities[best] * answer.label_mass;
         OutJson entry;
+        OutJson diagnostic = read_detail(answer);
         if (system_one) {
             switch (question.type) {
+            case DecisionType::Box:
+                throw std::logic_error("box answer was not folded");
             case DecisionType::Choice: {
                 OutJson probabilities = OutJson::object();
                 for (std::size_t k = 0; k < question.options.size(); ++k) {
@@ -1126,14 +1398,14 @@ std::string make_decision_response(const DecisionRequest& request,
                 break;
             }
             }
-            rendered[question.id] = std::move(entry);
-            diagnostics[question.id] = {{"label_mass", answer.label_mass},
-                                        {"argmax_is_label", answer.argmax_is_label},
-                                        {"readout", answer.exact ? "exact" : "top_k"}};
+            rendered[question.id]    = std::move(entry);
+            diagnostics[question.id] = std::move(diagnostic);
             continue;
         }
         const OutJson name = question.named ? OutJson(question.id) : OutJson(nullptr);
         switch (question.type) {
+        case DecisionType::Box:
+            throw std::logic_error("boxes belong to System One");
         case DecisionType::Noul:
             entry = {{"type", "predicate"},
                      {"name", name},
@@ -1171,16 +1443,17 @@ std::string make_decision_response(const DecisionRequest& request,
         }
         }
         rendered.push_back(std::move(entry));
+        diagnostics.push_back(std::move(diagnostic));
     }
     body["answers"] = std::move(rendered);
     if (system_one) {
         body["usage"] = {{"input_tokens", input_tokens}, {"output_tokens", output_tokens}};
-        body["diagnostics"] = std::move(diagnostics);
     } else {
         body["usage"] = {{"input_tokens", input_tokens},
                          {"output_tokens", output_tokens},
                          {"total_tokens", input_tokens + output_tokens}};
     }
+    body["diagnostics"] = std::move(diagnostics);
     return body.dump(-1, ' ', false, OutJson::error_handler_t::replace);
 }
 

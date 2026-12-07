@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <filesystem>
 #include <string_view>
 #include <vector>
 
@@ -14,6 +16,8 @@ struct LoadOptions {
     EnginePurpose purpose          = EnginePurpose::Generation;
     bool vision                    = false;
     SpeculativeBackend speculative = SpeculativeBackend::None;
+    // --spec dspine: the standalone drafter artifact, loaded beside the model's own.
+    std::filesystem::path draft_model;
     ProposalHead proposal_head     = ProposalHead::Full;
     // Device-memory trades that store a stored Q8 vocabulary matrix (or the MoE MTP layer's routed
     // experts) at a narrower group-64 width while the weights load; the artifact is unchanged.
@@ -22,6 +26,10 @@ struct LoadOptions {
     bool embedding_q4   = false;
     bool embedding_q6   = false;
     bool mtp_experts_q4 = false;
+    // Host keeps the token embedding in mapped host RAM, read in place by the gather. The Engine
+    // resolves Auto before loading (qwen3_5::host_embedding_suits); the loader reads any value but
+    // Host as Device.
+    EmbeddingResidency embedding_residency = EmbeddingResidency::Device;
     ExpertResidency expert_residency = ExpertResidency::Device;
     // Execution selection carried with the instance: admit the integer small-T gate_up route at
     // verify widths (see execution::DenseParameters::verify_gate_up_policy).
@@ -49,7 +57,9 @@ struct LoadOptions {
     // embedding, proposal head and MTP layer in an evictable device tail that one encode window
     // may borrow. Resident whenever Vision is disabled.
     VisionResidency vision_residency = VisionResidency::Resident;
-    std::uint32_t cpu_vision_idle_seconds = 300; // 0: retain lazily loaded Qwen CPU Vision weights
+    // CPU residency: seconds an unused set of decoded tower weights stays in Host memory; zero
+    // keeps them until the model unloads.
+    std::uint32_t cpu_vision_idle_seconds = 300;
     // How many devices the instance spans (`--devices`). One is the single-GPU route; more split
     // the layers into that many stages, each owning its layers' weights, KV cache and recurrent
     // state. The embedding, head and round state stay on the first device.
@@ -57,8 +67,20 @@ struct LoadOptions {
     // Layers per stage (`--stage-layers`), one count per device. Empty lets the engine choose.
     std::vector<std::uint32_t> stage_layers;
     // The `ranks` devices share every layer instead (`--tensor-parallel`): each holds a share of
-    // the GDN heads and dense FFN rows, and the first one the rest.
+    // the GDN heads and dense FFN rows or MoE experts, and the first one the rest.
     bool tensor_parallel = false;
+    // The relative size of each rank's share (`--tensor-split`), one positive weight per device.
+    // Empty divides evenly; the engine fills it from each card's speed and free memory.
+    std::vector<double> tensor_split;
+    // How the ranks divide a full-attention layer (`--tensor-attention`).
+    TensorAttention tensor_attention = TensorAttention::Heads;
+    // How the ranks exchange their partial sums (`--tensor-parallel-transport`).
+    TensorParallelTransport tensor_parallel_transport = TensorParallelTransport::Auto;
+    // How a prompt chunk's partial sums cross between the devices
+    // (`--tensor-parallel-prompt-partials`).
+    TensorParallelPartials tensor_parallel_prompt_partials = TensorParallelPartials::Fp32;
+    // A loop adapter's run (`--loop-passes`, `--loop-cd-omega`, `--loop-cd-ref`).
+    LoopDepthOptions loop_depth;
 
     bool operator==(const LoadOptions&) const = default;
 
@@ -90,16 +112,11 @@ struct LoadOptions {
         return speculative == SpeculativeBackend::DFlash2;
     }
 
-    // A standalone DSpine drafter artifact (--draft-model): its own ring, its own weights, the
-    // target's embedding and head.
     [[nodiscard]] bool dspine() const noexcept {
         return speculative == SpeculativeBackend::DSpine;
     }
 
-    // DFlash / DFlash2 share the target artifact's drafter component and its batched decode
-    // machinery. A DSpine drafter is its own artifact with its own ring, so it does not: see
-    // dspine() below.
-    [[nodiscard]] bool masked_draft() const noexcept { return dflash() || dflash2(); }
+    [[nodiscard]] bool masked_draft() const noexcept { return dflash() || dflash2() || dspine(); }
 
     [[nodiscard]] bool proposal_enabled() const noexcept {
         return purpose == EnginePurpose::Generation && speculative != SpeculativeBackend::None &&
@@ -116,9 +133,9 @@ struct LoadOptions {
             return "dflash";
         case SpeculativeBackend::DFlash2:
             return "dflash2";
+        case SpeculativeBackend::DSpark:
+            return "dspark";
         case SpeculativeBackend::DSpine:
-            // The drafter's own artifact and weight prefix. The target carries no such component;
-            // the drafter is loaded from SpeculativeOptions::draft_model.
             return "dspine";
         }
         return {};
@@ -128,6 +145,23 @@ struct LoadOptions {
 [[nodiscard]] constexpr bool is_masked_draft_backend(SpeculativeBackend backend) noexcept {
     return backend == SpeculativeBackend::DFlash || backend == SpeculativeBackend::DFlash2 ||
            backend == SpeculativeBackend::DSpine;
+}
+
+// A masked drafter whose round verifies a sparse law of 16 candidates a draft (DFlash2's frame).
+[[nodiscard]] constexpr bool is_sparse_draft_backend(SpeculativeBackend backend) noexcept {
+    return backend == SpeculativeBackend::DFlash2 || backend == SpeculativeBackend::DSpine;
+}
+
+// Device state images a Qwen3.5-core Program with the context catalog keeps beside the catalog's:
+// the state at the token where a stop string's match began, which a turn that ends at that stop
+// string returns to. One for each concurrent request up to kDefaultCheckpointImages; past that the
+// requests share them, and a request that finds none free resumes such a turn from its prompt.
+// The hybrid prefix cache keeps that state in a snapshot slot.
+[[nodiscard]] inline std::uint32_t stop_hold_slots(const ContextCacheOptions& cache,
+                                                   std::uint32_t concurrency) noexcept {
+    return cache.enabled && cache.mode == ContextCacheMode::Legacy && cache.stop_hold_images
+               ? std::min(concurrency, kDefaultCheckpointImages)
+               : 0U;
 }
 
 // The draft head a plan uses: an automatic head not yet resolved against an artifact
@@ -140,12 +174,14 @@ struct LoadOptions {
     return {.purpose        = options.purpose,
             .vision         = options.enable_vision,
             .speculative    = options.speculative.backend,
+            .draft_model    = options.speculative.draft_model,
             .proposal_head  = planned_proposal_head(options.speculative.proposal_head),
             .lm_head_q4     = options.lm_head_q4,
             .lm_head_q6     = options.lm_head_q6,
             .embedding_q4   = options.embedding_q4,
             .embedding_q6   = options.embedding_q6,
             .mtp_experts_q4 = options.mtp_experts_q4,
+            .embedding_residency = options.embedding_residency,
             .expert_residency = options.expert_residency,
             .mlp_a8_decode  = options.mlp_a8_decode,
             .prefill_a8     = options.prefill_a8,
@@ -160,7 +196,12 @@ struct LoadOptions {
             .cpu_vision_idle_seconds = options.cpu_vision_idle_seconds,
             .ranks = std::max<std::size_t>(options.devices.size(), 1),
             .stage_layers = options.stage_layers,
-            .tensor_parallel = options.tensor_parallel};
+            .tensor_parallel = options.tensor_parallel,
+            .tensor_split    = options.tensor_split,
+            .tensor_attention = options.tensor_attention,
+            .tensor_parallel_transport = options.tensor_parallel_transport,
+            .tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials,
+            .loop_depth = options.loop_depth};
 }
 
 } // namespace ninfer::models

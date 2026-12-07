@@ -127,34 +127,38 @@ int test_envelope_and_field_policy() {
                       "max_tokens=0 was accepted as a false cache prewarm");
 
     body                = base_request();
-    body["temperature"] = 1.01;
+    body["temperature"] = 1.5;
+    failures += check(parse(body).generation.sampling.temperature == 1.5,
+                      "Anthropic temperature above 1 was refused");
+    body["temperature"] = -0.1;
     failures += check(api_param([&] { (void)parse(body); }) == "temperature",
-                      "Anthropic temperature range was not enforced");
-    // top_k above the sampler's 20-candidate domain is clamped, not refused: llama.cpp and Ollama
-    // default to 40. Negative values are still an error.
-    for (const auto& [requested, effective] : {std::pair{40, 20}, std::pair{20, 20}}) {
+                      "negative Anthropic temperature was accepted");
+    // top_k above the sampler's 64-candidate domain is clamped, not refused. Negative values are
+    // still an error.
+    for (const auto& [requested, effective] :
+         {std::pair{100, 64}, std::pair{64, 64}, std::pair{40, 40}}) {
         body          = base_request();
         body["top_k"] = requested;
         failures += check(parse(body).generation.sampling.top_k == effective,
-                          "top_k above the candidate domain was not clamped to 20");
+                          "top_k above the candidate domain was not clamped to 64");
     }
     body          = base_request();
     body["top_k"] = -1;
     failures += check(api_param([&] { (void)parse(body); }) == "top_k",
                       "negative top_k was accepted");
     body                  = base_request();
-    body["post_thinking"] = Json{{"top_k", 64}};
-    failures += check(parse(body).generation.post_thinking->top_k == 20,
-                      "post_thinking top_k above the candidate domain was not clamped to 20");
+    body["post_thinking"] = Json{{"top_k", 65}};
+    failures += check(parse(body).generation.post_thinking->top_k == 64,
+                      "post_thinking top_k above the candidate domain was not clamped to 64");
     body                     = base_request();
     body["post_thinking"]    = Json{{"temperature", 0.2}, {"top_p", 0.9}};
     const auto post_thinking = parse(body).generation.post_thinking;
     failures += check(post_thinking && post_thinking->temperature == 0.2 &&
                           post_thinking->top_p == 0.9 && !post_thinking->top_k,
                       "Anthropic post_thinking fields were not lowered");
-    body["post_thinking"] = Json{{"temperature", 1.5}};
+    body["post_thinking"] = Json{{"temperature", -1.5}};
     failures += check(api_param([&] { (void)parse(body); }) == "post_thinking.temperature",
-                      "Anthropic post_thinking temperature range was not enforced");
+                      "negative Anthropic post_thinking temperature was accepted");
     body = base_request();
     body["output_config"] =
         Json{{"format", Json{{"type", "json_schema"}, {"schema", Json{{"type", "object"}}}}}};
@@ -499,28 +503,36 @@ int test_tools() {
                              rendered["function"]["input_examples"].is_array(),
                          "Anthropic tool schema/examples did not reach the Qwen prompt");
 
-    body["tools"] = Json::array({ordinary_tool(true)});
-    body["tools"][0]["input_schema"]["additionalProperties"] = false;
-    body["tools"][0]["input_schema"]["required"] = Json::array({"city"});
-    const GenerationRequest strict_request = parse(body).generation;
-    failures += check(strict_request.tools.size() == 1 && strict_request.tools[0].strict &&
-                          Json::parse(prompt(strict_request).options.tool_jsons[0])["function"]["strict"] == true,
-                      "active strict tool schemas retain enforcement intent");
+    body["tools"]                  = Json::array({ordinary_tool(true)});
+    const GenerationRequest strict = parse(body).generation;
+    const Json strict_rendered     = Json::parse(prompt(strict).options.tool_jsons.at(0));
+    failures += check(strict.tools.at(0).strict && strict_rendered["function"]["strict"] == true,
+                      "a strict tool did not reach the prompt as strict");
+    failures += check(api_code([&] { (void)drop_unavailable_constraints(strict, false, false); }) ==
+                          "strict_tools_not_supported",
+                      "a strict tool ran unenforced on a server without grammar masks");
+    const auto unenforced = drop_unavailable_constraints(strict, false, true);
+    failures += check(unenforced && !unenforced->tools.at(0).strict,
+                      "--unconstrained-response-format did not drop the strict flag");
+    {
+        Json banned_body         = body;
+        banned_body["bad_words"] = Json::array({"<daily_persona"});
+        failures += check(parse(banned_body).generation.bad_words ==
+                              std::vector<std::string>{"<daily_persona"},
+                          "Anthropic Messages bad_words were not parsed");
+    }
     body["tool_choice"]               = Json{{"type", "none"}, {"disable_parallel_tool_use", true}};
     body["tools"][0]["defer_loading"] = true;
     body["tools"][0]["allowed_callers"] = Json::array({"code_execution"});
     const GenerationRequest disabled    = parse(body).generation;
-    failures += check(!disabled.uses_tools() && disabled.tool_choice.mode == ToolChoiceMode::None &&
-                          prompt(disabled).options.tool_jsons.size() == 1,
-                      "tool_choice:none blocks calls without dropping prompt declarations");
+    failures += check(!disabled.uses_tools() && prompt(disabled).options.tool_jsons.empty(),
+                      "tool_choice:none did not neutralize inactive tool guarantees");
 
     body                = base_request();
     body["tools"]       = Json::array({ordinary_tool()});
     body["tool_choice"] = Json{{"type", "any"}};
-    const auto any_single = parse(body).generation;
-    failures += check(any_single.tool_choice.mode == ToolChoiceMode::Required &&
-                          prompt(any_single).options.forced_tool_name.empty(),
-                      "any over a single tool requires a call without a forced prompt opener");
+    failures += check(parse(body).generation.tool_choice.forced_name == "weather",
+                      "any over a single callable tool forces that tool");
     body["tool_choice"] = Json{{"type", "tool"}, {"name", "weather"}};
     failures += check(parse(body).generation.tool_choice.forced_name == "weather",
                       "named tool choice forces that tool");
@@ -530,18 +542,20 @@ int test_tools() {
     Json two_tools      = ordinary_tool();
     two_tools["name"]   = "search";
     body["tools"]       = Json::array({ordinary_tool(), two_tools});
-    // any requires a call while retaining every declared tool in the reusable prompt.
+    // any over several tools is advisory: Qwen Code sends it for its JSON side queries, and the
+    // tools stay offered under automatic selection.
     body["tool_choice"]              = Json{{"type", "any"}};
-    const GenerationRequest any_multiple = parse(body).generation;
-    failures += check(any_multiple.uses_tools() && any_multiple.tool_choice.mode == ToolChoiceMode::Required &&
-                          any_multiple.tool_choice.forced_name.empty() &&
-                          prompt(any_multiple).options.tool_jsons.size() == 2,
-                      "any over several tools requires a call and retains all declarations");
+    const GenerationRequest advisory = parse(body).generation;
+    failures += check(advisory.uses_tools() && advisory.tool_choice.mode == ToolChoiceMode::Auto &&
+                          advisory.tool_choice.forced_name.empty() &&
+                          prompt(advisory).options.tool_jsons.size() == 2,
+                      "any over several tools was rejected or did not keep the tools offered");
     body          = base_request();
     body["tool_choice"] = Json{{"type", "any"}};
     failures += check(api_param([&] { (void)parse(body); }) == "tool_choice",
                       "tool_choice any without tools was accepted");
-    // disable_parallel_tool_use constrains sampling to at most one call and is type-checked.
+    // disable_parallel_tool_use is honoured as parallel_tool_calls=false: the response keeps the
+    // first call. It is still type-checked.
     body["tools"] = Json::array({ordinary_tool()});
     for (const Json& choice : {Json{{"type", "auto"}, {"disable_parallel_tool_use", true}},
                                Json{{"type", "any"}, {"disable_parallel_tool_use", true}}}) {
@@ -647,6 +661,10 @@ int test_thinking_and_count_tokens() {
     failures += check(hidden.hide_thinking && hidden.generation.enable_thinking == true &&
                           !parse(base_request()).hide_thinking,
                       "display:omitted was not parsed as hidden adaptive Thinking");
+    body["thinking"] = Json{{"type", "adaptive"}, {"display", "updates"}};
+    const AnthropicMessagesRequest updates = parse(body);
+    failures += check(updates.hide_thinking && updates.generation.enable_thinking == true,
+                      "display:updates was not parsed as hidden adaptive Thinking");
     body["thinking"] = Json{{"type", "adaptive"}, {"display", "summarized"}};
     failures += check(!parse(body).hide_thinking, "display:summarized hid the Thinking text");
     body["thinking"] = Json{{"type", "adaptive"}, {"display", "future"}};
@@ -655,7 +673,71 @@ int test_thinking_and_count_tokens() {
     body["thinking"] = Json{{"type", "disabled"}, {"display", "omitted"}};
     failures += check(api_param([&] { (void)parse(body); }) == "thinking",
                       "display was accepted with disabled Thinking");
+
+    // Effort is independent of Thinking in the Messages API: disabled Thinking with an effort
+    // (as Claude Code sends) keeps thinking off and drops the effort, which the templates apply
+    // only to a thinking turn.
+    for (const char* mode : {"disabled", "between_tools"}) {
+        for (const char* level : {"low", "high", "max"}) {
+            body                          = base_request();
+            body["thinking"]              = Json{{"type", mode}};
+            body["output_config"]         = Json{{"effort", level}};
+            const GenerationRequest quiet = parse(body).generation;
+            ResolvedPromptSemantics quiet_semantics;
+            const std::string code = api_code([&] { quiet_semantics = semantics(quiet); });
+            failures += check(quiet.enable_thinking == false && !quiet.reasoning_effort &&
+                                  code.empty() && quiet_semantics.enable_thinking == false &&
+                                  !quiet_semantics.reasoning_effort,
+                              std::string("Thinking ") + mode + " with effort " + level +
+                                  " did not run without reasoning");
+        }
+    }
+    body                  = base_request();
+    body["thinking"]      = Json{{"type", "disabled"}};
+    body["output_config"] = Json{{"effort", "future"}};
+    failures += check(api_param([&] { (void)parse(body); }) == "output_config.effort",
+                      "disabled Thinking skipped effort validation");
+    body["output_config"] = Json{{"effort", "high"}};
+    body["tools"] =
+        Json::array({Json{{"name", "probe"}, {"input_schema", Json{{"type", "object"}}}}});
+    body["tool_choice"] = Json{{"type", "tool"}, {"name", "probe"}};
+    failures += check(api_code([&] { (void)semantics(parse(body).generation); }).empty(),
+                      "disabled Thinking with effort refused a forced tool call");
+    {
+        ServeOptions server;
+        server.default_reasoning_effort = RequestedReasoningEffort::Medium;
+        body                            = base_request();
+        body["thinking"]                = Json{{"type", "disabled"}};
+        body["output_config"]           = Json{{"effort", "high"}};
+        const ResolvedPromptSemantics served =
+            resolve_prompt_semantics(parse(body).generation, server);
+        failures += check(served.enable_thinking == false && !served.reasoning_effort,
+                          "disabled Thinking with effort took the server effort default");
+    }
+    body                  = base_request();
+    body["thinking"]      = Json{{"type", "adaptive"}};
+    body["output_config"] = Json{{"effort", "high"}};
+    {
+        const GenerationRequest adaptive          = parse(body).generation;
+        const ResolvedPromptSemantics adaptive_on = semantics(adaptive);
+        failures += check(adaptive.enable_thinking == true &&
+                              adaptive.reasoning_effort == RequestedReasoningEffort::High &&
+                              adaptive_on.enable_thinking == true &&
+                              adaptive_on.reasoning_effort == ninfer::ReasoningEffort::High &&
+                              adaptive_on.requested_reasoning_effort ==
+                                  RequestedReasoningEffort::High,
+                          "adaptive Thinking with effort high did not reach the template");
+    }
+    body.erase("thinking");
+    body["output_config"] = Json{{"effort", "low"}};
+    {
+        const ResolvedPromptSemantics implied = semantics(parse(body).generation, false);
+        failures += check(implied.enable_thinking == true &&
+                              implied.reasoning_effort == ninfer::ReasoningEffort::Low,
+                          "an effort without a thinking field did not enable thinking");
+    }
     body["thinking"] = Json{{"type", "adaptive"}, {"display", "omitted"}};
+    body.erase("output_config");
 
     body["max_tokens"]                        = 0;
     body["temperature"]                       = "ignored for counting";
@@ -965,6 +1047,19 @@ int test_graft_extension() {
     return failures;
 }
 
+int test_lora_extension() {
+    Json body       = base_request();
+    body["lora"]    = Json::array({{{"id", 2}, {"scale", 0.25}}});
+    const auto lora = parse(body).generation.lora;
+    int failures    = check(lora && lora->size() == 1 && lora->front().id == 2 &&
+                                lora->front().scale == 0.25F,
+                            "Messages lora was not parsed");
+    body["lora"] = Json::array({{{"scale", 1}}});
+    failures += check(api_param([&] { (void)parse(body); }) == "lora",
+                      "a Messages lora entry without an id was accepted");
+    return failures;
+}
+
 // Every remainder class of the Base64 codec, plus multi-byte UTF-8 and control bytes.
 int test_hidden_reasoning_signature() {
     int failures = 0;
@@ -994,6 +1089,88 @@ int test_hidden_reasoning_signature() {
             (void)decode_thinking_signature(malformed);
         } catch (const std::invalid_argument&) { threw = true; }
         failures += check(threw, std::string("malformed signature was accepted: ") + malformed);
+    }
+    return failures;
+}
+
+// Reasoning after text (a template that opens the text block in the prompt, Inkling 2): the text
+// block closes and another Thinking block opens, the blocks keep the model's order, each hidden
+// block's signature carries its own reasoning, and returning them restores it all.
+int test_stream_reasoning_after_text() {
+    int failures = 0;
+    const AnthropicResponseIdentity identity =
+        make_anthropic_response_identity("req_late", "claude-local");
+    GenerationOutcome outcome = sample_outcome();
+    outcome.reasoning         = "first, second";
+    outcome.text              = "answer, amended";
+    for (const bool hidden : {false, true}) {
+        AnthropicMessagesStream stream(identity, 100, hidden);
+        std::vector<std::string> events{stream.start()};
+        const auto append = [&](std::vector<std::string> values) {
+            events.insert(events.end(), std::make_move_iterator(values.begin()),
+                          std::make_move_iterator(values.end()));
+        };
+        append(stream.reasoning_delta("first"));
+        append(stream.content_delta("answer"));
+        append(stream.reasoning_delta(", second"));
+        append(stream.content_delta(", amended"));
+        append(stream.finish(outcome));
+
+        std::vector<Json> blocks;      // content_block_start blocks, by index
+        std::vector<std::string> text; // each block's streamed text or decoded signature
+        int open        = -1;
+        bool overlapped = false, ordered = true;
+        for (const std::string& wire : events) {
+            const Json event = parse_event(wire);
+            if (event.at("type") == "content_block_start") {
+                overlapped = overlapped || open >= 0;
+                open       = event.at("index").get<int>();
+                ordered    = ordered && open == static_cast<int>(blocks.size());
+                blocks.push_back(event.at("content_block"));
+                text.emplace_back();
+            } else if (event.at("type") == "content_block_stop") {
+                overlapped = overlapped || event.at("index") != open;
+                open       = -1;
+            } else if (event.at("type") == "content_block_delta") {
+                const Json& delta = event.at("delta");
+                auto& out         = text.at(event.at("index").get<std::size_t>());
+                if (delta.at("type") == "text_delta") { out += delta.at("text"); }
+                if (delta.at("type") == "thinking_delta") { out += delta.at("thinking"); }
+                if (hidden && delta.at("type") == "signature_delta") {
+                    out = decode_thinking_signature(delta.at("signature").get<std::string>())
+                              .value_or("<foreign>");
+                }
+            }
+        }
+        failures += check(!overlapped && ordered && blocks.size() == 4 &&
+                              blocks[0].at("type") == "thinking" &&
+                              blocks[1].at("type") == "text" && blocks[2].at("type") == "thinking" &&
+                              blocks[3].at("type") == "text" && text[0] == "first" &&
+                              text[1] == "answer" && text[2] == ", second" &&
+                              text[3] == ", amended",
+                          hidden ? "hidden reasoning after text did not stream as its own block"
+                                 : "reasoning after text did not stream as a new Thinking block");
+        if (!hidden) { continue; }
+        // The client returns the blocks it received; lowering restores the reasoning in order.
+        Json content = Json::array();
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            content.push_back(blocks[i].at("type") == "thinking"
+                                  ? Json{{"type", "thinking"},
+                                         {"thinking", ""},
+                                         {"signature", encode_thinking_signature(text[i])}}
+                                  : Json{{"type", "text"}, {"text", text[i]}});
+        }
+        Json body        = base_request();
+        body["thinking"] = Json{{"type", "adaptive"}, {"display", "omitted"}};
+        body["messages"].push_back(Json{{"role", "assistant"}, {"content", content}});
+        body["messages"].push_back(Json{{"role", "user"}, {"content", "next"}});
+        const GenerationRequest lowered = parse(body).generation;
+        const auto assistant = std::ranges::find_if(lowered.messages, [](const ChatTurn& turn) {
+            return turn.role == ninfer::ChatRole::Assistant;
+        });
+        failures += check(assistant != lowered.messages.end() &&
+                              assistant->reasoning_content == outcome.reasoning,
+                          "returned Thinking blocks did not restore the reasoning");
     }
     return failures;
 }
@@ -1073,6 +1250,7 @@ int test_hidden_reasoning_round_trip() {
 int main() {
     int failures = 0;
     failures += test_graft_extension();
+    failures += test_lora_extension();
     failures += test_envelope_and_field_policy();
     failures += test_message_normalization();
     failures += test_attribution_system_block();
@@ -1088,6 +1266,7 @@ int main() {
     failures += test_stream();
     failures += test_hidden_reasoning_signature();
     failures += test_hidden_reasoning_round_trip();
+    failures += test_stream_reasoning_after_text();
     if (failures != 0) {
         std::cerr << failures << " Anthropic adapter checks failed\n";
         return 1;

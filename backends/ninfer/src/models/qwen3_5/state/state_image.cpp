@@ -1,6 +1,4 @@
-#include "core/paged_kv_storage.h"
 #include "models/qwen3_5/state/state_image.h"
-#include "ops/softmax_attention/sliding_window/launch.h"
 
 #include "core/device.h"
 
@@ -57,8 +55,7 @@ bool same_dflash_spec(const std::optional<DFlashLocalStateSpec>& left,
     if (left.has_value() != right.has_value()) { return false; }
     if (!left) { return true; }
     return left->layers == right->layers && left->capacity == right->capacity &&
-           left->kv_heads == right->kv_heads && left->head_dim == right->head_dim &&
-           left->storage == right->storage;
+           left->kv_heads == right->kv_heads && left->head_dim == right->head_dim;
 }
 
 bool same_region(const LayoutRegion& left, const LayoutRegion& right) noexcept {
@@ -83,10 +80,7 @@ bool same_host_layout(const StateImageHostLayout& left,
            same_region(left.continuation_hidden, right.continuation_hidden) &&
            same_optional_region(left.dflash_local_k, right.dflash_local_k) &&
            same_optional_region(left.dflash_local_v, right.dflash_local_v) &&
-           same_optional_region(left.dflash_local_k_scales, right.dflash_local_k_scales) &&
-           same_optional_region(left.dflash_local_v_scales, right.dflash_local_v_scales) &&
            left.dflash_local_layer_bytes == right.dflash_local_layer_bytes &&
-           left.dflash_local_scale_layer_bytes == right.dflash_local_scale_layer_bytes &&
            left.image_bytes == right.image_bytes;
 }
 
@@ -126,17 +120,12 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
     host.continuation_hidden = builder.add(hidden_slot.bytes(), kStateImageAlignment,
                                            "StateImage host continuation hidden");
     if (spec.dflash_local) {
-        const auto physical = paged_kv_storage_layout(
-            spec.dflash_local->storage, spec.dflash_local->head_dim);
-        const std::int32_t padded = static_cast<std::int32_t>(
-            padded_dflash_capacity(spec.dflash_local->capacity));
-        const Tensor local_k(nullptr, physical.key.data_dtype,
-                             {physical.key.data_leading_extent, padded,
-                              spec.dflash_local->kv_heads});
-        const Tensor local_v(nullptr, physical.value.data_dtype,
-                             {physical.value.data_leading_extent, padded,
-                              spec.dflash_local->kv_heads});
-        host.dflash_local_layer_bytes = local_k.bytes();
+        const Tensor local_slot(
+            nullptr, DType::BF16,
+            {spec.dflash_local->head_dim,
+             static_cast<std::int32_t>(padded_dflash_capacity(spec.dflash_local->capacity)),
+             spec.dflash_local->kv_heads});
+        host.dflash_local_layer_bytes = local_slot.bytes();
         const std::size_t component_bytes =
             checked_mul(host.dflash_local_layer_bytes, spec.dflash_local->layers,
                         "StateImage host DFlash local bytes overflow");
@@ -144,28 +133,6 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
             builder.add(component_bytes, kStateImageAlignment, "StateImage host DFlash local K");
         host.dflash_local_v =
             builder.add(component_bytes, kStateImageAlignment, "StateImage host DFlash local V");
-        if (physical.key.has_scale()) {
-            const Tensor local_scales(nullptr, physical.key.scale_dtype,
-                                      {physical.key.scale_leading_extent, padded,
-                                       spec.dflash_local->kv_heads});
-            host.dflash_local_scale_layer_bytes = local_scales.bytes();
-            const std::size_t scale_component_bytes =
-                checked_mul(host.dflash_local_scale_layer_bytes, spec.dflash_local->layers,
-                            "StateImage host DFlash scale bytes overflow");
-            host.dflash_local_k_scales = builder.add(
-                scale_component_bytes, kStateImageAlignment, "StateImage host DFlash K scales");
-        }
-        if (physical.value.has_scale()) {
-            const Tensor local_scales(nullptr, physical.value.scale_dtype,
-                                      {physical.value.scale_leading_extent, padded,
-                                       spec.dflash_local->kv_heads});
-            host.dflash_local_scale_layer_bytes = local_scales.bytes();
-            const std::size_t scale_component_bytes =
-                checked_mul(host.dflash_local_scale_layer_bytes, spec.dflash_local->layers,
-                            "StateImage host DFlash scale bytes overflow");
-            host.dflash_local_v_scales = builder.add(
-                scale_component_bytes, kStateImageAlignment, "StateImage host DFlash V scales");
-        }
     }
     host.image_bytes = builder.finish(kStateImageAlignment, "StateImage host image");
     return host;
@@ -179,24 +146,6 @@ const std::byte* byte_offset(const std::byte* base, std::size_t offset) noexcept
 
 void validate_slot(std::int32_t slot, std::int32_t slot_count, const char* label) {
     if (slot < 0 || slot >= slot_count) { throw std::out_of_range(label); }
-}
-
-// Quantized draft rings keep a BF16 shadow because the sliding-window attention kernel reads it
-// directly. The shadow is derived state: any path that replaces the codes/scales must rebuild it,
-// otherwise the drafter attends to stale values restored from a previous owner of the slot.
-void refresh_dflash_shadow(CyclicKVCache& local, std::int32_t slot, cudaStream_t stream) {
-    for (std::uint32_t layer = 0; layer < local.layer_count(); ++layer) {
-        CyclicKVCacheLayerView view = local.layer_view(layer);
-        if (view.storage == KvCacheStorage::BFloat16) { continue; }
-        view.k             = view.k.slice(3, slot, 1);
-        view.v             = view.v.slice(3, slot, 1);
-        view.k_scales      = view.k_scales.slice(3, slot, 1);
-        view.v_scales      = view.v_scales.slice(3, slot, 1);
-        view.k_bf16        = view.k_bf16.slice(3, slot, 1);
-        view.v_bf16        = view.v_bf16.slice(3, slot, 1);
-        view.lane_capacity = 1;
-        ops::detail::dequant_cyclic_i8_launch(view, view.k_bf16, view.v_bf16, stream);
-    }
 }
 
 } // namespace
@@ -215,23 +164,30 @@ StateImageDeviceLayout plan_state_image_device_pool(std::span<LayoutBuilder* con
         throw std::invalid_argument("StateImage hidden width must be positive");
     }
     if (shards.empty()) { throw std::invalid_argument("StateImage needs at least one shard"); }
-    const std::uint32_t parts = shards.front().parts;
-    if (parts == 0 || spec.linear.conv_channels % parts != 0 ||
-        spec.linear.value_heads % parts != 0) {
-        throw std::invalid_argument("StateImage parts must divide the state's channels and heads");
-    }
     std::uint32_t next_layer = 0;
+    std::int64_t run_heads   = 0;
+    std::int64_t run_conv    = 0;
     for (std::size_t index = 0; index < shards.size(); ++index) {
         const StateImageShard& shard = shards[index];
         const bool run_start         = shard.part == 0;
         const bool follows           = run_start || (shards[index - 1].part + 1 == shard.part &&
                                            shards[index - 1].first_layer == shard.first_layer &&
                                            shards[index - 1].layers == shard.layers);
-        const bool run_end = index + 1 == shards.size() || shards[index + 1].part == 0;
-        if (shard.parts != parts || shard.part >= parts || !follows ||
-            (run_end && shard.part + 1 != parts) || (run_start && shard.first_layer != next_layer) ||
-            shard.layers == 0 || shard.rank >= builders.size() || builders[shard.rank] == nullptr) {
-            throw std::invalid_argument("StateImage shards must cover the layers in order");
+        const bool run_end  = index + 1 == shards.size() || shards[index + 1].part == 0;
+        const bool whole    = shard.value_heads == 0 && shard.conv_channels == 0;
+        if (run_start) {
+            run_heads = 0;
+            run_conv  = 0;
+        }
+        run_heads += whole ? spec.linear.value_heads : shard.value_heads;
+        run_conv += whole ? spec.linear.conv_channels : shard.conv_channels;
+        const bool covered = !run_end || (run_heads == spec.linear.value_heads &&
+                                          run_conv == spec.linear.conv_channels);
+        if (!follows || !covered || (whole && !(run_start && run_end)) ||
+            (!whole && (shard.value_heads <= 0 || shard.conv_channels <= 0)) ||
+            (run_start && shard.first_layer != next_layer) || shard.layers == 0 ||
+            shard.rank >= builders.size() || builders[shard.rank] == nullptr) {
+            throw std::invalid_argument("StateImage shards must cover the layers and heads in order");
         }
         if (run_start) { next_layer += shard.layers; }
     }
@@ -244,8 +200,10 @@ StateImageDeviceLayout plan_state_image_device_pool(std::span<LayoutBuilder* con
     for (const StateImageShard& shard : shards) {
         LinearAttentionStatePoolSpec shard_spec = spec.linear;
         shard_spec.layers                       = shard.layers;
-        shard_spec.conv_channels /= static_cast<std::int32_t>(parts);
-        shard_spec.value_heads /= static_cast<std::int32_t>(parts);
+        if (shard.value_heads != 0) {
+            shard_spec.value_heads   = shard.value_heads;
+            shard_spec.conv_channels = shard.conv_channels;
+        }
         out.linear.push_back(plan_linear_attention_state_pool(*builders[shard.rank], shard_spec));
     }
     // The continuation hidden and DFlash local state are read by the head and the draft, which run
@@ -258,21 +216,7 @@ StateImageDeviceLayout plan_state_image_device_pool(std::span<LayoutBuilder* con
         const DFlashLocalStateSpec& dflash = *spec.dflash_local;
         out.dflash_local =
             plan_cyclic_kv_cache(builder, dflash.layers, dflash.capacity, dflash.kv_heads,
-                                 dflash.head_dim, spec.linear.slot_count, dflash.storage);
-    }
-    if (spec.target_hot) {
-        // The DSpine hot ring is device-only and owns its own allocation; it must not consume
-        // space in the state image backing (whose host image is sized by host_state_slots).
-        const TargetHotSpec& hot = *spec.target_hot;
-        LayoutBuilder hot_builder;
-        // NINFER_TARGET_HOT_BF16=1 builds the ring BF16 instead of FP16 - the A/B switch
-        // for the ring's own read/write path.
-        const char* bf16_env = std::getenv("NINFER_TARGET_HOT_BF16");
-        const KvCacheStorage ring_storage =
-            (bf16_env != nullptr && bf16_env[0] != '0') ? KvCacheStorage::BFloat16
-                                                        : KvCacheStorage::Float16;
-        out.target_hot = plan_cyclic_kv_cache(hot_builder, hot.layers, hot.capacity, hot.kv_heads,
-                                              hot.head_dim, hot.lane_capacity, ring_storage);
+                                 dflash.head_dim, spec.linear.slot_count);
     }
 
     out.host = plan_host_state_image(spec);
@@ -294,15 +238,6 @@ TransferWork state_image_transfer_work(const StateImageHostLayout& layout) {
         payload = checked_add(
             payload, checked_mul(component_bytes, 2U, "StateImage transfer payload overflow"),
             "StateImage transfer payload overflow");
-        if (layout.dflash_local_k_scales || layout.dflash_local_v_scales) {
-            const std::size_t scale_component =
-                checked_mul(layout.dflash_local_scale_layer_bytes,
-                            layout.spec.dflash_local->layers,
-                            "StateImage transfer payload overflow");
-            payload = checked_add(payload, checked_mul(scale_component, 2U,
-                                                        "StateImage transfer payload overflow"),
-                                  "StateImage transfer payload overflow");
-        }
     }
     const std::uint64_t operations =
         2ULL * layout.spec.linear.layers + 1ULL +
@@ -431,12 +366,26 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
     // The device components must add up to the host image's geometry: rebuild the whole-model spec
     // from the shards and compare.
     LinearAttentionStatePoolSpec whole = layout.linear.front().spec;
-    const auto parts                   = static_cast<std::int32_t>(layout.shards.front().parts);
     whole.layers                       = 0;
-    whole.conv_channels *= parts;
-    whole.value_heads *= parts;
+    whole.conv_channels                = 0;
+    whole.value_heads                  = 0;
+    conv_part_offset_.assign(layout.linear.size(), 0);
+    recurrent_part_offset_.assign(layout.linear.size(), 0);
     for (std::size_t index = 0; index < layout.linear.size(); ++index) {
-        if (layout.shards[index].part == 0) { whole.layers += layout.linear[index].spec.layers; }
+        const auto& part = layout.linear[index].spec;
+        if (layout.shards[index].part == 0) {
+            whole.layers += part.layers;
+        } else {
+            conv_part_offset_[index] =
+                conv_part_offset_[index - 1] + linear_[index - 1]->conv_slot(0, 0).bytes();
+            recurrent_part_offset_[index] = recurrent_part_offset_[index - 1] +
+                                            linear_[index - 1]->recurrent_slot(0, 0).bytes();
+        }
+        // The first run's parts give the whole layer's heads and channels.
+        if (layout.shards[index].first_layer == 0) {
+            whole.conv_channels += part.conv_channels;
+            whole.value_heads += part.value_heads;
+        }
     }
     StateImageSpec device_spec{.linear = whole, .hidden = continuation_hidden_.ne[0]};
     if (layout.dflash_local) {
@@ -445,7 +394,6 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
             .capacity = layout.dflash_local->capacity,
             .kv_heads = layout.dflash_local->num_kv_heads,
             .head_dim = layout.dflash_local->head_dim,
-            .storage  = layout.dflash_local->storage,
         };
     }
     if (!same_host_layout(host_layout_, plan_host_state_image(device_spec))) {
@@ -456,15 +404,6 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
             throw std::invalid_argument("StateImage components do not share one slot geometry");
         }
         dflash_local_.emplace(backings.front(), *layout.dflash_local);
-    }
-    if (layout.target_hot) {
-        if (layout.target_hot->lane_capacity == 0 ||
-            layout.target_hot->lane_capacity > linear_.front()->slot_count()) {
-            throw std::invalid_argument("StateImage target hot ring has too many lanes");
-        }
-        target_hot_backing_ = DeviceBuffer(layout.target_hot->payload_bytes());
-        target_hot_.emplace(DeviceSpan{target_hot_backing_.p, target_hot_backing_.bytes},
-                            *layout.target_hot);
     }
 }
 
@@ -481,9 +420,6 @@ StateImageDeviceSlotView StateImageDevicePool::slot_view(std::int32_t slot) cons
     };
     for (const auto& pool : linear_) { view.linear.push_back(pool->slot_view(slot)); }
     if (dflash_local_) { view.dflash_local = dflash_local_->slot_view(slot); }
-    if (target_hot_ && slot < static_cast<std::int32_t>(target_hot_->lane_capacity())) {
-        view.target_hot = target_hot_->slot_view(slot);
-    }
     return view;
 }
 
@@ -498,14 +434,6 @@ CyclicKVCache* StateImageDevicePool::dflash_local() noexcept {
 
 const CyclicKVCache* StateImageDevicePool::dflash_local() const noexcept {
     return dflash_local_ ? &*dflash_local_ : nullptr;
-}
-
-CyclicKVCache* StateImageDevicePool::target_hot() noexcept {
-    return target_hot_ ? &*target_hot_ : nullptr;
-}
-
-const CyclicKVCache* StateImageDevicePool::target_hot() const noexcept {
-    return target_hot_ ? &*target_hot_ : nullptr;
 }
 
 void StateImageDevicePool::zero_slot(std::int32_t slot, RankStreams streams) {
@@ -525,16 +453,6 @@ void StateImageDevicePool::zero_slot(std::int32_t slot, RankStreams streams) {
             const Tensor v                    = view.v.slice(3, slot, 1);
             CUDA_CHECK(cudaMemsetAsync(k.data, 0, k.bytes(), stream));
             CUDA_CHECK(cudaMemsetAsync(v.data, 0, v.bytes(), stream));
-            // The shadow is derived from the codes. Clearing the codes without the shadow lets a
-            // slot reused after CUDA Graph capture attend to the capture's proposal tokens.
-            if (view.k_bf16.data != nullptr) {
-                const Tensor shadow = view.k_bf16.slice(3, slot, 1);
-                CUDA_CHECK(cudaMemsetAsync(shadow.data, 0, shadow.bytes(), stream));
-            }
-            if (view.v_bf16.data != nullptr) {
-                const Tensor shadow = view.v_bf16.slice(3, slot, 1);
-                CUDA_CHECK(cudaMemsetAsync(shadow.data, 0, shadow.bytes(), stream));
-            }
         }
     }
 }
@@ -552,12 +470,6 @@ void StateImageDevicePool::zero_all(RankStreams streams) {
             const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
             CUDA_CHECK(cudaMemsetAsync(view.k.data, 0, view.k.bytes(), stream));
             CUDA_CHECK(cudaMemsetAsync(view.v.data, 0, view.v.bytes(), stream));
-            if (view.k_bf16.data != nullptr) {
-                CUDA_CHECK(cudaMemsetAsync(view.k_bf16.data, 0, view.k_bf16.bytes(), stream));
-            }
-            if (view.v_bf16.data != nullptr) {
-                CUDA_CHECK(cudaMemsetAsync(view.v_bf16.data, 0, view.v_bf16.bytes(), stream));
-            }
         }
     }
 }
@@ -628,13 +540,13 @@ void StateImageDevicePool::for_each_host_component(std::int32_t slot, StateImage
             visit(rank, conv.data,
                   host_layout_.linear_conv.offset +
                       part.layer * host_layout_.linear_conv_layer_bytes +
-                      shards_[index].part * conv.bytes(),
+                      conv_part_offset_[index],
                   conv.bytes());
             const Tensor recurrent = linear_[index]->recurrent_slot(local, slot);
             visit(rank, recurrent.data,
                   host_layout_.linear_recurrent.offset +
                       part.layer * host_layout_.linear_recurrent_layer_bytes +
-                      shards_[index].part * recurrent.bytes(),
+                      recurrent_part_offset_[index],
                   recurrent.bytes());
             found = true;
         }
@@ -656,20 +568,6 @@ void StateImageDevicePool::for_each_host_component(std::int32_t slot, StateImage
                   host_layout_.dflash_local_v->offset +
                       layer * host_layout_.dflash_local_layer_bytes,
                   v.bytes());
-            if (host_layout_.dflash_local_k_scales) {
-                const Tensor scales = view.k_scales.slice(3, slot, 1);
-                visit(std::size_t{0}, scales.data,
-                      host_layout_.dflash_local_k_scales->offset +
-                          layer * host_layout_.dflash_local_scale_layer_bytes,
-                      scales.bytes());
-            }
-            if (host_layout_.dflash_local_v_scales) {
-                const Tensor scales = view.v_scales.slice(3, slot, 1);
-                visit(std::size_t{0}, scales.data,
-                      host_layout_.dflash_local_v_scales->offset +
-                          layer * host_layout_.dflash_local_scale_layer_bytes,
-                      scales.bytes());
-            }
         }
     }
 }
@@ -688,14 +586,14 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
             CUDA_CHECK(cudaMemcpyAsync(
                 byte_offset(destination.data, host_layout_.linear_conv.offset +
                                                   layer * host_layout_.linear_conv_layer_bytes +
-                                                  shards_[index].part * conv.bytes()),
+                                                  conv_part_offset_[index]),
                 conv.data, conv.bytes(), cudaMemcpyDeviceToHost, shard_stream));
             const Tensor recurrent = linear_[index]->recurrent_slot(local, source);
             CUDA_CHECK(cudaMemcpyAsync(
                 byte_offset(destination.data,
                             host_layout_.linear_recurrent.offset +
                                 layer * host_layout_.linear_recurrent_layer_bytes +
-                                shards_[index].part * recurrent.bytes()),
+                                recurrent_part_offset_[index]),
                 recurrent.data, recurrent.bytes(), cudaMemcpyDeviceToHost, shard_stream));
         }
     }
@@ -718,20 +616,6 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
                 byte_offset(destination.data, host_layout_.dflash_local_v->offset +
                                                   layer * host_layout_.dflash_local_layer_bytes),
                 v.data, v.bytes(), cudaMemcpyDeviceToHost, stream));
-            if (host_layout_.dflash_local_k_scales) {
-                const Tensor scales = view.k_scales.slice(3, source, 1);
-                CUDA_CHECK(cudaMemcpyAsync(
-                    byte_offset(destination.data, host_layout_.dflash_local_k_scales->offset +
-                                                      layer * host_layout_.dflash_local_scale_layer_bytes),
-                    scales.data, scales.bytes(), cudaMemcpyDeviceToHost, stream));
-            }
-            if (host_layout_.dflash_local_v_scales) {
-                const Tensor scales = view.v_scales.slice(3, source, 1);
-                CUDA_CHECK(cudaMemcpyAsync(
-                    byte_offset(destination.data, host_layout_.dflash_local_v_scales->offset +
-                                                      layer * host_layout_.dflash_local_scale_layer_bytes),
-                    scales.data, scales.bytes(), cudaMemcpyDeviceToHost, stream));
-            }
         }
     }
 }
@@ -751,14 +635,14 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
                 conv.data,
                 byte_offset(source.data, host_layout_.linear_conv.offset +
                                              layer * host_layout_.linear_conv_layer_bytes +
-                                             shards_[index].part * conv.bytes()),
+                                             conv_part_offset_[index]),
                 conv.bytes(), cudaMemcpyHostToDevice, shard_stream));
             const Tensor recurrent = linear_[index]->recurrent_slot(local, destination);
             CUDA_CHECK(cudaMemcpyAsync(
                 recurrent.data,
                 byte_offset(source.data, host_layout_.linear_recurrent.offset +
                                              layer * host_layout_.linear_recurrent_layer_bytes +
-                                             shards_[index].part * recurrent.bytes()),
+                                             recurrent_part_offset_[index]),
                 recurrent.bytes(), cudaMemcpyHostToDevice, shard_stream));
         }
     }
@@ -783,26 +667,7 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
                 byte_offset(source.data, host_layout_.dflash_local_v->offset +
                                              layer * host_layout_.dflash_local_layer_bytes),
                 v.bytes(), cudaMemcpyHostToDevice, stream));
-            if (host_layout_.dflash_local_k_scales) {
-                const Tensor scales = view.k_scales.slice(3, destination, 1);
-                CUDA_CHECK(cudaMemcpyAsync(
-                    scales.data,
-                    byte_offset(source.data,
-                                host_layout_.dflash_local_k_scales->offset +
-                                    layer * host_layout_.dflash_local_scale_layer_bytes),
-                    scales.bytes(), cudaMemcpyHostToDevice, stream));
-            }
-            if (host_layout_.dflash_local_v_scales) {
-                const Tensor scales = view.v_scales.slice(3, destination, 1);
-                CUDA_CHECK(cudaMemcpyAsync(
-                    scales.data,
-                    byte_offset(source.data,
-                                host_layout_.dflash_local_v_scales->offset +
-                                    layer * host_layout_.dflash_local_scale_layer_bytes),
-                    scales.bytes(), cudaMemcpyHostToDevice, stream));
-            }
         }
-        refresh_dflash_shadow(*dflash_local_, destination, stream);
     }
 }
 
@@ -884,9 +749,6 @@ void StateImageDevicePool::copy_from_host_segments(std::span<const std::byte* co
                                                cudaMemcpyHostToDevice, streams[rank]));
                 });
         });
-    if (part.kind == StateImagePart::Kind::Rest && dflash_local_) {
-        refresh_dflash_shadow(*dflash_local_, destination, streams[0]);
-    }
 }
 
 } // namespace ninfer::models::qwen3_5

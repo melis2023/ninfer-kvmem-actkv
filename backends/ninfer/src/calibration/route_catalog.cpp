@@ -1,8 +1,8 @@
 #include "calibration/route_catalog.h"
 
 #include "ops/linear/common/route_table.h"
-#include "ops/softmax_attention/dense/causal_cache/launch.h"
-#include "ops/softmax_attention/dense/causal_cache/small_t_i8_launch.h"
+#include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
+#include "ops/softmax_attention/dense/causal_cache/int8/small_t_route.h"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +15,11 @@
 namespace ninfer::calibration {
 namespace {
 
+// Every block type of the MoE vector products (ggml_bridge.cu's moe_launcher).
+constexpr std::array<std::string_view, 20> kMoeColumnsFormats = {
+    "q8_0",    "q4_0",   "q5_0",  "q2_0",    "q2_k",  "q3_k",  "q4_k",   "q5_k",   "q6_k",  "iq2_xxs",
+    "iq2_xs",  "iq2_s",  "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4"};
+
 std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     std::vector<RouteCatalogEntry> catalog;
     const bool volta         = tier == ops::DeviceTier::Volta;
@@ -23,25 +28,52 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         catalog.push_back({std::move(key), std::move(candidates)});
     };
 
+    add("gguf_vector/q4_k", {"scalar", "cooperative"});
+    add("gguf_vector/q6_k", {"scalar", "cooperative"});
+    add("gguf_moe_vector/q4_k", {"scalar", "cooperative"});
+    add("gguf_moe_vector/q6_k", {"scalar", "cooperative"});
+    add("gguf_moe_up/q4_k", {"scalar", "cooperative"});
+    add("gguf_moe_up/q6_k", {"scalar", "cooperative"});
+    // The MoE vector products' columns a pass per block type and row form: one against the
+    // requested chunk. Q2_K and IQ2_XS rows have no spread form.
+    for (const std::string_view format : kMoeColumnsFormats) {
+        const std::string base = "gguf_moe_columns/" + std::string(format);
+        if (format != "q2_k" && format != "iq2_xs") { add(base + "/spread", {"one"}); }
+        add(base + "/whole", {"one"});
+    }
+    if (!volta && !turing_shapes) {
+        // The asynchronous MMQ tile loop per format (ggml_cuda_mmq_async_row_bytes); IQ1_M has
+        // the routed-expert matrix kernel only.
+        for (const char* format :
+             {"q4_k", "q5_k", "q4_0", "q5_0", "q8_0", "iq4_nl", "q2_0", "iq4_xs", "nvfp4"}) {
+            add(std::string("gguf_matrix/") + format, {"async"});
+            add(std::string("gguf_moe_matrix/") + format, {"async"});
+        }
+        add("gguf_moe_matrix/iq1_m", {"async"});
+        add("gguf_matrix/ptq1_0", {"async"}); // dense products only
+        // Routed experts over BF16 and MXFP8 rows (ops/moe_experts/dense_rows.h): CUDA cores
+        // against tensor cores per call width in pairs.
+        add("moe_dense_rows/bf16", {"simt", "mma"});
+        add("moe_dense_rows/mxfp8", {"simt", "mma"});
+    }
+
     if (!volta) {
         // A Volta card runs its own projection, decode-attention and single-row prompt routes
-        // (ops/linear/sm70, small_t_sm70.cuh, prompt_sm70.cu), which consult none of the projection
-        // and attention keys below; it calibrates the GDN prefill switch alone.
+        // (ops/linear/sm70, small_t_sm70_*.cuh, sm70/prompt.cu), which consult none of the projection
+        // and attention keys below; besides the GGUF load schedules above it calibrates the GDN
+        // prefill switch alone.
 
         // Ternary Bonsai 2 projections: the small-T kernel's row and column tiles per shape, and
         // the small-T kernel against the prefill GEMM per width.
-        const std::vector<std::string> t2_small = {"r16c8",   "r16c16", "r32c32",  "r16c8w1",
-                                                   "r16c8s3", "r32c8",  "r32c8k4", "r16c16w1",
-                                                   "r32c16",  "r16c32", "r32c16k8"};
+        const std::vector<std::string> t2_small = {
+            "r16c8",  "r16c16", "r32c32",   "r16c8w1",  "r16c8s3",  "r32c8",  "r32c8k4",
+            "r16c16w1", "r32c16", "r16c32", "r32c16k8", "r32c40", "r32c48", "r32c56",
+            "r32c64", "r32c64w1", "r16c64w1"};
         for (const char* shape : {"4096+12288x5120", "7168+7168x5120", "5120x6144", "34816x5120",
                                   "5120x17408", "248320x5120"}) {
             add(std::string("t2_i8_small/") + shape, t2_small);
         }
         add("t2_i8_route", {"small", "tile"});
-        for (const char* shape : {"4096x5120", "12288x5120", "7168x5120", "5120x6144",
-                                  "34816x5120", "5120x17408", "248320x5120"}) {
-            add(std::string("ptq1_i8_tile/") + shape, {"rows", "cols"});
-        }
 
         // Qwen3.6/3.8 groupwise-int fused projections, and the switch of each onto the unified
         // templates.

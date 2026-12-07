@@ -2,6 +2,11 @@
 
 #include "core/arena.h"
 #include "core/cuda_host_handshake.h"
+#include "core/device_buffer.h"
+#include "core/device_wait.h"
+#include "core/mapped_host_copy.h"
+#include "core/pinned_memory.h"
+#include "core/qtype.h"
 #include "models/qwen4_exp/read_pool.h"
 #include "ninfer/ops/residual_add.h"
 
@@ -15,17 +20,42 @@
 #include <limits>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 
 namespace ninfer::models::qwen4_exp {
 namespace {
-constexpr std::size_t kHidden = 2560, kTop = 10, kCpuTokens = 16;
+// Shared buffers hold the widest geometry: Qwen3.8-Flash-Next's 2560 values and 10 routes a token;
+// each layer runs its own (Qwen4-35B-A3B: 2048 and 8).
+constexpr std::size_t kMaxHidden = 2560, kMaxTop = 10, kCpuTokens = 16;
 constexpr std::uint64_t kMargin = 1536ULL << 20;
 constexpr std::size_t aligned(std::size_t bytes) { return (bytes + 255) & ~std::size_t(255); }
 
 // Native experts' CPU products differ from the GPU's, so only an explicit share moves misses to
 // the CPU; unset copies every one.
+// A host operand the exchange's stream copies to the device after it waited for the supervisor.
+// Where copies queue behind one another across streams (serialized_copy_queue), that copy would sit
+// ahead of the supervisor's expert copies, which must land to end the wait; there the operand is
+// mapped memory and a kernel copies it.
+class ExchangeOperand {
+public:
+    ExchangeOperand(std::size_t bytes, bool mapped) {
+        if (mapped) { mapped_ = std::make_unique<MappedHostBuffer>(bytes); }
+        else { pinned_ = std::make_unique<PinnedHostBuffer>(bytes); }
+    }
+    [[nodiscard]] void* data() const noexcept { return mapped_ ? mapped_->data() : pinned_->data(); }
+    [[nodiscard]] std::size_t size() const noexcept { return mapped_ ? mapped_->size() : pinned_->size(); }
+    void to_device(void* destination, std::size_t bytes, cudaStream_t stream) const {
+        if (mapped_) { mapped_->copy_to_device(destination, bytes, stream); }
+        else { CUDA_CHECK(cudaMemcpyAsync(destination, pinned_->data(), bytes, cudaMemcpyHostToDevice, stream)); }
+    }
+
+private:
+    std::unique_ptr<PinnedHostBuffer> pinned_;
+    std::unique_ptr<MappedHostBuffer> mapped_;
+};
+
 HybridExpertOptions validated(HybridExpertOptions options) {
     const float share = options.dma_share.value_or(1.0F);
     if (!std::isfinite(share) || share < 0 || share > 1 || options.cpu_threads > 256) {
@@ -120,8 +150,10 @@ std::array<Weight, 3> copy_registered(const ops::CpuExpertWeights& expert, std::
 struct HybridExperts::Impl {
     struct Layer {
         HybridExpertLayer inputs;
+        std::size_t hidden = 0, top = 0;
         std::size_t slot_bytes = 0;
-        DeviceBuffer cache;
+        // The slots from the first, then grow's after them.
+        DeviceBuffer cache, grown;
         std::vector<std::int32_t> slot_of, expert_of;
         std::vector<double> score;
     };
@@ -136,8 +168,8 @@ struct HybridExperts::Impl {
     };
     struct Worker {
         ops::CpuExpertWorkspace workspace{static_cast<std::uint32_t>(kCpuTokens)};
-        std::vector<std::uint16_t> input = std::vector<std::uint16_t>(kCpuTokens * kHidden);
-        std::vector<float> output = std::vector<float>(kCpuTokens * kHidden);
+        std::vector<std::uint16_t> input = std::vector<std::uint16_t>(kCpuTokens * kMaxHidden);
+        std::vector<float> output = std::vector<float>(kCpuTokens * kMaxHidden);
     };
 
     DeviceContext& device;
@@ -148,12 +180,13 @@ struct HybridExperts::Impl {
     std::vector<Worker> workers;
     ReadPool pool;
     std::function<void()> before_cpu;
-    std::unique_ptr<PinnedHostBuffer> routes, activations, route_weights, selection, entries, sum;
+    std::unique_ptr<PinnedHostBuffer> routes, activations, route_weights;
+    std::unique_ptr<ExchangeOperand> selection, entries, sum;
     // Two staging blocks alternate; waiting before reuse keeps pageable Windows weights out of
     // large pinned allocations and lets CPU packing overlap the previous block's DMA.
     std::array<std::unique_ptr<PinnedHostBuffer>, 2> staging;
     std::size_t staging_bytes = 0;
-    std::vector<float> products = std::vector<float>(kCpuTokens * kTop * kHidden);
+    std::vector<float> products = std::vector<float>(kCpuTokens * kMaxTop * kMaxHidden);
     std::vector<std::int32_t> cpu_jobs, dma_jobs, used;
     std::atomic<std::size_t> next_job{0};
     ExpertCacheStats counters;
@@ -167,6 +200,7 @@ struct HybridExperts::Impl {
     std::mutex wake_mutex;
     std::condition_variable wake;
     std::atomic<bool> stopping{false};
+    bool grew = false;
     std::thread supervisor;
 
     void check_cancelled() const {
@@ -174,7 +208,8 @@ struct HybridExperts::Impl {
     }
 
     Impl(DeviceContext& d, std::vector<HybridExpertLayer> inputs, std::uint32_t tokens,
-         std::uint64_t requested_cache, HybridExpertOptions o, std::function<void()> hook)
+         std::uint64_t requested_cache, HybridExpertOptions o, std::function<void()> hook,
+         bool mapped_exchange)
         : device(d), options(validated(o)), capacity(tokens), ranks(d.size()),
           workers(options.cpu_threads ? options.cpu_threads :
                       std::clamp(std::thread::hardware_concurrency(), 1U, 16U)),
@@ -187,8 +222,10 @@ struct HybridExperts::Impl {
         std::vector<std::size_t> layer_counts(d.size(), 0);
         std::size_t max_experts = 0, max_slot_bytes = 0;
         for (auto& input : inputs) {
-            if (input.rank >= ranks.size() || input.experts.size() < kTop || input.experts.size() > 512) {
-                throw std::invalid_argument("hybrid experts: invalid layer or expert count");
+            if (input.rank >= ranks.size() || input.top == 0 || input.top > kMaxTop ||
+                input.experts.size() < input.top || input.experts.size() > 512 ||
+                input.experts.front().gate.weight.k > std::int64_t(kMaxHidden)) {
+                throw std::invalid_argument("hybrid experts: invalid layer, routes or expert count");
             }
             const auto bytes = expert_bytes(input.experts.front());
             if (input.route_counts.empty()) { input.route_counts.resize(input.experts.size()); }
@@ -207,6 +244,8 @@ struct HybridExperts::Impl {
             max_experts = std::max(max_experts, input.experts.size());
             max_slot_bytes = std::max(max_slot_bytes, bytes);
             Layer layer;
+            layer.hidden = static_cast<std::size_t>(input.experts.front().gate.weight.k);
+            layer.top = input.top;
             layer.slot_bytes = bytes;
             layer.slot_of.assign(input.experts.size(), -1);
             layer.score.assign(input.experts.size(), 0);
@@ -219,20 +258,21 @@ struct HybridExperts::Impl {
             if (rank.experts == 0) { continue; }
             rank.slots = DeviceBuffer(rank.experts * rank.slot_bytes);
             rank.tables = DeviceBuffer(3 * rank.experts * sizeof(Weight));
-            rank.parts = DeviceBuffer(kTop * tokens);
-            rank.cpu_sum = DeviceBuffer(kCpuTokens * kHidden * sizeof(float));
+            rank.parts = DeviceBuffer(kMaxTop * tokens);
+            rank.cpu_sum = DeviceBuffer(kCpuTokens * kMaxHidden * sizeof(float));
             rank.sequence = DeviceBuffer(sizeof(std::uint32_t));
             rank.sequence.fill();
             rank.handshake = std::make_unique<CudaHostHandshake>(
-                device.rank(r), static_cast<std::uint32_t*>(rank.sequence.p));
+                device.rank(r), static_cast<std::uint32_t*>(rank.sequence.p),
+                "Qwen3.8-Flash-Next host experts");
             for (auto& event : rank.staged) { event = std::make_unique<CudaCompletionEvent>(device.rank(r)); }
         }
-        routes = std::make_unique<PinnedHostBuffer>(kTop * tokens * sizeof(std::int32_t));
-        activations = std::make_unique<PinnedHostBuffer>(kCpuTokens * kHidden * sizeof(std::uint16_t));
-        route_weights = std::make_unique<PinnedHostBuffer>(kCpuTokens * kTop * sizeof(float));
-        selection = std::make_unique<PinnedHostBuffer>(kTop * tokens);
-        entries = std::make_unique<PinnedHostBuffer>(3 * max_experts * sizeof(Weight));
-        sum = std::make_unique<PinnedHostBuffer>(kCpuTokens * kHidden * sizeof(float));
+        routes = std::make_unique<PinnedHostBuffer>(kMaxTop * tokens * sizeof(std::int32_t));
+        activations = std::make_unique<PinnedHostBuffer>(kCpuTokens * kMaxHidden * sizeof(std::uint16_t));
+        route_weights = std::make_unique<PinnedHostBuffer>(kCpuTokens * kMaxTop * sizeof(float));
+        selection = std::make_unique<ExchangeOperand>(kMaxTop * tokens, mapped_exchange);
+        entries = std::make_unique<ExchangeOperand>(3 * max_experts * sizeof(Weight), mapped_exchange);
+        sum = std::make_unique<ExchangeOperand>(kCpuTokens * kMaxHidden * sizeof(float), mapped_exchange);
         staging_bytes = std::max<std::size_t>(32U << 20, max_slot_bytes);
         if (std::any_of(layers.begin(), layers.end(), [](const auto& layer) { return !layer.inputs.registered; })) {
             for (auto& block : staging) { block = std::make_unique<PinnedHostBuffer>(staging_bytes); }
@@ -245,8 +285,10 @@ struct HybridExperts::Impl {
             RankBinding bind(device, r);
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            // The automatic cache starts at half: grow() completes it once startup has
+            // allocated the rest.
             const auto available = free > kMargin ? free - kMargin : 0;
-            const auto budget = requested_cache == ~std::uint64_t{0} ? available :
+            const auto budget = requested_cache == ~std::uint64_t{0} ? available / 2 :
                 std::min<std::uint64_t>(available, requested_cache / ranks.size());
             for (auto& layer : layers) {
                 if (layer.inputs.rank != r) { continue; }
@@ -263,7 +305,7 @@ struct HybridExperts::Impl {
                 counters.slots += static_cast<std::uint32_t>(slots);
                 // Equal counts keep ascending expert IDs; the selected placement is frozen
                 // unless adaptive caching was requested and is part of the context image key.
-                fill_cache(layer);
+                fill_cache(layer, 0);
             }
         }
         supervisor = std::thread([this] { supervise(); });
@@ -276,15 +318,24 @@ struct HybridExperts::Impl {
         if (supervisor.joinable()) { supervisor.join(); }
     }
 
-    void fill_cache(Layer& layer) {
+    // Slot `slot` of the layer: its first block's, then grow's.
+    static std::byte* slot_base(const Layer& layer, std::size_t slot) {
+        const std::size_t first = layer.cache.bytes / layer.slot_bytes;
+        return slot < first
+                   ? static_cast<std::byte*>(layer.cache.p) + slot * layer.slot_bytes
+                   : static_cast<std::byte*>(layer.grown.p) + (slot - first) * layer.slot_bytes;
+    }
+
+    // Copies the experts of slots [from, end) in, which one block holds.
+    void fill_cache(Layer& layer, std::size_t from) {
         auto& rank = ranks[layer.inputs.rank];
         const auto stream = device.rank(layer.inputs.rank).transfer_stream;
         const auto per_batch = std::max<std::size_t>(1, staging_bytes / layer.slot_bytes);
-        std::size_t at = 0, batch = 0;
+        std::size_t at = from, batch = 0;
         while (at < layer.expert_of.size()) {
             if (layer.inputs.registered) {
-                copy_registered(layer.inputs.experts[layer.expert_of[at]],
-                    static_cast<std::byte*>(layer.cache.p) + at * layer.slot_bytes, stream);
+                copy_registered(layer.inputs.experts[layer.expert_of[at]], slot_base(layer, at),
+                                stream);
                 ++at;
                 continue;
             }
@@ -292,7 +343,7 @@ struct HybridExperts::Impl {
             if (batch > staging.size()) { rank.staged[ring]->synchronize(); }
             const auto n = std::min(per_batch, layer.expert_of.size() - at);
             auto* host = static_cast<std::byte*>(staging[ring]->data());
-            auto* target = static_cast<std::byte*>(layer.cache.p) + at * layer.slot_bytes;
+            auto* target = slot_base(layer, at);
             for (std::size_t j = 0; j < n; ++j) {
                 pack(layer.inputs.experts[layer.expert_of[at + j]], host + j * layer.slot_bytes,
                      target + j * layer.slot_bytes);
@@ -301,16 +352,51 @@ struct HybridExperts::Impl {
             rank.staged[ring]->record(stream);
             at += n;
         }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        for (std::size_t slot = 0; slot < layer.expert_of.size(); ++slot) {
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        for (std::size_t slot = from; slot < layer.expert_of.size(); ++slot) {
             layer.slot_of[layer.expert_of[slot]] = static_cast<std::int32_t>(slot);
         }
-        counters.admitted += layer.expert_of.size();
-        counters.copied_bytes += layer.cache.bytes;
+        counters.admitted += layer.expert_of.size() - from;
+        counters.copied_bytes += (layer.expert_of.size() - from) * layer.slot_bytes;
+    }
+
+    // More slots for every layer, from `bytes_by_rank` shared evenly by a rank's layers as at
+    // construction, holding the most routed experts the cache lacks.
+    std::vector<std::uint64_t> grow(std::span<const std::uint64_t> bytes_by_rank) {
+        const std::lock_guard lock(state_mutex);
+        if (grew) { throw std::logic_error("hybrid experts: the cache has grown already"); }
+        grew = true;
+        std::vector<std::uint64_t> added(ranks.size(), 0);
+        std::vector<std::size_t> layer_counts(ranks.size(), 0);
+        for (const auto& layer : layers) { ++layer_counts[layer.inputs.rank]; }
+        for (auto& layer : layers) {
+            const std::size_t r = layer.inputs.rank;
+            if (r >= bytes_by_rank.size()) { continue; }
+            const std::size_t have = layer.expert_of.size();
+            const auto slots = std::min<std::uint64_t>(layer.slot_of.size() - have,
+                bytes_by_rank[r] / layer_counts[r] / layer.slot_bytes);
+            if (slots == 0) { continue; }
+            std::vector<std::int32_t> order;
+            for (std::size_t e = 0; e < layer.slot_of.size(); ++e) {
+                if (layer.slot_of[e] < 0) { order.push_back(static_cast<std::int32_t>(e)); }
+            }
+            std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
+                return layer.inputs.route_counts[a] > layer.inputs.route_counts[b];
+            });
+            RankBinding bind(device, r);
+            layer.grown = DeviceBuffer(slots * layer.slot_bytes);
+            layer.expert_of.insert(layer.expert_of.end(), order.begin(),
+                                   order.begin() + static_cast<std::ptrdiff_t>(slots));
+            fill_cache(layer, have);
+            ranks[r].cache_bytes += layer.grown.bytes;
+            added[r] += layer.grown.bytes;
+            counters.slots += static_cast<std::uint32_t>(slots);
+        }
+        return added;
     }
 
     void admit(Layer& layer, std::int32_t expert, std::size_t slot) {
-        auto* target = static_cast<std::byte*>(layer.cache.p) + slot * layer.slot_bytes;
+        auto* target = slot_base(layer, slot);
         const auto stream = device.rank(layer.inputs.rank).transfer_stream;
         if (layer.inputs.registered) { copy_registered(layer.inputs.experts[expert], target, stream); }
         else {
@@ -318,7 +404,7 @@ struct HybridExperts::Impl {
             pack(layer.inputs.experts[expert], host, target);
             CUDA_CHECK(cudaMemcpyAsync(target, host, layer.slot_bytes, cudaMemcpyHostToDevice, stream));
         }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
         // Publish residency only after the bytes are ready, and after the old consumer finished.
         const auto victim = layer.expert_of[slot];
         if (victim >= 0) { layer.slot_of[victim] = -1; }
@@ -360,7 +446,7 @@ struct HybridExperts::Impl {
             counters.copied_bytes += n * layer.slot_bytes;
             at += n;
         }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
     }
 
     void cpu(Layer& layer, std::size_t worker, std::size_t tokens) {
@@ -368,6 +454,7 @@ struct HybridExperts::Impl {
         auto& scratch = workers[worker];
         const auto* input = static_cast<const std::uint16_t*>(activations->data());
         const auto* ids = static_cast<const std::int32_t*>(routes->data());
+        const std::size_t hidden = layer.hidden, top = layer.top;
         for (;;) {
             check_cancelled();
             const auto index = next_job.fetch_add(1, std::memory_order_relaxed);
@@ -376,22 +463,22 @@ struct HybridExperts::Impl {
             std::array<std::size_t, kCpuTokens> positions{};
             std::size_t columns = 0;
             for (std::size_t t = 0; t < tokens; ++t) {
-                for (std::size_t k = 0; k < kTop; ++k) {
-                    if (ids[t * kTop + k] != expert) { continue; }
-                    positions[columns] = t * kTop + k;
-                    std::memcpy(scratch.input.data() + columns * kHidden, input + t * kHidden,
-                                kHidden * sizeof(std::uint16_t));
+                for (std::size_t k = 0; k < top; ++k) {
+                    if (ids[t * top + k] != expert) { continue; }
+                    positions[columns] = t * top + k;
+                    std::memcpy(scratch.input.data() + columns * hidden, input + t * hidden,
+                                hidden * sizeof(std::uint16_t));
                     ++columns;
                     break; // moe_route selects each expert at most once per token.
                 }
             }
-            ops::moe_expert_cpu(std::span(scratch.input).first(columns * kHidden),
+            ops::moe_expert_cpu(std::span(scratch.input).first(columns * hidden),
                                 layer.inputs.experts[expert], scratch.workspace,
-                                std::span(scratch.output).first(columns * kHidden),
+                                std::span(scratch.output).first(columns * hidden),
                                 ops::CpuExpertBackend::Automatic, cancelled);
             for (std::size_t j = 0; j < columns; ++j) {
-                std::memcpy(products.data() + positions[j] * kHidden,
-                            scratch.output.data() + j * kHidden, kHidden * sizeof(float));
+                std::memcpy(products.data() + positions[j] * hidden,
+                            scratch.output.data() + j * hidden, hidden * sizeof(float));
             }
         }
     }
@@ -404,7 +491,7 @@ struct HybridExperts::Impl {
         std::fill_n(tables, 3 * count, Weight{});
         used.clear(); cpu_jobs.clear(); dma_jobs.clear();
         std::array<bool, 512> routed{};
-        for (std::size_t pair = 0; pair < kTop * tokens; ++pair) {
+        for (std::size_t pair = 0; pair < layer.top * tokens; ++pair) {
             const auto e = host_ids[pair];
             if (e < 0 || std::size_t(e) >= count) { throw std::runtime_error("hybrid experts: invalid routed expert"); }
             routed[e] = true;
@@ -424,7 +511,7 @@ struct HybridExperts::Impl {
             used.push_back(static_cast<std::int32_t>(e));
             const auto slot = layer.slot_of[e];
             if (slot >= 0) {
-                auto* target = static_cast<std::byte*>(layer.cache.p) + std::size_t(slot) * layer.slot_bytes;
+                auto* target = slot_base(layer, std::size_t(slot));
                 const auto resident = pack(layer.inputs.experts[e], nullptr, target);
                 for (std::size_t p = 0; p < resident.size(); ++p) { tables[p * count + e] = resident[p]; }
                 gpu[e] = true;
@@ -434,7 +521,7 @@ struct HybridExperts::Impl {
                 gpu[e] = true;
             } else { cpu_jobs.push_back(static_cast<std::int32_t>(e)); }
         }
-        for (std::size_t pair = 0; pair < kTop * tokens; ++pair) {
+        for (std::size_t pair = 0; pair < layer.top * tokens; ++pair) {
             const auto e = host_ids[pair];
             parts[pair] = gpu[e];
             if (observe && layer.slot_of[e] < 0) {
@@ -443,16 +530,17 @@ struct HybridExperts::Impl {
         }
     }
 
-    void reduce(std::size_t tokens) {
+    void reduce(const Layer& layer, std::size_t tokens) {
         auto* total = static_cast<float*>(sum->data());
         const auto* parts = static_cast<const std::uint8_t*>(selection->data());
         const auto* probability = static_cast<const float*>(route_weights->data());
-        std::fill_n(total, tokens * kHidden, 0.0F);
+        const std::size_t hidden = layer.hidden, top = layer.top;
+        std::fill_n(total, tokens * hidden, 0.0F);
         // Worker completion order never controls the reduction order.
-        for (std::size_t pair = 0; pair < tokens * kTop; ++pair) {
+        for (std::size_t pair = 0; pair < tokens * top; ++pair) {
             if (parts[pair]) { continue; }
-            for (std::size_t h = 0; h < kHidden; ++h) {
-                total[pair / kTop * kHidden + h] += products[pair * kHidden + h] * probability[pair];
+            for (std::size_t h = 0; h < hidden; ++h) {
+                total[pair / top * hidden + h] += products[pair * hidden + h] * probability[pair];
             }
         }
     }
@@ -462,7 +550,7 @@ struct HybridExperts::Impl {
             const auto* host_ids = static_cast<const std::int32_t*>(routes->data());
             const auto decay = std::pow(0.999, double(tokens));
             for (auto& score : layer.score) { score *= decay; }
-            for (std::size_t pair = 0; pair < kTop * tokens; ++pair) { layer.score[host_ids[pair]] += 1; }
+            for (std::size_t pair = 0; pair < layer.top * tokens; ++pair) { layer.score[host_ids[pair]] += 1; }
             std::int32_t best = -1;
             for (const auto e : used) {
                 if (layer.slot_of[e] < 0 && (best < 0 || layer.score[e] > layer.score[best])) { best = e; }
@@ -487,6 +575,7 @@ struct HybridExperts::Impl {
         const bool cpu_allowed = request.flags & 1U;
         const bool observe = observing.load(std::memory_order_acquire);
         bool computing = false, prepared = false, succeeded = false;
+        handshake.phase("preparing the request");
         const std::lock_guard state_lock(state_mutex);
         try {
             // A failed graph still drains every subsequent exchange with inert operands. Its
@@ -508,10 +597,11 @@ struct HybridExperts::Impl {
             }
             if (!dma_jobs.empty()) { stage(layer, rank, static_cast<Weight*>(entries->data())); }
             handshake.prepared(request.sequence);
+            handshake.phase("computing the CPU share and reducing it");
             prepared = true;
             if (computing) { pool.finish(); computing = false; }
             check_cancelled();
-            if (cpu_allowed) { reduce(tokens); }
+            if (cpu_allowed) { reduce(layer, tokens); }
             succeeded = true;
         } catch (...) {
             remember_failure();
@@ -519,19 +609,20 @@ struct HybridExperts::Impl {
             try {
                 const auto& layer = layers.at(request.tag);
                 RankBinding bind(device, layer.inputs.rank);
-                CUDA_CHECK(cudaStreamSynchronize(device.rank(layer.inputs.rank).transfer_stream));
+                CUDA_CHECK(ninfer::wait_for_stream(device.rank(layer.inputs.rank).transfer_stream));
             } catch (...) { remember_failure(); }
             // If preparation has already been published, parts/tables belong to the GPU until
             // retirement. Otherwise mask every routed lane before letting the graph proceed.
             if (!prepared) {
-                std::memset(selection->data(), 0, kTop * tokens);
+                std::memset(selection->data(), 0, kMaxTop * tokens);
                 std::memset(entries->data(), 0, entries->size());
             }
-            if (cpu_allowed) { std::memset(sum->data(), 0, tokens * kHidden * sizeof(float)); }
+            if (cpu_allowed) { std::memset(sum->data(), 0, tokens * kMaxHidden * sizeof(float)); }
         }
         cancelled = nullptr;
         handshake.prepared(request.sequence);
         handshake.completed(request.sequence);
+        handshake.phase("waiting for the device to retire the request");
         // Never synchronize the compute stream here: its graph may already contain the next
         // request, which only this supervisor can prepare. Retire acknowledges just this layer.
         while (!handshake.retired(request.sequence) && !gpu_finished.load(std::memory_order_acquire) &&
@@ -546,6 +637,7 @@ struct HybridExperts::Impl {
             } catch (...) { remember_failure(); }
         }
         handshake.release(request.sequence);
+        handshake.phase("waiting for a request");
     }
 
     void supervise() noexcept {
@@ -571,44 +663,45 @@ struct HybridExperts::Impl {
     }
 
     void run(std::size_t index, const Tensor& x, const Tensor& ids, const Tensor& weights,
-             const Tensor& shared, ops::NativeMoeWeights banks, bool cpu_allowed,
+             const Tensor* shared, ops::NativeMoeWeights banks, bool cpu_allowed,
              WorkspaceArena& workspace, Tensor& output) {
         auto& layer = layers.at(index);
         auto& rank = ranks[layer.inputs.rank];
         RankBinding bind(device, layer.inputs.rank);
         const auto stream = device.rank(layer.inputs.rank).stream;
         const auto tokens = static_cast<std::size_t>(x.ne[1]);
+        const std::size_t hidden = layer.hidden, top = layer.top;
         if (tokens == 0 || tokens > capacity) { throw std::invalid_argument("hybrid experts: invalid token count"); }
+        if (std::size_t(x.ne[0]) != hidden || std::size_t(ids.ne[0]) != top) {
+            throw std::invalid_argument("hybrid experts: input width or routes differ from the layer's");
+        }
         cpu_allowed = cpu_allowed && tokens <= kCpuTokens;
-        CUDA_CHECK(cudaMemcpyAsync(routes->data(), ids.data, kTop * tokens * sizeof(std::int32_t),
+        CUDA_CHECK(cudaMemcpyAsync(routes->data(), ids.data, top * tokens * sizeof(std::int32_t),
                                    cudaMemcpyDeviceToHost, stream));
         if (cpu_allowed) {
-            CUDA_CHECK(cudaMemcpyAsync(activations->data(), x.data, tokens * kHidden * 2,
+            CUDA_CHECK(cudaMemcpyAsync(activations->data(), x.data, tokens * hidden * 2,
                                        cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(route_weights->data(), weights.data, tokens * kTop * 4,
+            CUDA_CHECK(cudaMemcpyAsync(route_weights->data(), weights.data, tokens * top * 4,
                                        cudaMemcpyDeviceToHost, stream));
         }
         rank.handshake->publish(static_cast<std::uint32_t>(index), static_cast<std::uint32_t>(tokens),
                                 cpu_allowed ? 1U : 0U, stream);
         rank.handshake->wait_prepared(stream);
         const auto count = layer.inputs.experts.size();
-        CUDA_CHECK(cudaMemcpyAsync(rank.tables.p, entries->data(), 3 * count * sizeof(Weight),
-                                   cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(rank.parts.p, selection->data(), kTop * tokens,
-                                   cudaMemcpyHostToDevice, stream));
+        entries->to_device(rank.tables.p, 3 * count * sizeof(Weight), stream);
+        selection->to_device(rank.parts.p, top * tokens, stream);
         banks.gate.experts = static_cast<const Weight*>(rank.tables.p);
         banks.up.experts = banks.gate.experts + count;
         banks.down.experts = banks.up.experts + count;
-        const Tensor mask(rank.parts.p, DType::U8, {static_cast<std::int32_t>(kTop), static_cast<std::int32_t>(tokens)});
+        const Tensor mask(rank.parts.p, DType::U8, {static_cast<std::int32_t>(top), static_cast<std::int32_t>(tokens)});
         {
             auto scope = workspace.scope();
             ops::moe_experts_native(x, ids, weights, shared, banks, &mask, workspace, output, stream);
         }
         rank.handshake->wait_completed(stream);
         if (cpu_allowed) {
-            CUDA_CHECK(cudaMemcpyAsync(rank.cpu_sum.p, sum->data(), tokens * kHidden * 4,
-                                       cudaMemcpyHostToDevice, stream));
-            const Tensor partial(rank.cpu_sum.p, DType::FP32, {static_cast<std::int32_t>(kHidden), static_cast<std::int32_t>(tokens)});
+            sum->to_device(rank.cpu_sum.p, tokens * hidden * 4, stream);
+            const Tensor partial(rank.cpu_sum.p, DType::FP32, {static_cast<std::int32_t>(hidden), static_cast<std::int32_t>(tokens)});
             ops::residual_add(partial, output, stream);
         }
         rank.handshake->retire(stream);
@@ -640,12 +733,14 @@ struct HybridExperts::Impl {
 
 HybridExperts::HybridExperts(DeviceContext& d, std::vector<HybridExpertLayer> layers,
                              std::uint32_t tokens, std::uint64_t cache_bytes,
-                             HybridExpertOptions options, std::function<void()> before_cpu)
+                             HybridExpertOptions options, std::function<void()> before_cpu,
+                             std::optional<bool> mapped_exchange)
     : impl_(std::make_unique<Impl>(d, std::move(layers), tokens, cache_bytes, options,
-                                   std::move(before_cpu))) {}
+                                   std::move(before_cpu),
+                                   mapped_exchange.value_or(serialized_copy_queue()))) {}
 HybridExperts::~HybridExperts() = default;
 void HybridExperts::run(std::size_t layer, const Tensor& x, const Tensor& ids, const Tensor& weights,
-                         const Tensor& shared, ops::NativeMoeWeights banks, bool cpu_allowed,
+                         const Tensor* shared, ops::NativeMoeWeights banks, bool cpu_allowed,
                          WorkspaceArena& workspace, Tensor& output) {
     impl_->run(layer, x, ids, weights, shared, banks, cpu_allowed, workspace, output);
 }
@@ -670,6 +765,9 @@ ExpertCacheStats HybridExperts::stats() const noexcept {
     return impl_->counters;
 }
 std::uint64_t HybridExperts::cache_bytes(std::size_t rank) const { return impl_->ranks.at(rank).cache_bytes; }
+std::vector<std::uint64_t> HybridExperts::grow(std::span<const std::uint64_t> bytes_by_rank) {
+    return impl_->grow(bytes_by_rank);
+}
 std::uint64_t HybridExperts::working_bytes(std::size_t index) const {
     const auto& r = impl_->ranks.at(index);
     return r.slots.bytes + r.tables.bytes + r.parts.bytes + r.cpu_sum.bytes + r.sequence.bytes;

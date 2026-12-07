@@ -2,9 +2,8 @@
 #include "serve/serve_options.h"
 #include "serve/translate.h"
 
-#include <algorithm>
 #include <filesystem>
-#include <limits>
+#include <fstream>
 
 #include <iostream>
 #include <optional>
@@ -27,52 +26,134 @@ ServeOptions parse(std::vector<std::string> arguments) {
     std::vector<char*> argv;
     argv.reserve(arguments.size());
     for (std::string& argument : arguments) { argv.push_back(argument.data()); }
-    try { return parse_serve_options(static_cast<int>(argv.size()), argv.data()); }
-    catch (const std::invalid_argument& error) {
-        std::string context = error.what();
-        for (const auto& argument : arguments) context += " [" + argument + "]";
-        throw std::invalid_argument(context);
+    return parse_serve_options(static_cast<int>(argv.size()), argv.data());
+}
+
+// --config files under the command line (product/option_layers.h), and the router's view of them.
+int launch_configuration_tests() {
+    int failures         = 0;
+    const auto directory = std::filesystem::temp_directory_path() / "ninfer_serve_config_test";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+    const auto write = [&](const char* name, const char* text) {
+        const auto path = directory / name;
+        std::ofstream(path) << text;
+        return path.string();
+    };
+    const auto half = write("fp16.json", R"({"model":"model.ninfer","kv-dtype":"fp16"})");
+    failures +=
+        check(parse({"ninfer-serve", "--config", half}).kv_cache == ninfer::KvCacheStorage::Float16,
+              "flat serving JSON did not preserve native FP16 selection");
+    failures += check(!parse({"ninfer-serve", "--config", half}).kv_cache_automatic,
+                      "a configured kv-dtype left the storage to the Engine");
+    {
+        const auto mxfp8 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "mxfp8"});
+        failures += check(mxfp8.kv_cache == ninfer::KvCacheStorage::Mxfp8 && !mxfp8.kv_cache_automatic,
+                          "--kv-dtype mxfp8 did not select MXFP8 KV explicitly");
+        failures += check(parse({"ninfer-serve", "model.ninfer"}).kv_cache_automatic,
+                          "serving without --kv-dtype did not leave the storage to the Engine");
     }
+    const std::string base = write("base.ini", "model = from-file.ninfer\n"
+                                               "host = 0.0.0.0\n"
+                                               "port = 9000\n"
+                                               "api-key = do-not-log\n"
+                                               "admin-token = stop-secret\n"
+                                               "max-context = 32768\n"
+                                               "spec = mtp\n"
+                                               "draft-tokens = 4\n"
+                                               "adaptive-mtp = true\n"
+                                               "device-profile = off\n"
+                                               "models-max = 2\n");
+    const auto layered =
+        parse({"ninfer-serve", "--config", base, "--port", "9100", "--spec", "none"});
+    failures += check(layered.artifact_path == "from-file.ninfer" && layered.host == "0.0.0.0" &&
+                          layered.port == 9100 && layered.max_context == 32768 &&
+                          layered.api_key == "do-not-log" &&
+                          layered.admin_token == "stop-secret" &&
+                          layered.device_profile == "off",
+                      "a configuration file's options and artifact did not reach the server");
+    failures += check(layered.speculative.backend == ninfer::SpeculativeBackend::None &&
+                          layered.speculative.draft_tokens == 0 &&
+                          layered.speculative.mtp_policy == ninfer::MtpDraftPolicy::Fixed,
+                      "--spec none must take the file's draft settings away");
+    bool secret_logged = false;
+    bool redacted      = false;
+    for (const std::string& argument : layered.effective_arguments) {
+        secret_logged = secret_logged || argument == "do-not-log" || argument == "stop-secret";
+        redacted      = redacted || argument == "<redacted>";
+    }
+    failures += check(!secret_logged && redacted,
+                      "the merged arguments must carry the API key and admin token redacted");
+    failures += check(layered.model_layers.size() == 2 &&
+                          layered.model_layers[0].source == base &&
+                          layered.model_layers[1].source == "command line",
+                      "each layer must reach a router's models");
+    bool router_option_kept = false;
+    for (const auto& layer : layered.model_layers) {
+        for (const std::string& argument : layer.arguments) {
+            router_option_kept = router_option_kept || argument == "--models-max";
+        }
+    }
+    failures += check(!router_option_kept, "a router option reached the models' layers");
+
+    // The router parses each model's catalog layers the same way.
+    const auto model = parse_serve_options(ninfer::product::CommandLine{
+        .program   = "ninfer-serve",
+        .artifact  = "small.ninfer",
+        .layers    = {{.source = "preset [*]", .arguments = {"--max-context", "4096"}},
+                      {.source = "preset [small]", .arguments = {"--no-cuda-graph"}},
+                      {.source = "command line", .arguments = {"--max-context", "8192"}}}});
+    failures += check(model.artifact_path == "small.ninfer" && model.max_context == 8192 &&
+                          model.cuda_graph_mode == ninfer::CudaGraphMode::Off,
+                      "a router model's layers were not merged in order");
+
+    const std::string contradictory = write("contradictory.ini", "spec = none\ndraft-tokens = 4\n");
+    bool contradiction_rejected     = false;
+    try {
+        (void)parse({"ninfer-serve", "m.ninfer", "--config", contradictory});
+    } catch (const std::invalid_argument&) { contradiction_rejected = true; }
+    failures += check(contradiction_rejected, "one file's contradictory options were accepted");
+    std::filesystem::remove_all(directory);
+
+    // Every launch configuration the repository ships parses as ninfer-serve options.
+    std::size_t shipped = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(
+             std::filesystem::path(NINFER_SOURCE_DIR) / "configs")) {
+        if (entry.path().extension() != ".ini") { continue; }
+        ++shipped;
+        try {
+            const auto options = parse({"ninfer-serve", "--config", entry.path().string()});
+            failures += check(!options.artifact_path.empty(),
+                              "a shipped configuration names no model");
+        } catch (const std::exception& error) {
+            std::cerr << entry.path().string() << ": " << error.what() << '\n';
+            ++failures;
+        }
+    }
+    failures += check(shipped > 0, "no shipped launch configurations found");
+    return failures;
 }
 
 } // namespace
 
-int run_serve_option_tests() {
+int main() {
     int failures = 0;
-    const auto query_defaults=parse({"ninfer-serve","model.ninfer"});
-    failures+=check(query_defaults.kvmem.query_max_tokens==512 &&
-                    query_defaults.kvmem.query_replay_max_tokens==2048,"Query/replay defaults differ");
-    const auto query_limits=parse({"ninfer-serve","model.ninfer","--kvmem-query-max-tokens","32",
-        "--kvmem-query-replay-max-tokens","8"});
-    failures+=check(query_limits.kvmem.query_max_tokens==32 && query_limits.kvmem.query_replay_max_tokens==8,
-        "independent Query/replay limits lost");
-    for(const auto* limit:{"0","-1","1x","2147483648"}) {
-        bool rejected=false;
-        try { (void)parse({"ninfer-serve","model.ninfer","--kvmem-query-replay-max-tokens",limit}); }
-        catch(const std::invalid_argument&) {rejected=true;}
-        failures+=check(rejected,"invalid replay limit accepted");
-    }
-    failures += check(parse({"ninfer-serve", "model.ninfer", "--vision-cpu"}).cpu_vision_idle_seconds == 300,
-                      "CPU Vision default idle timeout is not five minutes");
-    for (const char* seconds : {"0", "2", "900", "4294967295"}) {
-        const auto parsed = parse({"ninfer-serve", "model.ninfer", "--vision-cpu", "--cpu-vision-idle-seconds", seconds});
-        failures += check(make_engine_options(parsed).cpu_vision_idle_seconds == std::stoul(seconds),
-                          "CPU Vision idle timeout was not passed to the Engine");
-    }
-    for (const char* seconds : {"-1", "abc", "1.5", "4294967296", "18446744073709551616"}) {
-        bool rejected = false;
-        try { (void)parse({"ninfer-serve", "model.ninfer", "--vision-cpu", "--cpu-vision-idle-seconds", seconds}); }
-        catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "invalid CPU Vision idle timeout was accepted");
-    }
-
-    failures += check(parse({"ninfer-serve", "model.ninfer"}).speculative.draft_min_p == 0,
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).speculative.draft_min_p,
                       "draft confidence must be opt-in");
-    for (const auto* floor : {"0", "0.3", "1"}) {
-        failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "mtp",
-                                "--draft-tokens", "4", "--draft-min-p", floor})
-                              .speculative.draft_min_p == std::stof(floor),
-                          "server did not preserve draft confidence");
+    // Without --spec the floor is kept for the MTP the Engine chooses, zero included.
+    for (const auto* floor : {"0", "0.3"}) {
+        const auto automatic = parse({"ninfer-serve", "model.ninfer", "--draft-min-p", floor});
+        failures += check(automatic.speculative.automatic &&
+                              automatic.speculative.draft_min_p == std::stof(floor),
+                          "server did not keep draft confidence for automatic speculation");
+    }
+    for (const auto* backend : {"mtp", "dflash2"}) {
+        for (const auto* floor : {"0", "0.3", "1"}) {
+            failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", backend,
+                                    "--draft-tokens", "4", "--draft-min-p", floor})
+                                  .speculative.draft_min_p == std::stof(floor),
+                              "server did not preserve draft confidence");
+        }
     }
     for (const auto& args : std::vector<std::vector<std::string>>{
              {"--spec", "mtp", "--draft-tokens", "4", "--draft-min-p", "-0.1"},
@@ -81,13 +162,141 @@ int run_serve_option_tests() {
              {"--spec", "mtp", "--draft-tokens", "4", "--draft-min-p", "inf"},
              {"--spec", "mtp", "--draft-tokens", "4", "--draft-min-p", "0.3x"},
              {"--spec", "dflash", "--draft-tokens", "4", "--draft-min-p", "0.3"},
-             {"--spec", "dflash2", "--draft-tokens", "4", "--draft-min-p", "0.3"},
-             {"--draft-min-p", "0.3"}}) {
+             {"--spec", "none", "--draft-min-p", "0.3"}}) {
         std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
         full.insert(full.end(), args.begin(), args.end());
         bool rejected = false;
         try { (void)parse(full); } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted invalid draft confidence");
+    }
+    // The prefill stall budget: off unless set, at most a minute.
+    failures += check(parse({"ninfer-serve", "model.ninfer"}).prefill_stall_budget_ms == 0 &&
+                          parse({"ninfer-serve", "model.ninfer", "--prefill-stall-budget-ms", "250"})
+                                  .prefill_stall_budget_ms == 250,
+                      "--prefill-stall-budget-ms is off by default and keeps its value");
+    for (const char* value : {"60001", "-1", "x"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--prefill-stall-budget-ms", value});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "an invalid --prefill-stall-budget-ms was accepted");
+    }
+    // The drafter's kept experts: the Engine's default unless set, DSpark only.
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).speculative.draft_experts,
+                      "--draft-experts must default");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dspark", "--draft-experts",
+                             "32"}).speculative.draft_experts == 32U,
+                      "server did not preserve --draft-experts");
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"--spec", "mtp", "--draft-tokens", "4", "--draft-experts", "64"},
+             {"--draft-experts", "64"}}) {
+        std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
+        full.insert(full.end(), args.begin(), args.end());
+        bool rejected = false;
+        try {
+            (void)parse(full);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "an invalid --draft-experts was accepted");
+    }
+    // DSpark's confidence floor: the drafter's default unless set, 0..1, DSpark only.
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).speculative.draft_confidence,
+                      "DSpark's floor must default");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dspark", "--draft-confidence",
+                             "0"}).speculative.draft_confidence == 0.0F,
+                      "server did not preserve --draft-confidence");
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"--spec", "dspark", "--draft-confidence", "1.5"},
+             {"--spec", "mtp", "--draft-tokens", "4", "--draft-confidence", "0.5"},
+             {"--draft-confidence", "0.5"}}) {
+        std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
+        full.insert(full.end(), args.begin(), args.end());
+        bool rejected = false;
+        try { (void)parse(full); } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid --draft-confidence");
+    }
+    {
+        // Inkling 2's DSpark drafter takes the floor of its drafts' probabilities.
+        const auto spark = parse({"ninfer-serve", "model.ninfer", "--spec", "dspark",
+                                  "--draft-tokens", "2", "--draft-min-p", "0.3"}).speculative;
+        failures += check(spark.backend == ninfer::SpeculativeBackend::DSpark &&
+                              spark.draft_tokens == 2 && spark.draft_min_p == 0.3F,
+                          "server did not preserve --spec dspark --draft-min-p");
+    }
+    {
+        // A DSpine drafter: the artifact --draft-model names beside --spec dspine, nowhere else.
+        const auto spine = parse({"ninfer-serve", "model.ninfer", "--spec", "dspine",
+                                  "--draft-model", "drafter.ninfer", "--draft-tokens", "7",
+                                  "--draft-min-p", "0.3"}).speculative;
+        failures += check(spine.backend == ninfer::SpeculativeBackend::DSpine &&
+                              spine.draft_model == "drafter.ninfer" && spine.draft_tokens == 7 &&
+                              spine.draft_min_p == 0.3F && spine.ngram_draft_tokens == 0,
+                          "server did not preserve --spec dspine");
+        for (const auto& args : std::vector<std::vector<std::string>>{
+                 {"--spec", "dspine", "--draft-tokens", "7"},
+                 {"--spec", "dspine", "--draft-model", "d.ninfer"},
+                 {"--spec", "dspine", "--draft-model", "d.ninfer", "--draft-tokens", "16"},
+                 {"--spec", "mtp", "--draft-tokens", "4", "--draft-model", "d.ninfer"},
+                 {"--draft-model", "d.ninfer"}}) {
+            std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
+            full.insert(full.end(), args.begin(), args.end());
+            bool rejected = false;
+            try { (void)parse(full); } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "server accepted --draft-model or --spec dspine out of "
+                                        "their contract");
+        }
+    }
+    {
+        // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
+        const auto lookup = parse({"ninfer-serve", "model.ninfer", "--lookup-ngram", "4",
+                                   "--lookup-draft-tokens", "12"}).speculative;
+        failures += check(lookup.backend == ninfer::SpeculativeBackend::None &&
+                              lookup.lookup_ngram == 4 && lookup.lookup_draft_tokens == 12 &&
+                              lookup.draft_tokens == 0,
+                          "server refused or lost a context lookup's --lookup-draft-tokens");
+        for (const std::vector<std::string>& args :
+             {std::vector<std::string>{"--draft-tokens", "5"},
+              std::vector<std::string>{"--lookup-ngram", "4", "--draft-tokens", "5"},
+              std::vector<std::string>{"--lookup-draft-tokens", "5"},
+              std::vector<std::string>{"--lookup-ngram", "4", "--lookup-draft-tokens", "16"}}) {
+            std::vector<std::string> full{"ninfer-serve", "model.ninfer"};
+            full.insert(full.end(), args.begin(), args.end());
+            bool rejected = false;
+            try { (void)parse(full); } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "server accepted --draft-tokens without --spec, "
+                                        "--lookup-draft-tokens without --lookup-ngram or a lookup "
+                                        "width past 15");
+        }
+    }
+    failures += check(parse({"ninfer-serve", "model.ninfer"}).embedding_residency ==
+                              ninfer::EmbeddingResidency::Auto &&
+                          parse({"ninfer-serve", "model.ninfer", "--embedding-residency", "host"})
+                                  .embedding_residency == ninfer::EmbeddingResidency::Host &&
+                          parse({"ninfer-serve", "model.ninfer", "--embedding-residency",
+                                 "device"})
+                                  .embedding_residency == ninfer::EmbeddingResidency::Device,
+                      "server did not default the embedding to auto or keep a chosen residency");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--embedding-residency", "ram"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid embedding residency");
+    }
+    {
+        const ninfer::KvHostTier off = parse({"ninfer-serve", "model.ninfer"}).kv_host_tier;
+        const ninfer::KvHostTier mib =
+            parse({"ninfer-serve", "model.ninfer", "--kv-host-mib", "6144"}).kv_host_tier;
+        const ninfer::KvHostTier automatic =
+            parse({"ninfer-serve", "model.ninfer", "--kv-host-mib", "auto"}).kv_host_tier;
+        failures += check(!off.enabled() && mib.enabled() && !mib.automatic &&
+                              mib.bytes == (6144ULL << 20) && automatic.enabled() &&
+                              automatic.automatic && automatic.bytes == 0,
+                          "server did not default the KV host tier off or keep --kv-host-mib");
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--kv-host-mib", "lots"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid --kv-host-mib");
     }
     failures += check(!parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host"})
                                .hybrid_experts.dma_share.has_value(),
@@ -104,6 +313,74 @@ int run_serve_option_tests() {
         catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted an invalid --kv-resident");
     }
+    // --loop-kv: per-pass (lossless) by default, each lossy mode reaching the Engine.
+    failures += check(make_engine_options(parse({"ninfer-serve", "model.ninfer"})).loop_kv ==
+                              ninfer::LoopKvCache::PerPass &&
+                          make_engine_options(parse({"ninfer-serve", "model.ninfer", "--loop-kv",
+                                                     "last-full"}))
+                                  .loop_kv == ninfer::LoopKvCache::LastFull &&
+                          make_engine_options(parse({"ninfer-serve", "model.ninfer", "--loop-kv",
+                                                     "last-all"}))
+                                  .loop_kv == ninfer::LoopKvCache::LastAll,
+                      "server did not carry --loop-kv to the Engine options");
+    for (const auto* value : {"last_loop", "", "Last-full"}) {
+        bool rejected = false;
+        try { (void)parse({"ninfer-serve", "model.ninfer", "--loop-kv", value}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted an invalid --loop-kv");
+    }
+    failures += check(serve_usage_text("ninfer-serve").find("--loop-kv") != std::string::npos,
+                      "serve help omits --loop-kv");
+    // --max-concurrency: one request by default, up to 64, or `auto` for as many as fit; MTP takes
+    // every count, a block drafter keeps eight, and the queue holds at least as many requests as
+    // run.
+    {
+        const auto single = parse({"ninfer-serve", "model.ninfer"});
+        failures += check(single.max_concurrency == 1 && !single.max_concurrency_auto &&
+                              single.max_pending_requests == 16,
+                          "server changed the default concurrency or queue");
+        const auto wide = parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "64"});
+        failures += check(wide.max_concurrency == 64 && !wide.max_concurrency_auto &&
+                              wide.max_pending_requests == 64,
+                          "server did not run 64 requests with a queue of 64");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "64",
+                                 "--max-pending-requests", "4"})
+                                  .max_pending_requests == 4,
+                          "server did not keep an explicit --max-pending-requests");
+        const auto fitted = parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "auto"});
+        failures += check(fitted.max_concurrency_auto && fitted.max_concurrency == 64 &&
+                              make_engine_options(fitted).max_concurrency_auto &&
+                              make_engine_options(fitted).max_concurrency == 64,
+                          "--max-concurrency auto did not reach the Engine as a bound of 64");
+        const auto drafted = parse({"ninfer-serve", "model.ninfer", "--spec", "mtp",
+                                    "--draft-tokens", "3", "--max-concurrency", "auto"});
+        failures += check(drafted.max_concurrency_auto && drafted.max_concurrency == 64,
+                          "--spec mtp bounded --max-concurrency auto below 64");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens",
+                                 "3", "--max-concurrency", "64"})
+                                  .max_concurrency == 64,
+                          "--spec mtp refused 64 requests");
+        const auto blocked = parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                    "--draft-tokens", "4", "--max-concurrency", "auto"});
+        failures += check(blocked.max_concurrency_auto && blocked.max_concurrency == 8,
+                          "--spec dflash2 did not bound --max-concurrency auto to eight requests");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                 "--draft-tokens", "4", "--max-concurrency", "8"})
+                                  .max_concurrency == 8,
+                          "--spec dflash2 refused eight requests");
+        bool refused = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "4",
+                         "--max-concurrency", "9"});
+        } catch (const std::invalid_argument&) { refused = true; }
+        failures += check(refused, "--spec dflash2 accepted nine requests");
+        for (const auto* value : {"0", "65", "Auto", "auto64", ""}) {
+            bool rejected = false;
+            try { (void)parse({"ninfer-serve", "model.ninfer", "--max-concurrency", value}); }
+            catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "server accepted an invalid --max-concurrency");
+        }
+    }
     failures += check(parse({"ninfer-serve", "model.ninfer"}).speculative.automatic &&
                           !parse({"ninfer-serve", "model.ninfer", "--spec", "none"}).speculative.automatic &&
                           !parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3"})
@@ -118,580 +395,17 @@ int run_serve_option_tests() {
                              "--expert-dma-share", "auto", "--expert-dma-share", "0.5",
                              "--expert-dma-share", "auto"}).hybrid_experts.dma_share.has_value() == false,
                       "server did not preserve an automatic hybrid DMA share");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host",
+                             "--expert-host-mib", "24576"}).hybrid_experts.host_bytes ==
+                          (24576ULL << 20) &&
+                          !parse({"ninfer-serve", "model.ninfer"}).hybrid_experts.host_bytes,
+                      "server did not preserve --expert-host-mib");
     {
-        const auto off = parse({"ninfer-serve", "model.ninfer", "--no-kvmem",
-                                "--no-kvmem-lrfu", "--kvmem-disk-mib", "0"});
-        failures += check(!off.kvmem.selected_tokens && off.context_cache.enabled,
-                          "disabled KVMem changed native cache defaults");
-        const auto on = parse({"ninfer-serve", "model.ninfer", "--kvmem", "--max-context", "65536",
-                               "--kvmem-lrfu", "--no-kvmem-lrfu", "--kvmem-disk-mib", "0"});
-        failures += check(on.kvmem.selected_tokens == 32768 && on.kvmem.reserve_tokens == 1024 &&
-                          on.kvmem.host_bytes == (16384ULL << 20) && on.kvmem.retained_sessions == 4 &&
-                          !on.kvmem.lrfu && !on.kvmem.disk_bytes && on.prefill_chunk == 1024,
-                          "shared KVMem defaults or explicit off switches were lost");
-        for (const auto& args : std::vector<std::vector<std::string>>{
-                {"--no-kvmem", "--kvmem-budget", "128"}, {"--kvmem-budget", "0"},
-                {"--kvmem", "--kvmem-gen-reserve", "0"}, {"--kvmem", "--kvmem-sessions", "0"}}) {
-            std::vector<std::string> command{"ninfer-serve", "model.ninfer"};
-            command.insert(command.end(), args.begin(), args.end());
-            bool rejected = false;
-            try { (void)parse(command); } catch (const std::invalid_argument&) { rejected = true; }
-            failures += check(rejected, "invalid shared KVMem configuration accepted");
-        }
-    }
-    for (const std::vector<std::string> feature : {
-            std::vector<std::string>{"--model-suspend"},
-            std::vector<std::string>{"--graft", "g=graft.bin"},
-            std::vector<std::string>{"--expert-residency", "host"},
-            std::vector<std::string>{"--expert-residency", "disk", "--expert-cache-mib", "128"},
-            std::vector<std::string>{"--models-dir", "models"}}) {
-        std::vector<std::string> args{"ninfer-serve", "model.ninfer",
-            "--kvmem-budget", "128", "--kvmem-gen-reserve", "128",
-            "--kvmem-host-mib", "64", "--prefill-chunk", "128"};
-        args.insert(args.end(), feature.begin(), feature.end());
         bool rejected = false;
-        try { (void)parse(std::move(args)); }
-        catch (const std::invalid_argument& error) {
-            rejected = std::string(error.what()).find("KVMem does not support") != std::string::npos;
-        }
-        failures += check(rejected, "KVMem accepted an unadapted upstream state/serving mode");
+        try { (void)parse({"ninfer-serve", "model.ninfer", "--expert-host-mib", "1.5"}); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "server accepted a fractional --expert-host-mib");
     }
-    const std::vector<std::string> memory_args = {"ninfer-serve", "model.ninfer",
-        "--max-context", "262144", "--prefill-chunk", "128", "--kv-dtype", "int8",
-        "--kvmem-budget", "384", "--kvmem-gen-reserve", "128", "--kvmem-host-mib", "16384"};
-    const auto kvmem = parse(memory_args);
-    const auto kvmem_engine = make_engine_options(kvmem);
-    {
-        const auto boundary = make_engine_options(parse({"ninfer-serve", "model.ninfer", "--max-context", "256",
-            "--kvmem-budget", "129", "--kvmem-gen-reserve", "129", "--prefill-chunk", "128"}));
-        failures += check(boundary.kvmem.selected_tokens == 128 && boundary.kvmem.reserve_tokens == 128 &&
-            boundary.kv_capacity.explicit_tokens == 256,
-            "context admission must use the aligned B+R rather than rejecting the requested sum");
-    }
-    {
-        auto args = memory_args;
-        args.insert(args.end(), {"--prefill-chunk", "0"});
-        failures += check(parse(args).prefill_chunk == 128,
-            "automatic prefill must resolve the engine default within Reserve");
-    }
-    {
-        auto args = memory_args;
-        args.insert(args.end(), {"--kvmem-budget", "385", "--kvmem-gen-reserve", "193", "--prefill-chunk", "999"});
-        const auto normalized = make_engine_options(parse(args));
-        failures += check(normalized.kvmem.selected_tokens == 384 && normalized.kvmem.reserve_tokens == 192 &&
-            normalized.prefill_chunk == 128 && normalized.kv_capacity.explicit_tokens == 576,
-            "KVMem normalization must precede capacity derivation and clamp prefill to aligned R");
-    }
-    for (const auto& scorer : {std::string("page-softmax"), std::string("meanq-cosine")}) {
-        for (const auto& aggregation : {std::string("mean"), std::string("max")}) {
-            auto args = memory_args;
-            args.insert(args.end(), {"--kvmem-query-scorer",scorer,"--kvmem-score-agg",aggregation});
-            const auto chosen = make_engine_options(parse(args)).kvmem;
-            const bool cosine = scorer == "meanq-cosine";
-            failures += check(chosen.query_meanq_cosine == cosine && chosen.lrfu == cosine &&
-                chosen.score_agg_max == (aggregation == "max") && chosen.graph_alpha == (cosine ? 0.0 : 0.2),
-                "Query scorer options were not mapped to Engine");
-            args.push_back("--no-kvmem-lrfu");
-            failures += check(!make_engine_options(parse(args)).kvmem.lrfu,"explicit history disable was lost");
-            for (const bool history : {false,true}) for (const auto* alpha : {"0","0.2","1"}) {
-                auto combined = memory_args;
-                combined.insert(combined.end(), {"--kvmem-query-scorer",scorer,"--kvmem-score-agg",aggregation,
-                    "--kvmem-graph-alpha",alpha,history ? "--kvmem-lrfu" : "--no-kvmem-lrfu"});
-                const auto options = make_engine_options(parse(combined)).kvmem;
-                failures += check(options.query_meanq_cosine == cosine && options.lrfu == history &&
-                    options.graph_alpha == std::stod(alpha) && options.score_agg_max == (aggregation == "max"),
-                    "orthogonal Query options were coupled in Engine mapping");
-            }
-        }
-    }
-    {
-        auto args=memory_args; args.insert(args.end(),{"--kvmem-graph-alpha","0"});
-        failures += check(make_engine_options(parse(args)).kvmem.graph_alpha==0,"graph bypass was not mapped");
-    }
-    for (const auto* lanes : {"1", "2"}) {
-        const auto capacity = 512U * static_cast<unsigned>(std::stoul(lanes));
-        auto args = memory_args;
-        args.insert(args.end(), {"--max-concurrency", lanes, "--kv-capacity", std::to_string(capacity)});
-        failures += check(make_engine_options(parse(args)).kv_capacity.explicit_tokens == capacity,
-            "KVMem explicit physical capacity was subject to native logical-context capacity");
-        args.back() = std::to_string(capacity + 64);
-        bool rejected = false;
-        try { (void)parse(args); } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "KVMem accepted a physical capacity different from C*(B+R)");
-    }
-    for (const auto* residency : {"resident", "cpu"}) {
-        auto args = memory_args;
-        args.insert(args.end(), {"--devices", "1,0", "--stage-layers", "40,24", "--vision",
-            "--vision-residency", residency, "--spec", "mtp", "--draft-tokens", "3",
-            "--max-concurrency", "2"});
-        const auto pipeline = make_engine_options(parse(args));
-        failures += check(pipeline.devices == std::vector<int>{1, 0} &&
-            pipeline.stage_layers == std::vector<std::uint32_t>{40, 24} &&
-            pipeline.kv_capacity.explicit_tokens == 1024 &&
-            pipeline.kvmem.host_bytes == kvmem_engine.kvmem.host_bytes && pipeline.enable_vision,
-            "KVMem pipeline changed rank order, shared history budget or per-lane windows");
-    }
-    failures += check(kvmem.allow_prefix_reuse && !kvmem_engine.context_cache.enabled &&
-        kvmem_engine.kvmem.selected_tokens == 384 && kvmem_engine.kvmem.reserve_tokens == 128 &&
-        kvmem_engine.kvmem.host_bytes == (16ULL << 30) &&
-        kvmem_engine.kvmem.sink_tokens == 64 && kvmem_engine.kvmem.recent_tokens == 64 &&
-        kvmem_engine.kvmem.sink_blocks() == 1 && kvmem_engine.kvmem.recent_blocks() == 1 &&
-        kvmem_engine.kv_capacity.explicit_tokens == 512,
-        "KVMem budgets or independent history reuse were not mapped to Engine");
-    {
-        auto args = memory_args;
-        // 1024 recent tokens are 16 pages, so this case needs a larger B than the 384 default.
-        std::replace(args.begin(), args.end(), std::string("384"), std::string("2048"));
-        args.insert(args.end(), {"--kvmem-sink-tokens", "100", "--kvmem-recent-tokens", "1024"});
-        const auto kept = make_engine_options(parse(args)).kvmem;
-        failures += check(kept.sink_tokens == 64 && kept.sink_blocks() == 1 &&
-            kept.recent_tokens == 1024 && kept.recent_blocks() == 16,
-            "KVMem sink/recent did not round down to 64-token pages");
-    }
-    {
-        auto args = memory_args;
-        args.insert(args.end(), {"--kvmem-sink-tokens", "128", "--kvmem-recent-tokens", "127"});
-        const auto kept = make_engine_options(parse(args)).kvmem;
-        failures += check(kept.sink_blocks() == 2 && kept.recent_blocks() == 1,
-            "KVMem did not keep a two-page sink and one recent page after rounding");
-    }
-    for (const auto& extra : std::vector<std::vector<std::string>>{
-             {"--kvmem-sink-tokens", "256", "--kvmem-recent-tokens", "192"},
-             {"--kvmem-recent-tokens", "4096"},
-             {"--kvmem-recent-tokens", "0"}, {"--kvmem-recent-tokens", "1"},
-             {"--kvmem-recent-tokens", "63"},
-             {"--kvmem-sink-tokens", "-1"}, {"--kvmem-recent-tokens", "1.5"}}) {
-        auto args = memory_args; args.insert(args.end(), extra.begin(), extra.end());
-        bool rejected = false;
-        try { (void)parse(args); } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "invalid KVMem sink/recent configuration accepted");
-    }
-    for (const auto& extra : std::vector<std::vector<std::string>>{
-             {"--kvmem-sink-tokens", "0"}, {"--kvmem-recent-tokens", "0"}}) {
-        auto args = std::vector<std::string>{"ninfer-serve", "model.ninfer"};
-        args.insert(args.end(), extra.begin(), extra.end());
-        bool rejected = false;
-        try { (void)parse(args); } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "KVMem sink/recent was accepted without a budget");
-    }
-    failures += check(kvmem_engine.kvmem.disk_path.empty() && kvmem_engine.kvmem.disk_bytes == 0,
-                      "KVMem defaults unexpectedly enabled SSD storage");
-    for (const bool mtp_enabled : {false, true}) {
-        for (const bool image_enabled : {false, true}) {
-            for (const auto* lanes : {"1", "8"}) {
-                for (const auto* lookup : {"1", "4", "64"}) {
-                    for (const bool lookup_first : {false, true}) {
-                        auto args = memory_args;
-                        const std::vector<std::string> legacy_args = {"--lookup-ngram", lookup};
-                        args.insert(lookup_first ? args.begin() + 2 : args.end(), legacy_args.begin(), legacy_args.end());
-                        args.insert(args.end(), {"--max-concurrency", lanes});
-                        if (mtp_enabled) args.insert(args.end(), {"--spec", "mtp", "--draft-tokens", "3",
-                            "--ngram-draft-tokens", "15"});
-                        if (image_enabled) args.insert(args.end(), {"--vision", "--vision-residency", "cpu"});
-                        bool disabled = false;
-                        try { (void)parse(args); }
-                        catch (const std::invalid_argument& error) {
-                            const std::string message = error.what();
-                            disabled = message.find("disables legacy --lookup-ngram") != std::string::npos &&
-                                message.find("--ngram-draft-tokens") != std::string::npos;
-                        }
-                        failures += check(disabled, "serve allowed disabled legacy lookup drafting");
-                    }
-                }
-            }
-        }
-    }
-    for (const bool memory_enabled : {false, true}) {
-        for (const auto& extra : std::vector<std::vector<std::string>>{
-                 {"--kvmem-disk-path", "cache"}, {"--kvmem-disk-path", ""},
-                 {"--kvmem-disk-mib", "1024"},
-                 {"--kvmem-disk-path", "cache", "--kvmem-disk-mib", "18446744073709551615"}}) {
-            auto args = memory_enabled ? memory_args : std::vector<std::string>{"ninfer-serve", "model.ninfer"};
-            args.insert(args.end(), extra.begin(), extra.end());
-            bool rejected = false;
-            try { (void)parse(args); }
-            catch (const std::invalid_argument&) { rejected = true; }
-            failures += check(rejected, "serve allowed incomplete/invalid KVMem SSD configuration");
-        }
-    }
-    for (const bool memory_enabled : {false, true}) {
-        auto args = memory_enabled ? memory_args : std::vector<std::string>{"ninfer-serve", "model.ninfer"};
-        args.insert(args.end(), {"--kvmem-disk-path", "cache", "--kvmem-disk-mib", "1024", "--device-profile", "off"});
-        bool rejected = false;
-        try {
-            const auto parsed = parse(args);
-            failures += check(parsed.kvmem.disk_path == "cache" && parsed.kvmem.disk_bytes == (1ULL << 30),
-                              "serve lost KVMem SSD capacity/path");
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected != memory_enabled, "KVMem SSD enablement validation mismatch");
-    }
-    for (const auto& extra : std::vector<std::vector<std::string>>{
-             {"--kv-capacity", "1024"}, {"--max-concurrency", "9"},
-             {"--kvmem-budget", "127"}, {"--kvmem-host-mib", "0"},
-             {"--prefill-chunk", "127"}, {"--kvmem-host-mib", "18446744073709551615"}}) {
-        auto args = memory_args; args.insert(args.end(), extra.begin(), extra.end());
-        bool rejected = false;
-        try { (void)parse(args); } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "invalid KVMem configuration accepted");
-    }
-    {
-        auto args = memory_args; args.push_back("--no-prefix-reuse");
-        failures += check(!parse(args).allow_prefix_reuse, "KVMem ignored explicit reuse disable");
-    }
-    {
-        auto args = memory_args; args.push_back("--derive-session-keys");
-        const auto options = parse(args);
-        failures += check(options.derive_session_keys && !make_engine_options(options).context_cache.enabled,
-                          "KVMem session-key derivation incorrectly selected the native cache");
-    }
-    for (const auto& extra : std::vector<std::vector<std::string>>{
-             {"--host-kv-mib", "32", "--derive-session-keys"},
-             {"--derive-session-keys", "--host-kv-mib", "32"},
-             {"--derive-session-keys", "--no-prefix-reuse"}}) {
-        auto args = memory_args; args.insert(args.end(), extra.begin(), extra.end());
-        bool rejected = false;
-        try { (void)parse(args); } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "session-key derivation hid an incompatible KVMem cache option");
-    }
-    for (const auto drafts : {1U, 4U, 5U, 15U}) {
-        auto args = memory_args;
-        args.insert(args.end(), {"--spec", "mtp", "--draft-tokens", std::to_string(drafts)});
-        const auto parsed = make_engine_options(parse(args));
-        failures += check(parsed.speculative.draft_tokens == drafts &&
-            parsed.speculative.mtp_policy == ninfer::MtpDraftPolicy::Fixed,
-            "KVMem fixed MTP draft count was not preserved");
-    }
-    for (const auto lanes : {1U, 2U, 4U, 5U, 8U}) {
-        for (const auto drafts : {1U, 3U, 15U}) {
-            for (const auto copies : {0U, 31U}) {
-                auto args = memory_args;
-                args.insert(args.end(), {"--spec", "dflash2", "--draft-tokens", std::to_string(drafts),
-                                         "--ngram-draft-tokens", std::to_string(copies), "--vision",
-                                         "--max-concurrency", std::to_string(lanes)});
-                const auto parsed = make_engine_options(parse(args));
-                failures += check(parsed.speculative.backend == ninfer::SpeculativeBackend::DFlash2 &&
-                    parsed.speculative.draft_tokens == drafts &&
-                    parsed.speculative.ngram_draft_tokens == (lanes > 1 && copies > 15 ? 15 : copies) &&
-                    parsed.kvmem.device_tokens() == 512 && parsed.kv_capacity.explicit_tokens == lanes * 512 && parsed.enable_vision,
-                    "KVMem DFlash2 lost its draft, vision, or memory configuration");
-            }
-        }
-    }
-    for (const auto& extra : std::vector<std::vector<std::string>>{
-             {"--max-concurrency", "9"}, {"--devices", "0,1"},
-             {"--draft-tokens", "0"}, {"--draft-tokens", "16"}}) {
-        auto args = memory_args;
-        args.insert(args.end(), {"--spec", "dflash2", "--draft-tokens", "3", "--ngram-draft-tokens", "0"});
-        args.insert(args.end(), extra.begin(), extra.end());
-        bool rejected = false;
-        try { (void)parse(args); } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "unsupported KVMem DFlash2 configuration accepted");
-    }
-    for (const auto& extra : std::vector<std::vector<std::string>>{
-             {"--spec", "mtp", "--draft-tokens", "0"},
-             {"--spec", "mtp", "--draft-tokens", "16"},
-             {"--spec", "mtp", "--draft-tokens", "4", "--adaptive-mtp", "--max-concurrency", "2", "--ngram-draft-tokens", "64"}}) {
-        auto args = memory_args; args.insert(args.end(), extra.begin(), extra.end());
-        bool rejected = false;
-        try { (void)parse(args); } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "unsupported KVMem MTP policy accepted");
-    }
-    for (const auto concurrency : {2U, 4U, 5U, 8U}) {
-        auto args = memory_args;
-        args.insert(args.end(), {"--max-concurrency", std::to_string(concurrency),
-                                "--spec", "mtp", "--draft-tokens", "3", "--ngram-draft-tokens", "0"});
-        const auto parsed = make_engine_options(parse(args));
-        failures += check(parsed.max_concurrency == concurrency &&
-            parsed.kv_capacity.explicit_tokens == concurrency * 512 &&
-            parsed.kvmem.device_tokens() == 512 && parsed.speculative.draft_tokens == 3,
-            "KVMem concurrent MTP did not reserve one B+R window per active request");
-    }
-    for (const auto* format : {"bf16", "int8", "fp8", "nvfp4", "k8v4", "rk8v4", "rk4v4", "rk4v4-e8", "rk2v4-e8"}) {
-        for (const auto* residency : {"resident", "cpu"}) {
-            for (unsigned lanes = 1; lanes <= 8; ++lanes) {
-                for (const auto drafts : {0U, 3U, 15U}) {
-                    auto args = memory_args;
-                    args.insert(args.end(), {"--kv-dtype", format, "--vision", "--vision-residency", residency,
-                        "--vision-max-merged", "1024", "--max-concurrency", std::to_string(lanes),
-                        "--ngram-draft-tokens", "0", "--derive-session-keys"});
-                    if (drafts) args.insert(args.end(), {"--spec", "mtp", "--draft-tokens",
-                        std::to_string(drafts), "--adaptive-mtp"});
-                    const auto serving = parse(args);
-                    const auto options = make_engine_options(serving);
-                    failures += check(serving.derive_session_keys && options.enable_vision && options.max_concurrency == lanes &&
-                        options.kv_capacity.explicit_tokens == lanes * 512 &&
-                        options.vision_max_merged_tokens == 1024 && options.speculative.ngram_draft_tokens == 0,
-                        "Concurrent Vision changed per-lane budget or explicit preprocessing limit");
-                }
-            }
-        }
-    }
-    {
-        auto args = memory_args;
-        args.insert(args.end(), {"--spec", "mtp", "--draft-tokens", "3", "--ngram-draft-tokens", "31"});
-        const auto parsed = make_engine_options(parse(args));
-        failures += check(parsed.speculative.ngram_draft_tokens == 31,
-                          "KVMem ngram width was silently disabled");
-        for (const auto& extra : std::vector<std::vector<std::string>>{
-                 {"--ngram-draft-tokens", "64"}, {"--max-concurrency", "2", "--ngram-draft-tokens", "64"}}) {
-            auto bad = args; bad.insert(bad.end(), extra.begin(), extra.end());
-            bool rejected = false;
-            try { (void)parse(bad); } catch (const std::invalid_argument&) { rejected = true; }
-            failures += check(rejected, "unsupported KVMem ngram combination accepted");
-        }
-    }
-    for (const auto* format : {"bf16", "int8", "fp8", "nvfp4", "k8v4", "rk8v4", "rk4v4", "rk4v4-e8", "rk2v4-e8"}) {
-        auto args = memory_args;
-        args.insert(args.end(), {"--kv-dtype", format, "--spec", "mtp", "--draft-tokens", "15",
-                                 "--adaptive-mtp", "--ngram-draft-tokens", "0"});
-        failures += check(make_engine_options(parse(args)).speculative.mtp_policy == ninfer::MtpDraftPolicy::Adaptive,
-                          "KVMem adaptive MTP was not preserved");
-        auto lanes = args;
-        lanes.insert(lanes.end(), {"--max-concurrency", "4"});
-        failures += check(make_engine_options(parse(lanes)).max_concurrency == 4,
-                          "adaptive MTP concurrency was not preserved");
-        auto copy = args;
-        copy.insert(copy.end(), {"--ngram-draft-tokens", "31"});
-        failures += check(make_engine_options(parse(copy)).speculative.ngram_draft_tokens == 31,
-                          "adaptive MTP copy drafting was not preserved");
-        args = memory_args;
-        args.insert(args.end(), {"--kv-dtype", format, "--vision-cpu", "--spec", "mtp",
-                                 "--draft-tokens", "15", "--ngram-draft-tokens", "0", "--adaptive-mtp"});
-        failures += check(make_engine_options(parse(args)).vision_residency == ninfer::VisionResidency::Cpu,
-                          "KVMem CPU Vision was not preserved");
-    }
-    for (const auto* format : {"int8", "rk8v4", "rk4v4", "rk4v4-e8", "rk2v4-e8"}) {
-        for (unsigned lanes = 1; lanes <= 8; ++lanes) {
-            for (const auto* media : {"text", "resident", "cpu"}) {
-                auto args = memory_args;
-                args.insert(args.end(), {"--kv-dtype", format, "--max-concurrency", std::to_string(lanes),
-                    "--fast-prefill-kernel", "--spec", "mtp", "--draft-tokens", "3",
-                    "--adaptive-mtp", "--ngram-draft-tokens", "31"});
-                if (std::string(media) != "text")
-                    args.insert(args.end(), {"--vision", "--vision-residency", media});
-                const auto accepted = make_engine_options(parse(args));
-                failures += check(accepted.fast_prefill_kernel && accepted.max_concurrency == lanes &&
-                    accepted.kv_capacity.explicit_tokens == 512 * lanes &&
-                    accepted.enable_vision == (std::string(media) != "text") &&
-                    accepted.speculative.ngram_draft_tokens == (lanes > 1 ? 15U : 31U),
-                    "KVMem fast prefill text/image/ngram settings were not preserved");
-            }
-        }
-    }
-    for (const auto* format : {"bf16", "fp8", "nvfp4", "k8v4"}) {
-        auto args = memory_args;
-        args.insert(args.end(), {"--kv-dtype", format, "--fast-prefill-kernel", "--vision"});
-        bool rejected = false;
-        try { (void)parse(args); } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "KVMem accepted fast prefill for a KV without a fast kernel");
-    }
-    for (const auto* format : {"bf16", "int8", "fp8", "nvfp4", "k8v4", "rk8v4", "rk4v4", "rk4v4-e8", "rk2v4-e8"}) {
-        for (const auto* residency : {"resident", "cpu"}) {
-            for (const auto policy : {ninfer::MtpDraftPolicy::Fixed, ninfer::MtpDraftPolicy::Adaptive}) {
-                for (const auto width : {15U, 31U, 63U}) {
-                    auto args = memory_args;
-                    args.insert(args.end(), {"--kv-dtype", format, "--vision", "--vision-residency", residency,
-                        "--spec", "mtp", "--draft-tokens", "15", "--ngram-draft-tokens", std::to_string(width)});
-                    if (policy == ninfer::MtpDraftPolicy::Adaptive) args.push_back("--adaptive-mtp");
-                    const auto image_copy = make_engine_options(parse(args));
-                    failures += check(image_copy.enable_vision && image_copy.max_concurrency == 1 &&
-                        image_copy.speculative.ngram_draft_tokens == width && image_copy.speculative.mtp_policy == policy,
-                        "KVMem image/ngram mapping changed the requested execution");
-                }
-            }
-        }
-    }
-    for (const auto* format : {"bf16", "int8", "fp8", "nvfp4", "k8v4", "rk8v4", "rk4v4", "rk4v4-e8", "rk2v4-e8"}) {
-        for (unsigned lanes = 2; lanes <= 8; ++lanes) {
-            for (const auto width : {0U, 1U, 4U, 15U, 16U, 31U, 63U}) {
-                for (const bool adaptive : {false, true}) {
-                    auto args = memory_args;
-                    args.insert(args.end(), {"--kv-dtype", format, "--max-concurrency", std::to_string(lanes),
-                        "--spec", "mtp", "--draft-tokens", "3", "--ngram-draft-tokens", std::to_string(width)});
-                    if (adaptive) args.push_back("--adaptive-mtp");
-                    const auto serving = parse(args);
-                    const auto copy = make_engine_options(serving);
-                    failures += check(copy.max_concurrency == lanes && copy.kv_capacity.explicit_tokens == lanes * 512 &&
-                        copy.speculative.ngram_draft_tokens == std::min(width, 15U) &&
-                        serving.requested_ngram_draft_tokens == (width > 15 ? std::optional<std::uint32_t>(width) : std::nullopt) &&
-                        (copy.speculative.mtp_policy == ninfer::MtpDraftPolicy::Adaptive) == adaptive,
-                        "Concurrent ngram lost lane capacity or draft policy");
-                    for (const auto* residency : {"resident", "cpu"}) {
-                        auto image_args = args;
-                        image_args.insert(image_args.end(), {"--vision", "--vision-residency", residency});
-                        const auto image_serving = parse(image_args);
-                        const auto image = make_engine_options(image_serving);
-                        failures += check(image.enable_vision && image.kv_cache == copy.kv_cache &&
-                            image.max_concurrency == lanes && image.vision_residency ==
-                                (std::string_view(residency) == "cpu" ? ninfer::VisionResidency::Cpu : ninfer::VisionResidency::Resident) &&
-                            image.speculative.ngram_draft_tokens == std::min(width, 15U) &&
-                            image_serving.requested_ngram_draft_tokens == serving.requested_ngram_draft_tokens,
-                            "Concurrent image/ngram settings changed");
-                    }
-                }
-            }
-        }
-    }
-    const auto memory_defaults = parse({"ninfer-serve", "model.ninfer"});
-    for (const auto* format : {"nvfp4", "k8v4"}) {
-        const auto storage = std::string_view(format) == "nvfp4"
-            ? ninfer::KvCacheStorage::Nvfp4Group16 : ninfer::KvCacheStorage::Fp8KeyNvfp4Value;
-        for (const auto drafts : {0U, 1U, 2U, 3U, 4U}) {
-            for (const auto lanes : {1U, 2U, 3U, 4U}) {
-                auto args = memory_args;
-                args.insert(args.end(), {"--kv-dtype", format, "--max-concurrency",
-                                        std::to_string(lanes), "--ngram-draft-tokens", "0",
-                                        "--lookup-ngram", "0"});
-                if (drafts) args.insert(args.end(), {"--spec", "mtp", "--draft-tokens",
-                                                   std::to_string(drafts)});
-                const auto options = make_engine_options(parse(args));
-                failures += check(options.kv_cache == storage &&
-                    options.max_concurrency == lanes && options.kv_capacity.explicit_tokens == lanes * 512 &&
-                    options.speculative.backend == (drafts ? ninfer::SpeculativeBackend::Mtp
-                                                           : ninfer::SpeculativeBackend::None) &&
-                    (!drafts || options.speculative.draft_tokens == drafts) &&
-                    options.speculative.ngram_draft_tokens == 0 && options.speculative.lookup_ngram == 0,
-                    "KVMem NVFP4/K8V4/MTP mapping changed storage, lane budgets or disabled ngram settings");
-            }
-            auto image_args = memory_args;
-            image_args.insert(image_args.end(), {"--kv-dtype", format, "--vision",
-                                                "--vision-residency", "resident",
-                                                "--ngram-draft-tokens", "0", "--lookup-ngram", "0"});
-            if (drafts) image_args.insert(image_args.end(), {"--spec", "mtp", "--draft-tokens",
-                                                           std::to_string(drafts)});
-            const auto image = make_engine_options(parse(image_args));
-            failures += check(image.enable_vision && image.max_concurrency == 1 &&
-                image.kv_cache == storage &&
-                image.speculative.ngram_draft_tokens == 0 && image.speculative.lookup_ngram == 0,
-                "KVMem NVFP4/K8V4 resident-image settings were not preserved");
-        }
-        for (const auto& extra : std::vector<std::vector<std::string>>{
-                 {"--max-concurrency", "9"}, {"--vision", "--max-concurrency", "9"},
-                 {"--spec", "mtp", "--draft-tokens", "16"},
-                 {"--spec", "mtp", "--draft-tokens", "4", "--adaptive-mtp", "--max-concurrency", "2", "--ngram-draft-tokens", "64"},
-                 {"--spec", "mtp", "--draft-tokens", "3", "--lookup-ngram", "1"},
-                 {"--kv-dtype", "unknown-kv"}, {"--kv-dtype", "nvpf4"}}) {
-            auto args = memory_args;
-            args.insert(args.end(), {"--kv-dtype", format});
-            args.insert(args.end(), extra.begin(), extra.end());
-            bool rejected = false;
-            try { (void)parse(args); } catch (const std::invalid_argument&) { rejected = true; }
-            failures += check(rejected, "NVFP4/K8V4 unexpectedly enabled an unsupported KVMem combination");
-        }
-    }
-    failures += check(memory_defaults.cuda_memory_policy == ninfer::CudaMemoryPolicy::DriverDefault &&
-                          memory_defaults.cuda_vram_reserve_bytes == 0 &&
-                          memory_defaults.cuda_memory_probe_step_bytes == 0 &&
-                          memory_defaults.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
-                          memory_defaults.kv_capacity.mode == ninfer::KvCapacityMode::Automatic,
-                      "CUDA memory policy defaults changed");
-    const auto resident = parse({"ninfer-serve", "model.ninfer",
-                                 "--cuda-memory-policy", "strict", "--kv-capacity", "auto"});
-    failures += check(resident.cuda_memory_policy == ninfer::CudaMemoryPolicy::StrictVram &&
-                          resident.cuda_vram_reserve_bytes == (64ULL << 20) &&
-                          resident.cuda_memory_probe_step_bytes == (128ULL << 20) &&
-                          resident.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
-                          resident.kv_capacity.automatic_headroom_bytes == (64ULL << 20),
-                      "strict must enable hybrid caching and use its own automatic reserve");
-    const auto mixed = parse({"ninfer-serve", "model.ninfer",
-                              "--cuda-memory-policy", "mixed", "--kv-capacity", "auto"});
-    failures += check(mixed.cuda_memory_policy == ninfer::CudaMemoryPolicy::Mixed &&
-                          mixed.cuda_vram_reserve_bytes == 0 &&
-                          mixed.cuda_memory_probe_step_bytes == 0 &&
-                          mixed.kv_capacity.automatic_headroom_bytes == 0,
-                      "mixed must not inherit strict probing or default-policy headroom");
-    const auto ordinary = parse({"ninfer-serve", "model.ninfer",
-                                 "--cuda-memory-policy", "default", "--kv-capacity", "auto",
-                                 "--kv-headroom-mib", "100"});
-    failures += check(ordinary.cuda_memory_policy == ninfer::CudaMemoryPolicy::DriverDefault &&
-                          ordinary.kv_capacity.automatic_headroom_bytes == (100ULL << 20),
-                      "default policy must retain explicit automatic-KV headroom");
-    const auto custom = parse({"ninfer-serve", "model.ninfer",
-                               "--cuda-memory-policy", "strict-0-1", "--kv-capacity", "auto"});
-    failures += check(custom.cuda_vram_reserve_bytes == 0 &&
-                          custom.cuda_memory_probe_step_bytes == (1ULL << 20) &&
-                          custom.kv_capacity.automatic_headroom_bytes == 0,
-                      "strict custom reserve and step minimum were not preserved");
-    const auto custom_auto = parse({"ninfer-serve", "model.ninfer",
-                                    "--cuda-memory-policy", "strict-00072-00256", "--kv-capacity", "auto"});
-    failures += check(custom_auto.cuda_vram_reserve_bytes == (72ULL << 20) &&
-                          custom_auto.cuda_memory_probe_step_bytes == (256ULL << 20) &&
-                          custom_auto.kv_capacity.automatic_headroom_bytes == (72ULL << 20),
-                      "custom strict decimal values must control auto-KV headroom");
-    const auto maximum_mib = std::numeric_limits<std::size_t>::max() >> 20;
-    const auto memory_boundaries = parse({"ninfer-serve", "model.ninfer",
-                                          "--cuda-memory-policy", "strict-" + std::to_string(maximum_mib) + "-16384"});
-    failures += check(memory_boundaries.cuda_memory_policy == ninfer::CudaMemoryPolicy::StrictVram &&
-                          memory_boundaries.cuda_vram_reserve_bytes == (maximum_mib << 20) &&
-                          memory_boundaries.cuda_memory_probe_step_bytes == (16384ULL << 20),
-                      "valid CUDA memory parameter boundaries were rejected or truncated");
-    const auto reset_policy = parse({"ninfer-serve", "model.ninfer",
-                                     "--cuda-memory-policy", "strict-7-8", "--cuda-memory-policy", "default"});
-    failures += check(reset_policy.cuda_memory_policy == ninfer::CudaMemoryPolicy::DriverDefault &&
-                          reset_policy.cuda_vram_reserve_bytes == 0 &&
-                          reset_policy.cuda_memory_probe_step_bytes == 0 &&
-                          reset_policy.context_cache.mode == ninfer::ContextCacheMode::Hybrid,
-                      "last policy selection must not retain strict side effects");
-    for (const auto& extra : std::vector<std::vector<std::string>>{
-             {"--cuda-memory-policy", "unknown"},
-             {"--cuda-memory-policy", "strict-64"}, {"--cuda-memory-policy", "strict--128"},
-             {"--cuda-memory-policy", "strict-64-"}, {"--cuda-memory-policy", "strict-64-0"},
-             {"--cuda-memory-policy", "strict-64-16385"}, {"--cuda-memory-policy", "strict-64-128-1"},
-             {"--cuda-memory-policy", "strict-+64-128"}, {"--cuda-memory-policy", "strict- 64-128"},
-             {"--cuda-memory-policy", "strict-1.5-128"}, {"--cuda-memory-policy", "strict-64--1"},
-             {"--cuda-memory-policy", "strict-18446744073709551615-128"},
-             {"--cuda-memory-policy", "strict-" + std::to_string(maximum_mib + 1) + "-128"},
-             {"--cuda-memory-policy", "strict-64-18446744073709551615"},
-             {"--cuda-memory-policy", "strict", "--vision"},
-             {"--cuda-memory-policy", "mixed", "--vision"},
-             {"--cuda-memory-policy", "strict", "--wddm-evictable-budget"},
-             {"--cuda-memory-policy", "mixed", "--wddm-evictable-budget"},
-             {"--cuda-memory-policy", "strict", "--devices", "0,1"},
-             {"--cuda-memory-policy", "mixed", "--devices", "0,1"},
-             {"--cuda-memory-policy", "strict", "--use-original-prefix-caching"},
-             {"--no-prefix-reuse", "--cuda-memory-policy", "strict"},
-             {"--cuda-memory-policy", "strict", "--kv-capacity", "auto", "--kv-headroom-mib", "64"},
-             {"--cuda-memory-policy", "mixed", "--kv-capacity", "auto", "--vram-headroom-mib", "0"},
-             {"--cuda-memory-policy", "strict", "--model-suspend"},
-             {"--cuda-memory-policy", "mixed", "--model-suspend"},
-             {"--cuda-memory-policy", "strict", "--graft", "test=graft.json"},
-             {"--cuda-memory-policy", "mixed", "--graft", "test=graft.json"}}) {
-        std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
-        arguments.insert(arguments.end(), extra.begin(), extra.end());
-        bool rejected = false;
-        try {
-            (void)parse(arguments);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "invalid or conflicting CUDA residency options admitted");
-    }
-    const auto memory_help = serve_usage_text("ninfer-serve");
-    for (const std::string mode : {"mixed", "strict"}) {
-        bool rejected = false;
-        try {
-            (void)parse({"ninfer-serve", "--models-dir", ".", "--cuda-memory-policy", mode});
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "model router admitted an unsupported CUDA memory policy");
-    }
-    failures += check(memory_help.find("strict-RESERVE-STEP") != std::string::npos,
-                      "Serve help omits custom strict policy syntax");
-    const auto resident_engine = make_engine_options(resident);
-    failures += check(resident_engine.cuda_memory_policy == ninfer::CudaMemoryPolicy::StrictVram &&
-                          resident_engine.cuda_vram_reserve_bytes == (64ULL << 20) &&
-                          resident_engine.cuda_memory_probe_step_bytes == (128ULL << 20) &&
-                          resident_engine.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
-                          resident_engine.kv_capacity.automatic_headroom_bytes == (64ULL << 20),
-                      "serve-to-engine conversion lost strict policy semantics");
-    const auto mixed_engine = make_engine_options(mixed);
-    failures += check(mixed_engine.cuda_memory_policy == ninfer::CudaMemoryPolicy::Mixed &&
-                          mixed_engine.kv_capacity.mode == ninfer::KvCapacityMode::Automatic &&
-                          mixed_engine.kv_capacity.automatic_headroom_bytes == 0,
-                      "serve-to-engine conversion lost mixed policy semantics");
-    const auto implicit_strict = parse({"ninfer-serve", "model.ninfer", "--cuda-memory-policy", "strict",
-                                        "--device-snapshot-slots", "2"});
-    failures += check(implicit_strict.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
-                          implicit_strict.kv_capacity.mode == ninfer::KvCapacityMode::Automatic &&
-                          implicit_strict.kv_capacity.automatic_headroom_bytes == (64ULL << 20),
-                      "strict hybrid activation must precede KV default and hybrid-option validation");
     const auto archive = parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens",
                                 "5", "--ngram-draft-tokens", "63", "--ngram-archive-mib", "512",
                                 "--ngram-session-mib", "128", "--ngram-native-sessions"});
@@ -728,6 +442,7 @@ int run_serve_option_tests() {
     for (const auto& tail : std::vector<std::vector<std::string>>{
              {"--ngram-draft-tokens", "64"},
              {"--ngram-min-match", "3"},
+             {"--max-concurrency", "2", "--ngram-draft-tokens", "63"},
              {"--spec", "none"}}) {
         std::vector<std::string> arguments{"ninfer-serve",
                                            "model.ninfer",
@@ -763,11 +478,15 @@ int run_serve_option_tests() {
     }
     failures += check(parse({"ninfer-serve", "model.ninfer"}).speculative.ngram_draft_tokens == 0,
                       "ngram default needs a neural backend");
-    const auto mtp_wide_concurrent = parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
-                                          "--ngram-draft-tokens", "63", "--max-concurrency", "4"});
-    failures += check(mtp_wide_concurrent.speculative.ngram_draft_tokens == 15 &&
-                      mtp_wide_concurrent.requested_ngram_draft_tokens == 63,
-                      "wide MTP ngram was not reduced with an adjustment record");
+    const auto mtp_wide_concurrent = [&] {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
+                         "--ngram-draft-tokens", "63", "--max-concurrency", "4"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        return rejected;
+    }();
+    failures += check(mtp_wide_concurrent, "wide MTP ngram with concurrency>1 was admitted");
 
     const auto mtp_ngram = parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens",
                                   "3", "--ngram-draft-tokens", "15"});
@@ -806,12 +525,14 @@ int run_serve_option_tests() {
             } catch (const std::invalid_argument&) { rejected = true; }
             failures += check(rejected, "unsupported neural/ngram pair admitted");
         }
-        // Wider valid requests use the 16-column GDN verification frame at multi-request startup.
-        const auto wide_concurrent = parse({"ninfer-serve", "model.ninfer", "--spec", backend, "--draft-tokens", "3",
-                                             "--ngram-draft-tokens", "63", "--max-concurrency", "2"});
-        failures += check(wide_concurrent.speculative.ngram_draft_tokens == 15 &&
-                          wide_concurrent.requested_ngram_draft_tokens == 63,
-                          "wide ngram was not reduced for concurrent execution");
+        // The GDN conv-record workspace caps a multi-request verify at 16 columns, so any backend
+        // rejects an ngram width above 15 once concurrency exceeds one.
+        bool wide_rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--spec", backend, "--draft-tokens", "3",
+                         "--ngram-draft-tokens", "63", "--max-concurrency", "2"});
+        } catch (const std::invalid_argument&) { wide_rejected = true; }
+        failures += check(wide_rejected, "wide ngram with concurrency>1 admitted");
         const auto wide_single =
             parse({"ninfer-serve", "model.ninfer", "--spec", backend, "--draft-tokens", "3",
                    "--ngram-draft-tokens", "63", "--max-concurrency", "1"});
@@ -888,6 +609,9 @@ int run_serve_option_tests() {
 
     failures += check(!defaults.default_reasoning_effort,
                       "a reasoning effort is unexpectedly configured by default");
+    const ServeOptions fp16 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "fp16"});
+    failures += check(make_engine_options(fp16).kv_cache == ninfer::KvCacheStorage::Float16,
+                      "--kv-dtype fp16 did not reach the Engine as native FP16 KV");
     const ServeOptions fp8 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "fp8"});
     failures += check(fp8.kv_cache == ninfer::KvCacheStorage::Fp8E4M3Row256,
                       "--kv-dtype fp8 did not select row-scaled E4M3 KV");
@@ -910,17 +634,45 @@ int run_serve_option_tests() {
                       "the cuBLAS prefill route or context lookup is on by default in serving");
     const ServeOptions route =
         parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
-               "--lookup-ngram", "5", "--prefill-cublas", "--no-prefill-cublas-projections"});
+               "--lookup-ngram", "5", "--lookup-draft-tokens", "12", "--prefill-cublas",
+               "--no-prefill-cublas-projections"});
     const ninfer::EngineOptions route_engine = make_engine_options(route);
     failures += check(route_engine.speculative.lookup_ngram == 5 &&
+                          route_engine.speculative.lookup_draft_tokens == 12 &&
                           route_engine.speculative.backend == ninfer::SpeculativeBackend::Mtp &&
                           route_engine.speculative.draft_tokens == 3,
-                      "--lookup-ngram did not reach the Engine options next to --spec");
+                      "--lookup-ngram or its width did not reach the Engine options next to --spec");
     failures += check(route_engine.prefill_cublas && !route_engine.prefill_cublas_projections,
                       "the cuBLAS prefill controls did not reach the Engine options");
+    failures += check(!default_engine.gumbel_sampling &&
+                          make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                     "--gumbel-sampling"}))
+                              .gumbel_sampling,
+                      "--gumbel-sampling did not reach the Engine options");
     for (const char* flag : {"--prefill-cublas", "--no-prefill-cublas-projections", "--lookup-ngram"}) {
         failures += check(kv_help.find(flag) != std::string::npos,
                           "serve help omits an accepted prefill or drafting control");
+    }
+    // The prompt routes and the n-gram reads: lossless ones on by default, each reaching the Engine.
+    failures += check(default_engine.prefill_tail == ninfer::PrefillTail::Exact &&
+                          default_engine.prefill_tail_rows == 0 &&
+                          default_engine.iq1m_expert_matrix && default_engine.ngram_table.dedupe &&
+                          default_engine.ngram_table.read_ahead,
+                      "the exact prefill tail, IQ1_M matrix route or n-gram read savings are off "
+                      "by default in serving");
+    const ninfer::EngineOptions plain = make_engine_options(
+        parse({"ninfer-serve", "model.ninfer", "--prefill-tail", "full", "--iq1m-experts", "vector",
+               "--ngram-dedupe", "off", "--ngram-read-ahead", "off"}));
+    failures += check(plain.prefill_tail == ninfer::PrefillTail::Full && !plain.iq1m_expert_matrix &&
+                          !plain.ngram_table.dedupe && !plain.ngram_table.read_ahead,
+                      "the prompt-route or n-gram read flags did not reach the Engine options");
+    const ninfer::EngineOptions rows =
+        make_engine_options(parse({"ninfer-serve", "model.ninfer", "--prefill-tail", "512"}));
+    failures += check(rows.prefill_tail == ninfer::PrefillTail::Rows && rows.prefill_tail_rows == 512,
+                      "--prefill-tail N did not reach the Engine options");
+    for (const char* flag : {"--prefill-tail", "--iq1m-experts", "--ngram-dedupe", "--ngram-read-ahead"}) {
+        failures += check(kv_help.find(flag) != std::string::npos,
+                          "serve help omits a prompt-route or n-gram read flag");
     }
 
     // rk8v4 still parses to its storage value; the engine rejects it in
@@ -1148,6 +900,38 @@ int run_serve_option_tests() {
     failures += check(serve_usage_text("ninfer-serve").find("--webui-mcp-proxy") !=
                           std::string::npos,
                       "serve help omits --webui-mcp-proxy");
+    {
+        const auto directory = std::filesystem::temp_directory_path();
+        const auto write     = [&](const char* name, const char* text) {
+            const auto path = directory / name;
+            std::ofstream(path, std::ios::binary) << text;
+            return path.string();
+        };
+        const std::string settings = write("ninfer-ui-settings.json",
+                                           R"({"mcpServers": "[{\"url\": \"http://127.0.0.1:9000/mcp\"}]",
+                                               "theme": "dark"})");
+        const std::string array    = write("ninfer-ui-settings-array.json", "[1, 2]");
+        const std::string broken   = write("ninfer-ui-settings-broken.json", "{\"theme\": ");
+        const ServeOptions configured_ui =
+            parse({"ninfer-serve", "model.ninfer", "--ui-config-file", settings});
+        failures += check(defaults.ui_settings.empty(), "WebUI settings without --ui-config-file");
+        failures += check(configured_ui.ui_settings ==
+                              R"({"mcpServers":"[{\"url\": \"http://127.0.0.1:9000/mcp\"}]","theme":"dark"})",
+                          "--ui-config-file did not keep the file's settings as compact JSON");
+        const auto rejected_ui = [&](const std::string& path) {
+            try {
+                (void)parse({"ninfer-serve", "model.ninfer", "--ui-config-file", path});
+            } catch (const std::invalid_argument&) { return true; }
+            return false;
+        };
+        failures += check(rejected_ui(array) && rejected_ui(broken) &&
+                              rejected_ui((directory / "ninfer-ui-settings-missing.json").string()),
+                          "--ui-config-file accepted a non-object, malformed or missing file");
+        for (const char* name : {"ninfer-ui-settings.json", "ninfer-ui-settings-array.json",
+                                 "ninfer-ui-settings-broken.json"}) {
+            std::filesystem::remove(directory / name);
+        }
+    }
     failures += check(configured.usage_chunk_choice,
                       "--usage-chunk-choice did not reach serving options");
     failures += check(configured.preserve_thinking == true,
@@ -1179,6 +963,37 @@ int run_serve_option_tests() {
                           configured.media_live_bytes == (512ULL << 20) &&
                           configured.media_preprocess_threads == 6,
                       "media preparation limits did not reach serving options");
+
+    // Media URLs are fetched only on request: --media-urls SIZE turns them on, 0 keeps them off.
+    failures += check(defaults.media_url_max_bytes == 0, "media URLs are not off by default");
+    for (const auto& [text, bytes] : std::vector<std::pair<std::string, std::size_t>>{
+             {"0", 0},
+             {"4096B", 4096},
+             {"512K", 512ULL << 10},
+             {"512kb", 512ULL << 10},
+             {"512KiB", 512ULL << 10},
+             {"20M", 20ULL << 20},
+             {"20MiB", 20ULL << 20},
+             {"1.5M", 3ULL << 19},
+             {"0.25G", 256ULL << 20},
+             {"256M", 256ULL << 20}}) {
+        const ServeOptions sized = parse({"ninfer-serve", "model.ninfer", "--media-urls", text});
+        if (sized.media_url_max_bytes != bytes) {
+            std::cerr << "--media-urls " << text << " gave " << sized.media_url_max_bytes << '\n';
+            ++failures;
+        }
+    }
+    for (const char* text : {"20", "M", "-1M", "+1M", "1.M", ".5M", "20X", "1 M", "0M",
+                             "0.0000001K", "1.1234567M", "257M", "1G", "99999999999999999999G"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--media-urls", text});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        if (!rejected) {
+            std::cerr << "--media-urls accepted " << text << '\n';
+            ++failures;
+        }
+    }
 
     const ServeOptions logging = parse({"ninfer-serve", "model.ninfer", "--log-level", "debug"});
     failures += check(logging.log_level == ninfer::product::LogLevel::Debug,
@@ -1374,6 +1189,13 @@ int run_serve_option_tests() {
                           !hybrid_minimal.context_cache.hybrid.tap_ladder_tokens &&
                           !hybrid_minimal.context_cache.hybrid.tap_min_gap_tokens,
                       "hybrid mode alone must size KV automatically and leave tuning derived");
+    // The option that named the hybrid cache reaches the server, which refuses it for a family
+    // without that cache; the default names none.
+    failures += check(parse({"ninfer-serve", "model.ninfer"}).hybrid_cache_flag.empty() &&
+                          hybrid.hybrid_cache_flag == "--use-alt-prefix-caching" &&
+                          parse({"ninfer-serve", "model.ninfer", "--cache-tap-ladder", "8192"})
+                                  .hybrid_cache_flag == "--cache-tap-ladder",
+                      "the option naming the hybrid prefix cache was not recorded");
     const ServeOptions hybrid_explicit_kv =
         parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching", "--max-context", "8192",
                "--kv-capacity", "16384", "--host-cache-mib", "0"});
@@ -1387,6 +1209,28 @@ int run_serve_option_tests() {
                           catalog.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
                           catalog.kv_capacity.explicit_tokens == catalog.max_context,
                       "the checkpoint catalog must keep the explicit max-context KV capacity");
+    // Past eight requests one window holds too few pages for each request to have one.
+    for (const char* requests : {"8", "9", "64"}) {
+        const ServeOptions wide = parse({"ninfer-serve", "model.ninfer", "--devices", "0,1",
+                                         "--max-concurrency", requests});
+        const bool automatic   = std::string_view(requests) != "8";
+        const std::string message =
+            std::string("the checkpoint catalog at ") + requests +
+            (automatic ? " requests must size its KV pool to free memory"
+                       : " requests must keep the explicit max-context KV capacity");
+        const ninfer::KvCapacityPolicy& kv = wide.kv_capacity;
+        const bool held = automatic ? kv.mode == ninfer::KvCapacityMode::Automatic
+                                    : kv.mode == ninfer::KvCapacityMode::Explicit &&
+                                          kv.explicit_tokens == wide.max_context;
+        failures += check(wide.context_cache.mode == ninfer::ContextCacheMode::Legacy && held,
+                          message.c_str());
+    }
+    const ServeOptions wide_explicit =
+        parse({"ninfer-serve", "model.ninfer", "--no-prefix-reuse", "--max-concurrency", "64",
+               "--kv-capacity", "131072"});
+    failures += check(wide_explicit.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
+                          wide_explicit.kv_capacity.explicit_tokens == 131072,
+                      "a given --kv-capacity must stand past eight requests");
     // Without a named mode, what only the checkpoint catalog serves selects it: one of its
     // options, pipeline stages, disabled prefix reuse or a graft.
     for (const std::vector<std::string>& catalog_selector :
@@ -1476,16 +1320,36 @@ int run_serve_option_tests() {
                                                {"--device-snapshot-slots", "2"},
                                                {"--cache-taps-per-request", "2"},
                                                {"--cache-tap-ladder", "2048"},
-                                               {"--cache-tap-min-gap", "64"}}) {
+                                               {"--cache-tap-min-gap", "64"},
+                                               {"--prefix-cache-file", "file.cache",
+                                                "--cache-tap-ladder", "2048"},
+                                               {"--cache-tap-ladder", "2048",
+                                                "--prefix-cache-file", "file.cache"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
         arguments.insert(arguments.end(), hybrid_flag.begin(), hybrid_flag.end());
         failures += check(parse(arguments).context_cache.mode == ninfer::ContextCacheMode::Hybrid,
                           "a hybrid prefix-cache flag did not keep the default hybrid cache");
+        // The cache file alone also serves the families with an Engine core of their own, whose
+        // caches the catalog's options configure: it parses beside them, the flags recorded for
+        // the server's refusal in the other families.
+        const bool file_alone = hybrid_flag.size() == 2 && hybrid_flag[0] == "--prefix-cache-file";
         for (const std::vector<std::string>& catalog_selector :
              std::vector<std::vector<std::string>>{{"--use-original-prefix-caching"},
-                                                   {"--host-kv-mib", "64"}}) {
+                                                   {"--host-kv-mib", "64"},
+                                                   {"--disk-kv-path", "kv"}}) {
             std::vector<std::string> mixed = arguments;
             mixed.insert(mixed.end(), catalog_selector.begin(), catalog_selector.end());
+            if (file_alone) {
+                const ServeOptions options = parse(std::move(mixed));
+                failures += check(
+                    options.context_cache.mode == ninfer::ContextCacheMode::Legacy &&
+                        options.hybrid_cache_flag == "--prefix-cache-file" &&
+                        options.catalog_cache_flag == catalog_selector[0] &&
+                        options.context_cache.hybrid.persistent_file ==
+                            (std::filesystem::current_path() / "file.cache").lexically_normal(),
+                    "--prefix-cache-file beside a catalog option was not kept for the server");
+                continue;
+            }
             bool rejected = false;
             try {
                 (void)parse(std::move(mixed));
@@ -1511,13 +1375,13 @@ int run_serve_option_tests() {
                      "--use-alt-prefix-caching"});
     } catch (const std::invalid_argument&) { both_caches_rejected = true; }
     failures += check(both_caches_rejected, "both prefix caching systems were accepted together");
-    bool hybrid_pipeline_rejected = false;
-    try {
-        (void)parse(
-            {"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching", "--devices", "0,1"});
-    } catch (const std::invalid_argument&) { hybrid_pipeline_rejected = true; }
-    failures +=
-        check(hybrid_pipeline_rejected, "hybrid prefix cache was accepted across pipeline stages");
+    failures += check(
+        parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching", "--devices", "0,1"})
+                .context_cache.mode == ninfer::ContextCacheMode::Hybrid,
+        "--use-alt-prefix-caching did not keep the hybrid cache over two devices");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1"})
+                              .context_cache.mode == ninfer::ContextCacheMode::Legacy,
+                      "two devices did not select the checkpoint catalog by default");
 
     const ServeOptions response_store =
         parse({"ninfer-serve", "model.ninfer", "--response-store-max-records", "42",
@@ -1540,7 +1404,7 @@ int run_serve_option_tests() {
                       "server sampling flags did not preserve explicit values and zeros");
     bool oversized_top_k_rejected = false;
     try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--top-k", "21"});
+        (void)parse({"ninfer-serve", "model.ninfer", "--top-k", "65"});
     } catch (const std::invalid_argument&) { oversized_top_k_rejected = true; }
     failures += check(oversized_top_k_rejected,
                       "server accepted top_k beyond the executable candidate domain");
@@ -1685,6 +1549,77 @@ int run_serve_option_tests() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "--tensor-parallel without several devices was accepted");
     }
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1", "--tensor-parallel",
+                             "--tensor-split", "2,1"})
+                              .tensor_split == std::vector<double>{2.0, 1.0},
+                      "--tensor-split did not reach serving options");
+    for (const std::vector<std::string>& split :
+         {std::vector<std::string>{"--tensor-parallel", "--tensor-split", "1"},
+          std::vector<std::string>{"--tensor-split", "1,1"},
+          std::vector<std::string>{"--tensor-parallel", "--tensor-split", "-1,1"}}) {
+        std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--devices", "0,1"};
+        args.insert(args.end(), split.begin(), split.end());
+        bool rejected = false;
+        try {
+            (void)parse(args);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "a malformed or misplaced --tensor-split was accepted");
+    }
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1", "--tensor-parallel",
+                             "--tensor-attention", "positions", "--invariant-attention"})
+                              .tensor_attention == ninfer::TensorAttention::Positions,
+                      "--tensor-attention did not reach serving options");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--tensor-attention", "positions"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected,
+                          "--tensor-attention positions without --tensor-parallel was accepted");
+    }
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1", "--tensor-parallel",
+                             "--expert-placement", "hot"})
+                              .expert_placement == ninfer::ExpertPlacement::Hot,
+                      "--expert-placement did not reach serving options");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--expert-placement", "hot"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--expert-placement hot without --tensor-parallel was accepted");
+    }
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1", "--tensor-parallel",
+                             "--tensor-parallel-transport", "peer-read"})
+                              .tensor_parallel_transport ==
+                          ninfer::TensorParallelTransport::PeerRead,
+                      "--tensor-parallel-transport did not reach serving options");
+    {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--tensor-parallel-transport", "host"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected,
+                          "--tensor-parallel-transport without --tensor-parallel was accepted");
+    }
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1", "--tensor-parallel",
+                             "--tensor-parallel-prompt-partials", "bf16"})
+                              .tensor_parallel_prompt_partials ==
+                          ninfer::TensorParallelPartials::Bf16,
+                      "--tensor-parallel-prompt-partials did not reach serving options");
+    failures +=
+        check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1", "--tensor-parallel",
+                     "--tensor-parallel-prompt-partials", "int8"})
+                      .tensor_parallel_prompt_partials == ninfer::TensorParallelPartials::Int8,
+              "--tensor-parallel-prompt-partials int8 did not reach serving options");
+    {
+        bool rejected = false;
+        try {
+            (void)parse(
+                {"ninfer-serve", "model.ninfer", "--tensor-parallel-prompt-partials", "bf16"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected,
+                          "--tensor-parallel-prompt-partials without --tensor-parallel was accepted");
+    }
 
     bool exclusive_rejected = false;
     try {
@@ -1695,6 +1630,7 @@ int run_serve_option_tests() {
     // Every option the parser accepts is described in the grouped help.
     const std::string serve_help = serve_usage_text("ninfer-serve");
     for (const std::string_view flag : {"--adaptive-mtp",
+                                        "--admin-token",
                                         "--api-key",
                                         "--assistant-prefill",
                                         "--auto-long-anchors",
@@ -1728,6 +1664,7 @@ int run_serve_option_tests() {
                                         "--draft-tokens",
                                         "--embedding-q4",
                                         "--embedding-q6",
+                                        "--embedding-residency",
                                         "--fast-prefill-kernel",
                                         "--frequency-penalty",
                                         "--full-draft-head",
@@ -1735,6 +1672,7 @@ int run_serve_option_tests() {
                                         "--gpu-clock-floor",
                                         "--graft",
                                         "--greedy",
+                                        "--gumbel-sampling",
                                         "--host",
                                         "--host-cache-mib",
                                         "--host-kv-mib",
@@ -1742,6 +1680,7 @@ int run_serve_option_tests() {
                                         "--kv-capacity",
                                         "--kv-dtype",
                                         "--kv-headroom-mib",
+                                        "--kv-host-mib",
                                         "--kv-lease-growth",
                                         "--lenient-assistant-history",
                                         "--lenient-image-detail",
@@ -1753,6 +1692,7 @@ int run_serve_option_tests() {
                                         "--log-stats-interval-ms",
                                         "--log-stats-panel",
                                         "--long-anchor-spacing",
+                                        "--lookup-draft-tokens",
                                         "--lookup-ngram",
                                         "--max-cache-markers-per-request",
                                         "--max-concurrency",
@@ -1765,6 +1705,7 @@ int run_serve_option_tests() {
                                         "--media-cache-mib",
                                         "--media-live-mib",
                                         "--media-preprocess-threads",
+                                        "--media-urls",
                                         "--min-p",
                                         "--mlp-a8-decode",
                                         "--mtp-attention-window",
@@ -1780,6 +1721,7 @@ int run_serve_option_tests() {
                                         "--no-prefill-a8",
                                         "--no-prefill-cublas-projections",
                                         "--no-prefix-reuse",
+                                        "--no-structured-output-instruction",
                                         "--no-thinking",
                                         "--no-webui",
                                         "--pending-timeout-ms",
@@ -1790,6 +1732,7 @@ int run_serve_option_tests() {
                                         "--post-thinking-top-k",
                                         "--post-thinking-top-p",
                                         "--prefill-chunk",
+                                        "--prefill-stall-budget-ms",
                                         "--prefill-cublas",
                                         "--prefix-cache-file",
                                         "--presence-penalty",
@@ -1830,7 +1773,8 @@ int run_serve_option_tests() {
                                         "--vision-residency",
                                         "--vram-headroom-mib",
                                         "--wddm-evictable-budget",
-                                        "--webui-mcp-proxy"}) {
+                                        "--webui-mcp-proxy",
+                                        "--ui-config-file"}) {
         const std::string message = "serve help omits " + std::string(flag);
         failures += check(serve_help.find(flag) != std::string::npos, message.c_str());
     }
@@ -1845,8 +1789,8 @@ int run_serve_option_tests() {
                       "serve help omits --devices");
     failures += check(serve_usage_text("ninfer-serve").find("--host-kv-mib") != std::string::npos,
                       "serve help omits context-cache capacities");
-    failures += check(serve_usage_text("ninfer-serve").find("device-state=max-concurrency") !=
-                          std::string::npos,
+    failures += check(serve_usage_text("ninfer-serve")
+                              .find("device-state=min(max-concurrency,8)") != std::string::npos,
                       "serve help omits context-cache defaults");
     failures +=
         check(serve_usage_text("ninfer-serve").find("--preserve-thinking") != std::string::npos,
@@ -1898,9 +1842,17 @@ int run_serve_option_tests() {
                       "--kv-capacity auto did not select automatic sizing");
 
     const ServeOptions logged = parse({"ninfer-serve", "model.ninfer", "--request-log-jsonl",
-                                       "requests.jsonl", "--api-key", "do-not-log"});
+                                       "requests.jsonl", "--api-key", "do-not-log",
+                                       "--admin-token", "stop-secret"});
     failures += check(logged.request_log_jsonl == "requests.jsonl",
                       "--request-log-jsonl did not preserve its path");
+    failures += check(logged.admin_token == "stop-secret",
+                      "--admin-token did not reach the serving options");
+    bool admin_token_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--admin-token", ""});
+    } catch (const std::invalid_argument&) { admin_token_rejected = true; }
+    failures += check(admin_token_rejected, "--admin-token was accepted empty");
     failures += check(logged.request_log_max_mib == 0 && logged.request_log_keep == 4,
                       "request log rotation was not off by default");
     const ServeOptions rotated =
@@ -1920,11 +1872,11 @@ int run_serve_option_tests() {
     bool secret_present    = false;
     bool redaction_present = false;
     for (const std::string& argument : logged.startup_argv) {
-        secret_present    = secret_present || argument == "do-not-log";
+        secret_present    = secret_present || argument == "do-not-log" || argument == "stop-secret";
         redaction_present = redaction_present || argument == "<redacted>";
     }
-    failures += check(!secret_present, "startup argv retained the API key");
-    failures += check(redaction_present, "startup argv omitted the API-key redaction marker");
+    failures += check(!secret_present, "startup argv retained the API key or admin token");
+    failures += check(redaction_present, "startup argv omitted the redaction marker");
 
     failures += check(!defaults.fast_prefill_kernel, "the fast prefill kernel must default off");
     failures += check(defaults.speculative.mtp_policy == ninfer::MtpDraftPolicy::Fixed &&
@@ -1932,12 +1884,20 @@ int run_serve_option_tests() {
                                  "5", "--adaptive-mtp"})
                                   .speculative.mtp_policy == ninfer::MtpDraftPolicy::Adaptive,
                       "--adaptive-mtp did not default off or was not preserved");
-    bool adaptive_without_mtp_rejected = false;
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dspine", "--draft-model",
+                             "drafter.ninfer", "--draft-tokens", "15", "--adaptive-mtp"})
+                              .speculative.mtp_policy == ninfer::MtpDraftPolicy::Adaptive,
+                      "--adaptive-mtp was refused with a masked drafter");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dspark", "--draft-tokens",
+                             "7", "--adaptive-mtp"})
+                              .speculative.mtp_policy == ninfer::MtpDraftPolicy::Adaptive,
+                      "--adaptive-mtp was refused with the DSpark drafter");
+    bool adaptive_without_drafter_rejected = false;
     try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "7",
-                     "--adaptive-mtp"});
-    } catch (const std::invalid_argument&) { adaptive_without_mtp_rejected = true; }
-    failures += check(adaptive_without_mtp_rejected, "--adaptive-mtp was accepted without MTP");
+        (void)parse({"ninfer-serve", "model.ninfer", "--adaptive-mtp"});
+    } catch (const std::invalid_argument&) { adaptive_without_drafter_rejected = true; }
+    failures += check(adaptive_without_drafter_rejected,
+                      "--adaptive-mtp was accepted without a drafter");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--fast-prefill-kernel"})
                           .fast_prefill_kernel,
                       "--fast-prefill-kernel was not preserved");
@@ -1960,10 +1920,17 @@ int run_serve_option_tests() {
     const ServeOptions graph_allowance =
         parse({"ninfer-serve", "model.ninfer", "--cuda-graph-allowance-mib", "512"});
     failures += check(graph_allowance.cuda_graph_allowance_mib == 512 &&
-                          graph_allowance.use_cuda_graph,
+                          graph_allowance.cuda_graph_mode == ninfer::CudaGraphMode::Auto,
                       "--cuda-graph-allowance-mib did not preserve its value");
     failures += check(defaults.cuda_graph_allowance_mib == 0,
                       "omitted --cuda-graph-allowance-mib must keep the computed allowance");
+    failures += check(defaults.cuda_graph_mode == ninfer::CudaGraphMode::Auto &&
+                          parse({"ninfer-serve", "model.ninfer", "--cuda-graph"}).cuda_graph_mode ==
+                              ninfer::CudaGraphMode::On &&
+                          parse({"ninfer-serve", "model.ninfer", "--no-cuda-graph"})
+                                  .cuda_graph_mode == ninfer::CudaGraphMode::Off,
+                      "--cuda-graph and --no-cuda-graph must force graphs on and off, and their "
+                      "absence leave the choice to the Engine");
     failures += check(serve_usage_text("ninfer-serve").find("--cuda-graph-allowance-mib") !=
                           std::string::npos,
                       "serve help omits --cuda-graph-allowance-mib");
@@ -2097,9 +2064,17 @@ int run_serve_option_tests() {
                 parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
                        "--mtp-attention-window", "4096"})
                             .speculative.mtp_attention_window == 4096 &&
-                    parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3"})
-                            .speculative.mtp_attention_window == 0,
-                "--mtp-attention-window was not an off-by-default MTP option");
+                    !parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3"})
+                         .speculative.mtp_attention_window &&
+                    !parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
+                            "--mtp-attention-window", "auto"})
+                         .speculative.mtp_attention_window &&
+                    parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3",
+                           "--mtp-attention-window", "0"})
+                            .speculative.mtp_attention_window == 0U &&
+                    parse({"ninfer-serve", "model.ninfer", "--mtp-attention-window", "0"})
+                            .speculative.mtp_attention_window == 0U,
+                "--mtp-attention-window did not take auto (the default), 0 or a width");
             for (const std::vector<std::string>& bad :
                  {std::vector<std::string>{"--mtp-attention-window", "4096"},
                   std::vector<std::string>{"--spec", "mtp", "--draft-tokens", "5",
@@ -2178,8 +2153,8 @@ int run_serve_option_tests() {
                                   !fields.post_thinking_overrides->min_p,
                               "--post-thinking-* fields were not parsed");
             for (const std::vector<std::string>& bad :
-                 {std::vector<std::string>{"--post-thinking-temperature", "2.5"},
-                  std::vector<std::string>{"--post-thinking-top-k", "21"},
+                 {std::vector<std::string>{"--post-thinking-temperature", "-0.5"},
+                  std::vector<std::string>{"--post-thinking-top-k", "65"},
                   std::vector<std::string>{"--post-thinking-sampler", "temp"},
                   std::vector<std::string>{"--post-thinking-sampler", "seed=1"},
                   std::vector<std::string>{"--post-thinking-sampler", "top_p=nan"}}) {
@@ -2198,9 +2173,11 @@ int run_serve_option_tests() {
                   "--value-aware-demote was not an off-by-default switch");
         failures +=
             check(parse({"ninfer-serve", "model.ninfer", "--kv-lease-growth"})
-                          .context_cache.kv_lease_growth &&
+                          .context_cache.kv_lease_growth == std::optional<bool>(true) &&
+                      parse({"ninfer-serve", "model.ninfer", "--no-kv-lease-growth"})
+                              .context_cache.kv_lease_growth == std::optional<bool>(false) &&
                       !parse({"ninfer-serve", "model.ninfer"}).context_cache.kv_lease_growth,
-                  "--kv-lease-growth was not an off-by-default switch");
+                  "--kv-lease-growth did not leave its default to the Engine");
         failures += check(!parse({"ninfer-serve", "model.ninfer"}).log_colours &&
                               parse({"ninfer-serve", "model.ninfer", "--log-colours", "on"})
                                       .log_colours == true &&
@@ -2265,6 +2242,12 @@ int run_serve_option_tests() {
         } catch (const std::invalid_argument&) { unconstrained_with_structured_rejected = true; }
         failures += check(unconstrained_with_structured_rejected,
                           "--unconstrained-response-format was accepted with --structured-output");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--structured-output"})
+                                  .structured_output_instruction &&
+                              !parse({"ninfer-serve", "model.ninfer", "--structured-output",
+                                      "--no-structured-output-instruction"})
+                                   .structured_output_instruction,
+                          "--no-structured-output-instruction was not an on-by-default switch");
         const ServeOptions headroom = parse({"ninfer-serve", "model.ninfer", "--kv-capacity",
                                              "auto", "--vram-headroom-mib", "512"});
         failures += check(headroom.kv_capacity.mode == ninfer::KvCapacityMode::Automatic &&
@@ -2348,13 +2331,77 @@ int run_serve_option_tests() {
         }
     }
 
-    return failures == 0 ? 0 : 1;
-}
+    {
+        // llama.cpp's adapter and control vector flags; FNAME:SCALE splits at the last colon.
+        const ServeOptions steered =
+            parse({"ninfer-serve", "model.ninfer", "--lora", "a.gguf,b.gguf", "--lora-scaled",
+                   "C:/adapters/c.gguf:0.5", "--control-vector", "v.gguf",
+                   "--control-vector-scaled", "w.gguf:-1.5,x.gguf:2",
+                   "--control-vector-layer-range", "2", "10"});
+        const auto& flags = steered.steering;
+        failures += check(flags.lora_adapters.size() == 3 &&
+                              flags.lora_adapters[1].path == "b.gguf" &&
+                              flags.lora_adapters[1].scale == 1.0F &&
+                              flags.lora_adapters[2].path == "C:/adapters/c.gguf" &&
+                              flags.lora_adapters[2].scale == 0.5F &&
+                              !flags.lora_init_without_apply,
+                          "--lora and --lora-scaled were not parsed in order");
+        failures += check(flags.control_vectors.size() == 3 &&
+                              flags.control_vectors[0].scale == 1.0F &&
+                              flags.control_vectors[1].path == "w.gguf" &&
+                              flags.control_vectors[1].scale == -1.5F &&
+                              flags.control_vectors[2].scale == 2.0F &&
+                              flags.control_vector_layers &&
+                              flags.control_vector_layers->first == 2 &&
+                              flags.control_vector_layers->last == 10,
+                          "the control vector flags were not parsed");
+        ninfer::EngineOptions engine;
+        parse({"ninfer-serve", "model.ninfer", "--lora-scaled", "a.gguf:0.5",
+               "--lora-init-without-apply"})
+            .steering.apply(engine);
+        failures += check(engine.lora_adapters.size() == 1 &&
+                              engine.lora_adapters[0].scale == 0.0F,
+                          "--lora-init-without-apply did not start the adapters at scale 0");
+        for (const std::vector<std::string>& invalid : {
+                 std::vector<std::string>{"ninfer-serve", "model.ninfer", "--lora-scaled",
+                                          "a.gguf"},
+                 std::vector<std::string>{"ninfer-serve", "model.ninfer", "--lora-scaled",
+                                          "a.gguf:x"},
+                 std::vector<std::string>{"ninfer-serve", "model.ninfer", "--lora", "a.gguf,"},
+                 std::vector<std::string>{"ninfer-serve", "model.ninfer",
+                                          "--control-vector-layer-range", "0", "3"},
+                 std::vector<std::string>{"ninfer-serve", "model.ninfer",
+                                          "--control-vector-layer-range", "5", "3"},
+                 std::vector<std::string>{"ninfer-serve", "model.ninfer",
+                                          "--control-vector-layer-range", "5"}}) {
+            bool rejected = false;
+            try {
+                (void)parse(invalid);
+            } catch (const std::invalid_argument&) { rejected = true; }
+            failures += check(rejected, "malformed steering flags were accepted");
+        }
 
-int main() {
-    try { return run_serve_option_tests(); }
-    catch (const std::exception& error) {
-        std::cerr << "SERVE_OPTIONS unexpected exception: " << error.what() << std::endl;
-        return 1;
+        GenerationRequest request;
+        request.max_tokens = 1;
+        request.lora = std::vector<ninfer::LoraScale>{{.id = 2, .scale = 0.25F}};
+        const auto semantics = resolve_prompt_semantics(request, steered);
+        const auto forwarded = to_prompt_input(request, semantics, {}).options.lora;
+        failures += check(semantics.lora && semantics.lora->front().id == 2 && forwarded &&
+                              forwarded->size() == 1 && forwarded->front().id == 2 &&
+                              forwarded->front().scale == 0.25F,
+                          "a request's lora scales did not reach the Engine prompt options");
+        request.lora = std::vector<ninfer::LoraScale>{{.id = 3, .scale = 1.0F}};
+        std::string unknown_code;
+        try {
+            (void)resolve_prompt_semantics(request, steered);
+        } catch (const ApiException& error) { unknown_code = error.error().code; }
+        failures += check(unknown_code == "unknown_lora_adapter",
+                          "a lora id past the loaded adapters was accepted");
+        request.lora = std::vector<ninfer::LoraScale>{};
+        failures += check(resolve_prompt_semantics(request, defaults).lora->empty(),
+                          "an empty lora list was refused on a server without adapters");
     }
+    failures += launch_configuration_tests();
+
+    return failures == 0 ? 0 : 1;
 }

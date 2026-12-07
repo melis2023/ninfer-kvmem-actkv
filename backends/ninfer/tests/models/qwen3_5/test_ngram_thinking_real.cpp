@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
         options.prefill_chunk   = 1024;
         options.enable_vision   = false;
         options.kv_cache        = ninfer::KvCacheStorage::Nvfp4Group16;
-        options.use_cuda_graph  = true;
+        options.cuda_graph_mode = ninfer::CudaGraphMode::On;
         if (backend == "mtp") {
             options.speculative.backend = ninfer::SpeculativeBackend::Mtp;
         } else if (backend == "dflash") {

@@ -4,7 +4,7 @@
 // tile (for example a full-precision vocab projection kept as BF16 by a QAT checkpoint), and for
 // every FP32 result. Computes out[T, N] = x[T, K] * weight[N, K]^T with an fp32 accumulation and a
 // BF16 or FP32 store, matching the contiguous token-major layout of the specialised kernels. Tiling is fixed and the extents are
-// runtime, so any (N, K, T) is handled without a per-shape instantiation. Up to eight tokens over
+// runtime, so any (N, K, T) is handled without a per-shape instantiation. Up to 16 tokens over
 // 16-byte rows take the GEMV form instead: one warp per output row streams the row once.
 
 #include <cuda_bf16.h>
@@ -97,8 +97,12 @@ __global__ void bf16_general_gemm_kernel(const __nv_bfloat16* __restrict__ x,
 }
 
 // One warp per output row: the row in 16-byte vectors (K a multiple of 8), every token's sum in a
-// register, FP32 accumulation and a BF16 or FP32 store.
-constexpr std::int32_t kGemvMaxTokens = 8;
+// register, FP32 accumulation and a BF16 or FP32 store. A token's sum does not depend on how many
+// tokens share the launch, so every width gives each column the bits a one-token call gives it.
+// Up to 16 tokens: past eight the SIMT tile took 2.8 ms a round on an RTX 5090 for a DSpine
+// drafter's 15 bridge projections ([1024, 5120], [1536, 1024], [5120, 512]) at 16 columns, against
+// 0.14 ms for this form at eight.
+constexpr std::int32_t kGemvMaxTokens = 16;
 constexpr std::int32_t kGemvWarps     = 8;
 
 __device__ __forceinline__ void unpack_bf16x8(const uint4& v, float (&out)[8]) {
@@ -111,15 +115,13 @@ __device__ __forceinline__ void unpack_bf16x8(const uint4& v, float (&out)[8]) {
     }
 }
 
+// One warp's output row of the GEMV form: lane `lane` of the warp that owns `row`.
 template <int T, class Out>
-__global__ void __launch_bounds__(kGemvWarps * 32)
-    bf16_general_gemv_kernel(const __nv_bfloat16* __restrict__ x,
-                             const __nv_bfloat16* __restrict__ weight,
-                             Out* __restrict__ out, std::int32_t N, std::int32_t K) {
-    const std::int32_t row  = static_cast<std::int32_t>(blockIdx.x) * kGemvWarps +
-                              static_cast<std::int32_t>(threadIdx.x >> 5);
-    const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
-    if (row >= N) { return; }
+__device__ __forceinline__ void bf16_general_gemv_row(const __nv_bfloat16* __restrict__ x,
+                                                      const __nv_bfloat16* __restrict__ weight,
+                                                      Out* __restrict__ out, std::int32_t N,
+                                                      std::int32_t K, std::int32_t row,
+                                                      std::int32_t lane) {
     const auto* w = reinterpret_cast<const uint4*>(weight + static_cast<std::int64_t>(row) * K);
     const std::int32_t vectors = K / 8;
     float acc[T]               = {};
@@ -148,6 +150,59 @@ __global__ void __launch_bounds__(kGemvWarps * 32)
             store_result(out + static_cast<std::int64_t>(t) * N + row, acc[t]);
         }
     }
+}
+
+template <int T, class Out>
+__global__ void __launch_bounds__(kGemvWarps * 32)
+    bf16_general_gemv_kernel(const __nv_bfloat16* __restrict__ x,
+                             const __nv_bfloat16* __restrict__ weight,
+                             Out* __restrict__ out, std::int32_t N, std::int32_t K) {
+    const std::int32_t row  = static_cast<std::int32_t>(blockIdx.x) * kGemvWarps +
+                              static_cast<std::int32_t>(threadIdx.x >> 5);
+    const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
+    if (row >= N) { return; }
+    bf16_general_gemv_row<T, Out>(x, weight, out, N, K, row, lane);
+}
+
+// Up to kGemvTogether GEMV-form products of one x in one launch: product i takes the blocks from
+// first_block[i], kGemvWarps rows each, and every row runs bf16_general_gemv_row as its own launch
+// runs it.
+constexpr std::int32_t kGemvTogether = 4;
+
+template <class Out>
+struct GemvProducts {
+    const __nv_bfloat16* weight[kGemvTogether];
+    Out* out[kGemvTogether];
+    std::int32_t n[kGemvTogether];
+    std::int32_t first_block[kGemvTogether];
+    std::int32_t count;
+};
+
+template <int T, class Out>
+__global__ void __launch_bounds__(kGemvWarps * 32)
+    bf16_general_gemv_together_kernel(const __nv_bfloat16* __restrict__ x,
+                                      const GemvProducts<Out> products, std::int32_t K) {
+    // The block's product, its fields read at compile-time indices: an index known only at run
+    // time made the kernel copy `products` to a 104-byte stack frame on every architecture.
+    const auto block            = static_cast<std::int32_t>(blockIdx.x);
+    const __nv_bfloat16* weight = products.weight[0];
+    Out* out                    = products.out[0];
+    std::int32_t n              = products.n[0];
+    std::int32_t first_block    = products.first_block[0];
+#pragma unroll
+    for (int i = 1; i < kGemvTogether; ++i) {
+        if (i < products.count && block >= products.first_block[i]) {
+            weight      = products.weight[i];
+            out         = products.out[i];
+            n           = products.n[i];
+            first_block = products.first_block[i];
+        }
+    }
+    const std::int32_t row = (block - first_block) * kGemvWarps +
+                             static_cast<std::int32_t>(threadIdx.x >> 5);
+    const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
+    if (row >= n) { return; }
+    bf16_general_gemv_row<T, Out>(x, weight, out, n, K, row, lane);
 }
 
 } // namespace ninfer::ops::detail

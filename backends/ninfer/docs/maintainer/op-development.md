@@ -311,6 +311,33 @@ that reads no memory: a routed launch's work list, token map and expert rows are
 so such a kernel waits before it reads them. Attention over the KV cache
 stays an ordinary launch; it has no weights to stage and measured no faster as a dependent.
 
+The Gemma 4, Flint and Inkling 2 kernels and the GGUF vector products are compiled for every
+architecture of a build, so they use the form in `src/core/pdl_arch.cuh`: the grid dependency
+instructions exist only in the sm_90+ images, and `pdl::launch_arch()` adds the programmatic
+attribute only on an sm_90+ device, while the stream captures a CUDA Graph, inside a
+`pdl::ArchScope` (`src/core/pdl_scope.h`). Those three executors open the scope around their
+decode-graph capture; Qwen3.5-core, Flash-Next, Edge0 and DeepSeek-V4.1 open none, and their
+launches stay ordinary. Short kernels call `pdl::arch_enter_glue()`, the release rule of `enter()`;
+kernels that stream weights or the KV cache call `pdl::arch_enter()`, which only waits: the release
+instruction compiled into a GGUF expert product slowed it by about 15 % on an RTX 5090, also where
+its branch was not taken. A vector product launched as a dependent reads the first weight lines of
+each warp's rows into L2 before it waits. On an RTX 5090 the scoped launches took greedy decode from
+199.4 to 216.0 tok/s on Inkling 2 without drafts, from 371.1 to 382.7 on Gemma 4 26B-A4B with MTP
+and from 334.9 to 358.0 on Flint, with the same tokens. Behind kernels that release it only at their
+exit, the vector product's early start measured slower: Qwen3.8-27B decoded at 104.9 instead of
+105.7 tok/s.
+
+#### TMA pipeline stages
+
+The consumer warps of a TMA-pipelined kernel return each stage to its producer through
+`cta_mbarrier_release_stage()` (`src/ops/common/mbarrier.cuh`) after their last read of it. The
+refill is an async-proxy write. A bare `mbarrier.arrive` does not order it after the warp's
+`ldmatrix` and `ld.shared` reads, and ptxas issues such an arrive while those reads are still
+pending, so the refill can overwrite bytes a lane has not read. The helper's proxy fence orders the
+reads first. Two tensor-parallel ranks on one RTX 5090 showed the race as wrong values in one warp's
+rows of an FP8 share; `ninfer_tma_shared_card_test` runs two ranks' FP8 and NVFP4 shares on two
+streams of one card and compares each output with the same call run alone.
+
 ## 5. State, workspace, naming, and dependencies
 
 ### 5.1 State and execution views
@@ -392,7 +419,10 @@ The owning family registers its implementation in `src/ops/<family>/sources.cmak
 delegates to one explicit manifest per numeric format. A family manifest includes its wrappers
 even when they live in the horizontal `wrapper/` directory. Ordinary sources contribute to
 `ninfer_ops`; the three NVFP4 sources requiring non-RDC compilation contribute to
-`ninfer_nvfp4_non_rdc` from their owning manifests. Shape files retain their `.cpp` or `.cu`
+`ninfer_nvfp4_non_rdc` from their owning manifests. The FP8 A8, NVFP4 W4A4/A4, fast NVFP4 prompt
+and Volta projection units contribute to `ninfer_ops` too; `src/ops/CMakeLists.txt` compiles them
+for their tier's architecture alone (`ninfer_ops_route_family`), so their entry points must refuse
+other cards before a launch. Shape files retain their `.cpp` or `.cu`
 language and separate translation units. See [Build system](build-system.md) for the target policy.
 
 ## 6. Qualification

@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
         options.prefill_chunk   = 2304;
         options.max_concurrency = batch;
         options.context_cache.device_state_slots     = argc > 7 ? std::stoul(argv[7]) : 3U;
-        options.use_cuda_graph                       = graph;
+        options.cuda_graph_mode = graph ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
         options.enable_vision                        = argc > 6 && std::stoi(argv[6]) != 0;
         options.kv_cache                             = argc > 5 && std::string(argv[5]) == "int8"
                                                            ? ninfer::KvCacheStorage::Int8Group64

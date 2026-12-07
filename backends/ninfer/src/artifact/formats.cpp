@@ -1,6 +1,7 @@
 #include "artifact/formats.h"
 
 #include "artifact/schema.h"
+#include "core/qtype.h"
 
 #include <array>
 
@@ -17,8 +18,6 @@ constexpr std::array kFormats = {
     std::pair{QType::Q6_G64_FP16, std::string_view{"q6_g64_fp16"}},
     std::pair{QType::Q8_G32_FP16, std::string_view{"q8_g32_fp16"}},
     std::pair{QType::T2_G128_FP16, std::string_view{"t2_g128_fp16"}},
-    std::pair{QType::PTQ1_G128_FP16, std::string_view{"ptq1_g128_fp16"}},
-    std::pair{QType::T5_G128_FP16, std::string_view{"t5_g128_fp16"}},
     std::pair{QType::NVFP4, std::string_view{"nvfp4"}},
     std::pair{QType::FP8_E4M3FN_ROW_BF16, std::string_view{"fp8_e4m3fn_row_bf16"}},
     std::pair{QType::FP8_E4M3FN_ROW_FP16, std::string_view{"fp8_e4m3fn_row_fp16"}},
@@ -40,6 +39,12 @@ constexpr std::array kFormats = {
     std::pair{QType::GGUF_Q4_0, std::string_view{"gguf_q4_0"}},
     std::pair{QType::GGUF_Q5_0, std::string_view{"gguf_q5_0"}},
     std::pair{QType::GGUF_Q2_0, std::string_view{"gguf_q2_0"}},
+    std::pair{QType::GGUF_MXFP4, std::string_view{"gguf_mxfp4"}},
+    std::pair{QType::GGUF_NVFP4, std::string_view{"gguf_nvfp4"}},
+    std::pair{QType::GGUF_PTQ1_0, std::string_view{"gguf_ptq1_0"}},
+    std::pair{QType::FP16, std::string_view{"fp16"}},
+    std::pair{QType::UINT16, std::string_view{"uint16"}},
+    std::pair{QType::MXFP8, std::string_view{"mxfp8"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},

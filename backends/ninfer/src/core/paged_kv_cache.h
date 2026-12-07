@@ -4,6 +4,8 @@
 #include "core/device.h"
 #include "core/layout.h"
 #include "core/paged_kv_storage.h"
+#include "core/paged_kv_view.h"
+#include "core/pinned_memory.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime_api.h>
@@ -11,47 +13,33 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
 
 namespace ninfer {
 
-inline constexpr std::int32_t kPagedKVPageSize = 64;
-
-/** Non-owning, single-sequence view consumed by growing-cache Ops. */
-struct PagedKVLayerView {
-    Tensor k_pages;
-    Tensor v_pages;
-    Tensor k_scale_pages;
-    Tensor v_scale_pages;
-    Tensor block_table;
-    std::int32_t head_dim     = 0;
-    std::int32_t num_kv_heads = 0;
-    KvCacheStorage storage    = KvCacheStorage::BFloat16;
-};
-
-/** Non-owning multi-sequence view consumed by batched growing-cache Ops. */
-struct PagedKVBatchLayerView {
-    Tensor k_pages;
-    Tensor v_pages;
-    Tensor k_scale_pages;
-    Tensor v_scale_pages;
-    Tensor block_tables;
-    std::int32_t head_dim     = 0;
-    std::int32_t num_kv_heads = 0;
-    KvCacheStorage storage    = KvCacheStorage::BFloat16;
-};
-
-/** Rebinds one checked single-sequence table row as a one-row batched view. */
-[[nodiscard]] PagedKVBatchLayerView single_row_paged_kv_batch_view(const PagedKVLayerView& cache);
-
 // A plane is storage-only. Target code assigns K/V/layer meaning to plane indices.
+//
+// A residue plane (page_stride > 1) is one rank's slice of a position-split cache: it holds only
+// the physical pages p with p % page_stride == page_residue, at page p / page_stride. Its
+// siblings are the page_stride planes from index - page_residue, residues in order, with one
+// storage geometry; exactly one of them holds any page, so they share one region of a page's host
+// record and a page copy between two of them crosses devices.
 struct KVPlaneGeometry {
     DType dtype                 = DType::BF16;
     std::int32_t leading_extent = 0;
     std::int32_t head_extent    = 0;
     std::size_t alignment       = 256;
+    std::int32_t page_stride    = 1;
+    std::int32_t page_residue   = 0;
+
+    // Physical pages of a pool of `pool_pages` this plane holds.
+    [[nodiscard]] std::int32_t local_pages(std::int32_t pool_pages) const noexcept {
+        return pool_pages > page_residue ? (pool_pages - page_residue + page_stride - 1) / page_stride
+                                         : 0;
+    }
 
     friend bool operator==(const KVPlaneGeometry&, const KVPlaneGeometry&) = default;
 };
@@ -274,6 +262,12 @@ public:
     // or throws, and the reservation fails. A loan takes only free pages no reservation needs.
     void loan_pages(std::int32_t begin, std::uint32_t count);
     void recall_pages(std::int32_t begin, std::uint32_t count);
+    // KV host tier: the pages from `first_host_page` up are backed by pinned host memory, which the
+    // device reads and writes across the bus in place. Materialization takes device pages first,
+    // and loans (which lend device memory) never take host pages. Without a tier every page is a
+    // device page.
+    void set_host_tier(std::uint32_t first_host_page);
+    [[nodiscard]] std::uint32_t device_page_limit() const noexcept;
     void set_recall(std::function<void(std::uint32_t pages)> recall);
     [[nodiscard]] std::uint32_t loaned_pages() const noexcept;
     // Free pages beyond what the reservations will materialize: what a loan of either kind may take.
@@ -304,7 +298,9 @@ public:
 
     // Data movement. Each plane's copy is issued on the stream of the rank that holds it, so the
     // work for a page group fans out across ranks and the caller fences on all of them. The host
-    // image of a page keeps the full plane inventory: ranks write disjoint plane ranges of it.
+    // image of a page keeps the full plane inventory: ranks write disjoint plane ranges of it, and
+    // the residue planes of a position-split cache write their shared range for the pages they
+    // hold. A page copy between residue siblings on two devices runs on the source rank's stream.
     void zero_pages(std::span<const DeviceKVPageHandle> pages, RankStreams streams = {}) const;
     void copy_page(DeviceKVPageHandle source, DeviceKVPageHandle destination,
                    RankStreams streams = {}) const;
@@ -320,18 +316,6 @@ public:
     // pinned allocation and within the device's maximum copy pitch: `record_groups` (empty, or
     // one id per record) names the allocation each record lies in, and records of different
     // groups, or further apart than the maximum pitch, are never joined into one run.
-    struct HostRecordCopyStats {
-        std::uint64_t runs = 0;
-        std::uint64_t copies = 0;
-        std::uint64_t payload_bytes = 0;
-    };
-    // Diagnostic-only description of the same run plan used by the record copies below.
-    // Counts cudaMemcpy2DAsync calls, including each head on head-major planes; padding is
-    // excluded from payload_bytes. This does not enqueue a copy or synchronize a stream.
-    [[nodiscard]] HostRecordCopyStats host_record_copy_stats(
-        std::span<const DeviceKVPageHandle> pages, std::span<const std::byte* const> records,
-        std::span<const std::uint32_t> record_groups, const HostKVPageLayout& layout) const;
-
     void copy_to_host_records(std::span<const DeviceKVPageHandle> source,
                               std::span<std::byte* const> records,
                               std::span<const std::uint32_t> record_groups,
@@ -362,6 +346,9 @@ private:
 
     [[nodiscard]] bool valid_handle(DeviceKVPageHandle handle) const noexcept;
     [[nodiscard]] std::int32_t physical_index(DeviceKVPageHandle handle) const;
+    // One page from the residue sibling holding `source` to the one holding `destination`.
+    void copy_residue_page(std::size_t first_sibling, std::int32_t source,
+                           std::int32_t destination, RankStreams streams) const;
     void copy_host_run(cudaMemcpyKind kind, std::size_t plane_begin, std::size_t plane_end,
                        std::int32_t first, std::size_t count, std::byte* host_base,
                        std::size_t host_pitch, const HostKVPageLayout& host,
@@ -397,6 +384,7 @@ private:
     std::uint32_t reserved_pages_           = 0;
     std::uint32_t lent_pages_               = 0;
     std::uint32_t loaned_pages_             = 0;
+    std::uint32_t host_tier_begin_          = std::numeric_limits<std::uint32_t>::max();
     std::function<void(std::uint32_t)> recall_;
 };
 

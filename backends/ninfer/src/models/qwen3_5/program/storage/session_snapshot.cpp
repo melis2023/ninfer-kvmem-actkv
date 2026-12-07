@@ -1,7 +1,9 @@
+#include "core/device_wait.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "core/device.h"
 #include "core/host_kv_arena.h"
+#include "core/snapshot_checksum.h"
 #include "models/load_options.h"
 
 #include <cuda_runtime_api.h>
@@ -41,8 +43,10 @@ namespace ninfer::models::qwen3_5::detail {
 namespace {
 
 constexpr char kSessionSnapshotMagic[8]         = {'N', 'I', 'N', 'F', 'S', 'E', 'S', '1'};
-// Version 2 binds the RoPE scaling profile in the configuration block.
-constexpr std::uint32_t kSessionSnapshotVersion = 2;
+// Version 3 binds the RoPE scaling profile and the text KV planes' sizes in the configuration
+// block; version 4 stores the word-wise prefix shortlist digests; version 5 the LoRA adapter key
+// the session ran under.
+constexpr std::uint32_t kSessionSnapshotVersion = 5;
 constexpr std::size_t kMaximumModelBindingBytes = 4096;
 constexpr std::uint32_t kMaximumSnapshotAnchors = 64;
 
@@ -191,6 +195,7 @@ struct SnapshotConfig {
     std::uint64_t state_image_bytes   = 0;
     std::uint32_t text_plane_count    = 0;
     std::uint64_t text_page_stride    = 0;
+    std::uint64_t text_plane_digest   = 0;
     std::uint32_t backend_plane_count = 0;
     std::uint64_t backend_page_stride = 0;
     // RoPE scaling, floats as their bit patterns so equality is exact.
@@ -212,12 +217,23 @@ void write_config(SnapshotWriter& writer, const SnapshotConfig& config) {
     writer.pod(config.state_image_bytes);
     writer.pod(config.text_plane_count);
     writer.pod(config.text_page_stride);
+    writer.pod(config.text_plane_digest);
     writer.pod(config.backend_plane_count);
     writer.pod(config.backend_page_stride);
     writer.pod(config.yarn_factor_bits);
     writer.pod(config.yarn_native_context);
     writer.pod(config.interpolation_factor_bits);
     writer.pod(config.interpolation_threshold);
+}
+
+// The planes' payload sizes: two divisions of the KV heads over tensor-parallel ranks can have the
+// same plane count and page stride.
+std::uint64_t plane_digest(const HostKVPageLayout& layout) {
+    std::uint64_t digest = 14695981039346656037ULL;
+    for (const HostKVPlaneLayout& plane : layout.planes) {
+        digest = (digest ^ plane.page_payload_bytes) * 1099511628211ULL;
+    }
+    return digest;
 }
 
 SnapshotConfig read_config(SnapshotReader& reader) {
@@ -230,6 +246,7 @@ SnapshotConfig read_config(SnapshotReader& reader) {
     config.state_image_bytes   = reader.pod<std::uint64_t>();
     config.text_plane_count    = reader.pod<std::uint32_t>();
     config.text_page_stride    = reader.pod<std::uint64_t>();
+    config.text_plane_digest         = reader.pod<std::uint64_t>();
     config.backend_plane_count = reader.pod<std::uint32_t>();
     config.backend_page_stride       = reader.pod<std::uint64_t>();
     config.yarn_factor_bits          = reader.pod<std::uint32_t>();
@@ -304,29 +321,9 @@ SnapshotSession read_session(SnapshotReader& reader) {
     return session;
 }
 
-// Integrity check over the whole snapshot, stored as a trailing u64. A bit flip that keeps every
-// length and domain valid would otherwise restore silently corrupted KV or state. Word-wise, so a
-// multi-GB snapshot hashes at memory speed; not cryptographic, since the files are trusted local
-// state and the threat is corruption, not tampering.
-std::uint64_t snapshot_checksum(std::span<const std::uint8_t> bytes) {
-    std::uint64_t hash    = 0x9e3779b97f4a7c15ULL ^ static_cast<std::uint64_t>(bytes.size());
-    const std::size_t words = bytes.size() / sizeof(std::uint64_t);
-    for (std::size_t index = 0; index < words; ++index) {
-        std::uint64_t word = 0;
-        std::memcpy(&word, bytes.data() + index * sizeof(std::uint64_t), sizeof(word));
-        hash = (hash ^ word) * 0xff51afd7ed558ccdULL;
-        hash ^= hash >> 32U;
-    }
-    for (std::size_t index = words * sizeof(std::uint64_t); index < bytes.size(); ++index) {
-        hash = (hash ^ bytes[index]) * 0xc4ceb9fe1a85ec53ULL;
-        hash ^= hash >> 29U;
-    }
-    return hash;
-}
-
 void synchronize_streams(RankStreams streams) {
     for (std::size_t rank = 0; rank < streams.size(); ++rank) {
-        CUDA_CHECK(cudaStreamSynchronize(streams[rank]));
+        CUDA_CHECK(ninfer::wait_for_stream(streams[rank]));
     }
 }
 
@@ -434,7 +431,7 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
     }
     if (is_masked_draft_backend(speculative_backend)) {
         throw std::invalid_argument(
-            "session persistence does not support the DFlash/DFlash2 backends");
+            "session persistence does not support the DFlash/DFlash2/DSpine backends");
     }
     const SequenceState& sequence = continuation_states[ContractAccess::index(continuation)];
 
@@ -543,6 +540,7 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
     config.state_image_bytes   = state_layout.image_bytes;
     config.text_plane_count    = static_cast<std::uint32_t>(text_layout.planes.size());
     config.text_page_stride    = text_layout.page_stride;
+    config.text_plane_digest   = plane_digest(text_layout);
     if (backend_layout) {
         config.backend_plane_count = static_cast<std::uint32_t>(backend_layout->planes.size());
         config.backend_page_stride = backend_layout->page_stride;
@@ -581,6 +579,8 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
     }
     write_vision_items(writer, identity.vision_items());
     write_vector(writer, identity.rewrite_execution_frontiers());
+    writer.pod<std::uint64_t>(identity.lora_key()[0]);
+    writer.pod<std::uint64_t>(identity.lora_key()[1]);
     write_vector(writer, digests.image());
 
     writer.pod<std::uint8_t>(sequence.rewrite_checkpoint.valid ? 1 : 0);
@@ -695,7 +695,7 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
     }
     if (is_masked_draft_backend(speculative_backend)) {
         throw std::invalid_argument(
-            "session persistence does not support the DFlash/DFlash2 backends");
+            "session persistence does not support the DFlash/DFlash2/DSpine backends");
     }
     if (hybrid_) {
         // Hybrid mode retains context in its prefix index and never holds a catalogued
@@ -751,6 +751,7 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
     expected.state_image_bytes   = state_layout.image_bytes;
     expected.text_plane_count    = static_cast<std::uint32_t>(text_layout.planes.size());
     expected.text_page_stride    = text_layout.page_stride;
+    expected.text_plane_digest   = plane_digest(text_layout);
     if (backend_layout) {
         expected.backend_plane_count = static_cast<std::uint32_t>(backend_layout->planes.size());
         expected.backend_page_stride = backend_layout->page_stride;
@@ -759,7 +760,8 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
     const SnapshotConfig config = read_config(reader);
     if (config.kv_storage != expected.kv_storage || config.page_tokens != expected.page_tokens ||
         config.text_plane_count != expected.text_plane_count ||
-        config.text_page_stride != expected.text_page_stride) {
+        config.text_page_stride != expected.text_page_stride ||
+        config.text_plane_digest != expected.text_plane_digest) {
         throw std::invalid_argument("session snapshot KV configuration does not match the server");
     }
     if (config.speculative_backend != expected.speculative_backend ||
@@ -821,6 +823,9 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
     std::vector<VisionItem> vision_items = read_vision_items(reader, session.tokens);
     std::vector<std::uint32_t> rewrite_frontiers =
         read_vector<std::uint32_t>(reader, session.tokens, "rewrite frontier");
+    std::array<std::uint64_t, 2> lora_key{};
+    lora_key[0] = reader.pod<std::uint64_t>();
+    lora_key[1] = reader.pod<std::uint64_t>();
     std::vector<std::array<std::uint64_t, 2>> digest_image =
         read_vector<std::array<std::uint64_t, 2>>(
             reader, static_cast<std::size_t>(session.tokens) + 1U, "shortlist digest");
@@ -1040,7 +1045,8 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
 
         sequence.ledger.assign(ledger.begin(), ledger.end());
         sequence.prefix_identity.restore(std::move(token_types), std::move(positions),
-                                         std::move(vision_items), std::move(rewrite_frontiers));
+                                         std::move(vision_items), std::move(rewrite_frontiers),
+                                         lora_key);
         sequence.prefix_identity.reserve(static_cast<std::size_t>(capacity) + 1U);
         sequence.prefix_digests.restore(std::move(digest_image));
         sequence.prefix_digests.reserve(static_cast<std::size_t>(capacity) + 1U);
@@ -1049,7 +1055,7 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
         sequence.text_kv_valid           = session.text_kv_valid;
         sequence.mtp_kv_valid            = session.mtp_kv_valid;
         sequence.dflash_context_frontier = 0;
-        sequence.dflash_context_floor = 0;
+        sequence.dflash_context_floor    = 0;
         sequence.rope_delta              = session.rope_delta;
         sequence.mtp_draft_count         = 0;
         sequence.mtp_drafts_pending      = false;

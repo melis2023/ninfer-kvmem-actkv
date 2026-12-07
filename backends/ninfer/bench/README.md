@@ -37,8 +37,7 @@ Python interpreter; a benchmark-only configuration does not require one.
 ## Product benchmark
 
 The benchmark slices exact token counts from `bench/fixtures/bench_corpus.ids`, calls
-`Engine::prepare_tokens()`, then calls `Engine::submit(..., Aggregate, {.phase_timings=true}).wait()`
-once for each repetition. It does not
+`Engine::prepare_tokens()`, then calls `Engine::generate()` once for each repetition. It does not
 have a private prefill/decode loop and does not call model implementation interfaces.
 
 The matrix contains three independently measured test kinds:
@@ -52,16 +51,9 @@ The matrix contains three independently measured test kinds:
   rates from the same generation call.
 
 All benchmark requests use raw output, disable model-default stops, and disable prefix reuse. This
-keeps the requested token count exact without adding another generation path. When CUDA Graph is
-enabled and the matrix contains decode work, one ordinary public generation request primes the
-decode graph before warmups and measured repetitions.
-
-JSON also exports each repetition's `first_token_seconds`, `prompt_wall_seconds`,
-`generation_wall_seconds` and output token IDs. Program prefill/decode time does not include every
-Engine or memory-policy operation. For observed generation throughput, divide the timed output
-count by `generation_wall_seconds` (first through last accepted token). Use `prompt_wall_seconds`
-for prompt throughput and `total_seconds` for whole-request latency. No transfer verification is
-enabled implicitly.
+keeps the requested token count exact without adding another generation path. When the Engine
+decodes in CUDA Graphs and the matrix contains decode work, one ordinary public generation request
+primes the decode graph before warmups and measured repetitions.
 
 ## CLI
 
@@ -75,11 +67,16 @@ ninfer_bench --weights <artifact.ninfer>
           [--max-ctx <tokens>] [--prefill-chunk <tokens>]
           [--kv-dtype <bf16|int8|fp8|nvfp4|k8v4>] [--fast-prefill-kernel]
           [--expert-residency <device|host|disk>] [--expert-cache-mib <N|auto>]
+          [--embedding-residency <device|host>]
           [--expert-dma-share <F|auto>] [--expert-cpu-threads <n>]
           [--spec <mtp|dflash|dflash2> --draft-tokens <n>] [--lm-head-draft|--full-draft-head]
           [--device <id>] [--no-cuda-graph] [--profile-measured]
           [-o, --output <table|json|csv>] [--output-file <path>]
+          [--config <file>]...
 ```
+
+`--config` reads options from a [launch configuration file](../docs/cli.md#launch-configuration-files);
+the artifact is its `weights` entry, and the command line overrides the file.
 
 With no `-p`, `-n`, or `-pg`, the matrix is `pp512` and `tg128`.
 
@@ -93,7 +90,10 @@ Example:
 
 Select a backend with `--spec mtp|dflash|dflash2 --draft-tokens K` (K=1..15 for every backend).
 Drafts use the optimized proposal head when the artifact stores one; `--lm-head-draft` requires it
-and `--full-draft-head` keeps the full output head. CUDA Graph decode is enabled by default.
+and `--full-draft-head` keeps the full output head. CUDA Graph decode is enabled by default. The
+reports' `decode_path` (`cuda_graph` or `eager`, after the speculative backend) and `use_cuda_graph`
+name the route the Engine ran, from `Engine::options()`: host or disk experts on Windows and WSL2
+decode eagerly unless `--cuda-graph` asks for graphs.
 
 `--expert-residency host|disk` keeps a MoE model's routed experts in pinned host memory or in the
 artifact's files, as the CLI does; `--expert-cache-mib` sizes the device expert cache, and
@@ -115,27 +115,6 @@ For a DFlash2 companion artifact:
 ```
 
 The benchmark disables context retention because every repetition is an independent root request.
-The KVMem integration accepts the shared `--kvmem-*` CLI contract. With
-`--kvmem-budget B --kvmem-gen-reserve G`, Main KV capacity is exactly `B+G`, independent of the
-logical `--max-ctx` limit, and the JSON memory section records B and G. To compare against native
-NInfer at equal active history, first use the same P=B prompt and an output count smaller than G:
-
-```bash
-# Native engine: logical and physical capacity B+G=2560.
-./build/bench/ninfer_bench --weights model.ninfer --max-ctx 2560 \
-  --kv-dtype int8 --prefill-chunk 256 -pg '2048,256' --warmup 1 -r 3 -o json
-# Integrated engine: same input, capacity, KV format and execution settings.
-./build/bench/ninfer_bench --weights model.ninfer --max-ctx 2560 \
-  --kv-dtype int8 --prefill-chunk 256 -pg '2048,256' --warmup 1 -r 3 -o json \
-  --kvmem-budget 2048 --kvmem-gen-reserve 512 --kvmem-host-mib 8192 --kvmem-lrfu
-```
-
-G is reserved KV capacity, not the actual requested output count (`-pg P,N` requests N+1 tokens).
-Hold the artifact, GPU, graph, MTP/ngram and kernel settings fixed too. Confirm capacity in the
-reports and active KV in a separate `--kvmem-verify-transfers` run; this expensive validation must
-not enter timings. Long-history runs beyond B+G measure additional retrieval/paging work and use
-different inputs, so report them separately from the equal-input comparison.
-
 Schema v16 records `speculative_backend`, `draft_tokens`, `ngram_draft_tokens`, `ngram_min_match`,
 and the proposal head independently; JSON and CSV identify DFlash2 explicitly. MTP alone reserves
 its extra lookahead KV margin. Schema v17 adds `rope_yarn_factor`.
@@ -323,10 +302,12 @@ are not directly comparable to new ones.
 ## Linear Op benchmark
 
 `ninfer_linear_bench` measures only the public pure `linear()` contract. It supports Q4, Q5, Q6,
-Q8, registered BF16 weights, the registered NVFP4 problems, and the registered FP8 problems.
+Q8, registered BF16 weights, and NVFP4 and FP8 at their registered problems or at any other shape
+their runtime-shape routes take (whole 128-row and 256-column units for NVFP4, 64 and 512 for FP8).
 Existing formats use `--policy a16`; NVFP4 additionally supports `--policy a4`, and
 FP8 supports `--policy a8`. Each permission lets the production resolver select the qualified
-route for the exact geometry and T. LinearAdd, LinearSwiGLU,
+route for the exact geometry and T. `--out fp32` writes FP32 results, a tensor-parallel rank's
+partial sums, for the formats whose Linear writes them. LinearAdd, LinearSwiGLU,
 LinearPair, Attention/GDN projections, and sparse MoE remain separate semantic Ops and are not
 benchmark modes here.
 
@@ -364,6 +345,67 @@ one the table routes to:
 ./build/bench/ninfer_benches ninfer_linear_schedule_bench q8:2048x16384 --tokens 24,32,40,48 --only k32,mma
 ```
 
+A tensor-parallel share has no shape table; `ninfer_tp_share_linear_bench` times the Q4/Q5
+runtime-shape routes against the other small-T schedules at a share's rows and K, into BF16 or an
+FP32 partial:
+
+```bash
+./build/bench/ninfer_benches ninfer_tp_share_linear_bench q4 4352 5120 fp32 --tokens 1,2,3,4,8 --repeat 21
+./build/bench/ninfer_benches ninfer_tp_share_linear_bench q5 5120 1536 fp32 --tokens 1,4,8
+```
+
+`ninfer_gguf_cpu_rows_bench` times the host CPU's GGUF expert rows (`ops::gguf_cpu_rows`, the CPU
+share of host or disk experts' misses) on random stored blocks in a working set far larger than the
+caches, read in row order by one thread or by several that split the rows. It reports rows a
+second, stored bytes a second and nanoseconds a row for each format, token count and thread count;
+`test_gguf_expert_cpu` checks the products:
+
+```bash
+./build/bench/ninfer_benches ninfer_gguf_cpu_rows_bench --formats IQ3_S,IQ1_M,Q2_0 --tokens 1,2,8 --threads 1,16
+./build/bench/ninfer_benches ninfer_gguf_cpu_rows_bench --formats IQ4_NL,Q2_0 --k 640 --backend scalar
+```
+
+`ninfer_gguf_linear_bench` times dense GGUF products through the public Linear and LinearSwiGLU Ops
+(the vector kernels up to their width, the integer matrix kernel above) of one block type
+(`--format`: any of the vector kernel's, `ptq1_0` by default) at the Qwen3.8-27B text tower's
+shapes: the [gate; up] pair of 2 x 17,408 rows, the down product of 5,120 rows over 17,408, the GDN
+input rows (10,240 and 6,144 over 5,120) and the 5,120-row output product over 6,144. Each point
+quantizes its activation inside the timing and starts after a 256 MiB read that evicts L2, as a
+decode step reads each layer's weights from DRAM; it reports the median of 30 samples, the kernel
+family and the weight bytes a second. `ninfer_linear_gguf_test` checks the products. Its resolution
+is about 1 µs on an RTX 3090 and 2 µs on an RTX 5090, so a change of a few percent on one product
+needs whole-model decode to settle:
+
+```bash
+./build/bench/ninfer_benches ninfer_gguf_linear_bench --format ptq1_0 --tokens 1,2,4,8,20,24,32
+```
+
+`ninfer_gguf_moe_matrix_bench` times a wide call's routed experts at DeepSeek-V4.1-Flash's shapes
+(or those `--hidden`, `--width`, `--top-k` and `--experts` give) on the integer matrix kernel and on
+the vector kernel in groups of eight columns, for each block type `--formats` lists (`all`: every
+type with both routes), each projection with its activation's quantization, over random routes to
+distinct experts. It reports both times, the active experts' weight bytes a second and the ratio;
+`ninfer_linear_gguf_moe_iq1m_test` checks IQ1_M's products on both routes. In one process a format
+timed after another can run its matrix kernel slower: on an RTX 4090 with 384 experts, IQ1_M's gate
+and up took 5,167 µs at 256 tokens alone and 6,426 µs after IQ1_S, and 5,359 and 6,631 µs at 544
+tokens; with 192 experts and 2048 tokens they took 6,644 µs alone and 6,567 µs after IQ2_XS and
+IQ2_XXS (both runs traced by Nsight Systems). Time one format per process:
+
+```bash
+./build/bench/ninfer_benches ninfer_gguf_moe_matrix_bench --formats IQ1_M --tokens 64,512,2048
+```
+
+The route table of the GGUF MoE families' decode calls of 9 to 64 tokens (`kMoeRouteFits` in
+`src/ops/linear/gguf/ggml_bridge.cu`, read by `gguf::moe_vector_matrix_ratio` and
+`gguf::moe_vector_call_pays`) is fitted from runs of this benchmark at each family's expert shape,
+`--tokens 8,9,12,16,24,32,48,64`, by `tools/bench/gguf_moe_route_table.py`. It takes each run's
+output with the shape it ran (file:hidden:width:top_k:experts) and prints the table's rows:
+
+```bash
+python3 tools/bench/gguf_moe_route_table.py flint.txt:2048:512:6:256 gemma4.txt:2816:704:8:128 \
+    inkling.txt:3072:1152:8:128 ds.txt:5120:2304:6:384
+```
+
 A continuous small-T sweep reuses one packed weight and one maximum-T activation/output
 allocation:
 
@@ -395,7 +437,11 @@ measured with the configured warmup and repetitions; the benchmark never issues 
 `T=1` launches as a substitute workload.
 
 For NCU, `--profile` performs setup, warmup, and the L2 flush before enabling the profiler, then
-captures exactly one public Linear call. That call may emit one or more production-selected kernel
+captures exactly one public Linear call. Nsight Compute shows the source beside the SASS only for a
+build with `-DNINFER_CUDA_LINEINFO=ON`. Profiling a whole model under NCU can stretch one device
+wait past 120 s; `NINFER_DEVICE_STALL_SECONDS=0` ([Device stall
+watch](../docs/cli.md#device-stall-watch)) keeps the process alive and keeps the stall probe's
+kernel out of the profile. That call may emit one or more production-selected kernel
 launches:
 
 ```bash
@@ -1234,10 +1280,12 @@ eviction. Each result reports 61 alternating baseline/candidate CUDA Graph sampl
 p95 and graph node counts; restoring identical input stacks and inject weights is outside timing.
 This measures the complete Op composition, not whole-model throughput.
 
-`ninfer_benches ninfer_qsa_indexer_bench` measures the public indexer at T=1/4/8/16/127/128/129/512
-and capacities 700/8192/32768. It records 33 CUDA Graph samples, median and p95 with reused
-inputs and a 64 MiB L2 eviction, including query preparation and top-512 selection. The wider
-route uses TF32 high/residual MMA and preserves FP32 pooled keys. This is an Op measurement;
+`ninfer_benches ninfer_qsa_indexer_bench` measures the public indexer at
+T=1/4/8/16/63/64/80/127/128/129/512/2048 and capacities 700/8192/32768. It records 33 CUDA Graph
+samples, median and p95 with reused inputs and a 64 MiB L2 eviction, including query preparation
+and top-512 selection. Below 64 tokens (80 on an A100) each token scores in CTAs of its own; from
+there FP32 FMA tiles of 16 or 32 tokens score 64 blocks each, and an A100 runs tiles of TF32
+high/residual MMA. Every route reads the FP32 pooled keys as stored. This is an Op measurement;
 the selection oracle is `ninfer_qsa_indexer_test`.
 
 The Section 5 benchmarks cover the complete Qwen3.6-35B pointwise matrix. Default invocation runs

@@ -238,7 +238,7 @@ void check_pipeline(const char* artifact) {
         configuration.kv_capacity = KvCapacityPolicy::explicit_capacity(512);
         configuration.prefill_chunk = 128;
         configuration.devices = devices;
-        configuration.use_cuda_graph = true;
+        configuration.cuda_graph_mode = ninfer::CudaGraphMode::On;
         configuration.speculative = {};
         configuration.suspend.enabled = false;
         // This is a transport/ownership gate. Do not calibrate an unknown card during startup.

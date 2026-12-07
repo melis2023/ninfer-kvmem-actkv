@@ -132,6 +132,10 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
     switch (storage) {
     case ninfer::KvCacheStorage::BFloat16:
         return "bf16";
+    case ninfer::KvCacheStorage::Float16:
+        return "fp16";
+    case ninfer::KvCacheStorage::Mxfp8:
+        return "mxfp8";
     case ninfer::KvCacheStorage::Int8Group64:
         return "int8";
     case ninfer::KvCacheStorage::Fp8E4M3Row256:
@@ -148,6 +152,8 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) noexcept {
         return "nvfp4";
     case ninfer::KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
+    case ninfer::KvCacheStorage::Bf16Packed:
+        return "bf16p";
     }
     return "unknown";
 }
@@ -257,7 +263,8 @@ OperationalRecord render_request_rejected(const RequestRejectionLogContext& cont
 OperationalRecord render_request_done(const RequestLogContext& context,
                                       const GenerationOutcome& outcome) {
     const GenerationMetrics& metrics     = outcome.metrics;
-    const double computed_prefill_tokens = metrics.computed_prefill_tokens;
+    const double computed_prefill_tokens = static_cast<double>(
+        std::max(0, outcome.prompt_tokens - static_cast<int>(metrics.prefix_cache_hit_tokens)));
     const double decode_tokens =
         outcome.completion_tokens > 0 ? static_cast<double>(outcome.completion_tokens - 1) : 0.0;
     std::ostringstream out;
@@ -342,6 +349,21 @@ OperationalRecord render_request_done(const RequestLogContext& context,
             << " thinking tokens ("
             << static_cast<int>(outcome.thinking.loop_coverage * 100.0F + 0.5F) << "% repeated), "
             << (outcome.thinking.applied ? "concluded" : "stopped");
+    }
+    if (outcome.thinking.answer_now) {
+        out << " | answer now after "
+            << product::format_pretty_count(outcome.thinking.answer_now_thinking_tokens)
+            << " thinking tokens";
+    }
+    if (outcome.bad_words.rewinds != 0) {
+        out << " | bad_words " << product::format_pretty_count(outcome.bad_words.rewinds)
+            << (outcome.bad_words.rewinds == 1 ? " rewind, " : " rewinds, ")
+            << product::format_pretty_count(outcome.bad_words.dropped_tokens) << " dropped, "
+            << product::format_pretty_duration(outcome.bad_words.rewind_seconds);
+    }
+    if (outcome.kv_parks != 0) {
+        out << " | parked " << product::format_pretty_count(outcome.kv_parks)
+            << (outcome.kv_parks == 1 ? " time" : " times");
     }
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
@@ -586,8 +608,52 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                           : " | expert cache " +
                                 product::format_pretty_bytes(stage.expert_cache_bytes));
     }
+    if (engine.embedding_residency == ninfer::EmbeddingResidency::Host) {
+        logger_->info("embedding | pinned host memory, read in place");
+    }
+    if (memory.kv_host_tier_pages != 0) {
+        logger_->info("KV host tier | last {} pages ({} tokens) in {} of pinned host memory, read "
+                      "in place",
+                      memory.kv_host_tier_pages,
+                      memory.kv_capacity_page_groups == 0
+                          ? std::uint64_t{0}
+                          : std::uint64_t(memory.kv_host_tier_pages) * memory.kv_capacity /
+                                memory.kv_capacity_page_groups,
+                      product::format_pretty_bytes(memory.kv_host_tier_bytes));
+    }
 
-    if (cache.enabled) {
+    const std::string& architecture = service.load_summary().architecture;
+    const bool own_cache = architecture == "Gemma4ForCausalLM" ||
+                           architecture == "FlintForCausalLM" ||
+                           architecture == "DeepseekV41ForCausalLM" ||
+                           architecture == "HYV4FlashForCausalLM" ||
+                           architecture == "Inkling2ForCausalLM" ||
+                           architecture == "Qwen4ExpForCausalLM" ||
+                           architecture == "Qwen4ForCausalLM";
+    if (cache.enabled && own_cache) {
+        // These families keep state images of their own (runtime/engine/context_image_store.h),
+        // not the checkpoint catalog's cells.
+        const std::string disk =
+            cache.disk_kv_path.empty()
+                ? std::string("off")
+                : cache.disk_kv_path.string() + " (" +
+                      product::format_pretty_bytes(cache.disk_kv_capacity_bytes != 0
+                                                       ? cache.disk_kv_capacity_bytes
+                                                       : (std::uint64_t(64) << 30)) +
+                      (cache.disk_kv_restore ? ", restores)" : ", write-only)");
+        const auto& file = cache.hybrid.persistent_file;
+        logger_->info("context cache | host images {} | disk tier {} | prefix cache file {} | "
+                      "slots {}",
+                      product::format_pretty_bytes(memory.host_kv_capacity_bytes), disk,
+                      file.empty() ? std::string("off") : file.string(), engine.max_concurrency);
+        if (memory.host_cache_refused_bytes != 0) {
+            logger_->warn("context cache | the host refused to pin {} of the host images' budget, "
+                          "which keeps {}: Windows and WSL2 charge page-locked memory, experts "
+                          "in host memory included, to the GPU's shared memory segment",
+                          product::format_pretty_bytes(memory.host_cache_refused_bytes),
+                          product::format_pretty_bytes(memory.host_kv_capacity_bytes));
+        }
+    } else if (cache.enabled) {
         // Report what was actually pinned, not what was requested: on Windows the host KV cache
         // is clamped against free VRAM at startup (program_impl.h), and can land at zero while
         // `cache.host_kv_capacity_bytes` still holds the pre-clamp --host-kv-mib target. The

@@ -102,8 +102,6 @@ std::span<const WidthBand> family_bands(const FamilyBands& bands, LinearRouteFam
         return bands.fp8;
     case LinearRouteFamily::Nvfp4:
         return bands.nvfp4;
-    case LinearRouteFamily::Nvfp4Int8:
-        return {};
     case LinearRouteFamily::Bf16:
         return bands.bf16;
     }
@@ -174,43 +172,36 @@ std::optional<LinearRouteTable> forced_route_table() {
 // `NINFER_LINEAR_ROUTES=<int8|a16>:<legacy|unified>` moves one NVFP4 family and no other: the
 // plain `legacy|unified` forms above still take every shape. The two families own separate keys,
 // so a scoped override lets an A/B hold the other family on its calibrated schedule.
-std::optional<LinearRouteTable> scoped_nvfp4_table(bool int8) {
-    struct ScopedTable {
-        bool int8;
-        LinearRouteTable table;
-    };
-    static const std::optional<ScopedTable> scoped = []() -> std::optional<ScopedTable> {
+std::optional<LinearRouteTable> scoped_nvfp4_table() {
+    static const std::optional<LinearRouteTable> scoped = [] {
         const char* value = std::getenv("NINFER_LINEAR_ROUTES");
-        if (value == nullptr) return std::nullopt;
+        if (value == nullptr) return std::optional<LinearRouteTable>{};
         const std::string_view spec(value);
         const auto colon = spec.find(':');
-        if (colon == std::string_view::npos) return std::nullopt;
+        if (colon == std::string_view::npos) return std::optional<LinearRouteTable>{};
         const auto scope = spec.substr(0, colon);
-        if (scope != "int8" && scope != "a16") return std::nullopt;
+        if (scope != "int8" && scope != "a16") return std::optional<LinearRouteTable>{};
         const auto table = spec.substr(colon + 1);
-        if (table == "legacy") return ScopedTable{scope == "int8", LinearRouteTable::Legacy};
+        if (table == "legacy") return std::optional<LinearRouteTable>{LinearRouteTable::Legacy};
         if (table == "unified") {
             if (!kUnifiedLinearRoutesBuilt) {
                 throw std::invalid_argument("NINFER_LINEAR_ROUTES=" + std::string(spec) +
                                             ": this build selects the legacy Linear table only");
             }
-            return ScopedTable{scope == "int8", LinearRouteTable::Unified};
+            return std::optional<LinearRouteTable>{LinearRouteTable::Unified};
         }
-        return std::nullopt;
+        return std::optional<LinearRouteTable>{};
     }();
-    if (scoped && scoped->int8 == int8) return scoped->table;
-    return std::nullopt;
+    return scoped;
 }
 
-// Classify each fused NVFP4 key: the A16 plans pass "unified/nvfp4_<op>", the int8
+// True for every fused key this family owns: the A16 plans pass "unified/nvfp4_<op>", the int8
 // plans pass "nvfp4_int8/<op>". Other families' keys must keep their calibrated schedule, so the
 // optional "unified/" prefix is stripped before the match.
-std::optional<bool> nvfp4_fused_int8(std::string_view key) {
+bool is_nvfp4_fused_key(std::string_view key) {
     constexpr std::string_view kUnifiedPrefix = "unified/";
     if (key.rfind(kUnifiedPrefix, 0) == 0) key.remove_prefix(kUnifiedPrefix.size());
-    if (key.rfind("nvfp4_int8/", 0) == 0) return true;
-    if (key.rfind("nvfp4_", 0) == 0) return false;
-    return std::nullopt;
+    return key.rfind("nvfp4", 0) == 0;
 }
 
 } // namespace
@@ -220,11 +211,8 @@ LinearRouteTable linear_route_table(LinearRouteFamily family, std::int32_t t,
     const auto forced = forced_route_table();
     if (!unified_linear_routes_here()) return LinearRouteTable::Legacy;
     if (forced) return *forced;
-    if (family == LinearRouteFamily::Nvfp4 || family == LinearRouteFamily::Nvfp4Int8) {
-        if (const auto scoped = scoped_nvfp4_table(family == LinearRouteFamily::Nvfp4Int8)) {
-            return *scoped;
-        }
-        if (family == LinearRouteFamily::Nvfp4Int8) return LinearRouteTable::Unified;
+    if (family == LinearRouteFamily::Nvfp4) {
+        if (const auto scoped = scoped_nvfp4_table()) return *scoped;
     }
     for (const WidthBand band : family_bands(bands_for(current_device_class()), family)) {
         if (t >= band.first && t <= band.last) return LinearRouteTable::Unified;
@@ -237,8 +225,8 @@ LinearRouteTable fused_route_table(std::string_view key, std::int32_t width,
     const auto forced = forced_route_table();
     if (!unified_linear_routes_here()) return LinearRouteTable::Legacy;
     if (forced) return *forced;
-    if (const auto int8 = nvfp4_fused_int8(key)) {
-        if (const auto scoped = scoped_nvfp4_table(*int8)) return *scoped;
+    if (is_nvfp4_fused_key(key)) {
+        if (const auto scoped = scoped_nvfp4_table()) return *scoped;
     }
     if (width > kRouteBandsMeasuredTo && !device_route_measured(key, width)) return wide;
     return device_route_schedule(key, width) == "unified" ? LinearRouteTable::Unified

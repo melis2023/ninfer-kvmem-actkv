@@ -305,6 +305,14 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
         "directory",
     )
     files = _files(root["files"], entry_name)
+    # A component overlay (a loop adapter's) is one file whose components target components of
+    # the base artifact the engine attaches it to, and replace that artifact's of the same names.
+    raw_metadata = root.get("metadata", {})
+    overlay = raw_metadata.get("overlay", False) if isinstance(raw_metadata, dict) else False
+    if type(overlay) is not bool:
+        raise ArtifactError("metadata.overlay must be a boolean")
+    if overlay and len(files) != 1:
+        raise ArtifactError("a component overlay is one file")
     raw_objects = root["objects"]
     if not isinstance(raw_objects, list) or not raw_objects:
         raise ArtifactError("objects must be a nonempty array")
@@ -332,8 +340,12 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
             raise ArtifactError(f"{name}: config must be an object")
         if "target" in component:
             target = identifier(component["target"], f"{name} target")
-            if target not in components:
+            if not overlay and target not in components:
                 raise ArtifactError(f"{name}: missing target {target!r}")
+            if overlay and target in components:
+                raise ArtifactError(f"{name}: an overlay component targets a base component")
+        elif overlay:
+            raise ArtifactError(f"{name}: an overlay component needs a target")
         resources = component.get("resources", {})
         if not isinstance(resources, dict):
             raise ArtifactError(f"{name}: resources must be an object")
@@ -359,8 +371,13 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
     bindings = root["bindings"]
     if not isinstance(bindings, dict):
         raise ArtifactError("bindings must be an object")
+    def outside(parameter: str) -> bool:
+        return overlay and not any(parameter.startswith(c + "/") for c in components)
+
     for name, binding in bindings.items():
         identifier(name, "parameter")
+        if outside(name):
+            raise ArtifactError(f"{name}: lies outside the overlay's components")
         binding_parts(binding, index, name)
     uses = root["uses"]
     if not isinstance(uses, list):

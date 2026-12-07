@@ -130,13 +130,13 @@ void run(const char* artifact, SpeculativeBackend backend) {
     options.context_cache.max_private_continuations         = 2;
     options.context_cache.max_shared_prefixes               = 0;
     options.context_cache.max_long_anchors_per_continuation = 0;
-    options.use_cuda_graph                                  = false;
+    options.cuda_graph_mode                                 = ninfer::CudaGraphMode::Off;
     options.speculative.backend                             = backend;
     options.speculative.draft_tokens                        = 3;
     options.speculative.proposal_head                       = ProposalHead::Full;
     auto planner = qwen::make_sequence_planner(parameters, device, options);
     auto plan    = std::move(planner).finalize(2 * pages);
-    qwen::detail::ProgramImpl program(parameters, *plan.impl_, device, {}, {});
+    qwen::detail::ProgramImpl program(parameters, *plan.impl_, device, {}, {}, nullptr);
 
     auto& states      = *program.state_store;
     const auto source = states.reserve_reset(device.stream);

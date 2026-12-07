@@ -1,15 +1,18 @@
-// The GDN convolution over projected rows (gdn_projected_conv.h), the step the fused input
-// projections run between their GEMM and the recurrence, at every registered channel profile:
-// the 27B and 35B layers and a 27B layer's share on each of two and four tensor-parallel ranks.
+// The GDN convolution over projected rows (ops::gdn_projected_conv_snapshot and _record), the step
+// the fused input projections run between their GEMM and the recurrence and the one a caller runs
+// over a plane it projected itself: the 27B and 35B layers, whose rows are template constants, and
+// tensor-parallel shares passed at run time (a 27B layer's half and quarter, three key heads with
+// nine value heads, and five with ten).
 //
 // The oracle is the definition in FP64 on the BF16 inputs: out = silu(w0*s0 + w1*s1 + w2*s2 + w3*p)
 // per channel and column, from the window the row's initial slot names, rounded once to BF16 and
 // split into query, key and value rows. The kernel accumulates in FP32, so an output may differ by
-// one BF16 step where the FP32 sum lands on the other side of a rounding boundary. Invalid tail
+// one BF16 step where the FP32 sum lands on the other side of a rounding boundary, and by the FP32
+// rounding of the products where they cancel to a small value. Invalid tail
 // columns must be exact zeros. The snapshot form must publish after valid column j the window
 // (s1, s2, p) to slot base+j exactly, as BF16 copies; the record form must leave the state alone.
 
-#include "ops/gdn_input_proj/gdn_projected_conv.h"
+#include "ninfer/ops/gdn_input_proj.h"
 
 #include "core/tensor.h"
 
@@ -131,12 +134,11 @@ int run_case(const Profile& profile, std::int32_t width, std::int32_t batch, boo
     Tensor key_t(d_key.p, DType::BF16, {profile.key, width, batch});
     Tensor value_t(d_value.p, DType::BF16, {profile.value, width, batch});
     if (snapshot) {
-        ops::detail::gdn_projected_conv_snapshot_launch(projected_t, weight_t, states_t, valid_t,
-                                                        initial_t, base_t, query_t, key_t,
-                                                        value_t, nullptr);
+        ops::gdn_projected_conv_snapshot(projected_t, weight_t, states_t, valid_t, initial_t, base_t,
+                                         query_t, key_t, value_t, nullptr);
     } else {
-        ops::detail::gdn_projected_conv_record_launch(projected_t, weight_t, states_t, valid_t,
-                                                      initial_t, query_t, key_t, value_t, nullptr);
+        ops::gdn_projected_conv_record(projected_t, weight_t, states_t, valid_t, initial_t, query_t,
+                                       key_t, value_t, nullptr);
     }
     check(cudaDeviceSynchronize(), "launch");
 
@@ -172,7 +174,12 @@ int run_case(const Profile& profile, std::int32_t width, std::int32_t batch, boo
                 const double conv = w[0] * s[0] + w[1] * s[1] + w[2] * s[2] + w[3] * p;
                 const double silu = conv / (1.0 + std::exp(-conv));
                 const double step = std::ldexp(1.0, std::ilogb(std::fabs(silu) + 1e-30) - 7);
-                far += std::fabs(static_cast<double>(value(got)) - silu) > step;
+                // One BF16 step, and the FP32 rounding of four products and their sum where they
+                // cancel (|silu'| <= 1.1).
+                const double magnitude = std::fabs(w[0] * s[0]) + std::fabs(w[1] * s[1]) +
+                                         std::fabs(w[2] * s[2]) + std::fabs(w[3] * p);
+                far += std::fabs(static_cast<double>(value(got)) - silu) >
+                       step + 8.0 * std::ldexp(magnitude, -24);
                 s[0] = s[1];
                 s[1] = s[2];
                 s[2] = p;
@@ -205,24 +212,27 @@ int main() {
     }
     int failures = 0;
     try {
-        const Profile profiles[] = {
-            {2048, 2048, 6144}, {2048, 2048, 4096}, {1024, 1024, 3072}, {512, 512, 1536}};
+        const Profile profiles[] = {{2048, 2048, 6144}, {2048, 2048, 4096}, {1024, 1024, 3072},
+                                    {512, 512, 1536},   {384, 384, 1152},   {640, 640, 1280}};
         std::uint32_t seed = 3100;
         for (const Profile& profile : profiles) {
             for (const bool snapshot : {true, false}) {
                 // The four-column single-row route, single rows at other widths, and batches.
                 failures += run_case(profile, 4, 1, false, snapshot, ++seed);
-                failures += run_case(profile, 1, 1, false, snapshot, ++seed);
                 failures += run_case(profile, 7, 1, true, snapshot, ++seed);
                 failures += run_case(profile, 16, 1, false, snapshot, ++seed);
                 failures += run_case(profile, 4, 3, true, snapshot, ++seed);
                 failures += run_case(profile, 2, 8, false, snapshot, ++seed);
+                if (snapshot) {
+                    // One-column rows: a decode step, past eight rows (ops::kMaximumDecodeRows).
+                    failures += run_case(profile, 1, 1, false, snapshot, ++seed);
+                    failures += run_case(profile, 1, 33, true, snapshot, ++seed);
+                    failures += run_case(profile, 1, 64, false, snapshot, ++seed);
+                } else {
+                    failures += run_case(profile, 40, 1, true, snapshot, ++seed);
+                }
             }
         }
-        try {
-            failures += run_case({1024, 1024, 2048}, 2, 1, false, true, ++seed) == 0;
-            std::cerr << "an unregistered profile was accepted\n";
-        } catch (const std::invalid_argument&) {}
     } catch (const std::exception& error) {
         std::cerr << "unexpected exception: " << error.what() << '\n';
         return 1;

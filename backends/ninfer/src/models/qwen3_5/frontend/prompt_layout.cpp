@@ -1,6 +1,7 @@
 #include "models/qwen3_5/frontend/prompt_layout.h"
 
 #include <algorithm>
+#include <span>
 #include <stdexcept>
 
 namespace ninfer::models::qwen3_5::frontend {
@@ -11,16 +12,35 @@ constexpr std::string_view kQwenEnd     = "<|im_end|>";
 // Gemma 4's turns: <|turn>role\n ... <turn|>, the assistant's role named "model".
 constexpr std::string_view kGemmaStart  = "<|turn>";
 constexpr std::string_view kGemmaEnd    = "<turn|>";
-// Flint's turns: a role marker and the turn's text up to the next one; no marker closes a turn.
-struct FlintRole {
+// Hy4-Flash's turns: <｜hy_start:opensource｜>role<｜hy_middle:opensource｜>...<｜hy_end:opensource｜>.
+constexpr std::string_view kHy4Start      = "<｜hy_start:opensource｜>";
+constexpr std::string_view kHy4Middle     = "<｜hy_middle:opensource｜>";
+constexpr std::string_view kHy4End        = "<｜hy_end:opensource｜>";
+constexpr std::string_view kHy4ThinkOpen  = "<think:opensource>";
+constexpr std::string_view kHy4ThinkClose = "</think:opensource>";
+
+// Flint's, DeepSeek's and Inkling's turns: a role marker and the turn's text up to the next one;
+// no marker closes a turn (DeepSeek's assistant turns end with <｜end▁of▁sentence｜>, Inkling's
+// blocks with <|end_message|>, inside the turn).
+struct RoleMarker {
     std::string_view marker;
     ChatRole role;
 };
-constexpr FlintRole kFlintRoles[] = {{"<|system|>", ChatRole::System},
-                                     {"<|developer|>", ChatRole::Developer},
-                                     {"<|user|>", ChatRole::User},
-                                     {"<|assistant|>", ChatRole::Assistant},
-                                     {"<|observation|>", ChatRole::Tool}};
+
+constexpr RoleMarker kFlintRoles[] = {{"<|system|>", ChatRole::System},
+                                      {"<|developer|>", ChatRole::Developer},
+                                      {"<|user|>", ChatRole::User},
+                                      {"<|assistant|>", ChatRole::Assistant},
+                                      {"<|observation|>", ChatRole::Tool}};
+// DeepSeek's tool results are part of the user turn they follow.
+constexpr RoleMarker kDeepSeekRoles[]   = {{"<｜System｜>", ChatRole::System},
+                                           {"<｜User｜>", ChatRole::User},
+                                           {"<｜Assistant｜>", ChatRole::Assistant}};
+// Inkling 2 writes each part of a message as its own block under the message's role marker.
+constexpr RoleMarker kInklingRoles[]    = {{"<|message_system|>", ChatRole::System},
+                                           {"<|message_user|>", ChatRole::User},
+                                           {"<|message_model|>", ChatRole::Assistant},
+                                           {"<|message_tool|>", ChatRole::Tool}};
 constexpr std::string_view kVisionStart = "<|vision_start|>";
 constexpr std::string_view kVisionEnd   = "<|vision_end|>";
 
@@ -37,12 +57,12 @@ std::size_t find_marker(const text::TemplateOutput& output, std::string_view mar
     return std::string::npos;
 }
 
-// The first Flint role marker at or after `begin`; null where none follows.
-const FlintRole* find_flint_role(const text::TemplateOutput& output, std::size_t begin,
-                                 std::size_t& at) {
-    const FlintRole* found = nullptr;
-    at                     = std::string::npos;
-    for (const FlintRole& role : kFlintRoles) {
+// The first of `roles`' markers at or after `begin`; null where none follows.
+const RoleMarker* find_role(const text::TemplateOutput& output, std::span<const RoleMarker> roles,
+                            std::size_t begin, std::size_t& at) {
+    const RoleMarker* found = nullptr;
+    at                      = std::string::npos;
+    for (const RoleMarker& role : roles) {
         const std::size_t pos = find_marker(output, role.marker, begin);
         if (pos < at) {
             at    = pos;
@@ -52,19 +72,31 @@ const FlintRole* find_flint_role(const text::TemplateOutput& output, std::size_t
     return found;
 }
 
-// Flint's layout: each turn ends where the next begins, which closes it, since a role marker is a
-// special token a turn's text cannot run into. Its template writes no media.
-PromptLayout inspect_flint_layout(const text::TemplateOutput& output,
-                                  std::span<const Modality> media) {
-    if (!media.empty()) { throw std::invalid_argument("Flint's chat template takes no media"); }
+// DeepSeek's template writes one <｜deepseek_image｜> per image, in input order; the processor
+// expands it into the image's span of the same token. Inkling's writes its image token the same
+// way, after an image block's opener.
+constexpr std::string_view kDeepSeekImage = "<｜deepseek_image｜>";
+constexpr std::string_view kInklingImage  = "<|unused_200054|>";
+
+// Flint's, DeepSeek's and Inkling's layout: each turn ends where the next begins, which closes it,
+// since a role marker is a token a turn's text cannot run into (an Inkling message of several
+// parts is a turn per part). Flint's template writes no media; DeepSeek's and Inkling's write
+// `image_placeholder` for each image.
+PromptLayout inspect_marker_layout(const text::TemplateOutput& output,
+                                   std::span<const Modality> media,
+                                   std::span<const RoleMarker> roles,
+                                   std::string_view image_placeholder) {
+    if (!media.empty() && image_placeholder.empty()) {
+        throw std::invalid_argument("this chat template takes no media");
+    }
     PromptLayout result;
     const std::string_view source = output.text;
     std::size_t pos               = 0;
-    const FlintRole* role         = find_flint_role(output, 0, pos);
+    const RoleMarker* role        = find_role(output, roles, 0, pos);
     while (role != nullptr) {
         const std::size_t content_begin = pos + role->marker.size();
         std::size_t next                = std::string::npos;
-        const FlintRole* following      = find_flint_role(output, content_begin, next);
+        const RoleMarker* following     = find_role(output, roles, content_begin, next);
         const bool closed               = following != nullptr;
         const std::size_t content_end   = closed ? next : source.size();
         result.messages.push_back(
@@ -82,6 +114,20 @@ PromptLayout inspect_flint_layout(const text::TemplateOutput& output,
         }
         role = following;
         pos  = next;
+    }
+    if (image_placeholder.empty()) return result;
+    for (auto at = find_marker(output, image_placeholder, 0); at != std::string::npos;
+         at      = find_marker(output, image_placeholder, at + image_placeholder.size())) {
+        const auto index = result.media_placeholders.size();
+        if (index >= media.size() || media[index] != Modality::Image) {
+            throw std::invalid_argument(
+                "chat template media placeholders must match input count, type and order");
+        }
+        result.media_placeholders.push_back(
+            {{at, at + image_placeholder.size()}, Modality::Image, index});
+    }
+    if (result.media_placeholders.size() != media.size()) {
+        throw std::invalid_argument("chat template omitted an input media placeholder");
     }
     return result;
 }
@@ -120,23 +166,37 @@ std::optional<std::size_t> source_boundary(const text::TemplateOutput& output, s
 }
 
 PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
-                                   std::span<const Modality> media) {
-    std::size_t flint_at = std::string::npos;
+                                   std::span<const Modality> media, ReasoningLayout reasoning) {
+    std::size_t role_at = std::string::npos;
     if (find_marker(output, kQwenStart, 0) == std::string::npos &&
         find_marker(output, kGemmaStart, 0) == std::string::npos &&
-        find_flint_role(output, 0, flint_at) != nullptr) {
-        return inspect_flint_layout(output, media);
+        find_marker(output, kHy4Start, 0) == std::string::npos) {
+        if (find_role(output, kInklingRoles, 0, role_at) != nullptr) {
+            return inspect_marker_layout(output, media, kInklingRoles, kInklingImage);
+        }
+        if (find_role(output, kFlintRoles, 0, role_at) != nullptr) {
+            return inspect_marker_layout(output, media, kFlintRoles, {});
+        }
+        if (find_role(output, kDeepSeekRoles, 0, role_at) != nullptr) {
+            return inspect_marker_layout(output, media, kDeepSeekRoles, kDeepSeekImage);
+        }
     }
     PromptLayout result;
     const std::string_view source = output.text;
-    const bool gemma =
+    const bool hy4 =
         find_marker(output, kQwenStart, 0) == std::string::npos &&
+        find_marker(output, kGemmaStart, 0) == std::string::npos &&
+        find_marker(output, kHy4Start, 0) != std::string::npos;
+    const bool gemma =
+        !hy4 && find_marker(output, kQwenStart, 0) == std::string::npos &&
         find_marker(output, kGemmaStart, 0) != std::string::npos;
-    const std::string_view kStart = gemma ? kGemmaStart : kQwenStart;
-    const std::string_view kEnd   = gemma ? kGemmaEnd : kQwenEnd;
+    const std::string_view kStart = hy4 ? kHy4Start : gemma ? kGemmaStart : kQwenStart;
+    const std::string_view kEnd   = hy4 ? kHy4End : gemma ? kGemmaEnd : kQwenEnd;
     for (auto pos = find_marker(output, kStart, 0); pos != std::string::npos;) {
-        const auto header_end = source.find('\n', pos + kStart.size());
+        const auto header_end = hy4 ? find_marker(output, kHy4Middle, pos + kStart.size())
+                                    : source.find('\n', pos + kStart.size());
         if (header_end == std::string::npos) break;
+        const std::size_t body_begin = header_end + (hy4 ? kHy4Middle.size() : 1);
         const auto role = source.substr(pos + kStart.size(), header_end - pos - kStart.size());
         ChatRole parsed;
         if (role == "assistant" || (gemma && role == "model"))
@@ -150,46 +210,56 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         else if (role == "tool")
             parsed = ChatRole::Tool;
         else {
-            pos = find_marker(output, kStart, header_end + 1);
+            pos = find_marker(output, kStart, body_begin);
             continue;
         }
-        const auto next  = find_marker(output, kStart, header_end + 1);
-        const auto close = find_marker(output, kEnd, header_end + 1);
+        const auto next  = find_marker(output, kStart, body_begin);
+        const auto close = find_marker(output, kEnd, body_begin);
         const bool closed =
             close != std::string::npos && (next == std::string::npos || close < next);
         const auto content_end = closed ? close : next == std::string::npos ? source.size() : next;
         auto end               = closed ? close + kEnd.size() : content_end;
-        if (closed && end < source.size() && source[end] == '\n') ++end;
-        result.messages.push_back({parsed, pos, header_end + 1, content_end, end, closed});
+        if (closed && !hy4 && end < source.size() && source[end] == '\n') ++end;
+        result.messages.push_back({parsed, pos, body_begin, content_end, end, closed});
         if (parsed == ChatRole::Assistant) {
-            result.execution_boundaries.push_back(header_end + 1);
-            constexpr std::string_view open = "<think>\n";
-            const auto body = source.substr(header_end + 1, content_end - header_end - 1);
-            if (body.starts_with(open) &&
-                template_bytes(output, header_end + 1, header_end + 1 + open.size())) {
-                result.execution_boundaries.push_back(header_end + 1 + open.size());
-                const auto reasoning_close = find_marker(
-                    output, kCanonicalReasoningCloseSerialization, header_end + 1 + open.size());
-                if (reasoning_close != std::string::npos && reasoning_close < content_end) {
-                    result.execution_boundaries.push_back(
-                        reasoning_close + kCanonicalReasoningCloseSerialization.size());
+            result.execution_boundaries.push_back(body_begin);
+            const std::string_view open_tag  = hy4 ? kHy4ThinkOpen : std::string_view("<think>");
+            const std::string_view close_tag = hy4 ? kHy4ThinkClose : std::string_view("</think>");
+            const auto body = source.substr(body_begin, content_end - body_begin);
+            if (!hy4) {
+                const std::string_view open  = reasoning_open(reasoning);
+                const std::string_view close = reasoning_close(reasoning);
+                if (body.starts_with(open) &&
+                    template_bytes(output, body_begin, body_begin + open.size())) {
+                    result.execution_boundaries.push_back(body_begin + open.size());
+                    const auto reasoning_end =
+                        find_marker(output, close, body_begin + open.size());
+                    if (reasoning_end != std::string::npos && reasoning_end < content_end) {
+                        result.execution_boundaries.push_back(reasoning_end + close.size());
+                    }
                 }
             }
             if (!closed && next == std::string::npos) {
                 // Only the final assistant prefix controls the initial output channel.
                 const auto open_end =
-                    body.starts_with("<think>") &&
-                            template_bytes(output, header_end + 1, header_end + 1 + 7)
-                        ? header_end + 1 + 7
+                    body.starts_with(open_tag) &&
+                            template_bytes(output, body_begin, body_begin + open_tag.size())
+                        ? body_begin + open_tag.size()
                         : std::string::npos;
                 const auto close_think = open_end == std::string::npos
                                              ? std::string::npos
-                                             : find_marker(output, "</think>", open_end);
+                                             : find_marker(output, close_tag, open_end);
                 result.starts_in_reasoning =
                     open_end != std::string::npos && close_think == std::string::npos;
             }
         }
         pos = next;
+    }
+    if (hy4) {
+        if (!media.empty()) {
+            throw std::invalid_argument("Hy4-Flash text frontend takes no media");
+        }
+        return result;
     }
 
     // Gemma 4's template writes one <|image|> or <|video|> per media input, in input order; the

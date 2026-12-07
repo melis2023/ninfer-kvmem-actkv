@@ -2,6 +2,8 @@
 // GPU timings include the public Op's shared-expert computation at zero contribution weight;
 // CPU timings exclude it. Neither measurement includes routing, transfers or whole inference.
 #include "core/arena.h"
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "core/tensor.h"
 #include "ninfer/ops/moe_experts.h"
 
@@ -146,8 +148,8 @@ int main(int argc, char** argv) try {
         WorkspaceArena workspace(native ? ops::moe_experts_native_workspace_bytes(t) :
                                           ops::moe_experts_gguf_workspace_bytes(t));
         const auto execute = [&] {
-            if (native) { ops::moe_experts_native(tx, ti, tw, ts, native_banks, nullptr, workspace, ty, stream); }
-            else { ops::moe_experts_gguf(tx, ti, tw, ts, banks, workspace, ty, stream); }
+            if (native) { ops::moe_experts_native(tx, ti, tw, &ts, native_banks, nullptr, workspace, ty, stream); }
+            else { ops::moe_experts_gguf(tx, ti, tw, &ts, banks, workspace, ty, stream); }
         };
         execute();
         check(cudaStreamSynchronize(stream));

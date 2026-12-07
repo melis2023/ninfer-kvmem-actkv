@@ -52,6 +52,10 @@ def convert(
     prepared = recipe.prepare(device=str(chosen_device), rows_per_chunk=rows_per_chunk)
     preparation_seconds = time.perf_counter() - start
     metadata = {} if name is None else {"name": name}
+    if model.overlay:
+        if max_file_bytes is not None:
+            raise ValueError("a component overlay is one file")
+        metadata["overlay"] = True
     provenance = {} if provenance is None else provenance
     resources = [
         ResourceSpec(key, len(value)) for key, value in model.resources.items()

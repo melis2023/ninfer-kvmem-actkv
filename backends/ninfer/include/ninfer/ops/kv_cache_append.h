@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/cyclic_kv_cache.h"
-#include "core/paged_kv_cache.h"
+#include "core/paged_kv_view.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
@@ -22,7 +22,10 @@ struct KVCacheAppendPrefixExecutionEnvelope {
 /**
  * Append every K/V row to single-sequence paged growing-cache storage.
  *
- * k/v are contiguous BF16 [256,4|2,T] and positions is contiguous sequential device I32 [T].
+ * k/v are contiguous BF16 [256,1..4,T] and positions is contiguous sequential device I32 [T].
+ * Float16 storage instead requires FP32 k/v of the same shape and rounds each value directly
+ * to IEEE binary16, nearest-even, once at append (including IEEE overflow and subnormals).
+ * Both planes are FP16, without scales or key rotation; no BF16 intermediate is introduced.
  * BF16 cache mode copies K and V bit-for-bit; both planes are BF16. INT8-G64 cache rows
  * use one scale for each contiguous 64-value group. For codec input values x, the persistent
  * INT8 group encoding is
@@ -98,9 +101,16 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  * the largest coordinate of u less its projection on the root, with its sign. The exact operation
  * order is ops/kv_cache/e8_root_codec.cuh's; decode yields eight int8 codes times s.
  *
- * V uses represented BF16 source values directly as x under every profile, including rk8v4: values
- * are never rotated, so no inverse preparation is applied to the attention output. For every
- * quantized profile, K is a paired physical representation for causal Attention: its
+ * KvCacheStorage::Bf16Packed (bf16p) is exact: each D256 K and V row of BF16 values is stored as
+ * 256 bytes of sign and 7 fraction bits, 128 bytes of 4-bit exponent offsets from the row's base
+ * and an 8-byte side record of the base, the escape count and up to six escaped exponents
+ * (ops/kv_cache/bf16p_codec.cuh). Decoding yields the appended BF16 bits. A row whose exponents
+ * need more escapes is stored as the poison row, which decodes to BF16 NaN everywhere.
+ *
+ * Except for Float16's FP32 source, V starts from represented BF16 source values. Values remain
+ * unrotated except under NVFP4 and K8V4, which apply the same fixed orthogonal preparation as K
+ * and its inverse to the attention output. For every quantized profile, K is a paired physical
+ * representation for causal Attention: its
  * implementation-owned fixed orthogonal preparation selects x, and the causal consumer applies the
  * matching private Q preparation. The transform and raw K code/scale bytes are not standalone
  * mathematical outputs. Standalone and
@@ -118,12 +128,30 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                      PagedKVLayerView cache, cudaStream_t stream);
 
 /**
+ * Append the BF16 K/V columns of B sequences to batched paged storage of any 16-bit-input or
+ * quantized D256 profile above except Float16.
+ *
+ * k/v are contiguous BF16 [256,Hkv,W,B] with Hkv=1..4, positions contiguous device I32 [W,B],
+ * table_rows contiguous device I32 [B], and valid_columns either empty (every column valid) or
+ * contiguous device I32 [B]. For row b, columns i < min(max(valid_columns[b], 0), W) are stored at
+ * positions[0,b] + i through table row table_rows[b], each in exactly the representation the
+ * single-sequence form stores for that column (the fused append of causal attention stores the
+ * same). The columns past a row's valid count write nothing. The caller guarantees positions[i,b]
+ * = positions[0,b] + i, materialized table entries for every stored position, and that no two
+ * stored columns address the same row of the cache. Inputs are unchanged.
+ */
+void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
+                     const Tensor& valid_columns, const Tensor& table_rows,
+                     PagedKVBatchLayerView cache, cudaStream_t stream);
+
+/**
  * Append device-selected BF16 prefixes to batched paged growing-cache storage.
  *
- * k/v are contiguous BF16 [128,8,T,B], positions is contiguous device I32 [T,B], and counts and
- * table_rows are contiguous device I32 [B]. For row b and i in [0,counts[b]), k/v[:, :, i, b]
- * store K and V bit-for-bit, both BF16, at logical position positions[i,b] through
- * table row table_rows[b]. The paged planes use head-major order [128,64,Nphysical,8]. No byte
+ * k/v are contiguous BF16 [128,Hkv,T,B] with Hkv 2, 4 or 8, positions is contiguous device I32
+ * [T,B], and counts and table_rows are contiguous device I32 [B]. For row b and i in
+ * [0,counts[b]), k/v[:, :, i, b] store K and V bit-for-bit, both BF16, at logical position
+ * positions[i,b] through table row table_rows[b]. The paged planes use head-major order
+ * [128,64,Nphysical,Hkv]. No byte
  * belonging only to the rejected physical tail [counts[b],T) is written. Inputs are unchanged,
  * and the Op neither decides nor publishes a committed frontier.
  *
@@ -140,11 +168,11 @@ void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& posi
  * Append device-selected BF16 prefixes to lane-owned cyclic storage.
  *
  * k/v, positions, counts, and their storage-conversion and mutation contracts match the paged
- * overload; lanes[b] selects the destination lane. The registered profiles have fixed geometry
- * D=128, Hkv=8 and capacity 2048 or 4096. Absolute position p maps to slot p mod capacity.
- * For a nonempty prefix, the caller guarantees that the row's existing live interval ends
- * immediately before positions[0,b]. Advancing it by counts[b] makes every overwritten old slot
- * dead, and one row commits at most the ring capacity. A zero count reads no positions or K/V
+ * overload; lanes[b] selects the destination lane. The registered profiles have D=128, Hkv 2, 4
+ * or 8 (the cache's and k's) and capacity 2048, 4096 or 8192. Absolute position p maps to slot p
+ * mod capacity. For a nonempty prefix, the caller guarantees that the row's existing live interval
+ * ends immediately before positions[0,b]. Advancing it by counts[b] makes every overwritten old
+ * slot dead, and one row commits at most the ring capacity. A zero count reads no positions or K/V
  * and changes no cache bytes. Physical T is independent of the committed prefix length.
  * Consequently, no two live writes race for one physical slot. The Op does not own or publish the
  * lane frontier.

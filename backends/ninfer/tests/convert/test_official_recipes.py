@@ -134,6 +134,64 @@ def test_flash_next_quality_recipe_writes_grouped_experts_and_preserves_sensitiv
         assert uses["text/layers/0/moe/router"]["activation_policy"] == "A16Only"
 
 
+def test_flash_next_q8_recipe_writes_every_expert_as_gguf_q8_0_banks(tmp_path):
+    from tools.artifact.reader import Artifact
+    from tools.artifact.schema import binding_parts
+    from tools.convert.gguf_blocks import dequantize_q8_0
+    from tools.convert.pipeline import convert
+
+    model = Model({
+        "text": {"config": {"architectures": ["Qwen4ExpForCausalLM"]}},
+        "mtp": {"config": {"architectures": ["Qwen4ExpMTP"]}, "target": "text"},
+    })
+    values, expected = {}, {}
+    for prefix in ("text/layers/0/moe/", "mtp/layer/moe/"):
+        gate_up, downs = [], []
+        for expert in range(2):
+            for role in ("gate", "up", "down"):
+                name = prefix + f"experts/{expert}/{role}"
+                expected[name] = "gguf_q8_0"
+                (downs if role == "down" else gate_up).append(name)
+        model.packing_groups.extend((tuple(gate_up), tuple(downs)))
+        for role in ("gate", "up", "down"):
+            expected[prefix + f"shared/{role}"] = "gguf_q8_0"
+    expected.update({
+        "text/token_embedding": Q8, "text/output_head": Q6,
+        "text/layers/0/attention/query": Q8, "text/layers/0/moe/router": "bf16",
+        "mtp/fc_hidden": "bf16",
+    })
+    for index, name in enumerate(expected):
+        value = (torch.arange(256).float() * .17 + index).sin().reshape(2, 128).bfloat16()
+        values[name] = value
+        inputs = () if name == "text/token_embedding" else (name + "/input",)
+        model.add(Parameter(name, value.shape, array_source(value, name), inputs=inputs))
+    recipe = Recipe(model)
+    RECIPES["qwen3_8_flash_next_q8"](model, recipe, {})
+    output = tmp_path / "q8.ninfer"
+    convert(model, recipe, output, device="cpu", rows_per_chunk=1)
+    with Artifact(output) as artifact:
+        parents = {}
+        for name, format in expected.items():
+            (parent, _, _), = binding_parts(artifact.directory.bindings[name], artifact.by_id)
+            assert artifact.object(parent).format == format, name
+            parents[name] = parent
+        for group in model.packing_groups:
+            assert len({parents[name] for name in group}) == 1
+        uses = {u["parameter"]: u for u in artifact.directory.uses}
+        assert uses["mtp/layer/moe/shared/down"]["activation_policy"] == "AllowA8"
+        assert uses["text/layers/0/moe/experts/1/gate"]["activation_policy"] == "AllowA8"
+    # The codes an expert's rows take: within half a step of each block's values.
+    from tools.convert.official_recipes import _flash_next_expert_values, _q8_0_source
+
+    parameter = model.parameters["mtp/layer/moe/experts/1/down"]
+    rows = _q8_0_source(parameter, _flash_next_expert_values(parameter)).read_encoded(0, 2)
+    assert rows.format == "gguf_q8_0" and tuple(rows.codes.shape) == (2, 4 * 34)
+    decoded = torch.from_numpy(dequantize_q8_0(rows.codes.numpy()).reshape(2, 4, 32))
+    blocks = values["mtp/layer/moe/experts/1/down"].float().reshape(2, 4, 32)
+    step = blocks.abs().amax(-1, keepdim=True) / 127
+    assert ((decoded - blocks).abs() <= step * 0.5 + 1e-3 * step).all()
+
+
 def test_flash_next_quality_recipe_refuses_another_family_before_reading_the_table():
     model = _dense_model()
     with pytest.raises(ValueError, match="Flash-Next mathematics"):

@@ -2,7 +2,7 @@ add_library(ninfer_linear_test_support STATIC
   "${CMAKE_CURRENT_LIST_DIR}/linear_test_common.cpp")
 ninfer_test_includes(ninfer_linear_test_support)
 ninfer_op_oracle_options(ninfer_linear_test_support)
-target_link_libraries(ninfer_linear_test_support PUBLIC ninfer_ops)
+target_link_libraries(ninfer_linear_test_support PUBLIC ninfer_ops ninfer_artifact)
 
 ninfer_add_op_test(ninfer_linear_q4_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q4_a16.cpp"
@@ -20,16 +20,13 @@ ninfer_add_op_test(ninfer_linear_q8_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_a16.cpp"
   LIBRARIES ninfer_linear_test_support)
 
+# A tensor-parallel share's projections: shapes outside the tuned tables, BF16 or FP32 out.
+ninfer_add_op_test(ninfer_linear_rowsplit_runtime_shape_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rowsplit_runtime_shape.cpp"
+  LIBRARIES ninfer_linear_test_support)
+
 ninfer_add_op_test(ninfer_linear_t2_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_t2_a16.cpp"
-  LIBRARIES ninfer_linear_test_support)
-
-ninfer_add_op_test(ninfer_linear_ptq1_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ptq1.cpp"
-  LIBRARIES ninfer_linear_test_support)
-
-ninfer_add_op_test(ninfer_linear_ptq1_a8_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ptq1_a8.cpp"
   LIBRARIES ninfer_linear_test_support)
 
 ninfer_add_op_test(ninfer_linear_t2_a8_test
@@ -68,6 +65,11 @@ ninfer_add_op_test(ninfer_nvfp4_tma_staging_race_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_tma_staging_race.cpp"
   LIBRARIES ninfer_ops)
 
+# Two ranks' FP8 and NVFP4 shares on two streams of one card, each against the call alone.
+ninfer_add_op_test(ninfer_tma_shared_card_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tma_shared_card.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_fp8_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp8_a16.cpp"
   LIBRARIES ninfer_linear_test_support)
@@ -84,13 +86,48 @@ ninfer_add_op_test(ninfer_linear_gguf_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf.cpp"
   LIBRARIES ninfer_ops)
 
+ninfer_add_op_test(ninfer_linear_gguf_moe_iq1m_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_iq1m.cpp"
+  LIBRARIES ninfer_ops)
+
+# The vector kernels' dense and MoE forms against the CPU's expert rows, bit for bit.
+ninfer_add_op_test(ninfer_linear_gguf_vector_rows_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_vector_rows.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_gguf_mmq_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_mmq_store.cu"
+  LIBRARIES ninfer_ops)
+
+target_include_directories(ninfer_linear_gguf_mmq_store_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/include"
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+
+# The fused middle-and-quantize activation of the MoE down products against the BF16 plane and
+# quantize_moe_matrix_activation, byte for byte.
+ninfer_add_op_test(ninfer_linear_gguf_moe_glu_activation_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_glu_activation.cu"
+  LIBRARIES ninfer_ops)
+
+# GGUF NVFP4 routed experts on NVFP4 activations (the 120a default): the activation's bytes against
+# the checkpoint's rule, the products against FP64 sums.
+ninfer_add_op_test(ninfer_linear_gguf_moe_nvfp4_a4_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_nvfp4_a4.cu"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_linear_gguf_mmq_limits_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_mmq_limits.cpp")
 
-ninfer_add_op_test(ninfer_linear_t5_test STANDALONE
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_t5.cpp" LIBRARIES ninfer_ops)
-ninfer_stage_runtime_dlls(ninfer_linear_t5_test)
+ninfer_add_op_test(ninfer_linear_gguf_cooperative_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_cooperative.cu"
+  LIBRARIES ninfer_ops)
+
+target_include_directories(ninfer_linear_gguf_cooperative_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/include"
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+
+# STQ products (the sushi DSpark drafter's matrices) against an FP64 oracle over an independent
+# decode of the trellis.
+ninfer_add_op_test(ninfer_linear_stq_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stq.cpp"
+  LIBRARIES ninfer_ops)

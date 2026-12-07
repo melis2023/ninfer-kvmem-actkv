@@ -29,6 +29,16 @@ bool optional_bool(const RequestJson& object, const char* key, bool fallback);
 // grafts during translation.
 std::optional<std::string> parse_graft_field(const RequestJson& body);
 
+// llama.cpp's `lora` field: [{"id": N, "scale": S}, ...], each loaded adapter listed running at
+// its scale and every other at zero; absent or null (nullopt) runs each at the server's scale.
+// Whether each id is loaded is checked during translation.
+std::optional<std::vector<ninfer::LoraScale>> parse_lora_field(const RequestJson& body);
+
+// vLLM's `bad_words`: an array of strings the generated text never contains (absent, null or empty
+// is none). Each is checked and normalized by text::normalize_bad_words(); a malformed field fails
+// with invalid_bad_words.
+std::vector<std::string> parse_bad_words_field(const RequestJson& body);
+
 // The NInfer `thinking_budget` extension field: a positive cap on model-origin thinking tokens for
 // this request, or absent/null (nullopt) to take the server default. Ignored when the request does
 // not think. Anthropic Messages carries the same cap as `thinking.budget_tokens`.
@@ -38,11 +48,10 @@ void parse_tool_constraints(const RequestJson& body, GenerationRequest& request)
 
 [[nodiscard]] bool valid_tool_name(std::string_view name, std::size_t maximum_length) noexcept;
 
-// An optional `post_thinking` object: temperature (up to `max_temperature`), top_p, top_k, min_p,
-// presence_penalty, frequency_penalty and seed, applied from the token after the reasoning block
-// closes. Absent or null is nullopt; an empty object selects the post-thinking preset.
-[[nodiscard]] std::optional<SamplingParams> parse_post_thinking(const RequestJson& body,
-                                                                double max_temperature);
+// An optional `post_thinking` object: temperature, top_p, top_k, min_p, presence_penalty,
+// frequency_penalty and seed, applied from the token after the reasoning block closes. Absent or
+// null is nullopt; an empty object selects the post-thinking preset.
+[[nodiscard]] std::optional<SamplingParams> parse_post_thinking(const RequestJson& body);
 
 // Name of a JSON value's type for error messages ("string", "array", ...).
 [[nodiscard]] const char* request_json_type_name(const RequestJson& value) noexcept;

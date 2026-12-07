@@ -265,11 +265,10 @@ int main(int argc, char** argv) {
                                192 - row * 16, false, "ORCHID-" + std::to_string(7100 + row),
                                image == &red ? "red" : image == &blue ? "blue" : ""});
         }
-        // CPU image encoding, staged prefill and asynchronous SSD reads can
-        // leave a cold lane unready until another lane's short reply finishes.
+        // CPU image encoding and staged prefill are serialized. A cold short
+        // reply may finish before another image lane becomes decode-ready.
         // Unchanged warm sessions below still must form a compact batch and fill all lanes.
-        batch("mixed-prefill", initial,
-              !pressure && !options.enable_vision && !options.kvmem.disk_bytes);
+        batch("mixed-prefill", initial, !pressure && !options.enable_vision);
         initial.front().cancel = true;
         batch("cancel-one", initial, !pressure);
         initial.front().cancel = false;

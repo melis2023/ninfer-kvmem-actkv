@@ -1,17 +1,19 @@
 // sparse_softmax_attention against an FP64 oracle over the selected blocks and the query's own
 // incomplete block, through a fragmented paged cache: a full 512-block selection at long context,
 // short contexts where every block is selected, and every tail length 0..3, both for up to eight
-// queries (positions split over CTAs, partial softmaxes merged) and for wider calls.
+// queries (positions split over CTAs, partial softmaxes merged) and for wider calls (on tensor
+// cores where the device's tier, the storage and the query heads per KV head select them).
 //
 // A BF16 cache is written directly. Every quantized storage is written by kv_cache_append and its
 // planes are decoded back on the host, independently of the kernel, to the represented keys and
 // values: keys in the rotated basis the append stores them in, scored against the query under the
 // same normalized Hadamard transform, and values as stored, which for NVFP4 and K8V4 are rotated
 // too, so the oracle takes the transform back from the result.
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "core/paged_kv_storage.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/sparse_attention.h"
+#include "ops/kv_bf16p_host.h"
 #include "ops/kv_cache_e8_root_host.h"
 #include "ops/kv_cache_lloyd4_oracle.h"
 #include "ops/op_tester.h"
@@ -56,6 +58,8 @@ void hadamard(double* x) {
 const char* storage_name(KvCacheStorage storage) {
     switch (storage) {
     case KvCacheStorage::BFloat16: return "bf16";
+    case KvCacheStorage::Float16:
+        return "fp16";
     case KvCacheStorage::Int8Group64: return "int8";
     case KvCacheStorage::Fp8E4M3Row256: return "fp8";
     case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64: return "rk8v4";
@@ -64,6 +68,8 @@ const char* storage_name(KvCacheStorage storage) {
     case KvCacheStorage::RotatedLloyd4KeyInt4Value: return "rk4v4";
     case KvCacheStorage::RotatedInt4KeyInt4ValueE8: return "rk4v4-e8";
     case KvCacheStorage::RotatedE8RootKeyInt4Value: return "rk2v4-e8";
+    case KvCacheStorage::Bf16Packed: return "bf16p";
+    case KvCacheStorage::Mxfp8: return "mxfp8";
     }
     return "?";
 }
@@ -82,11 +88,17 @@ struct HostPlane {
     std::vector<std::uint8_t> bytes;
     std::int32_t leading = 0;
     std::size_t element  = 1;
+    int heads            = kKvHeads;
+
+    // Byte offset of a row.
+    std::size_t offset(int page, int head, int slot) const {
+        return ((static_cast<std::size_t>(page) * heads + head) * kPage + slot) * leading * element;
+    }
 
     template <class T>
     T at(int page, int head, int slot, int index) const {
         const std::size_t offset =
-            ((static_cast<std::size_t>(page) * kKvHeads + head) * kPage + slot) * leading + index;
+            ((static_cast<std::size_t>(page) * heads + head) * kPage + slot) * leading + index;
         T value;
         std::memcpy(&value, bytes.data() + offset * element, sizeof(T));
         return value;
@@ -130,7 +142,15 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
             key[d] = codec::decode_e2m1(nibble(k.at<std::uint8_t>(page, head, slot, d / 2), d)) *
                      codec::decode_e4m3fn(ks.at<std::uint8_t>(page, head, slot, d / 16));
             break;
-        case S::BFloat16: break;
+        case S::Bf16Packed:
+            key[d] = double(bf16_to_f32(bf16p::decode(&k.bytes[k.offset(page, head, slot)],
+                                                      &ks.bytes[ks.offset(page, head, slot)], d)));
+            break;
+        case S::Float16:
+            key[d] = f16(k.at<std::uint16_t>(page, head, slot, d));
+            break;
+        case S::BFloat16:
+        case S::Mxfp8: break;
         }
         switch (storage) {
         case S::Int8Group64:
@@ -153,13 +173,28 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
             value[d] = codec::decode_e2m1(nibble(v.at<std::uint8_t>(page, head, slot, d / 2), d)) *
                        codec::decode_e4m3fn(vs.at<std::uint8_t>(page, head, slot, d / 16));
             break;
-        case S::BFloat16: break;
+        case S::Bf16Packed:
+            value[d] = double(bf16_to_f32(bf16p::decode(&v.bytes[v.offset(page, head, slot)],
+                                                        &vs.bytes[vs.offset(page, head, slot)], d)));
+            break;
+        case S::Float16:
+            value[d] = f16(v.at<std::uint16_t>(page, head, slot, d));
+            break;
+        case S::BFloat16:
+        case S::Mxfp8: break;
         }
     }
 }
 
-int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t seed) {
-    const bool quantized      = storage != KvCacheStorage::BFloat16;
+// `group` query heads per KV head: 12 for Qwen3.8-Flash-Next's two KV heads, 8 for
+// Qwen4-35B-A3B's two, 6 for dense Qwen4's four. Fewer `kv_heads` than the layer's are a tensor-parallel share with their query heads.
+int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t seed,
+        int kv_heads = kKvHeads, int group = kQHeads / kKvHeads) {
+    const int q_heads = group * kv_heads;
+    // Native half and bf16p also go through append, but neither rotates keys.
+    const bool append_cache = storage != KvCacheStorage::BFloat16;
+    const bool native_half  = storage == KvCacheStorage::Float16;
+    const bool rotated_keys = append_cache && !native_half && storage != KvCacheStorage::Bf16Packed;
     const bool rotated_values = storage == KvCacheStorage::Nvfp4Group16 ||
                                 storage == KvCacheStorage::Fp8KeyNvfp4Value;
     const int length = first_position + tokens;
@@ -170,16 +205,18 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     std::mt19937 random(seed);
     std::shuffle(table.begin(), table.end(), random);
     // Logical K and V, [position][head][dim], and the queries.
-    std::vector<float> k(static_cast<std::size_t>(length) * kKvHeads * kDim), v(k.size()),
-        q(static_cast<std::size_t>(tokens) * kQHeads * kDim);
+    std::vector<float> k(static_cast<std::size_t>(length) * kv_heads * kDim), v(k.size()),
+        q(static_cast<std::size_t>(tokens) * q_heads * kDim);
     fill_uniform(k, seed + 1, -1.0f, 1.0f);
     fill_uniform(v, seed + 2, -2.0f, 2.0f);
     fill_uniform(q, seed + 3, -1.0f, 1.0f);
-    round_to_bf16(k);
-    round_to_bf16(v);
+    if (!native_half) {
+        round_to_bf16(k);
+        round_to_bf16(v);
+    }
     round_to_bf16(q);
-    const auto logical = [](int position, int head) {
-        return (static_cast<std::size_t>(position) * kKvHeads + head) * kDim;
+    const auto logical = [kv_heads](int position, int head) {
+        return (static_cast<std::size_t>(position) * kv_heads + head) * kDim;
     };
     const auto encode = [](const std::vector<float>& values) {
         std::vector<std::uint16_t> bits(values.size());
@@ -189,7 +226,7 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
 
     const PagedKVStorageLayout layout = paged_kv_storage_layout(storage, kDim);
     const auto plane_elements = [&](std::int32_t leading) {
-        return static_cast<std::size_t>(leading) * kPage * kKvHeads * pages;
+        return static_cast<std::size_t>(leading) * kPage * kv_heads * pages;
     };
     const auto buffer = [&](std::int32_t leading, DType dtype) {
         return std::make_unique<GuardedDeviceBuffer>(
@@ -206,7 +243,7 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     d_table.copy_from_host(table.data(), d_table.bytes());
     d_first.copy_from_host(&first_position, 4);
     const auto plane = [&](GuardedDeviceBuffer& memory, std::int32_t leading, DType dtype) {
-        return Tensor(memory.data(), dtype, {leading, kPage, kKvHeads, pages});
+        return Tensor(memory.data(), dtype, {leading, kPage, kv_heads, pages});
     };
     PagedKVLayerView cache{};
     cache.k_pages = plane(*d_k, layout.key.data_leading_extent, layout.key.data_dtype);
@@ -220,18 +257,18 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     }
     cache.block_table  = Tensor(d_table.data(), DType::I32, {pages});
     cache.head_dim     = kDim;
-    cache.num_kv_heads = kKvHeads;
+    cache.num_kv_heads = kv_heads;
     cache.storage      = storage;
 
     // The represented cache the oracle reads, [position][head][dim].
     std::vector<double> key(k.size()), value(v.size());
-    if (!quantized) {
+    if (!append_cache) {
         std::vector<std::uint16_t> paged_k(plane_elements(kDim)), paged_v(paged_k.size());
         for (int p = 0; p < length; ++p) {
-            for (int h = 0; h < kKvHeads; ++h) {
+            for (int h = 0; h < kv_heads; ++h) {
                 for (int d = 0; d < kDim; ++d) {
                     const std::size_t paged =
-                        ((static_cast<std::size_t>(table[p / kPage]) * kKvHeads + h) * kPage +
+                        ((static_cast<std::size_t>(table[p / kPage]) * kv_heads + h) * kPage +
                          p % kPage) * kDim + d;
                     paged_k[paged] = f32_to_bf16(k[logical(p, h) + d]);
                     paged_v[paged] = f32_to_bf16(v[logical(p, h) + d]);
@@ -245,18 +282,25 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     } else {
         // The append writes the cache in calls of at most 1,024 positions, as a prefill would.
         const auto kb = encode(k), vb = encode(v);
-        GuardedDeviceBuffer d_kin(kb.size() * 2), d_vin(vb.size() * 2), d_positions(length * 4);
-        d_kin.copy_from_host(kb.data(), d_kin.bytes());
-        d_vin.copy_from_host(vb.data(), d_vin.bytes());
+        const auto input_type  = native_half ? DType::FP32 : DType::BF16;
+        const auto input_bytes = dtype_size(input_type);
+        GuardedDeviceBuffer d_kin(k.size() * input_bytes), d_vin(v.size() * input_bytes),
+            d_positions(length * 4);
+        d_kin.copy_from_host(native_half ? static_cast<const void*>(k.data()) : kb.data(),
+                             d_kin.bytes());
+        d_vin.copy_from_host(native_half ? static_cast<const void*>(v.data()) : vb.data(),
+                             d_vin.bytes());
         std::vector<std::int32_t> positions(static_cast<std::size_t>(length));
         std::iota(positions.begin(), positions.end(), 0);
         d_positions.copy_from_host(positions.data(), d_positions.bytes());
         for (int begin = 0; begin < length; begin += 1024) {
             const int count = std::min(1024, length - begin);
-            const Tensor kin(static_cast<std::uint16_t*>(d_kin.data()) + logical(begin, 0),
-                             DType::BF16, {kDim, kKvHeads, count});
-            const Tensor vin(static_cast<std::uint16_t*>(d_vin.data()) + logical(begin, 0),
-                             DType::BF16, {kDim, kKvHeads, count});
+            const Tensor kin(static_cast<std::byte*>(d_kin.data()) +
+                                 logical(begin, 0) * input_bytes,
+                             input_type, {kDim, kv_heads, count});
+            const Tensor vin(static_cast<std::byte*>(d_vin.data()) +
+                                 logical(begin, 0) * input_bytes,
+                             input_type, {kDim, kv_heads, count});
             const Tensor at(static_cast<std::int32_t*>(d_positions.data()) + begin, DType::I32,
                             {count});
             ops::kv_cache_append(kin, vin, at, cache, nullptr);
@@ -266,6 +310,7 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
             HostPlane out;
             out.leading = leading;
             out.element = dtype_size(dtype);
+            out.heads   = kv_heads;
             out.bytes   = from_device<std::uint8_t>(memory.data(),
                                                     plane_elements(leading) * out.element);
             return out;
@@ -277,7 +322,7 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
         const HostPlane hvs =
             read(*d_vs, layout.value.scale_leading_extent, layout.value.scale_dtype);
         for (int p = 0; p < length; ++p) {
-            for (int h = 0; h < kKvHeads; ++h) {
+            for (int h = 0; h < kv_heads; ++h) {
                 decode_row(storage, hk, hv, hks, hvs, table[p / kPage], h, p % kPage,
                            &key[logical(p, h)], &value[logical(p, h)]);
             }
@@ -306,11 +351,11 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
         for (int i = 0; i < counts[t]; ++i)
             for (int j = 0; j < 4; ++j) positions.push_back(selected[static_cast<std::size_t>(t) * kTop + i] * 4 + j);
         for (int j = tail; j <= p; ++j) positions.push_back(j);
-        for (int h = 0; h < kQHeads; ++h) {
-            const int kv = h / 12;
+        for (int h = 0; h < q_heads; ++h) {
+            const int kv = h / group;
             std::array<double, kDim> query{};
-            for (int d = 0; d < kDim; ++d) query[d] = q[(static_cast<std::size_t>(t) * kQHeads + h) * kDim + d];
-            if (quantized) hadamard(query.data());
+            for (int d = 0; d < kDim; ++d) query[d] = q[(static_cast<std::size_t>(t) * q_heads + h) * kDim + d];
+            if (rotated_keys) hadamard(query.data());
             std::vector<double> logits(positions.size());
             double maximum = -INFINITY;
             for (std::size_t i = 0; i < positions.size(); ++i) {
@@ -328,7 +373,7 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
                 output[d] = o / sum;
             }
             if (rotated_values) hadamard(output.data());
-            for (int d = 0; d < kDim; ++d) expected[(static_cast<std::size_t>(t) * kQHeads + h) * kDim + d] = output[d];
+            for (int d = 0; d < kDim; ++d) expected[(static_cast<std::size_t>(t) * q_heads + h) * kDim + d] = output[d];
         }
     }
     GuardedDeviceBuffer d_selected(selected.size() * 4), d_counts(counts.size() * 4);
@@ -336,8 +381,8 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     d_q.copy_from_host(qb.data(), d_q.bytes());
     d_selected.copy_from_host(selected.data(), d_selected.bytes());
     d_counts.copy_from_host(counts.data(), d_counts.bytes());
-    Tensor t_q(d_q.data(), DType::BF16, {kDim, kQHeads, tokens});
-    Tensor t_out(d_out.data(), DType::BF16, {kDim, kQHeads, tokens});
+    Tensor t_q(d_q.data(), DType::BF16, {kDim, q_heads, tokens});
+    Tensor t_out(d_out.data(), DType::BF16, {kDim, q_heads, tokens});
     Tensor t_selected(d_selected.data(), DType::I32, {kTop, tokens});
     Tensor t_counts(d_counts.data(), DType::I32, {tokens});
     const Tensor t_first(d_first.data(), DType::I32, {1});
@@ -345,7 +390,9 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     ops::sparse_softmax_attention(t_q, t_first, t_selected, t_counts, cache, scale, workspace, t_out, nullptr);
     cuda_synchronize();
     const std::string label = std::string("sparse attention ") + storage_name(storage) +
-                              " p=" + std::to_string(first_position) + " T=" + std::to_string(tokens);
+                              " p=" + std::to_string(first_position) + " T=" + std::to_string(tokens) +
+                              " kv_heads=" + std::to_string(kv_heads) +
+                              " group=" + std::to_string(group);
     int failures = verify_reduction(label, from_device_bf16(d_out.data(), q.size()), expected,
                                     {4.0e-3, 1.0e-4, 2.0 * 3.90625e-3});
     for (auto* memory : {d_k.get(), d_v.get(), d_ks.get(), d_vs.get(), &d_q, &d_out, &d_selected,
@@ -367,13 +414,50 @@ int main() {
          {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
           KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, KvCacheStorage::Nvfp4Group16,
           KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::RotatedLloyd4KeyInt4Value,
-          KvCacheStorage::RotatedInt4KeyInt4ValueE8, KvCacheStorage::RotatedE8RootKeyInt4Value}) {
+          KvCacheStorage::RotatedInt4KeyInt4ValueE8, KvCacheStorage::RotatedE8RootKeyInt4Value,
+          KvCacheStorage::Bf16Packed, KvCacheStorage::Float16}) {
         failures += run(storage, 0, 1, 9100u);    // one key: the query itself
         failures += run(storage, 5, 4, 9101u);    // short context, tails 2,3,0,1
         failures += run(storage, 2047, 9, 9102u); // across the 512-block edge
         failures += run(storage, 4096, 3, 9103u); // a full selection
         failures += run(storage, 9000, 1, 9104u);
         failures += run(storage, 6001, 8, 9105u); // the widest split call, every split busy
+        failures += run(storage, 0, 12, 9108u);   // a wide call within one partial tile
+        failures += run(storage, 6001, 24, 9109u); // a wide call over full selections
+        // A tensor-parallel share of one KV head: an unsplit and a split call.
+        failures += run(storage, 2047, 9, 9106u, 1);
+        failures += run(storage, 6001, 8, 9107u, 1);
+        // Dense Qwen4's four KV heads of six query heads each: the layer, unsplit and split, and
+        // the two wide calls above.
+        failures += run(storage, 2047, 9, 9130u, 4, 6);
+        failures += run(storage, 6001, 8, 9131u, 4, 6);
+        failures += run(storage, 0, 12, 9132u, 4, 6);
+        failures += run(storage, 6001, 24, 9133u, 4, 6);
+        // Qwen4-35B-A3B's two KV heads of eight query heads each, and a tensor-parallel share of
+        // one: unsplit, split and the two wide calls.
+        failures += run(storage, 2047, 9, 9140u, 2, 8);
+        failures += run(storage, 6001, 8, 9141u, 2, 8);
+        failures += run(storage, 0, 12, 9142u, 2, 8);
+        failures += run(storage, 6001, 24, 9143u, 2, 8);
+        failures += run(storage, 2047, 9, 9144u, 1, 8);
+        failures += run(storage, 6001, 24, 9145u, 1, 8);
+        // Dense Qwen4 4B's four query heads per KV head (4x4 = 16, 2x4 = 8, and TP share 1x4 = 4).
+        failures += run(storage, 2047, 9, 9150u, 4, 4);
+        failures += run(storage, 6001, 8, 9151u, 4, 4);
+        failures += run(storage, 0, 12, 9152u, 4, 4);
+        failures += run(storage, 6001, 24, 9153u, 4, 4);
+        failures += run(storage, 2047, 9, 9154u, 2, 4);
+        failures += run(storage, 6001, 8, 9155u, 1, 4);
+    }
+    // Tensor-parallel shares of dense Qwen4's KV heads: three, two and one of them, so the merge
+    // runs at 18, 12 and 6 query heads (and 12, 8 and 4 for query_group = 4).
+    for (const KvCacheStorage storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64}) {
+        for (const int kv_heads : {3, 2, 1}) {
+            failures += run(storage, 2047, 9, 9110u + kv_heads, kv_heads, 6);
+            failures += run(storage, 6001, 8, 9120u + kv_heads, kv_heads, 6);
+            failures += run(storage, 2047, 9, 9160u + kv_heads, kv_heads, 4);
+            failures += run(storage, 6001, 8, 9170u + kv_heads, kv_heads, 4);
+        }
     }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " sparse_softmax_attention\n";
     return failures == 0 ? 0 : 1;

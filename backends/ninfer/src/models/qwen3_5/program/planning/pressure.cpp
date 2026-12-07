@@ -2630,7 +2630,7 @@ detail::PhysicalResources ProgramImpl::admission_capacity() const noexcept {
         .device =
             {
                 .active_lanes     = max_concurrency,
-                .state_slots      = static_cast<std::uint32_t>(state_images->slot_count()),
+                .state_slots      = state_store->device_capacity(),
                 // Pages lent to an overlay Vision window leave admission capacity until returned.
                 .main_kv_pages    = decoder->text_kv.page_pool().usable_pages(),
                 .backend_kv_pages = backend != nullptr ? backend->page_pool().usable_pages() : 0U,
@@ -2683,13 +2683,14 @@ bool ProgramImpl::persistent_backfill_safe(
     }
 
     detail::PhysicalResources borrowers;
-    std::uint32_t observed_lanes = 0;
+    std::uint64_t observed_lanes = 0;
+    static_assert(kMaximumConcurrency <= 64, "the backfill proof keeps one bit per lane");
     for (const SequenceHandle sequence : persistent_borrowers) {
         if (!valid_sequence(sequence)) {
             throw std::logic_error("persistent backfill proof contains a stale sequence");
         }
         const std::uint32_t lane = ContractAccess::lane(sequence).value;
-        const std::uint32_t bit  = 1U << lane;
+        const std::uint64_t bit  = 1ULL << lane;
         if ((observed_lanes & bit) != 0) {
             throw std::logic_error("persistent backfill proof contains a duplicate sequence");
         }

@@ -4,7 +4,7 @@
 // configured lane admissible at once. Pure arithmetic over fixed startup capacities, so both the
 // request planner and the concurrent-budget query use exactly one formula.
 
-#include "core/paged_kv_cache.h"
+#include "core/paged_kv_view.h"
 #include "ninfer/model_enums.h"
 
 #include <algorithm>
@@ -21,12 +21,6 @@ struct KVEntitlementShape {
     std::uint32_t capacity           = 0; // --max-context, each sequence's ceiling
     std::uint32_t draft_window       = 0;
     SpeculativeBackend backend       = SpeculativeBackend::None;
-    // DFlash only allocates a Backend KV pool when the drafter has full-attention
-    // layers. DSpine is all-sliding only while the FP16 hot ring exists: with the ring
-    // its Backend entitlement stays zero, without one the Backend pool carries the KV
-    // and gets a normal entitlement.
-    bool backend_kv                  = false;
-    bool hot_ring                    = false;
 };
 
 [[nodiscard]] constexpr std::uint32_t kv_pages_for_tokens(std::uint32_t tokens) noexcept {
@@ -44,29 +38,30 @@ kv_page_entitlement(const KVEntitlementShape& shape, std::uint32_t prompt_tokens
     if (shape.backend == SpeculativeBackend::Mtp) {
         out.backend_pages = kv_pages_for_tokens(static_cast<std::uint32_t>(std::min<std::uint64_t>(
             shape.capacity, static_cast<std::uint64_t>(reserved) + shape.draft_window - 1ULL)));
-    } else if (shape.backend == SpeculativeBackend::DFlash && shape.backend_kv) {
-        out.backend_pages = kv_pages_for_tokens(reserved);
-    } else if (shape.backend == SpeculativeBackend::DSpine && shape.backend_kv &&
-               !shape.hot_ring) {
-        // Ringless DSpine keeps the whole history in the Backend pool, like DFlash.
+    } else if (shape.backend == SpeculativeBackend::DFlash) {
         out.backend_pages = kv_pages_for_tokens(reserved);
     }
     return out;
 }
 
-// The largest output whose entitlement fits one lane's share of each pool (`*_share_pages` =
-// pool pages / lanes), clamped to the remaining context `capacity - prompt + 1`. A prompt that alone
-// overruns a lane's share can never run beside full-share lanes; it keeps the remaining context
-// rather than an arbitrary cut. Zero only for an empty or over-long prompt.
+// The largest output whose entitlement, beside `headroom` pages of each pool left free for the
+// prefix cache's copies, fits one lane's share of each pool (`*_share_pages` = pool pages / lanes),
+// clamped to the remaining context `capacity - prompt + 1`. A prompt that leaves no output beside
+// the headroom is sized without it. One that alone overruns a lane's share can never run beside
+// full-share lanes; it keeps the remaining context rather than an arbitrary cut. Zero only for an
+// empty or over-long prompt.
 [[nodiscard]] constexpr std::uint32_t
 concurrent_output_budget(const KVEntitlementShape& shape, std::uint32_t main_share_pages,
-                         std::uint32_t backend_share_pages, std::uint32_t prompt_tokens) noexcept {
+                         std::uint32_t backend_share_pages, std::uint32_t prompt_tokens,
+                         KVPageEntitlement headroom) noexcept {
     if (prompt_tokens == 0 || prompt_tokens > shape.capacity) { return 0; }
     const std::uint32_t remaining = shape.capacity - prompt_tokens + 1U;
     const auto fits = [&](std::uint32_t output) {
         const KVPageEntitlement need = kv_page_entitlement(shape, prompt_tokens, output);
-        return need.main_pages <= main_share_pages && need.backend_pages <= backend_share_pages;
+        return std::uint64_t{need.main_pages} + headroom.main_pages <= main_share_pages &&
+               std::uint64_t{need.backend_pages} + headroom.backend_pages <= backend_share_pages;
     };
+    if (!fits(1U)) { headroom = {}; }
     if (!fits(1U)) { return remaining; }
     // The entitlement is monotonic in the output, so the largest fitting budget is a bisection.
     std::uint32_t low  = 1U;

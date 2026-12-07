@@ -1,15 +1,24 @@
-"""FP64 reference forward of Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration), text path.
+"""FP64 reference forward of Qwen3.8-Flash-Next (Qwen4ExpForConditionalGeneration) and dense
+Qwen4 (Qwen4ForCausalLM), text path.
 
 An independent transcription of transformers' modular_qwen4_exp.py (as summarised in
 docs/maintainer/qwen4-exp-model.md, section 1) for producing golden tensors: the PLE
 hash and block, hyper-connection read/write, Gated DeltaNet, QSA (indexer and sparse attention),
-the 512-expert MoE, the final mixer and the head. Tensors load lazily by name from the checkpoint's
-safetensors shards, so a layer slice needs only that slice's tensors on disk.
+the 512-expert MoE or dense Qwen4's SwiGLU MLP, the final mixer and the head. Tensors load lazily
+by name from the checkpoint's safetensors shards, so a layer slice needs only that slice's tensors
+on disk.
 
     python -m tools.reference.qwen4_exp --checkpoint DIR --tokens 1,2,3 --layers 4 --out dump.pt
 
+With --compare REPORT (a logits report of tests/models/qwen4_exp/test_generate_real.cpp,
+NINFER_QWEN4_EXP_LOGITS_REPORT), it runs every prefix of the report through blocks 0 .. N-1
+(--layers N, by default all the checkpoint's; the block count of a `--layers 0..N` slice artifact)
+and the head and prints, per record, the engine's logits against these FP64 ones: relative L2, KL
+divergence and top-1 agreement.
+
 RoPE angles follow the reference's FP32 arithmetic (fl32(position) * fl32 frequency); everything
-else is FP64. Single sequence, text only, no MTP.
+else is FP64. Single sequence, text only, no MTP. The mixers and the MoE take an optional `lora`,
+which adds a low-rank update to a projection's output (tools/reference/qwen4_exp_loop.py).
 """
 
 from __future__ import annotations
@@ -29,7 +38,10 @@ PREFIX = "model.language_model."
 class Checkpoint:
     def __init__(self, root: Path):
         self.root = Path(root)
-        self.config = json.loads((self.root / "config.json").read_text())["text_config"]
+        source = json.loads((self.root / "config.json").read_text())
+        self.config = source.get("text_config", source)
+        self.dense = source["architectures"][0] in ("Qwen4ForConditionalGeneration",
+                                                    "Qwen4ForCausalLM")
         index = json.loads((self.root / "model.safetensors.index.json").read_text())
         self.files = index["weight_map"]
         self._open = {}
@@ -39,10 +51,36 @@ class Checkpoint:
         if file not in self._open:
             self._open[file] = safe_open(str(self.root / file), framework="pt")
         value = self._open[file].get_tensor(name)
-        return value if value.dtype == torch.int64 else value.to(dtype)
+        return value if value.dtype == torch.int64 or dtype is None else value.to(dtype)
+
+    def head(self) -> str:
+        tied = self.config.get("tie_word_embeddings", False)
+        return PREFIX + "embed_tokens.weight" if tied else "lm_head.weight"
 
     def layer(self, index: int, name: str, dtype=F64) -> torch.Tensor:
         return self.tensor(f"{PREFIX}layers.{index}.{name}", dtype)
+
+    def expert(self, index: int, name: str, expert: int) -> torch.Tensor:
+        """One expert's slice of a fused [E, ...] expert tensor, without reading the others, or
+        its own tensors where the checkpoint stores each expert apart (as transformers saves
+        them): `experts.gate_up_proj` is then its gate rows over its up rows."""
+        full = f"{PREFIX}layers.{index}.{name}"
+        if full not in self.files:
+            base = f"mlp.experts.{expert}."
+            if name.endswith("gate_up_proj"):
+                return torch.cat([self.layer(index, base + "gate_proj.weight"),
+                                  self.layer(index, base + "up_proj.weight")])
+            return self.layer(index, base + "down_proj.weight")
+        file = self.files[full]
+        if file not in self._open:
+            self._open[file] = safe_open(str(self.root / file), framework="pt")
+        return self._open[file].get_slice(full)[expert].to(F64)
+
+
+def plus(y: torch.Tensor, lora, module: str, x: torch.Tensor) -> torch.Tensor:
+    """y with `module`'s low-rank update of x added, when `lora` has one."""
+    delta = None if lora is None else lora(module, x)
+    return y if delta is None else y + delta
 
 
 def rms0(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -102,6 +140,7 @@ class NgramTable:
     def __init__(self, ckpt: Checkpoint, layer: int):
         self.ckpt, self.layer = ckpt, layer
         self.rows_per_shard = None
+        self.handles = {}
         sparse = ckpt.root / "ngram_rows.npz"
         self.sparse = None
         if sparse.exists():
@@ -118,8 +157,10 @@ class NgramTable:
             self.rows_per_shard = handle.get_slice(first).get_shape()[0]
         shard, local = divmod(row, self.rows_per_shard)
         name = f"{PREFIX}layers.{self.layer}.ple.ple_embedding.ngram_embedding.shard_{shard}.weight"
-        handle = safe_open(str(self.ckpt.root / self.ckpt.files[name]), framework="pt")
-        return handle.get_slice(name)[local : local + 1].to(F64)[0]
+        if name not in self.handles:
+            self.handles[name] = safe_open(str(self.ckpt.root / self.ckpt.files[name]),
+                                           framework="pt")
+        return self.handles[name].get_slice(name)[local : local + 1].to(F64)[0]
 
 
 def ple(ckpt, layer, R, tokens, eos, table, eps, state):
@@ -174,18 +215,22 @@ def hc_write(R, y, inject):
 
 # --- mixers ---------------------------------------------------------------------------------------
 
-def gdn(ckpt, layer, a, eps, state):
+def gdn(ckpt, layer, a, eps, state, lora=None):
     cfg = ckpt.config
     nk, dk = int(cfg["linear_num_key_heads"]), int(cfg["linear_key_head_dim"])
     nv, dv = int(cfg["linear_num_value_heads"]), int(cfg["linear_value_head_dim"])
     w = lambda n: ckpt.layer(layer, "linear_attn." + n)
-    qkv_all = a @ w("in_proj_qkv.weight").T                      # (T, 10240)
-    z = (a @ w("in_proj_z.weight").T).view(-1, nv, dv)
-    beta = torch.sigmoid(a @ w("in_proj_b.weight").T)
-    g = -torch.exp(w("A_log")) * torch.nn.functional.softplus(a @ w("in_proj_a.weight").T + w("dt_bias"))
+    project = lambda n: plus(a @ w(n + ".weight").T, lora, "linear_attn." + n, a)
+    qkv_all = project("in_proj_qkv")                               # (T, 10240)
+    z = project("in_proj_z").view(-1, nv, dv)
+    beta = torch.sigmoid(project("in_proj_b"))
+    g = -torch.exp(w("A_log")) * torch.nn.functional.softplus(project("in_proj_a") + w("dt_bias"))
     conv = w("conv1d.weight")[:, 0, :]                            # (10240, 4)
     taps = conv.shape[1]
     norm = w("norm.weight")
+    # transformers' output_gate_type, by default hidden_act (SiLU).
+    gate = (torch.sigmoid if (cfg.get("output_gate_type") or cfg.get("hidden_act", "silu"))
+            == "sigmoid" else torch.nn.functional.silu)
     out = []
     for t in range(a.shape[0]):
         window = torch.cat([state["conv"], qkv_all[t][None]])     # last taps inputs
@@ -201,21 +246,23 @@ def gdn(ckpt, layer, a, eps, state):
         S = S + beta[t][:, None, None] * k[:, :, None] * (v - torch.einsum("hkv,hk->hv", S, k))[:, None, :]
         state["recurrent"] = S
         o = torch.einsum("hkv,hk->hv", S, q)
-        y = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + eps) * norm * torch.sigmoid(z[t])
+        y = o * torch.rsqrt(o.pow(2).mean(-1, keepdim=True) + eps) * norm * gate(z[t])
         out.append(y.reshape(-1))
-    return torch.stack(out) @ w("out_proj.weight").T
+    y = torch.stack(out)
+    return plus(y @ w("out_proj.weight").T, lora, "linear_attn.out_proj", y)
 
 
-def qsa(ckpt, layer, a, first_position, eps, state):
+def qsa(ckpt, layer, a, first_position, eps, state, lora=None):
     cfg = ckpt.config
     heads, kv_heads, dim = int(cfg["num_attention_heads"]), int(cfg["num_key_value_heads"]), int(cfg["head_dim"])
     w = lambda n: ckpt.layer(layer, "self_attn." + n)
+    project = lambda n: plus(a @ w(n + ".weight").T, lora, "self_attn." + n, a)
     ratio, top = int(cfg["indexer_compress_ratio"]), int(cfg["indexer_budget"]) // int(cfg["indexer_compress_ratio"])
     ih, idim = int(cfg["indexer_n_heads"]), int(cfg["indexer_head_dim"])
-    qg = (a @ w("q_proj.weight").T).view(-1, heads, 2 * dim)
+    qg = project("q_proj").view(-1, heads, 2 * dim)
     q_all, gate_all = qg[..., :dim], qg[..., dim:]
-    k_all = (a @ w("k_proj.weight").T).view(-1, kv_heads, dim)
-    v_all = (a @ w("v_proj.weight").T).view(-1, kv_heads, dim)
+    k_all = project("k_proj").view(-1, kv_heads, dim)
+    v_all = project("v_proj").view(-1, kv_heads, dim)
     index_all = a @ w("indexer.index_qk_proj.weight").T
     out = []
     for t in range(a.shape[0]):
@@ -247,43 +294,58 @@ def qsa(ckpt, layer, a, first_position, eps, state):
             o.append(torch.softmax(logits, 0) @ V[:, h // group])
         o = torch.stack(o) * torch.sigmoid(gate_all[t])
         out.append(o.reshape(-1))
-    return torch.stack(out) @ w("o_proj.weight").T
+    y = torch.stack(out)
+    return plus(y @ w("o_proj.weight").T, lora, "self_attn.o_proj", y)
 
 
-def moe(ckpt, layer, m):
+def dense_mlp(ckpt, layer, m):
+    """Dense Qwen4's SwiGLU MLP: down(silu(gate m) * up m)."""
+    w = lambda n: ckpt.layer(layer, "mlp." + n)
+    product = torch.nn.functional.silu(m @ w("gate_proj.weight").T) * (m @ w("up_proj.weight").T)
+    return product @ w("down_proj.weight").T
+
+
+def moe(ckpt, layer, m, lora=None):
+    """Router softmax, top-k renormalised, the routed experts (read one at a time) and the
+    shared expert scaled by sigmoid(shared_expert_gate)."""
     cfg = ckpt.config
     top, width = int(cfg["num_experts_per_tok"]), int(cfg["moe_intermediate_size"])
     w = lambda n: ckpt.layer(layer, "mlp." + n)
-    logits = m @ w("gate.weight").T
+    logits = plus(m @ w("gate.weight").T, lora, "mlp.gate", m)
     shared_gate = torch.sigmoid(m @ w("shared_expert_gate.weight").T)[:, 0]
-    gate_up = w("experts.gate_up_proj")   # (E, 2*width, H)
-    down = w("experts.down_proj")         # (E, H, width)
-    sg, su, sd = w("shared_expert.gate_proj.weight"), w("shared_expert.up_proj.weight"), w("shared_expert.down_proj.weight")
-    out = []
+    choices = []
     for t in range(m.shape[0]):
         p = torch.softmax(logits[t], 0)
         order = sorted(range(p.shape[0]), key=lambda e: (-float(p[e]), e))[:top]
-        weights = p[order] / p[order].sum()
-        y = torch.zeros_like(m[t])
-        for weight, e in zip(weights, order):
-            gu = gate_up[e] @ m[t]
-            y += weight * (down[e] @ (torch.nn.functional.silu(gu[:width]) * gu[width:]))
-        y += shared_gate[t] * (sd @ (torch.nn.functional.silu(sg @ m[t]) * (su @ m[t])))
-        out.append(y)
-    return torch.stack(out)
+        choices.append((order, p[order] / p[order].sum()))
+    out = torch.zeros_like(m)
+    for e in sorted({e for order, _ in choices for e in order}):
+        gate_up = ckpt.expert(layer, "mlp.experts.gate_up_proj", e)   # (2*width, H)
+        down = ckpt.expert(layer, "mlp.experts.down_proj", e)         # (H, width)
+        for t, (order, weights) in enumerate(choices):
+            if e in order:
+                gu = gate_up @ m[t]
+                out[t] += weights[order.index(e)] * (
+                    down @ (torch.nn.functional.silu(gu[:width]) * gu[width:]))
+    sp = "shared_expert."
+    project = lambda n, x: plus(x @ w(sp + n + ".weight").T, lora, "mlp." + sp + n, x)
+    middle = torch.nn.functional.silu(project("gate_proj", m)) * project("up_proj", m)
+    return out + shared_gate[:, None] * project("down_proj", middle)
 
 
 # --- the stack ------------------------------------------------------------------------------------
 
-def forward(ckpt: Checkpoint, tokens: list[int], layers: range, with_head: bool):
-    """Blocks `layers` (a prefix 0 .. N-1) over one sequence from position 0."""
+def forward(ckpt: Checkpoint, tokens: list[int], layers: range, with_head: bool,
+            positions=None):
+    """Blocks `layers` (a prefix 0 .. N-1) over one sequence from position 0; with `positions`,
+    the head's logits at those positions only."""
     cfg = ckpt.config
     eps = float(cfg["rms_norm_eps"])
     hc, h = int(cfg["hc_count"]), int(cfg["hidden_size"])
     eos = int(cfg["eos_token_id"])
-    embed = ckpt.tensor(PREFIX + "embed_tokens.weight")[tokens]
+    embed = ckpt.tensor(PREFIX + "embed_tokens.weight", None)[tokens].to(F64)
     R = embed[:, None, :].repeat(1, hc, 1)
-    ple_blocks = [i - 1 for i in cfg["ple_layer_ids"]]
+    ple_blocks = [i - 1 for i in cfg.get("ple_layer_ids") or []]
     dumps = {"embed": embed, "R": []}
     for layer in layers:
         state = {}
@@ -303,24 +365,75 @@ def forward(ckpt: Checkpoint, tokens: list[int], layers: range, with_head: bool)
             y = qsa(ckpt, layer, a, 0, eps, state)
         R = hc_write(R, y, w1)
         m, w2 = hc_read(ckpt, f"{PREFIX}layers.{layer}.mlp_hyper_connection.", R, eps)
-        R = hc_write(R, moe(ckpt, layer, m), w2)
+        R = hc_write(R, (dense_mlp if ckpt.dense else moe)(ckpt, layer, m), w2)
         dumps["R"].append(R.clone())
     if with_head:
-        final, _ = hc_read(ckpt, PREFIX + "hyper_connection_mixer.", R, eps)
-        dumps["logits"] = final @ ckpt.tensor("lm_head.weight").T
+        rows = R if positions is None else R[list(positions)]
+        final, _ = hc_read(ckpt, PREFIX + "hyper_connection_mixer.", rows, eps)
+        head = ckpt.tensor(ckpt.head(), None)
+        # The head in FP64 a slice of rows at a time: the whole matrix would take 8 bytes a weight.
+        dumps["logits"] = torch.cat([final @ head[at:at + 16384].to(F64).T
+                                     for at in range(0, head.shape[0], 16384)], dim=1)
     return dumps
+
+
+def compare(ckpt: Checkpoint, report_path: Path, layers: int | None = None) -> int:
+    """The engine's teacher-forced logits (a NINFER_QWEN4_EXP_LOGITS_REPORT) against this forward
+    over blocks 0 .. layers-1 (all by default); returns the number of records whose top-1 token
+    differs."""
+    import numpy as np
+
+    report = json.loads(report_path.read_text())
+    if report["dtype"] != "bf16-le":
+        raise ValueError("expected a BF16 logits report")
+    vocab, domain = report["vocab"], report["domain"]
+    words = np.fromfile(report_path.parent / report["payload"], dtype="<u2").astype("<u4") << 16
+    engine = words.view("<f4").reshape(-1, vocab)[:, :domain].astype(np.float64)
+    layers = range(int(ckpt.config["num_hidden_layers"]) if layers is None else layers)
+    differences = 0
+    for prefix in report["prefixes"]:
+        records = [(i, r) for i, r in enumerate(report["records"]) if r["prefix"] == prefix["prefix"]]
+        # Step 0 reads the logits after the prefix, step k after its k-th further token.
+        positions = [prefix["prefix"] - 1 + r["step"] for _, r in records]
+        tokens = prefix["tokens"][: max(positions) + 1]
+        logits = forward(ckpt, tokens, layers, True, positions)["logits"][:, :domain].numpy()
+        for (index, record), want in zip(records, logits):
+            got = engine[index]
+            p = want - want.max()
+            p -= np.log(np.exp(p).sum())
+            q = got - got.max()
+            q -= np.log(np.exp(q).sum())
+            best, chosen = int(np.argmax(want)), int(np.argmax(got))
+            same = best == chosen
+            differences += 0 if same else 1
+            # A differing top-1: the FP64 logit margin of the reference's token over the engine's.
+            margin = "" if same else f", FP64 margin {want[best] - want[chosen]:.3e}"
+            print(f"prefix {record['prefix']} step {record['step']}: relative L2 "
+                  f"{np.linalg.norm(got - want) / np.linalg.norm(want):.3e}, KL "
+                  f"{float(np.sum(np.exp(p) * (p - q))):.3e}, top-1 "
+                  f"{'equal' if same else 'DIFFERENT'} ({best} / {chosen}){margin}", flush=True)
+    print(f"top-1 differs at {differences} of {len(report['records'])} records")
+    return differences
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--checkpoint", required=True, type=Path)
-    parser.add_argument("--tokens", required=True, help="comma-separated token ids")
-    parser.add_argument("--layers", type=int, default=48, help="run blocks 0 .. N-1")
+    parser.add_argument("--tokens", help="comma-separated token ids")
+    parser.add_argument("--compare", type=Path, metavar="REPORT",
+                        help="compare an engine logits report against the whole forward and exit")
+    parser.add_argument("--layers", type=int,
+                        help="run blocks 0 .. N-1 (default: all the checkpoint's blocks)")
     parser.add_argument("--head", action="store_true", help="also apply the final mixer and lm_head")
     parser.add_argument("--out", type=Path)
     parser.add_argument("--list-ngram-rows", action="store_true",
                         help="print the n-gram table rows the tokens address and exit")
     args = parser.parse_args()
+    if args.compare is not None:
+        raise SystemExit(1 if compare(Checkpoint(args.checkpoint), args.compare, args.layers)
+                         else 0)
+    if args.tokens is None:
+        parser.error("--tokens is required")
     if args.list_ngram_rows:
         ckpt = Checkpoint(args.checkpoint)
         tokens = [int(t) for t in args.tokens.split(",")]
@@ -333,7 +446,8 @@ def main() -> None:
         parser.error("--out is required")
     ckpt = Checkpoint(args.checkpoint)
     tokens = [int(t) for t in args.tokens.split(",")]
-    dumps = forward(ckpt, tokens, range(args.layers), args.head)
+    count = int(ckpt.config["num_hidden_layers"]) if args.layers is None else args.layers
+    dumps = forward(ckpt, tokens, range(count), args.head)
     torch.save(dumps, args.out)
     # Raw little-endian FP32 copies for C++ readers: golden.json names them.
     root = args.out.parent

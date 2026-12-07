@@ -1,5 +1,4 @@
 #include "serve/generation_service.h"
-#include "serve/kvmem_metrics.h"
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 #include "serve/structured_output.h"
@@ -127,7 +126,7 @@ int test_request_envelope_and_sampling() {
     failures +=
         check(options(parse(post_thinking).generation).execution.post_thinking_sampling.has_value(),
               "an empty post_thinking object selects the preset");
-    for (const Json& bad : {Json(0.2), Json{{"temperature", 2.5}}, Json{{"top_k", -1}},
+    for (const Json& bad : {Json(0.2), Json{{"temperature", -2.5}}, Json{{"top_k", -1}},
                             Json{{"stop", "x"}}, Json{{"seed", 1.5}}}) {
         post_thinking["post_thinking"] = bad;
         failures +=
@@ -233,6 +232,34 @@ int test_structured_output() {
                           json_prompt.messages.front().parts.back().text.find("raw JSON") !=
                               std::string::npos,
                       "JSON response contract is visible to the model");
+    {
+        // --no-structured-output-instruction keeps the caller's messages, with or without a
+        // leading system message, while the grammar still reaches the Engine.
+        ServeOptions server;
+        server.structured_output_instruction = false;
+        const auto as_sent = [&](const GenerationRequest& request) {
+            return to_prompt_input(request, resolve_prompt_semantics(request, server), {});
+        };
+        const auto user_only = as_sent(generation);
+        failures += check(user_only.messages.size() == 1 &&
+                              user_only.messages.front().role == ninfer::ChatRole::User &&
+                              user_only.messages.front().parts.size() == 1 &&
+                              user_only.messages.front().parts.front().text == "hello",
+                          "--no-structured-output-instruction added a message");
+        auto with_system        = body;
+        with_system["messages"] = Json::array({Json{{"role", "system"}, {"content", "Be brief."}},
+                                               Json{{"role", "user"}, {"content", "hello"}}});
+        const auto system_prompt = as_sent(parse(with_system).generation);
+        failures += check(system_prompt.messages.size() == 2 &&
+                              system_prompt.messages.front().parts.size() == 1 &&
+                              system_prompt.messages.front().parts.front().text == "Be brief.",
+                          "--no-structured-output-instruction changed the system message");
+        failures += check(to_request_options(generation, server,
+                                             resolve_prompt_semantics(generation, server), true)
+                                  .execution.structured_output.kind ==
+                              ninfer::StructuredOutputKind::JsonObject,
+                          "--no-structured-output-instruction dropped the constraint");
+    }
     body["response_format"] = Json{
         {"type", "json_schema"},
         {"json_schema", Json{{"name", "answer"},
@@ -365,6 +392,24 @@ int test_standard_field_policy() {
     const OpenAIChatRequest zero        = parse(zero_limit);
     failures += check(zero.output_tokens_explicit && zero.generation.max_tokens == 0,
                       "an explicit zero output limit reaches Engine's no-generation path");
+
+    // llama.cpp's n_predict overrides both OpenAI spellings; any negative value is no limit.
+    Json n_predict                     = base_request();
+    n_predict["n_predict"]             = 7;
+    n_predict["max_completion_tokens"] = 48;
+    n_predict["max_tokens"]            = 9;
+    const OpenAIChatRequest predicted  = parse(n_predict);
+    failures += check(predicted.output_tokens_explicit && predicted.generation.max_tokens == 7 &&
+                          !predicted.generation.derive_output_budget,
+                      "n_predict wins over max_completion_tokens and max_tokens");
+    n_predict["n_predict"]            = -2;
+    const OpenAIChatRequest unlimited = parse(n_predict);
+    failures += check(unlimited.output_tokens_explicit && unlimited.generation.derive_output_budget,
+                      "a negative n_predict is no limit");
+    Json negative_limit          = base_request();
+    negative_limit["max_tokens"] = -2;
+    failures += check(api_error([&] { (void)parse(negative_limit); }).param == "max_tokens",
+                      "max_tokens below -1 was accepted");
     return failures;
 }
 
@@ -609,10 +654,8 @@ int test_tools() {
     body["parallel_tool_calls"]  = false;
     const OpenAIChatRequest none = parse(body);
     failures +=
-        check(!none.generation.uses_tools() &&
-                  options(none.generation).tool_choice.mode == ninfer::ToolChoiceMode::None &&
-                  prompt(none.generation).options.tool_jsons.size() == 1,
-              "tool_choice none blocks calls while retaining declarations for prompt reuse");
+        check(!none.generation.uses_tools() && prompt(none.generation).options.tool_jsons.empty(),
+              "tool_choice none makes parallel_tool_calls neutral and removes executable tools");
     failures += check(!options(none.generation).execution.sampling.presence_penalty,
                       "tool_choice none did not restore the preset's presence penalty");
 
@@ -620,10 +663,9 @@ int test_tools() {
     body["enable_thinking"]                 = false;
     body["tool_choice"]                     = "required";
     const GenerationRequest required_single = parse(body).generation;
-    failures += check(required_single.tool_choice.mode == ToolChoiceMode::Required &&
-                          options(required_single).tool_choice.mode == ninfer::ToolChoiceMode::Required &&
-                          prompt(required_single).options.forced_tool_name.empty(),
-                      "required over a single tool is enforced without a forced prompt opener");
+    failures += check(required_single.tool_choice.forced_name == "weather" &&
+                          prompt(required_single).options.forced_tool_name == "weather",
+                      "required over a single callable tool forces that function");
     body["tool_choice"] = Json{{"type", "function"}, {"function", Json{{"name", "weather"}}}};
     failures += check(parse(body).generation.tool_choice.forced_name == "weather",
                       "named tool choice forces that function");
@@ -632,36 +674,30 @@ int test_tools() {
                       "named tool choice rejects a function absent from tools");
     body["enable_thinking"] = true;
     body["tool_choice"]     = Json{{"type", "function"}, {"function", Json{{"name", "weather"}}}};
-    const GenerationRequest thinking_named = parse(body).generation;
-    failures += check(prompt(thinking_named).options.enable_thinking == true &&
-                          prompt(thinking_named).options.forced_tool_name.empty() &&
-                          options(thinking_named).tool_choice.mode == ninfer::ToolChoiceMode::Required &&
-                          options(thinking_named).tool_choice.allowed_names ==
-                              std::vector<std::string>{"weather"} &&
-                          !options(thinking_named).tool_choice.parallel,
-                      "named choice supports thinking and constrains the selected tool");
+    failures += check(api_error([&] { (void)prompt(parse(body).generation); }).code ==
+                          "tool_choice_not_supported",
+                      "a forced choice with reasoning enabled is rejected");
     body.erase("enable_thinking");
     const GenerationRequest default_reasoning = parse(body).generation;
-    failures += check(semantics(default_reasoning).enable_thinking ==
-                              semantics(parse(base_request()).generation).enable_thinking &&
-                          prompt(default_reasoning).options.forced_tool_name.empty(),
-                      "named choice retains template-default thinking without a forced opener");
+    failures += check(semantics(default_reasoning).enable_thinking == false &&
+                          prompt(default_reasoning).options.enable_thinking == false &&
+                          prompt(default_reasoning).options.forced_tool_name == "weather",
+                      "a forced choice turns off reasoning that only a default enabled");
     ServeOptions thinking_server;
     thinking_server.enable_thinking = true;
     failures +=
-        check(resolve_prompt_semantics(default_reasoning, thinking_server).enable_thinking == true,
-              "named choice preserves server-default thinking");
+        check(resolve_prompt_semantics(default_reasoning, thinking_server).enable_thinking == false,
+              "a forced choice turns off reasoning that the server default enables");
     ServeOptions effort_server;
     effort_server.default_reasoning_effort = RequestedReasoningEffort::Low;
     const ResolvedPromptSemantics forced_effort =
         resolve_prompt_semantics(default_reasoning, effort_server);
-    failures += check(forced_effort.enable_thinking == true &&
-                          forced_effort.reasoning_effort == ninfer::ReasoningEffort::Low,
-                      "named choice preserves server-default reasoning effort");
+    failures += check(forced_effort.enable_thinking == false && !forced_effort.reasoning_effort,
+                      "a forced choice turns off reasoning that the server default effort enables");
     body["reasoning_effort"] = "high";
-    failures += check(prompt(parse(body).generation).options.reasoning_effort ==
-                          ninfer::ReasoningEffort::High,
-                      "named choice preserves explicitly requested reasoning effort");
+    failures += check(api_error([&] { (void)prompt(parse(body).generation); }).code ==
+                          "tool_choice_not_supported",
+                      "a forced choice with a requested reasoning effort is rejected");
     body.erase("reasoning_effort");
 
     {
@@ -676,6 +712,12 @@ int test_tools() {
             resolve_prompt_semantics(parse(plain).generation, effort_server);
         failures += check(explicit_effort.reasoning_effort == ninfer::ReasoningEffort::High,
                           "a request effort overrides the server default effort");
+        plain["reasoning_effort"] = "off";
+        const ResolvedPromptSemantics off_effort =
+            resolve_prompt_semantics(parse(plain).generation, effort_server);
+        failures += check(off_effort.enable_thinking == false &&
+                              off_effort.reasoning_effort == ninfer::ReasoningEffort::None,
+                          "reasoning_effort='off' aliases 'none' and disables thinking");
         plain.erase("reasoning_effort");
         plain["enable_thinking"] = false;
         const ResolvedPromptSemantics disabled =
@@ -687,12 +729,10 @@ int test_tools() {
     body                        = base_request();
     body["tools"]               = Json::array({function_tool(), function_tool("search")});
     body["tool_choice"]         = "required";
-    const GenerationRequest over_several = parse(body).generation;
-    failures += check(over_several.tool_choice.mode == ToolChoiceMode::Required &&
-                          over_several.tools.size() == 2 &&
-                          options(over_several).tool_choice.mode == ninfer::ToolChoiceMode::Required &&
-                          prompt(over_several).options.tool_jsons.size() == 2,
-                      "required over several tools retains declarations and enforces a call");
+    const ApiError over_several = api_error([&] { (void)parse(body); });
+    failures += check(over_several.code == "tool_choice_not_supported" &&
+                          over_several.message.find("several tools") != std::string::npos,
+                      "required over several tools stays rejected");
 
     body          = base_request();
     body["tools"] = Json::array({function_tool(), function_tool("search")});
@@ -702,34 +742,25 @@ int test_tools() {
               Json{{"mode", "auto"},
                    {"tools", Json::array({Json{{"type", "function"}, {"name", "search"}}})}}}};
     const GenerationRequest allowed = parse(body).generation;
-    failures += check(allowed.tools.size() == 2 &&
-                          options(allowed).tool_choice.allowed_names ==
-                              std::vector<std::string>{"search"} &&
-                          prompt(allowed).options.tool_jsons.size() == 2,
-                      "allowed_tools narrows sampling without changing prompt declarations");
+    failures += check(allowed.tools.size() == 1 && allowed.tools[0].name == "search" &&
+                          prompt(allowed).options.tool_jsons.size() == 1,
+                      "allowed_tools auto narrows the executable function set");
     body["tool_choice"]["allowed_tools"]["tools"][0] =
         Json{{"type", "function"}, {"function", Json{{"name", "search"}}}};
     const GenerationRequest chat_form = parse(body).generation;
-    failures += check(chat_form.tools.size() == 2 &&
-                          options(chat_form).tool_choice.allowed_names ==
-                              std::vector<std::string>{"search"},
-                      "Chat-form allowed_tools retains declarations and narrows sampling");
+    failures += check(chat_form.tools.size() == 1 && chat_form.tools[0].name == "search",
+                      "allowed_tools entries in the Chat form narrow the function set");
 
     body["tool_choice"] =
         Json{{"type", "allowed_tools"},
              {"mode", "auto"},
              {"tools", Json::array({Json{{"type", "function"}, {"name", "weather"}}})}};
     const GenerationRequest direct_allowed = parse(body).generation;
-    failures += check(direct_allowed.tools.size() == 2 &&
-                          options(direct_allowed).tool_choice.allowed_names ==
-                              std::vector<std::string>{"weather"},
-                      "direct allowed_tools shape preserves declarations and selects weather");
+    failures += check(direct_allowed.tools.size() == 1 && direct_allowed.tools[0].name == "weather",
+                      "direct allowed_tools compatibility shape is accepted");
     body["tool_choice"]["mode"] = "required";
-    const auto allowed_required = options(parse(body).generation);
-    failures += check(allowed_required.tool_choice.mode == ninfer::ToolChoiceMode::Required &&
-                          allowed_required.tool_choice.allowed_names ==
-                              std::vector<std::string>{"weather"},
-                      "allowed_tools required enforces the selected function during decoding");
+    failures += check(parse(body).generation.tool_choice.forced_name == "weather",
+                      "allowed_tools narrowed to one function forces it");
     body["tool_choice"]["mode"]             = "auto";
     body["tool_choice"]["tools"][0]["name"] = "missing";
     failures += check(
@@ -739,11 +770,16 @@ int test_tools() {
     body          = base_request();
     body["tools"] = Json::array({function_tool("weather", true)});
     const OpenAIChatRequest strict_tools = parse(body);
-    failures += check(strict_tools.generation.tools.size() == 1 &&
-                          strict_tools.generation.tools[0].strict &&
-                          prompt(strict_tools.generation).options.tool_jsons[0].find(
-                              "\"strict\":true") != std::string::npos,
-                      "strict tool schemas retain their enforcement intent through translation");
+    failures += check(
+        strict_tools.generation.tools.size() == 1 && strict_tools.generation.tools[0].strict &&
+            prompt(strict_tools.generation).options.tool_jsons[0].find("\"strict\":true") !=
+                std::string::npos,
+        "a strict tool did not reach the prompt as strict");
+    // Without grammar masks a Chat Completions strict flag is advisory: the tool runs non-strict.
+    const auto advisory = drop_unavailable_constraints(strict_tools.generation, false, false);
+    failures += check(advisory && prompt(*advisory).options.tool_jsons[0].find(
+                                      "\"strict\":false") != std::string::npos,
+                      "a strict tool was refused instead of advisory without grammar masks");
     body["tools"] = Json::array({Json{{"type", "custom"},
                                       {"custom",
                                        Json{{"name", "shell"},
@@ -773,7 +809,8 @@ int test_tools() {
     failures += check(!parse(body).generation.uses_tools(),
                       "a request whose only tool is hosted still parses, with no callable tools");
 
-    // parallel_tool_calls=false constrains generation to at most one call.
+    // parallel_tool_calls=false is honoured by trimming the response to one call rather than
+    // refused; the request must survive parsing for that to be possible.
     body                        = base_request();
     body["tools"]               = Json::array({function_tool()});
     body["parallel_tool_calls"] = false;
@@ -866,7 +903,7 @@ int test_messages_and_media() {
         failures += check(parse(body).generation.messages[0].content[0].image_detail == detail,
                           "an OpenAI image detail was not carried to the media");
     }
-    body["messages"][0]["content"][0]["image_url"]["detail"] = "unsupported";
+    body["messages"][0]["content"][0]["image_url"]["detail"] = "original";
     failures += check(api_error([&] { (void)parse(body); }).code == "image_detail_not_supported",
                       "an unknown image detail was accepted");
     RequestLimits lenient        = limits();
@@ -874,12 +911,8 @@ int test_messages_and_media() {
     const auto lenient_media     = parse_chat_completion_request(body, lenient).generation;
     failures += check(lenient_media.messages[0].content[0].image_detail ==
                               ninfer::ImageDetail::Auto &&
-                          !lenient_media.messages[0].content[0].unknown_image_detail.has_value(),
+                          lenient_media.messages[0].content[0].unknown_image_detail.empty(),
                       "--lenient-image-detail did not read an unknown detail as auto");
-    body["messages"][0]["content"][0]["image_url"]["detail"] = "auto";
-    body["messages"][0]["content"][0]["image_url"]["detail"] = "";
-    failures += check(api_error([&] { (void)parse(body); }).code == "image_detail_not_supported",
-                      "empty image detail was silently accepted as auto");
     body["messages"][0]["content"][0]["image_url"]["detail"] = "auto";
 
     auto content_rejected = [&](const char* role, const char* type) {
@@ -908,7 +941,7 @@ int test_messages_and_media() {
                Json::array({Json{{"type", "text"}, {"text", "captured"}},
                             Json{{"type", "image_url"},
                                  {"image_url", Json{{"url", "https://example.test/capture.png"},
-                                                    {"detail", "original"}}}}})}}});
+                                                    {"detail", "auto"}}}}})}}});
     const GenerationRequest tool_image = parse(body).generation;
     failures += check(tool_image.messages.back().role == ninfer::ChatRole::Tool &&
                           tool_image.messages.back().tool_call_id == "call_capture" &&
@@ -1126,6 +1159,23 @@ int test_reasoning_and_extensions() {
     resolved                = resolve_prompt_semantics(parse(body).generation, server);
     failures += check(!resolved.reasoning_effort && resolved.enable_thinking == false,
                       "server effort default applied to a non-thinking request");
+    // Chat Completions keeps the thinking switch and the effort coupled: an effort that enables
+    // thinking conflicts with a request that turns it off.
+    for (const auto& disabling :
+         {Json{{"enable_thinking", false}},
+          Json{{"chat_template_kwargs", Json{{"enable_thinking", false}}}}}) {
+        body = base_request();
+        body.update(disabling);
+        body["reasoning_effort"] = "high";
+        failures += check(api_error([&] { (void)semantics(parse(body).generation); }).code ==
+                              "conflicting_template_option",
+                          "disabled thinking with an enabling effort was not refused");
+    }
+    body                     = base_request();
+    body["enable_thinking"]  = false;
+    body["reasoning_effort"] = "none";
+    failures += check(semantics(parse(body).generation).enable_thinking == false,
+                      "disabled thinking with reasoning_effort none was not accepted");
     server.enable_thinking = false;
     resolved               = resolve_prompt_semantics(plain, server);
     failures += check(!resolved.reasoning_effort && resolved.enable_thinking == false,
@@ -1136,6 +1186,36 @@ int test_reasoning_and_extensions() {
     failures += check(resolved.reasoning_effort == ninfer::ReasoningEffort::Medium &&
                           resolved.enable_thinking == true,
                       "request effort under --no-thinking did not enable thinking");
+    return failures;
+}
+
+// vLLM's bad_words: normalized into the Engine's options, malformed fields refused on the field,
+// and refused on a server without grammar masks whatever --unconstrained-response-format says.
+int test_bad_words() {
+    int failures      = 0;
+    Json body         = base_request();
+    body["bad_words"] = Json::array({"<message", "  <think", "<message"});
+    const GenerationRequest banned = parse(body).generation;
+    failures += check(banned.bad_words == std::vector<std::string>{"<message", "<think"},
+                      "bad_words lose leading whitespace and duplicates");
+    failures += check(options(banned).execution.bad_words == banned.bad_words,
+                      "bad_words reach the Engine's options");
+    for (const Json& malformed : {Json("<message"), Json::array({"<a", 3}), Json::array({" "}),
+                                  Json::array({std::string(300, 'x')})}) {
+        body["bad_words"]    = malformed;
+        const ApiError error = api_error([&] { (void)parse(body); });
+        failures += check(error.param == "bad_words" && error.code == "invalid_bad_words",
+                          "malformed bad_words refused: " + malformed.dump().substr(0, 40));
+    }
+    body["bad_words"] = nullptr;
+    failures += check(parse(body).generation.bad_words.empty(), "null bad_words ban nothing");
+    const ApiError unavailable =
+        api_error([&] { (void)drop_unavailable_constraints(banned, false, true); });
+    failures += check(unavailable.code == "bad_words_not_supported" &&
+                          unavailable.param == "bad_words",
+                      "bad_words ran unenforced on a server without grammar masks");
+    failures += check(!drop_unavailable_constraints(banned, true, false),
+                      "a server with grammar masks dropped bad_words");
     return failures;
 }
 
@@ -1191,15 +1271,24 @@ int test_stops_and_ranges() {
     failures += check(api_error([&] { (void)parse(body); }).param == "ignore_eos",
                       "a non-boolean ignore_eos is rejected");
 
-    // The translator owns the sampler value range. Above the 20-candidate domain it clamps, so a
-    // client carrying the llama.cpp/Ollama default of 40 is served; negative values stay errors.
+    // The translator owns the sampler value range. Above the 64-candidate domain it clamps;
+    // negative values stay errors. Temperature has no upper bound and penalties none at all.
     body                                 = base_request();
-    body["top_k"]                        = 40;
+    body["top_k"]                        = 100;
+    body["temperature"]                  = 3.5;
+    body["presence_penalty"]             = 4.0;
+    body["frequency_penalty"]            = -3.0;
     const GenerationRequest wide_top_k   = parse(body).generation;
-    failures += check(options(wide_top_k).execution.sampling.top_k == 20,
-                      "Engine translator did not clamp top_k to the candidate domain");
-    body["post_thinking"]                = Json{{"top_k", 64}};
-    failures += check(options(parse(body).generation).execution.post_thinking_sampling->top_k == 20,
+    failures += check(options(wide_top_k).execution.sampling.top_k == 64 &&
+                          options(wide_top_k).execution.sampling.temperature == 3.5F &&
+                          options(wide_top_k).execution.sampling.presence_penalty == 4.0F &&
+                          options(wide_top_k).execution.sampling.frequency_penalty == -3.0F,
+                      "Engine translator did not keep wide sampling values (top_k clamped to 64)");
+    body.erase("temperature");
+    body.erase("presence_penalty");
+    body.erase("frequency_penalty");
+    body["post_thinking"]                = Json{{"top_k", 65}};
+    failures += check(options(parse(body).generation).execution.post_thinking_sampling->top_k == 64,
                       "post_thinking top_k was not clamped to the candidate domain");
     body.erase("post_thinking");
     body["top_k"]                        = -3;
@@ -1222,13 +1311,9 @@ GenerationOutcome sample_outcome() {
     outcome.completion_tokens                   = 7;
     outcome.reasoning_tokens                    = 3;
     outcome.finish_reason                       = ninfer::FinishReason::StopToken;
-    outcome.metrics.computed_prefill_tokens     = 8;
     outcome.metrics.prefix_cache_hit_tokens     = 12;
     outcome.metrics.prompt_wall_seconds         = 0.04;
     outcome.metrics.generation_wall_seconds     = 0.03;
-    outcome.metrics.engine_timing.decode_rounds = 3;
-    outcome.metrics.speculative_rounds = 2;
-    outcome.metrics.speculative_fallback_steps = 1;
     outcome.metrics.speculative_draft_tokens    = 9;
     outcome.metrics.speculative_accepted_tokens = 6;
     return outcome;
@@ -1238,43 +1323,10 @@ OpenAIChatResponseIdentity identity() {
     return OpenAIChatResponseIdentity{.id = "chatcmpl-test", .model = "qwen", .created = 42};
 }
 
-int test_monitor_outcome() {
-    int failures = 0;
-    auto outcome = sample_outcome();
-    outcome.metrics.ttft_seconds = 0.8;
-    outcome.metrics.prompt_wall_seconds = 0.2;
-    outcome.metrics.generation_wall_seconds = 0.3;
-    outcome.metrics.speculative_backend = ninfer::SpeculativeBackend::Mtp;
-    outcome.metrics.speculative_draft_tokens = 40;
-    outcome.metrics.speculative_accepted_tokens = 25;
-    outcome.metrics.ngram_drafted_tokens = 10;
-    outcome.metrics.ngram_accepted_tokens = 5;
-    outcome.finish_reason = ninfer::FinishReason::OutputLimit;
-    outcome.tool_calls.clear();
-    const auto row = kvmem_monitor_outcome(outcome);
-    const auto timings = completion_timings_json(outcome);
-    failures += check(row["prefill_ms"] == timings["prompt_ms"] && row["decode_ms"] == timings["predicted_ms"], "monitor uses native phase timings");
-    failures += check(row["ttft_ms"] == 200 && row["ttft_request_ms"] == 800 && row["ttft_scope"] == "execution", "monitor separates execution and queued TTFT");
-    failures += check(row["finish_reason"] == "length" && row["drafts_offered"] == 40 && row["mtp_drafts_offered"] == 30 && row["mtp_drafts_accepted"] == 20, "monitor reports actual MTP separately from copy drafts");
-    failures += check(row["decode_tps_mean"] == timings["predicted_per_second"], "monitor retains native request mean");
-    outcome.finish_reason = ninfer::FinishReason::Cancelled;
-    failures += check(kvmem_monitor_outcome(outcome)["finish_reason"] == "cancelled", "monitor retains cancellation");
-    outcome.completion_tokens = 0;
-    failures += check(kvmem_monitor_outcome(outcome)["ttft_ms"].is_null(), "no first token means unavailable TTFT");
-    outcome.metrics.speculative_backend = ninfer::SpeculativeBackend::None;
-    failures += check(!kvmem_monitor_outcome(outcome).contains("mtp_drafts_offered"), "copy-only runs do not claim MTP");
-    return failures;
-}
-
 int test_aggregate_response() {
     int failures              = 0;
     GenerationOutcome outcome = sample_outcome();
     Json response             = Json::parse(make_chat_completion_response(identity(), outcome));
-    const auto& diagnostic = response["kvmem"]["speculative"];
-    failures += check(diagnostic["generation_rounds"] == 3 && diagnostic["output_tokens"] == 6 &&
-                          diagnostic["tokens_per_round"] == 2.0 && diagnostic["ms_per_round"] == 10.0 &&
-                          diagnostic["fallback_rounds"] == 1,
-                      "KVMem diagnostics retain explicit native round counts and first-token scope");
     failures += check(response["choices"][0]["message"]["content"] == "answer" &&
                           response["choices"][0]["message"]["reasoning_content"] == "thought" &&
                           response["choices"][0]["message"]["refusal"].is_null(),
@@ -1319,22 +1371,6 @@ int test_aggregate_response() {
         "aggregate timings use exact cache and N-1 generation intervals");
     failures += check(!response.contains("id_slot") && !response.contains("session_digest"),
                       "an unretained session advertised a slot identity");
-    for (const bool admitted : {false, true}) {
-        GenerationOutcome cancelled;
-        cancelled.prompt_tokens = 6400;
-        cancelled.finish_reason = ninfer::FinishReason::Cancelled;
-        cancelled.metrics.computed_prefill_tokens = admitted ? 1920 : 0;
-        cancelled.metrics.prefix_cache_hit_tokens = admitted ? 4224 : 0;
-        cancelled.metrics.prompt_wall_seconds = 2.0;
-        const Json partial = Json::parse(make_chat_completion_response(identity(), cancelled));
-        failures += check(partial["usage"]["prompt_tokens"] == 6400 &&
-                              partial["timings"]["cache_n"] == (admitted ? 4224 : 0) &&
-                              partial["timings"]["prompt_n"] == (admitted ? 1920 : 0) &&
-                              partial["timings"]["prompt_per_second"] == (admitted ? 960.0 : 0.0) &&
-                              partial["timings"]["predicted_n"] == 0,
-                          "cancelled timings must separate logical input from completed work");
-    }
-
     GenerationOutcome retained = outcome;
     retained.id_slot           = 3;
     retained.session_digest    = "0123456789abcdef";
@@ -1452,6 +1488,30 @@ int test_stream_response() {
             tool_delta["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] == "Edit" &&
             parse_sse(tool_events[1])["choices"][0]["finish_reason"] == "tool_calls",
         "stream encoder owns stable OpenAI tool-call shape");
+    return failures;
+}
+
+// Reasoning after content (a template that opens the text block in the prompt, Inkling 2) streams
+// as reasoning_content deltas after the content ones, live and as a terminal tail.
+int test_stream_reasoning_after_content() {
+    int failures = 0;
+    OpenAIChatStream stream(identity(), false);
+    (void)stream.start();
+    (void)stream.content_delta("answer");
+    const Json late = parse_sse(stream.reasoning_delta("checked"));
+    failures += check(late["choices"][0]["delta"]["reasoning_content"] == "checked" &&
+                          !late["choices"][0]["delta"].contains("content"),
+                      "reasoning after content did not stream as a reasoning_content delta");
+    GenerationOutcome outcome             = sample_outcome();
+    outcome.text                          = "answer";
+    outcome.reasoning                     = "checked twice";
+    const std::vector<std::string> events = stream.finish(outcome);
+    failures += check(events.size() == 3 &&
+                          parse_sse(events[0])["choices"][0]["delta"]["reasoning_content"] ==
+                              " twice" &&
+                          parse_sse(events[1])["choices"][0]["finish_reason"] == "stop" &&
+                          events[2] == "data: [DONE]\n\n",
+                      "a terminal reasoning tail after content was not emitted");
     return failures;
 }
 
@@ -1657,6 +1717,31 @@ int test_graft_extension() {
     return failures;
 }
 
+// llama.cpp's per-request LoRA scales: [{id, scale}], ids checked against the loaded adapters later.
+int test_lora_extension() {
+    Json body    = base_request();
+    int failures = check(!parse(body).generation.lora, "absent lora was not left unset");
+    body["lora"] = Json::array({{{"id", 1}, {"scale", 0.5}}, {{"id", 0}, {"scale", -1}}});
+    const auto lora = parse(body).generation.lora;
+    failures += check(lora && lora->size() == 2 && (*lora)[0].id == 1 &&
+                          (*lora)[0].scale == 0.5F && (*lora)[1].id == 0 &&
+                          (*lora)[1].scale == -1.0F,
+                      "lora entries were not parsed in order");
+    body["lora"] = Json::array();
+    failures += check(parse(body).generation.lora && parse(body).generation.lora->empty(),
+                      "an empty lora list did not select no adapter");
+    for (const Json& invalid : {Json(5), Json::array({{{"id", 0}}}),
+                                Json::array({{{"id", -1}, {"scale", 1}}}),
+                                Json::array({{{"id", 8}, {"scale", 1}}}),
+                                Json::array({{{"id", 0.5}, {"scale", 1}}}),
+                                Json::array({{{"id", 0}, {"scale", "1"}}})}) {
+        body["lora"] = invalid;
+        failures += check(api_error([&] { (void)parse(body); }).param == "lora",
+                          "invalid lora was accepted: " + invalid.dump());
+    }
+    return failures;
+}
+
 } // namespace
 
 int test_assistant_continuation_mode() {
@@ -1745,15 +1830,11 @@ int test_prompt_cache_key_grants_long_anchor() {
     return failures;
 }
 
-int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--image-detail-only") {
-        const int failures = test_messages_and_media();
-        if (failures == 0) { std::cout << "OpenAI Chat image detail tests passed\n"; }
-        return failures == 0 ? 0 : 1;
-    }
+int main() {
     int failures = 0;
     failures += test_prompt_cache_key_grants_long_anchor();
     failures += test_graft_extension();
+    failures += test_lora_extension();
     failures += test_thinking_budget_extension();
     failures += test_request_envelope_and_sampling();
     failures += test_structured_output();
@@ -1764,9 +1845,10 @@ int main(int argc, char** argv) {
     failures += test_messages_and_media();
     failures += test_reasoning_and_extensions();
     failures += test_stops_and_ranges();
-    failures += test_monitor_outcome();
+    failures += test_bad_words();
     failures += test_aggregate_response();
     failures += test_stream_response();
+    failures += test_stream_reasoning_after_content();
     failures += test_stream_observations();
     failures += test_common_objects();
     failures += test_assistant_continuation_mode();

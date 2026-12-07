@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "core/qtype.h"
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
@@ -153,7 +154,8 @@ void verify_real_plan(const char* artifact) {
                     options.speculative.ngram_draft_tokens   = ngram;
                     options.speculative.proposal_head        = ninfer::ProposalHead::Optimized;
                     options.context_cache.device_state_slots = 1;
-                    options.use_cuda_graph                   = graphs != 0;
+                    options.cuda_graph_mode =
+                        graphs != 0 ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
                     auto planner     = qwen::make_sequence_planner(parameters, device, options);
                     const auto pages = planner.capacity_curve().minimum_main_page_groups;
                     bytes[graphs] = std::move(planner).finalize(pages).device_reservation_bytes();

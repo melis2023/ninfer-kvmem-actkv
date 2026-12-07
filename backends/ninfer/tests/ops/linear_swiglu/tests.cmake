@@ -4,10 +4,6 @@ ninfer_test_includes(ninfer_linear_swiglu_test_support)
 ninfer_op_oracle_options(ninfer_linear_swiglu_test_support)
 target_link_libraries(ninfer_linear_swiglu_test_support PUBLIC ninfer_ops)
 
-ninfer_add_op_test(ninfer_linear_swiglu_ptq1_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ptq1.cpp"
-  LIBRARIES ninfer_linear_swiglu_test_support)
-
 ninfer_add_op_test(ninfer_linear_swiglu_q4_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q4_a16.cpp"
   LIBRARIES ninfer_linear_swiglu_test_support)
@@ -15,6 +11,11 @@ ninfer_add_op_test(ninfer_linear_swiglu_q4_a16_test
 ninfer_add_op_test(ninfer_linear_swiglu_q8_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_a16.cpp"
   LIBRARIES ninfer_linear_swiglu_test_support)
+
+# The two-parent form over BF16 and row-split parents (a tensor-parallel rank's gate and up rows).
+ninfer_add_op_test(ninfer_linear_swiglu_pair_rowsplit_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pair_rowsplit.cpp"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_linear_swiglu_nvfp4_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4.cpp"

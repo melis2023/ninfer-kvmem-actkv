@@ -36,14 +36,28 @@ struct FlashAttentionArgs {
     // Optional FP32 [query_heads]: head h's sink logit joins each of its softmax denominators as
     // exp(sinks[h] - max), a key without a value.
     const float* sinks = nullptr;
-    // Optional, device [ceil(tokens / flash_attention_tile_rows(head_dim))]: per tile of query
-    // rows, a multiple of 256 at or past which every slot is masked for every row of the tile. The
-    // launch skips those slots.
-    const int* kv_max = nullptr;
+    // Optional, from flash_attention_windows of this mask, head width and query rows: each tile
+    // of query rows runs only the key blocks of its window, the slots any of its rows sees.
+    const int* windows = nullptr;
 };
 
-// Query rows per tile of the launch (the granularity of FlashAttentionArgs::kv_max).
+// Query rows per tile of the launch (the granularity of FlashAttentionArgs::windows).
 [[nodiscard]] int flash_attention_tile_rows(int head_dim);
+
+// Key slots per block of the launch at this head width (the unit of a window).
+[[nodiscard]] int flash_attention_key_block(int head_dim);
+
+// The ints flash_attention_windows writes for `tokens` query rows at this head width.
+[[nodiscard]] std::size_t flash_attention_window_ints(int head_dim, int tokens);
+
+// Each tile's window of an F16 mask [tokens][mask_row_halves] over `slots` (as
+// FlashAttentionArgs takes it): of the launch's key blocks, ring-ordered, the shortest run that
+// holds every slot (a value other than -inf) any row of the tile sees, as {first block, count}.
+// Blocks outside it hold only -inf for those rows, so a launch with the windows skips them; the
+// slots may wrap around the ring (a sliding window's staging ring). Several launches over one
+// mask, head width and token count share the windows.
+void flash_attention_windows(int head_dim, const void* mask, std::int64_t mask_row_halves,
+                             int tokens, int slots, int* windows, cudaStream_t stream);
 
 // Workspace the launch needs (the stream-k partial results), for any `tokens` up to the given count.
 [[nodiscard]] std::size_t flash_attention_workspace_bytes(int head_dim, int query_heads,

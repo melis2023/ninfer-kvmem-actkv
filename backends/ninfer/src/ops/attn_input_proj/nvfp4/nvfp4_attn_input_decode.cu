@@ -1,7 +1,7 @@
 #include "core/weight.h"
 #include "ops/attn_input_proj/nvfp4/nvfp4_attn_input_plan.h"
 
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ops/kernel/rmsnorm.cuh"
 #include "ops/linear/nvfp4/nvfp4_config.h"
 #include "ops/linear/nvfp4/nvfp4_gemv.cuh"
@@ -119,9 +119,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void rmsnorm_nv
     float accumulators[Schedule::kRowsPerWarp][Schedule::kAccumulatorChains] = {};
     compute_nvfp4_rows<Geometry, Schedule>(reinterpret_cast<const __nv_bfloat16*>(staged), codes,
                                            scales, gemv_shared,
-                                           inverse_weight_divisor * 32768.0F,
-                                           // folds the decoder's 2^14 rescale and the table's
-                                           // half scale (bit-exact)
+                                           inverse_weight_divisor * kNvfp4A16CoefficientFold,
                                            parent_rows, flat_row0, lane, accumulators);
 
 #pragma unroll

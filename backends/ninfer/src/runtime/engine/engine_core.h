@@ -5,6 +5,7 @@
 #include "core/device.h"
 #include "core/resident_memory.h"
 #include "core/device_snapshot.h"
+#include "core/device_wait.h"
 #include "core/nvtx.h"
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
@@ -14,6 +15,7 @@
 #include "ninfer/request.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
+#include "runtime/engine/prefill_pacing.h"
 #include "runtime/engine/request_record.h"
 #include "runtime/engine/context_cache/resource_manager.h"
 #include "runtime/engine/diagnostics.h"
@@ -21,9 +23,9 @@
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/worker_fault.h"
+#include "kvmem/memory_contract.hpp"
 #include "runtime/engine/worker_recovery.h"
 #include "text/structured_output.h"
-#include "kvmem/memory_contract.hpp"
 
 #include <algorithm>
 #include <array>
@@ -109,11 +111,17 @@ public:
           branch_anchors_(options.context_cache.enabled && options.context_cache.branch_anchors),
           endpoint_anchors_(options.context_cache.enabled && options.context_cache.endpoint_anchors),
           recover_invariant_failures_(options.recover_invariant_failures),
-          kv_lease_growth_(options.context_cache.kv_lease_growth),
+          kv_lease_growth_(options.context_cache.kv_lease_growth.value_or(false)),
+          parking_(kv_lease_growth_),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           context_cache_enabled_(options.context_cache.enabled),
+          // The Program's step, which may differ from the requested chunk: pacing and the
+          // charges of cut steps use the unit the service projection counts.
+          prefill_chunk_(std::max<std::uint32_t>(instance.program->prefill_chunk(), 1)),
+          pacing_(options.prefill_stall_budget_ms, options.prefill_stall_round_budget.value_or(false),
+                  context_cost),
           resources_(make_resource_manager(options, std::move(context_cost))),
           suspend_options_(options.suspend) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
@@ -179,7 +187,9 @@ public:
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
         worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
+            std::optional<DeviceWaitWatch> watched;
             try {
+                watched.emplace(device_, "Engine worker");
                 device_.bind_to_current_thread();
                 startup.set_value();
             } catch (...) {
@@ -313,6 +323,10 @@ public:
                 throw std::invalid_argument(
                     "structured output requires an Engine started with structured_output");
             }
+            if (!member.options.execution.bad_words.empty() && !structured_output_) {
+                throw std::invalid_argument(
+                    "bad_words require an Engine started with structured_output");
+            }
             if (member.pending_deadline == Clock::time_point{}) {
                 member.pending_deadline = submitted + pending_timeout_;
             }
@@ -373,14 +387,33 @@ public:
                     instance_.frontend.thinking_control_token_count());
                 auto output = instance_.frontend.make_output_session(
                     member.prompt, options.stop, options.output, options.execution.thinking,
-                    options.execution.structured_output, options.tool_choice);
+                    options.execution.structured_output, options.execution.bad_words);
+                // Strict tool arguments bring a grammar without a structured final format.
+                if (output.grammar_state() && !structured_output_) {
+                    throw std::invalid_argument(
+                        "strict tool arguments require an Engine started with structured_output");
+                }
                 options.execution.grammar = output.grammar_state();
-                options.execution.suppressed_tool_open = output.suppressed_tool_open();
+                // Banned words go back to where a word began by queueing the request again
+                // (requeue_request), from a copy of its prompt, and a park queues it again where
+                // it stands (park_for_device_kv). A branched read keeps every completing token
+                // out with its masks instead, and is never parked.
+                std::optional<typename Request::Requeue> requeue;
+                const bool rewinds = !options.execution.bad_words.empty();
+                if ((rewinds || parking_) && !options.execution.branches) {
+                    requeue.emplace(typename Request::Requeue{
+                        .prompt = instance_.frontend.continue_prompt(member.prompt, {}, nullptr),
+                        .requested_output_tokens = options.execution.requested_output_tokens,
+                        .sampling                = options.execution.sampling,
+                    });
+                    if (rewinds) { output.allow_bad_words_rewind(true); }
+                }
                 requests.push_back(std::make_shared<Request>(
                     first_request_id + k, first_publication_order + k, std::move(member.prompt),
                     std::move(output), member.prompt_summary, member.prepare_seconds,
                     std::move(options), member.consumer_mode, member.observation,
                     member.pending_deadline, submitted));
+                requests.back()->requeue = std::move(requeue);
                 effective_budgets.push_back(
                     requests.back()->output.thinking_stats().effective_budget);
             }
@@ -462,6 +495,7 @@ public:
     ResidencyStatus suspend(std::optional<bool> auto_resume) {
         require_suspend_enabled();
         std::scoped_lock lock(execution_mutex_);
+        const DeviceWaitWatch watched(device_, "Engine caller");
         device_.bind_to_current_thread();
         if (suspended_.load(std::memory_order_acquire)) {
             auto_resume_.store(auto_resume.value_or(suspend_options_.auto_resume),
@@ -504,6 +538,7 @@ public:
     ResidencyStatus resume() {
         require_suspend_enabled();
         std::scoped_lock lock(execution_mutex_);
+        const DeviceWaitWatch watched(device_, "Engine caller");
         device_.bind_to_current_thread();
         resume_locked();
         return residency();
@@ -527,6 +562,7 @@ public:
               std::string_view expected_digest, std::string_view session_path,
               const std::function<void()>& claim) {
         std::scoped_lock lock(execution_mutex_);
+        const DeviceWaitWatch watched(device_, "Engine caller");
         device_.bind_to_current_thread();
         ensure_resident_locked();
         require_settled_slot(slot);
@@ -546,6 +582,7 @@ public:
                  std::string_view model_binding, std::string_view session_path,
                  const std::function<void()>& claim) {
         std::scoped_lock lock(execution_mutex_);
+        const DeviceWaitWatch watched(device_, "Engine caller");
         device_.bind_to_current_thread();
         ensure_resident_locked();
         if (!context_cache_enabled_) {
@@ -596,6 +633,7 @@ public:
     std::uint32_t erase_slot(std::uint32_t slot, std::string_view expected_digest,
                              const std::function<void(const std::string&)>& claim) {
         std::scoped_lock lock(execution_mutex_);
+        const DeviceWaitWatch watched(device_, "Engine caller");
         ensure_resident_locked();
         require_settled_slot(slot);
         const auto view = resources_.catalog_slot(slot);
@@ -898,15 +936,18 @@ private:
         detail_range.emplace(nvtx::Name::StatsPublication, nvtx::Category::Control);
         RuntimeStats snapshot = cumulative_stats_;
         resources_.populate_runtime_stats(*instance_.program, snapshot);
-        if constexpr (requires { instance_.program->expert_residency_stats(); }) {
-            snapshot.experts = instance_.program->expert_residency_stats();
-        }
         // Sample Program-owned host gauges at the existing execution boundary.
         // HTTP pollers read only this published snapshot and never query CUDA.
         if (kvmem_enabled_) snapshot.kvmem = instance_.program->memory_summary().kvmem;
+        if constexpr (requires { instance_.program->expert_residency_stats(); }) {
+            snapshot.experts = instance_.program->expert_residency_stats();
+        }
         {
             std::lock_guard lock(queue_mutex_);
             snapshot.waiting_requests = static_cast<std::uint32_t>(pending_.size());
+            snapshot.parked_requests  = static_cast<std::uint32_t>(std::count_if(
+                pending_.begin(), pending_.end(),
+                [](const std::shared_ptr<Request>& request) { return request->parked; }));
             const Clock::time_point now = Clock::now();
             for (const auto& request : pending_) {
                 if (snapshot.queue_entries == RuntimeStats::kQueueReportCap) { break; }
@@ -1227,7 +1268,7 @@ private:
 
     void append_output(const std::shared_ptr<Request>& request, PublishedOutput output,
                        std::optional<GenerationTimingObservation> timing = std::nullopt) {
-        apply_post_thinking_sampling(*request);
+        sync_request_sampling(*request);
         if (output.empty() && !timing) { return; }
         const bool streaming = request->consumer_mode == OutputConsumerMode::Streaming;
         {
@@ -1243,20 +1284,43 @@ private:
         if (streaming) { request->cv.notify_one(); }
     }
 
-    // Every commit ends here, whether the model or a thinking-budget control closed the reasoning
-    // block, so the lane switches before its next round samples.
-    void apply_post_thinking_sampling(Request& request) {
-        if (request.post_thinking_applied || !request.options.execution.post_thinking_sampling ||
-            !request.sequence || !request.output.reasoning_closed()) {
+    // Every commit and sequence admission ends here so the lane switches sampling on reasoning
+    // close and exempts open tool-call bodies from presence/frequency penalties before the next
+    // round samples.
+    void sync_request_sampling(Request& request) {
+        if (!request.sequence) { return; }
+        const ResolvedExecutionOptions& exec = request.options.execution;
+        const bool post_thinking =
+            request.post_thinking_applied ||
+            (exec.post_thinking_sampling && request.output.reasoning_closed());
+        const bool exempt = request.output.in_tool_call();
+        if (post_thinking == request.post_thinking_applied &&
+            exempt == request.tool_penalty_exempt) {
             return;
         }
-        instance_.program->update_sampling(*request.sequence,
-                                           *request.options.execution.post_thinking_sampling);
-        request.post_thinking_applied = true;
+        ResolvedSamplingParameters effective =
+            post_thinking ? *exec.post_thinking_sampling : exec.sampling;
+        if (exempt) {
+            effective.presence_penalty  = 0.0F;
+            effective.frequency_penalty = 0.0F;
+        }
+        instance_.program->update_sampling(*request.sequence, effective);
+        if (post_thinking && !request.post_thinking_applied) {
+            request.post_thinking_applied = true;
+            if (request.requeue) {
+                request.requeue->post_thinking_at =
+                    static_cast<std::uint32_t>(request.generated.size());
+            }
+        }
+        request.tool_penalty_exempt = exempt;
     }
 
     void publish_prompt_progress(const std::shared_ptr<Request>& request) {
-        if (!request->observation.prompt_progress) { return; }
+        // A request queued again after a banned-word rewind has reported its prompt already.
+        if (!request->observation.prompt_progress ||
+            (request->requeue && request->requeue->requeues != 0)) {
+            return;
+        }
         if (!request->admitted_begin || !request->admitted_at) {
             throw std::logic_error("prompt progress has no admitted request boundary");
         }
@@ -1284,6 +1348,10 @@ private:
             throw std::logic_error("request admission published generation start twice");
         }
         request->admitted_begin = begin;
+        request->parked         = false;
+        // A request queued again after a banned-word rewind or a park keeps its first
+        // admission's start.
+        if (request->requeue && request->requeue->requeues != 0) { return; }
         if (request->observation.phase_timings || request->observation.live_timings ||
             request->observation.prompt_progress) {
             request->admitted_at = Clock::now();
@@ -1352,6 +1420,7 @@ private:
         request->lane.reset();
         request->budget.reset();
         request->terminal_reason.reset();
+        request->requeue.reset();
         {
             std::lock_guard lock(request->mutex);
             if (request->response_done) { return; }
@@ -1379,6 +1448,7 @@ private:
         try { request->lane.reset(); } catch (...) {}
         try { request->budget.reset(); } catch (...) {}
         try { request->terminal_reason.reset(); } catch (...) {}
+        try { request->requeue.reset(); } catch (...) {}
         bool release_capacity = false;
         try {
             std::lock_guard lock(request->mutex);
@@ -1422,9 +1492,6 @@ private:
                     .count();
             generation_wall_seconds =
                 std::chrono::duration<double>(*request->last_token - *request->first_token).count();
-        } else if (request->observation.phase_timings && request->admitted_at) {
-            prompt_wall_seconds =
-                std::chrono::duration<double>(Clock::now() - *request->admitted_at).count();
         }
         release_planning_state(request);
         request->prompt      = {};
@@ -1446,15 +1513,27 @@ private:
         result.finish_reason           = reason;
         result.matched_stop_string     = request->output.matched_stop_string();
         result.timings.prepare_seconds = request->prepare_seconds;
-        result.computed_prompt_tokens = request->computed_prompt_tokens;
-        if (request->admitted_begin) {
-            result.reused_prompt_tokens = request->admitted_begin->reused_prompt_tokens;
-            result.prefix_reuse_path    = request->admitted_begin->prefix_reuse_path;
+        const std::optional<BeginSummary>& begin =
+            request->requeue && request->requeue->begin ? request->requeue->begin
+                                                            : request->begin;
+        if (begin) {
+            result.reused_prompt_tokens = begin->reused_prompt_tokens;
+            result.prefix_reuse_path    = begin->prefix_reuse_path;
+        }
+        if (request->requeue && request->requeue->requeues != 0) {
+            // What the sequences that banned-word rewinds ended measured, with this one.
+            auto& words = *request->requeue;
+            accumulate_measurements(words.timings, request->generation_timings);
+            accumulate_measurements(words.speculative, std::move(request->speculative_stats));
+            request->generation_timings = words.timings;
+            request->speculative_stats  = std::move(words.speculative);
         }
         result.timings                 = request->generation_timings;
         result.timings.prepare_seconds = request->prepare_seconds;
         result.speculative             = std::move(request->speculative_stats);
         result.thinking                = request->output.thinking_stats();
+        result.bad_words               = request->output.bad_words_stats();
+        result.kv_parks                = request->requeue ? request->requeue->parks : 0U;
         result.thinking.post_thinking_sampling = request->post_thinking_applied;
         if (request->ngram_archive) {
             result.ngram_archive.bound = true;
@@ -1493,6 +1572,7 @@ private:
         request->lane.reset();
         request->budget.reset();
         request->terminal_reason.reset();
+        request->requeue.reset();
         finish_engine_phase(completion, EngineHostPhase::CommitOutput);
         result.engine_timing = request->host_timing.public_snapshot();
         {
@@ -1503,6 +1583,84 @@ private:
         }
         if (mark_completed(request)) { release_reserved_capacity(); }
         request->cv.notify_one();
+    }
+
+    // A banned-word rewind on the Program, which cannot take a sequence back to an earlier state,
+    // or a park (park_for_device_kv). The request's sequence has ended (settle_terminal_requests)
+    // and the request queues again at the head of the FIFO, its prompt the submitted one followed
+    // by the generated tokens the rewind or park keeps. The cache resumes it from the deepest state
+    // it holds, and its first draw is the position after them, where after a rewind the output
+    // session's masks now ban the dropped token. What was published stays published; the output
+    // session already stands at that position. A parked request does not expire in the queue: its
+    // client's stream has begun.
+    void requeue_request(const std::shared_ptr<Request>& request) {
+        auto& words                = *request->requeue;
+        const std::uint32_t target = *words.target;
+        if (target != request->generated.size() || target >= words.requested_output_tokens) {
+            throw std::logic_error("requeued request lost its generated prefix");
+        }
+        words.target.reset();
+        const bool park         = request->park_requested;
+        request->park_requested = false;
+        request->lease_hold     = false;
+        if (park) {
+            ++words.parks;
+            ++cumulative_stats_.kv_lease_parked_requests;
+            request->parked = true;
+        }
+        accumulate_measurements(words.timings, request->generation_timings);
+        accumulate_measurements(words.speculative, std::move(request->speculative_stats));
+        request->generation_timings = {};
+        request->speculative_stats  = {};
+        if (words.requeues == 0) { words.begin = request->begin; }
+        ++words.requeues;
+
+        ResolvedExecutionOptions& execution = request->options.execution;
+        execution.requested_output_tokens   = words.requested_output_tokens - target;
+        // The first generated token's readout belongs to the request's first draw.
+        if (target != 0) { execution.readout_tokens.clear(); }
+        // The lane starts with the sampling the output stands at, and its penalties count what
+        // they counted before: every kept token, or those since the post-thinking switch when
+        // only that sampling has penalties.
+        const bool post_thinking =
+            execution.post_thinking_sampling && request->output.reasoning_closed();
+        execution.sampling = post_thinking ? *execution.post_thinking_sampling : words.sampling;
+        const bool first_penalties =
+            words.sampling.presence_penalty != 0.0F || words.sampling.frequency_penalty != 0.0F;
+        execution.penalized_prompt_tokens =
+            post_thinking && !first_penalties
+                ? target - std::min(target, words.post_thinking_at.value_or(target))
+                : target;
+        request->post_thinking_applied = post_thinking;
+        request->tool_penalty_exempt   = false;
+        if (!post_thinking) { words.post_thinking_at.reset(); }
+
+        request->prompt = instance_.frontend.continue_prompt(words.prompt, request->generated,
+                                                             request->ngram_archive.get());
+        release_planning_state(request);
+        request->sequence.reset();
+        request->lane.reset();
+        request->budget.reset();
+        request->terminal_reason.reset();
+        request->admitted_begin.reset();
+        request->begin.reset();
+        request->model_state              = EngineRequestState::Waiting;
+        request->capture_pending          = false;
+        request->post_capture_state       = EngineRequestState::Prefill;
+        request->lease_shortfall_reported = false;
+        request->remaining_service_work   = 0;
+        request->backfill_epoch           = 0;
+        request->backfill_class           = BackfillClass::None;
+        request->computed_prompt_tokens   = 0;
+        request->paced_prefill_tokens     = 0;
+        request->retained_slot            = -1;
+        request->retained_session_digest.clear();
+        request->deadline = park ? Clock::time_point::max() : Clock::now() + pending_timeout_;
+        {
+            std::lock_guard lock(queue_mutex_);
+            pending_.push_front(request);
+        }
+        request_admission_check();
     }
 
     void complete_cancelled(const std::shared_ptr<Request>& request) {
@@ -1614,8 +1772,13 @@ private:
             // Free the slot and publish the post-release snapshot before waking the caller so
             // runtime_stats() read after generate() returns reflects the released lane.
             remove_completed_slot(lane);
-            publish_runtime_stats();
-            complete_success(request, reason);
+            if (request->requeue && request->requeue->target) {
+                requeue_request(request);
+                publish_runtime_stats();
+            } else {
+                publish_runtime_stats();
+                complete_success(request, reason);
+            }
             boundary = begin_host_phase();
             changed  = true;
         }
@@ -1685,8 +1848,7 @@ private:
     // Structured output: a lane whose next grammar mask is still computing sits out the round
     // (the others run without it), and one whose mask failed ends with an explicit error.
     void admit_structured_lanes(RoundMembership& membership, HostPhaseMeasurement& boundary) {
-        // Tool constraints are available without the final-response-format option too.
-        if (membership.empty()) { return; }
+        if (!structured_output_ || membership.empty()) { return; }
         const bool transaction = instance_.program->has_context_transaction();
         std::size_t kept       = 0;
         for (std::size_t row = 0; row < membership.size; ++row) {
@@ -1803,12 +1965,17 @@ private:
 
         std::array<LaneId, kMaximumConcurrency> lanes{};
         std::array<CommitDecision, kMaximumConcurrency> decisions{};
+        // The tokens each row's output took; its sequence keeps fewer when the turn ends at a
+        // stop string whose match began inside the round.
+        std::array<std::uint32_t, kMaximumConcurrency> output_tokens{};
         std::array<FinishReason, kMaximumConcurrency> finish_reasons{};
         std::array<ContinuationAction, kMaximumConcurrency> continuations{};
         std::array<std::size_t, kMaximumConcurrency> generated_sizes{};
         std::array<bool, kMaximumConcurrency> cancelled{};
         // A row whose tokens its request's grammar rejects ends with this error instead.
         std::array<std::exception_ptr, kMaximumConcurrency> row_errors{};
+        // The generated tokens a row's banned-word rewind or park keeps (requeue_request).
+        std::array<std::optional<std::uint32_t>, kMaximumConcurrency> rewinds{};
         bool generated_staged = false;
         std::array<std::shared_ptr<Request>, kMaximumConcurrency> terminal_requests{};
         std::array<std::uint32_t, kMaximumConcurrency> terminal_lanes{};
@@ -1857,6 +2024,37 @@ private:
                     finish_reasons[row] = FinishReason::Cancelled;
                     continue;
                 }
+                if (pending.numerical_fault(row) ||
+                    (decode_round && row == 0 &&
+                     consume_armed_numerical_fault(armed_decode_numerical_faults))) {
+                    // The row's logits were not finite. What the sequence published before this
+                    // round came from finite logits, so only this request ends: with the error,
+                    // its sequence released as a cancelled one's, and every other row commits. A
+                    // release waits for a global context transaction, so during one the failure
+                    // takes the recovery a prompt's does.
+                    if (instance_.program->has_context_transaction()) {
+                        throw runtime::NumericalFault(
+                            "the model produced non-finite logits during a context transaction");
+                    }
+                    publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
+                                       "lane %u request %llu: non-finite logits or a token outside "
+                                       "the vocabulary after %zu generated tokens - ending the "
+                                       "request",
+                                       lane, static_cast<unsigned long long>(request->id),
+                                       request->generated.size());
+                    row_errors[row] = std::make_exception_ptr(RequestError(
+                        RequestErrorKind::NumericalFailure,
+                        "the model produced non-finite logits while generating"));
+                    (void)request->output.preview_terminal(FinishReason::Cancelled);
+                    cancelled[row] = true;
+                    decisions[row] = CommitDecision{
+                        .accepted_tokens = 0,
+                        .terminal        = true,
+                        .cancelled       = true,
+                    };
+                    finish_reasons[row] = FinishReason::Cancelled;
+                    continue;
+                }
                 // A round carries records for every row once one of its requests asks; only a
                 // request that asked takes its row's.
                 std::span<const runtime::RawTokenLogprob> row_logprobs{};
@@ -1889,26 +2087,88 @@ private:
                     finish_reasons[row] = FinishReason::Cancelled;
                     continue;
                 }
+                if (decision.bad_words_rewind) {
+                    // A banned word was completed. The request's sequence ends after this round's
+                    // tokens before the rewound position, and the request queues again from there
+                    // (requeue_request). When the round keeps a token, the sequence ends
+                    // one token short of the requeued prompt, which the cache resumes from;
+                    // otherwise its end is behind the prompt's and is not kept.
+                    const std::uint32_t target   = *decision.bad_words_rewind;
+                    const std::uint32_t accepted = decision.accepted_tokens;
+                    const std::size_t generated  = request->generated.size();
+                    if (!request->requeue || decision.finished() || accepted >= count ||
+                        target > generated + accepted ||
+                        (accepted != 0 && target != generated + accepted)) {
+                        throw std::logic_error(
+                            "output policy returned an invalid banned-word rewind");
+                    }
+                    output_tokens[row]  = accepted;
+                    decisions[row]      = CommitDecision{
+                             .accepted_tokens = std::max<std::uint32_t>(accepted, 1U),
+                             .terminal        = true,
+                             .cancelled       = false,
+                             .stop_cut        = accepted == 0,
+                    };
+                    finish_reasons[row] = FinishReason::None;
+                    continuations[row]  = ContinuationAction::Decode;
+                    rewinds[row]        = target;
+                    continue;
+                }
                 if (decision.accepted_tokens == 0 || decision.accepted_tokens > count ||
                     (!decision.finished() && decision.accepted_tokens != count) ||
                     (decision.finished() && decision.continuation != ContinuationAction::Decode) ||
                     (decision.prefix_execution_split_after &&
                      (*decision.prefix_execution_split_after == 0 ||
-                      *decision.prefix_execution_split_after > decision.accepted_tokens))) {
+                      *decision.prefix_execution_split_after > decision.accepted_tokens)) ||
+                    (decision.stop_hold_after &&
+                     *decision.stop_hold_after >= decision.accepted_tokens)) {
                     throw std::logic_error("output policy returned an invalid licensed prefix");
                 }
-                decisions[row] = CommitDecision{
-                    .accepted_tokens              = decision.accepted_tokens,
-                    .terminal                     = decision.finished(),
-                    .cancelled                    = false,
-                    .prefix_execution_split_after = decision.prefix_execution_split_after,
+                // A turn that ends at a stop string which leaves the output continues, in a later
+                // prompt, from the state before the token that begins the match. When that token
+                // is in this round the sequence keeps the round's tokens before it and ends
+                // there. When it was in an earlier round the Program has kept that state
+                // (stop_cut). A turn that ends otherwise publishes everything it held.
+                const bool stop_cut = decision.finished() && decision.stop_cut;
+                const bool cut_here = stop_cut && decision.stop_hold_after.has_value();
+                const std::uint32_t kept =
+                    cut_here ? *decision.stop_hold_after + 1U : decision.accepted_tokens;
+                output_tokens[row] = decision.accepted_tokens;
+                decisions[row]     = CommitDecision{
+                        .accepted_tokens = kept,
+                        .terminal        = decision.finished(),
+                        .cancelled       = false,
+                        .prefix_execution_split_after =
+                        decision.prefix_execution_split_after &&
+                                *decision.prefix_execution_split_after <= kept
+                            ? decision.prefix_execution_split_after
+                            : std::nullopt,
+                        .stop_hold_after =
+                        decision.finished() ? std::nullopt : decision.stop_hold_after,
+                        .stop_cut = stop_cut && !cut_here,
                 };
                 finish_reasons[row] = decision.finish_reason;
                 continuations[row]  = decision.continuation;
+                // A park (park_for_device_kv) ends the sequence after every token of the round,
+                // as a rewind that keeps them all does, at a round whose tokens the output
+                // published whole and that continues by decoding.
+                if (decode_round && request->park_requested && request->requeue &&
+                    !decision.finished() && !decision.stop_hold_after &&
+                    !decision.prefix_execution_split_after &&
+                    decision.continuation == ContinuationAction::Decode) {
+                    decisions[row] = CommitDecision{
+                        .accepted_tokens = decision.accepted_tokens,
+                        .terminal        = true,
+                        .cancelled       = false,
+                    };
+                    finish_reasons[row] = FinishReason::None;
+                    rewinds[row]        = static_cast<std::uint32_t>(request->generated.size()) +
+                                   decision.accepted_tokens;
+                }
             }
             generated_staged = true;
             for (std::size_t row = 0; row < row_count; ++row) {
-                const std::uint32_t accepted = decisions[row].accepted_tokens;
+                const std::uint32_t accepted = output_tokens[row];
                 if (accepted == 0) { continue; }
                 const auto& request = slots_[lane_indices[row]];
                 if (request->generated.size() > request->generated.capacity() ||
@@ -1991,7 +2251,7 @@ private:
             cumulative_stats_.decode_row_rounds += row_count;
             for (std::size_t row = 0; row < row_count; ++row) {
                 if (!cancelled[row]) {
-                    cumulative_stats_.committed_decode_tokens += decisions[row].accepted_tokens;
+                    cumulative_stats_.committed_decode_tokens += output_tokens[row];
                 }
             }
         }
@@ -2000,10 +2260,13 @@ private:
             for (std::size_t row = 0; row < row_count; ++row) {
                 const std::uint32_t lane     = lane_indices[row];
                 const auto& request          = slots_[lane];
-                const std::uint32_t accepted = decisions[row].accepted_tokens;
+                const std::uint32_t accepted = output_tokens[row];
                 if (!cancelled[row]) {
                     request->budget->commit(accepted);
-                    if (decode_round) { Scheduling::consume_service_work(*request, accepted); }
+                    // A banned-word rewind to this round's first token keeps none of its tokens.
+                    if (decode_round && accepted != 0) {
+                        Scheduling::consume_service_work(*request, accepted);
+                    }
                 }
                 auto published = commit_output(*request);
                 auto timing    = record_committed_output(request, accepted);
@@ -2018,6 +2281,10 @@ private:
                     } else {
                         request->model_state     = EngineRequestState::ModelFinished;
                         request->terminal_reason = finish_reasons[row];
+                        if (rewinds[row]) {
+                            request->generated.resize(*rewinds[row]);
+                            request->requeue->target = *rewinds[row];
+                        }
                     }
                 } else if (committed.captures[row]) {
                     if (!request->is_prefilling()) {
@@ -2134,10 +2401,11 @@ private:
         (void)progress_context_transaction(false);
     }
 
-    void
-    resolve_prefill_progress(const std::shared_ptr<Request>& request,
-                             typename ModelContract::PrefillProgress&& progress,
-                             const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
+    // `paced` marks a step cut under the stall budget, which charges its request's projection by
+    // whole chunks (prefill_step_quanta).
+    void resolve_prefill_progress(
+        const std::shared_ptr<Request>& request, typename ModelContract::PrefillProgress&& progress,
+        const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start, bool paced = false) {
         EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
         if constexpr (requires { progress.waiting_for_storage; }) {
             // A storage continuation performed no prefill unit. Charging it
@@ -2151,7 +2419,11 @@ private:
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
-        Scheduling::consume_service_work(*request, 1);
+        if (const std::uint64_t quanta =
+                prefill_step_quanta(paced, progress.processed_prompt_tokens, prefill_chunk_,
+                                    request->paced_prefill_tokens)) {
+            Scheduling::consume_service_work(*request, quanta);
+        }
         if (!request->admitted_begin) {
             throw std::logic_error("prefill progress has no committed admission summary");
         }
@@ -2235,6 +2507,35 @@ private:
                branches;
     }
 
+    // The prompt tokens before a staged-prefill lane's next step.
+    [[nodiscard]] std::uint64_t prompt_position(std::uint32_t lane) const {
+        const auto& request = slots_[lane];
+        if (request == nullptr || !request->admitted_begin) { return 0U; }
+        return std::uint64_t(request->admitted_begin->reused_prompt_tokens) +
+               request->computed_prompt_tokens;
+    }
+
+    // Whether a lane other than `lane` generates: its next token waits behind `lane`'s step.
+    [[nodiscard]] bool other_lane_streaming(std::uint32_t lane) const noexcept {
+        for (std::uint32_t other = 0; other < max_concurrency_; ++other) {
+            const auto& request = slots_[other];
+            if (other != lane && request != nullptr &&
+                !request->cancelled.load(std::memory_order_acquire) &&
+                (request->is_decode_ready() || request->is_control_ready())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The tokens `lane`'s next prefill step may take under the stall budget, or 0 for the planned
+    // step: no budget, no other lane generating, or a planned step that fits.
+    [[nodiscard]] std::uint32_t paced_prefill_cap(std::uint32_t lane) const {
+        if (!pacing_.enabled() || !other_lane_streaming(lane)) { return 0; }
+        const std::uint32_t planned = std::min(prefill_chunk_, remaining_prompt(lane));
+        return pacing_.step_cap(prompt_position(lane), planned);
+    }
+
     // True when every lane owning staged prefill has only a last chunk left that can share one
     // pass with others: a request admitted meanwhile can join that pass.
     [[nodiscard]] bool staged_prefills_share() const {
@@ -2262,7 +2563,9 @@ private:
                     return std::nullopt;
                 }
                 if constexpr (requires { instance_.program->memory_pending(*request->sequence); }) {
-                    if (request->sequence && instance_.program->memory_pending(*request->sequence)) return std::nullopt;
+                    if (request->sequence && instance_.program->memory_pending(*request->sequence)) {
+                        return std::nullopt;
+                    }
                 }
                 return remaining_prompt(lane);
             });
@@ -2330,24 +2633,39 @@ private:
             return;
         }
         scheduler_.record_prefill_unit(lane);
+        // While another lane generates, a step the cost model predicts to outlast the stall budget
+        // is cut to one that fits it (EngineOptions::prefill_stall_budget_ms).
+        const std::uint64_t step_prefix = prompt_position(lane);
+        const std::uint32_t planned     = std::min(prefill_chunk_, remaining_prompt(lane));
+        const std::uint32_t step_cap    = paced_prefill_cap(lane);
         setup.finish();
         ProgramCallScope program_call(*this);
         try {
-            auto progress =
-                instance_.program->advance_prefill(*request->sequence, &program_call.failed_timing());
+            auto progress = instance_.program->advance_prefill(
+                *request->sequence, &program_call.failed_timing(), step_cap);
             program_call.finish(progress.timing);
             cumulative_stats_.prefill_seconds_total +=
                 static_cast<double>(progress.timing.elapsed_ns()) * 1e-9;
+            if (progress.processed_prompt_tokens != 0) {
+                pacing_.step_done(step_prefix, progress.processed_prompt_tokens,
+                                  progress.timing.elapsed_ns());
+            }
+            const bool paced = step_cap != 0 && progress.processed_prompt_tokens < planned;
+            if (paced) {
+                ++cumulative_stats_.paced_prefill_steps;
+                cumulative_stats_.paced_prefill_deferred_tokens +=
+                    planned - progress.processed_prompt_tokens;
+            }
             consume_armed_worker_failure();
-            resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
+            if (progress.complete && consume_armed_numerical_fault(armed_prefill_numerical_faults)) {
+                throw runtime::NumericalFault("injected numerical fault at the end of a prompt");
+            }
+            resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start, paced);
             // A completed prefill already re-arms admission (owner cleared above). Re-arm again when
             // the request keeps prefilling: each prefill boundary is an admission point, so a waiting
             // request can be admitted to a free lane while another request is still prefilling.
             if (!progress.complete && request->is_prefilling()) { request_admission_check(); }
             publish_runtime_stats();
-        } catch (const RequestResourceError& error) {
-            fail_storage_request(lane, std::make_exception_ptr(
-                RequestError(RequestErrorKind::Unavailable, error.what())));
         } catch (const kvmem::MemoryError&) {
             fail_storage_request(lane, std::current_exception());
         }
@@ -2594,6 +2912,8 @@ private:
                     resources_.adopt(*instance_.program, std::move(activation));
                     consecutive_context_cache_exhaustions_.store(0, std::memory_order_relaxed);
                     request->sequence.emplace(sequence);
+                    request->tool_penalty_exempt = false;
+                    sync_request_sampling(*request);
                     request->budget.emplace(std::move(control.budget));
                     request->lane.emplace(control.destination);
                     request->remaining_service_work      = control.summary.service_work_quanta;
@@ -2601,9 +2921,11 @@ private:
                     request->backfill_class              = control.backfill_class;
                     request->materialization_diagnostics = terminal.diagnostics;
                     request->model_state                 = EngineRequestState::Prefill;
-                    request->host_timing.queue_wait_ns =
-                        elapsed_ns(request->submitted, Clock::now());
-                    request->queue_wait_recorded = true;
+                    if (!request->queue_wait_recorded) {
+                        request->host_timing.queue_wait_ns =
+                            elapsed_ns(request->submitted, Clock::now());
+                        request->queue_wait_recorded = true;
+                    }
                     slots_[lane]                 = request;
                     record_prefix_selection(control.summary);
                     materializing_.reset();
@@ -2666,7 +2988,8 @@ private:
         GenerationBudget prepared_budget(summary.effective_output_tokens,
                                          summary.effective_limit_reason);
         try {
-            request->generated.reserve(summary.effective_output_tokens);
+            request->generated.reserve(request->generated.size() +
+                                       summary.effective_output_tokens);
         } catch (...) {
             const AdmissionProgress progress =
                 remove_pending_error(request, std::current_exception());
@@ -2941,15 +3264,17 @@ private:
         program_call.finish(pending.execution_timing());
         cumulative_stats_.decode_seconds_total +=
             static_cast<double>(pending.execution_timing().elapsed_ns()) * 1e-9;
+        pacing_.round_done(pending.execution_timing().elapsed_ns());
         commit_pending(std::move(pending), membership.lane_span(), true, cancelled_at_unit_start);
         publish_runtime_stats();
     }
 
     // A sequence whose Device KV lease can no longer grow finishes at the frontier its lease
     // covers. When the pool ran out of space, retained cache is released first so the answer can
-    // continue; only a lease that still cannot take its smallest step has its remaining budget
-    // bounded, so that finish carries the request's generation limit reason instead of the
-    // sequence running past its lease and failing a launch.
+    // continue. When that is not enough a request is parked instead (park_for_device_kv), and only
+    // a lease that still cannot take its smallest step and finds no request to park has its
+    // remaining budget bounded, so that finish carries the request's generation limit reason
+    // instead of the sequence running past its lease and failing a launch.
     void apply_device_kv_lease_settlements() {
         if (!kv_lease_growth_) { return; }
         for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
@@ -2963,7 +3288,9 @@ private:
                 const std::uint32_t released = resources_.reclaim_device_kv_for_lease(
                     *instance_.program, shortfall->main_pages, shortfall->backend_pages);
                 if (instance_.program->resume_device_kv_lease(*request->sequence)) {
+                    request->lease_hold = false;
                     if (released != 0) {
+                        ++cumulative_stats_.kv_lease_reclaimed_extensions;
                         publish_diagnostic(diagnostics_, DiagnosticLevel::Info,
                                            "Device KV lease of lane %u extended: released %u "
                                            "retained cache owner(s)",
@@ -2971,8 +3298,11 @@ private:
                     }
                     continue;
                 }
+                if (park_for_device_kv(lane)) { continue; }
+                request->lease_hold = false;
                 if (!request->lease_shortfall_reported) {
                     request->lease_shortfall_reported = true;
+                    ++cumulative_stats_.kv_lease_cut_requests;
                     publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
                                        "Device KV lease of lane %u cannot grow after releasing %u "
                                        "retained cache owner(s); still short %u main / %u backend "
@@ -2982,11 +3312,61 @@ private:
                                        shortfall->backend_pages);
                 }
             }
+            request->lease_hold = false;
             const std::uint32_t control = request->output.control_suffix_tokens();
             const std::optional<std::uint32_t> limit =
                 instance_.program->device_kv_lease_settlement_tokens(*request->sequence, control);
             if (limit) { request->budget->cap_remaining(*limit); }
         }
+    }
+
+    // Whether lane `short_lane`, whose Device KV lease the pool cannot extend, waits for a park
+    // instead of ending early. The oldest active request (by submission) is never parked, so it
+    // always reaches its end: the startup minimum of the pool, max(--max-context, the requests)
+    // pages, holds it alone. Any other short request parks itself; the oldest parks the youngest
+    // decoding request that can queue again, and sits out the rounds until the pages come back,
+    // since its settled lease keeps a single step only. A parked request's next commit ends its
+    // sequence after the round's tokens, its state goes to the cache like a finished turn's, and
+    // it queues again at the head with its generated tokens as part of its prompt
+    // (requeue_request); its client's stream stays open.
+    [[nodiscard]] bool park_for_device_kv(std::uint32_t short_lane) {
+        if (!parking_) { return false; }
+        const auto parkable = [](const std::shared_ptr<Request>& request) {
+            return request != nullptr && request->requeue && request->is_decode_ready() &&
+                   !request->capture_pending && request->sequence && request->budget;
+        };
+        std::optional<std::uint32_t> oldest;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            const auto& request = slots_[lane];
+            if (request == nullptr || request->is_waiting()) { continue; }
+            if (!oldest || request->publication_order < slots_[*oldest]->publication_order) {
+                oldest = lane;
+            }
+        }
+        const auto& request = slots_[short_lane];
+        if (oldest != short_lane) {
+            if (!parkable(request)) { return false; }
+            request->park_requested = true;
+            return true;
+        }
+        std::optional<std::uint32_t> youngest;
+        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+            const auto& candidate = slots_[lane];
+            if (lane == short_lane || !parkable(candidate)) { continue; }
+            if (candidate->park_requested) {
+                // A park already pending frees its pages at the next boundary.
+                request->lease_hold = true;
+                return true;
+            }
+            if (!youngest ||
+                candidate->publication_order > slots_[*youngest]->publication_order) {
+                youngest = lane;
+            }
+        }
+        if (!youngest) { return false; }
+        slots_[*youngest]->park_requested = true;
+        request->lease_hold               = true;
+        return true;
     }
 
     void run_control_batch(const ControlMembership& membership) {
@@ -3354,6 +3734,7 @@ private:
         const auto residency = residency_session();
         core::ResidentMemoryBinding resident_binding(residency);
         Clock::time_point last_residency_check{};
+        bool previous_unit_was_decode = false;
         // Decode and control units executed since the last prefill unit; saturates.
         std::uint32_t decode_run = 0;
         for (;;) {
@@ -3535,9 +3916,14 @@ private:
                     }
                 }
                 const std::optional<std::uint32_t> next_lane = runnable_prefill_lane();
+                std::uint32_t next_unit = next_lane ? remaining_prompt(*next_lane) : 0U;
+                if (next_lane) {
+                    if (const std::uint32_t cap = paced_prefill_cap(*next_lane)) {
+                        next_unit = std::min(next_unit, cap);
+                    }
+                }
                 const ExecutionAction action = scheduler_.choose_execution(
-                    !membership.empty(), next_lane.has_value(), decode_run,
-                    next_lane ? remaining_prompt(*next_lane) : 0U);
+                    !membership.empty(), next_lane.has_value(), decode_run, next_unit);
                 if (action == ExecutionAction::Prefill) {
                     set_host_work_class(HostWorkClass::Prefill);
                     finish_engine_phase(boundary, EngineHostPhase::Boundary);
@@ -3609,6 +3995,33 @@ private:
                 // iteration as a fresh scheduling boundary (no decode continuity).
                 decode_run = 0;
                 continue;
+            } catch (const runtime::NumericalFault& fault) {
+                // A prompt ended in non-finite logits. Nothing vouches for what its pass wrote
+                // (KV pages, recurrent state, snapshots the prefix cache took on the way), so the
+                // recovery of an allocation failure runs: active requests end with the error, the
+                // Program drops its state and caches, queued requests stay.
+                publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
+                                   "worker numerical failure: %s - recovering", fault.what());
+                const std::exception_ptr numerical_error = std::make_exception_ptr(RequestError(
+                    RequestErrorKind::NumericalFailure,
+                    "the model produced non-finite logits; the engine reset its state"));
+                if (!recovery_streak_.record_failure(Clock::now())) {
+                    publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
+                                       "worker: %u consecutive recoveries - failing all pending",
+                                       recovery_streak_.count() - 1);
+                    fail_all_locked(numerical_error);
+                    return;
+                }
+                HostPhaseMeasurement cleanup = begin_host_phase();
+                if (!recover_from_oom_locked(numerical_error)) {
+                    fail_all_locked(numerical_error);
+                    finish_engine_phase(cleanup, EngineHostPhase::Maintenance);
+                    return;
+                }
+                finish_engine_phase(cleanup, EngineHostPhase::Maintenance);
+                oom_backoff_ = kOomBackoffIterations;
+                decode_run   = 0;
+                continue;
             } catch (const std::logic_error& invariant) {
                 if (!recover_invariant_failures_) {
                     crash_locked(std::current_exception());
@@ -3654,9 +4067,15 @@ private:
     const bool endpoint_anchors_;
     const bool recover_invariant_failures_;
     const bool kv_lease_growth_;
+    // Requests whose growing Device KV lease the pool cannot extend are parked (park_for_device_kv)
+    // instead of ending early.
+    const bool parking_;
     const std::size_t max_outstanding_;
     const std::chrono::milliseconds pending_timeout_;
     const bool context_cache_enabled_;
+    const std::uint32_t prefill_chunk_;
+    // Declared before resources_, which takes the cost model this copies.
+    PrefillPacing pacing_;
     ResourceManagement resources_;
     std::unique_ptr<NgramArchive> ngram_archive_;
 

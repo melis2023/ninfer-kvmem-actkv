@@ -1,10 +1,11 @@
 """Minimal GGUF v3 reader and the PrismML ternary block decoders.
 
-Only what the ternary Bonsai 2 converter needs: the key/value header, the
-tensor directory, memory-mapped tensor bytes, exact decoders for the ``PQ2_0``
-and ``PTQ1_0`` ternary block formats, and the direct F32/F16/BF16 words. The
-reader has no gguf-py dependency and tolerates a truncated data section, so the
-saved header sample of a large file can be inspected without the whole file.
+Only what the GGUF converters need: the key/value header, the tensor
+directory, bounded reads of tensor bytes, exact decoders for the ``PQ2_0`` and
+``PTQ1_0`` ternary block formats, and the direct F32/F16/BF16 words. The reader
+has no gguf-py dependency and tolerates a truncated data section, so the saved
+header sample of a large file can be inspected without the whole file. It reads
+and never maps the file (``tools/artifact/file_io.py``).
 
 Ternary blocks are 128 weights wide with one binary16 scale ``d``. ``PQ2_0``
 stores two bits per weight (``00=-1, 01=0, 10=+1``; ``11`` is not ternary);
@@ -17,21 +18,30 @@ from __future__ import annotations
 from dataclasses import dataclass
 from math import prod
 from pathlib import Path
+import re
 import struct
 from typing import Any, Sequence
 
 import numpy as np
 
+from tools.artifact.file_io import discard_cached_pages, pread_into
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
 
 GGUF_MAGIC = b"GGUF"
 GGUF_VERSION = 3
 DEFAULT_ALIGNMENT = 32
+# read_rows reads through a gap of at most this many bytes between two selected rows.
+ROW_GAP_BYTES = 1024 * 1024
 
 TYPE_F32 = 0
 TYPE_F16 = 1
 TYPE_BF16 = 30
+# Integer tensors (llama.cpp's metadata carried as tensors, such as a hash's constants, or raw
+# bytes such as Strata's FP8 n-gram table).
+TYPE_I8 = 24
+TYPE_I32 = 26
+TYPE_I64 = 27
 TYPE_PQ2_0 = 142
 TYPE_PTQ1_0 = 143
 
@@ -44,6 +54,9 @@ TYPE_NAMES = {
     TYPE_F32: "F32",
     TYPE_F16: "F16",
     TYPE_BF16: "BF16",
+    TYPE_I8: "I8",
+    TYPE_I32: "I32",
+    TYPE_I64: "I64",
     TYPE_PQ2_0: "PQ2_0",
     TYPE_PTQ1_0: "PTQ1_0",
     **{
@@ -58,6 +71,9 @@ BLOCK_GEOMETRY = {
     TYPE_F32: (1, 4),
     TYPE_F16: (1, 2),
     TYPE_BF16: (1, 2),
+    TYPE_I8: (1, 1),
+    TYPE_I32: (1, 4),
+    TYPE_I64: (1, 8),
     TYPE_PQ2_0: (128, 34),
     TYPE_PTQ1_0: (128, 28),
     **{
@@ -170,7 +186,11 @@ class _Cursor:
 
 
 class GGUFFile:
-    """Parse the header of a GGUF v3 file and expose memory-mapped tensor bytes."""
+    """Parse the header of a GGUF v3 file and read its tensor bytes on request.
+
+    Every read returns a fresh array of exactly the requested bytes and then drops them from the
+    page cache, so a pass over a file larger than RAM holds one request at a time.
+    """
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -208,17 +228,28 @@ class GGUFFile:
         self.alignment = int(kv.get("general.alignment", DEFAULT_ALIGNMENT))
         self.header_bytes = cursor.position
         self.data_offset = align_up(self.header_bytes, self.alignment)
-        self._map = np.memmap(self.path, dtype=np.uint8, mode="r")
+        self._file = open(self.path, "rb", buffering=0)
+
+    def close(self) -> None:
+        if self._file is not None:
+            self._file.close()
+            self._file = None
 
     def __enter__(self) -> GGUFFile:
         return self
 
     def __exit__(self, *_exc) -> None:
-        self._map = None
+        self.close()
 
     @property
     def data_bytes_available(self) -> int:
         return max(0, self.file_bytes - self.data_offset)
+
+    def truncated(self) -> bool:
+        """Whether the file ends before the last byte its tensor directory names."""
+
+        end = max((info.offset + info.nbytes for info in self.tensors.values()), default=0)
+        return self.data_bytes_available < end
 
     def info(self, name: str) -> TensorInfo:
         try:
@@ -242,7 +273,13 @@ class GGUFFile:
                 f"{name}: bytes [{byte_begin},{end}) are past the end of the file "
                 f"({self.file_bytes} bytes; the data section may be truncated)"
             )
-        return self._map[start:stop]
+        if self._file is None:
+            raise ValueError(f"{self.path}: the file is closed")
+        out = np.empty(stop - start, dtype=np.uint8)
+        fd = self._file.fileno()
+        pread_into(fd, out, start)
+        discard_cached_pages(fd, start, stop - start)
+        return out
 
     def _row_bytes(self, info: TensorInfo) -> int:
         if len(info.shape) < 2:
@@ -271,13 +308,25 @@ class GGUFFile:
             raise ValueError(f"{name}: {info.type_name} is not a direct format")
         return np.ascontiguousarray(values.reshape(info.shape))
 
-    def read_bf16_words(self, name: str) -> np.ndarray:
+    def read_bf16_words(
+        self, name: str, row_begin: int = 0, row_end: int | None = None
+    ) -> np.ndarray:
+        """BF16 words of rows ``[row_begin, row_end)``, the leading dimension's rows: the whole
+        tensor in its shape by default."""
+
         info = self.info(name)
         if info.type_id != TYPE_BF16:
             raise ValueError(f"{name}: expected BF16, got {info.type_name}")
-        return np.ascontiguousarray(
-            np.frombuffer(self.tensor_bytes(name), dtype="<u2").reshape(info.shape)
-        )
+        rows = info.shape[0] if info.shape else 1
+        end = rows if row_end is None else row_end
+        if not 0 <= row_begin <= end <= rows:
+            raise ValueError(f"{name}: row range [{row_begin},{end}) is outside {rows}")
+        row_bytes = info.nbytes // rows
+        raw = self.tensor_bytes(name, row_begin * row_bytes, end * row_bytes)
+        shape = info.shape if info.shape else ()
+        if row_begin != 0 or end != rows:
+            shape = (end - row_begin, *info.shape[1:])
+        return np.frombuffer(raw, dtype="<u2").reshape(shape)
 
     def read_blocks(
         self, name: str, row_begin: int = 0, row_end: int | None = None
@@ -297,7 +346,37 @@ class GGUFFile:
             raise ValueError(f"{name}: row range [{row_begin},{end}) is outside {rows}")
         row_bytes = self._row_bytes(info)
         raw = self.tensor_bytes(name, row_begin * row_bytes, end * row_bytes)
-        return np.asarray(raw).reshape(end - row_begin, row_bytes)
+        return raw.reshape(end - row_begin, row_bytes)
+
+    def read_rows(self, name: str, index: np.ndarray) -> np.ndarray:
+        """Rows ``index`` (flattened as in read_blocks; any order, repeats allowed) of a ggml
+        block matrix as ``uint8 [len(index), row_bytes]``.
+
+        Selected rows are read in runs, through gaps of at most ROW_GAP_BYTES, so a sparse
+        selection reads about its own size instead of the whole span between its first and
+        last row.
+        """
+
+        info = self.info(name)
+        if info.type_id not in BLOCK_FORMATS:
+            raise ValueError(f"{name}: {info.type_name} is not a stored block format")
+        rows = prod(info.shape[:-1])
+        row_bytes = self._row_bytes(info)
+        index = np.asarray(index, dtype=np.int64).reshape(-1)
+        if index.size == 0:
+            return np.empty((0, row_bytes), dtype=np.uint8)
+        if int(index.min()) < 0 or int(index.max()) >= rows:
+            raise ValueError(f"{name}: selected rows are outside [0, {rows})")
+        unique, inverse = np.unique(index, return_inverse=True)
+        # Two selected rows share a read when the rows between them span at most ROW_GAP_BYTES.
+        splits = np.flatnonzero(np.diff(unique) > ROW_GAP_BYTES // row_bytes + 1) + 1
+        out = np.empty((unique.size, row_bytes), dtype=np.uint8)
+        for begin, end in zip((0, *splits.tolist()), (*splits.tolist(), unique.size)):
+            first, last = int(unique[begin]), int(unique[end - 1]) + 1
+            out[begin:end] = self.read_blocks(name, first, last)[unique[begin:end] - first]
+        if unique.size == index.size and np.array_equal(unique, index):
+            return out
+        return out[inverse.reshape(-1)]
 
     def read_ternary(
         self, name: str, row_begin: int = 0, row_end: int | None = None
@@ -313,10 +392,82 @@ class GGUFFile:
             raise ValueError(f"{name}: row range [{row_begin},{end}) is outside {rows}")
         row_bytes = self._row_bytes(info)
         raw = self.tensor_bytes(name, row_begin * row_bytes, end * row_bytes)
-        blocks = np.asarray(raw).reshape(end - row_begin, columns // TERNARY_GROUP, -1)
+        blocks = raw.reshape(end - row_begin, columns // TERNARY_GROUP, -1)
         if info.type_id == TYPE_PQ2_0:
             return decode_pq2_0(blocks)
         return decode_ptq1_0(blocks)
+
+
+# llama.cpp's name for one shard of a split GGUF (`gguf-split`).
+SPLIT_NAME = re.compile(r"(.*)-(\d{5})-of-(\d{5})\.gguf")
+
+
+class GGUFSplit(GGUFFile):
+    """The shards of one llama.cpp split GGUF (`NAME-0000k-of-0000n.gguf`) as one file: the first
+    shard's metadata describes the model, and every tensor is read from the shard that holds it.
+
+    A shard missing from the directory is left out, so a release whose last shard is a table that
+    another source names opens without it; the recipe's own tensor check reports what a missing
+    shard held."""
+
+    def __init__(self, first: str | Path) -> None:
+        first = Path(first)
+        match = SPLIT_NAME.fullmatch(first.name)
+        if match is None or int(match[2]) != 1:
+            raise ValueError(f"{first}: name the first shard of the split GGUF")
+        count = int(match[3])
+        self.path = first
+        self._parts: list[GGUFFile] = []
+        self._owner: dict[str, GGUFFile] = {}
+        self.tensors: dict[str, TensorInfo] = {}
+        try:
+            for index in range(1, count + 1):
+                path = first.with_name(f"{match[1]}-{index:05d}-of-{count:05d}.gguf")
+                if index != 1 and not path.exists():
+                    continue
+                part = GGUFFile(path)
+                self._parts.append(part)
+                for name, info in part.tensors.items():
+                    if name in self._owner:
+                        raise ValueError(f"{path}: tensor {name} repeats another shard's")
+                    self._owner[name] = part
+                    self.tensors[name] = info
+        except BaseException:
+            self.close()
+            raise
+        self.kv = self._parts[0].kv
+        if int(self.kv.get("split.count", count)) != count:
+            raise ValueError(
+                f"{first}: split.count is {self.kv.get('split.count')}, the name says {count}"
+            )
+        self.alignment = self._parts[0].alignment
+
+    def close(self) -> None:
+        for part in self._parts:
+            part.close()
+
+    def __enter__(self) -> GGUFSplit:
+        return self
+
+    def truncated(self) -> bool:
+        return any(part.truncated() for part in self._parts)
+
+    def tensor_bytes(
+        self, name: str, byte_begin: int = 0, byte_end: int | None = None
+    ) -> np.ndarray:
+        self.info(name)
+        return self._owner[name].tensor_bytes(name, byte_begin, byte_end)
+
+
+def open_gguf(path: str | Path) -> GGUFFile:
+    """A GGUF file, or the whole split when `path` names the first shard of one."""
+
+    path = Path(path)
+    match = SPLIT_NAME.fullmatch(path.name)
+    if match is not None and int(match[2]) == 1:
+        return GGUFSplit(path)
+    return GGUFFile(path)
+
 
 
 def decode_pq2_0(blocks: np.ndarray) -> TernaryBlocks:
@@ -530,6 +681,7 @@ __all__ = [
     "BLOCK_GEOMETRY",
     "DEFAULT_ALIGNMENT",
     "GGUFFile",
+    "ROW_GAP_BYTES",
     "TERNARY_GROUP",
     "TERNARY_TYPES",
     "TYPE_BF16",

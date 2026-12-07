@@ -14,19 +14,20 @@ namespace ninfer::ops {
 namespace {
 
 constexpr std::int32_t kHeadDim = 128;
-constexpr std::int32_t kQHeads  = 32;
-constexpr std::int32_t kKVHeads = 8;
 constexpr float kExpectedScale  = 0.08838834764831844055f;
 
-bool registered_window(std::uint32_t window) { return window == 2048 || window == 4096; }
+bool registered_window(std::uint32_t window) {
+    return window == 2048 || window == 4096 || window == 8192;
+}
 
 void require_profile(AttentionHeadGeometry geometry, std::uint32_t window, const char* op) {
     if (!valid_attention_head_geometry(geometry) || geometry.head_dim != kHeadDim ||
-        geometry.query_heads != kQHeads || geometry.kv_heads != kKVHeads) {
+        !detail::sliding_window_attention_heads_registered(geometry)) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
     if (!registered_window(window)) {
-        throw std::invalid_argument(std::string(op) + ": supported windows are 2048 and 4096");
+        throw std::invalid_argument(std::string(op) +
+                                    ": supported windows are 2048, 4096 and 8192");
     }
 }
 
@@ -46,8 +47,10 @@ void require_contiguous_nonnull(const Tensor& tensor, const char* op, const char
     }
 }
 
-void validate_context(const CyclicKVCacheLayerView& context, std::uint32_t window, const char* op) {
-    if (context.num_kv_heads != kKVHeads || context.head_dim != kHeadDim ||
+void validate_context(const CyclicKVCacheLayerView& context, AttentionHeadGeometry geometry,
+                      std::uint32_t window, const char* op) {
+    const std::int32_t kv = geometry.kv_heads;
+    if (static_cast<std::int32_t>(context.num_kv_heads) != kv || context.head_dim != kHeadDim ||
         context.capacity != window || context.padded_capacity < context.capacity ||
         context.lane_capacity <= 0) {
         throw std::invalid_argument(std::string(op) + ": invalid cyclic context");
@@ -60,8 +63,8 @@ void validate_context(const CyclicKVCacheLayerView& context, std::uint32_t windo
     if (context.k.dtype != DType::BF16 || context.v.dtype != DType::BF16) {
         throw std::invalid_argument(std::string(op) + ": context K/V must be BF16");
     }
-    require_shape(context.k, kHeadDim, padded, kKVHeads, context.lane_capacity, op, "context k");
-    require_shape(context.v, kHeadDim, padded, kKVHeads, context.lane_capacity, op, "context v");
+    require_shape(context.k, kHeadDim, padded, kv, context.lane_capacity, op, "context k");
+    require_shape(context.v, kHeadDim, padded, kv, context.lane_capacity, op, "context v");
     require_contiguous_nonnull(context.k, op, "context k");
     require_contiguous_nonnull(context.v, op, "context v");
 }
@@ -73,12 +76,13 @@ struct PartialWorkspace {
 };
 
 template <class Allocator>
-PartialWorkspace allocate_workspace(Allocator& workspace, std::int32_t tokens, std::int32_t splits,
+PartialWorkspace allocate_workspace(Allocator& workspace, std::int32_t query_heads,
+                                    std::int32_t tokens, std::int32_t splits,
                                     std::int32_t batch_size) {
     return {
-        workspace.alloc(DType::FP32, {kHeadDim, kQHeads, tokens, splits * batch_size}),
-        workspace.alloc(DType::FP32, {kQHeads, tokens, splits * batch_size}),
-        workspace.alloc(DType::FP32, {kQHeads, tokens, splits * batch_size}),
+        workspace.alloc(DType::FP32, {kHeadDim, query_heads, tokens, splits * batch_size}),
+        workspace.alloc(DType::FP32, {query_heads, tokens, splits * batch_size}),
+        workspace.alloc(DType::FP32, {query_heads, tokens, splits * batch_size}),
     };
 }
 
@@ -89,7 +93,8 @@ std::size_t sliding_window_attention_workspace_capacity_bytes(
     SlidingWindowAttentionExecutionEnvelope envelope, std::int32_t min_tokens,
     std::int32_t max_tokens, std::int32_t batch_size) {
     require_profile(geometry, window, "sliding_window_attention workspace");
-    if (min_tokens < 1 || max_tokens < min_tokens || max_tokens > 16 || batch_size < 1 ||
+    if (min_tokens < 1 || max_tokens < min_tokens ||
+        max_tokens > detail::sliding_window_attention_max_tokens(geometry) || batch_size < 1 ||
         batch_size > 8 || envelope.min_context > envelope.max_context ||
         envelope.max_context >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
@@ -100,12 +105,13 @@ std::size_t sliding_window_attention_workspace_capacity_bytes(
     // largest allocation (for example, a wider block can use fewer splits).
     std::size_t capacity = 0;
     for (int tokens = min_tokens; tokens <= max_tokens; ++tokens) {
-        const auto plan =
-            detail::sliding_window_attention_resolve_plan(window, SlidingWindowMask::Symmetric, tokens,
-                                                              batch_size, envelope);
+        // The mask changes no plan field that sizes the workspace.
+        const auto plan = detail::sliding_window_attention_resolve_plan(
+            geometry, window, SlidingWindowMask::Symmetric, tokens, batch_size, envelope);
         if (plan.route == detail::SlidingWindowAttentionRoute::Direct) continue;
         WorkspaceLayoutBuilder layout;
-        (void)allocate_workspace(layout, tokens, plan.split_capacity, batch_size);
+        (void)allocate_workspace(layout, geometry.query_heads, tokens, plan.split_capacity,
+                                 batch_size);
         capacity = std::max(capacity, layout.peak_bytes(1));
     }
     return capacity;
@@ -113,13 +119,12 @@ std::size_t sliding_window_attention_workspace_capacity_bytes(
 
 void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
                               const Tensor& positions, const Tensor& valid_columns,
-                              const Tensor& lanes, const Tensor& min_positions,
-                              AttentionHeadGeometry geometry,
-                              std::uint32_t window, float scale,
+                              const Tensor& lanes, AttentionHeadGeometry geometry,
+                              std::uint32_t window, SlidingWindowMask mask, float scale,
                               const CyclicKVCacheLayerView& context,
                               SlidingWindowAttentionExecutionEnvelope envelope,
                               WorkspaceArena& workspace, Tensor& out, cudaStream_t stream,
-                              SlidingWindowMask mask) {
+                              const Tensor& min_positions) {
     constexpr const char* op = "sliding_window_attention";
     require_profile(geometry, window, op);
     if (q.dtype != DType::BF16 || query_k.dtype != DType::BF16 || query_v.dtype != DType::BF16 ||
@@ -133,19 +138,27 @@ void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tens
     }
     const std::int32_t tokens = q.ne[2];
     const std::int32_t batch  = q.ne[3];
-    if (tokens < 1 || tokens > 16) {
-        throw std::invalid_argument("sliding_window_attention: optimized domain is T=1..16");
+    if (tokens < 1 || tokens > detail::sliding_window_attention_max_tokens(geometry)) {
+        throw std::invalid_argument(
+            "sliding_window_attention: optimized domain is T=1..16 (T=1..8 at 16x2 heads)");
     }
     if (batch < 1 || batch > 8) {
         throw std::invalid_argument("sliding_window_attention: B must be 1..8");
     }
-    require_shape(q, kHeadDim, kQHeads, tokens, batch, op, "q");
-    require_shape(query_k, kHeadDim, kKVHeads, tokens, batch, op, "query k");
-    require_shape(query_v, kHeadDim, kKVHeads, tokens, batch, op, "query v");
+    require_shape(q, kHeadDim, geometry.query_heads, tokens, batch, op, "q");
+    require_shape(query_k, kHeadDim, geometry.kv_heads, tokens, batch, op, "query k");
+    require_shape(query_v, kHeadDim, geometry.kv_heads, tokens, batch, op, "query v");
     require_shape(positions, tokens, batch, 1, 1, op, "positions");
     require_shape(valid_columns, batch, 1, 1, 1, op, "valid columns");
     require_shape(lanes, batch, 1, 1, 1, op, "lanes");
-    require_shape(out, kHeadDim, kQHeads, tokens, batch, op, "out");
+    if (min_positions.data != nullptr) {
+        if (min_positions.dtype != DType::I32) {
+            throw std::invalid_argument("sliding_window_attention: min positions must be I32");
+        }
+        require_shape(min_positions, batch, 1, 1, 1, op, "min positions");
+        require_contiguous_nonnull(min_positions, op, "min positions");
+    }
+    require_shape(out, kHeadDim, geometry.query_heads, tokens, batch, op, "out");
     require_contiguous_nonnull(q, op, "q");
     require_contiguous_nonnull(query_k, op, "query k");
     require_contiguous_nonnull(query_v, op, "query v");
@@ -153,33 +166,7 @@ void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tens
     require_contiguous_nonnull(valid_columns, op, "valid columns");
     require_contiguous_nonnull(lanes, op, "lanes");
     require_contiguous_nonnull(out, op, "out");
-    // Optional per-batch mask floor: committed context positions below min_positions[b] are
-    // invisible to row b. Null disables the floor (everything admitted by the window stays).
-    if (min_positions.data != nullptr) {
-        if (min_positions.dtype != DType::I32) {
-            throw std::invalid_argument("sliding_window_attention: min_positions must be I32");
-        }
-        require_shape(min_positions, batch, 1, 1, 1, op, "min positions");
-        require_contiguous_nonnull(min_positions, op, "min positions");
-    }
-    auto dequant_scope = workspace.scope();
-    CyclicKVCacheLayerView active = context;
-    if (context.storage != KvCacheStorage::BFloat16) {
-        if (context.k_bf16.data == nullptr || context.v_bf16.data == nullptr) {
-            throw std::invalid_argument(
-                "sliding_window_attention: quantized draft ring has no BF16 shadow");
-        }
-        // The append kernel writes the BF16 shadow alongside the quantized ring, so attention
-        // reads it directly instead of dequantizing the whole ring every step.
-        active.k         = context.k_bf16;
-        active.v         = context.v_bf16;
-        active.storage   = KvCacheStorage::BFloat16;
-        active.k_scales  = Tensor{};
-        active.v_scales  = Tensor{};
-        active.k_bf16    = Tensor{};
-        active.v_bf16    = Tensor{};
-    }
-    validate_context(active, window, op);
+    validate_context(context, geometry, window, op);
     if (envelope.min_context > envelope.max_context ||
         envelope.max_context >
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
@@ -190,15 +177,19 @@ void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tens
     }
 
     auto scope = workspace.scope();
-    const auto plan =
-        detail::sliding_window_attention_resolve_plan(window, mask, tokens, batch, envelope);
+    if (mask != SlidingWindowMask::Symmetric && mask != SlidingWindowMask::Causal) {
+        throw std::invalid_argument("sliding_window_attention: unknown mask");
+    }
+    const auto plan = detail::sliding_window_attention_resolve_plan(geometry, window, mask, tokens,
+                                                                    batch, envelope);
     PartialWorkspace partial{};
     if (plan.route == detail::SlidingWindowAttentionRoute::SplitKv) {
-        partial = allocate_workspace(workspace, tokens, plan.split_capacity, batch);
+        partial =
+            allocate_workspace(workspace, geometry.query_heads, tokens, plan.split_capacity, batch);
     }
     detail::sliding_window_attention_launch(q, query_k, query_v, positions, valid_columns, lanes,
-                                            min_positions, scale, active, plan, partial.acc,
-                                            partial.m, partial.l, out, stream);
+                                            scale, context, plan, partial.acc, partial.m, partial.l,
+                                            out, stream, min_positions);
 }
 
 } // namespace ninfer::ops

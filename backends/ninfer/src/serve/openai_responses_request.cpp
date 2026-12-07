@@ -574,7 +574,7 @@ enum class AssistantInputPhase {
 
 [[noreturn]] void invalid_assistant_history(std::size_t index, std::string message) {
     bad_request("input Item " + std::to_string(index) + " " + std::move(message) +
-                    "; supported assistant Item order is reasoning, message content, then "
+                    "; supported assistant Item order is reasoning and message content, then "
                     "function calls",
                 "input", "invalid_assistant_history");
 }
@@ -589,9 +589,12 @@ struct AssistantInputRun {
             phase                  = AssistantInputPhase::Reasoning;
             return;
         case AssistantInputPhase::Reasoning:
-            invalid_assistant_history(index, "reasoning cannot follow another reasoning Item");
         case AssistantInputPhase::Content:
-            invalid_assistant_history(index, "reasoning cannot follow assistant message content");
+            // A response whose model reasoned after its content streams a reasoning Item after the
+            // message (and content after that in another message): the Items return its reasoning
+            // and its content in pieces, which join in order, as the response's own texts did.
+            turn.reasoning_content += reasoning;
+            return;
         case AssistantInputPhase::Calls:
             if (!lenient_) {
                 invalid_assistant_history(index, "reasoning cannot follow function_call Items");
@@ -895,12 +898,18 @@ void parse_tools(const Json& body, ParsedPromptFields& out) {
     }
 }
 
-// Required selection is enforced by the generation tool contract. Keep declarations in the
-// reusable prompt; an optional allowed_names subset limits which tools may be called.
-void require_callable_tools(ParsedPromptFields& out, const std::string& request) {
+// A forced choice is executed by writing the call opener into the generation prompt, and that
+// opener carries the function name. One callable tool determines the name; several leave it to the
+// model, which is the part NInfer cannot constrain.
+void force_single_callable_tool(ParsedPromptFields& out, const std::string& request) {
     std::vector<ToolDefinition>& tools = out.prompt.generation.tools;
     if (tools.empty()) { bad_request(request + " requires at least one tool", "tool_choice"); }
-    out.prompt.generation.tool_choice.mode = ToolChoiceMode::Required;
+    if (tools.size() != 1) {
+        bad_request(request + " over several tools leaves the function to the model, which NInfer "
+                              "cannot constrain; name the function instead",
+                    "tool_choice", "tool_choice_not_supported");
+    }
+    out.prompt.generation.tool_choice.forced_name = tools.front().name;
 }
 
 void filter_allowed_tools(const Json& choice, ParsedPromptFields& out) {
@@ -941,9 +950,14 @@ void filter_allowed_tools(const Json& choice, ParsedPromptFields& out) {
         selected.insert(name);
     }
 
-    out.prompt.generation.tool_choice.allowed_names = std::vector<std::string>(selected.begin(), selected.end());
+    std::vector<ToolDefinition> effective;
+    effective.reserve(selected.size());
+    for (ToolDefinition& tool : out.prompt.generation.tools) {
+        if (selected.contains(tool.name)) { effective.push_back(std::move(tool)); }
+    }
+    out.prompt.generation.tools = std::move(effective);
     if (allowed_mode == "required") {
-        require_callable_tools(out, "allowed_tools mode 'required'");
+        force_single_callable_tool(out, "allowed_tools mode 'required'");
     }
 }
 
@@ -961,7 +975,7 @@ void parse_tool_choice(const Json& body, ParsedPromptFields& out) {
             out.prompt.generation.tool_choice.mode = ToolChoiceMode::None;
         } else if (value == "required") {
             out.prompt.generation.tool_choice.mode = ToolChoiceMode::Auto;
-            require_callable_tools(out, "tool_choice 'required'");
+            force_single_callable_tool(out, "tool_choice 'required'");
         } else {
             bad_request("tool_choice must be 'auto', 'none', or a supported object", "tool_choice");
         }
@@ -990,7 +1004,6 @@ void parse_tool_choice(const Json& body, ParsedPromptFields& out) {
         }
         out.prompt.generation.tool_choice.mode        = ToolChoiceMode::Auto;
         out.prompt.generation.tool_choice.forced_name = name;
-        out.prompt.generation.tool_choice.parallel = false;
         out.wire_tool_choice                          = choice;
         return;
     }
@@ -1017,8 +1030,8 @@ void parse_reasoning(const Json& body, OpenAIResponsesPromptRequest& out) {
         }
     }
     // summary and its deprecated alias generate_summary ask for a summary of the reasoning. NInfer
-    // has no summarizer: a valid value is echoed without changing model execution; reasoning
-    // Items keep an empty summary and complete raw content.
+    // has no summarizer: a valid value requests the fixed protocol placeholder summary, without
+    // changing model execution, and is echoed in the response.
     std::optional<std::string> summary_style;
     for (const char* key : {"summary", "generate_summary"}) {
         if (!reasoning.contains(key) || reasoning.at(key).is_null()) { continue; }
@@ -1143,7 +1156,6 @@ ParsedPromptFields parse_prompt_fields(const Json& body, const RequestLimits& li
 
     parse_tools(body, out);
     parse_tool_choice(body, out);
-    parse_tool_constraints(body, out.prompt.generation);
     out.parallel_tool_calls = optional_bool(body, "parallel_tool_calls", true);
     // Honoured by trimming the response to one tool call rather than refused; see the chat parser.
     out.prompt.generation.parallel_tool_calls = out.parallel_tool_calls;
@@ -1152,6 +1164,7 @@ ParsedPromptFields parse_prompt_fields(const Json& body, const RequestLimits& li
     parse_truncation(body);
     parse_preserve_thinking(body, out.prompt);
     out.prompt.generation.graft = parse_graft_field(body);
+    out.prompt.generation.lora  = parse_lora_field(body);
     apply_default_output_limit(out.prompt.generation, limits);
     return out;
 }
@@ -1236,6 +1249,7 @@ void reject_unsupported_platform_fields(const Json& body) {
 void validate_common_top_level(const Json& body, bool create) {
     static const std::unordered_set<std::string> create_fields = {"access_programs",
                                                                   "background",
+                                                                  "bad_words",
                                                                   "chat_template_kwargs",
                                                                   "client_metadata",
                                                                   "context_management",
@@ -1244,6 +1258,7 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "include",
                                                                   "input",
                                                                   "instructions",
+                                                                  "lora",
                                                                   "max_output_tokens",
                                                                   "max_tool_calls",
                                                                   "metadata",
@@ -1267,7 +1282,6 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "text",
                                                                   "thinking_budget",
                                                                   "tool_choice",
-                                                                  "tool_constraints",
                                                                   "tools",
                                                                   "top_logprobs",
                                                                   "top_p",
@@ -1278,6 +1292,7 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "graft",
                                                                   "input",
                                                                   "instructions",
+                                                                  "lora",
                                                                   "model",
                                                                   "parallel_tool_calls",
                                                                   "personality",
@@ -1286,7 +1301,6 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "reasoning",
                                                                   "text",
                                                                   "tool_choice",
-                                                                  "tool_constraints",
                                                                   "tools",
                                                                   "truncation"};
     const auto& allowed = create ? create_fields : count_fields;
@@ -1328,6 +1342,7 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
     out.store                   = optional_bool(body, "store", true);
     out.stream                  = optional_bool(body, "stream", false);
     out.prompt.generation.thinking_budget = parse_thinking_budget_field(body);
+    out.prompt.generation.bad_words       = parse_bad_words_field(body);
     validate_metadata(body, out.metadata);
 
     // Codex attaches per-request tracing information here. It is an opaque client hint and has no
@@ -1401,16 +1416,14 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
     }
 
     if (const std::optional<double> temperature = optional_number(body, "temperature")) {
-        if (*temperature < 0.0 || *temperature > 2.0) {
-            bad_request("temperature must be in [0,2]", "temperature");
-        }
+        if (*temperature < 0.0) { bad_request("temperature must not be negative", "temperature"); }
         out.prompt.generation.sampling.temperature = *temperature;
     }
     if (const std::optional<double> top_p = optional_number(body, "top_p")) {
         if (*top_p < 0.0 || *top_p > 1.0) { bad_request("top_p must be in [0,1]", "top_p"); }
         out.prompt.generation.sampling.top_p = *top_p;
     }
-    out.prompt.generation.post_thinking = parse_post_thinking(body, 2.0);
+    out.prompt.generation.post_thinking = parse_post_thinking(body);
     if (const std::optional<int> max_output = optional_int(body, "max_output_tokens")) {
         if (*max_output < 0) {
             bad_request("max_output_tokens must be non-negative", "max_output_tokens");

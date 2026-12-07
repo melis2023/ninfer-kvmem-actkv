@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "core/pinned_memory.h"
 #include "cuda_availability.h"
 #include "models/qwen3_5/state/state_image.h"
 
@@ -34,8 +35,7 @@ struct PlannedPool {
     std::size_t bytes = 0;
 };
 
-PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false,
-                      ninfer::KvCacheStorage storage = ninfer::KvCacheStorage::BFloat16) {
+PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false) {
     q36::StateImageSpec spec{
         .linear =
             {
@@ -55,8 +55,7 @@ PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false,
                                 ? q36::DFlashLocalStateSpec{.layers   = 5,
                                                             .capacity = 2048,
                                                             .kv_heads = 8,
-                                                            .head_dim = 128,
-                                                            .storage  = storage}
+                                                            .head_dim = 128}
                                 : q36::DFlashLocalStateSpec{
                                       .layers = 2, .capacity = 17, .kv_heads = 2, .head_dim = 4};
     }
@@ -65,8 +64,11 @@ PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false,
     return {.layout = std::move(layout), .bytes = builder.finish(256)};
 }
 
+// cudaMemset runs on the legacy default stream, which the context's non-blocking streams do not
+// wait for: finish it before a copy on them reads the bytes.
 void set_bytes(const ninfer::Tensor& tensor, unsigned char value) {
     CUDA_CHECK(cudaMemset(tensor.data, value, tensor.bytes()));
+    CUDA_CHECK(cudaDeviceSynchronize());
 }
 
 void expect_bytes(const ninfer::Tensor& tensor, unsigned char expected, std::string_view label) {
@@ -79,30 +81,6 @@ void expect_bytes(const ninfer::Tensor& tensor, unsigned char expected, std::str
             return;
         }
     }
-}
-
-void set_u16(const ninfer::Tensor& tensor, std::uint16_t value) {
-    std::vector<std::uint16_t> host(static_cast<std::size_t>(tensor.numel()), value);
-    CUDA_CHECK(cudaMemcpy(tensor.data, host.data(), tensor.bytes(), cudaMemcpyHostToDevice));
-}
-
-void expect_u16(const ninfer::Tensor& tensor, std::uint16_t expected, std::string_view label) {
-    std::vector<std::uint16_t> host(static_cast<std::size_t>(tensor.numel()));
-    CUDA_CHECK(cudaMemcpy(host.data(), tensor.data, tensor.bytes(), cudaMemcpyDeviceToHost));
-    for (const std::uint16_t value : host) {
-        if (value != expected) {
-            ++failures;
-            std::cerr << "FAIL: " << label << " differs\n";
-            return;
-        }
-    }
-}
-
-std::uint16_t bf16_bits(float value) {
-    std::uint32_t bits = 0;
-    std::memcpy(&bits, &value, sizeof(bits));
-    bits += 0x7FFFU + ((bits >> 16U) & 1U);
-    return static_cast<std::uint16_t>(bits >> 16U);
 }
 
 void fill_slot(q36::StateImageDevicePool& pool, std::int32_t slot, unsigned char base) {
@@ -207,14 +185,19 @@ void test_segmented_roundtrip(bool dflash, ninfer::DeviceContext& device, bool d
     fill_slot(pool, 0, dflash ? 0x31 : 0x47);
     pool.zero_slot(1, device.stream);
 
-    q36::HostStatePool contiguous(planned.layout.host, 1);
-    const auto handle = contiguous.allocate();
-    pool.copy_to_host(0, contiguous.writable_view(*handle), device.stream);
-
     const std::size_t image_bytes   = planned.layout.host.image_bytes;
     const std::size_t segment_bytes = 777;
     const std::size_t segments      = (image_bytes + segment_bytes - 1) / segment_bytes;
+    // Neither copy writes the padding between components, and pinned memory comes uninitialized
+    // (or holds what an earlier allocation left): give both images the same padding.
+    constexpr int kPadding = 0xA5;
+    q36::HostStatePool contiguous(planned.layout.host, 1);
+    const auto handle = contiguous.allocate();
+    std::memset(contiguous.writable_view(*handle).data, kPadding, image_bytes);
+    pool.copy_to_host(0, contiguous.writable_view(*handle), device.stream);
+
     ninfer::PinnedHostBuffer backing(segments * segment_bytes);
+    std::memset(backing.data(), kPadding, backing.size());
     auto* base = static_cast<std::byte*>(backing.data());
     std::vector<std::byte*> scattered;
     for (std::size_t segment = 0; segment < segments; ++segment) {
@@ -269,66 +252,9 @@ void test_segmented_roundtrip(bool dflash, ninfer::DeviceContext& device, bool d
     (void)contiguous.release(*handle);
 }
 
-// Quantized draft rings derive their BF16 attention input from codes and scales. Restoring the host
-// payload must rebuild that shadow on every path; otherwise the restored slot keeps attending to
-// whatever the previous owner left there.
-void test_int8_restore_refreshes_shadow(ninfer::DeviceContext& device) {
-    PlannedPool planned = plan_pool(true, 2, true, ninfer::KvCacheStorage::Int8Group64);
-    ninfer::DeviceArena arena(planned.bytes);
-    q36::StateImageDevicePool pool({arena.base(), arena.capacity()}, planned.layout);
-    const auto prepare = [&](std::int32_t slot, unsigned char code_base, std::uint16_t shadow_bits) {
-        for (std::uint32_t layer = 0; layer < pool.dflash_local()->layer_count(); ++layer) {
-            const auto view = pool.dflash_local()->layer_view(layer);
-            set_bytes(view.k.slice(3, slot, 1), static_cast<unsigned char>(code_base + layer));
-            set_bytes(view.v.slice(3, slot, 1),
-                      static_cast<unsigned char>(code_base + 0x10 + layer));
-            set_u16(view.k_scales.slice(3, slot, 1), 0x3C00); // FP16 1.0
-            set_u16(view.v_scales.slice(3, slot, 1), 0x3C00);
-            set_u16(view.k_bf16.slice(3, slot, 1), shadow_bits);
-            set_u16(view.v_bf16.slice(3, slot, 1), shadow_bits);
-        }
-    };
-    const auto expect_shadow = [&](std::string_view label) {
-        for (std::uint32_t layer = 0; layer < pool.dflash_local()->layer_count(); ++layer) {
-            const auto view = pool.dflash_local()->layer_view(layer);
-            const float key_code   = static_cast<float>(1 + layer);
-            const float value_code = static_cast<float>(0x11 + layer);
-            expect_u16(view.k_bf16.slice(3, 1, 1), bf16_bits(key_code), label);
-            expect_u16(view.v_bf16.slice(3, 1, 1), bf16_bits(value_code), label);
-        }
-    };
-
-    prepare(0, 1, 0x1111);
-    prepare(1, 0x21, 0x2222);
-    q36::HostStatePool host(planned.layout.host, 1);
-    const auto handle = host.allocate();
-    pool.copy_to_host(0, host.writable_view(*handle), device.stream);
-    device.synchronize();
-
-    const std::byte* source[]     = {host.view(*handle).data};
-    const std::size_t image_bytes = planned.layout.host.image_bytes;
-
-    prepare(1, 0x31, 0x3333);
-    pool.copy_from_host_segments(source, image_bytes, 1, device.stream);
-    device.synchronize();
-    expect_shadow("segmented INT8 restore leaves a stale DFlash shadow");
-
-    prepare(1, 0x41, 0x4444);
-    pool.copy_from_host_segments(
-        source, image_bytes, 1,
-        q36::StateImagePart{.kind = q36::StateImagePart::Kind::Rest}, device.stream);
-    device.synchronize();
-    expect_shadow("Rest-only INT8 restore leaves a stale DFlash shadow");
-
-    prepare(1, 0x51, 0x5555);
-    pool.copy_from_host(host.view(*handle), 1, device.stream);
-    device.synchronize();
-    expect_shadow("contiguous INT8 restore leaves a stale DFlash shadow");
-    (void)host.release(*handle);
-}
-
-// Tensor parallelism: two shards hold one half of every layer's channels and heads each. A host
-// image keeps each layer's halves side by side in part order and restores each half to its shard.
+// Tensor parallelism: two shards hold unequal parts of every layer's channels and heads (one value
+// head and four channels, two and six). A host image keeps each layer's parts side by side in part
+// order and restores each part to its shard.
 void test_parted_roundtrip() {
     const int ids[] = {0, 0};
     ninfer::DeviceContext device(std::span<const int>(ids, 2));
@@ -336,9 +262,9 @@ void test_parted_roundtrip() {
         .linear =
             {
                 .layers         = 3,
-                .conv_channels  = 6,
+                .conv_channels  = 10,
                 .conv_width     = 3,
-                .value_heads    = 2,
+                .value_heads    = 3,
                 .value_head_dim = 4,
                 .key_head_dim   = 3,
                 .slot_count     = 2,
@@ -349,8 +275,8 @@ void test_parted_roundtrip() {
     ninfer::LayoutBuilder first, second;
     ninfer::LayoutBuilder* builders[] = {&first, &second};
     const q36::StateImageShard shards[] = {
-        {.rank = 0, .first_layer = 0, .layers = 3, .part = 0, .parts = 2},
-        {.rank = 1, .first_layer = 0, .layers = 3, .part = 1, .parts = 2}};
+        {.rank = 0, .first_layer = 0, .layers = 3, .part = 0, .value_heads = 1, .conv_channels = 4},
+        {.rank = 1, .first_layer = 0, .layers = 3, .part = 1, .value_heads = 2, .conv_channels = 6}};
     const q36::StateImageDeviceLayout layout =
         q36::plan_state_image_device_pool(builders, shards, spec);
     ninfer::DeviceArena arena0(first.finish(256)), arena1(second.finish(256));
@@ -358,8 +284,9 @@ void test_parted_roundtrip() {
                                            {arena1.base(), arena1.capacity()}};
     q36::StateImageDevicePool pool(backings, layout);
     expect(pool.shard_count() == 2 && pool.linear(0).layer_count() == 3 &&
-               pool.linear(1).conv_slot(0, 0).ne[0] == 3,
-           "each part holds every layer with half of its channels");
+               pool.linear(0).conv_slot(0, 0).ne[0] == 4 &&
+               pool.linear(1).conv_slot(0, 0).ne[0] == 6,
+           "each part holds every layer with its own channels");
     const auto fill = [&](std::int32_t slot, unsigned char base) {
         for (std::size_t part = 0; part < 2; ++part) {
             for (std::uint32_t layer = 0; layer < 3; ++layer) {
@@ -379,19 +306,29 @@ void test_parted_roundtrip() {
     pool.copy_to_host(0, host.writable_view(*handle), streams);
     device.synchronize();
     const std::byte* image = host.view(*handle).data;
-    const std::size_t conv = pool.linear(0).conv_slot(0, 0).bytes();
-    bool laid_out          = true;
+    const std::size_t conv[]      = {pool.linear(0).conv_slot(0, 0).bytes(),
+                                     pool.linear(1).conv_slot(0, 0).bytes()};
+    const std::size_t recurrent[] = {pool.linear(0).recurrent_slot(0, 0).bytes(),
+                                     pool.linear(1).recurrent_slot(0, 0).bytes()};
+    bool laid_out = true;
     for (std::uint32_t layer = 0; layer < 3; ++layer) {
         for (std::size_t part = 0; part < 2; ++part) {
-            const std::size_t offset =
-                layout.host.linear_conv.offset + layer * layout.host.linear_conv_layer_bytes +
-                part * conv;
-            laid_out = laid_out &&
-                       image[offset] == std::byte(0x01 + 0x10 * part + layer) &&
-                       image[offset + conv - 1] == std::byte(0x01 + 0x10 * part + layer);
+            const auto mark = std::byte(0x01 + 0x10 * part + layer);
+            const std::size_t conv_offset = layout.host.linear_conv.offset +
+                                            layer * layout.host.linear_conv_layer_bytes +
+                                            (part == 0 ? 0 : conv[0]);
+            const std::size_t recurrent_offset =
+                layout.host.linear_recurrent.offset +
+                layer * layout.host.linear_recurrent_layer_bytes + (part == 0 ? 0 : recurrent[0]);
+            laid_out = laid_out && image[conv_offset] == mark &&
+                       image[conv_offset + conv[part] - 1] == mark &&
+                       image[recurrent_offset] == std::byte(0x41 + 0x10 * part + layer) &&
+                       image[recurrent_offset + recurrent[part] - 1] ==
+                           std::byte(0x41 + 0x10 * part + layer);
         }
     }
-    expect(laid_out && 2 * conv == layout.host.linear_conv_layer_bytes,
+    expect(laid_out && conv[0] + conv[1] == layout.host.linear_conv_layer_bytes &&
+               recurrent[0] + recurrent[1] == layout.host.linear_recurrent_layer_bytes,
            "a host image keeps a layer's parts side by side");
     pool.copy_from_host(host.view(*handle), 1, streams);
     device.synchronize();
@@ -403,15 +340,25 @@ void test_parted_roundtrip() {
                          static_cast<unsigned char>(mark + 0x40), "parted recurrent restore");
         }
     }
+    ninfer::LayoutBuilder unused, unused2;
+    ninfer::LayoutBuilder* two[] = {&unused, &unused2};
+    const auto refused = [&](std::span<const q36::StateImageShard> bad) {
+        try {
+            (void)q36::plan_state_image_device_pool(two, bad, spec);
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
     const q36::StateImageShard incomplete[] = {
-        {.rank = 0, .first_layer = 0, .layers = 3, .part = 0, .parts = 2}};
-    ninfer::LayoutBuilder unused;
-    ninfer::LayoutBuilder* one[] = {&unused};
-    bool refused                 = false;
-    try {
-        (void)q36::plan_state_image_device_pool(one, incomplete, spec);
-    } catch (const std::invalid_argument&) { refused = true; }
-    expect(refused, "a run of layers missing a part was accepted");
+        {.rank = 0, .first_layer = 0, .layers = 3, .part = 0, .value_heads = 1, .conv_channels = 4}};
+    expect(refused(incomplete), "a run of layers missing a part was accepted");
+    const q36::StateImageShard overfull[] = {
+        {.rank = 0, .first_layer = 0, .layers = 3, .part = 0, .value_heads = 2, .conv_channels = 6},
+        {.rank = 1, .first_layer = 0, .layers = 3, .part = 1, .value_heads = 2, .conv_channels = 6}};
+    expect(refused(overfull), "parts holding more heads than a layer has were accepted");
+    const q36::StateImageShard mixed[] = {
+        {.rank = 0, .first_layer = 0, .layers = 3, .part = 0},
+        {.rank = 1, .first_layer = 0, .layers = 3, .part = 1, .value_heads = 2, .conv_channels = 6}};
+    expect(refused(mixed), "a whole shard beside a part was accepted");
     (void)host.release(*handle);
 }
 
@@ -463,7 +410,6 @@ int main() {
     test_segmented_roundtrip(true, device);
     test_parted_roundtrip();
     test_segmented_roundtrip(true, device, true);
-    test_int8_restore_refreshes_shadow(device);
 
     return failures == 0 ? 0 : 1;
 }

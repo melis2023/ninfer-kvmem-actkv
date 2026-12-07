@@ -1,18 +1,21 @@
-// GGUF CPU expert rows (Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ2_S, IQ3_XXS, IQ3_S,
-// IQ4_XS) against FP64 from independently decoded stored blocks, at the Flash-Next and Gemma 4
-// expert shapes, for every backend this host supports. Blocks are decoded by ggml's reference
-// dequantizers. Two oracles: the exact product bounds the int8 activation's error, and the q8_1
-// product (the activation quantized per 32 values as the GPU does, d = amax / 127 rounded to
-// binary16, codes round(v / d); a K-quant's minimum times the values' binary16 sum s) must agree
-// to FP32 summation, so the CPU computes the GPU's arithmetic; every vector backend must give the
-// scalar products' bits (test_moe_experts_gguf compares those with the GPU's), and so must the
-// GPU's planar q8_1 activation (load_q8_1). SiLU and the tanh-approximated GELU
-// (ops/common/silu.h) against FP64, and the BF16 middle of every backend.
+// GGUF CPU expert rows (Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M,
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, NVFP4) against FP64 from independently decoded
+// stored blocks, at the Flash-Next, Gemma 4, DeepSeek-V4.1, Edge0 and Inkling 2 expert shapes, for
+// every backend this host supports.
+// Blocks are decoded by ggml's reference dequantizers. Two oracles: the exact product bounds the
+// int8 activation's error, and the q8_1 product (the activation quantized per 32 values as the GPU
+// does, d = amax / 127 rounded to binary16, codes round(v / d); a K-quant's minimum and IQ1_S's
+// delta times the values' binary16 sum s) must agree to FP32 summation, so the CPU computes the
+// GPU's arithmetic; every vector backend must give the scalar products' bits (test_moe_experts_gguf
+// compares those with the GPU's), and so must the GPU's planar q8_1 activation (load_q8_1). SiLU
+// and the tanh-approximated GELU (ops/common/silu.h) against FP64, and the BF16 middles of every
+// backend, DeepSeek-V4.1's clamped one included.
 #include "ops/common/silu.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
+#include "core/qtype.h"
 #include "ggml-common.h"
 
 #include <algorithm>
@@ -89,7 +92,8 @@ struct Matrix {
     std::int64_t row_bytes;
     std::vector<std::uint8_t> bytes;
     std::vector<double> values; // decoded independently from the stored bytes
-    // Q4_K and Q5_K: each 32-value slice's minimum dmin * m, which its values subtract.
+    // Q4_K and Q5_K: each 32-value slice's minimum dmin * m, which its values subtract; IQ1_S:
+    // dl (1 - delta), so that its values plus it are dl times the codes 0..2 the GPU dots.
     std::vector<double> minimums;
 };
 
@@ -131,6 +135,40 @@ void reference_plain_block(QType format, const std::uint8_t* x, double* y, doubl
             const std::uint8_t xh_1 = ((qh >> (j + 12))) & 0x10;
             y[j]      = (((x[6 + j] & 0x0F) | xh_0) - 16) * d;
             y[j + 16] = (((x[6 + j] >> 4) | xh_1) - 16) * d;
+        }
+        return;
+    }
+    if (format == QType::GGUF_Q3_K) {
+        // dequantize_row_q3_K: sixteen 6-bit scales from the twelve bytes at 96 (kmask1/kmask2),
+        // values (2-bit code) - (high bit clear ? 4 : 0).
+        const double d = exact_half(load16(x + 108));
+        std::uint32_t aux[4];
+        std::memcpy(aux, x + 96, 12);
+        const std::uint32_t kmask1 = 0x03030303, kmask2 = 0x0f0f0f0f, tmp = aux[2];
+        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+        const auto* scales = reinterpret_cast<const std::int8_t*>(aux);
+        const std::uint8_t* q  = x + 32;
+        const std::uint8_t* hm = x;
+        int is = 0;
+        std::uint8_t m = 1;
+        for (int n = 0; n < QK_K; n += 128) {
+            int shift = 0;
+            for (int j = 0; j < 4; ++j) {
+                double dl = d * (scales[is++] - 32);
+                for (int l = 0; l < 16; ++l) {
+                    *y++ = dl * (int((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
+                }
+                dl = d * (scales[is++] - 32);
+                for (int l = 0; l < 16; ++l) {
+                    *y++ = dl * (int((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4));
+                }
+                shift += 2;
+                m <<= 1;
+            }
+            q += 32;
         }
         return;
     }
@@ -189,11 +227,92 @@ void reference_plain_block(QType format, const std::uint8_t* x, double* y, doubl
     }
 }
 
-bool k_minimum(QType format) { return format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K; }
+// dequantize_row_nvfp4 with FP64 output: the E2M1 value of each code (sign, two exponent bits, one
+// mantissa bit) times its 16-value sub-block's UE4M3 scale; value j of sub-block s is the low
+// nibble of code byte 8 s + j (j < 8) or the high nibble of code byte 8 s + j - 8.
+void reference_nvfp4(const std::uint8_t* x, double* y) {
+    for (int s = 0; s < 4; ++s) {
+        const int exponent = (x[s] >> 3) & 15, mantissa = x[s] & 7;
+        const double scale = exponent == 0 ? std::ldexp(double(mantissa), -9)
+                                           : std::ldexp(1.0 + mantissa / 8.0, exponent - 7);
+        for (int j = 0; j < 16; ++j) {
+            const int byte = x[4 + 8 * s + j % 8];
+            const int code = j < 8 ? byte & 15 : byte >> 4;
+            const int e = (code >> 1) & 3, f = code & 1;
+            const double magnitude = e == 0 ? 0.5 * f : std::ldexp(1.0 + 0.5 * f, e - 1);
+            y[16 * s + j] = (code & 8 ? -magnitude : magnitude) * scale;
+        }
+    }
+}
 
-// ggml-quants.c's dequantize_row_iq2_s, _iq3_xxs, _iq3_s, _iq4_nl and _iq4_xs (llama.cpp
-// a25c9865, MIT), with FP64 output: one stored block of `format` to its values.
-void reference_block(QType format, const std::uint8_t* bytes, double* y) {
+bool k_minimum(QType format) {
+    return format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K || format == QType::GGUF_IQ1_S;
+}
+
+// ggml-quants.c's dequantize_row_iq1_s, _iq1_m, _iq2_xxs, _iq2_s, _iq3_xxs, _iq3_s, _iq4_nl and
+// _iq4_xs (llama.cpp a25c9865, MIT), with FP64 output: one stored block of `format` to its values
+// (and IQ1_S's minimum per 32 values).
+void reference_block(QType format, const std::uint8_t* bytes, double* y, double* minimum) {
+    if (format == QType::GGUF_IQ1_S) {
+        const auto* x          = reinterpret_cast<const block_iq1_s*>(bytes);
+        const double d         = exact_half(x->d);
+        const std::uint8_t* qs = x->qs;
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            const double dl    = d * (2 * ((x->qh[ib] >> 12) & 7) + 1);
+            const double delta = x->qh[ib] & 0x8000 ? -0.125 : 0.125;
+            minimum[ib]        = dl * (1 - delta);
+            for (int l = 0; l < 4; ++l) {
+                const auto* grid = reinterpret_cast<const std::int8_t*>(
+                    iq1s_grid + (qs[l] | (((x->qh[ib] >> 3 * l) & 7) << 8)));
+                for (int j = 0; j < 8; ++j) { y[j] = dl * (grid[j] + delta); }
+                y += 8;
+            }
+            qs += 4;
+        }
+        return;
+    }
+    if (format == QType::GGUF_IQ1_M) {
+        const auto* x  = reinterpret_cast<const block_iq1_m*>(bytes);
+        std::uint16_t sc[4];
+        std::memcpy(sc, x->scales, 8);
+        const double d = exact_half((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) |
+                                    (sc[3] & 0xf000));
+        const std::uint8_t* qs = x->qs;
+        const std::uint8_t* qh = x->qh;
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            const double dl1 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 0)) & 0x7) + 1);
+            const double dl2 = d * (2 * ((sc[ib / 2] >> (6 * (ib % 2) + 3)) & 0x7) + 1);
+            const int idx[4] = {qs[0] | ((qh[0] << 8) & 0x700), qs[1] | ((qh[0] << 4) & 0x700),
+                                qs[2] | ((qh[1] << 8) & 0x700), qs[3] | ((qh[1] << 4) & 0x700)};
+            const double delta[4] = {qh[0] & 0x08 ? -0.125 : 0.125, qh[0] & 0x80 ? -0.125 : 0.125,
+                                     qh[1] & 0x08 ? -0.125 : 0.125, qh[1] & 0x80 ? -0.125 : 0.125};
+            for (int l = 0; l < 4; ++l) {
+                const auto* grid = reinterpret_cast<const std::int8_t*>(iq1s_grid + idx[l]);
+                for (int j = 0; j < 8; ++j) { y[j] = (l < 2 ? dl1 : dl2) * (grid[j] + delta[l]); }
+                y += 8;
+            }
+            qs += 4;
+            qh += 2;
+        }
+        return;
+    }
+    if (format == QType::GGUF_IQ2_XXS) {
+        const auto* x  = reinterpret_cast<const block_iq2_xxs*>(bytes);
+        const double d = exact_half(x->d);
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            std::uint32_t aux32[2];
+            std::memcpy(aux32, x->qs + 4 * ib32, 2 * sizeof(std::uint32_t));
+            const auto* aux8 = reinterpret_cast<const std::uint8_t*>(aux32);
+            const double db  = d * (0.5 + (aux32[1] >> 28)) * 0.25;
+            for (int l = 0; l < 4; ++l) {
+                const auto* grid = reinterpret_cast<const std::uint8_t*>(iq2xxs_grid + aux8[l]);
+                const std::uint8_t signs = ksigns_iq2xs[(aux32[1] >> 7 * l) & 127];
+                for (int j = 0; j < 8; ++j) { y[j] = db * grid[j] * (signs & kmask_iq2xs[j] ? -1.0 : 1.0); }
+                y += 8;
+            }
+        }
+        return;
+    }
     if (format == QType::GGUF_IQ4_NL) {
         const auto* x  = reinterpret_cast<const block_iq4_nl*>(bytes);
         const double d = exact_half(x->d);
@@ -216,6 +335,24 @@ void reference_block(QType format, const std::uint8_t* bytes, double* y) {
             }
             y += 32;
             qs += 16;
+        }
+        return;
+    }
+    if (format == QType::GGUF_IQ2_XS) {
+        const auto* x  = reinterpret_cast<const block_iq2_xs*>(bytes);
+        const double d = exact_half(x->d);
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const double db[2] = {d * (0.5 + (x->scales[ib32] & 0xf)) * 0.25,
+                                  d * (0.5 + (x->scales[ib32] >> 4)) * 0.25};
+            for (int l = 0; l < 4; ++l) {
+                const std::uint16_t q    = x->qs[4 * ib32 + l];
+                const auto* grid         = reinterpret_cast<const std::uint8_t*>(iq2xs_grid + (q & 511));
+                const std::uint8_t signs = ksigns_iq2xs[q >> 9];
+                for (int j = 0; j < 8; ++j) {
+                    y[j] = db[l / 2] * grid[j] * (signs & kmask_iq2xs[j] ? -1.0 : 1.0);
+                }
+                y += 8;
+            }
         }
         return;
     }
@@ -295,8 +432,24 @@ void reference_block(QType format, const std::uint8_t* bytes, double* y) {
 }
 
 Matrix make(QType format, int rows, int k, std::mt19937& rng) {
-    if (format == QType::GGUF_Q4_0 || format == QType::GGUF_Q5_0 || format == QType::GGUF_Q4_K ||
-        format == QType::GGUF_Q5_K || format == QType::GGUF_Q6_K) {
+    if (format == QType::GGUF_NVFP4) {
+        // Random codes; each UE4M3 scale byte 1 .. 31 (2^-9 .. 2^-4, subnormals included).
+        Matrix m{format, rows, k, std::int64_t(k / 64) * 36, {}, {}, {}};
+        m.bytes.resize(std::size_t(rows) * m.row_bytes);
+        for (auto& byte : m.bytes) { byte = static_cast<std::uint8_t>(rng()); }
+        m.values.resize(std::size_t(rows) * k);
+        m.minimums.resize(std::size_t(rows) * (k / 32));
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < k / 64; ++b) {
+                std::uint8_t* p = m.bytes.data() + std::size_t(r) * m.row_bytes + std::size_t(b) * 36;
+                for (int s = 0; s < 4; ++s) { p[s] = static_cast<std::uint8_t>(1 + rng() % 31); }
+                reference_nvfp4(p, m.values.data() + std::size_t(r) * k + std::size_t(b) * 64);
+            }
+        }
+        return m;
+    }
+    if (format == QType::GGUF_Q4_0 || format == QType::GGUF_Q5_0 || format == QType::GGUF_Q3_K ||
+        format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K || format == QType::GGUF_Q6_K) {
         // Random codes and scales; the block multipliers are set to sensible sizes.
         const auto [group, block] = gguf_block_shape(format);
         Matrix m{format, rows, k, std::int64_t(k / group) * block, {}, {}, {}};
@@ -311,7 +464,8 @@ Matrix make(QType format, int rows, int k, std::mt19937& rng) {
                 std::uint8_t* p = m.bytes.data() + std::size_t(r) * m.row_bytes + std::size_t(b) * block;
                 const auto d    = half_bits(scale(rng));
                 const std::uint16_t signed_d = (rng() % 4 == 0) ? std::uint16_t(d | 0x8000) : d;
-                std::memcpy(p + (format == QType::GGUF_Q6_K ? 208 : 0), &signed_d, 2);
+                std::memcpy(p + (format == QType::GGUF_Q6_K ? 208 : format == QType::GGUF_Q3_K ? 108 : 0),
+                            &signed_d, 2);
                 if (k_minimum(format)) {
                     const auto dmin = half_bits(scale(rng));
                     std::memcpy(p + 2, &dmin, 2);
@@ -331,13 +485,24 @@ Matrix make(QType format, int rows, int k, std::mt19937& rng) {
         for (auto& byte : m.bytes) { byte = static_cast<std::uint8_t>(rng()); }
         std::uniform_real_distribution<float> scale(0.0005F, 0.004F);
         m.values.resize(std::size_t(rows) * k);
+        m.minimums.resize(std::size_t(rows) * (k / 32));
         for (int r = 0; r < rows; ++r) {
             for (int b = 0; b < k / group; ++b) {
                 std::uint8_t* p = m.bytes.data() + std::size_t(r) * m.row_bytes + std::size_t(b) * block;
                 const auto d    = half_bits(scale(rng));
                 const std::uint16_t signed_d = (rng() % 4 == 0) ? std::uint16_t(d | 0x8000) : d;
-                std::memcpy(p, &signed_d, 2);
-                reference_block(format, p, m.values.data() + std::size_t(r) * k + std::size_t(b) * group);
+                if (format == QType::GGUF_IQ1_M) {
+                    // The multiplier's four nibbles top the four scale words.
+                    for (int w = 0; w < 4; ++w) {
+                        std::uint16_t word = load16(p + 48 + 2 * w);
+                        word = std::uint16_t((word & 0x0FFF) | (((signed_d >> (4 * w)) & 0xF) << 12));
+                        std::memcpy(p + 48 + 2 * w, &word, 2);
+                    }
+                } else {
+                    std::memcpy(p, &signed_d, 2);
+                }
+                reference_block(format, p, m.values.data() + std::size_t(r) * k + std::size_t(b) * group,
+                                m.minimums.data() + std::size_t(r) * (k / 32) + std::size_t(b) * (group / 32));
             }
         }
         return m;
@@ -459,7 +624,8 @@ void check(const Matrix& m, int tokens, std::mt19937& rng) {
                     "the planar q8_1 activation's products differ");
         }
     }
-    for (const auto backend : {GgufCpuBackend::Scalar, GgufCpuBackend::Avx2}) {
+    for (const auto backend : {GgufCpuBackend::Scalar, GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
+                               GgufCpuBackend::Avx512Vnni}) {
         if (!gguf_cpu_backend_available(backend)) { continue; }
         std::vector<float> y(oracle.size()), again(oracle.size());
         // Two row ranges, as workers split them.
@@ -501,6 +667,48 @@ double gelu_u(double x) {
     return std::sqrt(2.0 / std::numbers::pi) * (x + 0.044715 * x * x * x);
 }
 double gelu64(double x) { return x / (1.0 + std::exp(-2.0 * gelu_u(x))); }
+
+// The largest dots: Q8_0 codes of -128 and IQ4_NL values of -127 against activation codes of
+// +127 or -127, so that every two adjacent products add to 32,512 or 32,258 in magnitude (the
+// limit of maddubs' int16 sums): every vector backend gives the scalar products' bits.
+void check_extreme_dots() {
+    const int k = 2560, rows = 4, tokens = 2;
+    std::vector<std::uint16_t> x(std::size_t(tokens) * k);
+    for (int i = 0; i < k; ++i) {
+        x[i]     = bf16(1.0F);
+        x[k + i] = bf16(-1.0F);
+    }
+    for (const QType format : {QType::GGUF_Q8_0, QType::GGUF_IQ4_NL}) {
+        const int block = gguf_block_shape(format).bytes;
+        const std::int64_t row_bytes = std::int64_t(k / 32) * block;
+        std::vector<std::uint8_t> bytes(std::size_t(rows) * std::size_t(row_bytes));
+        for (std::size_t b = 0; b < bytes.size() / std::size_t(block); ++b) {
+            std::uint8_t* p = bytes.data() + b * std::size_t(block);
+            p[0] = 0x00; // d = 1 in binary16
+            p[1] = 0x3C;
+            // Q8_0's code -128; IQ4_NL's index 0, the value -127.
+            std::memset(p + 2, format == QType::GGUF_Q8_0 ? 0x80 : 0x00, std::size_t(block - 2));
+        }
+        GgufCpuActivation a(16, k);
+        a.prepare_bf16(format, x.data(), k, tokens);
+        const GgufCpuMatrix w{format, bytes.data(), row_bytes, rows, k};
+        std::vector<float> scalar(std::size_t(tokens) * rows);
+        gguf_cpu_rows(w, a, 0, rows, scalar.data(), rows, GgufCpuBackend::Scalar);
+        require(scalar[0] < 0 && scalar[rows] > 0, "the extreme dots have the wrong signs");
+        for (const auto backend : {GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
+                                   GgufCpuBackend::Avx512Vnni}) {
+            if (!gguf_cpu_backend_available(backend)) { continue; }
+            std::vector<float> y(scalar.size());
+            gguf_cpu_rows(w, a, 0, rows, y.data(), rows, backend);
+            for (std::size_t i = 0; i < y.size(); ++i) {
+                require(std::bit_cast<std::uint32_t>(y[i]) == std::bit_cast<std::uint32_t>(scalar[i]),
+                        std::string(gguf_cpu_backend_name(backend)) + ": an extreme dot differs");
+            }
+            std::cout << gguf_cpu_backend_name(backend) << " format " << int(format)
+                      << ": extreme dots equal the scalar products\n";
+        }
+    }
+}
 
 void check_silu(std::mt19937& rng) {
     // Within four units of FP64 (the exponential's polynomial, the sum and the quotient); where
@@ -580,6 +788,33 @@ void check_silu(std::mt19937& rng) {
         require(y == geglu, "a vector backend's GeGLU middle differs from the scalar one");
         std::cout << gguf_cpu_backend_name(backend) << " GeGLU middle: " << y.size() << " words equal\n";
     }
+    // DeepSeek-V4.1's clamped middle: g and u times the guard's power of two, rounded to BF16, g at
+    // most 10 and u within +-10; FP64's silu(g) u within one BF16 unit.
+    for (const float factor : {1.0F, 4.0F}) {
+        std::vector<float> g(gate.begin(), gate.begin() + 20011), u(g.size());
+        for (std::size_t i = 0; i < g.size(); ++i) {
+            g[i] /= factor;
+            u[i] = 3.0F * up[i];
+        }
+        std::vector<std::uint16_t> clamped(g.size());
+        gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, clamped.data(),
+                                     GgufCpuBackend::Scalar);
+        for (std::size_t i = 0; i < g.size(); ++i) {
+            const double gr = std::min(double(std::bit_cast<float>(std::uint32_t(bf16(g[i] * factor)) << 16)), 10.0);
+            const double ur = std::clamp(double(std::bit_cast<float>(std::uint32_t(bf16(u[i] * factor)) << 16)), -10.0, 10.0);
+            const double exact = silu64(gr) * ur;
+            const double got   = double(std::bit_cast<float>(std::uint32_t(clamped[i]) << 16));
+            const double step  = std::ldexp(1.0, std::ilogb(std::max(std::abs(exact), 1e-38)) - 7);
+            require(std::abs(got - exact) <= step, "the clamped BF16 middle strays from FP64");
+        }
+        for (const auto backend : {GgufCpuBackend::Avx2}) {
+            if (!gguf_cpu_backend_available(backend)) { continue; }
+            std::vector<std::uint16_t> y(g.size());
+            gguf_cpu_clamped_swiglu_bf16(g.data(), u.data(), g.size(), factor, 10.0F, y.data(), backend);
+            require(y == clamped, "a vector backend's clamped middle differs from the scalar one");
+            std::cout << gguf_cpu_backend_name(backend) << " clamped middle: " << y.size() << " words equal\n";
+        }
+    }
 }
 
 } // namespace
@@ -588,6 +823,7 @@ int main() {
     try {
         std::mt19937 rng(20261009);
         check_silu(rng);
+        check_extreme_dots();
         for (const QType format : {QType::GGUF_Q2_0, QType::GGUF_Q8_0, QType::GGUF_IQ4_NL}) {
             const Matrix gate = make(format, 640, 2560, rng);
             const Matrix down = make(format, 2560, 640, rng);
@@ -617,7 +853,41 @@ int main() {
             for (const int tokens : {1, 2, 3, 4, 5, 8, 9}) { check(gate, tokens, rng); }
             require(gguf_cpu_supported(format), "an i-quant is not supported");
         }
-        require(!gguf_cpu_supported(QType::GGUF_IQ2_XS), "an unimplemented format is supported");
+        // DeepSeek-V4.1-Flash: [gate; up] rows of 5120 values (20 blocks), down rows of 2304 (9).
+        for (const QType format : {QType::GGUF_IQ1_S, QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS,
+                                   QType::GGUF_IQ2_XS, QType::GGUF_IQ2_S}) {
+            const Matrix gate_up = make(format, 512, 5120, rng);
+            const Matrix down    = make(format, 640, 2304, rng);
+            for (const int tokens : {1, 2, 3, 6, 8, 9}) {
+                check(gate_up, tokens, rng);
+                check(down, tokens, rng);
+            }
+            require(gguf_cpu_supported(format), "an i-quant is not supported");
+        }
+        // Edge0's latent experts: gate and up rows of ELL = 1792 (145B) or 1280 (120B) values in
+        // Q3_K or NVFP4, down rows of 640 in IQ4_NL or NVFP4.
+        for (const int ell : {1792, 1280}) {
+            for (const QType format : {QType::GGUF_Q3_K, QType::GGUF_NVFP4}) {
+                const Matrix gate = make(format, 640, ell, rng);
+                for (const int tokens : {1, 2, 3, 8, 9}) { check(gate, tokens, rng); }
+                require(gguf_cpu_supported(format), "an Edge0 expert format is not supported");
+            }
+            const Matrix down = make(QType::GGUF_NVFP4, ell, 640, rng);
+            for (const int tokens : {1, 2, 8}) { check(down, tokens, rng); }
+        }
+        // Inkling 2's GSQ-RCO quantizations: [gate; up] rows of 2304 values (nine blocks) in
+        // IQ1_S to IQ3_S, down rows of 1152 (18 Q2_0 blocks, 36 IQ4_NL blocks).
+        for (const QType format : {QType::GGUF_IQ1_S, QType::GGUF_IQ1_M, QType::GGUF_IQ2_XXS,
+                                   QType::GGUF_IQ2_XS, QType::GGUF_IQ2_S, QType::GGUF_IQ3_XXS,
+                                   QType::GGUF_IQ3_S}) {
+            const Matrix gate_up = make(format, 256, 2304, rng);
+            for (const int tokens : {1, 3, 8}) { check(gate_up, tokens, rng); }
+        }
+        for (const QType format : {QType::GGUF_Q2_0, QType::GGUF_IQ4_NL}) {
+            const Matrix down = make(format, 512, 1152, rng);
+            for (const int tokens : {1, 2, 8, 9}) { check(down, tokens, rng); }
+        }
+        require(!gguf_cpu_supported(QType::GGUF_Q2_K), "an unimplemented format is supported");
         bool refused = false;
         try {
             GgufCpuActivation a(1, 2560);

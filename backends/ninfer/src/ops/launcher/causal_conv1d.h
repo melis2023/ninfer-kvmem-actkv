@@ -4,20 +4,35 @@
 
 #include "core/tensor.h"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
 namespace ninfer::ops::detail {
 
-// Registered split partitions, named by their row profile. The wrapper resolves one of these from
-// the destination row counts and refuses anything else. The 1024 and 512 profiles are a 27B
-// layer's share on each of two and four tensor-parallel ranks.
-enum class CausalConvSplitGeometry {
-    Rows2048x2048x4096,
-    Rows2048x2048x6144,
-    Rows1024x1024x3072,
-    Rows512x512x1536,
+// The row counts of a split's three destinations, each positive and even. The whole-layer
+// profiles (2048/2048/4096 and 2048/2048/6144) run instances with the rows as constants; any other
+// partition (a tensor-parallel rank's share) passes them at run time.
+struct CausalConvSplitGeometry {
+    std::int32_t rows0 = 0;
+    std::int32_t rows1 = 0;
+    std::int32_t rows2 = 0;
+
+    bool operator==(const CausalConvSplitGeometry&) const = default;
+};
+
+// The GDN gates a split call may compute in a block after the channel tiles (n = 0: none).
+struct CausalConvGating {
+    const __nv_bfloat16* a = nullptr;
+    const __nv_bfloat16* b = nullptr;
+    const float* A_log     = nullptr;
+    const float* dt_bias   = nullptr;
+    float* g               = nullptr;
+    float* beta            = nullptr;
+    std::int64_t n         = 0;
+    std::int32_t heads     = 1;
+    bool a_is_log          = true;
 };
 
 inline constexpr std::int32_t kCausalConvParallelMaxTokens = 32;
@@ -31,10 +46,12 @@ void causal_conv1d_prefill_split_launch(const Tensor& x, const Tensor& weight,
                                         CausalConvSplitGeometry geometry, cudaStream_t stream);
 void causal_conv1d_smallt_launch(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                                  Tensor& conv_state_out, Tensor& out, cudaStream_t stream);
+// `gating`, when given, also computes those gates in a block after the channel tiles.
 void causal_conv1d_smallt_split_launch(const Tensor& x, const Tensor& weight,
                                        const Tensor& conv_state_in, Tensor& conv_state_out,
                                        Tensor& out0, Tensor& out1, Tensor& out2,
-                                       CausalConvSplitGeometry geometry, cudaStream_t stream);
+                                       CausalConvSplitGeometry geometry, cudaStream_t stream,
+                                       const CausalConvGating* gating = nullptr);
 void causal_conv1d_decode_launch(const Tensor& x, const Tensor& weight, const Tensor& conv_state_in,
                                  Tensor& conv_state_out, Tensor& out, cudaStream_t stream);
 void causal_conv1d_snapshot_launch(const Tensor& x, const Tensor& weight, Tensor& conv_states,

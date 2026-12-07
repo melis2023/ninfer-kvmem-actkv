@@ -37,8 +37,8 @@ struct ArenaMemorySummary {
     std::size_t peak_used_bytes = 0;
 };
 
-// Vision workspace extents and separate weight residency. Workspace extents describe regions
-// within workspace.capacity_bytes; CPU/overlay Host weights are separate allocations.
+// Logical regions within the one physical workspace allocation. These byte values describe
+// layout and live extents and must not be added to workspace.capacity_bytes.
 struct VisionWorkspaceMemorySummary {
     std::uint32_t aggregate_prompt_tokens = 0;
     std::uint32_t max_item_tokens         = 0;
@@ -52,14 +52,6 @@ struct VisionWorkspaceMemorySummary {
     std::size_t window_capacity_bytes     = 0; // overlay: device bytes one window borrows
     std::size_t pinned_weight_bytes       = 0; // overlay: host-pinned tower bytes
     std::size_t mirror_bytes              = 0; // overlay: pinned mirror of the borrowable tail
-    bool cpu_weights_lazy                = false;
-    bool cpu_weights_loading             = false;
-    std::size_t cpu_weight_bytes          = 0;
-    std::size_t cpu_weight_users          = 0;
-    std::uint64_t cpu_weight_loads        = 0, cpu_weight_unloads = 0;
-    double cpu_weight_last_load_seconds   = 0;
-    std::uint32_t cpu_weight_idle_seconds = 0;
-
 };
 
 // One device of a pipeline: what its weights, its layers' persistent state, its scratch and its
@@ -102,7 +94,7 @@ struct KvmemMemorySummary {
     std::uint64_t transfer_staging_bytes = 0;
     std::uint64_t statistics_staging_bytes = 0;
     std::uint32_t mtp_resident_pages = 0;
-    std::uint32_t retained_sessions = 0, active_sessions = 0, retained_sessions_limit = 0;
+    std::uint32_t retained_sessions = 0;
     std::uint64_t history_hits = 0, history_misses = 0, history_evictions = 0;
     std::uint64_t disk_hits = 0, disk_writes = 0, disk_errors = 0;
     std::uint64_t active_payload_reservation_bytes = 0;
@@ -116,7 +108,9 @@ struct MemorySummary {
     int device                                = 0;
     std::uint32_t max_context                 = 0;
     KvCapacityMode kv_capacity_mode           = KvCapacityMode::Explicit;
-    std::uint32_t kv_capacity                 = 0; // Resolved page-aligned Main KV capacity.
+    // Resolved page-aligned Main KV capacity; for an Engine without KV pages (kv_capacity_page_groups
+    // 0) max_context times its sequences, each of which keeps a cache of its own.
+    std::uint32_t kv_capacity                 = 0;
     std::uint32_t kv_capacity_page_groups     = 0;
     std::uint32_t kv_capacity_max_page_groups = 0;
     KvCacheStorage kv_cache                   = KvCacheStorage::BFloat16;
@@ -139,10 +133,17 @@ struct MemorySummary {
     // than the card holds), which leaves the difference only a lower bound.
     std::optional<std::size_t> cuda_graph_measured_bytes = 0;
     std::size_t kv_payload_bytes                  = 0;
+    // KV host tier: the pinned host memory backing the KV pool's last pages, and how many of the
+    // Main pool's pages (and of the MTP pool's) lie there; zero without a tier.
+    std::size_t kv_host_tier_bytes   = 0;
+    std::uint32_t kv_host_tier_pages = 0;
     std::uint32_t host_state_capacity_slots       = 0;
     std::uint32_t host_state_occupied_slots       = 0;
     std::size_t host_kv_capacity_bytes            = 0;
     std::size_t host_kv_occupied_bytes            = 0;
+    // Of the budget asked for an Engine's own host images, the bytes the host refused to pin at
+    // startup, which host_kv_capacity_bytes no longer counts; 0 when it pinned them all.
+    std::size_t host_cache_refused_bytes = 0;
     // Host retention-tier unit costs. Every Host StateImage slot pins image_bytes regardless of
     // the prefix depth it resumes, and Host KV pins bytes per page group, so the split of a
     // budget between the two is the depth-versus-positions trade made visible.

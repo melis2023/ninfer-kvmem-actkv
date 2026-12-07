@@ -1,8 +1,8 @@
 #include "ninfer/engine_options.h"
+#include "core/paged_kv_storage.h"
 #include "runtime/engine/kv_capacity.h"
 
 #include <iostream>
-#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -18,6 +18,19 @@ int check(bool condition, const char* message) {
 
 int main() {
     int failures = 0;
+    const auto half = ninfer::paged_kv_storage_layout(ninfer::KvCacheStorage::Float16, 256);
+    const auto bf16 = ninfer::paged_kv_storage_layout(ninfer::KvCacheStorage::BFloat16, 256);
+    failures +=
+        check(half.key.data_dtype == ninfer::DType::FP16 && half.value == half.key &&
+                  !half.key.has_scale() && half.planes_per_layer() == 2 &&
+                  half.physical_bytes_per_token_head() == 1024 &&
+                  half.physical_bytes_per_token_head() == bf16.physical_bytes_per_token_head(),
+              "native FP16 must have two unscaled half planes, with BF16's byte footprint");
+    bool geometry_rejected = false;
+    try {
+        (void)ninfer::paged_kv_storage_layout(ninfer::KvCacheStorage::Float16, 128);
+    } catch (const std::invalid_argument&) { geometry_rejected = true; }
+    failures += check(geometry_rejected, "native FP16 accepted an unsupported cache geometry");
     const ninfer::runtime::SequenceCapacityCurve curve{
         .main_page_tokens                     = 64,
         .minimum_main_page_groups             = 2,
@@ -133,87 +146,148 @@ int main() {
                           "every device"),
                       "missing free memory for a device was accepted");
 
-    // Mixed allocation is demand-bounded, not free-memory-bounded. Two 129-token windows
-    // each need three 64-token pages: six pages and 1512 runtime bytes, even with zero free.
-    const auto mixed_auto = ninfer::runtime::resolve_mixed_kv_capacity(
-        ninfer::KvCapacityPolicy::automatic(0), curve, 129, 2, 0);
-    failures += check(mixed_auto.main_page_groups == 6 && mixed_auto.resolved_tokens == 384 &&
-                          mixed_auto.runtime_reservation_bytes == 1512 &&
-                          mixed_auto.mode == ninfer::KvCapacityMode::Automatic &&
-                          mixed_auto.available_after_weights_bytes == 0 &&
-                          mixed_auto.planned_slack_bytes == 0,
-                      "mixed auto did not allocate one page-aligned context window per lane");
-    // A large Hybrid curve must not turn a driver-paging policy into an unbounded RAM probe.
-    auto hybrid = curve;
-    hybrid.maximum_main_page_groups = 1000000;
-    const auto mixed_room = ninfer::runtime::resolve_mixed_kv_capacity(
-        ninfer::KvCapacityPolicy::automatic(0), hybrid, 129, 2, 1ULL << 40);
-    failures += check(mixed_room.main_page_groups == 6 && mixed_room.runtime_reservation_bytes == 1512 &&
-                          mixed_room.available_after_weights_bytes == (1ULL << 40) &&
-                          mixed_room.planned_slack_bytes == (1ULL << 40) - 1512,
-                      "mixed auto expanded idle cache beyond its finite workload bound");
-    const auto mixed_capped = ninfer::runtime::resolve_mixed_kv_capacity(
-        ninfer::KvCapacityPolicy::automatic(0), curve, 129, 8, 0);
-    failures += check(mixed_capped.main_page_groups == 6,
-                      "mixed auto ignored the target's maximum usable page count");
-    const auto mixed_fixed = ninfer::runtime::resolve_mixed_kv_capacity(
-        ninfer::KvCapacityPolicy::explicit_capacity(257), curve, 129, 1, 10);
-    failures += check(mixed_fixed.main_page_groups == 5 && mixed_fixed.resolved_tokens == 320 &&
-                          mixed_fixed.runtime_reservation_bytes == 1384 &&
-                          mixed_fixed.available_after_weights_bytes == 10 &&
-                          mixed_fixed.planned_slack_bytes == 0,
-                      "mixed explicit capacity was reduced or rejected by reported free bytes");
-    const auto invalid = [](auto&& call) {
-        try { call(); } catch (const std::invalid_argument&) { return true; }
-        return false;
+    // What each device keeps beyond the reservation for the KV asked for. Automatic capacity at 4
+    // pages: device 0 needs 1000 + 2 * 100 + 50 of 2000, device 1 needs 500 + 2 * 300 + 50 of 1000.
+    const std::size_t tight[] = {1000};
+    const auto spare = ninfer::runtime::kv_capacity_spare(ninfer::KvCapacityPolicy::automatic(50),
+                                                          split, 4, 2000, tight);
+    failures += check(spare.size() == 2 && spare[0] == 750 && spare[1] == -150,
+                      "the spare of each device does not follow its curve and the headroom");
+    // An explicit capacity asks for its own pages (3 for 129 tokens) and keeps no headroom.
+    const auto explicit_spare = ninfer::runtime::kv_capacity_spare(
+        ninfer::KvCapacityPolicy::explicit_capacity(129), split, 4, 2000, tight);
+    failures += check(explicit_spare[0] == 2000 - 1100 && explicit_spare[1] == 1000 - 800,
+                      "an explicit capacity's spare used the automatic page count or headroom");
+    // The page count stays inside the curve, and resident graft pages come on top.
+    const auto held = ninfer::runtime::kv_capacity_spare(ninfer::KvCapacityPolicy::automatic(0),
+                                                         split, 100, 100000, tight);
+    failures += check(held[1] == 1000 - (500 + 18 * 300),
+                      "the spare was priced outside the curve's page range");
+    // No automatic pages price the smallest reservation, the one every start needs.
+    const auto least = ninfer::runtime::kv_capacity_spare(ninfer::KvCapacityPolicy::automatic(0),
+                                                          split, 0, 2000, tight);
+    failures += check(least[0] == 2000 - 1000 && least[1] == 1000 - 500,
+                      "the spare at no automatic pages was not the smallest reservation's");
+    const auto resident_spare = ninfer::runtime::kv_capacity_spare(
+        ninfer::KvCapacityPolicy::automatic(0), resident, 4, 2000);
+    failures += check(resident_spare.size() == 1 && resident_spare[0] == 2000 - (1000 + 2 * 128),
+                      "automatic spare did not add the resident graft pages");
+
+    // Default device state slots yield to the capacity asked for: the fewest slots that make it
+    // fit, never below the cache's floor. Units are MiB so the hint's per-slot size reads exactly.
+    constexpr std::size_t M = std::size_t{1} << 20;
+    const ninfer::runtime::SequenceCapacityCurve slotted{
+        .main_page_tokens                     = 64,
+        .minimum_main_page_groups             = 2,
+        .maximum_main_page_groups             = 20,
+        .minimum_device_reservation_bytes     = 1000 * M,
+        .bytes_per_additional_main_page_group = 50 * M,
+        .state_slots                          = 3,
+        .minimum_state_slots                  = 1,
+        .state_slots_automatic                = true,
+        .bytes_per_state_slot                 = 100 * M,
+        .state_slot_option                    = "--device-snapshot-slots",
     };
-    failures += check(invalid([&] {
-        (void)ninfer::runtime::resolve_kv_capacity(
-            ninfer::KvCapacityPolicy::explicit_capacity(257), curve, 10);
-    }), "default fixed capacity stopped checking reported free memory");
-    failures += check(invalid([&] {
-        (void)ninfer::runtime::resolve_mixed_kv_capacity(
-            ninfer::KvCapacityPolicy::automatic(1), curve, 129, 2, 0);
-    }), "unnormalized mixed automatic headroom was silently ignored");
-    failures += check(invalid([&] {
-        (void)ninfer::runtime::resolve_mixed_kv_capacity(
-            ninfer::KvCapacityPolicy::explicit_capacity(64), curve, 129, 1, 999999);
-    }), "mixed fixed capacity below max_context was accepted");
-    failures += check(invalid([&] {
-        (void)ninfer::runtime::resolve_mixed_kv_capacity(
-            ninfer::KvCapacityPolicy::automatic(0), curve, 1024, 1, 999999);
-    }), "mixed accepted a capacity curve unable to hold one full context");
-    failures += check(invalid([&] {
-        (void)ninfer::runtime::resolve_mixed_kv_capacity(
-            ninfer::KvCapacityPolicy::automatic(0), split, 129, 2, 999999);
-    }), "mixed accepted a multi-device capacity plan");
-    for (const auto concurrency : {0U, 9U}) {
-        failures += check(invalid([&] {
-            (void)ninfer::runtime::resolve_mixed_kv_capacity(
-                ninfer::KvCapacityPolicy::automatic(0), curve, 129, concurrency, 999999);
-        }), "mixed accepted an invalid concurrency");
-    }
-    const auto overflows = [](auto&& call) {
-        try { call(); } catch (const std::overflow_error&) { return true; }
-        return false;
+    // 384 tokens are 6 pages: 1000 + 4 * 50 = 1200 MiB with all three slots.
+    const auto explicit_six = ninfer::KvCapacityPolicy::explicit_capacity(384);
+    const auto kept = ninfer::runtime::resolve_kv_capacity(explicit_six, slotted, 1200 * M);
+    failures += check(kept.yielded_state_slots == 0 && kept.runtime_reservation_bytes == 1200 * M,
+                      "default state slots yielded although the capacity fit beside them");
+    const auto one_fewer = ninfer::runtime::resolve_kv_capacity(explicit_six, slotted, 1150 * M);
+    failures += check(one_fewer.yielded_state_slots == 1 && one_fewer.main_page_groups == 6 &&
+                          one_fewer.runtime_reservation_bytes == 1100 * M &&
+                          one_fewer.minimum_runtime_reservation_bytes == 900 * M &&
+                          one_fewer.planned_slack_bytes == 50 * M,
+                      "default state slots did not yield the fewest slots that fit");
+    const auto to_floor = ninfer::runtime::resolve_kv_capacity(explicit_six, slotted, 1000 * M);
+    failures += check(to_floor.yielded_state_slots == 2 &&
+                          to_floor.runtime_reservation_bytes == 1000 * M,
+                      "default state slots did not yield down to the floor");
+
+    const auto failure_text = [](auto&& call) {
+        try {
+            call();
+        } catch (const std::invalid_argument& error) { return std::string(error.what()); }
+        return std::string();
     };
-    auto byte_overflow = curve;
-    byte_overflow.minimum_device_reservation_bytes = std::numeric_limits<std::size_t>::max() - 1;
-    failures += check(overflows([&] {
-        (void)ninfer::runtime::resolve_mixed_kv_capacity(
-            ninfer::KvCapacityPolicy::automatic(0), byte_overflow, 129, 2, 0);
-    }), "mixed runtime byte reservation overflow was not detected");
-    const ninfer::runtime::SequenceCapacityCurve token_overflow{
-        .main_page_tokens = std::numeric_limits<std::uint32_t>::max(),
-        .minimum_main_page_groups = 1,
-        .maximum_main_page_groups = 3,
-        .minimum_device_reservation_bytes = 1000,
-        .bytes_per_additional_main_page_group = 128,
+    const auto contains = [](const std::string& text, const char* part) {
+        return text.find(part) != std::string::npos;
     };
-    failures += check(overflows([&] {
-        (void)ninfer::runtime::resolve_mixed_kv_capacity(ninfer::KvCapacityPolicy::automatic(0),
-            token_overflow, std::numeric_limits<std::uint32_t>::max(), 2, 0);
-    }), "mixed per-lane token capacity overflow was not detected");
+    // Below the floor the slots stop yielding, and the failure prices the floor and says so.
+    const std::string past_floor = failure_text([&] {
+        (void)ninfer::runtime::resolve_kv_capacity(explicit_six, slotted, 999 * M);
+    });
+    failures += check(contains(past_floor, "requires 1048576000 bytes") &&
+                          contains(past_floor, "--kv-capacity") &&
+                          contains(past_floor, "--max-context") &&
+                          contains(past_floor, "already lowered from 3 to 1"),
+                      "a capacity past the slot floor did not fail with the floor and its knobs");
+
+    // A given slot count does not yield: the failure names the option and what a slot holds.
+    ninfer::runtime::SequenceCapacityCurve given = slotted;
+    given.state_slots_automatic = false;
+    const std::string kept_count = failure_text([&] {
+        (void)ninfer::runtime::resolve_kv_capacity(explicit_six, given, 1150 * M);
+    });
+    failures += check(contains(kept_count, "requires 1258291200 bytes") &&
+                          contains(kept_count, "--kv-capacity or --max-context") &&
+                          contains(kept_count, "--device-snapshot-slots below 3") &&
+                          contains(kept_count, "each slot holds 100.0 MiB"),
+                      "a given slot count yielded, or its failure did not name the option");
+    // At the floor there is nothing left to lower but the capacity.
+    given.state_slots                      = 1;
+    given.minimum_device_reservation_bytes = 800 * M;
+    const std::string at_floor = failure_text([&] {
+        (void)ninfer::runtime::resolve_kv_capacity(explicit_six, given, 900 * M);
+    });
+    failures += check(contains(at_floor, "--max-context") &&
+                          !contains(at_floor, "--device-snapshot-slots"),
+                      "a failure at the slot floor suggested fewer slots");
+
+    // Automatic capacity keeps its default slots while one --max-context window fits beside the
+    // headroom (the block cache gives up pages instead), and yields them when it does not.
+    const auto automatic_kept = ninfer::runtime::resolve_kv_capacity(
+        ninfer::KvCapacityPolicy::automatic(50 * M), slotted, 1150 * M);
+    failures += check(automatic_kept.yielded_state_slots == 0 &&
+                          automatic_kept.main_page_groups == 4,
+                      "automatic capacity gave up slots although its minimum fit");
+    const auto automatic_yield = ninfer::runtime::resolve_kv_capacity(
+        ninfer::KvCapacityPolicy::automatic(50 * M), slotted, 1000 * M);
+    failures += check(automatic_yield.yielded_state_slots == 1 &&
+                          automatic_yield.main_page_groups == 3 &&
+                          automatic_yield.runtime_reservation_bytes == 950 * M,
+                      "automatic capacity did not yield slots to fit its minimum");
+    const std::string automatic_short = failure_text([&] {
+        (void)ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(50 * M),
+                                                   slotted, 800 * M);
+    });
+    failures += check(contains(automatic_short, "--kv-headroom-mib") &&
+                          contains(automatic_short, "already lowered from 3 to 1"),
+                      "automatic capacity past the slot floor did not name its knobs");
+
+    // Every device must fit: a further device that holds state slots yields them too.
+    ninfer::runtime::SequenceCapacityCurve slotted_split = slotted;
+    slotted_split.extra_ranks = {{.minimum_device_reservation_bytes     = 500 * M,
+                                  .bytes_per_additional_main_page_group = 10 * M,
+                                  .bytes_per_state_slot                 = 120 * M}};
+    const std::size_t short_rank[] = {300 * M};
+    const auto split_yield = ninfer::runtime::resolve_kv_capacity(explicit_six, slotted_split,
+                                                                  100000 * M, short_rank);
+    // Device 1 needs 500 + 40 = 540 MiB with three slots, 300 MiB with one.
+    failures += check(split_yield.yielded_state_slots == 2 &&
+                          split_yield.extra_rank_reservation_bytes.size() == 1 &&
+                          split_yield.extra_rank_reservation_bytes[0] == 300 * M &&
+                          split_yield.runtime_reservation_bytes == 1000 * M,
+                      "a further device short of memory did not make the slots yield");
+
+    // Slots whose bytes exceed the smallest reservation are not a valid curve.
+    ninfer::runtime::SequenceCapacityCurve oversized = slotted;
+    oversized.bytes_per_state_slot = 600 * M;
+    failures += check(!failure_text([&] {
+                          (void)ninfer::runtime::resolve_kv_capacity(explicit_six, oversized,
+                                                                     100000 * M);
+                      }).empty(),
+                      "a curve whose state slots exceed its reservation was accepted");
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

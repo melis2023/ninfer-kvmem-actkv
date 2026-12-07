@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -88,7 +89,7 @@ struct ContentPart {
     ninfer::ImageDetail image_detail              = ninfer::ImageDetail::Auto;
     // A detail value outside auto, low and high, read as auto until settle_image_details accepts
     // or refuses it.
-    std::optional<std::string> unknown_image_detail;
+    std::string unknown_image_detail;
     std::optional<CacheBoundary> cache_boundary_after;
 };
 
@@ -116,6 +117,7 @@ struct ToolDefinition {
     std::string name;
     std::string description;
     std::string input_schema_json;
+    // Arguments are generated under input_schema_json (needs --structured-output).
     bool strict = false;
     std::optional<std::string> input_examples_json;
     std::optional<CacheBoundary> cache_boundary_after;
@@ -127,9 +129,13 @@ struct ToolCall {
     std::string arguments_json;
 };
 
-using ToolChoiceMode = ninfer::ToolChoiceMode;
+enum class ToolChoiceMode {
+    Auto,
+    None,
+};
 
-struct ToolChoice : ninfer::ToolChoice {
+struct ToolChoice {
+    ToolChoiceMode mode = ToolChoiceMode::Auto;
     // Set when the caller selected one function: `tool_choice` naming it, or a forced choice over
     // exactly one callable tool. Empty leaves the choice to the model.
     std::string forced_name;
@@ -175,7 +181,7 @@ enum class RequestedReasoningEffort : std::uint8_t {
 
 [[nodiscard]] constexpr std::optional<RequestedReasoningEffort>
 parse_requested_reasoning_effort(std::string_view value) noexcept {
-    if (value == "none") { return RequestedReasoningEffort::None; }
+    if (value == "none" || value == "off") { return RequestedReasoningEffort::None; }
     if (value == "minimal") { return RequestedReasoningEffort::Minimal; }
     if (value == "low") { return RequestedReasoningEffort::Low; }
     if (value == "medium") { return RequestedReasoningEffort::Medium; }
@@ -214,16 +220,13 @@ requested_reasoning_effort_name(RequestedReasoningEffort effort) noexcept {
 // bounding prompt rendering and the streaming parser.
 inline constexpr std::size_t kMaximumToolNameLength = 256;
 
-// The sampler's candidate domain: each block reduces its vocabulary tile to 20 candidates
-// (kSamplerFastCandidates), and the runtime contract accepts top_k in [1,20]. A request top_k above
-// it is clamped rather than refused: llama.cpp and Ollama default to 40 (Strata caps at 64), and
-// with top_p or min_p active over the full vocabulary the nucleus almost always closes inside 20
-// candidates, so the wider value selects the same token nearly always. The effective value is what
-// reaches the Engine and the request log. Negative values stay errors.
-inline constexpr int kSamplerTopKCap = 20;
-
+// The sampler keeps at most kSamplingTopKCap (64) candidates, the runtime contract accepts top_k in
+// [1,64]. A request top_k above it is clamped rather than refused, like Strata's cap at 64: with
+// top_p or min_p active over the full vocabulary the nucleus almost always closes inside 64
+// candidates. The effective value is what reaches the Engine and the request log. Negative values
+// stay errors.
 [[nodiscard]] constexpr int clamp_request_top_k(int top_k) noexcept {
-    return top_k > kSamplerTopKCap ? kSamplerTopKCap : top_k;
+    return top_k > kSamplingTopKCap ? kSamplingTopKCap : top_k;
 }
 
 // One piece of a raw prompt: text the artifact's tokenizer encodes, or a token id used as it is.
@@ -246,6 +249,9 @@ struct GenerationRequest {
     ToolChoice tool_choice;
     std::vector<std::string> stop_strings;
     bool stop_strings_apply_to_reasoning = false;
+    // vLLM's bad_words, normalized (ninfer::ExecutionOptions::bad_words; needs
+    // --structured-output).
+    std::vector<std::string> bad_words;
     // Benchmark/serving extension shared with vLLM, SGLang and llama.cpp: suppress the
     // checkpoint's default stop tokens so generation runs to the requested token budget.
     // Caller-supplied stop tokens and stop strings still apply.
@@ -258,10 +264,15 @@ struct GenerationRequest {
     std::optional<std::uint32_t> thinking_budget;
     std::optional<RequestedReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
+    // The client's live answer-now signal (POST /v1/answer_now), or none.
+    std::shared_ptr<ninfer::AnswerNowSignal> answer_now;
     std::string chat_template_kwargs_json;
     // NInfer extension: name of a phantom-kv graft loaded with --graft. Unset => use the server's
     // --default-graft (if any); an empty name explicitly selects no graft.
     std::optional<std::string> graft;
+    // llama.cpp's `lora`: the adapters loaded with --lora this request runs, by id, and their
+    // scales; unset runs each at its server scale (ninfer::PromptOptions::lora).
+    std::optional<std::vector<ninfer::LoraScale>> lora;
     ninfer::PromptContinuationMode continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
     bool private_cache_boundary_at_prompt_end   = false;
     bool allow_engine_automatic_shared_prefixes = true;
@@ -275,6 +286,9 @@ struct GenerationRequest {
     StructuredOutputOptions structured_output;
     // The request field that asked for structured_output, named by errors about it.
     std::string structured_output_param = "response_format";
+    // Chat Completions takes a tool's strict flag as a hint where it cannot be enforced (a server
+    // without --structured-output); the other protocols refuse it there.
+    bool strict_tools_advisory = false;
     // Each generated content token's log probability, with `top_logprobs` (0 to
     // kMaximumTokenLogprobs) of its most likely alternatives in the response.
     bool logprobs    = false;
@@ -282,8 +296,14 @@ struct GenerationRequest {
     // With logprobs: token ids whose exact log probabilities the first content token's record
     // carries (ninfer::ExecutionOptions::readout_tokens), the typed decisions' label readout.
     std::vector<ninfer::TokenId> readout_tokens;
+    // ninfer::OutputOptions::raw: every generated token is content, a stop token or a special
+    // token included, so a one-token read (the typed decisions, rerank) has its first token's
+    // record whatever token the model chose. The output text is then raw.
+    bool raw_output = false;
+    // ninfer::PromptOptions::open_answer: the prompt opens the answer for a one-token read.
+    bool open_answer = false;
     // ninfer::ExecutionOptions::speculative_drafting: false keeps --spec's drafter off a one-token
-    // read (the typed decisions).
+    // read that no read continues (rerank, typed decisions with one-character labels).
     bool speculative_drafting = true;
 
     // The alternatives each reported token carries, absent unless the request asked for logprobs.

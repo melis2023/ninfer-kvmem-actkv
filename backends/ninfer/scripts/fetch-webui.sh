@@ -15,7 +15,10 @@ url="https://github.com/ggml-org/llama.cpp/releases/download/$tag/llama-$tag-ui.
 
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
-curl -fL --retry 3 -o "$tmp/ui.tar.gz" "$url"
+# GitHub's release downloads answer with an HTTP error (504, or 618 on 2026-12-01) for minutes now
+# and then, which plain --retry does not retry: every error is retried, 1 s, 2 s, 4 s ... apart, for
+# up to about seven minutes.
+curl -fL --retry 9 --retry-all-errors --retry-max-time 420 -o "$tmp/ui.tar.gz" "$url"
 mkdir -p "$dir"
 tar -xzf "$tmp/ui.tar.gz" -C "$dir"
 index="$(find "$dir" \( -name index.html -o -name index.html.gz \) -print | head -n 1)"

@@ -3,11 +3,13 @@
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/gdn_replay.h"
 
+#include "core/device_buffer.h"
 #include "core/gdn_replay_records.h"
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
 #include "core/device.h"
 #include "core/decode_graph.h"
+#include "core/qtype.h"
 #include <cstring>
 #include "ops/input_projection_test_common.h"
 #include "ops/op_tester.h"
@@ -663,7 +665,6 @@ int run_record_fold_rounds() {
                  device_destinations = to_device(destination_steps);
 
     int failures = 0;
-
     const std::vector<std::int32_t> commits =
         kWidth == 64   ? std::vector<std::int32_t>{1, 4, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64}
         : kWidth == 32 ? std::vector<std::int32_t>{1, 4, 15, 16, 17, 31, 32}
@@ -791,16 +792,6 @@ int main(int argc, char** argv) {
     }
 
     int failures = 0;
-    if (argc == 2 && std::string(argv[1]) == "--dense-family-only") {
-        for (const FoldProfile profile : {FoldProfile{18, 16, 6144}, FoldProfile{24, 32, 8192}}) {
-            for (int commit = 0; commit <= 6; ++commit)
-                failures += run_case(profile, 6, 1, {commit}, 2400U + commit, true);
-            failures += run_case(profile, 6, 2, {0, 6}, 2410U, true);
-            failures += run_case(profile, 6, 2, {1, 3}, 2411U);
-        }
-        std::cout << (failures ? "FAIL" : "OK") << " dense-family gdn_replay_fold\n";
-        return failures ? 1 : 0;
-    }
     if (argc == 2 && std::string(argv[1]) == "--wide-only") {
         for (const int width : {33, 48, 64}) {
             for (int commit = 0; commit <= width; ++commit) {
@@ -825,7 +816,7 @@ int main(int argc, char** argv) {
         return failures == 0 ? 0 : 1;
     }
     if (argc != 1) {
-        std::cerr << "usage: ninfer_gdn_replay_fold_test [--ngram-only|--wide-only|--dense-family-only]\n";
+        std::cerr << "usage: ninfer_gdn_replay_fold_test [--ngram-only|--wide-only]\n";
         return 2;
     }
     failures += run_case({48, 48, 10240}, 2, 1, {2}, 1801U, true);
@@ -839,8 +830,10 @@ int main(int argc, char** argv) {
     failures += run_case({24, 48, 10240}, 6, 4, {0, 2, 5, 6}, 1861U, true);
     failures += run_case({7, 48, 10240}, 3, 8, {3, 0, 1, 2, 3, 1, 2, 0}, 1863U);
     failures += run_case({11, 32, 8192}, 6, 2, {6, 1}, 1865U);
-    // Records packed at a round's narrower width inside blocks planned for a wider one.
+    // Records packed at a round's narrower width inside blocks planned for a wider one; a round
+    // that verifies every row at its anchor alone records one column a row.
     failures += run_case({48, 48, 10240}, 5, 3, {1, 3, 5}, 1826U, false, 9);
+    failures += run_case({48, 48, 10240}, 1, 3, {1, 0, 1}, 1828U, false, 4);
     for (const int commit : {0, 1, 4, 15, 16, 17, 30, 31, 32}) {
         failures += run_case({48, 48, 10240}, 32, 1, {commit}, 1925U + commit, true);
         failures += run_case({30, 32, 8192}, 32, 1, {commit}, 2025U + commit, true);
@@ -852,11 +845,14 @@ int main(int argc, char** argv) {
     failures += run_case({48, 48, 10240}, 8, 2, {8, 3}, 1871U, false, 16);
     failures += run_case({48, 48, 10240}, 8, 8, {0, 1, 2, 3, 4, 5, 7, 8}, 1873U, true, 16);
     failures += run_case({30, 32, 8192}, 8, 2, {5, 8}, 1875U, false, 16);
-    // A 27B layer's share on each of two and four tensor-parallel ranks.
+    // Tensor-parallel shares, folded with the geometry passed at run time: a 27B layer's half and
+    // quarter, three key heads with nine value heads, and five with ten.
     failures += run_case({4, 24, 5120, 8}, 6, 4, {0, 2, 5, 6}, 1881U, true);
     failures += run_case({4, 24, 5120, 8}, 16, 2, {16, 7}, 1883U);
     failures += run_case({4, 12, 2560, 4}, 6, 4, {6, 1, 3, 0}, 1885U, true);
     failures += run_case({4, 12, 2560, 4}, 16, 2, {9, 16}, 1887U);
+    failures += run_case({3, 9, 1920, 3}, 6, 3, {6, 2, 4}, 1889U, true);
+    failures += run_case({3, 10, 2560, 5}, 16, 2, {13, 16}, 1891U);
     failures += run_record_fold_rounds<16>();
     failures += run_record_fold_rounds<32>();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_replay_fold\n";

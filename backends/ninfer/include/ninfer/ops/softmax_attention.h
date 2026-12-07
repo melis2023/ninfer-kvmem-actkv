@@ -1,41 +1,24 @@
 #pragma once
 
 #include "ninfer/ops/attention_geometry.h"
+#include "ninfer/ops/softmax_attention_envelope.h"
 
 #include "core/arena.h"
-#include "core/paged_kv_cache.h"
+#include "core/paged_kv_view.h"
 #include "core/tensor.h"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
-inline constexpr std::uint32_t kCausalAttentionMaximumVisibleKeys = 1048576;
-
-struct CausalAttentionExecutionEnvelope {
-    std::uint32_t min_visible_keys = 0;
-    std::uint32_t max_visible_keys = 0;
-    // Select the fast INT8 prompt kernel (FP16 per-tile PV accumulation) for prompt-route
-    // launches over an INT8-G64 cache. Other routes and cache formats ignore it; it never changes
-    // the route or workspace.
-    bool fast_prompt_kernel = false;
-    // Opt into chunked single-row verification through width 64; ordinary prompts keep
-    // their existing route. Workspace planning and execution must use the same hint.
-    bool wide_verification = false;
-    // Single-row prefill: widths 17 through 64 take the chunked small-T route once the visible
-    // keys make it faster than the prompt route. The prompt route runs one CTA per query head and
-    // row block, so a few query rows over a long context leave most SMs idle; small-T splits the
-    // keys across CTAs instead. Workspace planning and execution must use the same hint.
-    bool small_prefill = false;
-};
-
-struct ContextAttentionExecutionEnvelope {
-    std::uint32_t min_context = 0;
-    std::uint32_t max_context = 0;
-};
+// The segment of invariant reductions for an engine whose calls see at most `max_context` keys:
+// the fewest keys, a multiple of the 64-key page, that keep every window within the small-T
+// launch's split capacity.
+[[nodiscard]] std::uint32_t causal_attention_invariant_segment_keys(std::uint32_t max_context);
 
 /**
  * Shared numerical contract.
@@ -62,7 +45,9 @@ struct ContextAttentionExecutionEnvelope {
  * the INT8-G64 QK path. rk4v4-e8 stores V exactly as rk8v4 and K as packed signed 4-bit codes in
  * the same nibble order, one FP16 scale per 64-value group, expanded to INT8 codes the same way.
  * rk2v4-e8 stores V as rk8v4 and K as two E8 root code bytes per eight dimensions over the same
- * scales (kv_cache_append.h), expanded to INT8 codes as well. A causal FP8-E4M3FN V row has one stored FP16 scale for D256;
+ * scales (kv_cache_append.h), expanded to INT8 codes as well. A bf16p K and V row decodes to the
+ * appended BF16 values exactly, so its outputs equal the BF16 cache's; it takes neither the Volta
+ * routes nor position-split attention. A causal FP8-E4M3FN V row has one stored FP16 scale for D256;
  * each finite code e is decoded as FP32(e) * FP32(scale_bits). Quantized K uses the paired physical
  * representation written by kv_cache_append; its original-coordinate logical row is consumed
  * through the matching private Q/K profile. The fixed orthogonal preparation and transient Q
@@ -139,15 +124,14 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 /**
  * Append K/V for B independent rows and compute causal grouped-query attention.
  *
- * The registered profiles are [D,Hq,Hkv]=[256,24,4] (group 6), [256,16,2] (group 8),
- * [256,8,2] and [256,16,4] (group 4), with
+ * The registered profiles are [D,Hq,Hkv]=[256,24,4] (group 6) and [256,16,2] (group 8), with
  * scale=1/sqrt(256). q/out are contiguous BF16 [D,Hq,W,B], k/v are contiguous BF16
  * [D,Hkv,W,B], positions are contiguous device I32 [W,B], kv_table_rows is contiguous device I32
  * [B], and the cache is BF16, INT8-G64, row-scaled FP8-E4M3FN, NVFP4-G16, or K8V4. valid_columns is
  * either contiguous device I32 [B] or an empty Tensor meaning every row has W live columns. This
  * dense/masked topology is chosen by the caller and never inferred by copying device metadata to
  * the host. B=1 accepts every positive W in the current prompt/decode domain; B=2..8 accepts
- * W=1..16.
+ * W=1..16, and B=9..64 accepts W=1.
  *
  * Let Vb be W for dense input or valid_columns[b] otherwise. For live column j<Vb with absolute
  * position p=positions[j,b], query head h attends cache rows [0,p] through table row
@@ -181,7 +165,52 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               const Tensor& kv_table_rows, AttentionHeadGeometry geometry,
                               float scale, PagedKVBatchLayerView cache,
                               CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
-                              Tensor& out, cudaStream_t stream, const Tensor* gate = nullptr);
+                              Tensor& out, cudaStream_t stream, const Tensor* gate = nullptr,
+                              Tensor* partial = nullptr);
+
+/**
+ * Append the K/V rows of a causal_softmax_attention call without its attention.
+ *
+ * k, v, positions, valid_columns, kv_table_rows, geometry, cache and envelope follow
+ * causal_softmax_attention, for a call that resolves to the prompt route
+ * (causal_softmax_attention_route_family returns 2). This Op writes the same bytes into every
+ * cache row that call appends, including a position-split rank's rows, and writes no other byte.
+ * A caller that needs only the cache takes it, for example the last layer of a prompt chunk that
+ * produces no logits and no final hidden state. A call that resolves to another route throws: the
+ * small-T kernels append inside the attention.
+ */
+void causal_softmax_attention_append(const Tensor& k, const Tensor& v, const Tensor& positions,
+                                     const Tensor& valid_columns, const Tensor& kv_table_rows,
+                                     AttentionHeadGeometry geometry, PagedKVBatchLayerView cache,
+                                     CausalAttentionExecutionEnvelope envelope,
+                                     cudaStream_t stream);
+
+/**
+ * Position-split attention (--tensor-attention positions). Each rank of a position-split pool
+ * holds some of a row's keys (PagedKVBatchLayerView::page_stride, page_residue): the stride and
+ * residue select its physical pages, and causal_softmax_attention over that rank's view attends
+ * over its own keys and appends only the rows that land in its pages. With `partial` given, the
+ * call leaves out unwritten and writes, for each of its C = W * B columns, the cross-rank form
+ * this merge combines: `partial` is contiguous FP32 holding causal_attention_partial_elements
+ * values, one block per column in order, each the outputs [256, Hq], normalized over the rank's
+ * keys alone, followed by their log-sum-exps [Hq] in natural units of the scaled scores (minus
+ * infinity where the rank holds none of the column's keys). A range of columns is thus a partial
+ * of its own. A gate is the merge's to apply, so a partial call takes none.
+ *
+ * causal_attention_merge_partials combines `partials`, one per rank in rank order, into the BF16
+ * output [256, H, C] of query heads [head_begin, head_begin + H), with H = out.ne[1]:
+ *
+ *   M = max_r lse_r,  w_r = exp(lse_r - M),  out = (sum_r w_r * value_r) / (sum_r w_r)
+ *
+ * summed in rank order, then times sigmoid(gate) when a gate [256, H, C] is given, rounded as
+ * sigmoid_mul rounds. The partials may live in another device's memory or in mapped host memory,
+ * any pointer the merging device can read; at most kCausalAttentionMaximumMergeRanks of them.
+ */
+[[nodiscard]] std::size_t causal_attention_partial_elements(std::int32_t q_heads,
+                                                            std::int32_t columns);
+void causal_attention_merge_partials(std::span<const float* const> partials, std::int32_t q_heads,
+                                     std::int32_t columns, std::int32_t head_begin,
+                                     const Tensor* gate, Tensor& out, cudaStream_t stream);
 
 /**
  * Read-only single-sequence causal attention over an already populated cache.
@@ -230,6 +259,20 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
                                                             CausalAttentionExecutionEnvelope envelope,
                                                             std::int32_t batch_size,
                                                             std::int32_t width);
+
+/**
+ * Load the CUDA modules of the small-T kernels that causal_softmax_attention (or, with
+ * `cached_input`, causal_softmax_attention_cached) can launch for calls of at most `max_width`
+ * query rows over this geometry and cache storage. CUDA loads a module lazily, at the first launch
+ * of one of its kernels, and an INT8-family cache keeps one module per small-T width and input, so
+ * without this a request pays a module's parse (tens of milliseconds, seconds when the device is
+ * short of memory) whenever it first reaches a width. The call launches nothing and loads no kernel
+ * code into the context; a storage outside the INT8 family has nothing to load. max_width must be
+ * positive.
+ */
+void causal_softmax_attention_load_modules(AttentionHeadGeometry geometry,
+                                           KvCacheStorage cache_storage, bool cached_input,
+                                           std::int32_t max_width);
 
 /**
  * Return the prompt-route width granule of one registered head geometry on the current device.

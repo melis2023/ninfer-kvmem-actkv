@@ -1,3 +1,4 @@
+#include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear_pair.h"
 
@@ -39,32 +40,21 @@ std::uint64_t required_payload_bytes(std::int32_t rows, std::int32_t k) {
     return code_bytes + r * groups * 2u;
 }
 
-void require_weight(const Weight& weight, std::int32_t k, const char* label) {
+bool admitted(const Weight& weight, std::int32_t k) {
     const std::uint64_t payload_bytes = required_payload_bytes(1024, k);
-    if (weight.qtype != QType::Q8_G32_FP16 || weight.layout != QuantLayout::RowSplit ||
-        weight.scale_dtype != DType::FP16 || weight.group != 32 || weight.group_size != 32 ||
-        weight.ndim != 2 || weight.n != 1024 || weight.k != k || weight.shape[0] != 1024 ||
-        weight.shape[1] != k || weight.padded_shape[0] != 1024 || weight.padded_shape[1] != k ||
-        weight.qhigh != nullptr || weight.high_plane_bytes != 0 ||
-        weight.payload_bytes < payload_bytes || !aligned_to(weight.qdata, 16) ||
-        !aligned_to(weight.scales, 4)) {
-        throw std::invalid_argument(std::string("linear_pair: invalid ") + label);
-    }
+    return weight.qtype == QType::Q8_G32_FP16 && weight.layout == QuantLayout::RowSplit &&
+           weight.scale_dtype == DType::FP16 && weight.group == 32 && weight.group_size == 32 &&
+           weight.ndim == 2 && weight.n == 1024 && weight.k == k && weight.shape[0] == 1024 &&
+           weight.shape[1] == k && weight.padded_shape[0] == 1024 &&
+           weight.padded_shape[1] == k && weight.qhigh == nullptr &&
+           weight.high_plane_bytes == 0 && weight.payload_bytes >= payload_bytes &&
+           aligned_to(weight.qdata, 16) && aligned_to(weight.scales, 4);
 }
 
-// The admitted pair contract of require_weight, asked as a question instead of asserted. A caller
-// that gets false projects with two linear() calls.
-bool admitted(const Weight& weight, std::int32_t k) {
-    if (weight.qtype != QType::Q8_G32_FP16 || weight.layout != QuantLayout::RowSplit ||
-        weight.scale_dtype != DType::FP16 || weight.group != 32 || weight.group_size != 32 ||
-        weight.ndim != 2 || weight.n != 1024 || weight.k != k || weight.shape[0] != 1024 ||
-        weight.shape[1] != k || weight.padded_shape[0] != 1024 || weight.padded_shape[1] != k ||
-        weight.qhigh != nullptr || weight.high_plane_bytes != 0 ||
-        weight.payload_bytes < required_payload_bytes(1024, k) ||
-        !aligned_to(weight.qdata, 16) || !aligned_to(weight.scales, 4)) {
-        return false;
+void require_weight(const Weight& weight, std::int32_t k, const char* label) {
+    if (!admitted(weight, k)) {
+        throw std::invalid_argument(std::string("linear_pair: invalid ") + label);
     }
-    return true;
 }
 
 void require_nonoverlap(const Tensor& x, const Weight& first_weight, const Weight& second_weight,

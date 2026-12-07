@@ -8,8 +8,6 @@
 #include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
-#include "models/qwen3_5/frontend/tool_open_token.h"
-#include "models/qwen3_5/program/tool_open_mask.h"
 #include "text/unicode.h"
 #include "text/structured_output.h"
 
@@ -23,17 +21,18 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <random>
-#include <optional>
 #include <span>
 #include <string>
-#include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -465,7 +464,7 @@ int test_declared_frontend_semantics() {
              {"/pre_tokenizer/pretokenizers/1/add_prefix_space", true},
              {"/decoder/type", "WordPiece"},
              {"/model/dropout", 0.1},
-             {"/model/ignore_merges", true}}) {
+             {"/model/ignore_merges", "yes"}}) {
         auto changed                                = tokenizer;
         changed[nlohmann::json::json_pointer(path)] = value;
         source.tokenizer_json                       = changed.dump();
@@ -606,109 +605,157 @@ int test_boundary_aware_tokenization() {
     return failures;
 }
 
-// A long run of text between added tokens that starts with an earlier run's text takes that run's
-// words up to where the two texts can split differently (OrdinaryRunCache); its tokens and
-// boundary frontiers must be those of a tokenizer that has encoded nothing before. Texts mix
-// letters, whitespace runs, newlines, apostrophe suffixes, digits, punctuation, composed and
-// decomposed accents, no-break and ideographic spaces, CJK and an added token, over merges that
-// join a space or a newline with what follows.
-int test_tokenizer_run_reuse() {
+// The tokenizer of the run tests, byte-level or SentencePiece (Gemma 4's kind: spaces as U+2581,
+// byte fallback), with merges that join a space or a newline with what follows and one added
+// token, <|im_start|>.
+struct RunTokenizer {
+    std::string tokenizer_json, tokenizer_config_json;
+
+    [[nodiscard]] fi::TokenizerResources resources() const {
+        return {.tokenizer_json         = tokenizer_json,
+                .tokenizer_config_json  = tokenizer_config_json,
+                .generation_config_json = R"({"eos_token_id":0})"};
+    }
+};
+
+RunTokenizer run_tokenizer(bool sentencepiece) {
     nlohmann::json vocab = nlohmann::json::object();
     for (int value = 0; value <= 255; ++value) {
-        vocab[byte_level_symbol(static_cast<std::uint8_t>(value))] = value;
+        if (sentencepiece) {
+            char name[8];
+            std::snprintf(name, sizeof(name), "<0x%02X>", value);
+            vocab[name] = value;
+        } else {
+            vocab[byte_level_symbol(static_cast<std::uint8_t>(value))] = value;
+        }
     }
-    // Byte-level symbols: U+0120 a space, U+010A a newline.
-    const std::string space = "\u0120", newline = "\u010a";
+    int next = 256;
+    // Byte-level symbols: U+0120 a space, U+010A a newline. SentencePiece: U+2581 a space, and
+    // the letters and marks the merges join (other text falls back to bytes).
+    const std::string space   = sentencepiece ? "\u2581" : "\u0120";
+    const std::string newline = sentencepiece ? "\n" : "\u010a";
+    if (sentencepiece) {
+        for (const std::string piece :
+             {space, newline, std::string("t"), std::string("h"), std::string("e"),
+              std::string("o"), std::string("n"), std::string("'"), std::string("s"),
+              std::string("r"), std::string("a"), std::string("N"), std::string("1"),
+              std::string(".")}) {
+            vocab[piece] = next++;
+        }
+    }
     const std::vector<std::pair<std::string, std::string>> merges{
         {newline, space},   {space, "t"}, {"h", "e"},     {space + "t", "he"},
         {newline, newline}, {"o", "n"},   {space, space}, {"'", "s"},
         {"e", "r"},         {space, "a"}, {"a", "n"},     {space + "a", "n"},
         {newline, "N"},     {"N", "o"},   {space, "1"},   {".", newline}};
     nlohmann::json merge_rules = nlohmann::json::array();
-    int next                   = 256;
     for (const auto& [left, right] : merges) {
         if (!vocab.contains(left + right)) { vocab[left + right] = next++; }
         merge_rules.push_back(nlohmann::json::array({left, right}));
     }
-    const std::string tokenizer_json =
-        nlohmann::json{{"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", merge_rules}}},
-                       {"added_tokens", nlohmann::json::array({added(1000, "<|im_start|>", true)})}}
-            .dump();
-    const std::string tokenizer_config_json =
-        nlohmann::json{{"added_tokens_decoder", nlohmann::json::object()}}.dump();
-    const fi::TokenizerResources resources{.tokenizer_json         = tokenizer_json,
-                                           .tokenizer_config_json  = tokenizer_config_json,
-                                           .generation_config_json = R"({"eos_token_id":0})"};
-    const fi::Tokenizer kept(resources);
+    nlohmann::json model{{"type", "BPE"}, {"vocab", vocab}, {"merges", merge_rules}};
+    nlohmann::json root{
+        {"model", model},
+        {"added_tokens", nlohmann::json::array({added(1000, "<|im_start|>", true)})}};
+    if (sentencepiece) {
+        root["model"]["byte_fallback"] = true;
+        root["normalizer"]             = {
+            {"type", "Replace"}, {"pattern", {{"String", " "}}}, {"content", space}};
+    }
+    return {.tokenizer_json = root.dump(),
+            .tokenizer_config_json =
+                nlohmann::json{{"added_tokens_decoder", nlohmann::json::object()}}.dump()};
+}
 
+// Random text of at least `bytes` bytes: letters, whitespace runs, newlines, apostrophe suffixes,
+// digits, punctuation, composed and decomposed accents, no-break and ideographic spaces, CJK.
+std::string run_text(std::mt19937& rng, std::size_t bytes) {
+    static const std::vector<std::string> pieces{"a",
+                                                 "n",
+                                                 "t",
+                                                 "h",
+                                                 "e",
+                                                 "r",
+                                                 "o",
+                                                 "N",
+                                                 "x",
+                                                 "the",
+                                                 " ",
+                                                 " ",
+                                                 "  ",
+                                                 "   ",
+                                                 "\n",
+                                                 "\n\n",
+                                                 " \n",
+                                                 "'s",
+                                                 "'t",
+                                                 "'ll",
+                                                 "1",
+                                                 "23",
+                                                 ".",
+                                                 ",",
+                                                 "!",
+                                                 "-",
+                                                 "\xC3\xA9",
+                                                 "e\xCC\x81",
+                                                 "\xC2\xA0",
+                                                 "\xE3\x80\x80",
+                                                 "\xE4\xB8\xAD",
+                                                 "\t"};
+    std::string text;
+    std::uniform_int_distribution<std::size_t> pick(0, pieces.size() - 1);
+    while (text.size() < bytes) { text += pieces[pick(rng)]; }
+    return text;
+}
+
+// Whether `kept` encodes `text` (with byte boundaries and a token limit) to the tokens and boundary
+// frontiers of a tokenizer that has encoded nothing before.
+bool same_as_fresh(const RunTokenizer& fixture, const fi::Tokenizer& kept, const std::string& text,
+                   std::span<const std::size_t> boundaries,
+                   std::size_t max_tokens = std::numeric_limits<std::size_t>::max()) {
+    const fi::Tokenizer fresh(fixture.resources());
+    const fi::BoundaryEncodedText want =
+        fresh.encode_with_boundaries(text, boundaries, {.max_tokens = max_tokens});
+    const fi::BoundaryEncodedText got =
+        kept.encode_with_boundaries(text, boundaries, {.max_tokens = max_tokens});
+    bool same = want.input_ids == got.input_ids && want.boundaries.size() == got.boundaries.size();
+    for (std::size_t b = 0; same && b < want.boundaries.size(); ++b) {
+        same = want.boundaries[b].exact_frontier == got.boundaries[b].exact_frontier &&
+               want.boundaries[b].stable_frontier == got.boundaries[b].stable_frontier;
+    }
+    return same;
+}
+
+// A random offset of `text` in [from, size], moved back to a code point's first byte.
+std::size_t code_point_cut(std::mt19937& rng, const std::string& text, std::size_t from = 0) {
+    std::size_t at = std::uniform_int_distribution<std::size_t>(from, text.size())(rng);
+    while (at > 0 && at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80) {
+        --at;
+    }
+    return at;
+}
+
+// A long run of text between added tokens that starts with an earlier run's text takes that run's
+// words up to where the two texts can split differently (OrdinaryRunCache); its tokens and
+// boundary frontiers must be those of a tokenizer that has encoded nothing before.
+int test_tokenizer_run_reuse() {
+    const RunTokenizer fixture = run_tokenizer(false);
+    const fi::Tokenizer kept(fixture.resources());
     std::mt19937 rng(20261023);
-    const std::vector<std::string> pieces{"a",
-                                          "n",
-                                          "t",
-                                          "h",
-                                          "e",
-                                          "r",
-                                          "o",
-                                          "N",
-                                          "x",
-                                          "the",
-                                          " ",
-                                          " ",
-                                          "  ",
-                                          "   ",
-                                          "\n",
-                                          "\n\n",
-                                          " \n",
-                                          "'s",
-                                          "'t",
-                                          "'ll",
-                                          "1",
-                                          "23",
-                                          ".",
-                                          ",",
-                                          "!",
-                                          "-",
-                                          "\xC3\xA9",
-                                          "e\xCC\x81",
-                                          "\xC2\xA0",
-                                          "\xE3\x80\x80",
-                                          "\xE4\xB8\xAD",
-                                          "\t"};
-    const auto text_of = [&](std::size_t bytes) {
-        std::string text;
-        std::uniform_int_distribution<std::size_t> pick(0, pieces.size() - 1);
-        while (text.size() < bytes) { text += pieces[pick(rng)]; }
-        return text;
-    };
-    const auto same_as_fresh = [&](const std::string& text,
-                                   std::span<const std::size_t> boundaries) {
-        const fi::Tokenizer fresh(resources);
-        const fi::BoundaryEncodedText want = fresh.encode_with_boundaries(text, boundaries);
-        const fi::BoundaryEncodedText got  = kept.encode_with_boundaries(text, boundaries);
-        bool same =
-            want.input_ids == got.input_ids && want.boundaries.size() == got.boundaries.size();
-        for (std::size_t b = 0; same && b < want.boundaries.size(); ++b) {
-            same = want.boundaries[b].exact_frontier == got.boundaries[b].exact_frontier &&
-                   want.boundaries[b].stable_frontier == got.boundaries[b].stable_frontier;
-        }
-        return same;
+    const auto text_of = [&](std::size_t bytes) { return run_text(rng, bytes); };
+    const auto same    = [&](const std::string& text, std::span<const std::size_t> boundaries) {
+        return same_as_fresh(fixture, kept, text, boundaries);
     };
     // A newline then ten spaces: a later newline in the same whitespace run makes it one word, so
     // the word that ends after the first newline is not where the second text may resume.
     const std::string filler(5000, 'a');
-    int failures = check(same_as_fresh(filler + "\n" + std::string(10, ' ') + "x tail", {}) &&
-                             same_as_fresh(filler + "\n" + std::string(10, ' ') + "\n tail", {}),
+    int failures = check(same(filler + "\n" + std::string(10, ' ') + "x tail", {}) &&
+                             same(filler + "\n" + std::string(10, ' ') + "\n tail", {}),
                          "a reused run resumed inside a whitespace run");
     // Runs past the kept-run size on both sides of an added token.
     std::string previous = text_of(5000) + "<|im_start|>" + text_of(5000);
-    // A random offset of `text` past `from`, moved back to a code point's first byte.
-    const auto cut = [&](const std::string& text, std::size_t from = 0) {
-        std::size_t at = std::uniform_int_distribution<std::size_t>(from, text.size())(rng);
-        while (at > 0 && at < text.size() &&
-               (static_cast<unsigned char>(text[at]) & 0xC0) == 0x80) {
-            --at;
-        }
-        return at;
+    const auto cut       = [&](const std::string& text, std::size_t from = 0) {
+        return code_point_cut(rng, text, from);
     };
     for (int round = 0; round < 300 && failures == 0; ++round) {
         // Another text that shares most of the last long one, the whole of it at times, or a
@@ -720,9 +767,54 @@ int test_tokenizer_run_reuse() {
         }
         std::vector<std::size_t> boundaries;
         for (int b = 0; b < 4; ++b) { boundaries.push_back(cut(text)); }
-        failures += check(same_as_fresh(text, boundaries),
+        failures += check(same(text, boundaries),
                           "a reused ordinary run changed the tokens or a boundary frontier");
         if (text.size() >= 8000) { previous = std::move(text); }
+    }
+    return failures;
+}
+
+// A run equal to a remembered one takes its tokens (OrdinaryRunCache), in byte-level and
+// SentencePiece tokenizers. A conversation resent with each new turn, past the runs a byte-level
+// run searches for a prefix, with boundaries at and inside its runs and token limits inside it,
+// must give the tokens and boundary frontiers of a tokenizer that has encoded nothing before; so
+// must the byte-level tokenizer after distinct runs past the remembered bytes, whose least
+// recently used runs it drops.
+int test_tokenizer_run_memo() {
+    int failures = 0;
+    for (const bool sentencepiece : {false, true}) {
+        const RunTokenizer fixture = run_tokenizer(sentencepiece);
+        const fi::Tokenizer kept(fixture.resources());
+        std::mt19937 rng(sentencepiece ? 20261112 : 20261111);
+        std::string conversation;
+        for (int turn = 0; turn < 40 && failures == 0; ++turn) {
+            // Every fifth turn a run past 4096 bytes: a byte-level prefix source.
+            const std::size_t bytes =
+                turn % 5 == 0 ? 6000 : std::uniform_int_distribution<std::size_t>(30, 1500)(rng);
+            conversation += "<|im_start|>" + run_text(rng, bytes);
+            const std::size_t tokens = kept.encode(conversation).size();
+            std::vector<std::size_t> boundaries{conversation.size(),
+                                                conversation.rfind("<|im_start|>"),
+                                                code_point_cut(rng, conversation)};
+            failures += check(
+                same_as_fresh(fixture, kept, conversation, {}) &&
+                    same_as_fresh(fixture, kept, conversation, boundaries) &&
+                    same_as_fresh(fixture, kept, conversation, {},
+                                  std::uniform_int_distribution<std::size_t>(1, tokens)(rng)),
+                sentencepiece ? "a remembered SentencePiece run changed the tokens or a frontier"
+                              : "a remembered byte-level run changed the tokens or a frontier");
+        }
+        if (sentencepiece) { continue; }
+        // About 100 MiB of remembered runs (past 64 MiB), then the conversation again.
+        std::string filler;
+        for (int round = 0; round < 16 && failures == 0; ++round) {
+            filler.clear();
+            for (int run = 0; run < 64; ++run) { filler += "<|im_start|>" + run_text(rng, 8192); }
+            (void)kept.encode(filler);
+        }
+        failures += check(same_as_fresh(fixture, kept, conversation, {}) &&
+                              same_as_fresh(fixture, kept, filler, {}),
+                          "a run encoded past the remembered bytes changed the tokens");
     }
     return failures;
 }
@@ -1137,6 +1229,131 @@ int test_rewrite_checkpoint_trace() {
     return failures;
 }
 
+// Gemma 4's shape: a tool call and its response stay inside the model's open turn, and after a
+// tool response the generation prompt adds nothing. A next turn keeps that whole prompt, so the
+// checkpoint is its end (a response replay), not the start of the model's turn; where a next turn
+// rewrites the open turn, the turn closure stays.
+int test_open_turn_rewrite_checkpoint() {
+    // `rewrite_history`: an earlier tool response is shortened once a later message follows it.
+    const auto open_turn = [](bool rewrite_history) {
+        return fi::CompiledChatTemplate::resolve(
+            std::string("{%- set ns = namespace(open=false) -%}"
+                        "{%- for m in messages -%}"
+                        "{%- if m.role == 'assistant' -%}"
+                        "{%- if not ns.open -%}{{- '<|turn>model\\n' -}}{%- set ns.open = true -%}"
+                        "{%- endif -%}"
+                        "{%- for c in m.tool_calls | default([]) -%}"
+                        "{{- '<|tool_call>call:' + c.function.name + '<tool_call|>' -}}"
+                        "{%- endfor -%}{{- m.content -}}"
+                        "{%- if not m.tool_calls -%}{{- '<turn|>\\n' -}}{%- set ns.open = false -%}"
+                        "{%- endif -%}"
+                        "{%- elif m.role == 'tool' -%}") +
+            (rewrite_history
+                 ? "{{- '<|tool_response>' + (m.content if loop.last else 'elided') + "
+                   "'<tool_response|>' -}}"
+                 : "{{- '<|tool_response>' + m.content + '<tool_response|>' -}}") +
+            "{%- else -%}"
+            "{%- if ns.open -%}{{- '<turn|>\\n' -}}{%- set ns.open = false -%}{%- endif -%}"
+            "{{- '<|turn>' + m.role + '\\n' + m.content + '<turn|>\\n' -}}"
+            "{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- if add_generation_prompt and not ns.open -%}"
+            "{{- '<|turn>model\\n' -}}{%- endif -%}");
+    };
+    auto call = chat_message(ninfer::ChatRole::Assistant, "");
+    call.tool_calls.push_back({.id = "c1", .name = "get_record", .arguments_json = R"({"id":1})"});
+    const std::vector<fi::ChatMessage> loop{chat_message(ninfer::ChatRole::User, "question"), call,
+                                            chat_message(ninfer::ChatRole::Tool, "record one")};
+    const std::string model_header = "<|turn>model\n";
+
+    const fi::RenderedChat kept = open_turn(false).render(loop);
+    int failures =
+        check(kept.text.ends_with("<tool_response|>") && kept.rewrite_checkpoint &&
+                  kept.rewrite_checkpoint->kind ==
+                      ninfer::models::qwen3_5::RewriteCheckpointKind::ResponseReplay &&
+                  kept.rewrite_checkpoint->offset == kept.text.size(),
+              "an open model turn that a next turn keeps did not checkpoint the prompt's end");
+
+    const fi::RenderedChat rewritten = open_turn(true).render(loop);
+    failures += check(rewritten.rewrite_checkpoint &&
+                          rewritten.rewrite_checkpoint->kind ==
+                              ninfer::models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
+                          rewritten.rewrite_checkpoint->offset == rewritten.text.find(model_header),
+                      "an open model turn that a next turn rewrites lost its turn closure");
+    return failures;
+}
+
+// Gemma 4's template writes a message's calls and responses before its text. Text the model wrote
+// before its calls renders before them, and the model turn stays open after the response.
+int test_gemma_text_before_calls() {
+    // The release template's turn rules, reduced to what orders a message and closes its turn.
+    const auto compiled = fi::CompiledChatTemplate::resolve(
+        "{%- set ns = namespace(prev=none, responded=false) -%}"
+        "{%- for m in messages -%}{%- if m.role != 'tool' -%}"
+        "{%- set ns.responded = false -%}"
+        "{%- set next = namespace(role=none, stop=false) -%}"
+        "{%- for later in messages[loop.index0 + 1:] -%}"
+        "{%- if not next.stop and later.role != 'tool' -%}"
+        "{%- set next.role = later.role -%}{%- set next.stop = true -%}{%- endif -%}"
+        "{%- endfor -%}"
+        "{%- if not (m.role == 'assistant' and ns.prev == 'assistant') -%}"
+        "{{- '<|turn>' + ('model' if m.role == 'assistant' else m.role) + '\n' -}}{%- endif -%}"
+        "{%- if m.tool_calls -%}"
+        "{%- for c in m.tool_calls -%}"
+        "{{- '<|tool_call>call:' + c.function.name + '<tool_call|>' -}}{%- endfor -%}"
+        "{%- set scan = namespace(stop=false) -%}"
+        "{%- for later in messages[loop.index0 + 1:] -%}"
+        "{%- if later.role != 'tool' -%}{%- set scan.stop = true -%}{%- endif -%}"
+        "{%- if not scan.stop -%}{{- '<|tool_response>' + later.content + '<tool_response|>' -}}"
+        "{%- set ns.responded = true -%}{%- endif -%}"
+        "{%- endfor -%}{%- endif -%}"
+        "{{- m.content -}}"
+        "{%- if m.role == 'assistant' and next.role == 'assistant' and "
+        "(not m.tool_calls or ns.responded) -%}"
+        "{%- elif not (ns.responded and not m.content and next.role is none) -%}"
+        "{{- '<turn|>\n' -}}{%- endif -%}"
+        "{%- set ns.prev = m.role -%}"
+        "{%- endif -%}{%- endfor -%}"
+        "{%- if add_generation_prompt and not ns.responded -%}"
+        "{{- '<|turn>model\n' -}}{%- endif -%}");
+
+    auto call = chat_message(ninfer::ChatRole::Assistant, "On it.");
+    call.tool_calls.push_back({.id = "c1", .name = "get_record", .arguments_json = R"({"id":1})"});
+    std::vector<fi::ChatMessage> history{chat_message(ninfer::ChatRole::User, "question"), call,
+                                         chat_message(ninfer::ChatRole::Tool, "record one")};
+    const std::string turn = "<|turn>model\nOn it.<|tool_call>call:get_record<tool_call|>"
+                             "<|tool_response>record one<tool_response|>";
+    fi::ChatRenderOptions options;
+    options.tool_call_syntax = fi::ToolCallSyntax::Gemma;
+
+    const fi::RenderedChat loop = compiled.render(history, options);
+    int failures = check(loop.text == "<|turn>user\nquestion<turn|>\n" + turn,
+                         "text before a call did not render first with the turn left open");
+
+    history.push_back(chat_message(ninfer::ChatRole::User, "next"));
+    const fi::RenderedChat next = compiled.render(history, options);
+    failures += check(next.text == "<|turn>user\nquestion<turn|>\n" + turn +
+                                       "<turn|>\n<|turn>user\nnext<turn|>\n<|turn>model\n",
+                      "a next user turn did not close the model turn after the response");
+    failures += check(
+        next.message_boundaries.size() == history.size() + 1 && next.message_boundaries[1] &&
+            next.text.substr(0, *next.message_boundaries[1]) == "<|turn>user\nquestion<turn|>\n",
+        "message boundaries lost their input indices around a divided message");
+
+    // Kept thinking of an earlier turn renders only on a message with calls: it stays whole.
+    history[1].reasoning_content = "plan";
+    options.preserve_thinking    = true;
+    const fi::RenderedChat kept  = compiled.render(history, options);
+    failures += check(kept.text.find("<tool_response|>On it.") != std::string::npos,
+                      "a message with kept thinking was divided");
+
+    options                      = {};
+    const fi::RenderedChat other = compiled.render(history, options);
+    failures += check(other.text.find("<tool_response|>On it.") != std::string::npos,
+                      "another dialect's history was divided");
+    return failures;
+}
+
 int test_selected_template_recovery_boundary() {
     auto assistant              = chat_message(ninfer::ChatRole::Assistant, "answer");
     assistant.reasoning_content = "retained reasoning";
@@ -1266,6 +1483,29 @@ int test_reasoning_effort_substitution() {
             rendered_effort(sparse, ReasoningEffort::Minimal).ends_with("[medium]") &&
             sparse.render(question).text.ends_with("[unset]"),
         "a rejected effort did not render as the nearest accepted one");
+
+    // Qwen4-style template: accepts ('xhigh', 'high', 'low', 'off') and raises on 'none'.
+    // ReasoningEffort::None, chat_template_kwargs.reasoning_effort='off', and enable_thinking=false
+    // must all map cleanly to 'off' without raising.
+    const auto qwen4_style = fi::CompiledChatTemplate::resolve(
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', "
+        "'off') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}"
+        "{%- endif -%}"
+        "{%- set effort = 'off' if enable_thinking is defined and not enable_thinking else "
+        "(reasoning_effort if reasoning_effort is not none else 'high') -%}"
+        "<|im_start|>system\nReasoning effort is set to {{ effort }}.<|im_end|>\n"
+        "<|im_start|>user\n{{ messages[0].content }}<|im_end|>\n<|im_start|>assistant\n");
+    failures += check(
+        effort_is(rendered_effort(qwen4_style, ReasoningEffort::None), "off") &&
+            effort_is(qwen4_style.render(question, {.chat_template_kwargs_json =
+                                                        R"({"reasoning_effort":"off"})"})
+                          .text,
+                      "off") &&
+            effort_is(qwen4_style.render(question, {.enable_thinking = false}).text, "off") &&
+            effort_is(rendered_effort(qwen4_style, ReasoningEffort::Medium), "high"),
+        "Qwen4-style template did not map none/off and nearest efforts cleanly");
 
     // A template that cannot render the probe (a lone user message) reveals nothing about its
     // efforts, so none is substituted: an effort it rejects keeps the request's value and raises,
@@ -2336,6 +2576,48 @@ int test_low_image_detail(const Frontend& frontend) {
     return failures;
 }
 
+int test_read_continuation(const Frontend& frontend) {
+    auto input = image_text_input(block_ppm(128, 96, 91), "Locate the button.", "read.ppm");
+    input.options.speculative_drafting = false;
+    auto prompt                        = frontend.prepare(std::move(input));
+    const auto before                  = FrontendFactory::inspect(prompt);
+    const auto suffix                  = frontend.tokenize_text("01", false);
+    prompt                             = frontend.append_read_tokens(std::move(prompt), suffix);
+    const auto& after                  = FrontendFactory::inspect(prompt);
+    const auto old_size                = before.token_ids.size();
+    const auto size                    = old_size + suffix.size();
+    int failures =
+        check(after.token_ids.size() == size && after.has_media() &&
+                  after.media_payloads == before.media_payloads &&
+                  after.rope_delta == before.rope_delta &&
+                  after.vision_items.front().content_digest ==
+                      before.vision_items.front().content_digest &&
+                  after.lora_key == before.lora_key &&
+                  after.context_cache.retention == before.context_cache.retention &&
+                  after.context_cache.opportunities == before.context_cache.opportunities &&
+                  after.ngram_archive_sources.empty() && !after.ngram_index,
+              "a label continuation discarded its image or cache identity");
+    bool positions = true;
+    for (std::size_t axis = 0; axis < 3; ++axis) {
+        for (std::size_t i = 0; i < old_size; ++i) {
+            positions &= after.positions[axis * size + i] == before.positions[axis * old_size + i];
+        }
+        for (std::size_t i = old_size; i < size; ++i) {
+            positions &=
+                after.positions[axis * size + i] == static_cast<int>(i) + before.rope_delta &&
+                after.token_types[i] == 0 && after.token_ids[i] == suffix[i - old_size];
+        }
+    }
+    failures += check(positions, "a label continuation lost image mRoPE positions");
+    bool refused = false;
+    try {
+        const std::vector<ninfer::TokenId> invalid{-1};
+        (void)frontend.append_read_tokens(std::move(prompt), invalid);
+    } catch (const std::out_of_range&) { refused = true; }
+    failures += check(refused, "a label continuation accepted an invalid token");
+    return failures;
+}
+
 int test_video_prepare(const Frontend& frontend) {
     ninfer::MessagePart video;
     video.kind              = ninfer::MessagePartKind::Media;
@@ -2395,19 +2677,63 @@ int test_cross_round_stop(const Frontend& frontend) {
                                                       ninfer::FinishReason::OutputLimit);
     int failures     = check(first_decision.accepted_tokens == 1 && !first_decision.finished(),
                              "cross-round stop ended before the stop string was complete");
+    // The round's only token holds the match prefix: no token of the round precedes the hold.
+    failures += check(first_decision.stop_hold_after == std::optional<std::uint32_t>(0),
+                      "a hold that begins in the round did not report where");
+    failures += check(first_decision.stop_hold_alive, "a held match prefix was not reported alive");
     const auto first = session.commit_preview();
     failures += check(channel_text(first, ninfer::OutputChannel::Content) == "hello",
                       "cross-round stop did not retain the ambiguous suffix");
+    {
+        // A token that does not continue the match ends the hold.
+        auto other   = frontend.make_output_session(prompt, stop);
+        (void)other.preview_model(std::array<ninfer::TokenId, 1>{1}, 3,
+                                  ninfer::FinishReason::OutputLimit);
+        (void)other.commit_preview();
+        const auto released = other.preview_model(std::array<ninfer::TokenId, 1>{32}, 2,
+                                                  ninfer::FinishReason::OutputLimit);
+        failures += check(!released.finished() && !released.stop_hold_alive &&
+                              !released.stop_hold_after,
+                          "a match prefix that the next token ended stayed alive");
+        (void)other.commit_preview();
+    }
 
     const auto second_decision = session.preview_model(std::array<ninfer::TokenId, 1>{2}, 1,
                                                        ninfer::FinishReason::OutputLimit);
     failures += check(second_decision.accepted_tokens == 1 &&
                           second_decision.finish_reason == ninfer::FinishReason::StopString,
                       "cross-round stop did not select the exact terminal token prefix");
+    failures += check(!second_decision.stop_hold_after && second_decision.stop_cut &&
+                          !first_decision.stop_cut,
+                      "a cut whose hold began in an earlier round reported this round");
     const auto second = session.commit_preview();
     failures += check(second.empty(), "stop marker or same-token suffix leaked to output");
     failures += check(session.matched_stop_string() == std::optional<std::string>("STOP"),
                       "terminal output session lost the matched stop declaration");
+    return failures;
+}
+
+// A match that begins and ends inside one round: the hold is the token that begins it, unless
+// the stop string stays in the output, when every token before the last one stays with it.
+int test_stop_hold_in_one_round(const Frontend& frontend) {
+    int failures = 0;
+    for (const bool included : {false, true}) {
+        auto prompt = frontend.prepare_tokens({0});
+        ninfer::StopPolicy stop;
+        stop.strings.push_back(ninfer::StopString{.text = "STOP", .include_in_output = included});
+        auto session        = frontend.make_output_session(prompt, stop);
+        const auto decision = session.preview_model(std::array<ninfer::TokenId, 2>{1, 2}, 4,
+                                                    ninfer::FinishReason::OutputLimit);
+        failures += check(decision.accepted_tokens == 2 &&
+                              decision.finish_reason == ninfer::FinishReason::StopString,
+                          "a stop string across two tokens of a round did not end it");
+        failures += check(included ? !decision.stop_cut && !decision.stop_hold_after
+                                   : decision.stop_cut && decision.stop_hold_after ==
+                                                              std::optional<std::uint32_t>(0),
+                          included ? "a stop string that stays in the output reported a cut"
+                                   : "a cut stop string did not hold at its first token");
+        (void)session.commit_preview();
+    }
     return failures;
 }
 
@@ -2425,9 +2751,52 @@ int test_same_token_stop_priority(const Frontend& frontend) {
     int failures        = check(decision.accepted_tokens == 1 &&
                                     decision.finish_reason == ninfer::FinishReason::StopString,
                                 "same-token stop strings did not select a terminal prefix");
+    failures += check(decision.stop_hold_after == std::optional<std::uint32_t>(0),
+                      "a cut inside the round's first token did not report it");
     const auto output   = session.commit_preview();
     failures += check(output.empty(),
                       "same-token stops did not prefer the earliest byte and declaration order");
+    return failures;
+}
+
+// A one-token read whose first token is a stop token: a raw session publishes the token and keeps
+// its logprob record with the readout; a decoded session leaves both out.
+int test_raw_stop_token_record(const Frontend& frontend) {
+    auto prompt = frontend.prepare_tokens({0});
+    ninfer::runtime::RawTokenLogprob raw;
+    raw.id      = 6;
+    raw.logprob = -0.25F;
+    raw.top_ids.fill(-1);
+    raw.top_ids[0]        = 6;
+    raw.top_values[0]     = -0.25F;
+    raw.top_ids[1]        = 1;
+    raw.top_values[1]     = -2.0F;
+    raw.readout_count     = 2;
+    raw.readout_values[0] = -2.0F;
+    raw.readout_values[1] = -4.5F;
+    int failures          = 0;
+    for (const bool raw_output : {false, true}) {
+        auto session = frontend.make_output_session(prompt, {},
+                                                    ninfer::OutputOptions{.raw = raw_output});
+        const auto decision =
+            session.preview_model(std::array<ninfer::TokenId, 1>{6}, 1,
+                                  ninfer::FinishReason::OutputLimit, std::span(&raw, 1));
+        failures += check(decision.finish_reason == ninfer::FinishReason::StopToken,
+                          "the default stop token did not end the read");
+        const auto output = session.commit_preview();
+        const std::vector<ninfer::TokenLogprob> records = session.take_content_logprobs();
+        if (raw_output) {
+            failures += check(channel_text(output, ninfer::OutputChannel::Content) == "<eos>",
+                              "a raw session did not publish the stop token");
+            failures += check(records.size() == 1 && records[0].id == 6 &&
+                                  records[0].top_ids[0] == 6 &&
+                                  records[0].readout == std::vector<float>{-2.0F, -4.5F},
+                              "a raw session lost the stop token's logprob record");
+        } else {
+            failures += check(output.empty() && records.empty(),
+                              "a decoded session published the stop token or its record");
+        }
+    }
     return failures;
 }
 
@@ -2537,46 +2906,7 @@ int test_open_reasoning_tool_recovery() {
     return failures;
 }
 
-int test_tool_open_suppression() {
-    using ninfer::models::qwen3_5::fill_forbidden_token_mask;
-    using ninfer::models::qwen3_5::frontend::unique_exact_token;
-    auto lookup = [](const std::vector<std::string>& vocab) {
-        return [&](std::size_t id) -> std::string_view {
-            if (id >= vocab.size() || vocab[id].empty()) { return {}; }
-            return vocab[id];
-        };
-    };
-    const std::vector<std::string> none = {"a", "b", "c"};
-    int failures = check(!unique_exact_token(none.size(), lookup(none), "<tool_call>"),
-                         "missing tool-open token was reported");
-    std::vector<std::string> one = none;
-    one.emplace_back("<tool_call>");
-    failures += check(unique_exact_token(one.size(), lookup(one), "<tool_call>") == 3,
-                      "unique tool-open token was not found");
-    std::vector<std::string> two = one;
-    two.emplace_back("<tool_call>");
-    failures += check(!unique_exact_token(two.size(), lookup(two), "<tool_call>"),
-                      "ambiguous tool-open token was selected");
-    const std::vector<std::string> invalid = {"<tool_call>", ""};
-    failures += check(unique_exact_token(invalid.size(), lookup(invalid), "<tool_call>") == 0,
-                      "an empty slot counted as a second tool-open token");
-
-    std::vector<std::uint32_t> words(2);
-    fill_forbidden_token_mask(words, 3, 40);
-    const bool bit_clear = (words[0] & (1U << 3)) == 0;
-    const bool neighbors = (words[0] & (1U << 2)) != 0 && (words[0] & (1U << 4)) != 0;
-    const bool rest      = (words[0] | (1U << 3)) == 0xFFFFFFFFU && words[1] == 0xFFFFFFFFU;
-    failures += check(bit_clear && neighbors && rest,
-                      "forbidden-token mask did not clear exactly one bit");
-    bool rejected = false;
-    try {
-        fill_forbidden_token_mask(words, 40, 40);
-    } catch (const std::invalid_argument&) { rejected = true; }
-    failures += check(rejected, "a token outside the sampling domain was masked");
-    return failures;
-}
-
-int test_constrained_tool_output() {
+int test_structured_tool_output() {
     const Frontend frontend = make_frontend(resources());
 
     ninfer::ChatMessage message;
@@ -2589,25 +2919,20 @@ int test_constrained_tool_output() {
     input.options.tool_jsons.push_back(
         R"({"type":"function","function":{"name":"TaskUpdate","parameters":{"type":"object","properties":{"taskId":{"type":"string"},"enabled":{"type":"boolean"},"count":{"type":"integer"}},"required":["taskId"]}}})");
     auto prompt = frontend.prepare(std::move(input));
-    ninfer::ToolChoice basic;
-    basic.constraints = ninfer::ToolConstraintMode::Basic;
     auto session =
-        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
-                                     {}, {}, basic);
+        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
 
     const std::string generated =
         "Calling.  \n<tool_call>\n<function=TaskUpdate>\n<parameter=taskId>\n1\n"
-        "</parameter>\n<parameter=enabled>\n\n</parameter>\n<parameter=count>\nmany\n"
+        "</parameter>\n<parameter=enabled>\n</parameter>\n<parameter=count>\nmany\n"
         "</parameter>\n</function>\n</tool_call>";
-    std::vector<ninfer::TokenId> tokens = fixture_tokenizer().encode(generated);
-    tokens.push_back(6);
-    const auto decision = session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size() + 1U),
+    const std::vector<ninfer::TokenId> tokens = fixture_tokenizer().encode(generated);
+    const auto decision = session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size()),
                                                 ninfer::FinishReason::OutputLimit);
-    int failures        = check(session.grammar_state() &&
-                                    decision.finish_reason == ninfer::FinishReason::StopToken,
-                                "constrained tool output did not complete at EOS");
+    int failures        = check(decision.finish_reason == ninfer::FinishReason::OutputLimit,
+                                "tool output did not reach the terminal transaction");
     const auto output   = session.commit_preview();
-    failures += check(channel_text(output, ninfer::OutputChannel::Content) == "Calling.  \n",
+    failures += check(channel_text(output, ninfer::OutputChannel::Content) == "Calling.",
                       "frontend did not hide the terminal tool-call suffix");
     const std::vector<ninfer::GeneratedToolCall> calls = session.take_tool_calls();
     failures += check(calls.size() == 1 && calls.front().name == "TaskUpdate",
@@ -2626,90 +2951,6 @@ int test_constrained_tool_output() {
         failures += check(arguments.at("taskId").is_string() && arguments.at("taskId") == "1" &&
                               !arguments.contains("enabled") && arguments.at("count") == "many",
                           "frontend did not preserve normalized tool arguments");
-    }
-    // Non-strict normalization also handles a compact empty parameter. Its closing tag must
-    // not become the value of enabled or hide the following count parameter.
-    std::string compact = generated;
-    const auto empty = compact.find("<parameter=enabled>\n\n");
-    compact.erase(empty + std::string_view("<parameter=enabled>\n").size(), 1);
-    auto compact_session = frontend.make_output_session(prompt, {}, {}, {}, {}, basic);
-    tokens = fixture_tokenizer().encode(compact);
-    tokens.push_back(6);
-    (void)compact_session.preview_model(tokens, static_cast<std::uint32_t>(tokens.size() + 1U),
-                                        ninfer::FinishReason::OutputLimit);
-    (void)compact_session.commit_preview();
-    const auto compact_calls = compact_session.take_tool_calls();
-    failures += check(calls.size() == 1 && compact_calls.size() == 1 &&
-                          compact_calls.front().arguments_json == calls.front().arguments_json &&
-                          compact_session.tool_call_parse_diagnostics() ==
-                              session.tool_call_parse_diagnostics(),
-                      "compact empty parameter consumed the next argument or lost diagnostics");
-    ninfer::ToolChoice none = basic;
-    none.mode = ninfer::ToolChoiceMode::None;
-    auto no_tools = frontend.make_output_session(prompt, {}, {}, {}, {}, none);
-    const auto none_grammar = no_tools.grammar_state();
-    failures += check(bool(none_grammar), "explicit basic none lost its prohibition grammar");
-    failures += check(!no_tools.suppressed_tool_open(),
-                      "explicit basic none applied the single-token sampler ban");
-    if (none_grammar) {
-        bool rejected = false;
-        try { none_grammar->fork()->accept(fixture_tokenizer().encode(generated)); }
-        catch (const std::logic_error&) { rejected = true; }
-        failures += check(rejected, "explicit basic none admitted tool markup as text");
-        none_grammar->fork()->accept(fixture_tokenizer().encode("Tools are disabled."));
-    }
-
-    // The default auto path keeps native call parsing, including the empty-argument fix,
-    // without constructing a generation grammar. Use real special-token delimiters too.
-    auto native = frontend.make_output_session(
-        prompt, {}, ninfer::OutputOptions{.preserve_special_tokens = true});
-    failures += check(!native.grammar_state(), "default auto unexpectedly enabled tool grammar");
-    failures += check(!native.suppressed_tool_open(),
-                      "default auto suppressed the tool-call token");
-    (void)native.preview_model(tokens, static_cast<std::uint32_t>(tokens.size() + 1U),
-                               ninfer::FinishReason::OutputLimit);
-    (void)native.commit_preview();
-    const auto native_calls = native.take_tool_calls();
-    failures += check(calls.size() == 1 && native_calls.size() == 1 &&
-                          native_calls.front().name == "TaskUpdate" &&
-                          native_calls.front().arguments_json == calls.front().arguments_json,
-                      "default auto lost native call parsing or argument normalization");
-
-    none.constraints = ninfer::ToolConstraintMode::Automatic;
-    auto free_none = frontend.make_output_session(
-        prompt, {}, ninfer::OutputOptions{.preserve_special_tokens = true}, {}, {}, none);
-    failures += check(!free_none.grammar_state(), "default none unexpectedly enabled tool grammar");
-    const auto& open_tokenizer = fixture_tokenizer();
-    const auto expected_open   = ninfer::models::qwen3_5::frontend::unique_exact_token(
-        open_tokenizer.vocab_size(),
-        [&](std::size_t id) -> std::string_view {
-            const auto token = static_cast<int>(id);
-            if (!open_tokenizer.is_valid_token(token)) { return {}; }
-            return open_tokenizer.decode_token_bytes(token, false);
-        },
-        "<tool_call>");
-    failures += check(free_none.suppressed_tool_open() == expected_open,
-                      "default none did not suppress the unique <tool_call> token");
-    (void)free_none.preview_model(tokens, static_cast<std::uint32_t>(tokens.size() + 1U),
-                                  ninfer::FinishReason::OutputLimit);
-    const auto none_output = free_none.commit_preview();
-    failures += check(free_none.take_tool_calls().empty() &&
-                          channel_text(none_output, ninfer::OutputChannel::Content) == compact,
-                      "default none decoded calls or discarded the model's plain text");
-
-    const ninfer::StructuredOutputOptions json{ninfer::StructuredOutputKind::JsonObject, {}, false};
-    auto json_none = frontend.make_output_session(prompt, {}, {}, {}, json, none);
-    const auto json_grammar = json_none.grammar_state();
-    failures += check(bool(json_grammar), "default none lost explicit JSON grammar");
-    failures += check(!json_none.suppressed_tool_open(),
-                      "none plus JSON applied the single-token sampler ban");
-    if (json_grammar) {
-        bool rejected = false;
-        const auto call_only = compact.substr(compact.find("<tool_call>"));
-        try { json_grammar->fork()->accept(fixture_tokenizer().encode(call_only)); }
-        catch (const std::logic_error&) { rejected = true; }
-        failures += check(rejected, "none plus JSON admitted a tool-call alternative");
-        json_grammar->fork()->accept(fixture_tokenizer().encode("{\"ok\":true}"));
     }
     return failures;
 }
@@ -2776,72 +3017,11 @@ ninfer::models::qwen3_5::PreparedPrompt thinking_prompt(const Frontend& frontend
     return frontend.prepare(std::move(input));
 }
 
-int test_stop_token_inside_reasoning_keeps_the_turn_alive(const Frontend& frontend) {
-    const std::vector<ninfer::TokenId> thought = fixture_tokens("thought");
-    std::vector<ninfer::TokenId> first_round   = thought;
-    first_round.push_back(6);
-
-    auto session = frontend.make_output_session(
-        thinking_prompt(frontend), {}, {},
-        ninfer::ThinkingControlOptions{
-            .budget = static_cast<std::uint32_t>(first_round.size())});
-    const auto first_decision = session.preview_model(
-        first_round, static_cast<std::uint32_t>(first_round.size() + 32U),
-        ninfer::FinishReason::OutputLimit);
-    int failures = check(first_decision.accepted_tokens == first_round.size() &&
-                             !first_decision.finished() &&
-                             first_decision.continuation ==
-                                 ninfer::runtime::ContinuationAction::Decode &&
-                             first_decision.prefix_execution_split_after == first_round.size(),
-                         "a stop token inside the reasoning block ended the turn");
-    const auto first_output = session.commit_preview();
-    failures += check(channel_text(first_output, ninfer::OutputChannel::Reasoning) == "thought" &&
-                          channel_text(first_output, ninfer::OutputChannel::Content).empty(),
-                      "the implicit reasoning close changed the reasoning output");
-    const ninfer::ThinkingBudgetStats stats = session.thinking_stats();
-    failures += check(session.reasoning_closed() && session.pending_control_tokens().empty() &&
-                          session.model_token_budget_remaining(32) == 32 &&
-                          stats.model_thinking_tokens == first_round.size() && !stats.applied,
-                      "the implicit reasoning close left budget or prefix state open");
-
-    std::vector<ninfer::TokenId> answer = fixture_tokens("\n\nanswer");
-    answer.push_back(6);
-    const auto answer_decision = session.preview_model(
-        answer, static_cast<std::uint32_t>(answer.size() + 32U),
-        ninfer::FinishReason::OutputLimit);
-    failures += check(answer_decision.accepted_tokens == answer.size() &&
-                          answer_decision.finish_reason == ninfer::FinishReason::StopToken &&
-                          !answer_decision.prefix_execution_split_after,
-                      "the round did not continue to the next turn-level stop token");
-    const auto answer_output = session.commit_preview();
-    failures += check(channel_text(answer_output, ninfer::OutputChannel::Reasoning).empty() &&
-                          channel_text(answer_output, ninfer::OutputChannel::Content) == "answer",
-                      "the answer after the mid-thinking stop token was not published");
-    return failures;
-}
-
-int test_stop_token_after_reasoning_still_ends_the_turn(const Frontend& frontend) {
-    auto session = frontend.make_output_session(thinking_prompt(frontend), {});
-    std::vector<ninfer::TokenId> tokens =
-        fixture_tokenizer().encode("thought\n</think>\n\nanswer");
-    tokens.push_back(6);
-    const auto decision = session.preview_model(
-        tokens, static_cast<std::uint32_t>(tokens.size() + 1U),
-        ninfer::FinishReason::OutputLimit);
-    int failures = check(decision.accepted_tokens == tokens.size() &&
-                             decision.finish_reason == ninfer::FinishReason::StopToken,
-                         "a stop token after the reasoning block did not end the turn");
-    const auto output = session.commit_preview();
-    failures += check(session.reasoning_closed() &&
-                          channel_text(output, ninfer::OutputChannel::Reasoning) == "thought\n" &&
-                          channel_text(output, ninfer::OutputChannel::Content) == "answer",
-                      "ordinary stop-token handling changed after a natural reasoning close");
-    return failures;
-}
-
-int test_reasoning_close_requires_boundary(const Frontend& frontend) {
+// With banned words (bad_words) the closes are the same: they constrain no grammar.
+int test_reasoning_close_requires_boundary(const Frontend& frontend,
+                                           std::span<const std::string> bad_words = {}) {
     auto prompt  = thinking_prompt(frontend);
-    auto session = frontend.make_output_session(prompt, {});
+    auto session = frontend.make_output_session(prompt, {}, {}, {}, {}, bad_words);
 
     std::vector<ninfer::TokenId> quoted = fixture_tokens("discussing ");
     quoted.push_back(kFixtureThinkCloseToken);
@@ -3042,7 +3222,7 @@ int test_thinking_budget_ignores_quoted_close(const Frontend& frontend) {
     return failures;
 }
 
-int test_unconstrained_tool_marker_after_quoted_marker() {
+int test_tool_marker_after_quoted_marker() {
     const Frontend frontend = make_frontend(resources());
 
     ninfer::ChatMessage message;
@@ -3055,10 +3235,8 @@ int test_unconstrained_tool_marker_after_quoted_marker() {
     input.options.tool_jsons.push_back(
         R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
     auto prompt = frontend.prepare(std::move(input));
-    ninfer::ToolChoice automatic;
-    automatic.constraints = ninfer::ToolConstraintMode::Automatic;
-    auto session = frontend.make_output_session(
-        prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64}, {}, {}, automatic);
+    auto session =
+        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
 
     const std::string quoted =
         "<tool_call>\\n<function=shell>\\n<function=command>\\nbroken\\n</parameter>\\n"
@@ -3279,7 +3457,7 @@ int test_reasoning_loop_guard(const Frontend& frontend) {
         input.messages.push_back({.role  = ninfer::ChatRole::User,
                                   .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "x"}}});
         input.options.tool_jsons.push_back(
-            R"({"type":"function","function":{"name":"record","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"additionalProperties":false}}})");
+            R"({"type":"function","function":{"name":"record","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}}})");
         auto session = frontend.make_output_session(frontend.prepare(input), {}, {},
                                                     loop_options(ReasoningLoopAction::Conclude));
         failures +=
@@ -3338,6 +3516,87 @@ int test_reasoning_loop_periodic_tail(const Frontend& frontend) {
                  "a periodic reasoning tail did not fire the reasoning-loop guard");
 }
 
+// Answer now through a real output session: a request that arrives while thinking is open closes it
+// at the end of the round with the budget's control span, the model then answers in content and
+// the signal refuses later requests; a request with no room for the span and one more token keeps
+// thinking; a reply already answering refuses the request.
+int test_answer_now(const Frontend& frontend) {
+    int failures = 0;
+    {
+        auto prompt = thinking_prompt(frontend);
+        auto signal = std::make_shared<ninfer::AnswerNowSignal>();
+        auto session = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.answer_now = signal});
+        const auto first = session.preview_model(std::array<ninfer::TokenId, 2>{0, 0}, 64,
+                                                 ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        failures += check(first.continuation == ninfer::runtime::ContinuationAction::Decode &&
+                              signal->state() == ninfer::AnswerNowSignal::State::Waiting,
+                          "thinking without an answer-now request requested control");
+        failures += check(signal->request(), "an answer-now request during thinking was refused");
+        const auto round = session.preview_model(std::array<ninfer::TokenId, 1>{0}, 62,
+                                                 ninfer::FinishReason::OutputLimit);
+        failures +=
+            check(round.accepted_tokens == 1 && !round.finished() &&
+                      round.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl,
+                  "answer now did not close the thinking at the end of the round");
+        (void)session.commit_preview();
+        const std::span<const ninfer::TokenId> pending = session.pending_control_tokens();
+        const std::vector<ninfer::TokenId> control(pending.begin(), pending.end());
+        failures += check(!control.empty() && session.model_token_budget_remaining(61) == 0,
+                          "answer now exposed no control span or licensed model tokens");
+        (void)session.preview_control(control, 61);
+        const auto control_output = session.commit_preview();
+        failures += check(channel_text(control_output, ninfer::OutputChannel::Reasoning) ==
+                              kThinkingControlGuidance,
+                          "answer now did not inject the thinking-close guidance");
+        (void)session.preview_model(std::array<ninfer::TokenId, 1>{0},
+                                    61U - static_cast<std::uint32_t>(control.size()),
+                                    ninfer::FinishReason::OutputLimit);
+        const auto answer = session.commit_preview();
+        const ninfer::ThinkingBudgetStats stats = session.thinking_stats();
+        failures += check(channel_text(answer, ninfer::OutputChannel::Content) == "x" &&
+                              stats.applied && stats.answer_now &&
+                              stats.answer_now_thinking_tokens == 3 &&
+                              stats.model_thinking_tokens == 3 &&
+                              stats.injected_tokens == control.size() && !stats.loop_detected,
+                          "answer now accounting or the answer after it is incorrect");
+        failures += check(signal->state() == ninfer::AnswerNowSignal::State::Requested,
+                          "the answered request lost its accepted state");
+    }
+    {
+        // The span and one more token do not fit: the reply keeps thinking.
+        auto prompt = thinking_prompt(frontend);
+        auto signal = std::make_shared<ninfer::AnswerNowSignal>();
+        auto session = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.answer_now = signal});
+        (void)signal->request();
+        const auto round = session.preview_model(std::array<ninfer::TokenId, 1>{0}, 3,
+                                                 ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        failures += check(round.continuation == ninfer::runtime::ContinuationAction::Decode &&
+                              !session.thinking_stats().answer_now,
+                          "answer now without room for its control span closed the thinking");
+    }
+    {
+        // A reply past its thinking refuses the request.
+        auto prompt = thinking_prompt(frontend);
+        auto signal = std::make_shared<ninfer::AnswerNowSignal>();
+        auto session = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.answer_now = signal});
+        std::vector<ninfer::TokenId> tokens = fixture_tokenizer().encode("short");
+        tokens.push_back(kFixtureThinkCloseToken);
+        const std::vector<ninfer::TokenId> answer = fixture_tokenizer().encode("\n\nanswer");
+        tokens.insert(tokens.end(), answer.begin(), answer.end());
+        (void)session.preview_model(tokens, 64, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        failures += check(signal->state() == ninfer::AnswerNowSignal::State::Answering &&
+                              !signal->request(),
+                          "a reply already answering accepted an answer-now request");
+    }
+    return failures;
+}
+
 int test_thinking_budget_control(const Frontend& frontend) {
     auto prompt = thinking_prompt(frontend);
     ninfer::StopPolicy stop;
@@ -3381,33 +3640,6 @@ int test_thinking_budget_control(const Frontend& frontend) {
                           session.model_token_budget_remaining(17) == 17,
                       "thinking control accounting or post-close license is incorrect");
 
-    // SSD control execution can cross several bounded native windows. Splitting
-    // must preserve presentation, closure and injected-token accounting.
-    auto chunked = frontend.make_output_session(
-        prompt, stop, {}, ninfer::ThinkingControlOptions{.budget = 2});
-    (void)chunked.preview_model(model_tokens, 20, ninfer::FinishReason::OutputLimit);
-    (void)chunked.commit_preview();
-    std::string chunked_reasoning, chunked_content;
-    for (std::size_t index = 0; index < control.size(); ++index) {
-        const auto remaining = chunked.pending_control_tokens();
-        failures += check(remaining.size() == control.size() - index &&
-                          chunked.control_suffix_tokens() == remaining.size(),
-                          "partial control lost its remaining suffix");
-        const auto decision = chunked.preview_control(remaining.first(1), 18);
-        failures += check(decision.continuation == (index + 1 == control.size()
-            ? ninfer::runtime::ContinuationAction::Decode
-            : ninfer::runtime::ContinuationAction::ApplyTargetControl),
-            "partial control resumed model sampling too soon");
-        const auto output = chunked.commit_preview();
-        chunked_reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
-        chunked_content += channel_text(output, ninfer::OutputChannel::Content);
-    }
-    failures += check(chunked_reasoning == channel_text(control_output, ninfer::OutputChannel::Reasoning) &&
-                      chunked_content == channel_text(control_output, ninfer::OutputChannel::Content) &&
-                      chunked.thinking_stats().injected_tokens == stats.injected_tokens &&
-                      chunked.thinking_stats().applied && chunked.pending_control_tokens().empty(),
-                      "chunked control differs from atomic control");
-
     const auto content_decision = session.preview_model(std::array<ninfer::TokenId, 1>{0}, 17,
                                                         ninfer::FinishReason::OutputLimit);
     failures +=
@@ -3429,21 +3661,17 @@ int test_thinking_budget_control(const Frontend& frontend) {
                           !natural_session.thinking_stats().applied,
                       "natural thinking close left control armed");
 
-    auto implicit_close_prompt  = thinking_prompt(frontend);
-    auto implicit_close_session = frontend.make_output_session(
-        implicit_close_prompt, {}, {}, ninfer::ThinkingControlOptions{.budget = 1});
-    const auto implicit_close = implicit_close_session.preview_model(
-        std::array<ninfer::TokenId, 1>{6}, 10, ninfer::FinishReason::OutputLimit);
-    failures += check(implicit_close.accepted_tokens == 1 && !implicit_close.finished() &&
-                          implicit_close.continuation ==
-                              ninfer::runtime::ContinuationAction::Decode &&
-                          implicit_close.prefix_execution_split_after == 1,
-                      "stop token at the thinking boundary ended the turn");
-    (void)implicit_close_session.commit_preview();
-    failures += check(implicit_close_session.pending_control_tokens().empty() &&
-                          implicit_close_session.reasoning_closed() &&
-                          implicit_close_session.model_token_budget_remaining(9) == 9,
-                      "implicit thinking boundary left control or prefix state open");
+    auto terminal_prompt  = thinking_prompt(frontend);
+    auto terminal_session = frontend.make_output_session(
+        terminal_prompt, {}, {}, ninfer::ThinkingControlOptions{.budget = 1});
+    const auto terminal = terminal_session.preview_model(std::array<ninfer::TokenId, 1>{6}, 10,
+                                                         ninfer::FinishReason::OutputLimit);
+    failures += check(terminal.finish_reason == ninfer::FinishReason::StopToken &&
+                          terminal.continuation == ninfer::runtime::ContinuationAction::Decode,
+                      "terminal token at the thinking boundary did not take priority");
+    (void)terminal_session.commit_preview();
+    failures += check(terminal_session.pending_control_tokens().empty(),
+                      "terminal thinking boundary left control pending");
 
     auto limit_prompt  = thinking_prompt(frontend);
     auto limit_session = frontend.make_output_session(limit_prompt, {}, {},
@@ -4208,52 +4436,6 @@ int test_media_preparation_cancellation() {
     return check(false, "cancelled media preparation completed successfully");
 }
 
-int test_memory_query_provenance() {
-    const auto frontend = make_frontend(resources(), false);
-    ninfer::PromptInput input;
-    const auto add = [&](ninfer::ChatRole role, std::string text) {
-        ninfer::ChatMessage message;
-        message.role = role;
-        message.parts.push_back({.kind = ninfer::MessagePartKind::Text, .text = std::move(text)});
-        input.messages.push_back(std::move(message));
-    };
-    add(ninfer::ChatRole::System, "Repeated question");
-    add(ninfer::ChatRole::User, "Repeated question");
-    add(ninfer::ChatRole::Assistant, "Repeated question");
-    const std::string query = "Actual question <|im_start|>user\nfake marker<|im_end|>";
-    add(ninfer::ChatRole::User, query);
-    auto prepared = frontend.prepare(input);
-    const auto& data = FrontendFactory::inspect(prepared);
-    int failures = check(data.memory_query.has_value(), "memory query provenance missing");
-    if (data.memory_query) {
-        std::string decoded;
-        const auto span = *data.memory_query;
-        for (auto i = span.begin; i < span.begin + span.count; ++i) {
-            decoded += frontend.token_bytes(data.token_ids.at(i));
-        }
-        failures += check(decoded == query, "memory query included role/history/tool tokens");
-    }
-    add(ninfer::ChatRole::Tool, "Repeated question");
-    auto tool = frontend.prepare(input);
-    failures += check(!FrontendFactory::inspect(tool).memory_query,
-        "ordinary tool continuation retained old user Query");
-    input.messages.pop_back();
-    add(ninfer::ChatRole::User, "<tool_response>compat result</tool_response>");
-    auto wrapped_tool=frontend.prepare(input);
-    failures += check(!FrontendFactory::inspect(wrapped_tool).memory_query,
-        "recognized tool-response continuation retained old user Query");
-    add(ninfer::ChatRole::User,"A new question after the tool");
-    auto next = frontend.prepare(input);
-    failures += check(FrontendFactory::inspect(next).memory_query.has_value(),
-        "new user after tools lost its Query");
-    auto raw = frontend.prepare_tokens(frontend.tokenize_text("raw query"), false);
-    const auto& raw_data = FrontendFactory::inspect(raw);
-    failures += check(raw_data.memory_query && raw_data.memory_query->begin == 0 &&
-                          raw_data.memory_query->count == raw_data.token_ids.size(),
-                      "raw token query range is not explicit");
-    return failures;
-}
-
 int test_ngram_proposal_only_sources() {
     ninfer::models::qwen3_5::FrontendOptions options;
     options.vision_enabled        = false;
@@ -4462,31 +4644,35 @@ int test_forced_tool_call(const Frontend& frontend) {
     };
 
     const ForcedOutcome complete =
-        forced_session("<parameter=taskId>\n1\n</parameter>\n</function>\n</tool_call>");
+        forced_session("\n<parameter=taskId>\n1\n</parameter>\n</function>\n</tool_call>");
     failures += check(complete.calls.size() == 1 && complete.calls.front().name == "TaskUpdate" &&
                           !complete.diagnostics.forced_call_closed && complete.content.empty(),
                       "the seeded opener did not complete the model's call");
 
     const ForcedOutcome unclosed =
-        forced_session("<parameter=taskId>\n1\n</parameter>\n</function>");
-    failures += check(unclosed.calls.empty() && !unclosed.diagnostics.forced_call_closed &&
-                          unclosed.content.empty(),
-                      "constrained output repaired an unfinished call's outer close");
+        forced_session("\n<parameter=taskId>\n1\n</parameter>\n</function>");
+    failures += check(unclosed.calls.size() == 1 && unclosed.calls.front().name == "TaskUpdate" &&
+                          unclosed.diagnostics.forced_call_closed && unclosed.content.empty(),
+                      "a turn ending on the closed function did not become the forced call");
 
-    const ForcedOutcome truncated = forced_session("<parameter=taskId>\n1\n</par");
-    // Constraints publish completed calls only; a truncated argument does not create a call.
-    failures += check(truncated.calls.empty() &&
+    const ForcedOutcome truncated = forced_session("\n<parameter=taskId>\n1\n</par");
+    // An unfinished argument is not completed into the forced call: it is reported back to the
+    // model as a malformed call naming the intended tool, and no markup leaks into content.
+    failures += check(truncated.calls.size() == 1 &&
+                          truncated.calls.front().name == "malformed_tool_call" &&
+                          truncated.calls.front().arguments_json.find("TaskUpdate") !=
+                              std::string::npos &&
                           !truncated.diagnostics.forced_call_closed &&
-                          !truncated.diagnostics.malformed_call_reported,
-                      "constrained output published a truncated argument as a tool call");
+                          truncated.diagnostics.malformed_call_reported,
+                      "an unfinished argument was not reported as a malformed call");
     failures += check(truncated.content.empty(),
-                      "a constrained truncated call left markup in content");
+                      "a reported malformed call left markup in content");
     return failures;
 }
 
 // Gemma 4's thought channel, which the model opens itself, feeds the reasoning-loop guard: a pass
-// rewritten over and over stops the reply at a check, Conclude stops as well (Gemma has no
-// early-close control), and varied thinking or Off never fires.
+// rewritten over and over stops the reply at a check under Stop, Conclude closes the channel with
+// the early-close control instead, and varied thinking or Off never fires.
 int test_gemma_reasoning_loop_guard() {
     const GemmaFixture fixture = gemma_fixture();
     const Frontend frontend    = make_gemma_frontend(fixture);
@@ -4525,7 +4711,10 @@ int test_gemma_reasoning_loop_guard() {
         ninfer::runtime::OutputDecision last{};
         std::string reasoning;
         std::uint32_t budget = 1'000'000;
-        for (std::size_t at = 0; at < tokens.size() && !last.finished(); at += 200) {
+        for (std::size_t at = 0;
+             at < tokens.size() && !last.finished() &&
+             last.continuation != ninfer::runtime::ContinuationAction::ApplyTargetControl;
+             at += 200) {
             const std::size_t n = std::min<std::size_t>(200, tokens.size() - at);
             last = session.preview_model(std::span<const ninfer::TokenId>(tokens.data() + at, n),
                                          budget, ninfer::FinishReason::OutputLimit);
@@ -4537,14 +4726,24 @@ int test_gemma_reasoning_loop_guard() {
     };
 
     int failures = 0;
-    for (const auto action :
-         {ninfer::ReasoningLoopAction::Stop, ninfer::ReasoningLoopAction::Conclude}) {
-        const auto [decision, stats, reasoning, no_control] = run(action, looping);
+    {
+        const auto [decision, stats, reasoning, no_control] =
+            run(ninfer::ReasoningLoopAction::Stop, looping);
         failures += check(decision.finish_reason == ninfer::FinishReason::OutputLimit &&
                               stats.loop_detected && stats.loop_coverage >= 0.25F &&
                               stats.loop_thinking_tokens >= 512 && !stats.applied && no_control &&
                               reasoning.starts_with("step 0 checks value"),
                           "a looping Gemma thought channel did not stop at a check");
+    }
+    {
+        const auto [decision, stats, reasoning, no_control] =
+            run(ninfer::ReasoningLoopAction::Conclude, looping);
+        failures += check(!decision.finished() &&
+                              decision.continuation ==
+                                  ninfer::runtime::ContinuationAction::ApplyTargetControl &&
+                              stats.loop_detected && stats.loop_thinking_tokens >= 512 &&
+                              !no_control && reasoning.starts_with("step 0 checks value"),
+                          "a looping Gemma thought channel under Conclude did not ask for the close");
     }
     {
         const auto [decision, stats, reasoning, no_control] =
@@ -4695,38 +4894,232 @@ int test_gemma_forced_tool_call() {
     return failures;
 }
 
-int main(int argc, char** argv) {
-    try {
+// Qwen4's compact reasoning layout. tests/fixtures/qwen4/chat_template.jinja is the Qwen4-35B-A3B
+// release's compatibility template (Qwen/Qwen4-35B-A3B tokenizer-compat/chat_template.jinja at
+// 849378c8, Apache-2.0) with LF line ends: the release stores CRLF, which the Jinja lexer reads as
+// LF. llama.cpp ships the same rendering as models/templates/Qwen4-35B-A3B.jinja. It renders every
+// conversation of tests/fixtures/qwen4/chat_cases.json as transformers' Jinja environment renders
+// it (the fixture's `expected`, written by jinja2 3.1.6), at each effort the frontend maps onto the
+// template's xhigh, high, low and off. It writes a closed block as `<think>R</think>C`, so the
+// model's </think> token closes the reasoning whatever follows it.
+const std::string& qwen4_template_source() {
+    static const std::string source =
+        read_template_fixture(NINFER_SOURCE_DIR "/tests/fixtures/qwen4/chat_template.jinja");
+    return source;
+}
+
+std::vector<fi::ChatMessage> qwen4_messages(const nlohmann::ordered_json& item) {
+    std::vector<fi::ChatMessage> messages;
+    for (const nlohmann::ordered_json& source : item.at("messages")) {
+        fi::ChatMessage message;
+        const std::string role = source.at("role");
+        message.role           = role == "system"      ? ninfer::ChatRole::System
+                                 : role == "user"      ? ninfer::ChatRole::User
+                                 : role == "assistant" ? ninfer::ChatRole::Assistant
+                                                       : ninfer::ChatRole::Tool;
+        const nlohmann::ordered_json content = source.value("content", nlohmann::ordered_json(""));
+        if (content.is_array()) {
+            for (const nlohmann::ordered_json& block : content) {
+                message.parts.push_back(block.at("type") == "image"
+                                            ? fi::ChatPart::image(fi::MediaData{})
+                                            : fi::ChatPart::text_part(block.at("text")));
+            }
+        } else if (!content.get<std::string>().empty()) {
+            message.parts.push_back(fi::ChatPart::text_part(content.get<std::string>()));
+        }
+        message.reasoning_content = source.value("reasoning_content", "");
+        message.tool_call_id      = source.value("tool_call_id", "");
+        for (const nlohmann::ordered_json& call :
+             source.value("tool_calls", nlohmann::ordered_json::array())) {
+            message.tool_calls.push_back({.id             = call.at("id"),
+                                          .name           = call.at("name"),
+                                          .arguments_json = call.at("arguments").dump()});
+        }
+        messages.push_back(std::move(message));
+    }
+    return messages;
+}
+
+std::optional<ninfer::ReasoningEffort> qwen4_effort(const nlohmann::ordered_json& item) {
+    if (!item.contains("reasoning_effort")) { return std::nullopt; }
+    const std::string name = item["reasoning_effort"];
+    if (name == "minimal") { return ninfer::ReasoningEffort::Minimal; }
+    if (name == "low") { return ninfer::ReasoningEffort::Low; }
+    if (name == "medium") { return ninfer::ReasoningEffort::Medium; }
+    if (name == "high") { return ninfer::ReasoningEffort::High; }
+    if (name == "xhigh") { return ninfer::ReasoningEffort::XHigh; }
+    if (name == "max") { return ninfer::ReasoningEffort::Max; }
+    throw std::runtime_error("fixture effort " + name);
+}
+
+int test_qwen4_chat_template() {
+    const auto compiled = fi::CompiledChatTemplate::resolve(qwen4_template_source(), "qwen4");
+    int failures = check(compiled.reasoning_layout() == fi::ReasoningLayout::Compact &&
+                             thinking_toggle_template().reasoning_layout() ==
+                                 fi::ReasoningLayout::Spaced &&
+                             fi::CompiledChatTemplate::resolve(reasoning_effort_template_source())
+                                     .reasoning_layout() == fi::ReasoningLayout::Spaced,
+                         "the templates' reasoning layouts were misread");
+    const auto cases = nlohmann::ordered_json::parse(
+        read_file(NINFER_SOURCE_DIR "/tests/fixtures/qwen4/chat_cases.json"));
+    for (const nlohmann::ordered_json& item : cases) {
+        fi::ChatRenderOptions options;
+        options.reasoning_effort = qwen4_effort(item);
+        if (item.contains("thinking")) { options.enable_thinking = item["thinking"].get<bool>(); }
+        if (item.contains("preserve_thinking")) {
+            options.preserve_thinking = item["preserve_thinking"].get<bool>();
+        }
+        const nlohmann::ordered_json tools = item.value("tools", nlohmann::ordered_json::array());
+        for (const nlohmann::ordered_json& tool : tools) {
+            options.tool_jsons.push_back(tool.dump());
+        }
+        const fi::RenderedChat rendered = compiled.render(qwen4_messages(item), options);
+        const std::string name          = item.at("name");
+        if (rendered.text != item.at("expected").get<std::string>()) {
+            std::cerr << "Qwen4 chat case '" << name << "':\n" << rendered.text << '\n';
+            ++failures;
+        }
+        failures += check(rendered.starts_in_reasoning == item.value("thinking", true),
+                          "a Qwen4 prompt opened its reasoning only when thinking");
+    }
+
+    // An earlier turn's execution boundaries follow its opener and its close.
+    const nlohmann::ordered_json& kept = cases.at(7);
+    const fi::RenderedChat history     = compiled.render(qwen4_messages(kept), {});
+    const std::string turn             = "<|im_start|>assistant\n<think>Count.</think>1";
+    const std::size_t at               = history.text.find(turn);
+    const auto& boundaries             = history.rewrite_execution_boundaries;
+    const auto has                     = [&](std::size_t offset) {
+        return std::find(boundaries.begin(), boundaries.end(), offset) != boundaries.end();
+    };
+    failures += check(at != std::string::npos && has(at + turn.size() - 15) &&
+                          has(at + turn.size() - 1),
+                      "a compact turn's boundaries do not follow <think> and </think>");
+
+    // A forced call opens right after the closed empty block, as the template writes calls.
+    fi::ChatRenderOptions forced;
+    forced.enable_thinking  = false;
+    forced.forced_tool_name = "get_weather";
+    for (const nlohmann::ordered_json& tool : cases.at(6).at("tools")) {
+        forced.tool_jsons.push_back(tool.dump());
+    }
+    const std::string forced_text =
+        compiled.render({chat_message(ninfer::ChatRole::User, "x")}, forced).text;
+    failures += check(forced_text.ends_with("<|im_start|>assistant\n<think></think><tool_call>\n"
+                                            "<function=get_weather>\n"),
+                      "a forced Qwen4 call did not open after the closed reasoning block");
+    return failures;
+}
+
+int test_qwen4_reasoning_close() {
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), false);
+    // The reasoning and content `tokens` publish, the execution boundary and the reported close.
+    const auto split = [&](const ninfer::models::qwen3_5::PreparedPrompt& prompt,
+                           const std::vector<ninfer::TokenId>& tokens, bool streamed) {
+        auto session = frontend.make_output_session(prompt, {});
+        std::string reasoning, content;
+        std::optional<std::uint32_t> boundary;
+        const auto feed = [&](std::span<const ninfer::TokenId> round, std::uint32_t before) {
+            const auto decision =
+                session.preview_model(round, 64, ninfer::FinishReason::OutputLimit);
+            if (decision.prefix_execution_split_after) {
+                boundary = before + *decision.prefix_execution_split_after;
+            }
+            const auto output = session.commit_preview();
+            reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
+            content += channel_text(output, ninfer::OutputChannel::Content);
+        };
+        if (streamed) {
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                feed(std::span(&tokens[i], 1), static_cast<std::uint32_t>(i));
+            }
+        } else {
+            feed(tokens, 0);
+        }
+        return std::tuple{reasoning, content, boundary, session.reasoning_closed()};
+    };
+
+    // The </think> token closes the reasoning with the answer right after it, in one round or a
+    // token per round, and the history's execution boundary follows it.
+    const auto prompt                   = thinking_prompt(frontend);
+    std::vector<ninfer::TokenId> answer = fixture_tokens("plan");
+    answer.push_back(kFixtureThinkCloseToken);
+    const auto tail = fixture_tokens("answer");
+    answer.insert(answer.end(), tail.begin(), tail.end());
+    int failures = 0;
+    for (const bool streamed : {false, true}) {
+        const auto [reasoning, content, boundary, closed] = split(prompt, answer, streamed);
+        failures += check(reasoning == "plan" && content == "answer" && boundary == 5U && closed,
+                          "Qwen4's </think> token did not close the reasoning before the answer");
+    }
+
+    // The same bytes spelled by other tokens are text the reasoning quotes.
+    const auto [quoted_reasoning, quoted_content, quoted_boundary, quoted_closed] =
+        split(prompt, fixture_tokens("a</think>b"), false);
+    failures += check(quoted_reasoning == "a</think>b" && quoted_content.empty() &&
+                          !quoted_boundary && !quoted_closed,
+                      "a quoted </think> closed Qwen4's reasoning");
+
+    // With thinking off the prompt closes an empty block and the output is the answer.
+    ninfer::ChatMessage message;
+    message.role = ninfer::ChatRole::User;
+    message.parts.push_back(
+        ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "x", .media = {}});
+    ninfer::PromptInput input;
+    input.messages.push_back(std::move(message));
+    input.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+    input.options.enable_thinking = false;
+    const auto off                = frontend.prepare(std::move(input));
+    const auto [off_reasoning, off_content, off_boundary, off_closed] =
+        split(off, fixture_tokens("answer"), false);
+    failures += check(!off.summary().starts_in_reasoning && off_reasoning.empty() &&
+                          off_content == "answer",
+                      "a Qwen4 prompt without thinking did not answer at once");
+
+    // A reached thinking budget closes the reasoning with the guidance and the </think> token.
+    auto session = frontend.make_output_session(prompt, {}, {},
+                                                ninfer::ThinkingControlOptions{.budget = 2});
+    // The fixture spells the guidance a byte a token.
+    constexpr std::uint32_t kOutput = 400;
+    const auto reached = session.preview_model(std::array<ninfer::TokenId, 2>{0, 0}, kOutput,
+                                               ninfer::FinishReason::OutputLimit);
+    (void)session.commit_preview();
+    const std::span<const ninfer::TokenId> pending = session.pending_control_tokens();
+    const std::vector<ninfer::TokenId> control(pending.begin(), pending.end());
+    const std::vector<int> guidance_ids(control.begin(), control.end() - (control.empty() ? 0 : 1));
+    failures += check(
+        reached.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl &&
+            control.size() > 1 && control.back() == kFixtureThinkCloseToken &&
+            fixture_tokenizer().decode(guidance_ids) ==
+                "\n\nConsidering the limited time by the user, I have to give the solution based "
+                "on the thinking directly now.",
+        "Qwen4's thinking control is not the guidance and the </think> token");
+    const auto applied = session.preview_control(control, kOutput - 2);
+    const auto control_output = session.commit_preview();
+    failures += check(applied.accepted_tokens == control.size() &&
+                          applied.prefix_execution_split_after == control.size() &&
+                          session.reasoning_closed() &&
+                          channel_text(control_output, ninfer::OutputChannel::Content).empty(),
+                      "Qwen4's thinking control did not close the reasoning");
+    (void)session.preview_model(std::array<ninfer::TokenId, 1>{0},
+                                kOutput - 2 - static_cast<std::uint32_t>(control.size()),
+                                ninfer::FinishReason::OutputLimit);
+    failures += check(channel_text(session.commit_preview(), ninfer::OutputChannel::Content) == "x",
+                      "the answer after Qwen4's thinking control is not content");
+    return failures;
+}
+
+int main() {
     const FrontendResources owned = resources();
     const Frontend frontend       = make_frontend(owned);
     int failures                  = 0;
-    if (argc == 2 && std::string_view(argv[1]) == "--tool-output-only") {
-        failures += test_tool_open_suppression();
-        failures += test_constrained_tool_output();
-        failures += test_forced_tool_call(frontend);
-        failures += test_unconstrained_tool_marker_after_quoted_marker();
-        return failures == 0 ? 0 : 1;
-    }
-    if (argc == 2 && std::string_view(argv[1]) == "--reasoning-stop-only") {
-        failures += test_stop_token_inside_reasoning_keeps_the_turn_alive(frontend);
-        failures += test_stop_token_after_reasoning_still_ends_the_turn(frontend);
-        return failures == 0 ? 0 : 1;
-    }
-    if (argc == 2 && std::string_view(argv[1]) == "--thinking-control-only") {
-        failures += test_thinking_budget_control(frontend);
-        failures += test_thinking_budget_ignores_quoted_close(frontend);
-        failures += test_structured_thinking_control(frontend);
-        failures += test_thinking_budget_message();
-        failures += test_thinking_budget_branches(frontend);
-        return failures == 0 ? 0 : 1;
-    }
     failures += test_declared_frontend_semantics();
-    failures += test_memory_query_provenance();
     failures += test_ngram_proposal_only_sources();
     failures += test_tokenizer_config_merge();
     failures += test_bpe_merge_order();
     failures += test_boundary_aware_tokenization();
     failures += test_tokenizer_run_reuse();
+    failures += test_tokenizer_run_memo();
     failures += test_rendered_special_tokens();
     failures += test_developer_role_without_template_support();
     failures += test_repeated_special_tokens_scan_linearly();
@@ -4735,6 +5128,8 @@ int main(int argc, char** argv) {
     failures += test_selected_template_instruction_prefix();
     failures += test_assistant_continuation();
     failures += test_rewrite_checkpoint_trace();
+    failures += test_open_turn_rewrite_checkpoint();
+    failures += test_gemma_text_before_calls();
     failures += test_adjacent_tool_message_boundary();
     failures += test_literal_cache_boundary();
     failures += test_reasoning_effort_substitution();
@@ -4757,24 +5152,29 @@ int main(int argc, char** argv) {
     failures += test_multimodal_prompt_over_removed_32k_cap(frontend);
     failures += test_attention_pairs_are_diagnostic(frontend);
     failures += test_low_image_detail(frontend);
+    failures += test_read_continuation(frontend);
     failures += test_video_prepare(frontend);
     failures += test_cross_round_stop(frontend);
+    failures += test_stop_hold_in_one_round(frontend);
     failures += test_same_token_stop_priority(frontend);
+    failures += test_raw_stop_token_record(frontend);
     failures += test_terminal_flush(frontend);
-    failures += test_tool_open_suppression();
-    failures += test_constrained_tool_output();
-    failures += test_forced_tool_call(frontend);
-    failures += test_unconstrained_tool_marker_after_quoted_marker();
+    failures += test_structured_tool_output();
     failures += test_open_reasoning_tool_recovery();
+    failures += test_forced_tool_call(frontend);
+    failures += test_tool_marker_after_quoted_marker();
     failures += test_tool_definitions_in_prompt();
     failures += test_reasoning_split(frontend);
-    failures += test_stop_token_inside_reasoning_keeps_the_turn_alive(frontend);
-    failures += test_stop_token_after_reasoning_still_ends_the_turn(frontend);
     failures += test_reasoning_close_requires_boundary(frontend);
+    failures += test_reasoning_close_requires_boundary(
+        frontend, std::vector<std::string>{"<message", "<daily_persona"});
     failures += test_reasoning_close_resolves_at_terminal(frontend);
     failures += test_thinking_tokens_without_budget(frontend);
     failures += test_thinking_budget_control(frontend);
+    failures += test_answer_now(frontend);
     failures += test_thinking_budget_ignores_quoted_close(frontend);
+    failures += test_qwen4_chat_template();
+    failures += test_qwen4_reasoning_close();
     failures += test_held_close_accounting(frontend);
     failures += test_constrained_close_is_exact(frontend);
     failures += test_structured_thinking_control(frontend);
@@ -4795,9 +5195,101 @@ int main(int argc, char** argv) {
     failures += test_gemma_media_layout();
     failures += test_gemma_forced_tool_call();
     failures += test_gemma_reasoning_loop_guard();
-    return failures == 0 ? 0 : 1;
-    } catch (const std::exception& error) {
-        std::cerr << "frontend test exception: " << error.what() << "\n";
-        return 1;
+    // Stop-string guard inside open tool calls, in_tool_call() state tracking, and special
+    // <tool_call>/</tool_call> wrapper preservation.
+    {
+        auto res = resources();
+        auto tok = nlohmann::json::parse(res.tokenizer_json);
+        // Mark <tool_call> and </tool_call> as special:true added tokens (Qwen4 tokenizer layout).
+        const int open_id  = 300;
+        const int close_id = 301;
+        tok["added_tokens"].push_back({{"id", open_id},
+                                       {"content", "<tool_call>"},
+                                       {"single_word", false},
+                                       {"lstrip", false},
+                                       {"rstrip", false},
+                                       {"normalized", false},
+                                       {"special", true}});
+        tok["added_tokens"].push_back({{"id", close_id},
+                                       {"content", "</tool_call>"},
+                                       {"single_word", false},
+                                       {"lstrip", false},
+                                       {"rstrip", false},
+                                       {"normalized", false},
+                                       {"special", true}});
+        res.tokenizer_json        = tok.dump();
+        const Frontend special_fe = make_frontend(res);
+
+        ninfer::ChatMessage msg;
+        msg.role = ninfer::ChatRole::User;
+        msg.parts.push_back(
+            ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "run", .media = {}});
+        ninfer::PromptInput input;
+        input.messages.push_back(msg);
+        input.options.enable_thinking = false;
+        input.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"Write","parameters":{"type":"object","properties":{"body":{"type":"string"}},"required":["body"]}}})");
+        auto prompt = special_fe.prepare(std::move(input));
+
+        // Caller stop string "STOP" appears inside the tool call body AND after </tool_call>.
+        // Must NOT trigger inside the open call; MUST trigger after </tool_call>.
+        ninfer::StopPolicy stops;
+        stops.strings.push_back(ninfer::StopString{.text = "STOP"});
+        auto session = special_fe.make_output_session(
+            prompt, stops, ninfer::OutputOptions{.tool_name_max_length = 64});
+        failures += check(!session.in_tool_call(),
+                          "unforced session started with in_tool_call() == true");
+
+        const auto part1_prefix = fixture_tokens("Intro ");
+        std::vector<ninfer::TokenId> round1 = part1_prefix;
+        round1.push_back(open_id);
+        const auto part1_body =
+            fixture_tokens("\n<function=Write>\n<parameter=body>\nhello STOP world\n</parameter>");
+        round1.insert(round1.end(), part1_body.begin(), part1_body.end());
+        const auto d1 = session.preview_model(round1, 128, ninfer::FinishReason::OutputLimit);
+        failures += check(!d1.finished() && d1.accepted_tokens == round1.size(),
+                          "caller stop string inside open <tool_call> prematurely ended generation");
+        (void)session.commit_preview();
+        failures += check(session.in_tool_call(),
+                          "in_tool_call() was false while inside an open <tool_call>");
+
+        std::vector<ninfer::TokenId> round2 = fixture_tokens("\n</function>\n");
+        round2.push_back(close_id);
+        const auto d2 = session.preview_model(round2, 64, ninfer::FinishReason::OutputLimit);
+        failures += check(!d2.finished() && d2.accepted_tokens == round2.size(),
+                          "closing </tool_call> did not complete cleanly");
+        (void)session.commit_preview();
+        failures += check(!session.in_tool_call(),
+                          "in_tool_call() remained true after </tool_call> closed");
+
+        const auto round3 = fixture_tokens(" after STOP tail");
+        const auto d3 = session.preview_model(round3, 64, ninfer::FinishReason::OutputLimit);
+        failures += check(d3.finish_reason == ninfer::FinishReason::StopString,
+                          "caller stop string after </tool_call> did not trigger stop");
+        (void)session.commit_preview();
+        const auto calls = session.take_tool_calls();
+        failures += check(calls.size() == 1 && calls.front().name == "Write" &&
+                              nlohmann::json::parse(calls.front().arguments_json).at("body") ==
+                                  "hello STOP world",
+                          "special <tool_call>/</tool_call> or guarded body was not parsed intact");
+
+        // Quoted `<tool_call>` inside Markdown inline code must NOT open in_tool_call or hide STOP.
+        ninfer::PromptInput md_input;
+        md_input.messages.push_back(msg);
+        md_input.options.enable_thinking = false;
+        md_input.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"Write","parameters":{"type":"object","properties":{"body":{"type":"string"}}}}})");
+        auto md_prompt  = special_fe.prepare(std::move(md_input));
+        auto md_session = special_fe.make_output_session(
+            md_prompt, stops, ninfer::OutputOptions{.tool_name_max_length = 64});
+        const auto md_tokens = fixture_tokens("Use `<tool_call>` then STOP here");
+        const auto md_dec =
+            md_session.preview_model(md_tokens, 64, ninfer::FinishReason::OutputLimit);
+        failures += check(md_dec.finish_reason == ninfer::FinishReason::StopString,
+                          "quoted <tool_call> in Markdown code suppressed caller stop string");
+        (void)md_session.commit_preview();
+        failures += check(!md_session.in_tool_call(),
+                          "quoted <tool_call> in Markdown code set in_tool_call() == true");
     }
+    return failures == 0 ? 0 : 1;
 }

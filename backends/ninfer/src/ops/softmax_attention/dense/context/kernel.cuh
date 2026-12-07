@@ -5,6 +5,7 @@
 namespace ninfer::ops {
 
 struct ContextAttentionPolicy {
+    using Heads                      = ContextQueryWide;
     static constexpr bool PageMapped = true;
 
     const std::int32_t* block_table;
@@ -18,6 +19,8 @@ struct ContextAttentionPolicy {
     __device__ __forceinline__ int query_position(int) const { return 0; }
 
     __device__ __forceinline__ bool allow_context(int, int) const { return true; }
+
+    __device__ __forceinline__ bool allow_query(int, int) const { return true; }
 
     __device__ __forceinline__ std::int64_t context_tile(int kv_head, int key0,
                                                          int physical_page) const {

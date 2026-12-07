@@ -13,6 +13,7 @@
 #include "serve/request_json.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <span>
@@ -30,8 +31,14 @@ inline constexpr std::size_t kMaximumDecisionOptions   = 255;
 inline constexpr std::size_t kMaximumLetterOptions     = 26;
 inline constexpr std::size_t kMaximumDecisionLevels    = 10;
 inline constexpr std::size_t kMaximumDecisionIdLength  = 100;
-// Each read's request holds its own copy of the media's data URLs: their size times the reads.
+// Each read's request holds its own copy of the media's bytes: their size times the reads.
 inline constexpr std::size_t kMaximumDecisionMediaCopies = std::size_t{512} << 20;
+// Tokens of reasoning a question asked again with thinking on may take (reasoning_budget).
+inline constexpr std::uint32_t kDefaultDecisionReasoningBudget = 1024;
+inline constexpr std::uint32_t kMaximumDecisionReasoningBudget = 65536;
+// Output tokens such a question may take past its reasoning budget: the family's control span
+// that closes reasoning cut short, the answer block's opening and the label.
+inline constexpr std::uint32_t kDecisionReasoningSlack = 64;
 
 enum class DecisionDialect { SystemOne, OpenAI };
 
@@ -40,8 +47,8 @@ enum class DecisionDialect { SystemOne, OpenAI };
 // requests that ask the same questions, each read then naming the one to answer.
 enum class DecisionLayout { StateFirst, SchemaFirst };
 
-// System One's choice / noul / score; OpenAI's predicate is a noul.
-enum class DecisionType { Choice, Noul, Score };
+// System One's choice / noul / score / box; OpenAI's predicate is a noul.
+enum class DecisionType { Choice, Noul, Score, Box };
 
 struct DecisionOption {
     // The option's wire value: a System One option name or score level, or an OpenAI choice value
@@ -61,6 +68,9 @@ struct DecisionQuestion {
     // A choice's options or a score's levels, lowest first; a noul's optional yes and no
     // descriptions as two entries (text "yes" and "no").
     std::vector<DecisionOption> options;
+    // A box expands into top, bottom, left, right reads, then folds into one public answer.
+    std::size_t box_edge  = 0;
+    std::string aggregate = "mode";
 };
 
 struct DecisionRequest {
@@ -70,9 +80,9 @@ struct DecisionRequest {
     std::string state;
     // Optional context placed ahead of the state (System One's `instructions`).
     std::string instructions;
-    // Images and videos as data URLs, placed ahead of the state in every read: System One's
-    // `files` and its alias `images` in that order, then the image_url parts of a state made of
-    // chat messages (removed from the state's text); OpenAI's input_image parts in input order.
+    // Images (data or HTTP(S) URLs) and videos (data URLs), ahead of every state: System
+    // One's `files` and its alias `images` in that order, then the image_url parts of a state made
+    // of chat messages (removed from the state's text); OpenAI's input_image parts in input order.
     std::vector<ContentPart> media;
     std::vector<DecisionQuestion> questions;
     // A live conversation the questions are asked about: an OpenAI chat completion request body
@@ -88,13 +98,20 @@ struct DecisionRequest {
     // An answer whose margin lies below this is read again alone, outside any shared pass, so
     // near ties do not depend on what else ran with them; 0 reads every answer once.
     double recheck_margin = 0.0;
+    // An answer whose margin (after any recheck) lies below this is asked again with thinking on:
+    // the model reasons about the question in up to `reasoning_budget` tokens, and its labels are
+    // read exactly at the first token after the reasoning. 0 reasons about none.
+    double reasoning_margin        = 0.0;
+    std::uint32_t reasoning_budget = kDefaultDecisionReasoningBudget;
 };
 
-// Strict: unknown fields are refused, as vLLM refuses them. Media come as data URLs (llama.cpp's
-// System One contract); audio and System One's `audio` and `videos` fields are refused as not
-// implemented, other media sources as invalid.
+// Strict: unknown fields are refused. Images come as data URLs or HTTP(S) URLs, videos as data
+// URLs; the HTTP layer acquires each source once, before it expands the reads, and fetches a URL
+// only on a server started with --media-urls.
 [[nodiscard]] DecisionRequest parse_systemone_request(const RequestJson& body);
 [[nodiscard]] DecisionRequest parse_decisions_request(const RequestJson& body);
+void validate_decision_media(const DecisionRequest& request,
+                             const GenerationRequest* conversation = nullptr);
 
 struct DecisionLabels {
     // The label texts the read looks up: A..Z for a choice of up to 26 options and 00.. or 000..
@@ -124,9 +141,10 @@ decision_read_nodes(const DecisionLabels& labels,
                     const std::function<ninfer::TokenId(const std::string&)>& token);
 
 // The request that reads `question`: the system turn, then one user turn with the state, the
-// question and its options under the labels, thinking off, one output token without the
-// speculative drafter, with the labels' token ids (aligned with decision_labels(question).texts)
-// read out exactly. Explicit cache boundaries follow the system turn and the user turn's part
+// question and its options under the labels, thinking off, one output token (prepared for the
+// speculative drafter only for labels of several digits, whose later reads resume from this one's
+// endpoint), with the labels' token ids (aligned with decision_labels(question).texts) read out
+// exactly. Explicit cache boundaries follow the system turn and the user turn's part
 // that holds the context and the state, which the request's media precede; the last part holds
 // the question.
 // With `conversation` (the request's parsed conversation) its messages and tools come first, an
@@ -150,6 +168,12 @@ struct DecisionAnswer {
     // The most likely option's probability less the second's: a client escalates an answer below
     // its own threshold (to a generation with reasoning, for example).
     double margin = 0.0;
+    // Read after reasoning (DecisionRequest::reasoning_margin): the tokens the model generated
+    // before the answer, and the answer read without reasoning, which this one replaced.
+    bool reasoned                  = false;
+    std::uint32_t reasoning_tokens = 0;
+    std::vector<double> one_pass_probabilities;
+    double one_pass_margin = 0.0;
 };
 
 // The answer of one read from its first token's record, `label_tokens` aligned with
@@ -163,6 +187,30 @@ struct DecisionAnswer {
 [[nodiscard]] DecisionAnswer read_decision(std::span<const ninfer::TokenLogprob* const> records,
                                            std::span<const DecisionReadNode> nodes,
                                            const DecisionLabels& labels);
+
+// The request that asks `question` again with thinking on (DecisionRequest::reasoning_margin):
+// make_decision_read's prompt, reasoning greedily in up to the request's reasoning_budget tokens
+// (the family's control span closes reasoning cut short), and the content tokens' records, by
+// which decision_reasoning_end finds where the answer starts. It reads out no labels: its first
+// token is reasoning.
+[[nodiscard]] GenerationRequest make_decision_reasoning(const DecisionRequest& request,
+                                                        const DecisionQuestion& question,
+                                                        const GenerationRequest* conversation =
+                                                            nullptr);
+
+// The read of the labels after that reasoning: `reasoning`'s prompt, which a BranchRead continues
+// by the generated tokens up to the answer, one token with `label_tokens` read out exactly.
+[[nodiscard]] GenerationRequest make_decision_reasoned_read(const GenerationRequest& reasoning,
+                                                            std::vector<ninfer::TokenId>
+                                                                label_tokens);
+
+// How many of the reasoning request's `generated` tokens come before its answer: those before
+// the first content token whose text is not only white space. `content`, the content tokens'
+// records, is the last run of `generated` that equals them (stop and closing tokens may follow).
+// nullopt when there is no such token: the reasoning reached no answer.
+[[nodiscard]] std::optional<std::size_t>
+decision_reasoning_end(std::span<const ninfer::TokenId> generated,
+                       std::span<const ninfer::TokenLogprob> content);
 
 // Runoff's first step, Consider: the request that judges `option` of `question` alone, a noul
 // read whose labels are decision_labels of a noul.

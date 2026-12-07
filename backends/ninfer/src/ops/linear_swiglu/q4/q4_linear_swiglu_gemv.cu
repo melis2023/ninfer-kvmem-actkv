@@ -4,7 +4,8 @@
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
-#include "core/device.h" // CUDA_CHECK
+#include "core/device_launch.h" // CUDA_CHECK
+#include "core/qtype.h"
 #include "ops/linear/common/route_table.h"
 #include "ops/linear/q4/q4_ksplit_mma.cuh"
 #include "ops/linear/q4/q4_small_t_mma_i8.cuh"
@@ -35,6 +36,10 @@ constexpr int kBlockThreads      = kWarpsPerBlock * 32;
 constexpr int kPairsPerBlock     = kWarpsPerBlock;
 constexpr int kXVecs             = kK / 8; // x as uint4 (8 bf16 each)
 constexpr int kTiles             = kGroups / kGroupsPerWarpTile;
+constexpr int kPairStages        = 3;
+// The two-parent kernel stages its activation beside 13 KiB of tiles, within the 48 KiB a block
+// gets without opting in.
+constexpr int kTwoParentMaxK     = 16384;
 static_assert(kIntermediate % kPairsPerBlock == 0);
 static_assert(kBytesPerGroup == 2 * kVecBytes);
 static_assert(kGroups % kGroupsPerWarpTile == 0);
@@ -85,10 +90,14 @@ using SmallTLauncher = void (*)(const Tensor&, const Weight&, Tensor&, cudaStrea
 //
 // Two tiles per warp (each B fragment feeds both) only pays at 24 columns: kwarps 4, two stages,
 // 163.8 us against 189.4; at 16 and 32 it is 139.3 / 230.4-278.4, no better or worse.
+//
+// Past 32 columns (a decode round of 33 to 64 requests) the tile keeps two K warps and grows to
+// eight column fragments; a 64-column ring stage no longer fits twice in the 48 KiB of static shared
+// memory, so that width runs one stage.
 template <int TileCols>
 struct Q4SwiGluSmallTTile {
     static constexpr int kKWarps       = TileCols <= 8 ? 8 : (TileCols <= 24 ? 4 : 2);
-    static constexpr int kStages       = TileCols <= 16 ? 1 : 2;
+    static constexpr int kStages       = TileCols <= 16 || TileCols > 56 ? 1 : 2;
     static constexpr int kTilesPerWarp = TileCols == 24 ? 2 : 1;
     // Occupancy ceiling, and a measured dead end. ncu puts this kernel at 31% occupancy at T=32,
     // register-limited to two blocks per SM, with tensor, L1 and DRAM all near 38% -- nothing
@@ -112,8 +121,7 @@ struct Q4SwiGluSmallTTile {
 // instantiation lets both fold away.
 template <int ActiveCols, bool Masked>
 void launch_small_t_active(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
-    constexpr int TileCols =
-        ActiveCols <= 8 ? 8 : (ActiveCols <= 16 ? 16 : (ActiveCols <= 24 ? 24 : 32));
+    constexpr int TileCols = (ActiveCols + 7) / 8 * 8;
     using Tile            = Q4SwiGluSmallTTile<TileCols>;
     using Layout          = SmallTLayout<Tile::kKWarps, Tile::kTilesPerWarp>;
     constexpr int kBlocks = kIntermediate / (Q4SwiGluSmallTRows::kOutputRowsPerTile *
@@ -143,9 +151,12 @@ constexpr auto make_small_t_exact_launchers(std::index_sequence<Offsets...>) {
         &launch_small_t_active<8 * (1 + static_cast<int>(Offsets)), Offsets == 0>...};
 }
 
-constexpr auto kSmallTLaunchers = make_small_t_launchers<true>(std::make_index_sequence<4>{});
+// One launcher per eight-column tile width, 8 to 64; the unified templates take up to 32.
+constexpr std::size_t kSmallTWidths = 8;
+constexpr auto kSmallTLaunchers =
+    make_small_t_launchers<true>(std::make_index_sequence<kSmallTWidths>{});
 constexpr auto kSmallTExactLaunchers =
-    make_small_t_exact_launchers(std::make_index_sequence<4>{});
+    make_small_t_exact_launchers(std::make_index_sequence<kSmallTWidths>{});
 
 using SmallTI8Launcher = void (*)(const Tensor&, const Weight&, Tensor&, const std::int8_t*,
                                   const __half*, cudaStream_t);
@@ -214,42 +225,22 @@ __device__ __forceinline__ void q4_issue_pair_tile(uint4 (*__restrict__ s_code)[
     pipe_commit();
 }
 
-__global__ void q4_linear_swiglu_gemv_pair_kernel(const __nv_bfloat16* __restrict__ x,
-                                                  const std::uint8_t* __restrict__ codes,
-                                                  const std::uint8_t* __restrict__ scales,
-                                                  __nv_bfloat16* __restrict__ out) {
-    constexpr int kStages   = 3;
+// One warp's gate and up dot products of a row pair over `tiles` 1024-column tiles: three-stage
+// cp.async tiles of both rows' codes and scales against the activation staged in shared memory.
+__device__ __forceinline__ void q4_pair_row_dot(
+    const __nv_bfloat162* __restrict__ x2, uint4 (*__restrict__ code_tile)[2][kVecsPerWarpTile],
+    uint4 (*__restrict__ scale_tile)[2][2], const std::uint8_t* __restrict__ gate_code_row,
+    const std::uint8_t* __restrict__ gate_scale_row, const std::uint8_t* __restrict__ up_code_row,
+    const std::uint8_t* __restrict__ up_scale_row, int tiles, int lane, float& gate_sum,
+    float& up_sum) {
+    constexpr int kStages   = kPairStages;
     constexpr int kPrefetch = kStages - 1;
-    __shared__ __align__(16) __nv_bfloat16 x_sh[kK];
-    __shared__ uint4 code_tile[kWarpsPerBlock][kStages][2][kVecsPerWarpTile];
-    __shared__ uint4 scale_tile[kWarpsPerBlock][kStages][2][2];
-
-    auto* x_sh_v    = reinterpret_cast<uint4*>(x_sh);
-    const auto* x_g = reinterpret_cast<const uint4*>(x);
-    for (int i = static_cast<int>(threadIdx.x); i < kXVecs; i += static_cast<int>(blockDim.x)) {
-        x_sh_v[i] = x_g[i];
-    }
-    __syncthreads();
-
-    const int lane    = static_cast<int>(threadIdx.x) & 31;
-    const int warp    = static_cast<int>(threadIdx.x) >> 5;
-    const int out_row = static_cast<int>(blockIdx.x) * kPairsPerBlock + warp;
-
-    const std::uint8_t* gate_code_row =
-        codes + static_cast<std::int64_t>(out_row) * kGroups * kBytesPerGroup;
-    const std::uint8_t* gate_scale_row = scales + static_cast<std::int64_t>(out_row) * kGroups * 2;
-    const std::uint8_t* up_code_row =
-        codes + static_cast<std::int64_t>(out_row + kIntermediate) * kGroups * kBytesPerGroup;
-    const std::uint8_t* up_scale_row =
-        scales + static_cast<std::int64_t>(out_row + kIntermediate) * kGroups * 2;
-    const auto* x2 = reinterpret_cast<const __nv_bfloat162*>(x_sh);
-
     float gate_acc = 0.0f;
     float up_acc   = 0.0f;
 #pragma unroll
     for (int p = 0; p < kPrefetch; ++p) {
-        if (p < kTiles) {
-            q4_issue_pair_tile(code_tile[warp][p], scale_tile[warp][p], gate_code_row,
+        if (p < tiles) {
+            q4_issue_pair_tile(code_tile[p], scale_tile[p], gate_code_row,
                                gate_scale_row, up_code_row, up_scale_row, p, lane);
         } else {
             pipe_commit();
@@ -257,11 +248,11 @@ __global__ void q4_linear_swiglu_gemv_pair_kernel(const __nv_bfloat16* __restric
     }
 
 #pragma unroll 1
-    for (int tile = 0; tile < kTiles; ++tile) {
+    for (int tile = 0; tile < tiles; ++tile) {
         const int fetch = tile + kPrefetch;
-        if (fetch < kTiles) {
+        if (fetch < tiles) {
             const int buf = fetch % kStages;
-            q4_issue_pair_tile(code_tile[warp][buf], scale_tile[warp][buf], gate_code_row,
+            q4_issue_pair_tile(code_tile[buf], scale_tile[buf], gate_code_row,
                                gate_scale_row, up_code_row, up_scale_row, fetch, lane);
         } else {
             pipe_commit();
@@ -270,10 +261,10 @@ __global__ void q4_linear_swiglu_gemv_pair_kernel(const __nv_bfloat16* __restric
         __syncwarp();
 
         const int buf           = tile % kStages;
-        const auto* gate_codes  = reinterpret_cast<const std::uint8_t*>(code_tile[warp][buf][0]);
-        const auto* up_codes    = reinterpret_cast<const std::uint8_t*>(code_tile[warp][buf][1]);
-        const auto* gate_scales = reinterpret_cast<const std::uint16_t*>(scale_tile[warp][buf][0]);
-        const auto* up_scales   = reinterpret_cast<const std::uint16_t*>(scale_tile[warp][buf][1]);
+        const auto* gate_codes  = reinterpret_cast<const std::uint8_t*>(code_tile[buf][0]);
+        const auto* up_codes    = reinterpret_cast<const std::uint8_t*>(code_tile[buf][1]);
+        const auto* gate_scales = reinterpret_cast<const std::uint16_t*>(scale_tile[buf][0]);
+        const auto* up_scales   = reinterpret_cast<const std::uint16_t*>(scale_tile[buf][1]);
         // Eight weights per lane per step, not two. Same change, same reason, and the same 4x as
         // q5_rowsplit_gemv's consume loop -- see the long note there for the measurement that
         // motivated it (DRAM at 50% while Mem Pipes Busy sat at 81%).
@@ -328,8 +319,76 @@ __global__ void q4_linear_swiglu_gemv_pair_kernel(const __nv_bfloat16* __restric
         __syncwarp();
     }
 
-    gate_acc = warp_reduce_sum(gate_acc);
-    up_acc   = warp_reduce_sum(up_acc);
+    gate_sum = warp_reduce_sum(gate_acc);
+    up_sum   = warp_reduce_sum(up_acc);
+}
+
+__global__ void q4_linear_swiglu_gemv_pair_kernel(const __nv_bfloat16* __restrict__ x,
+                                                  const std::uint8_t* __restrict__ codes,
+                                                  const std::uint8_t* __restrict__ scales,
+                                                  __nv_bfloat16* __restrict__ out) {
+    __shared__ __align__(16) __nv_bfloat16 x_sh[kK];
+    __shared__ uint4 code_tile[kWarpsPerBlock][kPairStages][2][kVecsPerWarpTile];
+    __shared__ uint4 scale_tile[kWarpsPerBlock][kPairStages][2][2];
+
+    auto* x_sh_v    = reinterpret_cast<uint4*>(x_sh);
+    const auto* x_g = reinterpret_cast<const uint4*>(x);
+    for (int i = static_cast<int>(threadIdx.x); i < kXVecs; i += static_cast<int>(blockDim.x)) {
+        x_sh_v[i] = x_g[i];
+    }
+    __syncthreads();
+
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int warp    = static_cast<int>(threadIdx.x) >> 5;
+    const int out_row = static_cast<int>(blockIdx.x) * kPairsPerBlock + warp;
+
+    const std::uint8_t* gate_code_row =
+        codes + static_cast<std::int64_t>(out_row) * kGroups * kBytesPerGroup;
+    const std::uint8_t* gate_scale_row = scales + static_cast<std::int64_t>(out_row) * kGroups * 2;
+    const std::uint8_t* up_code_row =
+        codes + static_cast<std::int64_t>(out_row + kIntermediate) * kGroups * kBytesPerGroup;
+    const std::uint8_t* up_scale_row =
+        scales + static_cast<std::int64_t>(out_row + kIntermediate) * kGroups * 2;
+    const auto* x2 = reinterpret_cast<const __nv_bfloat162*>(x_sh);
+
+    float gate_acc = 0.0f;
+    float up_acc   = 0.0f;
+    q4_pair_row_dot(x2, code_tile[warp], scale_tile[warp], gate_code_row, gate_scale_row,
+                    up_code_row, up_scale_row, kTiles, lane, gate_acc, up_acc);
+    if (lane == 0) { out[out_row] = __float2bfloat16(silu(gate_acc) * up_acc); }
+}
+
+// Two parents of one runtime shape, such as a tensor-parallel rank's rows of gate and up: the pair
+// kernel's dataflow with the rows, K and row stride read from the weights, the activation staged in
+// dynamic shared memory. K is whole 1024-column tiles.
+__global__ void q4_linear_swiglu_gemv_two_parent_kernel(
+    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ gate_codes,
+    const std::uint8_t* __restrict__ gate_scales, const std::uint8_t* __restrict__ up_codes,
+    const std::uint8_t* __restrict__ up_scales, __nv_bfloat16* __restrict__ out, int rows, int k,
+    int padded_k) {
+    extern __shared__ uint4 x_sh_v[];
+    __shared__ uint4 code_tile[kWarpsPerBlock][kPairStages][2][kVecsPerWarpTile];
+    __shared__ uint4 scale_tile[kWarpsPerBlock][kPairStages][2][2];
+
+    const auto* x_g = reinterpret_cast<const uint4*>(x);
+    for (int i = static_cast<int>(threadIdx.x); i < k / 8; i += static_cast<int>(blockDim.x)) {
+        x_sh_v[i] = x_g[i];
+    }
+    __syncthreads();
+
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int warp    = static_cast<int>(threadIdx.x) >> 5;
+    const int out_row = static_cast<int>(blockIdx.x) * kPairsPerBlock + warp;
+    if (out_row >= rows) { return; }
+
+    const std::int64_t groups = padded_k / kGroupK;
+    float gate_acc            = 0.0f;
+    float up_acc              = 0.0f;
+    q4_pair_row_dot(reinterpret_cast<const __nv_bfloat162*>(x_sh_v), code_tile[warp],
+                    scale_tile[warp], gate_codes + out_row * groups * kBytesPerGroup,
+                    gate_scales + out_row * groups * 2, up_codes + out_row * groups * kBytesPerGroup,
+                    up_scales + out_row * groups * 2, k / (kGroupsPerWarpTile * kGroupK), lane,
+                    gate_acc, up_acc);
     if (lane == 0) { out[out_row] = __float2bfloat16(silu(gate_acc) * up_acc); }
 }
 
@@ -347,12 +406,36 @@ void q4_linear_swiglu_gemv_pair_launch(const Tensor& x, const Weight& w, Tensor&
     CUDA_CHECK(cudaGetLastError());
 }
 
+bool q4_linear_swiglu_two_parent_gemv_supported(const Weight& gate, const Weight& up) noexcept {
+    return gate.qtype == QType::Q4_G64_FP16 && up.qtype == QType::Q4_G64_FP16 &&
+           gate.n == up.n && gate.k == up.k && gate.padded_shape[1] == up.padded_shape[1] &&
+           gate.n > 0 && gate.k > 0 && gate.k % (kGroupsPerWarpTile * kGroupK) == 0 &&
+           gate.k <= kTwoParentMaxK;
+}
+
+void q4_linear_swiglu_two_parent_gemv_launch(const Tensor& x, const Weight& gate, const Weight& up,
+                                             Tensor& out, cudaStream_t stream) {
+    if (!q4_linear_swiglu_two_parent_gemv_supported(gate, up) || x.ne[1] != 1 ||
+        x.ne[0] != gate.k || out.ne[0] != gate.n) {
+        throw std::invalid_argument("q4 linear_swiglu two-parent GEMV: unsupported operands");
+    }
+    const int grid           = (gate.n + kPairsPerBlock - 1) / kPairsPerBlock;
+    const std::size_t shared = static_cast<std::size_t>(gate.k) * sizeof(__nv_bfloat16);
+    q4_linear_swiglu_gemv_two_parent_kernel<<<grid, kBlockThreads, shared, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(gate.qdata),
+        static_cast<const std::uint8_t*>(gate.scales), static_cast<const std::uint8_t*>(up.qdata),
+        static_cast<const std::uint8_t*>(up.scales), static_cast<__nv_bfloat16*>(out.data), gate.n,
+        gate.k, gate.padded_shape[1]);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void q4_linear_swiglu_small_t_tiled_launch(const Tensor& x, const Weight& w, Tensor& out,
                                            cudaStream_t stream) {
-    if (x.ne[1] < 2 || x.ne[1] > 32) {
-        throw std::invalid_argument("Q4 LinearSwiGLU exact small-T requires T=2..32");
+    if (x.ne[1] < 2 || x.ne[1] > kQ4LinearSwiGluSmallTMaxCols) {
+        throw std::invalid_argument("Q4 LinearSwiGLU exact small-T requires T=2..64");
     }
-    if (fused_route_table("unified/q4_linear_swiglu", x.ne[1]) == LinearRouteTable::Unified) {
+    if (x.ne[1] <= 32 &&
+        fused_route_table("unified/q4_linear_swiglu", x.ne[1]) == LinearRouteTable::Unified) {
         q4_linear_swiglu_small_t_unified_launch(x, w, out, stream);
         return;
     }
@@ -379,8 +462,8 @@ void q4_linear_swiglu_small_t_tiled_launch(const Tensor& x, const Weight& w, Ten
 // one above inside a single process. Nothing on the inference path should call this.
 void q4_linear_swiglu_small_t_tiled_masked_launch(const Tensor& x, const Weight& w, Tensor& out,
                                                   cudaStream_t stream) {
-    if (x.ne[1] < 2 || x.ne[1] > 32) {
-        throw std::invalid_argument("Q4 LinearSwiGLU exact small-T requires T=2..32");
+    if (x.ne[1] < 2 || x.ne[1] > kQ4LinearSwiGluSmallTMaxCols) {
+        throw std::invalid_argument("Q4 LinearSwiGLU exact small-T requires T=2..64");
     }
     kSmallTLaunchers[static_cast<std::size_t>((x.ne[1] - 1) / 8)](x, w, out, stream);
 }

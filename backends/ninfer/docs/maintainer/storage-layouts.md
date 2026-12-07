@@ -11,12 +11,12 @@ The storage registry contains exactly these identities:
 
 | Identity | Kind | Compatible numeric formats | Logical shape | Object alignment |
 |---|---|---|---|---:|
-| `contiguous_le_v1` | tensor layout | `bf16`, `fp32`, `int32` | rank `0..16` | 256 bytes |
-| `row_split_k128_v1` | tensor layout | `q2_g64_fp16`, `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16`, `t2_g128_fp16`, `ptq1_g128_fp16` | rank 2 `[N,K]` | 256 bytes |
+| `contiguous_le_v1` | tensor layout | `bf16`, `fp32`, `int32`, `fp16`, `uint16` | rank `0..16` | 256 bytes |
+| `row_split_k128_v1` | tensor layout | `q2_g64_fp16`, `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16`, `t2_g128_fp16`, `mxfp8` | rank 2 `[N,K]` | 256 bytes |
 | `block_scale_k16_m128x4_v1` | tensor layout | `nvfp4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
 | `row_interleaved_v1` | tensor layout | `fp8_e4m3fn_row_fp16` | rank 2 `[N,K]` | 256 bytes |
-| `gguf_blocks_v1` | tensor layout | the eighteen `gguf_*` formats | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
+| `gguf_blocks_v1` | tensor layout | the nineteen `gguf_*` formats | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
@@ -64,6 +64,8 @@ Words are serialized least-significant byte first:
 | `bf16` | 2 | the exact 16-bit bfloat16 logical word, little-endian |
 | `fp32` | 4 | the exact 32-bit IEEE-754 binary32 logical word, little-endian |
 | `int32` | 4 | the exact 32-bit two's-complement logical word, little-endian |
+| `fp16` | 2 | the exact 16-bit IEEE-754 binary16 logical word, little-endian |
+| `uint16` | 2 | the exact 16-bit unsigned logical word, little-endian |
 
 Signed zero, subnormal, infinity, NaN payload, and integer-word behavior are determined by the
 numeric-format contract. The layout only preserves the word bits.
@@ -93,7 +95,7 @@ group size `G`:
 | `q6_g64_fp16` | 6 | 64 | 32 | 16 |
 | `q8_g32_fp16` | 8 | 32 | 32 | 0 |
 | `t2_g128_fp16` | 2 | 128 | 32 | 0 |
-| `ptq1_g128_fp16` | base 3 | 128 | 24 | 2 |
+| `mxfp8` | 8 | 32 | 32 | 0 |
 
 The layout extends the last axis to a multiple of 128:
 
@@ -125,7 +127,9 @@ binary16 scale plane
 ```
 
 Q2, Q4, Q8 and T2 have no high-bit bytes. They still place the scale plane at the first 256-byte boundary
-after the base-code plane. There is no padding after the scale plane inside the object.
+after the base-code plane. There is no padding after the scale plane inside the object. `mxfp8`
+has no high-bit bytes either; its base plane holds the E4M3FN code bytes and its scale plane one
+E8M0 byte per group instead of a binary16 word (a padding group's byte is 127, its codes zero).
 
 Within every plane, traversal order is:
 
@@ -351,7 +355,7 @@ E4M3FN bytes followed immediately by its two little-endian binary16 scale bytes.
 `row_bytes = K + 2`, `payload_bytes = N * (K + 2)`, and row `n` starts at `n * row_bytes`.
 There is no padding between rows. Object alignment remains 256 bytes; an artifact part boundary
 may split a row. A row slice or gather copies complete row records without requantization.
-For the Flash-Next table `K=160`, each record is 162 bytes.
+For the Flash-Next table `K=160`, each record is 162 bytes; for Qwen4-35B-A3B's `K=128`, 130.
 
 ## 6. `gguf_blocks_v1`
 

@@ -7,7 +7,7 @@
 
 namespace ninfer::ops {
 
-// True when linear_pair accepts the weight pair: the formats and shapes it documents.
+// True when linear_pair accepts the weight pair: the formats and shapes described below.
 // A caller projects any other pair with two linear() calls.
 [[nodiscard]] bool linear_pair_admits(const Weight& first_weight, const Weight& second_weight);
 

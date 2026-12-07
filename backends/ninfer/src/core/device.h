@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/device_launch.h"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -17,50 +19,15 @@
 
 namespace ninfer {
 
-// Strict residency startup may retry an allocation failure, but must never classify an illegal
-// access or another execution error as capacity pressure. Keep the CUDA status as typed data.
-class CudaError : public std::runtime_error {
-public:
-    CudaError(cudaError_t status, std::string message)
-        : std::runtime_error(std::move(message)), status_(status) {}
-    [[nodiscard]] cudaError_t status() const noexcept { return status_; }
-private:
-    cudaError_t status_;
-};
-
-void cuda_check(cudaError_t err, const char* expr, const char* file, int line);
-
-#define CUDA_CHECK(expr) ::ninfer::cuda_check((expr), #expr, __FILE__, __LINE__)
-
-// Non-owning execution facts passed to Ops whose launch policy depends on physical device
-// capacity. DeviceContext remains the owner and authoritative source of both values.
-struct DeviceExecutionView {
-    cudaStream_t stream               = nullptr;
-    std::int32_t multiprocessor_count = 0;
-};
-
-// Raises `kernel`'s dynamic shared memory limit on the current device to at least `bytes`, once per
-// device and kernel. Function attributes belong to one device context, so each GPU needs its own
-// call. The key is the host stub the calling translation unit launches: CUDA 13's nvcc gives a
-// template kernel's stub internal linkage in every translation unit that instantiates it
-// (-static-global-template-stub, on by default), and each stub launches its own copy of the device
-// function, with attributes of its own. A cache keyed by a type or by a function-local static in a
-// header is merged across translation units by the linker, so it would configure only the first
-// copy and leave the next launch of another to fail with cudaErrorInvalidValue.
-void raise_dynamic_shared_memory(const void* kernel, int bytes);
-
-template <class... Args>
-void raise_dynamic_shared_memory(void (*kernel)(Args...), int bytes) {
-    raise_dynamic_shared_memory(reinterpret_cast<const void*>(kernel), bytes);
-}
 
 // The most ranks one context holds. Layer pipelines and tensor groups are both bounded well below
 // this; the limit exists so a mistyped device list fails at construction.
 inline constexpr std::size_t kMaxRanks = 8;
 
 // Makes a CUDA device the calling thread's current device for a scope, and restores whatever was
-// current before. It carries no state of its own, so nothing else can be left pointing at the wrong
-// device by an exception or an early return.
+// current before. A thread that had no current context keeps the bound device: restoring the device
+// 0 it read would create that device's context. It carries no state of its own, so nothing else can
+// be left pointing at the wrong device by an exception or an early return.
 class DeviceBinding {
 public:
     explicit DeviceBinding(int device);
@@ -71,7 +38,7 @@ public:
 
 private:
     int previous_ = 0;
-    bool changed_ = false;
+    bool restore_ = false;
 };
 
 // One device's execution resources inside a DeviceContext: its streams, fence and properties.
@@ -155,6 +122,10 @@ struct DeviceContext {
     // ranks can reach each other.
     [[nodiscard]] bool peer_access() const noexcept;
     [[nodiscard]] bool peer_access(std::size_t from, std::size_t to) const;
+    // Why a pair of devices that reports peer capability was left on staged transfers: a host
+    // configuration that cannot back the mapping (core/peer_preflight.h) or a probe whose peer
+    // stores, loads or copies came back wrong. One line per refused direction.
+    [[nodiscard]] const std::vector<std::string>& peer_notes() const noexcept;
     [[nodiscard]] std::size_t active_rank() const noexcept;
     [[nodiscard]] const std::vector<int>& device_ids() const noexcept;
     [[nodiscard]] cudaStream_t stream_for_rank(std::size_t rank) const;
@@ -173,12 +144,15 @@ struct DeviceContext {
 private:
     void refresh_active_aliases() noexcept;
     void release() noexcept;
+    // Enables and probes peer access from one device to another; false leaves them staged.
+    bool enable_peer(const RankContext& from, const RankContext& to);
 
     std::vector<RankContext> endpoints_;
     std::vector<int> device_ids_;
     // peer_matrix_[from * size + to]: whether `from` can DMA into `to`. A rank always reaches a
     // rank on its own physical device.
     std::vector<char> peer_matrix_;
+    std::vector<std::string> peer_notes_;
     std::size_t active_rank_ = 0;
     bool peer_access_        = false;
 };

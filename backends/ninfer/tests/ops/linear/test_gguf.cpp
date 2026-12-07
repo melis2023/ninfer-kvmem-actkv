@@ -1,14 +1,20 @@
 // GGUF block matrices through the public linear, linear_add and linear_swiglu Ops and the embedding
 // gather, against an FP64 product of the exactly dequantized weights. The products quantize the
 // activation to q8_1 as llama.cpp does, so they are held to that arithmetic's error, not to A16's.
+// Q4_K and Q6_K run once with each vector load schedule a device profile can name.
 
 #include "core/arena.h"
+#include "core/device_buffer.h"
+#include "core/graph_branch.h"
+#include "core/host_pages.h"
+#include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 
@@ -17,17 +23,18 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <optional>
 #include <random>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <charconv>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -52,6 +59,8 @@ std::vector<TypeCase> cases() {
         {QType::GGUF_IQ1_M, "iq1_m", {}},      {QType::GGUF_IQ4_NL, "iq4_nl", {0}},
         {QType::GGUF_IQ4_XS, "iq4_xs", {0}},   {QType::GGUF_Q4_0, "q4_0", {0}},
         {QType::GGUF_Q5_0, "q5_0", {0}},       {QType::GGUF_Q2_0, "q2_0", {0}},
+        {QType::GGUF_MXFP4, "mxfp4", {}},      {QType::GGUF_NVFP4, "nvfp4", {}},
+        {QType::GGUF_PTQ1_0, "ptq1_0", {26}},
     };
 }
 
@@ -63,17 +72,61 @@ float half_value(const std::uint8_t* p) {
 
 // An independent host decode of the formats simple enough to state here, each value d * (code -
 // offset): Q4_0 (low nibbles first, then high), Q5_0 (Q4_0 plus bit j of qh as bit 4 of value j)
-// and Q2_0 (two bits per value, low bits first). Empty for every other type.
+// and Q2_0 (two bits per value, low bits first); and MXFP4, the E2M1 value of each nibble (sign,
+// two exponent bits, one mantissa bit; low nibbles first) times 2^(e - 127); and NVFP4, the E2M1
+// value of each nibble (value j of sub-block s the low nibble of code byte 8 s + j, j < 8, else the
+// high nibble of code byte 8 s + j - 8) times its sub-block's UE4M3 scale; and PTQ1_0, d (bytes 26
+// and 27) times (digit - 1), value 16 t + i digit t of byte i (i < 16), 80 + 8 t + i digit t of byte
+// 16 + i, 120 + 2 t + h digit t of byte 24 + h, the digits of byte q in base 3 most significant
+// first as q / 256 approximates their fraction of 243: digit t = floor(3^(t+1) q / 256) mod 3.
+// Empty for every other type.
 std::vector<float> host_decode(QType qtype, const std::vector<std::uint8_t>& bytes) {
     std::vector<float> out;
     const auto block = gguf_block_shape(qtype);
-    if (qtype != QType::GGUF_Q4_0 && qtype != QType::GGUF_Q5_0 && qtype != QType::GGUF_Q2_0) {
+    if (qtype != QType::GGUF_Q4_0 && qtype != QType::GGUF_Q5_0 && qtype != QType::GGUF_Q2_0 &&
+        qtype != QType::GGUF_MXFP4 && qtype != QType::GGUF_NVFP4 && qtype != QType::GGUF_PTQ1_0) {
         return out;
     }
+    const auto e2m1 = [](int code) {
+        const int exponent = (code >> 1) & 3, mantissa = code & 1;
+        const double magnitude =
+            exponent == 0 ? 0.5 * mantissa : std::ldexp(1.0 + 0.5 * mantissa, exponent - 1);
+        return code & 8 ? -magnitude : magnitude;
+    };
     const std::size_t blocks = bytes.size() / block.bytes;
     out.reserve(blocks * block.elements);
     for (std::size_t i = 0; i < blocks; ++i) {
         const std::uint8_t* b = bytes.data() + i * block.bytes;
+        if (qtype == QType::GGUF_MXFP4) {
+            const double scale = std::ldexp(1.0, int(b[0]) - 127);
+            for (int j = 0; j < block.elements; ++j) {
+                const int code = j < 16 ? (b[1 + j] & 0xF) : (b[1 + j - 16] >> 4);
+                out.push_back(float(e2m1(code) * scale));
+            }
+            continue;
+        }
+        if (qtype == QType::GGUF_NVFP4) {
+            for (int j = 0; j < block.elements; ++j) {
+                const int s = j / 16, v = j % 16;
+                const int exponent = (b[s] >> 3) & 15, mantissa = b[s] & 7;
+                const double scale = exponent == 0 ? std::ldexp(double(mantissa), -9)
+                                                   : std::ldexp(1.0 + mantissa / 8.0, exponent - 7);
+                const int byte = b[4 + 8 * s + v % 8];
+                out.push_back(float(e2m1(v < 8 ? byte & 0xF : byte >> 4) * scale));
+            }
+            continue;
+        }
+        if (qtype == QType::GGUF_PTQ1_0) {
+            const float d = half_value(b + 26);
+            for (int j = 0; j < block.elements; ++j) {
+                const int byte = j < 80 ? b[j % 16] : j < 120 ? b[16 + (j - 80) % 8] : b[24 + (j - 120) % 2];
+                const int t    = j < 80 ? j / 16 : j < 120 ? (j - 80) / 8 : (j - 120) / 2;
+                int power      = 3;
+                for (int i = 0; i < t; ++i) { power *= 3; }
+                out.push_back(d * float(byte * power / 256 % 3 - 1));
+            }
+            continue;
+        }
         const float d         = half_value(b);
         for (int j = 0; j < block.elements; ++j) {
             int code = 0;
@@ -110,7 +163,8 @@ std::uint16_t half_bits(float value) {
 }
 
 // Random blocks with every binary16 multiplier finite; IQ1_M spreads its multiplier over the top
-// nibbles of its four scale words.
+// nibbles of its four scale words, MXFP4's exponent byte takes scales 2^-12 .. 2^-7 and NVFP4's
+// UE4M3 scale bytes 2^-9 .. 2^-4 (subnormals included).
 std::vector<std::uint8_t> random_blocks(const TypeCase& c, std::int32_t rows, std::int32_t k,
                                         std::mt19937& rng) {
     const auto block = gguf_block_shape(c.qtype);
@@ -131,6 +185,10 @@ std::vector<std::uint8_t> random_blocks(const TypeCase& c, std::int32_t rows, st
             for (int j = 0; j < 4; ++j) {
                 sc[j] = static_cast<std::uint16_t>((sc[j] & 0x0fff) | (((d >> (4 * j)) & 0xf) << 12));
             }
+        }
+        if (c.qtype == QType::GGUF_MXFP4) { base[0] = static_cast<std::uint8_t>(115 + byte(rng) % 6); }
+        if (c.qtype == QType::GGUF_NVFP4) {
+            for (int s = 0; s < 4; ++s) { base[s] = static_cast<std::uint8_t>(1 + byte(rng) % 31); }
         }
     }
     return bytes;
@@ -173,15 +231,18 @@ Error compare(const std::vector<float>& got, const std::vector<double>& want) {
     return {std::sqrt(num / std::max(den, 1e-30)), worst / std::max(scale, 1e-30)};
 }
 
+constexpr std::int32_t kWidths[] = {1, 2, 3, 4, 5, 8, 9, 17, 32, 33, 40, 70, 130, 257};
+
 // K = 1536 and K = 2560, Qwen3.8-Flash-Next's hidden width, whose 80 slices leave the vector
 // products' last pass over a row with half of a warp's lanes idle; and Gemma 4's widths 2816, 2112
 // and 704, which are no whole number of the matrix kernel's 512-value activation steps (2112 and
-// 704 not even of its 256-value weight steps).
-int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k,
-             const std::vector<std::int32_t>& widths) {
-    constexpr std::int32_t kRows = 256;
-    const std::int32_t kK        = k;
-    const std::int32_t max_t     = *std::max_element(widths.begin(), widths.end());
+// 704 not even of its 256-value weight steps). `row_count` rows (and as many more up rows), at
+// `widths`.
+int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t row_count = 256,
+             std::span<const std::int32_t> widths = kWidths) {
+    const std::int32_t kRows = row_count;
+    const std::int32_t kK    = k;
+    const std::int32_t max_t = *std::max_element(widths.begin(), widths.end());
     std::mt19937 rng(seed);
     int failures = 0;
 
@@ -331,6 +392,44 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k,
         check(cudaDeviceSynchronize(), "linear_swiglu pair");
         out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
         failures += run_check("swiglu pair T=" + std::to_string(t), to_float(host), swiglu);
+
+        // A product handed x's vector activation (the q8 form a norm writes beside x, in the form
+        // the product reads) computes the bits it computes from x.
+        if (const auto form = ops::gguf_vector_input(gate, t); form != ops::GgufVectorInput::None) {
+            DeviceBuffer q8(ops::gguf::vector_activation_bytes(kK, t));
+            ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.data), kK, t,
+                                                  nullptr, q8.p, nullptr,
+                                                  form == ops::GgufVectorInput::Transposed);
+            const auto same = [&](const std::string& label, const auto& run) {
+                std::vector<__nv_bfloat16> without(host.size()), with(host.size());
+                for (const bool quantized : {false, true}) {
+                    out_device.copy_from_host(residual.data(),
+                                              residual.size() * sizeof(__nv_bfloat16));
+                    run(quantized ? q8.p : nullptr);
+                    check(cudaDeviceSynchronize(), label.c_str());
+                    out_device.copy_to_host((quantized ? with : without).data(),
+                                            host.size() * sizeof(__nv_bfloat16));
+                }
+                if (std::memcmp(with.data(), without.data(), with.size() * sizeof(with[0])) != 0) {
+                    std::cerr << "FAIL " << c.name << " " << label << " T=" << t
+                              << ": the vector input changes the product\n";
+                    ++failures;
+                }
+            };
+            same("linear vector input", [&](const void* q) {
+                ops::linear(x, gate, out, ops::LinearPolicy::A16Only, workspace, nullptr, q);
+            });
+            same("linear_add vector input", [&](const void* q) {
+                ops::linear_add(x, gate, out, ops::LinearPolicy::A16Only, workspace, nullptr, q);
+            });
+            same("swiglu vector input", [&](const void* q) {
+                ops::linear_swiglu(x, both, out, ops::LinearPolicy::A16Only, workspace, nullptr, q);
+            });
+            same("swiglu pair vector input", [&](const void* q) {
+                ops::linear_swiglu(x, gate, up, out, ops::LinearPolicy::A16Only, workspace, nullptr,
+                                   q);
+            });
+        }
     }
     // The planned capacity covers every call; the slack above it only keeps a shortfall from
     // aborting the numerical checks before this one reports it.
@@ -341,7 +440,7 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k,
     }
 
     // The token-table gather is the exact weights rounded to BF16.
-    const std::vector<std::int32_t> ids{3, 0, 255, 17, 3};
+    const std::vector<std::int32_t> ids{3 % kRows, 0, kRows - 1, 17 % kRows, 3 % kRows};
     DeviceBuffer ids_device(ids.size() * sizeof(std::int32_t));
     ids_device.copy_from_host(ids.data(), ids.size() * sizeof(std::int32_t));
     DeviceBuffer rows_device(ids.size() * kK * sizeof(__nv_bfloat16));
@@ -366,124 +465,710 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k,
     return failures;
 }
 
-int cross_device_matrix() {
-    // Stream-K partitions depend on SM count. Measure the same encoded matrix and activation on
-    // both devices before attributing cross-card greedy differences to pipeline state handling.
-    constexpr int rows = 5120, k = 6144, columns = 128;
-    const TypeCase type{QType::GGUF_IQ3_S, "iq3_s", {0}};
-    const auto native = ops::detail::gguf_type(type.qtype);
-    std::mt19937 rng(314159);
-    const auto bytes = random_blocks(type, rows, k, rng);
+// One launch over several products (vector_products): three weights of `first`, 71 and 25 rows (no
+// whole number of a warp's rows) times two activations, against the same products launched one by
+// one, bit for bit. 9,000 rows ask for more blocks than the device holds at once, which the
+// products then share; at three columns 9,000 rows (on 57 to 113 SMs) or 20,000 (on 126 to 250)
+// leave the small products out of a launch of two rows a warp and let them into one of four.
+// K = 5120 is a static K of the 27B text matrices for some types.
+int run_jobs(const TypeCase& c, std::uint32_t seed, std::int32_t kK, std::int32_t first) {
+    if (kK % gguf_block_shape(c.qtype).elements != 0) { return 0; }
+    const std::int32_t rows[] = {first, 71, 25};
+    const std::int32_t total  = rows[0] + rows[1] + rows[2];
+    std::mt19937 rng(seed);
+    const auto host_blocks = random_blocks(c, total, kK, rng);
+    DeviceBuffer blocks(host_blocks.size());
+    blocks.copy_from_host(host_blocks.data(), host_blocks.size());
+    const auto block             = gguf_block_shape(c.qtype);
+    const std::int64_t row_bytes = std::int64_t(kK / block.elements) * block.bytes;
+    const auto type              = ops::detail::gguf_type(c.qtype);
+    constexpr std::int32_t kMaxT = ops::gguf::kMaxTypeVectorColumns;
     std::normal_distribution<float> normal(0.0f, 1.0f);
-    std::vector<__nv_bfloat16> input(std::size_t(k) * columns);
-    for (auto& value : input) { value = __float2bfloat16(normal(rng)); }
-    const auto block = gguf_block_shape(type.qtype);
-    const auto stride = std::int64_t(k / block.elements) * block.bytes;
-    std::array<std::vector<float>, 2> results;
-    for (int device = 0; device < 2; ++device) {
-        check(cudaSetDevice(device), "select matrix device");
-        cudaDeviceProp props{};
-        check(cudaGetDeviceProperties(&props, device), "matrix device properties");
-        DeviceBuffer weights(bytes.size()), x(input.size() * sizeof(__nv_bfloat16));
-        weights.copy_from_host(bytes.data(), bytes.size());
-        x.copy_from_host(input.data(), input.size() * sizeof(__nv_bfloat16));
-        DeviceBuffer activation(ops::gguf::matrix_activation_bytes(k, columns));
-        DeviceBuffer out(std::size_t(rows) * columns * sizeof(float));
-        DeviceBuffer fixup(std::max<std::size_t>(ops::gguf::matrix_fixup_bytes(native, rows, columns), 1));
-        ops::gguf::quantize_matrix_activation(native, static_cast<const __nv_bfloat16*>(x.p),
-                                               k, columns, nullptr, activation.p, nullptr);
-        ops::gguf::matrix_product(native, weights.p, stride, rows, k, activation.p, columns,
-                                   static_cast<float*>(out.p), rows, fixup.p, nullptr);
-        check(cudaDeviceSynchronize(), "cross-device matrix");
-        results[device].resize(std::size_t(rows) * columns);
-        out.copy_to_host(results[device].data(), results[device].size() * sizeof(float));
-        std::cout << "GGUF_DEVICE " << device << " " << props.name
-                  << " SMs=" << props.multiProcessorCount << '\n';
+    std::vector<__nv_bfloat16> x_host(std::size_t(kK) * kMaxT * 2);
+    for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+    DeviceBuffer x_device(x_host.size() * sizeof(__nv_bfloat16));
+    x_device.copy_from_host(x_host.data(), x_host.size() * sizeof(__nv_bfloat16));
+    int failures = 0;
+    for (const std::int32_t t : {1, 2, 3, 5, 8, 9, 17, 20}) {
+        if (t > ops::gguf::vector_columns(type)) { continue; }
+        const std::size_t bytes = ops::gguf::vector_activation_bytes(kK, t);
+        DeviceBuffer acts(2 * bytes);
+        for (int a = 0; a < 2; ++a) {
+            ops::gguf::quantize_vector_activation(
+                static_cast<const __nv_bfloat16*>(x_device.p) + std::size_t(a) * kK * kMaxT, kK, t,
+                nullptr, static_cast<std::uint8_t*>(acts.p) + a * bytes, nullptr,
+                ops::gguf::vector_activation_transposed(type, t));
+        }
+        DeviceBuffer one(std::size_t(total) * t * sizeof(float)), all(one.bytes);
+        std::vector<ops::gguf::VectorJob> jobs;
+        for (int j = 0, row = 0; j < 3; row += rows[j], ++j) {
+            ops::gguf::VectorJob job;
+            job.weight            = static_cast<const std::uint8_t*>(blocks.p) + row * row_bytes;
+            job.rows              = rows[j];
+            job.activation        = static_cast<const std::uint8_t*>(acts.p) + (j == 1) * bytes;
+            job.out.f32           = static_cast<float*>(one.p) + std::size_t(row) * t;
+            job.out.column_stride = rows[j];
+            ops::gguf::vector_product(type, job.weight, row_bytes, job.rows, kK, job.activation, t,
+                                      job.out, nullptr);
+            job.out.f32 = static_cast<float*>(all.p) + std::size_t(row) * t;
+            jobs.push_back(job);
+        }
+        ops::gguf::vector_products(type, row_bytes, kK, jobs, t, nullptr);
+        check(cudaDeviceSynchronize(), "vector products");
+        std::vector<float> want(std::size_t(total) * t), got(want.size());
+        one.copy_to_host(want.data(), want.size() * sizeof(float));
+        all.copy_to_host(got.data(), got.size() * sizeof(float));
+        if (std::memcmp(want.data(), got.data(), want.size() * sizeof(float)) != 0) {
+            std::cerr << "FAIL " << c.name << " vector_products K=" << kK << " rows " << first
+                      << " T=" << t << " differs from one launch per product\n";
+            ++failures;
+        }
     }
-    std::size_t different = 0, bf16_different = 0;
-    double squared = 0, reference_squared = 0, max_error = 0, max_reference = 0;
-    for (std::size_t i = 0; i < results[0].size(); ++i) {
-        const auto a = results[0][i], b = results[1][i];
-        if (!std::isfinite(a) || !std::isfinite(b)) { throw std::runtime_error("non-finite matrix output"); }
-        different += a != b;
-        bf16_different += __bfloat162float(__float2bfloat16(a)) != __bfloat162float(__float2bfloat16(b));
-        const double delta = double(a) - b;
-        squared += delta * delta;
-        reference_squared += double(a) * a;
-        max_error = std::max(max_error, std::abs(delta));
-        max_reference = std::max(max_reference, std::abs(double(a)));
+    return failures;
+}
+
+// gguf_vector_project over products of two block types in alternating order, with an Accumulate
+// product between them: the stored products of one type share launches across the other type's,
+// none across the Accumulate product, and every output matches its product launched alone, bit for
+// bit, launched directly and (T = 3) from a captured graph, whose groups are parallel branches on
+// an sm_90+ device.
+// K = 5120 takes the static-K kernels of both types.
+int run_grouped_project(std::uint32_t seed) {
+    constexpr std::int32_t kK = 5120;
+    const TypeCase* a = nullptr;
+    const TypeCase* b = nullptr;
+    const auto all    = cases();
+    for (const auto& c : all) {
+        if (c.qtype == QType::GGUF_IQ2_XXS) { a = &c; }
+        if (c.qtype == QType::GGUF_IQ3_S) { b = &c; }
     }
-    const auto rms = std::sqrt(squared / std::max(reference_squared, 1e-30));
-    const auto relative_max = max_error / std::max(max_reference, 1e-30);
-    std::cout << "GGUF_CROSS_DEVICE total=" << results[0].size() << " fp32_different=" << different
-              << " bf16_different=" << bf16_different << " relative_rms=" << rms
-              << " relative_max=" << relative_max << '\n';
-    return rms < 1e-5 && relative_max < 1e-5 ? 0 : 1;
+    if (a == nullptr || b == nullptr) { throw std::logic_error("grouped project: missing cases"); }
+    struct Part {
+        const TypeCase* c;
+        std::int32_t rows;
+        ops::gguf::Epilogue epilogue;
+    };
+    const Part parts[] = {{a, 768, ops::gguf::Epilogue::Store},  {b, 128, ops::gguf::Epilogue::Store},
+                          {a, 71, ops::gguf::Epilogue::Store},   {b, 25, ops::gguf::Epilogue::Store},
+                          {a, 40, ops::gguf::Epilogue::Accumulate}, {b, 96, ops::gguf::Epilogue::Store},
+                          {a, 33, ops::gguf::Epilogue::Store}};
+    std::mt19937 rng(seed);
+    std::vector<DeviceBuffer> blocks;
+    std::vector<Weight> weights;
+    std::int32_t total = 0;
+    for (const Part& p : parts) {
+        const auto host = random_blocks(*p.c, p.rows, kK, rng);
+        blocks.emplace_back(host.size());
+        blocks.back().copy_from_host(host.data(), host.size());
+        total += p.rows;
+    }
+    for (std::size_t i = 0; i < std::size(parts); ++i) {
+        weights.push_back(gguf_weight(parts[i].c->qtype, blocks[i].p, parts[i].rows, kK));
+    }
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    int failures = 0;
+    for (const std::int32_t t : {1, 3, 8}) {
+        std::vector<__nv_bfloat16> x_host(std::size_t(kK) * t);
+        for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+        DeviceBuffer x(x_host.size() * sizeof(__nv_bfloat16));
+        x.copy_from_host(x_host.data(), x_host.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer act(ops::gguf::vector_activation_bytes(kK, t));
+        ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.p), kK, t, nullptr,
+                                              act.p, nullptr);
+        std::vector<float> start(std::size_t(total) * t);
+        for (auto& v : start) { v = normal(rng); }
+        DeviceBuffer one(start.size() * sizeof(float)), grouped(one.bytes);
+        one.copy_from_host(start.data(), one.bytes);
+        grouped.copy_from_host(start.data(), grouped.bytes);
+        std::vector<ops::detail::GgufVectorProduct> products;
+        for (std::size_t i = 0, row = 0; i < std::size(parts); row += parts[i].rows, ++i) {
+            ops::gguf::VectorOutput o;
+            o.f32           = static_cast<float*>(one.p) + row * t;
+            o.column_stride = parts[i].rows;
+            o.epilogue      = parts[i].epilogue;
+            const auto shape = gguf_block_shape(weights[i].qtype);
+            ops::gguf::vector_product(ops::detail::gguf_type(weights[i].qtype), weights[i].qdata,
+                                      std::int64_t(kK / shape.elements) * shape.bytes, weights[i].n,
+                                      kK, act.p, t, o, nullptr);
+            o.f32 = static_cast<float*>(grouped.p) + row * t;
+            products.push_back({&weights[i], act.p, o});
+        }
+        if (t == 3) {
+            // Captured, where the groups become parallel branches of the graph, after a direct run
+            // (into a scratch copy) sets the launch facts the launchers keep.
+            DeviceBuffer warm(one.bytes);
+            warm.copy_from_host(start.data(), warm.bytes);
+            std::vector<ops::detail::GgufVectorProduct> scratch = products;
+            for (std::size_t i = 0; i < scratch.size(); ++i) {
+                scratch[i].out.f32 = static_cast<float*>(warm.p) +
+                                     (products[i].out.f32 - static_cast<float*>(grouped.p));
+            }
+            ops::detail::gguf_vector_project(scratch, t, nullptr);
+            check(cudaDeviceSynchronize(), "warm-up");
+            cudaStream_t stream = nullptr;
+            cudaGraph_t graph   = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+            ops::detail::gguf_vector_project(products, t, stream);
+            check(cudaStreamEndCapture(stream, &graph), "end capture");
+            check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+            check(cudaGraphLaunch(exec, stream), "graph launch");
+            check(cudaStreamSynchronize(stream), "graph");
+            check(cudaGraphExecDestroy(exec), "exec destroy");
+            check(cudaGraphDestroy(graph), "graph destroy");
+            check(cudaStreamDestroy(stream), "stream destroy");
+        } else {
+            ops::detail::gguf_vector_project(products, t, nullptr);
+        }
+        check(cudaDeviceSynchronize(), "grouped vector project");
+        std::vector<float> want(start.size()), got(start.size());
+        one.copy_to_host(want.data(), one.bytes);
+        grouped.copy_to_host(got.data(), grouped.bytes);
+        if (std::memcmp(want.data(), got.data(), one.bytes) != 0) {
+            std::cerr << "FAIL gguf_vector_project T=" << t
+                      << " differs from one launch per product\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+// ops::linear_together over GGUF problems writes into every output the bytes of its own
+// ops::linear call, in a workspace sized for the largest problem alone: Q8_0 (a DFlash2 drafter's
+// projections) with 128-row tiles and without, BF16 and FP32 outputs, beside Q4_K and Q6_K
+// problems that group by type, at widths of the vector kernels (1 to 8) and the matrix kernels.
+int run_linear_together(std::uint32_t seed) {
+    constexpr std::int32_t kK = 2048;
+    const auto all = cases();
+    const auto find = [&](QType qtype) -> const TypeCase& {
+        for (const auto& c : all) {
+            if (c.qtype == qtype) { return c; }
+        }
+        throw std::logic_error("linear_together: missing case");
+    };
+    struct Problem {
+        QType qtype;
+        std::int32_t rows;
+        bool fp32;
+    };
+    const Problem problems[] = {
+        {QType::GGUF_Q8_0, 512, false}, {QType::GGUF_Q8_0, 256, false},
+        {QType::GGUF_Q8_0, 256, true},  {QType::GGUF_Q8_0, 96, false},
+        {QType::GGUF_Q4_K, 384, true},  {QType::GGUF_Q8_0, 33, true},
+        {QType::GGUF_Q6_K, 128, false}, {QType::GGUF_Q4_K, 70, false}};
+    std::mt19937 rng(seed);
+    std::vector<DeviceBuffer> blocks;
+    std::vector<Weight> weights;
+    for (const Problem& p : problems) {
+        const auto host = random_blocks(find(p.qtype), p.rows, kK, rng);
+        blocks.emplace_back(host.size());
+        blocks.back().copy_from_host(host.data(), host.size());
+        weights.push_back(gguf_weight(p.qtype, blocks.back().p, p.rows, kK));
+    }
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    int failures = 0;
+    for (const std::int32_t t : {1, 3, 5, 8, 9, 17, 40}) {
+        std::vector<__nv_bfloat16> x_host(std::size_t(kK) * t);
+        for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+        DeviceBuffer x_buffer(x_host.size() * sizeof(__nv_bfloat16));
+        x_buffer.copy_from_host(x_host.data(), x_buffer.bytes);
+        const Tensor x(x_buffer.p, DType::BF16, {kK, t});
+        std::size_t capacity = 0;
+        for (const Problem& p : problems) {
+            capacity = std::max(capacity,
+                                ops::linear_workspace_capacity_bytes(
+                                    p.qtype, p.rows, kK, ops::LinearPolicy::A16Only, t, t));
+        }
+        WorkspaceArena workspace(capacity);
+        std::vector<DeviceBuffer> own, together;
+        std::vector<Tensor> own_out, together_out;
+        for (const Problem& p : problems) {
+            const std::size_t bytes = std::size_t(p.rows) * t * (p.fp32 ? 4 : 2);
+            own.emplace_back(bytes);
+            together.emplace_back(bytes);
+            check(cudaMemset(own.back().p, 0xff, bytes), "own fill");
+            check(cudaMemset(together.back().p, 0xff, bytes), "together fill");
+        }
+        for (std::size_t i = 0; i < std::size(problems); ++i) {
+            const DType dtype = problems[i].fp32 ? DType::FP32 : DType::BF16;
+            own_out.push_back(Tensor(own[i].p, dtype, {problems[i].rows, t}));
+            together_out.push_back(Tensor(together[i].p, dtype, {problems[i].rows, t}));
+        }
+        std::vector<ops::LinearInto> list;
+        for (std::size_t i = 0; i < std::size(problems); ++i) {
+            ops::linear(x, weights[i], own_out[i], ops::LinearPolicy::A16Only, workspace, nullptr);
+            list.push_back({.weight = &weights[i], .out = &together_out[i]});
+        }
+        ops::linear_together(x, list, workspace, nullptr);
+        check(cudaDeviceSynchronize(), "linear_together");
+        if (workspace.used() != 0 || workspace.peak_used() > capacity) {
+            std::cerr << "FAIL linear_together T=" << t << ": workspace " << workspace.peak_used()
+                      << " of " << capacity << '\n';
+            ++failures;
+        }
+        for (std::size_t i = 0; i < std::size(problems); ++i) {
+            std::vector<std::uint8_t> want(own[i].bytes), got(together[i].bytes);
+            own[i].copy_to_host(want.data(), want.size());
+            together[i].copy_to_host(got.data(), got.size());
+            if (want != got) {
+                std::cerr << "FAIL linear_together T=" << t << " problem " << i
+                          << " differs from its own linear call\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
+// The graph edges between kernel and memset nodes, as (from, to) pairs of node indices in
+// cudaGraphGetNodes order.
+std::vector<std::pair<std::size_t, std::size_t>> graph_edges(cudaGraph_t graph,
+                                                             std::vector<cudaGraphNode_t>& nodes) {
+    std::size_t count = 0;
+    check(cudaGraphGetNodes(graph, nullptr, &count), "graph nodes");
+    nodes.resize(count);
+    check(cudaGraphGetNodes(graph, nodes.data(), &count), "graph nodes");
+    std::size_t edges = 0;
+#if CUDART_VERSION >= 13000
+    check(cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &edges), "graph edges");
+#else
+    check(cudaGraphGetEdges(graph, nullptr, nullptr, &edges), "graph edges");
+#endif
+    std::vector<cudaGraphNode_t> from(edges), to(edges);
+#if CUDART_VERSION >= 13000
+    check(cudaGraphGetEdges(graph, from.data(), to.data(), nullptr, &edges), "graph edges");
+#else
+    check(cudaGraphGetEdges(graph, from.data(), to.data(), &edges), "graph edges");
+#endif
+    const auto index = [&](cudaGraphNode_t n) {
+        return std::size_t(std::find(nodes.begin(), nodes.end(), n) - nodes.begin());
+    };
+    std::vector<std::pair<std::size_t, std::size_t>> pairs;
+    for (std::size_t i = 0; i < edges; ++i) { pairs.emplace_back(index(from[i]), index(to[i])); }
+    return pairs;
+}
+
+// gguf_vector_project with a product on a GraphBranch: launched directly it runs in stream order;
+// captured between two memset nodes, its kernel depends only on the first memset, as the other
+// product's does, and after GraphBranch::join the second memset depends on both kernels. Every
+// output matches its product launched alone, bit for bit. K = 5120, IQ3_S, T = 1 and 3.
+int run_branched_project(std::uint32_t seed) {
+    constexpr std::int32_t kK = 5120;
+    const TypeCase* c = nullptr;
+    const auto all    = cases();
+    for (const auto& x : all) {
+        if (x.qtype == QType::GGUF_IQ3_S) { c = &x; }
+    }
+    if (c == nullptr) { throw std::logic_error("branched project: missing IQ3_S"); }
+    constexpr std::int32_t kRows[] = {96, 64};
+    std::mt19937 rng(seed);
+    std::vector<DeviceBuffer> blocks;
+    std::vector<Weight> weights;
+    for (const std::int32_t rows : kRows) {
+        const auto host = random_blocks(*c, rows, kK, rng);
+        blocks.emplace_back(host.size());
+        blocks.back().copy_from_host(host.data(), host.size());
+        weights.push_back(gguf_weight(c->qtype, blocks.back().p, rows, kK));
+    }
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    int failures = 0;
+    for (const std::int32_t t : {1, 3}) {
+        std::vector<__nv_bfloat16> x_host(std::size_t(kK) * t);
+        for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+        DeviceBuffer x(x_host.size() * sizeof(__nv_bfloat16));
+        x.copy_from_host(x_host.data(), x_host.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer act(ops::gguf::vector_activation_bytes(kK, t));
+        ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.p), kK, t, nullptr,
+                                              act.p, nullptr);
+        const std::size_t floats = std::size_t(kRows[0] + kRows[1]) * t;
+        DeviceBuffer want(floats * sizeof(float)), direct(want.bytes), captured(want.bytes);
+        DeviceBuffer marks(64);
+        const auto products_into = [&](DeviceBuffer& out, GraphBranch* branch) {
+            std::vector<ops::detail::GgufVectorProduct> products;
+            for (std::size_t i = 0, row = 0; i < weights.size(); row += kRows[i], ++i) {
+                ops::gguf::VectorOutput o;
+                o.f32           = static_cast<float*>(out.p) + row * t;
+                o.column_stride = kRows[i];
+                products.push_back({&weights[i], act.p, o, i == 1 ? branch : nullptr});
+            }
+            return products;
+        };
+        for (const auto& p : products_into(want, nullptr)) {
+            const auto shape = gguf_block_shape(p.weight->qtype);
+            ops::gguf::vector_product(ops::detail::gguf_type(p.weight->qtype), p.weight->qdata,
+                                      std::int64_t(kK / shape.elements) * shape.bytes, p.weight->n,
+                                      kK, act.p, t, p.out, nullptr);
+        }
+        GraphBranch eager;
+        ops::detail::gguf_vector_project(products_into(direct, &eager), t, nullptr);
+        eager.join(nullptr);
+        check(cudaDeviceSynchronize(), "branched vector project");
+
+        cudaStream_t stream  = nullptr;
+        cudaGraph_t graph    = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+        GraphBranch branch;
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+        check(cudaMemsetAsync(marks.p, 0, 32, stream), "first memset");
+        ops::detail::gguf_vector_project(products_into(captured, &branch), t, stream);
+        branch.join(stream);
+        check(cudaMemsetAsync(static_cast<std::byte*>(marks.p) + 32, 0, 32, stream),
+              "second memset");
+        check(cudaStreamEndCapture(stream, &graph), "end capture");
+        std::vector<cudaGraphNode_t> nodes;
+        const auto edges = graph_edges(graph, nodes);
+        std::vector<std::size_t> kernels, memsets;
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            cudaGraphNodeType type{};
+            check(cudaGraphNodeGetType(nodes[i], &type), "node type");
+            (type == cudaGraphNodeTypeKernel ? kernels : memsets).push_back(i);
+        }
+        const auto edge = [&](std::size_t a, std::size_t b) {
+            return std::find(edges.begin(), edges.end(), std::pair{a, b}) != edges.end();
+        };
+        bool shape = kernels.size() == 2 && memsets.size() == 2 && edges.size() == 4;
+        if (shape) {
+            // The first memset is the one no edge enters.
+            std::size_t first = memsets[0], second = memsets[1];
+            if (edge(kernels[0], first) || edge(kernels[1], first)) { std::swap(first, second); }
+            shape = edge(first, kernels[0]) && edge(first, kernels[1]) &&
+                    edge(kernels[0], second) && edge(kernels[1], second);
+        }
+        if (!shape) {
+            std::cerr << "FAIL branched project T=" << t << ": " << kernels.size() << " kernels, "
+                      << memsets.size() << " memsets, " << edges.size()
+                      << " edges; the branch is not beside the other product\n";
+            ++failures;
+        }
+        check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+        check(cudaGraphLaunch(exec, stream), "graph launch");
+        check(cudaStreamSynchronize(stream), "graph");
+        check(cudaGraphExecDestroy(exec), "exec destroy");
+        check(cudaGraphDestroy(graph), "graph destroy");
+        check(cudaStreamDestroy(stream), "stream destroy");
+        std::vector<float> a(floats), b(floats), g(floats);
+        want.copy_to_host(a.data(), want.bytes);
+        direct.copy_to_host(b.data(), direct.bytes);
+        captured.copy_to_host(g.data(), captured.bytes);
+        if (std::memcmp(a.data(), b.data(), want.bytes) != 0 ||
+            std::memcmp(a.data(), g.data(), want.bytes) != 0) {
+            std::cerr << "FAIL branched project T=" << t
+                      << " differs from one launch per product\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
+// Column j of a PTQ1_0 vector product is the same at every width one kernel takes: a column's
+// arithmetic does not depend on the other columns. K = 5120 and 17408 at 96 rows, every width from
+// the kernel's first (2 where the tensor cores take 2 to 20 columns and one column the lane kernel,
+// else 1) to the type's vector width.
+int first_column_width(int most) { return most > 8 ? 2 : 1; }
+
+int run_column_widths(const TypeCase& c, std::uint32_t seed) {
+    const auto type   = ops::detail::gguf_type(c.qtype);
+    const int most    = ops::gguf::vector_columns(type);
+    constexpr int kRows = 96;
+    int failures      = 0;
+    for (const std::int32_t kK : {5120, 17408}) {
+        std::mt19937 rng(seed + kK);
+        const auto host_blocks = random_blocks(c, kRows, kK, rng);
+        DeviceBuffer blocks(host_blocks.size());
+        blocks.copy_from_host(host_blocks.data(), host_blocks.size());
+        const std::int64_t row_bytes = std::int64_t(kK / 128) * 28;
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        std::vector<__nv_bfloat16> x_host(std::size_t(kK) * most);
+        for (auto& v : x_host) { v = __float2bfloat16(normal(rng)); }
+        DeviceBuffer x_device(x_host.size() * sizeof(__nv_bfloat16));
+        x_device.copy_from_host(x_host.data(), x_host.size() * sizeof(__nv_bfloat16));
+        DeviceBuffer act(ops::gguf::vector_activation_bytes(kK, most));
+        DeviceBuffer out(std::size_t(kRows) * most * sizeof(float));
+        const auto run = [&](int t) {
+            ops::gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x_device.p), kK,
+                                                  t, nullptr, act.p, nullptr,
+                                                  ops::gguf::vector_activation_transposed(type, t));
+            ops::gguf::VectorOutput o;
+            o.f32           = static_cast<float*>(out.p);
+            o.column_stride = kRows;
+            ops::gguf::vector_product(type, blocks.p, row_bytes, kRows, kK, act.p, t, o, nullptr);
+            check(cudaDeviceSynchronize(), "column widths");
+            std::vector<float> host(std::size_t(kRows) * t);
+            out.copy_to_host(host.data(), host.size() * sizeof(float));
+            return host;
+        };
+        const auto widest = run(most);
+        for (int t = first_column_width(most); t < most; ++t) {
+            const auto got = run(t);
+            if (std::memcmp(got.data(), widest.data(), got.size() * sizeof(float)) != 0) {
+                std::cerr << "FAIL " << c.name << " K=" << kK << " T=" << t
+                          << " columns differ from the same columns at T=" << most << '\n';
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
+// The token-table gather reading its table in place from page-locked host memory mapped into the
+// device (`--embedding-residency host`), at the Qwen3.8-27B width: the rows must be bit for bit the
+// ones the same gather reads from a device copy, which are the exact weights rounded to BF16, in a
+// direct launch and in a replayed CUDA graph. `vocabulary` rows tile a random 4096-row block.
+int run_mapped_table(const TypeCase& c, std::uint32_t seed, std::int32_t vocabulary) {
+    constexpr std::int32_t kK       = 5120;
+    constexpr std::int32_t kDistinct = 4096;
+    std::mt19937 rng(seed);
+    int failures = 0;
+
+    const auto distinct           = random_blocks(c, kDistinct, kK, rng);
+    const auto block              = gguf_block_shape(c.qtype);
+    const std::int64_t row_bytes  = std::int64_t(kK / block.elements) * block.bytes;
+    const std::size_t table_bytes = std::size_t(vocabulary) * row_bytes;
+    HostPages host(table_bytes);
+    for (std::size_t offset = 0; offset < table_bytes; offset += distinct.size()) {
+        std::memcpy(host.data() + offset, distinct.data(),
+                    std::min(distinct.size(), table_bytes - offset));
+    }
+    host.pin(true);
+    void* alias = nullptr;
+    check(cudaHostGetDevicePointer(&alias, host.data(), 0), "map the host table");
+    DeviceBuffer device_table(table_bytes);
+    device_table.copy_from_host(host.data(), table_bytes);
+    const Weight mapped   = gguf_weight(c.qtype, alias, vocabulary, kK);
+    const Weight resident = gguf_weight(c.qtype, device_table.p, vocabulary, kK);
+
+    constexpr std::int32_t kMaxT = 2048;
+    DeviceBuffer ids_device(kMaxT * sizeof(std::int32_t));
+    DeviceBuffer from_host(std::size_t(kK) * kMaxT * sizeof(__nv_bfloat16));
+    DeviceBuffer from_device(from_host.bytes);
+    DeviceBuffer exact_device(std::size_t(kK) * kMaxT * sizeof(float));
+    std::vector<__nv_bfloat16> got(std::size_t(kK) * kMaxT);
+    std::vector<__nv_bfloat16> want(got.size());
+    std::vector<float> exact(got.size());
+    std::uniform_int_distribution<std::int32_t> row(0, vocabulary - 1);
+    const auto draw_ids = [&](std::int32_t t) {
+        std::vector<std::int32_t> ids(t);
+        for (auto& id : ids) { id = row(rng); }
+        // The table's first and last rows, and a repeat.
+        ids[0] = vocabulary - 1;
+        if (t > 1) { ids[1] = 0; }
+        if (t > 2) { ids[2] = ids[0]; }
+        ids_device.copy_from_host(ids.data(), ids.size() * sizeof(std::int32_t));
+        return ids;
+    };
+    const auto compare_rows = [&](const std::string& label, std::int32_t t) {
+        const std::size_t count = std::size_t(kK) * t;
+        from_host.copy_to_host(got.data(), count * sizeof(__nv_bfloat16));
+        from_device.copy_to_host(want.data(), count * sizeof(__nv_bfloat16));
+        exact_device.copy_to_host(exact.data(), count * sizeof(float));
+        if (std::memcmp(got.data(), want.data(), count * sizeof(__nv_bfloat16)) != 0) {
+            std::cerr << "FAIL " << c.name << ' ' << label << ": host-table rows differ from the "
+                      << "device table's\n";
+            ++failures;
+            return;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            if (__bfloat162float(got[i]) != __bfloat162float(__float2bfloat16(exact[i]))) {
+                std::cerr << "FAIL " << c.name << ' ' << label << ": element " << i
+                          << " is not the exact weight rounded to BF16\n";
+                ++failures;
+                return;
+            }
+        }
+    };
+    const auto launch = [&](const Weight& table, DeviceBuffer& out, std::int32_t t,
+                            cudaStream_t stream) {
+        Tensor ids(ids_device.p, DType::I32, {t});
+        Tensor rows(out.p, DType::BF16, {kK, t});
+        ops::embedding(ids, table, rows, stream);
+    };
+    const auto oracle = [&](std::int32_t t) {
+        ops::gguf::dequantize_rows(ops::detail::gguf_type(c.qtype), device_table.p, row_bytes, kK,
+                                   static_cast<const std::int32_t*>(ids_device.p), t,
+                                   static_cast<float*>(exact_device.p), kK, nullptr);
+    };
+
+    for (const std::int32_t t : {1, 7, 128, kMaxT}) {
+        (void)draw_ids(t);
+        launch(mapped, from_host, t, nullptr);
+        launch(resident, from_device, t, nullptr);
+        oracle(t);
+        check(cudaDeviceSynchronize(), "mapped embedding");
+        compare_rows("T=" + std::to_string(t), t);
+    }
+
+    // A decode graph captures the gather once and replays it with new ids each round.
+    constexpr std::int32_t kGraphT = 8;
+    cudaStream_t stream = nullptr;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    cudaGraph_t graph    = nullptr;
+    cudaGraphExec_t exec  = nullptr;
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+    launch(mapped, from_host, kGraphT, stream);
+    check(cudaStreamEndCapture(stream, &graph), "end capture");
+    check(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+    for (int round = 0; round < 3; ++round) {
+        (void)draw_ids(kGraphT);
+        check(cudaGraphLaunch(exec, stream), "replay");
+        check(cudaStreamSynchronize(stream), "replay");
+        launch(resident, from_device, kGraphT, nullptr);
+        oracle(kGraphT);
+        check(cudaDeviceSynchronize(), "graph reference");
+        compare_rows("graph round " + std::to_string(round), kGraphT);
+    }
+    check(cudaGraphExecDestroy(exec), "destroy graph");
+    check(cudaGraphDestroy(graph), "destroy graph");
+    check(cudaStreamDestroy(stream), "destroy stream");
+    return failures;
 }
 
 } // namespace
 
-int main(int argc, char** argv) {
+int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
     try {
-        if (std::getenv("NINFER_TEST_GGUF_CROSS_DEVICE")) {
-            return devices >= 2 ? cross_device_matrix() : 77;
-        }
         int failures      = 0;
         std::uint32_t seed = 9001;
-        std::vector<std::string> formats;
-        std::vector<std::int32_t> dimensions{1536, 2560, 2816, 2112, 704};
-        std::vector<std::int32_t> widths{1, 2, 3, 4, 5, 8, 9, 17, 40, 70, 130};
-        const auto split = [](std::string_view value) {
-            std::vector<std::string> out;
-            while (!value.empty()) {
-                const auto end = value.find(',');
-                const auto item = value.substr(0, end);
-                if (item.empty()) throw std::invalid_argument("empty filter value");
-                out.emplace_back(item);
-                if (end == std::string_view::npos) return out;
-                value.remove_prefix(end + 1);
+        for (const auto& c : cases()) {
+            const bool cooperative = c.qtype == QType::GGUF_Q4_K || c.qtype == QType::GGUF_Q6_K;
+            for (const std::string_view schedule :
+                 cooperative ? std::vector<std::string_view>{"scalar", "cooperative"}
+                             : std::vector<std::string_view>{""}) {
+                std::optional<ops::DeviceRouteForce> force;
+                if (!schedule.empty()) {
+                    force.emplace("gguf_vector/" + std::string(c.name), std::string(schedule));
+                }
+                for (const std::int32_t k : {1536, 2560, 2816, 2112, 704}) {
+                    if (k % gguf_block_shape(c.qtype).elements != 0) { continue; }
+                    const int f = run_type(c, seed++, k);
+                    std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " K=" << k
+                              << (schedule.empty() ? "" : " ") << schedule << '\n';
+                    failures += f;
+                }
             }
-            throw std::invalid_argument("empty filter value");
-        };
-        const auto numbers = [&](std::string_view value) {
-            std::vector<std::int32_t> out;
-            for (const auto& item : split(value)) {
-                std::int32_t n = 0;
-                const auto parsed = std::from_chars(item.data(), item.data() + item.size(), n);
-                if (parsed.ec != std::errc{} || parsed.ptr != item.data() + item.size() || n <= 0)
-                    throw std::invalid_argument("filter requires positive integers");
-                out.push_back(n);
-            }
-            return out;
-        };
-        for (int i = 1; i < argc; ++i) {
-            const std::string_view flag = argv[i];
-            if (++i >= argc) throw std::invalid_argument("GGUF filter needs a value");
-            if (flag == "--formats") formats = split(argv[i]);
-            else if (flag == "--k") dimensions = numbers(argv[i]);
-            else if (flag == "--widths") widths = numbers(argv[i]);
-            else throw std::invalid_argument("unknown GGUF filter");
-        }
-        for (const auto& name : formats) {
-            const auto inventory = cases();
-            if (std::none_of(inventory.begin(), inventory.end(), [&](const auto& c) { return name == c.name; }))
-                throw std::invalid_argument("unknown GGUF format: " + name);
         }
         for (const auto& c : cases()) {
-            if (!formats.empty() && std::find(formats.begin(), formats.end(), c.name) == formats.end()) continue;
-            for (const std::int32_t k : dimensions) {
-                if (k % gguf_block_shape(c.qtype).elements != 0)
-                    continue;
-                const int f = run_type(c, seed++, k, widths);
-                std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " K=" << k
-                          << '\n';
+            for (const auto [k, first] :
+                 {std::pair{2304, 201}, std::pair{2304, 9000}, std::pair{2304, 20000},
+                  std::pair{5120, 201}, std::pair{5120, 9000}}) {
+                if (k % gguf_block_shape(c.qtype).elements != 0) { continue; }
+                const int f = run_jobs(c, seed++, k, first);
+                std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " vector_products K="
+                          << k << " rows " << first << "\n";
                 failures += f;
             }
+        }
+        {
+            const int f = run_grouped_project(seed++);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf_vector_project grouped by type\n";
+            failures += f;
+        }
+        {
+            const int f = run_branched_project(seed++);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf_vector_project on a graph branch\n";
+            failures += f;
+        }
+        {
+            const int f = run_linear_together(seed++);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "linear_together over GGUF problems\n";
+            failures += f;
+        }
+        // The latent widths of Edge0's routed experts: gate and up K = 1792 (145B) or 1280 (120B) in
+        // NVFP4 or Q3_K, down K = 640 in NVFP4 or IQ4_NL.
+        for (const auto& c : cases()) {
+            if (c.qtype != QType::GGUF_NVFP4 && c.qtype != QType::GGUF_Q3_K &&
+                c.qtype != QType::GGUF_IQ4_NL) {
+                continue;
+            }
+            for (const std::int32_t k : {1792, 1280, 640}) {
+                const bool down = k == 640;
+                if ((c.qtype == QType::GGUF_Q3_K && down) || (c.qtype == QType::GGUF_IQ4_NL && !down)) {
+                    continue;
+                }
+                const int f = run_type(c, seed++, k);
+                std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " K=" << k << '\n';
+                failures += f;
+            }
+        }
+        for (const std::string_view schedule : {"", "async"}) {
+            ops::DeviceRouteForce force("gguf_matrix/q4_k", std::string(schedule));
+            for (const auto& c : cases()) {
+                if (c.qtype != QType::GGUF_Q4_K) { continue; }
+                for (const std::int32_t k : {2560, 5120}) {
+                    const int f = run_type(c, seed++, k);
+                    std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " K=" << k
+                              << " matrix " << (schedule.empty() ? "compiled" : schedule) << '\n';
+                    failures += f;
+                }
+            }
+        }
+        // PTQ1_0 at Ternary Bonsai 2.5's widths and at 32 blocks a row: the vector kernel's lanes a
+        // row set are 8, 16 and 32 there (ggml_bridge_ptq1.cuh), and the matrix kernel's compiled and
+        // asynchronous tile loops.
+        for (const std::string_view schedule : {"", "async"}) {
+            ops::DeviceRouteForce force("gguf_matrix/ptq1_0", std::string(schedule));
+            for (const auto& c : cases()) {
+                if (c.qtype != QType::GGUF_PTQ1_0) { continue; }
+                for (const std::int32_t k : {5120, 6144, 4096}) {
+                    if (!schedule.empty() && k != 5120) { continue; }
+                    const int f = run_type(c, seed++, k);
+                    std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " K=" << k
+                              << " matrix " << (schedule.empty() ? "compiled" : schedule) << '\n';
+                    failures += f;
+                }
+            }
+        }
+        // PTQ1_0's vector kernels at rows that are no whole number of their row groups (32 rows, 16
+        // of a fused product, two of the lane kernel's row sets) at K = 384, fewer blocks than the
+        // tensor-core form has warps, and K = 17408, the 27B's down product, at the widths they take.
+        for (const auto& c : cases()) {
+            if (c.qtype != QType::GGUF_PTQ1_0) { continue; }
+            const int most = ops::gguf::vector_columns(ops::detail::gguf_type(c.qtype));
+            std::vector<std::int32_t> widths;
+            for (const std::int32_t t : {1, 2, 4, 8, 9, 16, 17, 20}) {
+                if (t <= most) { widths.push_back(t); }
+            }
+            for (const auto [k, rows] : {std::pair{384, 23}, std::pair{17408, 201}}) {
+                const int f = run_type(c, seed++, k, rows, widths);
+                std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " K=" << k
+                          << " rows " << rows << " T<=" << widths.back() << '\n';
+                failures += f;
+            }
+            const int f = run_column_widths(c, seed++);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " columns equal at T="
+                      << first_column_width(most) << ".." << most << '\n';
+            failures += f;
+        }
+        // Rows that are no whole number of the matrix kernel's 128-row tiles: Qwen4-35B-A3B's Gated
+        // DeltaNet a and b projections (32 rows over K = 2048) and 200 rows. Up to 64 columns they
+        // loop the vector kernel, above that they take the dequantized BF16 GEMM, in every format.
+        for (const auto& c : cases()) {
+            if (2048 % gguf_block_shape(c.qtype).elements != 0) { continue; }
+            for (const std::int32_t rows : {32, 200}) {
+                const int f = run_type(c, seed++, 2048, rows);
+                std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name << " K=2048 rows "
+                          << rows << '\n';
+                failures += f;
+            }
+        }
+        // The local Qwen3.8-27B artifact's IQ2_S table at its full vocabulary; the other formats
+        // a 27B GGUF conversion may store its table in, over a smaller one.
+        for (const auto& c : cases()) {
+            const bool iq2_s = c.qtype == QType::GGUF_IQ2_S;
+            if (!iq2_s && c.qtype != QType::GGUF_Q8_0 && c.qtype != QType::GGUF_Q4_K &&
+                c.qtype != QType::GGUF_Q6_K && c.qtype != QType::GGUF_IQ3_S) {
+                continue;
+            }
+            const int f = run_mapped_table(c, seed++, iq2_s ? 248320 : 8192);
+            std::cout << (f == 0 ? "OK   " : "FAIL ") << "gguf " << c.name
+                      << " embedding from mapped host memory\n";
+            failures += f;
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " GGUF Linear\n";
         return failures == 0 ? 0 : 1;

@@ -96,6 +96,47 @@ struct RequestHostTiming {
     }
 };
 
+// Adds what one of a request's sequences measured to the sums of its earlier ones (a request
+// queued again after a banned-word rewind runs several).
+inline void accumulate_measurements(GenerationTimings& into, const GenerationTimings& from) {
+    into.vision_seconds += from.vision_seconds;
+    into.prefill_seconds += from.prefill_seconds;
+    into.overlay_windows += from.overlay_windows;
+    into.overlay_window_seconds += from.overlay_window_seconds;
+    into.overlay_evict_seconds += from.overlay_evict_seconds;
+    into.overlay_restore_seconds += from.overlay_restore_seconds;
+    into.overlay_evicted_bytes += from.overlay_evicted_bytes;
+    into.overlay_staged_bytes += from.overlay_staged_bytes;
+    into.overlay_exclusive_windows += from.overlay_exclusive_windows;
+    into.decode_seconds += from.decode_seconds;
+}
+
+inline void accumulate_measurements(SpeculativeStats& into, SpeculativeStats&& from) {
+    const auto add = [](std::vector<std::uint64_t>& sum, const std::vector<std::uint64_t>& part) {
+        if (sum.size() < part.size()) { sum.resize(part.size(), 0); }
+        for (std::size_t index = 0; index < part.size(); ++index) { sum[index] += part[index]; }
+    };
+    if (!into.enabled && into.rounds == 0) {
+        into.backend      = from.backend;
+        into.enabled      = from.enabled;
+        into.draft_window = from.draft_window;
+        into.adaptive     = from.adaptive;
+    }
+    into.rounds += from.rounds;
+    into.drafted_tokens += from.drafted_tokens;
+    into.accepted_tokens += from.accepted_tokens;
+    into.fallback_steps += from.fallback_steps;
+    add(into.accepted_per_position, from.accepted_per_position);
+    into.window_transitions += from.window_transitions;
+    add(into.rounds_per_window, from.rounds_per_window);
+    into.ngram_rounds += from.ngram_rounds;
+    into.ngram_drafted_tokens += from.ngram_drafted_tokens;
+    into.ngram_accepted_tokens += from.ngram_accepted_tokens;
+    into.ngram_archive_rounds += from.ngram_archive_rounds;
+    into.ngram_archive_drafted_tokens += from.ngram_archive_drafted_tokens;
+    into.ngram_archive_accepted_tokens += from.ngram_archive_accepted_tokens;
+}
+
 enum class EngineRequestState : std::uint8_t {
     Waiting,
     Materializing,
@@ -201,15 +242,55 @@ struct RequestRecord {
     std::uint64_t backfill_epoch         = 0;
     BackfillClass backfill_class         = BackfillClass::None;
     std::uint32_t computed_prompt_tokens = 0;
+    // Prompt tokens of steps cut under the stall budget not yet charged as a whole chunk's quantum
+    // (prefill_step_quanta).
+    std::uint32_t paced_prefill_tokens = 0;
     GenerationTimings generation_timings;
     RequestHostTiming host_timing;
     SpeculativeStats speculative_stats;
     // The switch to post-thinking sampling has been applied to this request's lane.
     bool post_thinking_applied = false;
+    // Presence/frequency penalties are currently zeroed on this lane while a tool call is open.
+    bool tool_penalty_exempt   = false;
     MaterializationDiagnostics materialization_diagnostics;
     // The catalog cell and session digest the finished session was retained under, if any.
     std::int32_t retained_slot = -1;
     std::string retained_session_digest;
+
+    // A request whose sequence ends before its answer does and that queues again: a banned-word
+    // rewind (bad_words), which the Program cannot take back to an earlier state, or a park, which
+    // gives the Device KV pool back to the other requests (EngineCore::park_for_device_kv). Its
+    // prompt is then the submitted one followed by the generated tokens kept, the cache resumes it
+    // from the deepest state it holds, and its first draw is the position after them
+    // (EngineCore::requeue_request).
+    struct Requeue {
+        // The prompt as submitted, which every requeue continues.
+        PreparedPrompt prompt;
+        // The submitted output limit and sampling, which a requeue resolves again.
+        std::uint32_t requested_output_tokens = 0;
+        ResolvedSamplingParameters sampling;
+        // The generated tokens the pending rewind or park keeps; set from its commit until the
+        // request settles and queues again.
+        std::optional<std::uint32_t> target;
+        std::uint32_t requeues = 0;
+        // The parks among the requeues.
+        std::uint32_t parks = 0;
+        // The generated tokens before the switch to post-thinking sampling, once it is applied.
+        std::optional<std::uint32_t> post_thinking_at;
+        // The first admission's Begin, which the result reports, and what the ended sequences
+        // measured.
+        std::optional<BeginSummary> begin;
+        GenerationTimings timings;
+        SpeculativeStats speculative;
+    };
+    std::optional<Requeue> requeue;
+    // Set while the Device KV pool is short (EngineCore::park_for_device_kv): the request's next
+    // commit ends its sequence after the round's tokens and queues it again.
+    bool park_requested = false;
+    // A parked request waiting in the queue to resume.
+    bool parked = false;
+    // The oldest request sits out decode rounds while a park frees the pages its lease needs.
+    bool lease_hold = false;
 
     std::mutex mutex;
     std::condition_variable cv;

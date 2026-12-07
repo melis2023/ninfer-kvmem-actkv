@@ -42,6 +42,7 @@ KV_CACHE_NAMES = {
     "rk2v4-e8": "rotated-k2e8g64-v4g32",
     "nvfp4": "nvfp4",
     "k8v4": "k8v4",
+    "bf16p": "bf16p",
 }
 
 SEEDS = (
@@ -92,7 +93,7 @@ WARMUP_FIXTURE = "text_smoke_zh"
 RUN_ARTIFACT_TYPE = "ninfer_serve_corpus_result"
 RUN_SCHEMA_VERSION = 8
 SERVER_LOG_ARTIFACT_TYPE = "ninfer_serve_request_log"
-SERVER_LOG_SCHEMA_VERSION = 29
+SERVER_LOG_SCHEMA_VERSION = 30
 STARTUP_TIMEOUT_SECONDS = 1800.0
 REQUEST_TIMEOUT_SECONDS = 24.0 * 60.0 * 60.0
 LOG_EVENT_TIMEOUT_SECONDS = 10.0

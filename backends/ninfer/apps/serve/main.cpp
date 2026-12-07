@@ -1,6 +1,6 @@
 #include "ninfer_build_id.h"
 #include "product/module_identity.h"
-#include "kvmem/launch_contract.hpp"
+#include "product/hub/hub.h"
 #include "product/logging/engine_diagnostics.h"
 #include "product/logging/logging.h"
 #include "product/logging/startup_log.h"
@@ -217,10 +217,6 @@ std::string binary_identity() {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string(argv[1]) == "--kvmem-capabilities") {
-        std::cout << kvmem::launch_capabilities("ninfer") << '\n';
-        return 0;
-    }
     std::set_terminate(log_terminate);
     ninfer::serve::ServeOptions options;
     try {
@@ -237,9 +233,11 @@ int main(int argc, char** argv) {
         std::cout << ninfer::serve::serve_usage_text(argv[0]);
         return 0;
     }
-    options.build_version = std::string(NINFER_VERSION) + "+" + NINFER_BUILD_ID;
+    options.build_version   = std::string(NINFER_VERSION) + "+" + NINFER_BUILD_ID;
+    options.build_toolchain = NINFER_TOOLCHAIN;
     if (options.version_requested) {
-        std::cout << "ninfer-serve " << options.build_version << '\n';
+        std::cout << "ninfer-serve " << options.build_version << " (" << options.build_toolchain
+                  << ")\n";
         return 0;
     }
     // --log-colours on colours the statistics tokens as well as the levels; off keeps the log plain.
@@ -259,13 +257,23 @@ int main(int argc, char** argv) {
     }
     ninfer::product::LoggingRuntime logging(logging_options);
     const std::shared_ptr<spdlog::logger> logger = logging.logger();
-    if (options.requested_ngram_draft_tokens) {
-        logger->warn("ngram draft tokens reduced from {} to {} for max concurrency {}",
-                     *options.requested_ngram_draft_tokens, options.speculative.ngram_draft_tokens,
-                     options.max_concurrency);
-    }
     ninfer::product::StartupLogRenderer startup_log(logging);
     ninfer::serve::OperationalLog operational_log(logger);
+    if (!options.router()) {
+        // OWNER/REPO[:FILE] names an artifact on the Hugging Face Hub, fetched into its cache.
+        try {
+            options.artifact_path = ninfer::product::hub::resolve_artifact(
+                options.artifact_path, [&](const std::string& line) { logger->info("{}", line); });
+            if (!options.loop_depth.adapter.empty()) {
+                options.loop_depth.adapter = ninfer::product::hub::resolve_artifact(
+                    options.loop_depth.adapter.string(),
+                    [&](const std::string& line) { logger->info("{}", line); });
+            }
+        } catch (const std::exception& exception) {
+            logger->error("{}", exception.what());
+            return 1;
+        }
+    }
     // Stop prompts use the transient bottom line beneath the statistics panel; output without one
     // (redirected, or not a terminal) logs them instead.
     const std::shared_ptr<ninfer::product::TerminalProgress> console_line =
@@ -304,6 +312,10 @@ int main(int argc, char** argv) {
 
     try {
         ninfer::serve::HttpServer server(options, logger, logging.terminal_panel());
+        // POST /shutdown (opt-in via --admin-token) takes the exact Ctrl+Break path: the
+        // Terminate dispatch is non-blocking, so the HTTP 202 is acknowledged first and the stop
+        // (listener close, requests cancelled, prefix-cache save, exit) outlives the response.
+        server.on_shutdown([] { (void)StopEvents::dispatch(StopEvent::Terminate); });
         if (!server.bind()) {
             operational_log.bind_failure(options.host, options.port);
             return 1;
@@ -313,7 +325,7 @@ int main(int argc, char** argv) {
         // has been listenable since bind() either way; the difference is whether a caller arriving
         // during the ten seconds of weight loading gets a documented "still loading" or a hang.
         server.start_serving_during_startup();
-        logger->info("build {}", options.build_version);
+        logger->info("build {} ({})", options.build_version, options.build_toolchain);
 
         if (!options.slot_save_path.empty()) {
             std::error_code directory_error;
@@ -328,9 +340,6 @@ int main(int argc, char** argv) {
         // One model's service: its Engine loaded and warmed up. Single-model mode builds it before
         // the registry exists, to learn the model's public id; router mode builds each on demand.
         const auto make_service = [&](const ninfer::serve::ServeOptions& model_options) {
-            if (options.router() && model_options.kvmem.selected_tokens != 0) {
-                throw std::invalid_argument("KVMem is not supported in model router mode");
-            }
             auto service = std::make_unique<ninfer::serve::GenerationService>(
                 model_options, startup_log.observer(),
                 ninfer::product::engine_diagnostic_observer(logger),
@@ -361,46 +370,45 @@ int main(int argc, char** argv) {
             try {
                 first = make_service(options);
             } catch (const std::exception& exception) {
-                operational_log.server_failure(false, exception.what());
+                // The startup log names the phase that failed; this is why.
+                logger->error("{}", exception.what());
                 return 1;
             }
             definitions.push_back(
                 ninfer::serve::ModelDefinition{.id = ninfer::serve::resolve_public_model_id(
                                                    options, first->load_summary().model_name),
                                                .options         = options,
-                                               .arguments       = options.model_arguments,
+                                               .arguments       = options.effective_arguments,
                                                .load_on_startup = true});
         } else {
-            std::optional<ninfer::serve::PresetFile> preset;
+            std::optional<ninfer::product::ConfigFile> preset;
             if (options.models_preset) {
-                std::ifstream file(*options.models_preset);
-                if (!file) {
-                    operational_log.server_failure(false, "cannot read --models-preset " +
-                                                              options.models_preset->string());
+                try {
+                    preset = ninfer::product::read_config_file(*options.models_preset);
+                } catch (const std::exception& exception) {
+                    operational_log.server_failure(false, std::string("--models-preset ") +
+                                                              exception.what());
                     return 1;
                 }
-                std::stringstream text;
-                text << file.rdbuf();
-                preset = ninfer::serve::parse_preset_file(text.str());
             }
             for (ninfer::serve::CatalogModel& model : ninfer::serve::build_catalog(
-                     options.models_dir, preset, options.model_arguments)) {
-                std::vector<std::string> words{argv[0], model.artifact.string()};
-                words.insert(words.end(), model.arguments.begin(), model.arguments.end());
-                std::vector<char*> model_argv;
-                for (std::string& word : words) { model_argv.push_back(word.data()); }
-                ninfer::serve::ServeOptions model_options = ninfer::serve::parse_serve_options(
-                    static_cast<int>(model_argv.size()), model_argv.data());
+                     options.models_dir, preset, options.model_layers)) {
+                ninfer::serve::ServeOptions model_options =
+                    ninfer::serve::parse_serve_options(ninfer::product::CommandLine{
+                        .program  = argv[0],
+                        .artifact = model.artifact.string(),
+                        .layers   = model.layers});
                 // The router owns the address, the key and the logs; a model never binds its own.
                 model_options.host              = options.host;
                 model_options.port              = options.port;
                 model_options.api_key           = options.api_key;
                 model_options.model_id_override = model.id;
+                std::vector<std::string> arguments = model_options.effective_arguments;
                 definitions.push_back(
                     ninfer::serve::ModelDefinition{.id              = model.id,
                                                    .aliases         = model.aliases,
                                                    .options         = std::move(model_options),
-                                                   .arguments       = model.arguments,
+                                                   .arguments       = std::move(arguments),
                                                    .load_on_startup = model.load_on_startup});
             }
         }
@@ -410,7 +418,9 @@ int main(int argc, char** argv) {
                 .models_max  = options.models_max,
                 .autoload    = options.models_autoload,
                 .sleep_idle  = std::chrono::seconds(options.sleep_idle_seconds),
-                .unload_idle = std::chrono::seconds(options.unload_idle_seconds)},
+                .unload_idle  = std::chrono::seconds(options.unload_idle_seconds),
+                .switch_after = std::chrono::seconds(options.models_switch_seconds),
+                .hold_min     = std::chrono::seconds(options.models_hold_seconds)},
             [&](const ninfer::serve::ModelDefinition& definition)
                 -> std::unique_ptr<ninfer::serve::ModelService> {
                 if (first) {

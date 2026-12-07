@@ -4,6 +4,8 @@ set(ninfer_op_tests
   hadamard_transform
   silu_mul
   residual_add
+  steer_residual
+  loop
   sigmoid_mul
   hyper_connection
   ple_inject
@@ -14,9 +16,12 @@ set(ninfer_op_tests
   moe_route
   moe_experts
   moe_experts_gguf
+  moe_latent_gguf
   moe_experts_native
+  moe_expert_prefetch
   rmsnorm
   rmsnorm_pack_tail
+  rmsnorm_quantize
   gated_rmsnorm
   l2norm
   gated_delta_net
@@ -46,6 +51,10 @@ foreach(op IN LISTS ninfer_op_tests)
     LIBRARIES ninfer_ops)
 endforeach()
 
+ninfer_add_op_test(ninfer_q8_1_value_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_1_value.cu"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_gguf_moe_geglu_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_geglu.cpp"
   LIBRARIES ninfer_ops)
@@ -60,6 +69,10 @@ ninfer_add_op_test(ninfer_linear_topk_test
 
 ninfer_add_op_test(ninfer_candidate_selector_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_dflash2_ops_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dflash2_ops.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_softmax_attention_test
@@ -82,6 +95,17 @@ add_test(NAME ninfer_softmax_attention_rk4v4_e8_test
   COMMAND ninfer_tests ninfer_softmax_attention_test --rk4v4-e8-only)
 add_test(NAME ninfer_softmax_attention_rk2v4_e8_test
   COMMAND ninfer_tests ninfer_softmax_attention_test --rk2v4-e8-only)
+# Tensor-parallel shares of the two model geometries, over every KV storage.
+add_test(NAME ninfer_softmax_attention_tensor_share_test
+  COMMAND ninfer_tests ninfer_softmax_attention_test --tensor-shares-only)
+# Position-split ranks (strided pages, partial outputs and their merge) and invariant reductions.
+add_test(NAME ninfer_softmax_attention_position_split_test
+  COMMAND ninfer_tests ninfer_softmax_attention_test --position-split-only)
+add_test(NAME ninfer_softmax_attention_invariant_test
+  COMMAND ninfer_tests ninfer_softmax_attention_test --invariant-only)
+# A row maximum that holds over 510 key tiles of every storage's prompt kernels.
+add_test(NAME ninfer_softmax_attention_history_rescale_test
+  COMMAND ninfer_tests ninfer_softmax_attention_test --history-rescale-only)
 
 # Upstream's DFlash2 verification sweep. ~460 s: six storage families (five upstream, plus this
 # fork's rk8v4) over every narrow width, batch and base offset, so it gets a timeout well clear of
@@ -120,6 +144,9 @@ set_tests_properties(
   ninfer_softmax_attention_small_t_pipelined_pv_f16_test
   ninfer_softmax_attention_fp8_prompt_test
   ninfer_softmax_attention_pack_gqa_test
+  ninfer_softmax_attention_position_split_test
+  ninfer_softmax_attention_invariant_test
+  ninfer_softmax_attention_history_rescale_test
   PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_op_test(ninfer_sliding_window_attention_test
@@ -128,6 +155,10 @@ ninfer_add_op_test(ninfer_sliding_window_attention_test
 
 ninfer_add_op_test(ninfer_kv_cache_append_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_cache_append.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_kv_bf16p_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_bf16p.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_kv_plane_types_test
@@ -157,12 +188,19 @@ ninfer_add_op_test(ninfer_prepare_masked_block_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prepare_masked_block.cpp"
   LIBRARIES ninfer_ops)
 
+ninfer_add_op_test(ninfer_dspine_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_sparse_moe_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_moe.cpp"
   LIBRARIES ninfer_ops)
 add_test(NAME ninfer_sparse_moe_streaming_test
   COMMAND ninfer_tests ninfer_sparse_moe_test --streaming)
 set_tests_properties(ninfer_sparse_moe_streaming_test PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME ninfer_sparse_moe_shares_test
+  COMMAND ninfer_tests ninfer_sparse_moe_test --shares)
+set_tests_properties(ninfer_sparse_moe_shares_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_op_test(ninfer_sparse_moe_candidates_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_sparse_moe_candidates.cpp"
@@ -222,6 +260,11 @@ ninfer_add_op_test(ninfer_nvfp4_int8_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_int8_real.cpp"
   LIBRARIES ninfer_ops)
 set_tests_properties(ninfer_nvfp4_int8_real_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+
+# The part form over BF16 and row-split parts (a tensor-parallel rank's q/k/value and z rows).
+ninfer_add_op_test(ninfer_gdn_input_proj_parts_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_input_proj_parts.cpp"
+  LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_gdn_input_small_t_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_input_small_t.cpp"
@@ -302,6 +345,17 @@ foreach(mode IN ITEMS ngram-only onehot-distribution mtp-onehot mtp-distribution
   add_test(NAME ninfer_speculative_${test_suffix}_test
     COMMAND ninfer_tests ninfer_speculative_round_test --${mode})
   set_tests_properties(ninfer_speculative_${test_suffix}_test
+    PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
+endforeach()
+foreach(mode IN ITEMS default ngram-only mtp-onehot)
+  string(REPLACE "-" "_" test_suffix "${mode}")
+  set(mode_args "")
+  if(NOT mode STREQUAL "default")
+    set(mode_args "--${mode}")
+  endif()
+  add_test(NAME ninfer_speculative_fp32_logits_${test_suffix}_test
+    COMMAND ninfer_tests ninfer_speculative_round_test --fp32-logits ${mode_args})
+  set_tests_properties(ninfer_speculative_fp32_logits_${test_suffix}_test
     PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240)
 endforeach()
 set_tests_properties(ninfer_speculative_wide_accept_test PROPERTIES TIMEOUT 600)

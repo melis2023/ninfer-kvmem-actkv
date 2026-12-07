@@ -1,4 +1,4 @@
-#include "models/qwen3_5/program/planning/graph_profiles.h"
+﻿#include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/load_options.h"
 #include "ninfer/ops/softmax_attention.h"
 #include <algorithm>
@@ -164,7 +164,7 @@ std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
     std::sort(ends.begin(), ends.end());
     ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
 
-    std::vector<GraphExecutionProfile> profiles = graph_profiles_through(capacity - 1, ends);
+    std::vector<GraphExecutionProfile> profiles = graph_profiles_through(capacity, ends);
     // Profiles share an executable when every attention call they capture launches the same node
     // sequence: the target verify and the MTP batch (verify_window + 1 columns up to
     // max + V + 1) and each autoregressive draft step (one column up to max + V + 2 + step), the
@@ -200,7 +200,7 @@ std::vector<GraphExecutionProfile> dflash_graph_profiles(SpeculativeBackend back
         throw std::invalid_argument("invalid masked draft graph dimensions");
     }
     if (is_sparse_draft_backend(backend)) {
-        auto profiles = graph_profiles_through(capacity - 1, {96, 511, 2047, 8191, 32767});
+        auto profiles = graph_profiles_through(capacity, {96, 511, 2047, 8191, 32767});
         for (std::size_t i = 0; i < profiles.size(); ++i) {
             profiles[i].topology_class = static_cast<std::uint32_t>(i);
         }
@@ -219,3 +219,4 @@ std::vector<GraphExecutionProfile> dflash_graph_profiles(SpeculativeBackend back
 }
 
 } // namespace ninfer::models::qwen3_5::detail
+

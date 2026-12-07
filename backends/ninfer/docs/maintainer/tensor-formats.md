@@ -17,6 +17,8 @@ Direct scalar formats preserve one logical scalar word per tensor element:
 | `bf16` | direct floating point | 16 | bfloat16 bit encoding |
 | `fp32` | direct floating point | 32 | IEEE-754 binary32 |
 | `int32` | direct signed integer | 32 | 32-bit two's-complement integer |
+| `fp16` | direct floating point | 16 | IEEE-754 binary16 |
+| `uint16` | direct unsigned integer | 16 | 16-bit unsigned word |
 
 Grouped quantized-weight formats preserve signed codes plus one scale per logical group:
 
@@ -28,7 +30,6 @@ Grouped quantized-weight formats preserve signed codes plus one scale per logica
 | `q6_g64_fp16` | 6 | 64 | `[-32, 31]` | one binary16 scale/group | 6.25 |
 | `q8_g32_fp16` | 8 | 32 | `[-127, 127]` | one binary16 scale/group | 8.50 |
 | `t2_g128_fp16` | 2 | 128 | `[-1, 1]` | one binary16 scale/group | 2.125 |
-| `ptq1_g128_fp16` | base 3 | 128 | `[-1, 1]` | one binary16 scale/group | 1.75 |
 
 The block-scaled floating-point weight format is:
 
@@ -43,8 +44,15 @@ The row-scaled floating-point weight formats are:
 | `fp8_e4m3fn_row_bf16` | E4M3FN, 8 bits/weight | one multiplier per logical row | BF16 |
 | `fp8_e4m3fn_row_fp16` | E4M3FN, 8 bits/weight | one multiplier per logical row | IEEE binary16 |
 
+The group-scaled floating-point weight format is OCP MXFP8:
+
+| Canonical name | Code | K group | Group scale | Full-group logical bits/weight |
+|---|---|---:|---|---:|
+| `mxfp8` | E4M3FN, 8 bits/weight | 32 | one E8M0 exponent byte/group | 8.25 |
+
 GGUF block formats keep ggml's quantized blocks byte for byte, so a GGUF tensor imports without
-decoding or requantizing:
+decoding or requantizing (`gguf_ptq1_0` is PrismML's ternary block: five base-3 digits a byte, one
+binary16 scale per 128 values, [ggml-org/llama.cpp#29672](https://github.com/ggml-org/llama.cpp/pull/29672)):
 
 | Canonical name | ggml type | Block values | Block bytes | Bits/weight |
 |---|---:|---:|---:|---:|
@@ -66,6 +74,9 @@ decoding or requantizing:
 | `gguf_iq2_s` | 22 | 256 | 82 | 2.5625 |
 | `gguf_iq4_xs` | 23 | 256 | 136 | 4.25 |
 | `gguf_iq1_m` | 29 | 256 | 56 | 1.75 |
+| `gguf_mxfp4` | 39 | 32 | 17 | 4.25 |
+| `gguf_nvfp4` | 40 | 64 | 36 | 4.50 |
+| `gguf_ptq1_0` | 143 | 128 | 28 | 1.75 |
 
 Each name fixes a code and scale contract. The format registry is implemented in
 [`tools/artifact/formats.py`](../../tools/artifact/formats.py) and
@@ -81,14 +92,14 @@ The registry keeps the following concerns separate.
 
 A **persistent numeric format** defines the logical words needed to recover a numeric tensor from
 an artifact. The closed registry contains direct scalar formats, grouped signed-integer formats,
-the block-scaled `nvfp4` format, and the row-scaled `fp8_e4m3fn_row_bf16` format. It does not
+the block-scaled `nvfp4` format, the row-scaled FP8 formats and the group-scaled `mxfp8` format. It does not
 identify a tensor's model role, physical byte layout, or supported consumer.
 
 ### 2.2 Direct scalar format
 
 A **direct scalar format** assigns one fixed-width logical word to every logical tensor coordinate.
 It defines the value of that word without a group, scale, zero point, or reconstruction step. `bf16`,
-`fp32`, and `int32` are direct scalar formats.
+`fp32`, `int32`, `fp16` and `uint16` are direct scalar formats.
 
 The adjective “direct” does not require a particular physical layout or prohibit a registered
 lossless storage transformation. It means only that layout decoding recovers the original logical
@@ -229,6 +240,22 @@ scale, zero point, saturation behavior, sentinel convention, or dependency on th
 type. Requirements such as nonnegativity, vocabulary bounds, or the meaning of `-1` belong to the
 specific tensor role.
 
+#### `fp16`
+
+`fp16` is IEEE-754 binary16: one sign bit at bit 15, a 5-bit exponent at bits 14 through 10 with
+bias 15, and a 10-bit trailing fraction at bits 9 through 0, with the standard binary16 zeros,
+subnormals (the least positive is `2^-24`), normal values, infinities and NaNs. As with BF16, all
+65,536 words are valid at the format layer and a direct layout recovers each word unchanged. The
+converter writes an `fp16` tensor only from FP16 source words or from values FP16 represents
+exactly. The STQ drafter of DeepSeek-V4.1 stores its sign vectors in it.
+
+#### `uint16`
+
+`uint16` is a 16-bit unsigned word, `value = u` for `u` in `[0, 65535]`, with no scale, sign or
+sentinel. It carries words whose meaning belongs to the consuming tensor role: the trellis words of
+an STQ matrix (DeepSeek-V4.1's STQ drafter), which no numeric conversion may produce or change;
+the converter takes them only from unsigned 16-bit source words.
+
 #### Common direct-format rules
 
 For a direct tensor, every logical coordinate owns one independent word of the selected format.
@@ -344,7 +371,23 @@ It rounds the reciprocal of the stored scale to FP32, multiplies each BF16 input
 reciprocal with an FP32 result, clamps to `[-448,448]`, then rounds to E4M3FN with ties to even.
 All-zero rows use positive-zero codes and scale. Each row is independent of chunk boundaries.
 
-### 3.5 GGUF block formats
+### 3.5 `mxfp8`
+
+`mxfp8` is a rank-two weight matrix `[N,K]` whose rows hold one E4M3FN code word per weight and one
+E8M0 scale byte per group of 32 consecutive columns. The code rules are those of Section 3.4: the
+NaN words `0x7f` and `0xff` are invalid. A scale byte `s` means `2^(s - 127)`; the stored bytes are
+at most 246, so the scale times any code is a finite binary32 value, and 255 (NaN) is invalid. For
+code word `c[n,k]` and scale byte `s[n, floor(k / 32)]`:
+
+```text
+w_hat[n,k] = exact_e4m3fn_to_binary32(c[n,k]) * 2^(s[n, floor(k / 32)] - 127)
+```
+
+The product is exact. Converters write `mxfp8` only where a BF16 source's every value is such a
+product (Inkling 2's BF16 expert banks), so the weights equal the source's bit for bit; there is no
+grouped quantization into it. The supported layout is `row_split_k128_v1` with one-byte scales.
+
+### 3.6 GGUF block formats
 
 A `gguf_*` weight is a row-major `[N,K]` matrix whose rows are `K / block_values` consecutive
 ggml blocks of the named type, each block the byte image of the `block_*` struct of
@@ -449,24 +492,6 @@ the word `0b10` (`-2`) is outside the valid artifact language, and one binary16 
 columns. It is the native representation of ternary checkpoints, whose values are exactly
 `scale * {-1, 0, +1}`; a converter repacks them without rounding. The format is defined only in
 the row-split layout.
-
-### 5.2.1 Native PTQ1
-
-The optional T5 packing described below represents the same ternary integers and FP16 scales;
-the two formats have different byte layouts and must never alias one another.
-
-`ptq1_g128_fp16` represents the same ternary values as T2 while preserving Prism PTQ1_0
-packing: every 128-column group has 24 base bytes, two tail bytes and one FP16 multiplier.
-It is supported only in `row_split_k128_v1`, with K a multiple of 128. It is a distinct codec;
-PTQ1 bytes must never be interpreted as T2's two-bit fields.
-
-The first 16 base bytes contain coordinates `16*s + b` for `s=0..4`, `b=0..15`.
-The next eight contain coordinates `80 + 8*s + b`; the two tail bytes contain coordinates
-`120 + 2*s + b` for `s=0..3`. A byte `u` at stage `s` decodes to
-`q = floor(3 * ((u * 3**s) mod 256) / 256) - 1`; the exact weight is `q * scale`.
-The encoder maps five digits (each `q+1`) to their base-3 integer `a` and stores
-`ceil(256*a/243)`. A tail byte uses four digits and `ceil(256*a/81)`.
-Finite signed FP16 scales, zeros and subnormals are preserved bit for bit on import.
 
 ### 5.3 Q8
 
@@ -776,56 +801,3 @@ input/output formats, output tolerance, and real target shapes. The
 3.4; a producer that copies an upstream quantized tensor is protected by exact source-word
 comparison, while any source-to-FP8 encoder is protected under its own named profile. Private
 activation quantization, staging, and accumulation remain implementation choices.
-
-
-## Optional native T5 packing
-
-`t5_g128_fp16` / `QType::T5_G128_FP16` uses `row_split_k128_v1`, group 128,
-FP16 scales, no high plane, and 26 code bytes per group. The scale plane follows
-ordinary RowSplit alignment. Matrices require whole 128-column groups; this
-implementation's compute routes require positive K divisible by 1024.
-
-Each 64-column unit occupies 13 bytes. For byte i < 12, g = floor(i/4), j = i%4,
-the five trits are the codes of columns `20*g + 4*m + j`, m=0..4. Byte 12 stores
-columns 60..63 and a zero fifth trit. Codes are 0/1/2 for logical -1/0/+1. Encode
-`v = sum(trit[m] * 3**(4-m))` as `ceil(256*v/243)`. Decode by repeatedly multiplying
-by 3, emitting the high byte and retaining the low byte. Noncanonical bytes and
-nonzero padding trits are rejected by the Python codec. A stored scalar is
-`(code-1) * FP16_scale`, with no zero point. Including scales, storage is 1.75 bits
-per weight, equal to PTQ1; conversion from PTQ1 is a lossless reordering, not a new
-weight quantization.
-
-Execution is opt-in through a separate artifact and `AllowA8` (or `AllowA4`, which
-also admits A8). T5 has no A16 compute fallback; A16-only calls fail explicitly.
-Existing PTQ1/T2 artifacts retain their own paths and policies. The public tensors
-are BF16. Per 128 activation columns, the private quantizer uses symmetric s8
-codes and an FP32 scale, introducing activation rounding within the A8 numerical
-allowance. dp4a serves 1..4 tokens, integer MMA serves 5..32, and larger calls use
-prefill tiles; row tails use the small-token tiled route. Routing is static and
-CUDA Graph capture does not perform host synchronization or persistent allocation.
-
-The same public operations accept T5: linear, residual linear_add, linear_swiglu,
-the Bonsai two-parent attention and GDN projections, ordinary/rotated embedding,
-and the registered full/reduced vocabulary linear_topk heads. Split parents must
-both use T5. Output rows are contiguous; the internal splitter also respects token
-strides for GDN's shared qkv allocation. Every transient allocation is charged to
-the operation's workspace query. Top-k uses A8 projection into BF16 logits before
-the existing reduction; it does not promise identical ranking to A16 near ties.
-
-Hadamard signs remain owned by artifact Uses and model producers. This port
-consumes the represented BF16 rows from existing fused RMSNorm/rotation and
-SwiGLU/rotation producers; it does not repeat rotation or adopt the donor's fully
-fused FP32-producer-to-A8 rounding boundary. The donor's 4090-specific wave-cost
-heuristic is replaced by complete 128-token tiles and a 64-token tail. Other
-shape thresholds and prefetch defaults are inherited starting points, not claims
-of optimal tuning on every GPU.
-
-Source: JGamboa/ninfer-4090-windows at
-e905787f067de89ef6ef28c52d65a2ce91d425ca (Apache-2.0; attribution in NOTICE).
-The integration is a removable patch; format name, QType value and tests belong
-to that patch, not to an unpinned assumption about future upstream compatibility.
-Use `python -m tools.convert.repack_t5 INPUT.ninfer OUTPUT.ninfer` to repack a
-native PTQ1 artifact while retaining other objects byte-for-byte. The converter
-verifies persisted codes/scales and copied-object hashes, saves a verification
-report, and does not overwrite the source. `bonsai2_27b_t5` is also available as a
-conversion recipe. Reverting to PTQ1 uses the original artifact.

@@ -116,8 +116,10 @@ ninfer::EngineOptions options_for(const char* artifact, const std::string& backe
     options.concurrent_prefill  = true;
     options.prefill_chunk       = 1024;
     options.enable_vision       = false;
-    options.use_cuda_graph      = true;
-    if (std::getenv("NINFER_NGRAM_TEST_NO_GRAPH")) { options.use_cuda_graph = false; }
+    options.cuda_graph_mode     = ninfer::CudaGraphMode::On;
+    if (std::getenv("NINFER_NGRAM_TEST_NO_GRAPH")) {
+        options.cuda_graph_mode = ninfer::CudaGraphMode::Off;
+    }
     options.kv_cache            = ninfer::KvCacheStorage::Nvfp4Group16;
     // NINFER_NGRAM_TEST_KV=bf16|int8 runs the same checks over another KV storage.
     if (const char* kv = std::getenv("NINFER_NGRAM_TEST_KV"); kv != nullptr) {

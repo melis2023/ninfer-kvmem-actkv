@@ -13,11 +13,14 @@ namespace ninfer::ops::detail {
 void bf16_gdn_norm_gating_proj_27_launch(const Tensor& x, const Tensor& norm_weight, float eps,
                                          Tensor& h, const Weight& a_weight, const Weight& b_weight,
                                          const Tensor& alog, const Tensor& bias, Tensor& g,
-                                         Tensor& beta, const Tensor* signs, cudaStream_t stream);
-
-void bf16_gdn_gating_proj_general_launch(const Tensor& x, const Weight& a_weight,
-    const Weight& b_weight, const Tensor& alog, const Tensor& bias,
-    Tensor& g, Tensor& beta, cudaStream_t stream);
+                                         Tensor& beta, const Tensor* signs, cudaStream_t stream,
+                                         void* vector_input = nullptr, bool transposed = false);
+// The same fused SIMT route over the 35B-A3B's 2048 rows and 32 heads.
+void bf16_gdn_norm_gating_proj_35_launch(const Tensor& x, const Tensor& norm_weight, float eps,
+                                         Tensor& h, const Weight& a_weight, const Weight& b_weight,
+                                         const Tensor& alog, const Tensor& bias, Tensor& g,
+                                         Tensor& beta, const Tensor* signs, cudaStream_t stream,
+                                         void* vector_input = nullptr, bool transposed = false);
 
 enum class Bf16GdnGatingTokenVariant {
     None,
@@ -72,11 +75,6 @@ void bf16_gdn_gating_proj_35_simt_c8_launch(const Tensor& x, const Weight& a_wei
     Bf16GdnGatingTokenVariant variant, const Tensor& x, const Weight& a_weight,
     const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,
     Tensor& beta, std::int32_t multiprocessor_count, cudaStream_t stream);
-[[nodiscard]] bool bf16_gdn_norm_gating_proj_35_mma_split32_launch(
-    Bf16GdnGatingTokenVariant variant, const Tensor& x, const Tensor& norm_weight, float eps,
-    Tensor& h, const Weight& a_weight, const Weight& b_weight, const Tensor& A_log,
-    const Tensor& dt_bias, void* workspace, Tensor& g, Tensor& beta,
-    std::int32_t multiprocessor_count, cudaStream_t stream);
 [[nodiscard]] bool bf16_gdn_gating_proj_35_mma_split16_launch(
     Bf16GdnGatingTokenVariant variant, const Tensor& x, const Weight& a_weight,
     const Weight& b_weight, const Tensor& A_log, const Tensor& dt_bias, void* workspace, Tensor& g,

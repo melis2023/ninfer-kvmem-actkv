@@ -264,7 +264,7 @@ void parse_objects(Directory& out, const Json& objects) {
     }
 }
 
-void parse_components(Directory& out, const Json& values) {
+void parse_components(Directory& out, const Json& values, DirectoryRole role) {
     if (!values.is_object() || values.empty()) {
         throw ArtifactError("components must be a nonempty object");
     }
@@ -278,9 +278,14 @@ void parse_components(Directory& out, const Json& values) {
         }
         if (value.contains("target")) {
             component.target = require_id(value.at("target"), name + " target");
-            if (!values.contains(*component.target)) {
+            if (role == DirectoryRole::Artifact && !values.contains(*component.target)) {
                 throw ArtifactError(name + ": missing target " + *component.target);
             }
+            if (role == DirectoryRole::Overlay && values.contains(*component.target)) {
+                throw ArtifactError(name + ": an overlay component targets a base component");
+            }
+        } else if (role == DirectoryRole::Overlay) {
+            throw ArtifactError(name + ": an overlay component needs a target");
         }
         if (value.contains("resources")) {
             const auto& resources = value.at("resources");
@@ -353,13 +358,31 @@ void parse_uses(Directory& out, const Json& values) {
 
 } // namespace
 
-Directory parse_directory(const Json& root, std::string_view entry_name) {
+Directory parse_directory(const Json& root, std::string_view entry_name, DirectoryRole role) {
     require_members(root, {"components", "objects", "bindings", "uses", "files"},
                     {"metadata", "provenance"}, "directory");
+    const Json* const overlay_flag = root.contains("metadata") && root.at("metadata").is_object() &&
+                                             root.at("metadata").contains("overlay")
+                                         ? &root.at("metadata").at("overlay")
+                                         : nullptr;
+    if (overlay_flag != nullptr && !overlay_flag->is_boolean()) {
+        throw ArtifactError("metadata.overlay must be a boolean");
+    }
+    const bool overlay = overlay_flag != nullptr && overlay_flag->get<bool>();
+    if (overlay != (role == DirectoryRole::Overlay)) {
+        throw ArtifactError(
+            std::string(entry_name) +
+            (overlay
+                 ? ": a component overlay, which runs attached to a base artifact (--loop-adapter)"
+                 : ": not a component overlay"));
+    }
     Directory out;
     parse_files(out, root.at("files"), entry_name);
+    if (overlay && out.files.size() != 1) {
+        throw ArtifactError(std::string(entry_name) + ": a component overlay is one file");
+    }
     parse_objects(out, root.at("objects"));
-    parse_components(out, root.at("components"));
+    parse_components(out, root.at("components"), role);
     const auto& bindings = root.at("bindings");
     if (!bindings.is_object()) { throw ArtifactError("bindings must be an object"); }
     for (const auto& [name, value] : bindings.items()) {

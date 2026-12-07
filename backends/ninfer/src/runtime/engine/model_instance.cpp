@@ -1,35 +1,39 @@
 #include "runtime/engine/model_instance.h"
-#include "kvmem/lrfu.hpp"
-#include "kvmem/retrieval_options.hpp"
 
 #include "core/vmm.h"
+#include "core/mapped_host_copy.h"
+#include "core/host_memory.h"
+#include "artifact/materializer.h"
 #include "calibration/device_calibration.h"
 #include "calibration/route_catalog.h"
 #include "core/arena.h"
 #include "ops/common/device_route.h"
 #include "runtime/engine/context_cache/context_cost.h"
+#include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/device_profile.h"
 #include "runtime/engine/diagnostics.h"
-#include "runtime/speculative_limits.h"
+#include "runtime/engine/prefill_pacing.h"
 #include "artifact/reader.h"
 #include "artifact/formats.h"
-#include "core/paged_kv_cache.h"
+#include "core/paged_kv_view.h"
 #include "core/startup.h"
+#include "core/tensor_parallel.h"
+#include "core/wddm_budget.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/execution/expert_runtime.h"
 #include "models/qwen3_5/expert_admission.h"
 #include "models/qwen3_5/measurement.h"
-#include "models/dspine/config.h"
 #include "runtime/engine/host_memory.h"
-#include "runtime/engine/graph_probe.h"
+#include "runtime/engine/pinned_block.h"
 #include "runtime/contract/rope_scaling.h"
 
 #include <algorithm>
+#include <limits>
+#include <numeric>
 #include <cmath>
 #include <filesystem>
 #include <memory>
-#include <limits>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -45,54 +49,8 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr std::uint32_t kMaximumDecodeRoundsPerPrefill = 4096;
-void validate_memory_policy(const EngineOptions& options) {
-    if (options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault &&
-        (options.suspend.enabled || !options.grafts.empty())) {
-        throw std::invalid_argument("mixed/strict CUDA memory does not support model suspend or prompt grafts");
-    }
-    switch (options.cuda_memory_policy) {
-    case CudaMemoryPolicy::DriverDefault:
-        break;
-    case CudaMemoryPolicy::Mixed:
-#ifndef _WIN32
-        throw std::invalid_argument("mixed CUDA memory requires Windows driver paging");
-#endif
-        if (options.purpose != EnginePurpose::Generation || options.devices.size() > 1 ||
-            options.expert_residency != ExpertResidency::Device ||
-            options.enable_vision || options.wddm_evictable_budget) {
-            throw std::invalid_argument(
-                "mixed CUDA memory supports single-GPU text generation and ordinary CUDA "
-                "allocation only; scoring, Vision, pipeline devices and wddm-evictable-budget "
-                "are not supported");
-        }
-        if (options.kv_capacity.automatic_headroom_bytes != 0) {
-            throw std::invalid_argument("mixed CUDA memory requires zero automatic KV headroom");
-        }
-        break;
-    case CudaMemoryPolicy::StrictVram:
-#ifndef _WIN32
-        throw std::invalid_argument("strict requires Windows GPU residency counters");
-#endif
-        if (options.purpose != EnginePurpose::Generation || options.devices.size() > 1 ||
-            options.expert_residency != ExpertResidency::Device ||
-            options.enable_vision || options.wddm_evictable_budget ||
-            !options.context_cache.enabled || options.context_cache.mode != ContextCacheMode::Hybrid) {
-            throw std::invalid_argument(
-                "strict supports single-GPU text generation with the Hybrid prefix cache "
-                "only; scoring, Vision, pipeline devices, Legacy/disabled cache and "
-                "wddm-evictable-budget are not supported");
-        }
-        if (options.cuda_memory_probe_step_bytes == 0) {
-            throw std::invalid_argument("strict probe step must be positive");
-        }
-        break;
-    default:
-        throw std::invalid_argument("unknown CUDA memory policy");
-    }
-}
 
 void validate_options(const EngineOptions& options) {
-    validate_memory_policy(options);
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }
@@ -138,7 +96,8 @@ void validate_options(const EngineOptions& options) {
         }
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
+        throw std::invalid_argument("Engine max_concurrency must be in [1," +
+                                    std::to_string(kMaximumConcurrency) + "]");
     }
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
@@ -156,13 +115,31 @@ void validate_options(const EngineOptions& options) {
     if (options.decode_rounds_per_prefill > kMaximumDecodeRoundsPerPrefill) {
         throw std::invalid_argument("Engine decode_rounds_per_prefill must be in [0,4096]");
     }
+    if (options.prefill_stall_budget_ms > runtime::kMaximumPrefillStallBudgetMs) {
+        throw std::invalid_argument("Engine prefill_stall_budget_ms must be in [0,60000]");
+    }
     if (options.enable_vision && options.media_live_bytes == 0) {
         throw std::invalid_argument(
             "Engine media_live_bytes must be nonzero when Vision is enabled");
     }
-    if (options.cuda_graph_allowance_bytes != 0 && !options.use_cuda_graph) {
+    if (options.cuda_graph_allowance_bytes != 0 && options.cuda_graph_mode == CudaGraphMode::Off) {
         throw std::invalid_argument(
             "Engine cuda_graph_allowance_bytes requires CUDA graphs to be enabled");
+    }
+    if (options.kv_host_tier.enabled()) {
+        // One device's arena; host-memory pages the device reads in place; and pinned host
+        // memory that host or disk experts would compete for.
+        if (options.devices.size() > 1 || options.tensor_parallel) {
+            throw std::invalid_argument("--kv-host-mib runs on one device");
+        }
+        if (options.expert_residency != ExpertResidency::Device) {
+            throw std::invalid_argument("--kv-host-mib requires --expert-residency device");
+        }
+        if (serialized_copy_queue()) {
+            throw std::invalid_argument(
+                "--kv-host-mib needs a native Linux driver: Windows and WSL2 charge pinned host "
+                "memory to the GPU's shared segment");
+        }
     }
     if (options.media_preprocess_threads > 64) {
         throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
@@ -211,11 +188,39 @@ prefix_cache::CacheCostModel hybrid_cache_cost(const ContextMachineCostModel& mo
     return cost;
 }
 
+// The LoRA adapters a request runs are part of its prompt's cache keys; the control vectors every
+// request runs are not, so what a persisted cache holds depends on them: their digest in hex, or
+// empty without control vectors.
+std::string control_vectors_digest(const models::qwen3_5::Steering* steering) {
+    if (steering == nullptr || steering->layer_vectors.empty()) { return {}; }
+    std::string out;
+    for (const std::uint8_t byte : steering->control_digest) {
+        char hex[3];
+        std::snprintf(hex, sizeof(hex), "%02x", static_cast<unsigned>(byte));
+        out += hex;
+    }
+    return out;
+}
+
+std::shared_ptr<const models::qwen3_5::Steering>
+load_engine_steering(const EngineOptions& options, const models::qwen3_5::TextConfig& text) {
+    // A loop adapter's visits have no steering sites or graft states of their own yet.
+    if (text.loop && (!options.lora_adapters.empty() || !options.control_vectors.empty() ||
+                      !options.grafts.empty())) {
+        throw std::invalid_argument(
+            "a model with a loop adapter runs without --lora, control vectors or grafts");
+    }
+    if (options.lora_adapters.empty() && options.control_vectors.empty()) { return nullptr; }
+    return std::make_shared<const models::qwen3_5::Steering>(models::qwen3_5::load_steering(
+        options.lora_adapters, options.control_vectors, options.control_vector_layers, text));
+}
+
 // Everything the bytes of a persisted hybrid Host tier depend on besides its geometry (which the
 // file records itself): the exact artifact, its execution signature, the KV and speculative
-// formats, RoPE scaling and the product binary's build identity. Any difference makes the saved
-// state meaningless, so the file is ignored.
-std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::string& signature) {
+// formats, RoPE scaling, the control vectors and the product binary's build identity. Any
+// difference makes the saved state meaningless, so the file is ignored.
+std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::string& signature,
+                                     const std::string& control_vectors) {
     std::error_code error;
     const auto size = std::filesystem::file_size(options.artifact_path, error);
     const auto time = std::filesystem::last_write_time(options.artifact_path, error);
@@ -230,6 +235,23 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     out += ";interpolation=" + std::to_string(options.rope_scaling_factor) + "@" +
            std::to_string(options.rope_scaling_original_context);
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
+    if (!control_vectors.empty()) { out += ";control=" + control_vectors; }
+    if (!options.loop_depth.adapter.empty()) {
+        const auto& adapter     = options.loop_depth.adapter;
+        const auto adapter_size = std::filesystem::file_size(adapter, error);
+        const auto adapter_time = std::filesystem::last_write_time(adapter, error);
+        out += ";loop_adapter=" + std::filesystem::absolute(adapter).string() + "," +
+               std::to_string(error ? 0U : adapter_size) + "," +
+               std::to_string(
+                   error ? 0LL : static_cast<long long>(adapter_time.time_since_epoch().count()));
+    }
+    if (!options.loop_depth.defaulted()) {
+        out += ";loop=" + std::to_string(options.loop_depth.passes) + "," +
+               (options.loop_depth.cd_omega ? std::to_string(*options.loop_depth.cd_omega)
+                                            : std::string("auto")) +
+               "," + std::to_string(static_cast<int>(options.loop_depth.cd_reference)) + "," +
+               std::to_string(static_cast<int>(options.loop_depth.cd_mode));
+    }
     return out;
 }
 
@@ -240,12 +262,24 @@ std::size_t current_free_device_bytes() {
     return free_bytes;
 }
 
-// Free memory on each rank's device, in rank order. Ranks that share a physical device (a test mode
-// that exercises the multi-stage path on one card) split what is free between them, since each
-// one's budget is spent from the same memory. Under the WDDM evictable budget the primary device
-// may also count what other processes hold beyond the desktop floor: all of it but the resident
-// weights.
-std::vector<std::size_t> free_bytes_by_rank(const DeviceContext& device,
+// What an explicit KV capacity leaves free on every device. CUDA loads a kernel on its first launch
+// (lazy module loading), and a request can reach kernels the startup graphs never launched, such
+// as the prompt tail's widths; with every byte planned that load fails. An RTX 3090 serving
+// Bonsai 2.5 PTQ1_0 at 1,036,288 tokens of rk4v4 started with 1.06 MiB free and stopped at the end
+// of its first prompt (cudaFuncSetAttribute: out of memory). Automatic capacity keeps its larger
+// headroom instead.
+constexpr std::size_t kExplicitKernelReserve = std::size_t(64) << 20;
+
+std::size_t kernel_reserve(const EngineOptions& options) {
+    return options.kv_capacity.mode == KvCapacityMode::Explicit ? kExplicitKernelReserve : 0;
+}
+
+// Free memory on each rank's device, in rank order, less `reserve` on each physical device. Ranks
+// that share a physical device (a test mode that exercises the multi-stage path on one card) split
+// what is free between them, since each one's budget is spent from the same memory. Under the WDDM
+// evictable budget the primary device may also count what other processes hold beyond the desktop
+// floor: all of it but the resident weights.
+std::vector<std::size_t> free_bytes_by_rank(const DeviceContext& device, std::size_t reserve,
                                             bool evictable_budget      = false,
                                             std::size_t resident_bytes = 0) {
     std::vector<std::size_t> out;
@@ -265,15 +299,19 @@ std::vector<std::size_t> free_bytes_by_rank(const DeviceContext& device,
                 free_bytes = std::max(free_bytes, total - resident_bytes - kDesktopFloor);
             }
         }
-        out.push_back(free_bytes / sharing);
+        out.push_back((free_bytes - std::min(free_bytes, reserve)) / sharing);
     }
     return out;
 }
 
 // Disk-tier pages are keyed by token digests, which say nothing about the weights that produced
-// them: each artifact gets its own directory so one model can never restore another's KV.
+// them: each artifact, each set of control vectors run with it and each DSpine drafter beside it
+// (whose ring every StateImage holds) gets its own directory so one model can never restore
+// another's KV or drafter state.
 EngineOptions artifact_scoped_disk_tier(const EngineOptions& options,
-                                        const artifact::ArtifactId& artifact) {
+                                        const artifact::ArtifactId& artifact,
+                                        const std::string& control_vectors,
+                                        const std::string& drafter) {
     EngineOptions scoped = options;
     if (scoped.context_cache.disk_kv_path.empty()) { return scoped; }
     std::string name = "artifact_";
@@ -282,128 +320,44 @@ EngineOptions artifact_scoped_disk_tier(const EngineOptions& options,
         std::snprintf(hex, sizeof(hex), "%02x", static_cast<unsigned>(byte));
         name += hex;
     }
+    if (!control_vectors.empty()) { name += "_control_" + control_vectors; }
+    if (!drafter.empty()) { name += "_dspine_" + drafter; }
     scoped.context_cache.disk_kv_path /= name;
     return scoped;
+}
+
+// Past this many requests a request's Device KV lease is by default a bounded window of its output
+// (ContextCacheOptions::kv_lease_growth), and a prefill step beside generating requests is cut to
+// about one decode round (EngineOptions::prefill_stall_round_budget).
+constexpr std::uint32_t kLeaseGrowthDefaultConcurrency = 8;
+
+// The options of `options` at `concurrency` requests: the counts its normalization derived from
+// the request count follow it (the hybrid cache's lanes and its default snapshot slots, and a
+// default KV lease). The catalog keeps the capacities it was normalized with, which cover fewer
+// requests too.
+void adopt_concurrency(EngineOptions& options, std::uint32_t concurrency) {
+    options.max_concurrency    = concurrency;
+    ContextCacheOptions& cache = options.context_cache;
+    if (cache.enabled && !cache.kv_lease_growth) {
+        cache.kv_lease_growth = concurrency > kLeaseGrowthDefaultConcurrency;
+    }
+    if (!options.prefill_stall_round_budget) {
+        options.prefill_stall_round_budget =
+            options.prefill_stall_budget_ms == 0 && concurrency > kLeaseGrowthDefaultConcurrency;
+    }
+    if (!cache.enabled || cache.mode == ContextCacheMode::Hybrid) {
+        cache.max_private_continuations = concurrency;
+    }
+    if (cache.enabled && cache.mode == ContextCacheMode::Hybrid &&
+        cache.hybrid.fit_device_snapshot_slots) {
+        cache.hybrid.device_snapshot_slots = std::min(concurrency, kDefaultCheckpointImages) + 2U;
+        cache.device_state_slots           = cache.hybrid.device_snapshot_slots;
+    }
 }
 
 } // namespace
 
 EngineOptions normalize_engine_options(EngineOptions options) {
-    if (options.purpose == EnginePurpose::Generation) {
-        const auto requested_ngram = options.speculative.ngram_draft_tokens;
-        options.speculative.ngram_draft_tokens =
-            concurrent_ngram_draft_tokens(requested_ngram, options.max_concurrency);
-        if (requested_ngram != options.speculative.ngram_draft_tokens) {
-            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
-                               "ngram draft tokens reduced from %u to %u for max concurrency %u",
-                               requested_ngram, options.speculative.ngram_draft_tokens,
-                               options.max_concurrency);
-        }
-    }
-    if (options.kvmem.disk_path.empty() != (options.kvmem.disk_bytes == 0) ||
-        options.kvmem.disk_bytes > std::uint64_t(INT64_MAX) ||
-        options.kvmem.host_bytes > UINT64_MAX - options.kvmem.disk_bytes) {
-        throw std::invalid_argument("KVMem SSD requires a directory and a valid nonzero disk quota");
-    }
-    if(!options.kvmem.query_max_tokens) throw std::invalid_argument("KVMem Query cap must be positive");
-    kvmem::validate_query_scoring(options.kvmem.query_meanq_cosine ? kvmem::QueryScorer::MeanQCosine : kvmem::QueryScorer::PageSoftmax,
-        options.kvmem.score_agg_max ? 1 : 0,options.kvmem.graph_alpha);
-    if (options.kvmem.selected_tokens)
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-            "KVMEM_SCORING scorer=%s agg=%s lrfu=%d lambda=%.17g top_frac=%.17g graph_alpha=%.17g",
-            options.kvmem.query_meanq_cosine ? "meanq-cosine" : "page-softmax",
-            options.kvmem.score_agg_max ? "max" : "mean",int(options.kvmem.lrfu),
-            options.kvmem.lrfu_lambda,options.kvmem.lrfu_top_fraction,options.kvmem.graph_alpha);
-    if (options.kvmem.selected_tokens)
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-            "KVMEM_LIMITS query_max_tokens=%u query_replay_max_tokens=%u",
-            options.kvmem.query_max_tokens,options.kvmem.query_replay_max_tokens);
-    const kvmem::LrfuHistory validate_lrfu(options.kvmem.lrfu_lambda, options.kvmem.lrfu_top_fraction);
-    if ((options.kvmem.lrfu || options.kvmem.score_agg_max || options.kvmem.query_meanq_cosine || options.kvmem.graph_alpha != 0.2) && !options.kvmem.selected_tokens)
-        throw std::invalid_argument("KVMem retrieval options require selected_tokens");
-    if (!options.kvmem.selected_tokens &&
-        (options.kvmem.reserve_tokens || options.kvmem.host_bytes || options.kvmem.verify_transfers ||
-         !options.kvmem.disk_path.empty() || options.kvmem.disk_bytes)) {
-        throw std::invalid_argument("KVMem auxiliary budgets require selected_tokens");
-    }
-    if (options.kvmem.selected_tokens != 0) {
-        if (options.expert_residency != ExpertResidency::Device) {
-            throw std::invalid_argument("KVMem does not support host/disk routed expert residency");
-        }
-        if (options.suspend.enabled || !options.grafts.empty()) {
-            throw std::invalid_argument("KVMem does not support model suspend or prompt grafts");
-        }
-        if (options.speculative.lookup_ngram != 0) {
-            throw std::invalid_argument(
-                "KVMem disables legacy --lookup-ngram; use --ngram-draft-tokens and --ngram-min-match");
-        }
-        if (options.kvmem.recent_blocks() == 0) {
-            throw std::invalid_argument(
-                "KVMem recent_tokens must be at least 64 to retain the partial append page");
-        }
-        if (static_cast<std::uint64_t>(options.kvmem.sink_blocks()) + options.kvmem.recent_blocks() >
-            options.kvmem.selected_tokens / 64) {
-            throw std::invalid_argument("KVMem sink and recent tokens exceed selected_tokens after rounding to 64-token pages");
-        }
-        const auto window = options.kvmem.device_tokens();
-        const bool ordinary = options.speculative.backend == SpeculativeBackend::None &&
-            options.speculative.draft_tokens == 0;
-        const bool memory_mtp = options.speculative.backend == SpeculativeBackend::Mtp &&
-            (options.speculative.draft_tokens >= 1 && options.speculative.draft_tokens <= 15);
-        const bool fixed_mtp = memory_mtp && options.speculative.mtp_policy == MtpDraftPolicy::Fixed;
-        const bool adaptive_mtp = memory_mtp &&
-            options.speculative.mtp_policy == MtpDraftPolicy::Adaptive;
-        // DFlash, DFlash2 and DSpine use the native lane capacity; target/draft execution stays on
-        // one GPU. A DSpine drafter keeps its own ring, which startup sizes against this window.
-        const bool memory_dflash2 =
-            (options.speculative.backend == SpeculativeBackend::DFlash2 ||
-             options.speculative.backend == SpeculativeBackend::DFlash ||
-             options.speculative.backend == SpeculativeBackend::DSpine) &&
-            options.max_concurrency <= kMaximumConcurrency && options.devices.size() <= 1 &&
-            options.speculative.draft_tokens >= 1 && options.speculative.draft_tokens <= 15;
-        const bool memory_ngram_supported = options.speculative.ngram_draft_tokens == 0 ||
-            ((memory_mtp || memory_dflash2) && (options.max_concurrency == 1 || options.speculative.ngram_draft_tokens <= 15) &&
-             options.speculative.ngram_draft_tokens <= 63 &&
-             options.speculative.ngram_min_match >= 4 && options.speculative.ngram_min_match <= 64 &&
-             std::max(options.speculative.draft_tokens, options.speculative.ngram_draft_tokens) +
-                 options.speculative.draft_tokens <= options.kvmem.reserve_tokens);
-        const bool memory_spec_supported = (ordinary || fixed_mtp || adaptive_mtp || memory_dflash2) && memory_ngram_supported &&
-            options.speculative.mtp_attention_window == 0;
-
-        if (options.purpose != EnginePurpose::Generation || options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency ||
-            options.concurrent_prefill ||
-            (options.enable_vision && options.vision_residency != VisionResidency::Resident &&
-                options.vision_residency != VisionResidency::Cpu) ||
-            !memory_spec_supported ||
-            options.cuda_memory_policy != CudaMemoryPolicy::DriverDefault ||
-            options.kv_capacity.mode != KvCapacityMode::Explicit ||
-            options.kv_capacity.explicit_tokens != window * options.max_concurrency || window % 64 != 0 || window < 256 ||
-            window > options.max_context || options.kvmem.selected_tokens < 128 ||
-            !options.kvmem.query_max_tokens || !options.kvmem.query_replay_max_tokens ||
-            options.kvmem.selected_tokens % 64 != 0 || options.kvmem.reserve_tokens < 64 ||
-            options.kvmem.reserve_tokens % 64 != 0 || !options.kvmem.host_bytes ||
-            options.kvmem.retained_sessions == 0 || options.kvmem.retained_sessions > 16 ||
-            options.prefill_chunk == 0 || options.prefill_chunk % 64 != 0 ||
-            options.prefill_chunk > options.kvmem.reserve_tokens ||
-            options.context_cache.enabled || (options.fast_prefill_kernel &&
-                (options.kv_cache != KvCacheStorage::Int8Group64 &&
-                 options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 &&
-                 options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
-                 options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
-                 options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value)) ||
-            (options.kv_cache != KvCacheStorage::BFloat16 && options.kv_cache != KvCacheStorage::Int8Group64 &&
-             options.kv_cache != KvCacheStorage::Nvfp4Group16 &&
-             options.kv_cache != KvCacheStorage::Fp8KeyNvfp4Value &&
-             options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 &&
-             options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
-             options.kv_cache != KvCacheStorage::RotatedLloyd4KeyInt4Value &&
-             options.kv_cache != KvCacheStorage::RotatedInt4KeyInt4ValueE8 &&
-             options.kv_cache != KvCacheStorage::RotatedE8RootKeyInt4Value)) {
-            throw std::invalid_argument("KVMem requires explicit B+R page-aligned "
-                "capacity per lane, nonzero global H, aligned prefill <= R, BF16/INT8/FP8/NVFP4/K8V4/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8, 1..8 text or resident/CPU-vision lanes, ordinary/fixed/adaptive MTP1..15 or single-GPU DFlash/DFlash2/DSpine 1..15 with 1..8 lanes, ngram1..63 (automatically capped at 15 with 2..8 lanes), INT8/RK8V4/RK4V4/RK4V4-E8/RK2V4-E8 fast prefill, "
-                "and disabled prefix cache");
-        }
-    }
     switch (options.purpose) {
     case EnginePurpose::Generation:
         break;
@@ -412,37 +366,29 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             throw std::invalid_argument("a CausalScoring Engine takes no prompt grafts");
         }
         options.max_concurrency      = 1;
+        options.max_concurrency_auto = false;
         options.max_pending_requests = 1;
         options.prefill_chunk        = 1024;
         options.kv_capacity          = KvCapacityPolicy::explicit_capacity(options.max_context);
         options.speculative          = {};
         options.enable_vision        = false;
-        options.use_cuda_graph       = false;
+        options.cuda_graph_mode      = CudaGraphMode::Off;
         options.context_cache        = ContextCacheOptions{.enabled = false};
         break;
     default:
         throw std::invalid_argument("Engine purpose is invalid");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
+        throw std::invalid_argument("Engine max_concurrency must be in [1," +
+                                    std::to_string(kMaximumConcurrency) + "]");
+    }
+    // An automatic count with a block drafter looks no further than a speculative round's rows;
+    // MTP runs ordinary rounds past them.
+    if (options.max_concurrency_auto && options.speculative.backend != SpeculativeBackend::None &&
+        options.speculative.backend != SpeculativeBackend::Mtp) {
+        options.max_concurrency = std::min(options.max_concurrency, kMaximumSpeculativeRows);
     }
     ContextCacheOptions& cache = options.context_cache;
-    if (options.cuda_memory_policy == CudaMemoryPolicy::StrictVram) {
-        if (!cache.enabled) {
-            throw std::invalid_argument("strict CUDA memory requires prefix reuse and cannot disable the context cache");
-        }
-        // Select the cache before deriving its capacities. Host cache remains an independent
-        // setting: an explicit zero or nonzero budget must survive this normalization unchanged.
-        cache.mode = ContextCacheMode::Hybrid;
-    }
-    if (options.kv_capacity.mode == KvCapacityMode::Automatic) {
-        if (options.cuda_memory_policy == CudaMemoryPolicy::StrictVram) {
-            options.kv_capacity.automatic_headroom_bytes = options.cuda_vram_reserve_bytes;
-        } else if (options.cuda_memory_policy == CudaMemoryPolicy::Mixed) {
-            options.kv_capacity.automatic_headroom_bytes = 0;
-        }
-    }
-    validate_memory_policy(options);
     if (options.speculative.ngram_archive_bytes != 0 &&
         options.speculative.ngram_draft_tokens == 0) {
         throw std::invalid_argument(
@@ -454,14 +400,39 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         throw std::invalid_argument("ngram session capacity must be between 1 MiB and the total "
                                     "archive capacity");
     }
-    // Invalid widths must not become valid through concurrency normalization.
-    if (options.speculative.ngram_draft_tokens > 63) {
-        throw std::invalid_argument("ngram draft width exceeds the supported range [0,63]");
+    // The GDN conv-record workspace admits at most 16 verification columns once a batch holds
+    // more than one request.
+    if (options.speculative.ngram_draft_tokens > 15 && options.max_concurrency != 1) {
+        throw std::invalid_argument("ngram draft widths above 15 require engine concurrency one");
     }
     const std::uint32_t concurrency = options.max_concurrency;
+    // An automatic count resolves its default lease with the count (adopt_concurrency).
+    if (cache.enabled && !options.max_concurrency_auto) {
+        cache.kv_lease_growth =
+            cache.kv_lease_growth.value_or(concurrency > kLeaseGrowthDefaultConcurrency);
+    }
+    if (!options.max_concurrency_auto) {
+        options.prefill_stall_round_budget = options.prefill_stall_round_budget.value_or(
+            options.prefill_stall_budget_ms == 0 && concurrency > kLeaseGrowthDefaultConcurrency);
+    }
     // Injected grafts stay resident for the life of the Engine, each in a StateImage and a
     // shared-prefix slot of its own, so the pools grow by that many beyond what requests use.
     const std::uint32_t direct_grafts = models::qwen3_5::count_direct_grafts(options.grafts);
+    if (options.lora_adapters.size() > kMaximumLoraAdapters) {
+        throw std::invalid_argument("at most " + std::to_string(kMaximumLoraAdapters) +
+                                    " LoRA adapters can be loaded");
+    }
+    // A direct graft's stored KV was computed by the unedited model, and a request's adapter
+    // scales are part of the prefix identity it would resume from.
+    const bool edits_residual =
+        !options.lora_adapters.empty() || !options.control_vectors.empty();
+    if (direct_grafts != 0 && edits_residual) {
+        throw std::invalid_argument(
+            "direct grafts cannot be loaded with LoRA adapters or control vectors");
+    }
+    if (options.control_vector_layers && options.control_vectors.empty()) {
+        throw std::invalid_argument("a control vector layer range needs a control vector");
+    }
     if (!cache.enabled && direct_grafts != 0) {
         throw std::invalid_argument(
             "direct grafts are held in the context cache, which is disabled");
@@ -494,12 +465,18 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         }
         const bool host_tier = cache.host_cache_auto || *cache.host_cache_budget_bytes != 0;
         HybridPrefixCacheOptions& hybrid = cache.hybrid;
-        // One resident snapshot per request lane keeps every live conversation's latest
-        // endpoint restorable without PCIe traffic; one more slot stages taps and endpoints while
-        // their Host copies are written. Without a Host tier these slots are the only snapshot
-        // storage, so one more is kept for shared prefixes.
-        hybrid.device_snapshot_slots =
-            hybrid.device_snapshot_slots.value_or(concurrency + (host_tier ? 1U : 2U));
+        // One resident snapshot per request lane, up to kDefaultCheckpointImages lanes, keeps
+        // every live conversation's latest endpoint restorable without PCIe traffic; one more slot
+        // stages taps and endpoints while their Host copies are written, and one more keeps a
+        // shared prefix or another conversation's snapshot. A Host tier smaller than the
+        // conversations it serves cannot stand in for that slot: its images would take the slabs
+        // their blocks need. Past kDefaultCheckpointImages lanes more snapshots would take the
+        // memory the requests' own states need, and the Host tier keeps the other conversations.
+        // The default yields to a KV capacity that would not fit beside it (kv_capacity.cpp).
+        hybrid.fit_device_snapshot_slots =
+            hybrid.fit_device_snapshot_slots || !hybrid.device_snapshot_slots.has_value();
+        hybrid.device_snapshot_slots = hybrid.device_snapshot_slots.value_or(
+            std::min(concurrency, kDefaultCheckpointImages) + 2U);
         // Taps without a Host tier would evict other conversations' resident snapshots.
         hybrid.max_new_taps = hybrid.max_new_taps.value_or(host_tier ? 8U : 2U);
         // Ladder taps are realized on prefill chunk boundaries, so the ladder never refines below
@@ -569,7 +546,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         return options;
     }
 
-    cache.device_state_slots = cache.device_state_slots.value_or(concurrency) + direct_grafts;
+    // Checkpoint images grow with the request count up to kDefaultCheckpointImages.
+    cache.device_state_slots =
+        cache.device_state_slots.value_or(std::min(concurrency, kDefaultCheckpointImages)) +
+        direct_grafts;
     const std::uint64_t default_private = 2ULL * concurrency;
     cache.max_private_continuations =
         cache.max_private_continuations.value_or(static_cast<std::uint32_t>(default_private));
@@ -616,6 +596,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
 ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
                              const EngineOptions& options)
     : model(std::move(source)), parameters(*model),
+      steering(load_engine_steering(options, model->config().text)),
       frontend(models::qwen3_5::make_frontend(
           model->resources(),
           {.chat_template_path       = options.chat_template_path,
@@ -635,37 +616,11 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
                    : 0U,
            .long_anchor_min_spacing_tokens = options.context_cache.long_anchor_min_spacing_tokens,
            .progress_anchor_tokens         = options.context_cache.progress_anchor_tokens,
-           .grafts = models::qwen3_5::load_prompt_grafts(options.grafts, model->config().text)})),
-      capacity(options.max_context) {
-    if (options.speculative.backend == SpeculativeBackend::DSpine) {
-        // The drafter is its own artifact beside the target. Read its config now so a malformed or
-        // mismatched drafter fails at startup with a message naming the file, not at the first
-        // draft.
-        const auto config = models::dspine::read_config(options.speculative.draft_model);
-        models::dspine::check_target(
-            config, static_cast<std::uint64_t>(model->config().text.hidden_size),
-            static_cast<std::uint64_t>(model->config().text.vocab_size),
-            static_cast<std::uint64_t>(model->config().text.num_hidden_layers), "Qwen3.5");
-        runtime::publish_diagnostic(
-            options.diagnostic_observer, DiagnosticLevel::Info,
-            "dspine: %s loaded (%u layers, window %u, block %u, %zu taps, rank %u, code %u)",
-            options.speculative.draft_model.string().c_str(), config.num_hidden_layers,
-            config.sliding_window, config.block_size, config.target_layer_ids.size(),
-            config.rank, config.code_size);
-    }
-    if ((options.speculative.backend == SpeculativeBackend::DFlash ||
-         options.speculative.backend == SpeculativeBackend::DFlash2) &&
-        !options.speculative.draft_model.empty() && model->config().draft) {
-        // The drafter's weights came from its own artifact; say which one, since the target need
-        // not carry the component at all.
-        const auto& draft = *model->config().draft;
-        runtime::publish_diagnostic(
-            options.diagnostic_observer, DiagnosticLevel::Info,
-            "dflash: %s loaded (%u layers, window %u, %zu taps)",
-            options.speculative.draft_model.string().c_str(), draft.num_hidden_layers,
-            draft.sliding_window, draft.target_layer_ids.size());
-    }
-}
+           .grafts = models::qwen3_5::load_prompt_grafts(options.grafts, model->config().text),
+           .steering = steering,
+           .loop_cd  = model->config().text.loop && model->config().text.loop->passes > 1 &&
+                      model->config().text.loop->cd_omega != 0})),
+      capacity(options.max_context) {}
 
 ModelInstance::~ModelInstance() = default;
 
@@ -753,6 +708,22 @@ void install_device_route_profile_for(const EngineOptions& options, const Device
         if (std::find(installed.begin(), installed.end(), id) != installed.end()) { continue; }
         install_device_route_profile_on(options, id);
         installed.push_back(id);
+    }
+}
+
+void check_expert_route_bias(const EngineOptions& options) {
+    const float bias = options.hybrid_experts.route_bias;
+    if (!(bias >= 0 && bias <= 1)) {
+        throw std::invalid_argument("the expert route bias takes a finite value in 0..1");
+    }
+    if (bias == 0) { return; }
+    if (options.expert_residency == ExpertResidency::Device) {
+        throw std::invalid_argument("--expert-route-bias requires host or disk experts "
+                                    "(--expert-residency host|disk)");
+    }
+    if (options.tensor_parallel) {
+        throw std::invalid_argument("--expert-route-bias runs on one device: with "
+                                    "--tensor-parallel each device would route by its own cache");
     }
 }
 
@@ -847,30 +818,6 @@ ResidencyTransition ModelInstance::resume(DeviceContext& device, DeviceSnapshot&
 ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& device) {
     validate_options(requested);
     install_device_route_profile_for(requested, device);
-    std::shared_ptr<core::ResidentMemorySession> residency;
-    if (requested.cuda_memory_policy == CudaMemoryPolicy::StrictVram) {
-        constexpr std::size_t staging_and_control = 320ULL << 20;
-        const std::size_t host_cache = requested.context_cache.host_cache_budget_bytes.value();
-        if (host_cache > std::numeric_limits<std::size_t>::max() - staging_and_control) {
-            throw std::overflow_error("strict Host pool capacity overflows size_t");
-        }
-        const std::size_t reserve =
-            requested.kv_capacity.mode == KvCapacityMode::Automatic
-                ? std::max(requested.cuda_vram_reserve_bytes,
-                           requested.kv_capacity.automatic_headroom_bytes)
-                : requested.cuda_vram_reserve_bytes;
-        residency = std::make_shared<core::ResidentMemorySession>(core::ResidentMemoryConfig{
-            .device = device.rank(0).device,
-            .reserve_bytes = reserve,
-            .host_pool_bytes = host_cache + staging_and_control,
-            .probe_step_bytes = requested.cuda_memory_probe_step_bytes,
-        });
-        publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Info,
-                           "strict: fixed Host pool %.1f MiB, verified reserve %.1f MiB",
-                           static_cast<double>(host_cache + staging_and_control) / 1048576.0,
-                           static_cast<double>(reserve) / 1048576.0);
-    }
-    core::ResidentMemoryBinding resident_binding(residency);
     const auto start = Clock::now();
     // Every later stage of startup checks its options against the ones the model was loaded with, so
     // the stage split is decided once, here, and carried in the options from then on.
@@ -880,228 +827,426 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     // Shared so a suspendable model can keep its files open and upload the weights again on resume.
-    const auto retained_reader = std::make_shared<artifact::Reader>(options.artifact_path);
+    // A loop adapter overlay joins the artifact's directory: its components replace the
+    // artifact's of the same names (artifact::Reader).
+    std::vector<std::filesystem::path> overlays;
+    if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
+    const auto retained_reader =
+        std::make_shared<artifact::Reader>(options.artifact_path, overlays);
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
-    // A Trellis/NariQ coded artifact carries recurrent GDN state images that the decode CUDA Graph
-    // captures by physical slot. Replaying a graph that addresses a slot it did not capture faults
-    // with cudaErrorIllegalAddress. Two configurations are known to be safe (verified against the
-    // serve path; the CLI loads with context_cache.enabled=false and is always fine):
-    //   * graphs ON, context cache OFF (root state only) -- extra slots are simply never created;
-    //   * graphs OFF, context cache and/or KVMem ON -- eager decode reads slots at call time.
-    // KVMem re-creates the extra device states even after the context cache is dropped, so with
-    // KVMem the only safe choice is to turn graphs off as well.
-    bool has_trellis_weights = false;
-    for (const auto& object : reader.directory().objects) {
-        const auto* tensor = std::get_if<artifact::TensorObject>(&object);
-        if (tensor != nullptr && tensor->format.rfind("trellis", 0) == 0) {
-            has_trellis_weights = true;
-            break;
-        }
-    }
-    if (has_trellis_weights && options.use_cuda_graph) {
-        if (options.speculative.backend != SpeculativeBackend::None) {
-            // Root-only MTP is safe: the verify path skips its host slot read while a graph is
-            // being captured, and every round addresses root state slot 0. Extra slots still need
-            // eager decode; other spec backends keep the conservative eager path until validated.
-            // The context cache's checkpoints own state slots beside the root one, so a root-only
-            // MTP drops the cache instead of the graphs -- the same trade the None backend below
-            // makes. Only KVMem's paging window still forces eager decode.
-            const bool mtp_root_only =
-                options.speculative.backend == SpeculativeBackend::Mtp &&
-                options.kvmem.selected_tokens == 0;
-            if (!mtp_root_only) {
-                publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Warning, "%s",
-                                   "NariQ coded weights with speculative decoding and non-root "
-                                   "state slots: disabling CUDA Graphs");
-                options.use_cuda_graph = false;
-                // The context cache's default 8 GiB pinned host KV arena is poison on a 16 GB
-                // card: Windows charges pinned host bytes against the device budget and the
-                // weights page out to shared memory (decode drops 10x). Every speculative
-                // backend gives up more to that arena than the prefix reuse it buys back.
-                if (options.context_cache.enabled) {
-                    options.context_cache.enabled                = false;
-                    options.context_cache.host_state_slots       = 0;
-                    options.context_cache.host_kv_capacity_bytes = 0;
-                }
-            } else if (options.context_cache.enabled) {
-                publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Warning, "%s",
-                                   "NariQ coded weights with MTP and CUDA Graphs: disabling the "
-                                   "context cache (root state only) to avoid illegal state-slot "
-                                   "access during graph replay");
-                options.context_cache.enabled                = false;
-                options.context_cache.host_state_slots       = 0;
-                options.context_cache.host_kv_capacity_bytes = 0;
-            }
-        } else if (options.kvmem.selected_tokens != 0) {
-            publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Warning, "%s",
-                               "NariQ coded weights with KVMem: disabling CUDA Graphs to avoid "
-                               "illegal state-slot access during graph replay");
-            options.use_cuda_graph = false;
-        } else if (options.context_cache.enabled) {
-            publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Warning, "%s",
-                               "NariQ coded weights with CUDA Graphs: disabling the device/host "
-                               "context cache (root state only) to avoid illegal state-slot access");
-            options.context_cache.enabled                = false;
-            options.context_cache.host_state_slots       = 0;
-            options.context_cache.host_kv_capacity_bytes = 0;
-        }
-    }
-    // A DSpine request without an explicit --kv-dspine-f16 runs the sliding window out of
-    // an FP16 hot ring sized to it: the ring covers every KV column the all-sliding verify
-    // reads (~302 MiB at 8192 on nine attention layers), and no other backend allocates one.
-    if (options.speculative.backend == SpeculativeBackend::DSpine &&
-        !options.kvmem.dspine_f16_explicit) {
-        options.kvmem.dspine_f16_tokens = 8192;
-        publish_diagnostic(requested.diagnostic_observer, DiagnosticLevel::Info, "%s",
-                           "DSpine: FP16 hot ring 8192 tokens (default; --kv-dspine-f16 0 disables)");
-    }
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it
     // projects drafts onto a shortlist of the vocabulary instead of all of it.
     if (options.speculative.proposal_head == ProposalHead::Auto) {
-        // A standalone DSpine drafter reads the target's own full head; an optimized proposal
-        // head is a shortlist the drafter was not trained against.
+        // DSpine's refinement reads the whole head's logits, so it never takes a shortlist.
         const bool stored = options.purpose == EnginePurpose::Generation &&
                             options.speculative.backend != SpeculativeBackend::None &&
                             options.speculative.backend != SpeculativeBackend::DSpine &&
                             reader.directory().component("text").proposal.has_value();
         options.speculative.proposal_head = stored ? ProposalHead::Optimized : ProposalHead::Full;
     }
+    // Before the splits below, which size the head stage with the table where it will live. Only
+    // a pool that takes all free memory puts the table's device memory to use: automatic KV
+    // capacity with the hybrid prefix cache, whose pages no request holds are block cache, or
+    // the device cache of host or disk experts, which takes what automatic KV leaves
+    // (expert_admission.h). Any other automatic pool stops at --max-context per request. A draft
+    // step gathers its token's row over the bus on its round's critical path (MTP with 3 drafts
+    // decoded 0.15% to 0.39% slower), so drafting keeps the table on the device unless more than
+    // kMaximumSpeculativeRows requests may run: rounds past that run without drafts, and their KV
+    // takes the table's memory.
+    if (options.embedding_residency == EmbeddingResidency::Auto) {
+        const bool automatic_kv = options.kv_capacity.mode == KvCapacityMode::Automatic;
+        const bool kv_fills_memory =
+            automatic_kv &&
+            ((options.context_cache.enabled &&
+              options.context_cache.mode == ContextCacheMode::Hybrid) ||
+             (options.expert_residency != ExpertResidency::Device &&
+              options.expert_cache_bytes.value_or(1) != 0));
+        const bool drafts = (options.speculative.backend != SpeculativeBackend::None ||
+                             options.speculative.lookup_ngram != 0) &&
+                            options.max_concurrency <= kMaximumSpeculativeRows;
+        options.embedding_residency =
+            kv_fills_memory && !drafts &&
+                    models::qwen3_5::host_embedding_suits(reader, models::load_options(options))
+                ? EmbeddingResidency::Host
+                : EmbeddingResidency::Device;
+    }
+    // Without --tensor-split the first load takes default_tensor_split's shares. Only the loaded
+    // model's planner knows what the Engine reserves on each device; a device left short of it
+    // (or with room the estimate did not give it) loads the model again with the shares
+    // refit_tensor_split moves, so a device gives up only what it lacks. A second refit corrects
+    // what the first one sized from the artifact alone; there is no third.
+    const bool automatic_split = options.tensor_parallel && options.tensor_split.empty();
+    std::vector<double> split_speed;
+    models::qwen3_5::StageSizing split_sizing;
+    if (automatic_split) {
+        const std::vector<std::size_t> free_now =
+            free_bytes_by_rank(device, kernel_reserve(options));
+        const std::vector<std::uint64_t> free_bytes(free_now.begin(), free_now.end());
+        split_sizing = models::qwen3_5::StageSizing{
+            .kv_storage = options.kv_cache,
+            .state_slots =
+                options.max_concurrency + options.context_cache.device_state_slots.value_or(0U) +
+                models::stop_hold_slots(options.context_cache, options.max_concurrency),
+            .kv_tokens         = std::uint64_t(options.max_context) * options.max_concurrency,
+            .minimum_kv_tokens = options.max_context,
+            .automatic_kv      = options.kv_capacity.mode == KvCapacityMode::Automatic,
+            .kv_headroom_bytes = options.kv_capacity.automatic_headroom_bytes};
+        split_speed          = rank_copy_bandwidth(device);
+        options.tensor_split = models::qwen3_5::default_tensor_split(
+            reader, models::load_options(options), split_sizing, free_bytes, split_speed);
+    }
     if (options.devices.size() > 1 && options.stage_layers.empty() && !options.tensor_parallel) {
-        const std::vector<std::size_t> free_now = free_bytes_by_rank(device);
+        const std::vector<std::size_t> free_now =
+            free_bytes_by_rank(device, kernel_reserve(options));
         const std::vector<std::uint64_t> free_bytes(free_now.begin(), free_now.end());
         const models::qwen3_5::StageSizing sizing{
             .kv_storage = options.kv_cache,
             .state_slots =
-                options.max_concurrency + options.context_cache.device_state_slots.value_or(0U)};
+                options.max_concurrency + options.context_cache.device_state_slots.value_or(0U) +
+                models::stop_hold_slots(options.context_cache, options.max_concurrency),
+            .automatic_kv      = options.kv_capacity.mode == KvCapacityMode::Automatic,
+            .kv_headroom_bytes = options.kv_capacity.automatic_headroom_bytes};
         options.stage_layers = models::qwen3_5::default_stage_layers(
             reader, models::load_options(options), sizing, free_bytes);
     }
     core::set_wddm_evictable_budget(options.wddm_evictable_budget);
-    StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
-    auto plan =
-        models::qwen3_5::plan_load(reader, models::load_options(options), options.artifact_path,
-                                   models::qwen3_5::rank_tiers(device));
-    binding.complete();
-    auto model = models::qwen3_5::materialize_model(
-        std::move(plan), device, &options.startup_observer,
-        artifact::MaterializeOptions{
-            .suspendable     = options.suspend.enabled,
-            .retained_reader = options.suspend.enabled ? retained_reader : nullptr});
-    device.synchronize();
-    // An automatic Host budget is sized now that the weights are in place, from what the host
-    // still has; the media caches grow after startup, so they are reserved too.
-    if (options.context_cache.host_cache_auto) {
-        const std::uint64_t media_bytes =
-            options.enable_vision
-                ? std::uint64_t(options.media_cache_bytes) + options.media_live_bytes
-                : 0U;
-        options.context_cache = resolve_auto_host_cache_now(options.context_cache, media_bytes);
-        // The checkpoint catalog sizes its Host pools from a nonzero budget; a host with no memory
-        // to spare has none.
-        if (options.context_cache.mode == ContextCacheMode::Legacy &&
-            options.context_cache.host_cache_budget_bytes == 0U) {
-            options.context_cache.host_cache_budget_bytes.reset();
-            options.context_cache.host_state_slots       = 0;
-            options.context_cache.host_kv_capacity_bytes = 0;
+    const ContextCacheOptions requested_cache = options.context_cache;
+    std::unique_ptr<ModelInstance> instance;
+    std::optional<models::qwen3_5::SequencePlanner> planner;
+    std::optional<StartupPhaseScope> planning;
+    std::vector<std::size_t> free_by_rank;
+    std::size_t overlay_window_bytes = 0;
+    std::uint32_t graft_main_pages   = 0;
+    const auto plan_sequences = [&] {
+        planner.emplace(models::qwen3_5::make_sequence_planner(
+            instance->parameters, device,
+            artifact_scoped_disk_tier(options, instance->model->info().artifact_id,
+                                      control_vectors_digest(instance->steering.get()),
+                                      instance->model->dspine() != nullptr
+                                          ? instance->model->dspine()->artifact_hex()
+                                          : std::string()),
+            graft_main_pages));
+    };
+    for (int refits = 0;; ++refits) {
+        StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
+        auto plan = models::qwen3_5::plan_load(reader, models::load_options(options),
+                                               options.artifact_path,
+                                               models::qwen3_5::rank_tiers(device));
+        binding.complete();
+        auto model = models::qwen3_5::materialize_model(
+            std::move(plan), device, &options.startup_observer,
+            artifact::MaterializeOptions{
+                .suspendable       = options.suspend.enabled,
+                .retained_reader   = options.suspend.enabled ? retained_reader : nullptr,
+                .files_after_bytes = options.hybrid_experts.host_bytes});
+        device.synchronize();
+        // An automatic Host budget is sized now that the weights are in place, from what the host
+        // still has; the media caches grow after startup, so they are reserved too.
+        options.context_cache = requested_cache;
+        if (options.context_cache.host_cache_auto) {
+            const std::uint64_t media_bytes =
+                options.enable_vision
+                    ? std::uint64_t(options.media_cache_bytes) + options.media_live_bytes
+                    : 0U;
+            options.context_cache = resolve_auto_host_cache_now(options.context_cache, media_bytes);
+            // The checkpoint catalog sizes its Host pools from a nonzero budget; a host with no
+            // memory to spare has none.
+            if (options.context_cache.mode == ContextCacheMode::Legacy &&
+                options.context_cache.host_cache_budget_bytes == 0U) {
+                options.context_cache.host_cache_budget_bytes.reset();
+                options.context_cache.host_state_slots       = 0;
+                options.context_cache.host_kv_capacity_bytes = 0;
+            }
         }
+        StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
+        instance = std::make_unique<ModelInstance>(std::move(model), options);
+        frontend.complete();
+        // CudaGraphMode::Auto resolves before planning prices the graphs.
+        options.cuda_graph_mode = resolved_cuda_graph_mode(
+            resolve_cuda_graphs(options, !instance->model->expert_sources().layers.empty()));
+        planning.emplace(options.startup_observer, StartupPhase::TargetFinalize);
+        overlay_window_bytes =
+            models::qwen3_5::prepare_vision_overlay(instance->parameters, device, options);
+        // Each injected graft keeps its text KV pages for good; the pool grows by that many so a
+        // request can still use all the capacity that was asked for.
+        graft_main_pages = 0;
+        for (const auto& graft : instance->frontend.grafts()) {
+            if (graft.kind != models::qwen3_5::GraftKind::PrefillKV) {
+                const auto page_tokens = static_cast<std::uint32_t>(kPagedKVPageSize);
+                graft_main_pages += (graft.n_slots + page_tokens - 1U) / page_tokens;
+            }
+        }
+        plan_sequences();
+        free_by_rank = free_bytes_by_rank(device, kernel_reserve(options),
+                                          options.wddm_evictable_budget,
+                                          instance->model->storage_stats().device_capacity_bytes);
+        if (!automatic_split || refits == 2) { break; }
+        const auto& curve = planner->capacity_curve();
+        const std::uint32_t context_pages =
+            (options.max_context + curve.main_page_tokens - 1U) / curve.main_page_tokens;
+        const auto extra_free = std::span<const std::size_t>(free_by_rank).subspan(1);
+        // Each spare carries its unit, so a list of them does not read as one number.
+        const auto mib = [](std::span<const std::int64_t> bytes) {
+            std::string out;
+            for (std::size_t rank = 0; rank < bytes.size(); ++rank) {
+                out += (rank == 0 ? "" : ", ") + std::to_string(bytes[rank] / (1LL << 20)) + " MiB";
+            }
+            return out;
+        };
+        const auto shares = [](std::span<const double> split) {
+            std::string out;
+            for (std::size_t rank = 0; rank < split.size(); ++rank) {
+                char text[32];
+                std::snprintf(text, sizeof(text), "%.3f", split[rank]);
+                out += (rank == 0 ? "" : ",") + std::string(text);
+            }
+            return out;
+        };
+        // Shares move work between the devices, not off them: when together they lack even the
+        // smallest reservation, no split starts, and the planner says so below.
+        const std::vector<std::int64_t> least =
+            kv_capacity_spare(options.kv_capacity, curve, 0, free_by_rank.front(), extra_free);
+        if (std::accumulate(least.begin(), least.end(), std::int64_t{0}) < 0) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "tensor split: the devices keep %s beyond the smallest reservation "
+                               "at shares %s; no split holds it",
+                               mib(least).c_str(), shares(options.tensor_split).c_str());
+            break;
+        }
+        const std::vector<std::int64_t> spare =
+            kv_capacity_spare(options.kv_capacity, curve, context_pages * options.max_concurrency,
+                              free_by_rank.front(), extra_free);
+        auto refit = models::qwen3_5::refit_tensor_split(
+            reader, models::load_options(options), split_sizing, spare, split_speed,
+            options.artifact_path, models::qwen3_5::rank_tiers(device));
+        if (!refit) {
+            if (std::ranges::any_of(spare, [](std::int64_t bytes) { return bytes < 0; })) {
+                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                                   "tensor split: the devices keep %s beyond the reservation at "
+                                   "shares %s; no other split the weights allow does better",
+                                   mib(spare).c_str(), shares(options.tensor_split).c_str());
+            }
+            break;
+        }
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "tensor split: the devices keep %s beyond the reservation at shares "
+                           "%s; loading again with %s",
+                           mib(spare).c_str(), shares(options.tensor_split).c_str(),
+                           shares(*refit).c_str());
+        // Free this load's device memory before the next one.
+        planner.reset();
+        planning->complete();
+        planning.reset();
+        instance.reset();
+        device.synchronize();
+        options.tensor_split = std::move(*refit);
     }
-    if (residency && model->storage_stats().pinned_bytes != 0) {
-        throw std::invalid_argument(
-            "strict requires all selected weights resident on the device; "
-            "the artifact materialized pinned Host weights");
+    // --max-concurrency auto: the most requests, up to the count asked for, whose recurrent states
+    // and one --max-context KV window each fit beside the weights (with an explicit KV capacity,
+    // whose windows it holds), the default hybrid snapshot slots yielding as they do to KV.
+    if (options.max_concurrency_auto) {
+        const auto extra_free = std::span<const std::size_t>(free_by_rank).subspan(1);
+        const std::uint32_t page_tokens = planner->capacity_curve().main_page_tokens;
+        const std::uint32_t context_pages =
+            (options.max_context + page_tokens - 1U) / page_tokens;
+        const std::uint64_t explicit_pages =
+            options.kv_capacity.mode == KvCapacityMode::Explicit
+                ? (std::uint64_t(options.kv_capacity.explicit_tokens) + page_tokens - 1U) /
+                      page_tokens
+                : std::numeric_limits<std::uint64_t>::max();
+        const auto fits = [&](std::uint32_t concurrency) {
+            if (std::uint64_t(concurrency) * context_pages > explicit_pages) { return false; }
+            EngineOptions trial = options;
+            adopt_concurrency(trial, concurrency);
+            const auto trial_planner = models::qwen3_5::make_sequence_planner(
+                instance->parameters, device,
+                artifact_scoped_disk_tier(trial, instance->model->info().artifact_id,
+                                          control_vectors_digest(instance->steering.get()),
+                                          instance->model->dspine() != nullptr
+                                              ? instance->model->dspine()->artifact_hex()
+                                              : std::string()),
+                graft_main_pages);
+            const auto& curve = trial_planner.capacity_curve();
+            std::vector<std::int64_t> spare =
+                kv_capacity_spare(options.kv_capacity, curve, concurrency * context_pages,
+                                  free_by_rank.front(), extra_free);
+            if (curve.state_slots_automatic) {
+                spare.front() += static_cast<std::int64_t>(
+                    std::uint64_t(curve.state_slots - curve.minimum_state_slots) *
+                    curve.bytes_per_state_slot);
+            }
+            return std::ranges::all_of(spare, [](std::int64_t bytes) { return bytes >= 0; });
+        };
+        std::uint32_t fitted = 1;
+        std::uint32_t last   = options.max_concurrency;
+        while (fitted < last) {
+            const std::uint32_t middle = fitted + (last - fitted + 1U) / 2U;
+            if (fits(middle)) {
+                fitted = middle;
+            } else {
+                last = middle - 1U;
+            }
+        }
+        const std::uint32_t asked = options.max_concurrency;
+        adopt_concurrency(options, fitted);
+        plan_sequences();
+        // The default snapshot slots yield afterwards (resolve_capacity), and say so.
+        const auto& curve = planner->capacity_curve();
+        constexpr double kMiB = 1024.0 * 1024.0;
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "--max-concurrency auto: %u of %u requests fit in the %.1f MiB free after the "
+            "weights, each with %.1f MiB of state and %.1f MiB of KV (%u tokens)",
+            fitted, asked, static_cast<double>(free_by_rank.front()) / kMiB,
+            static_cast<double>(curve.bytes_per_state_slot) / kMiB,
+            static_cast<double>(std::uint64_t(context_pages) *
+                                curve.bytes_per_additional_main_page_group) /
+                kMiB,
+            options.max_context);
     }
-    StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
-    auto instance = std::make_unique<ModelInstance>(std::move(model), options);
-    instance->residency = residency;
-    if (residency) { residency->verify_working_set(false); }
-    frontend.complete();
-    StartupPhaseScope planning(options.startup_observer, StartupPhase::TargetFinalize);
-    const std::size_t overlay_window_bytes =
-        models::qwen3_5::prepare_vision_overlay(instance->parameters, device, options);
     const auto signature = models::qwen3_5::prefill_signature(*instance->model);
     auto context_cost    = resolve_context_machine_cost(
         {.hardware_class =
                 context_cost_hardware_class(device.props.name, device.props.major, device.props.minor),
             .prefill_signature = signature},
         options.context_cost.preset_path);
-    // Each injected graft keeps its text KV pages for good; the pool grows by that many so a
-    // request can still use all the capacity that was asked for.
-    std::uint32_t graft_main_pages = 0;
-    for (const auto& graft : instance->frontend.grafts()) {
-        if (graft.kind != models::qwen3_5::GraftKind::PrefillKV) {
-            const auto page_tokens = static_cast<std::uint32_t>(kPagedKVPageSize);
-            graft_main_pages += (graft.n_slots + page_tokens - 1U) / page_tokens;
+    // A default count of hybrid snapshot slots that yields to the KV capacity is planned again
+    // with that many fewer slots, and the capacity resolved on that plan; arena alignment may
+    // leave it a little off the curve's estimate, so the smaller plan may yield further.
+    const auto resolve_capacity = [&] {
+        const auto extra_free = std::span<const std::size_t>(free_by_rank).subspan(1);
+        ContextCacheOptions& cache = options.context_cache;
+        // The catalog's stop-string hold images give way to the capacity asked for.
+        if (models::stop_hold_slots(cache, options.max_concurrency) != 0 &&
+            !kv_capacity_fits(options.kv_capacity, planner->capacity_curve(), free_by_rank.front(),
+                              extra_free)) {
+            cache.stop_hold_images = false;
+            plan_sequences();
+            publish_diagnostic(
+                options.diagnostic_observer, DiagnosticLevel::Info,
+                "stop-string hold images dropped to fit the %s KV capacity: a turn that a stop "
+                "string ends rounds after its match began resumes from the prompt",
+                options.kv_capacity.mode == KvCapacityMode::Explicit ? "requested"
+                                                                     : "--max-context window's");
         }
-    }
-    EngineOptions planning_options =
-        artifact_scoped_disk_tier(options, instance->model->info().artifact_id);
-    // Calibrate dense single-device execution uniformly, including MTP and DFlash2.
-    // Expert streaming, grafts and suspend need separate qualification of
-    // temporary Program ownership. Do not reopen production disk stores in a probe.
-    if (options.use_cuda_graph && options.cuda_graph_allowance_bytes == 0 &&
-        device.size() == 1 &&
-        instance->model->expert_sources().layers.empty() && options.grafts.empty() &&
-        !options.suspend.enabled && options.kvmem.disk_bytes == 0 &&
-        options.context_cache.disk_kv_path.empty()) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "CUDA graph probe starting");
-        const auto result = ninfer::detail::calibrate_graph_allowance([&] {
-            return models::qwen3_5::measure_cuda_graph_bytes(
-                instance->parameters, device, planning_options);
-        });
-        if (result.allowance) {
-            options.cuda_graph_allowance_bytes = *result.allowance;
-            planning_options.cuda_graph_allowance_bytes = *result.allowance;
-            if (result.second) {
-                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                    "CUDA graph probe first %.1f MiB, second %.1f MiB; planning allowance %.1f MiB",
-                    static_cast<double>(*result.first) / 1048576.0,
-                    static_cast<double>(*result.second) / 1048576.0,
-                    static_cast<double>(*result.allowance) / 1048576.0);
-            } else {
-                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                    "CUDA graph probe measured %.1f MiB; planning allowance %.1f MiB (second %s)",
-                    static_cast<double>(*result.first) / 1048576.0,
-                    static_cast<double>(*result.allowance) / 1048576.0,
-                    *result.first > ninfer::detail::kGraphProbeFloor ? "unavailable" : "not needed");
+        const std::uint32_t from   = cache.device_state_slots.value_or(0U);
+        const std::size_t per_slot = planner->capacity_curve().bytes_per_state_slot;
+        for (;;) {
+            KvCapacityResolution fitted = resolve_kv_capacity(
+                options.kv_capacity, planner->capacity_curve(), free_by_rank.front(), extra_free);
+            const std::uint32_t slots = cache.device_state_slots.value_or(0U);
+            if (fitted.yielded_state_slots == 0) {
+                if (slots != from) {
+                    publish_diagnostic(
+                        options.diagnostic_observer, DiagnosticLevel::Info,
+                        "device snapshot slots %u -> %u to fit the %s KV capacity (%.1f MiB per "
+                        "slot; --device-snapshot-slots sets them)",
+                        from, slots,
+                        options.kv_capacity.mode == KvCapacityMode::Explicit
+                            ? "requested"
+                            : "--max-context window's",
+                        static_cast<double>(per_slot) / (1024.0 * 1024.0));
+                }
+                return fitted;
             }
+            if (!cache.enabled || cache.mode != ContextCacheMode::Hybrid ||
+                slots <= fitted.yielded_state_slots) {
+                throw std::logic_error(
+                    "only default hybrid device snapshot slots yield to the KV capacity");
+            }
+            cache.device_state_slots           = slots - fitted.yielded_state_slots;
+            cache.hybrid.device_snapshot_slots = cache.device_state_slots;
+            plan_sequences();
+        }
+    };
+    // KV host tier: the pool continues past the device into pinned host memory. Free memory is
+    // raised by the tier's host bytes less what each KV plane may keep of its host pages on the
+    // device (two partial granules at most), so a plan of M pages keeps no more than the device
+    // holds once its last kv_host_pages pages are host memory.
+    std::uint32_t kv_host_pages  = 0;
+    std::uint64_t kv_device_pages = 0;
+    if (options.kv_host_tier.enabled()) {
+        const auto shape              = planner->host_tier_shape();
+        const auto& curve             = planner->capacity_curve();
+        const std::size_t granularity = vmm::granularity(device.device);
+        const std::uint64_t step      = curve.bytes_per_additional_main_page_group;
+        if (shape.planes == 0 || granularity == 0 || step == 0 || step != shape.page_bytes) {
+            throw std::invalid_argument(
+                "--kv-host-mib needs one device with CUDA virtual memory management and no "
+                "full-attention draft layers");
+        }
+        const std::uint64_t slack    = 2ULL * granularity * shape.planes;
+        const std::uint64_t headroom = options.kv_capacity.mode == KvCapacityMode::Automatic
+                                           ? options.kv_capacity.automatic_headroom_bytes
+                                           : 0;
+        const std::uint64_t fixed    = headroom + slack + curve.minimum_device_reservation_bytes;
+        const std::uint64_t free     = free_by_rank.front();
+        if (free <= fixed - std::min<std::uint64_t>(fixed, curve.minimum_main_page_groups * step)) {
+            throw std::invalid_argument(
+                "--kv-host-mib: the device lacks room for the Program beside its KV pages");
+        }
+        // Main pages the device holds beside the slack: what stays device memory.
+        const std::int64_t device_pages =
+            static_cast<std::int64_t>(curve.minimum_main_page_groups) +
+            (free >= fixed ? static_cast<std::int64_t>((free - fixed) / step)
+                           : -static_cast<std::int64_t>((fixed - free + step - 1) / step));
+        const std::uint64_t context_pages =
+            (std::uint64_t(options.max_context) + curve.main_page_tokens - 1U) /
+            curve.main_page_tokens;
+        std::uint64_t budget_pages = 0;
+        if (options.kv_host_tier.automatic) {
+            // Pinned host memory left once the hybrid cache's Host tier and the media caches
+            // have theirs, less the headroom every pinned allocation keeps.
+            const std::optional<std::uint64_t> available = available_host_memory_bytes();
+            if (!available) {
+                throw std::runtime_error(
+                    "--kv-host-mib auto needs the host's available memory, which this platform "
+                    "does not report; give the tier in MiB");
+            }
+            std::uint64_t taken = artifact::kPinnedHeadroomBytes +
+                                  options.context_cache.host_cache_budget_bytes.value_or(0) +
+                                  (options.enable_vision ? std::uint64_t(options.media_cache_bytes) +
+                                                               options.media_live_bytes
+                                                         : 0U);
+            budget_pages = *available > taken ? (*available - taken) / step : 0;
         } else {
-            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
-                               "CUDA graph probe unavailable; retaining static allowance");
+            budget_pages = options.kv_host_tier.bytes / step;
+        }
+        std::uint64_t target_pages =
+            options.kv_capacity.mode == KvCapacityMode::Explicit
+                ? (std::uint64_t(options.kv_capacity.explicit_tokens) + curve.main_page_tokens -
+                   1U) / curve.main_page_tokens + curve.resident_main_pages
+            : options.kv_host_tier.automatic
+                ? context_pages * options.max_concurrency + curve.resident_main_pages
+                : static_cast<std::uint64_t>(std::max<std::int64_t>(device_pages, 0)) +
+                      budget_pages;
+        target_pages = std::min<std::uint64_t>(target_pages, curve.maximum_main_page_groups);
+        const std::uint64_t held = static_cast<std::uint64_t>(std::max<std::int64_t>(device_pages, 0));
+        if (target_pages > held) {
+            if (device_pages <= 0) {
+                throw std::invalid_argument(
+                    "--kv-host-mib: the device holds no KV page beside the Program");
+            }
+            const std::uint64_t host = std::min(target_pages - held, budget_pages);
+            if (host > 0) {
+                kv_host_pages   = static_cast<std::uint32_t>(host);
+                kv_device_pages = held;
+                free_by_rank.front() += host * step - slack;
+            }
+        }
+        if (kv_host_pages == 0) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "KV host tier: the device holds the pool, no host pages");
         }
     }
-    const auto curve = models::qwen3_5::make_sequence_planner(
-        instance->parameters, device, planning_options, graft_main_pages).capacity_curve();
-    std::vector<std::size_t> free_by_rank =
-        free_bytes_by_rank(device, options.wddm_evictable_budget,
-                           instance->model->storage_stats().device_capacity_bytes);
-    KvCapacityPolicy capacity_policy = options.kv_capacity;
-    if (residency) {
-        const auto memory = residency->stats();
-        const std::size_t physical_upper_bound =
-            memory.cuda_total_bytes > memory.device_allocated_bytes
-                ? memory.cuda_total_bytes - memory.device_allocated_bytes : 0;
-        if (capacity_policy.mode == KvCapacityMode::Automatic) {
-            capacity_policy.automatic_headroom_bytes =
-                std::max(capacity_policy.automatic_headroom_bytes,
-                         options.cuda_vram_reserve_bytes);
-            // Temporary probe blocks are released before constructing real contiguous arenas.
-            // The probe returns held bytes, without subtracting the reserve a second time.
-            free_by_rank.front() = residency->probe_available_bytes(physical_upper_bound);
-            residency->verify_working_set(false);
-        } else {
-            // WDDM free is an estimate, not an allocation limit. This upper bound rejects only
-            // impossible sizes; actual allocation and working-set verification decide admission.
-            free_by_rank.front() = physical_upper_bound > options.cuda_vram_reserve_bytes
-                ? physical_upper_bound - options.cuda_vram_reserve_bytes : 0;
-        }
+    auto resolution = resolve_capacity();
+    if (kv_host_pages != 0) {
+        // The pages beyond what the device holds: fewer when the pool's maximum capped the plan.
+        const std::uint64_t resolved = resolution.main_page_groups;
+        kv_host_pages = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            kv_host_pages, resolved > kv_device_pages ? resolved - kv_device_pages : 0));
     }
-    auto resolution = options.cuda_memory_policy == CudaMemoryPolicy::Mixed
-        ? resolve_mixed_kv_capacity(capacity_policy, curve, options.max_context,
-                                   options.max_concurrency, free_by_rank.front())
-        : resolve_kv_capacity(capacity_policy, curve, free_by_rank.front(),
-                              std::span<const std::size_t>(free_by_rank).subspan(1));
     std::unique_ptr<models::qwen3_5::execution::NativeExpertRuntime> experts;
     if (!instance->model->expert_sources().layers.empty()) {
         // Price startup with the real allocations before the KV plan is finalized: the delivery
@@ -1113,14 +1258,14 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         const bool automatic_kv = options.kv_capacity.mode == KvCapacityMode::Automatic;
         const std::uint64_t headroom =
             automatic_kv ? options.kv_capacity.automatic_headroom_bytes : 0;
-        const auto& expert_curve = curve;
+        const auto& curve = planner->capacity_curve();
         reserved[0] = models::qwen3_5::native_expert_runtime_reservation(
             automatic_kv, options.expert_cache_bytes, reserved[0],
-            expert_curve.minimum_device_reservation_bytes) + headroom;
+            curve.minimum_device_reservation_bytes) + headroom;
         for (std::size_t rank = 1; rank < reserved.size(); ++rank) {
             reserved[rank] = models::qwen3_5::native_expert_runtime_reservation(
                 automatic_kv, options.expert_cache_bytes, reserved[rank],
-                expert_curve.extra_ranks[rank - 1].minimum_device_reservation_bytes) + headroom;
+                curve.extra_ranks[rank - 1].minimum_device_reservation_bytes) + headroom;
         }
         // The routing profile given, else the one recorded on this family's release.
         models::qwen3_5::execution::NativeExpertProfile profile;
@@ -1133,144 +1278,97 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         }
         profile.record   = options.hybrid_experts.record_profile;
         profile.artifact = instance->model->info().artifact_id;
-        experts = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
+        experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
             *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
             models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
-                                                        options.hybrid_experts.cpu_threads});
+                                                        options.hybrid_experts.cpu_threads},
+            ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
+            options.cuda_graph_mode == CudaGraphMode::On);
+        experts->set_route_bias(options.hybrid_experts.route_bias,
+                                options.hybrid_experts.route_bias_prompts);
         if (const std::string cpu = experts->cpu_description(); !cpu.empty()) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                "native experts: missing experts split between copies and %s (%s)",
                                cpu.c_str(), options.hybrid_experts.dma_share ? "fixed share"
                                                                              : "by measured speeds");
         }
-        free_by_rank = free_bytes_by_rank(device, options.wddm_evictable_budget,
+        free_by_rank = free_bytes_by_rank(device, kernel_reserve(options),
+                                          options.wddm_evictable_budget,
                                           instance->model->storage_stats().device_capacity_bytes);
-        resolution = resolve_kv_capacity(
-            options.kv_capacity, curve, free_by_rank.front(),
-            std::span<const std::size_t>(free_by_rank).subspan(1));
+        resolution = resolve_capacity();
     }
+    auto sequence = std::move(*planner).finalize(resolution.main_page_groups, kv_host_pages);
+    if (sequence.device_reservation_bytes() != resolution.runtime_reservation_bytes ||
+        sequence.kv_capacity() != resolution.resolved_tokens ||
+        !std::ranges::equal(sequence.extra_rank_reservation_bytes(),
+                            resolution.extra_rank_reservation_bytes)) {
+        throw std::logic_error("resolved KV capacity does not match the finalized Program plan");
+    }
+    // The plan is the one authority for the resolved context-cache shape: its Host state slots,
+    // Host KV bytes and long-anchor count may have been derived from the single host RAM budget.
+    // Publishing that shape to the options the Engine keeps — and to the frontend grid built
+    // before the plan existed — keeps the reported options, the ResourceManager and the Program
+    // on the same capacity instead of a silently divergent default.
     EngineOptions resolved = options;
-    LoadSummary::PrefixCacheRestore restore;
-    constexpr unsigned maximum_attempts = 8;
-    for (unsigned attempt = 0; ; ++attempt) {
-        auto planner = models::qwen3_5::make_sequence_planner(
-            instance->parameters, device, planning_options, graft_main_pages);
-        auto sequence = std::move(planner).finalize(resolution.main_page_groups);
-        if (sequence.device_reservation_bytes() != resolution.runtime_reservation_bytes ||
-            sequence.kv_capacity() != resolution.resolved_tokens ||
-            !std::ranges::equal(sequence.extra_rank_reservation_bytes(),
-                                resolution.extra_rank_reservation_bytes)) {
-            throw std::logic_error("resolved KV capacity does not match the finalized Program plan");
-        }
-        resolved.context_cache = sequence.context_cache_options();
-        if (!residency) {
-            // Keep upstream's publication before startup graft preparation on the ordinary path.
-            instance->frontend.publish_long_anchor_limit(
-                resolved.context_cache.max_long_anchors_per_continuation.value_or(0));
-        }
-        if (attempt == 0) { planning.complete(); }
-        StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
-        const auto retry_capacity = [&](const std::runtime_error& error) {
-            device.synchronize();
-            instance->program.reset();
-            if (!residency || capacity_policy.mode != KvCapacityMode::Automatic ||
-                resolution.main_page_groups <= curve.minimum_main_page_groups ||
-                attempt + 1 >= maximum_attempts) {
-                throw core::VramCapacityError(
-                    "strict could not admit max_context=" + std::to_string(options.max_context) +
-                    " with the requested KV capacity and reserve; context was not reduced: " +
-                    error.what());
-            }
-            // A poisoned CUDA context or displaced weight working set aborts recovery.
-            residency->verify_working_set(false);
-            const std::size_t stride = curve.bytes_per_additional_main_page_group;
-            const std::size_t step_pages =
-                1 + (options.cuda_memory_probe_step_bytes - 1) / stride;
-            const std::size_t extra_pages =
-                resolution.main_page_groups - curve.minimum_main_page_groups;
-            const auto next_pages = attempt + 2 == maximum_attempts
-                ? curve.minimum_main_page_groups
-                : resolution.main_page_groups - static_cast<std::uint32_t>(
-                      std::min(extra_pages, step_pages));
-            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
-                               "strict: candidate %u KV tokens failed (%s); retrying %u tokens "
-                               "without reducing max_context %u",
-                               resolution.resolved_tokens, error.what(),
-                               curve.resolved_tokens(next_pages), options.max_context);
-            const std::size_t next_budget = curve.reservation_bytes(next_pages) +
-                                           capacity_policy.automatic_headroom_bytes;
-            resolution = resolve_kv_capacity(capacity_policy, curve, next_budget);
-            resolution.available_after_weights_bytes = free_by_rank.front();
-            resolution.planned_slack_bytes = free_by_rank.front() -
-                                             resolution.runtime_reservation_bytes;
-        };
-        try {
-            instance->program = models::qwen3_5::create_program(
-                instance->parameters, std::move(sequence), device, options.startup_observer, std::move(experts));
-            restore = {};
-            if (resolved.context_cache.enabled &&
-                resolved.context_cache.mode == ContextCacheMode::Hybrid) {
-                instance->program->set_hybrid_cost(hybrid_cache_cost(context_cost.model));
-                instance->program->set_hybrid_coalesce_wait_limit(
-                    static_cast<double>(options.pending_timeout_ms) / 1000.0 / 2.0);
-                const std::filesystem::path& file = resolved.context_cache.hybrid.persistent_file;
-                if (!file.empty()) {
-                    const auto loaded = instance->program->attach_hybrid_cache_file(
-                        file, hybrid_cache_fingerprint(options, signature), options.startup_observer);
-                    restore = LoadSummary::PrefixCacheRestore{
-                        .attempted = true, .restored = loaded.ok, .message = loaded.message,
-                        .blocks = loaded.blocks, .snapshots = loaded.snapshots,
-                        .bytes = loaded.bytes, .seconds = loaded.seconds,
-                        .saved_blocks = loaded.saved_blocks,
-                        .saved_snapshots = loaded.saved_snapshots,
-                        .required_host_bytes = loaded.required_host_bytes,
-                        .host_bytes = loaded.host_bytes,
-                    };
-                }
-            }
-            instance->inject_pinned_grafts();
-            device.synchronize();
-            if (residency) {
-                // Include all KV backing and existing weights after Graph and Host cache setup.
-                residency->verify_working_set(true);
-                const auto memory = residency->stats();
-                publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                                   "strict: admitted %u KV tokens, %.1f MiB device allocations, "
-                                   "Shared %.1f / baseline %.1f MiB, reserve %.1f MiB, %u retries",
-                                   resolution.resolved_tokens,
-                                   static_cast<double>(memory.device_allocated_bytes) / 1048576.0,
-                                   static_cast<double>(memory.shared_bytes) / 1048576.0,
-                                   static_cast<double>(memory.shared_baseline_bytes) / 1048576.0,
-                                   static_cast<double>(memory.verified_reserve_bytes) / 1048576.0,
-                                   attempt);
-            }
-            program.complete();
-            break;
-        } catch (const core::VramCapacityError& error) {
-            retry_capacity(error);
-        } catch (const CudaError& error) {
-            if (!residency || error.status() != cudaErrorMemoryAllocation) { throw; }
-            // Do not let a recoverable Graph allocation error leak through a later
-            // kernel's cudaGetLastError. Any distinct pending execution fault is fatal.
-            const auto pending = cudaGetLastError();
-            if (pending != cudaSuccess && pending != cudaErrorMemoryAllocation) {
-                CUDA_CHECK(pending);
-            }
-            retry_capacity(error);
-        }
-    }
-    // Publish only the fully constructed and verified candidate's shape.
-    if (residency) {
-        instance->frontend.publish_long_anchor_limit(
-            resolved.context_cache.max_long_anchors_per_continuation.value_or(0));
-    }
+    resolved.context_cache = sequence.context_cache_options();
+    instance->frontend.publish_long_anchor_limit(
+        resolved.context_cache.max_long_anchors_per_continuation.value_or(0));
     instance->kv_capacity_resolution = resolution;
+    planning->complete();
+    StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
+    instance->program = models::qwen3_5::create_program(
+        instance->parameters, std::move(sequence), device, options.startup_observer,
+        std::move(experts), instance->steering.get());
+    if (const std::string routes = instance->program->tensor_parallel_routes(); !routes.empty()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s",
+                           routes.c_str());
+    }
+    LoadSummary::PrefixCacheRestore restore;
+    if (resolved.context_cache.enabled && resolved.context_cache.mode == ContextCacheMode::Hybrid) {
+        instance->program->set_hybrid_cost(hybrid_cache_cost(context_cost.model));
+        // A request waiting for a sibling's snapshot stays in the FIFO, so the predicted wait
+        // is kept well inside its queue timeout.
+        instance->program->set_hybrid_coalesce_wait_limit(
+            static_cast<double>(options.pending_timeout_ms) / 1000.0 / 2.0);
+        const std::filesystem::path& file = resolved.context_cache.hybrid.persistent_file;
+        if (!file.empty()) {
+            const models::qwen3_5::HybridCachePersistence loaded =
+                instance->program->attach_hybrid_cache_file(
+                    file,
+                    hybrid_cache_fingerprint(options, signature,
+                                             control_vectors_digest(instance->steering.get())),
+                    options.startup_observer);
+            restore = LoadSummary::PrefixCacheRestore{
+                .attempted           = true,
+                .restored            = loaded.ok,
+                .message             = loaded.message,
+                .blocks              = loaded.blocks,
+                .snapshots           = loaded.snapshots,
+                .bytes               = loaded.bytes,
+                .seconds             = loaded.seconds,
+                .saved_blocks        = loaded.saved_blocks,
+                .saved_snapshots     = loaded.saved_snapshots,
+                .required_host_bytes = loaded.required_host_bytes,
+                .host_bytes          = loaded.host_bytes,
+            };
+        }
+    }
+    instance->inject_pinned_grafts();
+    device.synchronize();
+    program.complete();
     instance->kv_capacity_resolution.available_after_startup_bytes = current_free_device_bytes();
     const auto& stats = instance->model->storage_stats();
+    if (stats.files_bytes > 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "host experts: %.0f MiB pinned, %.0f MiB read from the artifact's files%s",
+                           double(stats.pinned_bytes) / 1048576, double(stats.files_bytes) / 1048576,
+                           pinned_block_end_note(stats).c_str());
+    }
     LoadSummary summary;
     summary.architecture = models::architecture_name(instance->model->config().text.architecture);
     summary.model_name   = instance->model->info().name;
     summary.prefill_signature = signature;
+    summary.control_vectors_digest = control_vectors_digest(instance->steering.get());
     std::set<std::string> formats;
     for (const auto& weight : instance->model->weight_data()) {
         for (const auto& part : weight.view.parts) {

@@ -5,10 +5,12 @@
 #include "ops/common/math.cuh"
 #include "core/pdl.cuh"
 #include "ops/common/warp.cuh"
+#include "ops/linear/gguf/q8_1_value.cuh"
 
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops {
 
@@ -33,14 +35,41 @@ __device__ __forceinline__ float rmsnorm_epilogue(float x, float inv, float weig
     return value;
 }
 
+// The q8 activation a normed output also lands in (gguf::Q8Sink): the output read as
+// [k, out.numel() / k] columns, the bytes gguf::quantize_vector_activation would write from the
+// stored BF16 output. Output pair `pair` of row `row` (d values a row) is element (row d + 2 pair)
+// of the activation, below 2^31 (the launcher admits no larger q8 output). The 16 lanes of each
+// half of the warp hold the 16 pairs of one 32-value block (every route that writes q8 lays its
+// pairs out so); a lane collects its pairs of every trip and writes them in one
+// gguf::quantize_q8_1_pairs call, the first `count` of them (the same count in every lane).
+template <int N>
+struct RmsQ8Pairs {
+    float2 value[N];
+    int at[N];
+    int column[N];
+
+    __device__ __forceinline__ void hold(int n, const gguf::Q8Sink& q8, __nv_bfloat162 stored,
+                                         std::int64_t row, int d, int pair) {
+        const int element = static_cast<int>(row) * d + 2 * pair;
+        value[n]          = __bfloat1622float2(stored);
+        at[n]             = element % q8.k;
+        column[n]         = element / q8.k;
+    }
+    __device__ __forceinline__ void write(const gguf::Q8Sink& q8, int count) const {
+        q8.pairs(value, at, column, count);
+    }
+};
+
 // Fast geometry for D in {64, 128, 192, 256}. One warp owns one row, keeps the input in
 // registers, and uses only warp shuffles for the reduction. Block is a scheduling choice rather
-// than part of the row geometry.
-template <RmsEpilogue Epilogue, int Block, bool Prefetch, int FixedD = 0>
+// than part of the row geometry. Quantize also writes the output's q8 form (gguf::Q8Sink; D a
+// multiple of 64, so that every lane holds a pair of each trip).
+template <RmsEpilogue Epilogue, int Block, bool Prefetch, int FixedD = 0, bool Quantize = false>
 __launch_bounds__(Block) __global__
     void rmsnorm_warp_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
                                     const __nv_bfloat162* z, __nv_bfloat162* out,
-                                    std::int32_t input_d, std::int64_t rows, float eps) {
+                                    std::int32_t input_d, std::int64_t rows, float eps,
+                                    gguf::Q8Sink q8) {
     pdl::enter();
     const int d = FixedD ? FixedD : input_d;
     static_assert(Block % kWarpSize == 0);
@@ -76,6 +105,7 @@ __launch_bounds__(Block) __global__
     float inv = lane == 0 ? rsqrtf(sum / static_cast<float>(d) + eps) : 0.0f;
     inv       = __shfl_sync(kFullWarpMask, inv, 0);
 
+    [[maybe_unused]] RmsQ8Pairs<kMaxPairsPerLane> q8_pairs;
 #pragma unroll
     for (int k = 0; k < kMaxPairsPerLane; ++k) {
         const int pair = lane + k * kWarpSize;
@@ -93,11 +123,15 @@ __launch_bounds__(Block) __global__
             const float2 wf = __bfloat1622float2(w_pair);
             float2 zf{0.0f, 0.0f};
             if constexpr (rms_has_gate(Epilogue)) { zf = __bfloat1622float2(z_pair); }
-            out[row_base + pair] =
+            const __nv_bfloat162 value =
                 __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(xf.x, inv, wf.x, zf.x),
                                       rmsnorm_epilogue<Epilogue>(xf.y, inv, wf.y, zf.y));
+            out[row_base + pair] = value;
+            if constexpr (Quantize) { q8_pairs.hold(k, q8, value, row, d, pair); }
         }
     }
+    // D is a multiple of 64, so every lane holds the same number of pairs.
+    if constexpr (Quantize) { q8_pairs.write(q8, pairs / kWarpSize); }
 }
 
 // Implements: include/ninfer/ops/rmsnorm.h
@@ -146,14 +180,27 @@ __launch_bounds__(Block) __global__
 
 // Fast geometry for wide rows. One CTA owns one row and keeps up to MaxPairsPerThread BF16x2
 // values per lane. The launcher admits only widths evenly divisible by the CTA vector span.
-template <RmsEpilogue Epilogue, int Block, int MaxPairsPerThread, bool Prefetch, int FixedD = 0>
+// Quantize also writes the output's q8 form (gguf::Q8Sink): a trip's pairs are 32 consecutive ones
+// a warp. With Slices > 1 (a fixed width of MaxPairsPerThread trips) CTA (row, s) of the grid
+// reduces the whole row as the one CTA does, so the sum has the same bits, and normalizes and
+// stores only trips [s, s + 1) * MaxPairsPerThread / Slices: the trips' q8 writes, a latency chain
+// of shuffles each, are then spread over Slices multiprocessors.
+template <RmsEpilogue Epilogue, int Block, int MaxPairsPerThread, bool Prefetch, int FixedD = 0,
+          bool Quantize = false, int Slices = 1>
 __launch_bounds__(Block) __global__
     void rmsnorm_cta_bf16x2_kernel(const __nv_bfloat162* x, const __nv_bfloat162* weight,
                                    const __nv_bfloat162* z, __nv_bfloat162* out,
-                                   std::int32_t input_d, std::int64_t rows, float eps) {
+                                   std::int32_t input_d, std::int64_t rows, float eps,
+                                   gguf::Q8Sink q8) {
     pdl::enter();
     const int d = FixedD ? FixedD : input_d;
     static_assert(Block % kWarpSize == 0);
+    static_assert(Slices == 1 || (FixedD / 2 == MaxPairsPerThread * Block &&
+                                  MaxPairsPerThread % Slices == 0));
+    constexpr int kSliceTrips = MaxPairsPerThread / Slices;
+    const int slice           = Slices > 1 ? static_cast<int>(blockIdx.y) : 0;
+    // Whether trip k is this CTA's to normalize and store.
+    const auto owns = [slice](int k) { return Slices == 1 || k / kSliceTrips == slice; };
     const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
     if (row >= rows) { return; }
 
@@ -175,8 +222,10 @@ __launch_bounds__(Block) __global__
             const int pair = static_cast<int>(threadIdx.x) + k * Block;
             values[k]      = x[row_base + pair];
             if constexpr (Prefetch) {
-                weights[k] = weight[pair];
-                if constexpr (rms_has_gate(Epilogue)) { gates[k] = z[row_base + pair]; }
+                if (owns(k)) {
+                    weights[k] = weight[pair];
+                    if constexpr (rms_has_gate(Epilogue)) { gates[k] = z[row_base + pair]; }
+                }
             }
             const float2 xf = __bfloat1622float2(values[k]);
             sum += xf.x * xf.x + xf.y * xf.y;
@@ -190,9 +239,10 @@ __launch_bounds__(Block) __global__
     __syncthreads();
     const float inv = inv_shared;
 
+    [[maybe_unused]] RmsQ8Pairs<kSliceTrips> q8_pairs;
 #pragma unroll
     for (int k = 0; k < MaxPairsPerThread; ++k) {
-        if (k < pairs_per_thread) {
+        if (k < pairs_per_thread && owns(k)) {
             const int pair  = static_cast<int>(threadIdx.x) + k * Block;
             const float2 xf = __bfloat1622float2(values[k]);
             __nv_bfloat162 w_pair;
@@ -207,11 +257,14 @@ __launch_bounds__(Block) __global__
             const float2 wf = __bfloat1622float2(w_pair);
             float2 zf{0.0f, 0.0f};
             if constexpr (rms_has_gate(Epilogue)) { zf = __bfloat1622float2(z_pair); }
-            out[row_base + pair] =
+            const __nv_bfloat162 value =
                 __floats2bfloat162_rn(rmsnorm_epilogue<Epilogue>(xf.x, inv, wf.x, zf.x),
                                       rmsnorm_epilogue<Epilogue>(xf.y, inv, wf.y, zf.y));
+            out[row_base + pair] = value;
+            if constexpr (Quantize) { q8_pairs.hold(k % kSliceTrips, q8, value, row, d, pair); }
         }
     }
+    if constexpr (Quantize) { q8_pairs.write(q8, Slices > 1 ? kSliceTrips : pairs_per_thread); }
 }
 
 // Implements: include/ninfer/ops/rmsnorm.h
@@ -261,18 +314,17 @@ __launch_bounds__(512) __global__
 
 // Functional fallback outside the aligned fast domains. It intentionally favors a simple complete
 // implementation over another family of shape-specific paths.
-template <RmsEpilogue Epilogue>
+template <RmsEpilogue Epilogue, typename Weight = __nv_bfloat16, typename Value = __nv_bfloat16>
 __launch_bounds__(256) __global__
-    void rmsnorm_generic_kernel(const __nv_bfloat16* x, const __nv_bfloat16* weight,
-                                const __nv_bfloat16* z, __nv_bfloat16* out, std::int32_t d,
-                                std::int64_t rows, float eps) {
+    void rmsnorm_generic_kernel(const Value* x, const Weight* weight, const __nv_bfloat16* z,
+                                Value* out, std::int32_t d, std::int64_t rows, float eps) {
     const std::int64_t row = static_cast<std::int64_t>(blockIdx.x);
     if (row >= rows) { return; }
 
     const std::int64_t base = row * static_cast<std::int64_t>(d);
     float sum               = 0.0f;
     for (std::int64_t i = threadIdx.x; i < static_cast<std::int64_t>(d); i += blockDim.x) {
-        const float xv = __bfloat162float(x[base + i]);
+        const float xv = static_cast<float>(x[base + i]);
         sum += xv * xv;
     }
 
@@ -287,11 +339,16 @@ __launch_bounds__(256) __global__
     const float inv = rsqrtf(scratch[0] / static_cast<float>(d) + eps);
     for (std::int64_t i = threadIdx.x; i < static_cast<std::int64_t>(d); i += blockDim.x) {
         const std::int64_t index = base + i;
-        const float xv           = __bfloat162float(x[index]);
-        const float wv           = __bfloat162float(weight[i]);
+        const float xv           = static_cast<float>(x[index]);
+        const float wv           = static_cast<float>(weight[i]);
         float zv                 = 0.0f;
         if constexpr (rms_has_gate(Epilogue)) { zv = __bfloat162float(z[index]); }
-        out[index] = __float2bfloat16_rn(rmsnorm_epilogue<Epilogue>(xv, inv, wv, zv));
+        const float result = rmsnorm_epilogue<Epilogue>(xv, inv, wv, zv);
+        if constexpr (std::is_same_v<Value, float>) {
+            out[index] = result;
+        } else {
+            out[index] = __float2bfloat16_rn(result);
+        }
     }
 }
 

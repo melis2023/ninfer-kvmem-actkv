@@ -1,6 +1,5 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
-#include "models/qwen3_5/program/planning/prefill_service_work.h"
 #include "models/qwen3_5/program/context.h"
 
 #include <algorithm>
@@ -325,9 +324,14 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
         materialization_identity_.assign(prompt);
         materialization_prefix_digests_.assign(prompt);
 
-        const auto initial_mtp_extent = initial_mtp_prefill_extent(
-            speculative_backend == SpeculativeBackend::Mtp ? draft_window : 0U,
-            request_plan.summary.effective_output_tokens, capacity, prompt_tokens);
+        const std::uint32_t initial_mtp_extent =
+            speculative_backend == SpeculativeBackend::Mtp
+                ? std::min({draft_window,
+                            request_plan.summary.effective_output_tokens > 1
+                                ? request_plan.summary.effective_output_tokens - 2
+                                : 0U,
+                            capacity - prompt_tokens > 0 ? capacity - prompt_tokens - 1 : 0U})
+                : 0U;
         const std::uint32_t prefill_base =
             request_plan.reuse == ReusePath::Root ? 0U : request_plan.reuse_base;
         // Without drafting, the drafter covers the prompt up to its deepest capture only.

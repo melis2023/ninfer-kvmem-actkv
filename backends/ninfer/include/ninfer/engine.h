@@ -101,11 +101,16 @@ public:
     // `anchor_prompt_end` also retains a private checkpoint one token short of the prompt's end, so
     // the same prompt sent again (a regenerated raw completion) resumes from it; a raw prompt has
     // no message structure to anchor otherwise. It costs a prefill split and a StateImage.
-    // `speculative_drafting` as PromptOptions::speculative_drafting.
-    [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
-                                                bool allow_prefix_identity = true,
-                                                bool anchor_prompt_end     = false,
-                                                bool speculative_drafting  = true) const;
+    // `speculative_drafting` and `lora` as PromptOptions::speculative_drafting and ::lora.
+    [[nodiscard]] PreparedPrompt
+    prepare_tokens(std::vector<TokenId> token_ids, bool allow_prefix_identity = true,
+                   bool anchor_prompt_end = false, bool speculative_drafting = true,
+                   const std::optional<std::vector<LoraScale>>& lora = std::nullopt) const;
+
+    // Extend a prepared label read without discarding its media, positions, cache markers or LoRA.
+    // The result is for non-drafting reads; no GPU state is acquired here.
+    [[nodiscard]] PreparedPrompt append_read_tokens(PreparedPrompt prompt,
+                                                    std::span<const TokenId> tokens) const;
 
     // Artifact-tokenizer raw-text encoding. No chat template or implicit special token is added;
     // special-token text in `text` encodes as that token unless `parse_special` is false.
@@ -139,7 +144,8 @@ public:
     // them at one boundary, so a Qwen3.5-core Engine admits them at once and runs their last prompt
     // chunks in one shared pass instead of starting the first before the rest arrive; Gemma 4,
     // Flint and Qwen3.8-Flash-Next admit them at once, and the first to reach a declared cache
-    // boundary they share keeps its state there for the others. Every request is checked before any
+    // boundary they share keeps its state there for the others. Gemma 4, Flint, Inkling 2 and
+    // DeepSeek-V4.1 run the prompts' steps in shared passes. Every request is checked before any
     // is queued; an error for one request cancels the group.
     [[nodiscard]] std::vector<GenerationHandle>
     submit_group(std::vector<GenerationSubmission> submissions);
@@ -172,12 +178,21 @@ public:
     // pass's columns on a Qwen3.5-core model, unbounded on Gemma 4, Flint and Flash-Next, which
     // run a branch in prompt chunks; 0 when runs_branches() is false.
     [[nodiscard]] std::uint32_t branch_token_limit() const;
+    // Whether a one-token request leaves its prompt's endpoint in the context cache only while it
+    // drafts (ExecutionOptions::speculative_drafting): true on a Qwen3.5-core Engine with a
+    // speculative drafter, whose drafter state would stop short of the endpoint; the other
+    // families publish it either way. A read whose prompt later reads continue drafts there.
+    [[nodiscard]] bool read_endpoints_need_drafting() const;
 
     // The largest requested_output_tokens for this prompt whose admission entitlement -- Main KV
     // plus any MTP/DFlash backend KV, draft window included -- fits one lane's share of each pool,
-    // so every lane of max_concurrency can hold such a request at the same time. Clamped to the
-    // remaining context; with one lane that is the remaining context itself. A prompt that alone
-    // exceeds a lane's share receives the remaining context. Generation Engines only.
+    // so every lane of max_concurrency can hold such a request at the same time. With the context
+    // cache enabled, a Qwen3.5-core lane also leaves its share a page per snapshot a request may
+    // capture plus one, which the cache's snapshot tails take. Clamped to the remaining context;
+    // with one lane and a pool at least those pages beyond max_context, that is the remaining
+    // context itself. A prompt that leaves no output beside the spare pages is sized without them,
+    // and one that alone exceeds a lane's share receives the remaining context. Generation Engines
+    // only.
     [[nodiscard]] std::uint32_t concurrent_output_budget(const PreparedPrompt& prompt) const;
 
     GenerationResult generate(PreparedPrompt prompt, RequestOptions options,

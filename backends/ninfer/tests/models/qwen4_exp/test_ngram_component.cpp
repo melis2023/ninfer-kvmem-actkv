@@ -1,8 +1,11 @@
 // ngram_table_source finds a Qwen3.8-Flash-Next model's n-gram table: the rows its own artifact
-// stores, or those of a separate table artifact (an `ngram` component alone) that names the same
-// digest and format. It refuses a model stored without its rows when no table artifact is given, a
-// table artifact holding another table or no rows, and a descriptor whose constants or format
-// differ from the model's; is_ngram_table_artifact tells a table artifact from a model.
+// stores, or those of a separate table artifact (an `ngram` component alone) of the model's hash
+// constants and geometry, the table the model names or another one in any row format, and reports
+// both tables' descriptors. It refuses a model stored without its rows when no table artifact is
+// given, a table artifact without rows, rows stored in another format than described, and a
+// descriptor whose constants differ from the model's; is_ngram_table_artifact tells a table
+// artifact from a model. Rows are Qwen3.8-Flash-Next's 160 values a head, and Qwen4-35B-A3B's 128
+// in a narrower model, which refuses a table of the wider rows.
 #include "artifact/framing.h"
 #include "artifact/reader.h"
 #include "models/qwen4_exp/ngram_component.h"
@@ -25,7 +28,7 @@ using ninfer::artifact::Json;
 
 namespace {
 
-constexpr std::uint64_t kWidth = 160;
+std::uint64_t kWidth = 160; // a row's values in the case running
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::runtime_error(message); }
@@ -180,6 +183,7 @@ int run() {
     const std::string digest(64, 'a');
     const std::string other(64, 'b');
     const Table iq4;
+    const Table q8{"gguf_q8_0", 170, "gguf_blocks_v1"};
     const Table bf16{"bf16", kWidth * 2, "contiguous_le_v1"};
     const Table fp8{"fp8_e4m3fn_row_fp16", kWidth + 2, "row_interleaved_v1"};
     const Directory dir;
@@ -208,6 +212,20 @@ int run() {
 
     const ninfer::artifact::Reader embedded_reader(embedded);
     const ninfer::artifact::Reader bare_reader(bare);
+
+    const auto q8_path = dir.write(
+        "q8.ninfer", {{"ngram", {{"config", descriptor(config, q8.format, other)}}}},
+        &q8, rows, false);
+    const auto q8_source = ngram_table_source(ninfer::artifact::Reader(q8_path), q8_path, config);
+    require(q8_source.format == ninfer::ops::NgramRowFormat::Q8_0 &&
+                q8_source.layout.row_bytes == 170 && q8_source.layout.rows == rows &&
+                q8_source.layout.segments[0].bytes == rows * 170,
+            "Q8_0 table did not select unchanged 170-byte GGUF rows");
+    const auto q8_external = ngram_table_source(bare_reader, bare, config, q8_path);
+    require(q8_external.format == ninfer::ops::NgramRowFormat::Q8_0 &&
+                q8_external.table_digest == other && q8_external.model_digest == digest &&
+                q8_external.table_format == q8.format && q8_external.model_format == iq4.format,
+            "external Q8_0 table lost the selected or original descriptor");
 
     const auto fp8_path = dir.write(
         "fp8.ninfer", {{"ngram", {{"config", descriptor(config, fp8.format, digest)}}}},
@@ -241,6 +259,9 @@ int run() {
     require(external.layout.segments.size() == 1 && external.layout.segments[0].path == table &&
                 external.layout.segments[0].bytes == rows * 90 && external.layout.rows == rows,
             "external table segment");
+    require(external.table_format == iq4.format && external.table_digest == digest &&
+                external.model_format == iq4.format && external.model_digest == digest,
+            "the table the model names");
     // A table artifact also stands in for a model's own rows.
     const NgramTableSource replaced = ngram_table_source(embedded_reader, embedded, config, table);
     require(replaced.layout.segments[0].path == table, "an explicit table artifact wins");
@@ -278,10 +299,29 @@ int run() {
     refuses([&] { (void)ngram_table_source(bare_reader, bare, config, bad_hot, true); },
             "another n-gram hash", "an embedded profile for a different hash");
 
-    refuses([&] { (void)ngram_table_source(bare_reader, bare, config, foreign); },
-            "different n-gram table", "another digest");
-    refuses([&] { (void)ngram_table_source(bare_reader, bare, config, widened); },
-            "different n-gram table", "another format");
+    // Another table of the model's shape stands in for its own, in any row format.
+    const NgramTableSource other_table = ngram_table_source(bare_reader, bare, config, foreign);
+    require(other_table.layout.segments[0].path == foreign && other_table.table_digest == other &&
+                other_table.model_digest == digest && other_table.layout.row_bytes == 90,
+            "a table of another digest");
+    const NgramTableSource other_format = ngram_table_source(bare_reader, bare, config, widened);
+    require(other_format.format == ninfer::ops::NgramRowFormat::Bf16 &&
+                other_format.layout.row_bytes == kWidth * 2 &&
+                other_format.layout.segments[0].bytes == rows * kWidth * 2 &&
+                other_format.table_format == bf16.format && other_format.model_format == iq4.format,
+            "the table in another row format");
+    const auto fp8_for_bare = ngram_table_source(bare_reader, bare, config, fp8_path);
+    require(fp8_for_bare.format == ninfer::ops::NgramRowFormat::Fp8E4M3RowScale &&
+                fp8_for_bare.layout.row_bytes == 162,
+            "the table as FP8 rows");
+    // A table written for another hash does not.
+    TextConfig reseeded   = config;
+    reseeded.ngram.seed   = 99;
+    const auto reseeded_table = dir.write(
+        "reseeded.ninfer", {{"ngram", {{"config", descriptor(reseeded, iq4.format, other)}}}}, &iq4,
+        rows, false);
+    refuses([&] { (void)ngram_table_source(bare_reader, bare, config, reseeded_table); },
+            "hash constants", "a table of another hash");
     refuses([&] { (void)ngram_table_source(bare_reader, bare, config, bare); },
             "stores no n-gram table", "a table artifact without rows");
     refuses([&] { (void)ngram_table_source(bare_reader, bare, config, mislabeled); },
@@ -307,6 +347,48 @@ int run() {
     require(is_ngram_table_artifact(ninfer::artifact::Reader(table)), "a table artifact");
     require(!is_ngram_table_artifact(embedded_reader) && !is_ngram_table_artifact(bare_reader),
             "models are not table artifacts");
+    return 0;
+}
+
+// Qwen4-35B-A3B's rows of 128 values a head: their bytes in each format, and a table of
+// Flash-Next's 160-value rows refused for the narrower model.
+int run_narrow() {
+    kWidth                   = 160;
+    const TextConfig wide    = text_config();
+    kWidth                   = 128;
+    const TextConfig config  = text_config();
+    require(config.ngram_width() == 128 && wide.ngram_width() == 160, "the two row widths");
+    const std::uint64_t rows = derive_ngram_hash_constants(config.ngram).rows;
+    const std::string digest(64, 'c');
+    const Directory dir;
+    const Json text = {{"config", Json::object()}};
+    for (const auto& [table, bytes] : std::vector<std::pair<Table, std::uint32_t>>{
+             {Table{"gguf_iq4_nl", 72, "gguf_blocks_v1"}, 72},
+             {Table{"gguf_q8_0", 136, "gguf_blocks_v1"}, 136},
+             {Table{"bf16", 256, "contiguous_le_v1"}, 256},
+             {Table{"fp8_e4m3fn_row_fp16", 130, "row_interleaved_v1"}, 130}}) {
+        const auto path = dir.write(
+            table.format + ".ninfer",
+            {{"text", text}, {"ngram", {{"config", descriptor(config, table.format, digest)}}}},
+            &table, rows, true);
+        const auto source = ngram_table_source(ninfer::artifact::Reader(path), path, config);
+        require(source.layout.row_bytes == bytes && source.layout.segments[0].bytes == rows * bytes,
+                table.format + " rows of 128 values");
+    }
+    kWidth = 160;
+    const Table wider{"gguf_iq4_nl", 90, "gguf_blocks_v1"};
+    const auto wide_table = dir.write(
+        "wide.ninfer", {{"ngram", {{"config", descriptor(wide, wider.format, digest)}}}}, &wider,
+        rows, false);
+    kWidth          = 128;
+    const auto bare = dir.write(
+        "bare.ninfer",
+        {{"text", text}, {"ngram", {{"config", descriptor(config, wider.format, digest)}}}},
+        nullptr, rows, true);
+    refuses([&] {
+        (void)ngram_table_source(ninfer::artifact::Reader(bare), bare, config, wide_table);
+    }, "row_width", "a table of 160-value rows for a model of 128");
+    kWidth = 160;
     return 0;
 }
 
@@ -369,7 +451,7 @@ int main(int argc, char** argv) {
         if (argc == 4 && std::string(argv[1]) == "--writer-fixture") {
             return writer_fixture(argv[2], argv[3]);
         }
-        const int result = run();
+        const int result = run() + run_narrow();
         std::cout << "PASS qwen4_exp n-gram table source\n";
         return result;
     } catch (const std::exception& error) {

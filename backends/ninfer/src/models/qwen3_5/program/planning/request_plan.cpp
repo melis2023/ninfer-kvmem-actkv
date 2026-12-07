@@ -1,7 +1,6 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/planning/rebuild_work.h"
-#include "models/qwen3_5/program/planning/prefill_service_work.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/context_work.h"
 #include <algorithm>
@@ -37,6 +36,7 @@ ops::SamplingConfig translate_sampling(const ResolvedSamplingParameters& source)
     out.presence_penalty  = source.presence_penalty;
     out.frequency_penalty = source.frequency_penalty;
     out.seed              = source.seed;
+    out.draw              = source.gumbel ? ops::kSampleDrawGumbel : ops::kSampleDrawInverseCdf;
     out.token_counts      = nullptr;
     return out;
 }
@@ -85,16 +85,14 @@ runtime::PrefillWork scheduled_prefill_work(std::uint32_t begin, std::uint32_t e
 // A root admitted on a disk-restorable prefix recomputes that prefix if the restore fails, so its
 // service budget covers the prompt from the start.
 std::uint32_t service_work_base(const AdmissionCandidateImpl& plan) noexcept {
-    return plan.disk_restore_frontier != 0 || plan.memory_restore_frontier != 0 ? 0U : plan.reuse_base;
+    return plan.disk_restore_frontier != 0 ? 0U : plan.reuse_base;
 }
 
 std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
                                      std::uint32_t reuse_base, std::uint32_t prefill_chunk,
                                      std::size_t prefill_splits,
                                      std::span<const CaptureGroup> captures,
-                                     std::span<const std::uint32_t> rewrite_frontiers,
-                                     std::uint32_t window_reserve,
-                                     std::uint32_t mtp_extent) noexcept {
+                                     std::span<const std::uint32_t> rewrite_frontiers) noexcept {
     std::uint64_t prefill_units = 0;
     std::uint32_t segment_begin = reuse_base;
     std::size_t capture_index   = 0;
@@ -110,14 +108,12 @@ std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
         if (capture_frontier == frontier) { ++capture_index; }
         if (rewrite_frontier == frontier) { ++rewrite_index; }
         if (frontier <= segment_begin || frontier >= summary.prompt_tokens) { continue; }
-        prefill_units += prefill_service_units(segment_begin, frontier, prefill_chunk,
-                                               window_reserve);
+        const std::uint64_t segment = frontier - segment_begin;
+        prefill_units += 1ULL + (segment - 1ULL) / prefill_chunk;
         segment_begin = frontier;
     }
     const std::uint64_t suffix = summary.prompt_tokens - segment_begin;
-    prefill_units += suffix == 0 ? 1ULL :
-        prefill_service_units(segment_begin, summary.prompt_tokens, prefill_chunk,
-                              window_reserve);
+    prefill_units += suffix == 0 ? 1ULL : 1ULL + (suffix - 1ULL) / prefill_chunk;
     // A capture at the selected reuse base (a shared promotion, an endpoint anchor) is offered
     // before the ordinary zero/suffix prefill step. It executes no model work, but it is still one
     // scheduler service unit.
@@ -126,39 +122,9 @@ std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
             return capture.frontier == reuse_base;
         }));
     prefill_units += prefill_splits;
-    // Reserve the MTP tail split for the whole suffix. A capture inside that
-    // final chunk can occur after the shortened step, so charging only the last
-    // capture-separated interval would still undercount. Earlier captures may
-    // make this allowance unnecessary, but cannot increase it.
-    prefill_units +=
-        prefill_service_units(reuse_base, summary.prompt_tokens, prefill_chunk,
-                              window_reserve, mtp_extent) -
-        prefill_service_units(reuse_base, summary.prompt_tokens, prefill_chunk,
-                              window_reserve);
     const std::uint64_t decode_units =
         summary.effective_output_tokens == 0 ? 0ULL : summary.effective_output_tokens - 1ULL;
     return prefill_units + decode_units;
-}
-
-std::uint64_t memory_replay_service_work(const runtime::RequestPlanSummary& summary,
-                                         const PreparedPromptData& prompt,
-                                         std::uint32_t window_tokens,
-                                         std::uint32_t chunk, const KvmemOptions& options,
-                                         std::uint32_t workspace, std::uint32_t mtp_extent) noexcept {
-    if (!window_tokens || summary.prompt_tokens <= window_tokens || !prompt.memory_query ||
-        prompt.memory_query->count == 0) return 0;
-    const auto query=bounded_memory_query(prompt,options.query_max_tokens);
-    if(query.begin==0) return 0;
-    const auto admission=kvmem::query_replay_plan({query.begin,query.begin+query.count},query.begin,
-        summary.prompt_tokens,options.query_replay_max_tokens,64,
-        std::min<uint64_t>((query.begin+63)/64,options.selected_tokens/64),window_tokens/64,workspace);
-    if(!admission.admitted) return 0;
-    auto replay = summary;
-    replay.effective_output_tokens = 0;
-    const auto begin = static_cast<std::uint32_t>(query.begin);
-    const auto canonical_chunks = 1ULL + (summary.prompt_tokens - 1ULL) / chunk - begin / chunk;
-    return std::max<std::uint64_t>(canonical_chunks, projected_service_work(replay, begin,
-        chunk, 0, {}, prompt.identity.rewrite_execution_frontiers, options.reserve_tokens, mtp_extent));
 }
 
 } // namespace
@@ -266,33 +232,13 @@ detail::PhysicalResources positive_difference(detail::PhysicalResources value,
 
 KVEntitlementShape ProgramImpl::kv_entitlement_shape() const noexcept {
     return KVEntitlementShape{
-        .capacity = capacity,
-        .draft_window = draft_window,
-        .backend = speculative_backend,
-        .backend_kv = backend_kv_cache() != nullptr,
-        .hot_ring = state_images->target_hot() != nullptr};
+        .capacity = capacity, .draft_window = draft_window, .backend = speculative_backend};
 }
 
 std::uint32_t ProgramImpl::concurrent_output_budget(std::uint32_t prompt_tokens) const noexcept {
-    // KVMem recycles its B+R device window, but admission reserves the complete retained
-    // history. Automatic output must fit that RAM/SSD payload budget as well as context;
-    // otherwise even a short request fails when H/D cannot hold the maximum context.
-    if (kvmem_window_tokens) {
-        if (prompt_tokens == 0 || prompt_tokens > capacity) return 0U;
-        const auto remaining = capacity - prompt_tokens + 1U;
-        const auto page_bytes = text_host_kv_page_stride + backend_host_kv_page_stride;
-        if (!page_bytes) return remaining;
-        const auto pages = std::min<std::uint64_t>(kv_pages_for_tokens(capacity),
-                                                  memory_retained_budget / page_bytes);
-        const auto frontier = std::min<std::uint64_t>(capacity, pages * kPagedKVPageSize);
-        // If the prompt itself cannot fit, preserve admission's capacity error instead
-        // of turning an impossible request into a successful zero-output request.
-        if (prompt_tokens > frontier) return remaining;
-        // The last sampled output is not written to KV (the same boundary as admission).
-        return static_cast<std::uint32_t>(frontier) - prompt_tokens + 1U;
-    }
-    // Growing native leases hold a bounded window, independently of the total output.
-    if (context_cache.kv_lease_growth) {
+    // A Device KV lease holds a bounded window of the output, not the whole budget, so lanes do
+    // not compete for the pool up front: the remaining context stays the budget.
+    if (context_cache.kv_lease_growth.value_or(false)) {
         return prompt_tokens == 0 || prompt_tokens > capacity ? 0U
                                                               : capacity - prompt_tokens + 1U;
     }
@@ -303,7 +249,24 @@ std::uint32_t ProgramImpl::concurrent_output_budget(std::uint32_t prompt_tokens)
     const std::uint32_t backend_share =
         backend != nullptr ? backend->page_pool().capacity_pages() / max_concurrency : 0U;
     return detail::concurrent_output_budget(kv_entitlement_shape(), main_share, backend_share,
-                                            prompt_tokens);
+                                            prompt_tokens, prefix_cache_copy_headroom());
+}
+
+KVPageEntitlement ProgramImpl::prefix_cache_copy_headroom() const noexcept {
+    if (!context_cache.enabled) { return {}; }
+    // A snapshot past a page boundary copies its partial last page into a page of its own, and a
+    // request resuming from it pins that page while it copies the tail into its entitlement.
+    // Neither page is part of an entitlement, so a lane whose entitlement fills its share captures
+    // no such snapshot and resumes from none: a repeated prompt prefills again. Leave one page per
+    // pool for the resume and one for each snapshot a request may capture: hybrid taps, or the
+    // catalog's shared captures, which the per-request candidate ceiling bounds (private anchors
+    // share the active's pages).
+    const std::uint32_t captures =
+        hybrid_ ? hybrid_->taps().max_new_taps
+                : static_cast<std::uint32_t>(kMaximumPreparedPromptCacheCandidatesPerRequest);
+    const std::uint32_t pages = captures + 1U;
+    return KVPageEntitlement{.main_pages    = pages,
+                             .backend_pages = backend_kv_cache() != nullptr ? pages : 0U};
 }
 
 namespace {
@@ -382,7 +345,7 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
 
     auto base                             = std::make_unique<RequestBasePlanImpl>();
     base->context_cache                   = prompt.context_cache;
-    base->publication_order = options.publication_order;
+    base->publication_order               = options.publication_order;
     base->summary.prompt_tokens           = static_cast<std::uint32_t>(prompt.token_ids.size());
     base->summary.requested_output_tokens = options.requested_output_tokens;
     const std::uint32_t capacity_output =
@@ -394,9 +357,12 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
                                                : FinishReason::ContextCapacity;
     base->sampling                       = translate_sampling(options.sampling);
     base->grammar                        = options.grammar;
-    base->suppressed_tool_open           = options.suppressed_tool_open;
     base->logprobs                       = options.logprobs;
     base->readout_tokens                 = options.readout_tokens;
+    if (options.penalized_prompt_tokens > base->summary.prompt_tokens) {
+        throw std::invalid_argument("penalized prompt tokens exceed the prompt");
+    }
+    base->penalized_prompt_tokens = options.penalized_prompt_tokens;
     for (const TokenId id : base->readout_tokens) {
         if (id < 0 || id >= execution::dimension(parameters.model.resources().public_token_count)) {
             throw std::invalid_argument("readout token is outside the public token domain");
@@ -450,7 +416,7 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
     base->drafting = options.speculative_drafting || speculative_backend == SpeculativeBackend::None;
     base->summary.publish_continuation =
         options.allow_prefix_reuse && prompt.identity.reusable && context_cache.enabled;
-    if (!context_cache.kv_lease_growth) {
+    if (!context_cache.kv_lease_growth.value_or(false)) {
         // One formula with concurrent_output_budget (planning/output_budget.h).
         const KVPageEntitlement entitlement =
             kv_page_entitlement(kv_entitlement_shape(), base->summary.prompt_tokens,
@@ -475,8 +441,7 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
                          widest + std::min(draft_window, qwen3_5::kMtpDecodeMaximumDrafts));
             base->backend_kv_page_entitlement = kv_pages_for_tokens(
                 std::min(capacity, base->summary.prompt_tokens + backend_window_tokens - 1U));
-        } else if (speculative_backend == SpeculativeBackend::DFlash &&
-                   backend_kv_cache() != nullptr) {
+        } else if (speculative_backend == SpeculativeBackend::DFlash) {
             const std::uint32_t backend_window_tokens = std::max(leased_output_tokens, widest + 1U);
             base->backend_kv_page_entitlement         = kv_pages_for_tokens(
                 std::min(capacity, base->summary.prompt_tokens + backend_window_tokens - 1U));
@@ -485,33 +450,44 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
     if (kvmem_window_tokens) {
         (void)memory_image_pages(prompt);
         // Active requests reserve their complete history across common H/D storage.
-        // Reject a known budget shortfall while the request is still Waiting;
-        // running out during prefill is not an unexpected worker/device failure.
-        const auto frontier = base->summary.prompt_tokens +
-            (base->summary.effective_output_tokens ? base->summary.effective_output_tokens - 1U : 0U);
+        // Reject a known budget shortfall while the request is still Waiting; running out
+        // during prefill is not an unexpected worker/device failure.
+        const auto frontier =
+            base->summary.prompt_tokens +
+            (base->summary.effective_output_tokens ? base->summary.effective_output_tokens - 1U
+                                                   : 0U);
         const bool retain_history = options.allow_prefix_reuse && prompt.identity.reusable;
         if (frontier > kvmem_window_tokens || retain_history) {
-            const auto host_layout = plan_host_kv_page_layout(text_kv_pages->physical_pool().geometry());
-            const auto pages = kv_pages_for_tokens(frontier);
-            const auto page_bytes = host_layout.page_stride + (backend_kv_pages
-                ? plan_host_kv_page_layout(backend_kv_pages->physical_pool().geometry()).page_stride : 0);
+            const auto host_layout =
+                plan_host_kv_page_layout(text_kv_pages->physical_pool().geometry());
+            const auto pages      = kv_pages_for_tokens(frontier);
+            const auto page_bytes =
+                host_layout.page_stride +
+                (backend_kv_pages
+                     ? plan_host_kv_page_layout(backend_kv_pages->physical_pool().geometry())
+                           .page_stride
+                     : 0);
             if (pages > memory_retained_budget / page_bytes) {
-                throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                throw RequestError(
+                    RequestErrorKind::ContextLengthExceeded,
                     "KVMem retained payload budget cannot reserve the requested token history");
             }
             base->memory_payload_reservation = pages * page_bytes;
         }
         base->text_kv_page_entitlement = kv_pages_for_tokens(kvmem_window_tokens);
-        if (backend_kv_pages) base->backend_kv_page_entitlement = kv_pages_for_tokens(kvmem_window_tokens);
-        base->allow_memory_reuse = options.allow_prefix_reuse && prompt.identity.reusable;
-        base->allow_prefix_reuse = false;
+        if (backend_kv_pages) {
+            base->backend_kv_page_entitlement = kv_pages_for_tokens(kvmem_window_tokens);
+        }
+        base->allow_memory_reuse           = options.allow_prefix_reuse && prompt.identity.reusable;
+        base->allow_prefix_reuse           = false;
         base->summary.publish_continuation = false;
     }
+    if (!backend_kv_pages) { base->backend_kv_page_entitlement = 0; }
     detail::PhysicalDeviceResources root_active{
         .active_lanes     = 1,
         .state_slots      = 1U,
         .main_kv_pages    = base->text_kv_page_entitlement,
-        .backend_kv_pages = base->backend_kv_page_entitlement,
+        .backend_kv_pages = backend_kv_pages ? base->backend_kv_page_entitlement : 0U,
     };
     if (prompt.has_media()) {
         if (!workspace_plan.vision) {
@@ -564,7 +540,7 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
         base->prefix_digests.assign(prompt);
         base->prefix_identity_tag = capture_identity_tag();
     }
-    if (options.allow_prefix_reuse && prompt.identity.reusable && context_cache.enabled) {
+    if (base->allow_prefix_reuse && prompt.identity.reusable && context_cache.enabled) {
         const auto add_capture = [&](std::uint32_t frontier, std::uint32_t input_order,
                                      std::optional<RewriteCheckpointKind> rewrite, bool shared,
                                      bool long_anchor, SharedCandidateEvidence evidence) {
@@ -669,14 +645,9 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
     };
     const std::size_t cold_prefill_splits =
         base->vision_control_plan ? base->vision_control_plan->items.size() : 0ULL;
-    const auto service_mtp_extent = initial_mtp_prefill_extent(
-        speculative_backend == SpeculativeBackend::Mtp ? draft_window : 0U,
-        base->summary.effective_output_tokens, capacity, base->summary.prompt_tokens);
     base->summary.service_work_quanta =
         projected_service_work(base->summary, 0, prefill_chunk, cold_prefill_splits,
-                               base->capture_groups, prompt.identity.rewrite_execution_frontiers,
-                               kvmem_window_tokens ? kvmem_options.reserve_tokens : 0U,
-                               service_mtp_extent) +
+                               base->capture_groups, prompt.identity.rewrite_execution_frontiers) +
         branch_service_work(base->branches.get(), prefill_chunk);
     base->root_rebuild_work =
         rebuild_work_at_frontier(prompt, base->summary.prompt_tokens, prefill_chunk,
@@ -709,18 +680,18 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     plan->summary                     = base.summary;
     plan->sampling                    = base.sampling;
     plan->grammar                     = base.grammar;
-    plan->suppressed_tool_open        = base.suppressed_tool_open;
     plan->logprobs                    = base.logprobs;
     plan->readout_tokens              = base.readout_tokens;
+    plan->penalized_prompt_tokens     = base.penalized_prompt_tokens;
     plan->branches                    = base.branches;
     plan->drafting                    = base.drafting;
     plan->text_kv_page_entitlement    = base.text_kv_page_entitlement;
     plan->backend_kv_page_entitlement = base.backend_kv_page_entitlement;
     plan->root_rebuild_work           = base.root_rebuild_work;
     plan->root_rebuild_tail_begin     = base.root_rebuild_tail_begin;
-    plan->allow_memory_reuse = base.allow_memory_reuse;
-    plan->memory_payload_reservation = base.memory_payload_reservation;
-    plan->publication_order = base.publication_order;
+    plan->allow_memory_reuse          = base.allow_memory_reuse;
+    plan->memory_payload_reservation  = base.memory_payload_reservation;
+    plan->publication_order           = base.publication_order;
 
     if ((source != nullptr && shared_source != nullptr) ||
         ((source == nullptr && shared_source == nullptr) != !checkpoint.has_value())) {
@@ -856,12 +827,14 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
         }
     }
 
+    // A root may also find a complete KVMem session history (same session key) on the Host
+    // tier. The request stays a root and replays only the suffix after the restorable frontier.
     if (plan->reuse == ReusePath::Root && base.allow_memory_reuse) {
         if (const auto match = memory_restorable_history(prompt)) {
             const auto& history = *memory_histories[match->history];
-            plan->memory_restore_frontier = match->frontier;
+            plan->memory_restore_frontier   = match->frontier;
             plan->memory_restore_generation = history.stamp.session.id;
-            plan->reuse_base = plan->memory_restore_frontier;
+            plan->reuse_base                = plan->memory_restore_frontier;
         }
     }
 
@@ -1002,9 +975,11 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     if (plan->memory_restore_frontier) {
         if (const auto match = memory_restorable_history(prompt)) {
             plan->summary.prefix_reuse_path = match->kind == KvmemCheckpointKind::Endpoint
-                ? PrefixReusePath::PrivateEndpoint : (match->kind == KvmemCheckpointKind::InputFallback ||
-                                                       match->kind == KvmemCheckpointKind::Reconstruction)
-                ? PrefixReusePath::PrivateTurnClosure : PrefixReusePath::PrivateResponseReplay;
+                ? PrefixReusePath::PrivateEndpoint
+                : (match->kind == KvmemCheckpointKind::InputFallback ||
+                   match->kind == KvmemCheckpointKind::Reconstruction)
+                      ? PrefixReusePath::PrivateTurnClosure
+                      : PrefixReusePath::PrivateResponseReplay;
         }
     }
     if (speculative_backend == SpeculativeBackend::Mtp) {
@@ -1050,19 +1025,11 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     }
 
     const std::size_t prefill_splits = plan->vision ? plan->vision->uses.size() : 0ULL;
-    const auto service_mtp_extent = initial_mtp_prefill_extent(
-        speculative_backend == SpeculativeBackend::Mtp ? draft_window : 0U,
-        plan->summary.effective_output_tokens, capacity, plan->summary.prompt_tokens);
     plan->summary.service_work_quanta =
         projected_service_work(plan->summary, service_work_base(*plan), prefill_chunk,
                                prefill_splits, plan->capture_groups,
-                               prompt.identity.rewrite_execution_frontiers,
-                               kvmem_window_tokens ? kvmem_options.reserve_tokens : 0U,
-                               service_mtp_extent) +
+                               prompt.identity.rewrite_execution_frontiers) +
         branch_service_work(plan->branches.get(), prefill_chunk);
-    plan->summary.service_work_quanta +=
-        memory_replay_service_work(plan->summary, prompt, kvmem_window_tokens, prefill_chunk, kvmem_options,
-            backend_kv_pages ? std::max(draft_window,ngram_draft_window)+draft_window : 0, service_mtp_extent);
     std::uint64_t remaining_vision_items   = 0;
     std::uint64_t remaining_vision_patches = 0;
     if (plan->vision) {
@@ -1614,19 +1581,10 @@ void ProgramImpl::select_shared_captures(AdmissionCandidate& candidate,
               });
 
     const std::size_t prefill_splits = plan.vision ? plan.vision->uses.size() : 0ULL;
-    const auto service_mtp_extent = initial_mtp_prefill_extent(
-        speculative_backend == SpeculativeBackend::Mtp ? draft_window : 0U,
-        plan.summary.effective_output_tokens, capacity, plan.summary.prompt_tokens);
     plan.summary.service_work_quanta =
-        projected_service_work(plan.summary, service_work_base(plan), prefill_chunk,
-                               prefill_splits, plan.capture_groups,
-                               prompt.identity.rewrite_execution_frontiers,
-                               kvmem_window_tokens ? kvmem_options.reserve_tokens : 0U,
-                               service_mtp_extent) +
+        projected_service_work(plan.summary, service_work_base(plan), prefill_chunk, prefill_splits,
+                               plan.capture_groups, prompt.identity.rewrite_execution_frontiers) +
         branch_service_work(plan.branches.get(), prefill_chunk);
-    plan.summary.service_work_quanta +=
-        memory_replay_service_work(plan.summary, prompt, kvmem_window_tokens, prefill_chunk, kvmem_options,
-            backend_kv_pages ? std::max(draft_window,ngram_draft_window)+draft_window : 0, service_mtp_extent);
     std::uint64_t vision_items   = 0;
     std::uint64_t vision_patches = 0;
     if (plan.vision) {

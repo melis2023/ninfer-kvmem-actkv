@@ -19,7 +19,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::qwen4_exp {
@@ -47,6 +49,9 @@ struct NgramReadOptions {
     std::vector<std::uint32_t> hot_rows;
     bool lock           = false; // keep the resident rows in physical memory
     std::uint32_t depth = 64;    // reads in flight
+    // A batch's rows that the files serve are read once each however often the batch addresses
+    // them (repeated n-grams, image positions); the others get copies.
+    bool dedupe = true;
 };
 
 class NgramTableReader {
@@ -73,8 +78,8 @@ public:
 
     // Starts copying the rows `row_ids` addresses, in order, into `out` (row_ids.size() *
     // row_bytes); the resident rows are copied before it returns. Both spans stay untouched by
-    // the caller until wait(). One batch at a time. A row id past the table throws
-    // std::out_of_range.
+    // the caller until wait(), which also copies a row the batch repeats (options().dedupe). One
+    // batch at a time. A row id past the table throws std::out_of_range.
     void submit(std::span<const std::uint64_t> row_ids, std::span<std::uint8_t> out);
     // Waits for the batch submit() started, reading with the pool, and rethrows a failed read as
     // std::runtime_error.
@@ -86,10 +91,16 @@ public:
     // up to depth direct reads (also Windows buffered reads) into
     // bounded staging. Hints do not change demand counters or admit rows to the resident cache.
     // A batch of more than kInlineHints page ranges is hinted by a worker thread and dropped
-    // while the worker still hints the previous one. Like submit/wait, called by the reader's
-    // owner, never concurrently with them.
+    // while the worker still hints the previous one. Unlike submit/wait, it may run on another
+    // thread while the owner reads.
     void prefetch(std::span<const std::uint64_t> row_ids);
     static constexpr std::size_t kInlineHints = 256;
+    // prefetch() on a worker thread of its own: checks and copies the row ids and returns at
+    // once, for callers that hold the GPU (a CUDA stream callback, a host node of a graph, the
+    // thread that queues a speculative round). Batches that arrive while the worker hints merge
+    // into its next one, up to kDeferredRows rows past which the older ones are dropped.
+    void prefetch_deferred(std::span<const std::uint64_t> row_ids);
+    static constexpr std::size_t kDeferredRows = 1 << 20;
 
     // The counters of every finished batch; any thread may read them.
     [[nodiscard]] NgramTableStats counters() const;
@@ -100,6 +111,7 @@ private:
     class RowCache;
     class Lookahead;
     class Hints;
+    class Deferred;
 
     // Reads `bytes` of the table at table offset `offset`, across segments, from the files.
     void read(std::uint64_t offset, std::uint8_t* destination, std::size_t bytes) const;
@@ -115,6 +127,7 @@ private:
     std::vector<std::uint64_t> starts_;        // table offset of each segment
     std::unique_ptr<Memory> resident_;         // Ram: the table; RamHot: the hot rows by row id
     std::unique_ptr<RowCache> cache_;          // Disk: bounded rows, populated after successful reads
+    mutable std::mutex cache_mutex_;           // cache_ between the owner and prefetch()
     std::atomic<std::uint64_t> resident_rows_{0};
     // RamHot: bit per table row, and the hot rows before each 512-row block.
     std::vector<std::uint64_t> hot_bits_;
@@ -125,8 +138,13 @@ private:
     std::unique_ptr<Lookahead> lookahead_;
     std::unique_ptr<Hints> hints_;
 
-    // The batch in flight: the rows the files serve (index into the batch), and its start.
+    // The batch in flight: the rows the files serve (index into the batch), with dedupe the
+    // batch's repeats of them (index, the index whose row it copies), and its start.
     std::vector<std::uint32_t> misses_;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> copies_;
+    // Dedupe's (row, index) pairs, and its radix sort's scratch.
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> order_, order_scratch_;
+    std::vector<std::uint32_t> radix_counts_;
     std::vector<std::uint32_t> admissions_;
     std::span<const std::uint64_t> batch_ids_;
     std::span<std::uint8_t> batch_out_;
@@ -135,6 +153,8 @@ private:
 
     std::atomic<std::uint64_t> rows_{0}, resident_hits_{0}, batches_{0}, latency_ns_{0};
     std::array<std::atomic<std::uint64_t>, NgramTableStats::kLatencyBuckets> histogram_{};
+    // Last, so that its worker, which calls prefetch(), stops before any member it reads goes.
+    std::unique_ptr<Deferred> deferred_;
 };
 
 } // namespace ninfer::models::qwen4_exp

@@ -1,6 +1,10 @@
 #include "artifact/binder.h"
 #include "artifact/fixture.h"
 #include "artifact/formats.h"
+#include "artifact/materializer.h"
+#include "core/host_memory.h"
+#include "core/mapped_host_copy.h"
+#include "core/qtype.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/load/bindings.h"
 
@@ -38,6 +42,7 @@ struct ModelFixture {
                                         {"layout", artifact::layout_name(layout)},
                                         {"offset", offset},
                                         {"bytes", geometry.bytes}});
+        cover_payload();
     }
 
     void resource(const std::string& role, const std::string& bytes) {
@@ -49,6 +54,13 @@ struct ModelFixture {
                                         {"offset", offset},
                                         {"bytes", bytes.size()}});
         file.root["components"]["text"]["resources"][role] = role;
+        cover_payload();
+    }
+
+    // The entry file holds the whole payload, so an object added after construction stays in it.
+    void cover_payload() {
+        file.root["files"] =
+            Json::array({{{"path", nullptr}, {"payload_bytes", file.payload.size()}}});
     }
 
     void use(const std::string& name, const std::string& input, std::optional<int> divisor = {}) {
@@ -69,7 +81,22 @@ struct ModelFixture {
         if (!input.empty()) { use(name, input); }
     }
 
-    ModelFixture() {
+    // A reversed input gather of `width` columns on the Use `name`@`input`.
+    void gather(const std::string& name, const std::string& input, std::uint64_t width) {
+        tensor("gather", {width}, QType::INT32);
+        const auto offset = file.root["objects"].back()["offset"].get<std::size_t>();
+        for (std::uint64_t column = 0; column < width; ++column) {
+            put_word(file.payload, offset + 4 * column, width - 1 - column, 4);
+        }
+        for (auto& use : file.root["uses"]) {
+            if (use["parameter"] == name && use["input"] == input) {
+                use["auxiliaries"]["input_columns"] = {{"object", "gather"}};
+            }
+        }
+    }
+
+    explicit ModelFixture(std::uint64_t intermediate = 24, QType down = QType::Q6_G64_FP16,
+                          QuantLayout down_layout = QuantLayout::RowSplit) {
         file.payload.clear();
         file.root = {{"components",
                       {{"text",
@@ -86,7 +113,7 @@ struct ModelFixture {
                            {"num_attention_heads", 2},
                            {"num_key_value_heads", 1},
                            {"head_dim", 8},
-                           {"intermediate_size", 24},
+                           {"intermediate_size", intermediate},
                            {"rope_parameters",
                             {{"rope_theta", 10000},
                              {"partial_rotary_factor", 0.5},
@@ -120,9 +147,9 @@ struct ModelFixture {
         parameter(p + "attention/query_norm", {8});
         parameter(p + "attention/key_norm", {8});
         parameter(p + "attention/output", {128, 16}, p + "attention/gated_output");
-        parameter(p + "mlp/gate", {24, 128}, p + "ffn_input");
-        parameter(p + "mlp/up", {24, 128}, p + "ffn_input");
-        tensor("down-storage", {128, 24}, QType::Q6_G64_FP16, QuantLayout::RowSplit);
+        parameter(p + "mlp/gate", {intermediate, 128}, p + "ffn_input");
+        parameter(p + "mlp/up", {intermediate, 128}, p + "ffn_input");
+        tensor("down-storage", {128, intermediate}, down, down_layout);
         file.root["bindings"][p + "mlp/down"] = {{"object", "down-storage"}};
         use(p + "mlp/down", p + "mlp/product");
 
@@ -158,8 +185,6 @@ struct ModelFixture {
         resource("tokenizer_config.json", Json{{"added_tokens_decoder", decoder}}.dump());
         resource("generation_config.json", Json{{"eos_token_id", {256, 258}}}.dump());
         resource("chat_template.jinja", "a user-provided template, preserved as data");
-        file.root["files"] =
-            Json::array({{{"path", nullptr}, {"payload_bytes", file.payload.size()}}});
     }
 };
 
@@ -363,6 +388,174 @@ void native_uses() {
         "combined coverage hid an incorrect gate/up boundary");
 }
 
+// An input gather (`input_columns`) names the order of a GGUF matrix's stored columns, which only
+// the GGUF linears read. Every other format stores its columns in the input's order, so a gather on
+// it is refused when the model binds it, by the Use's name.
+void input_gathers() {
+    const std::string down    = "text/layers/0/mlp/down";
+    const std::string product = "text/layers/0/mlp/product";
+    for (const bool gguf : {true, false}) {
+        ModelFixture fixture(32, gguf ? QType::GGUF_Q8_0 : QType::Q6_G64_FP16,
+                             gguf ? QuantLayout::GgufBlocks : QuantLayout::RowSplit);
+        fixture.gather(down, product, 32);
+        fixture.file.write();
+        artifact::Reader reader(fixture.file.entry);
+        if (gguf) {
+            const auto plan = qwen::plan_load(reader);
+            const auto& ffn = std::get<qwen::DenseWeights>(plan.weights().text.layers[0].ffn);
+            require(plan.uses(ffn.down)[0].input_columns.has_value(),
+                    "a GGUF matrix lost its input gather");
+            continue;
+        }
+        try {
+            (void)qwen::plan_load(reader);
+        } catch (const artifact::ArtifactError& error) {
+            const std::string message = error.what();
+            require(message.starts_with(down + "@" + product + ": an input gather"),
+                    "the refused input gather does not name its Use");
+            continue;
+        }
+        throw std::runtime_error("a row-split Q6 matrix accepted an input gather");
+    }
+
+    // The Op preparation refuses it too.
+    const std::array<std::uint64_t, 2> shape{128, 64};
+    std::vector<std::int32_t> order(64);
+    for (std::int32_t column = 0; column < 64; ++column) { order[column] = 63 - column; }
+    const Tensor columns(order.data(), DType::I32, {64});
+    const auto native = weight_geometry(QType::Q6_G64_FP16, QuantLayout::RowSplit, shape);
+    const auto blocks = weight_geometry(QType::GGUF_Q8_0, QuantLayout::GgufBlocks, shape);
+    std::vector<std::byte> bytes(std::max(native.bytes, blocks.bytes));
+    const WeightParent native_parent{native, bytes.data(), 0.0F};
+    const WeightParent gguf_parent{blocks, bytes.data(), 0.0F};
+    const WeightView native_view{{128, 64}, {{&native_parent, 0, 8192}}};
+    const WeightView gguf_view{{128, 64}, {{&gguf_parent, 0, 8192}}};
+    require(ops::prepare_linear_weight({gguf_view, ops::LinearPolicy::A16Only, {}, {}, columns})
+                    .weight.input_columns == order.data(),
+            "a GGUF matrix lost its input gather");
+    rejects<std::invalid_argument>(
+        [&] {
+            (void)ops::prepare_linear_weight(
+                {native_view, ops::LinearPolicy::A16Only, {}, {}, columns});
+        },
+        "a native linear accepted an input gather it does not read");
+}
+
+// A dense GGUF release may keep an untied BF16 output head beside its block-format token table: the
+// head binds as BF16 with its Use, the table as GGUF blocks.
+void bf16_head_beside_gguf_blocks() {
+    ModelFixture fixture;
+    fixture.file.root["components"]["text"]["config"]["tie_word_embeddings"] = false;
+    fixture.tensor("embedding-blocks", {272, 128}, QType::GGUF_Q8_0, QuantLayout::GgufBlocks);
+    fixture.file.root["bindings"]["text/token_embedding"] = {{"object", "embedding-blocks"}};
+    for (auto& use : fixture.file.root["uses"]) {
+        if (use["parameter"] == "text/output_head") { use["activation_policy"] = "A16Only"; }
+    }
+    fixture.file.write();
+    artifact::Reader reader(fixture.file.entry);
+    const auto plan   = qwen::plan_load(reader);
+    const auto format = [&](qwen::WeightId id) {
+        return reader.geometry(plan.parameter(id).binding.parts.at(0).object).format;
+    };
+    const auto& text = plan.weights().text;
+    require(format(text.output_head) == QType::BF16 &&
+                format(text.token_embedding) == QType::GGUF_Q8_0,
+            "a BF16 head beside a GGUF token table did not bind as stored");
+    require(plan.uses(text.output_head).size() == 1 &&
+                plan.uses(text.output_head)[0].policy == ops::LinearPolicy::A16Only,
+            "the BF16 head lost its Use");
+}
+
+// `--embedding-residency auto` moves a table to host memory only where nothing else reads it on the
+// device: a tied table, a transcode or a Vision overlay window keeps it there. Host or disk experts
+// take host memory too, so the table goes beside them only where the host holds both. Only the Host
+// answer depends on the machine (a WDDM driver, the host's pinning headroom).
+void automatic_embedding_residency() {
+    ModelFixture tied;
+    tied.file.write();
+    artifact::Reader tied_reader(tied.file.entry);
+    require(!qwen::host_embedding_suits(tied_reader, {}),
+            "auto moved a table the output head also reads to host memory");
+
+    ModelFixture fixture;
+    fixture.file.root["components"]["text"]["config"]["tie_word_embeddings"] = false;
+    fixture.tensor("embedding-own", {272, 128});
+    fixture.file.root["bindings"]["text/token_embedding"] = {{"object", "embedding-own"}};
+    fixture.tensor("expert-0-down", {128, 64});
+    fixture.file.root["bindings"]["text/layers/0/moe/experts/0/down_proj"] = {
+        {"object", "expert-0-down"}};
+    fixture.file.write();
+    artifact::Reader reader(fixture.file.entry);
+    const auto suits = [&](LoadOptions options) { return qwen::host_embedding_suits(reader, options); };
+    require(!suits({.embedding_q4 = true}) && !suits({.embedding_q6 = true}),
+            "auto moved a table that a transcode shrinks on the device to host memory");
+    require(!suits({.vision = true, .vision_residency = VisionResidency::Overlay}),
+            "auto took the table out of the memory a Vision overlay window borrows");
+    // A margin far above the 68 KiB table keeps a host near the threshold from flaking.
+    const std::optional<std::uint64_t> available = available_host_memory_bytes();
+    const bool room = available && *available >= artifact::kPinnedHeadroomBytes + (256ULL << 20);
+    if (!serialized_copy_queue() && room) {
+        require(suits({}), "auto kept an untied table that only the gather reads on the device");
+        require(suits({.expert_residency = ExpertResidency::Host}) &&
+                    suits({.expert_residency = ExpertResidency::Disk}),
+                "auto kept the table on the device beside host or disk experts the host holds");
+    }
+}
+
+// The DFlash, DFlash2 and DSpine drafters predict the official 248320-row vocabulary's ids, so a
+// model with another vocabulary (a condensed GGUF's, here the fixture's 272 rows) refuses them by
+// name before reading a drafter, and loads without one.
+void drafters_need_the_official_vocabulary() {
+    ModelFixture fixture;
+    fixture.file.write();
+    artifact::Reader reader(fixture.file.entry);
+    for (const auto backend : {SpeculativeBackend::DFlash, SpeculativeBackend::DFlash2,
+                               SpeculativeBackend::DSpine}) {
+        try {
+            (void)qwen::plan_load(reader,
+                                  {.speculative = backend, .draft_model = "absent.ninfer"});
+        } catch (const artifact::ArtifactError& error) {
+            const std::string message = error.what();
+            if (message.find("official 248320-row vocabulary, and this model's has 272 rows "
+                             "(a condensed vocabulary)") == std::string::npos) {
+                throw std::runtime_error("a drafter on another vocabulary was refused without "
+                                         "naming the reason: " + message);
+            }
+            continue;
+        }
+        throw std::runtime_error("a drafter was accepted on a vocabulary it was not trained on");
+    }
+    require(qwen::plan_load(reader).resources().public_token_count == 265,
+            "a model with its own vocabulary did not load without a drafter");
+}
+
+void vision_direct_format() {
+    artifact::Directory directory;
+    auto& config = directory.components["vision"].config;
+    config       = {{"model_type", "qwen3_5_vision"},
+                    {"depth", 1},
+                    {"hidden_size", 8},
+                    {"intermediate_size", 12},
+                    {"num_heads", 2},
+                    {"patch_size", 2},
+                    {"temporal_patch_size", 1},
+                    {"spatial_merge_size", 2},
+                    {"num_position_embeddings", 4}};
+    require(qwen::parse_vision_config(directory).direct_format == QType::BF16,
+            "existing Vision config lost its BF16 default");
+    config["direct_format"] = "fp32";
+    require(qwen::parse_vision_config(directory).direct_format == QType::FP32,
+            "Vision did not preserve FP32 direct parameters");
+    config["direct_format"] = "bf16";
+    require(qwen::parse_vision_config(directory).direct_format == QType::BF16,
+            "Vision did not accept explicit BF16 direct parameters");
+    for (const Json value : {Json("fp16"), Json(32), Json(nullptr)}) {
+        config["direct_format"] = value;
+        rejects([&] { (void)qwen::parse_vision_config(directory); },
+                "Vision accepted an invalid direct_format");
+    }
+}
+
 void invalid_model_data() {
     ModelFixture fixture;
     const Json original = fixture.file.root;
@@ -396,6 +589,11 @@ int main() {
         logical_data_and_instances();
         shared_stage_auxiliaries();
         native_uses();
+        input_gathers();
+        bf16_head_beside_gguf_blocks();
+        automatic_embedding_residency();
+        drafters_need_the_official_vocabulary();
+        vision_direct_format();
         invalid_model_data();
         std::cout << "model config, binding, resources and Use checks passed\n";
         return 0;

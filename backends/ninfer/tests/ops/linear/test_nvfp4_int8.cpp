@@ -1,5 +1,7 @@
 #include "ops/linear/linear_test_common.h"
 
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/linear_add.h"
@@ -9,6 +11,7 @@
 #include "ops/linear/nvfp4/nvfp4_int8_grouped_host.h"
 #include "ops/linear/nvfp4/nvfp4_int8_narrow_host.h"
 #include "ops/linear/nvfp4/nvfp4_mmq_host.h"
+#include "ops/linear/nvfp4/nvfp4_shapes_unified.h"
 #include "ops/op_tester.h" // test::ScopedNvfp4Int8Mainloop
 
 #include <cmath>
@@ -16,6 +19,7 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -39,15 +43,12 @@ int run_wide_band_bitexact_mmq();
 int verify_token_tile_ladder();
 int verify_geometry_diagnostics();
 
-// Two things have to be said for an int8 measurement to be real, and they are the same shape of
-// hazard. (1) Plain Linear's int8 route is registered by the unified shape table only: its shapes
-// registry and its kernel instances are all `ops::linear::nvfp4::unified`, and an own-table call
-// raises rather than quietly running A16. This binary installs no device profile, so without a table
-// pin the schedule would be Legacy for most widths and every int8 invocation would fail the
-// dispatcher's own check -- a configuration error masquerading as a test result. (2) The wide
-// mainloop follows the table (own runs MMQ, unified runs grouped), so pin the table's answer
-// explicitly rather than letting a future band change move the kernel under test. A case that wants
-// the other mainloop says so locally and nests.
+// Two things have to be said for an int8 measurement to be real. (1) The int8 flag outranks the
+// route table: plain Linear's int8 route is shape-generic, so an own-table width takes it too and
+// no table pin is needed for a call to reach an int8 kernel. (2) The wide MAINLOOP follows the
+// table (own runs MMQ, unified runs grouped), so the pin below still matters: this suite measures
+// the grouped ladder, and pinning the table keeps a future band change from moving the kernel
+// under test. A case that wants the other mainloop says so locally and nests.
 struct UnifiedInt8Route {
     UnifiedInt8Route()
         : previous(ops::detail::force_nvfp4_int8_mainloop(
@@ -287,6 +288,92 @@ int verify_ue4m3_scale_table() {
     return failures;
 }
 
+// A tensor-parallel rank's partial sum is FP32, and the family writes it through its FP32 writer:
+// storing BF16 into a four-byte buffer fills half of it and leaves the rest stale, silently.
+// Enter the family directly -- the dispatcher answers this dtype too, but going through the entry
+// keeps the check on the writer rather than on the routing -- and poison the result first, so
+// anything the kernel leaves unwritten stays NaN and is counted below.
+int verify_fp32_partial_writer() {
+    if (!cuda_available()) {
+        std::cout << "NVFP4_Int8Grouped FP32 partial: SKIP, no CUDA device\n";
+        return 0;
+    }
+    constexpr std::int32_t kRows   = 5120;
+    constexpr std::int32_t kCols   = 8704; // a two-rank share of the 17408-column down projection
+    constexpr std::int32_t kTokens = 64;
+
+    const auto host_weight = make_nvfp4_weight(kRows, kCols, 809U);
+    std::vector<std::uint16_t> activation_bits(std::size_t(kCols) * kTokens);
+    for (std::size_t i = 0; i < activation_bits.size(); ++i) {
+        const float value = std::sin(static_cast<float>(i) * 0.017F);
+        std::uint32_t raw = 0;
+        std::memcpy(&raw, &value, sizeof raw);
+        activation_bits[i] = static_cast<std::uint16_t>(raw >> 16);
+    }
+    DeviceBuffer device_activation(activation_bits.size() * sizeof(std::uint16_t));
+    device_activation.copy_from_host(activation_bits.data(), device_activation.bytes);
+    DeviceBuffer device_weight(host_weight.payload.size());
+    device_weight.copy_from_host(host_weight.payload.data(), device_weight.bytes);
+    const Weight weight = host_weight.device_weight(device_weight.p);
+    Tensor input(device_activation.p, DType::BF16, {kCols, kTokens});
+
+    const std::size_t elements = std::size_t(kRows) * kTokens;
+    const std::size_t capacity = ops::linear_workspace_capacity_bytes(
+        weight.qtype, kRows, kCols, ops::LinearPolicy::AllowNvfp4Int8, kTokens, kTokens);
+    DeviceArena workspace(std::max<std::size_t>(capacity, 256));
+
+    const std::vector<float> poison(elements, std::numeric_limits<float>::quiet_NaN());
+    DeviceBuffer wide_buffer(elements * sizeof(float));
+    wide_buffer.copy_from_host(poison.data(), wide_buffer.bytes);
+    DeviceBuffer narrow_buffer(elements * sizeof(std::uint16_t));
+    Tensor wide_output(wide_buffer.p, DType::FP32, {kRows, kTokens});
+    Tensor narrow_output(narrow_buffer.p, DType::BF16, {kRows, kTokens});
+
+    try {
+        ops::detail::unified::nvfp4_linear_int8_grouped_launch(input, weight, narrow_output,
+                                                               workspace, nullptr);
+        ops::detail::unified::nvfp4_linear_int8_grouped_launch(input, weight, wide_output, workspace,
+                                                               nullptr);
+    } catch (const std::exception& error) {
+        std::cerr << "NVFP4_Int8Grouped FP32 partial: " << error.what() << '\n';
+        return 1;
+    }
+    test::cuda_check(cudaDeviceSynchronize(), "finish the int8 FP32 writer");
+
+    std::vector<float> wide_host(elements);
+    std::vector<std::uint16_t> narrow_host(elements);
+    wide_buffer.copy_to_host(wide_host.data(), wide_buffer.bytes);
+    narrow_buffer.copy_to_host(narrow_host.data(), narrow_buffer.bytes);
+
+    std::size_t unwritten = 0;
+    std::size_t diverged  = 0;
+    for (std::size_t i = 0; i < elements; ++i) {
+        if (std::isnan(wide_host[i])) {
+            ++unwritten;
+            continue;
+        }
+        std::uint32_t raw = static_cast<std::uint32_t>(narrow_host[i]) << 16;
+        float narrow_value = 0.0F;
+        std::memcpy(&narrow_value, &raw, sizeof narrow_value);
+        if (std::fabs(wide_host[i] - narrow_value) > 0.01F * (1.0F + std::fabs(wide_host[i]))) {
+            ++diverged;
+        }
+    }
+    if (unwritten != 0) {
+        std::cerr << "NVFP4_Int8Grouped FP32 partial: " << unwritten << " of " << elements
+                  << " elements left unwritten\n";
+        return 1;
+    }
+    if (diverged != 0) {
+        std::cerr << "NVFP4_Int8Grouped FP32 partial: " << diverged
+                  << " elements differ from the BF16 result by more than one rounding\n";
+        return 1;
+    }
+    std::cout << "NVFP4_Int8Grouped FP32 partial [" << kRows << "," << kCols << "] T=" << kTokens
+              << ": " << elements << " elements written, within one rounding of the BF16 result\n";
+    return 0;
+}
+
 int run_nvfp4_int8() {
     const UnifiedInt8Route unified;
     std::vector<Invocation> invocations;
@@ -317,6 +404,25 @@ int run_nvfp4_int8() {
                         std::pair{5120, 6144}, std::pair{5120, 17408}}) {
         failures += verify_int8_workspace_envelopes(n, k);
     }
+    // A tensor-parallel rank's partial sum is FP32: the row-split projections reach the family at a
+    // K share (8704 over two ranks, 4352 over four) and the mixer output at K = 6144, and the
+    // family writes FP32 through its own writer rather than losing the call to A16.
+    for (const auto& [k, seed] : {std::pair{8704, 811U}, std::pair{4352, 813U},
+                                 std::pair{6144, 815U}}) {
+        failures += run_shape("NVFP4_Int8Grouped", ActivationCompute::Int8Grouped,
+                              make_nvfp4_weight,
+                              {5120, k, seed, Comparison::SampledRows, true, invocations,
+                               ActivationSigns::Centered, DType::FP32});
+    }
+    // A share that does not divide its parent: --tensor-split sizes the ranks by measured
+    // bandwidth, so a rank of the 17,408-row gate/up or of the 17,408-column down holds an extent
+    // such as 5,888. The family still answers it -- the launcher aligns the extent, not a quotient.
+    failures += run_shape("NVFP4_Int8Grouped", ActivationCompute::Int8Grouped, make_nvfp4_weight,
+                          {5888, 5120, 817U, Comparison::SampledRows, true, invocations});
+    failures += run_shape("NVFP4_Int8Grouped", ActivationCompute::Int8Grouped, make_nvfp4_weight,
+                          {5120, 5888, 819U, Comparison::SampledRows, true, invocations,
+                           ActivationSigns::Centered, DType::FP32});
+    failures += verify_fp32_partial_writer();
     failures += run_generic_geometries();
     failures += run_forced_padded_widths();
     failures += run_narrow_band_width_ladder();
@@ -377,14 +483,21 @@ int verify_geometry_diagnostics() {
         const char* expected;
     };
     const Case cases[] = {
-        // No row and no A16 route under this policy.
-        {4096, 2048, ops::LinearPolicy::A16Only, 128, "no registered shape"},
         // N is not a whole number of 128-row tiles.
         {4000, 2048, ops::LinearPolicy::AllowNvfp4Int8, 128, "N % 128 == 0"},
         // K is not a whole number of 64-column k-tiles.
         {4096, 2080, ops::LinearPolicy::AllowNvfp4Int8, 128, "K % 64 == 0"},
     };
     int failures = 0;
+    // A geometry no table names answers an A16 request through the runtime-shape route
+    // (nvfp4_general_a16), so its envelope is the zero that composition needs rather than the
+    // refusal it used to be: the general route is the A16 composition a rowless geometry has.
+    if (ops::linear_workspace_capacity_bytes(QType::NVFP4, 4096, 2048, ops::LinearPolicy::A16Only,
+                                             128, 128) != 0) {
+        std::cerr << "NVFP4 int8 [4096,2048] A16Only: expected no scratch for the runtime-shape "
+                     "route\n";
+        ++failures;
+    }
     for (const Case& probe : cases) {
         bool threw = false;
         std::string message;
@@ -402,6 +515,32 @@ int verify_geometry_diagnostics() {
             ++failures;
         }
     }
+    // The flag outranks the route table: an own-table width answers an int8 call through the same
+    // shape-generic route, so a Legacy pin must find the very envelope the unified table does
+    // rather than refuse the call. Before the flag became authoritative this raised.
+    for (int tokens : {1, 129, 256}) {
+        ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Legacy);
+        std::size_t own = 0;
+        try {
+            own = ops::linear_workspace_capacity_bytes(QType::NVFP4, 8192, 4096,
+                                                       ops::LinearPolicy::AllowNvfp4Int8, tokens,
+                                                       tokens);
+        } catch (const std::exception& error) {
+            std::cerr << "NVFP4 int8 [8192,4096] T=" << tokens << " own table: " << error.what()
+                      << '\n';
+            ++failures;
+            continue;
+        }
+        ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Unified);
+        const std::size_t unified = ops::linear_workspace_capacity_bytes(
+            QType::NVFP4, 8192, 4096, ops::LinearPolicy::AllowNvfp4Int8, tokens, tokens);
+        if (own == 0 || own != unified) {
+            std::cerr << "NVFP4 int8 [8192,4096] T=" << tokens << " own table: " << own
+                      << " B, unified " << unified << " B\n";
+            ++failures;
+        }
+    }
+    ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Unified);
     return failures;
 }
 

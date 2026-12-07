@@ -4,13 +4,34 @@
 // them stays content, and an unreadable or unterminated call returns to content. A forced call is
 // already open in the prompt (`<|tool_call>call:NAME{`): the decoder starts inside it, a turn that
 // ends on the closed arguments completes it, and a failed one returns only the model's own bytes.
+//
+// Thinking control: a thinking budget counts the tokens of the thought channel the model opens,
+// stops a round at the budget's last token, closes the channel with the guidance and <channel|>,
+// and bans <|channel> for the rest of the response. A call the model opens before it closes its
+// thought ends the thought when the request declared tools.
 
+#include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/gemma_output.h"
+#include "models/qwen3_5/frontend/output_session.h"
+#include "models/qwen3_5/frontend/resources.h"
+#include "models/qwen3_5/frontend/tokenizer.h"
+#include "models/registry.h"
+#include "text/structured_output.h"
 
 #include <nlohmann/json.hpp>
 
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
 #include <iostream>
+#include <limits>
+#include <optional>
+#include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -46,6 +67,473 @@ GemmaToolCallDecoder::Terminal run_bytewise(const std::string& text, std::string
     return run(pieces, streamed, forced_tool_name);
 }
 
+// Gemma's channel, call and turn markers as special tokens after the 256 bytes, and a template
+// that renders the turns between them.
+constexpr std::array<std::string_view, 8> kMarkers = {
+    "<bos>", "<eos>", "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<|\"|>", "<turn|>"};
+constexpr int kEosId = 257, kChannelOpenId = 258, kChannelCloseId = 259;
+constexpr std::string_view kTemplate =
+    "{{ bos_token }}{% for m in messages %}<|turn>{{ m.role }}\n{{ m.content }}<turn|>\n"
+    "{% endfor %}{% if add_generation_prompt %}<|turn>model\n{% endif %}";
+
+ninfer::models::qwen3_5::Frontend gemma_frontend() {
+    namespace fi        = ninfer::models::qwen3_5::frontend;
+    using Json          = nlohmann::json;
+    static const auto files = [] {
+        // Byte-fallback pieces <0x00>..<0xFF> as ids 0..255, as Gemma's vocabulary carries them.
+        Json vocab = Json::object();
+        for (int byte = 0; byte < 256; ++byte) {
+            char name[8];
+            std::snprintf(name, sizeof(name), "<0x%02X>", byte);
+            vocab[name] = byte;
+        }
+        Json added   = Json::array();
+        Json decoder = Json::object();
+        int id       = 256;
+        for (const std::string_view marker : kMarkers) {
+            const Json entry = {{"content", std::string(marker)}, {"single_word", false},
+                                {"lstrip", false},                {"rstrip", false},
+                                {"normalized", false},            {"special", true}};
+            Json token  = entry;
+            token["id"] = id;
+            added.push_back(token);
+            decoder[std::to_string(id)] = entry;
+            ++id;
+        }
+        const Json tokenizer =
+            Json{{"normalizer",
+                  {{"type", "Replace"}, {"pattern", {{"String", " "}}}, {"content", "\xe2\x96\x81"}}},
+                 {"pre_tokenizer", nullptr},
+                 {"model",
+                  {{"type", "BPE"},
+                   {"byte_fallback", true},
+                   {"vocab", vocab},
+                   {"merges", Json::array()}}},
+                 {"added_tokens", added}};
+        const Json config = {{"added_tokens_decoder", decoder},
+                             {"bos_token", "<bos>"},
+                             {"eos_token", "<eos>"}};
+        return std::array<std::string, 3>{tokenizer.dump(), config.dump(),
+                                          Json{{"eos_token_id", kEosId}}.dump()};
+    }();
+    static const std::string chat(kTemplate);
+    ninfer::models::qwen3_5::FrontendResources resources{.tokenizer_json         = files[0],
+                                                         .tokenizer_config_json  = files[1],
+                                                         .chat_template_jinja    = chat,
+                                                         .generation_config_json = files[2]};
+    resources.tokenizer = std::make_shared<const fi::Tokenizer>(
+        fi::TokenizerResources{files[0], files[1], files[2]});
+    resources.public_token_count = static_cast<std::uint32_t>(resources.tokenizer->vocab_size());
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.architecture   = ninfer::models::Architecture::Gemma4;
+    options.vision_enabled = false;
+    options.max_context    = std::numeric_limits<std::uint32_t>::max();
+    return ninfer::models::qwen3_5::make_frontend(resources, options);
+}
+
+std::vector<ninfer::TokenId> tokens_of(std::initializer_list<ninfer::TokenId> markers,
+                                       std::string_view text = {}) {
+    std::vector<ninfer::TokenId> out(markers);
+    for (const char byte : text) { out.push_back(static_cast<unsigned char>(byte)); }
+    return out;
+}
+
+// Commits `tokens` one at a time: '1' where the session reports its reasoning closed after a
+// token, '0' where not.
+std::string closed_after(auto& session, const std::vector<ninfer::TokenId>& tokens) {
+    std::string closed;
+    for (const ninfer::TokenId token : tokens) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        closed += session.reasoning_closed() ? '1' : '0';
+    }
+    return closed;
+}
+
+// Gemma opens its thought channel itself when the request turns thinking on (its template thinks
+// only when asked), and post-thinking sampling switches at <channel|>, or at the first answer byte
+// when it answers without a thought; the channel's header is not a close.
+void test_reasoning_closed() {
+    const auto frontend = gemma_frontend();
+    const auto input    = [](std::optional<bool> thinking) {
+        ninfer::PromptInput prompt;
+        prompt.messages.push_back(
+            {.role  = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+        prompt.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        prompt.options.enable_thinking = thinking;
+        return prompt;
+    };
+    expect(!frontend.prepare(input(std::nullopt)).summary().model_opens_reasoning,
+           "Gemma's template does not think unless asked");
+    const auto prompt = frontend.prepare(input(true));
+    expect(prompt.summary().model_opens_reasoning && !prompt.summary().starts_in_reasoning,
+           "Gemma opens its reasoning itself with thinking on");
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+        auto tokens = tokens_of({kChannelOpenId}, "thought\nab");
+        tokens.push_back(kChannelCloseId);
+        tokens.push_back('O');
+        const std::string closed = closed_after(session, tokens);
+        expect(closed == std::string(11, '0') + "11", "<channel|> closes the thought: " + closed);
+    }
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+        const std::string closed = closed_after(session, tokens_of({}, "\nHi"));
+        expect(closed == "011", "an answer without a thought closes at its first byte: " + closed);
+    }
+}
+
+void test_thinking_control() {
+    const auto frontend = gemma_frontend();
+    ninfer::PromptInput input;
+    input.messages.push_back(
+        {.role  = ninfer::ChatRole::User,
+         .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+    input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+    const auto prompt = frontend.prepare(std::move(input));
+    expect(frontend.thinking_control_token_count() > 1, "Gemma has an early-close control span");
+    auto session = frontend.make_output_session(
+        prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
+        ninfer::ThinkingControlOptions{.budget = 3});
+    std::string reasoning, content;
+    const auto take = [&](const auto& deltas) {
+        for (const ninfer::OutputDelta& delta : deltas) {
+            (delta.channel == ninfer::OutputChannel::Reasoning ? reasoning : content) += delta.text;
+        }
+    };
+    // The channel's name and newline are its header, not reasoning.
+    const auto open     = tokens_of({kChannelOpenId}, "thought\nabcdef");
+    const auto decision = session.preview_model(open, 256, ninfer::FinishReason::OutputLimit);
+    take(session.commit_preview());
+    // <|channel>, the 8 header bytes and 3 thinking tokens.
+    expect(decision.accepted_tokens == 12 && !decision.finished() &&
+               decision.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl,
+           "the budget stops the round at its third thinking token, accepted " +
+               std::to_string(decision.accepted_tokens));
+    const auto pending = session.pending_control_tokens();
+    expect(!pending.empty() && pending.back() == kChannelCloseId,
+           "the control span ends with <channel|>");
+    if (pending.empty()) { return; }
+    const std::vector<ninfer::TokenId> control(pending.begin(), pending.end());
+    (void)session.preview_control(control, 245);
+    take(session.commit_preview());
+    const auto stats = session.thinking_stats();
+    expect(stats.applied && stats.model_thinking_tokens == 3 &&
+               session.banned_token() == std::optional<ninfer::TokenId>(kChannelOpenId),
+           "the control closes the channel, counts only the model's tokens and bans <|channel>");
+    const auto answer = tokens_of({}, "OK");
+    (void)session.preview_model(answer, 200, ninfer::FinishReason::OutputLimit);
+    take(session.commit_preview());
+    const ninfer::TokenId eos = kEosId;
+    (void)session.preview_model(std::span(&eos, 1), 198, ninfer::FinishReason::OutputLimit);
+    take(session.commit_preview());
+    expect(reasoning.starts_with("abc") &&
+               reasoning.find("Considering the limited time") != std::string::npos &&
+               content == "OK",
+           "reasoning '" + reasoning + "', content '" + content + "'");
+}
+
+// Banned words beside thinking: the reasoning and content publish as without them, the session's
+// constraint holds no grammar, its masks ban the token that would complete a word (inside the
+// reasoning too, but not across the channel's markers), and a banned token fails the preview.
+void test_bad_words() {
+    const auto frontend = gemma_frontend();
+    ninfer::PromptInput input;
+    input.messages.push_back(
+        {.role  = ninfer::ChatRole::User,
+         .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+    input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+    const auto prompt = frontend.prepare(std::move(input));
+    const std::vector<std::string> words = {"  <accent", "<name"};
+    const auto run = [&](std::span<const std::string> banned, std::string& reasoning,
+                         std::string& content) {
+        auto session = frontend.make_output_session(prompt, {}, ninfer::OutputOptions{}, {}, {},
+                                                    banned);
+        const auto take = [&](const auto& deltas) {
+            for (const ninfer::OutputDelta& delta : deltas) {
+                (delta.channel == ninfer::OutputChannel::Reasoning ? reasoning : content) +=
+                    delta.text;
+            }
+        };
+        auto tokens = tokens_of({kChannelOpenId}, "thought\n<acc");
+        tokens.push_back(kChannelCloseId);
+        for (const char byte : std::string("ent <acce")) { tokens.push_back(static_cast<unsigned char>(byte)); }
+        (void)session.preview_model(tokens, 256, ninfer::FinishReason::OutputLimit);
+        take(session.commit_preview());
+        return session;
+    };
+    std::string plain_reasoning, plain_content, reasoning, content;
+    (void)run({}, plain_reasoning, plain_content);
+    auto session = run(words, reasoning, content);
+    expect(reasoning == plain_reasoning && content == plain_content,
+           "banned words leave the channels as they are: '" + reasoning + "' / '" + content + "'");
+    const auto grammar = session.grammar_state();
+    expect(grammar != nullptr && !grammar->has_grammar(), "banned words alone hold no grammar");
+    if (!grammar) { return; }
+    // 256 byte tokens and the 8 markers.
+    constexpr std::size_t words_per_mask = (264 + 31) / 32;
+    std::vector<std::uint32_t> masks(words_per_mask * 2);
+    const ninfer::TokenId n = 'n';
+    grammar->fill_masks(masks, std::span(&n, 1));
+    const auto allowed = [&](std::size_t column, ninfer::TokenId token) {
+        return ((masks[column * words_per_mask + token / 32] >> (token % 32)) & 1U) != 0;
+    };
+    expect(allowed(0, 'n') && allowed(0, 't') && allowed(1, 'e') && !allowed(1, 't'),
+           "the masks ban the byte that completes <accent after its draft");
+    expect(allowed(1, kEosId), "the end of the turn stays allowed");
+    const std::vector<ninfer::TokenId> completing = {'n', 't'};
+    bool refused = false;
+    try {
+        (void)session.preview_model(completing, 128, ninfer::FinishReason::OutputLimit);
+    } catch (const std::logic_error&) { refused = true; }
+    expect(refused, "a token that completes a banned word fails the preview");
+}
+
+// A core that rewinds (allow_bad_words_rewind), simulated over byte tokens: a model that writes a
+// script one byte at a time, in rounds of several tokens as a speculative round verifies them,
+// and that writes another byte where the masks ban the script's. Each round's token i is drawn
+// under mask column i, conditioned on the round's tokens before it. The published text never
+// holds a banned word nor the start of one that a rewind took back; it ends as the generated
+// text; every rewind returns to the hold the core was told to keep. The run also keeps what the
+// session's BadWordsStats should report: the tokens each rewind drops (those its round and the
+// rounds before had generated at or after its position) and the delay, from the round that
+// generated a rewind's first dropped token to the next round, which draws that position again.
+// `pause` sleeps before every round to make rounds take time.
+struct RewindRun {
+    std::string published;
+    std::vector<ninfer::TokenId> generated;
+    int rewinds  = 0;
+    bool clean   = true; // no published prefix ever held a banned word
+    bool holds   = true; // every rewind went to a kept hold
+    bool counted = true; // the grammar counted exactly the generated tokens
+    std::uint64_t dropped   = 0;
+    double rewind_seconds   = 0.0;
+    ninfer::BadWordsStats stats;
+};
+
+RewindRun run_rewinds(const std::vector<std::string>& words, const std::string& script,
+                      const std::vector<std::size_t>& round_sizes, char fallback,
+                      std::chrono::milliseconds pause = std::chrono::milliseconds(0)) {
+    const auto frontend = gemma_frontend();
+    ninfer::PromptInput input;
+    input.messages.push_back(
+        {.role  = ninfer::ChatRole::User,
+         .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+    input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+    const auto prompt = frontend.prepare(std::move(input));
+    auto session = frontend.make_output_session(prompt, {}, ninfer::OutputOptions{}, {}, {}, words);
+    const auto grammar = session.grammar_state();
+    RewindRun run;
+    constexpr std::size_t words_per_mask = (264 + 31) / 32;
+    // The script position the model reached before each generated token.
+    std::vector<std::size_t> cursor_at{0};
+    std::optional<std::size_t> kept;
+    // When the round that generated each kept token began, and the pending rewind's delay.
+    using Clock      = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    std::vector<double> made_at;
+    std::optional<double> redraw_since;
+    for (std::size_t round = 0; round < 400; ++round) {
+        session.allow_bad_words_rewind(true);
+        if (pause.count() > 0) { std::this_thread::sleep_for(pause); }
+        const std::size_t size = round_sizes[round % round_sizes.size()];
+        std::vector<ninfer::TokenId> tokens;
+        std::size_t cursor = cursor_at[run.generated.size()];
+        for (std::size_t i = 0; i < size; ++i) {
+            std::vector<std::uint32_t> masks(words_per_mask * (tokens.size() + 1));
+            grammar->fill_masks(masks, tokens);
+            const auto allowed = [&](ninfer::TokenId token) {
+                const std::uint32_t word = masks[tokens.size() * words_per_mask + token / 32];
+                return ((word >> (token % 32)) & 1U) != 0;
+            };
+            ninfer::TokenId token = kEosId;
+            if (cursor < script.size()) {
+                token = static_cast<unsigned char>(script[cursor]);
+                if (!allowed(token)) { token = static_cast<unsigned char>(fallback); }
+                ++cursor;
+            }
+            if (!allowed(token)) { token = kEosId; }
+            tokens.push_back(token);
+            if (token == kEosId) { break; }
+        }
+        const std::size_t first = run.generated.size();
+        const double now = std::chrono::duration<double>(Clock::now() - start).count();
+        const auto decision =
+            session.preview_model(tokens, 4096, ninfer::FinishReason::OutputLimit);
+        if (redraw_since) {
+            run.rewind_seconds += now - *redraw_since;
+            redraw_since.reset();
+        }
+        for (std::size_t i = 0; i < decision.accepted_tokens; ++i) {
+            made_at.push_back(now);
+            run.generated.push_back(tokens[i]);
+            std::size_t next = cursor_at[first + i];
+            if (tokens[i] != kEosId) { ++next; }
+            cursor_at.resize(first + i + 1);
+            cursor_at.push_back(next);
+        }
+        if (decision.bad_words_hold_after) { kept = first + *decision.bad_words_hold_after; }
+        if (decision.bad_words_rewind) {
+            const std::size_t target = *decision.bad_words_rewind;
+            ++run.rewinds;
+            run.holds = run.holds && kept == target;
+            run.dropped += first + tokens.size() - target;
+            redraw_since = target < first ? made_at[target] : now;
+            run.generated.resize(target);
+            made_at.resize(target);
+            cursor_at.resize(run.generated.size() + 1);
+        }
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            if (delta.channel == ninfer::OutputChannel::Content) { run.published += delta.text; }
+        }
+        for (const std::string& word : words) {
+            if (run.published.find(word) != std::string::npos) { run.clean = false; }
+        }
+        if (!decision.bad_words_hold_alive) { kept.reset(); }
+        run.counted = run.counted && grammar->accepted_tokens() == run.generated.size();
+        if (decision.finished()) { break; }
+    }
+    run.stats = session.bad_words_stats();
+    return run;
+}
+
+// The session's BadWordsStats agree with the run's own record: rewinds, dropped tokens, and the
+// delay to within the microseconds between the run's clock and the session's in each round.
+bool stats_agree(const RewindRun& run) {
+    return run.stats.rewinds == static_cast<std::uint32_t>(run.rewinds) &&
+           run.stats.dropped_tokens == run.dropped &&
+           std::abs(run.stats.rewind_seconds - run.rewind_seconds) <= 0.0005 * (run.rewinds + 1);
+}
+
+std::string text_of(const std::vector<ninfer::TokenId>& tokens) {
+    std::string text;
+    for (const ninfer::TokenId token : tokens) {
+        if (token < 256) { text += static_cast<char>(token); }
+    }
+    return text;
+}
+
+void test_bad_words_rewind() {
+    const std::vector<std::string> words = {"<daily_persona", "<accent", "na_a"};
+    for (const std::vector<std::size_t>& sizes :
+         {std::vector<std::size_t>{1}, std::vector<std::size_t>{3, 1, 2},
+          std::vector<std::size_t>{5}}) {
+        const std::string label = "rounds of " + std::to_string(sizes.front()) + ": ";
+        // The model copies a prompt tag: the rewind takes back its '<' too, and the model writes
+        // its fallback byte there instead; the rest of the tag then holds "na_a", whose 'n' a
+        // second rewind takes back.
+        const RewindRun copy =
+            run_rewinds(words, "Ok <daily_persona_accent> and <acc! done", sizes, '.');
+        const std::string text = text_of(copy.generated);
+        expect(copy.clean && copy.holds && copy.counted, label + "rewinds keep the output clean");
+        expect(copy.published == text, label + "the published text is the generated text: '" +
+                                            copy.published + "' / '" + text + "'");
+        expect(copy.rewinds == 2 && text == "Ok .daily_perso.a_accent> and <acc! done",
+               label + "rewinds take back the words' first bytes: '" + text + "'");
+        expect(stats_agree(copy) && copy.dropped >= 14 + 4,
+               label + "the copy's rewind statistics: " + std::to_string(copy.stats.rewinds) +
+                   " rewinds, " + std::to_string(copy.stats.dropped_tokens) + " dropped");
+        // Rounds that take time: each rewind's delay runs from the round that generated its first
+        // dropped token ('<' 14 bytes before "<daily_persona" completes in rounds of one) to the
+        // round after it.
+        const RewindRun timed = run_rewinds(words, "Ok <daily_persona_accent> and <acc! done",
+                                            sizes, '.', std::chrono::milliseconds(2));
+        expect(stats_agree(timed) && timed.stats.rewinds == 2 &&
+                   timed.stats.rewind_seconds >= 0.002 * 2,
+               label + "the rewinds' delay: " + std::to_string(timed.stats.rewind_seconds) +
+                   " s, expected " + std::to_string(timed.rewind_seconds) + " s");
+        // A word that begins inside the text another hold covers ("na_a" inside "persona_a").
+        const RewindRun inner = run_rewinds(words, "x persona_accent y", sizes, '-');
+        expect(inner.clean && inner.holds && inner.counted &&
+                   inner.published == text_of(inner.generated),
+               label + "a word inside a word's text: '" + inner.published + "'");
+        // A word that begins and ends in one round: the rewind goes to its first token there.
+        const RewindRun one = run_rewinds(words, "ab na_a cd", {8}, '-');
+        expect(one.clean && one.holds && one.rewinds == 1 &&
+                   text_of(one.generated) == "ab -a_a cd" && one.published == "ab -a_a cd",
+               label + "a word within one round: '" + one.published + "'");
+        expect(stats_agree(one) && one.stats.dropped_tokens == 5,
+               label + "a word within one round drops the round's tokens from its start: " +
+                   std::to_string(one.stats.dropped_tokens));
+        // A suffix that dies ("t" of "beat") before the word's own begins: the hold moves to
+        // where the word began, and the rewind goes there.
+        for (const auto& round_sizes : {sizes, std::vector<std::size_t>{6}}) {
+            const RewindRun moved = run_rewinds({"the w"}, "a beat the wave", round_sizes, '-');
+            expect(moved.clean && moved.holds && moved.counted && moved.rewinds == 1 &&
+                       text_of(moved.generated) == "a beat -he wave" &&
+                       moved.published == "a beat -he wave",
+                   label + "a suffix that died before the word: '" + moved.published + "'");
+        }
+        // A model that writes the tag whatever comes before it: after the request's rewinds the
+        // masks keep the completing byte out, and no banned word is ever published.
+        std::string stubborn;
+        for (int i = 0; i < 40; ++i) { stubborn += "<accent"; }
+        const RewindRun insist = run_rewinds(words, stubborn, sizes, '<');
+        expect(insist.clean && insist.holds && insist.counted && stats_agree(insist) &&
+                   insist.published == text_of(insist.generated) && insist.rewinds <= 32,
+               label + "a stubborn model: " + std::to_string(insist.rewinds) + " rewinds, '" +
+                   insist.published.substr(0, 60) + "'");
+    }
+}
+
+// A call the model opens before it closes its thought: with tools declared the call ends the
+// reasoning, as <channel|> would, and becomes a structured call; without tools its markup stays in
+// the reasoning, as before.
+void test_call_in_open_thought() {
+    constexpr ninfer::TokenId kCallOpenId = 260, kCallCloseId = 261, kQuoteId = 262;
+    const auto frontend = gemma_frontend();
+    for (const bool tools : {true, false}) {
+        ninfer::PromptInput input;
+        input.messages.push_back(
+            {.role  = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Weather?"}}});
+        input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+        if (tools) {
+            input.options.tool_jsons = {
+                R"({"type":"function","function":{"name":"get_weather","parameters":)"
+                R"({"type":"object","properties":{"city":{"type":"string"}}}}})"};
+        }
+        const auto prompt = frontend.prepare(std::move(input));
+        auto session      = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+        std::string reasoning, content;
+        const auto take = [&](const auto& deltas) {
+            for (const ninfer::OutputDelta& delta : deltas) {
+                (delta.channel == ninfer::OutputChannel::Reasoning ? reasoning : content) +=
+                    delta.text;
+            }
+        };
+        std::vector<ninfer::TokenId> tokens = tokens_of({kChannelOpenId}, "thought\nPlan");
+        for (const ninfer::TokenId id : tokens_of({kCallOpenId}, "call:get_weather{city:")) {
+            tokens.push_back(id);
+        }
+        tokens.push_back(kQuoteId);
+        for (const char byte : std::string_view("Oslo")) {
+            tokens.push_back(static_cast<unsigned char>(byte));
+        }
+        tokens.insert(tokens.end(), {kQuoteId, '}', kCallCloseId, kEosId});
+        (void)session.preview_model(tokens, 256, ninfer::FinishReason::OutputLimit);
+        take(session.commit_preview());
+        const auto calls = session.take_tool_calls();
+        if (tools) {
+            expect(reasoning == "Plan" && content.empty() && calls.size() == 1 &&
+                       calls[0].name == "get_weather" &&
+                       nlohmann::json::parse(calls[0].arguments_json) ==
+                           nlohmann::json({{"city", "Oslo"}}),
+                   "a call in an open thought ends it: reasoning '" + reasoning + "', content '" +
+                       content + "', calls " + std::to_string(calls.size()));
+        } else {
+            expect(reasoning.starts_with("Plan<|tool_call>call:get_weather") && content.empty() &&
+                       calls.empty(),
+                   "without tools the markup stays reasoning: reasoning '" + reasoning +
+                       "', content '" + content + "'");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -70,6 +558,16 @@ int main() {
     {
         ninfer::GeneratedToolCall call;
         expect(!parse_gemma_call("get_weather{city:Paris}", call), "reject a region without call:");
+    }
+    {
+        // Keys the model put in plain quotes name the parameter without them.
+        ninfer::GeneratedToolCall call;
+        expect(parse_gemma_call("call:f{\"a:b\":1,'c':" + q + "x" + q + "}", call),
+               "parse quoted keys");
+        expect(nlohmann::json::parse(call.arguments_json) ==
+                   nlohmann::json({{"a:b", 1}, {"c", "x"}}),
+               "quoted keys keep no quotes: " + call.arguments_json);
+        expect(!parse_gemma_call("call:f{\"a:1}", call), "reject an unclosed quoted key");
     }
     {
         // Streamed with the markers split across feeds, text before the call kept as content.
@@ -225,6 +723,16 @@ int main() {
         expect(second.tool_calls.size() == 1 && second.tool_calls[0].name == "b" &&
                    failed == "junk<tool_call|>",
                "failed forced region then a free call: '" + failed + "'");
+    }
+    try {
+        test_thinking_control();
+        test_reasoning_closed();
+        test_bad_words();
+        test_bad_words_rewind();
+        test_call_in_open_thought();
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL " << error.what() << '\n';
+        ++failures;
     }
     std::cout << (failures == 0 ? "OK" : "FAIL") << " Gemma output\n";
     return failures == 0 ? 0 : 1;

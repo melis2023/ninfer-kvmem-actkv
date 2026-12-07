@@ -1,8 +1,9 @@
+#include "core/device_wait.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/planning/rebuild_work.h"
-#include "core/device.h"
+#include "core/device_launch.h"
 #include "ninfer/ops/sampling.h"
 
 #include <algorithm>
@@ -40,9 +41,11 @@ PendingBatch ProgramImpl::wrap_pending(std::span<const std::uint32_t> lanes,
             ContractAccess::make_sequence(this, runtime::LaneId{lane}, lane_epochs[lane]);
     }
     pending_transaction_ = transaction;
+    // A decode round's faults; a Begin round has none (its fault throws before it is wrapped).
+    const std::array<bool, kMaximumConcurrency> faults = std::exchange(numerical_faults, {});
     return ContractAccess::make_pending(
         this, transaction.id, std::span<const SequenceHandle>(handles.data(), lanes.size()),
-        round.tokens, round.row_counts, round.logprobs, round.row_stride, round.timing);
+        round.tokens, round.row_counts, round.logprobs, round.row_stride, round.timing, faults);
 }
 
 PrefillProgress ProgramImpl::wrap_prefill(std::uint32_t lane, runtime::PrefillStepResult step) {
@@ -121,12 +124,6 @@ StartResult ProgramImpl::start_request(MaterializationTransaction& transaction) 
         sequence.lane                          = lane;
         transaction.root_continuation_index.reset();
         start_sequence(lane, sequence, transaction);
-        // Publish the current prompt's structural retention spans before the first prefill
-        // chunk. Doing this at materialization is too early (the continuation slot is still
-        // unbound).
-        if (requests[lane].prefill) {
-            retain_prompt_spans(sequence, requests[lane].prefill->prompt);
-        }
         credit_active_ownership_transfers(baseline);
         detail::PhysicalResources actual         = owner_exclusive_resources(sequence);
         actual.device.active_lanes               = 1;
@@ -285,8 +282,8 @@ void ProgramImpl::commit_generated_prefix_identity(
                                              prefix_execution_split_after);
     if (kvmem_window_tokens && prefix_execution_split_after) {
         const auto frontier = base_ledger_frontier + *prefix_execution_split_after;
-        if (!sequence.window.checkpoints.slot(kvmem::CheckpointPurpose::Reconstruction).data ||
-            sequence.window.checkpoints.slot(kvmem::CheckpointPurpose::Reconstruction).data->prefix.size() != frontier)
+        if (!sequence.window.reconstruction_checkpoint ||
+            sequence.window.reconstruction_checkpoint->prefix.size() != frontier)
             sequence.window.reconstruction_frontier = frontier;
     }
     if (sequence.prefix_identity.size() != sequence.ledger.size() ||
@@ -331,7 +328,11 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
             static_cast<std::uint64_t>(sequence.execution_frontier) + row_stride > capacity) {
             throw std::logic_error("forced-token sequence frontier is invalid");
         }
-        validate_licensed_tokens(row_major_tokens.subspan(row * row_stride, row_stride));
+        for (const TokenId token : row_major_tokens.subspan(row * row_stride, row_stride)) {
+            if (token < 0 || token >= dimension(parameters.model.resources().public_token_count)) {
+                throw std::logic_error("forced token is outside the public token domain");
+            }
+        }
         if (prefix_execution_splits[row] &&
             (*prefix_execution_splits[row] == 0 || *prefix_execution_splits[row] > row_stride)) {
             throw std::logic_error("forced-token execution split is outside its row");
@@ -416,13 +417,13 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                 const auto reconstruction = sequence.window.reconstruction_frontier;
                 if (kvmem_window_tokens && reconstruction > cursor && reconstruction < cursor + count)
                     count = reconstruction - cursor;
-                if (kvmem_window_tokens) prepare_window(sequence,cursor,cursor+count,false,false,
-                    kvmem::SelectionReason::DecodePressure);
+                if (kvmem_window_tokens) prepare_window(sequence, cursor, cursor + count);
                 const StateImageSelectors selectors = state_selectors(sequence);
                 execution::PrefillContext schedule_state{
                     {device, parameters, work, state_images->linear(0),
                      replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
-                     proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel, mtp_attention_window, experts.get()},
+                     proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
+                     mtp_attention_window, experts.get(), steering.get()},
                     text_kv_view(sequence),
                     mtp_kv_view(sequence),
                     decoder->text_kv,
@@ -437,8 +438,6 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     sequence.kv->backend ? backend_kv_addresses->bound_row(*sequence.kv->backend)
                                          : 0};
                 schedule_state.cache_position_shift = sequence.window.removed_tokens;
-                // DSpine's FP16 hot ring receives these chunks' K/V as well.
-                schedule_state.target_hot = state_images->target_hot();
                 schedule_state.execution.memory_statistics = memory_statistics ? &*memory_statistics : nullptr;
                 mark_workspace_usage(speculative_backend == SpeculativeBackend::Mtp
                                          ? workspace_plan.mtp_prefill
@@ -545,6 +544,7 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending,
         std::array<std::uint8_t, kMaximumConcurrency> terminal{};
         std::array<std::uint8_t, kMaximumConcurrency> cancelled{};
         std::array<std::optional<std::uint32_t>, kMaximumConcurrency> prefix_execution_splits{};
+        std::array<std::optional<std::uint32_t>, kMaximumConcurrency> stop_holds{};
         for (std::size_t row = 0; row < row_count; ++row) {
             const std::uint32_t lane                = ContractAccess::lane(members[row]).value;
             lanes[row]                              = lane;
@@ -561,13 +561,20 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending,
                   (!decision.terminal && decision.accepted_tokens != candidate.produced))) ||
                 (decision.prefix_execution_split_after &&
                  (decision.cancelled || *decision.prefix_execution_split_after == 0 ||
-                  *decision.prefix_execution_split_after > decision.accepted_tokens))) {
+                  *decision.prefix_execution_split_after > decision.accepted_tokens)) ||
+                (decision.stop_hold_after &&
+                 (decision.cancelled || *decision.stop_hold_after >= decision.accepted_tokens)) ||
+                (decision.stop_cut && (decision.cancelled || !decision.terminal))) {
                 throw std::logic_error("pending transaction decision is invalid");
             }
             accepted[row]                = decision.accepted_tokens;
             terminal[row]                = decision.terminal ? 1U : 0U;
             cancelled[row]               = decision.cancelled ? 1U : 0U;
             prefix_execution_splits[row] = decision.prefix_execution_split_after;
+            stop_holds[row]              = decision.stop_hold_after;
+            if (hybrid_ && lane < max_concurrency) {
+                hybrid_lanes_[lane].stop_cut = decision.stop_cut;
+            }
             if (decision.cancelled) {
                 timings[row]     = requests[lane].timings;
                 speculative[row] = std::move(requests[lane].speculative_stats);
@@ -582,9 +589,21 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending,
                                 std::span<const std::uint8_t>(cancelled.data(), row_count),
                                 std::span<const std::optional<std::uint32_t>>(
                                     prefix_execution_splits.data(), row_count),
+                                std::span<const std::optional<std::uint32_t>>(stop_holds.data(),
+                                                                              row_count),
                                 failed_timing));
         timing.resume_post();
         pending_transaction_.reset();
+        // A catalog turn that a stop string ends in a later round than its match began returns
+        // to the state kept there; the hybrid cache publishes its checkpoint when the lane ends.
+        for (std::size_t row = 0; row < row_count; ++row) {
+            if (decisions[row].cancelled || !decisions[row].terminal) { continue; }
+            if (decisions[row].stop_cut) {
+                stop_hold_rewind(lanes[row]);
+            } else {
+                stop_hold_release(lanes[row]);
+            }
+        }
 
         CommitResult out;
         out.row_count          = row_count;
@@ -1005,7 +1024,6 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
     try {
         device.synchronize();
     } catch (...) { return out; }
-    request.snapshot_prefill_timings();
     if (hybrid_) {
         // The committed state is publishable as an endpoint when no model unit is in flight.
         out.timings     = request.timings;
@@ -1146,7 +1164,7 @@ ProgramImpl::fail_all_cleanup(ProgramCleanup cleanup) noexcept {
     if (hybrid_) {
         if (cleanup == ProgramCleanup::Shutdown) { save_hybrid_cache_for_shutdown(); }
         if (device.transfer_stream != nullptr) {
-            (void)cudaStreamSynchronize(device.transfer_stream);
+            (void)ninfer::wait_for_stream(device.transfer_stream);
         }
         hybrid_->clear();
     }
@@ -1214,15 +1232,16 @@ bool ProgramImpl::rebuild_context_stores() noexcept {
                                                           host_kv_extents->descriptor_capacity());
         }
         states = std::make_unique<StateImageStore>(*state_images, host_state_images.get(),
-                                                   state_store->capacity());
+                                                   state_store->capacity(),
+                                                   state_store->device_capacity());
         // A Disk tier write may still read a Host replica of an old store.
         if (disk_kv) { disk_kv->wait_idle(); }
     } catch (...) { return false; }
 
     // Copies still in flight may target pages about to return to the pools.
     for (std::size_t rank = 0; rank < transfer_streams.size(); ++rank) {
-        (void)cudaStreamSynchronize(compute_streams[rank]);
-        (void)cudaStreamSynchronize(transfer_streams[rank]);
+        (void)ninfer::wait_for_stream(compute_streams[rank]);
+        (void)ninfer::wait_for_stream(transfer_streams[rank]);
     }
 
     // Handles into the old stores must not alias objects of the new ones.

@@ -136,7 +136,8 @@ int run(const Options& options) {
     engine.speculative.backend = ninfer::SpeculativeBackend::Mtp;
     engine.speculative.draft_tokens  = options.draft_tokens;
     engine.speculative.proposal_head = options.proposal;
-    engine.use_cuda_graph            = options.use_cuda_graph;
+    engine.cuda_graph_mode =
+        options.use_cuda_graph ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;
 
     engine = ninfer::runtime::normalize_engine_options(std::move(engine));
     ninfer::DeviceContext device(options.device);

@@ -1,8 +1,9 @@
 #pragma once
 
-#include "core/weight.h"
+#include "core/graph_branch.h"
 #include "core/tensor.h"
-#include "ninfer/ops/linear.h"
+#include "core/weight.h"
+#include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <cuda_runtime.h>
@@ -12,12 +13,6 @@
 
 namespace ninfer::ops {
 
-/** Native ternary weights use T2_G128_FP16, PTQ1_G128_FP16 or T5_G128_FP16 RowSplit,
- * group 128 and FP16 multipliers. Exact packing and the T5 compute contract are defined in
- * docs/maintainer/tensor-formats.md. Split parents must use the same packing. PTQ1 has a high
- * plane; T2/T5 do not. T5 requires A8 permission and workspace, with per-group s8 activations
- * and positive K divisible by 1024; it has no A16 fallback. Public activations remain BF16.
- */
 /**
  * Computes four independent linear projections for each token:
  *
@@ -178,15 +173,21 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tens
                      Tensor& v, cudaStream_t stream);
 
 /**
- * GGUF form: query, gate, key and value are parts of one or more GGUF parents (see
- * GgufProjectionWeights; outputs 0 = q, 1 = gate, 2 = k, 3 = v), each block type its own, projected
- * through the GGUF linear routes against one q8_1 quantization of x per activation layout.
+ * Part form: query, gate, key and value are parts (see PartProjectionWeights; outputs 0 = q,
+ * 1 = gate, 2 = k, 3 = v). GGUF parents, each block type its own, project through the GGUF linear
+ * routes against one q8_1 quantization of x per activation layout; BF16 and row-split Q4/Q5/Q6/Q8
+ * parts each through Linear. `vector_input`, when given, is x's GGUF q8_1 vector activation in the
+ * form ops::gguf_vector_input names for every part: GGUF parts that read it take it instead of
+ * quantizing x. `gate_branch`, when given, takes the gate's GGUF products that read `vector_input`
+ * on a capturing stream (a GraphBranch forked from the projection's start); the caller joins it
+ * before it reads gate and keeps `vector_input` unchanged until then.
  */
-void attn_input_proj(const Tensor& x, const GgufProjectionWeights& weights, Tensor& q,
+void attn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& q,
                      Tensor& gate, Tensor& k, Tensor& v, WorkspaceArena& workspace,
-                     cudaStream_t stream);
+                     cudaStream_t stream, const void* vector_input = nullptr,
+                     GraphBranch* gate_branch = nullptr);
 
 [[nodiscard]] std::size_t attn_input_proj_workspace_capacity_bytes(
-    const GgufProjectionWeights& weights, std::int32_t min_tokens, std::int32_t max_tokens);
+    const PartProjectionWeights& weights, std::int32_t min_tokens, std::int32_t max_tokens);
 
 } // namespace ninfer::ops

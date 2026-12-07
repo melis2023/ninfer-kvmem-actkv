@@ -186,6 +186,28 @@ void test_decoder_layout() {
     expect(k8v4.kv_payload_bytes() ==
                k8v4.text_kv.payload_bytes() + k8v4.mtp_kv->payload_bytes(),
            "K8V4 Text/MTP KV payload accounting");
+
+    // Split by positions over three ranks, each of a layer's K, V and scale planes is a run of
+    // the ranks' residue planes, every plane on its rank with every head.
+    std::array<ninfer::LayoutBuilder, 3> rank_builders;
+    ninfer::LayoutBuilder* const rank_builder_ptrs[] = {&rank_builders[0], &rank_builders[1],
+                                                        &rank_builders[2]};
+    q36::DecoderStateSpec split_spec  = decoder_spec(ninfer::KvCacheStorage::Int8Group64, false);
+    split_spec.text_kv_position_ranks = 3;
+    const q36::DecoderStateLayout split = q36::plan_decoder_state(rank_builder_ptrs, split_spec);
+    bool split_order = split.text_kv.pages.planes.size() == 24 &&
+                       split.text_kv.position_ranks == 3;
+    for (std::size_t index = 0; split_order && index < split.text_kv.pages.planes.size();
+         ++index) {
+        const ninfer::DeviceKVPlaneLayout& plane = split.text_kv.pages.planes[index];
+        const std::size_t kind                   = index / 3 % 4;
+        split_order = plane.geometry.page_stride == 3 &&
+                      plane.geometry.page_residue == static_cast<std::int32_t>(index % 3) &&
+                      plane.rank == index % 3 && plane.geometry.head_extent == 2 &&
+                      plane.geometry.dtype ==
+                          (kind < 2 ? ninfer::DType::I8 : ninfer::DType::FP16);
+    }
+    expect(split_order, "position-split Text KV keeps each plane's residue siblings adjacent");
 }
 
 void test_round_layout() {
@@ -287,6 +309,50 @@ void test_round_layout() {
             } catch (const std::invalid_argument&) { rejected = true; }
             expect(rejected, "invalid narrowed frame width rejected");
         }
+    }
+    // MTP past eight requests: speculative frames of eight rows beside an ordinary frame of every
+    // row with the MTP layer's aligning column; a block drafter stops at eight.
+    for (const std::uint32_t rows : {8U, 9U, 64U}) {
+        ninfer::LayoutBuilder wide_builder;
+        auto wide_layout = q36::begin_round_state_layout(
+            wide_builder, {.hidden         = 32,
+                           .output_rows    = 128,
+                           .batch_capacity = rows,
+                           .draft_window   = 3,
+                           .backend        = ninfer::SpeculativeBackend::Mtp});
+        q36::complete_round_state_layout(wide_builder, wide_layout);
+        const auto bytes = wide_builder.finish(256);
+        std::vector<std::byte> storage(bytes + 255);
+        auto address = reinterpret_cast<std::uintptr_t>(storage.data());
+        address      = (address + 255) & ~std::uintptr_t(255);
+        q36::RoundState wide({reinterpret_cast<void*>(address), bytes}, wide_layout);
+        const bool ordinary = rows > ninfer::kMaximumSpeculativeRows;
+        expect(wide.ordinary.has_value() == ordinary,
+               "MTP keeps an ordinary frame exactly past eight rows");
+        expect(wide.mtp_decode && wide.mtp_decode->next_drafts.ne[0] == std::min(int(rows), 8) &&
+                   wide.mtp_decode->target_hidden.ne[2] == std::min(int(rows), 8),
+               "MTP speculative frames hold at most eight rows");
+        if (ordinary) {
+            expect(wide.ordinary->hidden.ne[1] == int(rows) &&
+                       wide.ordinary->mtp_hidden.ne[0] == 32 &&
+                       wide.ordinary->mtp_hidden.ne[1] == int(rows) &&
+                       wide.ordinary->mtp_kv_table_rows.ne[0] == int(rows) &&
+                       wide.ordinary->mtp_valid_columns.ne[0] == int(rows),
+                   "the ordinary frame under MTP aligns every row's MTP column");
+        }
+    }
+    {
+        bool rejected = false;
+        try {
+            ninfer::LayoutBuilder blocked_builder;
+            (void)q36::begin_round_state_layout(
+                blocked_builder, {.hidden         = 32,
+                                  .output_rows    = 128,
+                                  .batch_capacity = 9,
+                                  .draft_window   = 4,
+                                  .backend        = ninfer::SpeculativeBackend::DFlash2});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        expect(rejected, "a block drafter's round state refuses nine rows");
     }
     ninfer::LayoutBuilder mtp_copy_builder;
     auto mtp_copy_layout = q36::begin_round_state_layout(
@@ -556,36 +622,46 @@ void test_rebuild_work_prompt_frontier_boundary() {
 
 // Independent oracle: the largest output in [1, remaining] whose reserved tokens -- prompt plus
 // output minus the unwritten last token, plus MTP's draft window up to the context -- fit a lane's
-// share of each pool in whole 64-token pages, found by a linear scan.
+// share of each pool in whole 64-token pages beside the headroom pages, found by a linear scan;
+// without the headroom when no output fits beside it.
 std::uint32_t scanned_budget(std::uint32_t capacity, std::uint32_t draft_window,
                              ninfer::SpeculativeBackend backend, std::uint32_t main_share,
-                             std::uint32_t backend_share, std::uint32_t prompt) {
+                             std::uint32_t backend_share, std::uint32_t prompt,
+                             std::uint32_t main_headroom, std::uint32_t backend_headroom) {
     const auto pages = [](std::uint64_t tokens) { return (tokens + 63U) / 64U; };
     const std::uint32_t remaining = capacity - prompt + 1U;
-    std::uint32_t best            = 0;
-    for (std::uint32_t output = 1; output <= remaining; ++output) {
-        const std::uint64_t reserved = std::uint64_t{prompt} + output - 1U;
-        std::uint64_t backend_tokens = 0;
-        if (backend == ninfer::SpeculativeBackend::Mtp) {
-            backend_tokens = std::min<std::uint64_t>(capacity, reserved + draft_window - 1U);
-        } else if (backend == ninfer::SpeculativeBackend::DFlash) {
-            backend_tokens = reserved;
+    const auto scan = [&](std::uint32_t main_spare, std::uint32_t backend_spare) {
+        std::uint32_t best = 0;
+        for (std::uint32_t output = 1; output <= remaining; ++output) {
+            const std::uint64_t reserved = std::uint64_t{prompt} + output - 1U;
+            std::uint64_t backend_tokens = 0;
+            if (backend == ninfer::SpeculativeBackend::Mtp) {
+                backend_tokens = std::min<std::uint64_t>(capacity, reserved + draft_window - 1U);
+            } else if (backend == ninfer::SpeculativeBackend::DFlash) {
+                backend_tokens = reserved;
+            }
+            if (pages(reserved) + main_spare <= main_share &&
+                pages(backend_tokens) + backend_spare <= backend_share) {
+                best = output;
+            }
         }
-        if (pages(reserved) <= main_share && pages(backend_tokens) <= backend_share) {
-            best = output;
-        }
-    }
+        return best;
+    };
+    std::uint32_t best = scan(main_headroom, backend_headroom);
+    if (best == 0) { best = scan(0, 0); }
     return best == 0 ? remaining : best;
 }
 
 void test_concurrent_output_budget() {
     using ninfer::SpeculativeBackend;
     using q36::detail::KVEntitlementShape;
+    using q36::detail::KVPageEntitlement;
     struct Case {
         KVEntitlementShape shape;
         std::uint32_t main_share;
         std::uint32_t backend_share;
         std::uint32_t prompt;
+        KVPageEntitlement headroom;
         std::uint32_t expected;
         const char* what;
     };
@@ -594,40 +670,63 @@ void test_concurrent_output_budget() {
         .capacity = 2048, .draft_window = 4, .backend = SpeculativeBackend::Mtp};
     const KVEntitlementShape dflash{
         .capacity = 2048, .draft_window = 8, .backend = SpeculativeBackend::DFlash};
+    // Issue #178: one lane, --max-context = --kv-capacity = 229,376 (3,584 pages), DFlash2 (no
+    // backend pool), an 11,775-token prompt and the Hybrid cache's eight taps plus the resume page.
+    const KVEntitlementShape full_pool{.capacity = 229'376, .backend = SpeculativeBackend::None};
     const std::array cases{
         // One lane owning a 2048-token pool: exactly the remaining context.
-        Case{plain, 32, 0, 17, 2032, "one lane did not receive the remaining context"},
+        Case{plain, 32, 0, 17, {}, 2032, "one lane did not receive the remaining context"},
         // Two lanes share it: reserved prompt+output-1 must fit 16 pages (1024 tokens).
-        Case{plain, 16, 0, 17, 1008, "two lanes did not split the Main pool"},
-        Case{plain, 16, 0, 1024, 1, "a prompt filling its share left no single token"},
+        Case{plain, 16, 0, 17, {}, 1008, "two lanes did not split the Main pool"},
+        Case{plain, 16, 0, 1024, {}, 1, "a prompt filling its share left no single token"},
         // MTP's draft window reserves three tokens beyond the Main frontier.
-        Case{mtp, 16, 16, 17, 1005, "MTP draft reservation was not charged"},
+        Case{mtp, 16, 16, 17, {}, 1005, "MTP draft reservation was not charged"},
         // A smaller DFlash backend pool binds before the Main share.
-        Case{dflash, 16, 8, 17, 496, "the DFlash backend share did not bind"},
+        Case{dflash, 16, 8, 17, {}, 496, "the DFlash backend share did not bind"},
         // A prompt beyond one lane's share keeps the remaining context.
-        Case{plain, 16, 0, 1100, 949, "an over-share prompt did not keep the remaining context"},
+        Case{plain, 16, 0, 1100, {}, 949,
+             "an over-share prompt did not keep the remaining context"},
+        // The headroom stays free beside the entitlement: 23 of 32 pages.
+        Case{plain, 32, 0, 17, {.main_pages = 9}, 1456, "one lane did not leave the headroom"},
+        Case{full_pool, 3584, 0, 11'775, {.main_pages = 9}, 217'026,
+             "a full-pool lane did not leave the snapshot pages free"},
+        Case{full_pool, 3584, 0, 11'775, {}, 217'602,
+             "a full-pool lane without headroom did not keep the remaining context"},
+        // Each pool keeps its own headroom; here the backend's binds.
+        Case{mtp, 16, 16, 17, {.main_pages = 1, .backend_pages = 1}, 941,
+             "the MTP backend headroom was not charged"},
+        Case{dflash, 16, 8, 17, {.main_pages = 2, .backend_pages = 2}, 368,
+             "the DFlash backend headroom was not charged"},
+        // 16 prompt pages leave no output beside 3 spare pages of a 16-page share: sized without.
+        Case{plain, 16, 0, 1000, {.main_pages = 3}, 25,
+             "a prompt crowding out the headroom was not sized without it"},
     };
     for (const Case& value : cases) {
         const std::uint32_t budget = q36::detail::concurrent_output_budget(
-            value.shape, value.main_share, value.backend_share, value.prompt);
+            value.shape, value.main_share, value.backend_share, value.prompt, value.headroom);
         expect(budget == value.expected, value.what);
         expect(budget == scanned_budget(value.shape.capacity, value.shape.draft_window,
-                                        value.shape.backend, value.main_share,
-                                        value.backend_share, value.prompt),
+                                        value.shape.backend, value.main_share, value.backend_share,
+                                        value.prompt, value.headroom.main_pages,
+                                        value.headroom.backend_pages),
                value.what);
     }
-    expect(q36::detail::concurrent_output_budget(plain, 32, 0, 2049) == 0 &&
-               q36::detail::concurrent_output_budget(plain, 32, 0, 0) == 0,
+    expect(q36::detail::concurrent_output_budget(plain, 32, 0, 2049, {}) == 0 &&
+               q36::detail::concurrent_output_budget(plain, 32, 0, 0, {}) == 0,
            "an empty or over-context prompt received a budget");
-    // Agreement with the scan across prompts and odd shares.
+    // Agreement with the scan across prompts, odd shares and headrooms.
     for (const KVEntitlementShape& shape : {plain, mtp, dflash}) {
-        for (std::uint32_t prompt = 1; prompt <= 2048; prompt += 37) {
-            const std::uint32_t budget =
-                q36::detail::concurrent_output_budget(shape, 11, 7, prompt);
-            if (budget != scanned_budget(shape.capacity, shape.draft_window, shape.backend, 11, 7,
-                                         prompt)) {
-                expect(false, "concurrent output budget disagreed with the linear scan");
-                return;
+        for (const KVPageEntitlement headroom :
+             {KVPageEntitlement{}, KVPageEntitlement{.main_pages = 2, .backend_pages = 1}}) {
+            for (std::uint32_t prompt = 1; prompt <= 2048; prompt += 37) {
+                const std::uint32_t budget =
+                    q36::detail::concurrent_output_budget(shape, 11, 7, prompt, headroom);
+                if (budget != scanned_budget(shape.capacity, shape.draft_window, shape.backend, 11,
+                                             7, prompt, headroom.main_pages,
+                                             headroom.backend_pages)) {
+                    expect(false, "concurrent output budget disagreed with the linear scan");
+                    return;
+                }
             }
         }
     }

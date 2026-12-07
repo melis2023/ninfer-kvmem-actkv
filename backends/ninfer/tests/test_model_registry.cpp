@@ -1,9 +1,11 @@
 // The router's model lifecycle and catalog, without an Engine: a fake service records what the
 // registry asks of it. Covered: resolving ids and aliases, autoload, making room under models_max
 // by putting the least recently used idle model to sleep (or unloading it when it cannot sleep),
-// waking a sleeping model, leases holding a model in place, idle sleep, explicit load/unload/sleep,
+// waking a sleeping model, leases holding a model in place, a busy model making way for a waiting
+// one after the switch delay and not before its hold time, idle sleep, explicit load/unload/sleep,
 // the event stream, and the preset/models-directory catalog with its option precedence.
 
+#include "product/launch_config/launch_config.h"
 #include "serve/model_catalog.h"
 #include "serve/model_registry.h"
 
@@ -11,6 +13,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -156,6 +159,85 @@ void leases_hold_models() {
            "the waiting request proceeds once the lease ends");
 }
 
+bool wait_for(const std::function<bool()>& done, std::chrono::milliseconds limit) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!done() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return done();
+}
+
+void busy_model_makes_way() {
+    Journal journal;
+    RegistryPolicy policy;
+    policy.models_max   = 1;
+    policy.room_timeout = std::chrono::seconds(20);
+    policy.switch_after = std::chrono::seconds(1);
+    policy.hold_min     = std::chrono::seconds(0);
+    ModelRegistry registry({model("a"), model("b")}, policy, factory(journal), true);
+    auto running = std::make_unique<ModelRegistry::Lease>(registry.acquire("a"));
+    std::atomic<bool> served_b{false}, served_a{false};
+    std::thread waiting([&] {
+        auto lease = registry.acquire("b");
+        served_b   = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    expect(!registry.status("a")->draining, "a busy model keeps taking requests before the delay");
+    expect(wait_for([&] { return registry.status("a")->draining; }, std::chrono::seconds(5)),
+           "after the delay the busy model drains");
+    std::thread late([&] {
+        auto lease = registry.acquire("a");
+        served_a   = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    expect(!served_a, "a draining model takes no new request");
+    expect(!served_b && state_of(registry, "a") == ModelState::Loaded,
+           "the running request keeps its model until it ends");
+    running.reset();
+    waiting.join();
+    late.join();
+    expect(served_b && served_a, "the waiting model is served, then the drained one again");
+    const std::vector<std::string> expected{"load a", "sleep a", "load b", "sleep b", "wake a"};
+    expect(journal.calls == expected, "the room a drained model leaves goes to the waiting model");
+    expect(!registry.status("a")->draining, "a woken model takes requests again");
+}
+
+void hold_and_switch_off() {
+    {
+        Journal journal;
+        RegistryPolicy policy;
+        policy.models_max   = 1;
+        policy.room_timeout = std::chrono::seconds(20);
+        policy.switch_after = std::chrono::seconds(1);
+        policy.hold_min     = std::chrono::seconds(3);
+        ModelRegistry registry({model("a"), model("b")}, policy, factory(journal), true);
+        auto running = std::make_unique<ModelRegistry::Lease>(registry.acquire("a"));
+        const auto loaded = std::chrono::steady_clock::now();
+        std::thread waiting([&] { auto lease = registry.acquire("b"); });
+        expect(wait_for([&] { return registry.status("a")->draining; }, std::chrono::seconds(6)),
+               "a held model drains once its hold time has passed");
+        expect(std::chrono::steady_clock::now() - loaded >= std::chrono::milliseconds(2900),
+               "not before its hold time");
+        running.reset();
+        waiting.join();
+    }
+    {
+        Journal journal;
+        RegistryPolicy policy;
+        policy.models_max   = 1;
+        policy.room_timeout = std::chrono::seconds(2);
+        policy.switch_after = std::chrono::seconds(0);
+        ModelRegistry registry({model("a"), model("b")}, policy, factory(journal), true);
+        auto running = registry.acquire("a");
+        bool refused = false;
+        try {
+            (void)registry.acquire("b");
+        } catch (const ModelLoadFailed&) { refused = true; }
+        expect(refused && !registry.status("a")->draining,
+               "with switching off a busy model never drains and the request times out");
+    }
+}
+
 void idle_sleep_and_events() {
     Journal journal;
     RegistryPolicy policy;
@@ -236,7 +318,7 @@ void single_model_mode() {
 }
 
 void catalog() {
-    const auto preset = parse_preset_file(R"(
+    const auto preset = ninfer::product::parse_config_text(R"(
 version = 1
 ; shared by every model
 [*]
@@ -252,25 +334,38 @@ load-on-startup = true
 [big]
 artifact = "/models/big.ninfer"
 model-suspend = false
+device-profile = off
 )");
-    const auto models = build_catalog(std::nullopt, preset, {"--kv-capacity", "16384"});
+    const std::vector<ninfer::product::ArgumentLayer> router{
+        {.source = "command line", .arguments = {"--kv-capacity", "16384"}}};
+    const auto models = build_catalog(std::nullopt, preset, router);
     expect(models.size() == 2, "two models from the preset");
     const CatalogModel& small = models[0].id == "small" ? models[0] : models[1];
     const CatalogModel& big   = models[0].id == "small" ? models[1] : models[0];
     expect(small.artifact == "/models/small.ninfer" && small.load_on_startup,
            "path and startup flag");
     expect(small.aliases == std::vector<std::string>({"s", "tiny"}), "aliases");
-    const std::vector<std::string> small_arguments{"--max-context", "8192", "--model-suspend",
-                                                   "--kv-capacity", "4096", "--kv-capacity",
-                                                   "16384"};
-    expect(small.arguments == small_arguments,
+    // Layers, lowest precedence first: the global section, the model's section, the router's own.
+    expect(small.layers.size() == 3 && small.layers[0].source == "preset [*]" &&
+               small.layers[1].source == "preset [small]" &&
+               small.layers[2].source == "command line",
            "global, then model, then command line, so the command line wins");
+    expect(small.layers[0].arguments ==
+               std::vector<std::string>({"--max-context", "8192", "--model-suspend"}),
+           "the global section's options; `version` is not an option");
+    expect(small.layers[1].arguments == std::vector<std::string>({"--kv-capacity", "4096"}),
+           "the model's own options, without its catalog keys");
     expect(big.artifact == "/models/big.ninfer", "quoted path");
+    // `false` turns a switch off; any other word, `off` included, is the option's value.
+    expect(big.layers[1].arguments ==
+               std::vector<std::string>({"--no-model-suspend", "--device-profile", "off"}),
+           "false is --no-KEY and off is a value");
     bool duplicate = false;
     try {
-        (void)build_catalog(
-            std::nullopt,
-            parse_preset_file("[a]\nmodel=/x.ninfer\nalias=b\n[b]\nmodel=/y.ninfer\n"), {});
+        (void)build_catalog(std::nullopt,
+                            ninfer::product::parse_config_text(
+                                "[a]\nmodel=/x.ninfer\nalias=b\n[b]\nmodel=/y.ninfer\n"),
+                            {});
     } catch (const std::invalid_argument&) { duplicate = true; }
     expect(duplicate, "an alias may not repeat another model's id");
 
@@ -292,6 +387,8 @@ int main() {
     try {
         lifecycle_under_one_slot();
         leases_hold_models();
+        busy_model_makes_way();
+        hold_and_switch_off();
         idle_sleep_and_events();
         observing_is_not_use();
         failed_model_reloads();

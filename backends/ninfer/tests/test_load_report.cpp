@@ -100,13 +100,22 @@ int main() {
                   counters.at("decode_rounds") == 42 && counters.at("decode_row_rounds") == 160,
               "decode counters");
 
-    // A capacity without resolved pages (never expected after attach) must not divide by zero.
-    LoadCapacity unresolved      = capacity;
-    unresolved.kv_capacity_pages = 0;
-    const Json degenerate        = Json::parse(make_load_report(unresolved, sample));
+    // An Engine without KV pages (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next)
+    // reports its device KV in tokens and divides by no page size.
+    LoadCapacity pageless      = capacity;
+    pageless.kv_capacity_pages = 0;
+    LoadSample unpaged         = sample;
+    unpaged.stats.device_main_kv_occupied_pages = 0;
+    unpaged.stats.device_kv_occupied_tokens     = 262110;
+    const Json degenerate      = Json::parse(make_load_report(pageless, unpaged));
     failures += check(degenerate.at("capacity").at("kv_page_tokens") == 0 &&
-                          degenerate.at("occupancy").at("device_main_kv_tokens") == 0,
-                      "zero page groups renders zero page size");
+                          degenerate.at("occupancy").at("device_main_kv_tokens") == 262110 &&
+                          degenerate.at("occupancy").at("device_main_kv_pages") == 0,
+                      "an Engine without KV pages reports its device KV tokens");
+    failures += check(Json::parse(make_load_report(capacity, unpaged))
+                              .at("occupancy")
+                              .at("device_main_kv_tokens") == 0,
+                      "a paged Engine counts its device KV by pages only");
 
     // /stats: the same snapshot with the ingress peak, and the Engine counters since startup in
     // the throughput record's shape, averaged over the uptime.

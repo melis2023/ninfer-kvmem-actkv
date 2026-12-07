@@ -2,6 +2,7 @@
 #include "ops/sparse_moe/prefill/sparse_moe_prefill.h"
 
 #include "core/layout.h"
+#include "core/qtype.h"
 #include "ops/common/device_route.h"
 #include "ops/sparse_moe/policy.h"
 
@@ -52,6 +53,11 @@ SparseMoeCandidate sparse_moe_prefill_tile_candidate(std::int32_t tokens, QType 
     if (tile == "narrow") { return SparseMoeCandidate::PrefillNarrow; }
     if (tile == "wide") { return SparseMoeCandidate::PrefillWide; }
     return requested;
+}
+
+std::int32_t sparse_moe_prefill_builtin_min_tokens(QType routed_gate_up,
+                                                   QType routed_down) noexcept {
+    return codec_prefill_policy(routed_gate_up, routed_down).minimum;
 }
 
 bool sparse_moe_uses_prefill(std::int32_t tokens, QType routed_gate_up,

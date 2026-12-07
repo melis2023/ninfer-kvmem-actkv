@@ -3,6 +3,7 @@
 #include "artifact/framing.h"
 #include "artifact/permute_row_split.h"
 #include "artifact/transcode.h"
+#include "core/qtype.h"
 
 #include <algorithm>
 #include <bit>
@@ -58,8 +59,10 @@ ParameterReference Binder::binding(std::string name, const Binding& binding, Sha
         }
         if (residency == Residency::Device) {
             require_device(part.object);
-        } else if (residency == Residency::Pinned) {
-            require_pinned(part.object);
+        } else if (residency == Residency::Pinned || residency == Residency::PinnedOrFiles) {
+            require_pinned(part.object, residency == Residency::PinnedOrFiles);
+        } else if (residency == Residency::Mapped) {
+            require_mapped(part.object);
         } else if (residency == Residency::Host || residency == Residency::Registered) {
             (void)host_object(part.object);
             if (residency == Residency::Registered) { demands_[part.object.index].registered = true; }
@@ -78,6 +81,19 @@ const Use& Binder::use(std::string_view parameter, std::string_view input) const
 
 bool Binder::contains(std::string_view parameter) const {
     return reader_.directory().bindings.contains(parameter);
+}
+
+void Binder::replicate_device(ObjectHandle object, std::size_t rank) {
+    const auto& tensor = reader_.directory().tensor(object);
+    auto& demand       = demands_.at(object.index);
+    if (!demand.device || demand.evict_rank || demand.pinned_order) {
+        throw ArtifactError(tensor.id + ": a replica requires a resident device placement");
+    }
+    if (rank == demand.device_rank.value_or(0)) { return; }
+    if (std::find(demand.device_replicas.begin(), demand.device_replicas.end(), rank) ==
+        demand.device_replicas.end()) {
+        demand.device_replicas.push_back(rank);
+    }
 }
 
 ObjectHandle Binder::select_device(ObjectHandle source, ObjectSelection selection,
@@ -116,9 +132,10 @@ std::string Binder::object_id(ObjectHandle object) const {
         throw ArtifactError("unknown selected object");
     }
     const Selected& entry = selected_[object.index - demands_.size()];
-    std::string id = artifact::object_id(reader_.directory().object(entry.source)) + "[" +
-                     std::to_string(entry.selection.row_begin) + ":" +
-                     std::to_string(entry.selection.row_end);
+    std::string id = artifact::object_id(reader_.directory().object(entry.source)) + "[";
+    for (const auto& [begin, end] : entry.selection.rows) {
+        id += (id.back() == '[' ? "" : ";") + std::to_string(begin) + ":" + std::to_string(end);
+    }
     for (const auto& [begin, end] : entry.selection.columns) {
         id += "," + std::to_string(begin) + ":" + std::to_string(end);
     }
@@ -174,7 +191,14 @@ void Binder::transcode_device(ObjectHandle object, QType target) {
 
 void Binder::panel_device(ObjectHandle object) {
     if (selected(object)) {
-        throw ArtifactError(object_id(object) + ": a selected piece cannot be given the panel layout");
+        // A piece is uploaded in the stored row-split layout and permuted in place, as a whole
+        // object is.
+        auto& entry = selected_entry(object);
+        if (!row_split_panel_supported(entry.geometry)) {
+            throw ArtifactError(object_id(object) + ": object cannot take the panel layout");
+        }
+        entry.panel = true;
+        return;
     }
     const auto& tensor = reader_.directory().tensor(object);
     auto& demand       = demands_.at(object.index);
@@ -197,9 +221,6 @@ void Binder::evict_device(ObjectHandle object, std::uint32_t rank) {
         throw ArtifactError(tensor.id + ": an evictable placement requires a device placement");
     }
     if (rank == 0) { throw ArtifactError(tensor.id + ": evictable rank must be nonzero"); }
-    if (!demand.device_replicas.empty()) {
-        throw ArtifactError(tensor.id + ": replicated objects cannot be evictable");
-    }
     demand.evict_rank = std::max(demand.evict_rank, rank);
 }
 
@@ -223,24 +244,19 @@ void Binder::device_rank(ObjectHandle object, std::size_t rank) {
     demand.device_rank = rank;
 }
 
-void Binder::require_pinned(ObjectHandle object) {
+void Binder::require_pinned(ObjectHandle object, bool files_fallback) {
     const auto& geometry = reader_.geometry(object);
     auto& demand         = demands_.at(object.index);
     demand.alignment     = std::max(demand.alignment, geometry.alignment);
     if (!demand.pinned_order) { demand.pinned_order = next_pinned_order_++; }
+    demand.pinned_required = demand.pinned_required || !files_fallback;
 }
 
-void Binder::replicate_device(ObjectHandle object, std::size_t rank) {
-    const auto& tensor = reader_.directory().tensor(object);
-    auto& demand = demands_.at(object.index);
-    if (!demand.device || demand.evict_rank || demand.pinned_order) {
-        throw ArtifactError(tensor.id + ": a replica requires a resident device placement");
-    }
-    if (rank == demand.device_rank.value_or(0)) { return; }
-    if (std::find(demand.device_replicas.begin(), demand.device_replicas.end(), rank) ==
-        demand.device_replicas.end()) {
-        demand.device_replicas.push_back(rank);
-    }
+void Binder::require_mapped(ObjectHandle object) {
+    const auto& geometry = reader_.geometry(object);
+    auto& demand         = demands_.at(object.index);
+    demand.alignment     = std::max(demand.alignment, geometry.alignment);
+    demand.mapped        = true;
 }
 
 std::span<const std::byte> Binder::host_object(ObjectHandle object) {
@@ -332,27 +348,23 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
         if (demand.device && demand.device_rank) {
             rank_count = std::max(rank_count, *demand.device_rank + 1);
         }
-        for (const auto rank : demand.device_replicas) {
-            rank_count = std::max(rank_count, rank + 1);
-        }
     }
     for (const auto& entry : selected_) { rank_count = std::max(rank_count, entry.rank + 1); }
     plan.device_capacity_by_rank.assign(rank_count, 0);
-    const auto place_device = [&](std::size_t index, std::size_t rank) {
+    const auto place_device = [&](std::size_t index) {
         const auto& demand  = demands_[index];
+        const auto rank     = demand.device_rank.value_or(0);
         const auto bytes    = device_bytes(index);
         auto& capacity      = plan.device_capacity_by_rank[rank];
         const auto offset   = align_up(capacity, demand.alignment, "device offset");
-        plan.device_objects.push_back(DevicePlacement{
-            .object = ObjectHandle{index}, .offset = offset, .bytes = bytes,
-            .alignment = demand.alignment, .transcode = demand.transcode,
-            .rank = rank, .tail = demand.tail, .panel = demand.panel,
-            .replica = rank != demand.device_rank.value_or(0)});
+        plan.device_objects.push_back({ObjectHandle{index}, offset, bytes, demand.alignment,
+                                       demand.transcode, rank, demand.tail, demand.panel});
         capacity = checked_add(checked_add(offset, bytes, "device capacity"), demand.tail,
                                "device capacity");
     };
     std::vector<std::size_t> evictable;
     std::vector<std::size_t> pinned;
+    std::vector<std::size_t> mapped;
     // Placements are emitted rank by rank so each rank's offsets stay ascending, which is what
     // materialization validates. Rank 0 first keeps a single-device plan byte-for-byte what it was.
     std::vector<std::vector<std::size_t>> resident(rank_count);
@@ -362,7 +374,13 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
             throw ArtifactError(reader_.directory().tensor(ObjectHandle{i}).id +
                                 ": a pinned object cannot also have device or Host placement");
         }
+        if (demand.mapped && (demand.device || demand.host || demand.pinned_order)) {
+            throw ArtifactError(reader_.directory().tensor(ObjectHandle{i}).id +
+                                ": a mapped object cannot also have device, Host or pinned "
+                                "placement");
+        }
         if (demand.pinned_order) { pinned.push_back(i); }
+        if (demand.mapped) { mapped.push_back(i); }
         if (!demand.device) { continue; }
         if (demand.evict_rank != 0) {
             // The evictable tail exists so a Vision encode window can borrow weight memory on the
@@ -375,9 +393,6 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
             evictable.push_back(i);
         } else {
             resident[demand.device_rank.value_or(0)].push_back(i);
-            for (const auto rank : demand.device_replicas) {
-                if (rank != demand.device_rank.value_or(0)) { resident[rank].push_back(i); }
-            }
         }
     }
     // Selected pieces follow their rank's stored objects; on rank 0 they stay ahead of the
@@ -394,12 +409,13 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
             placement.tail      = entry.tail;
             placement.source    = entry.source;
             placement.selection = entry.selection;
+            placement.panel     = entry.panel;
             plan.device_objects.push_back(std::move(placement));
             capacity = checked_add(checked_add(offset, entry.geometry.bytes, "device capacity"),
                                    entry.tail, "device capacity");
         }
     };
-    for (const std::size_t index : resident[0]) { place_device(index, 0); }
+    for (const std::size_t index : resident[0]) { place_device(index); }
     place_selected(0);
     if (!evictable.empty()) {
         std::stable_sort(evictable.begin(), evictable.end(), [&](std::size_t a, std::size_t b) {
@@ -408,15 +424,20 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
         plan.evictable_tail_offset = align_up(plan.device_capacity_by_rank[0], evictable_alignment,
                                               "evictable tail offset");
         plan.device_capacity_by_rank[0] = plan.evictable_tail_offset;
-        for (const std::size_t index : evictable) { place_device(index, 0); }
+        for (const std::size_t index : evictable) { place_device(index); }
         plan.evictable_tail_bytes = plan.device_capacity_by_rank[0] - plan.evictable_tail_offset;
     }
     for (std::size_t rank = 1; rank < rank_count; ++rank) {
-        for (const std::size_t index : resident[rank]) { place_device(index, rank); }
+        for (const std::size_t index : resident[rank]) { place_device(index); }
         place_selected(rank);
     }
+    // The objects that must be pinned lead; those that may stay in the files follow, so the
+    // block can end before them.
     std::sort(pinned.begin(), pinned.end(), [&](std::size_t a, std::size_t b) {
-        return *demands_[a].pinned_order < *demands_[b].pinned_order;
+        const auto& x = demands_[a];
+        const auto& y = demands_[b];
+        if (x.pinned_required != y.pinned_required) { return x.pinned_required; }
+        return *x.pinned_order < *y.pinned_order;
     });
     for (const std::size_t index : pinned) {
         const ObjectHandle handle{index};
@@ -424,8 +445,18 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
         const auto bytes   = reader_.geometry(handle).bytes;
         const auto offset =
             align_up(plan.pinned_capacity_bytes, demand.alignment, "pinned Host offset");
-        plan.pinned_objects.push_back({handle, offset, bytes, demand.alignment});
+        plan.pinned_objects.push_back(
+            {handle, offset, bytes, demand.alignment, !demand.pinned_required});
         plan.pinned_capacity_bytes = checked_add(offset, bytes, "pinned Host capacity");
+    }
+    for (const std::size_t index : mapped) {
+        const ObjectHandle handle{index};
+        const auto& demand = demands_[index];
+        const auto bytes   = reader_.geometry(handle).bytes;
+        const auto offset =
+            align_up(plan.mapped_capacity_bytes, demand.alignment, "mapped Host offset");
+        plan.mapped_objects.push_back({handle, offset, bytes, demand.alignment});
+        plan.mapped_capacity_bytes = checked_add(offset, bytes, "mapped Host capacity");
     }
     for (std::size_t i = 0; i < demands_.size(); ++i) {
         if (demands_[i].host) {

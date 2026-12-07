@@ -57,9 +57,9 @@ struct ResidencyStatus {
 // decision observations. Consumers derive interval counters by subtracting two snapshots.
 struct RuntimeStats {
     KvmemMemorySummary kvmem;
-    // Worker-published: monitoring must not query CUDA/PDH or take the execution lock.
-    CudaResidencySummary cuda_residency;
     RuntimeHostWorkStats host_work;
+    // Published by the worker so monitoring never takes the execution lock or queries CUDA/PDH.
+    CudaResidencySummary cuda_residency;
     // Actual prompt tokens evaluated by prefill; reused checkpoint-prefix tokens are excluded.
     std::uint64_t computed_prefill_tokens = 0;
     // Tokens committed by decode rounds; the first token emitted by prefill is excluded.
@@ -71,8 +71,9 @@ struct RuntimeStats {
     // Decode batch executions and the sum of their batch sizes.
     std::uint64_t decode_rounds             = 0;
     std::uint64_t decode_row_rounds         = 0;
-    // Prefill passes that computed the last prompt chunks of several requests at once, and the
-    // sum of the requests in them.
+    // Prefill passes that computed prompt steps of several requests at once (a Qwen3.5-core
+    // model's last chunks, the GGUF families' next steps of text prompts), and the sum of the
+    // requests in them.
     std::uint64_t shared_prefill_passes     = 0;
     std::uint64_t shared_prefill_requests   = 0;
     std::uint32_t running_requests          = 0;
@@ -122,6 +123,19 @@ struct RuntimeStats {
     std::uint64_t cancelled_prefills                = 0;
     std::uint64_t cancelled_prefill_computed_tokens = 0;
     std::uint64_t cancelled_prefills_salvaged       = 0;
+    // Prefill steps EngineOptions::prefill_stall_budget_ms cut short, and the prompt tokens they
+    // left to later steps.
+    std::uint64_t paced_prefill_steps           = 0;
+    std::uint64_t paced_prefill_deferred_tokens = 0;
+    // ContextCacheOptions::kv_lease_growth: leases extended once retained cache was released, and
+    // requests whose lease could not take its smallest step, so the answer ended with
+    // finish_reason length before its max_tokens.
+    std::uint64_t kv_lease_reclaimed_extensions = 0;
+    std::uint64_t kv_lease_cut_requests         = 0;
+    // Requests parked because their lease could not grow: each one's sequence ended and it queued
+    // again where it stood (a request parked twice counts twice), and those now waiting to resume.
+    std::uint64_t kv_lease_parked_requests = 0;
+    std::uint32_t parked_requests          = 0;
 
     std::uint64_t state_moves     = 0;
     std::uint64_t state_forks     = 0;
@@ -161,6 +175,10 @@ struct RuntimeStats {
     std::uint32_t host_state_occupied_slots            = 0;
     std::uint32_t device_main_kv_occupied_pages        = 0;
     std::uint32_t device_backend_kv_occupied_pages     = 0;
+    // Tokens the device KV holds in an Engine without KV pages (Gemma 4, Flint, DeepSeek-V4.1,
+    // Inkling 2, Qwen3.8-Flash-Next): the sum of its sequences' cached lengths, a retained
+    // conversation's included. Zero where KV pages count the occupancy.
+    std::uint64_t device_kv_occupied_tokens            = 0;
     // Un-written growth reservation held by active requests, split out of the occupied totals
     // above. Occupancy alone cannot distinguish KV that exists from KV a request is merely still
     // entitled to, which is what made context-cache starvation invisible in the request log.
@@ -314,14 +332,20 @@ struct LoadSummary {
     std::string architecture;
     std::string model_name;
     std::string cuda_sync_mode;
+    // How the process reaches its GPUs: WDDM with Windows' GPU scheduling, WSL2 or native Linux.
+    std::string driver_model;
     std::vector<std::string> weight_formats;
     std::string prefill_signature;
+    // SHA-256 (hex) over the control vectors every request runs with (EngineOptions::
+    // control_vectors), their scales and layer range; empty without control vectors.
+    std::string control_vectors_digest;
     double load_seconds                = 0.0;
     double upload_seconds              = 0.0;
     std::uint64_t artifact_bytes_read  = 0;
     std::uint64_t host_to_device_bytes = 0;
     std::uint64_t peak_staging_bytes   = 0;
-    std::uint64_t pinned_weight_bytes  = 0; // host-pinned model weights (experts or overlay vision tower)
+    // Host-pinned model weights: experts, an overlay Vision tower, or a host token embedding.
+    std::uint64_t pinned_weight_bytes  = 0;
     std::uint64_t overlay_window_bytes = 0; // device bytes one overlay vision window borrows
     std::size_t device_object_count    = 0;
     std::size_t host_object_count      = 0;

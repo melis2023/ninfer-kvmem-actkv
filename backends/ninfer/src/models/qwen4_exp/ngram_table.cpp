@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <condition_variable>
 #include <cstring>
 #include <exception>
 #include <iterator>
@@ -11,6 +12,7 @@
 #include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 #ifdef _WIN32
@@ -44,9 +46,32 @@ constexpr std::uint64_t kThreadBounce = 64 * 1024;
 // A batch of at most this many rows reads those the page cache holds on the submitting thread
 // (about a microsecond each); a prompt chunk's thousands go to the threads.
 constexpr std::size_t kInlineRows = 1024;
+// Dedupe orders a batch of at least this many rows with radix_sort, a smaller one with std::sort.
+constexpr std::size_t kRadixRows = 2048;
 
 std::string mib(std::uint64_t bytes) {
     return std::to_string((bytes + (1ULL << 19)) >> 20) + " MiB";
+}
+
+// Sorts the (row, index) pairs by row and keeps the order of a row's pairs: a least-significant-
+// digit radix sort over the row's low `bits`, up to 16 bits a pass. Its time is linear in the
+// pairs, which takes a prompt pass's tens of thousands of rows off the submitting thread's path.
+void radix_sort(std::vector<std::pair<std::uint64_t, std::uint32_t>>& pairs,
+                std::vector<std::pair<std::uint64_t, std::uint32_t>>& scratch,
+                std::vector<std::uint32_t>& counts, unsigned bits) {
+    const unsigned passes    = std::max(1U, (bits + 15) / 16);
+    const unsigned digit     = (bits + passes - 1) / passes;
+    const std::uint64_t mask = (std::uint64_t{1} << digit) - 1;
+    counts.resize(std::size_t{1} << digit);
+    scratch.resize(pairs.size());
+    for (unsigned shift = 0; shift < bits; shift += digit) {
+        std::fill(counts.begin(), counts.end(), 0U);
+        for (const auto& pair : pairs) { ++counts[(pair.first >> shift) & mask]; }
+        std::uint32_t sum = 0;
+        for (auto& count : counts) { sum += std::exchange(count, sum); }
+        for (const auto& pair : pairs) { scratch[counts[(pair.first >> shift) & mask]++] = pair; }
+        pairs.swap(scratch);
+    }
 }
 
 #ifndef _WIN32
@@ -479,12 +504,14 @@ private:
 // Keep one bounded speculative batch separately from
 // demand reads; only a completely successful batch may supply bytes to a later request. The
 // owner never waits for speculative work in prefetch() or submit(). Failed hints are discarded:
-// a demand read still reports the underlying failure through its ordinary path.
+// a demand read still reports the underlying failure through its ordinary path. Submissions come
+// from the draft prefetch's stream callbacks while the executor's thread copies and discards, so
+// every member function but the destructor holds `mutex_`.
 class NgramTableReader::Lookahead {
 public:
     explicit Lookahead(NgramTableReader& owner)
         : owner_(owner), payload_(std::size_t(owner.options_.depth) * owner.layout_.row_bytes),
-          pool_(1) {
+          pool_(1, "n-gram lookahead") {
         std::vector<std::filesystem::path> paths;
         for (const auto& segment : owner.layout_.segments) { paths.push_back(segment.path); }
         queue_ = FileReadQueue::open(paths, owner.options_.io == NgramIo::Direct,
@@ -497,11 +524,13 @@ public:
     }
 
     void discard() {
+        std::lock_guard lock(mutex_);
         if (active_) { pool_.finish(); }
         active_ = false;
     }
 
     void submit(std::span<const std::uint64_t> rows) {
+        std::lock_guard lock(mutex_);
         if (rows.empty() || (active_ && !complete_.load(std::memory_order_acquire))) { return; }
         if (active_) { pool_.finish(); }
         const auto count = std::min<std::size_t>(rows.size(), owner_.options_.depth);
@@ -547,6 +576,7 @@ public:
     }
 
     bool copy(std::uint64_t row, std::uint8_t* destination) const {
+        std::lock_guard lock(mutex_);
         if (!active_ || !complete_.load(std::memory_order_acquire) || !succeeded_) { return false; }
         const auto found = std::lower_bound(ids_.begin(), ids_.end(), row);
         if (found == ids_.end() || *found != row) { return false; }
@@ -563,6 +593,7 @@ private:
     std::unique_ptr<FileReadQueue> queue_;
     bool active_ = false, succeeded_ = false;
     std::atomic<bool> complete_{false};
+    mutable std::mutex mutex_;
     ReadPool pool_;
 };
 
@@ -576,7 +607,8 @@ public:
         std::uint64_t begin, bytes;
     };
 
-    explicit Hints(const NgramTableReader& owner) : owner_(owner), pool_(1) {}
+    explicit Hints(const NgramTableReader& owner)
+        : owner_(owner), pool_(1, "n-gram hints") {}
 
     ~Hints() {
         try { pool_.finish(); } catch (...) {}
@@ -604,6 +636,55 @@ private:
     bool active_ = false;
     std::atomic<bool> complete_{false};
     ReadPool pool_;
+};
+
+// prefetch() of the batches prefetch_deferred() queues, on a thread of its own.
+class NgramTableReader::Deferred {
+public:
+    explicit Deferred(NgramTableReader& owner) : owner_(owner), thread_([this] { run(); }) {}
+
+    ~Deferred() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+        }
+        ready_.notify_one();
+        thread_.join();
+    }
+
+    void submit(std::span<const std::uint64_t> rows) {
+        {
+            std::lock_guard lock(mutex_);
+            if (queued_.size() + rows.size() > kDeferredRows) { queued_.clear(); }
+            queued_.insert(queued_.end(), rows.begin(), rows.end());
+        }
+        ready_.notify_one();
+    }
+
+private:
+    void run() {
+        std::vector<std::uint64_t> rows;
+        for (;;) {
+            {
+                std::unique_lock lock(mutex_);
+                ready_.wait(lock, [this] { return stop_ || !queued_.empty(); });
+                if (stop_) { return; }
+                rows.swap(queued_);
+            }
+            // Hints are advisory: a failed one leaves the read to find the row itself.
+            try {
+                owner_.prefetch(rows);
+            } catch (...) {}
+            rows.clear();
+        }
+    }
+
+    NgramTableReader& owner_;
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    std::vector<std::uint64_t> queued_;
+    bool stop_ = false;
+    std::thread thread_;
 };
 
 NgramTableReader::NgramTableReader(NgramTableLayout layout, const NgramReadOptions& options)
@@ -638,7 +719,7 @@ NgramTableReader::NgramTableReader(NgramTableLayout layout, const NgramReadOptio
         throw std::runtime_error("n-gram table: the files hold " + std::to_string(covered) +
                                  " table bytes, the table needs " + std::to_string(table_bytes));
     }
-    pool_ = std::make_unique<ReadPool>(options_.depth);
+    pool_ = std::make_unique<ReadPool>(options_.depth, "n-gram rows");
     if (options_.residency == NgramResidency::Ram) {
         load_resident();
     } else if (options_.residency == NgramResidency::RamHot) {
@@ -653,7 +734,7 @@ NgramTableReader::NgramTableReader(NgramTableLayout layout, const NgramReadOptio
         if (queue_) {
             // Startup's parallel bulk loads are finished. One worker now drives the OS queue;
             // its depth bounds native reads instead of allocating a thread for every read.
-            pool_ = std::make_unique<ReadPool>(1);
+            pool_ = std::make_unique<ReadPool>(1, "n-gram rows");
         }
     }
     const bool staged_hints = options_.io == NgramIo::Direct
@@ -665,6 +746,9 @@ NgramTableReader::NgramTableReader(NgramTableLayout layout, const NgramReadOptio
         lookahead_ = std::make_unique<Lookahead>(*this);
     } else if (options_.residency != NgramResidency::Ram) {
         hints_ = std::make_unique<Hints>(*this);
+    }
+    if (options_.residency != NgramResidency::Ram) {
+        deferred_ = std::make_unique<Deferred>(*this);
     }
     // The profile has served its purpose.
     options_.hot_rows = {};
@@ -828,7 +912,10 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
     batch_start_ = std::chrono::steady_clock::now();
     misses_.clear();
     admissions_.clear();
+    copies_.clear();
     std::uint64_t hits = 0;
+    std::unique_lock cache_lock(cache_mutex_, std::defer_lock);
+    if (cache_) { cache_lock.lock(); }
     for (std::size_t i = 0; i < row_ids.size(); ++i) {
         if (cache_ && cache_->copy(row_ids[i], out.data() + i * rb)) {
             ++hits;
@@ -847,12 +934,32 @@ void NgramTableReader::submit(std::span<const std::uint64_t> row_ids, std::span<
         }
         if (slot < 0) {
             misses_.push_back(static_cast<std::uint32_t>(i));
-            if (cache_) { admissions_.push_back(static_cast<std::uint32_t>(i)); }
             continue;
         }
         std::memcpy(out.data() + i * rb, resident_->data() + std::uint64_t(slot) * rb, rb);
         ++hits;
     }
+    if (cache_lock.owns_lock()) { cache_lock.unlock(); }
+    if (options_.dedupe && misses_.size() > 1) {
+        // Each row the files serve once, in file order; its repeats copy it in wait().
+        order_.clear();
+        for (const auto i : misses_) { order_.emplace_back(row_ids[i], i); }
+        if (order_.size() < kRadixRows) {
+            std::sort(order_.begin(), order_.end());
+        } else {
+            radix_sort(order_, order_scratch_, radix_counts_,
+                       static_cast<unsigned>(std::bit_width(layout_.rows - 1)));
+        }
+        misses_.clear();
+        for (std::size_t m = 0; m < order_.size(); ++m) {
+            if (m > 0 && order_[m].first == order_[m - 1].first) {
+                copies_.emplace_back(order_[m].second, misses_.back());
+            } else {
+                misses_.push_back(order_[m].second);
+            }
+        }
+    }
+    if (cache_) { admissions_.insert(admissions_.end(), misses_.begin(), misses_.end()); }
     if (queue_) {
         reads_.clear();
         for (const auto i : misses_) {
@@ -922,7 +1029,15 @@ void NgramTableReader::wait() {
     try {
         pool_->finish();
     } catch (...) { failure = std::current_exception(); }
+    if (!failure) {
+        const std::size_t rb = layout_.row_bytes;
+        for (const auto& [index, source] : copies_) {
+            std::memcpy(batch_out_.data() + std::size_t(index) * rb,
+                        batch_out_.data() + std::size_t(source) * rb, rb);
+        }
+    }
     if (!failure && cache_) {
+        std::lock_guard lock(cache_mutex_);
         for (const std::size_t i : admissions_) {
             cache_->insert(batch_ids_[i], batch_out_.data() + i * layout_.row_bytes);
         }
@@ -954,10 +1069,14 @@ void NgramTableReader::prefetch(std::span<const std::uint64_t> row_ids) {
     if (options_.residency == NgramResidency::Ram) { return; }
     std::vector<std::uint64_t> rows;
     rows.reserve(row_ids.size());
-    for (const auto row : row_ids) {
-        if (cache_ && cache_->contains(row)) { continue; }
-        if (options_.residency == NgramResidency::RamHot && hot_slot(row) >= 0) { continue; }
-        rows.push_back(row);
+    {
+        std::unique_lock cache_lock(cache_mutex_, std::defer_lock);
+        if (cache_) { cache_lock.lock(); }
+        for (const auto row : row_ids) {
+            if (cache_ && cache_->contains(row)) { continue; }
+            if (options_.residency == NgramResidency::RamHot && hot_slot(row) >= 0) { continue; }
+            rows.push_back(row);
+        }
     }
     std::sort(rows.begin(), rows.end());
     rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
@@ -998,6 +1117,13 @@ void NgramTableReader::prefetch(std::span<const std::uint64_t> row_ids) {
         return;
     }
     for (const auto& range : ranges) { files_[range.segment]->prefetch(range.begin, range.bytes); }
+}
+
+void NgramTableReader::prefetch_deferred(std::span<const std::uint64_t> row_ids) {
+    for (const auto row : row_ids) {
+        if (row >= layout_.rows) { throw std::out_of_range("n-gram prefetch: row past the table"); }
+    }
+    if (deferred_) { deferred_->submit(row_ids); }
 }
 
 NgramTableStats NgramTableReader::counters() const {

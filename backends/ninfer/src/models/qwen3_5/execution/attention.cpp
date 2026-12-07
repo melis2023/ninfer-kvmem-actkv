@@ -53,10 +53,10 @@ std::size_t attention_projection_workspace_bytes(const AttentionParameters& para
         throw std::invalid_argument("attention projection: invalid column interval");
     }
     const Tensor& signs = projection_signs(parameters.projection);
-    if (const auto* gguf = std::get_if<ops::GgufProjectionWeights>(&parameters.projection)) {
+    if (const auto* parts = std::get_if<ops::PartProjectionWeights>(&parameters.projection)) {
         return rotated_workspace_bytes(
-            signs, gguf->parts.front().weight.k, last,
-            ops::attn_input_proj_workspace_capacity_bytes(*gguf, first, last));
+            signs, parts->parts.front().weight.k, last,
+            ops::attn_input_proj_workspace_capacity_bytes(*parts, first, last));
     }
     if (const auto* single = std::get_if<LinearParameters>(&parameters.projection)) {
         const auto& weight = single->weight;
@@ -74,12 +74,14 @@ std::size_t attention_projection_workspace_bytes(const AttentionParameters& para
 
 void attention_projection(const Tensor& hidden, const AttentionParameters& parameters,
                           Tensor& query, Tensor& gate, Tensor& key, Tensor& value,
-                          WorkspaceArena& workspace, cudaStream_t stream, InputBasis basis) {
+                          WorkspaceArena& workspace, cudaStream_t stream, InputBasis basis,
+                          const void* vector_input, GraphBranch* gate_branch) {
     auto scope = workspace.scope();
     const Tensor x =
         rotated_input(hidden, projection_signs(parameters.projection), workspace, stream, basis);
-    if (const auto* gguf = std::get_if<ops::GgufProjectionWeights>(&parameters.projection)) {
-        ops::attn_input_proj(x, *gguf, query, gate, key, value, workspace, stream);
+    if (const auto* parts = std::get_if<ops::PartProjectionWeights>(&parameters.projection)) {
+        ops::attn_input_proj(x, *parts, query, gate, key, value, workspace, stream,
+                             x.data == hidden.data ? vector_input : nullptr, gate_branch);
     } else if (const auto* pair =
                    std::get_if<ops::PairedProjectionWeights>(&parameters.projection)) {
         ops::attn_input_proj(x, pair->first, pair->second, query, gate, key, value, pair->policy,
@@ -130,18 +132,14 @@ void text_qk_norm_rope(const Tensor& positions, const RopeConfig& rope,
                                    : statistics->prefill_origin;
         Tensor k_sum = statistics->key_sums.slice(2, layer, 1)
                            .slice(1, 0, buckets).view({dimension(attention.key_width()), buckets});
+        Tensor q_sum = statistics->query_sums.slice(2, layer, 1)
+                           .slice(1, 0, tokens)
+                           .view({dimension(attention.query_width()), tokens});
         ops::token_sums(normalized_key.view({dimension(attention.key_width()), tokens}),
                         origin, statistics->ranges.slice(0, 0, 2), block, k_sum, stream);
         if (block != 1) {
-            Tensor q_values = statistics->query_values.slice(2, layer, 1)
-                                  .view({dimension(attention.query_width()), statistics->query_values.ne[1]});
-            const auto q_input = normalized_query.view({dimension(attention.query_width()), tokens});
-            const auto q_range = statistics->ranges.slice(0, 2, 2);
-            if (q_values.dtype == DType::FP32) {
-                ops::accumulate_query_sum(q_input, origin, q_range, q_values, stream);
-            } else {
-                ops::capture_query_rows(q_input, origin, q_range, q_values, stream);
-            }
+            ops::token_sums(normalized_query.view({dimension(attention.query_width()), tokens}),
+                            origin, statistics->ranges.slice(0, 2, 2), 1, q_sum, stream);
         }
     }
     ops::rope(positions, dimension(rope.rotary_dim), rope.rope_theta, yarn, normalized_query,

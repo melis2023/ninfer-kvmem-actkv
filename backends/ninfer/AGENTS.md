@@ -25,45 +25,111 @@ update the affected contracts and implementation together instead of treating th
 as an immutable prohibition. Skills provide task-specific methods, not additional deliverables or
 approval requirements beyond the user's instructions and the actual execution environment.
 
+Every change follows the [engineering rules](CONTRIBUTING.md#engineering-rules): lossless by
+default, every model family, every platform, the best measured default, comparable measurements,
+documentation of the current state, and the test and tooling conventions. When a task cannot meet a
+rule, its report names the rule and the reason.
+
 ## Product and architecture
 
 NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU performance, with an
 optional layer pipeline across several GPUs on Linux. It implements
 `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
-use the same architecture, binding and execution path. Native MoE routed experts may reside
+use the same architecture, binding and execution path.
+A dense artifact may carry a loop adapter (the `loop` component, `docs/looped-qwen.md`), or take one
+from an overlay file at startup (`--loop-adapter`): its core layers run one to eight passes a token, each pass's visits with keys, values and states of their own,
+with the adapter's low-rank updates and LoopCD-Hidden on the last pass. Native MoE routed experts may reside
 on the GPU, in pinned host memory, or in the artifact's files, brought into whole-layer device
 banks beside an optional persistent device cache (`--expert-residency host|disk`). Router and
-shared experts remain resident; all model arithmetic runs on the GPU, including the MTP MoE.
+shared experts remain resident; the GPU runs all model arithmetic, including the MTP MoE, except
+the share of a decode call's host or disk expert misses that CPU threads compute
+(`--expert-dma-share`), bit for bit as the GPU would.
 Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`,
 `src/models/qwen4_exp`) is a second, explicit family with its own load, executor and Engine core
 (`runtime/engine/qwen4_exp_core`); it shares the Qwen3.5 frontend and Vision tower, runs up to
-eight requests at once (one batched decode step between prompt chunks), and may keep its routed
+64 requests at once (one batched decode step between prompt chunks), takes a loop adapter as the
+dense family does (its core layers' passes as visits of their own, `docs/looped-qwen.md`), and may keep its routed
 experts off the GPU, in pinned host memory with a device cache of the most used
 ones (`--expert-residency host`) or in the artifact's files, read into a device cache as each layer
 routes to them (`--expert-residency disk`). Its n-gram table is stored in the model's artifact or
-in a separate table artifact the model names by digest (`--ngram-table`); it stays in that file,
+in a separate table artifact the model names by digest (`--ngram-table`), which any table of the
+same hash constants and geometry may replace in any row format; it stays in that file,
 read a row at a time, unless `--ngram-residency ram` loads it. A model with PLE requires its table
 unless `--no-ngram-table` overrides that; a qualification layer slice without PLE needs no table.
-Native Qwen MoE, Gemma MoE and Flint also support host/disk expert placements, with all expert
-arithmetic on the GPU and whole-layer device banks beside the optional persistent cache.
-Gemma 4 26B-A4B (`Gemma4ForCausalLM`, the text component of `Gemma4ForConditionalGeneration`;
-`src/models/gemma4`, `runtime/engine/gemma4_core`) is a third explicit family converted from
-Google's QAT GGUF (or a mixed-format GGUF of the same model) with its ggml blocks kept as stored.
+Edge0-145B and Edge0-120B (`docs/edge0.md`) are a form of this family converted from Edge0's
+release folders (`text_config.latent_moe`): each text layer's routed experts are latent experts in
+8 groups (NVFP4, or Q3_K and IQ4_NL) between Q8_0 or Q4_0 group encoders and decoders, which
+`moe_latent_gguf` runs with the family's placements, CPU share and tensor parallelism by whole
+groups.
+Dense Qwen4 (`Qwen4ForCausalLM`, `docs/qwen4-dense.md`) is another form of this family: the same
+blocks with a SwiGLU MLP in every layer and in the MTP block in place of the MoE, hidden 2560 or
+5120, 2 or 4 sparse-attention KV heads and no PLE, converted from its safetensors checkpoint. No
+checkpoint is public; transformers implements it as Qwen4 (`Qwen4ForConditionalGeneration`), and
+its geometry is inferred from third-party code. It has no routed experts (device weights only, no
+CPU share), and several GPUs divide its GDN key heads, sparse-attention KV heads and MLP rows
+(`--tensor-parallel`).
+Qwen4-35B-A3B (`docs/qwen4-35b-a3b.md`) is the Flash-Next architecture at hidden 2048: 16 query
+heads over 2 KV heads, 32 GDN value heads and 256 routed experts of width 512, eight a token, with
+the family's placements, CPU share, MTP, Vision and tensor parallelism. Qwen released it on
+2026-12-03 (`Qwen4MoeForConditionalGeneration`); its published artifacts are conversions of
+Unsloth's GGUFs (`qwen3_8_flash_next_gguf`, the MTP block from the model's GGUF), and its
+safetensors convert with `qwen3_8_flash_next` or, for disk residency and tensor parallelism,
+`qwen3_8_flash_next_q8`.
+Native Qwen MoE, Gemma MoE, Flint, Hy4-Flash and Inkling 2 also support host/disk expert placements, with
+whole-layer device banks beside the optional persistent cache and the same CPU share of decode
+misses.
+Gemma 4 26B-A4B and the dense Gemma 4 31B (`Gemma4ForCausalLM`, the text component of
+`Gemma4ForConditionalGeneration`; `src/models/gemma4`, `runtime/engine/gemma4_core`) are a third
+explicit family converted from Google's QAT GGUFs (or a mixed-format GGUF of the same model) with
+their ggml blocks kept as stored.
 It shares the Qwen3.5 frontend (tokenizer, chat template, output channels and Gemma's tool-call
-markup), runs one to eight sequences in prompt chunks of 2048 tokens (narrower where memory is
+markup), runs one to 64 sequences in prompt chunks of 2048 tokens (narrower where memory is
 short) with an F16 KV cache or any
 `--kv-dtype` format, drafts with the release's multi-token-prediction assistant (the artifact's
 `mtp` component, `--spec mtp`),
 encodes images and video with the release's vision tower (the artifact's `vision` component, from
 its llama.cpp mmproj; resident, streamed from pinned memory, or FP32 on CPU threads), and has no
-pipeline stages.
+pipeline stages; several GPUs divide the 26B's routed experts (`--tensor-parallel`), and the 31B,
+which has none, runs on one GPU.
 Flint (`FlintForCausalLM`; `src/models/flint`, `runtime/engine/flint_core`) is a fourth explicit
 family converted from a llama.cpp GGUF of Recursive's release (Unsloth's UD-Q4_K_XL) with its ggml
 blocks kept as stored. It shares the Qwen3.5 frontend in a Flint dialect (its pre-tokenizer, the
-role-marker chat template, reasoning the model opens itself, GLM-4.7 tool calls), runs one to eight
-sequences in prompt chunks of 2048 tokens with an F16 KV cache, drafts by context lookup only
-(`--lookup-ngram`; Recursive publishes no draft model), and has no vision, rotation scaling or
-pipeline stages.
+role-marker chat template, reasoning the model opens itself, GLM-4.7 tool calls), runs one to 64
+sequences in prompt chunks of 2048 tokens with an F16 KV cache (or its full-attention blocks in
+`int8`, `rk8v4` or `rk4v4` planes), drafts by context lookup only (`--lookup-ngram`; Recursive
+publishes no draft model), and has no vision, rotation scaling or pipeline stages; several GPUs
+divide its routed experts (`--tensor-parallel`).
+DeepSeek-V4.1-Flash (`DeepseekV41ForCausalLM`; `src/models/deepseek_v41`,
+`runtime/engine/deepseek_v41_core`) is a fifth explicit family converted from ISTA-DASLab's
+GSQ-RCO GGUF (IQ1_M) and its Engram table GGUF with the ggml blocks kept as stored. It shares the
+Qwen3.5 frontend in a DeepSeek dialect (the converter's transcription of the release's encoder as
+its chat template, DSML tool calls, reasoning opened by the prompt), runs one to 64 sequences in
+prompt chunks of 2048 tokens with FP8/FP4 caches, keeps the release's FP8/FP4 attention roundings,
+drafts with the release's DSpark drafter (the `dspark` component, from beamster's STQ pack or
+Unsloth's GGUF; `--spec dspark`) or by context lookup, and keeps its routed experts in pinned host
+memory or in the artifact's files (read into bounded buffers, never mapped), CPU threads computing a
+share of a decode call's misses from the stored IQ1/IQ2 blocks while the GPU copies the rest. Its
+Engram table is embedded or a separate table artifact (`--ngram-table`), read a row at a time or
+held in RAM. It encodes images with the release's vision tower (the artifact's `vision` component,
+from the release's mmproj and its routing bias of image positions; resident or streamed from pinned
+memory), and takes a loop adapter (its core blocks' passes as visits of their own, each with its
+own window latents, `docs/looped-qwen.md`).
+No video, rotation scaling or pipeline stages; several GPUs divide its host or disk experts
+(`--tensor-parallel`, each device its own banks and copies).
+Inkling 2 Mini (`Inkling2ForCausalLM`, the text component of
+`Inkling2LoopForConditionalGeneration`; `src/models/inkling2`, `runtime/engine/inkling2_core`) is a
+sixth explicit family and the engine's first looped transformer, converted from a llama.cpp GGUF of
+Thinking Machines' release (Unsloth's UD-IQ4_XS) with its ggml blocks kept as stored: 24 stored
+layers run as 48 visits, the core layers three times with the same weights, each visit with its own
+keys, values and convolution histories. It shares the Qwen3.5 frontend in an Inkling dialect (the
+release's message blocks, reasoning and JSON tool-call blocks that the model opens itself), runs
+one to 64 sequences in prompt chunks of 2048 tokens with its full-attention visits' KV in MXFP8
+(the default), `int8`, `rk8v4` or `rk4v4` planes or F16, the windowed rings F16, drafts with the
+release's DSpark drafter (the `dspark` component; without `--spec` while one request runs) or by
+context lookup, takes LoopCD-Hidden on its last pass as an option (`--loop-cd-omega`), encodes
+images with the release's vision tower (the `vision` component; resident or streamed from pinned
+memory), and has no rotation scaling, video or pipeline stages; several GPUs
+divide its routed experts (`--tensor-parallel`).
 Flash-Next's dense and attention arithmetic runs on the GPU. Of a decode or verification call's
 routed experts that the device cache lacks, CPU threads may compute a share from the host copy
 while the GPU copies and runs the rest (hybrid execution, `--expert-dma-share`), including a share
@@ -72,10 +138,10 @@ The CPU's GGUF expert products reproduce the GPU's decode products bit for bit
 (`gguf_expert_cpu`); a change to either side keeps them equal.
 Develop the existing GGUF host-RAM and disk-streaming paths;
 reuse published weights and the published IQ4 table when adding MTP. Disk residency uses the OS
-page cache. An additional application-managed RAM cache of experts is excluded from this delivery
-by the user's decision. Keep the bounded transfer buffers and the device expert cache.
+page cache. An additional application-managed RAM cache of experts is not part of this delivery.
+Keep the bounded transfer buffers and the device expert cache.
 This line builds for **`sm_86`** (the RTX 30 series; that build also runs the RTX 40 series),
-`sm_89`, `120a` (the RTX 50 series and RTX PRO 6000 Blackwell, CUDA 13.1 or newer) and `sm_75`
+`sm_89`, `120a` (the RTX 50 series and RTX PRO 6000 Blackwell, CUDA 13.1 or newer except 13.2.0 and 13.2.1) and `sm_75`
 (Turing: the TITAN RTX and RTX 20 series, Turing forms of the sm_80 instructions and Turing shapes
 of the kernels past its 64 KiB of shared memory, `docs/maintainer/build-system.md`), with `sm_80`
 (A100 class: device profiles calibrated, not benchmarked) and `sm_70` (Tesla V100, CUDA 12.x only, its own small-T,
@@ -96,11 +162,16 @@ the Native release workflow builds native multi-architecture executables but doe
 Generation uses one resident model on one GPU, or split into pipeline stages over up to eight
 (`--devices`; each stage owns whole layers with their KV and state, and the head,
 round state and sampling stay on the first device; design in
-`docs/maintainer/pipeline-stages.md`). It runs startup-fixed concurrency of one to eight
-requests, bounded FIFO ingress (whose one-token reads trade places by remaining work), no
-active-request preemption, and one compact decode batch per
-round. Tensor parallelism (`--tensor-parallel`) divides the GDN heads and dense FFN rows of a dense
-Qwen3.5-core model over the devices, with attention, KV, head and MTP on the first.
+`docs/maintainer/pipeline-stages.md`). It runs startup-fixed concurrency of one to 64
+requests (speculative rounds of at most eight), bounded FIFO ingress (whose one-token reads trade
+places by remaining work), no active-request preemption, and one compact decode batch per round.
+Tensor parallelism (`--tensor-parallel`) divides the GDN heads, the attention's KV heads with their
+cache and the dense FFN rows or routed experts of a Qwen3.5-core model over the devices
+in shares sized to each card (`--tensor-split`, or measured bandwidth and free memory), with the
+head, the shared expert and MTP on the first; Qwen3.8-Flash-Next divides its GDN key heads,
+sparse-attention KV heads and routed experts the same way, every device keeping the
+hyper-connection stack; the other MoE families divide only their routed experts (expert
+parallelism, an exact fixed-point sum of the devices' parts).
 Generation and offline CausalScoring use the same public `.ninfer` Engine route. Delivered
 capabilities and commands are documented in `README.md`, the product guides, and executable
 `--help`. New mathematical architectures, execution platforms, large-scale/preemptive continuous
@@ -145,6 +216,9 @@ affected schema tests and serving documentation together.
 Keep stable requirements in their existing active reference. Temporary plans are useful only for
 active work; remove them when completed or abandoned. Maintain one current authority rather than
 parallel `final`, `v2`, or `new-design` documents.
+
+Documentation rules, including README's What's New, are in
+[CONTRIBUTING.md](CONTRIBUTING.md#documentation-describes-the-current-state).
 
 ## Verification and completion
 
@@ -226,6 +300,7 @@ Read the authority relevant to the current decision; this is not a mandatory rea
 
 | Decision | Entry point |
 |---|---|
+| Engineering rules for every change: lossless, families, platforms, defaults, measurements, docs, tests | `CONTRIBUTING.md` |
 | Product capabilities and exact commands | `README.md`, executable `--help`; `docs/cli.md`, `docs/serving.md`, `docs/perplexity.md` |
 | Execution, model/runtime ownership, scheduling, transactions, graphs | `docs/maintainer/engine-architecture.md` |
 | Context resources, checkpoints, replicas; physical KV | `docs/maintainer/resource-scheduling-and-context-cache.md`; `docs/maintainer/paged-kv-cache.md` |
@@ -244,15 +319,16 @@ causes failures or interferes with the task, and briefly explain why.
 Use a Python 3.11 interpreter explicitly; the default shell's `python3` may be a different
 version, so check it before relying on it. Build trees, artifacts and profiles live where the host
 keeps them (by convention `build/`, `models/`, `profiles/ncu/`, `profiles/nsys/`,
-`profiles/bench/`); the toolchain is CUDA 12.8 or newer, and 13.1 or newer for `120a`.
+`profiles/bench/`); the toolchain is CUDA 12.8 or newer, and 13.1 or newer for `120a` (not 13.2.0 or
+13.2.1).
 Select model artifacts by explicit path, never glob order, modification time, or unqualified
 “latest”. Source checkpoints and large artifacts are prerequisites; download or regenerate them
 only when that work is in scope. Install or upgrade dependencies only when the task needs it.
 
-Compilation needs no GPU. Executing CUDA tests, benchmarks or perplexity runs needs a free GPU; GPU
-work runs on rented hosts through `scripts/pods` ([pods](scripts/pods/README.md)).
+Compilation needs no GPU. Executing CUDA tests, benchmarks or perplexity runs needs a free GPU; the
+[pods harness](scripts/pods/README.md) runs them on rented hosts.
 
 ## Commits
 
-Create commits only when requested. Use Conventional Commit subjects with concise lowercase types
-such as `feat`, `fix`, `perf`, `bench`, `test`, `build`, `refactor`, `docs`, or `chore`.
+Create commits only when requested. Commit subjects follow the
+[tests and tooling rules](CONTRIBUTING.md#tests-and-tooling).

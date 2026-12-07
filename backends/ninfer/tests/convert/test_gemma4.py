@@ -74,13 +74,17 @@ def _q8_0(generator, rows, columns):
     return blocks.reshape(rows, -1)
 
 
-def _release(tmp_path, value_q8=False):
+DENSE = dict(enable_moe_block=False, num_experts=None, top_k_experts=None,
+             moe_intermediate_size=None)
+
+
+def _release(tmp_path, value_q8=False, dense=False):
     """A two-block Gemma 4 release: the HF text files and a GGUF in llama.cpp's naming. With
     `value_q8` the sliding block's V is Q8_0 beside Q4_0 Q and K, as a mixed-format quantization
-    stores it."""
+    stores it. With `dense` the blocks have the MLP alone, as the 31B's do."""
     hf = tmp_path / "hf"
     hf.mkdir()
-    (hf / "config.json").write_text(json.dumps(_hf_config()))
+    (hf / "config.json").write_text(json.dumps(_hf_config(**(DENSE if dense else {}))))
     vocab = {f"t{i}": i for i in range(VOCAB - 2)}
     (hf / "tokenizer.json").write_text(json.dumps({
         "model": {"type": "BPE", "vocab": vocab, "merges": []},
@@ -118,13 +122,17 @@ def _release(tmp_path, value_q8=False):
               _q4_0(generator, HIDDEN, HEADS * d))
         for name in ("attn_q_norm", "attn_k_norm"):
             vector(g + name + ".weight", (d,))
-        for name in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm",
-                     "post_ffw_norm_1", "pre_ffw_norm_2", "post_ffw_norm_2"):
+        norms = ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm")
+        if not dense:
+            norms += ("post_ffw_norm_1", "pre_ffw_norm_2", "post_ffw_norm_2")
+        for name in norms:
             vector(g + name + ".weight", (HIDDEN,))
         vector(g + "layer_output_scale.weight", (1,))
         block(g + "ffn_gate.weight", (WIDTH, HIDDEN), TYPE_Q4_0, _q4_0(generator, WIDTH, HIDDEN))
         block(g + "ffn_up.weight", (WIDTH, HIDDEN), TYPE_Q4_0, _q4_0(generator, WIDTH, HIDDEN))
         block(g + "ffn_down.weight", (HIDDEN, WIDTH), TYPE_Q4_0, _q4_0(generator, HIDDEN, WIDTH))
+        if dense:
+            continue
         vector(g + "ffn_gate_inp.weight", (EXPERTS, HIDDEN))
         vector(g + "ffn_gate_inp.scale", (HIDDEN,))
         vector(g + "ffn_down_exps.scale", (EXPERTS,))
@@ -186,6 +194,34 @@ def test_the_artifact_stores_the_gguf_rows_and_vectors_as_they_are(tmp_path):
         assert np.array_equal(router, stored["blk.0.ffn_gate_inp.weight"].reshape(-1))
         scale = np.frombuffer(stored_bytes("text/layers/1/moe/expert_scale"), dtype=np.float32)
         assert np.array_equal(scale, stored["blk.1.ffn_down_exps.scale"])
+
+
+def test_a_dense_release_converts_with_the_mlp_alone(tmp_path):
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    hf, path, stored = _release(tmp_path, dense=True)
+    output = tmp_path / "gemma.ninfer"
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf:
+        model = gemma4.build_model(base, gguf)
+        recipe = Recipe(model)
+        gemma4.gemma4_gguf(model, recipe, {"base": base, "gguf": gguf})
+        convert(model, recipe, output, device="cpu")
+    with Artifact(output) as artifact:
+        directory = artifact.directory
+        config = directory.components["text"]["config"]
+        assert config["enable_moe_block"] is False
+        assert "num_experts" not in config
+        bindings = directory.bindings
+        assert not any("/moe/" in name or name.endswith("mlp/post_norm") for name in bindings)
+        for i in range(2):
+            down = artifact.read_object(bindings[f"text/layers/{i}/mlp/down"]["object"])
+            assert down == stored[f"blk.{i}.ffn_down.weight"].tobytes()
+            norm = artifact.read_object(bindings[f"text/layers/{i}/post_ffn_norm"]["object"])
+            assert np.array_equal(np.frombuffer(norm, dtype=np.float32),
+                                  stored[f"blk.{i}.post_ffw_norm.weight"])
 
 
 ASSISTANT = 256  # the assistant's width
@@ -427,3 +463,210 @@ def test_a_vision_source_of_another_projector_or_wider_values_is_refused(tmp_pat
                 hidden_size=2 * VISION)), target)
         with pytest.raises(ValueError):
             gemma4.vision_config(vision, _hf_config(), dict(target, hidden_size=2 * HIDDEN))
+
+
+def _gemma_tokenizer(merges, glyph="\U0002127A"):
+    """A Gemma 4 shaped tokenizer.json: the release's formatting, its renamed token's id and the
+    pieces of the listed merges in the vocabulary."""
+    vocab = {"<pad>": 0, "<eos>": 1, "<bos>": 2}
+    for left, right in merges:
+        for token in (left, right, left + right):
+            vocab.setdefault(token, len(vocab))
+    vocab[glyph] = 249788
+    vocab["tail"] = 249789
+    tokenizer = {"version": "1.0", "added_tokens": [],
+                 "model": {"type": "BPE", "byte_fallback": True, "vocab": vocab,
+                           "merges": [list(merge) for merge in merges]}}
+    return json.dumps(tokenizer, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def test_the_glitch_tokens_lose_their_merges_and_the_glyph_its_name():
+    patch = json.loads(gemma4.GLITCH_TOKENS.read_text(encoding="utf-8"))
+    listed = [tuple(merge) for merge in patch["removed_merges"][:3]]
+    data = _gemma_tokenizer([("ab", "cd")] + listed + [("ef", "gh")])
+    patched, edit = gemma4.remediate_glitch_tokens(data)
+    assert edit == {"removed_merges": 3, "renamed_tokens": 1}
+    model = json.loads(patched)["model"]
+    # Merges outside the list stay in their order; listed merges go.
+    assert model["merges"] == [["ab", "cd"], ["ef", "gh"]]
+    # Every id keeps its token or placeholder, and the renamed entry its place.
+    original = json.loads(data)["model"]["vocab"]
+    assert list(model["vocab"].values()) == list(original.values())
+    assert "\U0002127A" not in model["vocab"]
+    assert model["vocab"]["<glitch_pruned_249788>"] == 249788
+    assert list(model["vocab"])[-2] == "<glitch_pruned_249788>"
+    # The release's formatting: one remediation written over another changes nothing.
+    assert patched == json.dumps(json.loads(patched), ensure_ascii=False, indent=2).encode()
+    again, edit = gemma4.remediate_glitch_tokens(patched)
+    assert again == patched and edit == {"removed_merges": 0, "renamed_tokens": 0}
+
+
+def test_a_tokenizer_whose_renamed_id_names_another_token_is_refused():
+    data = _gemma_tokenizer([], glyph="x")
+    with pytest.raises(ValueError, match="249788"):
+        gemma4.remediate_glitch_tokens(data)
+
+
+def test_the_artifact_stores_the_remediated_tokenizer_and_records_the_edit(tmp_path):
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    hf, path, _ = _release(tmp_path)
+    patch = json.loads(gemma4.GLITCH_TOKENS.read_text(encoding="utf-8"))
+    tokenizer = json.loads((hf / "tokenizer.json").read_text())
+    merge = patch["removed_merges"][0]
+    for index, token in enumerate((merge[0], merge[1], merge[0] + merge[1])):
+        tokenizer["model"]["vocab"].pop(f"t{index}")
+        tokenizer["model"]["vocab"][token] = index
+    tokenizer["model"]["merges"] = [merge, ["t3", "t4"]]
+    (hf / "tokenizer.json").write_text(json.dumps(tokenizer))
+    output = tmp_path / "gemma.ninfer"
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf:
+        model = gemma4.build_model(base, gguf)
+        recipe = Recipe(model)
+        gemma4.gemma4_gguf(model, recipe, {"base": base, "gguf": gguf})
+        convert(model, recipe, output, device="cpu",
+                provenance={"resource_edits": model.resource_edits})
+    with Artifact(output) as artifact:
+        stored = json.loads(artifact.read_object("resource/text/tokenizer.json"))
+        assert stored["model"]["merges"] == [["t3", "t4"]]
+        assert artifact.directory.provenance["resource_edits"] == {
+            "tokenizer.json": {"glitch_tokens": {"removed_merges": 1, "renamed_tokens": 0}}}
+
+
+DRAFT_HEADS, DRAFT_KV, DRAFT_DIM, DRAFT_WIDTH, MARKOV = 4, 2, 64, 128, 256
+
+
+def _drafter_config(**overrides):
+    config = dict(
+        architectures=["DFlashDraftModel"], model_type="qwen3", hidden_act="silu",
+        attention_bias=False, tie_word_embeddings=True, hidden_size=HIDDEN, vocab_size=VOCAB,
+        intermediate_size=DRAFT_WIDTH, num_hidden_layers=2, num_attention_heads=DRAFT_HEADS,
+        num_key_value_heads=DRAFT_KV, head_dim=DRAFT_DIM, num_target_layers=2, block_size=16,
+        sliding_window=2048, layer_types=["sliding_attention", "full_attention"],
+        rms_norm_eps=1e-6, rope_theta=1e6, rope_scaling=None, final_logit_softcapping=30.0,
+        dflash_config={"mask_token_id": 4, "target_layer_ids": [0, 1]})
+    config.update(overrides)
+    return config
+
+
+def _drafter_dir(tmp_path, name, markov=False, extra=(), **overrides):
+    """A two-layer DFlashDraftModel directory of the synthetic release's geometry: random
+    weight-sized BF16 values, with `markov` the vanilla Markov head's two tables."""
+    import struct
+
+    root = tmp_path / name
+    root.mkdir()
+    config = _drafter_config(**overrides)
+    if markov:
+        config |= {"markov_rank": MARKOV, "markov_head_type": "vanilla"}
+    (root / "config.json").write_text(json.dumps(config))
+    h, d = HIDDEN, DRAFT_DIM
+    q, kv = DRAFT_HEADS * d, DRAFT_KV * d
+    shapes = {"fc.weight": (h, 2 * h), "hidden_norm.weight": (h,), "norm.weight": (h,)}
+    for i in range(2):
+        g = f"layers.{i}."
+        shapes |= {
+            g + "input_layernorm.weight": (h,), g + "post_attention_layernorm.weight": (h,),
+            g + "self_attn.q_norm.weight": (d,), g + "self_attn.k_norm.weight": (d,),
+            g + "self_attn.q_proj.weight": (q, h), g + "self_attn.k_proj.weight": (kv, h),
+            g + "self_attn.v_proj.weight": (kv, h), g + "self_attn.o_proj.weight": (h, q),
+            g + "mlp.gate_proj.weight": (DRAFT_WIDTH, h), g + "mlp.up_proj.weight": (DRAFT_WIDTH, h),
+            g + "mlp.down_proj.weight": (h, DRAFT_WIDTH)}
+    if markov:
+        shapes |= {"markov_head.markov_w1.weight": (VOCAB, MARKOV),
+                   "markov_head.markov_w2.weight": (VOCAB, MARKOV)}
+    for tensor in extra:
+        shapes[tensor] = (VOCAB, h)
+    rng = np.random.default_rng(len(name))
+    tensors, header, data, offset = {}, {}, b"", 0
+    for tensor, shape in shapes.items():
+        # Weight-sized values, so the Q8 group scales stay within FP16.
+        values = (rng.standard_normal(size=shape) * 0.05).astype(np.float32)
+        words = (values.view(np.uint32) >> 16).astype(np.uint16)
+        raw = words.astype("<u2").tobytes()
+        header[tensor] = {"dtype": "BF16", "shape": list(shape),
+                          "data_offsets": [offset, offset + len(raw)]}
+        tensors[tensor], data, offset = words, data + raw, offset + len(raw)
+    encoded = json.dumps(header).encode()
+    (root / "model.safetensors").write_bytes(struct.pack("<Q", len(encoded)) + encoded + data)
+    return root, tensors
+
+
+def _convert_drafters(tmp_path, hf, path, drafters):
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    output = tmp_path / "gemma-drafters.ninfer"
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf:
+        stores = {name: SafetensorsSource(root) for name, root in drafters.items()}
+        model = gemma4.build_model(base, gguf, drafters=stores)
+        recipe = Recipe(model)
+        gemma4.gemma4_gguf(model, recipe, {"base": base, "gguf": gguf} | stores)
+        convert(model, recipe, output, device="cpu")
+    return output
+
+
+def test_the_dflash_and_dspark_drafters_join_as_their_components(tmp_path):
+    from tools.artifact.reader import Artifact
+
+    hf, path, _ = _release(tmp_path, dense=True)
+    dflash, dflash_tensors = _drafter_dir(tmp_path, "dflash")
+    dspark, dspark_tensors = _drafter_dir(tmp_path, "dspark", markov=True)
+    output = _convert_drafters(tmp_path, hf, path, {"dflash": dflash, "dspark": dspark})
+    with Artifact(output) as artifact:
+        directory = artifact.directory
+        for name, rank in (("dflash", 0), ("dspark", MARKOV)):
+            config = directory.components[name]["config"]
+            assert directory.components[name]["target"] == "text"
+            assert config["architectures"] == [gemma4.DRAFTER_ARCHITECTURE]
+            assert config["layer_types"] == ["sliding_attention", "full_attention"]
+            assert config["target_layer_ids"] == [0, 1] and config["mask_token_id"] == 4
+            assert config["num_attention_heads"] == DRAFT_HEADS
+            assert config["logit_softcap"] == 30.0 and config["markov_rank"] == rank
+            assert config["rope_theta"] == 1e6 and config["sliding_window"] == 2048
+        bindings = directory.bindings
+        read = lambda name: artifact.read_object(bindings[name]["object"])
+        # Norms and the Markov tables keep the checkpoint's BF16 words.
+        for name, tensor, tensors in (
+                ("dflash/context_norm", "hidden_norm.weight", dflash_tensors),
+                ("dflash/layers/1/attention/key_norm", "layers.1.self_attn.k_norm.weight",
+                 dflash_tensors),
+                ("dspark/markov/embedding", "markov_head.markov_w1.weight", dspark_tensors),
+                ("dspark/markov/output", "markov_head.markov_w2.weight", dspark_tensors)):
+            assert read(name) == tensors[tensor].astype("<u2").tobytes()
+        assert "dflash/markov/embedding" not in bindings
+        assert "dflash/output_head" not in bindings and "dspark/token_rows" not in bindings
+        formats = {name: artifact.by_id[bindings[name]["object"]].format
+                   for name in bindings if name.startswith(("dflash/", "dspark/"))}
+    projections = {f"layers/{i}/{role}" for i in range(2) for role in (
+        "attention/query", "attention/key", "attention/value", "attention/output", "mlp/gate",
+        "mlp/up", "mlp/down")} | {"feature_projection"}
+    for name, fmt in formats.items():
+        expected = "q8_g32_fp16" if name.split("/", 1)[1] in projections else "bf16"
+        assert fmt == expected, name
+
+
+@pytest.mark.parametrize("component, markov, overrides, extra, message", [
+    ("dspark", False, {}, (), "vanilla Markov head"),
+    ("dflash", True, {}, (), "convert it as dspark"),
+    ("dflash", False, {"hidden_size": HIDDEN * 2}, (), "hidden_size"),
+    ("dflash", False, {"num_target_layers": 3}, (), "num_target_layers"),
+    ("dflash", False, {"final_logit_softcapping": None}, (), "final_logit_softcapping"),
+    ("dflash", False, {"layer_types": ["sliding_attention"]}, (), "layer_types"),
+    ("dflash", False, {"dflash_config": {"mask_token_id": 4, "target_layer_ids": [1, 0]}}, (),
+     "target_layer_ids"),
+    ("dflash", False, {}, ("lm_head.weight",), "does not implement"),
+])
+def test_a_drafter_the_target_cannot_run_is_refused(tmp_path, component, markov, overrides,
+                                                    extra, message):
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    hf, path, _ = _release(tmp_path, dense=True)
+    root, _ = _drafter_dir(tmp_path, component, markov=markov, extra=extra, **overrides)
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf, SafetensorsSource(root) as store:
+        with pytest.raises(ValueError, match=message):
+            gemma4.build_model(base, gguf, drafters={component: store})

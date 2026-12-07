@@ -5,7 +5,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
-#include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_policy.h"
 
 #include <cuda_runtime.h>
 
@@ -14,12 +14,6 @@
 
 namespace ninfer::ops {
 
-/** Native ternary weights use T2_G128_FP16, PTQ1_G128_FP16 or T5_G128_FP16 RowSplit,
- * group 128 and FP16 multipliers. Exact packing and the T5 compute contract are defined in
- * docs/maintainer/tensor-formats.md. Split parents must use the same packing. PTQ1 has a high
- * plane; T2/T5 do not. T5 requires A8 permission and workspace, with per-group s8 activations
- * and positive K divisible by 1024; it has no A16 fallback. Public activations remain BF16.
- */
 /**
  * Returns the transient capacity required by LinearSwiGLU for every T in the inclusive
  * [min_tokens,max_tokens] interval. The QType and dimensions are the fixed implementation profile.
@@ -79,8 +73,11 @@ linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
  *   caller-owned activation storage and may use private projection storage. There is no persistent
  *   state side effect.
  */
+// `vector_input`, when given, is x's GGUF q8_1 vector activation in the form ops::gguf_vector_input
+// names for the weights: GGUF weights that read it take it instead of quantizing x. Other formats
+// ignore it.
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
-                   WorkspaceArena& ws, cudaStream_t stream);
+                   WorkspaceArena& ws, cudaStream_t stream, const void* vector_input = nullptr);
 
 /**
  * A16-only convenience form. Q4/Q8 and row-scaled FP8 retain their complete positive-T domain.
@@ -94,11 +91,14 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
  * Two-parent form: out[:,t] = silu(gate_weight * x[:,t]) * (up_weight * x[:,t]) for gate and up
  * matrices of one shape [N,K] stored as separate parents. Registered for GGUF block matrices, whose
  * two halves may use different block types; their products quantize the activation to q8_1 as
- * llama.cpp does, whatever the policy. Size the workspace with
+ * llama.cpp does, whatever the policy. BF16, RowSplit, FP8 and NVFP4 parents (a tensor-parallel
+ * rank's rows of gate and up, at Linear's runtime shapes) take Linear's FP32 results and SwiGLU
+ * rounds once, under Linear's criterion for each product. Size the workspace with
  * linear_swiglu_pair_workspace_capacity_bytes().
  */
 void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_weight, Tensor& out,
-                   LinearPolicy policy, WorkspaceArena& ws, cudaStream_t stream);
+                   LinearPolicy policy, WorkspaceArena& ws, cudaStream_t stream,
+                   const void* vector_input = nullptr);
 
 [[nodiscard]] std::size_t linear_swiglu_pair_workspace_capacity_bytes(
     QType gate_qtype, QType up_qtype, std::int32_t rows, std::int32_t input_rows,

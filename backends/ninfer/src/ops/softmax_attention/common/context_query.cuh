@@ -19,6 +19,17 @@ inline constexpr int kContextQueryKVHeads  = 8;
 inline constexpr int kContextQueryGroup    = 4;
 inline constexpr int kContextQueryMaxSplit = 85;
 
+// A route's query and KV head counts of 128 lanes: query head h reads KV head h / kGroup.
+template <int QHeads, int KVHeads>
+struct ContextQueryHeads {
+    static_assert(QHeads % KVHeads == 0 && QHeads / KVHeads <= 8);
+    static constexpr int kQ     = QHeads;
+    static constexpr int kKV    = KVHeads;
+    static constexpr int kGroup = QHeads / KVHeads;
+};
+
+using ContextQueryWide = ContextQueryHeads<kContextQueryQHeads, kContextQueryKVHeads>;
+
 __device__ __forceinline__ int context_query_swz(int row, int col) {
     return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
 }
@@ -28,43 +39,44 @@ __device__ __forceinline__ unsigned context_query_swz_addr(unsigned lane_base, u
     return lane_base + ((ck | as) ^ r);
 }
 
+template <class G = ContextQueryWide>
 __device__ __forceinline__ std::int64_t context_query_q_index(int q_head, int d, int token) {
     return static_cast<std::int64_t>(d) +
            static_cast<std::int64_t>(kContextQueryHeadDim) *
-               (static_cast<std::int64_t>(q_head) +
-                static_cast<std::int64_t>(kContextQueryQHeads) * token);
+               (static_cast<std::int64_t>(q_head) + static_cast<std::int64_t>(G::kQ) * token);
 }
 
+template <class G = ContextQueryWide>
 __device__ __forceinline__ std::int64_t context_query_query_kv_index(int kv_head, int d,
                                                                      int token) {
     return static_cast<std::int64_t>(d) +
            static_cast<std::int64_t>(kContextQueryHeadDim) *
-               (static_cast<std::int64_t>(kv_head) +
-                static_cast<std::int64_t>(kContextQueryKVHeads) * token);
+               (static_cast<std::int64_t>(kv_head) + static_cast<std::int64_t>(G::kKV) * token);
 }
 
-template <int Tokens>
+template <int Tokens, class G = ContextQueryWide>
 __device__ __forceinline__ std::int64_t context_query_partial_index(int q_head, int d, int token,
                                                                     int split) {
     return static_cast<std::int64_t>(d) +
            static_cast<std::int64_t>(kContextQueryHeadDim) *
                (static_cast<std::int64_t>(q_head) +
-                static_cast<std::int64_t>(kContextQueryQHeads) *
+                static_cast<std::int64_t>(G::kQ) *
                     (static_cast<std::int64_t>(token) + static_cast<std::int64_t>(Tokens) * split));
 }
 
-template <int Tokens>
+template <int Tokens, class G = ContextQueryWide>
 __device__ __forceinline__ std::int64_t context_query_stat_index(int q_head, int token, int split) {
     return static_cast<std::int64_t>(q_head) +
-           static_cast<std::int64_t>(kContextQueryQHeads) *
+           static_cast<std::int64_t>(G::kQ) *
                (static_cast<std::int64_t>(token) + static_cast<std::int64_t>(Tokens) * split);
 }
 
+template <class G = ContextQueryWide>
 __device__ __forceinline__ void context_query_row_to_qt(int row, int kv_head, int& q_head,
                                                         int& token) {
-    token             = row / kContextQueryGroup;
-    const int q_local = row - token * kContextQueryGroup;
-    q_head            = kv_head * kContextQueryGroup + q_local;
+    token             = row / G::kGroup;
+    const int q_local = row - token * G::kGroup;
+    q_head            = kv_head * G::kGroup + q_local;
 }
 
 template <typename ContextPolicy, int KeyBlock, int Threads>
@@ -72,6 +84,7 @@ __device__ __forceinline__ void
 context_query_stage_tile(__nv_bfloat16* dst, const __nv_bfloat16* context,
                          const __nv_bfloat16* query, int key0, int valid_keys, bool query_tile,
                          int kv_head, int physical_page, ContextPolicy& policy, int tid) {
+    using G                         = typename ContextPolicy::Heads;
     constexpr int VecsPerRow        = kContextQueryHeadDim / 8;
     const std::int64_t context_tile = policy.context_tile(kv_head, key0, physical_page);
     for (int chunk = tid; chunk < KeyBlock * VecsPerRow; chunk += Threads) {
@@ -80,7 +93,7 @@ context_query_stage_tile(__nv_bfloat16* dst, const __nv_bfloat16* context,
         const bool live    = row < valid_keys;
         const int safe_row = live ? row : 0;
         const std::int64_t src_index =
-            query_tile ? context_query_query_kv_index(kv_head, d, safe_row)
+            query_tile ? context_query_query_kv_index<G>(kv_head, d, safe_row)
                        : policy.context_index(context_tile, d, live ? key0 + row : 0, safe_row);
         const __nv_bfloat16* src = query_tile ? query + src_index : context + src_index;
         __nv_bfloat16* smem      = &dst[row * kContextQueryHeadDim + context_query_swz(row, d)];
@@ -101,14 +114,15 @@ __device__ __forceinline__ void context_query_split_partial_body(
     __nv_bfloat16* __restrict__ out) {
     static_assert(std::is_same_v<Partial, float> || std::is_same_v<Partial, __nv_bfloat16>);
     static_assert(Tokens >= 1 && Tokens <= 16);
-    static_assert(WarpsPerCta == (Tokens + 3) / 4);
+    using G = typename ContextPolicy::Heads;
+    static_assert(WarpsPerCta == (Tokens * G::kGroup + 15) / 16);
     static_assert(KeyBlock == 32 || KeyBlock == 64);
 
     constexpr int D             = kContextQueryHeadDim;
     constexpr int Wc            = WarpsPerCta;
     constexpr int Threads       = Wc * 32;
     constexpr int Br            = Wc * 16;
-    constexpr int RowCount      = Tokens * kContextQueryGroup;
+    constexpr int RowCount      = Tokens * G::kGroup;
     constexpr int QKNt          = KeyBlock / 8;
     constexpr int QKKs          = D / 16;
     constexpr int PVNt          = D / 8;
@@ -126,12 +140,10 @@ __device__ __forceinline__ void context_query_split_partial_body(
     const int warp    = tid >> 5;
     const int lane    = tid & 31;
 
-    constexpr std::int64_t QueryElements =
-        static_cast<std::int64_t>(D) * kContextQueryQHeads * Tokens;
-    constexpr std::int64_t QueryKvElements =
-        static_cast<std::int64_t>(D) * kContextQueryKVHeads * Tokens;
+    constexpr std::int64_t QueryElements   = static_cast<std::int64_t>(D) * G::kQ * Tokens;
+    constexpr std::int64_t QueryKvElements = static_cast<std::int64_t>(D) * G::kKV * Tokens;
     constexpr std::int64_t PartialElements = QueryElements;
-    constexpr std::int64_t StatElements = static_cast<std::int64_t>(kContextQueryQHeads) * Tokens;
+    constexpr std::int64_t StatElements    = static_cast<std::int64_t>(G::kQ) * Tokens;
     q += QueryElements * batch;
     query_k += QueryKvElements * batch;
     query_v += QueryKvElements * batch;
@@ -142,20 +154,19 @@ __device__ __forceinline__ void context_query_split_partial_body(
         partial_l += StatElements * split_capacity * batch;
     }
     const int valid = valid_columns[batch];
-    if (kv_head >= kContextQueryKVHeads || split >= split_capacity || length < 0 ||
-        length > max_context || valid < 0 || valid > Tokens) {
+    if (kv_head >= G::kKV || split >= split_capacity || length < 0 || length > max_context ||
+        valid < 0 || valid > Tokens) {
         return;
     }
     if (valid == 0) {
         if constexpr (DirectOutput) {
-            constexpr int VecsPerKVHead = D * kContextQueryGroup / 8;
+            constexpr int VecsPerKVHead = D * G::kGroup / 8;
             constexpr int OutputVecs    = Tokens * VecsPerKVHead;
-            constexpr int TokenStride   = D * kContextQueryQHeads;
+            constexpr int TokenStride   = D * G::kQ;
             for (int unit = tid; unit < OutputVecs; unit += Threads) {
                 const int token  = unit / VecsPerKVHead;
                 const int vector = unit - token * VecsPerKVHead;
-                const int offset =
-                    token * TokenStride + kv_head * (D * kContextQueryGroup) + vector * 8;
+                const int offset = token * TokenStride + kv_head * (D * G::kGroup) + vector * 8;
                 store_vec(&out[offset], make_int4(0, 0, 0, 0));
             }
         }
@@ -189,10 +200,10 @@ __device__ __forceinline__ void context_query_split_partial_body(
         const int row = chunk / (D / 8);
         const int d   = (chunk - row * (D / 8)) * 8;
         int q_head = 0, token = 0;
-        context_query_row_to_qt(row, kv_head, q_head, token);
+        context_query_row_to_qt<G>(row, kv_head, q_head, token);
         const bool live = row < RowCount && token < valid;
         const __nv_bfloat16* src =
-            q + context_query_q_index(live ? q_head : 0, d, live ? token : 0);
+            q + context_query_q_index<G>(live ? q_head : 0, d, live ? token : 0);
         __nv_bfloat16* dst = &shared[row * D + context_query_swz(row, d)];
         cp_async_zfill<16, Cache::cg>(dst, src, live ? 16 : 0);
     }
@@ -213,8 +224,8 @@ __device__ __forceinline__ void context_query_split_partial_body(
     const int warp_row0   = warp * 16;
     const int row0        = warp_row0 + gid;
     const int row1        = row0 + 8;
-    const int q_position0 = policy.query_position(row0 < RowCount ? row0 / kContextQueryGroup : 0);
-    const int q_position1 = policy.query_position(row1 < RowCount ? row1 / kContextQueryGroup : 0);
+    const int q_position0 = policy.query_position(row0 < RowCount ? row0 / G::kGroup : 0);
+    const int q_position1 = policy.query_position(row1 < RowCount ? row1 / G::kGroup : 0);
     unsigned af_q[QKKs][4];
 #pragma unroll
     for (int ks = 0; ks < QKKs; ++ks) {
@@ -319,20 +330,28 @@ __device__ __forceinline__ void context_query_split_partial_body(
         for (int nt = 0; nt < QKNt; ++nt) {
             const int col0       = nt * 8 + 2 * lid;
             const int col1       = col0 + 1;
-            const bool row0_live = row0 < RowCount && row0 / kContextQueryGroup < valid;
-            const bool row1_live = row1 < RowCount && row1 / kContextQueryGroup < valid;
+            const bool row0_live = row0 < RowCount && row0 / G::kGroup < valid;
+            const bool row1_live = row1 < RowCount && row1 / G::kGroup < valid;
+            // A query tile's key is the query row of its column: the policy decides which query
+            // rows a row sees (all of them, or those at or before it).
+            const int token0 = row0 / G::kGroup;
+            const int token1 = row1 / G::kGroup;
             const bool allow00 =
                 row0_live && col0 < current_valid &&
-                (current_is_query || policy.allow_context(q_position0, current_key0 + col0));
+                (current_is_query ? policy.allow_query(token0, col0)
+                                  : policy.allow_context(q_position0, current_key0 + col0));
             const bool allow01 =
                 row0_live && col1 < current_valid &&
-                (current_is_query || policy.allow_context(q_position0, current_key0 + col1));
+                (current_is_query ? policy.allow_query(token0, col1)
+                                  : policy.allow_context(q_position0, current_key0 + col1));
             const bool allow10 =
                 row1_live && col0 < current_valid &&
-                (current_is_query || policy.allow_context(q_position1, current_key0 + col0));
+                (current_is_query ? policy.allow_query(token1, col0)
+                                  : policy.allow_context(q_position1, current_key0 + col0));
             const bool allow11 =
                 row1_live && col1 < current_valid &&
-                (current_is_query || policy.allow_context(q_position1, current_key0 + col1));
+                (current_is_query ? policy.allow_query(token1, col1)
+                                  : policy.allow_context(q_position1, current_key0 + col1));
             score[nt][0] = allow00 ? score[nt][0] * scale : -CUDART_INF_F;
             score[nt][1] = allow01 ? score[nt][1] * scale : -CUDART_INF_F;
             score[nt][2] = allow10 ? score[nt][2] * scale : -CUDART_INF_F;
@@ -427,15 +446,15 @@ __device__ __forceinline__ void context_query_split_partial_body(
             const int row1 = row0 + 8;
             if (row0 < RowCount) {
                 int q_head = 0, token = 0;
-                context_query_row_to_qt(row0, kv_head, q_head, token);
-                partial_m[context_query_stat_index<Tokens>(q_head, token, split)] = m0;
-                partial_l[context_query_stat_index<Tokens>(q_head, token, split)] = l0;
+                context_query_row_to_qt<G>(row0, kv_head, q_head, token);
+                partial_m[context_query_stat_index<Tokens, G>(q_head, token, split)] = m0;
+                partial_l[context_query_stat_index<Tokens, G>(q_head, token, split)] = l0;
             }
             if (row1 < RowCount) {
                 int q_head = 0, token = 0;
-                context_query_row_to_qt(row1, kv_head, q_head, token);
-                partial_m[context_query_stat_index<Tokens>(q_head, token, split)] = m1;
-                partial_l[context_query_stat_index<Tokens>(q_head, token, split)] = l1;
+                context_query_row_to_qt<G>(row1, kv_head, q_head, token);
+                partial_m[context_query_stat_index<Tokens, G>(q_head, token, split)] = m1;
+                partial_l[context_query_stat_index<Tokens, G>(q_head, token, split)] = l1;
             }
         }
     }
@@ -447,13 +466,13 @@ __device__ __forceinline__ void context_query_split_partial_body(
         const int row1 = row0 + 8;
         if (row0 < RowCount) {
             int q_head = 0, token = 0;
-            context_query_row_to_qt(row0, kv_head, q_head, token);
+            context_query_row_to_qt<G>(row0, kv_head, q_head, token);
             if constexpr (DirectOutput) {
                 const float inv_l = l0 > 0.0f ? 1.0f / l0 : 0.0f;
-                const auto dst    = context_query_q_index(q_head, d0, token);
+                const auto dst    = context_query_q_index<G>(q_head, d0, token);
                 store_vec(&out[dst], pack_bf16x2(acc[n][0] * inv_l, acc[n][1] * inv_l));
             } else {
-                const auto dst = context_query_partial_index<Tokens>(q_head, d0, token, split);
+                const auto dst = context_query_partial_index<Tokens, G>(q_head, d0, token, split);
                 if constexpr (std::is_same_v<Partial, float>)
                     store_vec(&partial_acc[dst], make_float2(acc[n][0], acc[n][1]));
                 else
@@ -462,13 +481,13 @@ __device__ __forceinline__ void context_query_split_partial_body(
         }
         if (row1 < RowCount) {
             int q_head = 0, token = 0;
-            context_query_row_to_qt(row1, kv_head, q_head, token);
+            context_query_row_to_qt<G>(row1, kv_head, q_head, token);
             if constexpr (DirectOutput) {
                 const float inv_l = l1 > 0.0f ? 1.0f / l1 : 0.0f;
-                const auto dst    = context_query_q_index(q_head, d0, token);
+                const auto dst    = context_query_q_index<G>(q_head, d0, token);
                 store_vec(&out[dst], pack_bf16x2(acc[n][2] * inv_l, acc[n][3] * inv_l));
             } else {
-                const auto dst = context_query_partial_index<Tokens>(q_head, d0, token, split);
+                const auto dst = context_query_partial_index<Tokens, G>(q_head, d0, token, split);
                 if constexpr (std::is_same_v<Partial, float>)
                     store_vec(&partial_acc[dst], make_float2(acc[n][2], acc[n][3]));
                 else

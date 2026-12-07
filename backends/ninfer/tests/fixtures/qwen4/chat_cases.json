@@ -1,0 +1,201 @@
+[
+ {
+  "name": "user",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "thinking off",
+  "thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>"
+ },
+ {
+  "name": "effort low",
+  "reasoning_effort": "low",
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "effort medium",
+  "reasoning_effort": "medium",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "effort max",
+  "reasoning_effort": "max",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to xhigh.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "effort minimal",
+  "reasoning_effort": "minimal",
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "calls and results",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "get_weather",
+     "description": "Weather",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string"
+       },
+       "days": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are terse."
+   },
+   {
+    "role": "user",
+    "content": "Weather in Paris and Oslo?"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "\nNeed two calls.\n",
+    "content": " Checking. ",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "name": "get_weather",
+      "arguments": {
+       "city": "Paris",
+       "days": 2
+      }
+     },
+     {
+      "id": "c2",
+      "name": "get_weather",
+      "arguments": {
+       "city": "Oslo"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "Paris: 9C"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c2",
+    "content": "Oslo: 3C"
+   }
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Weather\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\"}}, \"required\": [\"city\"]}}}\n</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>system\nYou are terse.<|im_end|>\n<|im_start|>user\nWeather in Paris and Oslo?<|im_end|>\n<|im_start|>assistant\n<think>Need two calls.</think>Checking.<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n2\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nParis: 9C\n<|im_end|>\n<|im_start|>tool\nOslo: 3C\n<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "earlier reasoning kept",
+  "messages": [
+   {
+    "role": "user",
+    "content": "One?"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "Count.",
+    "content": "1"
+   },
+   {
+    "role": "user",
+    "content": "Two?"
+   }
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nOne?<|im_end|>\n<|im_start|>assistant\n<think>Count.</think>1<|im_end|>\n<|im_start|>user\nTwo?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "earlier reasoning dropped",
+  "preserve_thinking": false,
+  "messages": [
+   {
+    "role": "user",
+    "content": "One?"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "Count.",
+    "content": "1"
+   },
+   {
+    "role": "user",
+    "content": "Two?"
+   }
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nOne?<|im_end|>\n<|im_start|>assistant\n<think></think>1<|im_end|>\n<|im_start|>user\nTwo?<|im_end|>\n<|im_start|>assistant\n<think>"
+ },
+ {
+  "name": "image",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "What is "
+     },
+     {
+      "type": "image"
+     },
+     {
+      "type": "text",
+      "text": "?"
+     }
+    ]
+   }
+  ],
+  "expected": "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nWhat is <|vision_start|><|image_pad|><|vision_end|>?<|im_end|>\n<|im_start|>assistant\n<think>"
+ }
+]

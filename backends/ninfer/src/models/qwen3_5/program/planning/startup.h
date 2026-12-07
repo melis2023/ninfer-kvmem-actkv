@@ -21,8 +21,15 @@
 
 namespace ninfer::models::qwen3_5::detail {
 
-using TensorLayout                              = TensorRegion;
-inline constexpr std::uint32_t kCausalScoreTile = 1024;
+using TensorLayout = TensorRegion;
+
+// Columns a causal-scoring flush projects through the head: 1024, or 512 with FP32 logits, so the
+// logits tile keeps its bytes.
+inline constexpr std::uint32_t kCausalScoreMaximumTile = 1024;
+
+[[nodiscard]] constexpr std::uint32_t causal_score_tile(DType logits) noexcept {
+    return logits == DType::FP32 ? kCausalScoreMaximumTile / 2 : kCausalScoreMaximumTile;
+}
 
 struct DFlashPersistentLayout {
     std::optional<qwen3_5::PagedKVCacheLayout> full;
@@ -44,15 +51,28 @@ struct MemoryStatisticsLayout {
     TensorLayout candidate_keys;
     TensorLayout candidate_origin;
     TensorLayout prefill_origin;
-    TensorLayout query_values;
+    TensorLayout query_sums;
     TensorLayout attention_queries;
-    TensorLayout attention_tokens;
-    TensorLayout attention_rows, attention_positions, attention_scratch, attention_norms, attention_output;
+    TensorLayout attention_rows;
+    TensorLayout attention_positions;
+    TensorLayout attention_scratch;
+    TensorLayout attention_norms;
+    TensorLayout attention_output;
     TensorLayout ranges;
 };
 
+// The residual edits' device data on one rank (execution::SteeringRank); a part that is not
+// loaded is absent.
+struct SteeringRankLayout {
+    std::optional<TensorLayout> directions;
+    std::optional<TensorLayout> site_factors;
+    std::optional<TensorLayout> lane_scales;
+    std::optional<TensorLayout> measures;
+    std::optional<TensorLayout> column_rows;
+    std::optional<TensorLayout> vectors;
+};
+
 struct PersistentLayout {
-    std::optional<TensorLayout> memory_query_workspace;
     qwen3_5::DecoderStateLayout decoder;
     qwen3_5::StateImageDeviceLayout state_images;
     // ReplaySSM records, one layout per state shard: the first here, the rest in `extra`.
@@ -62,10 +82,15 @@ struct PersistentLayout {
     qwen3_5::RoundStateLayout round;
     TensorLayout prefill_hidden;
     std::vector<MemoryStatisticsLayout> memory_statistics;
+    std::optional<TensorLayout> memory_query_workspace;
     std::optional<TensorLayout> score_hidden;
     std::optional<TensorLayout> token_counts;
     std::optional<TensorLayout> sampling_config;
+    // Each lane's MTP proposal sampler (runtime::draft_sampling of its sampling_config).
+    std::optional<TensorLayout> draft_sampling_config;
     std::optional<TensorLayout> grammar_masks;
+    // One per rank with LoRA adapters or control vectors; empty without.
+    std::vector<SteeringRankLayout> steering;
     // Pinned Host cost of one complete Main Text KV page group, taken from the same planned
     // geometry the Device pool binds. The Host RAM budget compares one StateImage against the Main
     // pages a re-prefill of the gap it covers would pin, and that comparison is denominated in
@@ -119,6 +144,7 @@ struct SequencePlanningInputs {
     std::uint32_t max_concurrency           = 1;
     std::uint32_t prefill_chunk             = 0;
     bool fast_prefill_kernel                = false;
+    bool invariant_attention                = false;
     std::uint32_t draft_window              = 0;
     std::uint32_t lookup_ngram             = 0;
     MtpDraftPolicy mtp_policy               = MtpDraftPolicy::Fixed;
@@ -128,19 +154,30 @@ struct SequencePlanningInputs {
     KvCacheStorage kv_storage               = KvCacheStorage::BFloat16;
     ProposalHead proposal_head              = ProposalHead::Full;
     ops::RopeYarn rope_yarn;
-    std::uint32_t mtp_attention_window = 0;
+    MtpAttentionWindow mtp_attention_window;
     models::LoadOptions features;
     std::optional<std::uint64_t> expert_cache_bytes;
     bool use_cuda_graph    = true;
     // Nonzero replaces the computed per-profile CUDA Graph allowance in total.
     std::size_t cuda_graph_allowance_bytes = 0;
+    // Every device's compute capability has a measured price for a drafting graph class
+    // (kMeasuredDraftGraphClassBytes): 8.6 and 12.0.
+    bool measured_graph_price = false;
     bool causal_scoring    = false;
     bool structured_output = false;
+    // EngineOptions::gumbel_sampling: a sampling row's MTP proposals draw from the drafter's
+    // distribution at the keys of the columns they fill (runtime::draft_sampling).
+    bool gumbel_sampling   = false;
     int device             = 0;
     ContextCacheOptions context_cache;
     // Main KV pages that stay allocated for the life of the Engine (injected graft prefixes). The
     // pool grows by this many so requests keep the capacity that was asked for.
     std::uint32_t resident_main_pages = 0;
+    // Whether every pair of devices has peer access, which a tensor-parallel exchange may use.
+    bool peer_access = false;
+    // Loaded LoRA adapters, and whether control vectors are loaded.
+    std::uint32_t steering_adapters = 0;
+    bool steering_vectors           = false;
 };
 
 } // namespace ninfer::models::qwen3_5::detail
@@ -157,6 +194,8 @@ struct SequencePlanImpl {
     std::uint32_t max_concurrency           = 1;
     std::uint32_t prefill_chunk             = 0;
     bool fast_prefill_kernel                = false;
+    // --invariant-attention: the text cache's calls take fixed key segments.
+    bool invariant_attention                = false;
     std::uint32_t draft_window              = 0;
     std::uint32_t lookup_ngram             = 0;
     MtpDraftPolicy mtp_policy               = MtpDraftPolicy::Fixed;
@@ -167,18 +206,27 @@ struct SequencePlanImpl {
     KvCacheStorage kv_storage               = KvCacheStorage::BFloat16;
     ProposalHead proposal_head              = ProposalHead::Full;
     ops::RopeYarn rope_yarn;
-    std::uint32_t mtp_attention_window = 0;
+    MtpAttentionWindow mtp_attention_window;
     models::LoadOptions features;
     std::optional<std::uint64_t> expert_cache_bytes;
     bool use_cuda_graph    = true;
     bool causal_scoring    = false;
     bool structured_output = false;
+    // EngineOptions::gumbel_sampling: a sampling row's MTP proposals draw from the drafter's
+    // distribution at the keys of the columns they fill (runtime::draft_sampling).
+    bool gumbel_sampling   = false;
     int device             = 0;
     ContextCacheOptions context_cache;
+    std::uint32_t steering_adapters = 0;
+    bool steering_vectors           = false;
     PersistentLayout persistent;
     WorkspacePlan workspace;
     std::size_t graph_allowance_bytes    = 0;
     std::size_t device_reservation_bytes = 0;
+    // KV host tier: the last this many pages of the Main pool, and of the MTP pool, are backed by
+    // pinned host memory. Their device bytes are still in device_reservation_bytes, which the
+    // capacity resolution balanced against free memory raised by the same host bytes.
+    std::uint32_t kv_host_pages = 0;
     // What each further device reserves (device 1 first): its persistent state, the scratch its
     // stage runs in, and its share of the graph allowance.
     std::vector<std::size_t> extra_rank_reservation_bytes;
@@ -189,6 +237,15 @@ struct SequencePlanImpl {
     return std::max(plan.draft_window, plan.ngram_draft_window);
 }
 
+// The widest proposal a masked drafter makes: its draft window, or above one request the copy
+// window when wider, since a copy round of several rows runs the drafter at the round's width
+// (execution/draft.cpp). A copy window past 15 holds one request, whose copy rounds skip it.
+[[nodiscard]] inline std::uint32_t masked_proposal_window(std::uint32_t draft_window,
+                                                          std::uint32_t ngram_draft_window,
+                                                          std::uint32_t max_concurrency) noexcept {
+    return max_concurrency > 1 ? std::max(draft_window, ngram_draft_window) : draft_window;
+}
+
 // The widest forward pass a pipeline stage boundary carries: prefill columns, or every lane's
 // verification columns. Sizes the boundary links and the scratch each stage needs around its layers.
 [[nodiscard]] inline std::uint64_t stage_boundary_columns(const SequencePlanImpl& plan) noexcept {
@@ -197,11 +254,20 @@ struct SequencePlanImpl {
                                        (widest_verify_window(plan) + 1U));
 }
 
-// The int32 control block a stage boundary carries for `columns` columns: cache positions,
+// One slot of a tensor-parallel exchange: an FP32 partial of the widest pass's residual, or of its
+// position-split attention outputs where those are wider (they go through the same slots).
+[[nodiscard]] std::size_t tensor_parallel_slot_bytes(const SequencePlanImpl& plan);
+
+// One slot of a divided head's link from a rank to rank 0: the widest rank's rows of the widest
+// head, in its logits' type, at every lane's verification columns. 0 when no head is divided.
+[[nodiscard]] std::size_t divided_head_link_bytes(const SequencePlanImpl& plan);
+
+// The 32-bit control block a stage boundary carries for `columns` columns: cache positions,
 // RoPE positions (three rows with multimodal RoPE), KV table rows, valid columns and the source and
-// destination state slots, each at most `columns` entries, plus alignment.
+// destination state slots, each at most `columns` entries, a loop adapter's LoopCD lane weights,
+// plus alignment.
 [[nodiscard]] inline std::uint64_t stage_control_bytes(std::uint64_t columns) noexcept {
-    return (8U * columns + 16U) * sizeof(std::int32_t);
+    return (8U * columns + 16U + kMaximumConcurrency) * sizeof(std::int32_t);
 }
 
 struct SequencePlannerImpl {
@@ -224,10 +290,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
                            const EngineOptions& options, std::uint32_t resident_main_pages);
 [[nodiscard]] std::unique_ptr<SequencePlanImpl>
 finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl> planner,
-                            std::uint32_t main_page_groups);
-
-[[nodiscard]] std::unique_ptr<SequencePlanImpl>
-make_graph_probe_plan(const execution::Parameters&, DeviceContext&, const EngineOptions&);
+                            std::uint32_t main_page_groups, std::uint32_t kv_host_pages = 0);
 
 // Resolves the single Host RAM budget into the plan's context-cache shape: one StateImage per
 // position it retains and Host KV for everything else. StateImages are the fixed per-position cost

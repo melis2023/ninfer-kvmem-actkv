@@ -1,7 +1,11 @@
 #include "core/arena.h"
+#include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/linear/gguf/ggml_bridge_mmq.cuh"
 #include "ops/linear/gguf/gguf_linear.h"
 
 #include <cuda_bf16.h>
@@ -13,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -49,7 +54,14 @@ const TypeCase kCases[] = {
     {QType::GGUF_Q4_0, gguf::GgmlType::Q4_0, "q4_0", {0}},
     {QType::GGUF_Q5_0, gguf::GgmlType::Q5_0, "q5_0", {0}},
     {QType::GGUF_Q2_0, gguf::GgmlType::Q2_0, "q2_0", {0}},
+    {QType::GGUF_PTQ1_0, gguf::GgmlType::PTQ1_0, "ptq1_0", {26}},
 };
+
+// IQ1_M has the routed-expert matrix kernel only, so it is not among the dense cases above.
+const TypeCase kIq1m = {QType::GGUF_IQ1_M, gguf::GgmlType::IQ1_M, "iq1_m", {}};
+// NVFP4 (four UE4M3 scales, then 32 bytes of E2M1 pairs a 64-value block) runs the async
+// comparisons only.
+const TypeCase kNvfp4 = {QType::GGUF_NVFP4, gguf::GgmlType::NVFP4, "nvfp4", {}};
 
 void check(cudaError_t status, const char* label) {
     if (status != cudaSuccess) {
@@ -79,6 +91,20 @@ std::vector<std::uint8_t> make_weight(const TypeCase& c, int rows, int k, std::u
         for (const int offset : c.half_fields) {
             const std::uint16_t bits = half_bits(scale(rng));
             std::memcpy(base + offset, &bits, sizeof(bits));
+        }
+        if (c.type == gguf::GgmlType::NVFP4) {
+            // Finite UE4M3 scales from 0.125 to 0.234375 (exponent field 4).
+            for (int s = 0; s < 4; ++s) {
+                base[s] = static_cast<std::uint8_t>(0x20 | (byte(rng) & 0x07));
+            }
+        }
+        if (c.type == gguf::GgmlType::IQ1_M) {
+            // The FP16 scale is spread over the top nibbles of the four scale words (bytes 48-55).
+            const std::uint16_t bits = half_bits(scale(rng));
+            for (int w = 0; w < 4; ++w) {
+                std::uint8_t& high = base[48 + 2 * w + 1];
+                high = static_cast<std::uint8_t>((high & 0x0f) | (((bits >> (4 * w)) & 0xf) << 4));
+            }
         }
     }
     return bytes;
@@ -314,6 +340,284 @@ void run_public_gather_case(const TypeCase& c, bool accumulate) {
     compare_outputs(c, k, columns, rows, padding, accumulate, initial, expected, actual);
 }
 
+// The formats with the asynchronous tile loop, their device-route keys and launch choices: the
+// staging copy's width for rows of `row_bytes` (0 for the compiled loop).
+template <ggml_type T>
+int dense_async_offered(int rows, int columns, std::int64_t row_bytes) {
+    return gguf::detail::select_matrix_launch<T>(
+               rows, columns, gguf::detail::async_copy_width<T>(row_bytes, 0))
+        .async;
+}
+template <ggml_type T>
+int moe_async_offered(int rows, int k, int columns, std::int64_t row_bytes) {
+    return gguf::detail::select_moe_launch<T>(rows, k, columns, true,
+                                              gguf::detail::async_copy_width<T>(row_bytes, 0))
+        .async;
+}
+struct AsyncCase {
+    gguf::GgmlType type;
+    const char* dense_key;
+    const char* moe_key;
+    int (*dense)(int, int, std::int64_t);
+    int (*moe)(int, int, int, std::int64_t);
+};
+const AsyncCase kAsyncCases[] = {
+    {gguf::GgmlType::Q4_K, "gguf_matrix/q4_k", "gguf_moe_matrix/q4_k",
+     dense_async_offered<GGML_TYPE_Q4_K>, moe_async_offered<GGML_TYPE_Q4_K>},
+    {gguf::GgmlType::Q5_K, "gguf_matrix/q5_k", "gguf_moe_matrix/q5_k",
+     dense_async_offered<GGML_TYPE_Q5_K>, moe_async_offered<GGML_TYPE_Q5_K>},
+    {gguf::GgmlType::Q4_0, "gguf_matrix/q4_0", "gguf_moe_matrix/q4_0",
+     dense_async_offered<GGML_TYPE_Q4_0>, moe_async_offered<GGML_TYPE_Q4_0>},
+    {gguf::GgmlType::Q5_0, "gguf_matrix/q5_0", "gguf_moe_matrix/q5_0",
+     dense_async_offered<GGML_TYPE_Q5_0>, moe_async_offered<GGML_TYPE_Q5_0>},
+    {gguf::GgmlType::Q8_0, "gguf_matrix/q8_0", "gguf_moe_matrix/q8_0",
+     dense_async_offered<GGML_TYPE_Q8_0>, moe_async_offered<GGML_TYPE_Q8_0>},
+    {gguf::GgmlType::IQ4_NL, "gguf_matrix/iq4_nl", "gguf_moe_matrix/iq4_nl",
+     dense_async_offered<GGML_TYPE_IQ4_NL>, moe_async_offered<GGML_TYPE_IQ4_NL>},
+    // Steps of whole 8-byte words: staged in 8-byte copies.
+    {gguf::GgmlType::Q2_0, "gguf_matrix/q2_0", "gguf_moe_matrix/q2_0",
+     dense_async_offered<GGML_TYPE_Q2_0>, moe_async_offered<GGML_TYPE_Q2_0>},
+    {gguf::GgmlType::IQ4_XS, "gguf_matrix/iq4_xs", "gguf_moe_matrix/iq4_xs",
+     dense_async_offered<GGML_TYPE_IQ4_XS>, moe_async_offered<GGML_TYPE_IQ4_XS>},
+    {gguf::GgmlType::IQ1_M, nullptr, "gguf_moe_matrix/iq1_m", nullptr,
+     moe_async_offered<GGML_TYPE_IQ1_M>},
+    {gguf::GgmlType::NVFP4, "gguf_matrix/nvfp4", "gguf_moe_matrix/nvfp4",
+     dense_async_offered<GGML_TYPE_NVFP4>, moe_async_offered<GGML_TYPE_NVFP4>},
+    // Dense products only: two 28-byte blocks a step, staged in 8-byte copies.
+    {gguf::GgmlType::PTQ1_0, "gguf_matrix/ptq1_0", nullptr, dense_async_offered<GGML_TYPE_PTQ1_0>,
+     nullptr},
+};
+
+std::int64_t row_bytes_of(const TypeCase& c, int k) {
+    const auto block = ninfer::gguf_block_shape(c.qtype);
+    return std::int64_t(k / block.elements) * block.bytes;
+}
+
+struct RouteRun {
+    std::vector<std::vector<std::uint8_t>> parts;
+    int async = 0;
+    std::size_t fixup_bytes = 0;
+};
+
+std::vector<std::uint8_t> device_bytes(const void* device, std::size_t bytes) {
+    std::vector<std::uint8_t> host(bytes);
+    check(cudaMemcpy(host.data(), device, bytes, cudaMemcpyDeviceToHost), "async route copy");
+    return host;
+}
+
+RouteRun run_route(const char* schedule, const TypeCase& c, const AsyncCase& a, int rows, int k,
+                   int columns, const DeviceBuffer& weight, const DeviceBuffer& activation,
+                   const std::vector<__nv_bfloat16>& initial, bool tail) {
+    const ninfer::ops::DeviceRouteForce force(a.dense_key, schedule);
+    RouteRun run;
+    run.fixup_bytes = gguf::matrix_fixup_bytes(c.type, rows, columns);
+    const std::int64_t row_bytes = row_bytes_of(c, k);
+    run.async = a.dense(rows, columns, row_bytes);
+    const std::size_t plane_bytes = std::size_t(rows) * columns * sizeof(float);
+    const std::size_t fixup_bytes = std::max<std::size_t>(run.fixup_bytes, 1);
+    DeviceBuffer plane(plane_bytes);
+    DeviceBuffer partial(plane_bytes);
+    DeviceBuffer fixup(fixup_bytes);
+    DeviceBuffer stored(initial.size() * sizeof(__nv_bfloat16));
+    DeviceBuffer accumulated(initial.size() * sizeof(__nv_bfloat16));
+    check(cudaMemset(plane.p, 0xA5, plane_bytes), "async route plane");
+    check(cudaMemset(partial.p, 0xA5, plane_bytes), "async route partial");
+    check(cudaMemset(fixup.p, 0xA5, fixup_bytes), "async route fixup");
+    stored.copy_from_host(initial.data(), stored.bytes);
+    accumulated.copy_from_host(initial.data(), accumulated.bytes);
+
+    gguf::matrix_product(c.type, weight.p, row_bytes, rows, k, activation.p, columns,
+                         static_cast<float*>(plane.p), rows, fixup.p, nullptr, tail);
+    check(cudaDeviceSynchronize(), "async route float product");
+    run.parts.push_back(device_bytes(plane.p, plane_bytes));
+    run.parts.push_back(device_bytes(fixup.p, fixup_bytes));
+
+    for (const bool accumulate : {false, true}) {
+        DeviceBuffer& destination = accumulate ? accumulated : stored;
+        gguf::matrix_product_bf16(c.type, weight.p, row_bytes, rows, k, activation.p, columns,
+                                  static_cast<__nv_bfloat16*>(destination.p), rows,
+                                  static_cast<float*>(partial.p), fixup.p, nullptr, accumulate,
+                                  tail);
+        check(cudaDeviceSynchronize(), "async route BF16 product");
+        run.parts.push_back(device_bytes(destination.p, destination.bytes));
+        run.parts.push_back(device_bytes(partial.p, plane_bytes));
+        run.parts.push_back(device_bytes(fixup.p, fixup_bytes));
+    }
+    return run;
+}
+
+// Eight experts of 640 rows in one bank followed by zeros (a row's last 256-value step reads into
+// the next row, past the last one into the zeros); `expect_copy` is the async route's staging copy.
+void compare_moe_routes(const TypeCase& c, const AsyncCase& a, int pairs, int expect_copy,
+                        int k = 2560) {
+    constexpr int rows = 640;
+    constexpr int experts = 8;
+    constexpr int per_token = 2;
+    const std::int64_t row_bytes = row_bytes_of(c, k);
+    const std::size_t expert_bytes = std::size_t(rows) * std::size_t(row_bytes);
+    DeviceBuffer bank(experts * expert_bytes + 4096);
+    check(cudaMemset(bank.p, 0, bank.bytes), "moe route bank");
+    std::vector<const void*> pointers;
+    for (int expert = 0; expert < experts; ++expert) {
+        const auto host = make_weight(c, rows, k, 0x7C11u + static_cast<unsigned>(expert));
+        auto* base = static_cast<char*>(bank.p) + expert * expert_bytes;
+        check(cudaMemcpy(base, host.data(), host.size(), cudaMemcpyHostToDevice),
+              "moe route expert");
+        pointers.push_back(base);
+    }
+    DeviceBuffer table_storage(experts * sizeof(const void*));
+    table_storage.copy_from_host(pointers.data(), table_storage.bytes);
+    std::vector<std::int32_t> ids(pairs);
+    for (int p = 0; p < pairs; ++p) { ids[p] = (p * 5 + p / experts) % experts; }
+    DeviceBuffer ids_device(ids.size() * sizeof(std::int32_t));
+    ids_device.copy_from_host(ids.data(), ids_device.bytes);
+    DeviceBuffer routing_workspace(gguf::moe_routing_bytes(experts, pairs));
+    const gguf::MoeRouting routing = gguf::moe_sort_routes(
+        static_cast<const std::int32_t*>(ids_device.p), pairs, experts, routing_workspace.p,
+        nullptr);
+    std::mt19937 rng(0x4D0Eu + static_cast<unsigned>(pairs));
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> input_host(static_cast<std::size_t>(k) * (pairs / per_token));
+    for (auto& v : input_host) { v = __float2bfloat16(normal(rng)); }
+    DeviceBuffer input(input_host.size() * sizeof(__nv_bfloat16));
+    input.copy_from_host(input_host.data(), input.bytes);
+    DeviceBuffer activation(gguf::moe_matrix_activation_bytes(k, pairs));
+    gguf::quantize_moe_matrix_activation(gguf::moe_matrix_activation(c.type, k, false),
+                                         static_cast<const __nv_bfloat16*>(input.p), routing, pairs,
+                                         per_token, activation.p, nullptr);
+    check(cudaDeviceSynchronize(), "moe route activation");
+    const std::size_t plane_bytes = std::size_t(rows) * pairs * sizeof(float);
+    std::vector<std::uint8_t> results[2];
+    int offered[2] = {0, 0};
+    int index = 0;
+    for (const char* schedule : {"", "async"}) {
+        const ninfer::ops::DeviceRouteForce force(a.moe_key, schedule);
+        offered[index] = a.moe(rows, k, pairs / experts, row_bytes);
+        DeviceBuffer plane(plane_bytes);
+        check(cudaMemset(plane.p, 0xA5, plane_bytes), "moe route plane");
+        const gguf::MoeTable table{reinterpret_cast<const void* const*>(table_storage.p), row_bytes,
+                                   rows, k, true};
+        gguf::moe_matrix_product(c.type, table, routing, experts, pairs, true, activation.p,
+                                 static_cast<float*>(plane.p), nullptr);
+        check(cudaDeviceSynchronize(), "moe route product");
+        results[index++] = device_bytes(plane.p, plane_bytes);
+    }
+    const std::string label = std::string(c.name) + " K=" + std::to_string(k) +
+                              " pairs=" + std::to_string(pairs);
+    if (offered[0]) {
+        throw std::runtime_error(label + ": the compiled MoE route took the async tiles");
+    }
+    if (offered[1] != expect_copy) {
+        throw std::runtime_error(label + ": the async MoE route copies " +
+                                 std::to_string(offered[1]) + " bytes, expected " +
+                                 std::to_string(expect_copy));
+    }
+    if (results[0] != results[1]) {
+        throw std::runtime_error(label +
+                                 ": the MoE plane differs between the compiled and async routes");
+    }
+    std::cout << "OK GGUF MoE MMQ async " << label << " copy=" << offered[1] << '\n';
+}
+
+// The column tile a product of `columns` columns (or pairs an expert) takes: the narrowest that
+// holds them, at most 128.
+int column_tile(int columns) {
+    return columns <= 16 ? 16 : columns <= 32 ? 32 : columns <= 64 ? 64 : 128;
+}
+
+// Whether the device offers the async loop at each column tile under a forced `async` schedule. A
+// narrower tile stages less shared memory, so it is offered wherever a wider one is.
+template <typename Offer>
+std::map<int, int> offered_tiles(const TypeCase& c, const char* key, Offer offer) {
+    std::map<int, int> offered;
+    const ninfer::ops::DeviceRouteForce force(key, "async");
+    for (const int tile : {16, 32, 64, 128}) { offered[tile] = offer(tile); }
+    for (const int tile : {16, 32, 64}) {
+        if (offered[2 * tile] && !offered[tile]) {
+            throw std::runtime_error(std::string(c.name) + " " + key + ": async tiles offered at " +
+                                     std::to_string(2 * tile) + " columns but not at " +
+                                     std::to_string(tile));
+        }
+    }
+    return offered;
+}
+
+// Eight experts with 8 to 1,024 pairs each, every column tile at a full and a partial width.
+void compare_moe_widths(const TypeCase& c, const AsyncCase& a) {
+    if (a.moe_key == nullptr) { return; }
+    // sm_70's routed matrix kernel covers only the formats with a dense one (not IQ1_M).
+    if (!gguf::moe_matrix_supported(c.type, 640, 2560, false, false)) {
+        std::cout << "NOTE: " << c.name << " has no routed matrix kernel on this device\n";
+        return;
+    }
+    const auto offered =
+        offered_tiles(c, a.moe_key, [&](int columns) { return a.moe(640, 2560, columns, 0); });
+    for (const int pairs : {64, 128, 192, 256, 384, 512, 1024, 4096, 8192}) {
+        compare_moe_routes(c, a, pairs, offered.at(column_tile(pairs / 8)));
+    }
+    // Rows of 704 values (Gemma 4's expert down projections) are whole 32-value blocks but not
+    // whole 256-value steps: for the 32-value formats they start on 4 bytes only, and the async
+    // loop copies 4 bytes at a time.
+    if (gguf::block_shape(c.type).elements == 32) {
+        for (const int pairs : {128, 512, 1024}) {
+            compare_moe_routes(c, a, pairs, offered.at(column_tile(pairs / 8)) != 0 ? 4 : 0, 704);
+        }
+    }
+}
+
+// `expect_copy`: the async route's staging copy in bytes (0: the compiled loop). With `tail`, k is
+// not a whole number of 256-value steps and zeros follow the last row.
+void compare_routes(const TypeCase& c, const AsyncCase& a,
+                    const std::vector<std::uint8_t>& host_weight, int rows, int k, int columns,
+                    int expect_copy, bool tail = false) {
+    DeviceBuffer weight(host_weight.size() + 4096);
+    check(cudaMemset(weight.p, 0, weight.bytes), "async route weight");
+    weight.copy_from_host(host_weight.data(), host_weight.size());
+    std::mt19937 rng(0x5A17u + static_cast<unsigned>(k + columns + rows));
+    std::uniform_real_distribution<float> sample(-0.25f, 0.25f);
+    std::vector<__nv_bfloat16> host_input(std::size_t(k) * columns);
+    std::vector<__nv_bfloat16> initial(std::size_t(rows) * columns);
+    for (auto& value : host_input) { value = __float2bfloat16(sample(rng)); }
+    for (auto& value : initial) { value = __float2bfloat16(sample(rng)); }
+    DeviceBuffer input(host_input.size() * sizeof(__nv_bfloat16));
+    input.copy_from_host(host_input.data(), input.bytes);
+    DeviceBuffer activation(
+        gguf::matrix_activation_bytes(tail ? gguf::matrix_padded_k(k) : k, columns));
+    if (tail) {
+        gguf::quantize_matrix_activation_padded(c.type, static_cast<const __nv_bfloat16*>(input.p),
+                                                k, columns, nullptr, activation.p, nullptr);
+    } else {
+        gguf::quantize_matrix_activation(c.type, static_cast<const __nv_bfloat16*>(input.p), k,
+                                         columns, nullptr, activation.p, nullptr);
+    }
+
+    const RouteRun compiled =
+        run_route("", c, a, rows, k, columns, weight, activation, initial, tail);
+    const RouteRun async =
+        run_route("async", c, a, rows, k, columns, weight, activation, initial, tail);
+    const std::string label = std::string(c.name) + " rows=" + std::to_string(rows) + " K=" +
+                              std::to_string(k) + " T=" + std::to_string(columns);
+    if (compiled.async) {
+        throw std::runtime_error(label + ": the compiled route took the async tiles");
+    }
+    if (async.async != expect_copy) {
+        throw std::runtime_error(label + ": the async route copies " +
+                                 std::to_string(async.async) + " bytes, expected " +
+                                 std::to_string(expect_copy));
+    }
+    if (compiled.fixup_bytes != async.fixup_bytes) {
+        throw std::runtime_error(label + ": the route changed the stream-K fixup geometry");
+    }
+    for (std::size_t part = 0; part < compiled.parts.size(); ++part) {
+        if (compiled.parts[part] != async.parts[part]) {
+            throw std::runtime_error(label + ": output part " + std::to_string(part) +
+                                     " differs between the compiled and async routes");
+        }
+    }
+    std::cout << "OK GGUF MMQ async " << label << " fixup=" << (compiled.fixup_bytes != 0)
+              << " copy=" << async.async << '\n';
+}
+
 }
 
 int main() {
@@ -375,6 +679,63 @@ int main() {
             }
         }
         std::cout << "OK GGUF MMQ BF16 store, sm=" << sm_count << '\n';
+
+        for (const AsyncCase& a : kAsyncCases) {
+            const TypeCase& c =
+                a.type == kIq1m.type    ? kIq1m
+                : a.type == kNvfp4.type ? kNvfp4
+                                        : *std::find_if(std::begin(kCases), std::end(kCases),
+                                                        [&](const TypeCase& t) {
+                                                            return t.type == a.type;
+                                                        });
+            const bool q4k = a.type == gguf::GgmlType::Q4_K;
+            if (a.dense_key == nullptr) {
+                compare_moe_widths(c, a);
+                continue;
+            }
+            const auto offered =
+                offered_tiles(c, a.dense_key,
+                              [&](int columns) { return a.dense(128, columns, 0); });
+            if (!offered.at(128)) {
+                std::cout << "NOTE: " << c.name << " async tiles are not offered at 128 columns on "
+                          << "this device; those arms ran the compiled route\n";
+            }
+            bool fixup_seen = false;
+            bool plain_seen = false;
+            for (const auto& shape :
+                 {std::pair{128, 5120}, std::pair{17408, 5120}, std::pair{5120, 17408}}) {
+                const int rows = shape.first;
+                const int k = shape.second;
+                const auto host_weight =
+                    make_weight(c, rows, k, 0x3A11u + static_cast<unsigned>(rows));
+                const std::vector<int> widths =
+                    q4k ? std::vector<int>{9, 16, 17, 32, 33, 48, 64, 65, 128, 129, 256, 1280, 4096}
+                        : std::vector<int>{9, 24, 48, 64, 65, 129, 1280};
+                for (const int columns : widths) {
+                    const bool fixup = gguf::matrix_fixup_bytes(c.type, rows, columns) != 0;
+                    fixup_seen |= fixup;
+                    plain_seen |= !fixup;
+                    compare_routes(c, a, host_weight, rows, k, columns,
+                                   offered.at(column_tile(columns)));
+                }
+            }
+            // Gemma 4's 704- and 2112-wide inputs: 32-value formats' rows start on 4 bytes only.
+            if (gguf::block_shape(c.type).elements == 32) {
+                for (const int k : {704, 2112}) {
+                    const auto host_weight = make_weight(c, 256, k, 0x3B07u + unsigned(k));
+                    for (const int columns : {9, 64, 129}) {
+                        compare_routes(c, a, host_weight, 256, k, columns,
+                                       offered.at(column_tile(columns)) != 0 ? 4 : 0, true);
+                    }
+                }
+            }
+            compare_moe_widths(c, a);
+            if (!fixup_seen || !plain_seen) {
+                throw std::runtime_error(std::string(c.name) +
+                                         ": the async comparison lost its fixup or its plain "
+                                         "stream-K shapes");
+            }
+        }
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "GGUF MMQ BF16 store: " << error.what() << '\n';
