@@ -376,7 +376,8 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         }
     }
     if (quote->summary.effective_output_tokens != 0) {
-        units += quote->summary.effective_output_tokens - 1ULL;
+        units += static_cast<std::uint64_t>(quote->summary.effective_output_tokens) +
+                 widest_verify_window();
     }
     units += branch_service_work(plan.branches.get(), prefill_chunk);
     quote->summary.service_work_quanta = units;

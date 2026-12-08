@@ -92,7 +92,8 @@ std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
                                      std::uint32_t reuse_base, std::uint32_t prefill_chunk,
                                      std::size_t prefill_splits,
                                      std::span<const CaptureGroup> captures,
-                                     std::span<const std::uint32_t> rewrite_frontiers) noexcept {
+                                     std::span<const std::uint32_t> rewrite_frontiers,
+                                     std::uint64_t decode_slack) noexcept {
     std::uint64_t prefill_units = 0;
     std::uint32_t segment_begin = reuse_base;
     std::size_t capture_index   = 0;
@@ -122,8 +123,13 @@ std::uint64_t projected_service_work(const runtime::RequestPlanSummary& summary,
             return capture.frontier == reuse_base;
         }));
     prefill_units += prefill_splits;
+    // A speculative round charges every token it accepts at once, so the round that reaches the
+    // output ceiling can overrun the units the plan set aside for it. `decode_slack` keeps one
+    // verify window of headroom; the request is at its limit either way.
     const std::uint64_t decode_units =
-        summary.effective_output_tokens == 0 ? 0ULL : summary.effective_output_tokens - 1ULL;
+        summary.effective_output_tokens == 0
+            ? 0ULL
+            : static_cast<std::uint64_t>(summary.effective_output_tokens) + decode_slack;
     return prefill_units + decode_units;
 }
 
@@ -647,7 +653,8 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
         base->vision_control_plan ? base->vision_control_plan->items.size() : 0ULL;
     base->summary.service_work_quanta =
         projected_service_work(base->summary, 0, prefill_chunk, cold_prefill_splits,
-                               base->capture_groups, prompt.identity.rewrite_execution_frontiers) +
+                               base->capture_groups, prompt.identity.rewrite_execution_frontiers,
+                               widest_verify_window()) +
         branch_service_work(base->branches.get(), prefill_chunk);
     base->root_rebuild_work =
         rebuild_work_at_frontier(prompt, base->summary.prompt_tokens, prefill_chunk,
@@ -1028,7 +1035,8 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     plan->summary.service_work_quanta =
         projected_service_work(plan->summary, service_work_base(*plan), prefill_chunk,
                                prefill_splits, plan->capture_groups,
-                               prompt.identity.rewrite_execution_frontiers) +
+                               prompt.identity.rewrite_execution_frontiers,
+                               widest_verify_window()) +
         branch_service_work(plan->branches.get(), prefill_chunk);
     std::uint64_t remaining_vision_items   = 0;
     std::uint64_t remaining_vision_patches = 0;
@@ -1583,7 +1591,8 @@ void ProgramImpl::select_shared_captures(AdmissionCandidate& candidate,
     const std::size_t prefill_splits = plan.vision ? plan.vision->uses.size() : 0ULL;
     plan.summary.service_work_quanta =
         projected_service_work(plan.summary, service_work_base(plan), prefill_chunk, prefill_splits,
-                               plan.capture_groups, prompt.identity.rewrite_execution_frontiers) +
+                               plan.capture_groups, prompt.identity.rewrite_execution_frontiers,
+                               widest_verify_window()) +
         branch_service_work(plan.branches.get(), prefill_chunk);
     std::uint64_t vision_items   = 0;
     std::uint64_t vision_patches = 0;
