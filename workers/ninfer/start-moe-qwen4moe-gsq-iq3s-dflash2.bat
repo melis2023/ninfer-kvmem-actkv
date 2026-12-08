@@ -49,7 +49,7 @@ cd /d "%~dp0"
   --prefill-chunk %PREFILL% ^
   --api-key "%API_KEY%" ^
   --expert-residency host --expert-cache-mib %CACHE% ^
-  --kv-resident all --kv-dtype rk8v4 ^
+  --kv-resident all --kv-dtype int8 ^
   --ngram-table "%NGRAM%" ^
   --temperature 0.9 --top-p 0.8 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
   --post-thinking --post-thinking-temperature 0.6 ^

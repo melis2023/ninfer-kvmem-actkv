@@ -9,15 +9,16 @@ set "EXE=I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe"
 if not exist "%EXE%" set "EXE=%BIN%ninfer-serve.exe"
 
 REM GSQ-RCO IQ3_S model, with Vision/MTP; MTP drafts through its own block.
-set "MODEL=I:\model\gsq\ninfer-newmtp\Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.ninfer"
+set "MODEL=I:\model\q4km\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.ninfer"
 
 REM The Q4_K_M n-gram table is shared: its PLE rows match this model.
-set "NGRAM=I:\model\gsq\ninfer-newmtp\Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002-ngram.ninfer"
+set "NGRAM=I:\model\apex\qwen4moe-ud-q4km-ngram.ninfer"
+
 
 REM DFlash2's drafter no longer occupies the GPU, so its share goes to the
 REM expert cache. 8192 is the requested ceiling; the engine keeps its free floor.
 set "CTX=256000"
-set "CACHE=8192"
+set "CACHE=auto"
 set "PREFILL=2048"
 set "PORT=8080"
 set "API_KEY=sk123"

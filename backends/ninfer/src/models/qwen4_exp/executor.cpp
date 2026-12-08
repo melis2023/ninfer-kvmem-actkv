@@ -4663,12 +4663,18 @@ struct Executor::Impl {
                g.z.pieces.size() == 1;
     }
 
+    // Whether the graphs that wait on the device for the native host experts' supervisor take
+    // neither side chains nor dependent launches: with them the supervisor's expert
+    // copies never finished beside the waiting graph (Qwen4-35B-A3B, RTX 5070 Ti, Linux).
+    [[nodiscard]] bool plain_graphs() const noexcept { return hybrid != nullptr; }
+
     // Whether a layer's independent chains run beside each other on the side stream: without
     // tensor parallelism, on the tiers where they measured faster (Qwen4-35B-A3B with Q8
     // projections, a token at one column: 3.5% on an RTX 5090, 2.2% on an RTX A6000). Turing and
-    // Volta cards, where they were not measured, run them in stream order.
+    // Volta cards, where they were not measured, run them in stream order, and so do native host
+    // experts (plain_graphs).
     [[nodiscard]] bool side_chains() const {
-        if (tensor()) { return false; }
+        if (tensor() || plain_graphs()) { return false; }
         const ops::DeviceTier tier = ops::current_device_tier();
         return tier == ops::DeviceTier::Ampere || tier == ops::DeviceTier::Blackwell;
     }
@@ -6610,7 +6616,8 @@ struct Executor::Impl {
             DecodeGraphDefinition definition;
             const Part part{.sequence = &sequence, .column = 0, .count = t};
             definition.capture(ranks[segment.rank].stream, [&] {
-                const pdl::ArchScope dependents;
+                std::optional<pdl::ArchScope> dependents;
+                if (!plain_graphs()) { dependents.emplace(); }
                 run_segment(std::span(&part, 1), segment, t, std::uint32_t(t));
             });
             if (shape.graphs[i].ready()) {
@@ -8544,7 +8551,8 @@ struct Executor::Impl {
             capturing_draft = true;
             try {
                 definition.capture(rank.stream, [&] {
-                    const pdl::ArchScope dependents;
+                    std::optional<pdl::ArchScope> dependents;
+                    if (!plain_graphs()) { dependents.emplace(); }
                     body();
                 });
             } catch (...) {

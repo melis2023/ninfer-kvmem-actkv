@@ -283,8 +283,9 @@ void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
 //
 // A call can be prepared once instead of in every block: moe_decode_prep lists each slot's pairs
 // (records) and quantizes the tokens' inputs, and the up launches quantize the pairs' middles for
-// the down kernel (and list the second stage's slots, whose ids are final only then). Their
-// arguments are in ggml_bridge_args.h.
+// the down kernel (and list the second stage's slots, whose ids are final only then). The down
+// kernel of a prepared call runs one block a multiprocessor, whose warps share the experts' rows
+// evenly. Their arguments are in ggml_bridge_args.h.
 void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t stream);
 // Whether `type`'s decode kernels read transposed activations (MoeDecodeUpArgs::middle_transposed).
 [[nodiscard]] bool moe_decode_transposed(GgmlType type);

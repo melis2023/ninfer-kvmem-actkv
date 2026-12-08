@@ -1140,8 +1140,9 @@ not.
   posts its request from the device and no host call wakes the service for it. The decode form of
   the expert kernels needs no sort or memset: one small kernel lists each slot's pairs, quantizes
   the tokens' inputs once and zeroes the sum; a block of the fused gate/up kernel takes 32 rows of
-  one expert and quantizes its piece of the middle for the down kernel itself; one token's down runs
-  row by row over all its experts, summing a row in registers. The decoding of Q2_0, the routed
+  one expert and quantizes its piece of the middle for the down kernel itself; the down kernel takes
+  one block a multiprocessor, whose warps share the call's experts and rows evenly and decode an
+  expert's rows once for all its tokens. The decoding of Q2_0, the routed
   experts' format, is integer-throughput bound, so its activations come transposed and its codes
   need two operations a word. The shared expert runs on a second stream meanwhile. All of it is the
   separate kernels' arithmetic bit for bit. Device and disk experts take the same decode form in one
