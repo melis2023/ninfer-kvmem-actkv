@@ -22,7 +22,7 @@ RTX 5060 Ti 16 GB，`--max-context 131072`，host experts，`--expert-cache-mib 
 
 llm_speedtest v3 口径：prompt 512–8192 token（step 512，9 档），输出 128，单并发，
 temperature 1.0 / top_p 0.1。`prefill` / `decode` 为 9 档平均，`decode 8K` 是最长档。
-数据用 `--device-profile off` 测得，默认 `auto` 的差异见下方 A/B。
+数据用默认 device profile 测得，下方 A/B 对比显式 `off` 与默认的差异。
 
 **GSQ-RCO IQ3_S + q4 表（IQ4_NL）**
 
@@ -73,16 +73,16 @@ temperature 1.0 / top_p 0.1。`prefill` / `decode` 为 9 档平均，`decode 8K`
 
 鹈鹕骑车 HTML（189 prompt / 30,069 output，xhigh）：UD-IQ4_XS + MTP 3，decode 65.1 tok/s。
 
-#### device profile off vs auto（UD-IQ4_XS + q4，0.5–8K 平均）
+#### device profile 显式 off vs 默认（UD-IQ4_XS + q4，0.5–8K 平均）
 
-| KV | spec | off | auto | 差异 |
+| KV | spec | off | 默认 | 差异 |
 |---|---|---:|---:|---:|
 | rk8v4 | MTP 3 | 64.7 | 65.4 | +1.0% |
 | rk8v4 | DFlash2 4 | 70.0 | 70.3 | +0.4% |
 | int8 | MTP 3 | 68.5 | 64.6 | -5.7% |
 | int8 | DFlash2 4 | 69.1 | 74.1 | +7.3% |
 
-`auto` 对 rk8v4 稳定小幅提升（prefill 约 +2%）；int8 两组波动较大，按单次测量看待。
+`默认` 对 rk8v4 稳定小幅提升（prefill 约 +2%）；int8 两组波动较大，按单次测量看待。
 完整 9 档明细见 [docs/performance/qwen4-35b-speedtest-2026-12-09.md](docs/performance/qwen4-35b-speedtest-2026-12-09.md)。
 
 GSQ IQ3_S 的专家主体在 pinned host 内存和磁盘，
