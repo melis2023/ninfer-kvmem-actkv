@@ -45,7 +45,7 @@ GPU 只保留权重与 KV runtime，16 GB 卡可以跑 128K。
 
 ### 启动命令
 
-35B（GSQ-RCO IQ3_S + q4 表 + DFlash2 4，128K，实测最快）：
+35B（GSQ-RCO IQ3_S + q4 表 + DFlash2 4，128K，实测最快；模型路径按你转换后的工件替换）：
 
 ```bat
 I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
@@ -84,18 +84,27 @@ I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
 
 ### 模型推荐
 
-| 模型 | 大小 | 显存 | 场景 |
-|---|---:|---:|---|
-| Qwen4-35B-A3B GSQ IQ3_S + q4 表 | 17.6 GiB | 16 GB（专家在 host/disk） | **默认推荐**，128K，DFlash2 78.3 tok/s |
-| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 20.9 GiB | 16 GB（专家在 host/disk） | 质量优先，128K，DFlash2 70.7 / MTP 4 69.4 tok/s |
-| Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2 | 12.94 GiB | 16 GB | 27B 通用，256K KVMem |
+| 模型 | 下载 | 显存 | 场景 | 地址 |
+|---|---:|---:|---|---|
+| Qwen4-35B-A3B GSQ-RCO IQ3_XXS + q4 表 | 15.54 GB | 16 GB（专家在 host/disk） | **默认推荐**，128K | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
+| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 32.04 GB（2 分片） | 16 GB（专家在 host/disk） | 质量优先，128K，70.7 tok/s | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
+| Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2 | 12.94 GiB 工件 | 16 GB | 27B 通用，256K KVMem | — |
+
+GSQ-RCO 仓库没有 IQ3_XS，最小的 3-bit 档是 **IQ3_XXS**（15.54 GB）。
+
+ISTA-DASLab 的 IQ3_XXS 只提供主分片
+`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`；上游要求把 `ngram/` 下的表
+按 `...-00002-of-00002.gguf` 命名放在旁边。ninfer 不合并第二分片，转换时只用主文件，
+运行时用 `--ngram-table` 单独指定表。
+
+unsloth 的 UD-IQ4_XS 是 `00001` + `00002` 两个分片，按目录整组下载。
 
 ### n-gram 表推荐
 
-| 表 | 大小 | 用途 |
-|---|---:|---|
-| q4-ngram（IQ4_NL） | 10.7 GiB | **默认**，GSQ / UD-IQ4_XS 共用；GSQ accept 62.1%，UD-IQ4_XS accept 85.0% |
-| q8-ngram（Q8_0） | 20.3 GiB | 高精度对照；GSQ accept 62.5%，decode 比 q4 低约 8 tok/s |
+| 表 | 大小 | 用途 | 地址 |
+|---|---:|---|---|
+| q4-ngram（IQ4_NL） | 10.7 GiB（源 11.52 GB） | **默认**，GSQ / UD-IQ4_XS 共用；GSQ accept 62.1%，UD-IQ4_XS accept 85.0% | [unsloth engram](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/file/view/master/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file) |
+| q8-ngram（Q8_0） | 20.3 GiB（源 21.76 GB） | 高精度对照；GSQ accept 62.5%，decode 比 q4 低约 8 tok/s | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/file/view/master/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) |
 
 GSQ 工件只带 n-gram 配置，不带表数据，需要显式传入：
 
