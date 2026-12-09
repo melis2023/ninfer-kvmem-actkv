@@ -15,24 +15,25 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 ### 速度
 
-RTX 5060 Ti 16 GB，128K 上下文，GSQ IQ3_S + DFlash2 d4 min-p 0.7，
-`--expert-cache-mib 7600`，`--prefill-chunk 2048`，`--kv-dtype rk8v4`：
+RTX 5060 Ti 16 GB，128K 上下文，UD-IQ4_XS / GSQ-RCO IQ3_S + q4 表（IQ4_NL），
+`--expert-cache-mib 8000`，`--prefill-chunk 2048`，`--kv-dtype rk8v4`，
+`--device-profile off`，MTP 3 drafts。
 
-| 测试 | prompt | output | prefill | decode | 总时间 |
-|---|---:|---:|---:|---:|---:|
-| 128K 档案摘要 | ~127K | 800 | ~1.99k tok/s（估算） | **85.0 tok/s** | 73.1 s |
-| 49K 档案摘要 | 49,121 | 91 | 1.73k tok/s | 69.0 tok/s | 29.7 s |
-| 鹈鹕骑车 HTML | 256 | 4,628 | 190.2 tok/s | **134.5 tok/s** | 35.8 s |
-| 工具调用（get_weather） | 205 | 39 | 388.5 tok/s | 80.9 tok/s | 1.0 s |
+| 任务 | 模型 | prompt | output | prefill | decode | 总时间 |
+|---|---|---:|---:|---:|---:|---:|
+| 128K 档案摘要 | GSQ IQ3_S + q4 | 127,039 | 800 | 2.03k tok/s | **67.3 tok/s** | 74.5 s |
+| 128K 档案摘要 | UD-IQ4_XS + q4 | 127,039 | 800 | 1.14k tok/s | **67.2 tok/s** | 123.9 s |
+| 鹈鹕骑车 HTML（xhigh） | UD-IQ4_XS + q4 | 189 | 30,069 | 84.6 tok/s | 65.1 tok/s | 464.2 s |
 
 模型对比（128K / 800 tokens）：
 
-| 模型 / 配置 | decode |
-|---|---:|
-| GSQ IQ3_S + DFlash2 d4 | **85.0 tok/s** |
-| GSQ IQ3_S，spec none | 54.1 tok/s |
-| Q4_K_M + DFlash2 | 50.7 tok/s |
-| Q4_K_M，spec none | 38.2–42.1 tok/s |
+| 模型 / 配置 | decode | accept |
+|---|---:|---:|
+| GSQ IQ3_S + q4 + MTP 3 | **67.3 tok/s** | 62.1% |
+| UD-IQ4_XS + q4 + MTP 3 | **67.2 tok/s** | 85.0% |
+| GSQ IQ3_S + q4 + DFlash2 d4 | 64.5 tok/s | 45.8% |
+| GSQ IQ3_S + q8 + MTP 3 | 59.0 tok/s | 62.5% |
+| GSQ IQ3_S + q4 + int8 + MTP 3 | 58.1 tok/s | 61.7% |
 
 GSQ IQ3_S 的专家在 pinned host 内存（11216 MiB）和磁盘（1296 MiB），
 GPU 只放 3.48 GiB 权重，16 GB 卡可以跑 128K。
