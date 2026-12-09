@@ -15,23 +15,28 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 ### 速度
 
-RTX 5060 Ti 16 GB，128K 上下文，UD-IQ4_XS / GSQ-RCO IQ3_S + q4 表（IQ4_NL），
+RTX 5060 Ti 16 GB，128K 上下文，GSQ-RCO IQ3_S / UD-IQ4_XS + q4 表（IQ4_NL），
 `--expert-cache-mib 8000`，`--prefill-chunk 2048`，`--kv-dtype rk8v4`，
-`--device-profile off`，MTP 3 drafts。
+`--device-profile off`。
 
-| 任务 | 模型 | prompt | output | prefill | decode | 总时间 |
-|---|---|---:|---:|---:|---:|---:|
-| 128K 档案摘要 | GSQ IQ3_S + q4 | 127,039 | 800 | 2.03k tok/s | **67.3 tok/s** | 74.5 s |
-| 128K 档案摘要 | UD-IQ4_XS + q4 | 127,039 | 800 | 1.14k tok/s | **67.2 tok/s** | 123.9 s |
-| 鹈鹕骑车 HTML（xhigh） | UD-IQ4_XS + q4 | 189 | 30,069 | 84.6 tok/s | 65.1 tok/s | 464.2 s |
+| 任务 | 模型 | spec | prompt | output | prefill | decode | 总时间 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 128K 档案摘要 | GSQ + q4 | DFlash2 4 | 127,039 | 800 | 2.26k tok/s | **78.3 tok/s** | 66.6 s |
+| 128K 档案摘要 | GSQ + q4 | MTP 3 | 127,039 | 800 | 2.03k tok/s | 67.3 tok/s | 74.5 s |
+| 128K 档案摘要 | UD-IQ4_XS + q4 | DFlash2 4 | 127,039 | 800 | 1.56k tok/s | 70.7 tok/s | 92.9 s |
+| 128K 档案摘要 | UD-IQ4_XS + q4 | MTP 4 | 127,039 | 800 | 1.66k tok/s | 69.4 tok/s | 88.0 s |
+| 鹈鹕骑车 HTML（xhigh） | UD-IQ4_XS + q4 | MTP 3 | 189 | 30,069 | 84.6 tok/s | 65.1 tok/s | 464.2 s |
 
 模型对比（128K / 800 tokens）：
 
 | 模型 / 配置 | decode | accept |
 |---|---:|---:|
-| GSQ IQ3_S + q4 + MTP 3 | **67.3 tok/s** | 62.1% |
-| UD-IQ4_XS + q4 + MTP 3 | **67.2 tok/s** | 85.0% |
-| GSQ IQ3_S + q4 + DFlash2 d4 | 64.5 tok/s | 45.8% |
+| GSQ IQ3_S + q4 + DFlash2 4 | **78.3 tok/s** | 48.3% |
+| GSQ IQ3_S + q4 + MTP 3 | 67.3 tok/s | 62.1% |
+| GSQ IQ3_S + q4 + MTP 4 | 64.2 tok/s | 54.3% |
+| UD-IQ4_XS + q4 + DFlash2 4 | 70.7 tok/s | 63.4% |
+| UD-IQ4_XS + q4 + MTP 4 | 69.4 tok/s | 79.0% |
+| UD-IQ4_XS + q4 + MTP 3 | 67.2 tok/s | 85.0% |
 | GSQ IQ3_S + q8 + MTP 3 | 59.0 tok/s | 62.5% |
 | GSQ IQ3_S + q4 + int8 + MTP 3 | 58.1 tok/s | 61.7% |
 
