@@ -90,15 +90,6 @@ I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
 | Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 32.04 GB（2 分片） | 16 GB（专家在 host/disk） | 质量优先，128K，70.7 tok/s | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
 | Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2 | 12.94 GiB 工件 | 16 GB | 27B 通用，256K KVMem | — |
 
-GSQ-RCO 仓库没有 IQ3_XS，最小的 3-bit 档是 **IQ3_XXS**（15.54 GB）。
-
-ISTA-DASLab 的 IQ3_XXS 只提供主分片
-`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf`；上游要求把 `ngram/` 下的表
-按 `...-00002-of-00002.gguf` 命名放在旁边。ninfer 不合并第二分片，转换时只用主文件，
-运行时用 `--ngram-table` 单独指定表。
-
-unsloth 的 UD-IQ4_XS 是 `00001` + `00002` 两个分片，按目录整组下载。
-
 ### n-gram 表推荐
 
 | 表 | 大小 | 用途 | 地址 |
