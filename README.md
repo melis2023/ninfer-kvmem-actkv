@@ -40,40 +40,67 @@ RTX 5060 Ti 16 GB，128K 上下文，GSQ-RCO IQ3_S / UD-IQ4_XS + q4 表（IQ4_NL
 | GSQ IQ3_S + q8 + MTP 3 | 59.0 tok/s | 62.5% |
 | GSQ IQ3_S + q4 + int8 + MTP 3 | 58.1 tok/s | 61.7% |
 
-GSQ IQ3_S 的专家在 pinned host 内存（11216 MiB）和磁盘（1296 MiB），
-GPU 只放 3.48 GiB 权重，16 GB 卡可以跑 128K。
+GSQ IQ3_S 的专家主体在 pinned host 内存和磁盘，
+GPU 只保留权重与 KV runtime，16 GB 卡可以跑 128K。
 
-### 启动脚本
+### 启动命令
+
+35B（GSQ-RCO IQ3_S + q4 表 + DFlash2 4，128K，实测最快）：
 
 ```bat
-REM Qwen4-35B-A3B GSQ IQ3_S + DFlash2，128K，port 8080，API key sk123
-workers\ninfer\start-moe-qwen4moe-gsq-iq3s-dflash2.bat
-
-REM Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2，256K KVMem，port 18200
-workers\ninfer\start-kvmem-ninfer-27b-gsq-dflash2.bat
+I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
+  "I:\model\gsq\ninfer-newmtp\Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.ninfer" ^
+  --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
+  --max-context 131072 --prefill-chunk 2048 ^
+  --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
+  --kv-resident all --kv-dtype rk8v4 --device-profile off ^
+  --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
+  --temperature 0.9 --top-p 0.8 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
+  --spec dflash2 --draft-tokens 4 ^
+  --vision --vision-residency overlay --vision-max-merged 16384
 ```
 
-27B 脚本在 16 GB 卡上使用 `--device-state-slots 0`：关闭额外的 device checkpoint 缓存，
-释放约 186.8 MiB；并发仍由 `--max-concurrency` 控制，默认 1。
+35B 质量优先（UD-IQ4_XS + q4 表 + MTP 4）：模型换成
+`I:\model\q4km\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer`，spec 换成
+`--spec mtp --draft-tokens 4`，其余参数不变。
+
+27B（GSQ-RCO IQ3_S + DFlash2 4，256K KVMem）：
+
+```bat
+I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
+  "I:\model\ninfer\Qwen3.8-27B-GSQ-RCO-IQ3_S-q4km-mtp-dflash2.ninfer" ^
+  --host 127.0.0.1 --port 18200 --model-id ninfer-27b ^
+  --max-context 262144 --prefill-chunk 256 ^
+  --kvmem-budget 36834 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 ^
+  --kvmem-keep --device-state-slots 0 --ngram-draft-tokens 20 ^
+  --kv-dtype rk8v4 --spec dflash2 --draft-tokens 4 ^
+  --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 ^
+  --vision --vision-residency cpu --vision-max-merged 256 ^
+  --default-reasoning-effort xhigh
+```
+
+27B 的 `--device-state-slots 0` 关闭额外的 device checkpoint 缓存，释放约 186.8 MiB；
+并发仍由 `--max-concurrency` 控制，默认 1。
 
 ### 模型推荐
 
 | 模型 | 大小 | 显存 | 场景 |
 |---|---:|---:|---|
+| Qwen4-35B-A3B GSQ IQ3_S + q4 表 | 17.6 GiB | 16 GB（专家在 host/disk） | **默认推荐**，128K，DFlash2 78.3 tok/s |
+| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 20.9 GiB | 16 GB（专家在 host/disk） | 质量优先，128K，DFlash2 70.7 / MTP 4 69.4 tok/s |
 | Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2 | 12.94 GiB | 16 GB | 27B 通用，256K KVMem |
-| Qwen4-35B-A3B GSQ IQ3_S + DFlash2 | 17.21 GiB | 16 GB（专家在 host/disk） | MoE 35B，128K，约 85 tok/s |
-| Qwen4-35B-A3B UD-Q4_K_M + DFlash2 | 17.21 GiB | 16 GB（专家在 host/disk） | 质量优先，约 51 tok/s |
 
 ### n-gram 表推荐
 
 | 表 | 大小 | 用途 |
 |---|---:|---|
-| Qwen4-35B-A3B UD-Q8_K_M n-gram（Q8_0） | 20.27 GiB | GSQ IQ3_S / Q8_K_M 共用，PLE rows 匹配 |
+| q4-ngram（IQ4_NL） | 10.7 GiB | **默认**，GSQ / UD-IQ4_XS 共用；GSQ accept 62.1%，UD-IQ4_XS accept 85.0% |
+| q8-ngram（Q8_0） | 20.3 GiB | 高精度对照；GSQ accept 62.5%，decode 比 q4 低约 8 tok/s |
 
 GSQ 工件只带 n-gram 配置，不带表数据，需要显式传入：
 
 ```bat
---ngram-table I:\model\apex\qwen4moe-ud-q4km-ngram.ninfer
+--ngram-table "I:\model\q4km\q4-ngram.ninfer"
 ```
 
 启动日志应出现 `n-gram table read from its table artifact`。
@@ -200,10 +227,8 @@ restore；没有持久副本时降级丢弃并打日志，不再让 worker 退�
 ## 快速开始
 
 1. 下载 `.ninfer` 工件，或按下方自行转换。
-2. 27B：双击 `workers/ninfer/start-kvmem-ninfer-27b-gsq-dflash2.bat`，
-   服务 `http://127.0.0.1:18200`。
-3. 35B：双击 `workers/ninfer/start-moe-qwen4moe-gsq-iq3s-dflash2.bat`，
-   服务 `http://127.0.0.1:8080`，API key `sk123`。
+2. 35B：直接运行上面的 35B 启动命令，服务 `http://127.0.0.1:8080`，API key `sk123`。
+3. 27B：直接运行上面的 27B 启动命令，服务 `http://127.0.0.1:18200`。
 4. 两个服务都提供 OpenAI 兼容 API。
 
 ## 模型转换
