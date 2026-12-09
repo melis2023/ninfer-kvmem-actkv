@@ -15,7 +15,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 ### 速度
 
-RTX 5060 Ti 16 GB，`--max-context 131072`，host experts，`--expert-cache-mib 8000`，
+RTX 5060 Ti 16 GB + 32 GB 系统内存，`--max-context 131072`，host experts，`--expert-cache-mib 8000`，
 `--host-kv-mib 2048`，`--prefill-chunk 2048`。
 
 #### 短/中上下文（0.5–8K prompt / 128 output，2026-12-09）
@@ -68,7 +68,7 @@ temperature 1.0 / top_p 0.1。`prefill` / `decode` 为 9 档平均，`decode 8K`
 |---|---|---:|---:|---:|---:|
 | GSQ IQ3_S | DFlash2 4 | 2.26k | **78.3 tok/s** | 48.3% | 66.6 s |
 | GSQ IQ3_S | MTP 3 | 2.03k | 67.3 tok/s | 62.1% | 74.5 s |
-| UD-IQ4_XS | DFlash2 4 | 1.56k | 70.7 tok/s | 63.4% | 92.9 s |
+| UD-IQ4_XS | DFlash2 4（greedy，调参后） | 1.88k | **85.4 tok/s** | 74.9% | 77.2 s |
 | UD-IQ4_XS | MTP 4 | 1.66k | 69.4 tok/s | 79.0% | 88.0 s |
 
 鹈鹕骑车 HTML（189 prompt / 30,069 output，xhigh）：UD-IQ4_XS + MTP 3，decode 65.1 tok/s。
@@ -105,9 +105,20 @@ I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
   --vision --vision-residency overlay --vision-max-merged 16384
 ```
 
-35B 质量优先（UD-IQ4_XS + q4 表 + MTP 4）：模型换成
-`I:\model\q4km\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer`，spec 换成
-`--spec mtp --draft-tokens 4`，其余参数不变。
+35B 质量优先（UD-IQ4_XS + q4 表）：模型换成
+`I:\model\q4km\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer`，spec 用
+`--spec dflash2 --draft-tokens 4`，其余参数不变。
+
+#### UD-IQ4_XS 最佳参数（RTX 5060 Ti 16 GB + 32 GB 系统内存，q4 表）
+
+| 场景 | KV | expert cache | prefill chunk | decode |
+|---|---|---:|---:|---:|
+| **长上下文 / 通用** | **rk8v4** | **8000** | **2048** | **85.4（127K）** |
+| 短上下文为主 | int8 | 9500 | 2048 | 76.8（0.5–8K） |
+
+- `--spec dflash2 --draft-tokens 4`；MTP 4/5、DFlash2 5/6、`--draft-min-p 0.6` 都更慢
+- `--prefill-chunk 4096` 明显下降（int8 74.9→66.8，rk8v4 70.7→63.0），保持 2048
+- int8 的 128K KV runtime 是 3.25 GiB，比 rk8v4 的 2.96 GiB 更大，长上下文反而更慢
 
 27B（GSQ-RCO IQ3_S + DFlash2 4，256K KVMem）：
 
@@ -132,7 +143,7 @@ I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
 | 模型 | 下载 | 显存 | 场景 | 地址 |
 |---|---:|---:|---|---|
 | Qwen4-35B-A3B GSQ-RCO IQ3_XXS + q4 表 | 15.54 GB | 16 GB（专家在 host/disk） | **默认推荐**，128K；DFlash2 99.8（8K）/ 78.3（127K，IQ3_S 实测） | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
-| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 32.04 GB（2 分片） | 16 GB（专家在 host/disk） | 质量优先，128K；DFlash2 67.9（8K）/ 70.7（127K） | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
+| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 32.04 GB（2 分片） | 16 GB（专家在 host/disk） | 质量优先，128K；DFlash2 70.7（8K）/ 85.4（127K，greedy） | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
 | Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2 | 12.94 GiB 工件 | 16 GB | 27B 通用，256K KVMem | — |
 
 ### n-gram 表推荐
