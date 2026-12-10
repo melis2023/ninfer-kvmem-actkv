@@ -1792,7 +1792,12 @@ struct Qwen4ExpCore::Impl {
         place_departure(r, reused);
         skip_drafter(r);
         if (drafts_for(r)) {
-            r.speculative.backend      = SpeculativeBackend::Mtp;
+            // Name the drafter the request actually runs: the metrics and the request log print
+            // this label, and a hardcoded Mtp misreports DFlash2 and DSpine rounds.
+            r.speculative.backend      = executor.options().dspine
+                                             ? SpeculativeBackend::DSpine
+                                             : (executor.options().dflash2 ? SpeculativeBackend::DFlash2
+                                                                           : SpeculativeBackend::Mtp);
             r.speculative.enabled      = true;
             r.speculative.draft_window = verify_drafts;
             r.speculative.accepted_per_position.assign(verify_drafts, 0);
