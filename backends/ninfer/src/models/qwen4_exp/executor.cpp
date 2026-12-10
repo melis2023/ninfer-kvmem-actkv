@@ -3600,7 +3600,7 @@ struct Executor::Impl {
         }
         // What each rank lends: the request split evenly, or what is free less a margin for the
         // allocations later startup makes (sampling, CUDA context growth).
-        constexpr std::uint64_t kMargin = 1024ULL << 20;
+        constexpr std::uint64_t kMargin = 1536ULL << 20;
         std::vector<std::uint64_t> bytes(device.size(), 0);
         for (std::size_t r = 0; r < device.size(); ++r) {
             RankBinding bind(device, r);
