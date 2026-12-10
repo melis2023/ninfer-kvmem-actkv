@@ -139,7 +139,8 @@ void speculative_accept_coupled_drafts(const Tensor& target_tokens, const Tensor
                                        Tensor& licensed_counts, Tensor& accepted,
                                        std::int32_t token_domain, const SamplingConfig* configs,
                                        WorkspaceArena& workspace, cudaStream_t stream,
-                                       const Tensor* column_starts = nullptr);
+                                       const Tensor* column_starts = nullptr,
+                                       const float* draft_q = nullptr);
 
 // Caller-owned transient capacity over the inclusive draft-count and batch intervals.
 // The raw-greedy execution envelope requires no workspace.

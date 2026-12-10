@@ -7,6 +7,7 @@
 #include "core/device_wait.h"
 #include "core/host_pages.h"
 #include "core/file_read_error.h"
+#include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -47,6 +48,7 @@
 #include <bit>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <deque>
@@ -433,8 +435,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.rope_yarn       = rope.yarn;
     // A chunk also holds a verification of every speculative row at once.
     const auto chunk_of = [&](std::uint32_t requested) {
+        // A verification of every speculative row at once, at the wider of the drafter's and the
+        // lookup's proposals: the two widths share the chunk.
         return std::max(std::clamp<std::uint32_t>(requested, 64, 4096),
-                        (executor.draft_tokens + 1) *
+                        (std::max(executor.draft_tokens, executor.lookup_tokens) + 1) *
                             std::min(executor.sequences, kMaximumSpeculativeRows));
     };
     executor.prefill_chunk = chunk_of(options.prefill_chunk ? options.prefill_chunk : 1024);
@@ -1070,6 +1074,9 @@ struct Qwen4ExpCore::Impl {
         }
         sample_workspace                 = std::make_unique<WorkspaceArena>(workspace);
         const ContextCacheOptions& cache = options.context_cache;
+        // WDDM charges pinned host memory to each adapter. Leave unused image pages unpinned
+        // there so startup, warm-up and the first request can use that memory.
+        const bool pin_images_ahead = !serialized_copy_queue();
         if (reuse_prefixes) {
             // An automatic budget is sized here, once the experts are pinned.
             const ContextCacheOptions sized = resolve_auto_host_cache_now(
@@ -1082,8 +1089,10 @@ struct Qwen4ExpCore::Impl {
             // its sequence ended, what a new request stores first), within a quarter of the
             // budget, pinned now rather than while the request that displaces them waits. Without
             // the memory, the store pins its pages as it needs them.
-            const std::uint64_t reserve = std::min<std::uint64_t>(
-                budget / 4, 2 * Store::page_rounded(i.executor->image_bytes(max_context)));
+            const std::uint64_t reserve = pin_images_ahead
+                ? std::min<std::uint64_t>(
+                      budget / 4, 2 * Store::page_rounded(i.executor->image_bytes(max_context)))
+                : 0;
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
             store.configure(
@@ -1101,10 +1110,10 @@ struct Qwen4ExpCore::Impl {
         }
         i.executor->set_span_progress(
             [this](std::uint32_t done, std::uint32_t layers) { count_span(done, layers); });
-        worker = std::thread([this] {
+        worker = std::thread([this, pin_images_ahead] {
             const DeviceWaitWatch watched(device, "Qwen4-family worker");
             device.bind_to_current_thread();
-            loop();
+            loop(pin_images_ahead);
         });
     }
 
@@ -1272,14 +1281,14 @@ struct Qwen4ExpCore::Impl {
         queue_cv.notify_all();
     }
 
-    void loop() {
+    void loop(bool pin_images_ahead) {
         for (;;) {
             {
                 std::unique_lock lock(queue_mutex);
                 const auto ready = [&] {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
-                if (!ready() && store.pins_ahead() &&
+                if (!ready() && pin_images_ahead && store.pins_ahead() &&
                     !queue_cv.wait_for(lock, kPinAheadGrace, ready)) {
                     lock.unlock();
                     store.pin_ahead();
@@ -3067,8 +3076,9 @@ struct Qwen4ExpCore::Impl {
 
     // Whether the request's next step can be a speculative round: an Engine with drafts, one token
     // to feed, an MTP state that follows the sequence, room for the round in the context, and no
-    // switch of sampling parameters pending (a reasoning block that has not closed yet when the
-    // request samples its answer differently).
+    // switch of sampling parameters pending. A post-thinking request may draft while its reasoning
+    // is still open: sample_row freezes the round's parameters before the drafts, so the switch
+    // only happens on a plain step once the reasoning block has closed.
     [[nodiscard]] bool speculates(const Request& r) const {
         // A structured row speculates while its masks are cheap enough for the round to fill its
         // columns during the verification; otherwise it decodes plainly, a mask ahead.
@@ -3076,7 +3086,7 @@ struct Qwen4ExpCore::Impl {
                instance.executor->can_draft(r.slot) &&
                r.position + drafts + 1 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
-               !(r.options.execution.post_thinking_sampling && !r.post_thinking);
+               !(r.options.execution.post_thinking_sampling && r.output.reasoning_closed());
     }
 
     // One step of every decoding request: those that speculate run one MTP round together, those
@@ -3353,11 +3363,16 @@ struct Qwen4ExpCore::Impl {
             // the target's tokens with (runtime::draft_sampling).
             std::vector<ops::SamplingConfig> mtp_configs;
             std::vector<std::int32_t> mtp_lengths;
+            static const bool probabilistic_draft_accept =
+                std::getenv("NINFER_SPARSE_DRAFT_ACCEPT") != nullptr;
             for (std::size_t j = 0; j < b; ++j) {
                 if (looked_up[j]) { continue; }
                 mtp_sequences.push_back(sequences[j]);
                 mtp_anchors.push_back(anchors[j]);
-                mtp_configs.push_back(runtime::draft_sampling(*sample_row(*batch[j]).params));
+                const auto params = *sample_row(*batch[j]).params;
+                mtp_configs.push_back(probabilistic_draft_accept
+                                          ? runtime::draft_sampling_probabilistic(params)
+                                          : runtime::draft_sampling(params));
                 mtp_lengths.push_back(static_cast<std::int32_t>(batch[j]->position));
             }
             std::vector<TokenId> mtp_drafts(mtp_sequences.size() * drafts);
@@ -3536,10 +3551,19 @@ struct Qwen4ExpCore::Impl {
         {
             auto scope = sample_workspace->scope();
             const Tensor column_starts(inputs + b * (k + 2), DType::I32, {rows_n});
+            static const bool probabilistic_draft_accept =
+                std::getenv("NINFER_SPARSE_DRAFT_ACCEPT") != nullptr;
+            const float* draft_q = nullptr;
+            Tensor confidence;
+            if (probabilistic_draft_accept) {
+                confidence = executor.draft_confidence(static_cast<std::int32_t>(k),
+                                                       static_cast<std::int32_t>(b));
+                draft_q    = static_cast<const float*>(confidence.data);
+            }
             ops::speculative_accept_coupled_drafts(
                 targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
                 accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
-                stream, &column_starts);
+                stream, &column_starts, draft_q);
         }
         auto* host = staged + b * (k + 3);
         CUDA_CHECK(

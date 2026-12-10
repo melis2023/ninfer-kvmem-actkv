@@ -657,7 +657,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     std::int32_t* licensed_counts, std::int32_t* accepted, const SamplingConfig* configs,
     std::int32_t token_domain, std::int32_t cols, std::int32_t partial_blocks,
     std::int32_t group_count, std::int32_t physical_rows, SamplingWorkspace workspace,
-    std::size_t workspace_row_stride, const std::int32_t* column_starts) {
+    std::size_t workspace_row_stride, const std::int32_t* column_starts,
+    const float* draft_q) {
     pdl::enter();
     const int row   = static_cast<int>(blockIdx.z);
     const int group = static_cast<int>(blockIdx.x);
@@ -851,9 +852,28 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                     const float* dist_prob = workspace.dist_prob + sampling_dist_offset(i, 0);
                     const int t = dist_idx[sampling_pick(cfg, dist_prob, dist_idx, n, L + i + 1,
                                                          kSamplePurposeDecode)];
-                    if (i < extent && t == row_drafts[i]) {
-                        a = i + 1;
-                        continue;
+                    if (i < extent) {
+                        const int d = row_drafts[i];
+                        bool keep   = false;
+                        if (draft_q != nullptr) {
+                            float pd = 0.0f;
+                            for (int j = 0; j < n; ++j) {
+                                if (dist_idx[j] == d) {
+                                    pd = dist_prob[j];
+                                    break;
+                                }
+                            }
+                            const float qd = draft_q[i * static_cast<int>(gridDim.z) + row];
+                            const float u  = sampling_uniform(cfg.seed, L + i + 1,
+                                                              kSamplePurposeSpeculativeAccept, 0);
+                            keep           = pd >= qd || u * qd < pd;
+                        } else {
+                            keep = t == d;
+                        }
+                        if (keep) {
+                            a = i + 1;
+                            continue;
+                        }
                     }
                     tstar      = t;
                     tstar_prob = dist_prob[0];

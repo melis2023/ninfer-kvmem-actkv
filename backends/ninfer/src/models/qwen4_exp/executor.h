@@ -377,6 +377,9 @@ public:
                         std::span<std::uint32_t> extents = {}, std::uint32_t steps = 0,
                         std::span<const ops::SamplingConfig> configs = {},
                         std::span<const std::int32_t> lengths       = {});
+    // The last DFlash2 proposal's selector probability of each draft, [K, S], for a verifier that
+    // accepts a draft with min(1, p/q) instead of requiring the target's own draw.
+    [[nodiscard]] Tensor draft_confidence(std::int32_t k, std::int32_t batch) const;
     // Runs 1..verify_tokens() + 1 tokens of each sequence (its anchor, then its drafts) at its next
     // positions without committing them, and leaves the logits of every token in logits(), one
     // column per token, sequence after sequence. The sequences' positions and states stay where

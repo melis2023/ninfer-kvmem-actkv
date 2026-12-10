@@ -77,8 +77,8 @@ void accept_coupled_drafts_typed(const Tensor& target_tokens, const Tensor& logi
                                  Tensor& lengths, Tensor& anchors, Tensor& licensed_tokens,
                                  Tensor& licensed_counts, Tensor& accepted,
                                  std::int32_t token_domain, const SamplingConfig* configs,
-                                 const std::int32_t* column_starts, DeviceSpan workspace,
-                                 cudaStream_t stream) {
+                                 const std::int32_t* column_starts, const float* draft_q,
+                                 DeviceSpan workspace, cudaStream_t stream) {
     const std::int32_t physical_rows = logits.ne[0];
     const std::int32_t cols          = drafts.ne[0] + 1;
     const std::int32_t batch         = drafts.ne[1];
@@ -122,7 +122,7 @@ void accept_coupled_drafts_typed(const Tensor& target_tokens, const Tensor& logi
         static_cast<std::int32_t*>(licensed_tokens.data),
         static_cast<std::int32_t*>(licensed_counts.data), static_cast<std::int32_t*>(accepted.data),
         configs, token_domain, cols, partial_blocks, groups, physical_rows, scratch, layout.bytes,
-        column_starts));
+        column_starts, draft_q));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -182,7 +182,7 @@ void accept_sparse_drafts_typed(const Tensor& target_tokens, const Tensor& logit
         static_cast<std::int32_t*>(licensed_counts.data),
         static_cast<std::int32_t*>(accepted_drafts.data), configs, token_domain, cols,
         partial_blocks, groups, physical_rows, scratch, layout.bytes,
-        static_cast<const std::int32_t*>(nullptr)));
+        static_cast<const std::int32_t*>(nullptr), nullptr));
 
     CUDA_CHECK(cudaGetLastError());
 }
@@ -196,16 +196,18 @@ void speculative_accept_coupled_drafts_launch(const Tensor& target_tokens, const
                                               Tensor& accepted, std::int32_t token_domain,
                                               const SamplingConfig* configs,
                                               const std::int32_t* column_starts,
-                                              DeviceSpan workspace, cudaStream_t stream) {
+                                              const float* draft_q, DeviceSpan workspace,
+                                              cudaStream_t stream) {
     if (logits.dtype == DType::FP32) {
         accept_coupled_drafts_typed<float>(target_tokens, logits, drafts, current_extents, lengths,
                                            anchors, licensed_tokens, licensed_counts, accepted,
-                                           token_domain, configs, column_starts, workspace, stream);
+                                           token_domain, configs, column_starts, draft_q, workspace,
+                                           stream);
         return;
     }
     accept_coupled_drafts_typed<__nv_bfloat16>(
         target_tokens, logits, drafts, current_extents, lengths, anchors, licensed_tokens,
-        licensed_counts, accepted, token_domain, configs, column_starts, workspace, stream);
+        licensed_counts, accepted, token_domain, configs, column_starts, draft_q, workspace, stream);
 }
 
 void speculative_accept_sparse_drafts_launch(

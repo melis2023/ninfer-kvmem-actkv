@@ -26,7 +26,8 @@ void speculative_accept_coupled_drafts_launch(const Tensor& target_tokens, const
                                               Tensor& accepted, std::int32_t token_domain,
                                               const SamplingConfig* configs,
                                               const std::int32_t* column_starts,
-                                              DeviceSpan workspace, cudaStream_t stream);
+                                              const float* draft_q, DeviceSpan workspace,
+                                              cudaStream_t stream);
 
 void speculative_accept_sparse_drafts_launch(
     const Tensor& target_tokens, const Tensor& logits, const Tensor& drafts,

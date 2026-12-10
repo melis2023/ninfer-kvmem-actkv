@@ -3600,7 +3600,7 @@ struct Executor::Impl {
         }
         // What each rank lends: the request split evenly, or what is free less a margin for the
         // allocations later startup makes (sampling, CUDA context growth).
-        constexpr std::uint64_t kMargin = 1536ULL << 20;
+        constexpr std::uint64_t kMargin = 1024ULL << 20;
         std::vector<std::uint64_t> bytes(device.size(), 0);
         for (std::size_t r = 0; r < device.size(); ++r) {
             RankBinding bind(device, r);
@@ -8158,11 +8158,24 @@ struct Executor::Impl {
     // draft whose selector probability is at or below the floor.
     void draft_dflash2(std::span<SequenceState* const> drafting,
                        std::span<const std::int32_t> anchors, std::span<std::int32_t> out,
-                       std::span<std::uint32_t> extents, std::size_t k) {
+                       std::span<std::uint32_t> extents, std::size_t k,
+                       std::span<const ops::SamplingConfig> configs = {}) {
         RankBinding bind(device, model.head_rank());
         RankState& rank        = ranks[model.head_rank()];
         const std::size_t b    = drafting.size();
         const std::size_t kk   = k;
+        // A probabilistic-acceptance round uploads the row samplers so the selector draws from
+        // its candidate distribution; a greedy round keeps the built-in temperature-0 configs.
+        if (!configs.empty()) {
+            const bool sampled = std::any_of(
+                configs.begin(), configs.end(),
+                [](const ops::SamplingConfig& c) { return c.temperature > 0.0F; });
+            if (sampled) {
+                const std::size_t rows = std::min<std::size_t>(configs.size(), b);
+                dflash2_configs.copy_from_host(configs.data(),
+                                               rows * sizeof(ops::SamplingConfig));
+            }
+        }
         const auto w           = static_cast<std::int32_t>(k + 1);
         const std::size_t r    = io_region(options.sequences) / 4;
         std::int32_t* host     = dflash2_stage();
@@ -9033,7 +9046,7 @@ struct Executor::Impl {
         if (drafter) {
             if (b != 1 ||
                 !take_follow(*drafting.front(), anchors.front(), out, extents, k, nullptr, 0)) {
-                draft_dflash2(drafting, anchors, out, extents, k);
+                draft_dflash2(drafting, anchors, out, extents, k, configs);
             }
             return static_cast<std::uint32_t>(k);
         }
@@ -9867,6 +9880,10 @@ std::uint32_t Executor::draft(std::span<const std::uint32_t> sequences,
                               std::span<const ops::SamplingConfig> configs,
                               std::span<const std::int32_t> lengths) {
     return impl_->draft(sequences, anchors, out, extents, steps, configs, lengths);
+}
+
+Tensor Executor::draft_confidence(std::int32_t k, std::int32_t batch) const {
+    return Tensor(impl_->io.confidence, DType::FP32, {k, batch});
 }
 
 bool Executor::follow(std::uint32_t sequence, const Tensor& licensed, const Tensor& count,

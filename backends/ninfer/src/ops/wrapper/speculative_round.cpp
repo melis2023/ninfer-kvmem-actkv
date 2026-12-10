@@ -191,7 +191,8 @@ void speculative_accept_coupled_drafts(const Tensor& target_tokens, const Tensor
                                        Tensor& licensed_counts, Tensor& accepted,
                                        std::int32_t token_domain, const SamplingConfig* configs,
                                        WorkspaceArena& workspace, cudaStream_t stream,
-                                       const Tensor* column_starts) {
+                                       const Tensor* column_starts,
+                                       const float* draft_q) {
     constexpr const char* op = "speculative_accept_coupled_drafts";
     const std::int32_t k     = drafts.ne[0];
     const std::int32_t batch = drafts.ne[1];
@@ -239,7 +240,7 @@ void speculative_accept_coupled_drafts(const Tensor& target_tokens, const Tensor
         target_tokens, logits, drafts, current_extents, lengths, anchors, licensed_tokens,
         licensed_counts, accepted, token_domain, configs,
         column_starts != nullptr ? static_cast<const std::int32_t*>(column_starts->data) : nullptr,
-        scratch, stream);
+        draft_q, scratch, stream);
 }
 
 void speculative_accept_sparse_drafts(
