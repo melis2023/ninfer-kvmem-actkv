@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <span>
 #include <stdexcept>
@@ -38,7 +39,15 @@ cublasHandle_t blas_handle() {
         const cublasStatus_t created = cublasCreate(&handles[device]);
         CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
         if (created != CUBLAS_STATUS_SUCCESS) {
-            throw std::runtime_error("bf16 linear: cublasCreate failed");
+            // Degrade instead of dying: the SIMT tile path below covers the same shapes, just
+            // slower. The null handle is sticky (call_once will not retry), which is right:
+            // the headroom that failed the workspace will not reappear mid-run.
+            handles[device] = nullptr;
+            std::fprintf(stderr,
+                         "ninfer: bf16 linear: cublasCreate failed (device %d, %d: %s); wide "
+                         "prefill GEMMs fall back to the SIMT tile path - a smaller "
+                         "CUBLAS_WORKSPACE_CONFIG or more free VRAM would restore cuBLAS\n",
+                         device, int(created), cublasGetStatusString(created));
         }
     });
     return handles[device];
@@ -46,8 +55,11 @@ cublasHandle_t blas_handle() {
 
 // out[T, N] = x[T, K] * weight[N, K]^T: column-major, the weight is a K x N matrix read
 // transposed, x a K x T one and out an N x T one, BF16 or FP32.
-void bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+// True when the product ran through cuBLAS; false when blas_handle could not create one
+// (VRAM headroom exhausted at first use), leaving the caller the SIMT tile path.
+bool bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     const cublasHandle_t blas = blas_handle();
+    if (blas == nullptr) { return false; }
     if (cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("bf16 linear: cublasSetStream failed");
     }
@@ -60,6 +72,7 @@ void bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
     if (status != CUBLAS_STATUS_SUCCESS) {
         throw std::runtime_error("bf16 linear: cublasGemmEx failed");
     }
+    return true;
 }
 
 template <int T, class Out>
@@ -114,7 +127,8 @@ void bf16_general_gemm_as(const Tensor& x, const Weight& weight, Tensor& out, cu
     const std::int32_t N = weight.n;
     const std::int32_t K = weight.k;
     const std::int32_t T = x.ne[1];
-    if (T >= kCublasMinTokens) { return bf16_cublas_gemm(x, weight, out, stream); }
+    // cuBLAS while a handle exists; without one, fall through to the SIMT tile kernel below.
+    if (T >= kCublasMinTokens && bf16_cublas_gemm(x, weight, out, stream)) { return; }
     if (T <= kGemvMaxTokens && K % 8 == 0 && aligned16(x.data) && aligned16(weight.qdata)) {
         return launch_gemv_width<Out>(T, x, weight, out, stream);
     }
