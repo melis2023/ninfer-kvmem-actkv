@@ -181,6 +181,7 @@ struct GgufMoeDecode {
     std::int32_t hidden = 0, width = 0, top = 0; // the banks' geometry, from begin
     void* middle              = nullptr; // BF16 [tokens * top][width]
     void* shared_middle       = nullptr; // BF16 [tokens][width]
+    void* shared_q8           = nullptr; // shared middle codes and scales for Q8_0 down rows
     unsigned long long* fixed = nullptr; // [tokens][hidden], a completion counter, group counts
     // The call's preparation: every slot's pairs, the tokens' inputs and the pairs' middles
     // quantized once for all blocks.

@@ -2202,8 +2202,8 @@ __launch_bounds__(kUpWarps * 32, 4) __global__ void moe_decode_up_kernel(MoeDeco
                            : lane;
         p.middle_qs[std::int64_t(pair) * width + 32 * g + at] = static_cast<std::int8_t>(q);
         if (lane == 0) {
-            p.middle_ds[pair * groups + g]   = make_half2(d, total);
-            p.middle_qsum[pair * groups + g] = qtotal;
+            p.middle_ds[pair * groups + g] = make_half2(d, total);
+            if (p.middle_qsum != nullptr) { p.middle_qsum[pair * groups + g] = qtotal; }
         }
     }
 }
