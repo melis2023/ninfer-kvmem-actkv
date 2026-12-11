@@ -77,26 +77,34 @@ std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b, std::string_view lab
 int round_even(double value) { return static_cast<int>(std::nearbyint(value)); }
 
 Size smart_resize_image(int height, int width, std::uint64_t min_pixels, std::uint64_t max_pixels) {
-    if (height <= 0 || width <= 0 || min_pixels == 0 || max_pixels < min_pixels) {
+    constexpr int cell_pixels     = kFactor * kFactor;
+    const std::uint64_t max_cells = max_pixels / cell_pixels;
+    if (height <= 0 || width <= 0 || min_pixels == 0 || max_pixels < min_pixels || max_cells == 0) {
         throw std::invalid_argument("invalid image resize configuration");
     }
     if (static_cast<double>(std::max(height, width)) / std::min(height, width) > 200.0) {
         throw std::invalid_argument("image aspect ratio must be at most 200");
     }
-    int h                    = round_even(static_cast<double>(height) / kFactor) * kFactor;
-    int w                    = round_even(static_cast<double>(width) / kFactor) * kFactor;
-    const std::uint64_t area = checked_mul(std::max(h, 0), std::max(w, 0), "image area");
-    if (area > max_pixels) {
-        const double beta = std::sqrt(static_cast<double>(height) * width / max_pixels);
-        h = std::max(kFactor, static_cast<int>(std::floor(height / beta / kFactor)) * kFactor);
-        w = std::max(kFactor, static_cast<int>(std::floor(width / beta / kFactor)) * kFactor);
-    } else if (area < min_pixels) {
+    int rows = round_even(static_cast<double>(height) / kFactor);
+    int cols = round_even(static_cast<double>(width) / kFactor);
+    if (std::uint64_t(rows) * cols * cell_pixels < min_pixels) {
         const double beta =
             std::sqrt(static_cast<double>(min_pixels) / (static_cast<double>(height) * width));
-        h = static_cast<int>(std::ceil(height * beta / kFactor)) * kFactor;
-        w = static_cast<int>(std::ceil(width * beta / kFactor)) * kFactor;
+        rows = static_cast<int>(std::ceil(height * beta / kFactor));
+        cols = static_cast<int>(std::ceil(width * beta / kFactor));
     }
-    return {h, w};
+    // Rounding up to the minimum can also overshoot the ceiling. If the short side
+    // needs a full cell, the long side can use at most max_cells on its own.
+    if (std::uint64_t(rows) * cols > max_cells) {
+        const double beta = std::sqrt(static_cast<double>(height) * width / max_pixels);
+        const auto fit    = [&](int pixels) {
+            const auto cells = static_cast<std::uint64_t>(pixels / beta / kFactor);
+            return static_cast<int>(std::clamp(cells, std::uint64_t{1}, max_cells));
+        };
+        rows = fit(height);
+        cols = fit(width);
+    }
+    return {rows * kFactor, cols * kFactor};
 }
 
 Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pixels,
