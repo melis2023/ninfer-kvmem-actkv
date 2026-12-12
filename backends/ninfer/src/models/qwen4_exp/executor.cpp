@@ -6924,6 +6924,9 @@ struct Executor::Impl {
         RankBinding bind(device, 0);
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::uint64_t snapshots = snapshot_reserve(0);
+        if (free <= snapshots) { return; }
+        free -= static_cast<std::size_t>(snapshots);
         const std::size_t reserve = std::max<std::size_t>(kDeviceSpanReserve, free / 4);
         if (free <= reserve) { return; }
         for (std::uint32_t chunks = span_chunks; chunks >= 2; chunks /= 2) {
@@ -6992,6 +6995,9 @@ struct Executor::Impl {
             bytes += span_ids.bytes + span_weights.bytes + span_shared.bytes + span_y.bytes;
         }
         memory.ranks[0].workspace_bytes += bytes;
+        memory.span_tokens = tokens;
+        memory.span_bytes  = bytes;
+        memory.span_groups = group > 0;
     }
 
     // One chunk of a prompt span: `count` tokens of `sequence` from its position `first`, kept from
@@ -9510,6 +9516,61 @@ struct Executor::Impl {
         }
     }
 
+    // What size_snapshot gives a snapshot of sequence 0, by rank.
+    std::vector<std::uint64_t> snapshot_bytes() const {
+        std::vector<std::uint64_t> bytes(device.size(), 0);
+        const SequenceState& sequence = sequences.at(0);
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            each_part(sequence, i, [&](std::size_t r, const LayerPlan&, const LayerState& state) {
+                for (const auto& [data, size] : recurrent_regions(state)) {
+                    if (data != nullptr) { bytes.at(r) += size; }
+                }
+            });
+        }
+        if (mtp) {
+            bytes.at(model.head_rank()) += sequence.mtp.tail.bytes + sequence.mtp_pending.bytes;
+        }
+        if (drafter) {
+            const auto lane = ring->slot_view(0);
+            bytes.at(model.head_rank()) += (lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers;
+        }
+        return bytes;
+    }
+
+    // What the Engine's snapshot and hold of every sequence take on `rank` (size_snapshot),
+    // which it sizes once the executor is in: room that a span or resident KV sized before them
+    // leaves free. The hold, which only the context cache and structured output take, counts
+    // always.
+    [[nodiscard]] std::uint64_t snapshot_reserve(std::size_t rank) const {
+        return 2 * std::uint64_t(sequences.size()) * snapshot_bytes().at(rank);
+    }
+
+    // The device bytes of sequence 0's own state, by rank: its recurrent state, indexer keys, KV
+    // (or streamed pool and map) and MTP state, which a sequence fewer gives back.
+    std::vector<std::uint64_t> sequence_bytes() const {
+        std::vector<std::uint64_t> bytes(device.size(), 0);
+        const auto add = [&](std::size_t r, const LayerState& state) {
+            for (const auto& [data, size] : recurrent_regions(state)) {
+                if (data != nullptr) { bytes.at(r) += size; }
+            }
+            bytes.at(r) += state.pooled.bytes + state.map_memory.bytes;
+            for (std::size_t i = 0; i < state.kv.size(); ++i) {
+                bytes.at(r) += state.kv[i].device.bytes + state.pool[i].bytes;
+            }
+        };
+        const SequenceState& sequence = sequences.at(0);
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            each_part(sequence, i, [&](std::size_t r, const LayerPlan&, const LayerState& state) {
+                add(r, state);
+            });
+        }
+        if (mtp) {
+            add(model.head_rank(), sequence.mtp);
+            bytes.at(model.head_rank()) += sequence.mtp_pending.bytes;
+        }
+        return bytes;
+    }
+
     void restore(std::uint32_t s, const SequenceSnapshot& from) {
         if (from.layers.size() != state_count()) {
             throw std::invalid_argument("qwen4_exp restore: the snapshot holds no state");
@@ -9851,6 +9912,14 @@ std::uint64_t Executor::graph_bytes() const { return impl_->graph_bytes; }
 
 void Executor::size_snapshot(SequenceSnapshot& out) {
     impl_->size_snapshot(impl_->sequences.at(0), out);
+}
+
+std::vector<std::uint64_t> Executor::snapshot_bytes() const {
+    return impl_->snapshot_bytes();
+}
+
+std::vector<std::uint64_t> Executor::sequence_bytes() const {
+    return impl_->sequence_bytes();
 }
 
 void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& from) {

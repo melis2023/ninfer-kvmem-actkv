@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -276,6 +277,7 @@ struct StartupLogRenderer::Impl {
             progress->clear();
             if (failure_logged) { return; }
             failure_logged = true;
+            failed_phase   = event.phase;
             logger->error("startup failed | {} | {}", presentation.active,
                           format_pretty_duration(static_cast<double>(event.elapsed_ns) * 1.0e-9));
             return;
@@ -287,6 +289,7 @@ struct StartupLogRenderer::Impl {
     std::array<PhaseProgress, kStartupPhaseCount> phases;
     std::uint64_t engine_elapsed_ns = 0;
     bool failure_logged             = false;
+    std::optional<StartupPhase> failed_phase;
 };
 
 StartupLogRenderer::StartupLogRenderer(LoggingRuntime& logging)
@@ -298,6 +301,19 @@ StartupObserver StartupLogRenderer::observer() {
     const std::shared_ptr<Impl> state = impl_;
     return StartupObserver{
         .callback = [state](const StartupEvent& event) { state->render(event); }};
+}
+
+void StartupLogRenderer::report_error(std::string_view error, std::string_view options) {
+    impl_->progress->clear();
+    impl_->logger->error("{}", format_pretty_text(error));
+    const std::optional<StartupPhase> phase = impl_->failed_phase;
+    if (phase &&
+        (*phase == StartupPhase::ProgramInitialize || *phase == StartupPhase::CudaGraphPrepare) &&
+        error.find("out of memory") != std::string_view::npos) {
+        impl_->logger->error("the requests' state, KV and workspace do not fit the device beside "
+                             "the weights: lower {}",
+                             options);
+    }
 }
 
 void StartupLogRenderer::engine_ready(const LoadSummary& load) {

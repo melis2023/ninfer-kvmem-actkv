@@ -507,7 +507,7 @@ int main(int argc, char** argv) {
         print_generation_summary(result, sampling, engine.memory_summary(), engine.runtime_stats());
         return 0;
     } catch (const std::exception& error) {
-        logger->error("{}", ninfer::product::format_pretty_text(error.what()));
+        startup_log.report_error(error.what(), "--max-context");
         return 1;
     }
 }

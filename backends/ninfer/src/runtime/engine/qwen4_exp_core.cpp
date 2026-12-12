@@ -502,17 +502,45 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s",
                            routes.c_str());
     }
+    // Every sequence's snapshot, which the context cache takes at a prompt's anchor and a branched
+    // read at its shared prefix, and its hold, which a stop string (context cache) or a banned word
+    // (structured output) keeps.
+    const bool holds = options.context_cache.enabled || options.structured_output;
+    const std::uint64_t kept = holds ? 2 : 1;
+    std::uint64_t snapshot_bytes = 0;
     {
         // The first request would otherwise load every kernel it reaches, and requests would take
         // device memory for them and for the CUDA Graphs the warm-up captures.
         StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
         instance->executor->warm_up();
-        // Every sequence's snapshot, which the context cache takes at a prompt's anchor and a
-        // branched read at its shared prefix, is sized now, beside its other state.
+        // The snapshots are sized now, beside the sequences' other state; a concurrency whose
+        // snapshots a device lacks the memory for stops here by name. On an RTX 5090, A3B's
+        // UD-IQ4_XS at 64 sequences of 2,048 positions had run out of memory in them (124 MiB a
+        // sequence) without saying why.
+        const std::vector<std::uint64_t> snapshot = instance->executor->snapshot_bytes();
+        const std::vector<std::uint64_t> room     = rank_free_bytes(device);
+        for (std::size_t r = 0; r < snapshot.size(); ++r) {
+            const std::uint64_t need = kept * executor.sequences * snapshot[r];
+            snapshot_bytes += need;
+            if (need <= room.at(r)) { continue; }
+            // Fewer sequences also give back their own state.
+            const std::uint64_t own  = instance->executor->sequence_bytes().at(r);
+            const std::uint64_t each = own + kept * snapshot[r];
+            const std::uint64_t fit  = (room.at(r) + executor.sequences * own) / each;
+            char what[512];
+            std::snprintf(what, sizeof(what),
+                          "%s: %u sequences' snapshots take %llu MiB of device %zu, which has "
+                          "%llu MiB free beside their state; about %llu sequences fit: lower "
+                          "--max-concurrency or --max-context",
+                          family.c_str(), executor.sequences,
+                          static_cast<unsigned long long>(need >> 20U), r,
+                          static_cast<unsigned long long>(room.at(r) >> 20U),
+                          static_cast<unsigned long long>(fit));
+            throw std::runtime_error(what);
+        }
         instance->snapshots.resize(executor.sequences);
         for (auto& snapshot : instance->snapshots) { instance->executor->size_snapshot(snapshot); }
-        // A stop string's hold (context cache) or a banned word's (structured output) keeps one.
-        if (options.context_cache.enabled || options.structured_output) {
+        if (holds) {
             instance->holds.resize(executor.sequences);
             for (auto& hold : instance->holds) { instance->executor->size_snapshot(hold); }
         }
@@ -564,13 +592,24 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                        pinned_block_end_note(stored) + ", read as disk experts";
     }
     const std::string mlp_place = text.dense() ? "dense MLP" : "experts in " + expert_place;
+    // A prompt span (layer-major chunks): its tokens and planes, in the workspace.
+    std::string spans;
+    if (const models::qwen4_exp::ExecutorMemory& m = instance->executor->memory();
+        m.span_tokens > 0) {
+        char line[96];
+        std::snprintf(line, sizeof(line), " in spans of %u (%.0f MiB%s)", m.span_tokens,
+                      double(m.span_bytes) / 1048576.0, m.span_groups ? ", expert groups" : "");
+        spans = line;
+    }
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "%s: %zu stage(s), prompt chunks of %u tokens, %s, n-gram table %s, state "
-                       "%.0f MiB, workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
+                       "%s: %zu stage(s), prompt chunks of %u tokens%s, %s, n-gram table %s, "
+                       "state %.0f MiB, snapshots %.0f MiB, workspace %.0f MiB, expert cache "
+                       "%.0f MiB, CUDA Graphs %.0f MiB",
                        family.c_str(), model->stages().stages(), executor.prefill_chunk,
-                       mlp_place.c_str(),
+                       spans.c_str(), mlp_place.c_str(),
                        table_place.c_str(),
                        double(instance->executor->memory().state_bytes) / 1048576.0,
+                       double(snapshot_bytes) / 1048576.0,
                        double(instance->executor->memory().workspace_bytes) / 1048576.0,
                        double(instance->executor->memory().expert_cache_bytes) / 1048576.0,
                        double(instance->executor->graph_bytes()) / 1048576.0);

@@ -371,7 +371,7 @@ int main(int argc, char** argv) {
                 first = make_service(options);
             } catch (const std::exception& exception) {
                 // The startup log names the phase that failed; this is why.
-                logger->error("{}", exception.what());
+                startup_log.report_error(exception.what(), "--max-concurrency or --max-context");
                 return 1;
             }
             definitions.push_back(
