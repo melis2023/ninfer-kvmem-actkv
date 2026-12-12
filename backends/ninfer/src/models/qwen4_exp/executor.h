@@ -243,7 +243,7 @@ public:
     // After warm_up and every other allocation of startup (snapshot buffers among them): gives
     // the automatic expert cache (host, disk or native host experts) what each device still has
     // free beyond `keep_free_bytes`, as more slots. No effect without one.
-    void grow_expert_cache(std::uint64_t keep_free_bytes);
+    void grow_expert_cache(std::uint64_t keep_free_bytes, std::uint64_t target_bytes = 0);
     // Device bytes, on the rank that took the most, of the CUDA Graphs the warm-up captured
     // (zero without CUDA Graphs).
     [[nodiscard]] std::uint64_t graph_bytes() const;
