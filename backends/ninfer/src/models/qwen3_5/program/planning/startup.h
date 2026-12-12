@@ -155,7 +155,7 @@ struct SequencePlanningInputs {
     // The masked drafter's own KV (DFlash2/DSpine): --draft-kv-dtype, default int8.
     KvCacheStorage draft_kv_storage         = KvCacheStorage::Int8Group64;
     // The MTP layer's own KV (--mtp-kv-dtype), default BF16.
-    KvCacheStorage mtp_kv_storage           = KvCacheStorage::BFloat16;
+    KvCacheStorage mtp_kv_storage           = KvCacheStorage::Fp8E4M3Row256;
     ProposalHead proposal_head              = ProposalHead::Full;
     ops::RopeYarn rope_yarn;
     MtpAttentionWindow mtp_attention_window;
@@ -211,7 +211,7 @@ struct SequencePlanImpl {
     // The masked drafter's own KV (DFlash2/DSpine): --draft-kv-dtype, default int8.
     KvCacheStorage draft_kv_storage         = KvCacheStorage::Int8Group64;
     // The MTP layer's own KV (--mtp-kv-dtype), default BF16.
-    KvCacheStorage mtp_kv_storage           = KvCacheStorage::BFloat16;
+    KvCacheStorage mtp_kv_storage           = KvCacheStorage::Fp8E4M3Row256;
     ProposalHead proposal_head              = ProposalHead::Full;
     ops::RopeYarn rope_yarn;
     MtpAttentionWindow mtp_attention_window;

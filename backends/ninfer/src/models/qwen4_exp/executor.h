@@ -81,7 +81,7 @@ struct ExecutorOptions {
     // for two heads of 256.
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     // The MTP layer's own KV cache (--mtp-kv-dtype): BF16 by default, int8 trades memory.
-    KvCacheStorage mtp_kv_storage = KvCacheStorage::BFloat16;
+    KvCacheStorage mtp_kv_storage = KvCacheStorage::Fp8E4M3Row256;
     // Positions of each sparse-attention layer's KV a sequence keeps in device memory; 0 keeps
     // all of them. Fewer than max_context streams those layers (ops/kv_stream.h): their paged KV
     // lives in pinned host memory, and the device keeps that many positions' blocks (at least

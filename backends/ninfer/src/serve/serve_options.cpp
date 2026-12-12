@@ -558,7 +558,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --draft-kv-dtype bf16|f16|int8  the masked drafter's own KV precision\n"
            "                                (default int8; bf16 and f16 keep more precision)\n"
            "  --mtp-kv-dtype bf16|fp8|int8  the MTP layer's own KV precision\n"
-           "                                (default bf16; fp8 is the upstream draft choice)\n"
+           "                                (default fp8, the upstream draft choice)\n"
            "  --draft-min-p P               confidence floor 0..1 of Flash-Next MTP, DFlash2\n"
            "                                or DSpine, of DSpine on Gemma 4, Flint or\n"
            "                                DeepSeek-V4.1, of DSpark on Gemma 4 and of\n"

@@ -788,7 +788,7 @@ struct EngineOptions {
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     // The MTP layer's own KV cache (--mtp-kv-dtype): BF16 keeps the draft head's prediction on the
     // same hidden states an unquantized cache gives; int8 trades a little of that for memory.
-    KvCacheStorage mtp_kv_storage      = KvCacheStorage::BFloat16;
+    KvCacheStorage mtp_kv_storage      = KvCacheStorage::Fp8E4M3Row256;
     // The storage was left to the Engine (no --kv-dtype): Inkling 2 then stores MXFP8 (Mxfp8),
     // the KV format its release trained with, Flint its F16 cache and DeepSeek-V4.1 its only one
     // (BFloat16 names both); the other families keep kv_cache. options() report the storage.

@@ -114,7 +114,7 @@ struct ServeOptions {
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     // --mtp-kv-dtype: the MTP layer's own cache, BF16 by default.
-    KvCacheStorage mtp_kv_storage          = KvCacheStorage::BFloat16;
+    KvCacheStorage mtp_kv_storage          = KvCacheStorage::Fp8E4M3Row256;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
     LoopKvCache loop_kv                    = LoopKvCache::PerPass; // Inkling 2: --loop-kv
     LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-omega, --loop-cd-ref
