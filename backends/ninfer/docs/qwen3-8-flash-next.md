@@ -696,6 +696,29 @@ a resident sequence give the same logits. The device memory saved goes to the ex
 or disk experts, and lets a longer context fit beside device experts. The residency scheme follows
 Strata's `kv_stream` (MIT).
 
+On one GPU with a streamed Vision tower, the tower's window reuses the streamed text stage when
+it fits: the tower finishes before the text calls, and the next text chunk reloads its history
+from the host copy. The KV pool, the host copy and the encoded image embeddings keep their own
+storage.
+
+With automatic KV placement and a drafter, the Engine plans the smaller pool before allocating
+the text workspace if either of these conditions holds after loading the weights:
+
+- The pooled keys and the scores of a prompt chunk need more than half the free device memory.
+- Full KV exceeds the free memory and the estimated streamed prompt budget also exceeds it.
+  The estimate includes the pooled keys, a 16,384-position pool, twice the staging copy (one
+  copy allows for text activations and scratch), the FP32 Gated DeltaNet matrices in each
+  sequence's live state, snapshot and hold, and 320 MiB of headroom.
+
+In the second case the Engine caps the automatic prompt chunk at 128 tokens or the verification
+batch size, whichever is larger. This applies with or without Vision. Shorter chunks can reduce
+prompt throughput. An explicit `--prefill-chunk` keeps its size.
+
+`NINFER_KV_SELECTIVE_STAGE=1` lets a streamed narrow append copy only the 64-position pages its
+indexer selects, instead of staging the whole host prefix. It applies above the verification
+width and up to 1,024 queries, with a 512-block indexer budget; the contiguous stage remains the
+default. Seal rows decode into a BF16 staging copy and keep the contiguous path.
+
 The indexer scores every block of a query's history before it selects 512, four bytes a block and
 query in the workspace, beside each attention layer's pooled keys (512 bytes a block). Where a
 drafter runs with device experts on one GPU and the pooled keys and a prompt chunk's scores would

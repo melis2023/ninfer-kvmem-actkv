@@ -173,6 +173,15 @@ Some launch sizes follow the device directly and need no profile:
   SM count and the kernel's occupancy, and the small-T attention holds its split count to whole waves
   of the device.
 
+## Selective KV staging
+
+`NINFER_KV_SELECTIVE_STAGE=1` (environment, opt-in) lets a streamed Qwen4 or Flash-Next layer's
+narrow append, above the verification width and up to 1,024 queries, copy only the 64-position
+pages its indexer selects from the host copy instead of staging the whole prefix. The contiguous
+stage stays the default; wide prefill, tensor parallelism and seal rows (which decode into a BF16
+staging copy) keep it. The host copy already includes the append, and the next contiguous stage
+reloads the history.
+
 ## SparseMoe policy keys
 
 SparseMoe, with resident or streamed experts, reads two optional keys outside automatic
