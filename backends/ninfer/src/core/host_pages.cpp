@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -27,6 +28,19 @@ namespace ninfer {
 namespace {
 
 std::string mib(std::size_t bytes) { return std::to_string((bytes + (1ULL << 20) - 1) >> 20); }
+
+#ifdef _WIN32
+// A refused commit: still a std::bad_alloc for the callers that back off on one, with a message
+// that names the commit limit.
+class CommitRefused : public std::bad_alloc {
+public:
+    explicit CommitRefused(std::string message) : message_(std::move(message)) {}
+    [[nodiscard]] const char* what() const noexcept override { return message_.c_str(); }
+
+private:
+    std::string message_;
+};
+#endif
 
 std::size_t page_bytes() noexcept {
 #ifdef _WIN32
@@ -75,7 +89,15 @@ HostPages::HostPages(std::size_t bytes) {
     }
 #ifdef _WIN32
     void* mapping = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (mapping == nullptr) { throw std::bad_alloc(); }
+    if (mapping == nullptr) {
+        // Committed memory counts against the commit limit (the RAM plus the pagefile), not
+        // against free RAM: a small or system-managed pagefile refuses it while RAM is free.
+        throw CommitRefused("failed to pin " + mib(bytes) +
+                            " MiB of host memory: Windows refused to commit it (error " +
+                            std::to_string(GetLastError()) +
+                            "); committed memory counts against the commit limit, the RAM plus "
+                            "the pagefile, which a larger fixed pagefile raises");
+    }
 #else
     void* mapping =
         mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

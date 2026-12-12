@@ -426,6 +426,12 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
         } else {
             prefix += " (system RAM, pinned)";
         }
+#if defined(_WIN32)
+        // Users whose pins failed with RAM free got through with a larger fixed pagefile (the
+        // commit limit) or with the driver's "Prefer No Sysmem Fallback" policy.
+        prefix += "; Windows also charges pinned memory to the commit limit, the RAM plus the "
+                  "pagefile, which a larger fixed pagefile raises";
+#endif
         if (pending != cudaSuccess) {
             prefix += ", after an unretrieved earlier error (";
             prefix += cudaGetErrorName(pending);

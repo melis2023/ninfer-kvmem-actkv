@@ -1,7 +1,8 @@
 // ninfer::ops - the block indexer of Qwen3.8-Flash-Next's sparse attention (contract in
 // include/ninfer/ops/qsa_indexer.h). Pooling runs one CTA per completed block. Selection scores the
-// blocks into workspace, a few tokens with one CTA per token and 64 blocks, prompts in tiles of
-// tokens x blocks (grids sized by the capacity, so a graph replays them at any position), then one
+// blocks into workspace, a few tokens with CTAs of up to eight queries and a span of blocks, prompts
+// in tiles of tokens x blocks (grids sized by the capacity, so a graph replays them at any
+// position), then one
 // CTA per query runs a four-pass radix select of the 512th key and two ordered passes that keep
 // ties at the lower block index and write the blocks in increasing order
 // (ops/common/radix_select.cuh). Past 4,096 blocks, a few queries' selections run split: a CTA per
@@ -40,7 +41,13 @@ constexpr int kBlock       = 4;
 constexpr int kTopBlocks   = 512;
 constexpr int kProjection  = kHeads * kHeadDim + kHeadDim;
 constexpr int kThreads     = 512;
-constexpr int kScoreBlocks = 64; // blocks one scoring CTA covers
+// The scalar scoring CTA: eight warps of eight blocks a pass, for up to kScoreQueries queries.
+constexpr int kScoreThreads = 256;
+constexpr int kScoreWarps   = kScoreThreads / 32;
+constexpr int kWarpBlocks   = 8; // eight blocks of four heads: a dot sum per lane
+constexpr int kPassBlocks   = kScoreWarps * kWarpBlocks;
+constexpr int kScoreQueries = 8;
+constexpr int kScorePasses  = 8;
 // Prompt tiles: queries prepared once per token, then scored in tiles of tokens x blocks.
 constexpr int kTileThreads  = 256;
 constexpr int kTileBlocks   = 64;
@@ -49,16 +56,53 @@ constexpr int kWideTokens   = 32;
 constexpr int kNarrowTokens = 16;
 constexpr int kTensorTokens = 32;
 constexpr int kTensorBlocks = 128;
-// Below these token counts the per-token scalar kernel is faster: the tiles' separate query
-// kernel and eight dependent stages cost 9-25 us, which a context of 525-700 blocks does not repay.
+// Below these token counts the scalar kernel is faster: the tiles' separate query kernel and
+// eight dependent stages cost 9-25 us, which a context of 525-700 blocks does not repay.
 constexpr int kTileMinTokens   = 64;
 constexpr int kTensorMinTokens = 80;
 // A split selection's part: a CTA of each query keeps the best 512 of every 4,096 blocks, then the
 // query's last CTA selects 512 of those, where one CTA read every block four to six times.
 constexpr int kPartBlocks = 4096;
+// The keys a split selection's CTA holds in shared memory (32 KiB): a part's 4,096, or the
+// candidates of up to 16 parts (65,536 blocks); more candidates are read from global memory.
+constexpr int kSelectCache = 8192;
 // Each query's keys take four bytes a block, and queries are selected independently, so a call past
 // the caller's key budget runs span after span of a multiple of this many queries in it.
 constexpr int kSelectSpan = 256;
+
+// A scalar scoring CTA's queries and passes of kPassBlocks blocks.
+struct ScalarPlan {
+    int per_cta = 1;
+    int passes  = 1;
+};
+
+// The CTAs of `plan` for `tokens` queries over `blocks` blocks.
+__host__ __device__ inline int scalar_ctas(int tokens, int blocks, ScalarPlan plan) {
+    const int spans = (blocks + kPassBlocks - 1) / kPassBlocks;
+    return (spans + plan.passes - 1) / plan.passes * ((tokens + plan.per_cta - 1) / plan.per_cta);
+}
+
+// The plan of `tokens` queries over the `blocks` the last of them sees: the most queries times
+// passes a CTA takes (more passes at a tie) while the CTAs keep every SM busy. A CTA's queries share
+// each key read and its passes share its queries' preparation; one query takes at most two passes,
+// whose many CTAs at long contexts hide the reads' latency better than eight. Measured on an RTX
+// 3090 at 1-63 tokens and 2,048-262,144 blocks: within 27% of the best plan at every point and 1%
+// over all, and at least 3% faster than one query a CTA over one pass of 512 threads.
+__host__ __device__ inline ScalarPlan scalar_plan(int tokens, int blocks, int multiprocessors) {
+    ScalarPlan plan;
+    for (int per_cta = 1; per_cta <= kScoreQueries; per_cta *= 2) {
+        if (per_cta > 1 && per_cta >= 2 * tokens) { break; }
+        for (int passes = 1; passes <= kScorePasses; passes *= 2) {
+            if (tokens == 1 && passes > 2) { break; }
+            if (scalar_ctas(tokens, blocks, {per_cta, passes}) < multiprocessors) { break; }
+            if (per_cta * passes > plan.per_cta * plan.passes ||
+                (per_cta * passes == plan.per_cta * plan.passes && passes > plan.passes)) {
+                plan = {per_cta, passes};
+            }
+        }
+    }
+    return plan;
+}
 
 // fl32(1e7^(-2i/64)) for i < 32: the text RoPE frequencies of theta 1e7 over 64 rotary dims.
 __device__ __forceinline__ float rope_frequency(int pair) {
@@ -520,83 +564,150 @@ __global__ void __launch_bounds__(kTileThreads, 1)
 #endif
 }
 
-// The scores of blocks [64 x, 64 x + 64) for query y (the 1/sqrt(128) scale does not change the
-// order), as orderable keys. A query that sees at most 512 blocks needs none.
+// One step of a transposed butterfly over the 2N sums v[0, 2N): a lane with `bit` set keeps
+// v[N, 2N), the other v[0, N), and each kept sum adds its partner lane's. The kept sums move to
+// v[0, N), each the addition a butterfly of that sum alone makes at this step, so after the steps
+// of bits 16 to 1 lane l holds the warp's total of sum l, rounded as a butterfly would round it.
+template <int N>
+__device__ __forceinline__ void fold_sums(float* v, int lane, int bit) {
+    const bool upper = (lane & bit) != 0;
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        const float send = upper ? v[i] : v[i + N];
+        const float keep = upper ? v[i + N] : v[i];
+        v[i]             = keep + __shfl_xor_sync(0xffffffffu, send, bit);
+    }
+}
+
+// The scores of the blocks a query sees, as orderable keys (the 1/sqrt(128) scale does not change
+// the order); a query that sees at most 512 blocks needs none. The plan (scalar_plan) follows the
+// blocks the call's last query sees, so a graph replayed at any position keeps the SMs busy: CTA i
+// takes `per_cta` queries of group i / spans and `passes` x 64 blocks of span i % spans, and the
+// CTAs past the plan's have none. Each warp prepares query heads (the RMSNorm's four 32-dim partial
+// sums, their sum and the rotation, as one 128-thread group of a head computes them), then scores
+// eight blocks a pass, each key read once for all the CTA's queries: a lane's four dims against
+// every head, and the 32 sums of eight blocks and four heads in one transposed butterfly
+// (fold_sums) whose additions are those of 32 separate butterflies, so the keys are those of a
+// warp per block and query.
 template <bool Yarn>
-__global__ void __launch_bounds__(kThreads)
+__global__ void __launch_bounds__(kScoreThreads)
     qsa_score_kernel(const __nv_bfloat16* projection, const int* first, DirectWeight query_norm,
                      float eps, bool unit_offset, const float* pooled,
-                     unsigned* __restrict__ keys_workspace, int capacity, const QsaRope rope,
-                     unsigned* __restrict__ done) {
-    __shared__ __align__(16) float query[kHeads * kHeadDim];
-    __shared__ float reduce[kHeads][4];
+                     unsigned* __restrict__ keys_workspace, int capacity, int tokens,
+                     int multiprocessors, const QsaRope rope, unsigned* __restrict__ done) {
+    __shared__ __align__(16) float query[kScoreQueries][kHeads * kHeadDim];
     pdl::arch_enter_glue();
-    projection         = pdl::arch_coherent(projection);
-    first              = pdl::arch_coherent(first);
-    pooled             = pdl::arch_coherent(pooled);
-    const int t        = blockIdx.y;
-    // A split selection's count of finished parts, from zero (qsa_split_select_kernel).
-    if (done != nullptr && blockIdx.x == 0 && threadIdx.x == 0) done[t] = 0;
-    const int position = *first + t;
-    const int blocks   = min((position + 1) / kBlock, capacity);
-    const int b0       = blockIdx.x * kScoreBlocks;
-    if (blocks <= kTopBlocks || b0 >= blocks) { return; }
-    const int tid = threadIdx.x;
+    projection    = pdl::arch_coherent(projection);
+    first         = pdl::arch_coherent(first);
+    pooled        = pdl::arch_coherent(pooled);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    // A split selection's counts of finished parts, from zero (qsa_split_select_kernel).
+    if (done != nullptr && blockIdx.x == 0) {
+        for (int t = tid; t < tokens; t += kScoreThreads) done[t] = 0;
+    }
+    const int seen = min((*first + tokens) / kBlock, capacity);
+    // No plan takes more CTAs than one query and one pass each.
+    if (seen <= kTopBlocks ||
+        static_cast<int>(blockIdx.x) >= (seen + kPassBlocks - 1) / kPassBlocks * tokens) {
+        return;
+    }
+    const ScalarPlan plan = scalar_plan(tokens, seen, multiprocessors);
+    const int passes      = plan.passes;
+    const int spans       = ((seen + kPassBlocks - 1) / kPassBlocks + passes - 1) / passes;
+    const int t0          = static_cast<int>(blockIdx.x) / spans * plan.per_cta;
+    if (t0 >= tokens) { return; }
+    const int queries   = min(plan.per_cta, tokens - t0);
+    const int position0 = *first + t0;
+    const int b0        = static_cast<int>(blockIdx.x) % spans * passes * kPassBlocks;
+    // The CTA's last query sees the most blocks.
+    const int most = min((position0 + queries) / kBlock, capacity);
+    if (most <= kTopBlocks || b0 >= most) { return; }
 
-    // Normalised, rotated query heads: four 128-thread groups.
-    const int head = tid / kHeadDim, lane = tid % kHeadDim;
-    query[tid] = __bfloat162float(projection[static_cast<std::int64_t>(t) * kProjection + tid]);
+    // Normalised, rotated query heads: row r is query r / 4's head r % 4, a lane holding dims
+    // lane + 32 i, so the rotation's pair (lane, lane + 32) is its own.
+    for (int r = warp; r < kHeads * queries; r += kScoreWarps) {
+        const int q = r / kHeads, head = r % kHeads, position = position0 + q;
+        const __nv_bfloat16* row =
+            projection + static_cast<std::int64_t>(t0 + q) * kProjection + head * kHeadDim;
+        float x[4], part[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) x[i] = __bfloat162float(row[32 * i + lane]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float square = x[i] * x[i];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) square += __shfl_xor_sync(0xffffffffu, square, offset);
+            part[i] = square;
+        }
+        const float total = part[0] + part[1] + part[2] + part[3];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            x[i] = x[i] * rsqrtf(total / kHeadDim + eps) *
+                   ((unit_offset ? 1.0f : 0.0f) + query_norm[32 * i + lane]);
+        }
+        float sine, cosine;
+        if constexpr (Yarn) {
+            yarn_sincos(rope, lane, position, &sine, &cosine);
+        } else {
+            const float angle = static_cast<float>(position) * rope_frequency(lane);
+            sincosf(angle, &sine, &cosine);
+        }
+        const float x1 = x[0], x2 = x[1];
+        x[0] = x1 * cosine - x2 * sine;
+        x[1] = x2 * cosine + x1 * sine;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) query[q][head * kHeadDim + 32 * i + lane] = x[i];
+    }
     __syncthreads();
-    {
-        // norm_rope_row synchronises the whole CTA; every group runs it together.
-        float* row = query + head * kHeadDim;
-        const float x = row[lane];
-        float square  = x * x;
-#pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) square += __shfl_xor_sync(0xffffffffu, square, offset);
-        if ((lane & 31) == 0) reduce[head][lane >> 5] = square;
-        __syncthreads();
-        const float total = reduce[head][0] + reduce[head][1] + reduce[head][2] + reduce[head][3];
-        const float normed =
-            x * rsqrtf(total / kHeadDim + eps) * ((unit_offset ? 1.0f : 0.0f) + query_norm[lane]);
-        __syncthreads();
-        row[lane] = normed;
-        __syncthreads();
-        if (lane < kRotaryPairs) {
-            float sine, cosine;
-            if constexpr (Yarn) {
-                yarn_sincos(rope, lane, position, &sine, &cosine);
-            } else {
-                const float angle = static_cast<float>(position) * rope_frequency(lane);
-                sincosf(angle, &sine, &cosine);
-            }
-            const float x1 = row[lane], x2 = row[lane + kRotaryPairs];
-            row[lane]                = x1 * cosine - x2 * sine;
-            row[lane + kRotaryPairs] = x2 * cosine + x1 * sine;
-        }
-        __syncthreads();
-    }
 
-    // One warp per block, four dims per lane against every head.
-    unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
-    const int warp = tid >> 5, warp_lane = tid & 31;
-    float4 q[kHeads];
+    for (int pass = 0; pass < passes; ++pass) {
+        const int base = b0 + (pass * kScoreWarps + warp) * kWarpBlocks;
+        if (base >= most) { break; }
+        float4 k[kWarpBlocks];
 #pragma unroll
-    for (int h = 0; h < kHeads; ++h) {
-        q[h] = reinterpret_cast<const float4*>(query + h * kHeadDim)[warp_lane];
-    }
-    for (int b = b0 + warp; b < min(b0 + kScoreBlocks, blocks); b += kThreads / 32) {
-        const float4 k = reinterpret_cast<const float4*>(pooled + static_cast<std::int64_t>(b) *
-                                                                      kHeadDim)[warp_lane];
-        float score    = 0.0f;
-#pragma unroll
-        for (int h = 0; h < kHeads; ++h) {
-            float dot = q[h].x * k.x + q[h].y * k.y + q[h].z * k.z + q[h].w * k.w;
-#pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, offset);
-            score += fmaxf(dot, 0.0f);
+        for (int j = 0; j < kWarpBlocks; ++j) {
+            k[j] = base + j < most
+                       ? reinterpret_cast<const float4*>(
+                             pooled + static_cast<std::int64_t>(base + j) * kHeadDim)[lane]
+                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
-        if (warp_lane == 0) keys[b] = order_key(score);
+        for (int q = 0; q < queries; ++q) {
+            const int blocks = min((position0 + q + 1) / kBlock, capacity);
+            if (blocks <= kTopBlocks || base >= blocks) { continue; }
+            float4 head_query[kHeads];
+#pragma unroll
+            for (int h = 0; h < kHeads; ++h) {
+                head_query[h] = reinterpret_cast<const float4*>(&query[q][h * kHeadDim])[lane];
+            }
+            float v[kWarpBlocks * kHeads];
+#pragma unroll
+            for (int j = 0; j < kWarpBlocks; ++j) {
+#pragma unroll
+                for (int h = 0; h < kHeads; ++h) {
+                    const float4& a = head_query[h];
+                    v[kHeads * j + h] = a.x * k[j].x + a.y * k[j].y + a.z * k[j].z + a.w * k[j].w;
+                }
+            }
+            // Lane l ends with block l / 4's dot with head l % 4.
+            fold_sums<16>(v, lane, 16);
+            fold_sums<8>(v, lane, 8);
+            fold_sums<4>(v, lane, 4);
+            fold_sums<2>(v, lane, 2);
+            fold_sums<1>(v, lane, 1);
+            const float head0 = fmaxf(v[0], 0.0f);
+            const float head1 = __shfl_down_sync(0xffffffffu, head0, 1);
+            const float head2 = __shfl_down_sync(0xffffffffu, head0, 2);
+            const float head3 = __shfl_down_sync(0xffffffffu, head0, 3);
+            const int b       = base + lane / kHeads;
+            if (lane % kHeads == 0 && b < blocks) {
+                float score = 0.0f;
+                score += head0;
+                score += head1;
+                score += head2;
+                score += head3;
+                keys_workspace[static_cast<std::int64_t>(t0 + q) * capacity + b] = order_key(score);
+            }
+        }
     }
 }
 
@@ -636,16 +747,20 @@ __global__ void __launch_bounds__(kThreads)
 }
 
 // CTA (x, y): part x of query y's visible blocks, [4096 x, 4096 x + 4096). Its best 512 (all of
-// a shorter last part) go to the query's candidates at 512 x in increasing block order; the last
-// part to finish (`done`, zeroed by qsa_score_kernel) selects the query's 512 among them, ranked
-// as one CTA ranks the whole row: a block of the 512 best is among its part's 512 best, and the
-// candidates run in block order, so ties keep the lower block. A query of at most 4,096 blocks is
-// selected whole by its first CTA.
+// a shorter last part) go to the query's candidates at 512 x in increasing block order, each with
+// its key; the last part to finish (`done`, zeroed by qsa_score_kernel) selects the query's 512
+// among them, ranked as one CTA ranks the whole row: a block of the 512 best is among its part's
+// 512 best, and the candidates run in block order, so ties keep the lower block. A part's keys,
+// and the candidates' keys while they fit, are read once into shared memory for the radix passes
+// (an RTX 3090 took 0.55-0.91 of the time that reading them from global memory each pass took,
+// 1 to 63 queries over 2 to 64 parts). A query of at most 4,096 blocks is selected whole by its
+// first CTA.
 __global__ void __launch_bounds__(kThreads)
     qsa_split_select_kernel(const int* first, const unsigned* keys_workspace, int capacity,
-                            int* candidates, unsigned* __restrict__ done,
+                            int* candidates, unsigned* candidate_keys, unsigned* __restrict__ done,
                             int* __restrict__ selected, int* __restrict__ counts) {
     __shared__ RadixSelectStorage storage;
+    __shared__ unsigned cache[kSelectCache];
     __shared__ bool last;
     pdl::arch_enter_glue();
     first          = pdl::arch_coherent(first);
@@ -660,23 +775,34 @@ __global__ void __launch_bounds__(kThreads)
         return;
     }
     if (part >= parts) return;
-    int* row         = candidates + static_cast<std::int64_t>(t) * gridDim.x * kTopBlocks;
-    int* mine        = row + part * kTopBlocks;
-    const int lo     = part * kPartBlocks;
-    const int length = min(blocks - lo, kPartBlocks);
+    const std::int64_t row_offset = static_cast<std::int64_t>(t) * gridDim.x * kTopBlocks;
+    int* row                      = candidates + row_offset;
+    unsigned* row_keys            = candidate_keys + row_offset;
+    int* mine                     = row + part * kTopBlocks;
+    unsigned* mine_keys           = row_keys + part * kTopBlocks;
+    const int lo                  = part * kPartBlocks;
+    const int length              = min(blocks - lo, kPartBlocks);
     if (length <= kTopBlocks) {
-        for (int i = tid; i < length; i += kThreads) mine[i] = lo + i;
+        for (int i = tid; i < length; i += kThreads) {
+            mine[i]      = lo + i;
+            mine_keys[i] = keys[lo + i];
+        }
     } else {
-        const auto key_at = [keys, lo](int i, bool& valid) {
+        for (int i = tid; i < length; i += kThreads) cache[i] = keys[lo + i];
+        __syncthreads();
+        const auto key_at = [](int i, bool& valid) {
             valid = true;
-            return keys[lo + i];
+            return cache[i];
         };
         unsigned threshold = 0;
         int keep_equal     = 0;
         radix_select_threshold<kThreads>(key_at, length, kTopBlocks, storage, threshold,
                                          keep_equal);
         (void)radix_select_compact<kThreads>(key_at, length, threshold, keep_equal, storage,
-                                             [mine, lo](int i, int slot) { mine[slot] = lo + i; });
+                                             [mine, mine_keys, lo](int i, int slot) {
+                                                 mine[slot]      = lo + i;
+                                                 mine_keys[slot] = cache[i];
+                                             });
     }
     // Every thread's candidates before thread 0's release; its acquire before every thread's reads.
     __syncthreads();
@@ -689,17 +815,29 @@ __global__ void __launch_bounds__(kThreads)
     // Every part but the last holds 512 candidates (4,096 > 512 blocks each).
     const int total =
         (parts - 1) * kTopBlocks + min(blocks - (parts - 1) * kPartBlocks, kTopBlocks);
-    const auto key_at = [keys, row](int i, bool& valid) {
-        valid = true;
-        return keys[__ldcg(row + i)];
+    const auto select = [&](auto key_at) {
+        unsigned threshold = 0;
+        int keep_equal     = 0;
+        radix_select_threshold<kThreads>(key_at, total, kTopBlocks, storage, threshold,
+                                         keep_equal);
+        const int taken = radix_select_compact<kThreads>(
+            key_at, total, threshold, keep_equal, storage,
+            [out, row](int i, int slot) { out[slot] = __ldcg(row + i); });
+        if (tid == 0) counts[t] = taken;
     };
-    unsigned threshold = 0;
-    int keep_equal     = 0;
-    radix_select_threshold<kThreads>(key_at, total, kTopBlocks, storage, threshold, keep_equal);
-    const int taken = radix_select_compact<kThreads>(
-        key_at, total, threshold, keep_equal, storage,
-        [out, row](int i, int slot) { out[slot] = __ldcg(row + i); });
-    if (tid == 0) counts[t] = taken;
+    if (total <= kSelectCache) {
+        for (int i = tid; i < total; i += kThreads) cache[i] = __ldcg(row_keys + i);
+        __syncthreads();
+        select([](int i, bool& valid) {
+            valid = true;
+            return cache[i];
+        });
+    } else {
+        select([row_keys](int i, bool& valid) {
+            valid = true;
+            return __ldcg(row_keys + i);
+        });
+    }
 }
 
 void require(bool condition, const char* message) {
@@ -733,8 +871,8 @@ void require_pooled(const Tensor& pooled) {
             "pooled must be contiguous FP32 [128, capacity]");
 }
 
-// Scoring routes. The per-token scalar kernel prepares its query in every CTA and reads the keys
-// once per token; the tiles read them once per 16 or 32 tokens after one query kernel.
+// Scoring routes. The scalar kernel prepares its queries in every CTA and reads the keys once per
+// CTA's queries; the tiles read them once per 16 or 32 tokens after one query kernel.
 enum class ScoreRoute : std::uint8_t { Scalar, Narrow, Wide, Tensor };
 
 // Whether the current device is an A100-class part (compute capability 8.0) running this binary's
@@ -905,8 +1043,9 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
         if (n >= kTileMinTokens && capacity > kTopBlocks) {
             (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, n});
         }
-        // A split selection's candidates and finished parts.
+        // A split selection's candidates, their keys and finished parts.
         if (split_selection(n, capacity)) {
+            (void)layout.alloc(DType::I32, {kTopBlocks * select_parts(capacity), n});
             (void)layout.alloc(DType::I32, {kTopBlocks * select_parts(capacity), n});
             (void)layout.alloc(DType::I32, {n});
         }
@@ -958,24 +1097,32 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
     }
     Tensor keys                 = workspace.alloc(DType::I32, {capacity, tokens});
     const bool split            = split_selection(tokens, capacity);
-    Tensor candidates, done;
+    Tensor candidates, candidate_keys, done;
     if (split) {
         candidates = workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
-        done       = workspace.alloc(DType::I32, {tokens});
+        candidate_keys =
+            workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
+        done = workspace.alloc(DType::I32, {tokens});
     }
     if (capacity > kTopBlocks) {
         const ScoreRoute route = score_route(tokens, capacity);
         if (route == ScoreRoute::Scalar) {
-            const dim3 grid(static_cast<unsigned>((capacity + kScoreBlocks - 1) / kScoreBlocks),
-                            static_cast<unsigned>(tokens));
+            // Enough CTAs for the plan at any position: the full capacity's, or twice the SMs,
+            // which a plan short of its largest queries times passes stays under.
+            const int multiprocessors =
+                static_cast<int>(detail::current_device_multiprocessors(82));
+            const int ctas = std::max(
+                2 * multiprocessors,
+                scalar_ctas(tokens, capacity, scalar_plan(tokens, capacity, multiprocessors)));
             auto* const score_kernel =
                 rope.scaled ? qsa_score_kernel<true> : qsa_score_kernel<false>;
             pdl::launch_arch(
-                grid, kThreads, 0, stream, score_kernel,
+                static_cast<unsigned>(ctas), kScoreThreads, 0, stream, score_kernel,
                 static_cast<const __nv_bfloat16*>(projection.data), first,
                 direct_weight(*weights.query_norm), eps, weights.unit_offset,
                 static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), capacity,
-                rope, split ? static_cast<unsigned*>(done.data) : static_cast<unsigned*>(nullptr));
+                tokens, multiprocessors, rope,
+                split ? static_cast<unsigned*>(done.data) : static_cast<unsigned*>(nullptr));
         } else {
             Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
             auto* const query_kernel =
@@ -1005,7 +1152,9 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         static_cast<unsigned>(tokens));
         pdl::launch_arch(grid, kThreads, 0, stream, qsa_split_select_kernel, first,
                          static_cast<const unsigned*>(keys.data), capacity,
-                         static_cast<int*>(candidates.data), static_cast<unsigned*>(done.data),
+                         static_cast<int*>(candidates.data),
+                         static_cast<unsigned*>(candidate_keys.data),
+                         static_cast<unsigned*>(done.data),
                          static_cast<int*>(selected.data), static_cast<int*>(counts.data));
     } else {
         pdl::launch_arch(static_cast<unsigned>(tokens), kThreads, 0, stream, qsa_select_kernel,
