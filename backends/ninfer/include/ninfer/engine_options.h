@@ -568,7 +568,7 @@ struct KvmemOptions {
     KvmemQuerySource query_source = KvmemQuerySource::Auto;
     // Draft ring KV storage, independent of the target's kv_cache. BF16 keeps proposal quality;
     // int8 trades some draft accuracy for capacity. There is no requirement to match the target.
-    KvCacheStorage draft_kv_storage = KvCacheStorage::BFloat16;
+    KvCacheStorage draft_kv_storage = KvCacheStorage::Int8Group64;
     // DSpine only (--spec dspine): a separate FP16 ring holding the most recent N target KV
     // tokens, read by the target verify alongside the existing nvfp4 B/R window. DFlash2 and
     // MTP never allocate or read it. A DSpine request without an explicit --kv-dspine-f16
@@ -786,6 +786,9 @@ struct EngineOptions {
     // binary16 store. Gemma 4 and Flint keep their F16 caches under either name; the Qwen3.5
     // Program and DeepSeek-V4.1 refuse it. BF16 stays the default.
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
+    // The MTP layer's own KV cache (--mtp-kv-dtype): BF16 keeps the draft head's prediction on the
+    // same hidden states an unquantized cache gives; int8 trades a little of that for memory.
+    KvCacheStorage mtp_kv_storage      = KvCacheStorage::BFloat16;
     // The storage was left to the Engine (no --kv-dtype): Inkling 2 then stores MXFP8 (Mxfp8),
     // the KV format its release trained with, Flint its F16 cache and DeepSeek-V4.1 its only one
     // (BFloat16 names both); the other families keep kv_cache. options() report the storage.

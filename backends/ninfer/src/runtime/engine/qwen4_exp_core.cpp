@@ -460,6 +460,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.vision_residency         = options.enable_vision ? options.vision_residency
                                                               : VisionResidency::Resident;
     executor.kv_cache                 = options.kv_cache;
+    executor.mtp_kv_storage           = options.mtp_kv_storage;
     // Host and disk experts trade device KV for expert slots by default. With --kvmem and no
     // explicit --kv-resident, the KVMem B+R window is the equivalent device window: Qwen4's
     // sparse-attention indexer selects the blocks a call reads while the rest of each

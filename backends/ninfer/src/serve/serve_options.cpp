@@ -555,6 +555,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
+           "  --draft-kv-dtype bf16|f16|int8  the masked drafter's own KV precision\n"
+           "                                (default int8; bf16 and f16 keep more precision)\n"
+           "  --mtp-kv-dtype bf16|int8      the MTP layer's own KV precision (default bf16)\n"
            "  --draft-min-p P               confidence floor 0..1 of Flash-Next MTP, DFlash2\n"
            "                                or DSpine, of DSpine on Gemma 4, Flint or\n"
            "                                DeepSeek-V4.1, of DSpark on Gemma 4 and of\n"
@@ -918,6 +921,13 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             else if (value == "f16") options.kvmem.draft_kv_storage = KvCacheStorage::Float16;
             else if (value == "int8") options.kvmem.draft_kv_storage = KvCacheStorage::Int8Group64;
             else throw std::invalid_argument("invalid draft-kv-dtype: " + value);
+            continue;
+        }
+        if (arg == "--mtp-kv-dtype") {
+            const std::string value = require_value(arg.c_str());
+            if (value == "bf16") options.mtp_kv_storage = KvCacheStorage::BFloat16;
+            else if (value == "int8") options.mtp_kv_storage = KvCacheStorage::Int8Group64;
+            else throw std::invalid_argument("invalid mtp-kv-dtype: " + value);
             continue;
         }
         if (kvmem_memory.parse(arg, require_value)) continue;

@@ -242,6 +242,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                               .kv_heads = dimension(config.attention->num_key_value_heads),
                               .attention_head_dim = dimension(config.attention->head_dim),
                               .kv_storage         = plan.kv_storage,
+                              .mtp_kv_storage     = plan.mtp_kv_storage,
                               .enable_mtp         = plan.features.mtp(),
                               .kv_table_rows      = static_cast<std::int32_t>(plan.max_concurrency),
                               .text_physical_page_groups = physical_pages,
@@ -332,22 +333,29 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             DFlashPersistentLayout& dflash = out.dflash.emplace();
             if (draft->full_layer_count() != 0) {
                 const PagedKVStorageLayout full_storage = paged_kv_storage_layout(
-                    KvCacheStorage::BFloat16, dimension(draft->attention.head_dim));
+                    plan.draft_kv_storage, dimension(draft->attention.head_dim));
+                const auto heads = dimension(draft->attention.num_key_value_heads);
+                std::vector<KVPlaneGeometry> layer_planes{
+                    {full_storage.key.data_dtype, full_storage.key.data_leading_extent, heads, 256},
+                    {full_storage.value.data_dtype, full_storage.value.data_leading_extent, heads,
+                     256},
+                };
+                if (full_storage.key.has_scale()) {
+                    layer_planes.push_back({full_storage.key.scale_dtype,
+                                            full_storage.key.scale_leading_extent, heads, 256});
+                }
+                if (full_storage.value.has_scale()) {
+                    layer_planes.push_back({full_storage.value.scale_dtype,
+                                            full_storage.value.scale_leading_extent, heads, 256});
+                }
                 KVPageGeometry full_geometry{
                     .page_tokens        = kPagedKVPageSize,
                     .device_plane_order = PagedKVPlaneOrder::HeadMajor,
-                    .planes =
-                        {
-                            {full_storage.key.data_dtype, full_storage.key.data_leading_extent,
-                             dimension(draft->attention.num_key_value_heads), 256},
-                            {full_storage.value.data_dtype, full_storage.value.data_leading_extent,
-                             dimension(draft->attention.num_key_value_heads), 256},
-                        },
+                    .planes             = layer_planes,
                 };
-                const auto planes = full_geometry.planes;
                 for (std::uint32_t layer = 1; layer < draft->full_layer_count(); ++layer) {
-                    full_geometry.planes.insert(full_geometry.planes.end(), planes.begin(),
-                                                planes.end());
+                    full_geometry.planes.insert(full_geometry.planes.end(), layer_planes.begin(),
+                                                layer_planes.end());
                 }
                 dflash.full = qwen3_5::PagedKVCacheLayout{
                     .pages = plan_device_kv_page_pool(
@@ -363,7 +371,7 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                     .max_context = plan.capacity,
                     .kv_heads    = dimension(draft->attention.num_key_value_heads),
                     .head_dim    = dimension(draft->attention.head_dim),
-                    .storage     = KvCacheStorage::BFloat16,
+                    .storage     = plan.draft_kv_storage,
                 };
             }
             dflash.prefill_features = add_tensor(
@@ -1868,6 +1876,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->device              = inputs.device;
     impl->context_cache       = inputs.context_cache;
     impl->kv_storage          = inputs.kv_storage;
+    impl->draft_kv_storage    = inputs.draft_kv_storage;
+    impl->mtp_kv_storage      = inputs.mtp_kv_storage;
     impl->steering_adapters   = inputs.steering_adapters;
     impl->steering_vectors    = inputs.steering_vectors;
     impl->persistent          = persistent_layout(*impl);
@@ -2236,6 +2246,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .ngram_min_match            = options.speculative.ngram_min_match,
         .speculative_backend        = options.speculative.backend,
         .kv_storage                 = options.kv_cache,
+        .draft_kv_storage           = options.kvmem.draft_kv_storage,
+        .mtp_kv_storage             = options.mtp_kv_storage,
         .proposal_head = models::planned_proposal_head(options.speculative.proposal_head),
         .rope_yarn                  = planned_rope_yarn(parameters, options),
         .mtp_attention_window       = planned_mtp_attention_window(options),
