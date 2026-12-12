@@ -15,7 +15,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 ### 速度
 
-RTX 5060 Ti 16 GB + 32 GB 系统内存，`--max-context 131072`，host experts，`--expert-cache-mib 8000`，
+RTX 5060 Ti 16 GB + 32 GB 系统内存，`--max-context 131072`，host experts，`--expert-cache-mib auto`，
 `--host-kv-mib 2048`，`--prefill-chunk 2048`。
 
 #### 短/中上下文（0.5–8K prompt / 128 output，2026-12-09）
