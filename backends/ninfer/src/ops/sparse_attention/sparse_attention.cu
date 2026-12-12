@@ -254,7 +254,8 @@ __global__ void __launch_bounds__(Group * 32)
     constexpr bool kPacked    = Storage == KvCacheStorage::Bf16Packed;
     constexpr bool kQuantized =
         Storage != KvCacheStorage::BFloat16 && Storage != KvCacheStorage::Float16 && !kPacked;
-    constexpr bool kSeal = Storage == KvCacheStorage::Seal3 || Storage == KvCacheStorage::Seal4;
+    constexpr bool kSeal = Storage == KvCacheStorage::Seal2 ||
+                            Storage == KvCacheStorage::Seal3 || Storage == KvCacheStorage::Seal4;
     // NVFP4, K8V4 and the seal rows store their values rotated as well as their keys.
     constexpr bool kRotatedValues = Storage == KvCacheStorage::Nvfp4Group16 ||
                                     Storage == KvCacheStorage::Fp8KeyNvfp4Value || kSeal;
@@ -354,7 +355,12 @@ __global__ void __launch_bounds__(Group * 32)
                 const int index = base + row;
                 if (index < end) {
                     const int p = position_at(blocks, count, tail_begin, index);
-                    if constexpr (Storage == KvCacheStorage::Seal3) {
+                    if constexpr (Storage == KvCacheStorage::Seal2) {
+                        seal_decode_plane<2, Shift>(planes.k, block_table, planes.heads, kv_head, p,
+                                                    seal_cb, &keys[row * kRowStride], lane);
+                        seal_decode_plane<2, Shift>(planes.v, block_table, planes.heads, kv_head, p,
+                                                    seal_cb, &values[row * kRowStride], lane);
+                    } else if constexpr (Storage == KvCacheStorage::Seal3) {
                         seal_decode_plane<3, Shift>(planes.k, block_table, planes.heads, kv_head, p,
                                                     seal_cb, &keys[row * kRowStride], lane);
                         seal_decode_plane<3, Shift>(planes.v, block_table, planes.heads, kv_head, p,
@@ -1076,7 +1082,8 @@ template <int Group, KvCacheStorage Storage, int Shift>
 bool launch_tensor_cores(const __nv_bfloat16* q, const int* first, const int* selected,
                          const int* counts, const KvPlanes& planes, const std::int32_t* table,
                          float scale, std::int32_t tokens, __nv_bfloat16* out, cudaStream_t stream) {
-    if constexpr (Storage == KvCacheStorage::Seal3 || Storage == KvCacheStorage::Seal4) {
+    if constexpr (Storage == KvCacheStorage::Seal2 || Storage == KvCacheStorage::Seal3 ||
+                  Storage == KvCacheStorage::Seal4) {
         // The decoded tile is FP16 and the SIMT kernel stages it; the tensor-core kernel's tile
         // path has no seal decoder, and the measured tiers do not choose it for decoded storages.
         return false;
@@ -1265,6 +1272,7 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
         NINFER_SPARSE_ATTENTION_CASE(RotatedInt4KeyInt4ValueE8)
         NINFER_SPARSE_ATTENTION_CASE(RotatedE8RootKeyInt4Value)
         NINFER_SPARSE_ATTENTION_CASE(Bf16Packed)
+        NINFER_SPARSE_ATTENTION_CASE(Seal2)
         NINFER_SPARSE_ATTENTION_CASE(Seal3)
         NINFER_SPARSE_ATTENTION_CASE(Seal4)
 #undef NINFER_SPARSE_ATTENTION_CASE

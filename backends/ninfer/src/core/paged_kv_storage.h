@@ -128,12 +128,15 @@ struct PagedKVStorageLayout {
     case KvCacheStorage::Mxfp8:
         // Inkling 2's own planes (models/inkling2/kv_format.h); no paged form.
         break;
+    case KvCacheStorage::Seal2:
     case KvCacheStorage::Seal3:
     case KvCacheStorage::Seal4:
         // One self-contained row a position (ops/kv_cache/seal_layout.h): codes, a BF16 scale and
         // the initial trellis state inside the row. 100 bytes at 3 bits, 132 at 4.
         if (head_dim == kD256KVCacheHeadDim) {
-            const std::int32_t row = storage == KvCacheStorage::Seal3 ? 100 : 132;
+            const std::int32_t row = storage == KvCacheStorage::Seal2   ? 68
+                                     : storage == KvCacheStorage::Seal3 ? 100
+                                                                        : 132;
             return symmetric({DType::U8, row, DType::U8, 0});
         }
         break;

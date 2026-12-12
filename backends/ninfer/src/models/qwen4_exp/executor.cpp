@@ -3073,7 +3073,8 @@ struct Executor::Impl {
     }
 
     [[nodiscard]] bool seal_kv() const noexcept {
-        return options.kv_cache == KvCacheStorage::Seal3 ||
+        return options.kv_cache == KvCacheStorage::Seal2 ||
+               options.kv_cache == KvCacheStorage::Seal3 ||
                options.kv_cache == KvCacheStorage::Seal4;
     }
 

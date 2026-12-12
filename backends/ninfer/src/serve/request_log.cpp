@@ -161,6 +161,8 @@ const char* kv_cache_name(ninfer::KvCacheStorage storage) {
         return "k8v4";
     case ninfer::KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case ninfer::KvCacheStorage::Seal2:
+        return "seal-2bit";
     case ninfer::KvCacheStorage::Seal3:
         return "seal-3bit";
     case ninfer::KvCacheStorage::Seal4:

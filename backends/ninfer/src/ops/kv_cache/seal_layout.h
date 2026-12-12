@@ -75,7 +75,7 @@ inline float seal_level(std::uint32_t w) noexcept {
 
 template <int Bits>
 struct SealBlockLayout {
-    static_assert(Bits == 3 || Bits == 4, "seal3 and seal4 are the coded formats");
+    static_assert(Bits >= 2 && Bits <= 4, "seal2, seal3 and seal4 are the coded formats");
 
     static constexpr int kBits      = Bits;
     static constexpr int kStates    = 1 << (10 - Bits);
@@ -111,7 +111,7 @@ using Seal4Layout = SealBlockLayout<4>;
 // four-byte aligned.
 template <int Bits>
 struct SealRowLayout {
-    static_assert(Bits == 3 || Bits == 4, "seal3 and seal4 are the coded formats");
+    static_assert(Bits >= 2 && Bits <= 4, "seal2, seal3 and seal4 are the coded formats");
 
     static constexpr int kBits        = Bits;
     static constexpr int kStates      = 1 << (10 - Bits);

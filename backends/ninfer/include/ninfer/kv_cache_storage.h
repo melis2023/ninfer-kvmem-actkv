@@ -45,6 +45,7 @@ enum class KvCacheStorage : std::uint8_t {
     // a value, one row a position in 132 / 100 bytes (ops/kv_cache/seal_codec.cuh). Rows are
     // independent, so the paged cache, its 4-position stream pool, rollback and snapshots need no
     // block bookkeeping. Opt-in through --kv-dtype seal3 / seal4.
+    Seal2,
     Seal3,
     Seal4,
 };

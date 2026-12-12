@@ -60,7 +60,10 @@ void kv_cache_append_seal_launch(const Tensor& k, const Tensor& v, const Tensor&
     auto* k_pages     = static_cast<std::uint8_t*>(cache.k_pages.data);
     auto* v_pages     = static_cast<std::uint8_t*>(cache.v_pages.data);
     const auto* table = static_cast<const std::int32_t*>(cache.block_table.data);
-    if (cache.storage == KvCacheStorage::Seal3) {
+    if (cache.storage == KvCacheStorage::Seal2) {
+        seal_append_kernel<2><<<items, 32, 0, stream>>>(k_src, v_src, pos, k_pages, v_pages, table,
+                                                        heads, tokens);
+    } else if (cache.storage == KvCacheStorage::Seal3) {
         seal_append_kernel<3><<<items, 32, 0, stream>>>(k_src, v_src, pos, k_pages, v_pages, table,
                                                         heads, tokens);
     } else {
@@ -124,7 +127,10 @@ void seal_stage_decode(const void* k_pages, const void* v_pages, const std::int3
     const auto* vp       = static_cast<const std::uint8_t*>(v_pages);
     auto* sk             = static_cast<__nv_bfloat16*>(staging_k);
     auto* sv             = static_cast<__nv_bfloat16*>(staging_v);
-    if (storage == KvCacheStorage::Seal3) {
+    if (storage == KvCacheStorage::Seal2) {
+        seal_stage_kernel<2><<<blocks, kWarps * 32, 0, stream>>>(kp, vp, table, heads, tokens, sk,
+                                                                 sv);
+    } else if (storage == KvCacheStorage::Seal3) {
         seal_stage_kernel<3><<<blocks, kWarps * 32, 0, stream>>>(kp, vp, table, heads, tokens, sk,
                                                                  sv);
     } else {
