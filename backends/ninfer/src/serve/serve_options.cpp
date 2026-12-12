@@ -557,7 +557,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                Flint and DeepSeek-V4.1)\n"
            "  --draft-kv-dtype bf16|f16|int8  the masked drafter's own KV precision\n"
            "                                (default int8; bf16 and f16 keep more precision)\n"
-           "  --mtp-kv-dtype bf16|int8      the MTP layer's own KV precision (default bf16)\n"
+           "  --mtp-kv-dtype bf16|fp8|int8  the MTP layer's own KV precision\n"
+           "                                (default bf16; fp8 is the upstream draft choice)\n"
            "  --draft-min-p P               confidence floor 0..1 of Flash-Next MTP, DFlash2\n"
            "                                or DSpine, of DSpine on Gemma 4, Flint or\n"
            "                                DeepSeek-V4.1, of DSpark on Gemma 4 and of\n"
@@ -926,6 +927,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--mtp-kv-dtype") {
             const std::string value = require_value(arg.c_str());
             if (value == "bf16") options.mtp_kv_storage = KvCacheStorage::BFloat16;
+            else if (value == "fp8") options.mtp_kv_storage = KvCacheStorage::Fp8E4M3Row256;
             else if (value == "int8") options.mtp_kv_storage = KvCacheStorage::Int8Group64;
             else throw std::invalid_argument("invalid mtp-kv-dtype: " + value);
             continue;
