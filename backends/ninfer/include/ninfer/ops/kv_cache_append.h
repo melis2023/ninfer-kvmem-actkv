@@ -3,12 +3,22 @@
 #include "core/cyclic_kv_cache.h"
 #include "core/paged_kv_view.h"
 #include "core/tensor.h"
+#include "ninfer/kv_cache_storage.h"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 
 namespace ninfer::ops {
+
+namespace detail {
+// seal3/seal4: decode the host rows [0, tokens) into the BF16 staging a prompt chunk reads, so a
+// chunk decodes each position once instead of once per query.
+void seal_stage_decode(const void* k_pages, const void* v_pages, const std::int32_t* table,
+                       std::int32_t heads, std::int32_t tokens, KvCacheStorage storage,
+                       void* staging_k, void* staging_v, cudaStream_t stream);
+} // namespace detail
+
 
 /**
  * Host launch-resource promise for device-selected prefix append. It bounds every device count

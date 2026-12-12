@@ -3072,6 +3072,36 @@ struct Executor::Impl {
                (heads != 0 ? heads : config.num_key_value_heads) * count * dtype_size(dtype);
     }
 
+    [[nodiscard]] bool seal_kv() const noexcept {
+        return options.kv_cache == KvCacheStorage::Seal3 ||
+               options.kv_cache == KvCacheStorage::Seal4;
+    }
+
+    // The staging copy a prompt chunk reads: the cache's own rows, or for seal the decoded BF16 rows
+    // (a chunk then decodes each position once, not once per query).
+    [[nodiscard]] std::uint64_t staging_plane_bytes(std::size_t plane, std::uint64_t count) const {
+        if (seal_kv()) {
+            return std::uint64_t(config.head_dim) * 2 * kPagedKVPageSize *
+                   config.num_key_value_heads * count;
+        }
+        return kv_plane_bytes(plane, kPagedKVPageSize, count);
+    }
+
+    [[nodiscard]] PagedKVLayerView seal_staging_view(const RankState& rank, std::int32_t heads,
+                                                     std::int32_t count) const {
+        PagedKVLayerView view{};
+        const auto head_dim = static_cast<std::int32_t>(config.head_dim);
+        view.k_pages = Tensor(rank.kv_staging[0].p, DType::BF16,
+                              {head_dim, static_cast<std::int32_t>(kPagedKVPageSize), heads, count});
+        view.v_pages = Tensor(rank.kv_staging[1].p, DType::BF16,
+                              {head_dim, static_cast<std::int32_t>(kPagedKVPageSize), heads, count});
+        view.block_table  = Tensor(rank.block_table.p, DType::I32, {count});
+        view.head_dim     = head_dim;
+        view.num_kv_heads = heads;
+        view.storage      = KvCacheStorage::BFloat16;
+        return view;
+    }
+
     // A view of a sparse-attention layer's KV planes `data(i)`: pages of `page_tokens` positions,
     // `count` of them, read through `table` (`entries` I32).
     template <class Data>
@@ -3147,7 +3177,7 @@ struct Executor::Impl {
             const auto planes = kv_planes();
             for (std::size_t i = 0; i < planes.size(); ++i) {
                 if (planes[i].first == 0) { continue; }
-                rank.kv_staging[i] = DeviceBuffer(kv_plane_bytes(i, kPagedKVPageSize, pages));
+                rank.kv_staging[i] = DeviceBuffer(staging_plane_bytes(i, pages));
                 memory.ranks[rank.rank].workspace_bytes += rank.kv_staging[i].bytes;
             }
         }
@@ -3159,11 +3189,23 @@ struct Executor::Impl {
     void stage(const LayerState& state, RankState& rank, std::uint32_t first) {
         if (rank.kv_staged == &state && rank.kv_staged_end >= first) { return; }
         const std::uint64_t used = (std::uint64_t(first) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        for (std::size_t i = 0; i < state.kv.size(); ++i) {
-            const KvPlane& plane = state.kv[i];
-            if (plane.p == nullptr || used == 0) { continue; }
-            CUDA_CHECK(cudaMemcpyAsync(rank.kv_staging[i].p, plane.p, plane.bytes / pages * used,
-                                       cudaMemcpyDefault, rank.stream));
+        if (seal_kv()) {
+            if (first > 0) {
+                ops::detail::seal_stage_decode(
+                    state.kv[0].p, state.kv[1].p,
+                    static_cast<const std::int32_t*>(rank.block_table.p),
+                    static_cast<std::int32_t>(config.num_key_value_heads),
+                    static_cast<std::int32_t>(first), options.kv_cache, rank.kv_staging[0].p,
+                    rank.kv_staging[1].p, rank.stream);
+            }
+        } else {
+            for (std::size_t i = 0; i < state.kv.size(); ++i) {
+                const KvPlane& plane = state.kv[i];
+                if (plane.p == nullptr || used == 0) { continue; }
+                CUDA_CHECK(cudaMemcpyAsync(rank.kv_staging[i].p, plane.p,
+                                           plane.bytes / pages * used, cudaMemcpyDefault,
+                                           rank.stream));
+            }
         }
         rank.kv_staged = &state;
     }
@@ -5136,8 +5178,14 @@ struct Executor::Impl {
                     if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
                 } else if (rank.kv_staged == &state && rank.kv_staged_end >= in.first) {
                     const PagedKVLayerView staged =
-                        kv_view([&](std::size_t i) { return rank.kv_staging[i].p; },
-                                kPagedKVPageSize, paged_count, rank.block_table.p, paged_count);
+                        seal_kv()
+                            ? seal_staging_view(rank,
+                                                static_cast<std::int32_t>(
+                                                    config.num_key_value_heads),
+                                                paged_count)
+                            : kv_view([&](std::size_t i) { return rank.kv_staging[i].p; },
+                                      kPagedKVPageSize, paged_count, rank.block_table.p,
+                                      paged_count);
                     ops::kv_cache_append(ko, v3, positions, staged, s);
                     rank.kv_staged_end = in.first + std::uint32_t(n);
                 }
@@ -5155,8 +5203,12 @@ struct Executor::Impl {
                            state.map.blocks);
         } else if (streamed) {
             stage(state, rank, in.first);
-            read = kv_view([&](std::size_t i) { return rank.kv_staging[i].p; }, kPagedKVPageSize,
-                           paged_count, rank.block_table.p, paged_count);
+            read = seal_kv()
+                       ? seal_staging_view(
+                             rank, static_cast<std::int32_t>(config.num_key_value_heads),
+                             paged_count)
+                       : kv_view([&](std::size_t i) { return rank.kv_staging[i].p; },
+                                 kPagedKVPageSize, paged_count, rank.block_table.p, paged_count);
             ops::kv_cache_append(ko, v3, positions, read, s);
             rank.kv_staged_end = in.first + std::uint32_t(n);
         }
