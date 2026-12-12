@@ -29,6 +29,10 @@ void kv_cache_append_bf16p_batch_launch(const Tensor& k, const Tensor& v, const 
                                         const Tensor& valid_columns, const Tensor& table_rows,
                                         PagedKVBatchLayerView cache, cudaStream_t stream);
 
+// SealKV seal3/seal4 rows (ops/kv_cache/seal_codec.cuh): a position is one self-contained row.
+void kv_cache_append_seal_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
+                                 PagedKVLayerView cache, cudaStream_t stream);
+
 void kv_cache_append_batch_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                   const Tensor& valid_columns, const Tensor& table_rows,
                                   PagedKVBatchLayerView cache, cudaStream_t stream);

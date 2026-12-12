@@ -106,4 +106,23 @@ struct SealBlockLayout {
 using Seal3Layout = SealBlockLayout<3>;
 using Seal4Layout = SealBlockLayout<4>;
 
+// The per-position form the paged cache uses: one row holds one position, so the block mean and its
+// 16-token grouping are absent. Codes, a BF16 row scale, then the initial trellis state; rows are
+// four-byte aligned.
+template <int Bits>
+struct SealRowLayout {
+    static_assert(Bits == 3 || Bits == 4, "seal3 and seal4 are the coded formats");
+
+    static constexpr int kBits        = Bits;
+    static constexpr int kStates      = 1 << (10 - Bits);
+    static constexpr int kSymbols     = 1 << Bits;
+    static constexpr int kCodeBytes   = Bits * kSealDim / 8; // 96 / 128
+    static constexpr int kScaleOffset = kCodeBytes;
+    static constexpr int kInitOffset  = kCodeBytes + 2;
+    static constexpr int kRowBytes    = (kCodeBytes + 3 + 3) & ~3; // 100 / 132
+};
+
+using Seal3Row = SealRowLayout<3>;
+using Seal4Row = SealRowLayout<4>;
+
 } // namespace ninfer::ops

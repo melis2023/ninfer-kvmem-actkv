@@ -50,6 +50,14 @@ __device__ __forceinline__ std::uint16_t bf16_bits(float value) {
     return __bfloat16_as_ushort(__float2bfloat16_rn(value));
 }
 
+__device__ __forceinline__ float warp_sum(float value) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_xor_sync(0xffffffffU, value, offset);
+    }
+    return value;
+}
+
 // The code of row `t`, B bits at bit t*B of the little-endian bitstream. The 64-bit window may
 // read four bytes past the row's codes; the layout keeps those bytes inside the block.
 template <int Bits>
@@ -201,6 +209,79 @@ __device__ __forceinline__ void decode_row(const std::uint8_t* __restrict__ code
         const int w         = (state << Bits) | static_cast<int>(code);
         out[t]              = cb[w] * a + mean[t];
         state               = w & (S - 1);
+    }
+}
+
+// One position, self-contained: rotate, scale, code, and store the row the paged cache addresses.
+// `src` holds the row's 256 raw values; `out` is the position's SealRowLayout row.
+template <int Bits>
+__device__ __forceinline__ void encode_and_store_row(const __nv_bfloat16* __restrict__ src,
+                                                     std::uint8_t* __restrict__ out, int lane,
+                                                     const float* __restrict__ cb,
+                                                     float* __restrict__ cost_a,
+                                                     float* __restrict__ cost_b,
+                                                     std::uint16_t* __restrict__ bp,
+                                                     float* __restrict__ zrow) {
+    float values[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) { values[j] = __bfloat162float(src[lane + 32 * j]); }
+    normalized_hadamard_d256_inplace(values, lane);
+
+    float sum = 0.0f;
+    float squares = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        sum += values[j];
+        squares += values[j] * values[j];
+    }
+    const float total  = warp_sum(sum);
+    const float energy = warp_sum(squares);
+    const float mean   = total * (1.0f / static_cast<float>(kSealDim));
+    const float variance =
+        fmaxf(energy * (1.0f / static_cast<float>(kSealDim)) - mean * mean, 1e-12f);
+    const float rho = sqrtf(variance);
+    const float a   = bf16_value(bf16_bits(rho / kSealSigmaC));
+    const float inv = kSealSigmaC / rho;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        zrow[lane + 32 * j] = __half2float(__float2half_rn(values[j] * inv));
+    }
+    __syncwarp();
+    viterbi_row<Bits>(zrow, cb, lane, cost_a, cost_b, bp, out, out + SealRowLayout<Bits>::kInitOffset);
+    __syncwarp();
+    if (lane == 0) {
+        *reinterpret_cast<std::uint16_t*>(out + SealRowLayout<Bits>::kScaleOffset) = bf16_bits(a);
+    }
+}
+
+// One row of the paged cache: the rotated values as FP16 halves, the tile's element type. Lane
+// `lane` takes every 32nd value; after the first ceil((10-B)/B) values a value's level depends
+// only on the 10-bit window the bitstream already holds, so the whole row decodes in parallel.
+template <int Bits>
+__device__ __forceinline__ unsigned window(const std::uint8_t* __restrict__ codes, int t,
+                                           unsigned init) {
+    constexpr int Lead = 10 - Bits;
+    constexpr int Prev = (Lead + Bits - 1) / Bits;
+    // The encoder's shift register puts the newest symbol in the low bits, so the state before
+    // symbol t is the previous codes packed newest first; the bitstream stores them oldest first.
+    unsigned state = 0;
+    for (int i = 1; i <= Prev && i <= t; ++i) {
+        state |= unpack<Bits>(codes, t - i) << (Bits * (i - 1));
+    }
+    if (t * Bits < Lead) { state |= init << (t * Bits); }
+    state &= (1U << Lead) - 1;
+    return (state << Bits) | unpack<Bits>(codes, t);
+}
+
+template <int Bits>
+__device__ __forceinline__ void decode_row_into(const std::uint8_t* __restrict__ row,
+                                                const float* __restrict__ cb,
+                                                __half* __restrict__ out, int lane) {
+    const float a = bf16_value(
+        *reinterpret_cast<const std::uint16_t*>(row + SealRowLayout<Bits>::kScaleOffset));
+    const unsigned init = row[SealRowLayout<Bits>::kInitOffset];
+    for (int t = lane; t < kSealDim; t += 32) {
+        out[t] = __float2half_rn(cb[window<Bits>(row, t, init)] * a);
     }
 }
 

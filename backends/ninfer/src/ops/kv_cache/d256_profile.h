@@ -143,6 +143,19 @@ inline constexpr D256KVCacheProfile d256_kv_cache_profile(ninfer::KvCacheStorage
     case ninfer::KvCacheStorage::Mxfp8:
         // Inkling 2's D128 planes only (models/inkling2/kv_format.h).
         break;
+    case ninfer::KvCacheStorage::Seal3:
+    case ninfer::KvCacheStorage::Seal4:
+        // One self-contained row a position: the trellis code bytes, then a BF16 row scale and the
+        // initial state inside the same leading extent. No scale plane.
+        return {DType::U8,
+                DType::U8,
+                storage == ninfer::KvCacheStorage::Seal3 ? 100 : 132,
+                storage == ninfer::KvCacheStorage::Seal3 ? 100 : 132,
+                0,
+                DType::U8,
+                0,
+                DType::U8,
+                0};
     }
     throw std::invalid_argument("unknown KV-cache storage profile");
 }

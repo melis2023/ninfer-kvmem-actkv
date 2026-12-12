@@ -30,6 +30,7 @@
 #include "ops/kv_cache/hadamard_d256.cuh"
 #include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/kv_cache/nvfp4_group16_codec.cuh"
+#include "ops/kv_cache/seal_codec.cuh"
 #include "ops/sparse_attention/split.h"
 
 #include <cuda_bf16.h>
@@ -219,6 +220,19 @@ using TileElement = std::conditional_t<Storage == KvCacheStorage::BFloat16 ||
                                            Storage == KvCacheStorage::Bf16Packed,
                                        __nv_bfloat16, __half>;
 
+// SealKV: one self-contained row a position, decoded to FP16 into the tile, still in the rotated
+// basis the append stored it in.
+template <int Bits, int Shift>
+__device__ __forceinline__ void seal_decode_plane(const void* __restrict__ plane,
+                                                  const std::int32_t* __restrict__ table, int heads,
+                                                  int head, int p, const float* __restrict__ cb,
+                                                  __half* __restrict__ out, int lane) {
+    constexpr int RowBytes = SealRowLayout<Bits>::kRowBytes;
+    const auto* row = static_cast<const std::uint8_t*>(plane) +
+                      plane_offset<RowBytes, Shift>(table, heads, head, p, 0);
+    seal_detail::decode_row_into<Bits>(row, cb, out, lane);
+}
+
 __device__ __forceinline__ float2 to_float2(const __nv_bfloat162& pair) {
     return __bfloat1622float2(pair);
 }
@@ -240,13 +254,15 @@ __global__ void __launch_bounds__(Group * 32)
     constexpr bool kPacked    = Storage == KvCacheStorage::Bf16Packed;
     constexpr bool kQuantized =
         Storage != KvCacheStorage::BFloat16 && Storage != KvCacheStorage::Float16 && !kPacked;
-    // NVFP4 and K8V4 store their values rotated as well as their keys.
-    constexpr bool kRotatedValues =
-        Storage == KvCacheStorage::Nvfp4Group16 || Storage == KvCacheStorage::Fp8KeyNvfp4Value;
+    constexpr bool kSeal = Storage == KvCacheStorage::Seal3 || Storage == KvCacheStorage::Seal4;
+    // NVFP4, K8V4 and the seal rows store their values rotated as well as their keys.
+    constexpr bool kRotatedValues = Storage == KvCacheStorage::Nvfp4Group16 ||
+                                    Storage == KvCacheStorage::Fp8KeyNvfp4Value || kSeal;
     constexpr int kThreads = Group * 32;
     __shared__ float query[Group][kHeadDim];
     __shared__ Element keys[kTile * kRowStride];
     __shared__ Element values[kTile * kRowStride];
+    __shared__ float seal_cb[1024];
     if constexpr (Split) {
         // A call of a few queries follows its appends and its selection in the captured chain.
         pdl::arch_enter();
@@ -285,6 +301,12 @@ __global__ void __launch_bounds__(Group * 32)
         if constexpr (kQuantized) { normalized_hadamard_d256_inplace(row, lane); }
 #pragma unroll
         for (int r = 0; r < kHeadDim / 32; ++r) { query[warp][lane + 32 * r] = row[r]; }
+    }
+    if constexpr (kSeal) {
+        for (int w = static_cast<int>(threadIdx.x); w < 1024; w += kThreads) {
+            seal_cb[w] = seal_detail::level(static_cast<std::uint32_t>(w));
+        }
+        __syncthreads();
     }
 
     // A thread takes 16-byte pieces of a tile's BF16 or FP16 rows and loads all of them before it
@@ -326,7 +348,32 @@ __global__ void __launch_bounds__(Group * 32)
     for (int base = begin; base < end; base += kTile) {
         __syncthreads();
         // Stage the tile: 32 rows of K and V, 4-byte words (the padded rows are not 16B aligned).
-        if constexpr (kQuantized) {
+        if constexpr (kSeal) {
+            constexpr int kWarps = kThreads / 32;
+            for (int row = warp; row < kTile; row += kWarps) {
+                const int index = base + row;
+                if (index < end) {
+                    const int p = position_at(blocks, count, tail_begin, index);
+                    if constexpr (Storage == KvCacheStorage::Seal3) {
+                        seal_decode_plane<3, Shift>(planes.k, block_table, planes.heads, kv_head, p,
+                                                    seal_cb, &keys[row * kRowStride], lane);
+                        seal_decode_plane<3, Shift>(planes.v, block_table, planes.heads, kv_head, p,
+                                                    seal_cb, &values[row * kRowStride], lane);
+                    } else {
+                        seal_decode_plane<4, Shift>(planes.k, block_table, planes.heads, kv_head, p,
+                                                    seal_cb, &keys[row * kRowStride], lane);
+                        seal_decode_plane<4, Shift>(planes.v, block_table, planes.heads, kv_head, p,
+                                                    seal_cb, &values[row * kRowStride], lane);
+                    }
+                } else {
+                    const __half zero = __float2half_rn(0.0f);
+                    for (int i = lane; i < kHeadDim; i += 32) {
+                        keys[row * kRowStride + i]   = zero;
+                        values[row * kRowStride + i] = zero;
+                    }
+                }
+            }
+        } else if constexpr (kQuantized) {
             for (int i = threadIdx.x; i < kTile * kChunks; i += kThreads) {
                 const int row = i / kChunks, c = i % kChunks;
                 const int index             = base + row;
@@ -1029,22 +1076,29 @@ template <int Group, KvCacheStorage Storage, int Shift>
 bool launch_tensor_cores(const __nv_bfloat16* q, const int* first, const int* selected,
                          const int* counts, const KvPlanes& planes, const std::int32_t* table,
                          float scale, std::int32_t tokens, __nv_bfloat16* out, cudaStream_t stream) {
-    if (!tensor_cores_faster<Group, Storage>(current_device_tier())) { return false; }
-    constexpr int kBytes = TcLayout<!std::is_same_v<TileElement<Storage>, __nv_bfloat16>>::kBytes;
-    constexpr int kDevices = 64;
-    static std::array<std::once_flag, kDevices> opted;
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    require(device >= 0 && device < kDevices, "device index out of range");
-    std::call_once(opted[static_cast<std::size_t>(device)], [] {
-        CUDA_CHECK(cudaFuncSetAttribute(sparse_attention_tc_kernel<Group, Storage, Shift>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes));
-    });
-    sparse_attention_tc_kernel<Group, Storage, Shift>
-        <<<dim3(tokens, planes.heads), kTcThreads, kBytes, stream>>>(
-            q, first, selected, counts, planes, table, scale, out, planes.heads * Group);
-    CUDA_CHECK(cudaGetLastError());
-    return true;
+    if constexpr (Storage == KvCacheStorage::Seal3 || Storage == KvCacheStorage::Seal4) {
+        // The decoded tile is FP16 and the SIMT kernel stages it; the tensor-core kernel's tile
+        // path has no seal decoder, and the measured tiers do not choose it for decoded storages.
+        return false;
+    } else {
+        if (!tensor_cores_faster<Group, Storage>(current_device_tier())) { return false; }
+        constexpr int kBytes =
+            TcLayout<!std::is_same_v<TileElement<Storage>, __nv_bfloat16>>::kBytes;
+        constexpr int kDevices = 64;
+        static std::array<std::once_flag, kDevices> opted;
+        int device = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        require(device >= 0 && device < kDevices, "device index out of range");
+        std::call_once(opted[static_cast<std::size_t>(device)], [] {
+            CUDA_CHECK(cudaFuncSetAttribute(sparse_attention_tc_kernel<Group, Storage, Shift>,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize, kBytes));
+        });
+        sparse_attention_tc_kernel<Group, Storage, Shift>
+            <<<dim3(tokens, planes.heads), kTcThreads, kBytes, stream>>>(
+                q, first, selected, counts, planes, table, scale, out, planes.heads * Group);
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
 }
 
 template <int Group, KvCacheStorage Storage, int Shift>
@@ -1211,6 +1265,8 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
         NINFER_SPARSE_ATTENTION_CASE(RotatedInt4KeyInt4ValueE8)
         NINFER_SPARSE_ATTENTION_CASE(RotatedE8RootKeyInt4Value)
         NINFER_SPARSE_ATTENTION_CASE(Bf16Packed)
+        NINFER_SPARSE_ATTENTION_CASE(Seal3)
+        NINFER_SPARSE_ATTENTION_CASE(Seal4)
 #undef NINFER_SPARSE_ATTENTION_CASE
     case KvCacheStorage::Mxfp8: // Inkling 2's own cache
         break;

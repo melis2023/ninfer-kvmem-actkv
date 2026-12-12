@@ -66,6 +66,12 @@ std::uint32_t validate_full_cache(const PagedKVLayerView& cache, std::int32_t kv
         }
         return static_cast<std::uint32_t>(capacity);
     }
+    if (profile.scale_leading_extent == 0 && profile.value_scale_leading_extent == 0) {
+        if (cache.k_scale_pages.data != nullptr || cache.v_scale_pages.data != nullptr) {
+            throw std::invalid_argument("kv_cache_append: cache must not have scales");
+        }
+        return static_cast<std::uint32_t>(capacity);
+    }
 
     if (cache.k_scale_pages.dtype != profile.key_scale_dtype ||
         cache.v_scale_pages.dtype != profile.value_scale_dtype) {
@@ -248,12 +254,22 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
     if (static_cast<std::uint32_t>(tokens) > capacity) {
         throw std::invalid_argument("kv_cache_append: T exceeds cache capacity");
     }
+    if (cache.storage == KvCacheStorage::Seal3 || cache.storage == KvCacheStorage::Seal4) {
+        if (cache.page_stride != 1 || cache.page_residue != 0) {
+            throw std::invalid_argument("kv_cache_append: seal KV does not divide pages by rank");
+        }
+        detail::kv_cache_append_seal_launch(k, v, positions, cache, stream);
+        return;
+    }
     detail::kv_cache_append_launch(k, v, positions, cache, stream);
 }
 
 void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                      const Tensor& valid_columns, const Tensor& table_rows,
                      PagedKVBatchLayerView cache, cudaStream_t stream) {
+    if (cache.storage == KvCacheStorage::Seal3 || cache.storage == KvCacheStorage::Seal4) {
+        throw std::invalid_argument("kv_cache_append: seal KV is single-sequence only");
+    }
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
         throw std::invalid_argument("kv_cache_append: batched k/v must be BF16");
     }

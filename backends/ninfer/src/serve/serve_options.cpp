@@ -142,6 +142,9 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "bf16p") { return KvCacheStorage::Bf16Packed; }
     // mxfp8: E4M3 values over a power-of-two scale per 32 (Inkling 2, its default).
     if (value == "mxfp8") { return KvCacheStorage::Mxfp8; }
+    // seal3/seal4: CPTC L=10 trellis over a rotated D256 row, 3 or 4 bits a value.
+    if (value == "seal3") { return KvCacheStorage::Seal3; }
+    if (value == "seal4") { return KvCacheStorage::Seal4; }
     throw std::invalid_argument("invalid kv-dtype: " + value);
 }
 
