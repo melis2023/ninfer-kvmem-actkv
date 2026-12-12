@@ -3598,24 +3598,35 @@ struct Executor::Impl {
             (residency == ExpertResidency::Host && options.expert_cache_bytes == 0)) {
             return;
         }
-        // What each rank lends: the request split evenly, or what is free less a margin for the
-        // allocations later startup makes (sampling, CUDA context growth).
-        constexpr std::uint64_t kMargin = 1536ULL << 20;
+        // What each rank lends: the request split evenly, or what is free less the reserve the rest
+        // of startup and the runtime need: a base for the CUDA context, sampling and the head, the
+        // serve buffers, the staged misses' ring, and the Vision overlay's encode window. The
+        // Vision reserve keeps a media request from spilling into WDDM shared memory; a model
+        // without the tower keeps the memory for the expert cache instead.
+        constexpr std::uint64_t kBaseReserve = 768ULL << 20;
+        constexpr std::uint64_t kLateReserve = 128ULL << 20;
+        constexpr std::uint64_t kVisionReserve = 896ULL << 20;
+        constexpr std::uint64_t kSmallReserve = 256ULL << 20;
+        // Disk experts keep their per-layer residency until staged experts can enter its slots.
+        const bool staged = residency == ExpertResidency::Host && !options.hybrid_experts.mapped_misses;
+        const bool vision_overlay = model.vision_config().has_value() &&
+                                    model.vision_overlay().has_value();
+        const std::uint64_t reserve = kBaseReserve + kLateReserve +
+                                      (staged ? kStagingBytes : 0) +
+                                      (vision_overlay ? kVisionReserve : 0);
         std::vector<std::uint64_t> bytes(device.size(), 0);
         for (std::size_t r = 0; r < device.size(); ++r) {
             RankBinding bind(device, r);
             std::size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
-            const std::uint64_t available = free_bytes > kMargin ? free_bytes - kMargin : 0;
+            const std::uint64_t available =
+                free_bytes > reserve      ? std::uint64_t(free_bytes) - reserve
+                : free_bytes > kSmallReserve ? std::uint64_t(free_bytes) - kSmallReserve
+                                             : 0;
             bytes[r] = options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache
                            ? available
                            : std::min<std::uint64_t>(available,
                                                      options.expert_cache_bytes / device.size());
-        }
-        // Disk experts keep their per-layer residency until staged experts can enter its slots.
-        const bool staged = residency == ExpertResidency::Host && !options.hybrid_experts.mapped_misses;
-        if (staged) {
-            for (auto& b : bytes) { b = b > kStagingBytes ? b - kStagingBytes : 0; }
         }
         // The automatic cache starts at half (the disk stream's pools at least at their widest
         // call): grow_expert_cache completes it once the warm-up and the rest of startup have
@@ -7960,15 +7971,23 @@ struct Executor::Impl {
         warming = false;
     }
 
-    void grow_expert_cache(std::uint64_t keep) {
+    // `target`: an explicit expert cache's requested bytes, which the startup clamp may have left
+    // short; 0 grows into all the free memory (the automatic cache).
+    void grow_expert_cache(std::uint64_t keep, std::uint64_t target = 0) {
         if (!cache && !stream && !hybrid) { return; }
+        const std::uint64_t target_rank = target != 0 ? target / device.size() : 0;
         std::vector<std::uint64_t> bytes(device.size(), 0);
         for (std::size_t r = 0; r < device.size(); ++r) {
+            if (target != 0 && memory.ranks[r].expert_cache_bytes >= target_rank) { continue; }
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_device());
             std::size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
             bytes[r] = free_bytes > keep ? free_bytes - keep : 0;
+            if (target != 0) {
+                bytes[r] = std::min<std::uint64_t>(
+                    bytes[r], target_rank - memory.ranks[r].expert_cache_bytes);
+            }
         }
         const auto added = cache    ? cache->grow(bytes)
                            : stream ? stream->grow(bytes)
@@ -9772,8 +9791,8 @@ bool Executor::loop_cd_off(std::uint32_t sequence) const {
 
 void Executor::warm_up() { impl_->warm_up(); }
 std::uint32_t Executor::prompt_step() const noexcept { return impl_->prompt_step(); }
-void Executor::grow_expert_cache(std::uint64_t keep_free_bytes) {
-    impl_->grow_expert_cache(keep_free_bytes);
+void Executor::grow_expert_cache(std::uint64_t keep_free_bytes, std::uint64_t target_bytes) {
+    impl_->grow_expert_cache(keep_free_bytes, target_bytes);
 }
 
 std::uint32_t Executor::position(std::uint32_t sequence) const {

@@ -521,9 +521,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         // in pinned Host memory, so the automatic cache takes the freed VRAM down to a 0.5 GiB
         // reserve instead of the default margin.
         const std::uint64_t growth_margin =
-            options.kvmem.selected_tokens != 0 ? (512ULL << 20) : kGrowthMargin;
+            options.kvmem.selected_tokens != 0
+                ? (512ULL << 20)
+                : (options.enable_vision && options.vision_residency == VisionResidency::Overlay
+                       ? (1024ULL << 20)
+                       : kGrowthMargin);
         if (!options.expert_cache_bytes) {
             instance->executor->grow_expert_cache(growth_margin);
+        } else if (*options.expert_cache_bytes != 0) {
+            // An explicit request that the startup clamp left short grows toward it from the
+            // headroom the warm-up and the other startup allocations left.
+            instance->executor->grow_expert_cache(growth_margin, *options.expert_cache_bytes);
         }
         warm.complete();
     }
