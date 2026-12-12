@@ -97,7 +97,7 @@ I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
   "I:\model\gsq\ninfer-newmtp\Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.ninfer" ^
   --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
   --max-context 131072 --prefill-chunk 2048 ^
-  --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
+  --expert-residency host --expert-cache-mib auto --host-kv-mib 2048 ^
   --kv-resident all --kv-dtype rk8v4 ^
   --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
   --temperature 0.9 --top-p 0.8 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
