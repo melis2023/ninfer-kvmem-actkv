@@ -9,12 +9,14 @@
 #include "core/device_launch.h"
 #include "core/device_wait.h"
 #include "core/paged_kv_storage.h"
+#include "ops/common/device_route.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -463,6 +465,21 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& map, cudaStream_t stream)
 std::size_t kv_stream_visited_bytes(std::int32_t pages) {
     require(pages > 0, "the visited set needs at least one page");
     return aligned(static_cast<std::size_t>(pages) * sizeof(int));
+}
+
+bool kv_stream_selective_stage(KvCacheStorage storage, std::int32_t heads,
+                               std::uint32_t history, std::int32_t queries) {
+    if (queries < 64 || queries > 257) { return false; }
+    // Diagnostic force for paired runs. Normal requests follow the device profile.
+    static const int forced = [] {
+        const char* value = std::getenv("NINFER_KV_SELECTIVE_STAGE");
+        if (value && (*value == '0' || *value == '1') && !value[1]) { return *value - '0'; }
+        return -1;
+    }();
+    if (forced >= 0) { return forced == 1; }
+    return storage == KvCacheStorage::Int8Group64 && heads == 2 &&
+           device_route_schedule("kv_stream/selected/int8/h2",
+                                 static_cast<std::int32_t>(history)) == "on";
 }
 
 void kv_stream_stage_selected(const Tensor& first_position, const Tensor& selected,

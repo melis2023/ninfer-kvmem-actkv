@@ -715,9 +715,9 @@ batch size, whichever is larger. This applies with or without Vision. Shorter ch
 prompt throughput. An explicit `--prefill-chunk` keeps its size.
 
 `NINFER_KV_SELECTIVE_STAGE=1` lets a streamed narrow append copy only the 64-position pages its
-indexer selects, instead of staging the whole host prefix. It applies above the verification
-width and up to 1,024 queries, with a 512-block indexer budget; the contiguous stage remains the
-default. Seal rows decode into a BF16 staging copy and keep the contiguous path.
+indexer selects, instead of staging the whole host prefix. It applies to 64 to 257 queries with
+a 512-block indexer budget; the contiguous stage remains the default. Seal rows decode into a
+BF16 staging copy and keep the contiguous path.
 
 The indexer scores every block of a query's history before it selects 512, four bytes a block and
 query in the workspace, beside each attention layer's pooled keys (512 bytes a block). Where a

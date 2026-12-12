@@ -82,6 +82,11 @@ void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int3
 // queries. Unselected pages are unspecified. Capturable. The visited array is aligned device
 // scratch of kv_stream_visited_bytes(pages) bytes, cleared on every call.
 [[nodiscard]] std::size_t kv_stream_visited_bytes(std::int32_t pages);
+// Whether a narrow streamed append takes the page-selective path: 64 to 257 queries, with
+// NINFER_KV_SELECTIVE_STAGE=0/1 forcing the contiguous/page copy for paired runs, else the
+// installed device profile's `kv_stream/selected/int8/h2` band at `history` positions.
+[[nodiscard]] bool kv_stream_selective_stage(KvCacheStorage storage, std::int32_t heads,
+                                             std::uint32_t history, std::int32_t queries);
 void kv_stream_stage_selected(const Tensor& first_position, const Tensor& selected,
                               const Tensor& counts, const PagedKVLayerView& host,
                               const PagedKVLayerView& staging, void* visited,

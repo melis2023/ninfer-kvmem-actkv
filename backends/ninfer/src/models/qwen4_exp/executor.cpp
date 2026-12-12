@@ -946,7 +946,6 @@ struct RankState {
     // When the Vision window shares the streamed text stage, this arena owns the stage and
     // the overlay borrows its first window_bytes. The next text chunk reloads the stage.
     DeviceBuffer kv_staging_backing;
-    DeviceBuffer kv_visited;
     const LayerState* kv_staged = nullptr;
     std::uint32_t kv_staged_end = 0;
     // A looping loop adapter's pass states of a chunk's columns, on a rank that runs its core, and
@@ -3235,15 +3234,6 @@ struct Executor::Impl {
         memory.kv_bytes += device_kv;
     }
 
-    // This first port is deliberately opt-in. The contiguous stage remains the default.
-    static bool selective_stage() {
-        static const bool enabled = [] {
-            const char* value = std::getenv("NINFER_KV_SELECTIVE_STAGE");
-            return value != nullptr && value[0] == '1' && value[1] == '\0';
-        }();
-        return enabled;
-    }
-
     // Streamed layers: each rank that runs one gets the staging copy a prompt chunk reads.
     void allocate_staging() {
         if (stream_slots == 0) { return; }
@@ -3283,14 +3273,6 @@ struct Executor::Impl {
                     rank.stage_planes[i] = rank.kv_staging[i].p;
                     memory.ranks[rank.rank].workspace_bytes += rank.kv_staging[i].bytes;
                 }
-            }
-            // Seal rows decode into a BF16 staging copy, so the page copy below (which
-            // requires the host and staging copies to share a storage) cannot serve them.
-            if (selective_stage() && !seal_storage(options.kv_cache) && !tensor() &&
-                config.indexer_block_budget() == 512) {
-                rank.kv_visited =
-                    DeviceBuffer(ops::kv_stream_visited_bytes(static_cast<std::int32_t>(pages)));
-                memory.ranks[rank.rank].workspace_bytes += rank.kv_visited.bytes;
             }
         }
     }
@@ -5270,8 +5252,10 @@ struct Executor::Impl {
                     rank.block_table.p, paged_count, nk, state.storage);
         const bool streamed = state.map.table != nullptr;
         const bool pooled_read = streamed && n <= static_cast<std::int32_t>(stream_width);
-        const bool selective = streamed && !pooled_read && rank.kv_visited.p != nullptr &&
-                               n <= 1024 && nk == config.num_key_value_heads;
+        const bool selective = streamed && !pooled_read && !seal_storage(options.kv_cache) &&
+                               std::uint32_t(n) < options.prefill_chunk &&
+                               rank.kv_staged != &state && nk == config.num_key_value_heads &&
+                               ops::kv_stream_selective_stage(options.kv_cache, nk, in.first, n);
         const auto block       = [](std::uint32_t position) {
             return static_cast<std::int32_t>(position / ops::kKvStreamPageTokens);
         };
@@ -5344,8 +5328,10 @@ struct Executor::Impl {
         } else if (selective) {
             // Selection is ready. The host copy already holds the append. A partial stage must
             // never be treated as a complete prefix by the next contiguous stage or KV-only pass.
-            ops::kv_stream_stage_selected(first, selected, counts, cache, read, rank.kv_visited.p,
-                                          s);
+            auto scope = ws.scope();
+            const auto visited = ws.alloc_bytes(
+                ops::kv_stream_visited_bytes(static_cast<std::int32_t>(pages)));
+            ops::kv_stream_stage_selected(first, selected, counts, cache, read, visited.data, s);
             rank.kv_staged = nullptr;
             rank.kv_staged_end = 0;
         }
