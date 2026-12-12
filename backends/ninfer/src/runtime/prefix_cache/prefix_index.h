@@ -284,6 +284,10 @@ public:
     std::uint32_t evict_backed_device_blocks(std::uint32_t blocks);
     [[nodiscard]] std::uint32_t device_evictable_blocks() const noexcept;
     [[nodiscard]] std::uint32_t device_backed_evictable_blocks() const noexcept;
+    // Admission may also reclaim a slot image together with its tail after the LRU runs out.
+    // Opportunistic cache writes and prefetch keep those pairs intact.
+    [[nodiscard]] std::uint32_t admission_reclaimable_blocks() const noexcept;
+    [[nodiscard]] bool evict_slot_tail();
 
     // ---- host residency (§9.3)
     // ------------------------------------------------------------------- Allocates a slab for a
@@ -462,6 +466,14 @@ private:
     void refresh_node(std::uint32_t node);
     void refresh_tail(std::uint32_t snapshot);
 
+    struct SlotVictims {
+        std::uint32_t superseded = kNoId;
+        std::uint32_t backed     = kNoId;
+        std::uint32_t unbacked   = kNoId;
+    };
+    [[nodiscard]] bool reclaimable_tail(std::uint32_t slot) const noexcept;
+    [[nodiscard]] SlotVictims slot_victims(bool tails_only) const;
+    void drop_device_image(std::uint32_t slot);
     std::uint32_t evict_device_entries(std::uint32_t blocks, bool unbacked);
     void lru_remove(std::uint32_t entry);
     void lru_append(std::uint32_t entry, std::uint8_t list);

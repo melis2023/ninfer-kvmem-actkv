@@ -26,7 +26,7 @@ struct SplitAttention {
     const std::int32_t* first       = nullptr;
     const std::int32_t* selected    = nullptr;
     const std::int32_t* counts      = nullptr;
-    const void* k_pages             = nullptr; // BF16, pages of 64 positions
+    const void* k_pages             = nullptr; // BF16, pages of 64 or 4 positions
     const void* v_pages             = nullptr;
     const std::int32_t* block_table = nullptr;
     float* partial                  = nullptr;
@@ -35,6 +35,7 @@ struct SplitAttention {
     std::int32_t tokens             = 0;
     std::int32_t kv_heads           = 0;
     std::int32_t group              = 0; // query heads per KV head
+    bool streamed                   = false;
     AttentionGate gate;
 };
 

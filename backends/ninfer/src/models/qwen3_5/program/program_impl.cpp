@@ -360,9 +360,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                                                     kCausalScoreMaximumTile * sizeof(float))
                                               : std::nullopt),
       ordinary_host(
-          !plan.causal_scoring && (plan.speculative_backend == SpeculativeBackend::None ||
-                                   (plan.speculative_backend == SpeculativeBackend::Mtp &&
-                                    plan.max_concurrency > kMaximumSpeculativeRows))
+          qwen3_5::needs_ordinary_frame(plan.speculative_backend, plan.causal_scoring)
               ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::OrdinaryDecodeIngress) +
                                                      sizeof(qwen3_5::OrdinaryDecodeEgress))
               : std::nullopt),
@@ -783,10 +781,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (io.mtp_decode.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
         throw std::logic_error("MTP decode frame does not match the sequence plan");
     }
-    if (io.ordinary.has_value() !=
-        (!causal_scoring && (speculative_backend == SpeculativeBackend::None ||
-                             (speculative_backend == SpeculativeBackend::Mtp &&
-                              max_concurrency > kMaximumSpeculativeRows)))) {
+    if (io.ordinary.has_value() != qwen3_5::needs_ordinary_frame(speculative_backend, causal_scoring)) {
         throw std::logic_error("ordinary decode frame does not match the sequence plan");
     }
     if (io.dflash_prefill.has_value() != is_masked_draft_backend(speculative_backend)) {

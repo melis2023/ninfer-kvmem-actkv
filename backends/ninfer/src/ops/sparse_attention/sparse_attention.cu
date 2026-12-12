@@ -1234,7 +1234,7 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
             workspace.alloc(DType::FP32, {kPartialFloats, q_heads, kSplits, tokens});
         partial_p = static_cast<float*>(partial.data);
     }
-    if (partial_p != nullptr && cache.storage == KvCacheStorage::BFloat16 && !streamed &&
+    if (partial_p != nullptr && cache.storage == KvCacheStorage::BFloat16 &&
         detail::split_attention_supported(group, q_heads)) {
         detail::launch_split_attention({.q           = q_p,
                                         .first       = first_p,
@@ -1249,6 +1249,7 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
                                         .tokens      = tokens,
                                         .kv_heads    = heads,
                                         .group       = group,
+                                        .streamed    = streamed,
                                         .gate        = gate},
                                        stream);
         return;

@@ -76,6 +76,17 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
 void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,
                      cudaStream_t stream);
 
+// Copy only the 64-position identity-layout pages referenced by a call's selected
+// four-position blocks and incomplete blocks. Both views must have the same geometry
+// and identity table; host KV already includes the current append. Up to 1024 consecutive
+// queries. Unselected pages are unspecified. Capturable. The visited array is aligned device
+// scratch of kv_stream_visited_bytes(pages) bytes, cleared on every call.
+[[nodiscard]] std::size_t kv_stream_visited_bytes(std::int32_t pages);
+void kv_stream_stage_selected(const Tensor& first_position, const Tensor& selected,
+                              const Tensor& counts, const PagedKVLayerView& host,
+                              const PagedKVLayerView& staging, void* visited,
+                              cudaStream_t stream);
+
 struct KvStreamCounters {
     std::uint64_t calls = 0, lookups = 0, copies = 0;
     bool overflow = false; // a call needed more slots than the pool has (never with the minimum)

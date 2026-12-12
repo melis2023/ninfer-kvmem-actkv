@@ -78,11 +78,7 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
     validate_spec(spec);
     RoundStateLayout layout;
     layout.spec = spec;
-    // Under MTP, rounds of more rows than a speculative round holds are ordinary rounds whose MTP
-    // layer writes each row's KV at the round's position.
-    const bool mtp_ordinary =
-        spec.backend == SpeculativeBackend::Mtp && spec.batch_capacity > kMaximumSpeculativeRows;
-    if (!spec.causal_scoring && (spec.backend == SpeculativeBackend::None || mtp_ordinary)) {
+    if (needs_ordinary_frame(spec.backend, spec.causal_scoring)) {
         OrdinaryDecodeStateLayout& ordinary = layout.ordinary.emplace();
         ordinary.ingress =
             builder.add(sizeof(OrdinaryDecodeIngress), 256, "ordinary decode ingress");
@@ -95,7 +91,7 @@ RoundStateLayout begin_round_state_layout(LayoutBuilder& builder, const RoundSta
             add_tensor(builder, DType::BF16,
                        {spec.hidden, checked_i32(spec.batch_capacity, "RoundState batch capacity")},
                        "ordinary decode hidden");
-        if (mtp_ordinary) {
+        if (spec.backend == SpeculativeBackend::Mtp) {
             ordinary.mtp_hidden = add_tensor(
                 builder, DType::BF16,
                 {spec.hidden, checked_i32(spec.batch_capacity, "RoundState batch capacity")},

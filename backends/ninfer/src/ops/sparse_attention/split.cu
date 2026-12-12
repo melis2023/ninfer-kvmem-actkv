@@ -66,7 +66,7 @@ __device__ __forceinline__ unsigned bf16_pair(float a, float b) {
 }
 
 // The loops stay rolled: unrolled into 15 KB of code the kernel ran slower on an RTX 5090.
-template <int Group>
+template <int Group, int Shift>
 __global__ void __launch_bounds__(kThreads, 2)
     split_attention_kernel(const __nv_bfloat16* q, const std::int32_t* first,
                            const std::int32_t* selected, const std::int32_t* counts,
@@ -103,16 +103,17 @@ __global__ void __launch_bounds__(kThreads, 2)
     const int* blocks = selected + static_cast<std::int64_t>(t) * kSparseTopBlocks + (index >> 2);
     const int start0  = index < 4 * count ? blocks[0] * 4 : own;
     const int start1  = index + 4 < 4 * count ? blocks[1] * 4 : own;
-    const int page0   = index < total ? block_table[start0 >> kPagedKVPageShift] : 0;
-    const int page1   = index + 4 < total ? block_table[start1 >> kPagedKVPageShift] : 0;
+    const int page0   = index < total ? block_table[start0 >> Shift] : 0;
+    const int page1   = index + 4 < total ? block_table[start1 >> Shift] : 0;
 #pragma unroll 1
     for (int j = 0; j < 8; ++j) {
         const bool live = index + j < total; // else its probability is zero; so is its value row
         const int p     = (j < 4 ? start0 : start1) + (j & 3);
-        const std::int64_t offset =
-            live ? paged_kv_element_offset<kHeadDim>(j < 4 ? page0 : page1, kv_head,
-                                                     p & kPagedKVPageMask, 8 * lane, kv_heads)
-                 : 0;
+        const std::int64_t page_head =
+            static_cast<std::int64_t>(j < 4 ? page0 : page1) * kv_heads + kv_head;
+        const std::int64_t offset = live ? ((page_head << Shift) + (p & ((1 << Shift) - 1))) *
+                                                kHeadDim + 8 * lane
+                                         : 0;
         const int row = 8 * warp + j;
         cp_async_zfill<16, Cache::cg>(&m.keys[row][8 * lane], k_pages + offset, live ? 16 : 0);
         cp_async_zfill<16, Cache::cg>(&m.values[row][8 * lane], v_pages + offset, live ? 16 : 0);
@@ -359,7 +360,7 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("sparse attention: ") + message); }
 }
 
-template <int Group>
+template <int Group, int Shift>
 void launch_partials(const SplitAttention& call, cudaStream_t stream) {
     constexpr int kDevices = 64;
     static std::array<std::once_flag, kDevices> opted;
@@ -367,17 +368,26 @@ void launch_partials(const SplitAttention& call, cudaStream_t stream) {
     CUDA_CHECK(cudaGetDevice(&device));
     require(device >= 0 && device < kDevices, "device index out of range");
     std::call_once(opted[static_cast<std::size_t>(device)], [] {
-        CUDA_CHECK(cudaFuncSetAttribute(split_attention_kernel<Group>,
+        CUDA_CHECK(cudaFuncSetAttribute(split_attention_kernel<Group, Shift>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         static_cast<int>(sizeof(SplitLayout))));
     });
     pdl::launch_arch(dim3(call.tokens, call.kv_heads, kSplits), dim3(kThreads), sizeof(SplitLayout),
-                     stream, split_attention_kernel<Group>,
+                     stream, split_attention_kernel<Group, Shift>,
                      static_cast<const __nv_bfloat16*>(call.q), call.first, call.selected,
                      call.counts, static_cast<const __nv_bfloat16*>(call.k_pages),
                      static_cast<const __nv_bfloat16*>(call.v_pages), call.block_table, call.scale,
                      call.partial, call.kv_heads);
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <int Group>
+void launch_partials(const SplitAttention& call, cudaStream_t stream) {
+    if (call.streamed) {
+        launch_partials<Group, 2>(call, stream);
+    } else {
+        launch_partials<Group, kPagedKVPageShift>(call, stream);
+    }
 }
 
 void launch_merge(const SplitAttention& call, cudaStream_t stream) {

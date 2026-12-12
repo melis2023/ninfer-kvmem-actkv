@@ -44,6 +44,12 @@ struct RoundStateSpec {
     std::uint32_t loop_columns = 0;
 };
 
+// The MTP gate probes ordinary rounds even for one lane. A masked drafter always uses
+// its own frame, and scoring does not decode.
+[[nodiscard]] constexpr bool needs_ordinary_frame(SpeculativeBackend backend, bool scoring) noexcept {
+    return !scoring && (backend == SpeculativeBackend::None || backend == SpeculativeBackend::Mtp);
+}
+
 // Stable pinned/device transfer format for ordinary decode. The full fixed-size object is copied
 // once per round; only its exact-B prefixes are consumed by the model schedule.
 struct OrdinaryDecodeIngress {

@@ -848,6 +848,78 @@ void PrefixCacheIndex::abort_tail_device_fill(SnapshotRef ref) {
 
 // ---- snapshots ---------------------------------------------------------------------------------
 
+bool PrefixCacheIndex::reclaimable_tail(std::uint32_t slot) const noexcept {
+    if (slot_state_[slot] != SlotState::Owned) { return false; }
+    const Snapshot& owner = snapshots_[slot_owner_[slot]];
+    return owner.pins == 0 && owner.tail_device_copy == CopyState::Resident;
+}
+
+std::uint32_t PrefixCacheIndex::admission_reclaimable_blocks() const noexcept {
+    std::uint32_t blocks = device_evictable_blocks();
+    for (std::uint32_t slot = 0; slot < slot_state_.size(); ++slot) {
+        if (reclaimable_tail(slot)) { ++blocks; }
+    }
+    return blocks;
+}
+
+void PrefixCacheIndex::drop_device_image(std::uint32_t slot) {
+    const std::uint32_t owner = slot_owner_[slot];
+    backend_->drop_snapshot_device_image(ref_of_snapshot(owner));
+    snapshots_[owner].device_slot = kNoId;
+    slot_owner_[slot]             = kNoId;
+    set_slot(slot, SlotState::Free);
+    refresh_tail(owner);
+}
+
+PrefixCacheIndex::SlotVictims PrefixCacheIndex::slot_victims(bool tails_only) const {
+    SlotVictims victims;
+    auto& [superseded, backed, unbacked] = victims;
+    for (std::uint32_t slot = 0; slot < slot_state_.size(); ++slot) {
+        if (slot_state_[slot] != SlotState::Owned || (tails_only && !reclaimable_tail(slot))) {
+            continue;
+        }
+        const Snapshot& owner = snapshots_[slot_owner_[slot]];
+        if (owner.pins != 0) { continue; }
+        if (owner.superseded) {
+            if (superseded == kNoId ||
+                owner.superseded_tick < snapshots_[slot_owner_[superseded]].superseded_tick) {
+                superseded = slot;
+            }
+        } else if (owner.host != CopyState::Resident || (tails_only && !config_.host_blocks)) {
+            const Snapshot* best = unbacked == kNoId ? nullptr : &snapshots_[slot_owner_[unbacked]];
+            const double owner_priority = priority(owner);
+            const double best_priority  = best == nullptr ? 0.0 : priority(*best);
+            if (best == nullptr || owner_priority < best_priority ||
+                (owner_priority == best_priority && owner.last_hit_tick < best->last_hit_tick)) {
+                unbacked = slot;
+            }
+        } else if (backed == kNoId ||
+                   owner.last_hit_tick < snapshots_[slot_owner_[backed]].last_hit_tick) {
+            backed = slot;
+        }
+    }
+    return victims;
+}
+
+bool PrefixCacheIndex::evict_slot_tail() {
+    // The admission has pinned its source. Give up a superseded pair first, then a pair
+    // restorable from Host, then the least valuable Device-only pair.
+    const auto [superseded, backed, unbacked] = slot_victims(true);
+    const auto slot = superseded != kNoId ? superseded : (backed != kNoId ? backed : unbacked);
+    if (slot == kNoId) { return false; }
+    const auto owner = slot_owner_[slot];
+    ++counters_.device_slot_evictions;
+    if (config_.host_blocks && snapshots_[owner].host == CopyState::Resident) {
+        drop_device_image(slot);
+        // The tail just joined the empty backed list.
+        if (evict_backed_device_blocks(1) != 1) { invariant("missing released slot tail"); }
+    } else {
+        remove_snapshot(owner);
+        ++counters_.device_block_evictions;
+    }
+    return true;
+}
+
 std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim) {
     for (std::uint32_t slot = 0; slot < slot_state_.size(); ++slot) {
         if (slot_state_[slot] == SlotState::Free) {
@@ -861,39 +933,10 @@ std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim)
         return slot;
     };
     const auto drop_device_copy = [&](std::uint32_t slot) {
-        const std::uint32_t owner = slot_owner_[slot];
-        backend_->drop_snapshot_device_image(ref_of_snapshot(owner));
-        snapshots_[owner].device_slot = kNoId;
-        slot_owner_[slot]             = kNoId;
-        refresh_tail(owner); // its tail may now leave the Device too
+        drop_device_image(slot);
         return take(slot);
     };
-    // A superseded owner goes first, backed or not: its lineage resumes from a newer snapshot.
-    std::uint32_t superseded = kNoId;
-    std::uint32_t unbacked   = kNoId;
-    std::uint32_t backed     = kNoId;
-    for (std::uint32_t slot = 0; slot < slot_state_.size(); ++slot) {
-        if (slot_state_[slot] != SlotState::Owned) { continue; }
-        const Snapshot& owner = snapshots_[slot_owner_[slot]];
-        if (owner.pins != 0) { continue; }
-        if (owner.superseded) {
-            if (superseded == kNoId ||
-                owner.superseded_tick < snapshots_[slot_owner_[superseded]].superseded_tick) {
-                superseded = slot;
-            }
-        } else if (owner.host != CopyState::Resident) {
-            const Snapshot* best = unbacked == kNoId ? nullptr : &snapshots_[slot_owner_[unbacked]];
-            const double owner_priority = priority(owner);
-            const double best_priority  = best == nullptr ? 0.0 : priority(*best);
-            if (best == nullptr || owner_priority < best_priority ||
-                (owner_priority == best_priority && owner.last_hit_tick < best->last_hit_tick)) {
-                unbacked = slot;
-            }
-        } else if (backed == kNoId ||
-                   owner.last_hit_tick < snapshots_[slot_owner_[backed]].last_hit_tick) {
-            backed = slot;
-        }
-    }
+    const auto [superseded, backed, unbacked] = slot_victims(false);
     if (superseded != kNoId) {
         if (snapshots_[slot_owner_[superseded]].host == CopyState::Resident) {
             return drop_device_copy(superseded);

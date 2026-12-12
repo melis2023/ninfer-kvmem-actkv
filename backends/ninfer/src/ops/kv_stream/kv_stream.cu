@@ -271,6 +271,59 @@ __global__ void evict_kernel(KvStreamMap m, int first_block, int end_block) {
     }
 }
 
+// Selective staging: the pages one call reads, and their copy from the host copy into a fully
+// resident view of the same page geometry (identity block table).
+struct StagePlanes {
+    const unsigned char* host[4] = {};
+    unsigned char* staged[4]    = {};
+    int row_bytes[4]            = {};
+    int count                   = 0;
+    int heads                   = 0;
+};
+
+// Marks the page of every block a query reads: its selection, and the positions of its own
+// incomplete page. One block per query, so a prompt chunk of thousands of queries keeps a grid
+// that depends only on the call's token count.
+__global__ void __launch_bounds__(kResolveThreads)
+    mark_pages_kernel(const int* __restrict__ first_word, const int* __restrict__ selected,
+                      const int* __restrict__ counts, int pages,
+                      int* __restrict__ visited) {
+    const int q        = static_cast<int>(blockIdx.x);
+    const int position = *first_word + q;
+    const int count    = counts[q];
+    const int tail_begin = (position + 1) / kKvStreamPageTokens * kKvStreamPageTokens;
+    const int* list      = selected + static_cast<long long>(q) * kTopBlocks;
+    // The selection contains four-position block indices, not absolute positions.
+    for (int i = threadIdx.x; i < count; i += kResolveThreads) {
+        const int block = list[i];
+        if (block < 0) { continue; }
+        const int page = block / kBlocksPerPage;
+        if (page >= 0 && page < pages) { atomicExch(&visited[page], 1); }
+    }
+    for (int p = tail_begin + static_cast<int>(threadIdx.x); p <= position; p += kResolveThreads) {
+        const int page = p / kHostPage;
+        if (page >= 0 && page < pages) { atomicExch(&visited[page], 1); }
+    }
+}
+
+__global__ void __launch_bounds__(kCopyThreads)
+    copy_pages_kernel(StagePlanes planes, int pages, const int* __restrict__ visited) {
+    const int page = static_cast<int>(blockIdx.x);
+    if (page >= pages || visited[page] == 0) { return; }
+    for (int a = 0; a < planes.count; ++a) {
+        const std::size_t page_bytes =
+            static_cast<std::size_t>(kHostPage) * planes.heads * planes.row_bytes[a];
+        const std::size_t base = static_cast<std::size_t>(page) * page_bytes;
+        const auto* source     = planes.host[a] + base;
+        auto* target           = planes.staged[a] + base;
+        for (std::size_t i = static_cast<std::size_t>(threadIdx.x) * 16; i < page_bytes;
+             i += static_cast<std::size_t>(blockDim.x) * 16) {
+            *reinterpret_cast<uint4*>(target + i) =
+                *reinterpret_cast<const uint4*>(source + i);
+        }
+    }
+}
+
 void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("kv_stream: ") + message); }
 }
@@ -405,6 +458,79 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& map, cudaStream_t stream)
                static_cast<std::uint64_t>(static_cast<std::uint32_t>(control[at + 1])) << 32;
     };
     return {.calls = u64(4), .lookups = u64(6), .copies = u64(8), .overflow = control[3] != 0};
+}
+
+std::size_t kv_stream_visited_bytes(std::int32_t pages) {
+    require(pages > 0, "the visited set needs at least one page");
+    return aligned(static_cast<std::size_t>(pages) * sizeof(int));
+}
+
+void kv_stream_stage_selected(const Tensor& first_position, const Tensor& selected,
+                              const Tensor& counts, const PagedKVLayerView& host,
+                              const PagedKVLayerView& staging, void* visited,
+                              cudaStream_t stream) {
+    require(first_position.dtype == DType::I32 && first_position.data != nullptr &&
+                first_position.is_contiguous() && first_position.numel() >= 1,
+            "first_position must be a device I32 word");
+    require(selected.dtype == DType::I32 && selected.is_contiguous() && selected.data != nullptr &&
+                selected.ne[0] == kTopBlocks && selected.ne[1] > 0 && selected.ne[1] <= 1024,
+            "selected must be contiguous I32 [512, tokens], 1..1024 tokens");
+    require(counts.dtype == DType::I32 && counts.is_contiguous() && counts.data != nullptr &&
+                counts.ne[0] == selected.ne[1],
+            "counts must be contiguous I32 [tokens]");
+    require(visited != nullptr, "the visited set must be a device int array");
+    require(host.storage == staging.storage && host.head_dim == staging.head_dim &&
+                host.num_kv_heads == staging.num_kv_heads && host.num_kv_heads > 0,
+            "the host copy and the staging copy must share one storage and geometry");
+    const auto pages_of = [](const PagedKVLayerView& view) {
+        return view.k_pages.ne[3];
+    };
+    const std::int32_t pages = pages_of(host);
+    require(pages > 0 && pages_of(staging) == pages,
+            "the staging copy must hold the host copy's pages");
+    require(host.k_pages.ne[1] == kHostPage && staging.k_pages.ne[1] == kHostPage,
+            "selective staging copies 64-position pages");
+    const PagedKVStorageLayout layout = paged_kv_storage_layout(host.storage, host.head_dim);
+    StagePlanes planes;
+    planes.heads = host.num_kv_heads;
+    const auto plane = [&](const Tensor& h, const Tensor& s, std::int32_t leading, DType dtype) {
+        require(h.data != nullptr && s.data != nullptr && h.dtype == dtype && s.dtype == dtype &&
+                    h.is_contiguous() && s.is_contiguous() && h.ne[0] == leading &&
+                    s.ne[0] == leading && h.ne[1] == kHostPage && s.ne[1] == kHostPage &&
+                    h.ne[2] == planes.heads && s.ne[2] == planes.heads &&
+                    h.ne[3] == pages && s.ne[3] == pages,
+                "a staging plane does not match the host copy");
+        const int row = static_cast<int>(leading * static_cast<std::int32_t>(dtype_size(dtype)));
+        require(reinterpret_cast<std::uintptr_t>(h.data) % 16 == 0 &&
+                    reinterpret_cast<std::uintptr_t>(s.data) % 16 == 0 &&
+                    (static_cast<std::size_t>(row) * kHostPage * planes.heads) % 16 == 0,
+                "the staging planes must support aligned 16-byte copies");
+        planes.host[planes.count]       = static_cast<const unsigned char*>(h.data);
+        planes.staged[planes.count]     = static_cast<unsigned char*>(s.data);
+        planes.row_bytes[planes.count]  = row;
+        ++planes.count;
+    };
+    plane(host.k_pages, staging.k_pages, layout.key.data_leading_extent, layout.key.data_dtype);
+    plane(host.v_pages, staging.v_pages, layout.value.data_leading_extent,
+          layout.value.data_dtype);
+    if (layout.key.has_scale()) {
+        plane(host.k_scale_pages, staging.k_scale_pages, layout.key.scale_leading_extent,
+              layout.key.scale_dtype);
+    }
+    if (layout.value.has_scale()) {
+        plane(host.v_scale_pages, staging.v_scale_pages, layout.value.scale_leading_extent,
+              layout.value.scale_dtype);
+    }
+    const int tokens = static_cast<int>(selected.ne[1]);
+    auto* marks = static_cast<int*>(visited);
+    CUDA_CHECK(cudaMemsetAsync(marks, 0, static_cast<std::size_t>(pages) * sizeof(int), stream));
+    mark_pages_kernel<<<tokens, kResolveThreads, 0, stream>>>(
+        static_cast<const int*>(first_position.data),
+        static_cast<const int*>(selected.data), static_cast<const int*>(counts.data), pages,
+        marks);
+    CUDA_CHECK(cudaGetLastError());
+    copy_pages_kernel<<<pages, kCopyThreads, 0, stream>>>(planes, pages, marks);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops
