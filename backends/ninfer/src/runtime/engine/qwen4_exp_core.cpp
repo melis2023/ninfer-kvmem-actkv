@@ -476,6 +476,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.kv_resident = kv_resident;
     executor.kv_resident_when_short =
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
+    executor.fit_prefill_chunk = options.prefill_chunk == 0;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
@@ -606,7 +607,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                        "%s: %zu stage(s), prompt chunks of %u tokens%s, %s, n-gram table %s, "
                        "state %.0f MiB, snapshots %.0f MiB, workspace %.0f MiB, expert cache "
                        "%.0f MiB, CUDA Graphs %.0f MiB",
-                       family.c_str(), model->stages().stages(), executor.prefill_chunk,
+                       family.c_str(), model->stages().stages(),
+                       instance->executor->options().prefill_chunk,
                        spans.c_str(), mlp_place.c_str(),
                        table_place.c_str(),
                        double(instance->executor->memory().state_bytes) / 1048576.0,

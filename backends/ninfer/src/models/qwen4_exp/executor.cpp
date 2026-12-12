@@ -64,6 +64,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <memory>
@@ -941,6 +942,11 @@ struct RankState {
     // device copy (the four planes, every page), which holds `kv_staged`'s positions before
     // `kv_staged_end`; the layers of a span's attention phase keep it across the span's chunks.
     std::array<DeviceBuffer, 4> kv_staging;
+    std::array<void*, 4> stage_planes{};
+    // When the Vision window shares the streamed text stage, this arena owns the stage and
+    // the overlay borrows its first window_bytes. The next text chunk reloads the stage.
+    DeviceBuffer kv_staging_backing;
+    DeviceBuffer kv_visited;
     const LayerState* kv_staged = nullptr;
     std::uint32_t kv_staged_end = 0;
     // A looping loop adapter's pass states of a chunk's columns, on a rank that runs its core, and
@@ -1565,6 +1571,9 @@ struct Executor::Impl {
                 "and tensor-parallel devices would each route by their own cache)");
         }
         plan_segments();
+        // Fix the chunk before planning any of its buffers. The exact verification width
+        // becomes known after the weight plans, so size the pool then.
+        std::uint32_t auto_positions = 0;
         if (options.kv_resident_when_short && options.kv_resident == 0 && device.size() == 1 &&
             !model.tensor_parallel()) {
             std::uint64_t whole = 0;
@@ -1589,21 +1598,61 @@ struct Executor::Impl {
             // card; 786,432 fit as they are), half as many positions, and the indexer's scores at
             // most those of a 1,024-token prompt chunk at 262,144 positions, leave room for the
             // drafter beside the workspace.
-            std::uint64_t states = mtp ? 1 : 0;
-            for (const LayerPlan& plan : layers) { states += plan.qsa ? 1 : 0; }
-            const std::uint64_t indexer =
-                states * options.sequences * config.indexer_head_dim * pooled_slots * 4 +
-                ops::qsa_indexer_select_workspace_bytes(
-                    static_cast<std::int32_t>(options.prefill_chunk),
-                    static_cast<std::int32_t>(pooled_slots));
-            const bool short_of_memory = verify_width > 0 && 2 * indexer > free;
-            const std::uint64_t kv = whole * options.sequences;
-            if (kv > free / 2) {
-                stream_kv(short_of_memory ? kDefaultKvResidentPositions / 2
-                                          : kDefaultKvResidentPositions);
+            std::uint64_t gdn_layers = 0;
+            std::uint64_t states     = mtp ? 1 : 0;
+            for (const LayerPlan& plan : layers) {
+                if (plan.gdn) { ++gdn_layers; }
+                if (plan.qsa) { ++states; }
             }
-            if (short_of_memory) { select_key_bytes = std::size_t(1024) * (262144 / 4 + 1) * 4; }
+            states += verify_width > 0 && !masked;
+            const auto keys = states * options.sequences * config.indexer_head_dim * pooled_slots *
+                              sizeof(float);
+            const auto indexer = keys + ops::qsa_indexer_select_workspace_bytes(
+                                            static_cast<std::int32_t>(options.prefill_chunk),
+                                            static_cast<std::int32_t>(pooled_slots));
+            // Every position's KV, which more than the free memory cannot keep on the device.
+            const std::uint64_t kv = whole * options.sequences;
+            // The staging copy one layer reads: the cache's own rows, or for seal the decoded
+            // BF16 rows (one pair of planes, shared by every layer).
+            std::uint64_t stage = 0;
+            if (seal_storage(options.kv_cache)) {
+                stage = staging_plane_bytes(0, pages) + staging_plane_bytes(1, pages);
+            } else {
+                for (std::size_t i = 0; i < kv_planes(options.kv_cache).size(); ++i) {
+                    stage += kv_plane_bytes(options.kv_cache, i, kPagedKVPageSize, pages);
+                }
+            }
+            // Count the FP32 Gated DeltaNet matrices in the live state, snapshot and hold
+            // (snapshot_reserve). They take 180 MiB for one A3B sequence. Without them the
+            // 1,024-token chunk left 63 MiB for 123 MiB of snapshots on a 24 GiB RTX 3090.
+            constexpr auto small_pool = kDefaultKvResidentPositions / 2;
+            const auto pool = kv / pages * (small_pool / kPagedKVPageSize);
+            const auto recurrent = std::uint64_t(gdn_layers) * options.sequences *
+                                   config.linear_num_value_heads * config.linear_key_head_dim *
+                                   config.linear_value_head_dim * sizeof(float);
+            // Budget a second stage for the text activations and scratch.
+            constexpr std::uint64_t headroom = 320ULL << 20;
+            const bool tight = verify_width > 0 && kv > free &&
+                               keys + 2 * stage + pool + 3 * recurrent + headroom > free;
+            const bool short_of_memory = tight || (verify_width > 0 && 2 * indexer > free);
+            // Where it streams, or the drafter is short of memory, the indexer scores a call's
+            // queries in spans whose scores take at most kSelectKeyBytes, and the memory goes to
+            // the prompt's history span and its expert groups (add_history_span) or the drafter.
+            if (short_of_memory || kv > free) {
+                select_key_bytes = std::size_t(1024) * (262144 / 4 + 1) * 4;
+            }
+            if (short_of_memory) {
+                auto_positions = small_pool;
+                if (options.fit_prefill_chunk && tight) {
+                    const auto minimum = verify_width * speculative_rows();
+                    options.prefill_chunk = std::min(options.prefill_chunk, std::max(128U, minimum));
+                    max_logit_rows = std::min(options.prefill_chunk, 512U);
+                }
+            } else if (kv > free / 2) {
+                auto_positions = kDefaultKvResidentPositions;
+            }
         }
+        if (auto_positions != 0) { stream_kv(auto_positions); }
         allocate_ranks();
         allocate_loop();
         allocate_exchange();
@@ -2934,7 +2983,14 @@ struct Executor::Impl {
 
                     DeviceBuffer temp_window;
                     std::byte* window_base = nullptr;
-                    if (ranks[0].workspace && ranks[0].workspace->capacity() >= window_bytes) {
+                    if (ranks[0].kv_staging_backing.bytes >= window_bytes) {
+                        // The tower finishes before the text calls: its window overwrites the
+                        // streamed stage, whose next text chunk reloads from the host copy.
+                        ranks[0].kv_staged     = nullptr;
+                        ranks[0].kv_staged_end = 0;
+                        window_base = static_cast<std::byte*>(ranks[0].kv_staging_backing.p);
+                    } else if (ranks[0].workspace &&
+                               ranks[0].workspace->capacity() >= window_bytes) {
                         const bool overlaps_lent =
                             pools_lent && !lent_ranks.empty() && lent_ranks[0] &&
                             group_workspace_from > 0 && window_bytes > group_workspace_from;
@@ -3095,9 +3151,9 @@ struct Executor::Impl {
                                                      std::int32_t count) const {
         PagedKVLayerView view{};
         const auto head_dim = static_cast<std::int32_t>(config.head_dim);
-        view.k_pages = Tensor(rank.kv_staging[0].p, DType::BF16,
+        view.k_pages = Tensor(rank.stage_planes[0], DType::BF16,
                               {head_dim, static_cast<std::int32_t>(kPagedKVPageSize), heads, count});
-        view.v_pages = Tensor(rank.kv_staging[1].p, DType::BF16,
+        view.v_pages = Tensor(rank.stage_planes[1], DType::BF16,
                               {head_dim, static_cast<std::int32_t>(kPagedKVPageSize), heads, count});
         view.block_table  = Tensor(rank.block_table.p, DType::I32, {count});
         view.head_dim     = head_dim;
@@ -3179,6 +3235,15 @@ struct Executor::Impl {
         memory.kv_bytes += device_kv;
     }
 
+    // This first port is deliberately opt-in. The contiguous stage remains the default.
+    static bool selective_stage() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("NINFER_KV_SELECTIVE_STAGE");
+            return value != nullptr && value[0] == '1' && value[1] == '\0';
+        }();
+        return enabled;
+    }
+
     // Streamed layers: each rank that runs one gets the staging copy a prompt chunk reads.
     void allocate_staging() {
         if (stream_slots == 0) { return; }
@@ -3191,10 +3256,41 @@ struct Executor::Impl {
             if (!attention) { continue; }
             RankBinding bind(device, rank.rank);
             const auto planes = kv_planes(options.kv_cache);
+            std::array<std::uint64_t, 4> bytes{};
+            std::uint64_t total = 0;
             for (std::size_t i = 0; i < planes.size(); ++i) {
                 if (planes[i].first == 0) { continue; }
-                rank.kv_staging[i] = DeviceBuffer(staging_plane_bytes(i, pages));
-                memory.ranks[rank.rank].workspace_bytes += rank.kv_staging[i].bytes;
+                bytes[i] = staging_plane_bytes(i, pages);
+                total += bytes[i];
+            }
+            // The streamed tower finishes before the text calls. Its window may overwrite the
+            // staging copy, never the canonical host KV or the device residency pool; the next
+            // text chunk reloads the stage from the host. The text arena stays untouched.
+            if (vision_overlay && device.size() == 1 && !tensor() && total != 0) {
+                rank.kv_staging_backing = DeviceBuffer(total);
+                std::uint64_t offset = 0;
+                for (std::size_t i = 0; i < bytes.size(); ++i) {
+                    if (bytes[i] == 0) { continue; }
+                    rank.stage_planes[i] =
+                        static_cast<std::byte*>(rank.kv_staging_backing.p) + offset;
+                    offset += bytes[i];
+                }
+                memory.ranks[rank.rank].workspace_bytes += rank.kv_staging_backing.bytes;
+            } else {
+                for (std::size_t i = 0; i < planes.size(); ++i) {
+                    if (bytes[i] == 0) { continue; }
+                    rank.kv_staging[i] = DeviceBuffer(bytes[i]);
+                    rank.stage_planes[i] = rank.kv_staging[i].p;
+                    memory.ranks[rank.rank].workspace_bytes += rank.kv_staging[i].bytes;
+                }
+            }
+            // Seal rows decode into a BF16 staging copy, so the page copy below (which
+            // requires the host and staging copies to share a storage) cannot serve them.
+            if (selective_stage() && !seal_storage(options.kv_cache) && !tensor() &&
+                config.indexer_block_budget() == 512) {
+                rank.kv_visited =
+                    DeviceBuffer(ops::kv_stream_visited_bytes(static_cast<std::int32_t>(pages)));
+                memory.ranks[rank.rank].workspace_bytes += rank.kv_visited.bytes;
             }
         }
     }
@@ -3211,14 +3307,14 @@ struct Executor::Impl {
                     state.kv[0].p, state.kv[1].p,
                     static_cast<const std::int32_t*>(rank.block_table.p),
                     static_cast<std::int32_t>(config.num_key_value_heads),
-                    static_cast<std::int32_t>(first), state.storage, rank.kv_staging[0].p,
-                    rank.kv_staging[1].p, rank.stream);
+                    static_cast<std::int32_t>(first), state.storage, rank.stage_planes[0],
+                    rank.stage_planes[1], rank.stream);
             }
         } else {
             for (std::size_t i = 0; i < state.kv.size(); ++i) {
                 const KvPlane& plane = state.kv[i];
                 if (plane.p == nullptr || used == 0) { continue; }
-                CUDA_CHECK(cudaMemcpyAsync(rank.kv_staging[i].p, plane.p,
+                CUDA_CHECK(cudaMemcpyAsync(rank.stage_planes[i], plane.p,
                                            plane.bytes / pages * used, cudaMemcpyDefault,
                                            rank.stream));
             }
@@ -5174,6 +5270,8 @@ struct Executor::Impl {
                     rank.block_table.p, paged_count, nk, state.storage);
         const bool streamed = state.map.table != nullptr;
         const bool pooled_read = streamed && n <= static_cast<std::int32_t>(stream_width);
+        const bool selective = streamed && !pooled_read && rank.kv_visited.p != nullptr &&
+                               n <= 1024 && nk == config.num_key_value_heads;
         const auto block       = [](std::uint32_t position) {
             return static_cast<std::int32_t>(position / ops::kKvStreamPageTokens);
         };
@@ -5200,7 +5298,7 @@ struct Executor::Impl {
                                                 static_cast<std::int32_t>(
                                                     config.num_key_value_heads),
                                                 paged_count)
-                            : kv_view([&](std::size_t i) { return rank.kv_staging[i].p; },
+                            : kv_view([&](std::size_t i) { return rank.stage_planes[i]; },
                                       kPagedKVPageSize, paged_count, rank.block_table.p,
                                       paged_count, 0, state.storage);
                     ops::kv_cache_append(ko, v3, positions, staged, s);
@@ -5219,16 +5317,18 @@ struct Executor::Impl {
                            static_cast<std::int32_t>(stream_slots), state.map.table,
                            state.map.blocks, 0, state.storage);
         } else if (streamed) {
-            stage(state, rank, in.first);
+            if (!selective) { stage(state, rank, in.first); }
             read = seal_storage(state.storage)
                        ? seal_staging_view(
                              rank, static_cast<std::int32_t>(config.num_key_value_heads),
                              paged_count)
-                       : kv_view([&](std::size_t i) { return rank.kv_staging[i].p; },
+                       : kv_view([&](std::size_t i) { return rank.stage_planes[i]; },
                                  kPagedKVPageSize, paged_count, rank.block_table.p, paged_count,
                                  0, state.storage);
-            ops::kv_cache_append(ko, v3, positions, read, s);
-            rank.kv_staged_end = in.first + std::uint32_t(n);
+            if (!selective) {
+                ops::kv_cache_append(ko, v3, positions, read, s);
+                rank.kv_staged_end = in.first + std::uint32_t(n);
+            }
         }
         ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail, s);
         Tensor selected(rank.selected, DType::I32,
@@ -5241,6 +5341,13 @@ struct Executor::Impl {
         }
         if (pooled_read) {
             ops::kv_stream_resolve(state.map, first, selected, counts, cache, read, s);
+        } else if (selective) {
+            // Selection is ready. The host copy already holds the append. A partial stage must
+            // never be treated as a complete prefix by the next contiguous stage or KV-only pass.
+            ops::kv_stream_stage_selected(first, selected, counts, cache, read, rank.kv_visited.p,
+                                          s);
+            rank.kv_staged = nullptr;
+            rank.kv_staged_end = 0;
         }
         Tensor attention(columns(p.attention, d * nq, column, 2), DType::BF16, {d, nq, n});
         {
