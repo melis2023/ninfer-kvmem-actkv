@@ -74,7 +74,10 @@ Metrics run_block(const std::vector<float>& source) {
                           cudaMemcpyHostToDevice),
                "cudaMemcpy(seal in)");
 
-    if constexpr (Bits == 3) {
+    if constexpr (Bits == 2) {
+        ops::seal_encode_blocks2(device_in, device_code, 1, nullptr);
+        ops::seal_decode_blocks2(device_code, device_out, 1, nullptr);
+    } else if constexpr (Bits == 3) {
         ops::seal_encode_blocks3(device_in, device_code, 1, nullptr);
         ops::seal_decode_blocks3(device_code, device_out, 1, nullptr);
     } else {
@@ -172,8 +175,8 @@ int run_suite(const char* name) {
             ++case_failures;
         }
         if (c.quality) {
-            const double min_global = Bits == 3 ? 0.994 : 0.997;
-            const double min_sqnr   = Bits == 3 ? 18.0 : 24.0;
+            const double min_global = Bits == 2 ? 0.980 : Bits == 3 ? 0.994 : 0.997;
+            const double min_sqnr   = Bits == 2 ? 10.0 : Bits == 3 ? 18.0 : 24.0;
             if (m.global_cos < min_global) {
                 std::cout << "    FAIL: global cosine below " << min_global << "\n";
                 ++case_failures;
@@ -206,6 +209,7 @@ int main() {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
+    failures += run_suite<2>("seal2");
     failures += run_suite<3>("seal3");
     failures += run_suite<4>("seal4");
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " kv_seal failures=" << failures << '\n';

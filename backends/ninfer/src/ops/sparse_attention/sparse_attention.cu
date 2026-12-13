@@ -220,17 +220,24 @@ using TileElement = std::conditional_t<Storage == KvCacheStorage::BFloat16 ||
                                            Storage == KvCacheStorage::Bf16Packed,
                                        __nv_bfloat16, __half>;
 
-// SealKV: one self-contained row a position, decoded to FP16 into the tile, still in the rotated
-// basis the append stored it in.
+// SealKV: a Qwen4 256-value row is two independent 128-value sealed subblocks; decode the row
+// the paged 4-token selection needs, still in the rotated basis the append stored it in.
 template <int Bits, int Shift>
 __device__ __forceinline__ void seal_decode_plane(const void* __restrict__ plane,
                                                   const std::int32_t* __restrict__ table, int heads,
                                                   int head, int p, const float* __restrict__ cb,
                                                   __half* __restrict__ out, int lane) {
-    constexpr int RowBytes = SealRowLayout<Bits>::kRowBytes;
-    const auto* row = static_cast<const std::uint8_t*>(plane) +
-                      plane_offset<RowBytes, Shift>(table, heads, head, p, 0);
-    seal_detail::decode_row_into<Bits>(row, cb, out, lane);
+    using L = SealBlockLayout<Bits>;
+    const int page  = table[p >> kPagedKVPageShift];
+    const int block = (p >> 4) & 3;
+    const int row   = p & (kSealBlockTokens - 1);
+    const auto* base =
+        static_cast<const std::uint8_t*>(plane) +
+        std::size_t((((page * 4 + block)) * heads) + head) * L::kBlockBytes;
+    for (int sub = 0; sub < 1; ++sub) {
+        const auto* blk = base + std::size_t(sub) * heads * L::kBlockBytes;
+        seal_detail::decode_block_row_into<Bits>(blk, row, cb, out + sub * kSealCodecDim, lane);
+    }
 }
 
 __device__ __forceinline__ float2 to_float2(const __nv_bfloat162& pair) {

@@ -146,16 +146,15 @@ inline constexpr D256KVCacheProfile d256_kv_cache_profile(ninfer::KvCacheStorage
     case ninfer::KvCacheStorage::Seal2:
     case ninfer::KvCacheStorage::Seal3:
     case ninfer::KvCacheStorage::Seal4:
-        // One self-contained row a position: the trellis code bytes, then a BF16 row scale and the
-        // initial state inside the same leading extent. No scale plane.
+        // One 16-token block a 16-row record; a row is block_bytes / 16. No scale plane.
         return {DType::U8,
                 DType::U8,
-                storage == ninfer::KvCacheStorage::Seal2   ? 68
-                : storage == ninfer::KvCacheStorage::Seal3 ? 100
-                                                           : 132,
-                storage == ninfer::KvCacheStorage::Seal2   ? 68
-                : storage == ninfer::KvCacheStorage::Seal3 ? 100
-                                                           : 132,
+                storage == ninfer::KvCacheStorage::Seal2   ? 80
+                : storage == ninfer::KvCacheStorage::Seal3 ? 112
+                                                           : 140,
+                storage == ninfer::KvCacheStorage::Seal2   ? 80
+                : storage == ninfer::KvCacheStorage::Seal3 ? 112
+                                                           : 140,
                 0,
                 DType::U8,
                 0,

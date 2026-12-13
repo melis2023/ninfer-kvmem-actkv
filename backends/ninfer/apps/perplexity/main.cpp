@@ -254,10 +254,16 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 out.kv = ninfer::KvCacheStorage::Bf16Packed;
             } else if (dtype == "mxfp8") {
                 out.kv = ninfer::KvCacheStorage::Mxfp8;
+            } else if (dtype == "seal2") {
+                out.kv = ninfer::KvCacheStorage::Seal2;
+            } else if (dtype == "seal3") {
+                out.kv = ninfer::KvCacheStorage::Seal3;
+            } else if (dtype == "seal4") {
+                out.kv = ninfer::KvCacheStorage::Seal4;
             } else {
                 usage_error("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, fp8, rk8v4, rk4v4, "
                             "rk4v4-e8, "
-                            "rk2v4-e8, nvfp4, k8v4, bf16p or mxfp8 (Inkling 2)");
+                            "rk2v4-e8, nvfp4, k8v4, bf16p, mxfp8 (Inkling 2), seal2, seal3 or seal4");
             }
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
@@ -433,6 +439,12 @@ std::string kv_name(ninfer::KvCacheStorage value) {
         return "bf16p";
     case ninfer::KvCacheStorage::Mxfp8:
         return "mxfp8";
+    case ninfer::KvCacheStorage::Seal2:
+        return "seal2";
+    case ninfer::KvCacheStorage::Seal3:
+        return "seal3";
+    case ninfer::KvCacheStorage::Seal4:
+        return "seal4";
     }
     throw std::logic_error("unknown KV dtype");
 }

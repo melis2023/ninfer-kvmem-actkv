@@ -138,7 +138,7 @@ __device__ __forceinline__ void viterbi_row(const float* __restrict__ z,
 
     float* cur = cost_a;
     float* nxt = cost_b;
-    for (int t = kSealDim - 12; t < kSealDim; ++t) {
+    for (int t = kSealCodecDim - 12; t < kSealCodecDim; ++t) {
         step(cur, nxt, t, false);
         float* swap = cur;
         cur         = nxt;
@@ -155,7 +155,7 @@ __device__ __forceinline__ void viterbi_row(const float* __restrict__ z,
 
     cur = cost_a;
     nxt = cost_b;
-    for (int t = 0; t < kSealDim; ++t) {
+    for (int t = 0; t < kSealCodecDim; ++t) {
         step(cur, nxt, t, true);
         float* swap = cur;
         cur         = nxt;
@@ -164,10 +164,10 @@ __device__ __forceinline__ void viterbi_row(const float* __restrict__ z,
     const int s_end = argmin(cur);
 
     if (lane == 0) {
-        std::uint8_t cbuf[kSealDim];
+        std::uint8_t cbuf[kSealCodecDim];
         int ns = s_end;
 #pragma unroll 1
-        for (int t = kSealDim - 1; t >= 0; --t) {
+        for (int t = kSealCodecDim - 1; t >= 0; --t) {
             cbuf[t]             = static_cast<std::uint8_t>(ns & (K - 1));
             const unsigned word = bp[t * 32 + (ns & 31)];
             const unsigned k    = (word >> (Bits * (ns >> 5))) & (K - 1);
@@ -177,7 +177,7 @@ __device__ __forceinline__ void viterbi_row(const float* __restrict__ z,
         int nbits         = 0;
         int word_index    = 0;
 #pragma unroll 1
-        for (int t = 0; t < kSealDim; ++t) {
+        for (int t = 0; t < kSealCodecDim; ++t) {
             acc |= static_cast<std::uint64_t>(cbuf[t]) << nbits;
             nbits += Bits;
             while (nbits >= 32) {
@@ -204,7 +204,7 @@ __device__ __forceinline__ void decode_row(const std::uint8_t* __restrict__ code
     constexpr int S = SealBlockLayout<Bits>::kStates;
     const float a   = bf16_value(scale_bits);
     int state       = init_state;
-    for (int t = 0; t < kSealDim; ++t) {
+    for (int t = 0; t < kSealCodecDim; ++t) {
         const unsigned code = unpack<Bits>(codes, t);
         const int w         = (state << Bits) | static_cast<int>(code);
         out[t]              = cb[w] * a + mean[t];
@@ -236,9 +236,9 @@ __device__ __forceinline__ void encode_and_store_row(const __nv_bfloat16* __rest
     }
     const float total  = warp_sum(sum);
     const float energy = warp_sum(squares);
-    const float mean   = total * (1.0f / static_cast<float>(kSealDim));
+    const float mean   = total * (1.0f / static_cast<float>(kSealCodecDim));
     const float variance =
-        fmaxf(energy * (1.0f / static_cast<float>(kSealDim)) - mean * mean, 1e-12f);
+        fmaxf(energy * (1.0f / static_cast<float>(kSealCodecDim)) - mean * mean, 1e-12f);
     const float rho = sqrtf(variance);
     const float a   = bf16_value(bf16_bits(rho / kSealSigmaC));
     const float inv = kSealSigmaC / rho;
@@ -280,8 +280,31 @@ __device__ __forceinline__ void decode_row_into(const std::uint8_t* __restrict__
     const float a = bf16_value(
         *reinterpret_cast<const std::uint16_t*>(row + SealRowLayout<Bits>::kScaleOffset));
     const unsigned init = row[SealRowLayout<Bits>::kInitOffset];
-    for (int t = lane; t < kSealDim; t += 32) {
+    for (int t = lane; t < kSealCodecDim; t += 32) {
         out[t] = __float2half_rn(cb[window<Bits>(row, t, init)] * a);
+    }
+}
+
+// One row of a 16-token sealed block: the block mean and its scale come from the block record,
+// the row scale and trellis state from the row's own slot. The decoder rebuilds the row in the
+// rotated domain the attention kernel consumes.
+template <int Bits>
+__device__ __forceinline__ void decode_block_row_into(const std::uint8_t* __restrict__ block,
+                                                      int row, const float* __restrict__ cb,
+                                                      __half* __restrict__ out, int lane) {
+    using L = SealBlockLayout<Bits>;
+    const auto* nibbles = block + L::kMeanOffset;
+    const float mean_scale =
+        bf16_value(*reinterpret_cast<const std::uint16_t*>(block + L::kMeanScaleOffset));
+    const float a =
+        bf16_value(*reinterpret_cast<const std::uint16_t*>(block + L::scale_offset(row)));
+    const unsigned init = block[L::init_offset(row)];
+    const auto* codes   = block + L::code_offset(row);
+    for (int t = lane; t < kSealCodecDim; t += 32) {
+        const int byte = nibbles[t >> 1];
+        const int u    = (t & 1) != 0 ? (byte >> 4) : (byte & 0xF);
+        const float mean = static_cast<float>(u - 8) * mean_scale;
+        out[t] = __float2half_rn(cb[window<Bits>(codes, t, init)] * a + mean);
     }
 }
 
