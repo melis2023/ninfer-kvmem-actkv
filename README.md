@@ -41,6 +41,20 @@ llm_speedtest 固定词表 prompt（127,070 token），输出 128，单并发，
 | seal4 | 2.04k | 58.3 | 42.6% |
 | rk8v4 | 1.95k | 55.1 | 44.0% |
 
+#### KV 内存占用（128K）
+
+| KV | 128K host KV | 每 token | 相对 BF16 | 相对 rk8v4 | 32K 全驻留 device |
+|---|---:|---:|---:|---:|---:|
+| BF16（理论） | ~3,072 MiB | 24 KiB | 1.00× | 3.01× | — |
+| rk8v4 | 1,020 MiB | 8.0 KiB | 3.0× | 1.00× | 255 MiB |
+| seal4 | 660 MiB | 5.2 KiB | 4.6× | 0.65× | 165 MiB |
+| seal3 | 500 MiB | 3.9 KiB | 6.1× | 0.49× | 125 MiB |
+| seal2 | 340 MiB | 2.7 KiB | 9.0× | 0.33× | 85 MiB |
+
+host KV 为 128K 上下文、`--host-kv-mib` 模式实测；32K 全驻留是 `--kv-resident 32768` 的 device KV。
+128K 全驻留 state（含 GDN 与 indexer，不是纯 KV）：rk8v4 1,252 MiB，seal2 572 MiB，seal4 892 MiB。
+MTP 草稿 KV（128K，1 层）：bf16 约 256 MiB，fp8/int8 约 128 MiB。
+
 结论：128K 固定测试下，DFlash2 用 **seal2**（61.2 tok/s），MTP 用 **seal4**（53.3，接受率 58.7%）；
 prefill 最高是 seal3（2.10k）。这组与更早的生产测速（host KV + resident 8192、temp 0）不可直接混比。
 
