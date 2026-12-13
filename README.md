@@ -19,6 +19,10 @@ RTX 5060 Ti 16 GB + 32 GB 系统内存。
 
 #### 128K 固定测试（127K prompt / 128 output，2026-12-13）
 
+测试配置：RTX 5060 Ti 16 GB + 32 GB 系统内存，`--max-context 131072 --prefill-chunk 2048`，
+host experts `--expert-cache-mib 8000`，`--host-kv-mib 2048 --kv-resident 8192`，q4 表，
+vision overlay 16384。不是 `--kv-resident all`；日志中 device KV 为 seal2 277 MiB、seal4 297 MiB。
+
 llm_speedtest 固定词表 prompt（127,070 token），输出 128，单并发，temperature 0.9 / top_p 0.1。
 `prefill` / `decode` 为服务端日志值，`accept` 为草稿接受率。MTP 为 3 drafts（草稿 KV bf16），
 DFlash2 为 4 drafts。
