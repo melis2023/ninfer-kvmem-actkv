@@ -1,6 +1,7 @@
-// SealKV append and stage decode. A Qwen4 256-value row is two independent 128-value sealed
-// subblocks (seppia's gqa_seal_*): each has its own block mean, row scales and CPTC Viterbi.
-// A 64-token page holds four 16-token blocks; a block's K or V plane is two subblocks per head.
+// SealKV append and stage decode. A 256-value Qwen4 row is one 16-token block: block mean,
+// row scales, initial trellis states and CPTC Viterbi. Appending a decode token re-encodes the
+// one block it touches (the block's other rows are decoded from their sealed form), so a
+// 1-token append is correct without a separate ring; prefill blocks encode their whole row set.
 
 #include "ops/kv_cache/append/launch.h"
 
@@ -31,9 +32,9 @@ __launch_bounds__(32) __global__
                                   const std::int32_t* __restrict__ positions,
                                   std::uint8_t* __restrict__ k_pages,
                                   std::uint8_t* __restrict__ v_pages,
-                                  const std::int32_t* __restrict__ table, int heads, int tokens) {
+                                  const std::int32_t* __restrict__ table, int heads, int first,
+                                  int tokens, int first_block) {
     using L = SealBlockLayout<Bits>;
-    constexpr int kSub = L::kBlockBytes; // one 128-value subblock
     __shared__ float rot[kSealBlockTokens][kSealDim];
     __shared__ float mean_hat[kSealCodecDim];
     __shared__ std::uint8_t mean_u[kSealCodecDim];
@@ -42,122 +43,122 @@ __launch_bounds__(32) __global__
     __shared__ float cost_a[L::kStates];
     __shared__ float cost_b[L::kStates];
     __shared__ std::uint16_t bp[kSealCodecDim * 32];
+    __shared__ __half decoded[kSealDim];
 
-    const int lane   = static_cast<int>(threadIdx.x);
-    const int block  = static_cast<int>(blockIdx.x);
-    const int head   = static_cast<int>(blockIdx.y);
-    const int plane  = static_cast<int>(blockIdx.z);
-    const int token0 = block * kSealBlockTokens;
-    const int valid  = min(kSealBlockTokens, tokens - token0);
-    const int p      = positions[token0];
-    const int page   = table[p >> kPagedKVPageShift];
+    const int lane  = static_cast<int>(threadIdx.x);
+    const int block = static_cast<int>(blockIdx.x);
+    const int head  = static_cast<int>(blockIdx.y);
+    const int plane = static_cast<int>(blockIdx.z);
+    const int p_block = (first_block + block) * kSealBlockTokens;
+    const int old_rows = min(max(first - p_block, 0), kSealBlockTokens);
+    const int page   = table[p_block >> kPagedKVPageShift];
+    const int block_in_page = (p_block >> 4) & 3;
+    const auto* src = plane == 0 ? k : v;
+    auto* dst_plane = plane == 0 ? k_pages : v_pages;
+    constexpr int RowBytes = L::kBlockBytes; // one 256-value block
+    auto* const dst =
+        dst_plane + std::size_t((((page * 4 + block_in_page)) * heads) + head) * RowBytes;
     seal_detail::fill_codebook(cb, lane, 32);
     __syncwarp();
 
-    const auto* src = plane == 0 ? k : v;
-#pragma unroll 1
     for (int row = 0; row < kSealBlockTokens; ++row) {
-        if (row >= valid) {
+        const int abs = p_block + row;
+        if (abs >= first && abs < first + tokens) {
+            const int token = abs - first;
+            float values[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                values[j] = __bfloat162float(
+                    src[kSealDim * (head + heads * token) + lane + 32 * j]);
+            }
+            normalized_hadamard_d256_inplace(values, lane);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { rot[row][lane + 32 * j] = values[j]; }
+        } else if (row < old_rows) {
+            seal_detail::decode_block_row_into<Bits>(dst, row, cb, decoded, lane);
+            __syncwarp();
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                rot[row][lane + 32 * j] = __half2float(decoded[lane + 32 * j]);
+            }
+            __syncwarp();
+        } else {
 #pragma unroll
             for (int j = 0; j < 8; ++j) { rot[row][lane + 32 * j] = 0.0f; }
-            continue;
         }
-        float values[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            values[j] = __bfloat162float(
-                src[kSealDim * (head + heads * (token0 + row)) + lane + 32 * j]);
-        }
-        normalized_hadamard_d256_inplace(values, lane);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) { rot[row][lane + 32 * j] = values[j]; }
     }
     __syncwarp();
 
-    const int block_in_page = (p >> 4) & 3;
-    auto* dst_plane         = plane == 0 ? k_pages : v_pages;
-    auto* const block_base =
-        dst_plane + std::size_t((((page * 4 + block_in_page)) * heads) + head) * kSub;
+    float mu[8];
+    float local_abs = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int row = 0; row < kSealBlockTokens; ++row) { sum += rot[row][lane + 32 * j]; }
+        mu[j]     = sum * (1.0f / static_cast<float>(kSealBlockTokens));
+        local_abs = fmaxf(local_abs, fabsf(mu[j]));
+    }
+    const float amax  = seal_warp_max(local_abs);
+    const float scale = amax > 0.0f
+                            ? seal_detail::bf16_value(
+                                  seal_detail::bf16_bits(amax * (1.0f / 7.0f)))
+                            : 0.0f;
+    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int u = 8;
+        if (scale > 0.0f) {
+            u = __float2int_rn(mu[j] * inv) + 8;
+            u = min(max(u, 0), 15);
+        }
+        mean_u[lane + 32 * j]   = static_cast<std::uint8_t>(u);
+        mean_hat[lane + 32 * j] = static_cast<float>(u - 8) * scale;
+    }
+    __syncwarp();
+    if (lane == 0) {
+        auto* nibbles = reinterpret_cast<std::uint8_t*>(dst + L::kMeanOffset);
+        for (int d = 0; d < kSealDim; d += 2) {
+            nibbles[d >> 1] = static_cast<std::uint8_t>(mean_u[d] | (mean_u[d + 1] << 4));
+        }
+        *reinterpret_cast<std::uint16_t*>(dst + L::kMeanScaleOffset) =
+            seal_detail::bf16_bits(scale);
+    }
+    __syncwarp();
 
-    for (int sub = 0; sub < 1; ++sub) {
-        auto* const dst = block_base + std::size_t(sub) * heads * kSub;
-        float mu[8];
-        float local_abs = 0.0f;
+    for (int row = 0; row < kSealBlockTokens; ++row) {
+        float residual[8];
+        float sum = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            float sum = 0.0f;
-#pragma unroll
-            for (int row = 0; row < kSealBlockTokens; ++row) {
-                sum += rot[row][sub * kSealCodecDim + lane + 32 * j];
-            }
-            mu[j]     = sum * (1.0f / static_cast<float>(kSealBlockTokens));
-            local_abs = fmaxf(local_abs, fabsf(mu[j]));
+            residual[j] = rot[row][lane + 32 * j] - mean_hat[lane + 32 * j];
+            sum += residual[j];
         }
-        const float amax  = seal_warp_max(local_abs);
-        const float scale = amax > 0.0f
-                                ? seal_detail::bf16_value(
-                                      seal_detail::bf16_bits(amax * (1.0f / 7.0f)))
-                                : 0.0f;
-        const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+        const float center = seal_detail::warp_sum(sum) * (1.0f / static_cast<float>(kSealDim));
+        float squares = 0.0f;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            int u = 8;
-            if (scale > 0.0f) {
-                u = __float2int_rn(mu[j] * inv) + 8;
-                u = min(max(u, 0), 15);
-            }
-            mean_u[lane + 32 * j]   = static_cast<std::uint8_t>(u);
-            mean_hat[lane + 32 * j] = static_cast<float>(u - 8) * scale;
+            const float d = residual[j] - center;
+            squares += d * d;
         }
+        const float variance =
+            seal_detail::warp_sum(squares) * (1.0f / static_cast<float>(kSealDim));
+        const float rho = sqrtf(fmaxf(variance, 1e-12f));
+        const float a   = seal_detail::bf16_value(seal_detail::bf16_bits(rho / kSealSigmaC));
+        const float zin = rho > 0.0f ? kSealSigmaC / rho : 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            zrow[lane + 32 * j] = __half2float(__float2half_rn(residual[j] * zin));
+        }
+        __syncwarp();
+        seal_detail::viterbi_row<Bits>(zrow, cb, lane, cost_a, cost_b, bp,
+                                       dst + L::code_offset(row), dst + L::init_offset(row));
         __syncwarp();
         if (lane == 0) {
-            auto* nibbles = reinterpret_cast<std::uint8_t*>(dst + L::kMeanOffset);
-            for (int d = 0; d < kSealCodecDim; d += 2) {
-                nibbles[d >> 1] =
-                    static_cast<std::uint8_t>(mean_u[d] | (mean_u[d + 1] << 4));
-            }
-            *reinterpret_cast<std::uint16_t*>(dst + L::kMeanScaleOffset) =
-                seal_detail::bf16_bits(scale);
+            *reinterpret_cast<std::uint16_t*>(dst + L::scale_offset(row)) =
+                seal_detail::bf16_bits(a);
         }
         __syncwarp();
-
-#pragma unroll 1
-        for (int row = 0; row < kSealBlockTokens; ++row) {
-            float residual[8];
-            float sum = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                residual[j] =
-                    rot[row][sub * kSealCodecDim + lane + 32 * j] - mean_hat[lane + 32 * j];
-                sum += residual[j];
-            }
-            const float center =
-                seal_detail::warp_sum(sum) * (1.0f / static_cast<float>(kSealCodecDim));
-            float squares = 0.0f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float d = residual[j] - center;
-                squares += d * d;
-            }
-            const float variance =
-                seal_detail::warp_sum(squares) * (1.0f / static_cast<float>(kSealCodecDim));
-            const float rho = sqrtf(fmaxf(variance, 1e-12f));
-            const float a   = seal_detail::bf16_value(seal_detail::bf16_bits(rho / kSealSigmaC));
-            const float zin = rho > 0.0f ? kSealSigmaC / rho : 0.0f;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                zrow[lane + 32 * j] = __half2float(__float2half_rn(residual[j] * zin));
-            }
-            __syncwarp();
-            seal_detail::viterbi_row<Bits>(zrow, cb, lane, cost_a, cost_b, bp,
-                                           dst + L::code_offset(row), dst + L::init_offset(row));
-            __syncwarp();
-            if (lane == 0) {
-                *reinterpret_cast<std::uint16_t*>(dst + L::scale_offset(row)) =
-                    seal_detail::bf16_bits(a);
-            }
-            __syncwarp();
-        }
     }
 }
 
@@ -176,25 +177,27 @@ void kv_cache_append_seal_launch(const Tensor& k, const Tensor& v, const Tensor&
     std::int32_t first = 0;
     CUDA_CHECK(cudaMemcpyAsync(&first, pos, sizeof(first), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    if ((first & (kSealBlockTokens - 1)) != 0) {
-        throw std::invalid_argument("seal KV append must start on a 16-token block");
-    }
-    const dim3 grid((tokens + kSealBlockTokens - 1) / kSealBlockTokens, heads, 2);
+    const int first_block = first >> 4;
+    const int last_block  = (first + tokens - 1) >> 4;
+    const dim3 grid(last_block - first_block + 1, heads, 2);
     if (cache.storage == KvCacheStorage::Seal2) {
         seal_append_block_kernel<2><<<grid, 32, 0, stream>>>(k_src, v_src, pos, k_pages, v_pages,
-                                                             table, heads, tokens);
+                                                             table, heads, first, tokens,
+                                                             first_block);
     } else if (cache.storage == KvCacheStorage::Seal3) {
         seal_append_block_kernel<3><<<grid, 32, 0, stream>>>(k_src, v_src, pos, k_pages, v_pages,
-                                                             table, heads, tokens);
+                                                             table, heads, first, tokens,
+                                                             first_block);
     } else {
         seal_append_block_kernel<4><<<grid, 32, 0, stream>>>(k_src, v_src, pos, k_pages, v_pages,
-                                                             table, heads, tokens);
+                                                             table, heads, first, tokens,
+                                                             first_block);
     }
 }
 
 namespace {
 
-// Stage decode: one warp a token, both 128-dim subblocks, then the shared D256 rotation.
+// Stage decode: one warp a token, then the shared D256 rotation.
 template <int Bits>
 __launch_bounds__(256) __global__
     void seal_stage_kernel(const std::uint8_t* __restrict__ k_pages,
@@ -220,13 +223,9 @@ __launch_bounds__(256) __global__
     const int block = (token >> 4) & 3;
     const int row   = token & 15;
     const auto* plane_ptr = plane == 0 ? k_pages : v_pages;
-    for (int sub = 0; sub < 1; ++sub) {
-        const auto* blk =
-            plane_ptr + std::size_t((((page * 4 + block)) * heads) + head) *
-                            L::kBlockBytes;
-        seal_detail::decode_block_row_into<Bits>(blk, row, cb,
-                                                 &rows[warp][sub * kSealCodecDim], lane);
-    }
+    const auto* blk =
+        plane_ptr + std::size_t((((page * 4 + block)) * heads) + head) * L::kBlockBytes;
+    seal_detail::decode_block_row_into<Bits>(blk, row, cb, &rows[warp][0], lane);
     __syncwarp();
 
     float values[8];
