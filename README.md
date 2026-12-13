@@ -20,25 +20,34 @@ RTX 5060 Ti 16 GB + 32 GB 系统内存。
 #### 128K 固定测试（127K prompt / 128 output，2026-12-13）
 
 llm_speedtest 固定词表 prompt（127,070 token），输出 128，单并发，temperature 0.9 / top_p 0.1。
-`prefill` / `decode` 为服务端日志值，`accept` 为草稿接受率。
+`prefill` / `decode` 为服务端日志值，`accept` 为草稿接受率。MTP 为 3 drafts（草稿 KV bf16），
+DFlash2 为 4 drafts。
 
-**MTP 3（草稿 KV bf16）**
+**UD-IQ4_XS + q4 表（质量优先）**
 
-| KV | prefill | decode | accept |
-|---|---:|---:|---:|
-| seal2 | 2.00k | 53.0 | 58.0% |
-| seal3 | 1.97k | 52.5 | 50.7% |
-| **seal4** | 1.93k | **53.3** | **58.7%** |
-| rk8v4 | 1.81k | 48.2 | 56.0% |
+| KV | spec | prefill | decode | accept |
+|---|---|---:|---:|---:|
+| seal2 | MTP 3 | 2.00k | 53.0 | 58.0% |
+| seal3 | MTP 3 | 1.97k | 52.5 | 50.7% |
+| **seal4** | **MTP 3** | 1.93k | **53.3** | **58.7%** |
+| rk8v4 | MTP 3 | 1.81k | 48.2 | 56.0% |
+| **seal2** | **DFlash2 4** | 2.08k | **61.2** | 47.2% |
+| seal3 | DFlash2 4 | **2.10k** | 58.7 | 36.1% |
+| seal4 | DFlash2 4 | 2.04k | 58.3 | 42.6% |
+| rk8v4 | DFlash2 4 | 1.95k | 55.1 | 44.0% |
 
-**DFlash2 4**
+**GSQ-RCO IQ3_S + q4 表（速度优先）**
 
-| KV | prefill | decode | accept |
-|---|---:|---:|---:|
-| **seal2** | 2.08k | **61.2** | 47.2% |
-| seal3 | **2.10k** | 58.7 | 36.1% |
-| seal4 | 2.04k | 58.3 | 42.6% |
-| rk8v4 | 1.95k | 55.1 | 44.0% |
+| KV | spec | prefill | decode | accept |
+|---|---|---:|---:|---:|
+| seal2 | MTP 3 | 2.17k | 69.1 | 69.1% |
+| **seal3** | **MTP 3** | **2.48k** | **88.3** | **72.5%** |
+| seal4 | MTP 3 | 2.41k | 69.5 | 51.3% |
+| rk8v4 | MTP 3 | 2.30k | 68.0 | 52.4% |
+| seal2 | DFlash2 4 | 2.53k | 84.4 | 46.6% |
+| **seal3** | **DFlash2 4** | 2.55k | **95.6** | **60.8%** |
+| seal4 | DFlash2 4 | 2.56k | 80.7 | 39.8% |
+| **rk8v4** | **DFlash2 4** | 2.45k | **96.5** | 43.5% |
 
 #### KV 内存占用（128K）
 
@@ -48,13 +57,29 @@ llm_speedtest 固定词表 prompt（127,070 token），输出 128，单并发，
 | rk8v4 | 1,020 MiB | 8.0 KiB | 3.0× | 1.00× | 255 MiB |
 | seal4 | 660 MiB | 5.2 KiB | 4.6× | 0.65× | 165 MiB |
 | seal3 | 500 MiB | 3.9 KiB | 6.1× | 0.49× | 125 MiB |
-| seal2 | 340 MiB | 2.7 KiB | 9.0× | 0.33× | 85 MiB |
+| **seal2** | **340 MiB** | **2.7 KiB** | **9.0×** | **0.33×** | **85 MiB** |
 
 host KV 为 128K 上下文、`--host-kv-mib` 模式实测；32K 全驻留是 `--kv-resident 32768` 的 device KV。
+128K 全驻留 state（含 GDN 与 indexer，不是纯 KV）：rk8v4 1,252 MiB，seal2 572 MiB，seal4 892 MiB。
+MTP 草稿 KV（128K，1 层）：bf16 约 256 MiB，fp8/int8 约 128 MiB。
+
+结论：
+
+- **UD-IQ4_XS**：DFlash2 用 **seal2**（61.2 tok/s），MTP 用 **seal4**（53.3，接受率 58.7%）。
+- **GSQ-RCO IQ3_S**：DFlash2 用 **seal3**（95.6）或 rk8v4（96.5，但 KV 约 3 倍大），MTP 用 **seal3**（88.3）。
+- GSQ 在这组上快约 50–65%，但 IQ3_S 的质量低于 IQ4_XS；按质量/速度取舍。
+- prefill 最高是 GSQ seal3/seal4（2.48–2.56k），UD-IQ4_XS 最高是 seal3（2.10k）。
+- 这组是固定测试口径，与更早的生产测速（host KV + resident 8192、temp 0）不可直接混比。
+
+> **SealKV 来源**：seal2/seal3/seal4 的行内量化与窗口解码借鉴了
+> [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia) 的 `kv_sealkv` 实现；
+> 本仓库的逐行布局、BF16 staging、QSA 接入和 paged KV 适配是在其基础上的移植。
 
 ### 启动命令
 
-35B（UD-IQ4_XS + q4 表 + DFlash2 4，128K 固定测试最快；模型路径按你转换后的工件替换）：
+#### 35B · DFlash2 4（推荐）
+
+**UD-IQ4_XS + q4（质量优先，seal2）：**
 
 ```bat
 I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
@@ -69,20 +94,68 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
   --vision --vision-residency overlay --vision-max-merged 16384
 ```
 
-MTP 3 用 `--kv-dtype seal4 --spec mtp --draft-tokens 3 --mtp-kv-dtype bf16`；其余参数不变。
+**GSQ-RCO IQ3_S + q4（速度优先，seal3）：**
 
-#### UD-IQ4_XS 最佳参数（RTX 5060 Ti 16 GB + 32 GB 系统内存，q4 表）
+```bat
+I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
+  "I:\model\gsq\Qwen4-35B-A3B-GSQ-RCO-IQ3_S.ninfer" ^
+  --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
+  --max-context 131072 --prefill-chunk 2048 ^
+  --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
+  --kv-resident 8192 --kv-dtype seal3 ^
+  --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
+  --temperature 0.9 --top-p 0.1 --top-k 20 --min-p 0.0 --presence-penalty 0.0 ^
+  --spec dflash2 --draft-tokens 4 ^
+  --vision --vision-residency overlay --vision-max-merged 16384
+```
 
-| 场景 | KV | spec | decode（128K 固定测试） |
-|---|---|---|---:|
-| **长上下文 / 通用** | **seal2** | **DFlash2 4** | **61.2** |
-| MTP 质量 | seal4 | MTP 3（bf16 草稿） | 53.3 |
-| prefill 优先 | seal3 | DFlash2 4 | 58.7（prefill 2.10k） |
+#### 35B · MTP 3（草稿 KV bf16）
 
-- `--expert-cache-mib 8000 --host-kv-mib 2048 --kv-resident 8192 --prefill-chunk 2048`
+**UD-IQ4_XS + q4（质量优先，seal4）：**
+
+```bat
+I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
+  "I:\model\q4km\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer" ^
+  --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
+  --max-context 131072 --prefill-chunk 2048 ^
+  --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
+  --kv-resident 8192 --kv-dtype seal4 ^
+  --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
+  --temperature 0.9 --top-p 0.1 --top-k 20 --min-p 0.0 --presence-penalty 0.0 ^
+  --spec mtp --draft-tokens 3 --mtp-kv-dtype bf16 ^
+  --vision --vision-residency overlay --vision-max-merged 16384
+```
+
+**GSQ-RCO IQ3_S + q4（速度优先，seal3）：**
+
+```bat
+I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
+  "I:\model\gsq\Qwen4-35B-A3B-GSQ-RCO-IQ3_S.ninfer" ^
+  --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
+  --max-context 131072 --prefill-chunk 2048 ^
+  --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
+  --kv-resident 8192 --kv-dtype seal3 ^
+  --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
+  --temperature 0.9 --top-p 0.1 --top-k 20 --min-p 0.0 --presence-penalty 0.0 ^
+  --spec mtp --draft-tokens 3 --mtp-kv-dtype bf16 ^
+  --vision --vision-residency overlay --vision-max-merged 16384
+```
+
+#### 35B 配置选择
+
+| 场景 | 模型 | KV | spec | decode（128K 固定测试） |
+|---|---|---|---:|---:|
+| 质量优先 · DFlash2 | UD-IQ4_XS | seal2 | DFlash2 4 | 61.2 |
+| 速度优先 · DFlash2 | GSQ IQ3_S | seal3 | DFlash2 4 | 95.6 |
+| 质量优先 · MTP | UD-IQ4_XS | seal4 | MTP 3 bf16 | 53.3 |
+| 速度优先 · MTP | GSQ IQ3_S | seal3 | MTP 3 bf16 | 88.3 |
+
+- 公共参数：`--expert-cache-mib 8000 --host-kv-mib 2048 --kv-resident 8192 --prefill-chunk 2048`
 - 短上下文可把 `--kv-resident` 调大；128K 下 resident 8192 的 prefill/decode 最平衡
 
-27B（GSQ-RCO IQ3_S + DFlash2 4，256K KVMem）：
+#### 27B（历史配置）
+
+GSQ-RCO IQ3_S + DFlash2 4，256K KVMem：
 
 ```bat
 I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
@@ -104,14 +177,15 @@ I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
 
 | 模型 | 下载 | 显存 | 场景 | 地址 |
 |---|---:|---:|---|---|
-| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 32.04 GB（2 分片） | 16 GB（专家在 host/disk） | **默认推荐**，128K；DFlash2 61.2 / MTP 53.3（128K 固定测试） | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
+| Qwen4-35B-A3B GSQ-RCO IQ3_S + q4 表 | 17.6 GB 工件 | 16 GB（专家在 host/disk） | 速度优先，128K；DFlash2 95.6 / MTP 88.3（128K 固定测试） | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
+| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 32.04 GB（2 分片） | 16 GB（专家在 host/disk） | 质量优先，128K；DFlash2 61.2 / MTP 53.3（128K 固定测试） | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
 | Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2 | 12.94 GiB 工件 | 16 GB | 27B 通用，256K KVMem | — |
 
 ### n-gram 表推荐
 
 | 表 | 大小 | 用途 | 地址 |
 |---|---:|---|---|
-| q4-ngram（IQ4_NL） | 10.7 GiB（源 11.52 GB） | **默认**，UD-IQ4_XS；128K MTP 3：seal2 58.0%，seal4 58.7% | [unsloth engram](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/file/view/master/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file) |
+| q4-ngram（IQ4_NL） | 10.7 GiB（源 11.52 GB） | **默认**；128K MTP 3 接受率：UD-IQ4_XS seal2 58.0% / seal4 58.7%，GSQ seal3 72.5% / seal2 69.1% | [unsloth engram](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/file/view/master/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file) |
 | q8-ngram（Q8_0） | 20.3 GiB（源 21.76 GB） | 高精度对照；128K 固定测试未重测 | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/file/view/master/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) |
 
 GSQ 工件只带 n-gram 配置，不带表数据，需要显式传入：
