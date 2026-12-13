@@ -15,8 +15,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 ### 速度
 
-RTX 5060 Ti 16 GB + 32 GB 系统内存，`--max-context 131072`，host experts，`--expert-cache-mib 8000`，
-`--host-kv-mib 2048`，`--kv-resident 8192`，`--prefill-chunk 2048`，UD-IQ4_XS + q4 表。
+RTX 5060 Ti 16 GB + 32 GB 系统内存。
 
 #### 128K 固定测试（127K prompt / 128 output，2026-12-13）
 
@@ -52,11 +51,6 @@ llm_speedtest 固定词表 prompt（127,070 token），输出 128，单并发，
 | seal2 | 340 MiB | 2.7 KiB | 9.0× | 0.33× | 85 MiB |
 
 host KV 为 128K 上下文、`--host-kv-mib` 模式实测；32K 全驻留是 `--kv-resident 32768` 的 device KV。
-128K 全驻留 state（含 GDN 与 indexer，不是纯 KV）：rk8v4 1,252 MiB，seal2 572 MiB，seal4 892 MiB。
-MTP 草稿 KV（128K，1 层）：bf16 约 256 MiB，fp8/int8 约 128 MiB。
-
-结论：128K 固定测试下，DFlash2 用 **seal2**（61.2 tok/s），MTP 用 **seal4**（53.3，接受率 58.7%）；
-prefill 最高是 seal3（2.10k）。这组与更早的生产测速（host KV + resident 8192、temp 0）不可直接混比。
 
 ### 启动命令
 
