@@ -79,6 +79,28 @@ MTP 草稿 KV（128K，1 层）：bf16 约 256 MiB，fp8/int8 约 128 MiB。
 > [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia) 的 `kv_sealkv` 实现；
 > 本仓库的逐行布局、BF16 staging、QSA 接入和 paged KV 适配是在其基础上的移植，该kv量化精度属于实验性移植，具体可等后续测试。
 
+#### 4K KV 质量对比（PPL / KL / Top-1）
+
+同一段 7,199-token 文本，`--context 4096 --stride 2048`，`--kv-resident all`，host experts，
+`--no-ngram-table`；以 BF16 KV 为参考，取前 4,096 个位置。KL/RMSE/Cosine 用 top-20 logprob
+近似（覆盖率约 30%），绝对值只用于同一测试内的相对比较。
+
+| KV | PPL | 4K Mean KL | 4K Max KL | 4K Top-1 | 4K RMSE | 4K Cosine |
+|---|---:|---:|---:|---:|---:|---:|
+| BF16 | 18.703 | — | — | — | — | — |
+| rk8v4 | 18.688 | 0.1871 | 3.449 | 93.97% | 3.781 | 0.8518 |
+| **seal2** | 18.789 | 0.3887 | 6.624 | **88.18%** | 5.010 | 0.7983 |
+| seal3 | 18.683 | 0.2252 | 4.092 | 92.28% | 4.043 | 0.8398 |
+| **seal4** | 18.737 | **0.1704** | 3.786 | **94.24%** | **3.537** | **0.8618** |
+
+指标注释：
+
+- **PPL**：`exp(平均 token 负对数似然)`，越低越好；seal2/3/4 只比 BF16 高 0.2–0.5%，seal3 略优。
+- **4K Mean / Max KL**：与 BF16 next-token 分布的 KL，越低越好；top-20 近似，绝对值偏大，只看相对排序。
+- **4K Top-1**：与 BF16 的“最可能 token”一致率，越高越好；94.24% 表示约 5.8% 的位置 argmax 不同，不是 5.8% 的句子错误。
+- **4K RMSE / Cosine**：top-20 logprob 向量的误差/余弦相似度，RMSE 越低、Cosine 越接近 1 越好。
+- 结论：seal4 的 Top-1 略优于 rk8v4；seal3/4 的 PPL 基本与 BF16 持平；seal2 最省内存，argmax 差异最大。
+
 #### WebUI · 鹈鹕骑车 HTML（xhigh）
 
 同一组参数（UD-IQ4_XS + q4，`--kv-resident 8192`，DFlash2 4），通过 OpenAI chat 接口让模型生成
