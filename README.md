@@ -79,6 +79,20 @@ MTP 草稿 KV（128K，1 层）：bf16 约 256 MiB，fp8/int8 约 128 MiB。
 > [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia) 的 `kv_sealkv` 实现；
 > 本仓库的逐行布局、BF16 staging、QSA 接入和 paged KV 适配是在其基础上的移植。
 
+#### WebUI · 鹈鹕骑车 HTML（xhigh）
+
+同一组参数（UD-IQ4_XS + q4，`--kv-resident 8192`，DFlash2 4），通过 OpenAI chat 接口让模型生成
+“鹈鹕骑车”的单文件 HTML（SVG + CSS 动画），`reasoning_effort: xhigh`，`max_tokens 32768`。
+
+| KV | prompt | output | prefill | decode | accept | TTFT | total | HTML |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| seal4 | 181 | 14,767 | 136.5 | 78.8 | 53.3% | 1.3s | 3m 8.7s | 12.2 KB |
+| rk8v4 | 181 | 22,108 | 138.1 | 81.1 | 50.3% | 1.3s | 4m 33.9s | 11.3 KB |
+
+短 prompt 的 prefill 由固定开销主导；这组主要看 decode、总生成 token 和完成时间。生成文件：
+[seal4](docs/performance/pelican-bike-seal4.html)、
+[rk8v4](docs/performance/pelican-bike-rk8v4.html)。
+
 ### 启动命令
 
 #### 35B · DFlash2 4（推荐）
