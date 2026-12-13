@@ -15,110 +15,64 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 ### 速度
 
-RTX 5060 Ti 16 GB + 32 GB 系统内存，`--max-context 131072`，host experts，`--expert-cache-mib auto`，
-`--host-kv-mib 2048`，`--prefill-chunk 2048`。
+RTX 5060 Ti 16 GB + 32 GB 系统内存，`--max-context 131072`，host experts，`--expert-cache-mib 8000`，
+`--host-kv-mib 2048`，`--kv-resident 8192`，`--prefill-chunk 2048`，UD-IQ4_XS + q4 表。
 
-#### 短/中上下文（0.5–8K prompt / 128 output，2026-12-09）
+#### 128K 固定测试（127K prompt / 128 output，2026-12-13）
 
-llm_speedtest v3 口径：prompt 512–8192 token（step 512，9 档），输出 128，单并发，
-temperature 1.0 / top_p 0.1。`prefill` / `decode` 为 9 档平均，`decode 8K` 是最长档。
-数据用默认 device profile 测得，下方 A/B 对比显式 `off` 与默认的差异。
+llm_speedtest 固定词表 prompt（127,070 token），输出 128，单并发，temperature 0.9 / top_p 0.1。
+`prefill` / `decode` 为服务端日志值，`accept` 为草稿接受率。
 
-**GSQ-RCO IQ3_S + q4 表（IQ4_NL）**
+**MTP 3（草稿 KV bf16）**
 
-| KV | spec | prefill 平均 | decode 平均 | decode 8K | accept |
-|---|---|---:|---:|---:|---:|
-| rk8v4 | MTP 3 | 1,959 | 78.4 | 83.4 | 51.6% |
-| rk8v4 | DFlash2 4 | 1,994 | 99.8 | 113.1 | 46.2% |
-| int8 | MTP 3 | 1,994 | 85.6 | 90.5 | 58.9% |
-| int8 | DFlash2 4 | 1,993 | 100.9 | 103.2 | 47.9% |
+| KV | prefill | decode | accept |
+|---|---:|---:|---:|
+| seal2 | 2.00k | 53.0 | 58.0% |
+| seal3 | 1.97k | 52.5 | 50.7% |
+| **seal4** | 1.93k | **53.3** | **58.7%** |
+| rk8v4 | 1.81k | 48.2 | 56.0% |
 
-**GSQ-RCO IQ3_S + q8 表（Q8_0）**
+**DFlash2 4**
 
-| KV | spec | prefill 平均 | decode 平均 | decode 8K | accept |
-|---|---|---:|---:|---:|---:|
-| rk8v4 | MTP 3 | 1,676 | 81.4 | 87.5 | 55.1% |
-| rk8v4 | DFlash2 4 | 1,970 | 97.4 | 116.3 | 45.7% |
-| int8 | MTP 3 | 1,900 | 80.5 | 70.9 | 56.3% |
-| int8 | DFlash2 4 | 1,929 | 90.6 | 75.7 | 43.0% |
+| KV | prefill | decode | accept |
+|---|---:|---:|---:|
+| **seal2** | 2.08k | **61.2** | 47.2% |
+| seal3 | **2.10k** | 58.7 | 36.1% |
+| seal4 | 2.04k | 58.3 | 42.6% |
+| rk8v4 | 1.95k | 55.1 | 44.0% |
 
-**UD-IQ4_XS + q4 表（IQ4_NL）**
-
-| KV | spec | prefill 平均 | decode 平均 | decode 8K | accept |
-|---|---|---:|---:|---:|---:|
-| rk8v4 | MTP 3 | 1,292 | 64.2 | 61.2 | 51.1% |
-| rk8v4 | DFlash2 4 | 1,294 | 67.9 | 51.2 | 39.7% |
-| int8 | MTP 3 | 1,270 | 68.3 | 63.1 | 55.2% |
-| int8 | DFlash2 4 | 1,346 | 73.3 | 73.7 | 42.5% |
-
-**UD-IQ4_XS + q8 表（Q8_0）**
-
-| KV | spec | prefill 平均 | decode 平均 | decode 8K | accept |
-|---|---|---:|---:|---:|---:|
-| rk8v4 | MTP 3 | 1,193 | 64.1 | 61.8 | 53.7% |
-| rk8v4 | DFlash2 4 | 1,300 | 73.9 | 63.5 | 45.7% |
-| int8 | MTP 3 | 1,233 | 63.8 | 49.8 | 54.2% |
-| int8 | DFlash2 4 | 1,194 | 67.9 | 55.1 | 44.5% |
-
-#### 长上下文（127K prompt / 800 output）
-
-127,039 token 档案摘要，800 output，q4 表：
-
-| 模型 | spec | prefill | decode | accept | 总时间 |
-|---|---|---:|---:|---:|---:|
-| GSQ IQ3_S | DFlash2 4 | 2.26k | **78.3 tok/s** | 48.3% | 66.6 s |
-| GSQ IQ3_S | MTP 3 | 2.03k | 67.3 tok/s | 62.1% | 74.5 s |
-| UD-IQ4_XS | DFlash2 4（greedy，调参后） | 1.88k | **85.4 tok/s** | 74.9% | 77.2 s |
-| UD-IQ4_XS | MTP 4 | 1.66k | 69.4 tok/s | 79.0% | 88.0 s |
-
-鹈鹕骑车 HTML（189 prompt / 30,069 output，xhigh）：UD-IQ4_XS + MTP 3，decode 65.1 tok/s。
-
-#### device profile 显式 off vs 默认（UD-IQ4_XS + q4，0.5–8K 平均）
-
-| KV | spec | off | 默认 | 差异 |
-|---|---|---:|---:|---:|
-| rk8v4 | MTP 3 | 64.7 | 65.4 | +1.0% |
-| rk8v4 | DFlash2 4 | 70.0 | 70.3 | +0.4% |
-| int8 | MTP 3 | 68.5 | 64.6 | -5.7% |
-| int8 | DFlash2 4 | 69.1 | 74.1 | +7.3% |
-
-`默认` 对 rk8v4 稳定小幅提升（prefill 约 +2%）；int8 两组波动较大，按单次测量看待。
-完整 9 档明细见 [docs/performance/qwen4-35b-speedtest-2026-12-09.md](docs/performance/qwen4-35b-speedtest-2026-12-09.md)。
-
-GSQ IQ3_S 的专家主体在 pinned host 内存和磁盘，
-GPU 只保留权重与 KV runtime，16 GB 卡可以跑 128K。
+结论：128K 固定测试下，DFlash2 用 **seal2**（61.2 tok/s），MTP 用 **seal4**（53.3，接受率 58.7%）；
+prefill 最高是 seal3（2.10k）。这组与更早的生产测速（host KV + resident 8192、temp 0）不可直接混比。
 
 ### 启动命令
 
-35B（GSQ-RCO IQ3_S + q4 表 + DFlash2 4，实测最快；模型路径按你转换后的工件替换）：
+35B（UD-IQ4_XS + q4 表 + DFlash2 4，128K 固定测试最快；模型路径按你转换后的工件替换）：
 
 ```bat
-I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
-  "I:\model\gsq\ninfer-newmtp\Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.ninfer" ^
+I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
+  "I:\model\q4km\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer" ^
   --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
   --max-context 131072 --prefill-chunk 2048 ^
-  --expert-residency host --expert-cache-mib auto --host-kv-mib 2048 ^
-  --kv-resident all --kv-dtype rk8v4 ^
+  --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
+  --kv-resident 8192 --kv-dtype seal2 ^
   --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
-  --temperature 0.9 --top-p 0.8 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
+  --temperature 0.9 --top-p 0.1 --top-k 20 --min-p 0.0 --presence-penalty 0.0 ^
   --spec dflash2 --draft-tokens 4 ^
   --vision --vision-residency overlay --vision-max-merged 16384
 ```
 
-35B 质量优先（UD-IQ4_XS + q4 表）：模型换成
-`I:\model\q4km\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer`，spec 用
-`--spec dflash2 --draft-tokens 4`，其余参数不变。
+MTP 3 用 `--kv-dtype seal4 --spec mtp --draft-tokens 3 --mtp-kv-dtype bf16`；其余参数不变。
 
 #### UD-IQ4_XS 最佳参数（RTX 5060 Ti 16 GB + 32 GB 系统内存，q4 表）
 
-| 场景 | KV | expert cache | prefill chunk | decode |
-|---|---|---:|---:|---:|
-| **长上下文 / 通用** | **rk8v4** | **8000** | **2048** | **85.4（127K）** |
-| 短上下文为主 | int8 | 9500 | 2048 | 76.8（0.5–8K） |
+| 场景 | KV | spec | decode（128K 固定测试） |
+|---|---|---|---:|
+| **长上下文 / 通用** | **seal2** | **DFlash2 4** | **61.2** |
+| MTP 质量 | seal4 | MTP 3（bf16 草稿） | 53.3 |
+| prefill 优先 | seal3 | DFlash2 4 | 58.7（prefill 2.10k） |
 
-- `--spec dflash2 --draft-tokens 4`；MTP 4/5、DFlash2 5/6、`--draft-min-p 0.6` 都更慢
-- `--prefill-chunk 4096` 明显下降（int8 74.9→66.8，rk8v4 70.7→63.0），保持 2048
-- int8 的 128K KV runtime 是 3.25 GiB，比 rk8v4 的 2.96 GiB 更大，长上下文反而更慢
+- `--expert-cache-mib 8000 --host-kv-mib 2048 --kv-resident 8192 --prefill-chunk 2048`
+- 短上下文可把 `--kv-resident` 调大；128K 下 resident 8192 的 prefill/decode 最平衡
 
 27B（GSQ-RCO IQ3_S + DFlash2 4，256K KVMem）：
 
@@ -142,16 +96,15 @@ I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
 
 | 模型 | 下载 | 显存 | 场景 | 地址 |
 |---|---:|---:|---|---|
-| Qwen4-35B-A3B GSQ-RCO IQ3_XXS + q4 表 | 15.54 GB | 16 GB（专家在 host/disk） | **默认推荐**，128K；DFlash2 99.8（8K）/ 78.3（127K，IQ3_S 实测） | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
-| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 32.04 GB（2 分片） | 16 GB（专家在 host/disk） | 质量优先，128K；DFlash2 70.7（8K）/ 85.4（127K，greedy） | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
+| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 32.04 GB（2 分片） | 16 GB（专家在 host/disk） | **默认推荐**，128K；DFlash2 61.2 / MTP 53.3（128K 固定测试） | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
 | Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2 | 12.94 GiB 工件 | 16 GB | 27B 通用，256K KVMem | — |
 
 ### n-gram 表推荐
 
 | 表 | 大小 | 用途 | 地址 |
 |---|---:|---|---|
-| q4-ngram（IQ4_NL） | 10.7 GiB（源 11.52 GB） | **默认**，GSQ / UD-IQ4_XS 共用；127K MTP 3：GSQ accept 62.1%，UD-IQ4_XS 85.0% | [unsloth engram](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/file/view/master/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file) |
-| q8-ngram（Q8_0） | 20.3 GiB（源 21.76 GB） | 高精度对照；127K 下 GSQ accept 62.5%，decode 约低 8 tok/s；0.5–8K 下也略慢于 q4 | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/file/view/master/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) |
+| q4-ngram（IQ4_NL） | 10.7 GiB（源 11.52 GB） | **默认**，UD-IQ4_XS；128K MTP 3：seal2 58.0%，seal4 58.7% | [unsloth engram](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/file/view/master/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file) |
+| q8-ngram（Q8_0） | 20.3 GiB（源 21.76 GB） | 高精度对照；128K 固定测试未重测 | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/file/view/master/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) |
 
 GSQ 工件只带 n-gram 配置，不带表数据，需要显式传入：
 
