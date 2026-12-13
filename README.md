@@ -125,7 +125,7 @@ MTP 草稿 KV（128K，1 层）：bf16 约 256 MiB，fp8/int8 约 128 MiB。
 
 #### 35B · DFlash2 4（推荐）
 
-**UD-IQ4_XS + q4（质量优先，seal2）：**
+**UD-IQ4_XS + q4（质量优先，seal4）：**
 
 ```bat
 I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
@@ -133,7 +133,7 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
   --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
   --max-context 131072 --prefill-chunk 2048 ^
   --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
-  --kv-resident 8192 --kv-dtype seal2 ^
+  --kv-resident 8192 --kv-dtype seal4 ^
   --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
   --temperature 0.9 --top-p 0.1 --top-k 20 --min-p 0.0 --presence-penalty 0.0 ^
   --spec dflash2 --draft-tokens 4 ^
