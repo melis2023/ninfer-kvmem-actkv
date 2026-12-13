@@ -77,7 +77,7 @@ MTP 草稿 KV（128K，1 层）：bf16 约 256 MiB，fp8/int8 约 128 MiB。
 
 > **SealKV 来源**：seal2/seal3/seal4 的行内量化与窗口解码借鉴了
 > [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia) 的 `kv_sealkv` 实现；
-> 本仓库的逐行布局、BF16 staging、QSA 接入和 paged KV 适配是在其基础上的移植。
+> 本仓库的逐行布局、BF16 staging、QSA 接入和 paged KV 适配是在其基础上的移植，该kv量化精度属于实验性移植，具体可等后续测试。
 
 #### WebUI · 鹈鹕骑车 HTML（xhigh）
 
