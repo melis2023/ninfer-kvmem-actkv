@@ -86,10 +86,16 @@ MTP 草稿 KV（128K，1 层）：bf16 约 256 MiB，fp8/int8 约 128 MiB。
 
 | KV | prompt | output | prefill | decode | accept | TTFT | total | HTML |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
+| seal2 | 181 | 49,821 | 145.2 | 78.7 | 61.1% | 1.2s | 10m 34.6s | 17.9 KB |
+| seal3 | 181 | 31,568 | 144.9 | 75.3 | 51.5% | 1.3s | 7m 0.6s | 13.4 KB |
 | seal4 | 181 | 14,767 | 136.5 | 78.8 | 53.3% | 1.3s | 3m 8.7s | 12.2 KB |
-| rk8v4 | 181 | 22,108 | 138.1 | 81.1 | 50.3% | 1.3s | 4m 33.9s | 11.3 KB |
+| rk8v4 | 181 | 22,108 | 138.1 | 81.1 | 50.3% | 1.3s | 4m 33.9s | 11.8 KB |
 
-短 prompt 的 prefill 由固定开销主导；这组主要看 decode、总生成 token 和完成时间。生成文件：
+短 prompt 的 prefill 由固定开销主导；这组主要看 decode、总生成 token 和完成时间。四组都正常 `stop`，
+但 xhigh 的思考长度差异很大（seal2 49.8K token，seal4 只有 14.8K），所以总耗时不能直接横向比较。
+按单 token decode：rk8v4 81.1 > seal4 78.8 ≈ seal2 78.7 > seal3 75.3。生成文件：
+[seal2](docs/performance/pelican-bike-seal2.html)、
+[seal3](docs/performance/pelican-bike-seal3.html)、
 [seal4](docs/performance/pelican-bike-seal4.html)、
 [rk8v4](docs/performance/pelican-bike-rk8v4.html)。
 
