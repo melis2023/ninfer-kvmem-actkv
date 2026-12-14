@@ -17,7 +17,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 RTX 5060 Ti 16 GB + 32 GB 系统内存。
 
-#### 128K 固定测试（127K prompt / 128 output，2026-12-13）
+#### 128K 固定测试（127K prompt / 128 output，2026-12-14 重测）
 
 测试配置：RTX 5060 Ti 16 GB + 32 GB 系统内存，`--max-context 131072 --prefill-chunk 2048`，
 host experts `--expert-cache-mib 8000`，`--host-kv-mib 2048 --kv-resident 8192`，q4 表，
@@ -31,27 +31,27 @@ DFlash2 为 4 drafts。
 
 | KV | spec | prefill | decode | accept |
 |---|---|---:|---:|---:|
-| seal2 | MTP 3 | 2.00k | 53.0 | 58.0% |
-| seal3 | MTP 3 | 1.97k | 52.5 | 50.7% |
-| **seal4** | **MTP 3** | 1.93k | **53.3** | **58.7%** |
-| rk8v4 | MTP 3 | 1.81k | 48.2 | 56.0% |
-| **seal2** | **DFlash2 4** | 2.08k | **61.2** | 47.2% |
-| seal3 | DFlash2 4 | **2.10k** | 58.7 | 36.1% |
-| seal4 | DFlash2 4 | 2.04k | 58.3 | 42.6% |
-| rk8v4 | DFlash2 4 | 1.95k | 55.1 | 44.0% |
+| seal2 | MTP 3 | 1.81k | 47.6 | 50.7% |
+| **seal3** | **MTP 3** | **1.84k** | **54.3** | 56.0% |
+| seal4 | MTP 3 | 1.83k | 43.6 | 52.4% |
+| rk8v4 | MTP 3 | 1.68k | 47.2 | **56.0%** |
+| **seal2** | **DFlash2 4** | 1.68k | **60.2** | **53.8%** |
+| seal3 | DFlash2 4 | 1.73k | 58.2 | 45.6% |
+| seal4 | DFlash2 4 | 1.82k | 49.4 | 41.1% |
+| rk8v4 | DFlash2 4 | 1.82k | 52.8 | 44.0% |
 
 **GSQ-RCO IQ3_S + q4 表（速度优先）**
 
 | KV | spec | prefill | decode | accept |
 |---|---|---:|---:|---:|
-| seal2 | MTP 3 | 2.17k | 69.1 | 69.1% |
-| **seal3** | **MTP 3** | **2.48k** | **88.3** | **72.5%** |
-| seal4 | MTP 3 | 2.41k | 69.5 | 51.3% |
-| rk8v4 | MTP 3 | 2.30k | 68.0 | 52.4% |
-| seal2 | DFlash2 4 | 2.53k | 84.4 | 46.6% |
-| **seal3** | **DFlash2 4** | 2.55k | **95.6** | **60.8%** |
-| seal4 | DFlash2 4 | 2.56k | 80.7 | 39.8% |
-| **rk8v4** | **DFlash2 4** | 2.45k | **96.5** | 43.5% |
+| seal2 | MTP 3 | 2.37k | 54.0 | 58.7% |
+| **seal3** | **MTP 3** | 2.35k | **65.0** | **66.7%** |
+| seal4 | MTP 3 | 2.41k | 47.9 | 51.3% |
+| rk8v4 | MTP 3 | 2.24k | 56.4 | 52.4% |
+| seal2 | DFlash2 4 | 2.12k | 80.4 | 56.4% |
+| **seal3** | **DFlash2 4** | 2.47k | **84.7** | 42.6% |
+| seal4 | DFlash2 4 | **2.57k** | 66.4 | 37.3% |
+| rk8v4 | DFlash2 4 | 2.52k | 79.6 | 43.5% |
 
 #### KV 内存占用（128K）
 
@@ -69,10 +69,10 @@ MTP 草稿 KV（128K，1 层）：bf16 约 256 MiB，fp8/int8 约 128 MiB。
 
 结论：
 
-- **UD-IQ4_XS**：DFlash2 用 **seal2**（61.2 tok/s），MTP 用 **seal4**（53.3，接受率 58.7%）。
-- **GSQ-RCO IQ3_S**：DFlash2 用 **seal3**（95.6）或 rk8v4（96.5，但 KV 约 3 倍大），MTP 用 **seal3**（88.3）。
-- GSQ 在这组上快约 50–65%，但 IQ3_S 的质量低于 IQ4_XS；按质量/速度取舍。
-- prefill 最高是 GSQ seal3/seal4（2.48–2.56k），UD-IQ4_XS 最高是 seal3（2.10k）。
+- **UD-IQ4_XS**：DFlash2 用 **seal2**（60.2 tok/s），MTP 用 **seal3**（54.3）。
+- **GSQ-RCO IQ3_S**：DFlash2 用 **seal3**（84.7），MTP 用 **seal3**（65.0）；rk8v4 虽接近（DFlash2 79.6），但 KV 约 3 倍大。
+- GSQ 在这组上快约 20–45%，但 IQ3_S 的质量低于 IQ4_XS；按质量/速度取舍。
+- prefill 最高是 GSQ seal4/seal3（2.47–2.57k），UD-IQ4_XS 最高是 seal4/rk8v4（1.82k）。
 - 这组是固定测试口径，与更早的生产测速（host KV + resident 8192、temp 0）不可直接混比。
 
 > **SealKV 来源**：seal2/seal3/seal4 的行内量化与窗口解码借鉴了
@@ -112,18 +112,19 @@ seal2/3/4 的 Max KL 因 tail-biting Viterbi 出现少数离群位置而高于�
 #### WebUI · 鹈鹕骑车 HTML（xhigh）
 
 同一组参数（UD-IQ4_XS + q4，`--kv-resident 8192`，DFlash2 4），通过 OpenAI chat 接口让模型生成
-“鹈鹕骑车”的单文件 HTML（SVG + CSS 动画），`reasoning_effort: xhigh`，`max_tokens 32768`。
+“鹈鹕骑车”的单文件 HTML（SVG + CSS 动画），`reasoning_effort: xhigh`，`max_tokens 65536`。
 
 | KV | prompt | output | prefill | decode | accept | TTFT | total | HTML |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| seal2 | 181 | 49,821 | 145.2 | 78.7 | 61.1% | 1.2s | 10m 34.6s | 17.9 KB |
-| seal3 | 181 | 31,568 | 144.9 | 75.3 | 51.5% | 1.3s | 7m 0.6s | 13.4 KB |
-| seal4 | 181 | 14,767 | 136.5 | 78.8 | 53.3% | 1.3s | 3m 8.7s | 12.2 KB |
-| rk8v4 | 181 | 22,108 | 138.1 | 81.1 | 50.3% | 1.3s | 4m 33.9s | 11.8 KB |
+| seal2 | 181 | 54,770 | 101.4 | 70.1 | 54.2% | 1.8s | 13m 3.2s | 16.0 KB |
+| seal3 | 181 | 39,492 | 78.1 | 67.1 | 51.3% | 2.3s | 9m 51.2s | 19.0 KB |
+| seal4 | 181 | 54,021 | 59.5 | 63.6 | 54.8% | 3.0s | 14m 13.1s | 15.4 KB |
+| rk8v4 | 181 | 22,108 | 54.9 | 82.9 | 50.3% | 3.3s | 4m 29.9s | 11.5 KB |
 
 短 prompt 的 prefill 由固定开销主导；这组主要看 decode、总生成 token 和完成时间。四组都正常 `stop`，
-但 xhigh 的思考长度差异很大（seal2 49.8K token，seal4 只有 14.8K），所以总耗时不能直接横向比较。
-按单 token decode：rk8v4 81.1 > seal4 78.8 ≈ seal2 78.7 > seal3 75.3。生成文件：
+但 xhigh 的思考长度差异很大（seal2 54.8K、seal4 54.0K、seal3 39.5K、rk8v4 22.1K token），
+所以总耗时不能直接横向比较。按单 token decode：rk8v4 82.9 > seal2 70.1 > seal3 67.1 > seal4 63.6。
+seal2/3/4 为优化后重跑的完整 HTML 成品（seal4 用全块编码保证品质），rk8v4 沿用成品、数字为重测值。生成文件：
 [seal2](docs/performance/pelican-bike-seal2.html)、
 [seal3](docs/performance/pelican-bike-seal3.html)、
 [seal4](docs/performance/pelican-bike-seal4.html)、
@@ -199,10 +200,10 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
 
 | 场景 | 模型 | KV | spec | decode（128K 固定测试） |
 |---|---|---|---:|---:|
-| 质量优先 · DFlash2 | UD-IQ4_XS | seal2 | DFlash2 4 | 61.2 |
-| 速度优先 · DFlash2 | GSQ IQ3_S | seal3 | DFlash2 4 | 95.6 |
-| 质量优先 · MTP | UD-IQ4_XS | seal4 | MTP 3 bf16 | 53.3 |
-| 速度优先 · MTP | GSQ IQ3_S | seal3 | MTP 3 bf16 | 88.3 |
+| 质量优先 · DFlash2 | UD-IQ4_XS | seal2 | DFlash2 4 | 60.2 |
+| 速度优先 · DFlash2 | GSQ IQ3_S | seal3 | DFlash2 4 | 84.7 |
+| 质量优先 · MTP | UD-IQ4_XS | seal3 | MTP 3 bf16 | 54.3 |
+| 速度优先 · MTP | GSQ IQ3_S | seal3 | MTP 3 bf16 | 65.0 |
 
 - 公共参数：`--expert-cache-mib 8000 --host-kv-mib 2048 --kv-resident 8192 --prefill-chunk 2048`
 - 短上下文可把 `--kv-resident` 调大；128K 下 resident 8192 的 prefill/decode 最平衡
@@ -231,15 +232,15 @@ I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
 
 | 模型 | 下载 | 显存 | 场景 | 地址 |
 |---|---:|---:|---|---|
-| Qwen4-35B-A3B GSQ-RCO IQ3_S + q4 表 | 17.6 GB 工件 | 16 GB（专家在 host/disk） | 速度优先，128K；DFlash2 95.6 / MTP 88.3（128K 固定测试） | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
-| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 32.04 GB（2 分片） | 16 GB（专家在 host/disk） | 质量优先，128K；DFlash2 61.2 / MTP 53.3（128K 固定测试） | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
+| Qwen4-35B-A3B GSQ-RCO IQ3_S + q4 表 | 17.6 GB 工件 | 16 GB（专家在 host/disk） | 速度优先，128K；DFlash2 84.7 / MTP 65.0（128K 固定测试） | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
+| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 32.04 GB（2 分片） | 16 GB（专家在 host/disk） | 质量优先，128K；DFlash2 60.2 / MTP 54.3（128K 固定测试） | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
 | Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2 | 12.94 GiB 工件 | 16 GB | 27B 通用，256K KVMem | — |
 
 ### n-gram 表推荐
 
 | 表 | 大小 | 用途 | 地址 |
 |---|---:|---|---|
-| q4-ngram（IQ4_NL） | 10.7 GiB（源 11.52 GB） | **默认**；128K MTP 3 接受率：UD-IQ4_XS seal2 58.0% / seal4 58.7%，GSQ seal3 72.5% / seal2 69.1% | [unsloth engram](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/file/view/master/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file) |
+| q4-ngram（IQ4_NL） | 10.7 GiB（源 11.52 GB） | **默认**；128K MTP 3 接受率：UD-IQ4_XS seal3 56.0% / rk8v4 56.0%，GSQ seal3 66.7% / seal2 58.7% | [unsloth engram](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/file/view/master/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file) |
 | q8-ngram（Q8_0） | 20.3 GiB（源 21.76 GB） | 高精度对照；128K 固定测试未重测 | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/file/view/master/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) |
 
 GSQ 工件只带 n-gram 配置，不带表数据，需要显式传入：

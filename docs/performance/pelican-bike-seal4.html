@@ -1,306 +1,353 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>鹈鹕骑自行车</title>
 <style>
-  html, body {
-    margin: 0;
-    padding: 0;
-    height: 100%;
-    overflow: hidden;
-    background: #aee7ff;
-  }
-  svg {
-    display: block;
-    width: 100vw;
-    height: 100vh;
-  }
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#bfe6fb}
+  #scene{display:block;width:100%;height:100%}
 
-  /* 车轮与曲柄旋转 */
-  .wheel, .crank {
-    transform-box: fill-box;
-    transform-origin: center;
-    animation: spin linear infinite;
-  }
-  .wheel { animation-duration: 0.6s; }
-  .crank { animation-duration: 0.9s; }
-  @keyframes spin { to { transform: rotate(360deg); } }
+  .spin,.crank,.pedal,.thigh,.shin,.foot,.wing,.wingB{transform-box:view-box}
 
-  /* 整车轻微颠簸 */
-  .rider {
-    animation: bob 0.45s ease-in-out infinite alternate;
-  }
-  @keyframes bob {
-    from { transform: translateY(0); }
-    to   { transform: translateY(3px); }
-  }
+  .spin{animation:spin 1s linear infinite}
+  .crank{animation:spin 1.5s linear infinite}
+  .pedal{animation:spinBack 1.5s linear infinite}
+  .thigh{animation:thigh 1.5s linear infinite}
+  .shin{animation:shin 1.5s linear infinite}
+  .foot{animation:foot 1.5s linear infinite}
+  .far{animation-delay:-.75s}
+  .rider{animation:bob .75s ease-in-out infinite}
+  .wing{animation:flap 1.5s ease-in-out infinite}
+  .wingB{animation:flap 1.5s ease-in-out infinite;animation-delay:-.75s}
+  .cA{animation:slide 70s linear infinite}
+  .cB{animation:slide 105s linear infinite}
+  .mtn{animation:slide 60s linear infinite}
+  .hill{animation:slide 26s linear infinite}
+  .trees{animation:slide 3.1s linear infinite}
+  .bush{animation:slide 2.3s linear infinite}
+  .dash{animation:dashMove .37s linear infinite}
+  .sl{animation:zoom 1.2s linear infinite}
+  .sl2{animation-delay:.4s}
+  .sl3{animation-delay:.8s}
 
-  /* 翅膀扇动 */
-  .wing {
-    transform-origin: 432px 290px;
-    animation: flap 0.45s ease-in-out infinite alternate;
-  }
-  @keyframes flap {
-    from { transform: rotate(-7deg); }
-    to   { transform: rotate(11deg); }
-  }
+  @keyframes spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+  @keyframes spinBack{from{transform:rotate(0deg)}to{transform:rotate(-360deg)}}
+  @keyframes slide{from{transform:translateX(0)}to{transform:translateX(-1000px)}}
+  @keyframes dashMove{from{transform:translateX(0)}to{transform:translateX(-120px)}}
+  @keyframes bob{0%,100%{transform:translateY(0)}50%{transform:translateY(-5px)}}
+  @keyframes flap{0%,100%{transform:rotate(7deg)}50%{transform:rotate(-15deg)}}
+  @keyframes zoom{0%{opacity:0;transform:translateX(80px)}22%{opacity:.7}100%{opacity:0;transform:translateX(-180px)}}
 
-  /* 蹬车腿部 */
-  .leg { transform-origin: 468px 352px; }
-  .shin { transform-origin: 492px 405px; }
-  .legFront { animation: thigh 0.9s ease-in-out infinite; }
-  .shinFront { animation: shin 0.9s ease-in-out infinite; }
-  .legBack { animation: thigh 0.9s ease-in-out infinite; animation-delay: -0.45s; }
-  .shinBack { animation: shin 0.9s ease-in-out infinite; animation-delay: -0.45s; }
-  @keyframes thigh {
-    0%, 100% { transform: rotate(16deg); }
-    50%      { transform: rotate(-16deg); }
+  @keyframes thigh{
+    0%{transform:rotate(-55.1deg)}
+    12.5%{transform:rotate(-38.3deg)}
+    25%{transform:rotate(-30.9deg)}
+    37.5%{transform:rotate(-36.9deg)}
+    50%{transform:rotate(-47.5deg)}
+    62.5%{transform:rotate(-60.1deg)}
+    75%{transform:rotate(-69.4deg)}
+    87.5%{transform:rotate(-67.6deg)}
+    100%{transform:rotate(-55.1deg)}
   }
-  @keyframes shin {
-    0%, 100% { transform: rotate(-26deg); }
-    50%      { transform: rotate(20deg); }
+  @keyframes shin{
+    0%{transform:rotate(53deg)}
+    12.5%{transform:rotate(29.7deg)}
+    25%{transform:rotate(27.7deg)}
+    37.5%{transform:rotate(49.9deg)}
+    50%{transform:rotate(73.6deg)}
+    62.5%{transform:rotate(89.1deg)}
+    75%{transform:rotate(90.1deg)}
+    87.5%{transform:rotate(76.1deg)}
+    100%{transform:rotate(53deg)}
   }
-
-  /* 云朵漂移 */
-  .cloud { animation: drift linear infinite; }
-  .cloud1 { animation-duration: 32s; animation-delay: -8s; }
-  .cloud2 { animation-duration: 46s; animation-delay: -22s; }
-  .cloud3 { animation-duration: 26s; animation-delay: -14s; }
-  @keyframes drift {
-    from { transform: translateX(1100px); }
-    to   { transform: translateX(-400px); }
+  @keyframes foot{
+    0%{transform:rotate(2.1deg)}
+    12.5%{transform:rotate(8.6deg)}
+    25%{transform:rotate(3.2deg)}
+    37.5%{transform:rotate(-13deg)}
+    50%{transform:rotate(-26.1deg)}
+    62.5%{transform:rotate(-28.9deg)}
+    75%{transform:rotate(-20.7deg)}
+    87.5%{transform:rotate(-8.5deg)}
+    100%{transform:rotate(2.1deg)}
   }
-
-  /* 树木滚动 */
-  .trees { animation: scroll 7s linear infinite; }
-  @keyframes scroll { to { transform: translateX(-1000px); } }
-
-  /* 路面虚线滚动 */
-  .roadline { animation: dash 0.35s linear infinite; }
-  @keyframes dash { to { stroke-dashoffset: 100; } }
-
-  /* 速度线 */
-  .speed { animation: whoosh 0.7s linear infinite; }
-  .speed2 { animation-delay: -0.25s; }
-  .speed3 { animation-delay: -0.5s; }
-  @keyframes whoosh {
-    from { opacity: 0.7; transform: translateX(0); }
-    to   { opacity: 0;   transform: translateX(-60px); }
-  }
-
-  /* 阴影呼吸 */
-  .shadow {
-    transform-box: fill-box;
-    transform-origin: center;
-    animation: shadowPulse 0.45s ease-in-out infinite alternate;
-  }
-  @keyframes shadowPulse {
-    from { transform: scaleX(1); }
-    to   { transform: scaleX(0.94); }
+  @media (prefers-reduced-motion: reduce){
+    *{animation-duration:0.001s !important;animation-iteration-count:1 !important}
   }
 </style>
 </head>
 <body>
-<svg viewBox="0 0 1000 600" preserveAspectRatio="xMidYMid slice" role="img" aria-label="一只鹈鹕骑着自行车在公路上前进">
-  <title>鹈鹕骑自行车</title>
-
+<svg id="scene" viewBox="0 0 1000 600" preserveAspectRatio="xMidYMid slice" xmlns="http://www.w3.org/2000/svg">
   <defs>
-    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#8fd8ff"/>
-      <stop offset="1" stop-color="#eafaff"/>
+    <linearGradient id="gSky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#5fb6ee"/>
+      <stop offset="55%" stop-color="#a9dcf7"/>
+      <stop offset="100%" stop-color="#e9f7ff"/>
     </linearGradient>
+    <linearGradient id="gRoad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#767f8c"/>
+      <stop offset="100%" stop-color="#454c57"/>
+    </linearGradient>
+    <linearGradient id="gGrass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#9cdb87"/>
+      <stop offset="100%" stop-color="#66ba5d"/>
+    </linearGradient>
+    <radialGradient id="gSun">
+      <stop offset="0%" stop-color="#fff7c6" stop-opacity=".95"/>
+      <stop offset="55%" stop-color="#ffe89a" stop-opacity=".35"/>
+      <stop offset="100%" stop-color="#ffe89a" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="fSoft" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="7" stdDeviation="6" flood-color="#20303f" flood-opacity=".18"/>
+    </filter>
+    <filter id="fBlur" x="-60%" y="-400%" width="220%" height="900%">
+      <feGaussianBlur stdDeviation="7"/>
+    </filter>
 
-    <g id="treeline">
-      <!-- 圆树 -->
-      <rect x="74" y="412" width="12" height="42" rx="3" fill="#8a5a3b"/>
-      <circle cx="80" cy="398" r="30" fill="#6fbf73"/>
-      <circle cx="58" cy="412" r="20" fill="#6fbf73"/>
-      <circle cx="102" cy="412" r="20" fill="#6fbf73"/>
-      <!-- 松树 -->
-      <rect x="244" y="420" width="12" height="34" rx="3" fill="#8a5a3b"/>
-      <polygon points="250,340 208,430 292,430" fill="#4e9e5f"/>
-      <polygon points="250,368 216,432 284,432" fill="#5cb06d"/>
-      <!-- 小圆树 -->
-      <rect x="425" y="425" width="10" height="30" rx="3" fill="#8a5a3b"/>
-      <circle cx="430" cy="412" r="22" fill="#7cc97f"/>
-      <!-- 高松树 -->
-      <rect x="594" y="418" width="12" height="36" rx="3" fill="#8a5a3b"/>
-      <polygon points="600,330 554,428 646,428" fill="#4e9e5f"/>
-      <polygon points="600,362 562,430 638,430" fill="#5cb06d"/>
-      <!-- 大圆树 -->
-      <rect x="774" y="410" width="12" height="44" rx="3" fill="#8a5a3b"/>
-      <circle cx="780" cy="394" r="32" fill="#6fbf73"/>
-      <circle cx="754" cy="410" r="21" fill="#6fbf73"/>
-      <circle cx="806" cy="410" r="21" fill="#6fbf73"/>
-      <!-- 灌木 -->
-      <circle cx="920" cy="440" r="16" fill="#7cc97f"/>
-      <circle cx="942" cy="444" r="12" fill="#6fbf73"/>
+    <g id="cloud" fill="#ffffff">
+      <ellipse cx="-30" cy="8" rx="28" ry="15"/>
+      <ellipse cx="0" cy="-8" rx="32" ry="22"/>
+      <ellipse cx="30" cy="6" rx="26" ry="16"/>
+      <ellipse cx="2" cy="12" rx="48" ry="14"/>
+    </g>
+
+    <g id="tree">
+      <rect x="-6" y="-42" width="12" height="44" rx="5" fill="#9a6b45"/>
+      <circle cx="0" cy="-64" r="30" fill="#4fae7c"/>
+      <circle cx="-22" cy="-48" r="20" fill="#5cbd88"/>
+      <circle cx="22" cy="-48" r="20" fill="#45a071"/>
+      <circle cx="6" cy="-88" r="18" fill="#63c48f"/>
+    </g>
+
+    <g id="bush">
+      <ellipse cx="0" cy="-12" rx="28" ry="17" fill="#57b985"/>
+      <ellipse cx="-18" cy="-7" rx="17" ry="12" fill="#68c795"/>
+      <ellipse cx="16" cy="-8" rx="15" ry="11" fill="#4dab7a"/>
+    </g>
+
+    <g id="wheel">
+      <circle r="52" fill="none" stroke="#39404e" stroke-width="10"/>
+      <circle r="43" fill="none" stroke="#e9eff6" stroke-width="4"/>
+      <g stroke="#c6d2df" stroke-width="2.5" stroke-linecap="round">
+        <line x1="-42" y1="0" x2="42" y2="0"/>
+        <line x1="0" y1="-42" x2="0" y2="42"/>
+        <line x1="-29.7" y1="-29.7" x2="29.7" y2="29.7"/>
+        <line x1="-29.7" y1="29.7" x2="29.7" y2="-29.7"/>
+      </g>
+      <circle cx="0" cy="-36" r="4" fill="#ff8a5c"/>
+      <circle r="8" fill="#39404e"/>
+      <circle r="3.5" fill="#e9eff6"/>
     </g>
   </defs>
 
   <!-- 天空 -->
-  <rect x="0" y="0" width="1000" height="600" fill="url(#sky)"/>
+  <rect x="-1200" y="-1200" width="3400" height="1585" fill="url(#gSky)"/>
 
   <!-- 太阳 -->
-  <circle cx="840" cy="110" r="64" fill="#ffd75e" opacity="0.3"/>
-  <circle cx="840" cy="110" r="46" fill="#ffd75e"/>
+  <circle cx="838" cy="96" r="130" fill="url(#gSun)"/>
+  <circle cx="838" cy="96" r="44" fill="#ffe07a"/>
 
-  <!-- 云 -->
-  <g transform="translate(0,105)">
-    <g class="cloud cloud1">
-      <ellipse cx="0" cy="0" rx="46" ry="22" fill="#ffffff"/>
-      <ellipse cx="-36" cy="8" rx="30" ry="16" fill="#ffffff"/>
-      <ellipse cx="36" cy="8" rx="32" ry="17" fill="#ffffff"/>
-    </g>
+  <!-- 远云 -->
+  <g class="cB" opacity=".55">
+    <use href="#cloud" transform="translate(-600,150) scale(.7)"/>
+    <use href="#cloud" transform="translate(-50,110) scale(.55)"/>
+    <use href="#cloud" transform="translate(520,172) scale(.65)"/>
+    <use href="#cloud" transform="translate(1000,120) scale(.6)"/>
+    <use href="#cloud" transform="translate(1500,160) scale(.7)"/>
   </g>
-  <g transform="translate(0,190)">
-    <g class="cloud cloud2">
-      <ellipse cx="0" cy="0" rx="38" ry="18" fill="#ffffff" opacity="0.9"/>
-      <ellipse cx="-30" cy="7" rx="24" ry="13" fill="#ffffff" opacity="0.9"/>
-      <ellipse cx="30" cy="7" rx="26" ry="14" fill="#ffffff" opacity="0.9"/>
-    </g>
-  </g>
-  <g transform="translate(0,60)">
-    <g class="cloud cloud3">
-      <ellipse cx="0" cy="0" rx="30" ry="15" fill="#ffffff" opacity="0.85"/>
-      <ellipse cx="-24" cy="6" rx="20" ry="11" fill="#ffffff" opacity="0.85"/>
-      <ellipse cx="24" cy="6" rx="21" ry="12" fill="#ffffff" opacity="0.85"/>
-    </g>
+
+  <!-- 近云 -->
+  <g class="cA" opacity=".95">
+    <use href="#cloud" transform="translate(-350,90) scale(1.1)"/>
+    <use href="#cloud" transform="translate(180,142) scale(.85)"/>
+    <use href="#cloud" transform="translate(650,80) scale(1.25)"/>
+    <use href="#cloud" transform="translate(1150,132) scale(1)"/>
+    <use href="#cloud" transform="translate(1650,95) scale(1.1)"/>
   </g>
 
   <!-- 远山 -->
-  <polygon points="0,430 140,308 262,430" fill="#cfe6d8"/>
-  <polygon points="170,430 330,278 490,430" fill="#bcd9c6"/>
-  <polygon points="420,430 560,318 700,430" fill="#cfe6d8"/>
-  <polygon points="630,430 800,286 970,430" fill="#bcd9c6"/>
-  <polygon points="880,430 980,340 1080,430" fill="#cfe6d8"/>
+  <g class="mtn">
+    <g id="mtnSet">
+      <path d="M-40 386 L80 268 L200 386 Z" fill="#a7c7e6"/>
+      <path d="M150 386 L280 240 L410 386 Z" fill="#96bade"/>
+      <path d="M280 240 L306 269 L293 264 L280 273 L267 263 L255 268 Z" fill="#ffffff" opacity=".85"/>
+      <path d="M370 386 L470 280 L570 386 Z" fill="#a7c7e6"/>
+      <path d="M540 386 L660 250 L780 386 Z" fill="#96bade"/>
+      <path d="M660 250 L686 279 L673 274 L660 283 L647 273 L635 278 Z" fill="#ffffff" opacity=".85"/>
+      <path d="M740 386 L840 285 L940 386 Z" fill="#a7c7e6"/>
+      <path d="M900 386 L1000 265 L1100 386 Z" fill="#96bade"/>
+    </g>
+    <use href="#mtnSet" x="-1000"/>
+    <use href="#mtnSet" x="1000"/>
+  </g>
+
+  <!-- 丘陵 -->
+  <g class="hill">
+    <g id="hillSet">
+      <path d="M-120 388 C -40 320, 80 318, 160 388 Z" fill="#7fc98d"/>
+      <path d="M120 388 C 210 312, 330 310, 420 388 Z" fill="#6fbd80"/>
+      <path d="M380 388 C 470 322, 590 318, 680 388 Z" fill="#7fc98d"/>
+      <path d="M640 388 C 730 314, 850 316, 940 388 Z" fill="#6fbd80"/>
+      <path d="M900 388 C 980 326, 1080 322, 1160 388 Z" fill="#7fc98d"/>
+    </g>
+    <use href="#hillSet" x="-1000"/>
+    <use href="#hillSet" x="1000"/>
+  </g>
 
   <!-- 草地 -->
-  <rect x="0" y="425" width="1000" height="35" fill="#8fd07a"/>
+  <rect x="-1200" y="382" width="3400" height="60" fill="url(#gGrass)"/>
 
-  <!-- 滚动的树 -->
+  <!-- 树 -->
   <g class="trees">
-    <use href="#treeline"/>
-    <use href="#treeline" x="1000"/>
+    <g id="treeSet">
+      <use href="#tree" transform="translate(70,434)"/>
+      <use href="#tree" transform="translate(250,430) scale(.8)"/>
+      <use href="#tree" transform="translate(430,436) scale(1.1)"/>
+      <use href="#tree" transform="translate(620,428) scale(.72)"/>
+      <use href="#tree" transform="translate(790,434) scale(.95)"/>
+      <use href="#tree" transform="translate(940,431) scale(.85)"/>
+    </g>
+    <use href="#treeSet" x="-1000"/>
+    <use href="#treeSet" x="1000"/>
+  </g>
+
+  <!-- 灌木 -->
+  <g class="bush">
+    <g id="bushSet">
+      <use href="#bush" transform="translate(150,438)"/>
+      <use href="#bush" transform="translate(360,440) scale(.8)"/>
+      <use href="#bush" transform="translate(560,437) scale(1.1)"/>
+      <use href="#bush" transform="translate(760,441) scale(.9)"/>
+      <use href="#bush" transform="translate(920,438) scale(.7)"/>
+    </g>
+    <use href="#bushSet" x="-1000"/>
+    <use href="#bushSet" x="1000"/>
   </g>
 
   <!-- 公路 -->
-  <rect x="0" y="460" width="1000" height="140" fill="#565b66"/>
-  <rect x="0" y="460" width="1000" height="6" fill="#7a8089"/>
-  <line class="roadline" x1="0" y1="532" x2="1000" y2="532"
-        stroke="#f7f3e8" stroke-width="8" stroke-dasharray="55 45" stroke-linecap="round"/>
-
-  <!-- 车影 -->
-  <ellipse class="shadow" cx="515" cy="551" rx="185" ry="14" fill="#000000" opacity="0.16"/>
-
-  <!-- 速度线 -->
-  <g stroke="#ffffff" stroke-width="5" stroke-linecap="round">
-    <line class="speed speed1" x1="250" y1="380" x2="300" y2="380"/>
-    <line class="speed speed2" x1="228" y1="420" x2="290" y2="420"/>
-    <line class="speed speed3" x1="255" y1="300" x2="295" y2="300"/>
+  <rect x="-1200" y="440" width="3400" height="1400" fill="url(#gRoad)"/>
+  <rect x="-1200" y="440" width="3400" height="6" fill="#9aa4b1" opacity=".65"/>
+  <g class="dash">
+    <g fill="#f2f5ef" opacity=".9">
+      <rect x="-120" y="534" width="64" height="10" rx="5"/>
+      <rect x="0" y="534" width="64" height="10" rx="5"/>
+      <rect x="120" y="534" width="64" height="10" rx="5"/>
+      <rect x="240" y="534" width="64" height="10" rx="5"/>
+      <rect x="360" y="534" width="64" height="10" rx="5"/>
+      <rect x="480" y="534" width="64" height="10" rx="5"/>
+      <rect x="600" y="534" width="64" height="10" rx="5"/>
+      <rect x="720" y="534" width="64" height="10" rx="5"/>
+      <rect x="840" y="534" width="64" height="10" rx="5"/>
+      <rect x="960" y="534" width="64" height="10" rx="5"/>
+      <rect x="1080" y="534" width="64" height="10" rx="5"/>
+    </g>
+    <g fill="#8a94a1" opacity=".45">
+      <ellipse cx="-50" cy="556" rx="8" ry="3"/>
+      <ellipse cx="100" cy="492" rx="6" ry="2.5"/>
+      <ellipse cx="300" cy="572" rx="9" ry="3.2"/>
+      <ellipse cx="520" cy="500" rx="7" ry="2.6"/>
+      <ellipse cx="700" cy="580" rx="8" ry="3"/>
+      <ellipse cx="880" cy="486" rx="6" ry="2.4"/>
+      <ellipse cx="1010" cy="548" rx="9" ry="3"/>
+    </g>
   </g>
 
-  <!-- 鹈鹕与自行车 -->
-  <g class="rider">
+  <!-- 速度线 -->
+  <rect class="sl" x="250" y="330" width="72" height="7" rx="3.5" fill="#ffffff"/>
+  <rect class="sl sl2" x="228" y="374" width="56" height="6" rx="3" fill="#ffffff"/>
+  <rect class="sl sl3" x="262" y="414" width="46" height="6" rx="3" fill="#ffffff"/>
 
-    <!-- 后腿（远端） -->
-    <g class="leg legBack">
-      <line x1="468" y1="352" x2="492" y2="405" stroke="#e8944a" stroke-width="8" stroke-linecap="round"/>
-      <g class="shin shinBack">
-        <line x1="492" y1="405" x2="502" y2="450" stroke="#e8944a" stroke-width="7" stroke-linecap="round"/>
-        <path d="M498,448 l20,6 -20,6 z" fill="#e8944a"/>
+  <!-- 地面阴影 -->
+  <ellipse cx="492" cy="476" rx="152" ry="14" fill="#22303d" opacity=".22" filter="url(#fBlur)"/>
+
+  <!-- 鹈鹕与自行车 -->
+  <g class="rider" filter="url(#fSoft)">
+
+    <!-- 远侧腿 -->
+    <g class="thigh far" style="transform-origin:450px 318px">
+      <line x1="450" y1="318" x2="450" y2="388" stroke="#e0952c" stroke-width="15" stroke-linecap="round"/>
+      <g class="shin far" style="transform-origin:450px 388px">
+        <line x1="450" y1="388" x2="450" y2="460" stroke="#e0952c" stroke-width="11" stroke-linecap="round"/>
+        <g class="foot far" style="transform-origin:450px 460px">
+          <path d="M436 452 L436 468 L478 468 Q466 452 436 452 Z" fill="#e0952c"/>
+        </g>
       </g>
     </g>
 
-    <!-- 自行车 -->
-    <g>
-      <!-- 后轮 -->
-      <g class="wheel">
-        <circle cx="400" cy="470" r="75" fill="none" stroke="#3a3f4a" stroke-width="11"/>
-        <circle cx="400" cy="470" r="62" fill="none" stroke="#cfd4dd" stroke-width="3"/>
-        <line x1="400" y1="408" x2="400" y2="532" stroke="#9aa1ad" stroke-width="3"/>
-        <line x1="338" y1="470" x2="462" y2="470" stroke="#9aa1ad" stroke-width="3"/>
-        <line x1="356" y1="426" x2="444" y2="514" stroke="#9aa1ad" stroke-width="3"/>
-        <line x1="444" y1="426" x2="356" y2="514" stroke="#9aa1ad" stroke-width="3"/>
-        <circle cx="400" cy="470" r="7" fill="#3a3f4a"/>
-      </g>
-      <!-- 前轮 -->
-      <g class="wheel">
-        <circle cx="630" cy="470" r="75" fill="none" stroke="#3a3f4a" stroke-width="11"/>
-        <circle cx="630" cy="470" r="62" fill="none" stroke="#cfd4dd" stroke-width="3"/>
-        <line x1="630" y1="408" x2="630" y2="532" stroke="#9aa1ad" stroke-width="3"/>
-        <line x1="568" y1="470" x2="692" y2="470" stroke="#9aa1ad" stroke-width="3"/>
-        <line x1="586" y1="426" x2="674" y2="514" stroke="#9aa1ad" stroke-width="3"/>
-        <line x1="674" y1="426" x2="586" y2="514" stroke="#9aa1ad" stroke-width="3"/>
-        <circle cx="630" cy="470" r="7" fill="#3a3f4a"/>
-      </g>
+    <!-- 车轮 -->
+    <g class="spin" style="transform-origin:400px 418px"><use href="#wheel" x="400" y="418"/></g>
+    <g class="spin" style="transform-origin:585px 418px"><use href="#wheel" x="585" y="418"/></g>
 
-      <!-- 车架 -->
-      <g fill="none" stroke="#ff6b6b" stroke-width="9" stroke-linecap="round">
-        <path d="M400,470 L505,462"/>
-        <path d="M505,462 L465,352"/>
-        <path d="M400,470 L465,352"/>
-        <path d="M505,462 L600,372"/>
-        <path d="M465,352 L608,340"/>
-        <path d="M600,372 L612,332"/>
-        <path d="M600,372 L630,470"/>
-      </g>
-      <!-- 车把 -->
-      <path d="M612,332 q14,-12 28,-4" fill="none" stroke="#2f3542" stroke-width="8" stroke-linecap="round"/>
-      <!-- 车座 -->
-      <rect x="443" y="338" width="46" height="13" rx="6" fill="#2f3542"/>
+    <!-- 链条 -->
+    <path d="M400 409 L490 414" stroke="#4c5563" stroke-width="3.5" fill="none"/>
+    <path d="M400 427 L490 446" stroke="#4c5563" stroke-width="3.5" fill="none"/>
+    <circle cx="400" cy="418" r="9" fill="none" stroke="#4c5563" stroke-width="3"/>
+    <circle cx="490" cy="430" r="16" fill="none" stroke="#4c5563" stroke-width="4"/>
 
-      <!-- 链条 -->
-      <g stroke="#6b7280" stroke-width="3" fill="none">
-        <line x1="400" y1="462" x2="505" y2="448"/>
-        <line x1="400" y1="478" x2="505" y2="476"/>
-      </g>
-      <circle cx="400" cy="470" r="9" fill="none" stroke="#555" stroke-width="3"/>
+    <!-- 车架 -->
+    <g fill="none" stroke="#1fb6a6" stroke-width="9" stroke-linecap="round">
+      <path d="M400 418 L490 430"/>
+      <path d="M490 430 L432 332"/>
+      <path d="M400 418 L432 332"/>
+      <path d="M490 430 L572 352"/>
+      <path d="M432 332 L560 318"/>
+      <path d="M572 352 L585 418"/>
+    </g>
+    <path d="M560 318 L572 352" fill="none" stroke="#17998c" stroke-width="12" stroke-linecap="round"/>
 
-      <!-- 曲柄与脚踏 -->
-      <g class="crank">
-        <circle cx="505" cy="462" r="15" fill="none" stroke="#444" stroke-width="4"/>
-        <line x1="481" y1="462" x2="529" y2="462" stroke="#2f3542" stroke-width="7" stroke-linecap="round"/>
-        <rect x="471" y="455" width="18" height="7" rx="2" fill="#222"/>
-        <rect x="521" y="462" width="18" height="7" rx="2" fill="#222"/>
-        <circle cx="505" cy="462" r="5" fill="#2f3542"/>
-      </g>
+    <!-- 车把 -->
+    <path d="M560 318 L556 300 Q554 291 544 291 L522 294" fill="none" stroke="#39404e" stroke-width="8" stroke-linecap="round"/>
+    <circle cx="522" cy="294" r="6" fill="#ff8a5c"/>
+
+    <!-- 车座 -->
+    <path d="M404 330 C 414 316, 450 314, 462 323 C 452 334, 420 338, 404 330 Z" fill="#39404e"/>
+
+    <!-- 曲柄与脚踏 -->
+    <g class="crank" style="transform-origin:490px 430px">
+      <line x1="470" y1="430" x2="510" y2="430" stroke="#2f3644" stroke-width="7" stroke-linecap="round"/>
+      <g class="pedal" style="transform-origin:510px 430px"><rect x="497" y="425" width="26" height="9" rx="4.5" fill="#2f3644"/></g>
+      <g class="pedal" style="transform-origin:470px 430px"><rect x="457" y="425" width="26" height="9" rx="4.5" fill="#2f3644"/></g>
     </g>
 
     <!-- 鹈鹕 -->
     <g>
-      <!-- 尾巴 -->
-      <path d="M395,295 L352,278 L392,312 Z" fill="#ffffff" stroke="#dfe3ea" stroke-width="2" stroke-linejoin="round"/>
-      <!-- 身体 -->
-      <ellipse cx="448" cy="298" rx="57" ry="45" fill="#ffffff" stroke="#dfe3ea" stroke-width="2"/>
-      <!-- 脖子 -->
-      <path d="M472,268 C482,240 505,228 528,228" fill="none" stroke="#ffffff" stroke-width="20" stroke-linecap="round"/>
-      <!-- 头 -->
-      <circle cx="540" cy="226" r="25" fill="#ffffff" stroke="#dfe3ea" stroke-width="2"/>
-      <!-- 喉囊 -->
-      <path d="M560,234 C592,282 640,272 670,238 L562,236 Z" fill="#ffbe7a" stroke="#e8944a" stroke-width="1.5" stroke-linejoin="round"/>
-      <!-- 上喙 -->
-      <path d="M562,220 L672,236 L562,234 Z" fill="#ff9f43" stroke="#e8944a" stroke-width="1.5" stroke-linejoin="round"/>
-      <!-- 腮红 -->
-      <circle cx="530" cy="237" r="5" fill="#ffc9c9" opacity="0.85"/>
-      <!-- 眼睛 -->
-      <circle cx="548" cy="217" r="4.5" fill="#2b2b2b"/>
-      <circle cx="549.5" cy="215.5" r="1.6" fill="#ffffff"/>
-      <!-- 翅膀 -->
-      <g class="wing">
-        <path d="M418,286 Q452,262 496,288 Q474,330 424,320 Z" fill="#f4f6fa" stroke="#dfe3ea" stroke-width="2" stroke-linejoin="round"/>
-        <path d="M436,300 Q458,296 478,300" fill="none" stroke="#dfe3ea" stroke-width="2" stroke-linecap="round"/>
+      <g class="wingB" style="transform-origin:462px 240px">
+        <path d="M462 236 C 430 224, 386 236, 366 268 C 386 288, 430 288, 456 268 Z" fill="#d9e5ef"/>
+      </g>
+
+      <path d="M402 256 L346 228 L356 262 L344 288 L402 292 Z" fill="#e8f0f7"/>
+      <ellipse cx="448" cy="272" rx="60" ry="47" fill="#ffffff"/>
+      <path d="M392 284 Q448 330 508 280 Q492 316 448 319 Q406 316 392 284 Z" fill="#eef4fa"/>
+
+      <path d="M484 246 C 500 218, 512 204, 528 197" fill="none" stroke="#ffffff" stroke-width="30" stroke-linecap="round"/>
+      <circle cx="540" cy="192" r="28" fill="#ffffff"/>
+
+      <path d="M552 194 L650 200 C 634 234, 584 242, 554 216 Z" fill="#ffc46b"/>
+      <path d="M552 176 C 590 178, 628 188, 652 199 C 626 202, 580 200, 552 197 Z" fill="#ffa62e"/>
+
+      <circle cx="549" cy="183" r="5" fill="#2c3240"/>
+      <circle cx="551" cy="181" r="1.8" fill="#ffffff"/>
+      <ellipse cx="533" cy="201" rx="8" ry="5" fill="#ffc2c2" opacity=".75"/>
+
+      <path d="M516 178 A24 24 0 0 1 564 178 Z" fill="#4d96ff"/>
+      <rect x="536" y="155" width="8" height="23" fill="#ffffff" opacity=".85"/>
+      <path d="M560 174 L586 180 L584 188 L558 184 Z" fill="#3d7fe0"/>
+
+      <g class="wing" style="transform-origin:472px 250px">
+        <path d="M474 244 C 442 232, 398 246, 380 282 C 400 302, 448 300, 470 278 C 478 268, 480 252, 474 244 Z" fill="#f4f8fc" stroke="#e0e9f2" stroke-width="2"/>
+        <path d="M398 288 C 420 297, 448 294, 466 279" fill="none" stroke="#dde7f0" stroke-width="2.5" stroke-linecap="round"/>
       </g>
     </g>
 
-    <!-- 前腿（近端） -->
-    <g class="leg legFront">
-      <line x1="468" y1="352" x2="492" y2="405" stroke="#ff9f43" stroke-width="8" stroke-linecap="round"/>
-      <g class="shin shinFront">
-        <line x1="492" y1="405" x2="502" y2="450" stroke="#ff9f43" stroke-width="7" stroke-linecap="round"/>
-        <path d="M498,448 l20,6 -20,6 z" fill="#ff9f43"/>
+    <!-- 近侧腿 -->
+    <g class="thigh" style="transform-origin:450px 318px">
+      <line x1="450" y1="318" x2="450" y2="388" stroke="#ffb03a" stroke-width="15" stroke-linecap="round"/>
+      <g class="shin" style="transform-origin:450px 388px">
+        <line x1="450" y1="388" x2="450" y2="460" stroke="#ffb03a" stroke-width="11" stroke-linecap="round"/>
+        <g class="foot" style="transform-origin:450px 460px">
+          <path d="M436 452 L436 468 L478 468 Q466 452 436 452 Z" fill="#ffb03a"/>
+        </g>
       </g>
     </g>
 
