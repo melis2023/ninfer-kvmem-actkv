@@ -93,11 +93,8 @@ MTP 草稿 KV（128K，1 层）：bf16 约 256 MiB，fp8/int8 约 128 MiB。
 
 短 prompt 的 prefill 由固定开销主导；这组主要看 decode、总生成 token 和完成时间。四组都正常 `stop`，
 但 xhigh 的思考长度差异很大（seal2 49.8K token，seal4 只有 14.8K），所以总耗时不能直接横向比较。
-按单 token decode：rk8v4 81.1 > seal4 78.8 ≈ seal2 78.7 > seal3 75.3。生成文件：
-[seal2](docs/performance/pelican-bike-seal2.html)、
-[seal3](docs/performance/pelican-bike-seal3.html)、
-[seal4](docs/performance/pelican-bike-seal4.html)、
-[rk8v4](docs/performance/pelican-bike-rk8v4.html)。
+按单 token decode：rk8v4 81.1 > seal4 78.8 ≈ seal2 78.7 > seal3 75.3。
+
 
 ### 启动命令
 
