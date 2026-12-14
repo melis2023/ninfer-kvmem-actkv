@@ -270,11 +270,29 @@ __device__ __forceinline__ void encode_and_store_row(const __nv_bfloat16* __rest
 // One row of the paged cache: the rotated values as FP16 halves, the tile's element type. Lane
 // `lane` takes every 32nd value; after the first ceil((10-B)/B) values a value's level depends
 // only on the 10-bit window the bitstream already holds, so the whole row decodes in parallel.
+// The 10-bit window at symbol `t`: the previous `Prev` symbols newest first, then symbol `t`.
+// After the first `Prev` symbols the window needs no state beyond the bitstream, so it reads the
+// (Prev + 1) * Bits <= 15 bits it needs with one 64-bit load instead of one per symbol.
 template <int Bits>
 __device__ __forceinline__ unsigned window(const std::uint8_t* __restrict__ codes, int t,
                                            unsigned init) {
     constexpr int Lead = 10 - Bits;
     constexpr int Prev = (Lead + Bits - 1) / Bits;
+    constexpr unsigned kSymbol = (1U << Bits) - 1;
+    if (t >= Prev) {
+        // `bits` holds code(t - Prev) ... code(t) oldest first; the window packs them newest first.
+        const int bit0          = (t - Prev) * Bits;
+        const auto* p           = reinterpret_cast<const std::uint32_t*>(codes + (bit0 >> 5) * 4);
+        const std::uint64_t raw = static_cast<std::uint64_t>(p[0]) |
+                                  (static_cast<std::uint64_t>(p[1]) << 32);
+        const std::uint64_t bits = raw >> (bit0 & 31);
+        unsigned out             = 0;
+#pragma unroll
+        for (int j = 0; j <= Prev; ++j) {
+            out |= static_cast<unsigned>((bits >> (j * Bits)) & kSymbol) << ((Prev - j) * Bits);
+        }
+        return out & 0x3FFU;
+    }
     // The encoder's shift register puts the newest symbol in the low bits, so the state before
     // symbol t is the previous codes packed newest first; the bitstream stores them oldest first.
     unsigned state = 0;

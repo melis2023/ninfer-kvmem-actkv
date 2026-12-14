@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -525,16 +526,42 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
         map, static_cast<const int*>(first_position.data), static_cast<const int*>(selected.data),
         static_cast<const int*>(counts.data), tokens);
     CUDA_CHECK(cudaGetLastError());
+    // Seal decodes every copy (LUT + window + D256 rotation) instead of moving bytes, so it is
+    // compute bound: give it a wider grid than the bandwidth-bound byte copy, which would only
+    // spill with one.
+    constexpr int kSealCopyBlocks = 512;
     if (planes.seal_bits == 2) {
-        seal_copy_kernel<2><<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+        seal_copy_kernel<2><<<kSealCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
     } else if (planes.seal_bits == 3) {
-        seal_copy_kernel<3><<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+        seal_copy_kernel<3><<<kSealCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
     } else if (planes.seal_bits == 4) {
-        seal_copy_kernel<4><<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+        seal_copy_kernel<4><<<kSealCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
     } else {
         copy_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
     }
     CUDA_CHECK(cudaGetLastError());
+
+    // Diagnostic only: NINFER_KV_STREAM_DIAG=1 prints the map's counters every 2,000 calls, so a
+    // run can show how many blocks each decode step copies (seal decodes each one into BF16).
+    static const bool diag = [] {
+        const char* value = std::getenv("NINFER_KV_STREAM_DIAG");
+        return value != nullptr && *value == '1';
+    }();
+    if (diag) {
+        static int seen = 0;
+        if (++seen == 1 || seen % 1000 == 0) {
+            const KvStreamCounters c = kv_stream_counters(map, stream);
+            std::fprintf(stderr,
+                         "[kv_stream-diag] seal_bits=%d calls=%llu lookups=%llu copies=%llu "
+                         "copies/call=%.2f overflow=%d\n",
+                         planes.seal_bits, static_cast<unsigned long long>(c.calls),
+                         static_cast<unsigned long long>(c.lookups),
+                         static_cast<unsigned long long>(c.copies),
+                         c.calls != 0 ? static_cast<double>(c.copies) / static_cast<double>(c.calls)
+                                      : 0.0,
+                         c.overflow ? 1 : 0);
+        }
+    }
 }
 
 void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,
