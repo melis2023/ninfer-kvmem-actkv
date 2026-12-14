@@ -1230,6 +1230,9 @@ struct Executor::Impl {
     };
     DFlash2Io io;
     DeviceBuffer dflash2_io, dflash2_configs;
+    // Whether dflash2_configs still holds a sampled request's configs. A later greedy round must
+    // reset them; otherwise it drafts with the previous request's temperature, seed and draw.
+    bool dflash2_sampled_configs = false;
     std::array<std::unique_ptr<PinnedHostBuffer>, 2> dflash2_staging;
     std::array<cudaEvent_t, 2> dflash2_staged{};
     std::size_t dflash2_next = 0, dflash2_next_half = 0;
@@ -1664,6 +1667,10 @@ struct Executor::Impl {
         allocate_device_span();
         allocate_cache();
         require_wide_route();
+        if (drafter && follows() && follow_words.p == nullptr) {
+            RankBinding bind(device, model.head_rank());
+            allocate_follow(FollowPlanes::words(options.draft_tokens));
+        }
         memory.streamed_kv = stream_slots != 0;
         for (const auto& rank : memory.ranks) {
             memory.state_bytes += rank.state_bytes;
@@ -8362,16 +8369,25 @@ struct Executor::Impl {
         const std::size_t b    = drafting.size();
         const std::size_t kk   = k;
         // A probabilistic-acceptance round uploads the row samplers so the selector draws from
-        // its candidate distribution; a greedy round keeps the built-in temperature-0 configs.
-        if (!configs.empty()) {
-            const bool sampled = std::any_of(
-                configs.begin(), configs.end(),
-                [](const ops::SamplingConfig& c) { return c.temperature > 0.0F; });
-            if (sampled) {
-                const std::size_t rows = std::min<std::size_t>(configs.size(), b);
+        // its candidate distribution. Also upload when the previous round was sampled: a greedy
+        // round must reset the device configs instead of reusing the sampled request's configs.
+        const bool sampled = !configs.empty() &&
+                             std::any_of(configs.begin(), configs.end(),
+                                         [](const ops::SamplingConfig& c) {
+                                             return c.temperature > 0.0F;
+                                         });
+        if (sampled || dflash2_sampled_configs) {
+            const std::size_t rows =
+                configs.empty() ? b : std::min<std::size_t>(configs.size(), b);
+            if (configs.empty()) {
+                const std::vector<ops::SamplingConfig> greedy(rows);
+                dflash2_configs.copy_from_host(greedy.data(),
+                                               rows * sizeof(ops::SamplingConfig));
+            } else {
                 dflash2_configs.copy_from_host(configs.data(),
                                                rows * sizeof(ops::SamplingConfig));
             }
+            dflash2_sampled_configs = sampled;
         }
         const auto w           = static_cast<std::int32_t>(k + 1);
         const std::size_t r    = io_region(options.sequences) / 4;
@@ -8839,7 +8855,18 @@ struct Executor::Impl {
     }
 
     void allocate_follow(std::size_t words) {
-        follow_words  = DeviceBuffer(words * 4);
+        // The masked-drafter follow chain keeps the proposal's live width at live[0] and each
+        // sequence's ring lane at live[kLanes * (1 + slot)]. Both planes follow the result planes
+        // (FollowPlanes::block_width points there), so they must be part of this allocation and
+        // initialized before the first replayed follow call.
+        const std::size_t lanes = FollowPlanes::kLanes * (1 + options.sequences);
+        follow_words = DeviceBuffer((words + lanes) * 4);
+        std::vector<std::int32_t> initial(words + lanes, 0);
+        initial[words] = static_cast<std::int32_t>(options.draft_tokens + 1);
+        for (std::uint32_t s = 0; s < options.sequences; ++s) {
+            initial[words + FollowPlanes::kLanes * (1 + s)] = static_cast<std::int32_t>(s);
+        }
+        follow_words.copy_from_host(initial.data(), initial.size() * 4);
         follow_result = std::make_unique<PinnedHostBuffer>(
             FollowPlanes::result_words(options.draft_tokens) * 4);
         CUDA_CHECK(cudaEventCreateWithFlags(&follow_fork, cudaEventDisableTiming));
