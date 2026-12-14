@@ -726,6 +726,10 @@ public:
         return base.isolated_feasible;
     }
 
+    [[nodiscard]] bool temporary_request_feasible(const FakeRequestBasePlan&) const noexcept {
+        return true;
+    }
+
     // Tokens a prompt shares with an owner's ledger: matched_tokens[id] when the content keys
     // agree, else zero.
     [[nodiscard]] std::uint32_t matched_prefix_tokens(const FakeContinuationHandle& owner,

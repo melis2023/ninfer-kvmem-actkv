@@ -174,9 +174,18 @@ void seal_encode_blocks3(const __nv_bfloat16* rows, std::uint8_t* out, int block
     seal_encode_block_kernel<3><<<blocks, 32, 0, stream>>>(rows, out);
 }
 
+void seal_encode_blocks2(const __nv_bfloat16* rows, std::uint8_t* out, int blocks,
+                         cudaStream_t stream) {
+    seal_encode_block_kernel<2><<<blocks, 32, 0, stream>>>(rows, out);
+}
+
 void seal_encode_blocks4(const __nv_bfloat16* rows, std::uint8_t* out, int blocks,
                          cudaStream_t stream) {
     seal_encode_block_kernel<4><<<blocks, 32, 0, stream>>>(rows, out);
+}
+
+void seal_decode_blocks2(const std::uint8_t* in, float* rows, int blocks, cudaStream_t stream) {
+    seal_decode_block_kernel<2><<<blocks, 128, 0, stream>>>(in, rows);
 }
 
 void seal_decode_blocks3(const std::uint8_t* in, float* rows, int blocks, cudaStream_t stream) {

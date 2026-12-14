@@ -131,12 +131,12 @@ struct PagedKVStorageLayout {
     case KvCacheStorage::Seal2:
     case KvCacheStorage::Seal3:
     case KvCacheStorage::Seal4:
-        // One self-contained row a position (ops/kv_cache/seal_layout.h): codes, a BF16 scale and
-        // the initial trellis state inside the row. 100 bytes at 3 bits, 132 at 4.
+        // One 16-token sealed block a 16-row record (ops/kv_cache/seal_layout.h): block mean,
+        // rows and scales. A 64-token page holds four blocks; a row is block_bytes / 16.
         if (head_dim == kD256KVCacheHeadDim) {
-            const std::int32_t row = storage == KvCacheStorage::Seal2   ? 68
-                                     : storage == KvCacheStorage::Seal3 ? 100
-                                                                        : 132;
+            const std::int32_t row = storage == KvCacheStorage::Seal2   ? 80
+                                     : storage == KvCacheStorage::Seal3 ? 112
+                                                                        : 140;
             return symmetric({DType::U8, row, DType::U8, 0});
         }
         break;

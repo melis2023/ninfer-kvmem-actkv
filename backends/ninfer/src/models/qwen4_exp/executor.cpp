@@ -3209,8 +3209,13 @@ struct Executor::Impl {
             if (streamed) {
                 plane.host    = std::make_unique<PinnedHostBuffer>(plane.bytes);
                 plane.p       = plane.host->data();
+                // Seal stays sealed in host memory, but the device pool keeps ordinary BF16 rows:
+                // kv_stream_resolve decodes a 16-token block into four 4-token pool slots, so
+                // attention reads the same fast BF16 path as every other KV format.
+                const KvCacheStorage pool_storage =
+                    seal_storage(storage) ? KvCacheStorage::BFloat16 : storage;
                 state.pool[i] = DeviceBuffer(
-                    kv_plane_bytes(storage, i, ops::kKvStreamPageTokens, stream_slots));
+                    kv_plane_bytes(pool_storage, i, ops::kKvStreamPageTokens, stream_slots));
                 device_kv += state.pool[i].bytes;
                 memory.host_kv_bytes += plane.bytes;
             } else {
@@ -5251,6 +5256,8 @@ struct Executor::Impl {
             kv_view([&](std::size_t i) { return state.kv[i].p; }, kPagedKVPageSize, paged_count,
                     rank.block_table.p, paged_count, nk, state.storage);
         const bool streamed = state.map.table != nullptr;
+        // Seal uses the pool too: its host blocks stay sealed (host/device split preserved),
+        // while the pool holds BF16 rows the sparse-attention kernel reads directly.
         const bool pooled_read = streamed && n <= static_cast<std::int32_t>(stream_width);
         const bool selective = streamed && !pooled_read && !seal_storage(options.kv_cache) &&
                                std::uint32_t(n) < options.prefill_chunk &&
@@ -5299,7 +5306,9 @@ struct Executor::Impl {
             if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
             read = kv_view([&](std::size_t i) { return state.pool[i].p; }, ops::kKvStreamPageTokens,
                            static_cast<std::int32_t>(stream_slots), state.map.table,
-                           state.map.blocks, 0, state.storage);
+                           state.map.blocks, 0,
+                           seal_storage(state.storage) ? KvCacheStorage::BFloat16
+                                                       : state.storage);
         } else if (streamed) {
             if (!selective) { stage(state, rank, in.first); }
             read = seal_storage(state.storage)

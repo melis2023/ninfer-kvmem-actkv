@@ -39,6 +39,9 @@ namespace ninfer::ops {
 #endif
 
 inline constexpr int kSealDim         = 256;
+// The CPTC codec's own row: Qwen4's 256-dim head is two independent 128-dim sealed subblocks,
+// as seppia's gqa_seal_* layout.
+inline constexpr int kSealCodecDim    = 256;
 inline constexpr int kSealBlockTokens = 16;
 inline constexpr float kSealSigmaC    = 2.0f;
 
@@ -81,14 +84,14 @@ struct SealBlockLayout {
     static constexpr int kStates    = 1 << (10 - Bits);
     static constexpr int kSymbols   = 1 << Bits;
     static constexpr int kRows      = kSealBlockTokens;
-    static constexpr int kRowValues = kSealDim;
+    static constexpr int kRowValues = kSealCodecDim;
 
-    static constexpr int kCodeBytesPerRow = Bits * kSealDim / 8; // 96 / 128
+    static constexpr int kCodeBytesPerRow = Bits * kSealCodecDim / 8; // 32 / 48 / 64
     static constexpr int kCodesBytes      = kRows * kCodeBytesPerRow;
     static constexpr int kScaleOffset     = kCodesBytes;
     static constexpr int kInitOffset      = kScaleOffset + 2 * kRows;
     static constexpr int kMeanOffset      = kInitOffset + kRows;
-    static constexpr int kMeanScaleOffset = kMeanOffset + kSealDim / 2;
+    static constexpr int kMeanScaleOffset = kMeanOffset + kSealCodecDim / 2;
     static constexpr int kPayloadBytes    = kMeanScaleOffset + 2;
     static constexpr int kBlockBytes      = (kPayloadBytes + 15) & ~15;
 
@@ -124,5 +127,27 @@ struct SealRowLayout {
 
 using Seal3Row = SealRowLayout<3>;
 using Seal4Row = SealRowLayout<4>;
+
+// Paged block form: a 64-token page holds four 16-token sealed blocks. One page of one head is
+// four block records; a selected 4-token QSA page decodes only the four rows it needs from the
+// block that holds them.
+inline constexpr int kSealPageTokens    = 64;
+inline constexpr int kSealBlocksPerPage = kSealPageTokens / kSealBlockTokens;
+
+template <int Bits>
+NINFER_SEAL_HD constexpr std::size_t seal_block_page_bytes(int heads) noexcept {
+    return std::size_t(kSealBlocksPerPage) * std::size_t(heads) *
+           SealBlockLayout<Bits>::kBlockBytes;
+}
+
+// Byte offset of the sealed block holding `token` in paged page `page`, head `head`.
+template <int Bits>
+NINFER_SEAL_HD constexpr std::size_t seal_block_offset(int page, int heads, int head,
+                                                       int token) noexcept {
+    const int block = (token & (kSealPageTokens - 1)) / kSealBlockTokens;
+    return (std::size_t(page) * kSealBlocksPerPage + block) * std::size_t(heads) *
+               SealBlockLayout<Bits>::kBlockBytes +
+           std::size_t(head) * SealBlockLayout<Bits>::kBlockBytes;
+}
 
 } // namespace ninfer::ops

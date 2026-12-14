@@ -10,7 +10,10 @@
 #include "core/device_wait.h"
 #include "core/paged_kv_storage.h"
 #include "ops/common/device_route.h"
+#include "ops/kv_cache/seal_codec.cuh"
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -50,6 +53,10 @@ struct Planes {
     Plane plane[4];
     int count = 0;
     int heads = 0;
+    // Seal host blocks are self-contained 16-token records while the pool holds ordinary BF16
+    // rows: the copy decodes a block and undoes the D256 rotation on the way in, so the
+    // sparse-attention kernel reads the pool through its normal BF16 path.
+    int seal_bits = 0;
 };
 
 // Block-wide exclusive prefix sum of one int per thread; `total` is the sum over the block.
@@ -250,6 +257,56 @@ __global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Plane
     }
 }
 
+// SealKV: the host copy holds self-contained 16-token sealed records, but the pool is a plain
+// BF16 4-token layout. One warp decodes one of this block's four rows, undoes the D256 rotation
+// and writes the four BF16 positions into the slot, so attention reads the same pool as BF16.
+template <int Bits>
+__global__ void __launch_bounds__(kCopyThreads) seal_copy_kernel(KvStreamMap m, Planes planes) {
+    using L = SealBlockLayout<Bits>;
+    __shared__ float cb[1024];
+    __shared__ __half rows[kCopyThreads / 32][kSealDim];
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    constexpr int kWarps = kCopyThreads / 32;
+    for (int w = static_cast<int>(threadIdx.x); w < 1024; w += kCopyThreads) {
+        cb[w] = seal_detail::level(static_cast<std::uint32_t>(w));
+    }
+    __syncthreads();
+    const int copies = m.control[2];
+    const int heads  = planes.heads;
+    const int tasks  = heads * 2 * kKvStreamPageTokens;
+    for (int k = static_cast<int>(blockIdx.x); k < copies; k += gridDim.x) {
+        const long long b    = m.copy_block[k];
+        const long long slot = m.copy_slot[k];
+        const int seal_block = static_cast<int>(b >> 2); // four 4-token blocks per sealed block
+        const int row_base   = static_cast<int>(b & 3) * kKvStreamPageTokens;
+        for (int task = warp; task < tasks; task += kWarps) {
+            const int row   = task % kKvStreamPageTokens;
+            const int head  = (task / kKvStreamPageTokens) % heads;
+            const int plane = task / (kKvStreamPageTokens * heads);
+            const Plane& p  = planes.plane[plane];
+            const auto* blk =
+                p.host + static_cast<std::size_t>(seal_block * heads + head) * L::kBlockBytes;
+            seal_detail::decode_block_row_into<Bits>(blk, row_base + row, cb, rows[warp], lane);
+            __syncwarp();
+            float values[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                values[j] = __half2float(rows[warp][lane + 32 * j]);
+            }
+            normalized_hadamard_d256_inplace(values, lane);
+            auto* dst = reinterpret_cast<__nv_bfloat16*>(
+                p.pool + static_cast<std::size_t>(
+                             ((slot * heads + head) * kKvStreamPageTokens + row) * kSealDim * 2));
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dst[lane + 32 * j] = __float2bfloat16_rn(values[j]);
+            }
+            __syncwarp();
+        }
+    }
+}
+
 __global__ void reset_kernel(KvStreamMap m) {
     const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
     const long long start  = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -333,40 +390,74 @@ void require(bool condition, const char* message) {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 // The planes of a storage that a block's copy moves, checked against the host copy's and the
-// pool's tensors.
+// pool's tensors. Seal is the mixed case: self-contained host block records are decoded into a
+// BF16 pool by seal_copy_kernel, everything else is copied byte for byte.
 Planes planes_of(const KvStreamMap& map, const PagedKVLayerView& host,
                  const PagedKVLayerView& pool) {
-    require(host.storage == pool.storage && host.head_dim == pool.head_dim &&
+    const bool seal = host.storage == KvCacheStorage::Seal2 ||
+                      host.storage == KvCacheStorage::Seal3 ||
+                      host.storage == KvCacheStorage::Seal4;
+    require((!seal || pool.storage == KvCacheStorage::BFloat16) &&
+                (seal || host.storage == pool.storage) && host.head_dim == pool.head_dim &&
+                host.head_dim == kD256KVCacheHeadDim &&
                 host.num_kv_heads == pool.num_kv_heads && host.num_kv_heads > 0,
-            "the host copy and the pool must share one storage and geometry");
-    const PagedKVStorageLayout layout = paged_kv_storage_layout(host.storage, host.head_dim);
+            "the host copy and the pool must share one geometry");
+    const KvCacheStorage pool_storage = seal ? KvCacheStorage::BFloat16 : pool.storage;
+    const PagedKVStorageLayout layout = paged_kv_storage_layout(pool_storage, host.head_dim);
     const std::int32_t pages          = host.k_pages.ne[3];
     require(pages > 0 && static_cast<std::int64_t>(pages) * kBlocksPerPage >= map.blocks,
             "the host copy must hold every block of the map");
     Planes out;
-    out.heads       = host.num_kv_heads;
-    const auto plane = [&](const Tensor& h, const Tensor& p, std::int32_t leading, DType dtype) {
-        require(h.data != nullptr && p.data != nullptr && h.dtype == dtype && p.dtype == dtype &&
-                    h.is_contiguous() && p.is_contiguous() && h.ne[0] == leading &&
-                    p.ne[0] == leading && h.ne[1] == kHostPage &&
-                    p.ne[1] == kKvStreamPageTokens && h.ne[2] == out.heads &&
-                    p.ne[2] == out.heads && h.ne[3] == pages && p.ne[3] == map.slots,
+    out.heads     = host.num_kv_heads;
+    out.seal_bits = seal ? (host.storage == KvCacheStorage::Seal2   ? 2
+                            : host.storage == KvCacheStorage::Seal3 ? 3
+                                                                    : 4)
+                         : 0;
+    if (seal) {
+        const PagedKVStorageLayout coded = paged_kv_storage_layout(host.storage, host.head_dim);
+        const int block_bytes = out.seal_bits == 2   ? SealBlockLayout<2>::kBlockBytes
+                                : out.seal_bits == 3 ? SealBlockLayout<3>::kBlockBytes
+                                                     : SealBlockLayout<4>::kBlockBytes;
+        require(coded.key.data_leading_extent * kSealBlockTokens >= block_bytes &&
+                    coded.value.data_leading_extent * kSealBlockTokens >= block_bytes,
+                "the host copy must hold whole sealed blocks");
+    }
+    const auto plane = [&](const Tensor& h, const Tensor& p, std::int32_t host_leading,
+                           DType host_dtype, std::int32_t pool_leading, DType pool_dtype) {
+        require(h.data != nullptr && p.data != nullptr && h.dtype == host_dtype &&
+                    p.dtype == pool_dtype && h.is_contiguous() && p.is_contiguous() &&
+                    h.ne[0] == host_leading && p.ne[0] == pool_leading &&
+                    h.ne[1] == kHostPage && p.ne[1] == kKvStreamPageTokens &&
+                    h.ne[2] == out.heads && p.ne[2] == out.heads && h.ne[3] == pages &&
+                    p.ne[3] == map.slots,
                 "a plane does not match the storage, the host copy or the pool");
-        const auto row_bytes = static_cast<int>(leading * static_cast<std::int32_t>(dtype_size(dtype)));
+        const auto row_bytes =
+            static_cast<int>(pool_leading * static_cast<std::int32_t>(dtype_size(pool_dtype)));
         require(row_bytes * kKvStreamPageTokens % 8 == 0, "a block's rows must be whole words");
         out.plane[out.count++] = Plane{static_cast<const unsigned char*>(h.data),
                                        static_cast<unsigned char*>(p.data),
                                        row_bytes * kKvStreamPageTokens / 8, row_bytes};
     };
-    plane(host.k_pages, pool.k_pages, layout.key.data_leading_extent, layout.key.data_dtype);
-    plane(host.v_pages, pool.v_pages, layout.value.data_leading_extent, layout.value.data_dtype);
-    if (layout.key.has_scale()) {
-        plane(host.k_scale_pages, pool.k_scale_pages, layout.key.scale_leading_extent,
-              layout.key.scale_dtype);
-    }
-    if (layout.value.has_scale()) {
-        plane(host.v_scale_pages, pool.v_scale_pages, layout.value.scale_leading_extent,
-              layout.value.scale_dtype);
+    if (seal) {
+        const PagedKVStorageLayout coded = paged_kv_storage_layout(host.storage, host.head_dim);
+        plane(host.k_pages, pool.k_pages, coded.key.data_leading_extent, coded.key.data_dtype,
+              layout.key.data_leading_extent, layout.key.data_dtype);
+        plane(host.v_pages, pool.v_pages, coded.value.data_leading_extent, coded.value.data_dtype,
+              layout.value.data_leading_extent, layout.value.data_dtype);
+    } else {
+        plane(host.k_pages, pool.k_pages, layout.key.data_leading_extent, layout.key.data_dtype,
+              layout.key.data_leading_extent, layout.key.data_dtype);
+        plane(host.v_pages, pool.v_pages, layout.value.data_leading_extent,
+              layout.value.data_dtype, layout.value.data_leading_extent, layout.value.data_dtype);
+        if (layout.key.has_scale()) {
+            plane(host.k_scale_pages, pool.k_scale_pages, layout.key.scale_leading_extent,
+                  layout.key.scale_dtype, layout.key.scale_leading_extent, layout.key.scale_dtype);
+        }
+        if (layout.value.has_scale()) {
+            plane(host.v_scale_pages, pool.v_scale_pages, layout.value.scale_leading_extent,
+                  layout.value.scale_dtype, layout.value.scale_leading_extent,
+                  layout.value.scale_dtype);
+        }
     }
     require(pool.block_table.data == map.table && pool.block_table.dtype == DType::I32 &&
                 pool.block_table.ne[0] == map.blocks,
@@ -434,7 +525,15 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
         map, static_cast<const int*>(first_position.data), static_cast<const int*>(selected.data),
         static_cast<const int*>(counts.data), tokens);
     CUDA_CHECK(cudaGetLastError());
-    copy_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+    if (planes.seal_bits == 2) {
+        seal_copy_kernel<2><<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+    } else if (planes.seal_bits == 3) {
+        seal_copy_kernel<3><<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+    } else if (planes.seal_bits == 4) {
+        seal_copy_kernel<4><<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+    } else {
+        copy_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

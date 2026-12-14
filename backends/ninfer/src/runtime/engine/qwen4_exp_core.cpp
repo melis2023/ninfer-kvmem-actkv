@@ -50,6 +50,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <deque>
 #include <filesystem>
@@ -3809,6 +3810,53 @@ struct Qwen4ExpCore::Impl {
             Tensor result(score_out.p, DType::FP32, {static_cast<std::int32_t>(rows)});
             ops::target_logprobs(logits, target_ids, static_cast<std::int32_t>(domain), result,
                                  stream);
+            if (const char* topk_path = std::getenv("NINFER_SCORE_TOPK_FILE");
+                topk_path != nullptr) {
+                const std::int32_t k = ops::kLogprobTopK;
+                std::vector<ops::SamplingConfig> configs(rows);
+                for (ops::SamplingConfig& config : configs) {
+                    config.temperature = 1.0f;
+                    config.top_k       = 64;
+                    config.top_p       = 1.0f;
+                    config.min_p       = 0.0f;
+                }
+                DeviceBuffer config_dev(rows * sizeof(ops::SamplingConfig));
+                config_dev.copy_from_host(configs.data(), configs.size() * sizeof(ops::SamplingConfig));
+                DeviceBuffer ids_dev(std::size_t(k) * rows * sizeof(std::int32_t));
+                DeviceBuffer values_dev(std::size_t(k) * rows * sizeof(float));
+                DeviceBuffer lse_dev(rows * sizeof(float));
+                DeviceBuffer active_dev(sizeof(std::int32_t));
+                active_dev.fill(1);
+                const std::size_t workspace_bytes =
+                    std::max<std::size_t>(1, ops::logprob_topk_workspace_capacity_bytes(
+                                                 static_cast<std::int32_t>(domain), rows));
+                DeviceArena workspace(workspace_bytes);
+                Tensor ids(ids_dev.p, DType::I32, {k, 1, static_cast<std::int32_t>(rows)});
+                Tensor values(values_dev.p, DType::FP32, {k, 1, static_cast<std::int32_t>(rows)});
+                Tensor lse(lse_dev.p, DType::FP32, {1, static_cast<std::int32_t>(rows)});
+                Tensor active(active_dev.p, DType::I32, {1});
+                ops::logprob_topk(logits.view({logits.ne[0], 1, static_cast<std::int32_t>(rows)}),
+                                  static_cast<const ops::SamplingConfig*>(config_dev.p), nullptr,
+                                  static_cast<std::int32_t>(domain), ids, values, lse, active,
+                                  workspace, stream);
+                std::vector<std::int32_t> ids_host(std::size_t(k) * rows);
+                std::vector<float> values_host(std::size_t(k) * rows);
+                CUDA_CHECK(cudaMemcpyAsync(ids_host.data(), ids_dev.p, ids_host.size() * 4,
+                                           cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(values_host.data(), values_dev.p,
+                                           values_host.size() * 4, cudaMemcpyDeviceToHost,
+                                           stream));
+                CUDA_CHECK(ninfer::wait_for_stream(stream));
+                std::ofstream file(topk_path, std::ios::app);
+                for (std::uint32_t i = 0; i < rows; ++i) {
+                    file << (at + 1 + first_row + i);
+                    for (std::int32_t j = 0; j < k; ++j) {
+                        file << ',' << ids_host[std::size_t(i) * k + j] << ','
+                             << values_host[std::size_t(i) * k + j];
+                    }
+                    file << '\n';
+                }
+            }
             std::vector<float> host(rows);
             CUDA_CHECK(cudaMemcpyAsync(host.data(), score_out.p, rows * 4, cudaMemcpyDeviceToHost,
                                        stream));
