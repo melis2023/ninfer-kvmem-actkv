@@ -28,18 +28,30 @@ __device__ __constant__ static std::uint16_t kSealTab64Dev[64] = {
     0x3800, 0x3700, 0x3600, 0x3500, 0x3300, 0x3100, 0x2C00, 0x0000, //
 };
 
-__device__ __forceinline__ float level(std::uint32_t w) {
+__device__ __forceinline__ std::uint16_t level_bits(std::uint32_t w) {
     const std::uint32_t x0   = ((0x39C0U * w) & 0xFFFFU) >> 10;
     const std::uint32_t x1   = ((0x4E00U * w) & 0xFFFFU) >> 10;
     const std::uint32_t h    = x0 + x1;
-    const std::uint16_t bits = h < 64U ? kSealTab64Dev[h]
-                                       : static_cast<std::uint16_t>(kSealTab64Dev[126U - h] | 0x8000U);
-    return __half2float(__ushort_as_half(bits));
+    return h < 64U ? kSealTab64Dev[h]
+                   : static_cast<std::uint16_t>(kSealTab64Dev[126U - h] | 0x8000U);
+}
+
+__device__ __forceinline__ float level(std::uint32_t w) {
+    return __half2float(__ushort_as_half(level_bits(w)));
 }
 
 // Fills the shared 1024-level codebook.
 __device__ __forceinline__ void fill_codebook(float* __restrict__ cb, int tid, int stride) {
     for (int w = tid; w < 1024; w += stride) { cb[w] = level(static_cast<std::uint32_t>(w)); }
+}
+
+// The decode-side codebook, held as the binary16 words seppia uses so the shared table is 2 KiB
+// instead of 4 KiB and the lookup is a direct half read.
+__device__ __forceinline__ void fill_codebook_half(std::uint16_t* __restrict__ cb, int tid,
+                                                   int stride) {
+    for (int w = tid; w < 1024; w += stride) {
+        cb[w] = level_bits(static_cast<std::uint32_t>(w));
+    }
 }
 
 __device__ __forceinline__ float bf16_value(std::uint16_t bits) {
@@ -225,6 +237,25 @@ __device__ __forceinline__ void decode_row(const std::uint8_t* __restrict__ code
     }
 }
 
+template <int Bits>
+__device__ __forceinline__ void decode_row_half(const std::uint8_t* __restrict__ codes,
+                                                std::uint16_t scale_bits,
+                                                std::uint8_t init_state,
+                                                const float* __restrict__ mean,
+                                                const std::uint16_t* __restrict__ cb,
+                                                float* __restrict__ out) {
+    constexpr int S = SealBlockLayout<Bits>::kStates;
+    const float a   = bf16_value(scale_bits);
+    int state       = init_state;
+    for (int t = 0; t < kSealCodecDim; ++t) {
+        const unsigned code = unpack<Bits>(codes, t);
+        const int w         = (state << Bits) | static_cast<int>(code);
+        const float level   = __half2float(__ushort_as_half(cb[w]));
+        out[t]              = level * a + mean[t];
+        state               = w & (S - 1);
+    }
+}
+
 // One position, self-contained: rotate, scale, code, and store the row the paged cache addresses.
 // `src` holds the row's 256 raw values; `out` is the position's SealRowLayout row.
 template <int Bits>
@@ -316,6 +347,19 @@ __device__ __forceinline__ void decode_row_into(const std::uint8_t* __restrict__
     }
 }
 
+template <int Bits>
+__device__ __forceinline__ void decode_row_into_half(const std::uint8_t* __restrict__ row,
+                                                     const std::uint16_t* __restrict__ cb,
+                                                     __half* __restrict__ out, int lane) {
+    const float a = bf16_value(
+        *reinterpret_cast<const std::uint16_t*>(row + SealRowLayout<Bits>::kScaleOffset));
+    const unsigned init = row[SealRowLayout<Bits>::kInitOffset];
+    for (int t = lane; t < kSealCodecDim; t += 32) {
+        const float value = __half2float(__ushort_as_half(cb[window<Bits>(row, t, init)]));
+        out[t]            = __float2half_rn(value * a);
+    }
+}
+
 // One row of a 16-token sealed block: the block mean and its scale come from the block record,
 // the row scale and trellis state from the row's own slot. The decoder rebuilds the row in the
 // rotated domain the attention kernel consumes.
@@ -336,6 +380,66 @@ __device__ __forceinline__ void decode_block_row_into(const std::uint8_t* __rest
         const int u    = (t & 1) != 0 ? (byte >> 4) : (byte & 0xF);
         const float mean = static_cast<float>(u - 8) * mean_scale;
         out[t] = __float2half_rn(cb[window<Bits>(codes, t, init)] * a + mean);
+    }
+}
+
+template <int Bits>
+__device__ __forceinline__ void decode_block_row_into_half(
+    const std::uint8_t* __restrict__ block, int row, const std::uint16_t* __restrict__ cb,
+    __half* __restrict__ out, int lane) {
+    using L = SealBlockLayout<Bits>;
+    const auto* nibbles = block + L::kMeanOffset;
+    const float mean_scale =
+        bf16_value(*reinterpret_cast<const std::uint16_t*>(block + L::kMeanScaleOffset));
+    const float a =
+        bf16_value(*reinterpret_cast<const std::uint16_t*>(block + L::scale_offset(row)));
+    const unsigned init = block[L::init_offset(row)];
+    const auto* codes   = block + L::code_offset(row);
+    for (int t = lane; t < kSealCodecDim; t += 32) {
+        const int byte = nibbles[t >> 1];
+        const int u    = (t & 1) != 0 ? (byte >> 4) : (byte & 0xF);
+        const float mean = static_cast<float>(u - 8) * mean_scale;
+        const float value =
+            __half2float(__ushort_as_half(cb[window<Bits>(codes, t, init)]));
+        out[t] = __float2half_rn(value * a + mean);
+    }
+}
+
+// Per-warp scratch for the host-resident decode path. seppia loads a block's code words once and
+// slides the 10-bit window in registers; here the same words are staged in shared memory so the
+// per-symbol window and mean lookups do not issue one dependent host-memory load per symbol.
+inline constexpr int kSealMaxRowCodeBytes = 4 * kSealCodecDim / 8; // 128: seal4's 16 rows of 4 bits
+inline constexpr int kSealDecodeScratchBytes =
+    (((kSealMaxRowCodeBytes + 4) + kSealCodecDim / 2) + 15) & ~15;
+
+template <int Bits>
+__device__ __forceinline__ void decode_block_row_into_half_smem(
+    const std::uint8_t* __restrict__ block, int row, const std::uint16_t* __restrict__ cb,
+    std::uint8_t* __restrict__ scratch, __half* __restrict__ out, int lane) {
+    using L = SealBlockLayout<Bits>;
+    constexpr int kMeanBase = kSealMaxRowCodeBytes + 4;
+    const int code_bytes    = L::kCodeBytesPerRow;
+    const auto* codes       = block + L::code_offset(row);
+    const auto* nibbles     = block + L::kMeanOffset;
+    for (int i = lane; i < code_bytes; i += 32) { scratch[i] = codes[i]; }
+    for (int i = code_bytes + lane; i < kSealMaxRowCodeBytes + 4; i += 32) {
+        scratch[i] = 0;
+    }
+    for (int i = lane; i < kSealCodecDim / 2; i += 32) { scratch[kMeanBase + i] = nibbles[i]; }
+    __syncwarp();
+
+    const float mean_scale =
+        bf16_value(*reinterpret_cast<const std::uint16_t*>(block + L::kMeanScaleOffset));
+    const float a =
+        bf16_value(*reinterpret_cast<const std::uint16_t*>(block + L::scale_offset(row)));
+    const unsigned init = block[L::init_offset(row)];
+    for (int t = lane; t < kSealCodecDim; t += 32) {
+        const int byte = scratch[kMeanBase + (t >> 1)];
+        const int u    = (t & 1) != 0 ? (byte >> 4) : (byte & 0xF);
+        const float mean = static_cast<float>(u - 8) * mean_scale;
+        const float value =
+            __half2float(__ushort_as_half(cb[window<Bits>(scratch, t, init)]));
+        out[t] = __float2half_rn(value * a + mean);
     }
 }
 

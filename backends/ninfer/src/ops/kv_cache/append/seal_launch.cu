@@ -55,6 +55,12 @@ __launch_bounds__(32) __global__
     const int p_block = ((first >> 4) + block) * kSealBlockTokens;
     if ((p_block >> kPagedKVPageShift) >= page_count) { return; }
     const int old_rows = min(max(first - p_block, 0), kSealBlockTokens);
+    const int new_rows = min(first + tokens - p_block, kSealBlockTokens) - old_rows;
+    if (new_rows <= 0) { return; }
+    // Rows this call has actually written: rows past `present` are never read by attention and
+    // must not enter the block mean. The previous kernel averaged all 16 slots, so a decode step
+    // starting a block gave its mean a 1/16 weight and encoded 15 empty rows.
+    const int present = old_rows + new_rows;
     const int page   = table[p_block >> kPagedKVPageShift];
     const int block_in_page = (p_block >> 4) & 3;
     const auto* src = plane == 0 ? k : v;
@@ -100,7 +106,7 @@ __launch_bounds__(32) __global__
         float sum = 0.0f;
 #pragma unroll
         for (int row = 0; row < kSealBlockTokens; ++row) { sum += rot[row][lane + 32 * j]; }
-        mu[j]     = sum * (1.0f / static_cast<float>(kSealBlockTokens));
+        mu[j]     = sum * (1.0f / static_cast<float>(present));
         local_abs = fmaxf(local_abs, fabsf(mu[j]));
     }
     const float amax  = seal_warp_max(local_abs);
@@ -130,7 +136,7 @@ __launch_bounds__(32) __global__
     }
     __syncwarp();
 
-    for (int row = 0; row < kSealBlockTokens; ++row) {
+    for (int row = 0; row < present; ++row) {
         float residual[8];
         float sum = 0.0f;
 #pragma unroll
@@ -328,11 +334,12 @@ void kv_cache_append_seal_launch(const Tensor& k, const Tensor& v, const Tensor&
     const int blocks = (tokens + kSealBlockTokens - 1) / kSealBlockTokens + 1;
     const dim3 grid(blocks, heads, 2);
     const int page_count = static_cast<int>(cache.k_pages.ne[3]);
-    // Seal4's finer 4-bit codebook is much more sensitive to a block mean estimated from only
-    // the first rows of a decode-sized append; keep it on the full-block encode. Seal2/3 are
-    // robust to that estimate and keep the faster incremental path.
-    const bool incremental = tokens <= kSealBlockTokens &&
-                             cache.storage != KvCacheStorage::Seal4;
+    // seppia's seal_step seals a block once and reuses its stored mean; it never re-encodes a
+    // row. The incremental kernel is the same contract on this layout: existing rows keep their
+    // codes and mean, only the new rows run the Viterbi. Keeping seal4 on the full-block kernel
+    // re-encoded (and re-decoded) every present row of the frontier block on every decode token,
+    // which is the largest decode regression this port had against upstream.
+    const bool incremental = tokens <= kSealBlockTokens;
     if (cache.storage == KvCacheStorage::Seal2) {
         if (incremental) {
             seal_append_incremental_kernel<2><<<grid, 32, 0, stream>>>(
@@ -371,12 +378,14 @@ __launch_bounds__(256) __global__
                            __nv_bfloat16* __restrict__ staging_k,
                            __nv_bfloat16* __restrict__ staging_v) {
     using L = SealBlockLayout<Bits>;
-    __shared__ float cb[1024];
+    __shared__ std::uint16_t cb[1024];
     __shared__ __half rows[8][kSealDim];
+    __shared__ std::uint8_t code_scratch[8][seal_detail::kSealDecodeScratchBytes];
 
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
-    seal_detail::fill_codebook(cb, static_cast<int>(threadIdx.x), static_cast<int>(blockDim.x));
+    seal_detail::fill_codebook_half(cb, static_cast<int>(threadIdx.x),
+                                    static_cast<int>(blockDim.x));
     __syncthreads();
 
     const int item = static_cast<int>(blockIdx.x) * 8 + warp;
@@ -390,7 +399,8 @@ __launch_bounds__(256) __global__
     const auto* plane_ptr = plane == 0 ? k_pages : v_pages;
     const auto* blk =
         plane_ptr + std::size_t((((page * 4 + block)) * heads) + head) * L::kBlockBytes;
-    seal_detail::decode_block_row_into<Bits>(blk, row, cb, &rows[warp][0], lane);
+    seal_detail::decode_block_row_into_half_smem<Bits>(blk, row, cb, code_scratch[warp],
+                                                       &rows[warp][0], lane);
     __syncwarp();
 
     float values[8];

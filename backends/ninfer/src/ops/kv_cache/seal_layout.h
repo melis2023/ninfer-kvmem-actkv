@@ -39,8 +39,9 @@ namespace ninfer::ops {
 #endif
 
 inline constexpr int kSealDim         = 256;
-// The CPTC codec's own row: Qwen4's 256-dim head is two independent 128-dim sealed subblocks,
-// as seppia's gqa_seal_* layout.
+// The CPTC codec's own row: this ninfer port codes one 256-value row per 16-token block. Upstream
+// seppia codes two independent 128-value subblocks per Qwen4 row; the codebook, trellis and block
+// geometry differ only in that row width, not in what the decoder consumes.
 inline constexpr int kSealCodecDim    = 256;
 inline constexpr int kSealBlockTokens = 16;
 inline constexpr float kSealSigmaC    = 2.0f;

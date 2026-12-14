@@ -220,12 +220,15 @@ using TileElement = std::conditional_t<Storage == KvCacheStorage::BFloat16 ||
                                            Storage == KvCacheStorage::Bf16Packed,
                                        __nv_bfloat16, __half>;
 
-// SealKV: a Qwen4 256-value row is two independent 128-value sealed subblocks; decode the row
-// the paged 4-token selection needs, still in the rotated basis the append stored it in.
+// SealKV: decode the 256-value row the paged 4-token selection needs, still in the rotated basis
+// the append stored it in. This port codes one 256-value row per 16-token block; seppia codes two
+// independent 128-value subblocks per row, so the shared LUT and window layout are the same but
+// the block record is wider here.
 template <int Bits, int Shift>
 __device__ __forceinline__ void seal_decode_plane(const void* __restrict__ plane,
                                                   const std::int32_t* __restrict__ table, int heads,
-                                                  int head, int p, const float* __restrict__ cb,
+                                                  int head, int p,
+                                                  const std::uint16_t* __restrict__ cb,
                                                   __half* __restrict__ out, int lane) {
     using L = SealBlockLayout<Bits>;
     const int page  = table[p >> kPagedKVPageShift];
@@ -234,10 +237,7 @@ __device__ __forceinline__ void seal_decode_plane(const void* __restrict__ plane
     const auto* base =
         static_cast<const std::uint8_t*>(plane) +
         std::size_t((((page * 4 + block)) * heads) + head) * L::kBlockBytes;
-    for (int sub = 0; sub < 1; ++sub) {
-        const auto* blk = base + std::size_t(sub) * heads * L::kBlockBytes;
-        seal_detail::decode_block_row_into<Bits>(blk, row, cb, out + sub * kSealCodecDim, lane);
-    }
+    seal_detail::decode_block_row_into_half<Bits>(base, row, cb, out, lane);
 }
 
 __device__ __forceinline__ float2 to_float2(const __nv_bfloat162& pair) {
@@ -270,7 +270,7 @@ __global__ void __launch_bounds__(Group * 32)
     __shared__ float query[Group][kHeadDim];
     __shared__ Element keys[kTile * kRowStride];
     __shared__ Element values[kTile * kRowStride];
-    __shared__ float seal_cb[1024];
+    __shared__ std::uint16_t seal_cb[1024];
     if constexpr (Split) {
         // A call of a few queries follows its appends and its selection in the captured chain.
         pdl::arch_enter();
@@ -311,9 +311,7 @@ __global__ void __launch_bounds__(Group * 32)
         for (int r = 0; r < kHeadDim / 32; ++r) { query[warp][lane + 32 * r] = row[r]; }
     }
     if constexpr (kSeal) {
-        for (int w = static_cast<int>(threadIdx.x); w < 1024; w += kThreads) {
-            seal_cb[w] = seal_detail::level(static_cast<std::uint32_t>(w));
-        }
+        seal_detail::fill_codebook_half(seal_cb, static_cast<int>(threadIdx.x), kThreads);
         __syncthreads();
     }
 

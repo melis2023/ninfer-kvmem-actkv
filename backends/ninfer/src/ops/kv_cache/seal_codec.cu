@@ -141,10 +141,11 @@ __launch_bounds__(128) __global__
     void seal_decode_block_kernel(const std::uint8_t* __restrict__ src,
                                   float* __restrict__ dst) {
     using L = SealBlockLayout<Bits>;
-    __shared__ float cb[1024];
+    __shared__ std::uint16_t cb[1024];
     __shared__ float mean[kSealDim];
 
-    seal_detail::fill_codebook(cb, static_cast<int>(threadIdx.x), static_cast<int>(blockDim.x));
+    seal_detail::fill_codebook_half(cb, static_cast<int>(threadIdx.x),
+                                    static_cast<int>(blockDim.x));
     __syncthreads();
     if (threadIdx.x == 0) {
         const auto* nibbles = reinterpret_cast<const std::uint8_t*>(src + L::kMeanOffset);
@@ -160,7 +161,7 @@ __launch_bounds__(128) __global__
     __syncthreads();
     if (threadIdx.x < kSealBlockTokens) {
         const int row = static_cast<int>(threadIdx.x);
-        seal_detail::decode_row<Bits>(
+        seal_detail::decode_row_half<Bits>(
             src + L::code_offset(row),
             *reinterpret_cast<const std::uint16_t*>(src + L::scale_offset(row)),
             src[L::init_offset(row)], mean, cb, dst + row * kSealDim);

@@ -264,16 +264,19 @@ __global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Plane
 template <int Bits>
 __global__ void __launch_bounds__(kCopyThreads) seal_copy_kernel(KvStreamMap m, Planes planes) {
     using L = SealBlockLayout<Bits>;
-    __shared__ float cb[1024];
+    __shared__ std::uint16_t cb[1024];
     __shared__ __half rows[kCopyThreads / 32][kSealDim];
+    __shared__ std::uint8_t code_scratch[kCopyThreads / 32]
+                                        [seal_detail::kSealDecodeScratchBytes];
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     constexpr int kWarps = kCopyThreads / 32;
-    for (int w = static_cast<int>(threadIdx.x); w < 1024; w += kCopyThreads) {
-        cb[w] = seal_detail::level(static_cast<std::uint32_t>(w));
-    }
-    __syncthreads();
+    // A decode step copies far fewer blocks than this grid has CTAs; every idle CTA used to fill
+    // the 1024-entry codebook before finding no copy to do. Leave before the fill instead.
     const int copies = m.control[2];
+    if (static_cast<int>(blockIdx.x) >= copies) { return; }
+    seal_detail::fill_codebook_half(cb, static_cast<int>(threadIdx.x), kCopyThreads);
+    __syncthreads();
     const int heads  = planes.heads;
     const int tasks  = heads * 2 * kKvStreamPageTokens;
     for (int k = static_cast<int>(blockIdx.x); k < copies; k += gridDim.x) {
@@ -288,7 +291,9 @@ __global__ void __launch_bounds__(kCopyThreads) seal_copy_kernel(KvStreamMap m, 
             const Plane& p  = planes.plane[plane];
             const auto* blk =
                 p.host + static_cast<std::size_t>(seal_block * heads + head) * L::kBlockBytes;
-            seal_detail::decode_block_row_into<Bits>(blk, row_base + row, cb, rows[warp], lane);
+            seal_detail::decode_block_row_into_half_smem<Bits>(blk, row_base + row, cb,
+                                                               code_scratch[warp], rows[warp],
+                                                               lane);
             __syncwarp();
             float values[8];
 #pragma unroll
