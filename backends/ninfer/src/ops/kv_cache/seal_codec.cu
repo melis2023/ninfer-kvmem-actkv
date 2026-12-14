@@ -35,6 +35,11 @@ __launch_bounds__(32) __global__
     void seal_encode_block_kernel(const __nv_bfloat16* __restrict__ src,
                                   std::uint8_t* __restrict__ dst) {
     using L = SealBlockLayout<Bits>;
+    // One CTA owns one 16-token block. The wrapper launches one CTA per block, so offset both
+    // pointers by blockIdx; without this every CTA reads/writes block 0. Single-block calls
+    // (blocks == 1) keep the identical behaviour because the offset is zero.
+    src += blockIdx.x * kSealBlockTokens * kSealDim;
+    dst += blockIdx.x * L::kBlockBytes;
     __shared__ float rot[kSealBlockTokens][kSealDim];
     __shared__ float mean_hat[kSealDim];
     __shared__ std::uint8_t mean_u[kSealDim];
@@ -141,6 +146,8 @@ __launch_bounds__(128) __global__
     void seal_decode_block_kernel(const std::uint8_t* __restrict__ src,
                                   float* __restrict__ dst) {
     using L = SealBlockLayout<Bits>;
+    src += blockIdx.x * L::kBlockBytes;
+    dst += blockIdx.x * kSealBlockTokens * kSealDim;
     __shared__ std::uint16_t cb[1024];
     __shared__ float mean[kSealDim];
 
