@@ -627,7 +627,8 @@ private:
                                                       CU_MEM_ALLOC_GRANULARITY_MINIMUM));
         bytes_ = round_up(round_up(std::max<std::uint64_t>(requested, kWindowPage), kWindowPage),
                           std::max<std::uint64_t>(granularity, kWindowPage));
-        NINFER_CU_CHECK(cuMemCreate(&allocation_, bytes_, &properties, 0));
+        ::ninfer::vmm::check_device_allocation(cuMemCreate(&allocation_, bytes_, &properties, 0),
+                                               "cuMemCreate");
         NINFER_CU_CHECK(cuMemAddressReserve(&address_, bytes_, 0, 0, 0));
         NINFER_CU_CHECK(cuMemMap(address_, bytes_, 0, allocation_, 0));
         mapped_ = true;

@@ -1,5 +1,6 @@
 #include "core/vmm.h"
 
+#include "core/device_buffer.h"
 #include "core/device_wait.h"
 
 #include <algorithm>
@@ -17,6 +18,13 @@ void check(CUresult result, const char* expression) {
     (void)cuGetErrorName(result, &name);
     throw std::runtime_error(std::string(expression) + " failed: " +
                              (name != nullptr ? name : "unknown CUresult"));
+}
+
+void check_device_allocation(CUresult result, const char* expression) {
+    if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+        throw DeviceMemoryExhausted(std::string(expression) + " failed: CUDA_ERROR_OUT_OF_MEMORY");
+    }
+    check(result, expression);
 }
 
 void ensure_driver_initialized() {
@@ -66,7 +74,7 @@ std::size_t granularity(int device) {
 CUmemGenericAllocationHandle create(std::size_t bytes, int device) {
     const CUmemAllocationProp prop = allocation_properties(device);
     CUmemGenericAllocationHandle handle{};
-    NINFER_CU_CHECK(cuMemCreate(&handle, bytes, &prop, 0));
+    check_device_allocation(cuMemCreate(&handle, bytes, &prop, 0), "cuMemCreate");
     return handle;
 }
 

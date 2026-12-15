@@ -239,6 +239,8 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kIq1mExpertsHelp) +
            "  --decode-rounds-per-prefill N decode rounds after each prefill chunk while\n"
            "                                others generate (0: chunk / 64; 1 alternates)\n"
+           "  --peer-prefill-span-chunks N  Qwen4Exp: cap a prefill span at N chunks\n"
+           "                                while a short peer prefills (0: off)\n"
            "  --prefill-stall-budget-ms N|round\n"
            "                                cut a prefill step to about N ms, or to about one\n"
            "                                decode round, while others generate (0: the\n"
@@ -427,6 +429,12 @@ std::string serve_usage_text(const char* argv0) {
            "  --host-cache-max-mib N        with --host-cache-mib auto: the largest budget\n"
            "  --host-cache-percent N        with --host-cache-mib auto: the largest budget as\n"
            "                                a percentage of the machine's memory\n"
+           "  --stable-prefill              Flash-Next family: reuse only complete text prompt\n"
+           "                                chunks and run them independently (default off)\n"
+           "  --host-cache-sharing          every family but Qwen3.5's core: a conversation's\n"
+           "                                later host images take the pages an earlier one\n"
+           "                                saved and copy only the rest (default on;\n"
+           "                                --no-host-cache-sharing keeps whole copies)\n"
            "  --max-private-continuations N private continuation catalog (default 2x\n"
            "                                max-concurrency)\n"
            "  --max-shared-prefixes N       shared stable-prefix catalog (default\n"
@@ -999,6 +1007,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             }
             continue;
         }
+        if (arg == "--peer-prefill-span-chunks") {
+            options.peer_prefill_span_chunks = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--peer-prefill-span-chunks"), "peer-prefill-span-chunks"));
+            if (options.peer_prefill_span_chunks > 8) {
+                throw std::invalid_argument("--peer-prefill-span-chunks must be in [0,8]");
+            }
+            continue;
+        }
         if (arg == "--prefill-stall-budget-ms") {
             const std::string value = require_value("--prefill-stall-budget-ms");
             if (value == "round") {
@@ -1219,6 +1235,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 throw std::invalid_argument("--host-cache-percent must be in [1,100]");
             }
             options.context_cache.host_cache_percent = static_cast<std::uint32_t>(percent);
+            continue;
+        }
+        if (product::switch_option(arg, "stable-prefill", [&](bool on) {
+                options.context_cache.stable_prefill = on;
+            })) {
+            continue;
+        }
+        if (product::switch_option(arg, "host-cache-sharing", [&](bool on) {
+                options.context_cache.host_cache_sharing = on;
+            })) {
             continue;
         }
         if (arg == "--disk-kv-path") {
@@ -2176,6 +2202,12 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 {"prefix-reuse", "disk-kv-path"},
                 "--no-prefix-reuse cannot be combined with --disk-kv-path");
         }
+        if (options.context_cache.host_cache_sharing.value_or(false)) {
+            throw product::OptionConflict(
+                {"prefix-reuse", "host-cache-sharing"},
+                "--no-prefix-reuse cannot be combined with --host-cache-sharing");
+        }
+        options.context_cache.host_cache_sharing.reset();
         options.context_cache.enabled                = false;
         options.context_cache.host_state_slots       = 0;
         options.context_cache.host_kv_capacity_bytes = 0;

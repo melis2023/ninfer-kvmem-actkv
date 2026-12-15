@@ -103,7 +103,7 @@ inline __m256i iq4_values(const std::uint8_t* q) {
 // zeroes its activation, adding nothing).
 struct Group {
     __m256i magnitude[8], sign[8];
-    __m256 factor[2];
+    __m256 factor[4];
 };
 
 // Eight unsigned 8-bit or 16-bit values at `p` as eight int32 lanes.
@@ -163,8 +163,7 @@ inline __m256i odd_words(const std::uint8_t* p) {
 }
 
 // The integer dots of a group's eight slices for one token, lane i slice i's: its first 16 values
-// and its last 16 (IQ2_XS's, IQ2_S's and Q6_K's halves, which have their own factors), or its
-// whole dot.
+// and its last 16 (the halves of the formats with a factor each), or its whole dot.
 struct Dots {
     __m256i first, second;
 };
@@ -207,9 +206,10 @@ constexpr int kMaxTokens = 16;
 
 // A slice's product from its dots (decode_slice's factors f0, f1 and the activation's scale a):
 // Whole (f0 a) dot; Halves IQ2_XS's, IQ2_S's and IQ1_M's a fma(f0, dot0, f1 dot1); SixK Q6_K's
-// a (f0 dot0 + f1 dot1); Minimum the K-quants' (f0 a) dot - f1 s and Delta IQ1_S's
-// f0 fma(a, dot, f1 s), s the activation's value sum.
-enum class Form { Whole, Halves, SixK, Minimum, Delta };
+// a (f0 dot0 + f1 dot1); Minimum Q4_K's and Q5_K's (f0 a) dot - f1 s and Delta IQ1_S's
+// f0 fma(a, dot, f1 s), s the activation's value sum; Minimums Q2_K's a v, v being Halves' inner
+// term less f2 times the first half's code sum and f3 times the second's, each step fused.
+enum class Form { Whole, Halves, SixK, Minimum, Delta, Minimums };
 
 // Token t's products of group g's slices from their integer dots `d` (Dots for the halves'
 // forms, else the whole dots) and the group's factors.
@@ -225,6 +225,14 @@ inline __m256 slice_products(const GgufCpuActivation& x, int t, int g, int live,
         const __m256 sums = live_floats(x.value_sums(t) + 8 * g, live);
         return _mm256_mul_ps(group.factor[0], _mm256_fmadd_ps(a, _mm256_cvtepi32_ps(d),
                                                               _mm256_mul_ps(group.factor[1], sums)));
+    } else if constexpr (kForm == Form::Minimums) {
+        const __m256i first  = live_ints(x.first_sums(t) + 8 * g, live);
+        const __m256i second = _mm256_sub_epi32(live_ints(x.sums(t) + 8 * g, live), first);
+        __m256 v = _mm256_mul_ps(group.factor[1], _mm256_cvtepi32_ps(d.second));
+        v        = _mm256_fmadd_ps(group.factor[0], _mm256_cvtepi32_ps(d.first), v);
+        v        = _mm256_fnmadd_ps(group.factor[2], _mm256_cvtepi32_ps(first), v);
+        v        = _mm256_fnmadd_ps(group.factor[3], _mm256_cvtepi32_ps(second), v);
+        return _mm256_mul_ps(a, v);
     } else if constexpr (kForm == Form::SixK) {
         const __m256 low  = _mm256_mul_ps(group.factor[0], _mm256_cvtepi32_ps(d.first));
         const __m256 high = _mm256_mul_ps(group.factor[1], _mm256_cvtepi32_ps(d.second));
@@ -672,6 +680,55 @@ void k_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, i
                                                          decode, dot);
 }
 
+// Q2_K: a group is one 256-value block, decoded as decode_slice does: slice u's scale bytes are
+// 2 u and 2 u + 1 (a 4-bit scale and a 4-bit minimum each), its unsigned codes bits 2 (u mod 4) of
+// the 32 bytes at 16 + 32 (u / 4).
+void q2k_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
+              float* y, std::size_t y_stride) {
+    const auto factors = [](const std::uint8_t* block, Group& group) {
+        const __m256 d    = _mm256_set1_ps(half_at(block + 80));
+        const __m256 dmin = _mm256_set1_ps(half_at(block + 82));
+        const __m256i pairs = u16x8(block);
+        const __m256i nib   = _mm256_set1_epi32(15);
+        const auto times    = [&nib](__m256 by, __m256i v) {
+            return _mm256_mul_ps(by, _mm256_cvtepi32_ps(_mm256_and_si256(v, nib)));
+        };
+        group.factor[0] = times(d, pairs);
+        group.factor[2] = times(dmin, _mm256_srli_epi32(pairs, 4));
+        group.factor[1] = times(d, _mm256_srli_epi32(pairs, 8));
+        group.factor[3] = times(dmin, _mm256_srli_epi32(pairs, 12));
+    };
+    const auto codes = [](const std::uint8_t* block, int sub) {
+        return bits_of(block + 16 + 32 * (sub / 4), 2 * (sub % 4), 3);
+    };
+    const auto decode = [&](const std::uint8_t* row, int g, int, Group& group) {
+        const std::uint8_t* block = row + std::size_t(g) * 84;
+        factors(block, group);
+        for (int sub = 0; sub < 8; ++sub) { group.magnitude[sub] = codes(block, sub); }
+    };
+    const auto dot = [&x](int t, int g, int, const Group& group) {
+        const std::int8_t* a = x.codes(t) + g * 256;
+        __m256i u[8];
+        for (int i = 0; i < 8; ++i) {
+            u[i] = dot_u8s8(group.magnitude[i],
+                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i)));
+        }
+        return halves8(u);
+    };
+    const auto single = [&](const std::uint8_t* row, int g, int, Group& group) {
+        const std::uint8_t* block = row + std::size_t(g) * 84;
+        factors(block, group);
+        const std::int8_t* a = x.codes(0) + g * 256;
+        __m256i u[8];
+        for (int i = 0; i < 8; ++i) {
+            u[i] = dot_u8s8(codes(block, i),
+                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i)));
+        }
+        return halves8(u);
+    };
+    rows_in_lane_order<Form::Minimums>(w, x, row_begin, row_end, y, y_stride, decode, dot, single);
+}
+
 // Q3_K: a group is one 256-value block, decoded as decode_slice does. Slice u = 4 h + j takes
 // bits 2 j of the 32 bytes at 32 + 32 h and bit 4 h + j of the 32 bytes at 0, value
 // low + 4 high - 4, and its two halves' 6-bit scales less 32 times d.
@@ -780,6 +837,7 @@ inline void rows_x86(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row
     case QType::GGUF_Q4_K: return k_rows<QType::GGUF_Q4_K>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q5_K: return k_rows<QType::GGUF_Q5_K>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q6_K: return k_rows<QType::GGUF_Q6_K>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_Q2_K: return q2k_rows(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q3_K: return q3k_rows(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_NVFP4: return nvfp4_rows(w, x, row_begin, row_end, y, y_stride);
     default: return rows_scalar(w, x, row_begin, row_end, y, y_stride);

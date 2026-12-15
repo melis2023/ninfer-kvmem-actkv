@@ -179,6 +179,8 @@ struct RuntimeStats {
     // Inkling 2, Qwen3.8-Flash-Next): the sum of its sequences' cached lengths, a retained
     // conversation's included. Zero where KV pages count the occupancy.
     std::uint64_t device_kv_occupied_tokens            = 0;
+    // Duplicate target KV positions avoided by live sequences sharing whole pages.
+    std::uint64_t shared_kv_tokens                     = 0;
     // Un-written growth reservation held by active requests, split out of the occupied totals
     // above. Occupancy alone cannot distinguish KV that exists from KV a request is merely still
     // entitled to, which is what made context-cache starvation invisible in the request log.

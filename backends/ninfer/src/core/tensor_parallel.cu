@@ -1,5 +1,6 @@
 #include "core/tensor_parallel.h"
 
+#include "core/device_buffer.h"
 #include "core/device_wait.h"
 
 #include <algorithm>
@@ -19,6 +20,17 @@ void check(cudaError_t err, const char* what) {
     if (err == cudaSuccess) { return; }
     throw std::runtime_error(std::string("TensorParallelExchange ") + what + ": " +
                              cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
+}
+
+// check() of a device allocation: DeviceMemoryExhausted when the device lacks the memory, with the
+// thread's last error cleared.
+void check_allocation(cudaError_t err, const char* what) {
+    if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        throw DeviceMemoryExhausted(std::string("TensorParallelExchange ") + what + ": " +
+                                    cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
+    }
+    check(err, what);
 }
 
 // Value i of partial r is value i - first[r] of part[r]: an inbox row holds an owner's range from
@@ -1225,9 +1237,9 @@ std::vector<double> measured_copy_bandwidth(const DeviceContext& context, bool f
                 check(cudaHostAlloc(&source, kBytes, cudaHostAllocPortable), "bandwidth cudaHostAlloc");
                 std::memset(source, 0, kBytes);
             } else {
-                check(cudaMalloc(&source, kBytes), "bandwidth cudaMalloc");
+                check_allocation(cudaMalloc(&source, kBytes), "bandwidth cudaMalloc");
             }
-            check(cudaMalloc(&destination, kBytes), "bandwidth cudaMalloc");
+            check_allocation(cudaMalloc(&destination, kBytes), "bandwidth cudaMalloc");
             check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "bandwidth stream");
             check(cudaEventCreate(&start), "bandwidth event");
             check(cudaEventCreate(&stop), "bandwidth event");
@@ -1359,12 +1371,13 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
             rank.device = context.rank(r).device;
             DeviceBinding bind(rank.device);
             for (std::size_t slot = 0; slot < kSlots; ++slot) {
-                check(cudaMalloc(reinterpret_cast<void**>(&rank.device_slot[slot]), slot_bytes_),
-                      "cudaMalloc");
+                check_allocation(
+                    cudaMalloc(reinterpret_cast<void**>(&rank.device_slot[slot]), slot_bytes_),
+                    "cudaMalloc");
                 if (options.rounded_partials != TensorParallelPartials::Fp32) {
-                    check(cudaMalloc(reinterpret_cast<void**>(&rank.rounded[slot]),
-                                     rounded_bytes(slot_bytes_ / sizeof(float))),
-                          "cudaMalloc");
+                    check_allocation(cudaMalloc(reinterpret_cast<void**>(&rank.rounded[slot]),
+                                                rounded_bytes(slot_bytes_ / sizeof(float))),
+                                     "cudaMalloc");
                 }
                 // Events cannot be created while a stream captures, so all exist up front. A
                 // rank records its own events.
@@ -1384,8 +1397,9 @@ TensorParallelExchange::TensorParallelExchange(const DeviceContext& context,
                 check(cudaEventCreateWithFlags(&rank.piece_done[piece], cudaEventDisableTiming),
                       "cudaEventCreate");
             }
-            check(cudaMalloc(reinterpret_cast<void**>(&rank.epoch), 2 * sizeof(std::uint32_t)),
-                  "cudaMalloc");
+            check_allocation(
+                cudaMalloc(reinterpret_cast<void**>(&rank.epoch), 2 * sizeof(std::uint32_t)),
+                "cudaMalloc");
             const std::uint32_t count[2] = {options.words_count, 0};
             check(ninfer::copy_and_wait(rank.epoch, count, sizeof(count), cudaMemcpyHostToDevice),
                   "cudaMemcpy");
@@ -1527,9 +1541,9 @@ void TensorParallelExchange::provide(Needs needs) {
                       "cudaHostAlloc");
             }
             if (needs.inbox && rank.inbox[slot] == nullptr) {
-                check(cudaMalloc(reinterpret_cast<void**>(&rank.inbox[slot]),
-                                 (ranks_.size() - 1) * inbox_values_ * sizeof(float)),
-                      "cudaMalloc");
+                check_allocation(cudaMalloc(reinterpret_cast<void**>(&rank.inbox[slot]),
+                                            (ranks_.size() - 1) * inbox_values_ * sizeof(float)),
+                                 "cudaMalloc");
             }
         }
         const bool host_words = needs.host_words && rank.host_words == nullptr;
@@ -1543,7 +1557,8 @@ void TensorParallelExchange::provide(Needs needs) {
         }
         if (peer_words) {
             const std::size_t bytes = ranks_.size() * row * sizeof(unsigned long long);
-            check(cudaMalloc(reinterpret_cast<void**>(&rank.peer_words), bytes), "cudaMalloc");
+            check_allocation(cudaMalloc(reinterpret_cast<void**>(&rank.peer_words), bytes),
+                             "cudaMalloc");
             check(ninfer::fill_and_wait(rank.peer_words, 0, bytes), "cudaMemset");
         }
         if (host_words || peer_words) {
@@ -1572,7 +1587,8 @@ void TensorParallelExchange::provide(Needs needs) {
         }
         if (needs.peer_flags && rank.peer_flags == nullptr) {
             const std::size_t bytes = peer_flags_area_bytes(flags_row(scatter_flags_values_));
-            check(cudaMalloc(reinterpret_cast<void**>(&rank.peer_flags), bytes), "cudaMalloc");
+            check_allocation(cudaMalloc(reinterpret_cast<void**>(&rank.peer_flags), bytes),
+                             "cudaMalloc");
             // Zeroed flags carry epoch 0, which no exchange waits for.
             check(ninfer::fill_and_wait(rank.peer_flags, 0, bytes), "cudaMemset");
             cudaFuncAttributes attributes{};
@@ -1792,7 +1808,7 @@ void TensorParallelExchange::measure(const std::vector<TensorParallelTransport>&
             check(cudaStreamCreateWithFlags(&streams[r], cudaStreamNonBlocking), "measurement stream");
             check(cudaEventCreateWithFlags(&fork[r], cudaEventDisableTiming), "measurement event");
             check(cudaEventCreateWithFlags(&join[r], cudaEventDisableTiming), "measurement event");
-            check(cudaMalloc(&replicas[r], replica_bytes), "measurement cudaMalloc");
+            check_allocation(cudaMalloc(&replicas[r], replica_bytes), "measurement cudaMalloc");
             check(cudaMemsetAsync(replicas[r], 0, replica_bytes, streams[r]), "measurement memset");
             for (std::size_t slot = 0; slot < kSlots; ++slot) {
                 check(cudaMemsetAsync(ranks_[r].device_slot[slot], 0, slot_bytes_, streams[r]),

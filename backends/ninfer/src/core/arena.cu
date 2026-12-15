@@ -29,6 +29,16 @@ void log_cuda_error(const char* op, cudaError_t err) noexcept {
     }
 }
 
+// A refused cudaMalloc: DeviceMemoryExhausted when the device lacks the memory, with the thread's
+// last error cleared so that the next launch check does not report it.
+[[noreturn]] void throw_malloc_failure(cudaError_t err) {
+    if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        throw DeviceMemoryExhausted(cuda_error_message("cudaMalloc failed", err));
+    }
+    throw std::runtime_error(cuda_error_message("cudaMalloc failed", err));
+}
+
 bool is_power_of_two(std::size_t value) { return value != 0 && (value & (value - 1)) == 0; }
 
 std::uintptr_t checked_add_uintptr(std::uintptr_t a, std::size_t b) {
@@ -85,9 +95,7 @@ DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
 
     void* ptr             = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, bytes);
-    if (err != cudaSuccess) {
-        throw std::runtime_error(cuda_error_message("cudaMalloc failed", err));
-    }
+    if (err != cudaSuccess) { throw_malloc_failure(err); }
     p = ptr;
 }
 
@@ -199,9 +207,7 @@ DeviceArena::DeviceArena(std::size_t capacity_bytes) {
 
     void* ptr             = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, capacity_bytes);
-    if (err != cudaSuccess) {
-        throw std::runtime_error(cuda_error_message("cudaMalloc failed", err));
-    }
+    if (err != cudaSuccess) { throw_malloc_failure(err); }
     // Under the evictable budget, commit the pages now so WDDM makes room at startup; the fill
     // completes before uploads on the non-blocking load stream.
     if (core::wddm_evictable_budget()) {

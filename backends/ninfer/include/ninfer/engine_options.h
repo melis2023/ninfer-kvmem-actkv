@@ -290,6 +290,12 @@ struct ContextCacheOptions {
     std::size_t host_cache_reserve_bytes  = std::size_t{3} << 30;
     std::optional<std::size_t> host_cache_max_bytes;
     std::optional<std::uint32_t> host_cache_percent;
+    // The families that keep whole state images (every one but the Qwen3.5 core, whose cache
+    // shares its KV blocks already): a later image of one conversation takes the host pages of the
+    // prefix an earlier one saved and copies only the rest. Unset: on for those families.
+    std::optional<bool> host_cache_sharing;
+    // Qwen4 family: reuse only whole, independently computed text prompt chunks.
+    bool stable_prefill = false;
     // Bounded private/shared logical catalogs and per-continuation long-anchor count. An engaged
     // host-cache budget raises the anchor count within the state inventory it funds.
     std::optional<std::uint32_t> max_private_continuations;
@@ -767,6 +773,15 @@ struct EngineOptions {
     // decoding streams a token per chunk; 0 is prefill_chunk / 64. Qwen3.8-Flash-Next counts a
     // speculative round as the tokens its requests fed on average.
     std::uint32_t decode_rounds_per_prefill = 0;
+    // Qwen4Exp core only: while at least two requests prefill and one of them has at most
+    // this many chunks of prompt left, cap one prefill step (and a packed span's budget) at
+    // most this many
+    // prompt chunks, so that short request's first token waits for a capped span, not a full
+    // one packed behind the other's chunks: the prefill-vs-prefill analogue of the two-chunk
+    // cap while others decode. A lone long prompt never qualifies, tail included. 0 (the
+    // default) disables it and every sizing is as without the option. At most 8.
+    // --peer-prefill-span-chunks.
+    std::uint32_t peer_prefill_span_chunks = 0;
     // While another request generates, a prefill step is cut so the prefill cost model, scaled by
     // the ratio of observed to predicted step times, predicts it to take at most this many
     // milliseconds: a multiple of 128 tokens, at least 512. Each token of the other streams then

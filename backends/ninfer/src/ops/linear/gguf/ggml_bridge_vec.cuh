@@ -155,8 +155,8 @@ __device__ __forceinline__ void scale_min_k4(const std::uint8_t* s, int j, int& 
 }
 
 // The product of one slice of a type the CPU also computes (Q2_0, Q4_0, Q5_0, Q8_0, IQ4_NL,
-// IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS; IQ2_S, IQ1_S, IQ1_M, the K-quants with a minimum and Q6_K spell
-// out their forms): the slice factor times the activation scale, rounded, times the integer dot,
+// IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS; IQ2_S, IQ2_XS, IQ1_S, IQ1_M, NVFP4 and the K-quants spell out
+// their forms): the slice factor times the activation scale, rounded, times the integer dot,
 // rounded, never fused with the sum it joins, so that gguf_expert_cpu reproduces every bit.
 __device__ __forceinline__ float cpu_product(float factor, float d, int dot) {
     return __fmul_rn(__fmul_rn(factor, d), float(dot));
@@ -655,8 +655,13 @@ struct Decoder<GGML_TYPE_Q2_K> {
         }
     }
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
-        return d * (s.f[0] * float(dot4(s.w, a, 0)) + s.f[1] * float(dot4(s.w + 4, a + 4, 0)) -
-                    s.f[2] * float(sum4(a)) - s.f[3] * float(sum4(a + 4)));
+        // Spelled out as the CPU's product computes it (gguf_expert_cpu): each half's scaled dot,
+        // then each half's minimum times its codes' sum off it.
+        float v = __fmul_rn(s.f[1], float(dot4(s.w + 4, a + 4, 0)));
+        v       = __fmaf_rn(s.f[0], float(dot4(s.w, a, 0)), v);
+        v       = __fmaf_rn(-s.f[2], float(sum4(a)), v);
+        v       = __fmaf_rn(-s.f[3], float(sum4(a + 4)), v);
+        return __fmul_rn(d, v);
     }
 };
 
@@ -894,10 +899,9 @@ struct Decoder<GGML_TYPE_IQ1_M> {
     }
 };
 
-// Q2_K, whose dot() leaves its products and sums to the compiler (which may contract them
-// differently where they are inlined), keeps every slice of a lane in one loop, and so does IQ2_XS,
-// whose loop form is the one the device profiles calibrate (no `spread` route keys); the others'
-// kernels spread a row's last slices over the lanes (vec_rows, moe_rows_kernel).
+// Q2_K and IQ2_XS keep every slice of a lane in one loop, the form the device profiles calibrate
+// (no `spread` route keys); the others' kernels spread a row's last slices over the lanes
+// (vec_rows, moe_rows_kernel).
 template <ggml_type type>
 inline constexpr bool kSpreadForm = type != GGML_TYPE_Q2_K && type != GGML_TYPE_IQ2_XS;
 

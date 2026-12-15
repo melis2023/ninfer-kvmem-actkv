@@ -115,6 +115,9 @@ void validate_options(const EngineOptions& options) {
     if (options.decode_rounds_per_prefill > kMaximumDecodeRoundsPerPrefill) {
         throw std::invalid_argument("Engine decode_rounds_per_prefill must be in [0,4096]");
     }
+    if (options.peer_prefill_span_chunks > 8) {
+        throw std::invalid_argument("Engine peer_prefill_span_chunks must be in [0,8]");
+    }
     if (options.prefill_stall_budget_ms > runtime::kMaximumPrefillStallBudgetMs) {
         throw std::invalid_argument("Engine prefill_stall_budget_ms must be in [0,60000]");
     }

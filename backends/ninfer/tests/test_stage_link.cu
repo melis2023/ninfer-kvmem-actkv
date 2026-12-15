@@ -11,6 +11,7 @@
 // another stream's copies whether or not the fence exists. The graph states the dependency outright.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/stage_link.h"
 #include "cuda_availability.h"
 
@@ -188,6 +189,22 @@ int run() {
                        "ranks on one card still get distinct streams");
     failures += expect(ctx.same_physical_device(0, 2), "ranks sharing a card are grouped");
     failures += expect_throws([&] { (void)ctx.rank(3); }, "a rank past the end is rejected");
+
+    // A ring of device slots past the card is refused as DeviceMemoryExhausted, which a load that
+    // chose its own drafts takes as the cue to load again without them.
+    {
+        std::size_t free  = 0;
+        std::size_t total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        bool exhausted = false;
+        try {
+            ninfer::StageLink link(ctx, 0, 1, {.slot_bytes = total + (1ULL << 30)});
+        } catch (const ninfer::DeviceMemoryExhausted&) {
+            exhausted = true;
+        }
+        failures += expect(exhausted, "device slots past the card are DeviceMemoryExhausted");
+        failures += expect(cudaGetLastError() == cudaSuccess, "the refusal leaves no last error");
+    }
 
     // 1. Byte integrity, every transport and size, ring reused many times over.
     for (const bool force_staged : {true, false}) {

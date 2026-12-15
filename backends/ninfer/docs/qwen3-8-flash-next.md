@@ -446,23 +446,25 @@ activation's, and its product is `(factor * d) * dot`, each step rounded, with t
 factor (the block's binary16 multiplier times its integer scale); IQ2_XS's, IQ2_S's and IQ1_M's are
 `d * fma(factor0, dot0, factor1 * dot1)` over their two halves (IQ1_M's codes are eight times its
 values, `8c - 7` or `8c - 9`, and its factors `d (2s + 1) / 8` carry the eighth), Q6_K's
-`d * (factor0 * dot0 + factor1 * dot1)`, Q4_K's and Q5_K's `(factor * d) * dot` less the
-block's minimum times the slice's activation sum (q8_1's `s`), and IQ1_S's
-`factor * fma(d, dot, (delta - 1) * s)` over its codes 0 to 2. Slice `s` joins lane `s mod 32` in
-slice order, and the 32 lanes meet as in a warp's butterfly (16, 8, 4, 2, 1 apart). SiLU (and
-Gemma 4's GELU) is `ops/common/silu.h` on both sides, built from correctly rounded operations only,
-and the middle is rounded to BF16 before it is quantized for the down product. No compiler fuses
-these steps on either side: the GPU kernels spell them with `_rn` intrinsics and the CPU sources
-build without floating-point contraction. Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL,
-IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 have CPU products, in AVX2
-(with FMA and F16C) where the CPU has it and in portable C++ elsewhere, with the same bits. CPUs with
-AVX-VNNI (Intel 12th generation and later, AMD Zen 5) or AVX512-VNNI with AVX512VL (AMD Zen 4, Intel
-Xeon since Cascade Lake) run the AVX2 code with one `vpdpbusd` for each integer dot instead of
-`vpmaddubsw` and `vpmaddwd`: the codes are at most 128 and the activations at most 127 in magnitude,
-so the two instructions' 16-bit sums never saturate and both give the same integers. The formats
-whose `vpdpbusd` rows measured slower keep AVX2's: Q8_0 on both, IQ2_XXS and IQ2_S also on AMD's
-AVX-VNNI, and IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_S on AVX512-VNNI. Rows of 1, 4 and 8 tokens
-against AVX2's (`ninfer_gguf_cpu_rows_bench`, the 18 formats, medians of three rounds, 2026-11-27):
+`d * (factor0 * dot0 + factor1 * dot1)`, Q2_K's `d * fma(factor0, dot0, factor1 * dot1)` with each
+half's minimum times the sum of its activation codes taken off inside by a fused step, Q4_K's and
+Q5_K's `(factor * d) * dot` less the block's minimum times the slice's activation sum (q8_1's `s`),
+and IQ1_S's `factor * fma(d, dot, (delta - 1) * s)` over its codes 0 to 2. Slice `s` joins lane
+`s mod 32` in slice order, and the 32 lanes meet as in a warp's butterfly (16, 8, 4, 2, 1 apart).
+SiLU (and Gemma 4's GELU) is `ops/common/silu.h` on both sides, built from correctly rounded
+operations only, and the middle is rounded to BF16 before it is quantized for the down product. No
+compiler fuses these steps on either side: the GPU kernels spell them with `_rn` intrinsics and the
+CPU sources build without floating-point contraction. Q2_0, Q4_0, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K,
+Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 have CPU
+products, in AVX2 (with FMA and F16C) where the CPU has it and in portable C++ elsewhere, with the
+same bits. CPUs with AVX-VNNI (Intel 12th generation and later, AMD Zen 5) or AVX512-VNNI with
+AVX512VL (AMD Zen 4, Intel Xeon since Cascade Lake) run the AVX2 code with one `vpdpbusd` for each
+integer dot instead of `vpmaddubsw` and `vpmaddwd`: the codes are at most 128 and the activations at
+most 127 in magnitude, so the two instructions' 16-bit sums never saturate and both give the same
+integers. The formats whose `vpdpbusd` rows measured slower keep AVX2's: Q8_0 on both, IQ2_XXS and
+IQ2_S also on AMD's AVX-VNNI, and IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_S on AVX512-VNNI. Rows of 1,
+4 and 8 tokens against AVX2's (`ninfer_gguf_cpu_rows_bench`, 18 formats, without Q2_K, medians of
+three rounds, 2026-11-27):
 
 | CPU | Dots | One thread: median (lowest to highest) | One thread a core |
 |---|---|---|---|
@@ -472,10 +474,13 @@ against AVX2's (`ninfer_gguf_cpu_rows_bench`, the 18 formats, medians of three r
 | Xeon Gold 6244 (12 formats) | AVX512-VNNI | +6.1% (-1.1% to +48.6%) | not measured: other tenants' load |
 
 The gains are largest on one thread and with several tokens; with one thread a core, most rows of
-one token ran at AVX2's speed. Inkling 2 Mini UD-IQ4_XS with its experts in host memory and a 2 GiB
-device cache (RTX 4080 and the 9950X) decoded 62.5 tok/s with AVX2's dots and 62.9 with AVX-VNNI's
-at the measured CPU share, and 48.1 and 48.4 tok/s with the CPU computing every miss, the same text
-each time.
+one token ran at AVX2's speed. Q2_K's rows, measured the same way at K 512 and 2,048 (2026-12-15),
+gained +9.9% (+6.8% to +16.2%) on one thread and +10.3% (+1.6% to +20.7%) on twelve with
+AVX512-VNNI on a Ryzen 9 7900X; with AVX-VNNI, +14.8% (+6.5% to +17.3%) and +7.8% (-1.1% to +14.6%)
+on one and eight threads of a Core i7-13700, +7.1% (+4.6% to +10.0%) and +0.1% (-0.7% to +9.2%) on a
+Ryzen 7 9700X's. Inkling 2 Mini UD-IQ4_XS with its experts in host memory and a 2 GiB device cache
+(RTX 4080 and the 9950X) decoded 62.5 tok/s with AVX2's dots and 62.9 with AVX-VNNI's at the
+measured CPU share, and 48.1 and 48.4 tok/s with the CPU computing every miss, the same text each time.
 
 ### The n-gram rows
 
@@ -814,9 +819,23 @@ cache boundary, 128 tokens or more): a prompt step ends there, or with host or d
 GPU, where the tokens on each side fill more than a narrow chunk (64 tokens, 8 with
 `--expert-tail-skip`), a span runs on past it in the chunks two steps split there would run and keeps the state
 there as it passes, so the experts cross the bus once for both sides
-([measured](#media-conversations-on-one-rtx-4090)). Requests with the same prefix resume after it
-on any sequence, also when they arrive together, since a prompt that has not started prefilling
-looks for images again at its first step. An image is the paged KV and pooled keys
+([measured](#media-conversations-on-one-rtx-4090)). Requests can reuse a shared prefix on any sequence.
+Before the first prefill step, a request checks for a longer match if another request has stored
+an image since admission. For example, three prompts can start with the same cached system
+message and a new passage that ends at a shared cache marker. Once one prompt stores the passage,
+the others can resume after it even if they already loaded the system message. With
+[`--host-cache-sharing`](serving.md#shared-pages), concurrent text requests can also use the fork
+inside an unmarked message. The sequences share complete KV pages and the target indexer's
+pooled FP32 keys for those pages. A rewind into a shared page copies both before writing.
+The incomplete index block and the MTP index stay private. The admission event reports the
+initial match. Progress and the final result include any additional tokens reused before the
+first step.
+
+With [`--stable-prefill`](serving.md#stable-prefill), shared text prefixes end at complete
+prompt chunks. A peer can then reuse a prefix without changing the arithmetic width of
+another request. Each reader computes the remaining partial chunk.
+
+An image is the paged KV and pooled keys
 of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26 KiB a position in
 BF16 KV. The images live in 8 MiB pages of pinned memory that stay pinned for later images: the
 pages of two images of a whole context (within a quarter of the budget) are pinned at startup.

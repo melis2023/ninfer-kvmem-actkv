@@ -2,10 +2,13 @@
 // and its captured graphs across a release and a restore; the eviction pools give their memory back
 // and take it again; a device snapshot carries the live bytes of several ranges (including ranges
 // longer than one staging slot) out to pageable or pinned host memory and back; a KV page pool
-// reports exactly the bytes of its free pages.
+// reports exactly the bytes of its free pages. A region or a buffer past the device's memory is
+// refused as DeviceMemoryExhausted, which the Engine's load takes as the cue to free its attempt and
+// load again without the drafts it chose.
 
 #include "core/arena.h"
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/device_snapshot.h"
 #include "core/evictable_kv_pool.h"
 #include "core/evictable_weight_pool.h"
@@ -227,6 +230,31 @@ void free_extents_cover_free_pages() {
 
 } // namespace
 
+void allocations_past_the_device_are_exhausted() {
+    std::size_t free_before = 0;
+    std::size_t total       = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_before, &total));
+    const std::size_t past = total + (1ULL << 30);
+    bool region_exhausted  = false;
+    try {
+        ninfer::VmmRegion region(past, ninfer::VmmRegion::Options{.device = 0});
+    } catch (const ninfer::DeviceMemoryExhausted&) {
+        region_exhausted = true;
+    }
+    expect(region_exhausted, "a region past the device is DeviceMemoryExhausted");
+    bool buffer_exhausted = false;
+    try {
+        ninfer::DeviceBuffer buffer(past);
+    } catch (const ninfer::DeviceMemoryExhausted&) {
+        buffer_exhausted = true;
+    }
+    expect(buffer_exhausted, "a buffer past the device is DeviceMemoryExhausted");
+    expect(cudaGetLastError() == cudaSuccess, "a refusal leaves no last error behind");
+    std::size_t free_after = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
+    expect(free_after + (64ULL << 20) >= free_before, "a refused region frees its pieces");
+}
+
 int main() {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
@@ -245,6 +273,7 @@ int main() {
         snapshot_round_trip(device, ninfer::DeviceSnapshot::Memory::Pageable);
         snapshot_round_trip(device, ninfer::DeviceSnapshot::Memory::Pinned);
         free_extents_cover_free_pages();
+        allocations_past_the_device_are_exhausted();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

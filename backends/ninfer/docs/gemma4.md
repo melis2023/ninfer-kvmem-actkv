@@ -772,11 +772,12 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   at most half the process's CPUs). The CPU computes GeGLU over the [gate; up] rows, the BF16 middle
   quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
   fixed-point sums ([the CPU share](qwen3-8-flash-next.md#the-cpu-share) describes the arithmetic),
-  so outputs do not depend on the split. Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S,
-  IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS blocks have CPU products; other layers
-  copy every miss. An expert the CPU computed takes no slot; the cache's rounds decide whether it
-  enters. A decode or verification call of 9 to 64 tokens has a CPU share when its experts take the
-  vector kernels ([GGUF products](gguf.md#products)); a call on the matrix kernel copies every miss.
+  so outputs do not depend on the split. Q2_0, Q4_0, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
+  IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 blocks have CPU
+  products; other layers copy every miss. An expert the CPU computed takes no slot; the cache's
+  rounds decide whether it enters. A decode or verification call of 9 to 64 tokens has a CPU share
+  when its experts take the vector kernels ([GGUF products](gguf.md#products)); a call on the matrix
+  kernel copies every miss.
 - **Calls.** Vector decode and verification run the cached pairs, then the block's dense MLP
   while the rest arrive, then the rest; both expert stages add to one fixed-point sum, so outputs
   equal resident execution bit for bit. A prompt chunk runs the dense MLP while its experts

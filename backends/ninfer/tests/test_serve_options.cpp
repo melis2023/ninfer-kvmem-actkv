@@ -181,6 +181,18 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "an invalid --prefill-stall-budget-ms was accepted");
     }
+    // The peer-prefill span cap: off by default, at most the eight chunks of a span.
+    failures += check(parse({"ninfer-serve", "model.ninfer"}).peer_prefill_span_chunks == 0 &&
+                          parse({"ninfer-serve", "model.ninfer", "--peer-prefill-span-chunks", "2"})
+                                  .peer_prefill_span_chunks == 2,
+                      "--peer-prefill-span-chunks is off by default and keeps its value");
+    for (const char* value : {"9", "-1", "x"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--peer-prefill-span-chunks", value});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "an invalid --peer-prefill-span-chunks was accepted");
+    }
     // The drafter's kept experts: the Engine's default unless set, DSpark only.
     failures += check(!parse({"ninfer-serve", "model.ninfer"}).speculative.draft_experts,
                       "--draft-experts must default");
@@ -1036,6 +1048,28 @@ int main() {
             {"ninfer-serve", "model.ninfer", "--host-cache-mib", "64", "--host-kv-mib", "64"});
     } catch (const std::invalid_argument&) { budget_with_host_kv_rejected = true; }
     failures += check(budget_with_host_kv_rejected, "host cache budget accepted --host-kv-mib");
+    failures += check(
+        !host_cache_budget.context_cache.host_cache_sharing.has_value() &&
+            parse({"ninfer-serve", "model.ninfer", "--host-cache-sharing"})
+                    .context_cache.host_cache_sharing == true &&
+            parse({"ninfer-serve", "model.ninfer", "--host-cache-sharing",
+                   "--no-host-cache-sharing"})
+                    .context_cache.host_cache_sharing == false,
+        "--host-cache-sharing did not reach serving options");
+    failures += check(
+        !host_cache_budget.context_cache.stable_prefill &&
+            parse({"ninfer-serve", "model.ninfer", "--stable-prefill"}).context_cache.stable_prefill &&
+            !parse({"ninfer-serve", "model.ninfer", "--stable-prefill", "--no-stable-prefill"})
+                 .context_cache.stable_prefill,
+        "--stable-prefill did not reach serving options");
+    bool disabled_sharing_rejected = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--no-prefix-reuse", "--host-cache-sharing"});
+    } catch (const std::invalid_argument&) { disabled_sharing_rejected = true; }
+    failures += check(disabled_sharing_rejected, "--no-prefix-reuse accepted --host-cache-sharing");
+    failures += check(!parse({"ninfer-serve", "model.ninfer", "--no-prefix-reuse"})
+                           .context_cache.host_cache_sharing.has_value(),
+                      "--no-prefix-reuse set --host-cache-sharing");
     const ServeOptions automatic_host_cache =
         parse({"ninfer-serve", "model.ninfer", "--host-cache-mib", "auto",
                "--host-cache-reserve-mib", "4096", "--host-cache-max-mib", "16384",
@@ -1725,6 +1759,7 @@ int main() {
                                         "--no-thinking",
                                         "--no-webui",
                                         "--pending-timeout-ms",
+                                        "--peer-prefill-span-chunks",
                                         "--port",
                                         "--post-thinking",
                                         "--post-thinking-sampler",

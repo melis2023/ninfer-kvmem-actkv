@@ -225,6 +225,22 @@ void decode_slice(QType format, const std::uint8_t* row, int slice, GgufCpuSlice
         out.factor[1] = d * float(scales[2 * q + 1]);
         return;
     }
+    case QType::GGUF_Q2_K: {
+        // 16 bytes of a 4-bit scale (low) and a 4-bit minimum (high) per 16 values, 64 bytes of
+        // 2-bit codes, then d and dmin. Slice u = 4 h + j: bits 2 j of bytes 16 + 32 h + v for
+        // value v, scale bytes 2 u (values 0..15) and 2 u + 1 (16..31).
+        const int h = sub / 4, j = sub % 4;
+        const float d = half_to_float(load16(block + 80)), dmin = half_to_float(load16(block + 82));
+        for (int v = 0; v < 32; ++v) {
+            out.weights[v] = static_cast<std::int8_t>((block[16 + 32 * h + v] >> (2 * j)) & 3U);
+        }
+        for (int half = 0; half < 2; ++half) {
+            const unsigned scale = block[2 * sub + half];
+            out.factor[half]     = d * float(scale & 15U);
+            out.factor[2 + half] = dmin * float(scale >> 4);
+        }
+        return;
+    }
     case QType::GGUF_Q3_K: {
         // 32 bytes of high bits, 64 of low bit pairs, 12 bytes of 6-bit scales, then d. Slice u =
         // 4 h + j: bits 2 j of bytes 32 + 32 h ... and bit 4 h + j of bytes 0 ... (value v's bits
@@ -377,6 +393,7 @@ void rows_scalar(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_beg
     const bool six   = w.format == QType::GGUF_Q6_K || w.format == QType::GGUF_Q3_K ||
                      w.format == QType::GGUF_NVFP4;
     const bool min   = w.format == QType::GGUF_Q4_K || w.format == QType::GGUF_Q5_K;
+    const bool mins  = w.format == QType::GGUF_Q2_K;
     std::vector<float> lanes(std::size_t(tokens) * 32);
     GgufCpuSlice slice;
     for (int row = row_begin; row < row_end; ++row) {
@@ -402,6 +419,13 @@ void rows_scalar(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_beg
                     const float low  = slice.factor[0] * float(dot[0]);
                     const float high = slice.factor[1] * float(dot[1]);
                     product          = scale * (low + high);
+                } else if (mins) {
+                    const std::int32_t first = x.first_sums(t)[s], second = x.sums(t)[s] - first;
+                    float v = slice.factor[1] * float(dot[1]);
+                    v       = std::fma(slice.factor[0], float(dot[0]), v);
+                    v       = std::fma(-slice.factor[2], float(first), v);
+                    v       = std::fma(-slice.factor[3], float(second), v);
+                    product = scale * v;
                 } else {
                     product = slice.factor[0] * scale * float(dot[0] + dot[1]);
                     if (min) {
@@ -547,6 +571,7 @@ bool gguf_cpu_supported(QType format) noexcept {
     case QType::GGUF_Q4_0:
     case QType::GGUF_Q5_0:
     case QType::GGUF_Q8_0:
+    case QType::GGUF_Q2_K:
     case QType::GGUF_Q3_K:
     case QType::GGUF_Q4_K:
     case QType::GGUF_Q5_K:
@@ -623,7 +648,8 @@ GgufCpuActivation::GgufCpuActivation(int token_capacity, int k)
     : capacity_(token_capacity), k_(k), groups_(k / 32), codes_(std::size_t(token_capacity) * k),
       scales_(std::size_t(token_capacity) * (k / 32)),
       value_sums_(std::size_t(token_capacity) * (k / 32)),
-      sums_(std::size_t(token_capacity) * (k / 32)) {
+      sums_(std::size_t(token_capacity) * (k / 32)),
+      first_sums_(std::size_t(token_capacity) * (k / 32)) {
     if (token_capacity <= 0 || k <= 0 || k % 32 != 0) {
         throw std::invalid_argument("GGUF CPU activation: k must be a positive multiple of 32");
     }
@@ -652,17 +678,19 @@ void GgufCpuActivation::quantize_group(int token, int g, const float* v) {
     const std::size_t at = std::size_t(token) * groups_ + g;
     value_sums_[at]      = gguf_cpu_detail::round_to_half(gguf_cpu_detail::butterfly(warp));
     const float d        = amax / 127.0F;
-    std::int32_t sum     = 0;
+    std::int32_t sum = 0, first = 0;
     for (int i = 0; i < 32; ++i) {
         const auto code =
             amax == 0 ? std::int8_t(0) : static_cast<std::int8_t>(std::round(v[i] / d));
         sum += code;
+        if (i < 16) { first += code; }
         const int j  = 32 * g + i;
         const int to = lanes ? j / 64 * 64 + gguf_cpu_detail::q2_lane_position(j % 64) : j;
         codes[to]    = code;
     }
     scales_[at] = gguf_cpu_detail::round_to_half(d);
     sums_[at]   = sum;
+    first_sums_[at] = first;
 }
 
 void GgufCpuActivation::reset(QType format, int tokens) {
@@ -700,6 +728,7 @@ void GgufCpuActivation::copy_token(int token, const GgufCpuActivation& from, int
     std::copy_n(from.scales_.data() + at, groups_, scales_.data() + to);
     std::copy_n(from.value_sums_.data() + at, groups_, value_sums_.data() + to);
     std::copy_n(from.sums_.data() + at, groups_, sums_.data() + to);
+    std::copy_n(from.first_sums_.data() + at, groups_, first_sums_.data() + to);
 }
 
 void GgufCpuActivation::prepare_bf16(QType format, const std::uint16_t* values, std::size_t stride,
@@ -727,15 +756,17 @@ void GgufCpuActivation::load_q8_1(QType format, const std::int8_t* codes, const 
         const std::uint16_t* pair = ds + std::size_t(columns[std::size_t(t)]) * groups_ * 2;
         std::int8_t* to = codes_.data() + std::size_t(t) * k_;
         for (int g = 0; g < groups_; ++g) {
-            std::int32_t sum = 0;
+            std::int32_t sum = 0, first = 0;
             for (int i = 0; i < 32; ++i) {
                 const int j = 32 * g + i;
                 sum += from[j];
+                if (i < 16) { first += from[j]; }
                 to[lanes ? j / 64 * 64 + gguf_cpu_detail::q2_lane_position(j % 64) : j] = from[j];
             }
             scales_[std::size_t(t) * groups_ + g]     = gguf_cpu_detail::half_to_float(pair[2 * g]);
             value_sums_[std::size_t(t) * groups_ + g] = gguf_cpu_detail::half_to_float(pair[2 * g + 1]);
             sums_[std::size_t(t) * groups_ + g]       = sum;
+            first_sums_[std::size_t(t) * groups_ + g] = first;
         }
     }
 }

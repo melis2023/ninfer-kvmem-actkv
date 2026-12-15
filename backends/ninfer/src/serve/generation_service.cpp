@@ -313,6 +313,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.pending_timeout_ms       = options.pending_timeout_ms;
     engine_options.prefill_chunk            = options.prefill_chunk;
     engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
+    engine_options.peer_prefill_span_chunks  = options.peer_prefill_span_chunks;
     engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
     engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
     engine_options.fast_prefill_kernel      = options.fast_prefill_kernel;

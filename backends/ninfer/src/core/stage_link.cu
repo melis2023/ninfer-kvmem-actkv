@@ -1,5 +1,6 @@
 #include "core/stage_link.h"
 
+#include "core/device_buffer.h"
 #include "core/device_wait.h"
 
 #include <algorithm>
@@ -16,6 +17,17 @@ void check(cudaError_t err, const char* what) {
     if (err == cudaSuccess) { return; }
     throw std::runtime_error(std::string("StageLink ") + what + ": " + cudaGetErrorName(err) +
                              ": " + cudaGetErrorString(err));
+}
+
+// check() of a device allocation: DeviceMemoryExhausted when the device lacks the memory, with the
+// thread's last error cleared.
+void check_allocation(cudaError_t err, const char* what) {
+    if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        throw DeviceMemoryExhausted(std::string("StageLink ") + what + ": " +
+                                    cudaGetErrorName(err) + ": " + cudaGetErrorString(err));
+    }
+    check(err, what);
 }
 
 void destroy_event(cudaEvent_t& event) noexcept {
@@ -67,7 +79,7 @@ StageLink::StageLink(const DeviceContext& context, std::size_t from_rank, std::s
                       "cudaHostAlloc");
             } else {
                 DeviceBinding bind(to_device_);
-                check(cudaMalloc(&slot.data, slot_bytes_), "cudaMalloc");
+                check_allocation(cudaMalloc(&slot.data, slot_bytes_), "cudaMalloc");
             }
             // Events cannot be created while a stream is capturing, so every fence a slot will
             // ever need exists up front. `filled` belongs to the sender's device and `drained` to

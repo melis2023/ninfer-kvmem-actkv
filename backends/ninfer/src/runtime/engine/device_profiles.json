@@ -1230,7 +1230,7 @@
         "q8_ksplit/5120x17408": [[8, ""]],
         "q8_ksplit/5120x25600": [[8, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-5060-ti-sm120", "multiprocessors": 36, "origin": "built in: RTX 5060 Ti at 180 W, 2026-11-23; MoE vector columns at 180 W, 2026-11-24; ternary small-T 33-64 columns at 180 W, 2026-11-28",
+    {"hardware_class": "nvidia-geforce-rtx-5060-ti-sm120", "multiprocessors": 36, "origin": "built in: RTX 5060 Ti at 180 W, 2026-11-23; MoE vector columns at 180 W, 2026-11-24; ternary small-T 33-64 columns at 180 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 180 W, 2026-12-07; gguf_projection, moe_route, q6_head keys at 180 W, 2026-12-14",
      "routes": {
         "gguf_shared_middle/q8_0/2048": [[1, ""], [8, "prepared"]],
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
@@ -1392,7 +1392,28 @@
         "gguf_moe_columns/q6_k/spread": [[8, ""]],
         "gguf_moe_columns/q6_k/whole": [[2, "one"], [4, ""], [8, "one"]],
         "gguf_moe_columns/q8_0/spread": [[8, ""]],
-        "gguf_moe_columns/q8_0/whole": [[4, ""], [8, "one"]]
+        "gguf_moe_columns/q8_0/whole": [[4, ""], [8, "one"]],
+        "gguf_matrix/ptq1_0": [[32, ""], [4096, "async"]],
+        "hyper_connection/bf16/2048": [[8, ""]],
+        "hyper_connection/bf16/2560": [[8, ""]],
+        "hyper_connection/bf16/5120": [[8, ""]],
+        "hyper_connection/q8_0/2048": [[1, "narrow"], [2, ""], [4, "narrow"], [8, ""]],
+        "hyper_connection/q8_0/2560": [[3, "narrow"], [8, ""]],
+        "hyper_connection/q8_0/5120": [[5, "narrow"], [8, ""]],
+        "moe_dense_rows/bf16": [[512, ""], [1024, "simt"], [16384, ""]],
+        "moe_dense_rows/mxfp8": [[512, ""], [1024, "simt"], [16384, ""]],
+        "gguf_projection/q5_k/12288x2048": [[3, ""], [4, "static_k"], [5, ""], [6, "static_k"], [7, ""], [8, "static_k"]],
+        "gguf_projection/q8_0/1024x2048": [[3, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x10240": [[4, "aligned_r4"], [5, ""], [6, "static_k"], [7, "aligned_r2"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x2048": [[5, ""], [6, "aligned_r4"], [7, "static_k"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/2048x4096": [[3, "aligned_r2"], [4, "aligned_r4"], [7, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/2048x6144": [[4, "aligned_r4"], [7, "aligned_r2"], [8, "aligned_r4"]],
+        "gguf_projection/q8_0/256x2048": [[3, ""], [5, "static_k"], [6, "aligned_r4"], [8, "static_k"]],
+        "gguf_projection/q8_0/512x2048": [[3, ""], [5, "static_k"], [6, "aligned_r2"], [8, "static_k"]],
+        "gguf_projection/q8_0/6144x2048": [[3, ""], [4, "static_k"], [5, ""], [6, "aligned_r4"], [8, "static_k"]],
+        "moe_route/bf16/2048": [[3, ""], [4, "two_columns"], [8, ""]],
+        "moe_route/bf16/2560": [[8, ""]],
+        "q6_head/248320x2048": [[2, "gemv"], [8, "small_t"]]
      }},
     {"hardware_class": "nvidia-geforce-rtx-5070-sm120", "multiprocessors": 48, "origin": "built in: RTX 5070 at 250 W, 2026-11-23; MoE vector columns at 250 W, 2026-11-24; ternary small-T 33-64 columns at 250 W, 2026-11-28",
      "routes": {

@@ -53,18 +53,23 @@ struct QsaIndexerWeights {
     bool unit_offset         = true;
 };
 
+// An optional device page table maps each group of 16 pooled rows (64 positions)
+// to a physical group in the same backing allocation. The tensor shape gives the
+// logical capacity. The table address stays fixed while its entries can change.
 // Pools every block that completes in [first_position, first_position + tokens) into `pooled`
 // and leaves the incomplete block's raw keys in `tail`.
 void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
-                        Tensor& pooled, Tensor& tail, cudaStream_t stream);
+                        Tensor& pooled, Tensor& tail, cudaStream_t stream,
+                        const std::int32_t* pages = nullptr);
 
 // qsa_indexer_append without its tail: pools the blocks that complete in the call and leaves `tail`
 // as it was. A verification pools with it, and qsa_indexer_advance moves the tails over the
 // positions it keeps; the blocks that complete among those hold the values this call wrote.
 void qsa_indexer_pool(const Tensor& projection, const Tensor& first_position,
                       const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
-                      const Tensor& tail, Tensor& pooled, cudaStream_t stream);
+                      const Tensor& tail, Tensor& pooled, cudaStream_t stream,
+                      const std::int32_t* pages = nullptr);
 
 // One indexer of a qsa_indexer_advance call: its projection BF16 [640, tokens], the tail before the
 // call and the tail after it (FP32 [128, 3] each, the same buffer or disjoint ones). Its first
@@ -96,6 +101,7 @@ void qsa_indexer_advance(std::span<const QsaTailAdvance> indexers, const Tensor&
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0);
+                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes = 0,
+                        const std::int32_t* pages = nullptr);
 
 } // namespace ninfer::ops

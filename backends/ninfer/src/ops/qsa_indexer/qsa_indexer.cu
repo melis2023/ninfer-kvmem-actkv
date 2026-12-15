@@ -41,6 +41,14 @@ constexpr int kBlock       = 4;
 constexpr int kTopBlocks   = 512;
 constexpr int kProjection  = kHeads * kHeadDim + kHeadDim;
 constexpr int kThreads     = 512;
+
+// Each physical KV page contains 16 independently scored blocks. Selection
+// and tie breaking always use the logical block number.
+__device__ __forceinline__ std::int64_t key_offset(int block, const int* pages) {
+    const auto physical = pages ? std::int64_t(pages[block / 16]) * 16 + block % 16 : block;
+    return physical * kHeadDim;
+}
+
 // The scalar scoring CTA: eight warps of eight blocks a pass, for up to kScoreQueries queries.
 constexpr int kScoreThreads = 256;
 constexpr int kScoreWarps   = kScoreThreads / 32;
@@ -187,7 +195,7 @@ template <bool Yarn>
 __global__ void __launch_bounds__(kHeadDim)
     qsa_pool_kernel(const __nv_bfloat16* projection, const int* first, int tokens,
                     DirectWeight key_norm, float eps, bool unit_offset, const float* tail,
-                    float* next, int capacity, float* pooled, const QsaRope rope) {
+                    float* next, int capacity, float* pooled, const int* pages, const QsaRope rope) {
     __shared__ float row[kHeadDim];
     __shared__ float reduce[4];
     pdl::arch_enter_glue();
@@ -214,7 +222,7 @@ __global__ void __launch_bounds__(kHeadDim)
     row[d] = sum * 0.25f;
     __syncthreads();
     norm_rope_row<Yarn>(row, key_norm, eps, unit_offset, block * kBlock, d, reduce, rope);
-    pooled[static_cast<std::int64_t>(block) * kHeadDim + d] = row[d];
+    pooled[key_offset(block, pages) + d] = row[d];
 }
 
 __global__ void qsa_tail_kernel(const __nv_bfloat16* projection, const int* first, int tokens,
@@ -281,8 +289,8 @@ __global__ void __launch_bounds__(kThreads)
 template <int Tok>
 __global__ void __launch_bounds__(kTileThreads, 2)
     qsa_tile_score_kernel(const float* __restrict__ queries, const int* __restrict__ first,
-                          const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
-                          int tokens, int capacity) {
+                          const float* __restrict__ pooled, const int* pages,
+                          unsigned* __restrict__ keys_workspace, int tokens, int capacity) {
     constexpr int kTokensPerThread = Tok / 16;
     constexpr int kRows            = Tok * kHeads;
     constexpr int kParts           = kStageDims / 4;          // float4 loads per row and stage
@@ -320,7 +328,7 @@ __global__ void __launch_bounds__(kTileThreads, 2)
         const int row = line + kLines * l;
         key_ok[l]     = b0 + row < blocks;
         key_src[l]    = reinterpret_cast<const float4*>(
-                         pooled + static_cast<std::int64_t>(b0 + row) * kHeadDim) +
+                         pooled + key_offset(key_ok[l] ? b0 + row : 0, pages)) +
                      part;
     }
     float4 query_v[kQueryLoads], key_v[kKeyLoads];
@@ -435,8 +443,8 @@ __global__ void __launch_bounds__(kTileThreads, 2)
 // images hold a trap in its place.
 __global__ void __launch_bounds__(kTileThreads, 1)
     qsa_tensor_score_kernel(const float* __restrict__ queries, const int* __restrict__ first,
-                            const float* __restrict__ pooled, unsigned* __restrict__ keys_workspace,
-                            int tokens, int capacity) {
+                            const float* __restrict__ pooled, const int* pages,
+                            unsigned* __restrict__ keys_workspace, int tokens, int capacity) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ != 800
     (void)queries, (void)first, (void)pooled, (void)keys_workspace, (void)tokens, (void)capacity;
     __trap();
@@ -464,7 +472,7 @@ __global__ void __launch_bounds__(kTileThreads, 1)
     for (int n = 0; n < kTiles; ++n) {
         const int b  = b0 + 8 * kTiles * wn + 8 * n + g;
         key_ok[n]    = b < blocks;
-        key_base[n]  = pooled + static_cast<std::int64_t>(b) * kHeadDim + 2 * c;
+        key_base[n]  = pooled + key_offset(key_ok[n] ? b : 0, pages) + 2 * c;
     }
     const float2 zero = make_float2(0.0f, 0.0f);
     const auto load = [&](int step, float2 (&query_v)[2][kHeads], float2 (&key_v)[kTiles]) {
@@ -592,7 +600,7 @@ __device__ __forceinline__ void fold_sums(float* v, int lane, int bit) {
 template <bool Yarn>
 __global__ void __launch_bounds__(kScoreThreads)
     qsa_score_kernel(const __nv_bfloat16* projection, const int* first, DirectWeight query_norm,
-                     float eps, bool unit_offset, const float* pooled,
+                     float eps, bool unit_offset, const float* pooled, const int* pages,
                      unsigned* __restrict__ keys_workspace, int capacity, int tokens,
                      int multiprocessors, const QsaRope rope, unsigned* __restrict__ done) {
     __shared__ __align__(16) float query[kScoreQueries][kHeads * kHeadDim];
@@ -668,7 +676,7 @@ __global__ void __launch_bounds__(kScoreThreads)
         for (int j = 0; j < kWarpBlocks; ++j) {
             k[j] = base + j < most
                        ? reinterpret_cast<const float4*>(
-                             pooled + static_cast<std::int64_t>(base + j) * kHeadDim)[lane]
+                             pooled + key_offset(base + j, pages))[lane]
                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
         for (int q = 0; q < queries; ++q) {
@@ -953,7 +961,7 @@ void require_tail(const Tensor& tail) {
 // A call of `tokens` positions completes at most tokens / 4 + 1 blocks, wherever it starts.
 void launch_pool(const Tensor& projection, const int* first, const Tensor& key_norm, float eps,
                  bool unit_offset, const RopeYarn& yarn, const Tensor& tail, float* next,
-                 Tensor& pooled, cudaStream_t stream) {
+                 Tensor& pooled, cudaStream_t stream, const int* pages) {
     const QsaRope rope        = make_rope(yarn);
     const std::int32_t tokens = projection.ne[1];
     pdl::launch_arch(static_cast<unsigned>(tokens / kBlock + 1), kHeadDim, 0, stream,
@@ -961,7 +969,7 @@ void launch_pool(const Tensor& projection, const int* first, const Tensor& key_n
                      static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
                      direct_weight(key_norm), eps, unit_offset,
                      static_cast<const float*>(tail.data), next, pooled.ne[1],
-                     static_cast<float*>(pooled.data), rope);
+                     static_cast<float*>(pooled.data), pages, rope);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -969,7 +977,7 @@ void launch_pool(const Tensor& projection, const int* first, const Tensor& key_n
 
 void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
-                        Tensor& pooled, Tensor& tail, cudaStream_t stream) {
+                        Tensor& pooled, Tensor& tail, cudaStream_t stream, const int* pages) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.key_norm, "key_norm must be BF16 or FP32 [128]");
@@ -980,7 +988,7 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
     // A call of one CTA moves the tail too.
     const bool fused = tokens < kBlock;
     launch_pool(projection, first, *weights.key_norm, eps, weights.unit_offset, yarn, tail,
-                fused ? static_cast<float*>(tail.data) : nullptr, pooled, stream);
+                fused ? static_cast<float*>(tail.data) : nullptr, pooled, stream, pages);
     if (fused) { return; }
     pdl::launch_arch(1, kHeadDim, 0, stream, qsa_tail_kernel,
                      static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
@@ -990,7 +998,7 @@ void qsa_indexer_append(const Tensor& projection, const Tensor& first_position,
 
 void qsa_indexer_pool(const Tensor& projection, const Tensor& first_position,
                       const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
-                      const Tensor& tail, Tensor& pooled, cudaStream_t stream) {
+                      const Tensor& tail, Tensor& pooled, cudaStream_t stream, const int* pages) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.key_norm, "key_norm must be BF16 or FP32 [128]");
@@ -998,7 +1006,7 @@ void qsa_indexer_pool(const Tensor& projection, const Tensor& first_position,
     require_pooled(pooled);
     require_tail(tail);
     launch_pool(projection, first, *weights.key_norm, eps, weights.unit_offset, yarn, tail, nullptr,
-                pooled, stream);
+                pooled, stream, pages);
 }
 
 void qsa_indexer_advance(std::span<const QsaTailAdvance> indexers, const Tensor& first_position,
@@ -1058,7 +1066,8 @@ std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes) {
+                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes,
+                        const int* pages) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -1091,7 +1100,7 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                                  DType::I32, {kTopBlocks, count});
             Tensor span_counts(static_cast<int*>(counts.data) + begin, DType::I32, {count});
             qsa_indexer_select(span_projection, position, weights, eps, yarn, pooled, workspace,
-                               span_selected, span_counts, stream, key_bytes);
+                               span_selected, span_counts, stream, key_bytes, pages);
         }
         return;
     }
@@ -1120,7 +1129,7 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                 static_cast<unsigned>(ctas), kScoreThreads, 0, stream, score_kernel,
                 static_cast<const __nv_bfloat16*>(projection.data), first,
                 direct_weight(*weights.query_norm), eps, weights.unit_offset,
-                static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), capacity,
+                static_cast<const float*>(pooled.data), pages, static_cast<unsigned*>(keys.data), capacity,
                 tokens, multiprocessors, rope,
                 split ? static_cast<unsigned*>(done.data) : static_cast<unsigned*>(nullptr));
         } else {
@@ -1142,7 +1151,7 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                                            : qsa_tile_score_kernel<kNarrowTokens>;
             score_kernel<<<grid, kTileThreads, 0, stream>>>(
                 static_cast<const float*>(queries.data), first,
-                static_cast<const float*>(pooled.data), static_cast<unsigned*>(keys.data), tokens,
+                static_cast<const float*>(pooled.data), pages, static_cast<unsigned*>(keys.data), tokens,
                 capacity);
         }
         CUDA_CHECK(cudaGetLastError());

@@ -39,6 +39,7 @@ constexpr Format kFormats[] = {
     {"IQ1_M", QType::GGUF_IQ1_M},     {"IQ2_XXS", QType::GGUF_IQ2_XXS}, {"IQ2_S", QType::GGUF_IQ2_S},
     {"IQ3_XXS", QType::GGUF_IQ3_XXS}, {"IQ3_S", QType::GGUF_IQ3_S},     {"IQ4_XS", QType::GGUF_IQ4_XS},
     {"IQ2_XS", QType::GGUF_IQ2_XS},   {"Q3_K", QType::GGUF_Q3_K},       {"NVFP4", QType::GGUF_NVFP4},
+    {"Q2_K", QType::GGUF_Q2_K},
 };
 
 std::vector<std::string> split(const std::string& text) {
@@ -88,8 +89,14 @@ std::vector<std::uint8_t> random_rows(QType format, int k, std::size_t rows, std
             // Four UE4M3 scales of 1 (bit 7 is not read).
             std::memset(p, 0x38, 4);
         } else {
-            std::memcpy(p + (format == QType::GGUF_Q6_K ? 208 : format == QType::GGUF_Q3_K ? 108 : 0), &d, 2);
-            if (format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K) { std::memcpy(p + 2, &dmin, 2); }
+            const int d_at = format == QType::GGUF_Q6_K   ? 208
+                             : format == QType::GGUF_Q3_K ? 108
+                             : format == QType::GGUF_Q2_K ? 80
+                                                          : 0;
+            std::memcpy(p + d_at, &d, 2);
+            if (format == QType::GGUF_Q2_K || format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K) {
+                std::memcpy(p + d_at + 2, &dmin, 2);
+            }
         }
     }
     return bytes;

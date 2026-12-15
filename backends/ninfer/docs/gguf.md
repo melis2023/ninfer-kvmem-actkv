@@ -44,10 +44,9 @@ sums](flint.md#f16-activation-sums)).
   sums its lanes. When
   a row's slices are not a whole number of 32, the rows' last slices spread over all lanes and
   each product returns to the lane that adds it, so the sums keep their bits while no lane waits
-  idle (every format but `Q2_K` and `IQ2_XS`, whose slice products the compiler forms differently
-  in another position). A `[gate; up]` pair of one type is one launch that writes
-  `silu(gate) * up`. A layer's separate products of one input format (Inkling's query, gate,
-  relative, key and value rows; Gemma 4's and Flint's query, key and value parts; the Qwen3.8-27B's
+  idle (every format but `Q2_K` and `IQ2_XS`, whose slices keep to the lane loop). A `[gate; up]`
+  pair of one type is one launch that writes `silu(gate) * up`. A layer's separate products of one
+  input format (Inkling's query, gate, relative, key and value rows; Gemma 4's and Flint's query, key and value parts; the Qwen3.8-27B's
   5120-wide inputs) share launches of up to four products and 10 blocks per SM by block type, K and
   row size, whatever products of other types lie between them, each product's rows computed as
   alone, so the outputs are the same bits. Below sm_90 the products at the 27B's widths (K = 5120,

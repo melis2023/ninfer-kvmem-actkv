@@ -763,6 +763,10 @@ struct LayerState {
     Tensor ssm, conv;          // Gated DeltaNet: the sequence's slot of the pool
     std::array<KvPlane, 4> kv; // sparse attention: K, V and a quantized KV's K and V scales
     KvCacheStorage storage = KvCacheStorage::BFloat16;  // --kv-dtype / --mtp-kv-dtype
+    // With shared KV, the target index could use the very same page table; this port keeps the
+    // indexer's pooled keys private, so it stays false and index_base() is the pooled buffer.
+    bool paged_index = false;
+    void* index_base() const { return pooled.p; }
     DeviceBuffer pooled, tail; // the indexer's pooled keys and incomplete block
     // A streamed layer (ExecutorOptions::kv_resident): `kv` lives in host memory and the device
     // keeps a pool of 4-position pages of the same planes, with its residency map.
@@ -4272,7 +4276,9 @@ struct Executor::Impl {
                 for (const auto& [data, bytes] : recurrent_regions(state)) {
                     if (data != nullptr) { CUDA_CHECK(cudaMemsetAsync(data, 0, bytes, stream)); }
                 }
-                if (state.pooled.p != nullptr) {
+                // Shared rows are written in full before scoring. Clearing the owner
+                // allocation here would also erase other sequences' live rows.
+                if (!state.paged_index && state.pooled.p != nullptr) {
                     CUDA_CHECK(cudaMemsetAsync(state.pooled.p, 0, state.pooled.bytes, stream));
                 }
             });
@@ -5275,7 +5281,7 @@ struct Executor::Impl {
         };
         ops::kv_cache_append(ko, v3, positions, cache, s);
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
-        Tensor pooled(state.pooled.p, DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
+        Tensor pooled(state.index_base(), DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
         Tensor tail(in.tail, DType::FP32,
                     {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -9752,7 +9758,8 @@ struct Executor::Impl {
             for (const auto& [data, size] : recurrent_regions(state)) {
                 if (data != nullptr) { bytes.at(r) += size; }
             }
-            bytes.at(r) += state.pooled.bytes + state.map_memory.bytes;
+            bytes.at(r) += state.pooled.bytes / (state.paged_index ? options.sequences : 1U) +
+                           state.map_memory.bytes;
             for (std::size_t i = 0; i < state.kv.size(); ++i) {
                 bytes.at(r) += state.kv[i].device.bytes + state.pool[i].bytes;
             }
