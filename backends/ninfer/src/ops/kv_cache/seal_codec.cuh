@@ -438,15 +438,38 @@ __device__ __forceinline__ void decode_block_row_into_half(
             std::uint64_t bits = (static_cast<std::uint64_t>(p[0]) |
                                   (static_cast<std::uint64_t>(p[1]) << 32)) >>
                                  (bit0 & 31);
+            if (t0 == 0) {
+                for (; t < kPerLane; ++t) {
+                    const int byte = nibbles[t >> 1];
+                    const int m    = (t & 1) != 0 ? (byte >> 4) : (byte & 0xF);
+                    const float mean = static_cast<float>(m - 8) * mean_scale;
+                    const float value = __half2float(
+                        __ushort_as_half(cb_rev[static_cast<unsigned>(bits) & 0x3FFU]));
+                    out[t] = __float2half_rn(value * a + mean);
+                    bits >>= Bits;
+                }
+                return;
+            }
+            // A run's eight mean nibbles are one aligned 32-bit word, and the run writes as
+            // four half2 stores.
+            const std::uint32_t mean_word =
+                *reinterpret_cast<const std::uint32_t*>(nibbles + (t0 >> 1));
 #pragma unroll
-            for (; t < t0 + kPerLane; ++t) {
-                const int byte = nibbles[t >> 1];
-                const int m    = (t & 1) != 0 ? (byte >> 4) : (byte & 0xF);
-                const float mean = static_cast<float>(m - 8) * mean_scale;
-                const float value = __half2float(
-                    __ushort_as_half(cb_rev[static_cast<unsigned>(bits) & 0x3FFU]));
-                out[t] = __float2half_rn(value * a + mean);
+            for (int j = 0; j < kPerLane; j += 2) {
+                const unsigned w0 = static_cast<unsigned>(bits) & 0x3FFU;
                 bits >>= Bits;
+                const unsigned w1 = static_cast<unsigned>(bits) & 0x3FFU;
+                bits >>= Bits;
+                const float m0 = static_cast<float>(
+                                     static_cast<int>((mean_word >> (4 * j)) & 0xFU) - 8) *
+                                 mean_scale;
+                const float m1 = static_cast<float>(
+                                     static_cast<int>((mean_word >> (4 * j + 4)) & 0xFU) - 8) *
+                                 mean_scale;
+                const float v0 = __half2float(__ushort_as_half(cb_rev[w0]));
+                const float v1 = __half2float(__ushort_as_half(cb_rev[w1]));
+                *reinterpret_cast<__half2*>(out + t0 + j) =
+                    __floats2half2_rn(v0 * a + m0, v1 * a + m1);
             }
             return;
         }

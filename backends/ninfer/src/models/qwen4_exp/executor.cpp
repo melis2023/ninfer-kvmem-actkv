@@ -3221,10 +3221,12 @@ struct Executor::Impl {
                 plane.host    = std::make_unique<PinnedHostBuffer>(plane.bytes);
                 plane.p       = plane.host->data();
                 // Seal stays sealed in host memory, but the device pool keeps ordinary BF16 rows:
-                // kv_stream_resolve decodes a 16-token block into four 4-token pool slots, so
-                // attention reads the same fast BF16 path as every other KV format.
+                // kv_stream_resolve decodes a 16-token block into four 4-token pool slots. Seal
+                // decodes to FP16 halves, the attention tile's element type, so the pool keeps
+                // them as Float16: a BF16 pool would round every value twice more (half to bf16,
+                // bf16 back to half).
                 const KvCacheStorage pool_storage =
-                    seal_storage(storage) ? KvCacheStorage::BFloat16 : storage;
+                    seal_storage(storage) ? KvCacheStorage::Float16 : storage;
                 state.pool[i] = DeviceBuffer(
                     kv_plane_bytes(pool_storage, i, ops::kKvStreamPageTokens, stream_slots));
                 device_kv += state.pool[i].bytes;
@@ -5320,7 +5322,7 @@ struct Executor::Impl {
             read = kv_view([&](std::size_t i) { return state.pool[i].p; }, ops::kKvStreamPageTokens,
                            static_cast<std::int32_t>(stream_slots), state.map.table,
                            state.map.blocks, 0,
-                           seal_storage(state.storage) ? KvCacheStorage::BFloat16
+                           seal_storage(state.storage) ? KvCacheStorage::Float16
                                                        : state.storage);
         } else if (streamed) {
             if (!selective) { stage(state, rank, in.first); }

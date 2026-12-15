@@ -301,12 +301,14 @@ __global__ void __launch_bounds__(kCopyThreads) seal_copy_kernel(KvStreamMap m, 
                 values[j] = __half2float(rows[warp][lane + 32 * j]);
             }
             normalized_hadamard_d256_inplace(values, lane);
-            auto* dst = reinterpret_cast<__nv_bfloat16*>(
+            // The pool of a seal layer is Float16 (executor.cpp): the decoded halves are written
+            // as they are, the element type attention reads.
+            auto* dst = reinterpret_cast<__half*>(
                 p.pool + static_cast<std::size_t>(
                              ((slot * heads + head) * kKvStreamPageTokens + row) * kSealDim * 2));
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                dst[lane + 32 * j] = __float2bfloat16_rn(values[j]);
+                dst[lane + 32 * j] = __float2half_rn(values[j]);
             }
             __syncwarp();
         }
@@ -397,18 +399,18 @@ std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 // The planes of a storage that a block's copy moves, checked against the host copy's and the
 // pool's tensors. Seal is the mixed case: self-contained host block records are decoded into a
-// BF16 pool by seal_copy_kernel, everything else is copied byte for byte.
+// Float16 pool by seal_copy_kernel, everything else is copied byte for byte.
 Planes planes_of(const KvStreamMap& map, const PagedKVLayerView& host,
                  const PagedKVLayerView& pool) {
     const bool seal = host.storage == KvCacheStorage::Seal2 ||
                       host.storage == KvCacheStorage::Seal3 ||
                       host.storage == KvCacheStorage::Seal4;
-    require((!seal || pool.storage == KvCacheStorage::BFloat16) &&
+    require((!seal || pool.storage == KvCacheStorage::Float16) &&
                 (seal || host.storage == pool.storage) && host.head_dim == pool.head_dim &&
                 host.head_dim == kD256KVCacheHeadDim &&
                 host.num_kv_heads == pool.num_kv_heads && host.num_kv_heads > 0,
             "the host copy and the pool must share one geometry");
-    const KvCacheStorage pool_storage = seal ? KvCacheStorage::BFloat16 : pool.storage;
+    const KvCacheStorage pool_storage = seal ? KvCacheStorage::Float16 : pool.storage;
     const PagedKVStorageLayout layout = paged_kv_storage_layout(pool_storage, host.head_dim);
     const std::int32_t pages          = host.k_pages.ne[3];
     require(pages > 0 && static_cast<std::int64_t>(pages) * kBlocksPerPage >= map.blocks,
