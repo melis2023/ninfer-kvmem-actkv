@@ -54,6 +54,23 @@ __device__ __forceinline__ void fill_codebook_half(std::uint16_t* __restrict__ c
     }
 }
 
+// seal2's codebook with each 10-bit window's five 2-bit groups reversed: a lane that slides the
+// bitstream oldest first indexes this table directly instead of rebuilding the newest-first
+// window one symbol at a time.
+__device__ __forceinline__ void fill_codebook_half_rev(std::uint16_t* __restrict__ cb, int tid,
+                                                       int stride) {
+    for (int w = tid; w < 1024; w += stride) {
+        unsigned reversed = 0;
+        unsigned rest     = static_cast<unsigned>(w);
+#pragma unroll
+        for (int g = 0; g < 5; ++g) {
+            reversed = (reversed << 2) | (rest & 3U);
+            rest >>= 2;
+        }
+        cb[w] = level_bits(reversed);
+    }
+}
+
 __device__ __forceinline__ float bf16_value(std::uint16_t bits) {
     return __bfloat162float(__ushort_as_bfloat16(bits));
 }
@@ -386,7 +403,7 @@ __device__ __forceinline__ void decode_block_row_into(const std::uint8_t* __rest
 template <int Bits>
 __device__ __forceinline__ void decode_block_row_into_half(
     const std::uint8_t* __restrict__ block, int row, const std::uint16_t* __restrict__ cb,
-    __half* __restrict__ out, int lane) {
+    __half* __restrict__ out, int lane, const std::uint16_t* __restrict__ cb_rev = nullptr) {
     using L = SealBlockLayout<Bits>;
     const auto* nibbles = block + L::kMeanOffset;
     const float mean_scale =
@@ -395,6 +412,45 @@ __device__ __forceinline__ void decode_block_row_into_half(
         bf16_value(*reinterpret_cast<const std::uint16_t*>(block + L::scale_offset(row)));
     const unsigned init = block[L::init_offset(row)];
     const auto* codes   = block + L::code_offset(row);
+    if constexpr (Bits == 2) {
+        if (cb_rev != nullptr) {
+            // One lane a contiguous run of eight values: after a single 64-bit load the 10-bit
+            // window slides two bits a value and the group-reversed codebook turns the
+            // oldest-first bitstream into the level directly.
+            constexpr int kPerLane = kSealCodecDim / 32;
+            constexpr int kPrev    = (10 - Bits + Bits - 1) / Bits;
+            const int t0           = lane * kPerLane;
+            int t                  = t0;
+            if (t0 == 0) {
+                // The first symbols depend on the row's initial trellis state.
+                for (int u = 0; u < kPrev; ++u) {
+                    const int byte = nibbles[u >> 1];
+                    const int m    = (u & 1) != 0 ? (byte >> 4) : (byte & 0xF);
+                    const float mean = static_cast<float>(m - 8) * mean_scale;
+                    const float value =
+                        __half2float(__ushort_as_half(cb[window<Bits>(codes, u, init)]));
+                    out[u] = __float2half_rn(value * a + mean);
+                }
+                t = kPrev;
+            }
+            const int bit0 = (t - kPrev) * Bits;
+            const auto* p  = reinterpret_cast<const std::uint32_t*>(codes + (bit0 >> 5) * 4);
+            std::uint64_t bits = (static_cast<std::uint64_t>(p[0]) |
+                                  (static_cast<std::uint64_t>(p[1]) << 32)) >>
+                                 (bit0 & 31);
+#pragma unroll
+            for (; t < t0 + kPerLane; ++t) {
+                const int byte = nibbles[t >> 1];
+                const int m    = (t & 1) != 0 ? (byte >> 4) : (byte & 0xF);
+                const float mean = static_cast<float>(m - 8) * mean_scale;
+                const float value = __half2float(
+                    __ushort_as_half(cb_rev[static_cast<unsigned>(bits) & 0x3FFU]));
+                out[t] = __float2half_rn(value * a + mean);
+                bits >>= Bits;
+            }
+            return;
+        }
+    }
     for (int t = lane; t < kSealCodecDim; t += 32) {
         const int byte = nibbles[t >> 1];
         const int u    = (t & 1) != 0 ? (byte >> 4) : (byte & 0xF);

@@ -531,10 +531,11 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
         map, static_cast<const int*>(first_position.data), static_cast<const int*>(selected.data),
         static_cast<const int*>(counts.data), tokens);
     CUDA_CHECK(cudaGetLastError());
-    // Seal decodes every copy (LUT + window + D256 rotation) instead of moving bytes, so it is
-    // compute bound: give it a wider grid than the bandwidth-bound byte copy, which would only
-    // spill with one.
-    constexpr int kSealCopyBlocks = 512;
+    // Seal decodes every copy (LUT + window + D256 rotation) instead of moving bytes, so one CTA
+    // a copy is the natural shape; the kernel strides when a call has more copies than CTAs. A
+    // decode step copies one block (measured with NINFER_KV_STREAM_DIAG), so a 512-CTA grid only
+    // launched 511 empty CTAs a call on every layer.
+    constexpr int kSealCopyBlocks = 64;
     if (planes.seal_bits == 2) {
         seal_copy_kernel<2><<<kSealCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
     } else if (planes.seal_bits == 3) {

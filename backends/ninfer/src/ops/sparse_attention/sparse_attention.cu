@@ -229,6 +229,7 @@ __device__ __forceinline__ void seal_decode_plane(const void* __restrict__ plane
                                                   const std::int32_t* __restrict__ table, int heads,
                                                   int head, int p,
                                                   const std::uint16_t* __restrict__ cb,
+                                                  const std::uint16_t* __restrict__ cb_rev,
                                                   __half* __restrict__ out, int lane) {
     using L = SealBlockLayout<Bits>;
     const int page  = table[p >> kPagedKVPageShift];
@@ -237,7 +238,7 @@ __device__ __forceinline__ void seal_decode_plane(const void* __restrict__ plane
     const auto* base =
         static_cast<const std::uint8_t*>(plane) +
         std::size_t((((page * 4 + block)) * heads) + head) * L::kBlockBytes;
-    seal_detail::decode_block_row_into_half<Bits>(base, row, cb, out, lane);
+    seal_detail::decode_block_row_into_half<Bits>(base, row, cb, out, lane, cb_rev);
 }
 
 __device__ __forceinline__ float2 to_float2(const __nv_bfloat162& pair) {
@@ -271,6 +272,7 @@ __global__ void __launch_bounds__(Group * 32)
     __shared__ Element keys[kTile * kRowStride];
     __shared__ Element values[kTile * kRowStride];
     __shared__ std::uint16_t seal_cb[1024];
+    __shared__ std::uint16_t seal_cb_rev[1024];
     if constexpr (Split) {
         // A call of a few queries follows its appends and its selection in the captured chain.
         pdl::arch_enter();
@@ -312,6 +314,10 @@ __global__ void __launch_bounds__(Group * 32)
     }
     if constexpr (kSeal) {
         seal_detail::fill_codebook_half(seal_cb, static_cast<int>(threadIdx.x), kThreads);
+        if constexpr (Storage == KvCacheStorage::Seal2) {
+            seal_detail::fill_codebook_half_rev(seal_cb_rev, static_cast<int>(threadIdx.x),
+                                                kThreads);
+        }
         __syncthreads();
     }
 
@@ -362,19 +368,23 @@ __global__ void __launch_bounds__(Group * 32)
                     const int p = position_at(blocks, count, tail_begin, index);
                     if constexpr (Storage == KvCacheStorage::Seal2) {
                         seal_decode_plane<2, Shift>(planes.k, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, &keys[row * kRowStride], lane);
+                                                    seal_cb, seal_cb_rev, &keys[row * kRowStride],
+                                                    lane);
                         seal_decode_plane<2, Shift>(planes.v, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, &values[row * kRowStride], lane);
+                                                    seal_cb, seal_cb_rev, &values[row * kRowStride],
+                                                    lane);
                     } else if constexpr (Storage == KvCacheStorage::Seal3) {
                         seal_decode_plane<3, Shift>(planes.k, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, &keys[row * kRowStride], lane);
+                                                    seal_cb, nullptr, &keys[row * kRowStride], lane);
                         seal_decode_plane<3, Shift>(planes.v, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, &values[row * kRowStride], lane);
+                                                    seal_cb, nullptr, &values[row * kRowStride],
+                                                    lane);
                     } else {
                         seal_decode_plane<4, Shift>(planes.k, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, &keys[row * kRowStride], lane);
+                                                    seal_cb, nullptr, &keys[row * kRowStride], lane);
                         seal_decode_plane<4, Shift>(planes.v, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, &values[row * kRowStride], lane);
+                                                    seal_cb, nullptr, &values[row * kRowStride],
+                                                    lane);
                     }
                 } else {
                     const __half zero = __float2half_rn(0.0f);
