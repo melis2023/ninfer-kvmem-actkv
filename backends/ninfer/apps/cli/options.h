@@ -63,6 +63,7 @@ struct Options {
     bool enable_vision  = false;
     VisionResidency vision_residency               = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
+    bool vision_adaptive_video             = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4     = false;

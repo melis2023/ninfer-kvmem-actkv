@@ -1,5 +1,6 @@
 # Immutable loading and mutable execution have separate compile owners.
-add_library(ninfer_model_loading STATIC registry.cpp expert_parallel.cpp)
+add_library(ninfer_model_loading STATIC registry.cpp expert_parallel.cpp expert_pinning.cpp
+                                         expert_banks.cpp)
 ninfer_internal_includes(ninfer_model_loading)
 target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops)
 if(WIN32)
@@ -14,6 +15,7 @@ target_link_libraries(ninfer_model_runtime
   PUBLIC kvmem)
 target_sources(ninfer_model_runtime PRIVATE expert_profile.cpp divided_head.cpp)
 
+include(dexter/sources.cmake)
 include(qwen3_5/loading_sources.cmake)
 include(qwen3_5/frontend_sources.cmake)
 include(qwen3_5/execution_sources.cmake)

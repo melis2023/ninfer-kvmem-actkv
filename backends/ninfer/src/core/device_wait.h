@@ -74,6 +74,10 @@ private:
 // wait, so the wait is not a stall while they continue.
 void note_host_service_progress(int device) noexcept;
 
+// Records that CUDA device `device` was just used (its last wait or a request for it), so a
+// watched wait measures a stall from that moment.
+void note_device_use(int device) noexcept;
+
 // The driver model this process reaches its GPUs through, for the startup log and stall messages:
 // "WDDM, hardware-accelerated GPU scheduling on|off|unset" on Windows, "WSL2 (WDDM)" under WSL2,
 // else "native Linux". Calls no CUDA function, so a stalled device's driver locks cannot hold it.

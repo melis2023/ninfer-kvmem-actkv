@@ -96,6 +96,9 @@ struct ServeOptions {
     // head and round state. Empty keeps the single-device route selected by `device`. Mutually
     // exclusive with --device.
     std::vector<int> devices;
+    // --copies: the device list of each copy of the model, one Engine per entry behind the one
+    // name (copy_options gives each its options). Empty runs one Engine on `device` or `devices`.
+    std::vector<std::string> copies;
     // Layers per stage, one count per entry of `devices`. Empty lets the engine choose.
     std::vector<std::uint32_t> stage_layers;
     // The `devices` share every layer instead (tensor parallelism).
@@ -131,8 +134,9 @@ struct ServeOptions {
     // families with an Engine core of their own then accept.
     std::string catalog_cache_flag;
     bool enable_vision      = false;
-    VisionResidency vision_residency       = VisionResidency::Resident;
+    VisionResidency vision_residency            = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
+    bool vision_adaptive_video             = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4         = false;
@@ -175,6 +179,10 @@ struct ServeOptions {
     [[nodiscard]] bool router() const noexcept { return models_dir || models_preset; }
     bool mlp_a8_decode      = false;
     bool prefill_a8         = true;
+    bool fp8_fuse_rmsnorm   = false;
+    bool fp8_fuse_gated_norm = false;
+    bool ada_fp8             = false;
+    AdaFp8Fallback ada_fp8_fallback = AdaFp8Fallback::A16;
     bool nvfp4_w4a8_int     = false;
     bool nvfp4_w4a16        = false;
     bool prefill_cublas     = false;
@@ -215,6 +223,9 @@ struct ServeOptions {
     // --prefill-tail and --iq1m-experts.
     product::PromptRouteFlags prompt_routes;
     std::optional<std::uint32_t> default_thinking_budget;
+    // --thinking-answer-reserve: the output tokens a thinking request keeps for its answer
+    // (ThinkingControlOptions::answer_reserve).
+    std::uint32_t thinking_answer_reserve = ninfer::ThinkingControlOptions::kDefaultAnswerReserve;
     // --reasoning-loop off|stop|conclude: the reasoning-loop guard for every thinking request,
     // constrained ones included (off by default).
     ninfer::ReasoningLoopAction reasoning_loop = ninfer::ReasoningLoopAction::Off;
@@ -292,6 +303,10 @@ struct ServeOptions {
 ServeOptions parse_serve_options(int argc, char** argv);
 // One run's artifact and option layers: a router's model.
 ServeOptions parse_serve_options(const product::CommandLine& command_line);
+// The options copy `index` of --copies runs with: the server's, parsed again with that copy's
+// device list in place of --copies, so options that need several devices fall away where it has
+// one. Copies after the first keep files of their own (--prefix-cache-file, --disk-kv-path).
+ServeOptions copy_options(const ServeOptions& options, std::size_t index);
 std::string resolve_public_model_id(const ServeOptions& options,
                                     std::string_view artifact_model_name);
 std::string serve_usage_text(const char* argv0);

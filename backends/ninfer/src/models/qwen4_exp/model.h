@@ -374,8 +374,7 @@ public:
 
 private:
     friend std::unique_ptr<Model> load_model(const artifact::Reader&, const LoadOptions&,
-                                             DeviceContext&, const StartupObserver*,
-                                             const DiagnosticObserver*);
+                                             DeviceContext&, const StartupObserver*);
     Model(TextConfig config, LoadOptions options, TextWeights weights, StagePlan stages,
           std::vector<BoundWeight> bound, FrontendResources resources, InstanceInfo info,
           artifact::MaterializedArtifact backing);
@@ -410,8 +409,7 @@ private:
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,
-                                                const StartupObserver* observer = nullptr,
-                                                const DiagnosticObserver* diagnostics = nullptr);
+                                                const StartupObserver* observer = nullptr);
 
 // The routed experts [out[r], out[r + 1]) of `experts` each rank holds under `split`.
 [[nodiscard]] std::vector<std::uint64_t> expert_ends(std::uint32_t experts,

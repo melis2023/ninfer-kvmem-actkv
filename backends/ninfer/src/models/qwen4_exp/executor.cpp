@@ -92,9 +92,8 @@ constexpr std::uint32_t kMaxChunk = 4096;
 static_assert((kMaxChunk + kTensorPieceColumns - 1) / kTensorPieceColumns <=
               TensorParallelExchange::kPieces);
 // The family name of Flash-Next's built-in routing profiles (models/expert_profile.h), and of a
-// latent MoE's (Edge0), whose experts route as they were trained for it.
-constexpr std::string_view kExpertProfileFamily = "qwen3.8-flash-next";
-constexpr std::string_view kLatentProfileFamily = "edge0";
+// latent MoE's (Edge0), whose experts route as they were trained for it: models/qwen4_exp/model.h
+// holds the one definition.
 // Zero bytes after every device slot's down matrix (see expert_stream.cpp and moe_experts_gguf).
 constexpr std::uint64_t kSlotTail = 256;
 

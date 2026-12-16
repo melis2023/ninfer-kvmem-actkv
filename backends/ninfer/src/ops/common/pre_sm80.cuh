@@ -38,6 +38,10 @@
 
 namespace ninfer::ops::pre_sm80 {
 
+// Four signed 8-bit products summed into c: dp4a exists from sm_61, which every supported pre-sm_80
+// image (Volta, Turing) is past.
+__device__ __forceinline__ int dp4a_s8(int a, int b, int c) { return __dp4a(a, b, c); }
+
 __device__ __forceinline__ unsigned lane_id() {
     unsigned lane;
     asm("mov.u32 %0, %%laneid;" : "=r"(lane));

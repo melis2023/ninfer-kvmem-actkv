@@ -135,6 +135,8 @@ struct HostService {
 struct Registry {
     // When a host service last answered each device; 0 before its first answer.
     std::array<std::atomic<std::int64_t>, kTrackedDevices> answered{};
+    // When each device was last used (a wait or a note_device_use); 0 before its first use.
+    std::array<std::atomic<std::int64_t>, kTrackedDevices> used{};
     // Guards states, services and monitoring.
     std::mutex mutex;
     std::vector<const DeviceWaitState*> states;
@@ -565,6 +567,11 @@ std::string driver_model_description() {
 void note_host_service_progress(int device) noexcept {
     if (device < 0 || std::size_t(device) >= kTrackedDevices) { return; }
     registry().answered[device].store(now_ns(), std::memory_order_release);
+}
+
+void note_device_use(int device) noexcept {
+    if (device < 0 || std::size_t(device) >= kTrackedDevices) { return; }
+    registry().used[device].store(now_ns(), std::memory_order_relaxed);
 }
 
 void watch_host_service(int device, const void* key, std::function<std::string()> describe) {

@@ -6,6 +6,10 @@ add_library(ninfer_core_device STATIC
   device.cu
   device_launch.cpp
   device_wait.cu
+  fast_decode_exchange.cu
+  gpu_socket.cpp
+  nvlink.cpp
+  nvml_library.cpp
   peer_preflight.cpp
   tensor_parallel.cu
 )
@@ -39,7 +43,6 @@ add_library(ninfer_core STATIC
   dtype.cpp
   gpu_clock_floor.cpp
   gpu_telemetry.cpp
-  nvml_library.cpp
   host_memory.cpp
   io_priority.cpp
   host_pages.cpp

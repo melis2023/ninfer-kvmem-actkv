@@ -171,7 +171,7 @@ bool is_qwen4_exp_artifact(const std::filesystem::path& path) {
     return models::qwen4_exp::is_qwen4_exp(*reader);
 }
 
-ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceContext& device) {
+ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& device) {
     const auto start = Clock::now();
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");

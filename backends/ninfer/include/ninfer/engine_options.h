@@ -58,7 +58,8 @@ struct SpeculativeOptions {
     // selector confidence is at or below it. Inkling 2's DSpark drafter (and DSpine on the families
     // with a core of their own) verifies through the first draft whose drafter probability is at or
     // below it. Zero keeps the full window. Unset keeps it with --spec, and is kAutomaticDraftMinP
-    // when the Engine chooses MTP (automatic), kAutomaticDFlash2MinP when it chooses DFlash2 and
+    // when the Engine chooses Flash-Next MTP (automatic; kAutomaticLongDraftMinP for
+    // Qwen4-35B-A3B and the Gemma 4 26B-A4B), kAutomaticDFlash2MinP when it chooses DFlash2 and
     // kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
     std::optional<float> draft_min_p;
     // DeepSeek-V4.1 DSpark: verify a round's drafts up to the first its confidence head scores below
@@ -83,11 +84,11 @@ struct SpeculativeOptions {
     // The most tokens a context lookup proposes a round (--lookup-draft-tokens), apart from the
     // drafter's draft_tokens: a round verifies as many drafts as its rows propose, a lookup's up
     // to this width and a drafter's up to its own. 0 leaves it to the Engine:
-    // kAutomaticLookupDraftTokens on Qwen3.8-Flash-Next's family, Gemma 4 and Flint,
-    // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash. A verification wider
-    // than eight tokens runs other kernels, whose sums can round differently from plain
-    // decoding's. Qwen3.5-core models propose copies past the drafter's window with
-    // ngram_draft_tokens instead.
+    // Qwen3.8-Flash-Next uses 31 where verifications of up to 64 columns are exact
+    // (up to 63 when explicitly requested, for sustained copies from the prompt).
+    // Otherwise kAutomaticLookupDraftTokens on this family, Gemma 4 and Flint,
+    // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash.
+    // Qwen3.5-core models use ngram_draft_tokens to copy past the drafter's window.
     std::uint32_t lookup_draft_tokens = 0;
     // MTP only; Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
@@ -109,24 +110,29 @@ struct SpeculativeOptions {
     // The backend was left to the Engine (no --spec): a MoE model whose artifact carries a drafter
     // drafts with it, since a verification window's routes share the layer's missing experts:
     // Qwen3.8-Flash-Next with host experts with its DFlash2 drafter, kAutomaticDFlash2Tokens a
-    // round verified through the first draft at or below kAutomaticDFlash2MinP, or without one
-    // with its MTP block, kAutomaticDraftTokens a round ending at the first draft at or below
+    // round verified through the first draft at or below kAutomaticDFlash2MinP, or without one with
+    // its MTP block, kAutomaticDraftTokens a round ending at the first draft at or below
     // kAutomaticDraftMinP, a round of several requests with a CPU share verifying at most the
     // tokens of the widest call the CPU shares (64 with GGUF host experts), Edge0's form also with
     // device experts at max_concurrency 1, Qwen4-35B-A3B also with device experts at
-    // max_concurrency 1 on one device, kAutomaticDeviceDraftTokens a round, with its MTP block
-    // also where the artifact carries a DFlash2 drafter, its MTP rounds at max_concurrency 1 on one
-    // device, device or host experts, with a context lookup of kAutomaticLookupNgram tokens beside
-    // them unless lookup_ngram is set; Flint at max_concurrency
-    // 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram is set; Gemma 4
-    // with host or disk experts with its assistant, kAutomaticDraftTokens a round; Inkling 2 at
+    // max_concurrency up to kMaximumMtpRows on one device, with device or host experts
+    // kAutomaticLongDraftTokens a round ending at the first draft at or below
+    // kAutomaticLongDraftMinP, with its MTP block also where the artifact carries a DFlash2
+    // drafter, its MTP rounds at max_concurrency 1 on one device, device or host experts, with a
+    // context lookup of kAutomaticLookupNgram tokens beside them unless lookup_ngram is set; Flint
+    // at max_concurrency 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram
+    // is set; the Gemma 4 26B-A4B with its assistant, kAutomaticLongDraftTokens and
+    // kAutomaticLongDraftMinP, with host or disk experts and, beside the context lookup, with
+    // device experts at max_concurrency 1 on one device; Inkling 2 at
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
     // kAutomaticDSparkMinP; others run without drafts. options() report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticDeviceDraftTokens = 2;
+    static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;
     static constexpr float kAutomaticDraftMinP                 = 0.5F;
+    static constexpr float kAutomaticLongDraftMinP             = 0.9F;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
     static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
@@ -501,6 +507,10 @@ struct HybridExpertOptions {
     // fall back to one when half the free memory does not hold them.
     std::uint32_t prefill_buffers = 0;
     bool adaptive_cache = false;
+    // --experts-per-token: routes each token to this many experts (models/expert_routing.h).
+    std::optional<std::uint32_t> experts_per_token;
+    // Qwen MoE: normalize by the trained choices' mass.
+    bool token_alpha = false;
     std::filesystem::path routing_profile; // initial per-layer expert counts for this artifact
     std::filesystem::path record_profile; // write accumulated counts at request boundaries
     // Disk experts: a directory on a second drive holding byte-identical copies of the artifact's
@@ -509,11 +519,12 @@ struct HybridExpertOptions {
     std::filesystem::path mirror;
     // Disk experts: NVMe reads straight into device memory (ExpertDirect).
     ExpertDirect direct = ExpertDirect::Auto;
-    // Host experts: at most this many bytes pinned in host memory, in the artifact's order; the
-    // rest are read from the artifact's files as disk experts are. Unset (default): as many as fit
-    // the host's available memory and, on Windows and WSL2, what the GPU's shared memory segment
-    // can still lock (about half of Windows' memory) less 4 GiB. A value replaces that segment
-    // estimate; the available memory and the first part the host refuses still end the block.
+    // Host experts: at most this many bytes pinned in host memory; the rest are read from the
+    // artifact's files. The routing profile (`routing_profile`, or the family's own) chooses the
+    // pinned ones, else the artifact's order. Unset (default): as many as fit the host's available
+    // memory and, on Windows and WSL2, what the GPU's shared memory segment can still lock (about
+    // half of Windows' memory) less 4 GiB. A value replaces that segment estimate; the available
+    // memory and the first part the host refuses still end the block.
     std::optional<std::uint64_t> host_bytes;
 };
 
@@ -821,13 +832,12 @@ struct EngineOptions {
     // Zero selects a bounded worker count from the detected host concurrency.
     std::uint32_t media_preprocess_threads = 0;
     bool enable_vision                     = false;
-    VisionResidency vision_residency       = VisionResidency::Resident;
-    std::uint32_t cpu_vision_idle_seconds  = 300; // 0 retains lazily loaded Qwen CPU Vision weights
+    VisionResidency vision_residency       = VisionResidency::Auto;
     // Speed-for-quality trades, opt-in and off by default. Measured in
     // docs/maintainer/quality-trade-experiments.md: lm_head_q4 costs +0.69% perplexity for a
     // C8 decode gain (~3%, real chat prompts); gdn_state_fp16 is free within measurement noise
     // (bit-identical greedy output, unchanged perplexity) for a ~2% C8 gain and a halved
-    // per-slot host state image.
+    // per-slot host state image. Qwen3.8-Flash-Next and Qwen4 take it too.
     bool lm_head_q4                        = false;
     bool gdn_state_fp16                    = false;
     // Device-memory trades that store a W8 vocabulary matrix at a narrower group-64 width while
@@ -878,9 +888,27 @@ struct EngineOptions {
     // row-form kernel under either chain. On a native-FP4 card it replaces the A4 permission.
     // Where both this and nvfp4_w4a16 are set, nvfp4_w4a16 wins.
     bool nvfp4_w4a8_int                    = false;
+    // Fold the producer-side RMSNorm into the FP8 A8 activation quantizer (the post-attention norm
+    // feeding the MLP gate_up, and the attention input norm feeding the QKV projection): the
+    // normalized row is quantized without being materialized. Opt in to the fused kernel for registered shapes.
+    bool fp8_fuse_rmsnorm                    = false;
+    // Same trade for the SiLU-gated RMSNorm feeding the 5120x6144 output projection (the gated
+    // delta net's output norm).
+    bool fp8_fuse_gated_norm                 = false;
+    // FP8 A8 (E4M3 activations on the FP8 tensor cores) on Ada (sm_89) cards: set, the linear
+    // layers an sm_89 rank holds run their A8 routes where their shape is registered; unset, every
+    // rank runs the A16 routes. A load with the flag set refuses to start when the build lacks the
+    // sm_89 A8 unit or a pipeline rank is neither Blackwell nor sm_89. Blackwell ranks keep their
+    // A8 routes whatever the flag says.
+    bool ada_fp8                            = false;
+    // Which fallback the Qwen4Exp FP8 experts run when their FP8 A8 route is not live; see
+    // AdaFp8Fallback. Ignored while the FP8 A8 route runs.
+    AdaFp8Fallback ada_fp8_fallback         = AdaFp8Fallback::A16;
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing. Also bounds the overlay window.
     std::uint32_t vision_max_merged_tokens = 16384;
+    // 0 retains lazily loaded Qwen CPU Vision weights.
+    std::uint32_t cpu_vision_idle_seconds  = 300;
     CudaGraphMode cuda_graph_mode          = CudaGraphMode::Auto;
     // Explicit total CUDA Graph driver-state allowance in bytes; zero keeps the
     // computed per-profile allowance.
