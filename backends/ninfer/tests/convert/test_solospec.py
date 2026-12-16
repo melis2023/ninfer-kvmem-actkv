@@ -79,6 +79,24 @@ def test_fan_in_fan_out_transposes_a(tmp_path):
     np.testing.assert_allclose(one.a, a.T)
 
 
+def test_without_config_the_rank_is_inferred(tmp_path):
+    from safetensors.numpy import save_file
+
+    a = np.ones((8, 6), dtype=np.float32)
+    b = np.ones((5, 8), dtype=np.float32)
+    save_file(
+        {
+            "base_model.model.m.lora_A.weight": a,
+            "base_model.model.m.lora_B.weight": b,
+        },
+        str(tmp_path / "adapter_model.safetensors"),
+    )
+    inferred = read_factors(tmp_path)
+    assert inferred[0].rank == 8 and inferred[0].scale == pytest.approx(1.0)
+    scaled = read_factors(tmp_path, alpha=16.0)
+    assert scaled[0].scale == pytest.approx(2.0)
+
+
 def test_rank_mismatch_is_refused(tmp_path):
     write_adapter(
         tmp_path,

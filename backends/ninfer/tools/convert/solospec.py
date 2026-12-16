@@ -54,20 +54,33 @@ def read_config(directory: Path) -> dict:
     return json.loads((Path(directory) / "adapter_config.json").read_text(encoding="utf-8"))
 
 
-def read_factors(directory: Path, config: dict | None = None) -> list[LoraFactors]:
+def read_factors(directory: Path, config: dict | None = None, *,
+                 alpha: float | None = None) -> list[LoraFactors]:
     """Every adapted module of the adapter, sorted by module name.
 
-    A fan-in-fan-out adapter (a conv1d target) stores A transposed, so its
-    factors are transposed back to [rank, in] / [out, rank].
+    Without an adapter_config.json the rank comes from the tensors and the
+    alpha from the `alpha` argument (or the rank, scale 1). A fan-in-fan-out
+    adapter (a conv1d target) stores A transposed, so its factors are
+    transposed back to [rank, in] / [out, rank].
     """
     directory = Path(directory)
-    config = config if config is not None else read_config(directory)
-    rank = int(config["r"])
-    alpha = float(config.get("lora_alpha", rank))
-    scale = alpha / rank
-    transpose = bool(config.get("fan_in_fan_out", False))
+    config_path = directory / "adapter_config.json"
+    if config is None and config_path.exists():
+        config = read_config(directory)
 
     weights = _load_safetensors(directory / "adapter_model.safetensors")
+    if config is None:
+        ranks = {int(v.shape[0]) for n, v in weights.items() if n.endswith(_A_SUFFIX)}
+        if len(ranks) != 1:
+            raise ValueError(f"adapter tensors disagree on the rank: {sorted(ranks)}")
+        rank = ranks.pop()
+        scale = (float(alpha) if alpha is not None else float(rank)) / rank
+        transpose = False
+    else:
+        rank = int(config["r"])
+        alpha_value = float(config.get("lora_alpha", rank)) if alpha is None else float(alpha)
+        scale = alpha_value / rank
+        transpose = bool(config.get("fan_in_fan_out", False))
     pairs: dict[str, dict[str, np.ndarray]] = {}
     for name, value in weights.items():
         if name.endswith(_A_SUFFIX):
