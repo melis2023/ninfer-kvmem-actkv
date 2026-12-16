@@ -26,6 +26,13 @@ struct LoraLayer {
     [[nodiscard]] bool operator==(const LoraLayer&) const = default;
 };
 
+// One adapted projection's factors: A [rank, in] and B [out, rank] on the
+// device, and the scale of their product. The model owns the tensors.
+struct LoraMatrices {
+    Tensor a, b;
+    float scale = 1.0F;
+};
+
 // The layers a list of adapter module names adapts ("model.layers.<n>.
 // self_attn.o_proj" or "...linear_attn.out_proj"), sorted by layer and module.
 // Throws for a name that is not a supported target.

@@ -28,6 +28,11 @@ inline void project(const Tensor& input, const LinearParameters& p, Tensor& outp
     auto scope     = workspace.scope();
     const Tensor x = rotated_input(input, p.hadamard_signs, workspace, stream, basis);
     ops::linear(x, p.weight, output, p.policy, workspace, stream);
+    if (p.lora != nullptr) {
+        // The adapter was trained on the projection's own input, before any rotation.
+        Tensor z = workspace.alloc(DType::FP32, {p.lora->a.ne[0], input.ne[1]});
+        ops::lora_apply(input, p.lora->a, p.lora->b, output, z, p.lora->scale, stream);
+    }
 }
 
 // `wide_verification` keeps the neural path's residual activation precision in a wide

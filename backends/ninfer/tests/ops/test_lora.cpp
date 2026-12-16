@@ -29,6 +29,7 @@ float round_bf16(float value) {
 struct Case {
     int in, rank, out, tokens;
     float scale;
+    bool bf16_out = false;
 };
 
 int run(const Case& c) {
@@ -77,22 +78,36 @@ int run(const Case& c) {
     };
     const std::vector<__nv_bfloat16> xb = to_bf16(x), ab = to_bf16(a), bb = to_bf16(b);
     GuardedDeviceBuffer xd(xb.size() * 2), ad(ab.size() * 2), bd(bb.size() * 2),
-        yd(y0.size() * 4), zd(z.size() * 4);
+        yd(y0.size() * (c.bf16_out ? 2 : 4)), zd(z.size() * 4);
     xd.copy_from_host(xb.data(), xd.bytes());
     ad.copy_from_host(ab.data(), ad.bytes());
     bd.copy_from_host(bb.data(), bd.bytes());
-    yd.copy_from_host(y0.data(), yd.bytes());
+    if (c.bf16_out) {
+        std::vector<__nv_bfloat16> yb(y0.size());
+        for (std::size_t i = 0; i < y0.size(); ++i) { yb[i] = __float2bfloat16_rn(y0[i]); }
+        yd.copy_from_host(yb.data(), yd.bytes());
+        yd.copy_to_host(yb.data(), yd.bytes());
+        for (std::size_t i = 0; i < y0.size(); ++i) { y0[i] = __bfloat162float(yb[i]); }
+    } else {
+        yd.copy_from_host(y0.data(), yd.bytes());
+    }
 
     Tensor xv(xd.data(), DType::BF16, {c.in, c.tokens});
     Tensor av(ad.data(), DType::BF16, {c.rank, c.in});
     Tensor bv(bd.data(), DType::BF16, {c.out, c.rank});
-    Tensor yv(yd.data(), DType::FP32, {c.out, c.tokens});
+    Tensor yv(yd.data(), c.bf16_out ? DType::BF16 : DType::FP32, {c.out, c.tokens});
     Tensor zv(zd.data(), DType::FP32, {c.rank, c.tokens});
     ops::lora_apply(xv, av, bv, yv, zv, c.scale, nullptr);
     cuda_check(cudaDeviceSynchronize(), "lora sync");
 
     std::vector<float> got(y0.size());
-    yd.copy_to_host(got.data(), yd.bytes());
+    if (c.bf16_out) {
+        std::vector<__nv_bfloat16> rounded(y0.size());
+        yd.copy_to_host(rounded.data(), yd.bytes());
+        for (std::size_t i = 0; i < rounded.size(); ++i) { got[i] = __bfloat162float(rounded[i]); }
+    } else {
+        yd.copy_to_host(got.data(), yd.bytes());
+    }
     double error = 0.0, signal = 0.0;
     for (std::size_t i = 0; i < got.size(); ++i) {
         const double d = static_cast<double>(got[i]) - y[i];
@@ -102,7 +117,7 @@ int run(const Case& c) {
     const double sqnr = 10.0 * std::log10(signal / (error + 1e-30));
     std::cout << "  in " << c.in << " rank " << c.rank << " out " << c.out << " tokens "
               << c.tokens << ": sqnr " << sqnr << " dB\n";
-    return sqnr >= 60.0 ? 0 : 1;
+    return sqnr >= (c.bf16_out ? 35.0 : 60.0) ? 0 : 1;
 }
 
 int run_plan() {
@@ -146,6 +161,7 @@ int main() {
     failures += run({256, 16, 64, 5, 2.0f});
     failures += run({2048, 32, 512, 3, 1.5f});
     failures += run({128, 4, 32, 1, 0.5f});
+    failures += run({256, 16, 64, 5, 2.0f, true});
     failures += run_plan();
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " lora failures=" << failures << '\n';
     return failures == 0 ? 0 : 1;

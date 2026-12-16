@@ -45,8 +45,9 @@ __global__ void lora_down_kernel(const __nv_bfloat16* __restrict__ x,
 
 // y [out, tokens] += scale * B [out, rank] * z [rank, tokens]. A warp an output row
 // of one token; a token's rows run as a block's warps over the grid's y dimension.
+template <bool Bf16>
 __global__ void lora_up_kernel(const float* __restrict__ z, const __nv_bfloat16* __restrict__ b,
-                               float* __restrict__ y, float scale, int rank, int out,
+                               void* __restrict__ y, float scale, int rank, int out,
                                int tokens) {
     const int token = static_cast<int>(blockIdx.x);
     const int lane  = static_cast<int>(threadIdx.x) & 31;
@@ -60,7 +61,13 @@ __global__ void lora_up_kernel(const float* __restrict__ z, const __nv_bfloat16*
         }
         sum = warp_sum(sum);
         if (lane == 0) {
-            y[static_cast<std::int64_t>(row) * tokens + token] += scale * sum;
+            const std::int64_t at = static_cast<std::int64_t>(row) * tokens + token;
+            if constexpr (Bf16) {
+                auto* out    = static_cast<__nv_bfloat16*>(y);
+                out[at]      = __float2bfloat16_rn(__bfloat162float(out[at]) + scale * sum);
+            } else {
+                static_cast<float*>(y)[at] += scale * sum;
+            }
         }
     }
 }
@@ -74,8 +81,8 @@ void require(bool condition, const char* message) {
 void lora_apply(const Tensor& x, const Tensor& a, const Tensor& b, Tensor& y, Tensor& z,
                 float scale, cudaStream_t stream) {
     require(x.dtype == DType::BF16 && a.dtype == DType::BF16 && b.dtype == DType::BF16 &&
-                y.dtype == DType::FP32 && z.dtype == DType::FP32,
-            "x, a and b must be BF16 and y, z FP32");
+                (y.dtype == DType::FP32 || y.dtype == DType::BF16) && z.dtype == DType::FP32,
+            "x, a and b must be BF16, y FP32 or BF16, and z FP32");
     const int in     = static_cast<int>(x.ne[0]);
     const int tokens = static_cast<int>(x.ne[1]);
     const int rank   = static_cast<int>(a.ne[0]);
@@ -90,9 +97,15 @@ void lora_apply(const Tensor& x, const Tensor& a, const Tensor& b, Tensor& y, Te
         static_cast<float*>(z.data), in, rank, tokens);
     const dim3 grid(static_cast<unsigned>(tokens),
                     static_cast<unsigned>((out + kWarps - 1) / kWarps));
-    lora_up_kernel<<<grid, kWarps * 32, 0, stream>>>(
-        static_cast<const float*>(z.data), static_cast<const __nv_bfloat16*>(b.data),
-        static_cast<float*>(y.data), scale, rank, out, tokens);
+    if (y.dtype == DType::BF16) {
+        lora_up_kernel<true><<<grid, kWarps * 32, 0, stream>>>(
+            static_cast<const float*>(z.data), static_cast<const __nv_bfloat16*>(b.data), y.data,
+            scale, rank, out, tokens);
+    } else {
+        lora_up_kernel<false><<<grid, kWarps * 32, 0, stream>>>(
+            static_cast<const float*>(z.data), static_cast<const __nv_bfloat16*>(b.data), y.data,
+            scale, rank, out, tokens);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
