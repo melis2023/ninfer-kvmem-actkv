@@ -165,6 +165,75 @@ def read_solospec(directory: Path, verify: bool = True) -> SoloSpecAdapter:
                            litetree=litetree, manifest=manifest, verified_files=verified)
 
 
+def module_target(module: str) -> tuple[int, int]:
+    """The (layer, module kind) a PEFT module name adapts: 0 attention out, 1 GDN out."""
+    prefix = "model.layers."
+    if not module.startswith(prefix):
+        raise ValueError(f"adapter module is not under model.layers: {module}")
+    rest = module[len(prefix):]
+    layer_text, _, projection = rest.partition(".")
+    if not layer_text.isdigit():
+        raise ValueError(f"adapter module has no layer number: {module}")
+    if projection == "self_attn.o_proj":
+        return int(layer_text), 0
+    if projection == "linear_attn.out_proj":
+        return int(layer_text), 1
+    raise ValueError(f"adapter module is not a supported projection: {module}")
+
+
+# The runtime file: a header of LORA_MAGIC and a version, then one record a
+# module (layer, kind, rank, in, out, scale, A row-major, B row-major), all
+# little-endian float32 (src/ops/lora/lora_file.cpp reads it).
+LORA_MAGIC = b"SLSP"
+LORA_VERSION = 1
+
+
+def write_lora_bin(adapter: SoloSpecAdapter, path: Path) -> None:
+    """Writes the adapter's LoRA factors in the runtime's binary form."""
+    import struct
+
+    entries = []
+    for factors in adapter.factors:
+        layer, kind = module_target(factors.module)
+        entries.append((layer, kind, factors))
+    entries.sort(key=lambda e: (e[0], e[1]))
+    with Path(path).open("wb") as fh:
+        fh.write(LORA_MAGIC)
+        fh.write(struct.pack("<II", LORA_VERSION, len(entries)))
+        for layer, kind, factors in entries:
+            fh.write(struct.pack("<IIIIIf", layer, kind, factors.rank, factors.input_size,
+                                 factors.output_size, factors.scale))
+            fh.write(np.ascontiguousarray(factors.a, dtype="<f4").tobytes())
+            fh.write(np.ascontiguousarray(factors.b, dtype="<f4").tobytes())
+
+
+def read_lora_bin(path: Path) -> list[tuple[int, int, LoraFactors]]:
+    """Reads what write_lora_bin wrote (the tests' and tools' reader)."""
+    import struct
+
+    data = Path(path).read_bytes()
+    if data[:4] != LORA_MAGIC:
+        raise ValueError(f"{path} is not a SoloSpec LoRA file")
+    version, count = struct.unpack_from("<II", data, 4)
+    if version != LORA_VERSION:
+        raise ValueError(f"{path} has version {version}, expected {LORA_VERSION}")
+    at = 12
+    out = []
+    for _ in range(count):
+        layer, kind, rank, width_in, width_out, scale = struct.unpack_from("<IIIIIf", data, at)
+        at += 24
+        a = np.frombuffer(data, dtype="<f4", count=rank * width_in, offset=at).reshape(rank, width_in)
+        at += rank * width_in * 4
+        b = np.frombuffer(data, dtype="<f4", count=width_out * rank,
+                          offset=at).reshape(width_out, rank)
+        at += width_out * rank * 4
+        out.append((layer, kind, LoraFactors(f"layer{layer}.kind{kind}", a.copy(), b.copy(),
+                                             scale)))
+    if at != len(data):
+        raise ValueError(f"{path} has {len(data) - at} trailing bytes")
+    return out
+
+
 def _module_of(name: str, suffix: str) -> str:
     return name[: -len(suffix)].removeprefix(_PEFT_PREFIX)
 

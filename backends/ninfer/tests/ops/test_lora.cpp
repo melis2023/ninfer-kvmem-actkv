@@ -12,6 +12,8 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <vector>
 
@@ -150,6 +152,46 @@ int run_plan() {
     return failures;
 }
 
+// Writes the runtime file by hand and reads it back: one module of rank 2.
+int run_file() {
+    const auto path = std::filesystem::temp_directory_path() / "ninfer-test-lora.bin";
+    {
+        std::ofstream out(path, std::ios::binary);
+        const auto u32 = [&](std::uint32_t v) {
+            out.write(reinterpret_cast<const char*>(&v), sizeof(v));
+        };
+        const auto f32 = [&](float v) { out.write(reinterpret_cast<const char*>(&v), sizeof(v)); };
+        out.write("SLSP", 4);
+        u32(1);
+        u32(1);
+        u32(3);  // layer
+        u32(1);  // LinearAttentionOutput
+        u32(2);  // rank
+        u32(4);  // in
+        u32(5);  // out
+        f32(0.5f);
+        for (int i = 0; i < 8; ++i) { f32(static_cast<float>(i)); }   // A [2, 4]
+        for (int i = 0; i < 10; ++i) { f32(static_cast<float>(i)); }  // B [5, 2]
+    }
+    int failures = 0;
+    const auto entries = ops::read_lora_file(path);
+    if (entries.size() != 1 || entries[0].layer != 3 ||
+        entries[0].module != ops::LoraModule::LinearAttentionOutput ||
+        entries[0].rank != 2 || entries[0].input_size != 4 || entries[0].output_size != 5 ||
+        entries[0].scale != 0.5f || entries[0].a[7] != 7.0f || entries[0].b[9] != 9.0f) {
+        std::cout << "  FAIL: the LoRA file did not read back\n";
+        ++failures;
+    }
+    std::filesystem::remove(path);
+    try {
+        (void)ops::read_lora_file(path);
+        std::cout << "  FAIL: a missing file was accepted\n";
+        ++failures;
+    } catch (const std::runtime_error&) {}
+    std::cout << "  file: " << entries.size() << " entries\n";
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -163,6 +205,7 @@ int main() {
     failures += run({128, 4, 32, 1, 0.5f});
     failures += run({256, 16, 64, 5, 2.0f, true});
     failures += run_plan();
+    failures += run_file();
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " lora failures=" << failures << '\n';
     return failures == 0 ? 0 : 1;
 }

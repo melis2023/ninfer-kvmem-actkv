@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 
+#include <filesystem>
 #include <span>
 #include <string>
 #include <vector>
@@ -37,6 +38,21 @@ struct LoraMatrices {
 // self_attn.o_proj" or "...linear_attn.out_proj"), sorted by layer and module.
 // Throws for a name that is not a supported target.
 [[nodiscard]] std::vector<LoraLayer> parse_lora_layers(std::span<const std::string> modules);
+
+// One adapted projection of the runtime file: its layer, its module, its
+// geometry and the host copies of A [rank, in] and B [out, rank], row-major.
+struct LoraFileEntry {
+    std::uint32_t layer = 0;
+    LoraModule module   = LoraModule::AttentionOutput;
+    std::int32_t rank = 0, input_size = 0, output_size = 0;
+    float scale = 0.0F;
+    std::vector<float> a, b;
+};
+
+// Reads the runtime LoRA file tools/convert/solospec.py writes (write_lora_bin):
+// "SLSP", a version, a count, then one record a module. Throws
+// std::runtime_error for a truncated or foreign file.
+[[nodiscard]] std::vector<LoraFileEntry> read_lora_file(const std::filesystem::path& path);
 
 // y += scale * B (A x). x is BF16 [in, tokens], a BF16 [rank, in],
 // b BF16 [out, rank], y FP32 [out, tokens] (added to, not overwritten), and

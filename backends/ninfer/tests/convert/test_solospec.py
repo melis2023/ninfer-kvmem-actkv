@@ -167,3 +167,29 @@ def test_released_adapter():
     assert sorted(adapter.verified_files) == sorted(
         ["adapter_config.json", "adapter_model.safetensors", "litetree/config.json",
          "litetree/head.safetensors"])
+
+def test_lora_bin_round_trip(tmp_path):
+    from tools.convert.solospec import read_lora_bin, write_lora_bin
+
+    write_adapter(
+        tmp_path,
+        {
+            "base_model.model.model.layers.1.linear_attn.out_proj.lora_A.weight":
+                np.arange(12, dtype=np.float32).reshape(4, 3),
+            "base_model.model.model.layers.1.linear_attn.out_proj.lora_B.weight":
+                np.ones((5, 4), dtype=np.float32),
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight":
+                np.ones((4, 3), dtype=np.float32),
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight":
+                np.ones((5, 4), dtype=np.float32),
+        },
+        r=4,
+        lora_alpha=8,
+    )
+    adapter = read_solospec(tmp_path, verify=False)
+    path = tmp_path / "adapter.lora"
+    write_lora_bin(adapter, path)
+    entries = read_lora_bin(path)
+    assert [(layer, kind) for layer, kind, _ in entries] == [(0, 0), (1, 1)]
+    assert entries[1][2].scale == pytest.approx(2.0)
+    np.testing.assert_allclose(entries[1][2].a, np.arange(12, dtype=np.float32).reshape(4, 3))
