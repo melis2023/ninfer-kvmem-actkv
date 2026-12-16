@@ -105,6 +105,36 @@ int run(const Case& c) {
     return sqnr >= 60.0 ? 0 : 1;
 }
 
+int run_plan() {
+    const std::vector<std::string> modules = {
+        "model.layers.11.self_attn.o_proj",
+        "model.layers.0.linear_attn.out_proj",
+        "model.layers.1.linear_attn.out_proj",
+    };
+    const auto layers = ops::parse_lora_layers(modules);
+    int failures      = 0;
+    const std::vector<ops::LoraLayer> expected = {
+        {0, ops::LoraModule::LinearAttentionOutput},
+        {1, ops::LoraModule::LinearAttentionOutput},
+        {11, ops::LoraModule::AttentionOutput},
+    };
+    if (layers != expected) {
+        std::cout << "  FAIL: module plan differs from the expected layers\n";
+        ++failures;
+    }
+    for (const std::string& bad : {std::string("model.embed_tokens"),
+                                   std::string("model.layers.2.mlp.down_proj")}) {
+        const std::string names[] = {bad};
+        try {
+            (void)ops::parse_lora_layers(std::span<const std::string>(names, 1));
+            std::cout << "  FAIL: accepted " << bad << '\n';
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    }
+    std::cout << "  plan: " << layers.size() << " adapted projections\n";
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -116,6 +146,7 @@ int main() {
     failures += run({256, 16, 64, 5, 2.0f});
     failures += run({2048, 32, 512, 3, 1.5f});
     failures += run({128, 4, 32, 1, 0.5f});
+    failures += run_plan();
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " lora failures=" << failures << '\n';
     return failures == 0 ? 0 : 1;
 }
