@@ -1,11 +1,13 @@
 """The SoloSpec draft adapter: PEFT files to per-module LoRA factors."""
 
+import hashlib
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from tools.convert.solospec import read_config, read_factors
+from tools.convert.solospec import read_config, read_factors, read_solospec
 
 
 def write_adapter(directory, tensors, **config):
@@ -108,3 +110,60 @@ def test_rank_mismatch_is_refused(tmp_path):
     )
     with pytest.raises(ValueError, match="does not match rank"):
         read_factors(tmp_path)
+
+
+def test_full_adapter_reads_tree_and_verifies_manifest(tmp_path):
+    from safetensors.numpy import save_file
+
+    a = np.ones((4, 8), dtype=np.float32)
+    b = np.ones((6, 4), dtype=np.float32)
+    write_adapter(
+        tmp_path,
+        {
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_A.weight": a,
+            "base_model.model.model.layers.0.self_attn.o_proj.lora_B.weight": b,
+        },
+        r=4,
+        lora_alpha=8,
+    )
+    (tmp_path / "litetree").mkdir()
+    (tmp_path / "litetree" / "config.json").write_text(
+        json.dumps({"K": 20, "d_embed": 8, "hid": 4}), encoding="utf-8")
+    save_file({"M.weight": np.zeros((4, 4), dtype=np.float32)},
+              str(tmp_path / "litetree" / "head.safetensors"))
+    hashes = {}
+    for name in ("adapter_config.json", "adapter_model.safetensors",
+                 "litetree/config.json", "litetree/head.safetensors"):
+        hashes[name] = hashlib.sha256((tmp_path / name).read_bytes()).hexdigest()
+    (tmp_path / "manifest.json").write_text(json.dumps({"files_sha256": hashes}),
+                                            encoding="utf-8")
+
+    adapter = read_solospec(tmp_path)
+    assert len(adapter.factors) == 1
+    assert adapter.scale == pytest.approx(2.0)
+    assert adapter.litetree is not None and adapter.litetree.key_count == 20
+    assert adapter.litetree.tensors["M.weight"].shape == (4, 4)
+    assert sorted(adapter.verified_files) == sorted(hashes)
+
+    # A changed byte under a manifest breaks the read.
+    with (tmp_path / "litetree" / "config.json").open("a", encoding="utf-8") as fh:
+        fh.write(" ")
+    with pytest.raises(ValueError, match="does not match the manifest"):
+        read_solospec(tmp_path)
+
+
+RELEASED = Path(r"I:\model\loras\solospec")
+
+
+@pytest.mark.skipif(not (RELEASED / "manifest.json").exists(),
+                    reason="the released SoloSpec adapter is not downloaded")
+def test_released_adapter():
+    adapter = read_solospec(RELEASED)
+    assert len(adapter.factors) == 64
+    assert adapter.factors[0].rank == 128
+    assert adapter.scale == pytest.approx(2.0)
+    assert adapter.litetree is not None and adapter.litetree.key_count == 20
+    assert len(adapter.litetree.tensors) == 17
+    assert sorted(adapter.verified_files) == sorted(
+        ["adapter_config.json", "adapter_model.safetensors", "litetree/config.json",
+         "litetree/head.safetensors"])
