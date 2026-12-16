@@ -1727,7 +1727,9 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     Tensor kn = results.normalized_key.view({dimension(config.attention->head_dim),
                                              dimension(config.attention->num_key_value_heads), T});
     const Tensor& cache_positions =
-        active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
+        solospec_draft_ && solospec_positions_.data != nullptr
+            ? solospec_positions_
+            : (active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos);
     const Tensor& rope_positions =
         active_rope_positions_ != nullptr ? *active_rope_positions_ : io_.rope_pos;
     Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
