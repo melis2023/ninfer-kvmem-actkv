@@ -54,6 +54,31 @@ struct LoraFileEntry {
 // std::runtime_error for a truncated or foreign file.
 [[nodiscard]] std::vector<LoraFileEntry> read_lora_file(const std::filesystem::path& path);
 
+// The draft block's input rows: the top-k token ids and their softmax weights of
+// each row, blended into one embedding row before the draft pass.
+struct CarryRows {
+    int width = 0, topk = 0;
+    std::vector<std::int32_t> ids; // [width][topk], row-major
+    std::vector<float> weights;    // [width][topk], each row summing to one or zero
+};
+
+// The carry of the next draft block from the verifier's logits [width][vocab]: row
+// 0 is the pending token (id at [0][0], weight one), the rows the verifier
+// predicted but did not commit (1 .. width - count - 1) take their top-k, the
+// mask token excluded, and every later row is empty. `count` is the accepted run
+// plus one. This is the reference rollout's shift of the unverified tail.
+[[nodiscard]] CarryRows carry_rows(const float* verifier_logits, int width, int vocab,
+                                   int count, int topk, std::int32_t mask_id,
+                                   std::int32_t pending_id);
+
+// The draft block's input rows: for each of `carry.width` rows, the weighted sum
+// of its top-k embedding rows. table is BF16 [vocab, hidden], ids I32
+// [width * topk] (a negative id contributes nothing), weights FP32
+// [width * topk], out BF16 [hidden, width]. This is the reference rollout's
+// `(embed(ids) * weights).sum(-2)`.
+void blend_embedding(const Tensor& table, const Tensor& ids, const Tensor& weights, Tensor& out,
+                     int width, int topk, cudaStream_t stream);
+
 // y += scale * B (A x). x is BF16 [in, tokens], a BF16 [rank, in],
 // b BF16 [out, rank], y FP32 [out, tokens] (added to, not overwritten), and
 // z a caller-provided FP32 [rank, tokens] scratch.

@@ -192,6 +192,98 @@ int run_file() {
     return failures;
 }
 
+// The carry: the verifier's uncommitted rows become the next draft block's rows.
+int run_carry() {
+    constexpr int width = 6, vocab = 8, topk = 3, count = 2, mask_id = 6;
+    std::vector<float> logits(static_cast<std::size_t>(width) * vocab, 0.0f);
+    // The first carried row: 5, 1, 7 in that order; the mask token scores highest but is out.
+    logits[2 * vocab + 5] = 3.0f;
+    logits[2 * vocab + 1] = 2.0f;
+    logits[2 * vocab + 7] = 1.0f;
+    logits[2 * vocab + 6] = 100.0f;
+    // The second carried row: every value equal, so the lowest ids win.
+    for (int v = 0; v < vocab; ++v) { logits[3 * vocab + v] = 0.5f; }
+    const ops::CarryRows carry = ops::carry_rows(logits.data(), width, vocab, count, topk, mask_id,
+                                                 42);
+    int failures = 0;
+    const auto check = [&](bool ok, const char* what) {
+        if (!ok) {
+            std::cout << "  FAIL: " << what << '\n';
+            ++failures;
+        }
+    };
+    check(carry.width == width && carry.topk == topk, "geometry");
+    check(carry.ids[0] == 42 && carry.weights[0] == 1.0f, "row 0 is the pending token");
+    check(carry.ids[topk + 0] == 5 && carry.ids[topk + 1] == 1 && carry.ids[topk + 2] == 7,
+          "the first carried row's top-k");
+    const float e3 = std::exp(3.0f), e2 = std::exp(2.0f), e1 = std::exp(1.0f);
+    check(std::abs(carry.weights[topk + 0] - e3 / (e3 + e2 + e1)) < 1e-6f, "softmax weight 0");
+    check(carry.ids[2 * topk + 0] == 0 && carry.ids[2 * topk + 1] == 1 &&
+              carry.ids[2 * topk + 2] == 2,
+          "ties take the lower id");
+    for (int row = 4; row < width; ++row) {
+        check(carry.ids[row * topk] == -1 && carry.weights[row * topk] == 0.0f, "empty tail row");
+    }
+    std::cout << "  carry: " << carry.width << " rows, " << (width - count - 1) << " carried\n";
+    return failures;
+}
+
+// The draft input blend against a host oracle over the same BF16 table.
+int run_blend() {
+    constexpr int vocab = 6, hidden = 40, width = 3, topk = 2;
+    std::mt19937 rng(99U);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<float> table(static_cast<std::size_t>(vocab) * hidden);
+    for (auto& v : table) { v = normal(rng); }
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(width) * topk);
+    std::vector<float> weights(static_cast<std::size_t>(width) * topk);
+    for (int row = 0; row < width; ++row) {
+        float total = 0.0f;
+        for (int i = 0; i < topk; ++i) {
+            ids[row * topk + i]     = (row * topk + i) % vocab;
+            weights[row * topk + i] = std::exp(static_cast<float>(i));
+            total += weights[row * topk + i];
+        }
+        for (int i = 0; i < topk; ++i) { weights[row * topk + i] /= total; }
+    }
+    ids[1] = -1; // a negative id contributes nothing
+
+    std::vector<__nv_bfloat16> table_b(table.size());
+    for (std::size_t i = 0; i < table.size(); ++i) { table_b[i] = __float2bfloat16_rn(table[i]); }
+    GuardedDeviceBuffer td(table_b.size() * 2), idd(ids.size() * 4), wd(weights.size() * 4),
+        od(static_cast<std::size_t>(hidden) * width * 2);
+    td.copy_from_host(table_b.data(), td.bytes());
+    idd.copy_from_host(ids.data(), idd.bytes());
+    wd.copy_from_host(weights.data(), wd.bytes());
+
+    Tensor tv(td.data(), DType::BF16, {vocab, hidden});
+    Tensor idv(idd.data(), DType::I32, {width * topk});
+    Tensor wv(wd.data(), DType::FP32, {width * topk});
+    Tensor ov(od.data(), DType::BF16, {hidden, width});
+    ops::blend_embedding(tv, idv, wv, ov, width, topk, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "blend sync");
+
+    std::vector<__nv_bfloat16> got(static_cast<std::size_t>(hidden) * width);
+    od.copy_to_host(got.data(), od.bytes());
+    int failures = 0;
+    for (int d = 0; d < hidden; ++d) {
+        for (int row = 0; row < width; ++row) {
+            double expected = 0.0;
+            for (int i = 0; i < topk; ++i) {
+                const int id = ids[row * topk + i];
+                if (id < 0) { continue; }
+                expected += static_cast<double>(__bfloat162float(table_b[id * hidden + d])) *
+                            weights[row * topk + i];
+            }
+            const double diff = std::abs(static_cast<double>(__bfloat162float(got[d * width + row])) -
+                                         expected);
+            if (diff > 0.02) { ++failures; }
+        }
+    }
+    std::cout << "  blend: " << width << " rows, mismatches " << failures << '\n';
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -206,6 +298,8 @@ int main() {
     failures += run({256, 16, 64, 5, 2.0f, true});
     failures += run_plan();
     failures += run_file();
+    failures += run_carry();
+    failures += run_blend();
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " lora failures=" << failures << '\n';
     return failures == 0 ? 0 : 1;
 }

@@ -76,6 +76,26 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("lora_apply: ") + message); }
 }
 
+// One thread an element of the hidden width, for one row: the weighted sum of the
+// row's top-k embedding rows.
+__global__ void blend_embedding_kernel(const __nv_bfloat16* __restrict__ table, int hidden,
+                                       const int* __restrict__ ids,
+                                       const float* __restrict__ weights,
+                                       __nv_bfloat16* __restrict__ out, int rows, int topk) {
+    const int d = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                  static_cast<int>(threadIdx.x);
+    if (d >= hidden) { return; }
+    const int row = static_cast<int>(blockIdx.y);
+    float sum     = 0.0f;
+    for (int i = 0; i < topk; ++i) {
+        const int id = ids[static_cast<std::int64_t>(row) * topk + i];
+        if (id < 0) { continue; }
+        sum += __bfloat162float(table[static_cast<std::int64_t>(id) * hidden + d]) *
+               weights[static_cast<std::int64_t>(row) * topk + i];
+    }
+    out[static_cast<std::int64_t>(d) * rows + row] = __float2bfloat16_rn(sum);
+}
+
 } // namespace
 
 void lora_apply(const Tensor& x, const Tensor& a, const Tensor& b, Tensor& y, Tensor& z,
@@ -106,6 +126,28 @@ void lora_apply(const Tensor& x, const Tensor& a, const Tensor& b, Tensor& y, Te
             static_cast<const float*>(z.data), static_cast<const __nv_bfloat16*>(b.data), y.data,
             scale, rank, out, tokens);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void blend_embedding(const Tensor& table, const Tensor& ids, const Tensor& weights, Tensor& out,
+                     int width, int topk, cudaStream_t stream) {
+    require(table.dtype == DType::BF16 && ids.dtype == DType::I32 && weights.dtype == DType::FP32 &&
+                out.dtype == DType::BF16,
+            "table and out must be BF16, ids I32 and weights FP32");
+    const int vocab  = static_cast<int>(table.ne[0]);
+    const int hidden = static_cast<int>(table.ne[1]);
+    require(vocab > 0 && hidden > 0 && width > 0 && topk > 0, "sizes must be positive");
+    require(ids.numel() >= static_cast<std::int64_t>(width) * topk &&
+                weights.numel() >= static_cast<std::int64_t>(width) * topk,
+            "ids and weights must hold width * topk entries");
+    require(out.ne[0] == hidden && out.ne[1] == width, "out must be [hidden, width]");
+    constexpr int kThreads = 256;
+    const dim3 grid(static_cast<unsigned>((hidden + kThreads - 1) / kThreads),
+                    static_cast<unsigned>(width));
+    blend_embedding_kernel<<<grid, kThreads, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(table.data), hidden,
+        static_cast<const int*>(ids.data), static_cast<const float*>(weights.data),
+        static_cast<__nv_bfloat16*>(out.data), width, topk);
     CUDA_CHECK(cudaGetLastError());
 }
 
