@@ -412,6 +412,10 @@ private:
     void project_residual(const Tensor& input, const LinearParameters& p, Tensor& x,
                           InputBasis basis, bool wide_verification,
                           const void* vector_input = nullptr);
+    // The SoloSpec draft pass: while set, an adapted projection adds its adapter product.
+    // Off for ordinary decoding, whose output must stay the target's.
+    void set_solospec_draft(bool on) noexcept { solospec_draft_ = on; }
+    [[nodiscard]] bool solospec_draft() const noexcept { return solospec_draft_; }
     // The Linear Attention state pool holding GDN layer `layer`, and its index within that pool.
     struct GdnStateRef {
         LinearAttentionStatePool* pool;
@@ -577,6 +581,7 @@ private:
     MtpAttentionWindow mtp_attention_window_;
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
+    bool solospec_draft_                        = false;
     const SteeringView* steering_               = nullptr;
     // The MTP stem's hidden is the head's own previous output, not the target's (a draft chain).
     bool mtp_draft_hidden_                      = false;

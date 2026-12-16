@@ -869,6 +869,9 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
             draft_path, device, observer,
             artifact::MaterializeOptions{.suspendable = materialize.suspendable});
     }
+    if (!model->options_.solospec.empty()) {
+        model->load_solospec(model->options_.solospec, device);
+    }
     return model;
 }
 

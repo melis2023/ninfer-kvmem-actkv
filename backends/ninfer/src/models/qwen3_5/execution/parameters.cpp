@@ -482,13 +482,16 @@ public:
         t2_parts_route(projection, 5120);
     }
 
-    BlockParameters block(const BlockWeights& w) const {
+    BlockParameters block(const BlockWeights& w, std::size_t layer) const {
         BlockParameters out;
         out.input_norm          = tensor(w.input_norm);
         out.post_attention_norm = tensor(w.post_attention_norm);
         out.ffn                 = ffn(w.ffn);
         if (const auto* a = std::get_if<AttentionWeights>(&w.mixer)) {
             LinearParameters attention_output = rotated_linear(a->output);
+            attention_output.lora =
+                model_.lora_for(static_cast<std::uint32_t>(layer),
+                                ops::LoraModule::AttentionOutput);
             ops::ProjectionWeights attention_projection = ops::prepare_attn_input_proj_weights(
                 model_.rotated_input(a->query), model_.rotated_input(a->key),
                 model_.rotated_input(a->gate), model_.rotated_input(a->value));
@@ -500,6 +503,9 @@ public:
         } else {
             const auto& g              = std::get<GdnWeights>(w.mixer);
             LinearParameters gdn_output = rotated_linear(g.output);
+            gdn_output.lora =
+                model_.lora_for(static_cast<std::uint32_t>(layer),
+                                ops::LoraModule::LinearAttentionOutput);
             ops::ProjectionWeights gdn_projection = ops::prepare_gdn_input_proj_weights(
                 model_.rotated_input(g.query), model_.rotated_input(g.key),
                 model_.rotated_input(g.value), model_.rotated_input(g.z));
@@ -521,7 +527,7 @@ public:
 
     // A tensor-parallel rank's share of a layer. An attention layer's share has no mixer when the
     // rank holds no KV heads.
-    BlockParameters rank_block(const RankLayerWeights& w) const {
+    BlockParameters rank_block(const RankLayerWeights& w, std::size_t layer) const {
         BlockParameters out;
         out.input_norm          = tensor(w.input_norm);
         out.post_attention_norm = tensor(w.post_attention_norm);
@@ -529,6 +535,10 @@ public:
         if (w.attention) {
             const AttentionWeights& a         = *w.attention;
             LinearParameters output           = rotated_linear(a.output);
+
+            output.lora = model_.lora_for(static_cast<std::uint32_t>(layer),
+
+                                         ops::LoraModule::AttentionOutput);
             ops::ProjectionWeights projection = ops::prepare_attn_input_proj_weights(
                 model_.rotated_input(a.query), model_.rotated_input(a.key),
                 model_.rotated_input(a.gate), model_.rotated_input(a.value));
@@ -539,6 +549,10 @@ public:
         if (w.gdn) {
             const GdnWeights& g               = *w.gdn;
             LinearParameters output           = rotated_linear(g.output);
+
+            output.lora = model_.lora_for(static_cast<std::uint32_t>(layer),
+
+                                         ops::LoraModule::LinearAttentionOutput);
             ops::ProjectionWeights projection = ops::prepare_gdn_input_proj_weights(
                 model_.rotated_input(g.query), model_.rotated_input(g.key),
                 model_.rotated_input(g.value), model_.rotated_input(g.z));
@@ -848,7 +862,7 @@ Parameters::Parameters(const Model& source) : model(source) {
     text.layers.reserve(w.text.layers.size());
     for (std::size_t i = 0; i < w.text.layers.size(); ++i) {
         text.layers.push_back(with_context("text/layers/" + std::to_string(i),
-                                           [&] { return prepare.block(w.text.layers[i]); }));
+                                           [&] { return prepare.block(w.text.layers[i], i); }));
         text.layers.back().rank = w.text.stages.placement(static_cast<std::uint32_t>(i)).stage;
     }
     if (const auto& loop = model.config().text.loop) {
@@ -874,7 +888,7 @@ Parameters::Parameters(const Model& source) : model(source) {
             for (std::size_t i = 0; i < w.text.rank_layers[r].size(); ++i) {
                 text.rank_layers[r].push_back(
                     with_context("text/layers/" + std::to_string(i) + "@" + std::to_string(r + 1),
-                                 [&] { return prepare.rank_block(w.text.rank_layers[r][i]); }));
+                                 [&] { return prepare.rank_block(w.text.rank_layers[r][i], i); }));
                 text.rank_layers[r].back().rank = r + 1;
             }
             if (const auto& loop = model.config().text.loop) {

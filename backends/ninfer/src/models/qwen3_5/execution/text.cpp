@@ -1935,6 +1935,12 @@ void TextContext::project_residual(const Tensor& input, const LinearParameters& 
     if (read_ahead_ != nullptr) { read_ahead_->release(ctx_.stream); }
     if (residual_partial_ == nullptr) {
         project_add(input, p, x, work_, ctx_.stream, basis, wide_verification, vector_input);
+        if (p.lora != nullptr && solospec_draft_) {
+            // The draft adapter's product on the projection's own input, added to the residual.
+            auto scope = work_.scope();
+            Tensor z   = work_.alloc(DType::FP32, {p.lora->a.ne[0], input.ne[1]});
+            ops::lora_apply(input, p.lora->a, p.lora->b, x, z, p.lora->scale, ctx_.stream);
+        }
         return;
     }
     auto scope     = work_.scope();

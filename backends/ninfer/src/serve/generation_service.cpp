@@ -359,6 +359,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.prefill_cublas           = options.prefill_cublas;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.speculative              = options.speculative;
+    engine_options.solospec_adapter         = options.solospec_adapter;
     engine_options.gumbel_sampling          = options.gumbel_sampling;
     engine_options.context_cache            = options.context_cache;
     engine_options.slot_auto_save.enabled   = options.auto_save_evicted;

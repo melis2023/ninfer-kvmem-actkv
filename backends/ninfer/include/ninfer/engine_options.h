@@ -909,6 +909,9 @@ struct EngineOptions {
     std::uint32_t vision_max_merged_tokens = 16384;
     // 0 retains lazily loaded Qwen CPU Vision weights.
     std::uint32_t cpu_vision_idle_seconds  = 300;
+    // --solospec-adapter DIR: a SoloSpec draft adapter (PEFT LoRA of the target's output
+    // projections and its LiteTree head, tools/convert/solospec.py). Empty for none.
+    std::filesystem::path solospec_adapter;
     CudaGraphMode cuda_graph_mode          = CudaGraphMode::Auto;
     // Explicit total CUDA Graph driver-state allowance in bytes; zero keeps the
     // computed per-profile allowance.

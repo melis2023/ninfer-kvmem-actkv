@@ -560,6 +560,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                dspine: the DSpine drafter --draft-model names)\n"
            "  --draft-model PATH            dspine: the DSpine drafter artifact, trained for\n"
            "                                this model\n"
+           "  --solospec-adapter DIR        a SoloSpec draft adapter (PEFT LoRA of the target's\n"
+           "                                output projections and its LiteTree head)\n"
            "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
            "                                Inkling 2 dflash2: 1..7, 7 the default;\n"
            "                                dspark: up to its block of 5, the default, 7 for\n"
@@ -1578,6 +1580,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--draft-model") {
             options.speculative.draft_model = require_value("--draft-model");
+            continue;
+        }
+        if (arg == "--solospec-adapter") {
+            options.solospec_adapter = require_value("--solospec-adapter");
             continue;
         }
         if (arg == "--draft-confidence") {

@@ -2,6 +2,7 @@
 
 #include "artifact/framing.h"
 #include "artifact/materializer.h"
+#include "core/device_buffer.h"
 #include "models/dspine/model.h"
 #include "models/qwen3_5/auxiliary_replicas.h"
 #include "models/qwen3_5/config.h"
@@ -61,6 +62,14 @@ public:
     // --spec dspine: the standalone drafter, materialized on rank 0 beside the target; null
     // otherwise.
     [[nodiscard]] const dspine::Model* dspine() const noexcept { return dspine_.get(); }
+
+    // --solospec-adapter: the draft adapter's factors of one projection, or null where the
+    // adapter does not adapt it.
+    [[nodiscard]] const ops::LoraMatrices* lora_for(std::uint32_t layer,
+                                                    ops::LoraModule module) const noexcept {
+        const std::size_t at = std::size_t(layer) * 2 + static_cast<std::size_t>(module);
+        return at < lora_.size() && lora_[at].b.data != nullptr ? &lora_[at] : nullptr;
+    }
 
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
 
@@ -152,6 +161,12 @@ private:
     std::shared_ptr<const CpuVisionWeights> cpu_vision_;
     NativeExpertSources experts_;
     std::unique_ptr<dspine::Model> dspine_;
+
+    // The draft adapter's factors, one entry a projection (layer * 2 + module), and the device
+    // buffers behind their A and B tensors. Filled by load_solospec.
+    void load_solospec(const std::filesystem::path& directory, DeviceContext& device);
+    std::vector<ops::LoraMatrices> lora_;
+    std::vector<DeviceBuffer> lora_a_, lora_b_;
 };
 
 } // namespace ninfer::models::qwen3_5

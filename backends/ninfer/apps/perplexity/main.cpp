@@ -79,6 +79,7 @@ struct Options {
     std::optional<std::uint64_t> expert_cache_bytes;
     ninfer::HybridExpertOptions hybrid_experts;
     ninfer::NgramTableOptions ngram_table;
+    std::filesystem::path solospec_adapter; // --solospec-adapter
     std::optional<std::uint32_t> kv_resident;
     ninfer::LoopKvCache loop_kv = ninfer::LoopKvCache::PerPass; // Inkling 2: --loop-kv
     ninfer::LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-*
@@ -225,6 +226,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             out.text = std::filesystem::path(value("--text"));
         } else if (ninfer::product::switch_option(option, "quick",
                                                    [&](bool on) { out.quick = on; })) {
+        } else if (option == "--solospec-adapter") {
+            out.solospec_adapter = std::filesystem::path(value("--solospec-adapter"));
         } else if (option == "--context") {
             out.context = parse_integer<std::uint32_t>(value("--context"), "context");
         } else if (option == "--stride") {
@@ -559,6 +562,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     // token a reply generates.
     engine_options.hybrid_experts.route_bias_prompts = options.hybrid_experts.route_bias > 0;
     engine_options.ngram_table                   = options.ngram_table;
+    engine_options.solospec_adapter = options.solospec_adapter;
     engine_options.kv_resident_positions         = options.kv_resident;
     engine_options.max_context      = options.context;
     engine_options.kv_cache         = options.kv;

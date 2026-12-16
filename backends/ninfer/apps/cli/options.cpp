@@ -598,6 +598,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             options.speculative.draft_tokens = parse_u32(value(arg), "draft-tokens");
         } else if (arg == "--draft-model") {
             options.speculative.draft_model = value(arg);
+        } else if (arg == "--solospec-adapter") {
+            options.solospec_adapter = value(arg);
         } else if (arg == "--draft-confidence") {
             options.speculative.draft_confidence =
                 parse_float(value(arg), "draft-confidence", 0.0F, 1.0F);

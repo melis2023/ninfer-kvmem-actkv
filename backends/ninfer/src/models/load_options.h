@@ -29,6 +29,8 @@ struct LoadOptions {
     SpeculativeBackend speculative = SpeculativeBackend::None;
     // --spec dspine: the standalone drafter artifact, loaded beside the model's own.
     std::filesystem::path draft_model;
+    // --solospec-adapter DIR: the SoloSpec draft adapter's directory; empty for none.
+    std::filesystem::path solospec;
     ProposalHead proposal_head     = ProposalHead::Full;
     // Device-memory trades that store a stored Q8 vocabulary matrix (or the MoE MTP layer's routed
     // experts) at a narrower group-64 width while the weights load; the artifact is unchanged.
@@ -189,6 +191,7 @@ struct LoadOptions {
             .vision         = options.enable_vision,
             .speculative    = options.speculative.backend,
             .draft_model    = options.speculative.draft_model,
+            .solospec       = options.solospec_adapter,
             .proposal_head  = planned_proposal_head(options.speculative.proposal_head),
             .lm_head_q4     = options.lm_head_q4,
             .lm_head_q6     = options.lm_head_q6,
