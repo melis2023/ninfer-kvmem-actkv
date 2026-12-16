@@ -35,11 +35,26 @@ ModelRegistry::ModelRegistry(std::vector<ModelDefinition> models, RegistryPolicy
                              ModelServiceFactory factory, bool router)
     : policy_(policy), factory_(std::move(factory)), router_(router) {
     if (models.empty()) { throw std::invalid_argument("a server needs at least one model"); }
-    if (!router && models.size() != 1) {
-        throw std::invalid_argument("single-model mode serves exactly one model");
-    }
+    const std::string model = models.front().id;
     for (ModelDefinition& definition : models) {
+        if (!router && models_.size() != 0 && definition.copy_of != model) {
+            throw std::invalid_argument("single-model mode serves one model and its copies");
+        }
         models_.push_back(Slot{.definition = std::move(definition)});
+    }
+    for (std::size_t index = 0; index < models_.size(); ++index) {
+        const std::string& copied = models_[index].definition.copy_of;
+        if (copied.empty()) { continue; }
+        const auto first = std::find_if(models_.begin(), models_.end(), [&](const Slot& slot) {
+            return slot.definition.id == copied && slot.definition.copy_of.empty();
+        });
+        if (first == models_.end()) {
+            throw std::invalid_argument("no model '" + copied + "' to be a copy of");
+        }
+        if (first->copies.empty()) {
+            first->copies.push_back(static_cast<std::size_t>(first - models_.begin()));
+        }
+        first->copies.push_back(index);
     }
     // A router also watches for models whose Engine failed, which it unloads.
     if (router_ || policy_.sleep_idle.count() > 0 || policy_.unload_idle.count() > 0) {
@@ -69,7 +84,7 @@ void ModelRegistry::stop() noexcept {
 
 std::optional<std::size_t> ModelRegistry::find_locked(std::string_view model) const {
     if (model.empty()) {
-        if (models_.size() == 1) { return 0; }
+        if (!router_ || models_.size() == 1) { return 0; }
         // The most recently used loaded model serves a request that names none.
         std::optional<std::size_t> best;
         for (std::size_t index = 0; index < models_.size(); ++index) {
@@ -101,6 +116,39 @@ std::size_t ModelRegistry::require_locked(std::string_view model) const {
         throw ModelUnknown("model '" + std::string(model) + "' not found");
     }
     return *index;
+}
+
+std::size_t ModelRegistry::copy_locked(std::size_t index,
+                                       const std::vector<PrefixMark>& marks) const {
+    const std::vector<std::size_t>& slots = models_[index].copies;
+    if (slots.empty()) { return index; }
+    std::vector<CopyLoad> loads;
+    loads.reserve(slots.size());
+    for (const std::size_t slot_index : slots) {
+        const Slot& slot  = models_[slot_index];
+        const bool loaded = slot.state == ModelState::Loaded && !slot.service->failed();
+        loads.push_back({.available   = loaded,
+                         .running     = slot.requests,
+                         .capacity    = std::max(1U, slot.definition.options.max_concurrency),
+                         .known_bytes = slot.homes.known_bytes(marks)});
+    }
+    const std::size_t chosen = choose_copy(loads, marks.empty() ? 0 : marks.back().bytes);
+    if (chosen < slots.size()) { return slots[chosen]; }
+    // None is loaded: one that is asleep or on its way, the first otherwise.
+    for (const std::size_t slot_index : slots) {
+        const Slot& slot = models_[slot_index];
+        if (slot.state == ModelState::Loading ||
+            (slot.state == ModelState::Sleeping && !slot.held)) {
+            return slot_index;
+        }
+    }
+    return index;
+}
+
+bool ModelRegistry::has_copies(std::string_view model) const {
+    std::lock_guard lock(mutex_);
+    const auto index = find_locked(model);
+    return index && !models_[*index].copies.empty();
 }
 
 std::optional<std::string> ModelRegistry::resolve(std::string_view model) const {
@@ -162,6 +210,7 @@ void ModelRegistry::unload_locked(std::unique_lock<std::mutex>& lock, std::size_
     // device and host memory.
     service.reset();
     lock.lock();
+    slot.homes.clear();
     slot.state    = ModelState::Unloaded;
     slot.draining = false;
     publish_locked(index);
@@ -325,9 +374,10 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
     }
 }
 
-ModelRegistry::Lease ModelRegistry::acquire(std::string_view model, std::optional<bool> autoload) {
+ModelRegistry::Lease ModelRegistry::acquire(std::string_view model, std::optional<bool> autoload,
+                                            const std::vector<PrefixMark>& marks) {
     std::unique_lock lock(mutex_);
-    const std::size_t index = require_locked(model);
+    const std::size_t index = copy_locked(require_locked(model), marks);
     Slot& slot              = models_[index];
     if (slot.state == ModelState::Sleeping && slot.held) {
         throw ModelNotLoaded("model '" + slot.definition.id + "' is suspended");
@@ -352,7 +402,9 @@ ModelRegistry::Lease ModelRegistry::acquire(std::string_view model, std::optiona
     }
     Slot& ready = models_[index];
     ++ready.leases;
+    ++ready.requests;
     ready.last_used = Clock::now();
+    ready.homes.record(marks);
     return Lease(*this, index, true);
 }
 
@@ -361,7 +413,10 @@ void ModelRegistry::release(std::size_t index, bool use) noexcept {
         std::lock_guard lock(mutex_);
         Slot& slot = models_[index];
         if (slot.leases != 0) { --slot.leases; }
-        if (use) { slot.last_used = Clock::now(); }
+        if (use) {
+            if (slot.requests != 0) { --slot.requests; }
+            slot.last_used = Clock::now();
+        }
     }
     changed_.notify_all();
 }
@@ -435,7 +490,8 @@ ModelStatusSnapshot ModelRegistry::snapshot_locked(const Slot& slot) const {
                                .leases     = slot.leases,
                                .last_used  = slot.last_used,
                                .held       = slot.held,
-                               .draining   = slot.draining};
+                               .draining   = slot.draining,
+                               .copy_of    = slot.definition.copy_of};
 }
 
 std::vector<ModelStatusSnapshot> ModelRegistry::status() const {
@@ -547,6 +603,12 @@ GenerationService& ModelRegistry::Lease::service() const {
 }
 
 const std::string& ModelRegistry::Lease::model() const {
+    if (owner_ == nullptr) { throw std::logic_error("empty model lease"); }
+    const ModelDefinition& definition = owner_->models_[index_].definition;
+    return definition.copy_of.empty() ? definition.id : definition.copy_of;
+}
+
+const std::string& ModelRegistry::Lease::instance() const {
     if (owner_ == nullptr) { throw std::logic_error("empty model lease"); }
     return owner_->models_[index_].definition.id;
 }

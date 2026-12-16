@@ -10,6 +10,20 @@
 
 namespace ninfer::models {
 
+std::uint64_t stored_bytes(const artifact::Reader& reader,
+                           const std::function<bool(std::string_view)>& picked) {
+    std::set<std::size_t> objects;
+    for (const auto& [name, binding] : reader.directory().bindings) {
+        if (!picked(name)) { continue; }
+        for (const auto& part : binding.parts) { objects.insert(part.object.index); }
+    }
+    std::uint64_t total = 0;
+    for (const std::size_t index : objects) {
+        total += artifact::object_bytes(reader.directory().object(artifact::ObjectHandle{index}));
+    }
+    return total;
+}
+
 std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          const std::function<bool(std::string_view)>& loaded,
                                          const std::function<bool(std::string_view)>& expert,
@@ -21,22 +35,10 @@ std::vector<double> default_expert_split(const artifact::Reader& reader,
     // State, workspace and the CUDA context beside the weights: the sequences' state and the
     // activation planes on rank 0, a peer's planes, workspace and exchange buffers.
     constexpr std::uint64_t kFirstMargin = 3ULL << 30, kPeerMargin = 1ULL << 30;
-    std::set<std::size_t> expert_objects, other_objects;
-    for (const auto& [name, binding] : reader.directory().bindings) {
-        if (!loaded(name)) { continue; }
-        auto& objects = expert(name) ? expert_objects : other_objects;
-        for (const auto& part : binding.parts) { objects.insert(part.object.index); }
-    }
-    const auto bytes = [&](const std::set<std::size_t>& objects) {
-        std::uint64_t total = 0;
-        for (const std::size_t index : objects) {
-            total +=
-                artifact::object_bytes(reader.directory().object(artifact::ObjectHandle{index}));
-        }
-        return total;
-    };
-    const std::uint64_t divided = bytes(expert_objects);
-    const std::uint64_t first   = bytes(other_objects);
+    const std::uint64_t divided =
+        stored_bytes(reader, [&](std::string_view name) { return loaded(name) && expert(name); });
+    const std::uint64_t first =
+        stored_bytes(reader, [&](std::string_view name) { return loaded(name) && !expert(name); });
     if (divided == 0) { return std::vector<double>(speed.begin(), speed.end()); }
     std::vector<double> capacity(free_bytes.size());
     for (std::size_t rank = 0; rank < free_bytes.size(); ++rank) {

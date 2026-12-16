@@ -634,13 +634,21 @@ StructuredCompiler::compile_format(const std::string& format,
     try {
         Json content = Json::parse(format);
         if (!envelope.reasoning_close.empty()) {
-            content = Json{
-                {"type", "sequence"},
-                {"elements",
-                 Json::array({Json{{"type", "any_text"},
-                                   {"excludes", Json::array({envelope.reasoning_close})}},
-                              Json{{"type", "const_string"}, {"value", envelope.reasoning_close}},
-                              content})}};
+            Json reasoning = envelope.reasoning_format.empty()
+                                 ? Json{{"type", "any_text"},
+                                        {"excludes", Json::array({envelope.reasoning_close})}}
+                                 : Json::parse(envelope.reasoning_format);
+            content = Json{{"type", "sequence"},
+                           {"elements", Json::array({std::move(reasoning),
+                                                     Json{{"type", "const_string"},
+                                                          {"value", envelope.reasoning_close}},
+                                                     content})}};
+        }
+        if (!envelope.response_alternative_format.empty()) {
+            content =
+                Json{{"type", "or"},
+                     {"elements",
+                      Json::array({content, Json::parse(envelope.response_alternative_format)})}};
         }
         auto grammar = impl_->compiler.CompileStructuralTag(
             Json{{"type", "structural_tag"}, {"format", content}}.dump());

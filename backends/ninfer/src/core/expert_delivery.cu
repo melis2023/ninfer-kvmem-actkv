@@ -418,6 +418,15 @@ struct ExpertDelivery::Impl {
     ExpertDeliveryStats counters;
     ExpertDeliveryMemory allocation;
     bool released = false;
+    bool all_resident = false;
+
+    [[nodiscard]] bool can_preload_all() const noexcept {
+        if (options.elastic || released || pools.empty()) { return false; }
+        for (const auto& pool : pools) {
+            if (pool.count < pool.capacity) { return false; }
+        }
+        return true;
+    }
     // The call being served and its post work: layer, bank, whether wide, whether it came with
     // the CPU's operands, and its routed experts.
     // Between a call's ready signal and the next request the GPU may read any layer's table (the
@@ -1997,12 +2006,9 @@ struct ExpertDelivery::Impl {
         counters = counters + d;
     }
 
-    void fail(const CudaHostHandshake::Request* request) {
-        {
-            std::lock_guard lock(mutex);
-            if (!failure) { failure = std::current_exception(); }
-        }
+    void discard_transfers() {
         batch_reads.clear();
+        direct_reads.clear();
         batch_copies.clear();
         pieces.clear();
         zeroes.clear();
@@ -2013,6 +2019,14 @@ struct ExpertDelivery::Impl {
             call_queue->discard();
             round_queue->discard();
         }
+    }
+
+    void fail(const CudaHostHandshake::Request* request) {
+        {
+            std::lock_guard lock(mutex);
+            if (!failure) { failure = std::current_exception(); }
+        }
+        discard_transfers();
         if (request) {
             // Captured decode can finish safely; the caller checks before publishing output.
             if (copy_kernel) {
@@ -2338,6 +2352,7 @@ void ExpertDelivery::invalidate() {
     p.previous_layer = -1;
     p.previous_wide  = false;
     p.last_narrow = -1;
+    p.all_resident   = false;
     if (p.host_flag) {
         *static_cast<std::int32_t*>(p.host_flag->data()) = 0;
         p.cpu_flag.fill();
@@ -2349,6 +2364,7 @@ void ExpertDelivery::release_device_backing() {
     if (p.released) { return; }
     drain();
     DeviceBinding bind(p.rank.device);
+    p.all_resident = false;
     p.each_storage([](Storage& storage) { storage.release_backing(); });
     p.released = true;
 }
@@ -2385,11 +2401,23 @@ ExpertDeliveryMemory ExpertDelivery::memory() const noexcept {
 
 void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profile) {
     auto& p = *impl_;
-    invalidate();
+    if (p.all_resident) {
+        drain();
+    } else {
+        invalidate();
+    }
     p.tier->reset();
     {
         std::lock_guard lock(p.mutex);
-        for (auto& layer : p.layers) { std::fill(layer.total.begin(), layer.total.end(), 0); }
+        for (std::size_t li = 0; li < p.layers.size(); ++li) {
+            auto& layer = p.layers[li];
+            std::fill(layer.total.begin(), layer.total.end(), 0);
+            if (p.all_resident) {
+                for (std::size_t e = 0; e < layer.slot_of.size(); ++e) {
+                    p.tier->set(li, std::int32_t(e), ExpertTier::State::Held);
+                }
+            }
+        }
     }
     p.set_free();
     if (profile == nullptr) { return; }
@@ -2441,6 +2469,74 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
     }
     p.counters = p.counters + delta;
 }
+
+void ExpertDelivery::preload_ranks(std::span<ExpertDelivery* const> ranks) {
+    std::vector<std::exception_ptr> failures(ranks.size());
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(ranks.size());
+        for (std::size_t r = 0; r < ranks.size(); ++r) {
+            auto* target       = ranks[r];
+            const auto earlier = ranks.first(r);
+            if (!target || std::find(earlier.begin(), earlier.end(), target) != earlier.end() ||
+                !target->impl_->can_preload_all()) {
+                continue;
+            }
+            workers.emplace_back([target, r, &failures] {
+                try {
+                    (void)target->preload_all();
+                } catch (...) { failures[r] = std::current_exception(); }
+            });
+        }
+    }
+    for (const auto& failure : failures) {
+        if (failure) { std::rethrow_exception(failure); }
+    }
+}
+
+bool ExpertDelivery::preload_all() {
+    auto& p = *impl_;
+    if (p.all_resident) { return true; }
+    if (!p.can_preload_all()) { return false; }
+    DeviceBinding bind(p.rank.device);
+    invalidate();
+    try {
+        std::lock_guard lock(p.mutex);
+        ExpertDeliveryStats delta;
+        for (std::size_t li = 0; li < p.layers.size(); ++li) {
+            auto& layer = p.layers[li];
+            auto& free  = p.pool_of(li).free;
+            for (std::size_t e = 0; e < layer.source.experts.size(); ++e) {
+                const auto s = free.back();
+                free.pop_back();
+                p.occupy(s, li, std::int32_t(e), false);
+                const auto& blobs = layer.source.experts[e];
+                for (std::size_t b = 0; b < blobs.size(); ++b) {
+                    p.add_piece(p.slot_blob(s, b), blobs[b]);
+                    p.slot_written(s, b, blobs[b].bytes);
+                }
+                p.point_slot(li, std::int32_t(e), s);
+                ++delta.admissions;
+            }
+            // Bound staging by one layer. Publish the tables only after every read succeeded.
+            p.flush_pieces(delta);
+        }
+        p.upload_tables();
+        p.finish(p.copies);
+        p.set_free();
+        p.counters     = p.counters + delta;
+        p.all_resident = true;
+    } catch (...) {
+        // A late short read may leave copies in flight and a partially occupied host mirror.
+        p.discard_transfers();
+        invalidate(); // drains submitted copies before clearing the tables and freeing the slots
+        if (p.copy_kernel) { p.call_queue->restart(); }
+        throw;
+    }
+    return true;
+}
+
+bool ExpertDelivery::fully_resident() const noexcept { return impl_->all_resident; }
 
 std::vector<std::vector<std::uint64_t>> ExpertDelivery::totals() const {
     std::lock_guard lock(impl_->mutex);

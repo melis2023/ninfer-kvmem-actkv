@@ -60,7 +60,8 @@ struct ConstructedQwen4Exp {
 };
 
 [[nodiscard]] bool is_qwen4_exp_artifact(const std::filesystem::path& path);
-[[nodiscard]] ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options,
+// Resolves options.vision_residency where it is Auto.
+[[nodiscard]] ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options,
                                                       DeviceContext& device);
 
 class Qwen4ExpCore {

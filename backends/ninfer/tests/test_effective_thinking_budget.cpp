@@ -229,6 +229,50 @@ int test_output_capacity() {
     return failures;
 }
 
+int test_answer_reserve() {
+    using ninfer::ThinkingControlOptions;
+    using ninfer::runtime::apply_effective_thinking_budget;
+    using ninfer::runtime::reserved_thinking_budget;
+    int failures                    = 0;
+    constexpr std::uint32_t control = 27;
+    constexpr std::uint32_t kAnswer = 512;
+    const auto reserved             = [](std::uint32_t capacity) {
+        return reserved_thinking_budget(kAnswer, capacity, control);
+    };
+    failures += check(reserved(8192) == 8192 - 512 - 27,
+                      "a long reply does not keep the reserve and the control");
+    failures += check(reserved(900) == 900 - 300 - 27, "the reserve took more than a third");
+    failures += check(reserved(100) == 100 - 64 - 27, "a short reply kept fewer than 64 tokens");
+    failures += check(reserved(92) == 1 && !reserved(91) && !reserved(64) && !reserved(0),
+                      "a reply too short to think and answer took a cap");
+    failures += check(reserved(UINT32_MAX) == UINT32_MAX - 512 - 27, "a huge capacity overflowed");
+    failures += check(!reserved_thinking_budget(0, 8192, control) &&
+                          !reserved_thinking_budget(kAnswer, 8192, 0),
+                      "a cap without a reserve or without a close control");
+    ThinkingControlOptions options{.answer_reserve = kAnswer};
+    apply_effective_thinking_budget(options, 8192, control);
+    failures += check(!options.budget && options.effective_budget == 8192 - 512 - 27 &&
+                          options.early_close_available,
+                      "the reserve did not cap a request without a budget");
+    const auto budgeted = [](std::uint32_t budget, std::uint32_t capacity,
+                             std::uint32_t reserve = kAnswer) {
+        ThinkingControlOptions value{.budget = budget, .answer_reserve = reserve};
+        apply_effective_thinking_budget(value, capacity, control);
+        return value.budget == budget && value.early_close_available ? value.effective_budget
+                                                                      : std::nullopt;
+    };
+    failures += check(budgeted(4096, 8192) == 4096, "the reserve lowered a budget with room");
+    failures += check(budgeted(4096, 4096) == 4096 - 512 - 27 &&
+                          budgeted(16384, 4096) == 4096 - 512 - 27 &&
+                          budgeted(4095, 4096) == 4096 - 512 - 27,
+                      "a budget near or past the output limit left no answer");
+    failures += check(budgeted(4096 - 512 - 27, 4096) == 4096 - 512 - 27,
+                      "a budget that leaves exactly the reserve changed");
+    failures += check(budgeted(4096, 4096, 0) == 4096, "a cap without a reserve");
+    failures += check(budgeted(2048, 91) == 2048, "a reply too short for an answer took a cap");
+    return failures;
+}
+
 int test_apply_to_request_options() {
     using ninfer::ThinkingControlOptions;
     using ninfer::runtime::apply_effective_thinking_budget;
@@ -285,6 +329,7 @@ int main() {
     failures += test_b_zero();
     failures += test_b_one();
     failures += test_output_capacity();
+    failures += test_answer_reserve();
     failures += test_apply_to_request_options();
     if (failures == 0) {
         std::cout << "All effective_thinking_budget tests passed.\n";

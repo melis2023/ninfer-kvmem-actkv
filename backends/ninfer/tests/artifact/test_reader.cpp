@@ -121,8 +121,23 @@ void geometry_and_views() {
     WeightView fp8_rows{{128, 64}, {{&fp8_parent, 0, 128 * 64}}};
     require(weight_row_planes(fp8_rows.parts.front()).scales == fp8.data() + 16384,
             "FP8 view recomputed the parent scale base");
+    // The dense ABI still refuses a row-scaled FP8 submatrix: the dense FP8 consumer addresses
+    // scales as a complete parent.
     rejects<std::invalid_argument>([&] { (void)native_weight(fp8_rows); },
                                    "complete-parent ABI accepted an FP8 submatrix");
+    // The native MoE expert bank is the supported consumer of a row-range slice: the codes and the
+    // per-row scales address the range exactly (code row 64 bytes, scale row 2 bytes).
+    const auto fp8_bank_head = native_weight(fp8_rows, 0.0F, /*expert_bank=*/true);
+    const WeightView fp8_tail{{128, 64}, {{&fp8_parent, 128 * 64, 256 * 64}}};
+    const auto fp8_bank_tail = native_weight(fp8_tail, 0.0F, /*expert_bank=*/true);
+    require(fp8_bank_head.qdata == fp8.data() &&
+                fp8_bank_head.scales == fp8.data() + 16384 &&
+                fp8_bank_tail.qdata == fp8.data() + 128 * 64 &&
+                fp8_bank_tail.scales == fp8.data() + 16384 + 128 * 2 &&
+                fp8_bank_head.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                fp8_bank_head.layout == QuantLayout::RowScale &&
+                fp8_bank_tail.n == 128 && fp8_bank_tail.k == 64,
+            "expert-bank FP8 slice lost its code or per-row scale plane");
 
     std::array<std::byte, 486> interleaved{};
     WeightParent row_parent{weight_geometry(QType::FP8_E4M3FN_ROW_FP16,
@@ -160,6 +175,10 @@ void geometry_and_views() {
     require(query.weight_scale_divisor == 2 && query.input_scale_divisor == 3 &&
                 context.input_scale_divisor == 4 && nv_parent.weight_scale_divisor == 2,
             "per-use native parameters changed the parent");
+    // expert_bank does not relax NVFP4: its swizzled 128-row tiles do not decompose over a slice.
+    const WeightView nv_slice{{64, 64}, {{&nv_parent, 0, 64 * 64}}};
+    rejects<std::invalid_argument>([&] { (void)native_weight(nv_slice, 0.0F, true); },
+                                   "expert_bank relaxed the NVFP4 complete-parent ABI");
 }
 
 // A load reads host-kept objects with several threads on one direct handle, and an artifact may

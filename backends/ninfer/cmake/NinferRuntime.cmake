@@ -50,7 +50,7 @@ function(ninfer_finalize_runtime)
   file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/portable/backends/cuda${cuda_major}/architectures.txt"
     CONTENT "${runtime_architectures}\n")
   if(UNIX AND NOT APPLE)
-    target_link_options(ninfer_runtime PRIVATE "LINKER:--exclude-libs,ALL")
+    target_link_options(ninfer_runtime PRIVATE "LINKER:--exclude-libs,ALL" "LINKER:--no-undefined")
   endif()
   ninfer_stage_runtime_dlls(ninfer_runtime)
   if(WIN32 AND NINFER_DIRECTSTORAGE)

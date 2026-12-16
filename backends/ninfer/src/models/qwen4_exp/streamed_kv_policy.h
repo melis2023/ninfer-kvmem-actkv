@@ -1,0 +1,60 @@
+#pragma once
+
+#include "models/qwen4_exp/executor.h"
+#include "ninfer/ops/kv_stream.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <stdexcept>
+
+namespace ninfer::models::qwen4_exp {
+
+// TP does not automatically trade device KV for host storage. A numeric
+// --kv-resident request uses the same block rounding/minimum as one device.
+[[nodiscard]] inline std::uint32_t resident_positions(
+    const std::optional<std::uint32_t>& requested, bool tensor_parallel,
+    ExpertResidency experts) {
+    return requested.value_or(tensor_parallel || experts == ExpertResidency::Device
+                                  ? 0U : kDefaultKvResidentPositions);
+}
+
+[[nodiscard]] inline std::uint32_t streamed_slots(std::uint32_t resident,
+                                                 std::uint32_t context,
+                                                 std::uint32_t width) {
+    if (resident == 0 || resident >= context) { return 0; }
+    const std::uint64_t slots = std::max<std::uint64_t>(
+        (std::uint64_t(resident) + ops::kKvStreamPageTokens - 1) /
+            ops::kKvStreamPageTokens,
+        ops::kv_stream_minimum_slots(static_cast<std::int32_t>(width)));
+    return slots * ops::kKvStreamPageTokens < context
+               ? static_cast<std::uint32_t>(slots) : 0U;
+}
+
+// The initial TP contract is deliberately narrower than single-device
+// streaming. This is a storage-placement option, not a new attention mode.
+inline void validate_tensor_streaming(const TextConfig& config,
+                                      const ExecutorOptions& options,
+                                      std::size_t ranks, ExpertResidency experts) {
+    const bool a3b = config.hidden_size == 2048 && config.num_attention_heads == 16;
+    if (ranks != 2 || config.dense() || config.latent_moe || config.loop ||
+        !a3b || config.num_key_value_heads != 2 || config.head_dim != 256 ||
+        config.indexer_compress_ratio != ops::kKvStreamPageTokens ||
+        config.indexer_budget != (ops::kKvStreamQueryBlocks - 1) * ops::kKvStreamPageTokens ||
+        experts != ExpertResidency::Device) {
+        throw std::invalid_argument(
+            "--kv-resident with --tensor-parallel: streaming requires two ranks, "
+            "Qwen4-35B-A3B MoE geometry and device-resident experts "
+            "(no latent experts or loop adapter)");
+    }
+    if (options.sequences != 1 || options.kv_cache != KvCacheStorage::Int8Group64 ||
+        options.dflash2 || options.dspine || options.lookup_tokens != 0 ||
+        options.sampled_drafts ||
+        options.draft_tokens >= std::uint32_t(ops::kKvStreamMaxTokens)) {
+        throw std::invalid_argument(
+            "--kv-resident with --tensor-parallel: streaming requires concurrency 1, "
+            "--kv-dtype int8 and ordinary decode or MTP (1..15 drafts, "
+            "no lookup, sampled drafts or masked drafter)");
+    }
+}
+
+} // namespace ninfer::models::qwen4_exp

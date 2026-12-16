@@ -534,6 +534,85 @@ void test_call_in_open_thought() {
     }
 }
 
+// A response format beside tools: the grammar takes the format's text or calls in Gemma's own
+// markup, which the session returns as calls; a forced call takes its arguments and further calls.
+void test_response_format_beside_tools() {
+    constexpr ninfer::TokenId kCallOpenId = 260, kCallCloseId = 261, kQuoteId = 262;
+    const auto frontend = gemma_frontend();
+    const auto prepared = [&](bool tools, std::string forced = {}) {
+        ninfer::PromptInput input;
+        input.messages.push_back(
+            {.role  = ninfer::ChatRole::User,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Weather?"}}});
+        if (!forced.empty()) { input.options.enable_thinking = false; }
+        input.options.forced_tool_name = std::move(forced);
+        if (tools) {
+            input.options.tool_jsons = {
+                R"({"type":"function","function":{"name":"get_weather","parameters":)"
+                R"({"type":"object","properties":{"city":{"type":"string"}}}}})"};
+        }
+        return frontend.prepare(std::move(input));
+    };
+    const auto session_of = [&](const auto& prompt) {
+        return frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64}, {},
+            ninfer::StructuredOutputOptions{.kind = ninfer::StructuredOutputKind::JsonObject});
+    };
+    const auto admits = [](const ninfer::text::GrammarState& grammar,
+                           const std::vector<ninfer::TokenId>& prefix, ninfer::TokenId next) {
+        const auto state = grammar.fork();
+        try {
+            state->accept(prefix);
+        } catch (const std::exception&) { return false; }
+        std::vector<std::uint32_t> mask(9); // 264 tokens
+        state->fill_masks(mask, {});
+        return (mask[next / 32] & (1U << (next % 32))) != 0;
+    };
+    // The plain response grammar first: its compiler keeps the call markup out.
+    const auto plain = session_of(prepared(false)).grammar_state();
+    expect(admits(*plain, {}, '{') && !admits(*plain, {}, kCallOpenId) &&
+               !admits(*plain, tokens_of({}, "{\""), kCallOpenId),
+           "a response format without tools admits no call markup");
+
+    std::vector<ninfer::TokenId> arguments = tokens_of({}, "city:");
+    arguments.push_back(kQuoteId);
+    for (const char byte : std::string_view("Oslo")) {
+        arguments.push_back(static_cast<unsigned char>(byte));
+    }
+    arguments.insert(arguments.end(), {kQuoteId, '}', kCallCloseId});
+    std::vector<ninfer::TokenId> call = tokens_of({kCallOpenId}, "call:get_weather{");
+    call.insert(call.end(), arguments.begin(), arguments.end());
+    {
+        const auto prompt  = prepared(true);
+        auto session       = session_of(prompt);
+        const auto grammar = session.grammar_state();
+        expect(admits(*grammar, {}, '{') && admits(*grammar, {}, kCallOpenId) &&
+                   !admits(*grammar, {}, 'x'),
+               "beside tools the response is JSON or a call in Gemma's markup");
+        expect(admits(*grammar, tokens_of({kCallOpenId}, "call:"), 'g') &&
+                   !admits(*grammar, tokens_of({kCallOpenId}, "call:"), 'x'),
+               "a call names a declared function");
+        expect(admits(*grammar, call, kEosId) && admits(*grammar, call, kCallOpenId) &&
+                   !admits(*grammar, call, '{'),
+               "after a call the turn ends or another call opens");
+        std::vector<ninfer::TokenId> turn = call;
+        turn.push_back(kEosId);
+        (void)session.preview_model(turn, 256, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        const auto calls = session.take_tool_calls();
+        expect(calls.size() == 1 && calls[0].name == "get_weather" &&
+                   nlohmann::json::parse(calls[0].arguments_json) ==
+                       nlohmann::json({{"city", "Oslo"}}),
+               "a call beside a response format is returned");
+    }
+    {
+        const auto grammar = session_of(prepared(true, "get_weather")).grammar_state();
+        expect(admits(*grammar, {}, 'c') && admits(*grammar, arguments, kEosId) &&
+                   !admits(*grammar, arguments, 'x'),
+               "a forced call beside a response format starts in its arguments");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -730,6 +809,7 @@ int main() {
         test_bad_words();
         test_bad_words_rewind();
         test_call_in_open_thought();
+        test_response_format_beside_tools();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
         ++failures;

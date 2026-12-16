@@ -517,6 +517,16 @@ def test_mxfp4_blocks_become_q8_0_blocks_of_the_same_values():
     np.testing.assert_array_equal(gguf_blocks.dequantize_mxfp4(blocks.reshape(3, -1)), _mxfp4_values(blocks))
 
 
+def test_q8_0_codes_round_halves_away_from_zero_and_nothing_below_them():
+    # amax 127 makes d = 1, so the codes are the rounded values.
+    below = np.nextafter(np.float32(0.5), np.float32(0))
+    values = np.zeros((1, 32), dtype=np.float32)
+    values[0, :8] = [127, below, -below, 0.5, -0.5, 2.5, -2.5, 126.49999]
+    codes = gguf_blocks.quantize_q8_0(values)[0, 2:].view(np.int8)
+    assert codes[:8].tolist() == [127, 0, 0, 1, -1, 3, -3, 126]
+    assert not codes[8:].any()
+
+
 @pytest.mark.parametrize("exponent", [103, 144])
 def test_an_mxfp4_scale_outside_binary16_is_refused(exponent):
     blocks = np.zeros((1, 17), dtype=np.uint8)

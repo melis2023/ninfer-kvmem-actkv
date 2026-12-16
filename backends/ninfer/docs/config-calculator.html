@@ -1,6 +1,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NInfer 3090 Fit Calculator</title>
+<title>NInfer-all | RTX 3090 fit calculator</title>
 <!--
   A committed, self-contained page: no network requests, no CDN, no web fonts, so it works from a
   checkout with no connectivity. Every constant in DATA below is measured on this fork against an
@@ -222,13 +222,14 @@
   }
   .prose ul { margin: 0 0 12px; padding-left: 20px; }
   .prose li { margin-bottom: 6px; }
+  a { color: var(--accent); }
   footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line);
            font-size: 12.5px; color: var(--muted); }
 </style>
 
 <div class="wrap">
 <header>
-  <p class="eyebrow">NInfer-3090 &middot; RTX 3090 &middot; 24 GiB</p>
+  <p class="eyebrow"><a href="https://iamwavecut.github.io/ninfer-all/docs/">NInfer-all</a> &middot; RTX 3090 &middot; 24 GiB</p>
   <h1>Fit Calculator</h1>
   <p class="lede">
     Pick a model, a KV format and a context length; this says whether it fits in 24 GiB, and what
@@ -423,7 +424,7 @@
     shared pool while <code>--max-context</code> is a per-request cap, so a second lane does not
     cost twice the memory unless you also want twice the per-request context. Vision in overlay
     residency costs no resident capacity. Prefill throughput, time-to-first-token and pipeline stages
-    over several GPUs are all out of scope here &mdash; see <code>docs/performance.md</code>.
+    over several GPUs are all out of scope here &mdash; see <a href="https://iamwavecut.github.io/ninfer-all/docs/performance.html">performance results</a>.
   </p>
   <p>
     <strong>Speculative modes are now modelled per mode, and cross-checked against the engine.</strong>

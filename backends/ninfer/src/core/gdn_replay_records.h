@@ -43,9 +43,9 @@ struct GdnReplayRecordLayer {
  * Bound non-owning all-layer ReplaySSM transition records.
  *
  * Each layer owns a block of `record_capacity * width` columns in every plane, and a round packs
- * its rows inside that block at the width it records: row `r` of a round of width `w` starts at
- * column `layer * record_capacity * width + r * w`. The object owns no allocation and stores no
- * active-row or valid-prefix metadata.
+ * its rows inside that block: at one width `w`, row `r` starts at the block's column `r * w`
+ * (layer()), and rows of widths of their own start at the columns the caller keeps (columns()).
+ * The object owns no allocation and stores no active-row or valid-prefix metadata.
  */
 struct GdnReplayRecords {
     Tensor conv;
@@ -62,6 +62,10 @@ struct GdnReplayRecords {
     // planned width must fold with the same width.
     [[nodiscard]] GdnReplayRecordLayer layer(std::int32_t layer, std::int32_t rows,
                                              std::int32_t active_width) const;
+    // One layer's records of `count` consecutive columns of its block from `first`, as one row: a
+    // round whose rows have widths of their own packs them one after another.
+    [[nodiscard]] GdnReplayRecordLayer columns(std::int32_t layer, std::int32_t first,
+                                               std::int32_t count) const;
 };
 
 } // namespace ninfer

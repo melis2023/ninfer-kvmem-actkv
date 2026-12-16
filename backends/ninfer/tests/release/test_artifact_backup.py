@@ -1,5 +1,7 @@
 """Verify artifact backup receipts and reject corrupt transfers."""
+from contextlib import redirect_stdout
 import importlib.util
+import io
 import json
 from pathlib import Path
 import sys
@@ -52,10 +54,14 @@ class ArtifactBackupTest(unittest.TestCase):
 
     def test_receipt_published_only_after_complete_roundtrip(self):
         api = Bucket()
-        BACKUP.archive(api, self.manifest, self.revision, "123", self.ref)
+        with redirect_stdout(io.StringIO()) as output:
+            BACKUP.archive(api, self.manifest, self.revision, "123", self.ref)
+        summary, = output.getvalue().splitlines()
         key = next(key for key in api.files if key.endswith("/COMPLETE.json"))
         receipt = json.loads(api.files[key])
         self.assertEqual(len(receipt["files"]), 3)
+        self.assertEqual(json.loads(summary), dict(state="verified", artifact=self.name, files=3,
+                                                  bytes=sum(item["bytes"] for item in receipt["files"])))
         self.assertEqual(receipt["run_id"], "123")
         self.assertEqual(receipt["ref"], self.ref)
         for item in receipt["files"]:

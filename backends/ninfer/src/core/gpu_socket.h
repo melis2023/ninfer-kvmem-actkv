@@ -1,0 +1,41 @@
+#pragma once
+
+// The CPUs beside the GPU on a host of several sockets. A GPU reads pinned host memory (streamed
+// KV, host experts, snapshots, staging) and its thread launches passes over its own socket's PCIe
+// root; from the other socket both cross the link between them. The kernel gives a page to the NUMA
+// node of the thread that first touches it and starts a process on either socket, so the same
+// server ran at one of two speeds from one start to the next: on two EPYC sockets with an RTX 4090,
+// Qwen4-35B-A3B at a context of 262,144 tokens (streamed KV) read a 24,457-token prompt at 8,138
+// tok/s on the GPU's socket and at 6,011 on the other.
+//
+// The Engine therefore moves the thread that constructs it, before CUDA starts, to the CPUs of the
+// GPU's socket; every thread it starts then inherits them, and the memory those threads touch first
+// comes from that socket's nodes, as far as they have it free.
+
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ninfer {
+
+struct GpuSocket {
+    int node = -1;         // the GPUs' NUMA node
+    std::vector<int> cpus; // every CPU of that node's sockets
+};
+
+// The socket of the devices at `pci_bus_ids` (cudaDeviceGetPCIBusId spelling), read under
+// `sysfs_root` (normally "/sys"), for a thread that may run on `allowed` CPUs. A socket of several
+// nodes (sub-NUMA clustering) counts whole. Nothing where no move is due: the kernel names no node,
+// the devices sit on different sockets, `allowed` lies within theirs, or `allowed` leaves out some
+// of its CPUs, which the user's own mask (taskset, numactl, a cpuset) then chose.
+[[nodiscard]] std::optional<GpuSocket> gpu_socket(std::string_view sysfs_root,
+                                                  std::span<const std::string> pci_bus_ids,
+                                                  std::span<const int> allowed);
+
+// Moves the calling thread to the socket of these CUDA devices where gpu_socket names one for the
+// CPUs the process started with, and returns it. Linux only; elsewhere the OS places the threads.
+std::optional<GpuSocket> join_gpu_socket(std::span<const int> devices);
+
+} // namespace ninfer

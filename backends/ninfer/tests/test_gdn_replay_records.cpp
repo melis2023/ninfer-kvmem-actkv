@@ -142,6 +142,24 @@ int main() {
     failures += expect_throw([&] { (void)records.layer(0, 1, 0); }, "zero active width");
     failures +=
         expect_throw([&] { (void)records.layer(0, 1, spec.width + 1); }, "excess active width");
+    // Rows of widths of their own: any run of the layer's 20 columns, wider than the planned
+    // width too.
+    const auto run = records.columns(2, 3, 9);
+    failures += expect_shape(run.conv, 256, 9, 1, 1, "conv columns");
+    failures += expect_shape(run.key, 128, 2, 9, 1, "key columns");
+    failures += expect_shape(run.value, 128, 6, 9, 1, "value columns");
+    failures += expect_shape(run.gate, 2, 6, 9, 1, "gate columns");
+    failures +=
+        expect(static_cast<std::byte*>(run.conv.data) - static_cast<std::byte*>(layer2.conv.data) ==
+                   static_cast<std::ptrdiff_t>(3 * records.conv.nb[1]),
+               "conv columns offset differs");
+    failures += expect(static_cast<std::byte*>(run.value.data) -
+                               static_cast<std::byte*>(layer2.value.data) ==
+                           static_cast<std::ptrdiff_t>(3 * records.value.nb[2]),
+                       "value columns offset differs");
+    failures += expect_throw([&] { (void)records.columns(3, 0, 1); }, "past-end layer columns");
+    failures += expect_throw([&] { (void)records.columns(0, 12, 9); }, "columns past the block");
+    failures += expect_throw([&] { (void)records.columns(0, -1, 2); }, "negative first column");
 
     // An ngram copy round records up to 64 columns of one row; every narrower round packs its
     // rows at its own width inside the same storage.
@@ -195,7 +213,7 @@ int main() {
         [&] {
             ninfer::LayoutBuilder invalid;
             (void)ninfer::plan_gdn_replay_records(invalid, {.layers          = 1,
-                                                            .record_capacity = 9,
+                                                            .record_capacity = 65,
                                                             .width           = 2,
                                                             .conv_channels   = 1,
                                                             .qk_heads        = 1,
@@ -203,7 +221,7 @@ int main() {
                                                             .key_dim         = 1,
                                                             .value_dim       = 1});
         },
-        "record capacity above eight");
+        "record capacity above 64");
 
     ninfer::LayoutBuilder state_builder;
     const auto state_layout = ninfer::plan_linear_attention_state_pool(

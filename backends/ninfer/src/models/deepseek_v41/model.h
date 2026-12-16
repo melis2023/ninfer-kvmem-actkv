@@ -12,10 +12,10 @@
 
 #include "artifact/materializer.h"
 #include "core/device.h"
-#include "core/expert_delivery.h"
 #include "core/startup.h"
 #include "models/deepseek_v41/config.h"
 #include "models/dspine/model.h"
+#include "models/expert_banks.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/weights.h"
@@ -150,18 +150,13 @@ enum class VisionPlacement : std::uint8_t {
     Pinned,
 };
 
-struct ExpertBanks {
-    QType gate_up_type{}, down_type{};
-    std::uint64_t gate_up_row_bytes = 0, down_row_bytes = 0;
-    ExpertDeliveryLayer delivery;
-};
-
 struct LoadOptions {
     std::filesystem::path artifact;
     ExpertResidency experts = ExpertResidency::Device;
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    ExpertPinning expert_pinning; // which experts those bytes hold
     bool dspark             = false; // bind the artifact's DSpark drafter
     // The drafter's routed experts each block keeps on the device (kDSparkExpertRanking's first),
     // the rest pinned on the host; 0 or the block's whole count keeps every one on the device.

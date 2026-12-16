@@ -10,9 +10,10 @@ namespace ninfer {
 
 // CUDA refused a device allocation for want of device memory: a DeviceBuffer or DeviceArena, a
 // physical piece of a virtual-memory region or pool (core/vmm.h), the device slots of a
-// tensor-parallel exchange or a stage link. The message names the failed call. The refusal leaves
-// no error behind for later checks of the thread's last CUDA error, so a caller that chose what to
-// allocate may free its attempt and allocate less.
+// tensor-parallel exchange or a stage link, or a CUDA Graph's executable. The message names the
+// failed call. An executor that counts its needs before it allocates refuses with a type derived
+// from this one. The refusal leaves no error behind for later checks of the thread's last CUDA
+// error, so a caller that chose what to allocate may free its attempt and allocate less.
 class DeviceMemoryExhausted : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;

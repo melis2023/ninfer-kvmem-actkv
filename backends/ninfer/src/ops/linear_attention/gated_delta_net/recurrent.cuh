@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::detail::gated_delta_net {
 
@@ -34,7 +35,7 @@ __device__ __forceinline__ void store_qk_lane(const float (&reg)[kQkPerLane], fl
 }
 
 // FP16 state storage: four halves per lane, widened to FP32 for the recurrence and rounded back
-// once per stored step.
+// after every token (round_state_tile).
 __device__ __forceinline__ void load_qk_lane(float (&reg)[kQkPerLane], const __half* base,
                                              std::uint32_t dqk_base) {
     const uint2 bits = load_vec<uint2>(base + dqk_base);
@@ -508,7 +509,6 @@ struct FoldAccess {
     std::int64_t recurrent_layer_stride;
     std::int64_t conv_layer_stride;
     std::int32_t layer_stride_columns;
-    std::int32_t width;
     GdnReplayFoldKernelRows rows;
     // FoldGeometryDynamic's shape; the fixed geometries ignore them.
     std::int32_t dynamic_qk_heads      = 0;
@@ -571,7 +571,7 @@ struct FoldAccess {
     __device__ __forceinline__ std::int64_t record_column(const RecurrentCoordinates& coord,
                                                           std::int32_t token) const {
         return static_cast<std::int64_t>(coord.layer) * layer_stride_columns +
-               static_cast<std::int64_t>(coord.batch) * width + token;
+               rows.row[coord.batch].first_column + token;
     }
 
     __device__ __forceinline__ const StateT*
@@ -686,7 +686,26 @@ __device__ __forceinline__ void store_state_tile(const float (&state)[kDvPerWarp
     }
 }
 
-template <bool NormalizeInputs, class Effects, class Access>
+// A state stored in FP16 is rounded after every token of a call, not only where it is stored: a
+// call of several tokens, the record of a verification and the fold of its accepted tokens then
+// give what the same tokens give one call each, whatever the drafts were.
+template <class StateT>
+__device__ __forceinline__ void round_state_tile(float (&state)[kDvPerWarp][kQkPerLane]) {
+    if constexpr (std::is_same_v<StateT, __half>) {
+        static_assert(kQkPerLane == 4);
+#pragma unroll
+        for (int r = 0; r < kDvPerWarp; ++r) {
+            const float2 lo = __half22float2(__floats2half2_rn(state[r][0], state[r][1]));
+            const float2 hi = __half22float2(__floats2half2_rn(state[r][2], state[r][3]));
+            state[r][0]     = lo.x;
+            state[r][1]     = lo.y;
+            state[r][2]     = hi.x;
+            state[r][3]     = hi.y;
+        }
+    }
+}
+
+template <bool NormalizeInputs, class Effects, class StateT, class Access>
 __device__ __forceinline__ void
 run_recurrent_sequence(float (&state)[kDvPerWarp][kQkPerLane], const Access& access,
                        const RecurrentCoordinates& coord, std::int32_t valid) {
@@ -709,6 +728,8 @@ run_recurrent_sequence(float (&state)[kDvPerWarp][kQkPerLane], const Access& acc
         }
 
         Effects::template publish_output<NormalizeInputs>(state, access, coord, token);
+        // The last token's rounding is the store's.
+        if (token + 1 < valid) { round_state_tile<StateT>(state); }
     }
 }
 
@@ -738,7 +759,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     const RecurrentCoordinates coord = access.coordinates();
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile(state, access.state_read_base(coord), coord);
-    run_recurrent_sequence<NormalizeInputs, OutputEffects>(state, access, coord, width);
+    run_recurrent_sequence<NormalizeInputs, OutputEffects, StateT>(state, access, coord, width);
     store_state_tile(state, access.state_write_base(coord), coord);
 }
 
@@ -748,7 +769,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     const RecurrentCoordinates coord = access.coordinates();
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile(state, access.state_read_base(coord), coord);
-    run_recurrent_sequence<NormalizeInputs, OutputEffects>(state, access, coord, 1);
+    run_recurrent_sequence<NormalizeInputs, OutputEffects, StateT>(state, access, coord, 1);
     store_state_tile(state, access.state_write_base(coord), coord);
 }
 
@@ -854,6 +875,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
             for (int i = 0; i < kQkPerLane; ++i) { query.value[i] *= query_factor; }
             publish_readout(state, query.value, access.output_ptr(coord, base + token),
                             coord.dv_base, coord.lane, access.scale);
+            round_state_tile<StateT>(state);
         }
     }
     zero_output_suffix(access, coord, valid, access.width);
@@ -875,7 +897,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
         if (valid == 0) { continue; }
         __align__(16) float state[kDvPerWarp][kQkPerLane];
         load_state_tile(state, access.state_read_base(coord), coord);
-        run_recurrent_sequence<true, FoldEffects>(state, access, coord, valid);
+        run_recurrent_sequence<true, FoldEffects, StateT>(state, access, coord, valid);
         access.store_final_state(coord, state);
         access.publish_final_conv_history(coord, valid);
     }

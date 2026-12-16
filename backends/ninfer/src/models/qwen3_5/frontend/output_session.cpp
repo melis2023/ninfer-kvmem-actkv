@@ -117,8 +117,9 @@ std::size_t longest_suffix_prefix(std::string_view text, std::string_view marker
 constexpr bool is_close_separator(char byte) noexcept { return byte == '\r' || byte == '\n'; }
 
 struct ReasoningCloseScan {
-    std::size_t close = std::string::npos;
-    std::size_t hold  = 0;
+    std::size_t close   = std::string::npos; // where the reasoning ends
+    std::size_t content = std::string::npos; // where the content starts
+    std::size_t hold    = 0;
 };
 
 // Generated prose can quote the close marker while discussing the protocol, so a marker counts as
@@ -127,12 +128,21 @@ struct ReasoningCloseScan {
 // stays in the reasoning channel. Markers at the end of the available bytes stay pending until
 // their following byte arrives, which keeps a quoted marker from closing the channel across a
 // token round. Under a grammar (`exact`) the reasoning text excludes the marker, so its first
-// occurrence is the close whatever follows it.
-ReasoningCloseScan scan_reasoning_close(std::string_view text, bool exact, bool implicit_end) {
+// occurrence is the close whatever follows it. Where that grammar also ends the reasoning at a tool
+// call, the call's opener (`call`, else empty) closes it too and stays in the content.
+ReasoningCloseScan scan_reasoning_close(std::string_view text, bool exact, std::string_view call,
+                                        bool implicit_end) {
+    const auto close_at = [](std::size_t marker) {
+        return ReasoningCloseScan{.close = marker, .content = marker + kThinkClose.size()};
+    };
     if (exact) {
         const std::size_t marker = text.find(kThinkClose);
-        if (marker != std::string_view::npos) { return ReasoningCloseScan{.close = marker}; }
-        return ReasoningCloseScan{.hold = longest_suffix_prefix(text, kThinkClose)};
+        const std::size_t opener = call.empty() ? std::string_view::npos : text.find(call);
+        if (opener < marker) { return ReasoningCloseScan{.close = opener, .content = opener}; }
+        if (marker != std::string_view::npos) { return close_at(marker); }
+        std::size_t hold = longest_suffix_prefix(text, kThinkClose);
+        if (!call.empty()) { hold = std::max(hold, longest_suffix_prefix(text, call)); }
+        return ReasoningCloseScan{.hold = hold};
     }
     std::size_t search = 0;
     for (;;) {
@@ -140,10 +150,10 @@ ReasoningCloseScan scan_reasoning_close(std::string_view text, bool exact, bool 
         if (marker == std::string_view::npos) { break; }
         const std::size_t after = marker + kThinkClose.size();
         if (after == text.size()) {
-            if (implicit_end) { return ReasoningCloseScan{.close = marker}; }
+            if (implicit_end) { return close_at(marker); }
             return ReasoningCloseScan{.hold = text.size() - marker};
         }
-        if (is_close_separator(text[after])) { return ReasoningCloseScan{.close = marker}; }
+        if (is_close_separator(text[after])) { return close_at(marker); }
         search = after;
     }
     return ReasoningCloseScan{.hold = longest_suffix_prefix(text, kThinkClose, true)};
@@ -215,6 +225,8 @@ struct DecoderState {
     bool in_reasoning              = false;
     // A grammar constrains the output: the first close marker ends the reasoning.
     bool exact_close               = false;
+    // The call opener that grammar lets end the reasoning without a close marker, else empty.
+    std::string_view reasoning_call;
     bool strip_content_leading     = false;
     bool terminal                  = false;
     std::uint64_t decoded_bytes    = 0;
@@ -266,6 +278,7 @@ struct SemanticThinkingState {
     std::uint32_t injected_tokens       = 0;
     bool in_reasoning                   = false;
     bool exact_close                    = false;
+    std::string_view reasoning_call;
     bool control_pending                = false;
     bool applied                        = false;
     // Reasoning-loop guard: the words of the round being previewed (the committed history lives in
@@ -288,7 +301,7 @@ void feed_semantic_thinking(SemanticThinkingState& state, std::string_view bytes
     if (!state.in_reasoning || bytes.empty()) { return; }
     state.close_pending.append(bytes);
     const ReasoningCloseScan scan =
-        scan_reasoning_close(state.close_pending, state.exact_close, false);
+        scan_reasoning_close(state.close_pending, state.exact_close, state.reasoning_call, false);
     if (scan.close != std::string::npos) {
         state.close_pending.clear();
         state.in_reasoning    = false;
@@ -544,14 +557,14 @@ void feed_decoded_text(DecoderState& state, std::string_view text, const StopPol
     }
 
     state.think_marker_pending.append(text);
-    const ReasoningCloseScan scan =
-        scan_reasoning_close(state.think_marker_pending, state.exact_close, false);
+    const ReasoningCloseScan scan = scan_reasoning_close(
+        state.think_marker_pending, state.exact_close, state.reasoning_call, false);
     if (scan.close != std::string::npos) {
         feed_channel(state, OutputChannel::Reasoning,
                      std::string_view(state.think_marker_pending).substr(0, scan.close), policy,
                      emitted, committed_tokens, best_match);
         close_channel(state, OutputChannel::Reasoning, emitted);
-        std::string content = state.think_marker_pending.substr(scan.close + kThinkClose.size());
+        std::string content = state.think_marker_pending.substr(scan.content);
         state.think_marker_pending.clear();
         state.in_reasoning          = false;
         state.strip_content_leading = true;
@@ -603,8 +616,8 @@ void terminalize(DecoderState& state, const StopPolicy& policy, const ToolCallGu
     }
     if (state.in_reasoning) {
         // A close marker still pending at the end of the turn is the model's implicit close.
-        const ReasoningCloseScan scan =
-            scan_reasoning_close(state.think_marker_pending, state.exact_close, true);
+        const ReasoningCloseScan scan = scan_reasoning_close(
+            state.think_marker_pending, state.exact_close, state.reasoning_call, true);
         const std::size_t split =
             scan.close != std::string::npos ? scan.close : state.think_marker_pending.size();
         feed_channel(state, OutputChannel::Reasoning,
@@ -612,8 +625,7 @@ void terminalize(DecoderState& state, const StopPolicy& policy, const ToolCallGu
                      committed_tokens, nullptr);
         close_channel(state, OutputChannel::Reasoning, emitted);
         if (scan.close != std::string::npos) {
-            std::string content =
-                state.think_marker_pending.substr(scan.close + kThinkClose.size());
+            std::string content = state.think_marker_pending.substr(scan.content);
             state.think_marker_pending.clear();
             state.in_reasoning          = false;
             state.strip_content_leading = true;
@@ -1147,7 +1159,7 @@ OutputSession::OutputSession(
     std::shared_ptr<const frontend::DeepSeekMarkers> deepseek,
     std::shared_ptr<const frontend::InklingMarkers> inkling,
     std::shared_ptr<const text::BadWordsFilter> bad_words, std::optional<TokenId> compact_close,
-    std::shared_ptr<const frontend::Hy4Markers> hy4)
+    std::shared_ptr<const frontend::Hy4Markers> hy4, std::string_view reasoning_call)
     : impl_(std::make_unique<Impl>(std::move(tokenizer), std::move(policy), output,
                                    starts_in_reasoning, thinking,
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
@@ -1158,8 +1170,10 @@ OutputSession::OutputSession(
     const bool grammar_constrains = impl_->grammar && impl_->grammar->has_grammar();
     impl_->state.exact_close      = grammar_constrains;
     impl_->semantic.exact_close   = grammar_constrains;
-    // A grammar admits the stop token only after the thinking closes, so a constrained turn
-    // cannot end inside it.
+    impl_->state.reasoning_call    = reasoning_call;
+    impl_->semantic.reasoning_call = reasoning_call;
+    // A grammar admits the stop token only after the thinking closes, at its marker or at a call,
+    // so a constrained turn cannot end inside it.
     if (grammar_constrains) { impl_->collect_open_reasoning = false; }
     if (bad_words) {
         if (!impl_->grammar) {

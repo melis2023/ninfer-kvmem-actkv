@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 namespace ninfer::ops {
 
@@ -66,6 +67,30 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
                      const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
                      const Tensor& ssm_state_in, Tensor& ssm_state_out, Tensor& out,
                      cudaStream_t stream);
+
+/** The recurrence also publishes its state after the first `tokens` tokens, FP32 [128,128,Hv]. */
+struct GatedDeltaNetStop {
+    std::int32_t tokens = 0;
+    Tensor state;
+};
+
+inline constexpr std::size_t kGatedDeltaNetStops = 3;
+
+/**
+ * Calls of `min_tokens` to `max_tokens` tokens on the current device give a sequence's result bit
+ * for bit when it is split at multiples of this many tokens.
+ */
+[[nodiscard]] std::int32_t gated_delta_net_chunk(std::int32_t value_heads, std::int32_t min_tokens,
+                                                 std::int32_t max_tokens);
+
+/**
+ * The distinct-state form with up to kGatedDeltaNetStops states on the way, in ascending order at
+ * multiples of 16 tokens below T. States are FP32. The result is that of one call per stretch.
+ */
+void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                     const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
+                     const Tensor& ssm_state_in, std::span<const GatedDeltaNetStop> stops,
+                     Tensor& ssm_state_out, Tensor& out, cudaStream_t stream);
 
 /**
  * One-token update for B independent state-pool slots. q/k are contiguous BF16 [128,Hqk,1,B],

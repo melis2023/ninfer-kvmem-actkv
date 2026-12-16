@@ -13,10 +13,12 @@
 // ring (a lane per sequence and one per checkpoint), and draft() proposes.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
 #include "models/expert_profile.h"
 #include "models/flint/model.h"
+#include "models/score_rows.h"
 #include "ninfer/kv_cache_storage.h"
 
 #include <cuda_runtime.h>
@@ -33,8 +35,8 @@ namespace ninfer::models::flint {
 
 // The device lacks the memory the options need (the caches, or the workspace and CUDA graphs
 // beside them); the message names the amounts.
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {
@@ -148,6 +150,12 @@ public:
     // logit rows in its last chunk, and each of its chunks computes the bits it would alone.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::uint32_t state_at = 0);
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
+    // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
+    // rows; else in chunks of up to kMaxLogitRows.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Branches of a prompt in one pass, each continuing the sequence from its position: branch b
     // runs `lengths[b]` of `tokens` (in branch order, at most prefill_chunk in all, at most
     // kMaxLogitRows branches) at the positions after the sequence's, seeing the sequence's keys

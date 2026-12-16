@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Rewrite a Flash-Next artifact with its hyper-connection matrices in ggml Q8_0.
+"""Rewrite a Flash-Next artifact with its BF16 hyper-connection matrices in ggml Q8_0 or, exactly,
+in 12 bits a value.
 
 Every hyper-connection `down`, `up` and `inject` matrix (text layers, final mixer, MTP layer and
 MTP final mixer) stored as BF16 becomes `gguf_q8_0` rows, as the qwen3_8_flash_next_gguf recipe
-now stores them: the text matrices, BF16 in the GSQ-RCO GGUFs, quantized by ggml's
+stores them: the text matrices, BF16 in the GSQ-RCO GGUFs, quantized by ggml's
 quantize_row_q8_0_ref (per 32 inputs of a row a binary16 d = amax / 127 and codes round(x / d));
 the MTP block's, which earlier conversions decoded from an MTP GGUF to BF16, taken from that GGUF
-(`--mtp`) after checking that its values rounded to BF16 are the artifact's words. Every other
-object is copied byte for byte and verified against its source. The norms stay BF16.
+(`--mtp`) after checking that its values rounded to BF16 are the artifact's words. With
+`--format bf16_c12` the matrices take the 12-bit form of the qwen3_8_flash_next_nvfp4_hc12 recipe
+instead (tools/convert/coded_bf16.py), which keeps every BF16 word; a matrix without one stays as it is.
+Every other object is copied byte for byte and verified against its source. The norms stay BF16.
 
-usage: requantize_hc.py INPUT.ninfer OUTPUT.ninfer [--mtp mtp-*.gguf]
+usage: requantize_hc.py INPUT.ninfer OUTPUT.ninfer [--format bf16_c12] [--mtp mtp-*.gguf]
 """
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ import torch
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import ResourceSpec, TensorObject, TensorSpec
 from tools.convert import qwen4_exp_gguf
+from tools.convert.coded_bf16 import coded_format, decode, encode
 from tools.convert.gguf_blocks import dequantize_q8_0, quantize_q8_0
 from tools.convert.sources.gguf import GGUFFile
 
@@ -72,8 +76,10 @@ def plan(base) -> dict[str, str]:
     return targets
 
 
-def spec(obj, targets):
+def spec(obj, targets, coded):
     if isinstance(obj, TensorObject):
+        if obj.id in targets and coded:
+            return TensorSpec(obj.id, obj.shape, coded_format(obj.shape[1]).name, "row_blocks_v1")
         if obj.id in targets:
             return TensorSpec(obj.id, obj.shape, "gguf_q8_0", "gguf_blocks_v1")
         return TensorSpec(obj.id, obj.shape, obj.format, obj.layout, obj.divisors)
@@ -92,7 +98,7 @@ def mtp_blocks(mtp: GGUFFile, name: str, words: np.ndarray) -> bytes:
     return source.read_encoded(0, words.shape[0]).codes.numpy().tobytes()
 
 
-def requantize(source: Path, output: Path, mtp_path: Path | None) -> dict:
+def requantize(source: Path, output: Path, mtp_path: Path | None, coded: bool) -> dict:
     from tools.artifact.writer import ArtifactWriter
 
     report_path = Path(str(output) + ".conversion.json")
@@ -102,33 +108,51 @@ def requantize(source: Path, output: Path, mtp_path: Path | None) -> dict:
     with contextlib.ExitStack() as stack:
         base = stack.enter_context(Artifact(source))
         targets = plan(base)
+        if coded:
+            shapes = {obj.id: obj.shape for obj in base.objects if obj.id in targets}
+            words = {id: bf16_words(base.read_object(id), shape) for id, shape in shapes.items()}
+            rows = {id: encode(words[id], coded_format(shapes[id][1])) for id in targets}
+            kept = {id: name for id, name in targets.items() if rows[id] is None}
+            targets = {id: name for id, name in targets.items() if rows[id] is not None}
         directory = base.directory
         mtp = None
-        if any(name.startswith("mtp/") for name in targets.values()):
+        if not coded and any(name.startswith("mtp/") for name in targets.values()):
             if mtp_path is None:
                 raise ValueError("the artifact has an MTP block: name its GGUF with --mtp")
             mtp = stack.enter_context(GGUFFile(mtp_path))
             qwen4_exp_gguf.validate_mtp(mtp, directory.components["mtp"]["config"]["num_experts"])
         error = {"max_abs": 0.0, "rms_sum": 0.0, "values": 0}
+        kind = "hyper_connection_bf16_c12" if coded else "hyper_connection_q8_0"
         transformation = {
-            "type": "hyper_connection_q8_0", "parent_artifact_id": base.artifact_id.hex(),
+            "type": kind, "parent_artifact_id": base.artifact_id.hex(),
             "matrices": len(targets),
-            "algorithm": "ggml quantize_row_q8_0_ref (d = amax / 127, round half away); MTP "
+            "algorithm": "12 bits a BF16 value, exact (tools/convert/coded_bf16.py)" if coded else
+                         "ggml quantize_row_q8_0_ref (d = amax / 127, round half away); MTP "
                          "matrices as stored in their GGUF",
         }
+        if coded:
+            transformation["kept_bf16"] = sorted(kept.values())
         if mtp is not None:
             transformation["mtp_source"] = {"file": mtp_path.name,
                                             "bytes": mtp_path.stat().st_size}
         quantized = {}
         output.parent.mkdir(parents=True, exist_ok=True)
-        with ArtifactWriter(output, [spec(obj, targets) for obj in base.objects],
+        with ArtifactWriter(output, [spec(obj, targets, coded) for obj in base.objects],
                             components=directory.components, bindings=directory.bindings,
                             uses=directory.uses, metadata=directory.metadata,
                             provenance={**directory.provenance,
-                                        "hyper_connection_q8_0": transformation}) as writer:
+                                        kind: transformation}) as writer:
             done, total, last = 0, sum(obj.bytes for obj in base.objects), time.monotonic()
             for obj in base.objects:
-                if obj.id in targets:
+                if obj.id in targets and coded:
+                    blocks = rows[obj.id].tobytes()
+                    stored = np.frombuffer(blocks, np.uint8).reshape(obj.shape[0], -1)
+                    if not np.array_equal(decode(stored, coded_format(obj.shape[1])),
+                                          words[obj.id]):
+                        raise ValueError(f"{obj.id}: the 12-bit form changed its words")
+                    quantized[obj.id] = hashlib.sha256(blocks).hexdigest()
+                    writer.write_object(obj.id, iter([blocks]))
+                elif obj.id in targets:
                     name = targets[obj.id]
                     words = bf16_words(base.read_object(obj.id), obj.shape)
                     values = bf16_values(words)
@@ -159,7 +183,8 @@ def requantize(source: Path, output: Path, mtp_path: Path | None) -> dict:
                 for chunk in result.iter_object(obj.id):
                     data.update(chunk)
                 if obj.id in targets:
-                    if data.hexdigest() != quantized[obj.id] or obj.format != "gguf_q8_0":
+                    if (data.hexdigest() != quantized[obj.id] or
+                            obj.format != spec(obj, targets, coded).format):
                         raise ValueError(f"{obj.id}: quantized payload mismatch")
                     continue
                 expected = hashlib.sha256()
@@ -180,6 +205,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--mtp", type=Path, help="the MTP GGUF the artifact's MTP block came from")
+    parser.add_argument("--format", choices=("q8_0", "bf16_c12"), default="q8_0")
+    parser.add_argument("--mtp", type=Path,
+                        help="q8_0: the MTP GGUF the artifact's MTP block came from")
     args = parser.parse_args()
-    print(json.dumps(requantize(args.input, args.output, args.mtp), indent=2))
+    print(json.dumps(requantize(args.input, args.output, args.mtp,
+                                args.format == "bf16_c12"), indent=2))

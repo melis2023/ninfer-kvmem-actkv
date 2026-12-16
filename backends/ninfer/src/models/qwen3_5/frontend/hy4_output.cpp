@@ -3,8 +3,11 @@
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 
+#include <nlohmann/json.hpp>
+
 #include <algorithm>
 #include <cctype>
+#include <stdexcept>
 #include <utility>
 
 namespace ninfer::models::qwen3_5::frontend {
@@ -66,7 +69,66 @@ bool parse_one_call(std::string_view region, const ToolCallOutputContract& contr
     return true;
 }
 
+using Json = nlohmann::ordered_json;
+
+Json whitespace_format() { return Json{{"type", "regex"}, {"pattern", "[ \\t\\r\\n]{0,8}"}}; }
+
+Json literal(std::string_view text) { return Json{{"type", "const_string"}, {"value", text}}; }
+
+Json sequence(Json::array_t elements) {
+    return Json{{"type", "sequence"}, {"elements", std::move(elements)}};
+}
+
+// What one call to `tool` holds after its opener and name: its arguments, the call close and the
+// whitespace after it.
+Json::array_t call_after_name(const ToolCallOutputContract::Tool& tool) {
+    if (!tool.unambiguous) {
+        throw std::invalid_argument("structured output requires unambiguous tool definitions");
+    }
+    const Json value{{"type", "any_text"},
+                     {"excludes", Json::array({kHy4ValueClose, kHy4ValueOpen, kHy4KeyOpen,
+                                               kHy4CallClose, kHy4CallsClose})}};
+    Json::array_t elements = {whitespace_format()};
+    for (const auto& parameter : tool.parameters) {
+        if (parameter.name.empty() || parameter.name.find('<') != std::string::npos) {
+            throw std::invalid_argument("tool parameter cannot be represented in Hy4 markup");
+        }
+        elements.push_back(
+            Json{{"type", "optional"},
+                 {"content", sequence({literal(std::string(kHy4KeyOpen) + parameter.name +
+                                               std::string(kHy4KeyClose)),
+                                       whitespace_format(), literal(kHy4ValueOpen), value,
+                                       literal(kHy4ValueClose), whitespace_format()})}});
+    }
+    elements.push_back(literal(kHy4CallClose));
+    elements.push_back(whitespace_format());
+    return elements;
+}
+
 } // namespace
+
+std::string hy4_structured_tool_call_format(const ToolCallOutputContract& contract) {
+    if (contract.tools.empty()) { return {}; }
+    Json::array_t alternatives;
+    for (const auto& tool : contract.tools) {
+        Json::array_t call = {literal(std::string(kHy4CallOpen) + tool.name)};
+        for (Json& element : call_after_name(tool)) { call.push_back(std::move(element)); }
+        alternatives.push_back(sequence(std::move(call)));
+    }
+    const Json call{{"type", "or"}, {"elements", std::move(alternatives)}};
+    Json::array_t elements;
+    if (contract.forced_tool_name.empty()) {
+        elements = {whitespace_format(), literal(kHy4CallsOpen), whitespace_format(),
+                    Json{{"type", "plus"}, {"content", call}}};
+    } else {
+        // The prompt ends inside the forced call, after its name.
+        elements = call_after_name(forced_tool(contract));
+        elements.push_back(Json{{"type", "star"}, {"content", call}});
+    }
+    elements.push_back(literal(kHy4CallsClose));
+    elements.push_back(whitespace_format());
+    return sequence(std::move(elements)).dump();
+}
 
 Hy4Markers Hy4Markers::from(const Tokenizer& tokenizer) {
     Hy4Markers out;

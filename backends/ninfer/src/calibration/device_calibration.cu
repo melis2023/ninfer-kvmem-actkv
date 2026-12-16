@@ -26,6 +26,7 @@
 #include "ops/gdn_input_proj/nvfp4/nvfp4_gdn_input_plan.h"
 #include "ops/linear/common/route_table.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/linear/gguf/grouped_q5.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 #include "ops/linear_add/q4/q4_linear_add_dispatch.h"
@@ -296,14 +297,22 @@ struct Family {
     std::string key;
     std::vector<std::int32_t> widths;
     std::function<void(std::int32_t, cudaStream_t)> run;
-    // The BF16 output a run at this width writes, compared between the compiled route and each
-    // candidate: a schedule that computes something else must never win on speed.
+    // Compare the BF16 (or exact FP32) output between the compiled route and each
+    // candidate. A schedule that computes something else must never win on speed.
     std::function<std::pair<const void*, std::size_t>(std::int32_t)> output;
     // Restores any state a run accumulates into (a residual) before a checked run.
     std::function<void()> reset;
+    bool exact_f32 = false;
 };
 
-std::vector<float> bf16_host(std::pair<const void*, std::size_t> output) {
+std::vector<float> checked_output(const Family& family, std::int32_t width) {
+    const auto output = family.output(width);
+    if (family.exact_f32) {
+        std::vector<float> values(output.second);
+        CUDA_CHECK(ninfer::copy_and_wait(values.data(), output.first, values.size() * sizeof(float),
+                                         cudaMemcpyDeviceToHost));
+        return values;
+    }
     std::vector<std::uint16_t> raw(output.second);
     CUDA_CHECK(
         ninfer::copy_and_wait(raw.data(), output.first, raw.size() * 2, cudaMemcpyDeviceToHost));
@@ -349,7 +358,7 @@ std::vector<ops::DeviceRouteBand> sweep(const Family& family, Timer& timer,
             if (family.reset) { family.reset(); }
             family.run(width, nullptr);
             CUDA_CHECK(ninfer::wait_for_device());
-            reference = bf16_host(family.output(width));
+            reference = checked_output(family, width);
         }
         double best_us = compiled;
         std::string best;
@@ -365,7 +374,13 @@ std::vector<ops::DeviceRouteBand> sweep(const Family& family, Timer& timer,
                     cudaGetLastError();
                     continue;
                 }
-                const double difference = relative_difference(reference, bf16_host(family.output(width)));
+                const auto result = checked_output(family, width);
+                if (family.exact_f32 && std::memcmp(reference.data(), result.data(),
+                                                    reference.size() * sizeof(float)) != 0) {
+                    report(options, family.key + " " + candidate + " rejected on FP32 mismatch");
+                    continue;
+                }
+                const double difference = relative_difference(reference, result);
                 if (!(difference <= 0.05)) {
                     char line[256];
                     std::snprintf(line, sizeof(line), "%s w=%d %s rejected: output differs by %.3g",
@@ -1190,6 +1205,85 @@ void calibrate_gguf_moe_columns(ops::DeviceRouteProfile& profile, Timer& timer,
         profile.routes[key] = std::move(bands);
         ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
     }
+}
+
+// DeepSeek-V4.1 output_a. Every group sees every token, unlike the sparse column sweep.
+void calibrate_grouped_q5(ops::DeviceRouteProfile& profile, Timer& timer,
+                          const CalibrationOptions& options) {
+    namespace gguf        = ops::gguf;
+    const std::string key = gguf::kGroupedQ5Key;
+    if (!key.starts_with(options.only)) { return; }
+    constexpr int groups = 8, rows = 1024, k = 4096, max_pairs = groups * 8;
+    const auto block = gguf_block_shape(QType::GGUF_Q5_K);
+    const int stride = k / block.elements * block.bytes;
+    // Time a short sequence of projections over distinct weights. A single launch just after
+    // the timer's L2 flush can rank the two tiles differently from a decode step.
+    constexpr int layers = 6;
+    auto weight = gguf_vector_weight(QType::GGUF_Q5_K, layers * groups * rows, k, 0x6a09e667U);
+    const void* bases[layers * groups];
+    for (int g = 0; g < layers * groups; ++g) {
+        bases[g] = static_cast<const std::uint8_t*>(weight.storage.p) + g * rows * stride;
+    }
+    DeviceBuffer pointers(sizeof(bases));
+    pointers.copy_from_host(bases, sizeof(bases));
+
+    auto x = bf16_buffer(k * max_pairs);
+    DeviceBuffer output(layers * rows * max_pairs * sizeof(float));
+
+    struct Call {
+        DeviceBuffer routes, activation;
+        gguf::MoeRouting routing;
+    };
+
+    Call calls[9];
+    const std::vector<std::int32_t> widths = {2, 3, 4, 5, 6, 7, 8};
+    for (const int t : widths) {
+        const int pairs = groups * t;
+        auto& call      = calls[t];
+        call.activation = DeviceBuffer(gguf::vector_activation_bytes(k, pairs));
+        gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(x.p), k, pairs, nullptr,
+                                         call.activation.p, nullptr);
+        std::vector<std::int32_t> routes(groups + 1 + pairs + groups + 1);
+        for (int g = 0; g < groups; ++g) {
+            routes[g] = g * t;
+            for (int j = 0; j < t; ++j) { routes[groups + 1 + g * t + j] = j * groups + g; }
+            routes[groups + 1 + pairs + g] = g;
+        }
+        routes[groups] = pairs;
+        routes.back()  = groups;
+        call.routes    = DeviceBuffer(routes.size() * sizeof(std::int32_t));
+        call.routes.copy_from_host(routes.data(), call.routes.bytes);
+        auto& r        = call.routing;
+        r.bounds       = static_cast<const std::int32_t*>(call.routes.p);
+        r.sorted       = r.bounds + groups + 1;
+        r.active       = r.sorted + pairs;
+        r.active_count = r.active + groups;
+    }
+    const Family family{
+        key,
+        widths,
+        [&](int t, cudaStream_t stream) {
+            const auto& call = calls[t];
+            for (int step = 0; step < layers * 4; ++step) {
+                const int l = step % layers;
+                const gguf::MoeTable table{static_cast<const void* const*>(pointers.p) + l * groups,
+                                           stride, rows, k};
+                gguf::MoeOutput out;
+                out.f32 = static_cast<float*>(output.p) + l * rows * groups * t;
+                if (!gguf::try_grouped_q5(table, groups, t, call.activation.p, out.f32, stream)) {
+                    const int chunk = t <= 2 ? 2 : t <= 4 ? 4 : 8;
+                    gguf::moe_vector_product(gguf::GgmlType::Q5_K, table, call.routing, groups, 1,
+                                             1, call.activation.p, groups * t, out, chunk, stream);
+                }
+            }
+        },
+        [&](int t) {
+            return std::pair<const void*, std::size_t>{output.p,
+                                                       std::size_t(layers) * rows * groups * t};
+        },
+        [&] { output.fill(0xff); },
+        true};
+    profile.routes[key] = sweep(family, timer, options);
 }
 
 // Ternary Bonsai 2 27B projections, in the launches the model makes: the GDN and attention input
@@ -2239,6 +2333,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             }
             calibrate_gguf_moe_columns(profile, timer, options, format, "whole", 2048, 1024);
         }
+        calibrate_grouped_q5(profile, timer, options);
         if (projections && !ops::turing_shapes_here()) {
             for (const AsyncMatrixFormat& format : kAsyncMatrixFormats) {
                 calibrate_gguf_matrix(profile, timer, options, format);

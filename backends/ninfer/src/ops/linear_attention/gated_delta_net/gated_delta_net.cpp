@@ -184,6 +184,27 @@ void validate_chunked(const Tensor& q, const Tensor& k, const Tensor& v, const T
     }
 }
 
+void validate_stops(std::span<const GatedDeltaNetStop> stops, std::int32_t tokens,
+                    const Tensor& ssm_state_out) {
+    if (stops.size() > kGatedDeltaNetStops) {
+        throw std::invalid_argument("gated_delta_net: too many stops");
+    }
+    require_dtype(ssm_state_out, DType::FP32, "a call with stops writes FP32 states");
+    std::int32_t last = 0;
+    for (const GatedDeltaNetStop& stop : stops) {
+        if (stop.tokens <= last || stop.tokens >= tokens ||
+            stop.tokens % detail::gated_delta_net::two_stage::kChunkSize != 0) {
+            throw std::invalid_argument(
+                "gated_delta_net: stops ascend over multiples of 16 tokens inside the call");
+        }
+        require_dtype(stop.state, DType::FP32, "a stop's state must be FP32");
+        require_shape(stop.state, ssm_state_out.ne[0], ssm_state_out.ne[1], ssm_state_out.ne[2], 1,
+                      "a stop's state");
+        require_contiguous_nonnull(stop.state, "a stop's state");
+        last = stop.tokens;
+    }
+}
+
 struct ChunkedWorkspace {
     DeviceSpan stage;
     // FP32 running state for the chunked kernels when the stored state is FP16.
@@ -215,8 +236,22 @@ bool two_stage_route(std::int32_t value_heads, std::int32_t tokens) {
         return value == nullptr ? -1 : (value[0] == '1' ? 1 : 0);
     }();
     if (forced >= 0) { return forced == 1; }
-    return device_route_schedule("gdn_two_stage/h" + std::to_string(value_heads), tokens) == "on";
+    // Calibration times 48 and 32 heads; fewer follow the 32.
+    return device_route_schedule("gdn_two_stage/h" + std::to_string(std::max(value_heads, 32)),
+                                 tokens) == "on";
 }
+
+} // namespace
+
+std::int32_t gated_delta_net_chunk(std::int32_t value_heads, std::int32_t min_tokens,
+                                   std::int32_t max_tokens) {
+    const bool fine =
+        two_stage_route(value_heads, min_tokens) && two_stage_route(value_heads, max_tokens);
+    return fine ? detail::gated_delta_net::two_stage::kChunkSize
+                : detail::gated_delta_net::kChunkSize;
+}
+
+namespace {
 
 struct TwoStageWorkspace {
     DeviceSpan packets;
@@ -240,8 +275,8 @@ TwoStageWorkspace allocate_two_stage_workspace(Allocator& allocator, std::int32_
 
 void run_two_stage(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                    const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
-                   const Tensor& ssm_state_in, Tensor& ssm_state_out, Tensor& out,
-                   cudaStream_t stream) {
+                   const Tensor& ssm_state_in, std::span<const GatedDeltaNetStop> stops,
+                   Tensor& ssm_state_out, Tensor& out, cudaStream_t stream) {
     namespace two_stage       = detail::gated_delta_net::two_stage;
     auto scratch_scope        = ws.scope();
     TwoStageWorkspace scratch = allocate_two_stage_workspace(ws, q.ne[1], v.ne[1], q.ne[2]);
@@ -260,7 +295,7 @@ void run_two_stage(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
                                        ssm_state_in.bytes(), cudaMemcpyDeviceToDevice, stream));
         }
     }
-    const two_stage::Arguments args{
+    two_stage::Arguments args{
         static_cast<const __nv_bfloat16*>(q.data),
         static_cast<const __nv_bfloat16*>(k.data),
         static_cast<const __nv_bfloat16*>(v.data),
@@ -273,6 +308,11 @@ void run_two_stage(const Tensor& q, const Tensor& k, const Tensor& v, const Tens
         v.ne[1],
         q.ne[2],
         scale};
+    static_assert(kGatedDeltaNetStops == two_stage::kMaxStops);
+    for (std::size_t i = 0; i < stops.size(); ++i) {
+        args.stops[i] = {static_cast<float*>(stops[i].state.data),
+                         stops[i].tokens / two_stage::kChunkSize};
+    }
     two_stage::launch_prepare(args, qk, control, normalize_qk, stream);
     two_stage::launch_recurrence(args, qk, control, stream);
     if (staged) {
@@ -335,12 +375,46 @@ void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor
 
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                      const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
+                     const Tensor& ssm_state_in, std::span<const GatedDeltaNetStop> stops,
+                     Tensor& ssm_state_out, Tensor& out, cudaStream_t stream) {
+    if (stops.empty()) {
+        gated_delta_net(q, k, v, g, beta, scale, normalize_qk, ws, ssm_state_in, ssm_state_out, out,
+                        stream);
+        return;
+    }
+    validate_chunked(q, k, v, g, beta, scale, ssm_state_in, ssm_state_out, out);
+    validate_stops(stops, q.ne[2], ssm_state_out);
+    if (two_stage_route(v.ne[1], q.ne[2])) {
+        run_two_stage(q, k, v, g, beta, scale, normalize_qk, ws, ssm_state_in, stops, ssm_state_out,
+                      out, stream);
+        return;
+    }
+    const Tensor* from = &ssm_state_in;
+    std::int32_t begin = 0;
+    const auto stretch = [&](std::int32_t end, Tensor to) {
+        const std::int32_t count = end - begin;
+        Tensor part              = out.slice(2, begin, count);
+        gated_delta_net(q.slice(2, begin, count), k.slice(2, begin, count),
+                        v.slice(2, begin, count), g.slice(1, begin, count),
+                        beta.slice(1, begin, count), scale, normalize_qk, ws, *from, to, part,
+                        stream);
+        begin = end;
+    };
+    for (const GatedDeltaNetStop& stop : stops) {
+        stretch(stop.tokens, stop.state);
+        from = &stop.state;
+    }
+    stretch(q.ne[2], ssm_state_out);
+}
+
+void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
+                     const Tensor& beta, float scale, bool normalize_qk, WorkspaceArena& ws,
                      const Tensor& ssm_state_in, Tensor& ssm_state_out, Tensor& out,
                      cudaStream_t stream) {
     validate_chunked(q, k, v, g, beta, scale, ssm_state_in, ssm_state_out, out);
     if (two_stage_route(v.ne[1], q.ne[2])) {
-        run_two_stage(q, k, v, g, beta, scale, normalize_qk, ws, ssm_state_in, ssm_state_out, out,
-                      stream);
+        run_two_stage(q, k, v, g, beta, scale, normalize_qk, ws, ssm_state_in, {}, ssm_state_out,
+                      out, stream);
         return;
     }
 

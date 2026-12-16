@@ -44,6 +44,9 @@ struct Geometry {
     // Above one: linear position interpolation past interpolation_threshold.
     float interpolation_factor  = 1.0F;
     int interpolation_threshold = 0;
+    // The oracle turns by the FP32 frequencies the kernels store rather than by theta's powers:
+    // past the native window their difference times the position exceeds the BF16 profile.
+    bool stored_frequency = false;
 
     [[nodiscard]] ops::RopeYarn yarn() const {
         return {yarn_factor, static_cast<std::uint32_t>(native_context), interpolation_factor,
@@ -207,8 +210,9 @@ std::vector<double> rope_oracle(const std::vector<float>& input, const std::vect
                     axis     = geometry.axes == 3 ? pair % 3 : 0;
                     exponent = -2.0 * static_cast<double>(pair) / geometry.rotary_dim;
                 }
-                const double frequency = yarn_frequency(
+                double frequency = yarn_frequency(
                     geometry, pair, std::pow(static_cast<double>(geometry.theta), exponent));
+                if (geometry.stored_frequency) { frequency = static_cast<float>(frequency); }
                 const double phase =
                     geometry.rotated_position(
                         positions[static_cast<std::size_t>(axis) * geometry.tokens + token]) *
@@ -479,11 +483,8 @@ int run_single_case(const Geometry& geometry, int heads, int first_position, int
     return failures;
 }
 
-// float_phase: the angle is the one the BF16 query kernels turn by, the correctly rounded float
-// frequency times the float position, rounded to float, so keys and queries agree at any position;
-// only sin, cos and the products round after it.
-int run_fp32_case(const Geometry& geometry, int heads, int first_position,
-                  bool float_phase = false) {
+// With stored_frequency the angle is exact, so only sin, cos and the products round.
+int run_fp32_case(const Geometry& geometry, int heads, int first_position) {
     const int dense = geometry.head_dim * heads, stride = dense + 8;
     std::vector<float> input(dense_elements(geometry.head_dim, heads, geometry.tokens));
     fill_uniform(input, 0x3011U, -4.f, 4.f);
@@ -526,20 +527,6 @@ int run_fp32_case(const Geometry& geometry, int heads, int first_position,
                 const auto lo          = dense_index(geometry.head_dim, heads, t, h, pair);
                 const auto hi          = lo + geometry.rotary_dim / 2;
                 const int axis         = geometry.axes == 3 ? pair % 3 : 0;
-                if (float_phase) {
-                    const auto frequency = static_cast<float>(
-                        std::pow(double(geometry.theta), -2.0 * pair / geometry.rotary_dim));
-                    const double phi = static_cast<float>(
-                        static_cast<float>(positions[axis * geometry.tokens + t]) * frequency);
-                    const double x = input[lo], y = input[hi];
-                    const double want = d < geometry.rotary_dim / 2
-                                            ? x * std::cos(phi) - y * std::sin(phi)
-                                            : y * std::cos(phi) + x * std::sin(phi);
-                    if (!std::isfinite(actual) ||
-                        std::abs(actual - want) > kRopeFp32Roundoff * std::hypot(x, y))
-                        ++failures;
-                    continue;
-                }
                 const double frequency = yarn_frequency(
                     geometry, pair,
                     std::pow(double(geometry.theta), -2.0 * pair / geometry.rotary_dim));
@@ -547,9 +534,9 @@ int run_fp32_case(const Geometry& geometry, int heads, int first_position,
                     geometry.rotated_position(positions[axis * geometry.tokens + t]) * frequency;
                 // Float frequency/phase rounding grows with absolute position; cancellation is
                 // bounded by the input pair norm rather than by a near-zero rotated coordinate.
-                const double bound = kRopeFp32Roundoff * (1 + std::abs(phase)) *
-                                     std::hypot(input[lo], input[hi]) *
-                                     yarn_attention_factor(geometry);
+                const double bound =
+                    kRopeFp32Roundoff * (geometry.stored_frequency ? 1 : 1 + std::abs(phase)) *
+                    std::hypot(input[lo], input[hi]) * yarn_attention_factor(geometry);
                 if (!std::isfinite(actual) || std::abs(actual - expected[at]) > bound) ++failures;
             }
         }
@@ -658,8 +645,21 @@ int main() {
         for (int tokens : {1, 8, 9, 128})
             failures += run_fp32_case({"Flash-Next K", 256, 64, axes, tokens, kTextTheta}, 2, 31);
         failures += run_fp32_case({"Flash-Next K long", 256, 64, axes, 9, kTextTheta}, 1, 200000);
-        failures += run_fp32_case({"Flash-Next K query angles", 256, 64, axes, 9, kTextTheta}, 2,
-                                  262130, true);
+        // The exact angle at any position, as the query kernels turn by it.
+        for (int first : {31, 262'130, 1'048'000}) {
+            Geometry exact{"Flash-Next K exact angles", 256, 64, axes, 128, kTextTheta};
+            exact.stored_frequency = true;
+            failures += run_fp32_case(exact, 2, first);
+            exact.label = "text exact angles";
+            failures += run_pair_case(exact, 24, 4, first);
+            failures += run_pair_case(exact, 16, 2, first);
+            failures += run_single_case(exact, 2, first);
+            exact.label          = "text exact angles yarn";
+            exact.yarn_factor    = 4.0F;
+            exact.native_context = 262'144;
+            failures += run_pair_case(exact, 24, 4, first);
+            failures += run_fp32_case(exact, 2, first);
+        }
         failures += run_fp32_case(
             {"Flash-Next K YaRN", 256, 64, axes, 9, kTextTheta, 2.25f, 262144}, 2, 4096);
         failures += run_fp32_case(

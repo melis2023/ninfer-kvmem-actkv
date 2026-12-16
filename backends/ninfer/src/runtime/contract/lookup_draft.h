@@ -110,6 +110,15 @@ namespace ninfer::runtime {
     return 0;
 }
 
+// Whether the ledger's last `tokens` tokens are those before `cursor`'s source: after a lookup that
+// matched N of them, whether the sequence has followed the source for that long.
+[[nodiscard]] inline bool lookup_copies(std::span<const TokenId> ledger, const LookupCursor& cursor,
+                                        std::size_t tokens) noexcept {
+    if (cursor.lag == 0 || ledger.size() < tokens + cursor.lag) { return false; }
+    const TokenId* const end = ledger.data() + ledger.size();
+    return std::equal(end - tokens, end, end - tokens - cursor.lag);
+}
+
 // The most drafts a context lookup proposes a round: 0 without --lookup-ngram, else
 // --lookup-draft-tokens within `widest`, the family's widest verification, or the family's
 // `automatic` width. The width is the lookup's own: a drafter's rounds keep --draft-tokens, and a

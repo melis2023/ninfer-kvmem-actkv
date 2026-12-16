@@ -2,6 +2,7 @@
 
 #include "core/device_launch.h"
 #include "ops/common/fixed_point.cuh"
+#include "ops/common/rope_angle.cuh"
 #include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <cublas_v2.h>
@@ -372,9 +373,8 @@ __global__ void rotate_heads_f32_kernel(float* __restrict__ x, int tokens, int h
     const int t   = th / heads;
     const int off = dim - rope_dim + 2 * p;
     float* ptr    = x + std::int64_t(th) * dim + off;
-    const float a = float(positions[t]) * freq[p];
     float s, c;
-    sincosf(a, &s, &c);
+    ninfer::ops::rope_sincos(float(positions[t]), freq[p], &s, &c);
     const float x0 = ptr[0];
     const float x1 = ptr[1];
     ptr[0]         = x0 * c - x1 * s;
@@ -399,9 +399,8 @@ __global__ void split_rotate_q_kernel(const float* __restrict__ q, int tokens, i
     const int pairs = qk_rope >> 1;
     float* dst_p    = q_pe_out + std::int64_t(th) * qk_rope;
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
-        const float a = float(positions[t]) * freq[p];
         float s, c;
-        sincosf(a, &s, &c);
+        ninfer::ops::rope_sincos(float(positions[t]), freq[p], &s, &c);
         const float x0   = src[qk_nope + 2 * p];
         const float x1   = src[qk_nope + 2 * p + 1];
         dst_p[2 * p]     = x0 * c - x1 * s;
@@ -445,9 +444,8 @@ __global__ void mla_kv_post_kernel(MlaKvPostArgs a) {
     }
     const int pairs = a.qk_rope >> 1;
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
-        const float ang = float(pos) * a.freq[p];
         float s, c;
-        sincosf(ang, &s, &c);
+        ninfer::ops::rope_sincos(float(pos), a.freq[p], &s, &c);
         const float x0           = src[a.kv_lora + 2 * p];
         const float x1           = src[a.kv_lora + 2 * p + 1];
         dst[a.kv_lora + 2 * p]     = __float2half(x0 * c - x1 * s);
@@ -515,9 +513,8 @@ __global__ void indexer_pool_complete_kernel(IndexerPoolArgs a) {
     for (int c = threadIdx.x; c < n_nope; c += blockDim.x) { dst[c] = __float2half(pooled[c]); }
     const int pairs = a.rope_dim >> 1;
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
-        const float ang = float(pool_start) * a.freq[p];
         float s, c;
-        sincosf(ang, &s, &c);
+        ninfer::ops::rope_sincos(float(pool_start), a.freq[p], &s, &c);
         const float x0           = pooled[n_nope + 2 * p];
         const float x1           = pooled[n_nope + 2 * p + 1];
         dst[n_nope + 2 * p]     = __float2half(x0 * c - x1 * s);

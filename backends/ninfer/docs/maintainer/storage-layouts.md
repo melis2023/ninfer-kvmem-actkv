@@ -2,8 +2,8 @@
 
 This reference records the persistent tensor layouts and resource encoding used by current
 `.ninfer` artifacts, including alignment, byte order, padding, encoded-size rules, and logical
-decode. Numeric semantics come from [`tensor-formats.md`](tensor-formats.md); framing and object
-ranges come from [`artifact-container.md`](artifact-container.md).
+decode. Numeric semantics come from [`tensor-formats.md`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html); framing and object
+ranges come from [`artifact-container.md`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html).
 
 ## 1. Registered identities
 
@@ -17,10 +17,11 @@ The storage registry contains exactly these identities:
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
 | `row_interleaved_v1` | tensor layout | `fp8_e4m3fn_row_fp16` | rank 2 `[N,K]` | 256 bytes |
 | `gguf_blocks_v1` | tensor layout | the nineteen `gguf_*` formats | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
+| `row_blocks_v1` | tensor layout | `bf16_c12_g256`, `bf16_c12_g320` | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
-covered separately in Section 9.
+covered separately in Section 10.
 
 Object alignment applies to the object's payload-relative `offset` in the `.ninfer` JSON. Internal
 plane offsets and padding belong to the selected layout. Inter-object padding belongs to the
@@ -340,7 +341,7 @@ at code-plane offset `n * K + k`. Zero bytes fill the interval from `code_plane_
 The scale plane contains one little-endian BF16 word per logical row in increasing `n` order. Scale
 word `n` begins at `scale_plane_offset + 2 * n`. The layout neither converts the BF16 multiplier nor
 combines it with its E4M3FN row. Code and scale validity and represented-weight reconstruction are
-defined by `fp8_e4m3fn_row_bf16` in [`tensor-formats.md`](tensor-formats.md).
+defined by `fp8_e4m3fn_row_bf16` in [`tensor-formats.md`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html).
 
 A logical row view consists of its `K` consecutive code bytes and its one BF16 scale word; those two
 spans are not one assumed-contiguous payload range. A standalone consecutive slice or row gather is
@@ -372,7 +373,27 @@ copy of whole `row_bytes` spans, and an imported tensor's payload equals the GGU
 (after any row permutation the recipe records, such as llama.cpp's tiled GDN value heads).
 Blocks carry their own scales; the layout adds none.
 
-## 7. `raw_bytes_v1`
+## 7. `row_blocks_v1`
+
+The payload is the matrix's rows in order, each row its `K / block_values` blocks in order, without
+padding. A block holds `G = block_values` BF16 words (256 or 320) in `3 * G / 2 + 16` bytes, 400 or
+496:
+
+| Bytes | Content |
+|---|---|
+| `0 .. G-1` | the words' low bytes, in order |
+| `G .. 3G/2-1` | the words' 4-bit codes, eight words in four bytes: word `e` of the eight takes byte `e % 4`, its low half for `e < 4` and its high half from 4 on |
+| `3G/2 .. 3G/2+15` | eight little-endian 16-bit words: the block's base in bits 0-7 and its exception count `C <= 7` in bits 8-15, then `C` exceptions, the rest zero |
+
+```text
+row_bytes     = (K / G) * (3 * G / 2 + 16)
+payload_bytes = N * row_bytes
+```
+
+[`bf16_c12_*`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#37-coded-bf16) defines what the codes, the base and the exceptions
+mean. A row, a consecutive slice or a row gather is a copy of whole `row_bytes` spans.
+
+## 8. `raw_bytes_v1`
 
 `raw_bytes_v1` is a resource encoding, not a tensor layout. Its enclosing object payload is
 the resource byte string itself:
@@ -387,7 +408,7 @@ trailing padding. The resource object's JSON `bytes` is its exact nonzero length
 returns the complete span unchanged. A model contract assigns a resource name and interprets those
 bytes; the common encoding does not infer that meaning from the name.
 
-## 8. Decode boundary
+## 9. Decode boundary
 
 Layout decoding yields only persistent logical words:
 
@@ -400,13 +421,14 @@ Layout decoding yields only persistent logical words:
   row;
 - `row_interleaved_v1` yields each row's E4M3FN codes and binary16 multiplier;
 - `gguf_blocks_v1` yields the ggml blocks of each row, unchanged;
+- `row_blocks_v1` yields the BF16 words of each row;
 - `raw_bytes_v1` yields the enclosing resource bytes.
 
 Dequantized values follow the reconstruction rule in `tensor-formats.md`. This document does
 not select a quantization encoder, output dtype, accumulation dtype, kernel, runtime device layout,
 or model consumer.
 
-## 9. Logical views and native operands
+## 10. Logical views and native operands
 
 Bindings address C-order logical element ranges of a parent object. The parent retains its full
 geometry and backing allocation, so a view can locate code and scale planes using the original

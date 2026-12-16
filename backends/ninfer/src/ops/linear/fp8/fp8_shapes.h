@@ -21,4 +21,10 @@ extern const Fp8LinearShape kFp8N34816K5120;
 extern const Fp8LinearShape kFp8N5120K6144;
 extern const Fp8LinearShape kFp8N5120K17408;
 extern const Fp8LinearShape kFp8N248320K5120;
+// Qwen4-35B-A3B's five projection shapes (hidden 2048): shapes/qwen4_a3b.cu.
+extern const Fp8LinearShape kFp8N2048K4096;
+extern const Fp8LinearShape kFp8N2048K2048;
+extern const Fp8LinearShape kFp8N4096K2048;
+extern const Fp8LinearShape kFp8N512K2048;
+extern const Fp8LinearShape kFp8N248320K2048;
 } // namespace ninfer::ops::detail

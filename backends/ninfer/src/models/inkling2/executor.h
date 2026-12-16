@@ -30,11 +30,13 @@
 // its span's rows, and a prompt chunk's image rows take the place of their tokens' embeddings.
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
 #include "models/expert_profile.h"
 #include "models/inkling2/kv_format.h"
 #include "models/inkling2/model.h"
+#include "models/score_rows.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/ops/sampling.h"
 
@@ -51,8 +53,8 @@
 namespace ninfer::models::inkling2 {
 
 // The device lacks the memory the options need; the message names the amounts.
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {
@@ -206,6 +208,12 @@ public:
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {},
                  std::uint32_t state_at = 0);
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
+    // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
+    // rows; else, and with LoopCD-Logits, in chunks of up to kMaxLogitRows.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Branches of a prompt in one pass, each continuing the sequence from its position: branch b
     // runs `lengths[b]` of `tokens` (in branch order) at the positions after the sequence's,
     // seeing the sequence's keys and its own. Leaves the logits of each branch's last token in

@@ -871,10 +871,10 @@ void parse_thinking(const Json& body, GenerationRequest& request) {
         if (!budget || *budget < 1024) {
             bad_request("thinking.budget_tokens must be an integer of at least 1024", "thinking");
         }
-        // Unlike the Anthropic API, a budget at or above max_tokens is accepted: the output limit
-        // is reached before the budget, so it never takes effect (effective_thinking_budget keeps
-        // it unchanged when capacity <= budget). Clients such as Qwen Code send a fixed budget
-        // while shrinking max_tokens to the context window left.
+        // Unlike the Anthropic API, a budget at or above max_tokens is accepted: the answer reserve
+        // closes the thinking before the output limit does (apply_effective_thinking_budget).
+        // Clients such as Qwen Code send a fixed budget while shrinking max_tokens to the context
+        // window left.
         request.thinking_budget = static_cast<std::uint32_t>(*budget);
     } else {
         bad_request("thinking.type must be 'disabled', 'between_tools', 'adaptive', or 'enabled'",

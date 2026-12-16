@@ -33,7 +33,10 @@ inline int current_device_multiprocessors(int fallback) noexcept {
 // Compute capability of the calling thread's current device as 10 * major + minor (80 for an
 // A100), for the few routes that follow a part's arithmetic rates rather than its architecture
 // tier. Cached per device index; returns `fallback` when the device cannot be queried.
-inline int current_device_compute_capability(int fallback) noexcept {
+// Compute capability of Ada (the RTX 40 series and the L4/L40 class), as 10 * major + minor.
+inline constexpr int kSm89ComputeCapability = 89;
+
+inline int current_device_compute_capability(int fallback = 82) noexcept {
     constexpr int kCachedDevices = 64;
     static std::array<std::atomic<int>, kCachedDevices> cache{};
     int device = 0;

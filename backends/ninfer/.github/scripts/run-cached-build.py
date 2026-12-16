@@ -2,12 +2,28 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
 import time
 
-from build_telemetry import sample
+from build_telemetry import cache_summary, sample
+
+
+def show_failure(log):
+    """Show the first diagnostic even if other compiler tasks finish after the failure."""
+    diagnostic = re.compile(rb"\b(?:fatal|error)(?:\s+[\w#-]+)?\s*[:(]|CMake Error|\*\*\*(?:Failed|Exception)", re.I)
+    with log.open("rb") as stream:
+        for line in stream:
+            if diagnostic.search(line):
+                excerpt = (line[:1500] + stream.read(4500)).splitlines()[:20]
+                break
+        else:
+            stream.seek(max(0, log.stat().st_size - 6000))
+            excerpt = stream.read().splitlines()[-20:]
+    for line in excerpt:
+        print("  " + line[:1000].decode(errors="replace"), flush=True)
 
 
 def main():
@@ -40,7 +56,8 @@ def main():
     if budget <= 0:
         print("Build deadline already reached; leave time to save completed cache entries.", flush=True)
         return 124
-    deadline = time.monotonic() + budget
+    started = time.monotonic()
+    deadline = started + budget
     cancelled = False
     timed_out = False
 
@@ -66,8 +83,9 @@ def main():
             # The bucket credential serves the checkpoints only, not the build's own code.
             build_env = {name: value for name, value in os.environ.items() if name != "HF_TOKEN"}
             child = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=build_env, **options)
-            next_report = 0
-            next_sample = 0
+            next_report = started + 60
+            if args.cache_stats:
+                sample(args.cache_stats)
             while child.poll() is None and not cancelled:
                 if time.monotonic() >= deadline:
                     timed_out = True
@@ -81,15 +99,13 @@ def main():
                     checkpoint = subprocess.Popen([
                         sys.executable, str(Path(__file__).with_name("hf-build-cache.py")),
                         "save", "--directory", str(checkpoint_directory), "--family", args.checkpoint_family], **options)
-                if args.cache_stats and time.monotonic() >= next_sample:
-                    sample(args.cache_stats)
-                    next_sample = time.monotonic() + 60
-                if time.monotonic() >= next_report:
-                    print(f"Build PID {child.pid}; log bytes: {args.log.stat().st_size}", flush=True)
-                    with args.log.open("rb") as stream:
-                        stream.seek(max(0, args.log.stat().st_size - 2048))
-                        print(stream.read().decode(errors="replace").splitlines()[-2:], flush=True)
-                    next_report = time.monotonic() + 15
+                now = time.monotonic()
+                if now >= next_report:
+                    status = f"{args.log.stem} running for {int((now - started) / 60)} min"
+                    if args.cache_stats:
+                        status += ", " + cache_summary(sample(args.cache_stats))
+                    print(status, flush=True)
+                    next_report = now + 60
                 time.sleep(0.2)
             if cancelled or timed_out:
                 reason = "Build deadline reached" if timed_out else "Build cancelled"
@@ -114,6 +130,11 @@ def main():
                             pass
                     child.wait(timeout=2)
                 return 124 if timed_out else 130
+            if child.returncode:
+                print(f"{args.log.stem} failed (exit {child.returncode}). See {args.log}.", flush=True)
+                show_failure(args.log)
+            else:
+                print(f"{args.log.stem} completed in {time.monotonic() - started:.1f}s", flush=True)
             return child.returncode
     finally:
         if windows_job is not None:
@@ -129,10 +150,6 @@ def main():
                 checkpoint.wait(timeout=2)
         if args.pid_file:
             args.pid_file.unlink(missing_ok=True)
-        if args.log.exists():
-            with args.log.open("rb") as stream:
-                stream.seek(max(0, args.log.stat().st_size - 6000))
-                print(stream.read().decode(errors="replace"), flush=True)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 #include "product/logging/engine_diagnostics.h"
 #include "product/logging/logging.h"
 #include "product/logging/startup_log.h"
+#include "serve/dexter_server.h"
 #include "serve/model_catalog.h"
 #include "serve/model_registry.h"
 #include "serve/operational_log.h"
@@ -127,7 +128,8 @@ private:
 
 class ServingScope {
 public:
-    ServingScope(StopControl& control, ninfer::serve::HttpServer& server) : control_(control) {
+    template <class Server>
+    ServingScope(StopControl& control, Server& server) : control_(control) {
         control_.serve([&server] { server.stop(); });
     }
     ~ServingScope() { control_.end_serving(); }
@@ -212,6 +214,54 @@ void install_stop_handlers() {
 std::string binary_identity() {
     return ninfer::product::module_identity(reinterpret_cast<const void*>(&binary_identity),
                                             NINFER_BUILD_ID);
+}
+
+// An action model (DexterPolicy) answers observations, not prompts: it has an Engine and a server
+// of its own.
+int serve_actions(const ninfer::serve::ServeOptions& options,
+                  const std::shared_ptr<spdlog::logger>& logger,
+                  ninfer::product::StartupLogRenderer& startup_log,
+                  const ninfer::serve::OperationalLog& operational_log, StopControl& stop_control) {
+    bool serving = false;
+    try {
+        ninfer::serve::require_action_options(options);
+        ninfer::serve::DexterServer server(options, logger);
+        if (!server.bind()) {
+            operational_log.bind_failure(options.host, options.port);
+            return 1;
+        }
+        logger->info("build {} ({})", options.build_version, options.build_toolchain);
+        std::optional<ninfer::ActionEngine> engine;
+        try {
+            engine.emplace(ninfer::ActionEngineOptions{
+                .artifact_path       = options.artifact_path,
+                .device              = options.device,
+                .gpu_clock_floor_mhz = options.gpu_clock_floor_mhz,
+                .startup_observer    = startup_log.observer(),
+                .diagnostic_observer = ninfer::product::engine_diagnostic_observer(logger)});
+        } catch (const std::exception& exception) {
+            startup_log.report_error(exception.what(), "--max-concurrency");
+            return 1;
+        }
+        startup_log.engine_ready(engine->load_summary());
+        const std::string model_id =
+            ninfer::serve::resolve_public_model_id(options, engine->load_summary().model_name);
+        const ServingScope serving_scope(stop_control, server);
+        serving = true;
+        operational_log.server_ready(options.host, options.port, model_id,
+                                     !options.api_key.empty());
+        logger->info("Dexter clients connect to ws://{}:{}/ws",
+                     options.host == "0.0.0.0" ? "127.0.0.1" : options.host, options.port);
+        if (!server.listen(*engine, model_id)) {
+            operational_log.listen_failure(options.host, options.port);
+            return 1;
+        }
+        operational_log.server_stopped();
+        return 0;
+    } catch (const std::exception& exception) {
+        operational_log.server_failure(serving, exception.what());
+        return 1;
+    }
 }
 
 } // namespace
@@ -308,6 +358,9 @@ int main(int argc, char** argv) {
                  std::_Exit(130);
              }});
     const StopEvents stop_events(stop_control);
+    if (!options.router() && ninfer::ActionEngine::accepts(options.artifact_path)) {
+        return serve_actions(options, logger, startup_log, operational_log, stop_control);
+    }
     bool serving = false;
 
     try {
@@ -368,7 +421,8 @@ int main(int argc, char** argv) {
         std::unique_ptr<ninfer::serve::GenerationService> first;
         if (!options.router()) {
             try {
-                first = make_service(options);
+                first = make_service(
+                    options.copies.empty() ? options : ninfer::serve::copy_options(options, 0));
             } catch (const std::exception& exception) {
                 // The startup log names the phase that failed; this is why.
                 startup_log.report_error(exception.what(), "--max-concurrency or --max-context");
@@ -380,6 +434,18 @@ int main(int argc, char** argv) {
                                                .options         = options,
                                                .arguments       = options.effective_arguments,
                                                .load_on_startup = true});
+            for (std::size_t copy = 1; copy < options.copies.size(); ++copy) {
+                const std::string model            = definitions.front().id;
+                ninfer::serve::ServeOptions copied = ninfer::serve::copy_options(options, copy);
+                copied.model_id_override           = model;
+                std::vector<std::string> arguments = copied.effective_arguments;
+                definitions.push_back(
+                    ninfer::serve::ModelDefinition{.id = model + "@" + std::to_string(copy + 1),
+                                                   .options         = std::move(copied),
+                                                   .arguments       = std::move(arguments),
+                                                   .load_on_startup = true,
+                                                   .copy_of         = model});
+            }
         } else {
             std::optional<ninfer::product::ConfigFile> preset;
             if (options.models_preset) {
@@ -415,9 +481,9 @@ int main(int argc, char** argv) {
         ninfer::serve::ModelRegistry registry(
             std::move(definitions),
             ninfer::serve::RegistryPolicy{
-                .models_max  = options.models_max,
-                .autoload    = options.models_autoload,
-                .sleep_idle  = std::chrono::seconds(options.sleep_idle_seconds),
+                .models_max   = options.router() ? options.models_max : 0,
+                .autoload     = options.models_autoload,
+                .sleep_idle   = std::chrono::seconds(options.sleep_idle_seconds),
                 .unload_idle  = std::chrono::seconds(options.unload_idle_seconds),
                 .switch_after = std::chrono::seconds(options.models_switch_seconds),
                 .hold_min     = std::chrono::seconds(options.models_hold_seconds)},

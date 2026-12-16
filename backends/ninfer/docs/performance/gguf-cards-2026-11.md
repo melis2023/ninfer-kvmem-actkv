@@ -4,7 +4,7 @@ Prompt and decode rates of the GGUF families on eight cards from one release bui
 the CUDA 12.9 package before Blackwell and the CUDA 13.4 package on Blackwell): Gemma 4 26B-A4B and
 31B, Flint, Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash. Each prompt runs twice: with the built-in
 device profile, whose bands stage the MMQ tiles through `cp.async`
-([what is calibrated](../device-profiles.md#what-is-calibrated)), and with the same bands on the
+([what is calibrated](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated)), and with the same bands on the
 compiled tile loop. Both give the same mean NLL on every card. The setup is at the
 [end](#how-these-were-measured).
 

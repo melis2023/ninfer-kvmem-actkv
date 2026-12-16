@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 
 namespace ninfer::runtime {
 
@@ -41,12 +42,34 @@ effective_output_capacity(std::uint32_t requested_output_tokens, std::uint32_t m
     return std::min(requested_output_tokens, max_context - prompt_tokens + std::uint32_t{1});
 }
 
-// Resolves the request's thinking cap against its output capacity. A request without a cap is left
-// untouched. `control_token_count` is the length of the early-close control suffix.
+// The thinking cap that keeps `reserve` tokens of a request's output capacity C for the answer,
+// behind `control` early-close tokens: at most a third of C, or 64 tokens. None for a capacity too
+// short to hold the answer, the control and one thinking token.
+[[nodiscard]] constexpr std::optional<std::uint32_t>
+reserved_thinking_budget(std::uint32_t reserve, std::uint32_t C, std::uint32_t control) noexcept {
+    const std::uint32_t answer = std::min(reserve, std::max(std::uint32_t{64}, C / 3U));
+    if (reserve == 0 || control == 0 || C <= answer || C - answer <= control) {
+        return std::nullopt;
+    }
+    return C - answer - control;
+}
+
+// Resolves the request's thinking cap against its output capacity: its budget or the cap its answer
+// reserve leaves, whichever is lower, so a budget near or past the output limit still leaves an
+// answer. `control_token_count` is the length of the early-close control suffix.
 constexpr void apply_effective_thinking_budget(ThinkingControlOptions& thinking,
                                                std::uint32_t capacity,
                                                std::uint32_t control_token_count) noexcept {
-    if (!thinking.budget.has_value()) { return; }
+    const std::optional<std::uint32_t> reserved =
+        reserved_thinking_budget(thinking.answer_reserve, capacity, control_token_count);
+    if (reserved && (!thinking.budget || *reserved < *thinking.budget)) {
+        thinking.effective_budget = reserved;
+        return;
+    }
+    if (!thinking.budget) {
+        thinking.effective_budget.reset();
+        return;
+    }
     const EffectiveThinkingBudget effective =
         effective_thinking_budget(*thinking.budget, capacity, control_token_count + 1U);
     thinking.effective_budget      = effective.effective_budget;

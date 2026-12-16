@@ -234,17 +234,6 @@ void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* 
 void add_fixed_parts(unsigned long long* sums, const unsigned long long* const* parts, int count,
                      std::int64_t n, cudaStream_t stream);
 
-// One projection of every expert: expert e's `rows` rows of `k` values start at experts[e].
-struct MoeTable {
-    const void* const* experts = nullptr; // device array [experts]
-    std::int64_t row_bytes     = 0;
-    int rows                   = 0;
-    int k                      = 0;
-    bool aligned16             = false; // every expert's base pointer is 16-byte aligned
-    // The engine's permission for NVFP4 activations in the matrix products (moe_matrix_fp4).
-    bool a4 = false;
-};
-
 // Where a product over experts puts pair p's row r.
 struct MoeOutput {
     __nv_bfloat16* bf16 = nullptr; // [pairs][rows], or

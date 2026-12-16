@@ -15,6 +15,8 @@ add_library(ninfer_serve STATIC
   rerank.cpp
   systemone.cpp
   decisions_http.cpp
+  dexter_protocol.cpp
+  dexter_server.cpp
   llamacpp_http.cpp
   openai_common.cpp
   openai_responses_request.cpp
@@ -40,6 +42,7 @@ add_library(ninfer_serve STATIC
   serve_options.cpp
   stop_control.cpp
   model_registry.cpp
+  conversation_homes.cpp
 )
 ninfer_internal_includes(ninfer_serve)
 target_link_libraries(ninfer_serve PRIVATE kvmem)

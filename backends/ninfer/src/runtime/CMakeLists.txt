@@ -50,6 +50,7 @@ ninfer_stamp_build_id(ninfer_runtime_support)
 
 # Public Engine and common contracts; model execution remains in the model layer.
 add_library(ninfer_engine STATIC
+  engine/action_engine.cpp
   engine/model_instance.cpp
   engine/qwen4_exp_core.cpp
   engine/gemma4_core.cpp

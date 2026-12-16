@@ -333,7 +333,9 @@ def quantize_q8_0(values: np.ndarray) -> np.ndarray:
     d = np.abs(blocks).max(axis=-1) / np.float32(127.0)
     inverse = np.divide(np.float32(1.0), d, out=np.zeros_like(d), where=d != 0)
     scaled = blocks * inverse[..., None]
-    codes = (np.sign(scaled) * np.floor(np.abs(scaled) + np.float32(0.5))).astype(np.int8)
+    magnitude = np.abs(scaled)
+    whole = np.floor(magnitude)  # magnitude + 0.5 would round 0.49999997 up to 1 in FP32
+    codes = (np.sign(scaled) * (whole + (magnitude - whole >= np.float32(0.5)))).astype(np.int8)
     out = np.empty((rows, blocks.shape[1], 34), dtype=np.uint8)
     out[..., :2] = d.astype("<f2")[..., None].view(np.uint8)
     out[..., 2:] = codes.view(np.uint8)

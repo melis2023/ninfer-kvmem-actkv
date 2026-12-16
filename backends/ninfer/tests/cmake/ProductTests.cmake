@@ -116,6 +116,10 @@ ninfer_add_test(ninfer_stop_control_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_stop_control.cpp"
   LIBRARIES ninfer_serve)
 
+ninfer_add_test(ninfer_dexter_protocol_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_dexter_protocol.cpp"
+  LIBRARIES ninfer_serve ninfer::json)
+
 ninfer_add_test(ninfer_http_error_handler_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_error_handler.cpp"
   LIBRARIES ninfer_serve)

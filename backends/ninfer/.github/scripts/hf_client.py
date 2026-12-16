@@ -1,20 +1,12 @@
-"""HF bucket access for CI jobs: each call retried on transient failures, progress bars throttled.
+"""HF bucket access for CI jobs: each call retried on transient failures, quiet transfers in CI.
 
 Every bucket call gets its own budget of one try and RETRIES retries, so a long transfer that
 succeeds on its fourth attempt leaves the next call five retries again. A transient failure is a
 transport error (dropped connection, protocol error, timeout) or an HTTP 408, 425, 429 or 5xx
 answer; a missing file, a refused credential or another 4xx answer fails at once.
-
-huggingface_hub draws Xet transfers as tqdm bars that it refreshes several times a second. Without
-a terminal each refresh is a line, plus empty lines from cursor movement: the step that backed up
-the 6.2 GB universal Linux package of Native release 43396928446 logged 1,605 lines. ProgressLog
-shows each bar's newest state at most once per interval and once more at the end.
 """
-import atexit
-import io
-import re
+import os
 import sys
-import threading
 import time
 
 RETRIES = 5
@@ -23,9 +15,6 @@ RETRY_STATUSES = (408, 425, 429)
 # Local and programming errors; a transport error is none of these.
 PERMANENT = (FileNotFoundError, NotADirectoryError, IsADirectoryError, PermissionError, ValueError,
              TypeError, KeyError, AttributeError)
-ESCAPE = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
-# tqdm's left part: "<description>: <percent>%|", the percent missing while the total is unknown.
-BAR = re.compile(r'^(?P<name>[^|]*?):\s*(?:\d+%)?\|')
 
 
 def transient(error):
@@ -65,83 +54,10 @@ class RetryingApi:
         return call
 
 
-class ProgressLog(io.TextIOBase):
-    """Pass text through, but print each progress bar's newest state at most once per interval."""
-
-    def __init__(self, stream, interval=30.0, clock=time.monotonic):
-        self._stream, self._interval, self._clock = stream, interval, clock
-        self._pending = ''
-        self._bars = {}
-        self._changed = set()
-        self._due = 0.0
-        self._lock = threading.Lock()
-
-    @property
-    def encoding(self):
-        return getattr(self._stream, 'encoding', 'utf-8')
-
-    def writable(self):
-        return True
-
-    def isatty(self):
-        return False
-
-    def fileno(self):
-        return self._stream.fileno()
-
-    def write(self, text):
-        with self._lock:
-            *segments, self._pending = re.split(r'[\r\n]', self._pending + text)
-            for segment in segments:
-                self._take(segment)
-            if self._changed and self._clock() >= self._due:
-                self._emit()
-        return len(text)
-
-    def _take(self, segment):
-        segment = ESCAPE.sub('', segment).rstrip()
-        if not segment.strip():
-            return
-        match = BAR.match(segment)
-        if match is None:
-            self._stream.write(segment + '\n')
-            return
-        # "Processing Files (3 / 6)" and "[+ 4 files]" count completed files: one bar each.
-        name = re.sub(r'\(\d+ / \d+\)|\[\+ \d+ files\]', '#', match['name'].strip())
-        self._bars[name] = segment
-        self._changed.add(name)
-
-    def _emit(self):
-        for name, segment in self._bars.items():
-            if name in self._changed:
-                self._stream.write(segment + '\n')
-        self._changed.clear()
-        self._stream.flush()
-        self._due = self._clock() + self._interval
-
-    def flush(self):
-        with self._lock:
-            self._stream.flush()
-
-    def close(self):
-        with self._lock:
-            if self._pending:
-                self._take(self._pending)
-                self._pending = ''
-            if self._changed:
-                self._emit()
-            self._stream.flush()
-
-
-def throttle_progress(interval=30.0):
-    """Route stderr, where tqdm draws, through a ProgressLog unless it is a terminal."""
-    if sys.stderr is None or sys.stderr.isatty() or isinstance(sys.stderr, ProgressLog):
-        return
-    sys.stderr = ProgressLog(sys.stderr, interval)
-    atexit.register(sys.stderr.close)
-
-
 def open_api():
     """An HfApi whose calls retry transient failures."""
+    # The Hub reads this flag at import time. Xet and regular transfers both use its tqdm.
+    if sys.stderr is None or not sys.stderr.isatty():
+        os.environ['HF_HUB_DISABLE_PROGRESS_BARS'] = '1'
     from huggingface_hub import HfApi
     return RetryingApi(HfApi())

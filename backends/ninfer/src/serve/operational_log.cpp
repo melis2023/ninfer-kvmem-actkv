@@ -335,13 +335,14 @@ OperationalRecord render_request_done(const RequestLogContext& context,
                 << product::format_pretty_count(metrics.ngram_archive.sources) << " sources";
         }
     }
-    if (outcome.thinking.requested_budget) {
+    // A cap the answer reserve set shows once it closed the reasoning.
+    if (const auto& cap = outcome.thinking.effective_budget ? outcome.thinking.effective_budget
+                                                            : outcome.thinking.requested_budget;
+        cap && (outcome.thinking.requested_budget || outcome.thinking.injected_tokens != 0)) {
         out << " | thinking "
             << product::format_pretty_count(outcome.thinking.model_thinking_tokens) << '/'
-            << product::format_pretty_count(
-                   outcome.thinking.effective_budget.value_or(*outcome.thinking.requested_budget));
-        if (outcome.thinking.effective_budget &&
-            *outcome.thinking.effective_budget != *outcome.thinking.requested_budget) {
+            << product::format_pretty_count(*cap);
+        if (outcome.thinking.requested_budget && *cap != *outcome.thinking.requested_budget) {
             out << " (requested "
                 << product::format_pretty_count(*outcome.thinking.requested_budget) << ")";
         }

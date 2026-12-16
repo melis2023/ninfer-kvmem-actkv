@@ -111,6 +111,11 @@ struct WeightRowPlanes {
                                    std::initializer_list<std::int32_t> internal_shape);
 // Existing Weight ABI: complete quantized parents, direct regions, and RowSplit row views.
 // Arbitrary FP8/NVFP4 regions use their explicit planes until a native consumer supports them.
-[[nodiscard]] Weight native_weight(const WeightView& view, float input_divisor = 0.0F);
+// The supported consumer is the native MoE expert bank: with `expert_bank`, a row-scaled FP8
+// binding may be a row-range slice of its fused parent -- the codes and per-row scales address that
+// range exactly. Every other consumer still requires the complete parent, and NVFP4 never accepts a
+// slice (`expert_bank` does not relax it).
+[[nodiscard]] Weight native_weight(const WeightView& view, float input_divisor = 0.0F,
+                                   bool expert_bank = false);
 
 } // namespace ninfer

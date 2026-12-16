@@ -1,8 +1,9 @@
 // FP16 recurrent-state storage against FP32 over a long decode, through the public
 // gated_delta_net Op. Both chains see identical inputs; the FP16 chain rounds its stored state
-// once per call. Reports the output error per step (relative L2 over all heads) and fails if it
-// exceeds 2e-2 -- five bf16 rounding steps -- anywhere, or if it trends upward (the last quarter's
-// mean above twice the second quarter's).
+// after every token, so a third chain that takes the same tokens one call each must give its bits
+// (widths below the chunked prefill kernels' 64). Reports the output error per step (relative L2
+// over all heads) and fails if it exceeds 2e-2 -- five bf16 rounding steps -- anywhere, or if it
+// trends upward (the last quarter's mean above twice the second quarter's).
 //
 // Inputs mimic the 27B's layer statistics loosely: 16 query/key heads and 48 value heads,
 // normalized q/k, per-head decays from short (alpha 0.9) to near-lossless memory (alpha 0.9999),
@@ -76,20 +77,26 @@ int main(int argc, char** argv) {
         dg.copy_from_host(g.data(), g.size() * 4);
         db.copy_from_host(beta.data(), beta.size() * 4);
         const std::size_t state_elems = static_cast<std::size_t>(kDim) * kDim * kHv;
-        ninfer::test::GuardedDeviceBuffer s32(state_elems * 4), s16(state_elems * 2);
+        ninfer::test::GuardedDeviceBuffer s32(state_elems * 4), s16(state_elems * 2),
+            s16_single(state_elems * 2);
         s32.fill(0);
         s16.fill(0);
+        s16_single.fill(0);
         const std::size_t out_bytes = static_cast<std::size_t>(kDim) * kHv * width * 2;
-        ninfer::test::GuardedDeviceBuffer o32(out_bytes), o16(out_bytes);
+        ninfer::test::GuardedDeviceBuffer o32(out_bytes), o16(out_bytes), o16_single(out_bytes);
         ninfer::WorkspaceArena ws(std::max<std::size_t>(
             256, ninfer::ops::gated_delta_net_workspace_capacity_bytes(kQk, kHv, true, width,
                                                                         width)));
         Tensor state32(s32.data(), DType::FP32, {kDim, kDim, kHv});
         Tensor state16(s16.data(), DType::FP16, {kDim, kDim, kHv});
+        Tensor state16_single(s16_single.data(), DType::FP16, {kDim, kDim, kHv});
+        const bool one_by_one = width > 1 && width < 64;
         const float scale = 1.0F / std::sqrt(static_cast<float>(kDim));
 
         std::vector<std::uint16_t> h32(static_cast<std::size_t>(kDim) * kHv * width);
         std::vector<std::uint16_t> h16(h32.size());
+        std::vector<std::uint16_t> single(h16.size());
+        bool equal = true;
         std::vector<double> err(kSteps / width);
         double worst = 0.0;
         for (int call = 0; call < kSteps / width; ++call) {
@@ -110,9 +117,21 @@ int main(int argc, char** argv) {
                                          nullptr);
             ninfer::ops::gated_delta_net(tq, tk, tv, tg, tb, scale, true, ws, state16, out16,
                                          nullptr);
+            for (int t = 0; one_by_one && t < width; ++t) {
+                Tensor out(static_cast<std::uint8_t*>(o16_single.data()) +
+                               static_cast<std::size_t>(t) * kDim * kHv * 2,
+                           DType::BF16, {kDim, kHv, 1});
+                ninfer::ops::gated_delta_net(
+                    tq.slice(2, t, 1), tk.slice(2, t, 1), tv.slice(2, t, 1), tg.slice(1, t, 1),
+                    tb.slice(1, t, 1), scale, true, ws, state16_single, out, nullptr);
+            }
             ninfer::test::cuda_check(cudaDeviceSynchronize(), "gated_delta_net");
             o32.copy_to_host(h32.data(), h32.size() * 2);
             o16.copy_to_host(h16.data(), h16.size() * 2);
+            if (one_by_one) {
+                o16_single.copy_to_host(single.data(), single.size() * 2);
+                equal = equal && single == h16;
+            }
             double num = 0.0, den = 0.0;
             for (std::size_t i = 0; i < h32.size(); ++i) {
                 const double a = oracle::bf16_to_f32(h32[i]);
@@ -134,7 +153,15 @@ int main(int argc, char** argv) {
         std::cout << "width " << width << ": relative output error, mean by quarter " << q1 << ' '
                   << q2 << ' ' << mean(calls / 2, 3 * calls / 4) << ' ' << q4 << ", worst "
                   << worst << '\n';
-        const bool ok = worst <= 2e-2 && q4 <= 2.0 * q2;
+        if (one_by_one) {
+            std::vector<std::uint16_t> together(state_elems), apart(state_elems);
+            s16.copy_to_host(together.data(), state_elems * 2);
+            s16_single.copy_to_host(apart.data(), state_elems * 2);
+            equal = equal && together == apart;
+            std::cout << "width " << width << (equal ? " equals" : " DIFFERS from")
+                      << " one call a token\n";
+        }
+        const bool ok = worst <= 2e-2 && q4 <= 2.0 * q2 && equal;
         std::cout << (ok ? "OK" : "FAIL") << " FP16 GDN state tracks FP32 over " << kSteps
                   << " tokens\n";
         return ok ? 0 : 1;

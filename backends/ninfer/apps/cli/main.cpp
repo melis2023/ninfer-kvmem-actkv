@@ -208,10 +208,12 @@ void print_generation_summary(const ninfer::GenerationResult& result,
     print_metric("prompt tokens", std::to_string(result.prompt.prompt_tokens));
     print_metric("reused prompt tokens", std::to_string(result.reused_prompt_tokens));
     print_metric("generated tokens", std::to_string(generated));
-    if (result.thinking.requested_budget) {
-        print_metric("thinking budget", std::to_string(*result.thinking.requested_budget));
+    if (result.thinking.requested_budget || result.thinking.effective_budget) {
+        if (result.thinking.requested_budget) {
+            print_metric("thinking budget", std::to_string(*result.thinking.requested_budget));
+        }
         if (result.thinking.effective_budget &&
-            *result.thinking.effective_budget != *result.thinking.requested_budget) {
+            result.thinking.effective_budget != result.thinking.requested_budget) {
             print_metric("effective thinking budget",
                          std::to_string(*result.thinking.effective_budget));
         }
@@ -398,6 +400,7 @@ int main(int argc, char** argv) {
         request.execution.bad_words               = cli.bad_words;
         request.execution.requested_output_tokens = cli.max_new;
         request.execution.thinking.budget         = cli.thinking_budget;
+        request.execution.thinking.answer_reserve = cli.thinking_answer_reserve;
         request.execution.thinking.loop           = cli.reasoning_loop;
         request.stop.token_ids                    = cli.stop_token_ids;
         request.stop.strings                      = cli.stop_strings;
@@ -459,6 +462,10 @@ int main(int argc, char** argv) {
         engine_options.cuda_memory_probe_step_bytes = cli.cuda_memory_probe_step_bytes;
         engine_options.mlp_a8_decode            = cli.mlp_a8_decode;
         engine_options.prefill_a8               = cli.prefill_a8;
+        engine_options.fp8_fuse_rmsnorm         = cli.fp8_fuse_rmsnorm;
+        engine_options.fp8_fuse_gated_norm      = cli.fp8_fuse_gated_norm;
+        engine_options.ada_fp8                  = cli.ada_fp8;
+        engine_options.ada_fp8_fallback         = cli.ada_fp8_fallback;
         engine_options.nvfp4_w4a8_int           = cli.nvfp4_w4a8_int;
         engine_options.nvfp4_w4a16              = cli.nvfp4_w4a16;
         engine_options.prefill_cublas           = cli.prefill_cublas;

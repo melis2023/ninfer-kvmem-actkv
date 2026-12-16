@@ -4,6 +4,8 @@
 
 #include "ops/op_tester.h"
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -44,9 +46,22 @@ int verify_equal(const std::string& label, const std::vector<std::uint16_t>& lhs
     return 1;
 }
 
+// Recurrent values as a state of `dtype` stores them.
+std::vector<std::uint8_t> stored_state(const std::vector<float>& values, DType dtype) {
+    std::vector<std::uint8_t> bytes(values.size() * dtype_size(dtype));
+    if (dtype == DType::FP32) {
+        std::memcpy(bytes.data(), values.data(), bytes.size());
+        return bytes;
+    }
+    std::vector<__half> halves(values.size());
+    for (std::size_t i = 0; i < values.size(); ++i) { halves[i] = __float2half_rn(values[i]); }
+    std::memcpy(bytes.data(), halves.data(), bytes.size());
+    return bytes;
+}
+
 int run_case(std::int32_t value_heads, std::int32_t width, std::int32_t batch,
              std::vector<std::int32_t> valid_columns, std::uint32_t seed,
-             std::int32_t qk_heads = 16) {
+             std::int32_t qk_heads = 16, DType state_dtype = DType::FP32) {
     const std::int32_t kQkHeads = qk_heads;
     const bool dense                = valid_columns.empty();
     if (dense) { valid_columns.assign(static_cast<std::size_t>(batch), width); }
@@ -71,9 +86,10 @@ int run_case(std::int32_t value_heads, std::int32_t width, std::int32_t batch,
     v_bits[1] = 0x0001U;
     g[0]      = std::bit_cast<float>(0x80000000U);
     beta[0]   = std::bit_cast<float>(0x00000001U);
-    std::vector<float> state(state_elements);
-    fill_uniform(state, seed + 5, -0.03F, 0.03F);
-    state[0] = std::bit_cast<float>(0x80000000U);
+    std::vector<float> state_values(state_elements);
+    fill_uniform(state_values, seed + 5, -0.03F, 0.03F);
+    state_values[0]                       = std::bit_cast<float>(0x80000000U);
+    const std::vector<std::uint8_t> state = stored_state(state_values, state_dtype);
 
     std::vector<std::int32_t> initial_slots(static_cast<std::size_t>(batch));
     for (std::int32_t row = 0; row < batch; ++row) {
@@ -87,7 +103,7 @@ int run_case(std::int32_t value_heads, std::int32_t width, std::int32_t batch,
     DeviceBuffer device_beta     = to_device(beta);
     DeviceBuffer reference_state = to_device(state);
     DeviceBuffer reference_final(static_cast<std::size_t>(kStateDim) * kStateDim * value_heads *
-                                 batch * sizeof(float));
+                                 batch * dtype_size(state_dtype));
     DeviceBuffer record_state   = to_device(state);
     DeviceBuffer device_initial = to_device(initial_slots);
     DeviceBuffer device_valid;
@@ -109,10 +125,10 @@ int run_case(std::int32_t value_heads, std::int32_t width, std::int32_t batch,
     Tensor v(device_v.p, DType::BF16, {kStateDim, value_heads, width, batch});
     Tensor g_tensor(device_g.p, DType::FP32, {value_heads, width, batch});
     Tensor beta_tensor(device_beta.p, DType::FP32, {value_heads, width, batch});
-    Tensor reference_states(reference_state.p, DType::FP32,
+    Tensor reference_states(reference_state.p, state_dtype,
                             {kStateDim, kStateDim, value_heads, slots});
-    Tensor record_states(record_state.p, DType::FP32, {kStateDim, kStateDim, value_heads, slots});
-    Tensor reference_final_states(reference_final.p, DType::FP32,
+    Tensor record_states(record_state.p, state_dtype, {kStateDim, kStateDim, value_heads, slots});
+    Tensor reference_final_states(reference_final.p, state_dtype,
                                   {kStateDim, kStateDim, value_heads, batch});
     Tensor valid;
     if (!dense) { valid = Tensor(device_valid.p, DType::I32, {batch}); }
@@ -210,7 +226,8 @@ int run_case(std::int32_t value_heads, std::int32_t width, std::int32_t batch,
 
     int failures             = 0;
     const std::string suffix = " Hv=" + std::to_string(value_heads) +
-                               " T=" + std::to_string(width) + " B=" + std::to_string(batch);
+                               " T=" + std::to_string(width) + " B=" + std::to_string(batch) +
+                               (state_dtype == DType::FP16 ? " FP16 state" : "");
     const std::vector<std::uint16_t> reference_output_bits =
         from_device<std::uint16_t>(reference_out, value_elements);
     const std::vector<std::uint16_t> record_output_bits =
@@ -277,8 +294,7 @@ int run_case(std::int32_t value_heads, std::int32_t width, std::int32_t batch,
         }
     }
 
-    const std::vector<float> state_after = from_device<float>(record_state, state_elements);
-    if (std::memcmp(state_after.data(), state.data(), state_elements * sizeof(float)) != 0) {
+    if (from_device<std::uint8_t>(record_state, state.size()) != state) {
         std::cerr << "replay record modified source state" << suffix << "\n";
         ++failures;
     }
@@ -342,6 +358,10 @@ int main() {
     failures += run_case(9, 6, 3, {6, 1, 4}, 1797U, 3);
     failures += run_case(9, 1, 3, {}, 1798U, 3);
     failures += run_case(10, 16, 2, {11, 16}, 1799U, 5);
+    // A state stored in FP16 is rounded after every token, as one call a token rounds it.
+    failures += run_case(48, 6, 8, {6, 5, 4, 3, 2, 1, 6, 2}, 1801U, 16, DType::FP16);
+    failures += run_case(32, 3, 1, {}, 1803U, 16, DType::FP16);
+    failures += run_case(32, 33, 1, {}, 1805U, 16, DType::FP16);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net_replay_record\n";
     return failures == 0 ? 0 : 1;
 }

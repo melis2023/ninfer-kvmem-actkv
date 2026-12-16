@@ -14,6 +14,7 @@ from .codecs.fp8_row import encode_fp8_row_interleaved, encode_fp8_row_scaled
 from .codecs.nvfp4 import encode_nvfp4
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
+    CodedBf16Format,
     DirectFormat,
     Fp8RowFormat,
     GgufFormat,
@@ -24,6 +25,7 @@ from .formats import (
 from .layouts import (
     block_scale_geometry,
     gguf_blocks_geometry,
+    row_blocks_geometry,
     row_scale_geometry,
     row_interleaved_geometry,
     row_split_geometry,
@@ -42,6 +44,15 @@ class TensorOutput:
         self.format = get_format(obj.format)
         self._padding_initialized = False
         self._divisors: list[bytes | None] = [None] * obj.divisors
+        # Squared error of the stored values against the source's, and the source's energy.
+        self.squared_error = 0.0
+        self.energy = 0.0
+
+    def note_error(self, source: torch.Tensor, stored: torch.Tensor) -> None:
+        """Add what rounding `source` to `stored` cost to the conversion report's error."""
+        exact = source.to(device=stored.device, dtype=torch.float64)
+        self.squared_error += float((stored.to(torch.float64) - exact).square().sum())
+        self.energy += float(exact.square().sum())
 
     def write_bytes(self, offset: int, data: bytes | memoryview) -> None:
         self.writer.write_region(self.object.id, offset, data)
@@ -148,9 +159,11 @@ class TensorOutput:
             self.write_bytes(
                 g.scale_plane_offset + row_begin * 2, block[local.scale_plane_offset :]
             )
-        elif isinstance(self.format, GgufFormat):
-            # The rows are the exporter's own block bytes; nothing is decoded or re-encoded.
-            g = gguf_blocks_geometry(self.format, obj.shape)
+        elif isinstance(self.format, (GgufFormat, CodedBf16Format)):
+            # The rows are the source's own block bytes; nothing is decoded or re-encoded.
+            geometry = (gguf_blocks_geometry if isinstance(self.format, GgufFormat)
+                        else row_blocks_geometry)
+            g = geometry(self.format, obj.shape)
             block = codes.contiguous()
             if block.dtype != torch.uint8 or tuple(block.shape) != (rows, g.row_bytes):
                 raise ValueError(

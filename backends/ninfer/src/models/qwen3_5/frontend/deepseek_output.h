@@ -93,9 +93,9 @@ private:
 // The DSML forms of tool_call_text_format and structured_tool_call_format (tool_call_parser.h),
 // XGrammar structural tags. The first is free text whose calls blocks follow the markup above,
 // starting inside the forced call when the prompt opened one; the second is the calls block a
-// structured final response may give instead. A strict tool's parameters follow its JSON Schema,
-// marked string="true" exactly when a value is a string; another's are each declared parameter at
-// most once, in declaration order, as text.
+// structured final response may give instead, or the rest of the block a forced call opened. A
+// strict tool's parameters follow its JSON Schema, marked string="true" exactly when a value is a
+// string; another's are each declared parameter at most once, in declaration order, as text.
 [[nodiscard]] std::string deepseek_tool_call_text_format(const ToolCallOutputContract& contract);
 [[nodiscard]] std::string
 deepseek_structured_tool_call_format(const ToolCallOutputContract& contract);

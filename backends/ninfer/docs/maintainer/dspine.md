@@ -3,7 +3,7 @@
 DSpine ([Tencent](https://github.com/Tencent/DSpine), "Draft in Parallel, Condition Through
 Depth: Adjacent Causal Injection for Speculative Decoding",
 [arXiv 2609.36173](https://arxiv.org/abs/2609.36173), Apache-2.0) is a masked-block drafter of the
-[DFlash](dflash.md) family. Its layers attend a ring of the target's tapped hidden states as
+[DFlash](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html) family. Its layers attend a ring of the target's tapped hidden states as
 DFlash's do, but causally inside the drafted block. After every layer a code bridge writes into each
 block column a message from the column before it, so the drafter carries the predicted
 predecessor's features through its depth. A serial refinement of the last write then chains the
@@ -18,16 +18,16 @@ rows, of which it scores 200,058; the drafter reads zero logits in the others). 
 ([converted](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3)). The other families'
 paths have run only in synthetic tests, against drafters of their geometry with random weights.
 
-This reference owns the drafter's mathematics, artifact and state. [DFlash and DFlash2](dflash.md)
+This reference owns the drafter's mathematics, artifact and state. [DFlash and DFlash2](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html)
 defines the conditioning, verification and publication that DSpine shares, and
-[Engine architecture](engine-architecture.md) the scheduling.
+[Engine architecture](https://iamwavecut.github.io/ninfer-all/docs/maintainer/engine-architecture.html) the scheduling.
 
 | Code | Owns |
 |---|---|
 | [`tools/convert/dspine.py`](../../tools/convert/dspine.py) | the checkpoint's validation and the `dspine` component |
 | [`models/dspine/config.h`](../../src/models/dspine/config.h), [`model.h`](../../src/models/dspine/model.h) | the config and the materialized drafter |
 | [`models/dspine/drafter.h`](../../src/models/dspine/drafter.h) | the context projection, the drafted block and the head-write table |
-| [`models/dspine/runtime.h`](../../src/models/dspine/runtime.h) | lanes, features and staging for Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2, and for Inkling 2's [DFlash2 drafter](dflash.md#inkling-2) |
+| [`models/dspine/runtime.h`](../../src/models/dspine/runtime.h) | lanes, features and staging for Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2, and for Inkling 2's [DFlash2 drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#inkling-2) |
 | [`ops/dspine.h`](../../include/ninfer/ops/dspine.h) | the bridge and refinement Ops |
 
 ## The artifact
@@ -93,7 +93,7 @@ multiple of 32 up to 512, a block of 2 to 16, a trained window of 2048, 4096 or 
 
 ## Conditioning and context
 
-The drafter conditions on the target as [DFlash](dflash.md#target-conditioning-and-context) does:
+The drafter conditions on the target as [DFlash](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#target-conditioning-and-context) does:
 the tapped layers' features side by side, projected and normalized into `c_t`, and each layer's
 context K and V projected from `c_t`. The family defines a tap:
 
@@ -217,7 +217,7 @@ proposal unless `--ngram-draft-tokens` sets its width, at least the draft window
 A copy round of several requests runs the drafter at that width as well, for the rows without a
 copy, so above one request the width is at most the block less one. Under `--adaptive-mtp` the
 Qwen3.5 core drafts and verifies each round without a copy at the window K or at K/2, whichever
-the measured survival and round time favor ([Adaptive MTP](../serving.md#adaptive-mtp)). The
+the measured survival and round time favor ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). The
 block is causal, so a narrow round drafts the first K/2 drafts of the wide round, up to the
 rounding of kernels that take another route at the other width; a DFlash or DFlash2 block attends
 both ways and drafts other tokens at another width.
@@ -226,7 +226,7 @@ both ways and drafts other tokens at another width.
 
 **Qwen3.5 core.** The ring is the masked draft's local state, one per state image, so checkpoints,
 forks, Host replicas and the hybrid prefix cache carry it as they carry DFlash2's
-([backend storage](dflash.md#backend-storage-and-lifecycle)). Pending features and their catch-up
+([backend storage](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#backend-storage-and-lifecycle)). Pending features and their catch-up
 are DFlash's. The head-write table is a persistent tensor beside the draft context, and the drafter's
 weights load on the head's device (rank 0 of pipeline stages or tensor parallelism). Session
 persistence (`--slot-save-path`) refuses DSpine as it refuses DFlash and DFlash2. The Legacy disk
@@ -240,7 +240,7 @@ drafter's artifact digest and ring capacity.
 
 **Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2** keep their own sequences, so
 [`dspine::Runtime`](../../src/models/dspine/runtime.h) holds the drafter's state beside them (and
-Inkling 2's [DFlash2 drafter's](dflash.md#inkling-2), with a ring of its trained window): a ring
+Inkling 2's [DFlash2 drafter's](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#inkling-2), with a ring of its trained window): a ring
 lane per sequence and one more per sequence with checkpoints, the head-write table, the features of
 a pass, and pinned staging. A pass stores the taps of the rows it computes. A prompt chunk commits
 its last window of rows into the sequence's lane; a decode step commits its rows with
@@ -254,7 +254,7 @@ hold state takes no lane, with the same consequence. Proposals for up to eight s
 block, eagerly.
 
 When the drafter taps one of DeepSeek-V4.1's decoder blocks (those after its last KV source block),
-the [prefill tail](../deepseek-v41.md#the-prefill-tail) is off: the drafter reads that block's output
+the [prefill tail](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-prefill-tail) is off: the drafter reads that block's output
 at every row the sequence keeps.
 
 ## Tests

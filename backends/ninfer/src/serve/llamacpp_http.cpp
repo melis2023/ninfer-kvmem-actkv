@@ -318,7 +318,7 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
         const auto body = parse_json_body(req);
         request         = parse_text_completion_request(body, request_limits(options_), dialect);
         request.generation.ngram_session = resolve_ngram_session(req, body, options_);
-        lease                            = lease_model(request.model, req);
+        lease                            = lease_model(request.model, req, &request.generation);
         request.model                    = lease.model();
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());

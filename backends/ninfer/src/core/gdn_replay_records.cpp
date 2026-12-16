@@ -9,7 +9,7 @@ namespace ninfer {
 namespace {
 
 constexpr std::size_t kRecordAlignment        = 256;
-constexpr std::int32_t kMaximumRecordCapacity = 8;
+constexpr std::int32_t kMaximumRecordCapacity = 64;
 
 void require_positive(std::int32_t value, const char* label) {
     if (value <= 0) {
@@ -36,7 +36,7 @@ void validate_spec(const GdnReplayRecordSpec& spec) {
     require_positive(spec.key_dim, "key dimension");
     require_positive(spec.value_dim, "value dimension");
     if (spec.record_capacity > kMaximumRecordCapacity) {
-        throw std::invalid_argument("GDN replay record capacity exceeds eight rows");
+        throw std::invalid_argument("GDN replay record capacity exceeds 64 rows");
     }
     if (spec.value_heads % spec.qk_heads != 0) {
         throw std::invalid_argument("GDN replay value heads must be grouped by Q/K heads");
@@ -144,6 +144,28 @@ GdnReplayRecordLayer GdnReplayRecords::layer(std::int32_t layer_index, std::int3
                         {spec.value_dim, spec.value_heads, active_width, rows}),
         .gate  = Tensor(gate.slice(3, outer_begin, 1).data, DType::FP32,
                         {2, spec.value_heads, active_width, rows}),
+    };
+}
+
+GdnReplayRecordLayer GdnReplayRecords::columns(std::int32_t layer_index, std::int32_t first,
+                                               std::int32_t count) const {
+    validate_spec(spec);
+    if (layer_index < 0 || layer_index >= spec.layers) {
+        throw std::out_of_range("GDN replay layer index out of range");
+    }
+    const std::int32_t block = spec.record_capacity * spec.width;
+    if (first < 0 || count <= 0 || first > block - count) {
+        throw std::out_of_range("GDN replay columns out of the layer's block");
+    }
+    const std::int64_t column = std::int64_t(layer_index) * block + first;
+    const auto at             = [&](const Tensor& plane, std::int32_t axis) {
+        return static_cast<std::byte*>(plane.data) + column * plane.nb[axis];
+    };
+    return GdnReplayRecordLayer{
+        .conv  = Tensor(at(conv, 1), DType::BF16, {spec.conv_channels, count, 1}),
+        .key   = Tensor(at(key, 2), DType::BF16, {spec.key_dim, spec.qk_heads, count, 1}),
+        .value = Tensor(at(value, 2), DType::BF16, {spec.value_dim, spec.value_heads, count, 1}),
+        .gate  = Tensor(at(gate, 2), DType::FP32, {2, spec.value_heads, count, 1}),
     };
 }
 

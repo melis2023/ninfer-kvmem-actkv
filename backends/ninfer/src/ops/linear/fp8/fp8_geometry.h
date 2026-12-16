@@ -25,6 +25,14 @@ using Fp8N34816K5120             = Fp8Geometry<34816, 5120>;
 using Fp8N248320K5120            = Fp8Geometry<248320, 5120>;
 using Fp8N5120K6144              = Fp8Geometry<5120, 6144>;
 using Fp8N5120K17408             = Fp8Geometry<5120, 17408>;
+// Qwen4-35B-A3B's five projection shapes (hidden 2048). They carry no Fp8GeometryId: the
+// geometry-id dispatch belongs to the linear_add family's fixed switch, and this family's chains
+// do not run those shapes (shapes/qwen4_a3b.cu registers them on the linear route tables).
+using Fp8N2048K4096              = Fp8Geometry<2048, 4096>;
+using Fp8N2048K2048              = Fp8Geometry<2048, 2048>;
+using Fp8N4096K2048              = Fp8Geometry<4096, 2048>;
+using Fp8N512K2048               = Fp8Geometry<512, 2048>;
+using Fp8N248320K2048            = Fp8Geometry<248320, 2048>;
 using Fp8Activation5120Geometry  = Fp8ActivationGeometry<5120>;
 using Fp8Activation6144Geometry  = Fp8ActivationGeometry<6144>;
 using Fp8Activation17408Geometry = Fp8ActivationGeometry<17408>;

@@ -15,6 +15,7 @@
 namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
+struct ToolCallOutputContract;
 
 // The special tokens of the dialect; -1 where the vocabulary lacks one.
 struct GemmaMarkers {
@@ -73,5 +74,9 @@ private:
 
 // `call:NAME{...}` (the text between the call markers) as a structured call; false when unreadable.
 [[nodiscard]] bool parse_gemma_call(std::string_view region, GeneratedToolCall& out);
+
+// The calls a structured final response may give instead (an XGrammar structural tag), or the rest
+// of the call the prompt opened and any further calls: declared names, the arguments as free text.
+[[nodiscard]] std::string gemma_structured_tool_call_format(const ToolCallOutputContract& contract);
 
 } // namespace ninfer::models::qwen3_5::frontend

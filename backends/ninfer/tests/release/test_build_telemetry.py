@@ -23,7 +23,10 @@ class BuildTelemetryTest(unittest.TestCase):
                     [], 0, stdout="".join(f"{key}\t{value}\n" for key, value in stats.items()))), \
                 patch("builtins.print"):
             path = Path(temp) / "progress.jsonl"
-            TELEMETRY.sample(path)
+            summary = TELEMETRY.cache_summary(TELEMETRY.sample(path))
+            self.assertIn("42 hits, 3 misses", summary)
+            self.assertIn("internal_error=2", summary)
+            self.assertNotIn("cache_size_kibibyte", summary)
             report = json.loads(path.read_text())
             self.assertEqual(report["internal_error"], 2)
             self.assertEqual(report["direct_cache_hit"], 42)
@@ -35,5 +38,5 @@ class BuildTelemetryTest(unittest.TestCase):
                 patch.object(TELEMETRY.subprocess, "run", side_effect=subprocess.TimeoutExpired("ccache", 5)), \
                 patch("builtins.print"):
             path = Path(temp) / "progress.jsonl"
-            TELEMETRY.sample(path)
+            self.assertIn("TimeoutExpired", TELEMETRY.cache_summary(TELEMETRY.sample(path)))
             self.assertEqual(json.loads(path.read_text())["cache_statistics_unavailable"], "TimeoutExpired")

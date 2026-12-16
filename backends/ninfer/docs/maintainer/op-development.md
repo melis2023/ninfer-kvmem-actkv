@@ -23,9 +23,9 @@ The remaining authorities are:
 
 - `include/ninfer/ops/<family>.h` — the formula, represented inputs, supported domain, outputs,
   state effects, alias rules, and workspace contract of a concrete Op;
-- [`tests/README.md`](../../tests/README.md) — test organization, commands, and common reporting
+- [`tests/README.md`](https://iamwavecut.github.io/ninfer-all/tests/) — test organization, commands, and common reporting
   mechanisms;
-- [`bench/README.md`](../../bench/README.md) — benchmark executables, command lines, fixtures, and
+- [`bench/README.md`](https://iamwavecut.github.io/ninfer-all/bench/) — benchmark executables, command lines, fixtures, and
   measurement behavior;
 - family-specific maintainer references — current family design that cannot be expressed in its
   contract header.
@@ -449,13 +449,13 @@ even when they live in the horizontal `wrapper/` directory. Ordinary sources con
 and Volta projection units contribute to `ninfer_ops` too; `src/ops/CMakeLists.txt` compiles them
 for their tier's architecture alone (`ninfer_ops_route_family`), so their entry points must refuse
 other cards before a launch. Shape files retain their `.cpp` or `.cu`
-language and separate translation units. See [Build system](build-system.md) for the target policy.
+language and separate translation units. See [Build system](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html) for the target policy.
 
 ## 6. Qualification
 
 Semantic Op tests live under `tests/ops/` and invoke the public contract independently of model call
 order. They link the Op layer and required core libraries rather than a model implementation. Commands and
-common reporting behavior belong in [`tests/README.md`](../../tests/README.md).
+common reporting behavior belong in [`tests/README.md`](https://iamwavecut.github.io/ninfer-all/tests/).
 
 ### 6.1 Oracle
 
@@ -534,7 +534,7 @@ of its complete affected domain; one failing implementation is not sufficient ju
 An Op microbenchmark measures the public semantic operation at an exact shape, format, layout,
 extent, device/toolchain, and stated cache and timing condition. It is implementation evidence, not
 a correctness oracle or proof of end-to-end improvement. Commands and executable-specific behavior
-belong in [`bench/README.md`](../../bench/README.md).
+belong in [`bench/README.md`](https://iamwavecut.github.io/ninfer-all/bench/).
 
 A long-lived Op benchmark calls the public contract and, when applicable, its public workspace
 capacity query. It does not include private implementation headers, call private launchers, expose
@@ -611,7 +611,7 @@ For Linear and related token projections the latency-sensitive interval is `1 <=
 verification columns for each of eight requests), with `T = 512` and `T = 1024` as the bulk anchors;
 other extents take the broad routes and get supporting measurements where a transition warrants
 them. Each card's choice between interchangeable schedules comes from its
-[device profile](../device-profiles.md).
+[device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html).
 
 Choose the development surface from the requested complete Op. A related simple Op can help
 isolate shared computation when that answers a live design question, but completing a separate

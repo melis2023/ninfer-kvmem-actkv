@@ -1,8 +1,8 @@
 # NInfer tools
 
 `tools/` contains artifact conversion and inspection, benchmark orchestration, and serving smoke
-checks. To download and run an existing artifact, start with the [project README](../README.md).
-To build your own weights, use the [weight conversion guide](../docs/weight-conversion.md).
+checks. To download and run an existing artifact, start with the [project README](https://iamwavecut.github.io/ninfer-all/).
+To build your own weights, use the [weight conversion guide](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html).
 
 Run commands from the repository root with a Python environment containing the dependencies
 for the selected tool. The maintained environment uses Python 3.11.
@@ -13,18 +13,18 @@ Python tools are independent of CMake; there is no `NINFER_BUILD_TOOLS` option.
 
 | Task | Location |
 |---|---|
-| Convert weights with an official or custom recipe | [`convert/`](convert/); [user guide](../docs/weight-conversion.md) |
-| Convert a Basalt Flash-Next pack and serving JSON | [`convert/basalt.py`](convert/basalt.py), [`convert/basalt_config.py`](convert/basalt_config.py); [guide](../docs/basalt-conversion.md) |
+| Convert weights with an official or custom recipe | [`convert/`](convert/); [user guide](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html) |
+| Convert a Basalt Flash-Next pack and serving JSON | [`convert/basalt.py`](convert/basalt.py), [`convert/basalt_config.py`](convert/basalt_config.py); [guide](https://iamwavecut.github.io/ninfer-all/docs/basalt-conversion.html) |
 | Inspect artifact metadata and objects | [`artifact/inspect.py`](artifact/inspect.py) |
 | Count the bytes one decoded token reads (roofline denominator) | [`decode_byte_accounting.py`](decode_byte_accounting.py) |
 | Measure the card's sustained memory bandwidth | [`hbm_bandwidth_probe.cu`](hbm_bandwidth_probe.cu) |
 | One-time upgrade of official v2 artifacts | [`upgrade_ninfer_v2_to_v3.py`](upgrade_ninfer_v2_to_v3.py), with positional `INPUT OUTPUT` paths |
-| Run benchmark matrices | [`bench/`](bench/README.md) |
-| Reference measurements against a running server (the suites behind the [reference tables](../docs/performance/reference-2026-09.md)) | [`bench/refbench.py`](bench/README.md#reference-measurements-refbenchpy) |
+| Run benchmark matrices | [`bench/`](https://iamwavecut.github.io/ninfer-all/tools/bench/) |
+| Reference measurements against a running server (the suites behind the [reference tables](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html)) | [`bench/refbench.py`](https://iamwavecut.github.io/ninfer-all/tools/bench/#reference-measurements-refbenchpy) |
 | FP64 reference forward of Qwen3.8-Flash-Next for golden tensors | [`reference/qwen4_exp.py`](reference/qwen4_exp.py) |
 | FP64 reference forward of Gemma 4 26B-A4B over its GGUF: golden tensors, per-token NLL and the assistant's drafts | [`reference/gemma4.py`](reference/gemma4.py) |
-| Measure external Serve TTFT | [`bench/ttft/`](bench/ttft/README.md) |
-| Watch a resident server: dashboard, and restart on a wedge | [`monitor/`](monitor/README.md) |
+| Measure external Serve TTFT | [`bench/ttft/`](https://iamwavecut.github.io/ninfer-all/tools/bench/ttft/) |
+| Watch a resident server: dashboard, and restart on a wedge | [`monitor/`](https://iamwavecut.github.io/ninfer-all/tools/monitor/) |
 | Check long-context recall, cold prefill against a cached prefix | [`longctx_recall_probe.py`](longctx_recall_probe.py) |
 | Exercise a resident HTTP server | [`smoke/serve_contract.py`](smoke/serve_contract.py) |
 | Exercise thinking preservation through a managed server | [`smoke/serve_thinking_preservation.py`](smoke/serve_thinking_preservation.py) |
@@ -84,8 +84,8 @@ python3 -m tools.artifact.inspect out/qwen3_6_27b.ninfer --objects
 ```
 
 Recipes, mixed sources, custom methods, resources and sharding are described in the
-[conversion guide](../docs/weight-conversion.md). Numeric formats, layouts and framing are defined
-by the references linked from the [documentation map](../docs/README.md).
+[conversion guide](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html). Numeric formats, layouts and framing are defined
+by the references linked from the [documentation map](https://iamwavecut.github.io/ninfer-all/docs/).
 
 ## Benchmark orchestration
 
@@ -97,12 +97,12 @@ python3 tools/bench/run_ninfer_bench_matrix.py --preset core --dry-run
 python3 tools/bench/run_ninfer_bench_matrix.py --preset core
 ```
 
-See [`tools/bench/README.md`](bench/README.md) and [`bench/README.md`](../bench/README.md) for the
+See [`tools/bench/README.md`](https://iamwavecut.github.io/ninfer-all/tools/bench/) and [`bench/README.md`](https://iamwavecut.github.io/ninfer-all/bench/) for the
 orchestrator and executable contracts.
 
 For request-arrival latency, use the managed Qwen3.8-27B NVFP4/FP8 TTFT campaign. Its measurement
 runner remains an external-only HTTP client; the separate controller owns Serve lifecycle and
-artifacts. See [`tools/bench/ttft/README.md`](bench/ttft/README.md).
+artifacts. See [`tools/bench/ttft/README.md`](https://iamwavecut.github.io/ninfer-all/tools/bench/ttft/).
 
 ## Serving smoke
 

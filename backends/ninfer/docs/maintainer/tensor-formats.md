@@ -2,13 +2,13 @@
 
 This reference defines the persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
-applicable, and conformance boundaries. [Container framing](artifact-container.md),
-[physical layouts](storage-layouts.md), weight recipes and runtime-state codecs are defined
+applicable, and conformance boundaries. [Container framing](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html),
+[physical layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html), weight recipes and runtime-state codecs are defined
 separately.
 
 ## 1. Registered formats
 
-NInfer's closed registry has the following persistent numeric formats in five categories.
+NInfer's closed registry has the following persistent numeric formats in six categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -19,6 +19,13 @@ Direct scalar formats preserve one logical scalar word per tensor element:
 | `int32` | direct signed integer | 32 | 32-bit two's-complement integer |
 | `fp16` | direct floating point | 16 | IEEE-754 binary16 |
 | `uint16` | direct unsigned integer | 16 | 16-bit unsigned word |
+
+Coded BF16 formats hold the same BF16 words in 12 bits each, in blocks along K ([3.7](#37-coded-bf16)):
+
+| Canonical name | Block | Stored bits/weight |
+|---|---:|---:|
+| `bf16_c12_g256` | 256 | 12.5 |
+| `bf16_c12_g320` | 320 | 12.4 |
 
 Grouped quantized-weight formats preserve signed codes plus one scale per logical group:
 
@@ -144,7 +151,7 @@ bits; the conversion method decides how an FP32 source becomes those bits.
 
 A **weight recipe** selects the format and conversion method for each logical parameter or
 region. Parameter meaning and shape come from the architecture. Source selection, grouping and
-per-input activation permissions are described in the [conversion guide](../weight-conversion.md).
+per-input activation permissions are described in the [conversion guide](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html).
 
 ### 2.6 Storage layout
 
@@ -400,6 +407,26 @@ copies whole rows; nothing in a block is renormalized.
 The format fixes the stored weight, not the arithmetic of a product. NInfer's products quantize the
 activation to ggml's `q8_1` numbers (one binary16 scale and one sum per 32 values) as llama.cpp
 does, and accumulate in FP32 (see `src/ops/linear/gguf/`).
+
+### 3.7 Coded BF16
+
+`bf16_c12_g256` and `bf16_c12_g320` store BF16 words bit for bit. Let `U` be the upper seven bits of
+a word's eight-bit exponent, so that a word is its sign, `U` and the eight bits below them (the
+exponent's lowest bit and the mantissa). A block of 256 or 320 consecutive words of a row stores:
+
+- the eight low bits of every word;
+- a base `B = max(max(U) - 7, 0)` over the block;
+- for every word a 4-bit code, its sign above `U - B` in three bits;
+- for a word whose `U` is below `B`, which those three bits cannot hold, the code's three bits zero
+  and an exception: the word's index in the block (bits 0-8) and its `U` (bits 9-15).
+
+Decoding takes `U = B + (code & 7)`, or the exception's `U`. A block holds at most seven exceptions;
+a matrix with a block that needs more has no coded form and stays `bf16`. The codes span a factor of
+2^16 below the block's largest value. Of the 1,386,752 blocks of Qwen4-35B-A3B's hyper-connection
+matrices 4% need an exception and none more than six; one matrix of Qwen3.8-Flash-Next has a block
+with ten. [Storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1)
+gives the bytes; [`coded_bf16.py`](../../tools/convert/coded_bf16.py) writes and reads them, and the
+consumer is the hyper-connection Op.
 
 ## 4. Grouped signed-integer tensor model
 

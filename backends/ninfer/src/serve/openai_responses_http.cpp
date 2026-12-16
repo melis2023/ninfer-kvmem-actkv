@@ -248,10 +248,10 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         const RequestLimits limits = request_limits(options_);
         const auto body            = parse_json_body(req);
         request                    = parse_openai_responses_create_request(body, limits);
-        lease                      = lease_model(request.prompt.model, req);
-        request.prompt.model       = lease.model();
         resolved = resolve_openai_responses_prompt(request.prompt, openai_responses_store_, id,
                                                    request.store);
+        lease    = lease_model(request.prompt.model, req, &resolved.generation);
+        request.prompt.model              = lease.model();
         resolved.generation.ngram_session = resolve_ngram_session(req, body, options_);
     } catch (const ApiException& exception) {
         write_openai_error(res, responses_error(exception.error()));

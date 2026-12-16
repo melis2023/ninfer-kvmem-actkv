@@ -93,7 +93,7 @@ int launch_configuration_tests() {
     failures += check(overridden.enable_thinking == false && !overridden.thinking_budget,
                       "--no-thinking must take the file's thinking budget away");
     failures += check(!overridden.enable_vision &&
-                          overridden.vision_residency == ninfer::VisionResidency::Resident,
+                          overridden.vision_residency == ninfer::VisionResidency::Auto,
                       "--no-vision must take the file's vision residency away");
 
     const std::string later = write("later.ini", "max-context = 16384\nspec = dflash2\n");
@@ -544,6 +544,11 @@ int run_tests() {
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--thinking-budget", "37"});
     failures += check(configured.thinking_budget == 37,
                       "--thinking-budget did not preserve its positive value");
+    failures += check(configured.thinking_answer_reserve == 512 &&
+                          parse({"ninfer-cli", "model.ninfer", "--prompt", "hello",
+                                 "--thinking-answer-reserve", "0"})
+                                  .thinking_answer_reserve == 0,
+                      "--thinking-answer-reserve did not preserve its value");
     failures +=
         check(ninfer::cli::usage_text("ninfer-cli").find("--thinking-budget") != std::string::npos,
               "CLI help omits --thinking-budget");
@@ -744,6 +749,7 @@ int run_tests() {
                                         "--stop",
                                         "--stop-token-id",
                                         "--temperature",
+                                        "--thinking-answer-reserve",
                                         "--thinking-budget",
                                         "--top-k",
                                         "--top-p",
@@ -882,6 +888,10 @@ int run_tests() {
                              "--tensor-parallel", "--tensor-split", "3,1.5"})
                               .tensor_split == std::vector<double>{3.0, 1.5},
                       "--tensor-split did not reach the options");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--devices", "0,1",
+                             "--tensor-parallel", "--tensor-split", "0,1"})
+                              .tensor_split == std::vector<double>{0.0, 1.0},
+                      "--tensor-split lost the empty expert root");
     for (const std::vector<std::string>& split :
          {std::vector<std::string>{"--tensor-parallel", "--tensor-split", "1,2,3"},
           std::vector<std::string>{"--tensor-split", "1,1"},

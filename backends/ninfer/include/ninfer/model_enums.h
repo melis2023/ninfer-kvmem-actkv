@@ -48,6 +48,9 @@ enum class VisionResidency : std::uint8_t {
     Resident, // fixed Vision GPU allocations for the process lifetime
     Overlay,  // tower host-pinned; each image borrows device memory inside a bounded window
     Cpu,      // tower decoded to FP32 host memory and run on CPU threads; no device Vision memory
+    // Overlay where the routed experts are off the device (the tower's memory then holds experts),
+    // Resident otherwise. The Engine resolves it before it loads the model.
+    Auto,
 };
 
 // Qwen3.5 family: where the input token embedding lives. The table is only read as a gather of
@@ -76,6 +79,18 @@ enum class ExpertResidency : std::uint8_t {
     // through the OS page cache: the least host memory, at the cost of a wait for every expert a
     // pass needs that the cache does not hold.
     Disk,
+};
+
+// The fallback a Qwen4Exp FP8 model's experts run when their FP8 A8 route is not live (no
+// --ada-fp8, or a card that cannot run it). A16 runs the stored row-scaled E4M3 on the A16 expert
+// route: the codes widen exactly to BF16 in the fragment load and the row scale folds into the FP32
+// accumulator (the integer formats' grouped_a16 structure), so the weights stay lossless and the
+// slots stay the stored E4M3's size. Int8 re-quantizes them to Q8 group-32: the device slots stay
+// about the size of the stored E4M3 (near-full expert-cache residency), at the cost of a lossy
+// second quantization. Consulted only when the fallback triggers.
+enum class AdaFp8Fallback : std::uint8_t {
+    A16  = 0, // default: exact E4M3 widening on the A16 expert route, lossless
+    Int8 = 1, // opt-in: lossy Q8 group-32 re-quantization
 };
 
 // Whether decode replays CUDA Graphs.

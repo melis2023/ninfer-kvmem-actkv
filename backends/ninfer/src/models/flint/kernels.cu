@@ -3,6 +3,7 @@
 #include "core/device_launch.h"
 #include "core/pdl_arch.cuh"
 #include "ops/common/route_order.cuh"
+#include "ops/common/rope_angle.cuh"
 #include "ops/common/route_rank.cuh"
 #include "ops/kv_cache/row128_codec.cuh"
 #include "ops/common/silu.h"
@@ -169,7 +170,9 @@ __global__ void qkv_post_kernel(QkvArgs a) {
     const int rows   = (a.query_heads + 2 * a.kv_heads) * d;
     const float* row = a.qkv + std::int64_t(t) * rows;
     float c = 1.0f, s = 0.0f;
-    if (a.inv_freq != nullptr) { sincosf(float(a.positions[t]) * a.inv_freq[i], &s, &c); }
+    if (a.inv_freq != nullptr) {
+        ninfer::ops::rope_sincos(float(a.positions[t]), a.inv_freq[i], &s, &c);
+    }
     if (head < a.query_heads) {
         const float* x = row + head * d;
         const float x0 = x[i], x1 = x[i + half];

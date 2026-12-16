@@ -26,6 +26,11 @@ struct PeerDeviceFacts {
     std::optional<std::uint64_t> bar1_bytes; // second line of the device's sysfs resource file
 };
 
+// The directory name under bus/pci/devices of a cudaDeviceGetPCIBusId spelling: sysfs spells the
+// address in lower case with a four-digit domain; CUDA may print upper case or an eight-digit
+// domain.
+[[nodiscard]] std::optional<std::string> sysfs_pci_address(std::string_view pci_bus_id);
+
 // Reads the IOMMU group type and BAR1 size of `pci_bus_id` under `sysfs_root` (normally "/sys").
 // Missing files leave the fields unset.
 [[nodiscard]] PeerDeviceFacts read_peer_device_facts(std::string_view sysfs_root,

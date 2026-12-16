@@ -30,8 +30,12 @@ struct ExpertCache::Layer {
     DeviceBuffer storage;
     // Slots from base_slots on live in `extra`, allocated by grow() once startup is done, and the
     // extra_slots after those in the lent buffers' blocks, from lent_first on (lend()).
+    // An elastic cache's lie at `extra_base` in the rank's region: `extra_slots` addresses, of
+    // which the first `extra_live` are backed.
     DeviceBuffer extra;
-    std::uint32_t base_slots = 0, extra_slots = 0, lent_first = 0;
+    std::byte* extra_base    = nullptr;
+    std::uint64_t extra_at   = 0;
+    std::uint32_t base_slots = 0, extra_slots = 0, extra_live = 0, lent_first = 0;
     struct Block {
         std::byte* base     = nullptr;
         std::uint32_t count = 0;
@@ -65,7 +69,7 @@ struct ExpertCache::Layer {
         }
         slot -= base_slots;
         if (slot < std::int64_t(extra_slots)) {
-            return static_cast<std::byte*>(extra.p) + std::size_t(slot) * slot_bytes;
+            return extra_base + std::size_t(slot) * slot_bytes;
         }
         slot -= extra_slots;
         std::size_t k = 0;
@@ -78,6 +82,9 @@ struct ExpertCache::Layer {
         for (const Block& block : lent) { end += block.count; }
         return end;
     }
+
+    // The backed slots, which an elastic cache's `slots` numbers exceed.
+    [[nodiscard]] std::uint32_t live() const { return slots - extra_slots + extra_live; }
 
     [[nodiscard]] std::uint64_t offset(int k) const {
         return k == 0   ? 0
@@ -166,8 +173,8 @@ std::vector<std::uint32_t> share_slots(std::uint64_t bytes, const std::vector<st
 ExpertCache::ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> layers,
                          std::span<const std::uint64_t> bytes_by_rank,
                          const std::vector<std::vector<std::uint64_t>>* profile, bool last_is_mtp,
-                         ExpertTierOptions tier)
-    : device_(device) {
+                         ExpertTierOptions tier, ExpertFiles* files)
+    : device_(device), files_(files) {
     const auto slot_bytes_of = [](const ExpertCacheLayer& banks) {
         return aligned(banks.gate.expert_bytes) + aligned(banks.up.expert_bytes) +
                aligned(banks.down.expert_bytes + kTail);
@@ -175,6 +182,7 @@ ExpertCache::ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> la
     if (profile != nullptr && profile->size() != layers.size()) {
         throw std::invalid_argument("expert cache: the profile describes other layers");
     }
+    bool located              = false;
     std::size_t staging_bytes = 0;
     std::vector<std::uint32_t> experts_per_layer, pools;
     for (std::size_t index = 0; index < layers.size(); ++index) {
@@ -187,6 +195,15 @@ ExpertCache::ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> la
             if (!bank->device.empty() && bank->device.size() != experts) {
                 throw std::invalid_argument("expert cache: host and device alias counts differ");
             }
+            if (!bank->located.empty() && (files_ == nullptr || bank->located.size() != experts)) {
+                throw std::invalid_argument("expert cache: located experts need their files");
+            }
+            if (bank->located.empty() &&
+                std::any_of(bank->host.begin(), bank->host.end(),
+                            [](const void* bytes) { return bytes == nullptr; })) {
+                throw std::invalid_argument("expert cache: an expert has no bytes");
+            }
+            located = located || !bank->located.empty();
         }
         if (profile != nullptr && (*profile)[index].size() != experts) {
             throw std::invalid_argument("expert cache: the profile's bank width differs");
@@ -258,9 +275,11 @@ ExpertCache::ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> la
         CUDA_CHECK(cudaEventCreateWithFlags(&uploaded_[rank], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&handover_[rank], cudaEventDisableTiming));
     }
+    if (located) { loader_ = std::make_unique<HostWorkerPool>(1, 4 * layers_.size()); }
 }
 
 ExpertCache::~ExpertCache() {
+    loader_.reset();
     for (std::size_t r = 0; r < side_.size(); ++r) {
         if (side_[r] == nullptr) { continue; }
         RankBinding bind(device_, r);
@@ -296,6 +315,69 @@ cudaEvent_t ExpertCache::take_event(std::size_t rank) {
     return event;
 }
 
+bool ExpertCache::copy_in(const Layer& layer, std::int32_t expert, std::int32_t slot,
+                          cudaStream_t stream, std::vector<ExpertFiles::Item>& items) {
+    const auto e      = static_cast<std::size_t>(expert);
+    const bool pinned = layer.banks.gate.host[e] != nullptr && layer.banks.up.host[e] != nullptr &&
+                        layer.banks.down.host[e] != nullptr;
+    for (int k = 0; k < 3; ++k) {
+        const ExpertBank& bank = layer.bank(k);
+        std::byte* target      = layer.slot_base(slot) + layer.offset(k);
+        if (pinned) {
+            CUDA_CHECK(cudaMemcpyAsync(target, bank.host[e], std::size_t(bank.expert_bytes),
+                                       cudaMemcpyHostToDevice, stream));
+        } else {
+            items.push_back({&bank.located[e], target});
+        }
+    }
+    return pinned;
+}
+
+std::shared_ptr<ExpertCache::Load> ExpertCache::load(std::size_t rank,
+                                                     std::vector<ExpertFiles::Item> items,
+                                                     cudaEvent_t done) {
+    auto out = std::make_shared<Load>();
+    loading_ = loader_->submit([this, rank, done, out, items = std::move(items)] {
+        try {
+            RankBinding bind(device_, rank);
+            files_->follow(rank, side_[rank]);
+            files_->copy(rank, items, side_[rank]);
+            CUDA_CHECK(cudaEventRecord(done, side_[rank]));
+            out->state.store(Load::State::Queued, std::memory_order_release);
+        } catch (...) {
+            // The cache does without these experts; a call that routes to one reads it again and
+            // reports what fails.
+            out->state.store(Load::State::Failed, std::memory_order_release);
+        }
+    });
+    return out;
+}
+
+void ExpertCache::wait_side(std::size_t rank) {
+    if (loading_.valid()) { loading_.get(); }
+    CUDA_CHECK(ninfer::wait_for_stream(side_[rank]));
+}
+
+void ExpertCache::drop(Layer& layer, std::size_t index, std::int32_t expert) {
+    const std::int32_t slot = layer.slot_of[std::size_t(expert)];
+    if (slot < 0) { return; }
+    layer.slot_of[std::size_t(expert)] = -1;
+    layer.expert_of[std::size_t(slot)] = -1;
+    layer.pending[std::size_t(expert)] = 0;
+    layer.point_device(expert);
+    layer.free_slots.push_back(slot);
+    tier_->set(index, expert, ExpertTier::State::Out);
+    tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
+}
+
+void ExpertCache::revoke(std::size_t index, std::span<const std::int32_t> experts) {
+    std::lock_guard lock(mutex_);
+    Layer& layer = layers_.at(index);
+    RankBinding bind(device_, layer.banks.rank);
+    for (const std::int32_t expert : experts) { drop(layer, index, expert); }
+    upload(layer, layer.banks.stream);
+}
+
 void ExpertCache::observe(std::size_t index, std::span<const std::int32_t> ids, bool learn) {
     std::lock_guard lock(mutex_);
     Layer& layer = layers_.at(index);
@@ -326,6 +408,22 @@ void ExpertCache::upload(Layer& layer, cudaStream_t stream) {
 void ExpertCache::land() {
     std::vector<std::pair<cudaEvent_t, std::size_t>> landed; // with the rank it was made on
     for (auto it = copies_.begin(); it != copies_.end();) {
+        const auto loaded = it->load ? it->load->state.load(std::memory_order_acquire)
+                                     : Load::State::Queued;
+        if (loaded == Load::State::Reading) {
+            ++it;
+            continue;
+        }
+        if (loaded == Load::State::Failed) {
+            drop(layers_[it->layer], it->layer, it->expert);
+            const std::pair<cudaEvent_t, std::size_t> event{it->done,
+                                                            layers_[it->layer].banks.rank};
+            if (std::find(landed.begin(), landed.end(), event) == landed.end()) {
+                landed.push_back(event);
+            }
+            it = copies_.erase(it);
+            continue;
+        }
         const cudaError_t status = cudaEventQuery(it->done);
         if (status == cudaErrorNotReady) {
             ++it;
@@ -383,7 +481,7 @@ void ExpertCache::adapt() {
         layer.slot_of[std::size_t(swap.in)] = slot;
         layer.pending[std::size_t(swap.in)] = 1;
         tier_->set(swap.layer, swap.in, ExpertTier::State::Pending);
-        started.push_back({swap.layer, swap.in, slot, nullptr});
+        started.push_back({swap.layer, swap.in, slot, nullptr, nullptr});
     }
     // adapt runs once the last pass has ended, and the draft that may still run reads only the MTP
     // block's tables and slots. So the text layers' tables go up on the side stream at once, ahead
@@ -410,7 +508,13 @@ void ExpertCache::adapt() {
     // A text layer's candidates are copied right after: no kernel reads a text victim's slot
     // before the next pass, which reads its entries on the host. The MTP block's candidates wait
     // until the compute stream is done with its victims.
+    // A located expert's copy follows its read on the loader thread, with an event of its own.
+    struct Located {
+        std::vector<ExpertFiles::Item> items;
+        std::vector<Copy> copies;
+    };
     std::map<std::size_t, cudaEvent_t> round_done;
+    std::map<std::size_t, Located> located;
     std::map<std::size_t, bool> after_draft;
     for (const bool mtp : {false, true}) {
         for (auto copy : started) {
@@ -418,21 +522,20 @@ void ExpertCache::adapt() {
             Layer& layer           = layers_[copy.layer];
             const std::size_t rank = layer.banks.rank;
             RankBinding bind(device_, rank);
-            if (round_done.count(rank) == 0) { round_done[rank] = take_event(rank); }
             if (mtp && !after_draft[rank]) {
                 CUDA_CHECK(cudaEventRecord(evicted_[rank], layer.banks.stream));
                 CUDA_CHECK(cudaStreamWaitEvent(side_[rank], evicted_[rank], 0));
                 after_draft[rank] = true;
             }
             for (int k = 0; k < 3; ++k) {
-                const ExpertBank& bank = layer.bank(k);
-                CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(copy.slot) + layer.offset(k),
-                                           bank.host[std::size_t(copy.expert)],
-                                           std::size_t(bank.expert_bytes), cudaMemcpyHostToDevice,
-                                           side_[rank]));
-                stats_.copied_bytes += std::uint64_t(bank.expert_bytes);
+                stats_.copied_bytes += std::uint64_t(layer.bank(k).expert_bytes);
             }
             ++stats_.admitted;
+            if (!copy_in(layer, copy.expert, copy.slot, side_[rank], located[rank].items)) {
+                located[rank].copies.push_back(copy);
+                continue;
+            }
+            if (round_done.count(rank) == 0) { round_done[rank] = take_event(rank); }
             copy.done = round_done[rank];
             copies_.push_back(copy);
         }
@@ -440,6 +543,16 @@ void ExpertCache::adapt() {
     for (const auto& [rank, done] : round_done) {
         RankBinding bind(device_, rank);
         CUDA_CHECK(cudaEventRecord(done, side_[rank]));
+    }
+    for (auto& [rank, group] : located) {
+        if (group.copies.empty()) { continue; }
+        const cudaEvent_t done = take_event(rank);
+        const auto loading     = load(rank, std::move(group.items), done);
+        for (Copy& copy : group.copies) {
+            copy.done = done;
+            copy.load = loading;
+            copies_.push_back(copy);
+        }
     }
     for (std::size_t index = 0; index < layers_.size(); ++index) {
         tier_->set_free(std::uint32_t(index), std::uint32_t(layers_[index].free_slots.size()));
@@ -463,18 +576,15 @@ void ExpertCache::seed(const std::vector<std::vector<std::uint64_t>>& counts) {
             return counts[index][std::size_t(a)] > counts[index][std::size_t(b)];
         });
         RankBinding bind(device_, layer.banks.rank);
+        std::vector<ExpertFiles::Item> items;
         for (const std::int32_t expert : order) {
             if (layer.free_slots.empty() || counts[index][std::size_t(expert)] == 0) { break; }
             if (layer.slot_of[std::size_t(expert)] >= 0) { continue; }
             const std::int32_t slot = layer.free_slots.back();
             layer.free_slots.pop_back();
+            (void)copy_in(layer, expert, slot, layer.banks.stream, items);
             for (int k = 0; k < 3; ++k) {
-                const ExpertBank& bank = layer.bank(k);
-                CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(slot) + layer.offset(k),
-                                           bank.host[std::size_t(expert)],
-                                           std::size_t(bank.expert_bytes), cudaMemcpyHostToDevice,
-                                           layer.banks.stream));
-                stats_.copied_bytes += std::uint64_t(bank.expert_bytes);
+                stats_.copied_bytes += std::uint64_t(layer.bank(k).expert_bytes);
             }
             layer.slot_of[std::size_t(expert)] = slot;
             layer.expert_of[std::size_t(slot)] = expert;
@@ -482,6 +592,7 @@ void ExpertCache::seed(const std::vector<std::vector<std::uint64_t>>& counts) {
             tier_->set(index, expert, ExpertTier::State::Held);
             ++stats_.admitted;
         }
+        if (!items.empty()) { files_->copy(layer.banks.rank, items, layer.banks.stream); }
         if (layer.dirty) { upload(layer, layer.banks.stream); }
         CUDA_CHECK(ninfer::wait_for_stream(layer.banks.stream));
         tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
@@ -517,7 +628,7 @@ bool ExpertCache::admit(std::size_t index, std::int32_t expert, int pairs,
                         std::span<const unsigned char> in_use, Admitted& out) {
     std::lock_guard lock(mutex_);
     Layer& layer = layers_.at(index);
-    if (!layer.handed_over || layer.slots == 0 || expert < 0 ||
+    if (!layer.handed_over || layer.live() == 0 || expert < 0 ||
         std::size_t(expert) >= layer.experts() || layer.slot_of[std::size_t(expert)] >= 0 ||
         in_use.size() < layer.experts()) {
         return false;
@@ -588,13 +699,21 @@ ExpertCache::Ranges ExpertCache::storage(std::size_t index) const {
         const auto begin = reinterpret_cast<std::uintptr_t>(lent.base);
         return std::pair<std::uintptr_t, std::uintptr_t>{begin, begin + std::uint64_t(lent.count) * layer.slot_bytes};
     };
-    return {range(layer.storage), range(layer.extra),   block(layer.lent[0]),
-            block(layer.lent[1]), block(layer.lent[2]), block(layer.lent[3])};
+    // An elastic cache's addresses, backed or not, hold nothing else.
+    const auto elastic = reinterpret_cast<std::uintptr_t>(layer.extra_base);
+    return {range(layer.storage),
+            {elastic, elastic + std::uint64_t(layer.extra_slots) * layer.slot_bytes},
+            block(layer.lent[0]),
+            block(layer.lent[1]),
+            block(layer.lent[2]),
+            block(layer.lent[3])};
 }
 
 std::vector<std::uint64_t> ExpertCache::grow(std::span<const std::uint64_t> bytes_by_rank) {
     std::lock_guard lock(mutex_);
-    if (!loans_.empty()) { throw std::logic_error("expert cache: grow before lending buffers"); }
+    if (!loans_.empty() || elastic()) {
+        throw std::logic_error("expert cache: grow before lending buffers, or an elastic cache");
+    }
     std::vector<std::uint64_t> added(bytes_by_rank.size(), 0);
     // As at construction: the profile's ranking from where construction stopped, the MTP block
     // its even share, else the same number of slots for every growing layer of a rank.
@@ -628,8 +747,9 @@ std::vector<std::uint64_t> ExpertCache::grow(std::span<const std::uint64_t> byte
             RankBinding bind(device_, rank);
             layer.extra = DeviceBuffer(std::size_t(more[i]) * layer.slot_bytes);
             layer.extra.fill(0);
+            layer.extra_base  = static_cast<std::byte*>(layer.extra.p);
             layer.base_slots  = layer.slots;
-            layer.extra_slots = more[i];
+            layer.extra_slots = layer.extra_live = more[i];
             for (std::uint32_t s = 0; s < more[i]; ++s) {
                 layer.free_slots.insert(layer.free_slots.begin(), std::int32_t(layer.slots + s));
             }
@@ -669,11 +789,11 @@ std::vector<std::uint64_t> ExpertCache::lend(std::span<const Loan> loans) {
         std::vector<std::uint32_t> have;
         for (const auto index : it->second) {
             const Layer& layer = layers_[index];
-            if (layer.slots >= layer.experts()) { continue; }
+            if (layer.live() >= layer.experts()) { continue; }
             members.push_back(index);
             slot_bytes.push_back(layer.slot_bytes);
             experts.push_back(layer.experts());
-            have.push_back(layer.slots);
+            have.push_back(layer.live());
         }
         const auto more = share_slots(loan.bytes, slot_bytes, experts, have,
                                       std::vector<const std::vector<std::uint64_t>*>(members.size(), nullptr),
@@ -704,68 +824,339 @@ std::vector<std::uint64_t> ExpertCache::lend(std::span<const Loan> loans) {
     return added;
 }
 
+void ExpertCache::vacate(std::size_t index, std::uint32_t first, std::uint32_t end,
+                         std::uint32_t limit) {
+    Layer& layer     = layers_[index];
+    const auto count = [&](std::int32_t expert) { return tier_->count(index, expert); };
+    std::vector<std::int32_t> leaving;
+    for (auto slot = first; slot < end; ++slot) {
+        if (layer.expert_of[slot] >= 0) { leaving.push_back(layer.expert_of[slot]); }
+        layer.expert_of[slot] = -1;
+    }
+    std::stable_sort(leaving.begin(), leaving.end(),
+                     [&](std::int32_t a, std::int32_t b) { return count(a) > count(b); });
+    // The slots a leaving expert may take: the free ones, then the coldest held.
+    std::vector<std::int32_t> rest, own_free, colder;
+    for (const auto slot : layer.free_slots) {
+        if (std::uint32_t(slot) < limit) {
+            own_free.push_back(slot);
+        } else if (std::uint32_t(slot) < first || std::uint32_t(slot) >= end) {
+            rest.push_back(slot);
+        }
+    }
+    for (std::uint32_t slot = 0; slot < limit; ++slot) {
+        const auto expert = layer.expert_of[slot];
+        if (expert >= 0 && !layer.pending[std::size_t(expert)]) {
+            colder.push_back(std::int32_t(slot));
+        }
+    }
+    std::stable_sort(colder.begin(), colder.end(), [&](std::int32_t a, std::int32_t b) {
+        return count(layer.expert_of[std::size_t(a)]) < count(layer.expert_of[std::size_t(b)]);
+    });
+    std::size_t next = 0;
+    for (const auto expert : leaving) {
+        const auto from = layer.slot_of[std::size_t(expert)];
+        std::int32_t to = -1;
+        if (!own_free.empty()) {
+            to = own_free.back();
+            own_free.pop_back();
+        } else if (next < colder.size() &&
+                   count(layer.expert_of[std::size_t(colder[next])]) < count(expert)) {
+            to                                 = colder[next++];
+            const auto victim                  = layer.expert_of[std::size_t(to)];
+            layer.slot_of[std::size_t(victim)] = -1;
+            layer.point_device(victim);
+            tier_->set(index, victim, ExpertTier::State::Out);
+        }
+        if (to < 0) {
+            layer.slot_of[std::size_t(expert)] = -1;
+            layer.point_device(expert);
+            tier_->set(index, expert, ExpertTier::State::Out);
+            continue;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(to), layer.slot_base(from), layer.slot_bytes,
+                                   cudaMemcpyDeviceToDevice, layer.banks.stream));
+        layer.slot_of[std::size_t(expert)] = to;
+        layer.expert_of[std::size_t(to)]   = expert;
+        layer.point_slot(expert, to);
+    }
+    layer.free_slots = std::move(rest);
+    layer.free_slots.insert(layer.free_slots.end(), own_free.begin(), own_free.end());
+    if (layer.dirty) { upload(layer, layer.banks.stream); }
+    tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
+}
+
+void ExpertCache::refill(std::size_t index, std::uint32_t first, std::uint32_t end) {
+    Layer& layer           = layers_[index];
+    const std::size_t rank = layer.banks.rank;
+    const auto count       = [&](std::int32_t expert) { return tier_->count(index, expert); };
+    std::vector<std::int32_t> missing;
+    for (std::int32_t expert = 0; expert < std::int32_t(layer.experts()); ++expert) {
+        if (layer.slot_of[std::size_t(expert)] < 0 && count(expert) >= tier_->options().min_count) {
+            missing.push_back(expert);
+        }
+    }
+    const std::size_t take = std::min<std::size_t>(end - first, missing.size());
+    std::partial_sort(missing.begin(), missing.begin() + std::ptrdiff_t(take), missing.end(),
+                      [&](std::int32_t a, std::int32_t b) { return count(a) > count(b); });
+    cudaEvent_t done = nullptr;
+    std::vector<ExpertFiles::Item> items;
+    std::vector<Copy> located;
+    auto slot = first;
+    for (std::size_t i = 0; i < take; ++i, ++slot) {
+        const std::int32_t expert          = missing[i];
+        layer.expert_of[slot]              = expert;
+        layer.slot_of[std::size_t(expert)] = std::int32_t(slot);
+        layer.pending[std::size_t(expert)] = 1;
+        tier_->set(index, expert, ExpertTier::State::Pending);
+        for (int k = 0; k < 3; ++k) {
+            stats_.copied_bytes += std::uint64_t(layer.bank(k).expert_bytes);
+        }
+        ++stats_.admitted;
+        if (!copy_in(layer, expert, std::int32_t(slot), side_[rank], items)) {
+            located.push_back({index, expert, std::int32_t(slot), nullptr, nullptr});
+            continue;
+        }
+        if (done == nullptr) { done = take_event(rank); }
+        copies_.push_back({index, expert, std::int32_t(slot), done, nullptr});
+    }
+    if (done != nullptr) { CUDA_CHECK(cudaEventRecord(done, side_[rank])); }
+    if (!located.empty()) {
+        const cudaEvent_t read = take_event(rank);
+        const auto loading     = load(rank, std::move(items), read);
+        for (Copy& copy : located) {
+            copy.done = read;
+            copy.load = loading;
+            copies_.push_back(copy);
+        }
+    }
+    for (; slot < end; ++slot) {
+        layer.free_slots.insert(layer.free_slots.begin(), std::int32_t(slot));
+    }
+    tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
+}
+
+void ExpertCache::make_elastic() {
+    std::lock_guard lock(mutex_);
+    if (!loans_.empty() || elastic()) {
+        throw std::logic_error("expert cache: made elastic once, before lending buffers");
+    }
+    elastic_.resize(device_.size());
+    for (std::size_t rank = 0; rank < device_.size(); ++rank) {
+        std::vector<std::size_t> members;
+        for (std::size_t index = 0; index < layers_.size(); ++index) {
+            const Layer& layer = layers_[index];
+            if (layer.banks.rank != rank) { continue; }
+            if (layer.extra_base != nullptr) {
+                throw std::logic_error("expert cache: make_elastic after grow");
+            }
+            if (layer.slots < layer.experts()) { members.push_back(index); }
+        }
+        if (members.empty()) { continue; }
+        RankBinding bind(device_, rank);
+        const int device          = device_.rank(rank).device;
+        const std::uint64_t g     = vmm::granularity(device);
+        std::uint64_t region_size = 0;
+        if (g == 0) {
+            throw std::invalid_argument("expert cache: the device lacks virtual memory");
+        }
+        for (const auto index : members) {
+            Layer& layer      = layers_[index];
+            layer.extra_slots = std::uint32_t(layer.experts()) - layer.slots;
+            layer.extra_at    = region_size;
+            region_size += (std::uint64_t(layer.extra_slots) * layer.slot_bytes + g - 1) / g * g;
+            layer.slots += layer.extra_slots;
+            layer.expert_of.resize(layer.slots, -1);
+        }
+        Elastic& own = elastic_[rank];
+        own.region   = GrowableRegion(region_size, {.device = device});
+        for (const auto index : members) {
+            layers_[index].extra_base =
+                static_cast<std::byte*>(own.region.data()) + layers_[index].extra_at;
+        }
+        // The text layers' order: the profile's pairs past each layer's own slots, most routed
+        // first, then a slot a layer in turn; the MTP block takes its even share between them.
+        std::vector<std::uint32_t> left(layers_.size(), 0);
+        for (const auto index : members) { left[index] = layers_[index].extra_slots; }
+        std::vector<std::uint32_t> text;
+        std::size_t texts = 0;
+        for (const auto index : members) { texts += index != mtp_; }
+        if (!profile_.empty()) {
+            std::vector<std::tuple<std::uint64_t, std::uint32_t>> pairs;
+            for (const auto index : members) {
+                if (index == mtp_) { continue; }
+                std::vector<std::uint64_t> counts = profile_[index];
+                std::sort(counts.begin(), counts.end(), std::greater<>());
+                for (std::size_t j = layers_[index].base_slots; j < counts.size() && counts[j] > 0;
+                     ++j) {
+                    pairs.emplace_back(counts[j], std::uint32_t(index));
+                }
+            }
+            std::stable_sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) {
+                return std::get<0>(a) > std::get<0>(b);
+            });
+            for (const auto& [count, index] : pairs) {
+                if (left[index] == 0) { continue; }
+                --left[index];
+                text.push_back(index);
+            }
+        }
+        for (bool placed = true; placed;) {
+            placed = false;
+            for (const auto index : members) {
+                if (index == mtp_ || left[index] == 0) { continue; }
+                --left[index];
+                text.push_back(std::uint32_t(index));
+                placed = true;
+            }
+        }
+        std::uint32_t block =
+            mtp_ < layers_.size() && layers_[mtp_].banks.rank == rank ? left[mtp_] : 0;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            own.order.push_back(text[i]);
+            if (block != 0 && (i + 1) % std::max<std::size_t>(texts, 1) == 0) {
+                own.order.push_back(std::uint32_t(mtp_));
+                --block;
+            }
+        }
+        own.order.insert(own.order.end(), block, std::uint32_t(mtp_));
+    }
+}
+
+std::uint64_t ExpertCache::elastic_bytes(std::size_t rank) const {
+    std::lock_guard lock(mutex_);
+    return rank < elastic_.size() ? elastic_[rank].region.mapped_bytes() : 0;
+}
+
+std::uint64_t ExpertCache::expand(std::size_t rank, std::uint64_t bytes, bool refilled) {
+    std::lock_guard lock(mutex_);
+    if (rank >= elastic_.size() || !elastic_[rank].region) { return 0; }
+    Elastic& own          = elastic_[rank];
+    const std::uint64_t g = own.region.granule();
+    const auto granules   = [&](const Layer& layer, std::uint32_t live) {
+        return (std::uint64_t(live) * layer.slot_bytes + g - 1) / g;
+    };
+    RankBinding bind(device_, rank);
+    const std::uint64_t before = own.region.mapped_bytes();
+    std::vector<std::uint32_t> more;
+    for (std::uint64_t budget = bytes;; budget /= 2) {
+        more.assign(layers_.size(), 0);
+        std::size_t at     = own.taken;
+        std::uint64_t left = budget;
+        for (; at < own.order.size(); ++at) {
+            const Layer& layer       = layers_[own.order[at]];
+            const std::uint32_t live = layer.extra_live + more[own.order[at]];
+            const std::uint64_t need = (granules(layer, live + 1) - granules(layer, live)) * g;
+            if (need > left) { break; }
+            left -= need;
+            ++more[own.order[at]];
+        }
+        if (at == own.taken) { return 0; }
+        // Another process may have taken the memory since the caller read what is free.
+        bool backed = true;
+        for (std::size_t index = 0; index < layers_.size() && backed; ++index) {
+            const Layer& layer = layers_[index];
+            if (more[index] == 0) { continue; }
+            backed =
+                own.region.map(layer.extra_at + std::uint64_t(layer.extra_live) * layer.slot_bytes,
+                               std::uint64_t(more[index]) * layer.slot_bytes);
+        }
+        if (backed) {
+            own.taken = at;
+            break;
+        }
+        for (std::size_t index = 0; index < layers_.size(); ++index) {
+            const Layer& layer = layers_[index];
+            if (more[index] == 0) { continue; }
+            const std::uint64_t used = granules(layer, layer.extra_live) * g;
+            own.region.unmap(layer.extra_at + used, granules(layer, layer.extra_slots) * g - used);
+        }
+    }
+    // A slot's down matrix is followed by zeros.
+    cudaStream_t compute = nullptr;
+    for (std::size_t index = 0; index < layers_.size(); ++index) {
+        const Layer& layer = layers_[index];
+        if (more[index] == 0) { continue; }
+        compute = layer.banks.stream;
+        CUDA_CHECK(
+            cudaMemsetAsync(layer.extra_base + std::uint64_t(layer.extra_live) * layer.slot_bytes,
+                            0, std::uint64_t(more[index]) * layer.slot_bytes, compute));
+    }
+    CUDA_CHECK(cudaEventRecord(handover_[rank], compute));
+    CUDA_CHECK(cudaStreamWaitEvent(side_[rank], handover_[rank], 0));
+    for (std::size_t index = 0; index < layers_.size(); ++index) {
+        Layer& layer = layers_[index];
+        if (more[index] == 0) { continue; }
+        const std::uint32_t first = layer.base_slots + layer.extra_live;
+        layer.extra_live += more[index];
+        stats_.slots += more[index];
+        if (refilled) {
+            refill(index, first, first + more[index]);
+            continue;
+        }
+        for (auto slot = first; slot < first + more[index]; ++slot) {
+            layer.free_slots.insert(layer.free_slots.begin(), std::int32_t(slot));
+        }
+        tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
+    }
+    return own.region.mapped_bytes() - before;
+}
+
+std::uint64_t ExpertCache::shrink(std::size_t rank, std::uint64_t bytes) {
+    std::lock_guard lock(mutex_);
+    if (rank >= elastic_.size() || elastic_[rank].taken == 0 || bytes == 0) { return 0; }
+    Elastic& own          = elastic_[rank];
+    const std::uint64_t g = own.region.granule();
+    const auto granules   = [&](const Layer& layer, std::uint32_t live) {
+        return (std::uint64_t(live) * layer.slot_bytes + g - 1) / g;
+    };
+    std::vector<std::uint32_t> less(layers_.size(), 0);
+    std::uint64_t freed = 0;
+    while (own.taken > 0 && freed < bytes) {
+        const auto index         = own.order[--own.taken];
+        const Layer& layer       = layers_[index];
+        const std::uint32_t live = layer.extra_live - less[index];
+        freed += (granules(layer, live) - granules(layer, live - 1)) * g;
+        ++less[index];
+    }
+    RankBinding bind(device_, rank);
+    const std::uint64_t before = own.region.mapped_bytes();
+    // A round's copies may be writing the slots, and the draft may be reading its block's.
+    wait_side(rank);
+    land();
+    cudaStream_t compute = nullptr;
+    for (std::size_t index = 0; index < layers_.size(); ++index) {
+        Layer& layer = layers_[index];
+        if (less[index] == 0) { continue; }
+        compute                 = layer.banks.stream;
+        const std::uint32_t end = layer.base_slots + layer.extra_live;
+        vacate(index, end - less[index], end, end - less[index]);
+        layer.extra_live -= less[index];
+        stats_.slots -= less[index];
+    }
+    CUDA_CHECK(ninfer::wait_for_stream(compute));
+    for (std::size_t index = 0; index < layers_.size(); ++index) {
+        const Layer& layer = layers_[index];
+        if (less[index] == 0) { continue; }
+        const std::uint64_t used = granules(layer, layer.extra_live) * g;
+        own.region.unmap(layer.extra_at + used, granules(layer, layer.extra_slots) * g - used);
+    }
+    return before - own.region.mapped_bytes();
+}
+
 void ExpertCache::reclaim(std::size_t rank, cudaStream_t transfer) {
     std::lock_guard lock(mutex_);
     if (rank >= holding_.size() || !holding_[rank]) { return; }
     RankBinding bind(device_, rank);
     // A round's copies may be writing lent slots: they land first.
-    CUDA_CHECK(ninfer::wait_for_stream(side_[rank]));
+    wait_side(rank);
     land();
     cudaStream_t compute = nullptr;
     for (std::size_t index = 0; index < layers_.size(); ++index) {
         Layer& layer = layers_[index];
         if (layer.banks.rank != rank || layer.lent_end() == layer.lent_first) { continue; }
         compute = layer.banks.stream;
-        const auto count = [&](std::int32_t expert) { return tier_->count(index, expert); };
-        std::vector<std::int32_t> leaving;
-        for (auto slot = layer.lent_first; slot < layer.lent_end(); ++slot) {
-            if (layer.expert_of[slot] >= 0) { leaving.push_back(layer.expert_of[slot]); }
-            layer.expert_of[slot] = -1;
-        }
-        std::stable_sort(leaving.begin(), leaving.end(),
-                         [&](std::int32_t a, std::int32_t b) { return count(a) > count(b); });
-        // The cache's own slots a leaving expert may take: the free ones, then the coldest held.
-        std::vector<std::int32_t> own_free, colder;
-        for (const auto slot : layer.free_slots) {
-            if (std::uint32_t(slot) < layer.lent_first) { own_free.push_back(slot); }
-        }
-        for (std::uint32_t slot = 0; slot < layer.lent_first; ++slot) {
-            const auto expert = layer.expert_of[slot];
-            if (expert >= 0 && !layer.pending[std::size_t(expert)]) { colder.push_back(std::int32_t(slot)); }
-        }
-        std::stable_sort(colder.begin(), colder.end(), [&](std::int32_t a, std::int32_t b) {
-            return count(layer.expert_of[std::size_t(a)]) < count(layer.expert_of[std::size_t(b)]);
-        });
-        std::size_t next = 0;
-        for (const auto expert : leaving) {
-            const auto from = layer.slot_of[std::size_t(expert)];
-            std::int32_t to = -1;
-            if (!own_free.empty()) {
-                to = own_free.back();
-                own_free.pop_back();
-            } else if (next < colder.size() &&
-                       count(layer.expert_of[std::size_t(colder[next])]) < count(expert)) {
-                to                 = colder[next++];
-                const auto victim  = layer.expert_of[std::size_t(to)];
-                layer.slot_of[std::size_t(victim)] = -1;
-                layer.point_device(victim);
-                tier_->set(index, victim, ExpertTier::State::Out);
-            }
-            if (to < 0) {
-                layer.slot_of[std::size_t(expert)] = -1;
-                layer.point_device(expert);
-                tier_->set(index, expert, ExpertTier::State::Out);
-                continue;
-            }
-            CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(to), layer.slot_base(from), layer.slot_bytes,
-                                       cudaMemcpyDeviceToDevice, layer.banks.stream));
-            layer.slot_of[std::size_t(expert)] = to;
-            layer.expert_of[std::size_t(to)]   = expert;
-            layer.point_slot(expert, to);
-        }
-        layer.free_slots = std::move(own_free);
-        if (layer.dirty) { upload(layer, layer.banks.stream); }
-        tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
+        vacate(index, layer.lent_first, layer.lent_end(), layer.base_slots + layer.extra_live);
     }
     if (compute != nullptr) {
         CUDA_CHECK(cudaEventRecord(handover_[rank], compute));
@@ -798,42 +1189,7 @@ void ExpertCache::give_back(std::size_t rank, cudaStream_t transfer) {
     for (std::size_t index = 0; index < layers_.size(); ++index) {
         Layer& layer = layers_[index];
         if (layer.banks.rank != rank || layer.lent_end() == layer.lent_first) { continue; }
-        const auto count = [&](std::int32_t expert) { return tier_->count(index, expert); };
-        std::vector<std::int32_t> missing;
-        for (std::int32_t expert = 0; expert < std::int32_t(layer.experts()); ++expert) {
-            if (layer.slot_of[std::size_t(expert)] < 0 &&
-                count(expert) >= tier_->options().min_count) {
-                missing.push_back(expert);
-            }
-        }
-        const std::size_t take =
-            std::min<std::size_t>(layer.lent_end() - layer.lent_first, missing.size());
-        std::partial_sort(missing.begin(), missing.begin() + std::ptrdiff_t(take), missing.end(),
-                          [&](std::int32_t a, std::int32_t b) { return count(a) > count(b); });
-        const cudaEvent_t done = take != 0 ? take_event(rank) : nullptr;
-        auto slot = layer.lent_first;
-        for (std::size_t i = 0; i < take; ++i, ++slot) {
-            const std::int32_t expert           = missing[i];
-            layer.expert_of[slot]               = expert;
-            layer.slot_of[std::size_t(expert)]  = std::int32_t(slot);
-            layer.pending[std::size_t(expert)]  = 1;
-            tier_->set(index, expert, ExpertTier::State::Pending);
-            for (int k = 0; k < 3; ++k) {
-                const ExpertBank& bank = layer.bank(k);
-                CUDA_CHECK(cudaMemcpyAsync(layer.slot_base(std::int32_t(slot)) + layer.offset(k),
-                                           bank.host[std::size_t(expert)],
-                                           std::size_t(bank.expert_bytes), cudaMemcpyHostToDevice,
-                                           side_[rank]));
-                stats_.copied_bytes += std::uint64_t(bank.expert_bytes);
-            }
-            ++stats_.admitted;
-            copies_.push_back({index, expert, std::int32_t(slot), done});
-        }
-        if (done != nullptr) { CUDA_CHECK(cudaEventRecord(done, side_[rank])); }
-        for (; slot < layer.lent_end(); ++slot) {
-            layer.free_slots.insert(layer.free_slots.begin(), std::int32_t(slot));
-        }
-        tier_->set_free(std::uint32_t(index), std::uint32_t(layer.free_slots.size()));
+        refill(index, layer.lent_first, layer.lent_end());
     }
     holding_[rank] = 1;
 }

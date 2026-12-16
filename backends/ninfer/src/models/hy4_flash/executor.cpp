@@ -1433,6 +1433,16 @@ std::string Executor::expert_cpu_description() const {
 
 std::uint32_t Executor::prompt_step() const noexcept { return impl_->options.prefill_chunk; }
 
+void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                     std::size_t first_row, const LogitRows& take) {
+    score_chunks(tokens, std::min(prompt_step(), kMaxLogitRows),
+                 ScoreRows{.take = &take, .first = first_row},
+                 [&](std::span<const std::int32_t> part, std::uint32_t logit_rows) {
+                     forward(sequence, part, logit_rows);
+                     return logits(std::uint32_t(part.size()));
+                 });
+}
+
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows) {
     impl_->forward_into(sequence, tokens, logit_rows, 0);

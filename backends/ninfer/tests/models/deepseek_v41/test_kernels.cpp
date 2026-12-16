@@ -321,7 +321,7 @@ std::vector<float> frequencies(double theta) {
 // angle formed in FP32 as the kernels and the release form it, each value then rounded to BF16.
 void rotate_tail(float* tail, int position, const std::vector<float>& freq, bool inverse) {
     for (int i = 0; i < kRope / 2; ++i) {
-        const double angle = double(float(position) * freq[std::size_t(i)]);
+        const double angle = double(position) * double(freq[std::size_t(i)]);
         const double c = std::cos(angle), s = (inverse ? -1.0 : 1.0) * std::sin(angle);
         const double x0 = tail[2 * i], x1 = tail[2 * i + 1];
         tail[2 * i]     = bf(x0 * c - x1 * s);

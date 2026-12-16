@@ -43,4 +43,15 @@ def sample(destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
     with destination.open("a", encoding="utf-8") as output:
         output.write(json.dumps(report) + "\n")
-    print("Build resources and cache: " + json.dumps(report), flush=True)
+    return report
+
+
+def cache_summary(stats):
+    if "cache_statistics_unavailable" in stats:
+        return "ccache statistics unavailable (" + stats["cache_statistics_unavailable"] + ")"
+    hits = stats.get("direct_cache_hit", 0) + stats.get("preprocessed_cache_hit", 0)
+    summary = f"ccache {hits} hits, {stats.get('cache_miss', 0)} misses"
+    for name in ("compile_failed", "internal_error"):
+        if stats.get(name):
+            summary += f", {name}={stats[name]}"
+    return summary

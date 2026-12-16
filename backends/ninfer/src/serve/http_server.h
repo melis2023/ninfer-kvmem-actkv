@@ -217,10 +217,12 @@ private:
 
     // The model a request names (empty names the default model), leased for the call: loaded or
     // woken when autoload allows (the `autoload` query parameter overrides the server's choice).
-    // Throws ApiException: 404 for an unknown model, 503 when it is not loaded and may not be or
-    // failed to load.
-    [[nodiscard]] ModelRegistry::Lease lease_model(std::string_view model,
-                                                   const httplib::Request& req) const;
+    // `request`, when given, sends a conversation back to the copy of the model that read it
+    // (--copies). Throws ApiException: 404 for an unknown model, 503 when it is not loaded and may
+    // not be or failed to load.
+    [[nodiscard]] ModelRegistry::Lease
+    lease_model(std::string_view model, const httplib::Request& req,
+                const GenerationRequest* request = nullptr) const;
     // An Anthropic client names its own model families (Claude Code sends claude-*): a name no
     // model or alias answers to selects the default model instead of failing.
     [[nodiscard]] std::string anthropic_model(const std::string& requested) const;

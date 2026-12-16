@@ -14,16 +14,20 @@ struct GdnReplayFoldRow {
     std::int32_t source_state_slot;
     std::int32_t destination_state_slot;
     std::int32_t commit_columns;
+    // The row's first column in each layer's record block; negative where the rows lie
+    // active_width apart (GdnReplayRecords::layer).
+    std::int32_t first_column = -1;
 };
 
 /**
  * Prepared Op: gdn_replay_fold
  *
  * Replays each row's [0,commit_columns) record prefix across every registered GDN layer and
- * updates the caller-selected absolute linear-attention destination state slot. rows[b] always maps
- * to physical record row b; rows are not filtered, compressed, or reordered. The active row count
- * is rows.size() and must be in [1,records.spec.record_capacity].
- * Record width is 2..64; widths above 16 admit one active row only.
+ * updates the caller-selected absolute linear-attention destination state slot. rows[b] maps to the
+ * record columns from its first_column, or from b * active_width; rows are not filtered,
+ * compressed, or reordered. The active row count is rows.size() and must be in [1,8], every row's
+ * columns lie in the layer's block of record_capacity * width columns, and the rows' columns do not
+ * overlap. Record width is 2..64.
  *
  * source_state_slot and destination_state_slot are in [0,states.spec.slot_count). A row may be
  * in-place. Destinations are distinct and cannot overwrite another active row's source.
@@ -50,8 +54,9 @@ class GdnReplayFoldPlan {
 public:
     GdnReplayFoldPlan(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states);
 
-    // active_width is the column count the round recorded at, in [1,records.spec.width]; the
-    // records must have been written through GdnReplayRecords::layer at that width.
+    // active_width is the widest row the round recorded, at most the block's columns; rows without
+    // a first_column must have been written through GdnReplayRecords::layer at that width, the
+    // others through GdnReplayRecords::columns.
     void execute(std::span<const GdnReplayFoldRow> rows, std::int32_t active_width,
                  cudaStream_t stream) const;
 

@@ -8,7 +8,7 @@ import signal
 import subprocess
 import time
 
-from build_telemetry import cache_stats
+from build_telemetry import cache_stats, cache_summary
 
 
 def main():
@@ -33,8 +33,9 @@ def main():
         subprocess.run(["ccache", f"--evict-older-than={age}s"], check=True, timeout=60)
     subprocess.run(["ccache", "--cleanup"], check=True, timeout=60)
     args.stats.parent.mkdir(parents=True, exist_ok=True)
-    args.stats.write_text(json.dumps(cache_stats(), indent=2) + "\n")
-    subprocess.run(["ccache", "--show-stats"], check=True, timeout=20)
+    stats = cache_stats()
+    args.stats.write_text(json.dumps(stats, indent=2) + "\n")
+    print(cache_summary(stats), flush=True)
 
 
 if __name__ == "__main__":

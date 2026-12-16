@@ -53,63 +53,155 @@ void validate_input(std::span<const std::uint8_t> bytes, const Policy& policy) {
     }
 }
 
-int exif_orientation(std::span<const std::uint8_t> bytes) {
+// The orientation (1 to 8) of the TIFF block an Exif payload holds, 1 without one.
+int tiff_orientation(std::span<const std::uint8_t> tiff) {
+    if (tiff.size() < 8) { return 1; }
+    const bool little = tiff[0] == 'I' && tiff[1] == 'I';
+    const bool big    = tiff[0] == 'M' && tiff[1] == 'M';
+    if (!little && !big) { return 1; }
+    const auto u16 = [&](std::size_t offset) -> std::uint16_t {
+        if (offset + 2 > tiff.size()) { return 0; }
+        return little ? static_cast<std::uint16_t>(tiff[offset] | tiff[offset + 1] << 8U)
+                      : static_cast<std::uint16_t>(tiff[offset] << 8U | tiff[offset + 1]);
+    };
+    const auto u32 = [&](std::size_t offset) -> std::uint32_t {
+        return little ? static_cast<std::uint32_t>(u16(offset)) |
+                            static_cast<std::uint32_t>(u16(offset + 2)) << 16U
+                      : static_cast<std::uint32_t>(u16(offset)) << 16U |
+                            static_cast<std::uint32_t>(u16(offset + 2));
+    };
+    if (u16(2) != 42) { return 1; }
+    const std::size_t ifd = u32(4);
+    if (ifd + 2 > tiff.size()) { return 1; }
+    const std::uint16_t count = u16(ifd);
+    for (std::uint16_t i = 0; i < count; ++i) {
+        const std::size_t entry = ifd + 2 + static_cast<std::size_t>(i) * 12;
+        if (entry + 12 > tiff.size()) { return 1; }
+        if (u16(entry) == 0x0112 && u16(entry + 2) == 3 && u32(entry + 4) == 1) {
+            const int orientation = u16(entry + 8);
+            return orientation >= 1 && orientation <= 8 ? orientation : 1;
+        }
+    }
+    return 1;
+}
+
+constexpr std::string_view kExifHeader{"Exif\0\0", 6};
+
+bool starts_with(std::span<const std::uint8_t> bytes, std::string_view text) {
+    return bytes.size() >= text.size() && std::memcmp(bytes.data(), text.data(), text.size()) == 0;
+}
+
+// The APP1 segment before the first scan, within the file's first MiB.
+int jpeg_orientation(std::span<const std::uint8_t> bytes) {
     constexpr std::size_t limit = 1ULL << 20;
     bytes                       = bytes.first(std::min(limit, bytes.size()));
-    if (bytes.size() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8) { return 1; }
-    auto be16 = [&](std::size_t offset) {
-        return static_cast<std::uint16_t>((bytes[offset] << 8U) | bytes[offset + 1]);
-    };
-    std::size_t marker = 2;
+    std::size_t marker          = 2;
     while (marker + 4 <= bytes.size()) {
         if (bytes[marker] != 0xff) { break; }
         const std::uint8_t kind = bytes[marker + 1];
         if (kind == 0xda || kind == 0xd9) { break; }
-        const std::uint16_t length = be16(marker + 2);
+        const std::size_t length = static_cast<std::size_t>(bytes[marker + 2]) << 8U |
+                                   static_cast<std::size_t>(bytes[marker + 3]);
         if (length < 2 || marker + 2 + length > bytes.size()) { break; }
-        const std::size_t payload      = marker + 4;
-        const std::size_t payload_size = length - 2;
-        if (kind == 0xe1 && payload_size >= 14 &&
-            std::memcmp(bytes.data() + payload, "Exif\0\0", 6) == 0) {
-            const std::size_t tiff = payload + 6;
-            const bool little      = bytes[tiff] == 'I' && bytes[tiff + 1] == 'I';
-            const bool big         = bytes[tiff] == 'M' && bytes[tiff + 1] == 'M';
-            if (!little && !big) { return 1; }
-            auto u16 = [&](std::size_t offset) -> std::uint16_t {
-                if (offset + 2 > bytes.size()) { return 0; }
-                return little ? static_cast<std::uint16_t>(bytes[offset] | bytes[offset + 1] << 8U)
-                              : static_cast<std::uint16_t>(bytes[offset] << 8U | bytes[offset + 1]);
-            };
-            auto u32 = [&](std::size_t offset) -> std::uint32_t {
-                if (offset + 4 > bytes.size()) { return 0; }
-                if (little) {
-                    return static_cast<std::uint32_t>(bytes[offset]) |
-                           static_cast<std::uint32_t>(bytes[offset + 1]) << 8U |
-                           static_cast<std::uint32_t>(bytes[offset + 2]) << 16U |
-                           static_cast<std::uint32_t>(bytes[offset + 3]) << 24U;
-                }
-                return static_cast<std::uint32_t>(bytes[offset]) << 24U |
-                       static_cast<std::uint32_t>(bytes[offset + 1]) << 16U |
-                       static_cast<std::uint32_t>(bytes[offset + 2]) << 8U |
-                       static_cast<std::uint32_t>(bytes[offset + 3]);
-            };
-            if (u16(tiff + 2) != 42) { return 1; }
-            const std::size_t ifd = tiff + u32(tiff + 4);
-            if (ifd + 2 > bytes.size()) { return 1; }
-            const std::uint16_t count = u16(ifd);
-            for (std::uint16_t i = 0; i < count; ++i) {
-                const std::size_t entry = ifd + 2 + static_cast<std::size_t>(i) * 12;
-                if (entry + 12 > bytes.size()) { return 1; }
-                if (u16(entry) == 0x0112 && u16(entry + 2) == 3 && u32(entry + 4) == 1) {
-                    const int orientation = u16(entry + 8);
-                    return orientation >= 1 && orientation <= 8 ? orientation : 1;
-                }
-            }
-            return 1;
+        const auto payload = bytes.subspan(marker + 4, length - 2);
+        if (kind == 0xe1 && starts_with(payload, kExifHeader)) {
+            return tiff_orientation(payload.subspan(kExifHeader.size()));
         }
         marker += 2 + length;
     }
     return 1;
+}
+
+// The eXIf chunk, which may follow the image data.
+int png_orientation(std::span<const std::uint8_t> bytes) {
+    std::size_t chunk = 8;
+    while (chunk + 12 <= bytes.size()) {
+        const std::size_t length = static_cast<std::size_t>(bytes[chunk]) << 24U |
+                                   static_cast<std::size_t>(bytes[chunk + 1]) << 16U |
+                                   static_cast<std::size_t>(bytes[chunk + 2]) << 8U |
+                                   static_cast<std::size_t>(bytes[chunk + 3]);
+        if (length > bytes.size() - chunk - 12) { break; }
+        const auto kind = bytes.subspan(chunk + 4, 4);
+        if (starts_with(kind, "IEND")) { break; }
+        if (starts_with(kind, "eXIf")) {
+            return tiff_orientation(bytes.subspan(chunk + 8, length));
+        }
+        chunk += 12 + length;
+    }
+    return 1;
+}
+
+// The EXIF chunk of an extended WebP file, whose payload some writers start as a JPEG's.
+int webp_orientation(std::span<const std::uint8_t> bytes) {
+    std::size_t chunk = 12;
+    while (chunk + 8 <= bytes.size()) {
+        const std::size_t length = static_cast<std::size_t>(bytes[chunk + 4]) |
+                                   static_cast<std::size_t>(bytes[chunk + 5]) << 8U |
+                                   static_cast<std::size_t>(bytes[chunk + 6]) << 16U |
+                                   static_cast<std::size_t>(bytes[chunk + 7]) << 24U;
+        if (length > bytes.size() - chunk - 8) { break; }
+        if (starts_with(bytes.subspan(chunk, 4), "EXIF")) {
+            const auto payload = bytes.subspan(chunk + 8, length);
+            return tiff_orientation(
+                starts_with(payload, kExifHeader) ? payload.subspan(kExifHeader.size()) : payload);
+        }
+        chunk += 8 + length + (length & 1U);
+    }
+    return 1;
+}
+
+// The Exif orientation of a JPEG, PNG or WebP file, 1 without one.
+int exif_orientation(std::span<const std::uint8_t> bytes) {
+    if (starts_with(bytes, "\xff\xd8")) { return jpeg_orientation(bytes); }
+    if (starts_with(bytes, "\x89PNG\r\n\x1a\n")) { return png_orientation(bytes); }
+    if (starts_with(bytes, "RIFF") && bytes.size() >= 12 && starts_with(bytes.subspan(8), "WEBP")) {
+        return webp_orientation(bytes);
+    }
+    return 1;
+}
+
+// The image as its Exif orientation displays it.
+Image oriented(Image image, int orientation) {
+    if (orientation == 1) { return image; }
+    const int width  = image.width;
+    const int height = image.height;
+    Image rotated;
+    const bool swap = orientation >= 5;
+    rotated.width   = swap ? height : width;
+    rotated.height  = swap ? width : height;
+    rotated.rgb.resize(image.rgb.size());
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            int rx = 0;
+            int ry = 0;
+            if (orientation == 2) {
+                rx = width - 1 - x;
+                ry = y;
+            } else if (orientation == 3) {
+                rx = width - 1 - x;
+                ry = height - 1 - y;
+            } else if (orientation == 4) {
+                rx = x;
+                ry = height - 1 - y;
+            } else if (orientation == 5) {
+                rx = y;
+                ry = x;
+            } else if (orientation == 6) {
+                rx = height - 1 - y;
+                ry = x;
+            } else if (orientation == 7) {
+                rx = height - 1 - y;
+                ry = width - 1 - x;
+            } else { // orientation 8
+                rx = y;
+                ry = width - 1 - x;
+            }
+            const std::size_t src       = (static_cast<std::size_t>(y) * width + x) * 3;
+            const std::size_t dst_index = (static_cast<std::size_t>(ry) * rotated.width + rx) * 3;
+            std::copy_n(image.rgb.data() + src, 3, rotated.rgb.data() + dst_index);
+        }
+    }
+    return rotated;
 }
 
 struct BufferCursor {
@@ -331,45 +423,7 @@ public:
                 }
             }
         }
-        if (orientation == 1) { return out; }
-        Image rotated;
-        const bool swap = orientation >= 5;
-        rotated.width   = swap ? height : width;
-        rotated.height  = swap ? width : height;
-        rotated.rgb.resize(out.rgb.size());
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                int rx = 0;
-                int ry = 0;
-                if (orientation == 2) {
-                    rx = width - 1 - x;
-                    ry = y;
-                } else if (orientation == 3) {
-                    rx = width - 1 - x;
-                    ry = height - 1 - y;
-                } else if (orientation == 4) {
-                    rx = x;
-                    ry = height - 1 - y;
-                } else if (orientation == 5) {
-                    rx = y;
-                    ry = x;
-                } else if (orientation == 6) {
-                    rx = height - 1 - y;
-                    ry = x;
-                } else if (orientation == 7) {
-                    rx = height - 1 - y;
-                    ry = width - 1 - x;
-                } else { // orientation 8
-                    rx = y;
-                    ry = width - 1 - x;
-                }
-                const std::size_t src = (static_cast<std::size_t>(y) * width + x) * 3;
-                const std::size_t dst_index =
-                    (static_cast<std::size_t>(ry) * rotated.width + rx) * 3;
-                std::copy_n(out.rgb.data() + src, 3, rotated.rgb.data() + dst_index);
-            }
-        }
-        return rotated;
+        return oriented(std::move(out), orientation);
     }
 
 private:
@@ -660,7 +714,9 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
     if (policy.checkpoint) { policy.checkpoint(); }
 #ifdef NINFER_MEDIA_NATIVE_PNG
     if (is_png(bytes)) {
-        return png_image_info(bytes, policy.max_decoded_pixels);
+        ImageInfo info = png_image_info(bytes, policy.max_decoded_pixels);
+        if (exif_orientation(bytes) >= 5) { std::swap(info.width, info.height); }
+        return info;
     }
 #endif
     Decoder decoder(bytes, policy.max_decoded_pixels);
@@ -709,7 +765,7 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     // native path decodes png directly so those builds accept png images too.
 #ifdef NINFER_MEDIA_NATIVE_PNG
     if (is_png(bytes)) {
-        return decode_png(bytes, policy.max_decoded_pixels);
+        return oriented(decode_png(bytes, policy.max_decoded_pixels), exif_orientation(bytes));
     }
 #endif
     Decoder decoder(bytes, policy.max_decoded_pixels);

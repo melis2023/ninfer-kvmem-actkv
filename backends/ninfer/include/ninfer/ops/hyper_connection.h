@@ -18,8 +18,9 @@ namespace ninfer::ops {
  *
  * `stack` is FP32 [hidden, streams, tokens] (stream c of token t at column-major offset
  * (t * streams + c) * hidden). `norm` [streams * hidden] is BF16 or FP32; the matrices are stored
- * as each row's input contiguous, in BF16 words or in ggml Q8_0 blocks (32 consecutive inputs of a
- * row as a binary16 scale d and 32 signed codes q, value d * q): `down` [streams * hidden,
+ * as each row's input contiguous, in BF16 words, in ggml Q8_0 blocks (32 consecutive inputs of a
+ * row as a binary16 scale d and 32 signed codes q, value d * q) or in the 12-bit blocks of
+ * QType::BF16_C12_* (core/qtype.h), which hold BF16 words exactly: `down` [streams * hidden,
  * lowrank], `up` [lowrank, streams * hidden], and `inject` [streams * hidden, streams] (absent for
  * the final mixer), each matrix in its own format. With n = streams and xs = stack[:, :, t]
  * flattened stream-major, the read
@@ -42,7 +43,9 @@ namespace ninfer::ops {
  */
 // One matrix of a hyper-connection, 16-byte aligned, in the geometry above.
 struct HyperConnectionMatrix {
-    enum class Format { BF16, Q8_0 };
+    // BF16_C12: blocks of 256 values at hidden 2048 (QType::BF16_C12_G256), of 320 at 2560 and 5120
+    // (QType::BF16_C12_G320).
+    enum class Format { BF16, Q8_0, BF16_C12 };
     const void* data = nullptr; // null: absent
     Format format    = Format::BF16;
 };
@@ -62,7 +65,9 @@ struct HyperConnectionWeights {
 
 // `inject_weights` must be null exactly when `weights.inject` is absent. Up to eight tokens the
 // products accumulate in FP32 over FP32 activations; wider calls multiply BF16 activations by BF16
-// weights (Q8_0 values rounded to BF16) on the tensor cores.
+// weights (Q8_0 values rounded to BF16) on the tensor cores. In a 12-bit block the narrow products
+// take a value below the block's range as the difference of two FP32 terms, both far below the
+// block's largest value.
 void hyper_connection_read(const Tensor& stack, const HyperConnectionWeights& weights, float eps,
                            WorkspaceArena& workspace, Tensor& mixed, Tensor* inject_weights,
                            cudaStream_t stream);

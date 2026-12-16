@@ -1,10 +1,10 @@
 # Serving corpus methodology
 
-[Performance](../performance.md) · [Runner usage](../../tools/bench/README.md#serving-corpus-benchmark)
+[Performance](https://iamwavecut.github.io/ninfer-all/docs/performance.html) · [Runner usage](https://iamwavecut.github.io/ninfer-all/tools/bench/#serving-corpus-benchmark)
 
 The workloads, measurement boundaries and metrics of the serving corpus runners
 (`tools/bench/run_serve_corpus.py`, `tools/bench/run_serve_concurrency.py`). Engine and Op
-benchmarks have their own contracts in [bench/README.md](../../bench/README.md); their rates do not
+benchmarks have their own contracts in [bench/README.md](https://iamwavecut.github.io/ninfer-all/bench/); their rates do not
 establish HTTP serving performance.
 
 ## Server profile
@@ -84,7 +84,7 @@ intervals. Each point is one wave, not a repeated-sample mean.
 | Spec tokens/round | `1 + accepted_tokens / speculative_rounds` |
 
 Server TTFT is an internal phase sum. It does not include ingress queueing or HTTP transport and
-is not the external streaming TTFT measured by the [Serve TTFT client](../../tools/bench/ttft/README.md).
+is not the external streaming TTFT measured by the [Serve TTFT client](https://iamwavecut.github.io/ninfer-all/tools/bench/ttft/).
 The three decode rates have different time denominators and must not share an unlabeled column.
 Committed decode tokens exclude the first completion token produced by prefill.
 

@@ -21,8 +21,10 @@ enum class QuantLayout : std::uint16_t {
     // it is produced by a load-time permute, never stored in a `.ninfer`.
     RowSplitPanel = 4,
     // Rows of whole ggml blocks, as a GGUF stores them.
-    GgufBlocks = 5,
+    GgufBlocks     = 5,
     RowInterleaved = 6,
+    // Rows of whole blocks of this project's own formats (BF16_C12_*).
+    RowBlocks = 7,
 };
 
 // Rows per stored panel. Four 32-byte records is exactly one 128-byte line, which is all the

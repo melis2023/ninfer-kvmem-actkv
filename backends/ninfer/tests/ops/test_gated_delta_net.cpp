@@ -1,6 +1,7 @@
 #include "ninfer/ops/gated_delta_net.h"
 
 #include "core/device_buffer.h"
+#include "ops/gated_delta_net_stops.h"
 #include "ops/gdn_ref.h"
 #include "ops/op_tester.h"
 
@@ -737,6 +738,7 @@ int main() {
     failures += distinct_state_case({"generic grouped-map chunk-tail", 3, 12, 65, true}, 12365u);
     failures += distinct_state_case({"27b two-chunk fused-qk-norm", 16, 48, 128, true}, 12128u);
     failures += inplace_case({"35b two-chunk raw-qk", 16, 32, 128, false}, 12228u);
+    failures += distinct_state_case({"dexter-1 fused-qk-norm", 16, 16, 1114, true}, 13114u);
 
     // Chunk-aligned prefill splits reproduce one call bit-exactly, including a multi-chunk call
     // whose long tail follows full chunks.
@@ -775,6 +777,7 @@ int main() {
     }
     failures += batch_row_independence_case({"27b row independence", 16, 48, 1, true}, 64, 16001u);
     failures += batch_row_independence_case({"35b row independence", 16, 32, 1, true}, 33, 16101u);
+    failures += check_gdn_stops();
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net correctness\n";
     return failures == 0 ? 0 : 1;

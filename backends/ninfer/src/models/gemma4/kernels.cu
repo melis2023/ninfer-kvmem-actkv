@@ -4,6 +4,7 @@
 #include "core/pdl_arch.cuh"
 #include "models/gemma4/kv_codec.cuh"
 #include "ops/common/device_tier.h"
+#include "ops/common/rope_angle.cuh"
 #include "ops/common/route_order.cuh"
 #include "ops/linear/gguf/matrix_activation.cuh"
 
@@ -194,9 +195,8 @@ __global__ void qkv_post_kernel(QkvArgs a) {
     const int rows   = (a.query_heads + a.kv_heads * (a.has_v ? 2 : 1)) * d;
     const __nv_bfloat16* row = a.qkv + std::int64_t(t) * rows;
     const int position = a.positions[t];
-    const float angle  = float(position) * a.inv_freq[i];
     float c = 1.0f, s = 0.0f;
-    if (a.inv_freq[i] != 0.0f) { sincosf(angle, &s, &c); }
+    if (a.inv_freq[i] != 0.0f) { ninfer::ops::rope_sincos(float(position), a.inv_freq[i], &s, &c); }
     if (head < a.query_heads) {
         const __nv_bfloat16* x = row + head * d;
         const float x0 = __bfloat162float(x[i]), x1 = __bfloat162float(x[i + half]);
@@ -280,9 +280,8 @@ __global__ void rope_table_kernel(const float* __restrict__ freq, int pairs, int
     const std::int64_t j = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (j >= std::int64_t(positions) * pairs) { return; }
     const int p = int(j / pairs), i = int(j % pairs);
-    const float angle = float(p) * freq[i];
     float c = 1.0f, s = 0.0f;
-    if (freq[i] != 0.0f) { sincosf(angle, &s, &c); }
+    if (freq[i] != 0.0f) { ninfer::ops::rope_sincos(float(p), freq[i], &s, &c); }
     rope[j] = make_float2(c, s);
 }
 

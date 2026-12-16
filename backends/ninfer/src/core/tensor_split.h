@@ -24,6 +24,10 @@ namespace ninfer {
                                                       std::span<const std::uint64_t> allowed,
                                                       std::span<const double> weights);
 
+// Contiguous routed experts per rank. Only the root may opt out of expert work.
+[[nodiscard]] std::vector<std::uint64_t> split_experts(std::uint64_t total,
+                                                       std::span<const double> weights);
+
 // The multiples of `unit` inside (0, total).
 [[nodiscard]] std::vector<std::uint64_t> unit_positions(std::uint64_t total, std::uint64_t unit);
 

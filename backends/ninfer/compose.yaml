@@ -2,7 +2,7 @@
 # Set NINFER_CUDA_TAG=cuda12.9 for Volta; the default cuda13.4 includes Blackwell.
 #
 #   docker compose run --rm ninfer download qwen38-27b    fetch the model into ./models
-#   docker compose up -d                                  serve it on http://localhost:8080/v1
+#   docker compose up -d --wait                           serve it on http://localhost:8080/v1
 #
 # Every NINFER_* variable scripts/run.sh documents can be set under `environment`.
 services:
@@ -22,6 +22,12 @@ services:
     # The tuned profile pins host memory for the context cache.
     ulimits:
       memlock: -1
+    healthcheck:
+      test: ["CMD-SHELL", 'curl -fsS --max-time 4 "http://127.0.0.1:$${NINFER_PORT:-8080}/health"']
+      start_period: 5m
+      interval: 10s
+      timeout: 5s
+      retries: 3
     restart: unless-stopped
     deploy:
       resources:

@@ -9,22 +9,6 @@
 namespace ninfer {
 namespace {
 
-// sysfs spells the address in lower case with a four-digit domain; CUDA may print upper case or an
-// eight-digit domain.
-std::optional<std::string> sysfs_address(std::string_view bus_id) {
-    unsigned domain = 0;
-    unsigned bus    = 0;
-    unsigned slot   = 0;
-    unsigned fn     = 0;
-    const std::string text(bus_id);
-    if (std::sscanf(text.c_str(), "%x:%x:%x.%x", &domain, &bus, &slot, &fn) != 4) {
-        return std::nullopt;
-    }
-    char out[32];
-    std::snprintf(out, sizeof out, "%04x:%02x:%02x.%x", domain & 0xFFFFU, bus, slot, fn);
-    return std::string(out);
-}
-
 std::string trimmed(std::string text) {
     while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())) != 0) {
         text.pop_back();
@@ -50,13 +34,27 @@ bool is_geforce(const PeerDeviceFacts& facts) {
 
 } // namespace
 
+std::optional<std::string> sysfs_pci_address(std::string_view bus_id) {
+    unsigned domain = 0;
+    unsigned bus    = 0;
+    unsigned slot   = 0;
+    unsigned fn     = 0;
+    const std::string text(bus_id);
+    if (std::sscanf(text.c_str(), "%x:%x:%x.%x", &domain, &bus, &slot, &fn) != 4) {
+        return std::nullopt;
+    }
+    char out[32];
+    std::snprintf(out, sizeof out, "%04x:%02x:%02x.%x", domain & 0xFFFFU, bus, slot, fn);
+    return std::string(out);
+}
+
 PeerDeviceFacts read_peer_device_facts(std::string_view sysfs_root, std::string_view name,
                                        std::string_view pci_bus_id, std::uint64_t memory_bytes) {
     PeerDeviceFacts facts;
     facts.name         = std::string(name);
     facts.pci_bus_id   = std::string(pci_bus_id);
     facts.memory_bytes = memory_bytes;
-    const std::optional<std::string> address = sysfs_address(pci_bus_id);
+    const std::optional<std::string> address = sysfs_pci_address(pci_bus_id);
     if (!address) { return facts; }
     const std::string device = std::string(sysfs_root) + "/bus/pci/devices/" + *address;
 

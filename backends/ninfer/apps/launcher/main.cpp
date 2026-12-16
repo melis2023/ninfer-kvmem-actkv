@@ -122,7 +122,8 @@ bool takes_text(std::string_view arg) {
            arg == "--evaluate";
 }
 
-// The devices one layer of arguments selects: kind 1 for --device, 2 for --devices, 0 for neither.
+// The devices one layer of arguments selects: kind 1 for --device, 2 for --devices, 3 for the
+// device lists of --copies, 0 for none of them.
 struct DeviceChoice {
     int kind = 0;
     std::vector<int> devices;
@@ -132,22 +133,23 @@ DeviceChoice scan_layer(const std::vector<std::string>& arguments, Options& opti
     DeviceChoice choice;
     for (std::size_t i = 0; i < arguments.size(); ++i) {
         const std::string_view arg(arguments[i]);
-        if (arg == "--device" || arg == "--devices") {
-            const int kind = arg == "--device" ? 1 : 2;
+        if (arg == "--device" || arg == "--devices" || arg == "--copies") {
+            const int kind = arg == "--device" ? 1 : arg == "--devices" ? 2 : 3;
             if (choice.kind && choice.kind != kind)
-                throw std::runtime_error("--device and --devices are mutually exclusive");
+                throw std::runtime_error("--device, --devices and --copies are mutually exclusive");
             choice.kind = kind;
             if (++i == arguments.size()) throw std::runtime_error(std::string(arg) + " requires a value");
             choice.devices.clear();
             std::string_view list(arguments[i]);
             for (;;) {
-                const auto comma = list.find(',');
+                const auto comma = list.find_first_of(kind == 3 ? ",;" : ",");
                 choice.devices.push_back(number(list.substr(0, comma)));
                 if (comma == std::string_view::npos) break;
                 if (arg == "--device") throw std::runtime_error("--device requires one index");
                 list.remove_prefix(comma + 1);
             }
-            if (choice.devices.size() > 8) throw std::runtime_error("--devices supports at most eight GPUs");
+            if (choice.devices.size() > 8 && kind != 3)
+                throw std::runtime_error("--devices supports at most eight GPUs");
         } else if (takes_text(arg)) {
             if (i + 1 < arguments.size()) {
 #ifdef NINFER_ROUTER_LAUNCHER

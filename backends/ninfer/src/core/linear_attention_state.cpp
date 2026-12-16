@@ -73,7 +73,8 @@ std::int64_t layer_stride_bytes(const std::vector<Tensor>& tensors, const char* 
 } // namespace
 
 LinearAttentionStatePoolLayout
-plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionStatePoolSpec& spec) {
+plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionStatePoolSpec& spec,
+                                 std::size_t recurrent_alignment) {
     if (spec.layers == 0) {
         throw std::invalid_argument("LinearAttentionStatePool layers must be nonzero");
     }
@@ -106,11 +107,19 @@ plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionSt
     layout.spec = spec;
     layout.conv.reserve(spec.layers);
     layout.recurrent.reserve(spec.layers);
-    for (std::uint32_t layer = 0; layer < spec.layers; ++layer) {
-        const std::string prefix = "Linear Attention layer " + std::to_string(layer);
-        layout.conv.push_back(builder.add(conv_shape.bytes(), kArenaAlign, prefix + " conv"));
+    const auto add_recurrent = [&](std::uint32_t layer, std::size_t alignment) {
         layout.recurrent.push_back(
-            builder.add(recurrent_shape.bytes(), kArenaAlign, prefix + " recurrent"));
+            builder.add(recurrent_shape.bytes(), alignment,
+                        "Linear Attention layer " + std::to_string(layer) + " recurrent"));
+    };
+    for (std::uint32_t layer = 0; layer < spec.layers; ++layer) {
+        layout.conv.push_back(
+            builder.add(conv_shape.bytes(), kArenaAlign,
+                        "Linear Attention layer " + std::to_string(layer) + " conv"));
+        if (recurrent_alignment == 0) { add_recurrent(layer, kArenaAlign); }
+    }
+    for (std::uint32_t layer = 0; recurrent_alignment != 0 && layer < spec.layers; ++layer) {
+        add_recurrent(layer, recurrent_alignment);
     }
     return layout;
 }

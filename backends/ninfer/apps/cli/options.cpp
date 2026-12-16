@@ -196,12 +196,14 @@ std::string usage_text(const char* argv0) {
            "CONTEXT\n"
            "  --max-context N               context ceiling in tokens (default 2048)\n"
            "  --prefill-chunk N             prefill chunk in tokens, a multiple of 128\n"
-           "                                (default 1024; 4096 for native MoE experts\n"
-           "                                in host memory or files; 2048 for\n"
-           "                                DeepSeek-V4.1); with an int8 or rk* KV cache\n"
-           "                                a Qwen3.5-core model runs the nearby multiple\n"
-           "                                of 128 that best fills the GPU's attention\n"
-           "                                waves (up to 256 more)\n" +
+           "                                (default 1024; up to 4096 for one sequence of\n"
+           "                                Qwen4 or Flash-Next with every expert on one\n"
+           "                                GPU; 4096 for native MoE experts in host\n"
+           "                                memory or files; 2048 for DeepSeek-V4.1);\n"
+           "                                with an int8 or rk* KV cache a Qwen3.5-core\n"
+           "                                model runs the nearby multiple of 128 that\n"
+           "                                best fills the GPU's attention waves (up to\n"
+           "                                256 more)\n" +
            std::string(ninfer::product::kPrefillTailHelp) +
            std::string(ninfer::product::kIq1mExpertsHelp) +
            "  --max-new N                   cap on generated tokens (default 128)\n"
@@ -324,9 +326,11 @@ std::string usage_text(const char* argv0) {
            "                                proposal would be (default 0: off; without\n"
            "                                --spec 8 on Flint and beside Qwen4-35B-A3B's MTP)\n"
            "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
-           "                                from --draft-tokens: 1..15, 1..7 where a family\n"
-           "                                verifies at most 7 (default 7; 3 on Inkling 2,\n"
-           "                                DeepSeek-V4.1 and Hy4-Flash)\n"
+           "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
+           "                                (past 15 with device-resident GGUF experts on\n"
+           "                                one device), 1..7 where a family verifies at most 7\n"
+           "                                (default 31 on a wide route, 7 elsewhere, 3 on\n"
+           "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "PRECISION & KERNELS (off by default)\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
@@ -341,6 +345,18 @@ std::string usage_text(const char* argv0) {
            "  --no-prefill-a8               return full prefill tiles to their A16 routes,\n"
            "                                which is how the integer routes are measured on\n"
            "                                a whole request\n"
+           "  --fp8-fuse-rmsnorm            fuse attention and MLP norms with FP8 A8 quantization\n"
+           "  --fp8-fuse-gated-norm         fuse GDN output norm with FP8 A8 quantization\n"
+           "  --ada-fp8                     enable Qwen3.5-family FP8 A8 routes on sm_89\n"
+           "                                cards where their shape is registered; a load with\n"
+           "                                it set refuses a build without the sm_89 A8 unit\n"
+           "                                (NINFER_SM89_FP8), or a pipeline rank that is\n"
+           "                                neither Blackwell nor sm_89\n"
+           "  --ada-fp8-fallback int8|a16  Qwen4Exp FP8 expert fallback when the FP8 A8\n"
+           "                                route is not live: a16 (default) runs the A16\n"
+           "                                expert route on the stored E4M3 codes -- exact\n"
+           "                                widening, FP32 row scale, slots stay FP8-sized;\n"
+           "                                int8 re-quantizes to Q8 group-32 (lossy, small slots)\n"
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8): the\n"
            "                                stored E2M1 codes feed an s8 MMA mainloop, prefill\n"
            "                                and decode alike; the route band picks MMQ (own)\n"
@@ -400,6 +416,9 @@ std::string usage_text(const char* argv0) {
            "  --reasoning-effort E          none, off, minimal, low, medium, high, xhigh or max\n"
            "  --thinking-budget N           cap model-origin thinking tokens; inserted\n"
            "                                control tokens count toward --max-new\n"
+           "  --thinking-answer-reserve N   output tokens kept for the answer, at most a\n"
+           "                                third of --max-new: thinking still open there\n"
+           "                                closes as at a budget (default 512; 0: off)\n"
            "  --reasoning-loop off|stop|conclude\n"
            "                                every 512 thinking tokens, test whether the\n"
            "                                thinking repeats whole passages; stop ends the\n"
@@ -417,12 +436,14 @@ std::string usage_text(const char* argv0) {
            "VISION (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
            "                                allocations\n"
-           "  --vision-residency resident|overlay|cpu\n"
+           "  --vision-residency auto|resident|overlay|cpu\n"
            "                                overlay keeps the Vision tower in host memory\n"
            "                                and borrows device memory per image (alias\n"
            "                                --vision-offload); cpu runs it on CPU threads\n"
            "                                with no device Vision memory, and caps\n"
-           "                                --vision-max-merged at 256 unless given\n"
+           "                                --vision-max-merged at 256 unless given; auto\n"
+           "                                (the default) is overlay with the routed\n"
+           "                                experts off the device, resident otherwise\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
            "  --vision-max-merged N         merged tokens of one media item (default 16384);\n"
            "                                larger media is downscaled\n"
@@ -624,6 +645,21 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.mlp_a8_decode = on; })) {
         } else if (product::switch_option(arg, "prefill-a8",
                                           [&](bool on) { options.prefill_a8 = on; })) {
+        } else if (product::switch_option(arg, "fp8-fuse-rmsnorm",
+                                          [&](bool on) { options.fp8_fuse_rmsnorm = on; })) {
+        } else if (product::switch_option(arg, "fp8-fuse-gated-norm",
+                                          [&](bool on) { options.fp8_fuse_gated_norm = on; })) {
+        } else if (product::switch_option(arg, "ada-fp8",
+                                          [&](bool on) { options.ada_fp8 = on; })) {
+        } else if (arg == "--ada-fp8-fallback") {
+            const std::string mode = value(arg);
+            if (mode == "int8") {
+                options.ada_fp8_fallback = ninfer::AdaFp8Fallback::Int8;
+            } else if (mode == "a16") {
+                options.ada_fp8_fallback = ninfer::AdaFp8Fallback::A16;
+            } else {
+                throw std::invalid_argument("--ada-fp8-fallback must be int8 or a16");
+            }
         } else if (product::switch_option(arg, "nvfp4-w4a8-int",
                                           [&](bool on) { options.nvfp4_w4a8_int = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a16",
@@ -677,6 +713,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.enable_thinking = on; })) {
         } else if (arg == "--thinking-budget") {
             options.thinking_budget = parse_u32(value(arg), "thinking-budget");
+        } else if (arg == "--thinking-answer-reserve") {
+            options.thinking_answer_reserve =
+                parse_u32(value(arg), "thinking-answer-reserve", true);
         } else if (arg == "--reasoning-loop") {
             options.reasoning_loop = ninfer::product::parse_reasoning_loop_action(value(arg));
         } else if (arg == "--reasoning-effort") {
@@ -685,19 +724,22 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.enable_vision = on; })) {
         } else if (arg == "--vision-residency") {
             const std::string_view mode = value(arg);
-            if (mode == "resident") {
+            if (mode == "auto") {
+                options.vision_residency = VisionResidency::Auto;
+            } else if (mode == "resident") {
                 options.vision_residency = VisionResidency::Resident;
             } else if (mode == "overlay") {
                 options.vision_residency = VisionResidency::Overlay;
             } else if (mode == "cpu") {
                 options.vision_residency = VisionResidency::Cpu;
             } else {
-                throw std::invalid_argument("--vision-residency must be resident, overlay or cpu");
+                throw std::invalid_argument(
+                    "--vision-residency must be auto, resident, overlay or cpu");
             }
         } else if (product::switch_option(arg, "vision-cpu", [&](bool on) {
                        // The gzenz fork's switch for Vision on CPU threads.
                        if (on) { options.enable_vision = true; }
-                       options.vision_residency = on ? VisionResidency::Cpu : VisionResidency::Resident;
+                       options.vision_residency = on ? VisionResidency::Cpu : VisionResidency::Auto;
                    })) {
         } else if (arg == "--vision-offload") {
             // The Wallawalla47 fork's switch for the same overlay residency.
@@ -843,7 +885,13 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     product::validate_speculative_cli_options(options.speculative);
-    if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
+    if (options.vision_adaptive_video && !options.enable_vision) {
+        throw product::OptionConflict({"vision-adaptive-video", "vision"},
+                                      "--vision-adaptive-video requires --vision");
+    }
+    if ((options.vision_residency == VisionResidency::Overlay ||
+         options.vision_residency == VisionResidency::Cpu) &&
+        !options.enable_vision) {
         throw product::OptionConflict({"vision-residency", "vision"},
                                       "--vision-residency overlay or cpu requires --vision");
     }

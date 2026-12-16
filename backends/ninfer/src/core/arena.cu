@@ -443,6 +443,10 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
             prefix += cudaGetErrorName(pending);
             prefix += ")";
         }
+        if (err == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            throw HostMemoryExhausted(cuda_error_message(prefix.c_str(), err));
+        }
         throw std::runtime_error(cuda_error_message(prefix.c_str(), err));
     }
 

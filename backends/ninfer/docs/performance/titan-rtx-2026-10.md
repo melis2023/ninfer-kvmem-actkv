@@ -1,6 +1,6 @@
 # TITAN RTX measurements, October 2026
 
-What a `75` build ([Turing](../build-linux.md#turing-sm_75)) does on the TITAN RTX: which models
+What a `75` build ([Turing](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#turing-sm_75)) does on the TITAN RTX: which models
 run on one 24 GB card and on two, the engine's prompt and decode rates per model, drafter and KV
 format next to an RTX 3090 with the same artifacts, several requests at once, Flash-Next's expert
 placements, perplexity against other cards, and where Turing's time goes. The setup is at the
@@ -95,7 +95,7 @@ A 65,536-token prompt, then 64 decoded tokens, one run each:
 At 16,384 tokens IQ3_S prompts at 701 tok/s and decodes at 33.1, Gemma 4 (F16 KV) at 2,660 and
 158.5. That Gemma run predates the vendored combine-loop barrier: its full-attention blocks then
 took llama.cpp's 8-column tile, and they now take the 32-column one
-([Turing tier](../maintainer/build-system.md#turing-tier-75)).
+([Turing tier](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#turing-tier-75)).
 
 ### Prompt attention tiles
 
@@ -221,7 +221,7 @@ Perplexity on one TITAN RTX against the same artifact and protocol on other card
 | Qwen3.8-Flash-Next Q2_0 | the first 40,000 bytes of the corpus's WikiText stream (`wikitext/00.txt`), INT8 KV | 2.53655, host and disk experts alike | |
 
 A `bf16` cache on Turing multiplies Q, K and V as their FP16 roundings
-([Turing tier](../maintainer/build-system.md#turing-tier-75)).
+([Turing tier](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#turing-tier-75)).
 
 ## How these were measured
 

@@ -40,12 +40,14 @@
 // further back than the run's first position (the window floor).
 
 #include "core/device.h"
+#include "core/device_buffer.h"
 #include "core/expert_disk.h"
 #include "core/tensor.h"
 #include "models/deepseek_v41/engram.h"
 #include "models/deepseek_v41/model.h"
 #include "models/expert_profile.h"
 #include "models/qwen4_exp/ngram_table.h"
+#include "models/score_rows.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/ops/sampling.h"
 
@@ -63,8 +65,8 @@ namespace ninfer::models::deepseek_v41 {
 
 // The device lacks the memory the options need (the caches, or the workspace and CUDA graphs
 // beside them); the message names the amounts.
-struct InsufficientMemory : std::runtime_error {
-    using std::runtime_error::runtime_error;
+struct InsufficientMemory : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
 };
 
 struct ExecutorOptions {
@@ -130,7 +132,9 @@ struct ExecutorOptions {
     // routed experts, which it serves from host memory or the files through a delivery and device
     // cache of its own; everything else stays on rank 0. Empty with several ranks: shares that give
     // every rank's misses the same bus time from the memory left for its cache (delivery_shares).
+    // A leading zero leaves rank 0 without routed experts. Every peer has a positive share.
     std::vector<double> expert_split;
+    bool record_expert_profile = false;
 };
 
 // An image's rows in a prompt call: the call's rows from `row` on, as many as `embeddings` holds
@@ -252,6 +256,12 @@ public:
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ImageRows> images = {},
                  std::uint32_t state_at = 0, NextPromptCall next = {});
+    // Runs `tokens`, of any count the sequence has room for, at its next positions and hands `take`
+    // the logits of the rows from `first_row` on, in order. Where prompt_step() is a span, the
+    // tokens run a span at a time, so that experts kept off the GPU cross the bus once for its
+    // rows; else in chunks of up to kMaxLogitRows. Every row runs, also under a prefill tail.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take);
     // Text prompt tokens of several sequences (distinct, at most prefill_chunk tokens in all) in
     // one pass, each piece at its sequence's next positions as forward() runs it: the Engram,
     // mixes, products, routers and experts take every piece's rows in one call, the window

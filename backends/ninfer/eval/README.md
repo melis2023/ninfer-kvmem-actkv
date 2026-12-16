@@ -174,8 +174,8 @@ Where the scores are recorded:
 | Artifact | Scores |
 |---|---|
 | official Qwen3.6 and Qwen3.8 artifacts | their Hugging Face cards (runs of upstream NInfer on an RTX 5090) |
-| Qwen3.8-27B GSQ-RCO IQ3_S, with the official groupwise-int artifact beside it | [GGUF block formats](../docs/gguf.md#measurements) |
-| Qwen3.8-Flash-Next GSQ-RCO Q2_0 | [Qwen3.8-Flash-Next](../docs/qwen3-8-flash-next.md#reasoning-benchmarks) |
+| Qwen3.8-27B GSQ-RCO IQ3_S, with the official groupwise-int artifact beside it | [GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#measurements) |
+| Qwen3.8-Flash-Next GSQ-RCO Q2_0 | [Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#reasoning-benchmarks) |
 
 An answer that reaches its output limit without answering counts as wrong. To continue one from
 where it stopped, send the request's rendered chat prompt (`/apply-template`) followed by the

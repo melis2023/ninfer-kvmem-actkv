@@ -649,7 +649,7 @@ Decode tokens/s with the draft acceptance in brackets, `rk8v4`, one request: sho
 
 ## Several requests at once
 
-Total generated tokens per second of wall time when N requests arrive together: the short-chat prompts in turn (the essay alone at 1, the essay and the Python module at 2, and so on), 512 tokens each, `rk8v4`, `--max-concurrency 8 --max-context 16384 --kv-capacity 131072`. Speculation pays less as the batch grows, since the verify widths add up to more of the card's compute. Batched answers keep their quality but can part from a lone request's at near-tied tokens ([batch composition](../device-profiles.md#batch-composition)). A dash at 8: eight lanes of 16,384 tokens do not fit beside that model and drafter on the card, and the row ran with four:
+Total generated tokens per second of wall time when N requests arrive together: the short-chat prompts in turn (the essay alone at 1, the essay and the Python module at 2, and so on), 512 tokens each, `rk8v4`, `--max-concurrency 8 --max-context 16384 --kv-capacity 131072`. Speculation pays less as the batch grows, since the verify widths add up to more of the card's compute. Batched answers keep their quality but can part from a lone request's at near-tied tokens ([batch composition](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#batch-composition)). A dash at 8: eight lanes of 16,384 tokens do not fit beside that model and drafter on the card, and the row ran with four:
 
 | card | model | speculation | 1 at once | 2 at once | 4 at once | 8 at once |
 |---|---|---|---:|---:|---:|---:|

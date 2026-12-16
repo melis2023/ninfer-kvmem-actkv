@@ -2,6 +2,7 @@
 
 #include "core/device_launch.h"
 #include "ops/common/radix_select.cuh"
+#include "ops/common/rope_angle.cuh"
 #include "ops/common/route_order.cuh"
 #include "ops/common/route_rank.cuh"
 #include "ops/common/silu.h"
@@ -253,8 +254,8 @@ __device__ __forceinline__ float4 rope4(float4 v, int at, int dim, float positio
     const int tail = at - (dim - kRope);
     if (tail < 0) { return v; }
     float s0, c0, s1, c1;
-    sincosf(position * freq[tail / 2], &s0, &c0);
-    sincosf(position * freq[tail / 2 + 1], &s1, &c1);
+    ninfer::ops::rope_sincos(position, freq[tail / 2], &s0, &c0);
+    ninfer::ops::rope_sincos(position, freq[tail / 2 + 1], &s1, &c1);
     if (inverse) {
         s0 = -s0;
         s1 = -s1;

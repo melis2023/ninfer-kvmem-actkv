@@ -6,6 +6,7 @@
 // rotary coefficients across heads.
 
 #include "ops/common/dflash_rope.cuh"
+#include "ops/common/rope_angle.cuh"
 
 #include <cuda_bf16.h>
 
@@ -61,10 +62,8 @@ __device__ __forceinline__ void fixed_sincos(const std::int32_t* positions, int 
         int axis = 0;
         float frequency;
         fixed_axis_frequency<Mode>(pair, &axis, &frequency);
-        const float angle =
-            static_cast<float>(positions[static_cast<std::int64_t>(axis) * tokens + token]) *
-            frequency;
-        sincosf(angle, sine, cosine);
+        rope_sincos(static_cast<float>(positions[static_cast<std::int64_t>(axis) * tokens + token]),
+                    frequency, sine, cosine);
     }
 }
 
@@ -165,10 +164,9 @@ __global__ void rope_yarn_kernel(const std::int32_t* positions, __nv_bfloat16* q
             position = table.interpolation_threshold +
                        (position - table.interpolation_threshold) * table.interpolation_scale;
         }
-        const float angle = position * table.inverse_frequency[pair];
         float sine;
         float cosine;
-        sincosf(angle, &sine, &cosine);
+        rope_sincos(position, table.inverse_frequency[pair], &sine, &cosine);
         sin_cache[pair] = sine * table.attention_factor;
         cos_cache[pair] = cosine * table.attention_factor;
     }
@@ -250,7 +248,8 @@ rope_generic_kernel(const std::int32_t* positions, std::int32_t axes, Value* q, 
                 position = table.interpolation_threshold +
                            (position - table.interpolation_threshold) * table.interpolation_scale;
             }
-            sincosf(position * table.inverse_frequency[pair], &sin_cache[pair], &cos_cache[pair]);
+            rope_sincos(position, table.inverse_frequency[pair], &sin_cache[pair],
+                        &cos_cache[pair]);
             sin_cache[pair] *= table.attention_factor;
             cos_cache[pair] *= table.attention_factor;
         } else if (axes == 1 && head_dim == 128 && rotary_dim == 128 && theta == 1.0e7F) {
@@ -272,10 +271,9 @@ rope_generic_kernel(const std::int32_t* positions, std::int32_t axes, Value* q, 
             float exponent = 0.0F;
             generic_axis_frequency(axes, head_dim, rotary_dim, pair, &axis, &exponent);
             const float frequency = powf(theta, exponent);
-            const float angle =
-                static_cast<float>(positions[static_cast<std::int64_t>(axis) * tokens + token]) *
-                frequency;
-            sincosf(angle, &sin_cache[pair], &cos_cache[pair]);
+            rope_sincos(
+                static_cast<float>(positions[static_cast<std::int64_t>(axis) * tokens + token]),
+                frequency, &sin_cache[pair], &cos_cache[pair]);
         }
     }
     __syncthreads();

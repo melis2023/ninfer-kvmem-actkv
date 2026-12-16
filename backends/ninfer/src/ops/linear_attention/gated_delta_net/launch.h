@@ -15,7 +15,7 @@ struct alignas(16) GdnReplayFoldKernelRow {
     std::int32_t source_state_slot;
     std::int32_t destination_state_slot;
     std::int32_t commit_columns;
-    std::int32_t reserved = 0;
+    std::int32_t first_column = 0; // in each layer's record block
 };
 
 struct alignas(16) GdnReplayFoldKernelRows {
@@ -46,7 +46,7 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                        std::int32_t active_width, cudaStream_t stream);
+                        cudaStream_t stream);
 
 std::size_t chunked_workspace_bytes(std::int32_t qk_heads, std::int32_t value_heads,
                                     std::int32_t tokens, bool normalize_qk);

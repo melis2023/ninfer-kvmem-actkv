@@ -213,7 +213,7 @@ Request statistics include `ngram_rounds`, `ngram_drafted_tokens` and
 test must demonstrate accepted ngram proposals, not just successfully enabling an option.
 The product `ninfer_bench` accepts the same ngram flags and preserves these
 counters in table, CSV and JSON reports. Its ordinary one-token decode seed is
-not a copy workload; see [benchmark guidance](../bench/README.md).
+not a copy workload; see [benchmark guidance](https://iamwavecut.github.io/ninfer-all/bench/).
 
 ## Real-Artifact Checks
 

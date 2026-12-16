@@ -1,6 +1,7 @@
 #include "ninfer/ops/gated_delta_net.h"
 
 #include "core/device_buffer.h"
+#include "ops/gated_delta_net_stops.h"
 #include "ops/gdn_ref.h"
 #include "ops/op_tester.h"
 
@@ -540,8 +541,8 @@ int main() {
     for (const auto geometry :
          {Geometry{"qwen-27b", 16, 48, 1025}, Geometry{"qwen-35b-a3b", 16, 32, 1025},
           Geometry{"kimi-k3", 96, 96, 1025}, Geometry{"glm5.3-flash", 64, 64, 1025},
-          Geometry{"single-head", 1, 1, 65}, Geometry{"shared-qk", 1, 3, 65},
-          Geometry{"generic-grouped-map", 5, 15, 65}}) {
+          Geometry{"dexter-1", 16, 16, 1114}, Geometry{"single-head", 1, 1, 65},
+          Geometry{"shared-qk", 1, 3, 65}, Geometry{"generic-grouped-map", 5, 15, 65}}) {
         for (bool normalize : {false, true}) {
             failures += run_case({geometry.name, geometry.qk_heads, geometry.value_heads,
                                   geometry.tokens, normalize},
@@ -601,6 +602,8 @@ int main() {
         failures +=
             run_case({"unit beta", 1, 3, 257, normalize}, 14657U, InputPattern::UnitBeta, true);
     }
+
+    failures += check_gdn_stops();
 
     print_summaries();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net two-stage correctness\n";

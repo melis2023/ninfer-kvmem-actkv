@@ -10,6 +10,7 @@
 // also while another thread hints and stages rows as the owner reads, as the draft prefetch's stream
 // callbacks do.
 #include "core/file_read_error.h"
+#include "core/host_memory.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_profile.h"
 #include "models/qwen4_exp/ngram_table.h"
@@ -395,6 +396,24 @@ int run() {
                                    "no reads in flight");
     std::filesystem::remove(path);
     std::filesystem::remove(second);
+
+#ifndef _WIN32
+    if (const auto available = ninfer::available_host_memory_bytes()) {
+        // A sparse file of more bytes than the host can hold: refused before any is read.
+        const auto large = std::filesystem::path(path.string() + ".large");
+        std::ofstream(large, std::ios::binary).put('t');
+        const std::uint64_t large_rows = (*available + (std::uint64_t{1} << 30)) / kRowBytes;
+        std::filesystem::resize_file(large, large_rows * kRowBytes);
+        refused<std::runtime_error>(
+            [&] {
+                const NgramTableReader reader(
+                    NgramTableLayout{{{large, 0, large_rows * kRowBytes}}, kRowBytes, large_rows},
+                    {.residency = NgramResidency::Ram});
+            },
+            "a table in RAM larger than the host's memory");
+        std::filesystem::remove(large);
+    }
+#endif
 
     // A batch of thousands of rows that repeats some of them, from a table of more than 2^17
     // rows: dedupe orders such a batch in more than one radix pass. The rows match the file's in

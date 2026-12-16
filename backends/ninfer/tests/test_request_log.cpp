@@ -62,6 +62,7 @@ int main() {
     options.allow_prefix_reuse             = true;
     options.preserve_thinking              = true;
     options.default_thinking_budget        = 512;
+    options.thinking_answer_reserve        = 256;
     options.reasoning_loop                 = ninfer::ReasoningLoopAction::Conclude;
     options.sampling_overrides.temperature = 0.6F;
     options.startup_argv = {"ninfer-serve", options.artifact_path, "--api-key", "<redacted>"};
@@ -192,6 +193,8 @@ int main() {
                       "structured-output instruction setting missing");
     failures += check(server.at("server").at("default_thinking_budget") == 512,
                       "server thinking budget missing");
+    failures += check(server.at("server").at("thinking_answer_reserve") == 256,
+                      "server answer reserve missing");
     failures += check(server.at("server").at("reasoning_loop") == "conclude",
                       "server reasoning-loop guard missing");
     failures += check(server.at("engine").at("kv_cache") == "fp8-e4m3-row256", "KV type missing");
@@ -1034,6 +1037,38 @@ int main() {
         failures += check(lowered_done.at("result").at("thinking_budget") == 512 &&
                               lowered_done.at("result").at("effective_thinking_budget") == 494,
                           "done JSON log did not report requested and effective budgets");
+
+        // The answer reserve's cap: the JSON log always records it, the operational log once it
+        // closed the reasoning.
+        PreparedRequest reserving;
+        reserving.requested_output_tokens   = 2048;
+        reserving.enable_thinking           = true;
+        reserving.effective_thinking_budget = 1509;
+        const RequestLogContext reserving_ctx =
+            make_request_log_context(13, "openai_chat_completions", request, metadata, reserving);
+        GenerationOutcome reserving_outcome;
+        reserving_outcome.thinking = ninfer::ThinkingBudgetStats{
+            .effective_budget      = 1509,
+            .model_thinking_tokens = 1509,
+            .injected_tokens       = 27,
+            .applied               = true,
+        };
+        const Json reserving_done = Json::parse(
+            format_request_done_json("serve-test", 3103, reserving_ctx, reserving_outcome));
+        failures += check(reserving_done.at("result").at("thinking_budget").is_null() &&
+                              reserving_done.at("result").at("effective_thinking_budget") == 1509,
+                          "done JSON log did not report the answer reserve's cap");
+        failures +=
+            check(render_request_done(reserving_ctx, reserving_outcome)
+                          .message.find("thinking 1,509/1,509, control 27") != std::string::npos,
+                  "operational done log did not show the answer reserve's close");
+        reserving_outcome.thinking.model_thinking_tokens = 300;
+        reserving_outcome.thinking.injected_tokens       = 0;
+        reserving_outcome.thinking.applied               = false;
+        failures += check(
+            render_request_done(reserving_ctx, reserving_outcome).message.find("| thinking ") ==
+                std::string::npos,
+            "operational done log showed an answer reserve that closed nothing");
 
         // Early close unavailable: the cap is not enforced, so no effective budget is reported.
         PreparedRequest unbounded;

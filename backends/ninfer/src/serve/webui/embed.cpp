@@ -95,16 +95,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::string out = "#include \"serve/webui.h\"\n\n#include <array>\n\nnamespace ninfer::serve {\n"
+    std::string out = "#include \"serve/webui.h\"\n\n#include <array>\n#include <cstdint>\n\n"
+                      "namespace ninfer::serve {\n"
                       "namespace {\n\n";
     char buffer[64];
+    // Eight bytes an element, little-endian as every supported target: MSVC's time and memory for an
+    // initializer grow with its element count, and the UI has ten million bytes.
     for (std::size_t i = 0; i < assets.size(); ++i) {
-        std::snprintf(buffer, sizeof(buffer), "alignas(16) constexpr unsigned char asset_%zu[] = {", i);
+        std::snprintf(buffer, sizeof(buffer), "constexpr std::uint64_t asset_%zu[] = {", i);
         out += buffer;
         const auto& bytes = assets[i].bytes;
-        for (std::size_t b = 0; b < bytes.size(); ++b) {
-            if (b % 24 == 0) { out += "\n    "; }
-            std::snprintf(buffer, sizeof(buffer), "%u,", static_cast<unsigned>(bytes[b]));
+        for (std::size_t b = 0; b < bytes.size(); b += 8) {
+            if (b % 48 == 0) { out += "\n    "; }
+            std::uint64_t word = 0;
+            for (std::size_t k = 0; k < 8 && b + k < bytes.size(); ++k) {
+                word |= std::uint64_t{bytes[b + k]} << (8 * k);
+            }
+            std::snprintf(buffer, sizeof(buffer), "0x%llx,", static_cast<unsigned long long>(word));
             out += buffer;
         }
         if (bytes.empty()) { out += "0"; }
@@ -118,7 +125,8 @@ int main(int argc, char** argv) {
         std::snprintf(buffer, sizeof(buffer), "\\\"%016llx\\\"",
                       static_cast<unsigned long long>(fnv1a(asset.bytes)));
         out += "    {\"" + escaped(asset.path) + "\", \"" + asset.content_type + "\", \"" +
-               asset.encoding + "\", \"" + buffer + "\", {asset_" + std::to_string(i) + ", " +
+               asset.encoding + "\", \"" + buffer +
+               "\", {reinterpret_cast<const unsigned char*>(asset_" + std::to_string(i) + "), " +
                std::to_string(asset.bytes.size()) + "}},\n";
     }
     out += "}};\n\n} // namespace\n\n"

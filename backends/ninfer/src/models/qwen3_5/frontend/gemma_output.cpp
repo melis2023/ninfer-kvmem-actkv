@@ -1,6 +1,7 @@
 #include "models/qwen3_5/frontend/gemma_output.h"
 
 #include "models/qwen3_5/frontend/tokenizer.h"
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 
 #include <nlohmann/json.hpp>
 
@@ -143,7 +144,31 @@ std::size_t partial_suffix(std::string_view text, std::string_view marker) {
     return 0;
 }
 
+Json literal(std::string_view text) { return Json{{"type", "const_string"}, {"value", text}}; }
+
+Json sequence(Json::array_t elements) {
+    return Json{{"type", "sequence"}, {"elements", std::move(elements)}};
+}
+
 } // namespace
+
+std::string gemma_structured_tool_call_format(const ToolCallOutputContract& contract) {
+    if (contract.tools.empty()) { return {}; }
+    const Json whitespace{{"type", "regex"}, {"pattern", "[ \\t\\r\\n]{0,8}"}};
+    // What a call holds after `call:NAME{`.
+    const Json arguments = sequence(
+        {Json{{"type", "any_text"}, {"excludes", Json::array({kGemmaCallOpen, kGemmaCallClose})}},
+         literal("}"), literal(kGemmaCallClose), whitespace});
+    Json::array_t names;
+    for (const auto& tool : contract.tools) { names.push_back(literal(tool.name)); }
+    const Json call = sequence({literal(std::string(kGemmaCallOpen) + std::string(kGemmaCallHead)),
+                                Json{{"type", "or"}, {"elements", std::move(names)}},
+                                literal(kGemmaArgumentsOpen), arguments});
+    if (contract.forced_tool_name.empty()) {
+        return sequence({whitespace, Json{{"type", "plus"}, {"content", call}}}).dump();
+    }
+    return sequence({arguments, Json{{"type", "star"}, {"content", call}}}).dump();
+}
 
 GemmaMarkers GemmaMarkers::from(const Tokenizer& tokenizer) {
     GemmaMarkers out;

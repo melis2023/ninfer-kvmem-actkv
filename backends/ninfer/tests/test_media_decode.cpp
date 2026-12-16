@@ -349,6 +349,127 @@ void test_unlisted_formats_are_refused() {
 
 #endif // _WIN32
 
+#if !defined(_WIN32) || defined(NINFER_MEDIA_NATIVE_PNG)
+// A TIFF block of one orientation entry, in either byte order.
+std::vector<std::uint8_t> exif_tiff(std::uint8_t orientation, bool little) {
+    if (little) {
+        return {'I', 'I', 42, 0, 8, 0,           0, 0, 1, 0, 0x12, 0x01, 3,
+                0,   1,   0,  0, 0, orientation, 0, 0, 0, 0, 0,    0,    0};
+    }
+    return {'M', 'M', 0, 42, 0, 0, 0,           8, 0, 1, 0x01, 0x12, 0,
+            3,   0,   0, 0,  1, 0, orientation, 0, 0, 0, 0,    0,    0};
+}
+
+void append_text(std::vector<std::uint8_t>& bytes, std::string_view text) {
+    bytes.insert(bytes.end(), text.begin(), text.end());
+}
+
+// `png` with an eXIf chunk before its first image data chunk, or before IEND.
+std::vector<std::uint8_t> png_with_exif(std::span<const std::uint8_t> png,
+                                        const std::vector<std::uint8_t>& tiff,
+                                        std::string_view before) {
+    const auto big = [](std::vector<std::uint8_t>& out, std::uint32_t value) {
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            out.push_back(static_cast<std::uint8_t>(value >> shift));
+        }
+    };
+    std::vector<std::uint8_t> chunk;
+    append_text(chunk, "eXIf");
+    chunk.insert(chunk.end(), tiff.begin(), tiff.end());
+    std::uint32_t crc = 0xffffffffU;
+    for (const std::uint8_t byte : chunk) {
+        crc ^= byte;
+        for (int bit = 0; bit < 8; ++bit) { crc = crc >> 1U ^ (0xedb88320U & (0U - (crc & 1U))); }
+    }
+    std::vector<std::uint8_t> out(png.begin(), png.begin() + 8);
+    for (std::size_t at = 8; at + 12 <= png.size();) {
+        const std::size_t length = std::size_t{png[at]} << 24U | std::size_t{png[at + 1]} << 16U |
+                                   std::size_t{png[at + 2]} << 8U | std::size_t{png[at + 3]};
+        if (std::string_view(reinterpret_cast<const char*>(png.data()) + at + 4, 4) == before) {
+            big(out, static_cast<std::uint32_t>(tiff.size()));
+            out.insert(out.end(), chunk.begin(), chunk.end());
+            big(out, ~crc);
+            before = {};
+        }
+        out.insert(out.end(), png.begin() + static_cast<std::ptrdiff_t>(at),
+                   png.begin() + static_cast<std::ptrdiff_t>(at + 12 + length));
+        at += 12 + length;
+    }
+    return out;
+}
+
+// A lossless WebP file in the extended form with an EXIF chunk.
+std::vector<std::uint8_t> webp_with_exif(std::span<const std::uint8_t> webp,
+                                         const std::vector<std::uint8_t>& payload) {
+    std::vector<std::uint8_t> out(webp.begin(), webp.begin() + 12);
+    append_text(out, "VP8X");
+    // Flags (Exif metadata), then the canvas 4x2, each side less one.
+    out.insert(out.end(), {10, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 1, 0, 0});
+    out.insert(out.end(), webp.begin() + 12, webp.end());
+    append_text(out, "EXIF");
+    const auto size = static_cast<std::uint8_t>(payload.size());
+    out.insert(out.end(), {size, 0, 0, 0});
+    out.insert(out.end(), payload.begin(), payload.end());
+    const std::size_t riff = out.size() - 8;
+    for (int byte = 0; byte < 4; ++byte) {
+        out[static_cast<std::size_t>(4 + byte)] = static_cast<std::uint8_t>(riff >> (8 * byte));
+    }
+    return out;
+}
+
+// PNG's eXIf and WebP's EXIF orientation turn the 4x2 fixture as a JPEG's does.
+void test_exif_orientation(std::span<const std::uint8_t> png) {
+    namespace decode    = ninfer::media::decode;
+    decode::Image plain = decode::decode_image(png, {});
+    const auto expect   = [&](const std::vector<std::uint8_t>& bytes, int orientation,
+                            std::string_view what) {
+        const bool swap              = orientation >= 5;
+        const int width              = swap ? 2 : 4;
+        const int height             = swap ? 4 : 2;
+        const decode::ImageInfo info = decode::inspect_image(bytes, {});
+        const decode::Image image    = decode::decode_image(bytes, {});
+        if (info.width != width || info.height != height || image.width != width ||
+            image.height != height) {
+            throw std::runtime_error(std::string(what) + ": oriented dimensions mismatch");
+        }
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                int sx = swap ? y : x;
+                int sy = swap ? x : y;
+                if (orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8) {
+                    sx = 3 - sx;
+                }
+                if (orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7) {
+                    sy = 1 - sy;
+                }
+                const auto* const from = &plain.rgb[static_cast<std::size_t>((sy * 4 + sx) * 3)];
+                expect_pixel(image, x, y, {from[0], from[1], from[2]}, 0, what);
+            }
+        }
+    };
+    for (std::uint8_t orientation = 1; orientation <= 8; ++orientation) {
+        expect(png_with_exif(png, exif_tiff(orientation, true), "IDAT"), orientation, "PNG eXIf");
+        expect(png_with_exif(png, exif_tiff(orientation, false), "IEND"), orientation,
+               "PNG eXIf after the image data");
+    }
+    expect(png_with_exif(png, exif_tiff(9, true), "IDAT"), 1, "PNG eXIf out of range");
+#    ifdef NINFER_MEDIA_NATIVE_PNG
+    expect(png_with_exif(png, {'I', 'I', 42, 0}, "IDAT"), 1, "truncated PNG eXIf");
+#    endif
+#    ifndef _WIN32
+    const std::vector<std::uint8_t> webp = read_fixture("pixels.webp");
+    plain                                = decode::decode_image(webp, {});
+    for (std::uint8_t orientation = 1; orientation <= 8; ++orientation) {
+        const std::vector<std::uint8_t> tiff = exif_tiff(orientation, false);
+        expect(webp_with_exif(webp, tiff), orientation, "WebP EXIF");
+        std::vector<std::uint8_t> prefixed{'E', 'x', 'i', 'f', 0, 0};
+        prefixed.insert(prefixed.end(), tiff.begin(), tiff.end());
+        expect(webp_with_exif(webp, prefixed), orientation, "WebP EXIF with a JPEG's header");
+    }
+#    endif
+}
+#endif
+
 #ifdef NINFER_MEDIA_NATIVE_PNG
 
 // span over a generated C array fixture.
@@ -559,11 +680,13 @@ int main() {
         test_listed_video_formats();
         test_listed_image_formats();
         test_listed_netpbm_formats();
+        test_exif_orientation(read_fixture("pixels.png"));
         test_unlisted_formats_are_refused();
 #endif
 #ifdef NINFER_MEDIA_NATIVE_PNG
         test_png_decoders();
         test_png_row_width_guard();
+        test_exif_orientation({png_rgb8, std::size(png_rgb8)});
 #endif
         std::cout << "ok\n";
         return 0;

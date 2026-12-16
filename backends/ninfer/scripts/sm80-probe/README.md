@@ -71,7 +71,7 @@ Reference numbers for an RTX 3090 (2026-09-21): memory read 894 GB/s, BF16
 A pass says the card is worth tuning for. It does not say the engine is tuned for it: the kernels'
 schedules were written for the RTX 3090 (82 SMs, 936 GB/s, 6 MB L2) and the Blackwell cards, and
 the GA100 part has 70 SMs, a different memory system and a 32 MB L2. Expect the sm_80 build to run
-correctly; at first start the engine calibrates a [device profile](../../docs/device-profiles.md)
+correctly; at first start the engine calibrates a [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)
 for the card, which picks the fastest of the compiled schedules but adds none of its own. Tuning
 schedules for the card is the next step, and the largest one.
 

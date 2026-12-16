@@ -90,7 +90,7 @@ The CPU share of a call (`--expert-dma-share`) still reads its experts through h
 
 ### Build and load
 
-The modules are in [`kernel/ninfer-direct`](../kernel/ninfer-direct/README.md) (GPL-2.0-only):
+The modules are in [`kernel/ninfer-direct`](https://iamwavecut.github.io/ninfer-all/kernel/ninfer-direct/) (GPL-2.0-only):
 
 ```bash
 sudo apt install build-essential linux-headers-$(uname -r)

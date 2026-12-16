@@ -47,9 +47,12 @@ public:
 
     // Translate a range inside one independently registered part to its device address.
     [[nodiscard]] const std::byte* device_alias(std::size_t offset, std::size_t bytes) const;
+    // Where the registered part that holds `offset` begins.
+    [[nodiscard]] std::size_t registration_begin(std::size_t offset) const;
 
 private:
     struct RegistrationRange { std::size_t begin, end; };
+    [[nodiscard]] const RegistrationRange& range_at(std::size_t offset) const;
     std::vector<RegistrationRange> ranges_;
     std::byte* data_   = nullptr;
     std::size_t bytes_ = 0;

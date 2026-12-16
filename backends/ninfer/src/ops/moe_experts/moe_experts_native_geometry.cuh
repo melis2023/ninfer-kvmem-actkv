@@ -213,6 +213,136 @@ void launch_grouped_a16(const void* input, const Weight* first, const Weight* se
     CUDA_CHECK(cudaGetLastError());
 }
 
+// The FP8 E4M3 tensor-core form of the grouped MMA (moe_experts_native.cu's grouped_mma is the
+// integer one). The weights are row-scaled E4M3 (one BF16 scale per output row,
+// fp8_e4m3fn_row_bf16) and the activation is E4M3 with one FP32 scale per 32-value group
+// (quantize_groups_e4m3): both feed the plain m16n8k32 e4m3 MMA, whose fragment layout is the s8
+// one (ops/common/mma.cuh), so the weight/activation fragment loads below are grouped_mma's
+// unchanged. The MMA accumulates in FP32; the epilogue applies the per-row weight scale and the
+// per-group activation scale in FP32, exactly as grouped_mma applies its integer scales. sm_89 and
+// 120a images run this: mma_fp8_e4m3 traps on every other one, and the host dispatch
+// (moe_experts_native.cu) keeps the FP8 bank off those cards.
+template <bool Shared, bool Middle, bool Fused>
+__global__ void grouped_e4m3(const unsigned char* q, const float* scales, const Weight* first,
+                             const Weight* second, RouteGroups groups, int tokens, float* output) {
+    constexpr int K = Middle ? kHidden : kWidth;
+    constexpr int N = Middle ? kWidth : kHidden;
+    constexpr int row_tiles = N / 64;
+    const int tile = int(blockIdx.x) / row_tiles;
+    if constexpr (Shared) {
+        if (tile >= (tokens + kMmaColumns - 1) / kMmaColumns) { return; }
+    } else {
+        if (tile >= *groups.total_tiles) { return; }
+    }
+    const int2 selected = Shared ? make_int2(0, tile * kMmaColumns) : groups.tiles[tile];
+    __shared__ int pairs[kMmaColumns];
+    if (threadIdx.x < kMmaColumns) {
+        const int at = selected.y + threadIdx.x;
+        if constexpr (Shared) {
+            pairs[threadIdx.x] = at < tokens ? at * (groups.top + 1) + groups.top : -1;
+        } else {
+            pairs[threadIdx.x] = at < groups.offsets[selected.x] + groups.counts[selected.x]
+                ? groups.pairs[at] : -1;
+        }
+    }
+    __syncthreads();
+    const int lane = threadIdx.x & 31, gid = lane / 4, quarter = lane % 4;
+    const int row = (int(blockIdx.x) % row_tiles) * 64 + (threadIdx.x / 32) * 16 + gid;
+    float a[kMmaColumns / 8][4] = {}, b[kMmaColumns / 8][4] = {};
+    for (int group = 0; group < K / 32; ++group) {
+        const int column = group * 32 + quarter * 8;
+        // One E4M3 code per byte; four consecutive K values per 32-bit fragment register.
+        const auto* codes0 = static_cast<const unsigned char*>(first[selected.x].qdata)
+                             + std::int64_t(row) * K + column;
+        const auto* codes1 = static_cast<const unsigned char*>(first[selected.x].qdata)
+                             + std::int64_t(row + 8) * K + column;
+        const unsigned a0 = *reinterpret_cast<const unsigned*>(codes0);
+        const unsigned a1 = *reinterpret_cast<const unsigned*>(codes1);
+        const unsigned a2 = *reinterpret_cast<const unsigned*>(codes0 + 4);
+        const unsigned a3 = *reinterpret_cast<const unsigned*>(codes1 + 4);
+        unsigned b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+        if constexpr (Fused) {
+            const auto* codes2 = static_cast<const unsigned char*>(second[selected.x].qdata)
+                                 + std::int64_t(row) * K + column;
+            const auto* codes3 = static_cast<const unsigned char*>(second[selected.x].qdata)
+                                 + std::int64_t(row + 8) * K + column;
+            b0 = *reinterpret_cast<const unsigned*>(codes2);
+            b1 = *reinterpret_cast<const unsigned*>(codes3);
+            b2 = *reinterpret_cast<const unsigned*>(codes2 + 4);
+            b3 = *reinterpret_cast<const unsigned*>(codes3 + 4);
+        }
+        const __nv_bfloat16* wscale = static_cast<const __nv_bfloat16*>(first[selected.x].scales);
+        const float w0 = __bfloat162float(wscale[row]);
+        const float w1 = __bfloat162float(wscale[row + 8]);
+        float u0 = 0, u1 = 0;
+        if constexpr (Fused) {
+            const __nv_bfloat16* uscale =
+                static_cast<const __nv_bfloat16*>(second[selected.x].scales);
+            u0 = __bfloat162float(uscale[row]);
+            u1 = __bfloat162float(uscale[row + 8]);
+        }
+#pragma unroll
+        for (int nt = 0; nt < kMmaColumns / 8; ++nt) {
+            if (pairs[nt * 8] < 0) { continue; }
+            const int load_pair = pairs[nt * 8 + gid];
+            const int pair0 = pairs[nt * 8 + quarter * 2], pair1 = pairs[nt * 8 + quarter * 2 + 1];
+            const int load_input = Middle ? load_pair / (groups.top + 1) : load_pair;
+            const int input0 = Middle ? pair0 / (groups.top + 1) : pair0;
+            const int input1 = Middle ? pair1 / (groups.top + 1) : pair1;
+            unsigned x0 = 0, x1 = 0;
+            if (load_pair >= 0) {
+                const auto* x =
+                    reinterpret_cast<const unsigned*>(q + std::int64_t(load_input) * K + column);
+                x0 = x[0]; x1 = x[1];
+            }
+            const float xs0 = pair0 < 0 ? 0 : scales[std::int64_t(input0) * (K / 32) + group];
+            const float xs1 = pair1 < 0 ? 0 : scales[std::int64_t(input1) * (K / 32) + group];
+            // Each 32-value group's E4M3 x E4M3 products are exact in FP32 (at most seven
+            // significand bits). Accumulate the group into a fresh zeroed tile, scale it by the
+            // group's activation scale and the row's weight scale, then fold it into the running
+            // FP32 accumulator -- grouped_mma's integer structure with an FP32 MMA. Feeding the
+            // running accumulator back into the next group's MMA (which accumulates D = A*B + C)
+            // would multiply it by every later group's scale; the fresh tile prevents that.
+            float sums[4] = {};
+            mma_fp8_e4m3(sums[0], sums[1], sums[2], sums[3], a0, a1, a2, a3, x0, x1);
+            a[nt][0] = fmaf(sums[0], w0 * xs0, a[nt][0]);
+            a[nt][1] = fmaf(sums[1], w0 * xs1, a[nt][1]);
+            a[nt][2] = fmaf(sums[2], w1 * xs0, a[nt][2]);
+            a[nt][3] = fmaf(sums[3], w1 * xs1, a[nt][3]);
+            if constexpr (Fused) {
+                float upper[4] = {};
+                mma_fp8_e4m3(upper[0], upper[1], upper[2], upper[3], b0, b1, b2, b3, x0, x1);
+                b[nt][0] = fmaf(upper[0], u0 * xs0, b[nt][0]);
+                b[nt][1] = fmaf(upper[1], u0 * xs1, b[nt][1]);
+                b[nt][2] = fmaf(upper[2], u1 * xs0, b[nt][2]);
+                b[nt][3] = fmaf(upper[3], u1 * xs1, b[nt][3]);
+            }
+        }
+    }
+#pragma unroll
+    for (int nt = 0; nt < kMmaColumns / 8; ++nt) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int pair = pairs[nt * 8 + quarter * 2 + i % 2];
+            if (pair < 0) { continue; }
+            float result = a[nt][i];
+            if constexpr (Fused) { result = result / (1.0f + expf(-result)) * b[nt][i]; }
+            output[std::int64_t(pair) * N + row + (i / 2) * 8] = result;
+        }
+    }
+}
+
+template <bool Shared, bool Middle, bool Fused>
+void launch_grouped_e4m3(const unsigned char* q, const float* scales, const Weight* first,
+                         const Weight* second, RouteGroups groups, int tokens, float* output,
+                         cudaStream_t stream) {
+    constexpr int rows = Middle ? kWidth : kHidden;
+    const int tiles = Shared ? (tokens + kMmaColumns - 1) / kMmaColumns : groups.capacity;
+    grouped_e4m3<Shared, Middle, Fused><<<tiles * (rows / 64), 128, 0, stream>>>(
+        q, scales, first, second, groups, tokens, output);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <QType Format, bool A8, bool Shared>
 __global__ void middle_kernel(const __nv_bfloat16* m, const int* ids, const Weight* gate,
                              const Weight* up, const signed char* q, const float* scales,
@@ -352,6 +482,27 @@ void launch_bank(const Tensor& m, const Tensor& ids, const NativeExpertTable& ga
                  float* products, const signed char* input_q, const float* input_scales,
                  signed char* middle_q, float* middle_scales, RouteGroups groups,
                  cudaStream_t stream, bool middle_pass) {
+    const int top = ids.ne[0];
+    // The FP8 E4M3 tensor-core form: row-scaled E4M3 weights x E4M3 activations, the plain m16n8k32
+    // MMA on sm_89 or its block-scaled form on 120a. Its weights are not row-split integer codes,
+    // so the grouped/grouped_a16/scalar paths below (which read them through packed_four) do not
+    // apply; the E4M3 kernel reads the codes and the per-row BF16 scales directly. Only tokens >=
+    // kMmaTokens reach here with an E4M3 bank (run() keeps a smaller call on the scalar path, which
+    // dequantizes the weights). An e4m3_a16 bank skips this: grouped_a16 widens its codes exactly
+    // to BF16 in the fragment load and folds the row scale in the FP32 accumulator, on every
+    // target.
+    if (m.ne[1] >= kMmaTokens) {
+        if (!gate.e4m3_a16 && middle_pass && gate.format == QType::FP8_E4M3FN_ROW_BF16) {
+            return launch_grouped_e4m3<Shared, true, true>(
+                reinterpret_cast<const unsigned char*>(input_q), input_scales, gate.experts,
+                up.experts, groups, m.ne[1], middle, stream);
+        }
+        if (!down.e4m3_a16 && !middle_pass && down.format == QType::FP8_E4M3FN_ROW_BF16) {
+            return launch_grouped_e4m3<Shared, false, false>(
+                reinterpret_cast<const unsigned char*>(middle_q), middle_scales, down.experts,
+                nullptr, groups, m.ne[1], products, stream);
+        }
+    }
     if (m.ne[1] >= kMmaTokens) {
         if (middle_pass && !gate.integer_a8) {
             return launch_grouped_a16<Format, Shared, true, true>(
@@ -401,7 +552,17 @@ void dispatch(const Tensor& m, const Tensor& ids, const NativeExpertTable& gate,
               float* products, const signed char* input_q, const float* input_scales,
               signed char* middle_q, float* middle_scales, RouteGroups groups,
               cudaStream_t stream, bool middle_pass) {
+    const int top = ids.ne[0];
+    groups.top    = top;
     if (middle_pass && (gate.format != up.format || gate.integer_a8 != up.integer_a8)) {
+        // The split-projection path dequantizes its weights on the scalar dot, which reads the
+        // row-split integer layouts; an FP8 E4M3 bank is not one. Mixed-format gate/up is a
+        // conversion-time configuration this kernel does not qualify: refuse it rather than read
+        // the codes wrongly.
+        if (gate.format == QType::FP8_E4M3FN_ROW_BF16 || up.format == QType::FP8_E4M3FN_ROW_BF16) {
+            throw std::invalid_argument(
+                "moe_experts_native: mixed-format gate/up does not support FP8 E4M3 experts");
+        }
         dispatch_projection<Shared>(m, ids, gate, input_q, input_scales, middle, groups, stream);
         // Down products are not live until both middle passes finish. Reuse their storage.
         dispatch_projection<Shared>(m, ids, up, input_q, input_scales, products, groups, stream);
@@ -421,6 +582,7 @@ void dispatch(const Tensor& m, const Tensor& ids, const NativeExpertTable& gate,
         NATIVE_CASE(Q5_G64_FP16);
         NATIVE_CASE(Q6_G64_FP16);
         NATIVE_CASE(Q8_G32_FP16);
+        NATIVE_CASE(FP8_E4M3FN_ROW_BF16);
         default: throw std::invalid_argument("moe_experts_native: unsupported format");
     }
 #undef NATIVE_CASE
@@ -449,6 +611,7 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
          const NativeMoeWeights& banks, const Tensor* parts, WorkspaceArena& workspace, Tensor& y,
          cudaStream_t stream) {
     const int tokens = m.ne[1];
+    const int top    = ids.ne[0];
     require(tokens > 0 && tokens <= 65535 && shaped(m, DType::BF16, kHidden, tokens),
             "m must be BF16 [hidden,tokens], tokens in [1,65535]");
     require(shaped(ids, DType::I32, kTop, tokens) && shaped(weights, DType::FP32, kTop, tokens),
@@ -463,6 +626,25 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
         for (const auto* bank : {&banks.shared_gate, &banks.shared_up, &banks.shared_down}) {
             validate(*bank);
         }
+    }
+    // An FP8 E4M3 bank on the A8 route quantizes its activation to E4M3 (amax/448, one FP32 scale
+    // per 32-value group); an integer A8 bank quantizes to int8 (amax/127). Either may drive the
+    // activation. An e4m3_a16 bank widens its codes exactly in the fragment load and reads the
+    // BF16/FP32 activations directly, so it never drives quantization -- and the wide-call guard
+    // below must not demand the E4M3 MMA image for it either: the A16 route is the portable
+    // fallback for cards without that image.
+    const bool input_e4m3 =
+        (banks.gate.format == QType::FP8_E4M3FN_ROW_BF16 && !banks.gate.e4m3_a16) ||
+        (banks.up.format == QType::FP8_E4M3FN_ROW_BF16 && !banks.up.e4m3_a16) ||
+        (shared != nullptr &&
+         ((banks.shared_gate.format == QType::FP8_E4M3FN_ROW_BF16 && !banks.shared_gate.e4m3_a16) ||
+          (banks.shared_up.format == QType::FP8_E4M3FN_ROW_BF16 && !banks.shared_up.e4m3_a16)));
+    const bool middle_e4m3 =
+        (banks.down.format == QType::FP8_E4M3FN_ROW_BF16 && !banks.down.e4m3_a16) ||
+        (shared != nullptr && banks.shared_down.format == QType::FP8_E4M3FN_ROW_BF16 &&
+         !banks.shared_down.e4m3_a16);
+    if (tokens >= kMmaTokens && (input_e4m3 || middle_e4m3)) {
+        detail::require_fp8_a8_card();
     }
     auto scope = workspace.scope();
     Tensor selected = ids;
@@ -498,7 +680,8 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
         Tensor tiles = workspace.alloc(DType::I32, {tile_capacity(tokens) * 2});
         auto* data = static_cast<int*>(metadata.data);
         groups = {data, data + kMaxExperts, data + 2 * kMaxExperts, data + 3 * kMaxExperts,
-                  static_cast<int*>(pairs.data), static_cast<int2*>(tiles.data), tile_capacity(tokens)};
+                  static_cast<int*>(pairs.data), static_cast<int2*>(tiles.data), tile_capacity(tokens),
+                  top};
         CUDA_CHECK(cudaMemsetAsync(groups.counts, 0, kMaxExperts * sizeof(int), stream));
         count_routes<<<(tokens * kTop + 255) / 256, 256, 0, stream>>>(
             static_cast<const int*>(selected.data), tokens * kTop, groups.counts);
@@ -507,11 +690,20 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
             static_cast<const int*>(selected.data), tokens * kTop, groups);
         CUDA_CHECK(cudaGetLastError());
     }
-    if (banks.gate.integer_a8 || banks.up.integer_a8 ||
-        (shared != nullptr && (banks.shared_gate.integer_a8 || banks.shared_up.integer_a8))) {
+    const bool input_a8 = input_e4m3 || banks.gate.integer_a8 || banks.up.integer_a8 ||
+        (shared != nullptr && (banks.shared_gate.integer_a8 || banks.shared_up.integer_a8));
+    if (input_a8) {
         const int groups = tokens * (kHidden / 32);
-        quantize_groups<__nv_bfloat16, kHidden><<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(m.data), tokens, input_q, input_scales);
+        if (input_e4m3) {
+            quantize_groups_e4m3<__nv_bfloat16, kHidden>
+                <<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(m.data), tokens,
+                    reinterpret_cast<unsigned char*>(input_q), input_scales);
+        } else {
+            quantize_groups<__nv_bfloat16, kHidden>
+                <<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(m.data), tokens, input_q, input_scales);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
     dispatch<false>(m, selected, banks.gate, banks.up, banks.down, middle_p, products_p,
@@ -521,10 +713,19 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
                        products_p, input_q, input_scales, middle_q, middle_scales, groups, stream,
                        true);
     }
-    if (banks.down.integer_a8 || (shared != nullptr && banks.shared_down.integer_a8)) {
-        const int groups = tokens * kSlots * (kWidth / 32);
-        quantize_groups<float, kWidth><<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
-            middle_p, tokens * kSlots, middle_q, middle_scales);
+    if (middle_e4m3 || banks.down.integer_a8 ||
+        (shared != nullptr && banks.shared_down.integer_a8)) {
+        const int groups = tokens * (top + 1) * (kWidth / 32);
+        if (middle_e4m3) {
+            quantize_groups_e4m3<float, kWidth>
+                <<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
+                    middle_p, tokens * (top + 1), reinterpret_cast<unsigned char*>(middle_q),
+                    middle_scales);
+        } else {
+            quantize_groups<float, kWidth>
+                <<<(groups + kWarps - 1) / kWarps, kWarps * 32, 0, stream>>>(
+                    middle_p, tokens * (top + 1), middle_q, middle_scales);
+        }
         CUDA_CHECK(cudaGetLastError());
     }
     dispatch<false>(m, selected, banks.gate, banks.up, banks.down, middle_p, products_p,

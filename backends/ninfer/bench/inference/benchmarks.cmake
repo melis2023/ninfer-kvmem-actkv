@@ -17,3 +17,9 @@ endif()
 ninfer_internal_includes(${_ninfer_bench_target})
 target_include_directories(${_ninfer_bench_target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(${_ninfer_bench_target} PRIVATE NINFER_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+
+# Standalone so sanitizer runs can isolate one transport and one graph mode per process.
+add_executable(ninfer_v41_exchange_bench EXCLUDE_FROM_ALL
+  "${CMAKE_CURRENT_LIST_DIR}/deepseek_v41_exchange.cu")
+ninfer_internal_includes(ninfer_v41_exchange_bench)
+target_link_libraries(ninfer_v41_exchange_bench PRIVATE ninfer_ops ninfer_core)

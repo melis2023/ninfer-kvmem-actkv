@@ -116,6 +116,10 @@ struct Options {
     // one the CLI exposes. Without it scoring silently runs the A16 route, which is a different
     // numerical path and cannot answer a route-quality question.
     bool nvfp4_w4a8_int                 = false;
+    // FP8 A8 on sm_89 cards where the shape is registered; the same flag the CLI exposes. Without
+    // it an sm_89 load demotes every stored A8 permission to its A16 route.
+    bool ada_fp8                        = false;
+    ninfer::AdaFp8Fallback ada_fp8_fallback = ninfer::AdaFp8Fallback::A16;
     ninfer::product::LogLevel log_level = ninfer::product::LogLevel::Info;
 };
 
@@ -161,6 +165,12 @@ std::string usage_text() {
            "       [--prefill-cublas [--no-prefill-cublas-projections]] [--fast-prefill-kernel]\n"
            "       [--nvfp4-w4a8-int]   (NVFP4 weights on the int8 tensor cores; --linear-routes\n"
            "        is the NINFER_LINEAR_ROUTES env, legacy=own MMQ, unified=grouped mainloop)\n"
+           "       [--ada-fp8]         (FP8 A8 routes on sm_89 cards where the shape is\n"
+           "        registered; a build without the sm_89 A8 unit refuses the flag)\n"
+            "       [--ada-fp8-fallback int8|a16]\n"
+            "        (Qwen4Exp FP8 expert fallback when the FP8 A8 route is not live: a16\n"
+            "        (default) runs the A16 expert route on the stored E4M3 codes exactly;\n"
+            "        int8 re-quantizes to Q8 group-32)\n"
            "       (--prefill-cublas scores through the cuBLAS prefill route, which is how its\n"
            "        perplexity cost is measured; the projections flag keeps the attention and GDN\n"
            "        input projections off it)\n"
@@ -227,6 +237,17 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.fast_prefill_kernel = on; })) {
         } else if (ninfer::product::switch_option(option, "nvfp4-w4a8-int",
                                                    [&](bool on) { out.nvfp4_w4a8_int = on; })) {
+        } else if (ninfer::product::switch_option(option, "ada-fp8",
+                                                   [&](bool on) { out.ada_fp8 = on; })) {
+        } else if (option == "--ada-fp8-fallback") {
+            const std::string_view mode = value("--ada-fp8-fallback");
+            if (mode == "int8") {
+                out.ada_fp8_fallback = ninfer::AdaFp8Fallback::Int8;
+            } else if (mode == "a16") {
+                out.ada_fp8_fallback = ninfer::AdaFp8Fallback::A16;
+            } else {
+                throw std::invalid_argument("--ada-fp8-fallback must be int8 or a16");
+            }
         } else if (option == "--kv-dtype") {
             const std::string_view dtype = value("--kv-dtype");
             out.kv_explicit              = true;
@@ -563,6 +584,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.fast_prefill_kernel        = options.fast_prefill_kernel;
     engine_options.nvfp4_w4a8_int             = options.nvfp4_w4a8_int;
+    engine_options.ada_fp8                    = options.ada_fp8;
+    engine_options.ada_fp8_fallback           = options.ada_fp8_fallback;
     engine_options.startup_observer = startup_log.observer();
     engine_options.diagnostic_observer        = ninfer::product::engine_diagnostic_observer(logger);
     ninfer::Engine engine(std::move(engine_options));

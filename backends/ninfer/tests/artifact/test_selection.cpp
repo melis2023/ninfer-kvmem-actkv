@@ -14,6 +14,7 @@
 #include <iostream>
 #include <span>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -136,6 +137,29 @@ void ggml_blocks() {
         (void)selected_runs(whole, {.rows = {{0, 1}}, .columns = {{16, 64}}});
     } catch (const ArtifactError&) { refused = true; }
     require(refused, "a column bound inside a block is refused");
+}
+
+void coded_bf16_rows() {
+    // 12-bit BF16 [3, 2560]: ten blocks of 256 values in 400 bytes, or eight of 320 in 496.
+    const auto whole = stored(QType::BF16_C12_G256, QuantLayout::RowBlocks, {3, 2560});
+    require(whole.code_bytes_per_row == 4000 && whole.bytes == 12000, "a row is its blocks");
+    require(stored(QType::BF16_C12_G320, QuantLayout::RowBlocks, {3, 2560}).code_bytes_per_row ==
+                3968,
+            "blocks of 320 values");
+    const ObjectSelection blocks{.rows = {{1, 2}}, .columns = {{256, 768}}};
+    const auto runs = selected_runs(whole, blocks);
+    require(runs.size() == 1 && runs[0].source == 4000 + 400 && runs[0].bytes == 800,
+            "whole blocks of a row gather in one run");
+    for (const auto& [format, layout, columns] :
+         {std::tuple{QType::BF16_C12_G256, QuantLayout::RowBlocks, 320U},
+          std::tuple{QType::BF16, QuantLayout::RowBlocks, 256U},
+          std::tuple{QType::BF16_C12_G256, QuantLayout::GgufBlocks, 256U}}) {
+        bool refused = false;
+        try {
+            (void)stored(format, layout, {1, columns});
+        } catch (const std::invalid_argument&) { refused = true; }
+        require(refused, "a partial block or another layout's format is refused");
+    }
 }
 
 // A stored object whose every byte is a function of its offset, and the piece gathered from it.
@@ -378,6 +402,7 @@ int main() {
         contiguous_matrix();
         vector_object();
         ggml_blocks();
+        coded_bf16_rows();
         row_split_layouts();
         fp8_layouts();
         nvfp4_layout();

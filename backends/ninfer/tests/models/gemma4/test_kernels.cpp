@@ -106,9 +106,9 @@ void attention(const AttentionCase& c, std::mt19937& rng) {
                     for (int i = 0; i < d / 2; ++i) {
                         float co = 1.0f, si = 0.0f;
                         if (inv_freq[i] != 0.0f) {
-                            const float angle = float(j) * inv_freq[i];
-                            co                = std::cos(angle);
-                            si                = std::sin(angle);
+                            const double angle = double(j) * double(inv_freq[i]);
+                            co                 = float(std::cos(angle));
+                            si                 = float(std::sin(angle));
                         }
                         const double n0 = double(__half2float(vc[at + i])) * k_norm[i];
                         const double n1 = double(__half2float(vc[at + i + d / 2])) * k_norm[i + d / 2];
@@ -785,9 +785,9 @@ void qkv(int head_dim, float q_scale, const std::vector<int>& positions, std::mt
                 const double n0 = x[i] * inv * q_norm[i], n1 = x[i + d / 2] * inv * q_norm[i + d / 2];
                 double c = 1.0, s = 0.0;
                 if (inv_freq[i] != 0.0f) {
-                    const float angle = float(positions[token]) * inv_freq[i];
-                    c                 = std::cos(angle);
-                    s                 = std::sin(angle);
+                    const double angle = double(positions[token]) * double(inv_freq[i]);
+                    c                  = std::cos(angle);
+                    s                  = std::sin(angle);
                 }
                 const double e0 = (n0 * c - n1 * s) * q_scale, e1 = (n1 * c + n0 * s) * q_scale;
                 const float* got = q.data() + (std::size_t(token) * hq + h) * d;

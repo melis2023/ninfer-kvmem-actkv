@@ -6,9 +6,9 @@
 
 #include "artifact/materializer.h"
 #include "core/device.h"
-#include "core/expert_delivery.h"
 #include "core/startup.h"
 #include "models/dspine/model.h"
+#include "models/expert_banks.h"
 #include "models/expert_parallel.h"
 #include "models/flint/config.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -48,12 +48,6 @@ struct MoeWeights {
     std::vector<WeightId> gate_up_shares, down_shares;
 };
 
-struct ExpertBanks {
-    QType gate_up_type{}, down_type{};
-    std::uint64_t gate_up_row_bytes = 0, down_row_bytes = 0;
-    ExpertDeliveryLayer delivery;
-};
-
 struct LayerWeights {
     WeightId input_norm, ffn_norm;
     AttentionWeights attention;
@@ -72,6 +66,7 @@ struct LoadOptions {
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    ExpertPinning expert_pinning; // which experts those bytes hold
     // Expert parallelism (`--tensor-parallel`): each device rank's relative share of every MoE
     // block's routed experts; empty for one device. Everything else stays on rank 0, and the
     // experts must be device resident.

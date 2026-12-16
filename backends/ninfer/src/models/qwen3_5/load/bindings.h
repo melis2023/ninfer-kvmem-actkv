@@ -2,6 +2,7 @@
 
 #include "artifact/binder.h"
 #include "core/qtype.h"
+#include "models/expert_pinning.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/expert_sources.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -237,6 +238,11 @@ resolve_weights(std::vector<PendingWeight>&& pending,
     return "the routed experts can stay in host memory or in the artifact's files "
            "(--expert-residency host|disk)";
 }
+
+// Where each expert of the host layers lies ([layer][expert], in the order of expert_sources).
+[[nodiscard]] std::vector<std::vector<ExpertPieces>>
+host_expert_pieces(const artifact::Reader& reader, std::span<const PendingWeight> pending,
+                   ModelWeights& weights);
 
 [[nodiscard]] NativeExpertSources expert_sources(const artifact::Reader& reader,
                                                   std::span<const PendingWeight> pending,

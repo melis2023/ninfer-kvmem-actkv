@@ -54,8 +54,12 @@ struct LinearAttentionStateSlotView {
     std::uint32_t layers                       = 0;
 };
 
+// With `recurrent_alignment` (0: none) every layer's convolution windows come first and each
+// layer's recurrent states start at that alignment, so that a slot whose state is a multiple of it
+// owns whole granules of its backing.
 [[nodiscard]] LinearAttentionStatePoolLayout
-plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionStatePoolSpec& spec);
+plan_linear_attention_state_pool(LayoutBuilder& builder, const LinearAttentionStatePoolSpec& spec,
+                                 std::size_t recurrent_alignment = 0);
 
 /**
  * Fixed-capacity physical storage for model-level Linear Attention state images.

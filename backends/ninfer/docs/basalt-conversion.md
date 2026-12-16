@@ -4,7 +4,7 @@ Convert a local Qwen3.8-Flash-Next `BASALTMF` v1/v2 pack into NInfer v3. The con
 pack's effective dense weights, routed experts, PLE table, and any included MTP and Vision
 components. It uses the pack itself, including its tokenizer and chat template, as the source.
 
-From the repository root, with the [conversion dependencies](weight-conversion.md) installed:
+From the repository root, with the [conversion dependencies](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html) installed:
 
 ```bash
 python -m tools.convert.basalt model.basalt --output model.ninfer
@@ -77,7 +77,7 @@ NInfer's shared scheduler rather than Basalt's separate lane reservation.
 Basalt `kv: "fp16"` maps directly to NInfer `kv-dtype: "fp16"`: FP32 key/value projections and
 key normalization/rotation, rounded once into native FP16 cache planes. Main and MTP attention
 consume those planes; remaining activation and state representations retain NInfer's conventions.
-See [native FP16 KV](qwen3-8-flash-next.md#native-fp16-kv).
+See [native FP16 KV](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#native-fp16-kv).
 
 Some settings have different semantics. Elastic allocation is not a fixed capacity reservation.
 Flash-Next Vision is resident in NInfer;
@@ -96,5 +96,5 @@ python -m tools.convert.basalt_config serve.json --pack model.basalt \
 
 Use the source-option names printed in your report; further decisions may be required. An
 acknowledgement alone cannot satisfy a field that requires an explicit destination choice.
-The generated [flat JSON launch file](cli.md#launch-configuration-files) follows the same layering
+The generated [flat JSON launch file](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files) follows the same layering
 and validation rules as INI files and command-line options.

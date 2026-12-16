@@ -42,7 +42,7 @@ Layout describe(const WeightGeometry& g) {
     if (g.layout == QuantLayout::Contiguous) {
         const std::uint64_t row = g.shape.size() == 1 ? g.bytes : g.code_bytes_per_row;
         out.planes.push_back({.offset = 0, .stride = row, .unit_bytes = row / units(1)});
-    } else if (g.layout == QuantLayout::GgufBlocks) {
+    } else if (g.layout == QuantLayout::GgufBlocks || g.layout == QuantLayout::RowBlocks) {
         const std::uint64_t count = units(g.group_size);
         out.planes.push_back(
             {.offset = 0, .stride = g.code_bytes_per_row, .unit_bytes = g.code_bytes_per_row / count});

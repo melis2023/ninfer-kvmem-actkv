@@ -154,6 +154,64 @@ void pinned_or_files(DeviceContext& device) {
                 "without a budget the host left objects it could pin in the files");
     }
     {
+        // Pieces of such objects take the block's room when the whole objects do not fit.
+        Reader reader(fixture.entry);
+        Binder binder(reader);
+        const auto row      = binder.parameter("row", {1, 130}, Residency::PinnedOrFiles);
+        const auto divisors = reader.find("divisors");
+        const auto q5       = reader.find("q5");
+        binder.require_pinned(divisors, true);
+        auto plan           = std::move(binder).finish();
+        plan.pinned_pieces  = {{q5, 128, 256}, {divisors, 0, 8}, {q5, 0, 128}};
+        auto some = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                {.files_after_bytes = 300});
+        const std::array pieces{some.pinned_bytes(q5, 128, 256), some.pinned_bytes(divisors, 0, 8)};
+        require(pieces[0] && pieces[1] && !some.pinned_bytes(q5, 0, 128),
+                "the block did not take the leading pieces that fit");
+        require(some.pinned_bytes(q5, 200, 184) == pieces[0] + 72 &&
+                    !some.pinned_bytes(q5, 200, 185) && !some.pinned_bytes(q5, 127, 8) &&
+                    !some.pinned_bytes(q5, 384, 8) && !some.pinned_bytes(divisors, 4, 8),
+                "bytes outside the held pieces count as pinned");
+        const auto stored = [&](ObjectHandle object, std::size_t begin) {
+            return fixture.payload.begin() +
+                   std::ptrdiff_t(reader.directory().tensor(object).offset + begin);
+        };
+        require(page_locked(pieces[0]) && page_locked(pieces[1]) &&
+                    std::equal(pieces[0], pieces[0] + 256, stored(q5, 128)) &&
+                    std::equal(pieces[1], pieces[1] + 8, stored(divisors, 0)),
+                "a pinned piece does not hold its stored bytes");
+        std::array<std::byte, 256> read{};
+        CUDA_CHECK(cudaMemcpy(read.data(), some.pinned_device_alias(pieces[0], read.size()),
+                              read.size(), cudaMemcpyDefault));
+        require(std::equal(read.begin(), read.end(), pieces[0]),
+                "a pinned piece's device alias reads other bytes");
+        require(!some.pinned(q5) && !some.pinned(divisors) && bind_view(row, some).parts.empty() &&
+                    some.stats().files_bytes == 528 + 8 - 264 &&
+                    some.stats().pinned_block_end == PinnedBlockEnd::Cap,
+                "an object held in pieces counts as pinned whole");
+        auto more = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                {.files_after_bytes = 400});
+        const auto* first = more.pinned_bytes(q5, 0, 128);
+        require(first && first + 128 == more.pinned_bytes(q5, 128, 256) &&
+                    std::equal(first, first + 384, stored(q5, 0)) &&
+                    more.pinned_registration(first) == more.pinned_block().data() &&
+                    !more.pinned_registration(fixture.payload.data()),
+                "neighbouring pieces do not lie as they are stored");
+        auto all = materialize(reader, MaterializationPlan(plan), device);
+        const auto* whole = all.pinned_parent(q5).data;
+        require(all.pinned(q5) && all.pinned(divisors) &&
+                    all.pinned_bytes(q5, 0, 528) == whole &&
+                    !all.pinned_bytes(q5, 400, 129),
+                "the block took pieces though the whole objects fit");
+        plan.pinned_pieces = {{q5, 400, 129}};
+        rejects<ArtifactError>(
+            [&] {
+                (void)materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                  {.files_after_bytes = 0});
+            },
+            "a piece past its object's end was accepted");
+    }
+    {
         constexpr std::size_t kPart = 64 << 10;
         HostPages pages(3 * kPart);
         for (std::size_t i = 0; i < pages.size(); i += 4096) { pages.data()[i] = std::byte(i >> 12); }

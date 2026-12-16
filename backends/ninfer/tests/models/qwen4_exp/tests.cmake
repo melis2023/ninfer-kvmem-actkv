@@ -27,7 +27,7 @@ set_tests_properties(ninfer_qwen4_exp_slice_real PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_qwen4_exp_generate_real
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_generate_real.cpp"
-  LIBRARIES ninfer_model_runtime ninfer::json)
+  LIBRARIES ninfer_engine ninfer_model_runtime ninfer::json)
 set_tests_properties(ninfer_qwen4_exp_generate_real PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_test(ninfer_qwen4_exp_engine_real
@@ -47,6 +47,10 @@ set_tests_properties(ninfer_qwen4_exp_expert_cache_test PROPERTIES SKIP_RETURN_C
 
 ninfer_add_test(ninfer_expert_profile_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_profile.cpp"
+  LIBRARIES ninfer_model_runtime)
+
+ninfer_add_test(ninfer_score_rows_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_score_rows.cpp"
   LIBRARIES ninfer_model_runtime)
 
 ninfer_add_test(ninfer_expert_placement_test

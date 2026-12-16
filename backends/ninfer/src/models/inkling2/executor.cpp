@@ -3630,8 +3630,9 @@ struct Executor::Impl {
     // rings and histories, which each visit has advanced through the chunks before it, so a span
     // computes the bits its chunks would one after another; the logit rows are the last chunk's.
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                      std::uint32_t logit_rows) {
-        const int n = int(tokens.size()), c = int(options.prefill_chunk);
+                      std::uint32_t logit_rows, const ScoreRows& score = {}) {
+        const int n = int(tokens.size());
+        const int c = int(score.chunk(options.prefill_chunk, kMaxLogitRows));
         const int last_t = n - (n - 1) / c * c;
         if (sequence >= options.sequences || std::uint32_t(n) > span_tokens ||
             logit_rows > std::min<std::uint32_t>(std::uint32_t(last_t), kMaxLogitRows)) {
@@ -3648,6 +3649,10 @@ struct Executor::Impl {
             if (!borrowed.p) {
                 // The cache cannot lend the span's buffers now: its chunks one after another,
                 // which compute the same bits.
+                if (score.take != nullptr) {
+                    score_chunks(sequence, tokens, score);
+                    return;
+                }
                 for (int row = 0; row < n; row += c) {
                     const int t = std::min(c, n - row);
                     forward(sequence, tokens.subspan(std::size_t(row), std::size_t(t)),
@@ -3705,9 +3710,49 @@ struct Executor::Impl {
             for (Call& call : calls) { spark_inject(call); }
         }
         finish_logits(calls, int(logit_rows));
+        for (std::size_t k = 0; k < calls.size(); ++k) {
+            const Call& call     = calls[k];
+            const std::size_t at = k * std::size_t(c);
+            if (!score.before(at + std::size_t(call.t))) { continue; }
+            final_head(call, call.t, 0, call.t, logits_out());
+            score.hand(at, row_logits(std::size_t(call.t)));
+        }
         give_back(borrowed);
         positions[sequence]  = start + std::uint32_t(n);
         ring_floor[sequence] = start + std::uint32_t(n);
+    }
+
+    // Executor::score.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take) {
+        const ScoreRows rows{.take = &take, .first = first_row};
+        // LoopCD-Logits combines the logits of a call's rows while they are all at hand, so its
+        // calls keep to one head call's rows.
+        const bool spans       = span_tokens != 0 && !cd_logits;
+        const std::size_t step = spans ? span_tokens : tokens.size();
+        for (std::size_t at = 0; at < tokens.size(); at += step) {
+            const auto part = tokens.subspan(at, std::min(step, tokens.size() - at));
+            if (spans) {
+                forward_span(sequence, part, 0, rows.from(at));
+            } else {
+                score_chunks(sequence, part, rows.from(at));
+            }
+        }
+    }
+
+    // score() in chunks of one head call's rows.
+    void score_chunks(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                      const ScoreRows& rows) {
+        models::score_chunks(tokens, std::min(options.prefill_chunk, kMaxLogitRows), rows,
+                             [&](std::span<const std::int32_t> part, std::uint32_t logit_rows) {
+                                 forward(sequence, part, logit_rows);
+                                 return row_logits(part.size());
+                             });
+    }
+
+    // The first `rows` logit rows.
+    [[nodiscard]] Tensor row_logits(std::size_t rows) const {
+        return Tensor(logits_bf16.p, DType::BF16, {vocab, static_cast<std::int32_t>(rows)});
     }
 
     void forward_pieces(std::span<const PromptPiece> in) {
@@ -4375,6 +4420,12 @@ void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tok
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }
 
 bool Executor::shares_prompt_passes() const noexcept { return !impl_->spine; }
+
+void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                     std::size_t first_row, const LogitRows& take) {
+    impl_->score(sequence, tokens, first_row, take);
+}
+
 std::uint32_t Executor::prompt_step() const noexcept {
     return impl_->span_tokens != 0 ? impl_->span_tokens : impl_->options.prefill_chunk;
 }

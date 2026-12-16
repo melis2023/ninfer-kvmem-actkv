@@ -15,6 +15,17 @@ namespace ninfer::ops::gguf {
 // The block type's id in a GGUF tensor directory (ggml_type); its values are in ggml_bridge.h.
 enum class GgmlType : int;
 
+// One projection of every expert: expert e's `rows` rows of `k` values start at experts[e].
+struct MoeTable {
+    const void* const* experts = nullptr; // device array [experts]
+    std::int64_t row_bytes     = 0;
+    int rows                   = 0;
+    int k                      = 0;
+    bool aligned16             = false; // every expert's base pointer is 16-byte aligned
+    // The engine's permission for NVFP4 activations in the matrix products (moe_matrix_fp4).
+    bool a4 = false;
+};
+
 enum class Epilogue : int {
     Store,       // out = y
     Accumulate,  // out = out + y

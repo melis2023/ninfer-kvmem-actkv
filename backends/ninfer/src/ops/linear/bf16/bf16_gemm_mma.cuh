@@ -69,7 +69,7 @@ struct Bf16MmaSchedule {
     static_assert(kBlockRows > 0 && kBlockCols > 0 && kBlockK > 0);
     static_assert(kBlockRows % kWarpRows == 0 && kBlockCols % kWarpCols == 0);
     static_assert(kWarpRows % 16 == 0 && kWarpCols % 8 == 0);
-    static_assert(kBlockK % 64 == 0);
+    static_assert(kBlockK == 32 || kBlockK % 64 == 0);
     static_assert(kPipelineStages >= 2 && kPipelineStages <= 8);
     static_assert(kMinBlocks >= 1);
     static_assert(kWarps >= 1 && kThreads <= 1024);
@@ -121,6 +121,9 @@ template <class Schedule>
 __device__ __forceinline__ int bf16_mma_shared_col(int row, int col) {
     if constexpr (Schedule::kSwizzle == Bf16MmaSwizzle::Plain) {
         return col;
+    } else if constexpr (Schedule::kBlockK == 32) {
+        // Rows of 64 bytes: two fill a line of banks, so a pair of rows shares its permutation.
+        return (((col >> 3) ^ ((row >> 1) & 3)) << 3) + (col & 7);
     } else {
         return (col & ~63) + ((((col & 63) >> 3) ^ (row & 7)) << 3) + (col & 7);
     }
@@ -322,28 +325,36 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) void bf16
         }
     }
 
+    // An output whose epilogue combines rows takes its warp's whole tile instead: value
+    // accum[mi][ni][2 * (row >= 8) + (token & 1)] is at parent row m0 + wm * WM + mi * 16 + gid
+    // (+ 8) and token n0 + wn * WN + ni * 8 + 2 * lid (+ 1).
+    if constexpr (requires { output_tile.store_warp(0, 0, 0, 0, accum); }) {
+        static_assert(FullTokens, "a warp tile output writes whole token tiles");
+        output_tile.store_warp(m0 + wm * WM, n0 + wn * WN, gid, lid, accum);
+    } else {
 #pragma unroll
-    for (int mi = 0; mi < MT; ++mi) {
-        const int row0 = m0 + wm * WM + mi * 16 + gid;
-        const int row1 = row0 + 8;
+        for (int mi = 0; mi < MT; ++mi) {
+            const int row0 = m0 + wm * WM + mi * 16 + gid;
+            const int row1 = row0 + 8;
 #pragma unroll
-        for (int ni = 0; ni < NT; ++ni) {
-            const int token0   = n0 + wn * WN + ni * 8 + 2 * lid;
-            const int token1   = token0 + 1;
-            const float* value = accum[mi][ni];
-            if constexpr (FullTokens) {
-                output_tile.store(row0, token0, value[0]);
-                output_tile.store(row0, token1, value[1]);
-                output_tile.store(row1, token0, value[2]);
-                output_tile.store(row1, token1, value[3]);
-            } else {
-                if (token0 < tokens) {
+            for (int ni = 0; ni < NT; ++ni) {
+                const int token0   = n0 + wn * WN + ni * 8 + 2 * lid;
+                const int token1   = token0 + 1;
+                const float* value = accum[mi][ni];
+                if constexpr (FullTokens) {
                     output_tile.store(row0, token0, value[0]);
-                    output_tile.store(row1, token0, value[2]);
-                }
-                if (token1 < tokens) {
                     output_tile.store(row0, token1, value[1]);
+                    output_tile.store(row1, token0, value[2]);
                     output_tile.store(row1, token1, value[3]);
+                } else {
+                    if (token0 < tokens) {
+                        output_tile.store(row0, token0, value[0]);
+                        output_tile.store(row1, token0, value[2]);
+                    }
+                    if (token1 < tokens) {
+                        output_tile.store(row0, token1, value[1]);
+                        output_tile.store(row1, token1, value[3]);
+                    }
                 }
             }
         }

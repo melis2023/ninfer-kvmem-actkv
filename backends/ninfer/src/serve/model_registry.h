@@ -16,7 +16,13 @@
 // Idle models go to sleep after `sleep_idle` and are unloaded after `unload_idle`. In router mode a
 // model whose Engine failed Engine-wide is unloaded once its requests are gone, so the next request
 // for it loads it again.
+//
+// A server of one model may run several copies of it on devices of their own (--copies): further
+// definitions that name the first as `copy_of`. A request for the model then runs on the copy that
+// choose_copy picks: the one that read the most of its conversation, unless it is busier than that
+// saves.
 
+#include "serve/conversation_homes.h"
 #include "serve/generation_service.h"
 
 #include <chrono>
@@ -51,6 +57,8 @@ struct ModelDefinition {
     // The serve arguments the model was configured with, reported by GET /models.
     std::vector<std::string> arguments;
     bool load_on_startup = false;
+    // The id of the model this is a further copy of; empty for a model of its own.
+    std::string copy_of;
 };
 
 struct ModelStatusSnapshot {
@@ -66,6 +74,7 @@ struct ModelStatusSnapshot {
     bool held = false;
     // Takes no new requests until it has made way for a waiting model.
     bool draining = false;
+    std::string copy_of;
 };
 
 struct RegistryPolicy {
@@ -134,7 +143,7 @@ struct ModelEvent {
 class ModelRegistry {
 public:
     // `router` is router mode (several models, GET /models lists them all); single-model mode has
-    // exactly one model, loaded at startup and never unloaded by policy.
+    // exactly one model and its copies, loaded at startup and never unloaded by policy.
     ModelRegistry(std::vector<ModelDefinition> models, RegistryPolicy policy,
                   ModelServiceFactory factory, bool router);
     ~ModelRegistry();
@@ -152,7 +161,10 @@ public:
         Lease& operator=(const Lease&) = delete;
 
         [[nodiscard]] GenerationService& service() const;
+        // The model's id as requests name it: a copy's is the id of the model it copies.
         [[nodiscard]] const std::string& model() const;
+        // The id of this Engine: the model's, or the copy's own.
+        [[nodiscard]] const std::string& instance() const;
 
         [[nodiscard]] explicit operator bool() const noexcept { return owner_ != nullptr; }
 
@@ -169,8 +181,12 @@ public:
     // Resolves `model` (an id or alias; empty names the default model) and returns it loaded and
     // leased, loading or waking it -- and making room -- when `autoload` allows. Throws
     // ModelUnknown for a name that matches nothing, ModelNotLoaded when it is not loaded and may
-    // not be, and ModelLoadFailed when loading or waking fails.
-    Lease acquire(std::string_view model, std::optional<bool> autoload = std::nullopt);
+    // not be, and ModelLoadFailed when loading or waking fails. Of a model with copies, `marks`
+    // (conversation_marks) picks the copy; a copy named by its own id is taken as it is.
+    Lease acquire(std::string_view model, std::optional<bool> autoload = std::nullopt,
+                  const std::vector<PrefixMark>& marks = {});
+    // Whether requests for `model` choose between copies, and so whether acquire needs marks.
+    [[nodiscard]] bool has_copies(std::string_view model) const;
 
     // A loaded or sleeping model leased without waking it, to read its state (statistics, slots,
     // residency); nullopt when it is not loaded. Throws ModelUnknown for an unknown name.
@@ -214,6 +230,8 @@ private:
         ModelState state = ModelState::Unloaded;
         std::unique_ptr<ModelService> service;
         std::uint32_t leases = 0;
+        // The leases that are requests' (Lease::use_).
+        std::uint32_t requests = 0;
         std::chrono::steady_clock::time_point last_used{};
         // When it last became Loaded (load or wake), for RegistryPolicy::hold_min.
         std::chrono::steady_clock::time_point loaded_at{};
@@ -221,11 +239,17 @@ private:
         std::string last_error;
         bool held     = false;
         bool draining = false;
+        // A model with copies: their slots, this one's first. Empty for every other model.
+        std::vector<std::size_t> copies;
+        ConversationHomes homes;
     };
 
     [[nodiscard]] ModelStatusSnapshot snapshot_locked(const Slot& slot) const;
     [[nodiscard]] std::optional<std::size_t> find_locked(std::string_view model) const;
     [[nodiscard]] std::size_t require_locked(std::string_view model) const;
+    // The copy of the model in slot `index` that a request with `marks` runs on.
+    [[nodiscard]] std::size_t copy_locked(std::size_t index,
+                                          const std::vector<PrefixMark>& marks) const;
     // Brings `index` to Loaded, releasing the lock while the service loads or wakes.
     void make_loaded_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
     // Frees one loaded slot other than `keep`, waiting for one to become idle and draining a busy

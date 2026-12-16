@@ -2,7 +2,7 @@
 
 Black-box A/B benchmark of two `ninfer-serve` builds serving the **same artifact** over the
 OpenAI chat completions API, replaying a synthesized agentic workload and comparing avg TTFT,
-prefix-cache hit statistics, cold prefill tok/s and output tok/s. [`../agentic_ab/`](../agentic_ab/README.md)
+prefix-cache hit statistics, cold prefill tok/s and output tok/s. [`../agentic_ab/`](https://iamwavecut.github.io/ninfer-all/bench/agentic_ab/)
 is the fuller closed-loop suite; this rig is the shorter fixed-request one.
 
 Metrics come from each serve's own request log (`--request-log-jsonl`) — no LLM is used at run

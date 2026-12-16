@@ -283,8 +283,16 @@ public:
     // Once warm-up is done, before the first request: empties the cache, forgets the routes the
     // tier and the totals learned, and fills the slots with the most routed (layer, expert) pairs
     // of `profile` ([layer][expert], a routing profile of these layers) over every layer; with
-    // top_k, the profile also seeds the tier's counts (ExpertTier::seed).
+    // top_k, the profile also seeds the tier's counts (ExpertTier::seed). An explicit full
+    // preload keeps its tables and slots across prime so captured resident calls stay valid.
     void prime(const std::vector<std::vector<std::uint64_t>>* profile);
+    // If every expert of every layer fits in the non-elastic persistent cache, preloads all of
+    // them until invalidation or release. An insufficient cache is left untouched. Call only
+    // between passes, before capturing a graph that bypasses the service.
+    bool preload_all();
+    // Null ranks own no experts. Join every worker before propagating any load error.
+    static void preload_ranks(std::span<ExpertDelivery* const> ranks);
+    [[nodiscard]] bool fully_resident() const noexcept;
     // Every route the narrow calls took through each layer's experts since prime().
     [[nodiscard]] std::vector<std::vector<std::uint64_t>> totals() const;
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads"; else empty.

@@ -11,6 +11,10 @@
 
 namespace ninfer::models {
 
+// The stored bytes of the parameters whose names `picked` takes, each object counted once.
+[[nodiscard]] std::uint64_t stored_bytes(const artifact::Reader& reader,
+                                         const std::function<bool(std::string_view)>& picked);
+
 // Expert parallelism's split when --tensor-split gives none: each rank's share of the routed
 // experts in proportion to its speed, except that a rank takes no more experts than fit in its free
 // memory beside what it holds anyway (rank 0 every other parameter the load binds) and a margin for

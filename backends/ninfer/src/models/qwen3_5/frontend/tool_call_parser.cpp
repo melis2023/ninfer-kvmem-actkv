@@ -526,6 +526,10 @@ std::string encode_json_string(std::string_view value) { return Json(std::string
 NormalizedParameter normalize_declared_parameter(std::string_view encoded_value, TypeSet types) {
     const std::string_view framed = remove_parameter_framing_newlines(encoded_value);
     if (admits_type(types, SchemaType::String)) {
+        // An optional string is null only as the bare word, which the templates write for it.
+        if (admits_type(types, SchemaType::Null) && ascii_case_equal(framed, "null")) {
+            return {.json_value = "null"};
+        }
         return {.json_value = encode_json_string(framed)};
     }
 
@@ -1093,17 +1097,30 @@ std::string strict_tool_parameters_schema(const ToolCallOutputContract::Tool& to
     return parameters.dump();
 }
 
+const ToolCallOutputContract::Tool& forced_tool(const ToolCallOutputContract& contract) {
+    const auto forced =
+        std::find_if(contract.tools.begin(), contract.tools.end(),
+                     [&](const auto& t) { return t.name == contract.forced_tool_name; });
+    if (forced == contract.tools.end()) {
+        throw std::invalid_argument("the forced tool is not declared");
+    }
+    return *forced;
+}
+
 std::string structured_tool_call_format(const ToolCallOutputContract& contract) {
     Json alternatives = Json::array();
     for (const auto& tool : contract.tools) { alternatives.push_back(call_format(tool)); }
     if (alternatives.empty()) { return {}; }
-    return Json{
-        {"type", "sequence"},
-        {"elements",
-         Json::array({format_whitespace(),
-                      Json{{"type", "plus"},
-                           {"content", Json{{"type", "or"}, {"elements", alternatives}}}}})}}
-        .dump();
+    const Json call{{"type", "or"}, {"elements", std::move(alternatives)}};
+    Json::array_t elements;
+    if (contract.forced_tool_name.empty()) {
+        elements = {format_whitespace(), Json{{"type", "plus"}, {"content", call}}};
+    } else {
+        // The prompt ends inside the forced call, after its function opener.
+        elements = call_after_opener(forced_tool(contract));
+        elements.push_back(Json{{"type", "star"}, {"content", call}});
+    }
+    return Json{{"type", "sequence"}, {"elements", std::move(elements)}}.dump();
 }
 
 bool has_strict_tools(const ToolCallOutputContract& contract) noexcept {
@@ -1135,15 +1152,23 @@ std::string tool_call_text_format(const ToolCallOutputContract& contract) {
                {"stop_after_first", false}};
     if (contract.forced_tool_name.empty()) { return calls.dump(); }
     // The prompt ends inside the forced call, after its function opener.
-    const auto forced =
-        std::find_if(contract.tools.begin(), contract.tools.end(),
-                     [&](const auto& t) { return t.name == contract.forced_tool_name; });
-    if (forced == contract.tools.end()) {
-        throw std::invalid_argument("the forced tool is not declared");
-    }
-    Json::array_t elements = call_after_opener(*forced);
+    Json::array_t elements = call_after_opener(forced_tool(contract));
     elements.push_back(std::move(calls));
     return Json{{"type", "sequence"}, {"elements", std::move(elements)}}.dump();
+}
+
+std::string open_reasoning_format(std::string_view close, std::string_view call) {
+    // OutputSession reads `</think>` as a close in every family.
+    Json excludes = Json::array({"</think>"});
+    if (close != "</think>") { excludes.push_back(close); }
+    if (!call.empty()) { excludes.push_back(call); }
+    return Json{{"type", "any_text"}, {"excludes", std::move(excludes)}}.dump();
+}
+
+std::string calls_ending_reasoning_format(const std::string& reasoning, const std::string& calls) {
+    return Json{{"type", "sequence"},
+                {"elements", Json::array({Json::parse(reasoning), Json::parse(calls)})}}
+        .dump();
 }
 
 namespace {

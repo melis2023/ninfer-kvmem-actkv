@@ -164,6 +164,51 @@ int test_multiple_calls() {
     return failures;
 }
 
+// A parameter that admits a string and null is null as the bare word in any case, and text
+// otherwise.
+int test_optional_strings_take_null() {
+    const Json optional = Json{{"type", Json::array({"string", "null"})}};
+    const auto contract = contract_for(
+        "Search",
+        Json{{"unset", optional},
+             {"spelled", optional},
+             {"any_of",
+              Json{{"anyOf", Json::array({Json{{"type", "string"}}, Json{{"type", "null"}}})}}},
+             {"indented", optional},
+             {"quoted", optional},
+             {"longer", optional},
+             {"empty", optional},
+             {"plain", Json{{"type", "string"}}}});
+    const auto parsed =
+        fi::parse_qwen_tool_call_output("<tool_call>\n"
+                                        "<function=Search>\n"
+                                        "<parameter=unset>\nnull\n</parameter>\n"
+                                        "<parameter=spelled>\nNone\n</parameter>\n"
+                                        "<parameter=any_of>\r\nNULL\r\n</parameter>\n"
+                                        "<parameter=indented>\n null\n</parameter>\n"
+                                        "<parameter=quoted>\n\"null\"\n</parameter>\n"
+                                        "<parameter=longer>\nnullable\n</parameter>\n"
+                                        "<parameter=empty>\n\n</parameter>\n"
+                                        "<parameter=plain>\nnull\n</parameter>\n"
+                                        "</function>\n"
+                                        "</tool_call>",
+                                        128, contract);
+
+    int failures = 0;
+    failures += check(parsed.is_tool_call_response && parsed.tool_calls.size() == 1,
+                      "call with optional strings was rejected");
+    if (parsed.tool_calls.size() != 1) { return failures; }
+    const Json args = Json::parse(parsed.tool_calls.front().arguments_json);
+    failures += check(args.at("unset").is_null() && args.at("any_of").is_null(),
+                      "null of an optional string became text");
+    failures += check(args.at("spelled") == "None" && args.at("indented") == " null" &&
+                          args.at("quoted") == "\"null\"" && args.at("longer") == "nullable" &&
+                          args.at("empty") == "",
+                      "text of an optional string changed");
+    failures += check(args.at("plain") == "null", "a plain string became null");
+    return failures;
+}
+
 int test_declared_strings_preserve_text() {
     const auto contract =
         contract_for("TaskUpdate",
@@ -1808,6 +1853,7 @@ int main() {
     failures += test_basic_legacy_parsing();
     failures += test_forced_call_decoder();
     failures += test_multiple_calls();
+    failures += test_optional_strings_take_null();
     failures += test_declared_strings_preserve_text();
     failures += test_string_values_preserve_embedded_tool_markup();
     failures += test_unrepresentable_parameter_delimiters_are_reported();

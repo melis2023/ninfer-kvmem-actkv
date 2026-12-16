@@ -74,6 +74,15 @@ int main() {
             !std::equal(text->begin(), text->end(), with_mtp->begin())) {
             throw std::runtime_error("no built-in Flash-Next profile for the text layers alone");
         }
+        // A host that cannot pin every expert starts past the ranks the device cache holds, and
+        // takes those last, the rarest first. Each layer's counts weigh by their share of it.
+        const ExpertRouteCounts routed{{50, 30, 20}, {1, 8, 1}};
+        using Order = std::vector<std::pair<std::uint32_t, std::uint32_t>>;
+        if (pinning_order(routed, 0) != Order{{1, 1}, {0, 0}, {0, 1}, {0, 2}, {1, 0}, {1, 2}} ||
+            pinning_order(routed, 2) != Order{{0, 1}, {0, 2}, {1, 0}, {1, 2}, {0, 0}, {1, 1}} ||
+            pinning_order(routed, 9) != Order{{1, 2}, {1, 0}, {0, 2}, {0, 1}, {0, 0}, {1, 1}}) {
+            throw std::runtime_error("experts are pinned in another order than their routes ask");
+        }
         std::cout << "EXPERT_PROFILE_CONTRACT_PASS\n";
         return 0;
     } catch (const std::exception& error) {

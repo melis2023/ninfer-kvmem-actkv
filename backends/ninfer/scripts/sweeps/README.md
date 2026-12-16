@@ -1,7 +1,7 @@
 # KV and speculation sweeps
 
-The PowerShell measurements behind the KV-format table in [performance](../../docs/performance.md)
-and the constants of [`docs/config-calculator.html`](../../docs/config-calculator.html), written for
+The PowerShell measurements behind the KV-format table in [performance](https://iamwavecut.github.io/ninfer-all/docs/performance.html)
+and the constants of [`docs/config-calculator.html`](https://iamwavecut.github.io/ninfer-all/docs/config-calculator.html), written for
 one Windows RTX 3090 host (power-capped at 315 W, 64 GiB of RAM shared with WSL). They are kept so
 those figures can be measured again; they are lab scripts, not polished tooling, and their comments
 cite the notebook they were written for.

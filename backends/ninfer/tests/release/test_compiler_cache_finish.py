@@ -18,6 +18,35 @@ SNAPSHOT = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SNAPSHOT)
 
 
+class PublicCacheTest(unittest.TestCase):
+    def test_only_ccache_digest_paths_reach_the_public_cache(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            source = root / ".cache/objects"
+            expected = []
+            key = "0e34" + "c" * 36
+            for depth in (2, 3, 4):
+                name = Path(*key[:depth], key[depth:])
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_bytes(b"entry")
+                expected.append(name)
+            for name in ("ccache.conf", "0/e/stats", "0/e/CACHEDIR.TAG", "tmp/" + key, "0/e/not-a-key"):
+                (source / name).parent.mkdir(parents=True, exist_ok=True)
+                (source / name).write_bytes(b"private")
+            subprocess.run([sys.executable, str(SCRIPT.with_name("stage-compiler-cache.py"))],
+                           cwd=root, check=True, capture_output=True)
+            saved = root / ".cache/public-objects"
+            self.assertCountEqual([p.relative_to(saved) for p in saved.rglob("*") if p.is_file()], expected)
+            self.assertTrue(all((saved / name).read_bytes() == b"entry" for name in expected))
+
+    def test_missing_cache_is_reported_before_upload(self):
+        with tempfile.TemporaryDirectory() as work:
+            result = subprocess.run([sys.executable, str(SCRIPT.with_name("stage-compiler-cache.py"))],
+                                    cwd=work, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("No compiler entries", result.stderr)
+
+
 @unittest.skipUnless(shutil.which("ccache") and shutil.which("cc"), "needs ccache and a C compiler")
 class CompilerCacheFinishTest(unittest.TestCase):
     def setUp(self):

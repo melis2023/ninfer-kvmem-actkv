@@ -169,7 +169,7 @@ template <class Geometry, class StateT>
 void launch_replay_fold_typed(const GdnReplayRecords& records,
                               LinearAttentionStateAllLayersView states,
                               const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                              std::int32_t active_width, cudaStream_t stream) {
+                              cudaStream_t stream) {
     const FoldAccess<Geometry, StateT> access{
         static_cast<const __nv_bfloat16*>(records.key.data),
         static_cast<const __nv_bfloat16*>(records.value.data),
@@ -180,7 +180,6 @@ void launch_replay_fold_typed(const GdnReplayRecords& records,
         states.recurrent_layer_stride_bytes / static_cast<std::int64_t>(sizeof(StateT)),
         states.conv_layer_stride_bytes / static_cast<std::int64_t>(sizeof(__nv_bfloat16)),
         records.spec.record_capacity * records.spec.width,
-        active_width,
         rows,
         records.spec.qk_heads,
         records.spec.value_heads,
@@ -198,13 +197,11 @@ template <class Geometry>
 void launch_replay_fold_fixed(const GdnReplayRecords& records,
                               LinearAttentionStateAllLayersView states,
                               const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                              std::int32_t active_width, cudaStream_t stream) {
+                              cudaStream_t stream) {
     if (states.recurrent_layer0.dtype == DType::FP16) {
-        launch_replay_fold_typed<Geometry, __half>(records, states, rows, active_rows, active_width,
-                                                   stream);
+        launch_replay_fold_typed<Geometry, __half>(records, states, rows, active_rows, stream);
     } else {
-        launch_replay_fold_typed<Geometry, float>(records, states, rows, active_rows, active_width,
-                                                  stream);
+        launch_replay_fold_typed<Geometry, float>(records, states, rows, active_rows, stream);
     }
 }
 
@@ -270,7 +267,7 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
 
 void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
-                        std::int32_t active_width, cudaStream_t stream) {
+                        cudaStream_t stream) {
     bool launched      = false;
     const auto attempt = [&]<class Geometry>(Geometry) {
         if (launched || records.spec.qk_heads != Geometry::kQkHeads ||
@@ -278,15 +275,13 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
             records.spec.conv_channels != Geometry::kConvChannels) {
             return;
         }
-        launch_replay_fold_fixed<Geometry>(records, states, rows, active_rows, active_width,
-                                           stream);
+        launch_replay_fold_fixed<Geometry>(records, states, rows, active_rows, stream);
         launched = true;
     };
     attempt(FoldGeometry16x48{});
     attempt(FoldGeometry16x32{});
     if (!launched) {
-        launch_replay_fold_fixed<FoldGeometryDynamic>(records, states, rows, active_rows,
-                                                      active_width, stream);
+        launch_replay_fold_fixed<FoldGeometryDynamic>(records, states, rows, active_rows, stream);
     }
 }
 

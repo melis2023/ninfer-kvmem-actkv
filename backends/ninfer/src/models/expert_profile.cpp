@@ -2,7 +2,9 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <fstream>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -64,6 +66,14 @@ void write_expert_profile(const std::filesystem::path& path,
     if (!file) { throw std::runtime_error("cannot write expert profile " + path.string()); }
 }
 
+std::optional<ExpertRouteCounts> expert_profile(const std::filesystem::path& path,
+                                                const artifact::ArtifactId& artifact,
+                                                std::string_view family,
+                                                std::span<const std::size_t> experts) {
+    if (!path.empty()) { return read_expert_profile(path, artifact, experts); }
+    return builtin_expert_profile(family, experts);
+}
+
 std::optional<ExpertRouteCounts> builtin_expert_profile(std::string_view family,
                                                         std::span<const std::size_t> experts) {
     const auto leads = [&](const Builtin& profile) {
@@ -97,13 +107,37 @@ std::optional<ExpertRouteCounts> builtin_expert_profile(std::string_view family,
 ExpertRouteCounts placement_profile(const std::filesystem::path& path,
                                     const artifact::ArtifactId& artifact, std::string_view family,
                                     std::span<const std::size_t> experts) {
-    if (!path.empty()) { return read_expert_profile(path, artifact, experts); }
-    auto builtin = builtin_expert_profile(family, experts);
-    if (!builtin) {
+    auto profile = expert_profile(path, artifact, family, experts);
+    if (!profile) {
         throw std::invalid_argument("--expert-placement hot: no built-in routing profile of these "
                                     "experts; give one with --expert-profile");
     }
-    return std::move(*builtin);
+    return std::move(*profile);
+}
+
+std::vector<std::pair<std::uint32_t, std::uint32_t>> pinning_order(const ExpertRouteCounts& counts,
+                                                                   std::size_t cached) {
+    struct Ranked {
+        double share;
+        std::uint32_t layer, expert;
+    };
+    std::vector<Ranked> ranked;
+    for (std::size_t layer = 0; layer < counts.size(); ++layer) {
+        const double total = std::accumulate(counts[layer].begin(), counts[layer].end(), 0.0);
+        for (std::size_t expert = 0; expert < counts[layer].size(); ++expert) {
+            ranked.push_back({total > 0 ? double(counts[layer][expert]) / total : 0.0,
+                              std::uint32_t(layer), std::uint32_t(expert)});
+        }
+    }
+    std::stable_sort(ranked.begin(), ranked.end(),
+                     [](const Ranked& a, const Ranked& b) { return a.share > b.share; });
+    const auto split = ranked.begin() + std::ptrdiff_t(std::min(cached, ranked.size()));
+    std::reverse(ranked.begin(), split);
+    std::rotate(ranked.begin(), split, ranked.end());
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> out;
+    out.reserve(ranked.size());
+    for (const Ranked& r : ranked) { out.emplace_back(r.layer, r.expert); }
+    return out;
 }
 
 } // namespace ninfer::models

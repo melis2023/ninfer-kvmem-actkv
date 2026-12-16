@@ -85,6 +85,16 @@ class CheckpointTests(unittest.TestCase):
     def manifest(self):
         return json.loads(self.bucket.files[CACHE.prefix(self.family, self.ref) + '/snapshot.json'])
 
+    def test_each_cache_transfer_reports_one_short_result(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.save('example')
+            self.assertEqual(self.restored(), 'example')
+        saved, restored = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual((saved['state'], restored['state']), ('saved', 'restored'))
+        self.assertEqual(saved['bytes'], self.manifest()['bytes'])
+        self.assertEqual(restored['files'], 1)
+        self.assertNotIn('archive', saved)
+
     def test_each_save_replaces_the_previous_snapshot(self):
         for content in ('first', 'second', 'third'):
             self.save(content)
@@ -255,6 +265,43 @@ class CheckpointTests(unittest.TestCase):
             self.assertTrue(CACHE.restore(self.bucket, package, family, self.ref, required=True,
                                           over=CACHE.read_baseline(baseline)))
         self.assertEqual((package / 'manifest').read_text(), 'previous and current headers, longer')
+
+    def test_ci_adds_newer_shards_without_replaying_old_or_corrupt_entries(self):
+        manifest = self.source / 'manifest'
+        manifest.write_text('base')
+        # A cache hit made the old copy look newer than the shard's manifest.
+        os.utime(manifest, (2000000000, 2000000000))
+        CACHE.save(self.bucket, self.source, self.family, CACHE.MASTER, source_run='10')
+        for index, run in enumerate(('9', '10', '11', '12')):
+            directory = self.root / str(index)
+            directory.mkdir()
+            (directory / f'object-{index}').write_text('result')
+            if index == 2:
+                (directory / 'manifest').write_text('from cancelled build')
+            family = f'{self.family}-shard-{index}'
+            CACHE.save(self.bucket, directory, family, CACHE.MASTER, source_run=run)
+        bad = next(p for p in self.family_files(family, CACHE.MASTER) if p.endswith('.tar'))
+        self.bucket.write(bad, b'incomplete')
+        before = self.bucket.files.copy()
+        target = self.root / 'reader'
+        CACHE.restore(self.bucket, target, self.family, self.ref, newer_shards=8)
+        self.assertEqual({p.name for p in target.iterdir()}, {'object-2', 'manifest'})
+        self.assertEqual((target / 'manifest').read_text(), 'from cancelled build')
+        self.assertEqual(before, self.bucket.files)
+
+    def test_optional_shard_lookup_failure_keeps_verified_aggregate(self):
+        self.save('complete')
+        paths_info = self.bucket.get_bucket_paths_info
+
+        def lookup(bucket, paths):
+            if any('-shard-' in path for path in paths):
+                raise ConnectionError('transport')
+            return paths_info(bucket, paths)
+
+        target = self.root / 'restored'
+        with patch.object(self.bucket, 'get_bucket_paths_info', lookup):
+            CACHE.restore(self.bucket, target, self.family, self.ref, newer_shards=8)
+        self.assertEqual((target / 'object').read_text(), 'complete')
 
     def test_baseline_leaves_out_the_files_another_snapshot_supplied_unchanged(self):
         # A shard restores the aggregate first: its own snapshot holds only what the shard changed.

@@ -45,6 +45,11 @@ struct Hy4Markers {
                                    std::vector<GeneratedToolCall>& out,
                                    ToolCallParseDiagnostics& diagnostics);
 
+// The calls block a structured final response may give instead (an XGrammar structural tag), or the
+// rest of the block a forced call opened. Each declared parameter appears at most once, in
+// declaration order, with its value as text. Hy4's markup has no form for strict arguments here.
+[[nodiscard]] std::string hy4_structured_tool_call_format(const ToolCallOutputContract& contract);
+
 class Hy4ToolCallDecoder {
 public:
     struct Terminal {

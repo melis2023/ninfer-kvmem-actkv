@@ -1,12 +1,16 @@
 <#
 .SYNOPSIS
-    Installs or updates the NInfer Windows x64 binary release into <InstallDir>\bin.
+    Installs or updates the NInfer Windows x64 binary release into <InstallDir>\bin and sets up a
+    model and its chat.
 
 .DESCRIPTION
     Checks the GitHub releases of the NInfer repository, compares the newest release with the
     installed one recorded in ninfer-install.json, and after confirmation downloads every 7-Zip
     volume of the selected package flavor, verifies their SHA-256 digests, extracts them with 7-Zip
-    and replaces the bin folder in one rename. The selected flavor is remembered for later updates.
+    and replaces the bin folder in one rename, keeping the models and grafts folders inside it. The
+    selected flavor is remembered for later updates. A first install then runs bin\setup-chat.ps1,
+    which offers the models that fit the GPU, downloads one, adds a Start menu shortcut and opens
+    the model's chat.
 
 .PARAMETER InstallDir
     Install root. Defaults to the folder that contains this script.
@@ -26,6 +30,13 @@
 .PARAMETER Force
     Reinstall even when the installed version and flavor already match.
 
+.PARAMETER Model
+    Model key (bin\download-model.bat --list) to download and start without asking, also when the
+    release is up to date.
+
+.PARAMETER NoModel
+    Install the binaries only.
+
 .PARAMETER Repo
     GitHub repository that publishes the releases.
 
@@ -33,6 +44,8 @@
     .\install.ps1
 .EXAMPLE
     .\install.ps1 -Flavor cuda13 -Yes
+.EXAMPLE
+    .\install.ps1 -Yes -Model gemma4-26b-a4b
 .EXAMPLE
     .\install.ps1 -CheckOnly
 #>
@@ -45,6 +58,8 @@ param(
     [switch]$Yes,
     [switch]$CheckOnly,
     [switch]$Force,
+    [string]$Model,
+    [switch]$NoModel,
     [string]$Repo = 'iamwavecut/ninfer-all'
 )
 
@@ -96,7 +111,7 @@ function Assert-Platform {
     }
 }
 
-function Find-SevenZip {
+function Find-SevenZipPath {
     foreach ($name in @('7z.exe', '7za.exe')) {
         $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($cmd) { return $cmd.Source }
@@ -108,6 +123,21 @@ function Find-SevenZip {
     foreach ($path in $candidates) {
         if (Test-Path -LiteralPath $path -PathType Leaf) { return $path }
     }
+    return $null
+}
+
+function Find-SevenZip {
+    $path = Find-SevenZipPath
+    if ($path) { return $path }
+    $winget = Get-Command 'winget.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($winget -and -not $CheckOnly -and
+        (Confirm-Action '7-Zip is needed to unpack the release. Install it with winget now?')) {
+        $code = Invoke-Native $winget.Source @('install', '--id', '7zip.7zip', '--exact', '--source', 'winget')
+        $path = Find-SevenZipPath
+        if ($path) { return $path }
+        Write-Warn "winget did not install 7-Zip (exit code $code)."
+    }
+    if ($CheckOnly) { return $null }
     throw ("7-Zip was not found. Install it (for example: winget install 7zip.7zip) " +
         "or put 7z.exe on PATH, then run this script again.")
 }
@@ -392,6 +422,33 @@ function Install-Bin([string]$NewRoot, [string]$BinDir) {
     return $oldDir
 }
 
+# download-model.bat and run.bat keep the user's models and prompt grafts beside them, inside bin.
+# Returns whether the old folder holds none of them any more and may be deleted.
+function Move-UserFolders([string]$OldDir, [string]$BinDir) {
+    $moved = $true
+    foreach ($name in @('models', 'grafts')) {
+        $from = Join-Path $OldDir $name
+        if (-not (Test-Path -LiteralPath $from -PathType Container)) { continue }
+        try {
+            [IO.Directory]::Move($from, (Join-Path $BinDir $name))
+        } catch {
+            Write-Warn "Could not move $from to $BinDir : $($_.Exception.Message) Move it by hand."
+            $moved = $false
+        }
+    }
+    return $moved
+}
+
+# Offers a model for the GPU, or takes -Model. A release from before setup-chat.ps1 has no such step.
+function Invoke-ChatSetup([string]$BinDir) {
+    $script = Join-Path $BinDir 'setup-chat.ps1'
+    if (-not (Test-Path -LiteralPath $script -PathType Leaf)) {
+        Write-Note "This release has no setup-chat.ps1: pick a model with $BinDir\download-model.bat."
+        return
+    }
+    if ($Model) { & $script -Model $Model -Yes:$Yes } else { & $script }
+}
+
 # --- main ---------------------------------------------------------------------------------------
 
 Assert-Platform
@@ -412,8 +469,13 @@ $curl = Find-Curl
 Write-Step "Install folder: $InstallDir"
 Write-Note "7-Zip: $sevenZip"
 
+# A folder an interrupted update left behind may still hold the user's models.
 Get-ChildItem -LiteralPath $InstallDir -Directory -Filter 'bin.old-*' -ErrorAction SilentlyContinue |
-    ForEach-Object { Remove-Tree $_.FullName }
+    ForEach-Object {
+        if ((Test-Path -LiteralPath $binDir -PathType Container) -and (Move-UserFolders $_.FullName $binDir)) {
+            Remove-Tree $_.FullName
+        }
+    }
 
 $state = Read-State $statePath
 $installedVersion = Get-StateValue $state 'version'
@@ -453,6 +515,7 @@ $needsInstall = $Force -or (-not $installedVersion) -or $flavorChanged -or ($cmp
 
 if (-not $needsInstall) {
     Write-Step "Up to date ($installedVersion, $($Flavors[$selectedFlavor].Label))."
+    if ($Model -and -not $CheckOnly) { Invoke-ChatSetup $binDir }
     exit 0
 }
 
@@ -527,7 +590,12 @@ Write-State $statePath @{
     installedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 }
 
-Remove-Tree $oldDir
+if (Move-UserFolders $oldDir $binDir) { Remove-Tree $oldDir }
 Remove-Tree $stagingDir
 
 Write-Step "Installed $($release.tag_name) ($($Flavors[$selectedFlavor].Label)) in $binDir"
+
+if ($Model -or (-not $installedVersion -and -not $NoModel -and -not $Yes)) {
+    Write-Step 'Setting up a model'
+    Invoke-ChatSetup $binDir
+}

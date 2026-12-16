@@ -1067,12 +1067,14 @@ void HttpServer::handle_health(httplib::Response& res) const {
     // Engine serves, which includes a model that sleeps but wakes for the next request.
     bool available = registry_ != nullptr;
     if (available && !registry_->router()) {
-        const auto status = registry_->status(public_model_id_);
-        available = status && !status->held &&
-                    (status->state == ModelState::Loaded || status->state == ModelState::Sleeping);
-        if (available && status->state == ModelState::Loaded) {
-            if (auto lease = registry_->observe(public_model_id_)) {
-                available = lease->service().is_available();
+        // Of a model's copies (--copies), one that serves is enough.
+        available = false;
+        for (const ModelStatusSnapshot& status : registry_->status()) {
+            if (status.held) { continue; }
+            if (status.state == ModelState::Sleeping) { available = true; }
+            if (status.state != ModelState::Loaded) { continue; }
+            if (auto lease = registry_->observe(status.id)) {
+                available = available || lease->service().is_available();
             }
         }
     }
@@ -1223,6 +1225,8 @@ ModelDescription HttpServer::model_description(const ModelRegistry::Lease& lease
 void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) const {
     std::vector<ModelDescription> models;
     for (const ModelStatusSnapshot& status : registry_->status()) {
+        // Requests name the model, not its copies (--copies).
+        if (!status.copy_of.empty()) { continue; }
         if (auto lease = registry_->observe(status.id)) {
             ModelDescription description = model_description(*lease);
             description.args             = status.arguments;
@@ -1423,15 +1427,19 @@ void HttpServer::handle_model(const httplib::Request& req, httplib::Response& re
                     "application/json");
 }
 
-ModelRegistry::Lease HttpServer::lease_model(std::string_view model,
-                                             const httplib::Request& req) const {
+ModelRegistry::Lease HttpServer::lease_model(std::string_view model, const httplib::Request& req,
+                                             const GenerationRequest* request) const {
     std::optional<bool> autoload;
     if (req.has_param("autoload")) {
         const std::string value = req.get_param_value("autoload");
         autoload                = value == "1" || value == "true";
     }
     try {
-        ModelRegistry::Lease lease = registry_->acquire(model, autoload);
+        std::vector<PrefixMark> marks;
+        if (request != nullptr && registry_->has_copies(model)) {
+            marks = conversation_marks(*request);
+        }
+        ModelRegistry::Lease lease = registry_->acquire(model, autoload, marks);
         (void)model_facts(lease);
         return lease;
     } catch (const ModelUnknown& error) {
@@ -1492,7 +1500,7 @@ HttpServer::ModelFacts HttpServer::model_facts(const ModelRegistry::Lease& lease
     GenerationService& service = lease.service();
     {
         std::lock_guard lock(facts_mutex_);
-        const auto found = facts_.find(lease.model());
+        const auto found = facts_.find(lease.instance());
         if (found != facts_.end() && found->second.service == &service) { return found->second; }
     }
     // memory_summary() takes the Engine execution lock: computed once per Engine instance.
@@ -1507,7 +1515,7 @@ HttpServer::ModelFacts HttpServer::model_facts(const ModelRegistry::Lease& lease
                                       service.sampling_defaults(), lease.model(),
                                       service.load_summary(), memory);
     std::lock_guard lock(facts_mutex_);
-    facts_[lease.model()] = facts;
+    facts_[lease.instance()] = facts;
     return facts;
 }
 
@@ -1658,12 +1666,17 @@ void HttpServer::run_engine_watch() {
             std::unique_lock lock(watch_mutex_);
             if (watch_cv_.wait_for(lock, kInterval, [this] { return watch_stopping_; })) { return; }
         }
+        // A model's copies (--copies) fail one by one: requests go to the others until none is
+        // left.
         bool failed = false;
         try {
-            if (auto lease = registry_->observe(public_model_id_)) {
+            for (const ModelStatusSnapshot& status : registry_->status()) {
+                auto lease = registry_->observe(status.id);
+                if (!lease) { continue; }
                 failed = lease->service().has_failed();
+                if (!failed) { break; }
             }
-        } catch (...) {}
+        } catch (...) { failed = false; }
         if (failed) {
             engine_failed_.store(true, std::memory_order_release);
             operational_log_.engine_failure();

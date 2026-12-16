@@ -66,6 +66,14 @@ std::vector<std::uint64_t> split_shares(std::uint64_t total, std::span<const std
     return out;
 }
 
+std::vector<std::uint64_t> split_experts(std::uint64_t total, std::span<const double> weights) {
+    const bool empty_root = weights.size() > 1 && weights.front() == 0.0;
+    auto ends =
+        split_shares(total, unit_positions(total, 1), empty_root ? weights.subspan(1) : weights);
+    if (empty_root) { ends.insert(ends.begin(), 0); }
+    return ends;
+}
+
 std::vector<std::uint64_t> unit_positions(std::uint64_t total, std::uint64_t unit) {
     if (unit == 0) { throw std::invalid_argument("a share unit must be positive"); }
     std::vector<std::uint64_t> out;

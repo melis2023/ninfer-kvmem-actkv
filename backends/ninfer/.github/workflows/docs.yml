@@ -1,0 +1,102 @@
+name: Documentation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A code-only push must not cancel an earlier push that still needs to publish.
+concurrency:
+  group: docs-${{ github.ref == 'refs/heads/master' && 'pages' || github.run_id }}
+  queue: max
+
+jobs:
+  changes:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.diff.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          sparse-checkout: .github/workflows
+          persist-credentials: false
+      - id: diff
+        name: Compare all files in the push, including diagram inputs
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # Use Git so a large push cannot hide a change beyond GitHub's paths filter.
+          # Rebuild if a force push made the previous revision unavailable.
+          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null &&
+             git diff --quiet --no-renames "$BEFORE" "$GITHUB_SHA" -- \
+               '*.md' CHANGELOG docs/ site/ 'configs/*.ini' scripts/model-catalog.txt \
+               .github/workflows/native-release.yml .github/workflows/docs.yml; then
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Validate documentation
+    needs: changes
+    if: >-
+      !cancelled() && (github.event_name != 'push' || needs.changes.outputs.publish == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - name: Check README diagrams
+        run: python3.11 docs/assets/render.py --check
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm --prefix site ci --ignore-scripts --no-audit --no-fund
+      - name: Build VitePress and check links, fragments and assets
+        run: |
+          log="$RUNNER_TEMP/vitepress.log"
+          if ! npm --prefix site run build > "$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          grep -E '^Checked |^build complete in ' "$log" || tail -n 2 "$log"
+      - uses: actions/upload-pages-artifact@v4
+        env:
+          # Send GNU tar's verbose file list to its index file. Keep stderr for errors.
+          TAR_OPTIONS: --index-file=/dev/null
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
+        with:
+          path: site/.vitepress/dist
+          retention-days: 7
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: build
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -61,7 +61,7 @@ struct Options {
     LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-omega, --loop-cd-ref
     SpeculativeOptions speculative;
     bool enable_vision  = false;
-    VisionResidency vision_residency       = VisionResidency::Resident;
+    VisionResidency vision_residency               = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
@@ -85,6 +85,10 @@ struct Options {
     bool prefill_a8     = true;
     bool nvfp4_w4a8_int = false;
     bool nvfp4_w4a16    = false;
+    bool fp8_fuse_rmsnorm = false;
+    bool fp8_fuse_gated_norm = false;
+    bool ada_fp8        = false;
+    ninfer::AdaFp8Fallback ada_fp8_fallback = ninfer::AdaFp8Fallback::A16;
     bool prefill_cublas = false;
     bool prefill_cublas_projections = true;
 
@@ -93,6 +97,7 @@ struct Options {
     std::optional<bool> log_colours; // --log-colours on|off: colour the statistics (unset = off)
     std::optional<bool> enable_thinking;
     std::optional<std::uint32_t> thinking_budget;
+    std::uint32_t thinking_answer_reserve = ninfer::ThinkingControlOptions::kDefaultAnswerReserve;
     ninfer::ReasoningLoopAction reasoning_loop = ninfer::ReasoningLoopAction::Off;
     std::optional<ReasoningEffort> reasoning_effort;
     // LoRA adapters (at their scales) and control vectors the run steers with.

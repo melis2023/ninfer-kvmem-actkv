@@ -46,6 +46,8 @@ public:
     // Rank `rank` (> 0): its part buffer (device memory of that rank, `part_bytes`), and the reply
     // of `bytes` of it.
     [[nodiscard]] void* part(std::size_t rank) const;
+    // Rank 0's receive buffer for this peer, also used by the mapped decode transport.
+    [[nodiscard]] void* received(std::size_t rank) const { return peers_.at(rank).received.p; }
     void reply(std::size_t rank, std::size_t bytes, std::size_t slot, cudaStream_t stream);
     // Rank 0: queues the receipt of every reply; out[r - 1] is rank r's part, device memory of
     // rank 0.

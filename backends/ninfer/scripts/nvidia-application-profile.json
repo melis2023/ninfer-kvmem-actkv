@@ -1,0 +1,11 @@
+{
+  "rules": [
+    { "pattern": { "feature": "procname", "matches": "ninfer" }, "profile": [ "0x166c5e", 0 ] },
+    { "pattern": { "feature": "procname", "matches": "ninfer-serve" }, "profile": [ "0x166c5e", 0 ] },
+    { "pattern": { "feature": "procname", "matches": "ninfer_bench" }, "profile": [ "0x166c5e", 0 ] },
+    { "pattern": { "feature": "procname", "matches": "ninfer-calibrate" }, "profile": [ "0x166c5e", 0 ] },
+    { "pattern": { "feature": "procname", "matches": "ninfer-perplexity" }, "profile": [ "0x166c5e", 0 ] },
+    { "pattern": { "feature": "procname", "matches": "ninfer-ngram-profile" }, "profile": [ "0x166c5e", 0 ] },
+    { "pattern": { "feature": "procname", "matches": "ninfer-multicall" }, "profile": [ "0x166c5e", 0 ] }
+  ]
+}

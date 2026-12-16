@@ -410,6 +410,8 @@ struct NativeExpertTable {
     QType format = QType::BF16;
     const Weight* experts = nullptr;
     bool integer_a8 = false;
+    // Row-scaled E4M3 weights read as A16 by the grouped_a16 path instead of the E4M3 A8 kernel.
+    bool e4m3_a16 = false;
 };
 
 struct NativeMoeWeights {

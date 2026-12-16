@@ -48,6 +48,14 @@ bool near(const std::vector<double>& actual, const std::vector<double>& expected
 }
 
 void split_cases() {
+    const auto experts = [](std::vector<double> weights) {
+        return ninfer::split_experts(16, weights);
+    };
+    check(experts({0, 1}) == Ends{0, 0, 16}, "one peer owns every routed expert");
+    check(experts({0, 3, 1}) == Ends{0, 0, 12, 16}, "weighted expert peers with empty root");
+    check(experts({1, 3}) == Ends{0, 4, 16}, "positive root retains its share");
+    check_throws([&] { (void)experts({0, 0}); }, "all-zero expert weights");
+    check_throws([&] { (void)experts({1, 0}); }, "empty expert peer");
     // Equal weights over evenly spaced positions: equal shares (16 GDN key heads).
     check(split(16, 1, {1, 1}) == Ends{0, 8, 16}, "two equal ranks");
     check(split(16, 1, {1, 1, 1, 1}) == Ends{0, 4, 8, 12, 16}, "four equal ranks");

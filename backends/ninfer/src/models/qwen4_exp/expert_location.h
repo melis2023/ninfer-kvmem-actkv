@@ -30,6 +30,12 @@ struct ExpertLocation {
     std::int64_t row_bytes = 0;
     std::int32_t rows      = 0;
     const std::byte* pinned_device = nullptr; // alias used when the GPU reads pinned bytes
+    // Row-scaled FP8 (fp8_e4m3fn_row_bf16) only: the BF16 scale plane, which the artifact stores
+    // apart from the codes -- after the fused parent's 256-aligned code plane. `runs`/`bytes` carry
+    // the codes; these carry the scales. Empty (scale_bytes == 0) for every other format.
+    std::array<Run, 2> scale_runs{};
+    std::uint64_t      scale_bytes = 0;
+    const std::byte* pinned_scales = nullptr;
 };
 
 } // namespace ninfer::models::qwen4_exp

@@ -867,7 +867,19 @@ void NgramTableReader::load(std::uint64_t first, std::uint64_t count,
     });
 }
 
+// Refuses `bytes` of rows that host memory cannot hold now. A process in a container that fills its
+// memory limit does not fail: the kernel reclaims its pages without end.
+static void require_host_memory(std::uint64_t bytes) {
+    if (const auto available = available_host_memory_bytes(); available && bytes > *available) {
+        throw std::runtime_error("n-gram table: " + mib(bytes) + " of rows in RAM exceed the " +
+                                 mib(*available) +
+                                 " of host memory available; disk residency reads the rows from "
+                                 "the table's file, and ram-hot keeps the most used ones");
+    }
+}
+
 void NgramTableReader::load_resident() {
+    require_host_memory(layout_.rows * layout_.row_bytes);
     resident_ = std::make_unique<Memory>(layout_.rows * layout_.row_bytes);
     load(0, layout_.rows, resident_->data());
     if (options_.lock) { resident_->lock(); }
@@ -915,6 +927,7 @@ void NgramTableReader::load_hot() {
     }
     resident_rows_ = running;
     if (running == 0) { return; }
+    require_host_memory(running * rb);
     resident_ = std::make_unique<Memory>(running * rb);
     // The hot rows in row order, which is their order in RAM.
     std::vector<std::uint32_t> by_slot;

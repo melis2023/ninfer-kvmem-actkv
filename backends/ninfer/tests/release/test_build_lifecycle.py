@@ -77,8 +77,8 @@ class BuildLifecycleTest(unittest.TestCase):
             try:
                 result = subprocess.run(
                     [sys.executable, str(SCRIPT), "--log", str(root / "build.log"),
-                     "--timeout-seconds", "2", "--", sys.executable, "parent.py"],
-                    cwd=root, capture_output=True, text=True, timeout=10)
+                     "--timeout-seconds", "5", "--", sys.executable, "parent.py"],
+                    cwd=root, capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 124, result.stderr)
                 progress = (root / "compiler-progress").read_text()
                 time.sleep(.3)
@@ -110,14 +110,14 @@ class BuildLifecycleTest(unittest.TestCase):
                 "   time.sleep(.05)\n")
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), "--log", str(root / "build.log"),
-                 "--timeout-seconds", "2", "--checkpoint-family", "native-linux-cuda-test",
+                 "--timeout-seconds", "5", "--checkpoint-family", "native-linux-cuda-test",
                  "--checkpoint-directory", str(cache), "--checkpoint-interval", ".1",
                  "--", sys.executable, "-c", "import time; time.sleep(30)"],
                 cwd=root, env=os.environ | {"HF_TOKEN": "test-only", "PYTHONPATH": str(root),
                                            "GITHUB_REF": "refs/heads/test", "GITHUB_RUN_ID": "1",
                                            "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_JOB": "linux",
                                            "GITHUB_WORKFLOW_REF": "iamwavecut/ninfer-all/.github/workflows/native-release.yml@refs/heads/test"},
-                capture_output=True, text=True, timeout=10)
+                capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 124, result.stderr)
             progress = (root / "transfer-progress").read_text()
             time.sleep(.2)
@@ -147,6 +147,33 @@ class BuildLifecycleTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("token: absent", log.read_text())
 
+    def test_success_keeps_include_trace_and_warnings_only_in_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "cache-probe.log"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--log", str(log), "--checkpoint-family=", "--",
+                 sys.executable, "-c", "import sys; print('Note: including file: cuda.h\\n' * 14512, end=''); "
+                 "print('warning: unused argument', file=sys.stderr)"],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(result.stdout.splitlines()), 1)
+            self.assertNotIn("warning", result.stdout + result.stderr)
+            self.assertNotIn("including file", result.stdout)
+            self.assertEqual(log.read_text().count("Note: including file:"), 14512)
+            self.assertIn("warning: unused argument", log.read_text())
+
+    def test_compiler_error_survives_later_output_from_other_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "build.log"
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--log", str(log), "--checkpoint-family=", "--",
+                 sys.executable, "-c", "print('a.cu(72): error #123: bad operand'); "
+                 "print('late parallel output\\n' * 2000); raise SystemExit(7)"],
+                capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 7)
+            self.assertIn("bad operand", result.stdout)
+            self.assertLessEqual(len(result.stdout.splitlines()), 21)
+
     def test_build_failure_is_not_hidden_by_logging(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "build.log"
@@ -156,6 +183,7 @@ class BuildLifecycleTest(unittest.TestCase):
                 capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 23)
             self.assertIn("compiler failed", log.read_text())
+            self.assertIn("compiler failed", result.stdout)
 
     def test_cancel_stops_build_and_preserves_completed_outputs(self):
         with tempfile.TemporaryDirectory() as directory:

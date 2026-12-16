@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.28)
+project(ninfer_media LANGUAGES C CXX)
+find_package(Threads REQUIRED)
+include(../../cmake/NinferFFmpeg.cmake)
+include(../../cmake/NinferMbedTLS.cmake)
+add_custom_target(media ALL DEPENDS ninfer_ffmpeg_build mbedtls mbedx509 tfpsacrypto)
+export(TARGETS ninfer_mbedtls mbedtls mbedx509 tfpsacrypto FILE "${CMAKE_BINARY_DIR}/tls.cmake")

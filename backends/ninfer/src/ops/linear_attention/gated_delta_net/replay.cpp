@@ -20,6 +20,8 @@ namespace {
 
 constexpr std::int32_t kStateDim    = detail::gated_delta_net::kStateDim;
 constexpr std::int32_t kMaximumRows = 8;
+// Rows of a record block that a pass of narrower rows packs its columns into.
+constexpr std::int32_t kMaximumRecordCapacity = 64;
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
@@ -170,7 +172,7 @@ void validate_fold_records(const GdnReplayRecords& records) {
     constexpr const char* kOp       = "gdn_replay_fold";
     const GdnReplayRecordSpec& spec = records.spec;
     if (!is_registered_fold_geometry(spec) || spec.record_capacity <= 0 ||
-        spec.record_capacity > kMaximumRows || spec.width < 2 || spec.width > 64 ||
+        spec.record_capacity > kMaximumRecordCapacity || spec.width < 2 || spec.width > 64 ||
         spec.key_dim != kStateDim || spec.value_dim != kStateDim) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported record geometry");
     }
@@ -272,12 +274,11 @@ void require_records_disjoint_from_states(const GdnReplayRecords& records,
 detail::gated_delta_net::GdnReplayFoldKernelRows
 validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                    std::span<const GdnReplayFoldRow> rows, std::int32_t active_width) {
-    // Past 16 columns only a single-row copy round records transitions.
-    if (rows.empty() || rows.size() > static_cast<std::size_t>(records.spec.record_capacity) ||
-        (active_width > 16 && rows.size() != 1)) {
+    const std::int32_t block = records.spec.record_capacity * records.spec.width;
+    if (rows.empty() || rows.size() > static_cast<std::size_t>(kMaximumRows)) {
         throw std::invalid_argument("gdn_replay_fold: active row count is out of range");
     }
-    if (active_width <= 0 || active_width > records.spec.width) {
+    if (active_width <= 0 || active_width > block) {
         throw std::invalid_argument("gdn_replay_fold: active width is out of range");
     }
     detail::gated_delta_net::GdnReplayFoldKernelRows packed{};
@@ -291,6 +292,12 @@ validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayer
         if (rows[row].commit_columns < 0 || rows[row].commit_columns > active_width) {
             throw std::invalid_argument("gdn_replay_fold: commit extent is out of range");
         }
+        const std::int64_t first = rows[row].first_column < 0
+                                       ? std::int64_t(row) * active_width
+                                       : std::int64_t(rows[row].first_column);
+        if (first + rows[row].commit_columns > block) {
+            throw std::invalid_argument("gdn_replay_fold: a row's columns leave the record block");
+        }
         for (std::size_t previous = 0; previous < row; ++previous) {
             if (rows[previous].destination_state_slot == rows[row].destination_state_slot ||
                 rows[previous].destination_state_slot == rows[row].source_state_slot ||
@@ -300,7 +307,7 @@ validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayer
             }
         }
         packed.row[row] = {rows[row].source_state_slot, rows[row].destination_state_slot,
-                           rows[row].commit_columns, 0};
+                           rows[row].commit_columns, static_cast<std::int32_t>(first)};
     }
     return packed;
 }
@@ -332,8 +339,8 @@ void GdnReplayFoldPlan::execute(std::span<const GdnReplayFoldRow> rows, std::int
                                 cudaStream_t stream) const {
     const detail::gated_delta_net::GdnReplayFoldKernelRows packed =
         validate_fold_rows(records_, states_, rows, active_width);
-    detail::gated_delta_net::launch_replay_fold(
-        records_, states_, packed, static_cast<std::int32_t>(rows.size()), active_width, stream);
+    detail::gated_delta_net::launch_replay_fold(records_, states_, packed,
+                                                static_cast<std::int32_t>(rows.size()), stream);
 }
 
 } // namespace ninfer::ops

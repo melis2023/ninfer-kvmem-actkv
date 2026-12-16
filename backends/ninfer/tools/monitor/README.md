@@ -1,7 +1,7 @@
 # Monitor and watchdog
 
 Two stdlib-only Python sidecars for a resident `ninfer-serve`. Both read the server's `GET /stats`
-(see [serving](../../docs/serving.md#stats)); start the server with `--stats-port` to give them a
+(see [serving](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#stats)); start the server with `--stats-port` to give them a
 listener of their own. When the server has an `--api-key`, export it in the environment variable
 named by `--api-key-env` (default `NINFER_API_KEY`).
 

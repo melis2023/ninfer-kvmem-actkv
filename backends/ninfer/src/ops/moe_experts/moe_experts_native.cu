@@ -3,10 +3,13 @@
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/qtype.h"
+#include "ops/common/blackwell_routes.h"
 #include "ops/common/mma.cuh"
+#include "ops/linear/fp8/fp8_a16_codec.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 #include <cstdint>
 #include <stdexcept>
@@ -26,6 +29,7 @@ struct RouteGroups {
     int* pairs = nullptr;
     int2* tiles = nullptr;
     int capacity = 0;
+    int top      = 0; // routed experts a token (the shared expert is the extra slot)
 };
 
 __global__ void count_routes(const int* ids, int count, int* counts) {
@@ -69,7 +73,8 @@ void require(bool condition, const char* message) {
 bool supported(QType format) {
     return format == QType::BF16 || format == QType::Q2_G64_FP16 ||
            format == QType::Q4_G64_FP16 || format == QType::Q5_G64_FP16 ||
-           format == QType::Q6_G64_FP16 || format == QType::Q8_G32_FP16;
+           format == QType::Q6_G64_FP16 || format == QType::Q8_G32_FP16 ||
+           format == QType::FP8_E4M3FN_ROW_BF16;
 }
 
 bool shaped(const Tensor& tensor, DType dtype, int rows, int columns) {
@@ -140,6 +145,17 @@ __device__ unsigned weight_pair(const Weight& w, int row, int column, float& sca
         scale = 1.0f;
         const auto* words = static_cast<const __nv_bfloat16*>(w.qdata);
         return *reinterpret_cast<const unsigned*>(words + std::int64_t(row) * K + column);
+    } else if constexpr (Format == QType::FP8_E4M3FN_ROW_BF16) {
+        // Row-scaled E4M3: one code per weight, one BF16 scale per row. Widen the pair at
+        // (column, column+1) exactly to BF16 -- the codec the scalar small-T and dense A16 routes
+        // use -- and hand the row's scale back for grouped_a16's FP32 fold. The scale is constant
+        // over K, so folding it per group is exact; column is even, so the pair is one uint16.
+        scale = __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[row]);
+        const auto* codes = static_cast<const std::uint16_t*>(w.qdata);
+        detail::Fp8A16PairBits widened;
+        widened.bits = detail::fp8_e4m3x2_to_bf16x2_bits(
+            codes[std::int64_t(row) * (K / 2) + column / 2]);
+        return widened.bits;
     } else {
         const unsigned packed = unsigned(packed_four<Format, K>(w, row, column & ~3, scale));
         const int shift = (column & 2) * 8;
@@ -192,6 +208,29 @@ __global__ void quantize_groups(const Source* x, int columns, signed char* codes
     if (lane == 0) { scales[group] = scale; }
 }
 
+// The E4M3 activation counterpart of quantize_groups: one E4M3 code per value with one FP32 scale
+// per 32-value group (the group's amax over E4M3's largest finite value, 448). The scales feed the
+// grouped_e4m3 MMA's FP32 epilogue scaling exactly as the integer path's scales feed grouped_mma.
+// sm_89 and 120a images run it: the E4M3 MMA traps on every other one, and the host dispatch keeps
+// the FP8 bank off those cards.
+template <typename Source, int K>
+__global__ void quantize_groups_e4m3(const Source* x, int columns, unsigned char* codes,
+                                     float* scales) {
+    const int lane = threadIdx.x & 31;
+    const int group = int(blockIdx.x) * kWarps + int(threadIdx.x) / 32;
+    if (group >= columns * (K / 32)) { return; }
+    const float v = value(x, group * 32 + lane);
+    float maximum = fabsf(v);
+#pragma unroll
+    for (int shift = 16; shift; shift >>= 1) {
+        maximum = fmaxf(maximum, __shfl_xor_sync(0xffffffffu, maximum, shift));
+    }
+    const float scale = maximum / 448.0f;
+    const float inverse = scale == 0.0f ? 0.0f : 1.0f / scale;
+    codes[group * 32 + lane] = __nv_cvt_float_to_fp8(v * inverse, __NV_SATFINITE, __NV_E4M3);
+    if (lane == 0) { scales[group] = scale; }
+}
+
 template <QType Format, int K, bool A8, typename Source>
 __device__ float dot(const Weight& w, int row, const Source* x, const signed char* q,
                      const float* x_scales, int lane) {
@@ -202,6 +241,23 @@ __device__ float dot(const Weight& w, int row, const Source* x, const signed cha
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 sum = fmaf(__bfloat162float(weights[column + i]), value(x, column + i), sum);
+            }
+        } else if constexpr (Format == QType::FP8_E4M3FN_ROW_BF16) {
+            // Row-scaled E4M3: one code per weight, one BF16 scale per row. The scalar route -- a
+            // call narrower than the tensor-core threshold -- dequantizes the codes against the
+            // stored row scales and multiplies the unquantized activation, exactly as the BF16 case
+            // above multiplies BF16 weights. packed_four reads the row-split integer layouts and
+            // never runs for this format. An FP8 bank's integer_a8 is false on both routes (the A8
+            // route quantizes the activation to E4M3 for the tensor-core kernel; the a16 fallback
+            // keeps the BF16/FP32 activations), so q and x_scales stay unread here.
+            const auto* codes = static_cast<const unsigned char*>(w.qdata) + std::int64_t(row) * K;
+            const float weight_scale =
+                __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[row]);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                __nv_fp8_e4m3 code;
+                code.__x = codes[column + i];
+                sum = fmaf(float(code) * weight_scale, value(x, column + i), sum);
             }
         } else {
             float weight_scale;
@@ -225,6 +281,8 @@ __device__ float dot(const Weight& w, int row, const Source* x, const signed cha
 void validate(const NativeExpertTable& bank) {
     require(bank.experts && supported(bank.format), "unsupported or empty native expert bank");
     require(!bank.integer_a8 || bank.format != QType::BF16, "BF16 experts require A16 compute");
+    require(!bank.e4m3_a16 || bank.format == QType::FP8_E4M3FN_ROW_BF16,
+            "e4m3_a16 applies only to row-scaled E4M3 experts");
 }
 
 
@@ -242,6 +300,70 @@ constexpr int kHidden = 2048, kWidth = 512, kTop = 8, kSlots = kTop + 1;
 
 } // namespace
 
+namespace {
+std::size_t q8_scale_offset(std::int32_t rows, std::int32_t cols) {
+    const std::size_t base = std::size_t(rows) * std::size_t(cols);
+    return (base + 255) / 256 * 256;
+}
+
+// The int8 fallback's re-quantization: one thread per (row, group) widens the group's 32 E4M3 codes
+// (exactly, through the A16 codec's pair converter), scales them by the row's BF16 scale, and
+// re-quantizes symmetrically around zero with one FP16 scale for the group -- the RowSplit Q8
+// layout the native kernel's Q8 route reads (record = row*groups+group, lane within the record).
+__global__ void dequant_e4m3_row_to_q8_kernel(std::int32_t rows, std::int32_t groups,
+                                              const std::uint8_t* codes,
+                                              const __nv_bfloat16* row_scales,
+                                              std::uint8_t* out_codes, __half* out_scales) {
+    const int idx = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= rows * groups) { return; }
+    const int row = idx / groups, group = idx % groups;
+    const float row_scale = __bfloat162float(row_scales[row]);
+    const std::uint8_t* src = codes + std::int64_t(row) * (groups * 32) + group * 32;
+    float values[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        detail::Fp8A16PairBits w;
+        // Widen the E4M3 code exactly (pair converter, low half) and apply the row scale.
+        w.bits = detail::fp8_e4m3x2_to_bf16x2_bits(static_cast<unsigned>(src[i]) |
+                                                   (static_cast<unsigned>(src[i]) << 8));
+        const float v = __bfloat162float(w.pair.x) * row_scale;
+        values[i] = v;
+        amax = fmaxf(amax, fabsf(v));
+    }
+    const __half scale = __float2half(amax > 0.0f ? amax / 127.0f : 1.0f);
+    const float sf = __half2float(scale);
+    out_scales[std::int64_t(row) * groups + group] = scale;
+    std::uint8_t* dst = out_codes + (std::int64_t(row) * groups + group) * 32;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        int q = __float2int_rn(values[i] / sf);
+        q = q > 127 ? 127 : (q < -127 ? -127 : q);
+        dst[i] = static_cast<std::uint8_t>(static_cast<signed char>(q));
+    }
+}
+} // namespace
+
+void dequant_e4m3_row_to_q8(const void* codes, const void* scales, std::int32_t rows,
+                            std::int32_t cols, void* out, cudaStream_t stream) {
+    require(rows > 0 && cols > 0 && cols % 32 == 0,
+            "dequant_e4m3_row_to_q8: rows and cols must be positive and cols a multiple of 32");
+    const int groups = cols / 32;
+    const std::size_t scale_off = q8_scale_offset(rows, cols);
+    auto* out_codes = static_cast<std::uint8_t*>(out);
+    auto* out_scales = reinterpret_cast<__half*>(static_cast<std::uint8_t*>(out) + scale_off);
+    const int total = rows * groups;
+    dequant_e4m3_row_to_q8_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+        rows, groups, static_cast<const std::uint8_t*>(codes),
+        static_cast<const __nv_bfloat16*>(scales), out_codes, out_scales);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+std::size_t q8_row_split_parent_bytes(std::int32_t rows, std::int32_t cols) {
+    const int groups = cols / 32;
+    return q8_scale_offset(rows, cols) + std::size_t(rows) * std::size_t(groups) * 2;
+}
+
 Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bool integer_a8) {
     const auto role = [&](int width, int hidden) {
         return (rows == width && columns == hidden) || (rows == hidden && columns == width);
@@ -252,11 +374,18 @@ Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bo
                 !input.input_columns.data, "native expert requires a valid, unrotated input use");
     require(input.weight.shape == std::vector<std::uint64_t>{std::uint64_t(rows), std::uint64_t(columns)},
             "expert projection shape differs from its registered role");
-    const Weight w = native_weight(input.weight);
-    require(supported(w.qtype), "native experts require BF16 or Q2/Q4/Q5/Q6/Q8");
+    const Weight w = native_weight(input.weight, 0.0F, /*expert_bank=*/true);
+    require(supported(w.qtype), "native experts require BF16, Q2/Q4/Q5/Q6/Q8 or FP8 E4M3 row");
     if (w.qtype == QType::BF16) {
         require(w.layout == QuantLayout::Contiguous && !integer_a8,
                 "BF16 expert requires contiguous A16 operands");
+    } else if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
+        // Row-scaled E4M3: one BF16 scale per output row; the binding may be a row-range slice of
+        // the fused expert parent (an expert bank), whose codes and per-row scales address that
+        // range exactly. The E4M3 activation policy (AllowA8) is what admits the tensor-core route;
+        // the operand carries no A8 flag of its own (run() reads the format).
+        require(w.layout == QuantLayout::RowScale && w.padded_shape[1] == columns && w.scales,
+                "FP8 expert requires row-scaled E4M3 planes");
     } else {
         require(is_row_split(w.layout) && w.padded_shape[1] == columns && w.scales &&
                     ((w.qtype != QType::Q5_G64_FP16 && w.qtype != QType::Q6_G64_FP16) || w.qhigh),
@@ -264,6 +393,8 @@ Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bo
     }
     require(!integer_a8 || input.policy != LinearPolicy::A16Only,
             "integer A8 expert arithmetic exceeds the source activation permission");
+    require(w.qtype != QType::FP8_E4M3FN_ROW_BF16 || input.policy == LinearPolicy::AllowA8,
+            "FP8 E4M3 expert requires the AllowA8 activation policy");
     return w;
 }
 

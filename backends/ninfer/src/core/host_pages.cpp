@@ -188,17 +188,27 @@ std::size_t HostPages::pin_prefix(std::span<const std::size_t> ends, std::size_t
     return pinned;
 }
 
-const std::byte* HostPages::device_alias(std::size_t offset, std::size_t bytes) const {
-    if (bytes == 0 || offset >= bytes_ || bytes > bytes_ - offset) {
-        throw std::out_of_range("HostPages: device alias range is outside pinned bytes");
-    }
+const HostPages::RegistrationRange& HostPages::range_at(std::size_t offset) const {
     const auto it = std::upper_bound(ranges_.begin(), ranges_.end(), offset,
                                      [](std::size_t value, const RegistrationRange& range) {
                                          return value < range.begin;
                                      });
-    if (it == ranges_.begin()) { throw std::out_of_range("HostPages: range is not registered"); }
-    const auto& range = *std::prev(it);
-    if (offset < range.begin || offset >= range.end || bytes > range.end - offset) {
+    if (it == ranges_.begin() || offset >= std::prev(it)->end) {
+        throw std::out_of_range("HostPages: range is not registered");
+    }
+    return *std::prev(it);
+}
+
+std::size_t HostPages::registration_begin(std::size_t offset) const {
+    return range_at(offset).begin;
+}
+
+const std::byte* HostPages::device_alias(std::size_t offset, std::size_t bytes) const {
+    if (bytes == 0 || offset >= bytes_ || bytes > bytes_ - offset) {
+        throw std::out_of_range("HostPages: device alias range is outside pinned bytes");
+    }
+    const auto& range = range_at(offset);
+    if (bytes > range.end - offset) {
         throw std::out_of_range("HostPages: device alias crosses registrations");
     }
     void* alias = nullptr;

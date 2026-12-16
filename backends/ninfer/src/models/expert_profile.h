@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models {
@@ -36,10 +37,22 @@ void write_expert_profile(const std::filesystem::path& path,
 std::optional<ExpertRouteCounts> builtin_expert_profile(std::string_view family,
                                                         std::span<const std::size_t> experts);
 
-// The counts an expert placement ranks each layer's experts by (ExpertPlacement::Hot): the profile
-// at `path` when one is given, else the built-in profile of `family`; throws when there is none.
+// The profile at `path` when one is given, else the built-in profile of `family`, if any.
+std::optional<ExpertRouteCounts> expert_profile(const std::filesystem::path& path,
+                                                const artifact::ArtifactId& artifact,
+                                                std::string_view family,
+                                                std::span<const std::size_t> experts);
+
+// The same counts for an expert placement, which ranks each layer's experts by them
+// (ExpertPlacement::Hot): throws when there is no such profile.
 ExpertRouteCounts placement_profile(const std::filesystem::path& path,
                                     const artifact::ArtifactId& artifact, std::string_view family,
                                     std::span<const std::size_t> experts);
+
+// The order in which a host that cannot pin every expert pins them, as (layer, expert) pairs: by
+// falling share of their layer's routes from rank `cached` on, since a device cache of that many
+// experts holds the ranks before it; then those, the rarest first.
+std::vector<std::pair<std::uint32_t, std::uint32_t>> pinning_order(const ExpertRouteCounts& counts,
+                                                                   std::size_t cached);
 
 } // namespace ninfer::models

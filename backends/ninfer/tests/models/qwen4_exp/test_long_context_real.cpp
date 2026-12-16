@@ -61,6 +61,11 @@ int run() {
     if (const char* table = std::getenv("NINFER_FLASH_NEXT_NGRAM_TABLE")) {
         options.ngram_table.path = table;
     }
+    // An FP8 artifact on sm_89 needs the A8-admitting load policy (production's
+    // --ada-fp8); see test_engine_real.cpp for the full note.
+    if (const char* ada = std::getenv("NINFER_FLASH_NEXT_ADA_FP8"); ada && *ada) {
+        options.ada_fp8 = true;
+    }
     unsigned drafts = 0;
     if (const char* value = std::getenv("NINFER_FLASH_NEXT_DRAFTS")) { drafts = std::stoul(value); }
     if (drafts) {

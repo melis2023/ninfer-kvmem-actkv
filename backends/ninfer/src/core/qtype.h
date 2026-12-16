@@ -66,6 +66,14 @@ enum class QType : std::uint16_t {
     // OCP MXFP8 (RowSplit): E4M3FN codes (one byte per element) with one E8M0 exponent scale byte
     // per 32 columns.
     MXFP8 = 35,
+    // BF16 values in 12 bits each (RowBlocks), exactly: blocks of 256 or 320 consecutive values of
+    // a row. A block is its values' low bytes; then a 4-bit code a value, the sign above three bits
+    // that the block's base completes to the upper seven bits of the exponent (value e of each
+    // eight in byte e % 4 of their four, low nibble first); then 16 bytes: the base, a count of at
+    // most seven, and as many 16-bit words for the values below the base's range, whose upper
+    // exponent bits are stored there (bits 9-15) with the value's index (bits 0-8).
+    BF16_C12_G256 = 36,
+    BF16_C12_G320 = 37,
 };
 
 [[nodiscard]] constexpr bool is_gguf(QType format) {
@@ -107,6 +115,23 @@ struct GgufBlockShape {
     case QType::GGUF_NVFP4: return {64, 36};
     case QType::GGUF_PTQ1_0: return {128, 28};
     default: return {};
+    }
+}
+
+struct CodedBf16BlockShape {
+    int elements = 0;
+    int bytes    = 0;
+};
+
+// The blocks of BF16_C12_*; {0, 0} for every other format.
+[[nodiscard]] constexpr CodedBf16BlockShape coded_bf16_block_shape(QType format) {
+    switch (format) {
+    case QType::BF16_C12_G256:
+        return {256, 400};
+    case QType::BF16_C12_G320:
+        return {320, 496};
+    default:
+        return {};
     }
 }
 

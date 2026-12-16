@@ -63,7 +63,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
 
     ModelRegistry::Lease lease;
     try {
-        lease = lease_model(anthropic_model(request.model), req);
+        lease = lease_model(anthropic_model(request.model), req, &request.generation);
     } catch (const ApiException& exception) {
         write_anthropic_error(res, normalize_anthropic_error(exception.error()), request_id);
         return;

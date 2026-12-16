@@ -2,7 +2,7 @@
 
 Two Linux kernel modules for NInfer's direct expert reads (`--expert-direct`): an NVMe drive writes
 disk experts straight into a window of GPU memory, and host memory carries none of their bytes.
-[Disk expert reads](../../docs/expert-disk-reads.md) describes the option, its requirements and
+[Disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html) describes the option, its requirements and
 its state. License: GPL-2.0-only ([LICENSE](LICENSE)); the ioctl header `ninfer_direct_uapi.h` is
 also available under Apache-2.0, so that NInfer's user-space side can include it.
 
@@ -45,4 +45,4 @@ on, sign both modules with a key that the machine trusts before you load them.
 
 The modules compile against Ubuntu's Linux 6.8, 7.0 and 7.3 headers (7.x with GCC 14). They have
 not run on hardware: NInfer's tests run every user-space step of the direct path through a host
-window instead ([state](../../docs/expert-disk-reads.md#state)).
+window instead ([state](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#state)).

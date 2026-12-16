@@ -3492,6 +3492,124 @@ int test_reasoning_loop_guard(const Frontend& frontend) {
     return failures;
 }
 
+// A strict call opened before `</think>` ends the thinking: the grammar constrains it and then
+// admits the stop token or another call, and the session publishes it as a call, for any split of
+// the output into rounds. Left as thinking, the stop token stayed masked after it.
+int test_strict_call_ends_open_thinking(const Frontend& frontend) {
+    using ninfer::runtime::ContinuationAction;
+    int failures = 0;
+    ninfer::PromptInput input;
+    input.options.enable_thinking = true;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "x"}}});
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"record","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"additionalProperties":false}}})");
+    const auto prompt              = frontend.prepare(input);
+    const ninfer::TokenId stop     = frontend.default_stop_policy().token_ids.front();
+    constexpr std::uint32_t kLarge = 100'000;
+    const std::string thinking     = "I need it.";
+    const std::string call         = "<tool_call>\n<function=record>\n<parameter=x>\nready\n</"
+                                     "parameter>\n</function>\n</tool_call>";
+
+    struct Turn {
+        std::string reasoning;
+        std::string content;
+        std::vector<ninfer::GeneratedToolCall> calls;
+        bool stop_allowed = false;
+        bool finished     = false;
+        bool control      = false;
+    };
+
+    // Feeds `text` in rounds of `round` tokens, then the stop token where the grammar admits it.
+    const auto run = [&](const std::string& text, std::size_t round,
+                         ninfer::ThinkingControlOptions options     = {},
+                         ninfer::StructuredOutputOptions structured = {}) {
+        Turn turn;
+        auto session       = frontend.make_output_session(prompt, {}, {}, options, structured);
+        const auto tokens  = fixture_tokenizer().encode(text);
+        const auto publish = [&](const auto& output) {
+            for (const auto& delta : output) {
+                (delta.channel == ninfer::OutputChannel::Reasoning ? turn.reasoning
+                                                                   : turn.content) += delta.text;
+            }
+        };
+        for (std::size_t at = 0; at < tokens.size(); at += round) {
+            const std::size_t n = std::min(round, tokens.size() - at);
+            const auto decision =
+                session.preview_model(std::span<const ninfer::TokenId>(tokens.data() + at, n),
+                                      kLarge, ninfer::FinishReason::OutputLimit);
+            publish(session.commit_preview());
+            if (decision.continuation == ContinuationAction::ApplyTargetControl) {
+                turn.control = true;
+                return turn;
+            }
+        }
+        std::vector<std::uint32_t> mask((fixture_tokenizer().vocab_size() + 31) / 32);
+        session.grammar_state()->fill_masks(mask, {});
+        turn.stop_allowed = ((mask[stop / 32] >> (stop % 32)) & 1U) != 0;
+        if (turn.stop_allowed) {
+            const std::array<ninfer::TokenId, 1> end{stop};
+            turn.finished = session.preview_model(end, kLarge, ninfer::FinishReason::OutputLimit)
+                                .finish_reason == ninfer::FinishReason::StopToken;
+            publish(session.commit_preview());
+            turn.calls = session.take_tool_calls();
+        }
+        return turn;
+    };
+    const auto rejects = [&](const std::string& text) {
+        try {
+            (void)run(text, 1);
+            return false;
+        } catch (const std::exception&) { return true; }
+    };
+
+    for (const std::size_t round : {std::size_t{1}, std::size_t{3}, std::size_t{1000}}) {
+        const Turn open = run(thinking + call, round);
+        failures += check(open.stop_allowed && open.finished,
+                          "a strict call in open thinking could not end the turn");
+        failures +=
+            check(open.calls.size() == 1 && open.calls[0].name == "record" &&
+                      nlohmann::json::parse(open.calls[0].arguments_json).at("x") == "ready",
+                  "a strict call in open thinking was not returned");
+        failures += check(open.reasoning == thinking && open.content.empty(),
+                          "a strict call in open thinking leaked into the text");
+        failures += check(run(thinking + call + "\n" + call, round).calls.size() == 2 &&
+                              run(thinking + call + call, round).calls.size() == 2,
+                          "parallel strict calls in open thinking were not returned");
+        // Beside a response format the call ends the thinking too.
+        const Turn beside =
+            run(thinking + call, round, {}, {.kind = ninfer::StructuredOutputKind::JsonObject});
+        failures += check(beside.finished && beside.calls.size() == 1 &&
+                              beside.reasoning == thinking && beside.content.empty(),
+                          "a call in open thinking beside a response format was not returned");
+        const Turn closed = run(thinking + "</think>\n\n" + call, round);
+        failures += check(closed.calls.size() == 1 && closed.reasoning == thinking,
+                          "a strict call after </think> changed");
+    }
+    failures += check(!run(thinking, 1).stop_allowed, "open thinking admitted the stop token");
+    failures += check(rejects(thinking + "<tool_call>\n<function=other>"),
+                      "a call in open thinking named an undeclared function");
+    failures += check(rejects(thinking + "<tool_call>\n<function=record>\n<parameter=y>"),
+                      "a strict call in open thinking escaped its schema");
+    failures +=
+        check(rejects(thinking + call + " Wait"), "prose followed a call that ended the thinking");
+    // A budget that runs out once the call has begun injects nothing into it; one that runs out
+    // before it still closes the thinking.
+    const auto before = static_cast<std::uint32_t>(fixture_tokenizer().encode(thinking).size());
+    const auto opened =
+        static_cast<std::uint32_t>(fixture_tokenizer().encode(thinking + "<tool_call>").size());
+    ninfer::ThinkingControlOptions budget;
+    budget.early_close_available = true;
+    budget.budget                = opened + 2;
+    const Turn within            = run(thinking + call, 1, budget);
+    failures += check(!within.control && within.calls.size() == 1,
+                      "a thinking budget cut a call that had ended the thinking");
+    budget.budget = before;
+    failures += check(run(thinking + call, 1, budget).control,
+                      "a thinking budget reached before the call did not close the thinking");
+    return failures;
+}
+
 // A loop written as one long word (a digit cycle with no spaces) has a single word, so only the
 // periodic-tail check can see it: the guard reads the last 2,048 characters as full coverage.
 int test_reasoning_loop_periodic_tail(const Frontend& frontend) {
@@ -4667,6 +4785,33 @@ int test_forced_tool_call(const Frontend& frontend) {
                       "an unfinished argument was not reported as a malformed call");
     failures += check(truncated.content.empty(),
                       "a reported malformed call left markup in content");
+
+    // A response format does not replace the call the prompt opened: the grammar takes the call's
+    // arguments and further calls, then the end of the turn.
+    ninfer::PromptInput input;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "x"}}});
+    input.options.enable_thinking  = false;
+    input.options.forced_tool_name = "TaskUpdate";
+    input.options.tool_jsons.emplace_back(kForcedToolDefinition);
+    const auto constrained = frontend.make_output_session(
+        frontend.prepare(std::move(input)), {}, {}, {},
+        ninfer::StructuredOutputOptions{.kind = ninfer::StructuredOutputKind::JsonObject});
+    const auto admitted = [&](const std::string& prefix, ninfer::TokenId next) {
+        const auto state = constrained.grammar_state()->fork();
+        try {
+            state->accept(fixture_tokenizer().encode(prefix));
+        } catch (const std::exception&) { return false; }
+        std::vector<std::uint32_t> mask((fixture_tokenizer().vocab_size() + 31) / 32);
+        state->fill_masks(mask, {});
+        return ((mask[next / 32] >> (next % 32)) & 1U) != 0;
+    };
+    const std::string body = "<parameter=taskId>\n1\n</parameter>\n</function>\n</tool_call>";
+    failures += check(admitted("<", fixture_tokenizer().encode("parameter").front()) &&
+                          !admitted("", fixture_tokenizer().encode("{").front()) &&
+                          admitted(body, frontend.default_stop_policy().token_ids.front()) &&
+                          !admitted(body, fixture_tokenizer().encode("x").front()),
+                      "a response format replaced a forced call");
     return failures;
 }
 
@@ -5181,6 +5326,7 @@ int main() {
     failures += test_thinking_budget_message();
     failures += test_thinking_budget_branches(frontend);
     failures += test_reasoning_loop_guard(frontend);
+    failures += test_strict_call_ends_open_thinking(frontend);
     failures += test_reasoning_loop_periodic_tail(frontend);
     failures += test_utf8_and_hidden_eos(frontend);
     failures += test_media_cache_reuses_immutable_payload();

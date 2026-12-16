@@ -839,6 +839,11 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     artifact::MaterializeOptions settled = materialize;
     settled.device_shortage_hint         = loading::device_experts_hint(
         data->options.expert_residency, std::holds_alternative<MoeConfig>(data->config.text.ffn));
+    if (data->options.expert_residency == ExpertResidency::Host) {
+        const auto pieces = loading::host_expert_pieces(reader, data->pending, data->weights);
+        order_pinned_experts(data->materialization, device, data->info.artifact_id,
+                             "qwen3.5-moe", pieces, data->options.expert_pinning);
+    }
     auto backing = artifact::materialize(reader,
                                          std::move(data->materialization), device, observer,
                                          std::move(pool), settled);

@@ -12,10 +12,10 @@
 
 #include "artifact/materializer.h"
 #include "core/device.h"
-#include "core/expert_delivery.h"
 #include "core/startup.h"
 #include "models/dflash2/drafter.h"
 #include "models/dspine/model.h"
+#include "models/expert_banks.h"
 #include "models/expert_parallel.h"
 #include "models/inkling2/config.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -92,12 +92,6 @@ struct TextWeights {
     std::vector<LayerWeights> layers;
 };
 
-struct ExpertBanks {
-    QType gate_up_type{}, down_type{};
-    std::uint64_t gate_up_row_bytes = 0, down_row_bytes = 0;
-    ExpertDeliveryLayer delivery;
-};
-
 // The vision tower: BF16 matrices, FP32 vectors and the learned rows.
 struct VisionLayerWeights {
     WeightId attention_norm, attention_norm_bias, query, query_bias, key, key_bias, value,
@@ -142,6 +136,7 @@ struct LoadOptions {
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    ExpertPinning expert_pinning; // which experts those bytes hold
     // Expert parallelism (`--tensor-parallel`): each device rank's relative share of every layer's
     // routed experts; empty for one device. Everything else stays on rank 0, and the experts must
     // be device resident.

@@ -264,7 +264,7 @@ void qkv(bool rotate, int ring, const std::vector<int>& positions, std::mt19937&
         const double n0 = x[pair] * inv * gamma[pair], n1 = x[pair + kD / 2] * inv * gamma[pair + kD / 2];
         double c = 1.0, s = 0.0;
         if (rotate) {
-            const double angle = double(float(position) * inv_freq[pair]);
+            const double angle = double(position) * double(inv_freq[pair]);
             c = std::cos(angle);
             s = std::sin(angle);
         }

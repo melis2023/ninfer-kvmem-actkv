@@ -145,7 +145,9 @@ __device__ __forceinline__ void store_output(const Arguments& args, float (&acc)
     }
 }
 
-template <int DV>
+// A call without stops runs the kernel without them: the test in the loop alone costs the shorter
+// calls 4 to 18 percent on an RTX 3090 and 4090.
+template <int DV, bool Stops>
 __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurrence_kernel(
     Arguments args, const QkChunk* __restrict__ qk_workspace,
     const ControlChunk* __restrict__ control_workspace) {
@@ -180,6 +182,22 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             state[ni][mi][3] = args.state_in[state_base + (value + 1) * kStateDim + key + 8];
         }
     }
+    const auto publish = [&](float* to) {
+#pragma unroll
+        for (int ni = 0; ni < NPW; ++ni) {
+            const int n = n_start + ni * kWarps;
+#pragma unroll
+            for (int mi = 0; mi < MPW; ++mi) {
+                const int key                                      = (m_start + mi * MW) * 16 + g;
+                const int value                                    = value_start + n * 8 + t * 2;
+                to[state_base + value * kStateDim + key]           = state[ni][mi][0];
+                to[state_base + (value + 1) * kStateDim + key]     = state[ni][mi][1];
+                to[state_base + value * kStateDim + key + 8]       = state[ni][mi][2];
+                to[state_base + (value + 1) * kStateDim + key + 8] = state[ni][mi][3];
+            }
+        }
+    };
+    [[maybe_unused]] int stop = 0;
     load_stage<DV>(sm.stage[0], args, qk_workspace, control_workspace, head, value_start, 0, tid);
     if (chunks > 1)
         load_stage<DV>(sm.stage[1], args, qk_workspace, control_workspace, head, value_start, 1,
@@ -341,31 +359,35 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             load_stage<DV>(sm.stage[chunk & 1], args, qk_workspace, control_workspace, head,
                            value_start, chunk + 2, tid);
         }
-    }
-#pragma unroll
-    for (int ni = 0; ni < NPW; ++ni) {
-        const int n = n_start + ni * kWarps;
-#pragma unroll
-        for (int mi = 0; mi < MPW; ++mi) {
-            const int key                                        = (m_start + mi * MW) * 16 + g;
-            const int value                                      = value_start + n * 8 + t * 2;
-            args.state_out[state_base + value * kStateDim + key] = state[ni][mi][0];
-            args.state_out[state_base + (value + 1) * kStateDim + key]     = state[ni][mi][1];
-            args.state_out[state_base + value * kStateDim + key + 8]       = state[ni][mi][2];
-            args.state_out[state_base + (value + 1) * kStateDim + key + 8] = state[ni][mi][3];
+        if constexpr (Stops) {
+            if (stop < kMaxStops && args.stops[stop].state != nullptr &&
+                args.stops[stop].chunks == chunk + 1) {
+                publish(args.stops[stop++].state);
+            }
         }
     }
+    publish(args.state_out);
+}
+
+template <int DV, bool Stops>
+void launch_with(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
+                 cudaStream_t stream) {
+    constexpr int shared_bytes = sizeof(RecurrenceShared<DV>);
+    raise_dynamic_shared_memory(chunk_recurrence_kernel<DV, Stops>, shared_bytes);
+    chunk_recurrence_kernel<DV, Stops>
+        <<<args.value_heads*(kStateDim / DV), kThreads<DV>, shared_bytes, stream>>>(args, qk,
+                                                                                    control);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 template <int DV>
 void launch(const Arguments& args, const QkChunk* qk, const ControlChunk* control,
             cudaStream_t stream) {
-    constexpr int shared_bytes = sizeof(RecurrenceShared<DV>);
-    raise_dynamic_shared_memory(chunk_recurrence_kernel<DV>, shared_bytes);
-    chunk_recurrence_kernel<DV>
-        <<<args.value_heads*(kStateDim / DV), kThreads<DV>, shared_bytes, stream>>>(args, qk,
-                                                                                    control);
-    CUDA_CHECK(cudaGetLastError());
+    if (args.stops[0].state != nullptr) {
+        launch_with<DV, true>(args, qk, control, stream);
+    } else {
+        launch_with<DV, false>(args, qk, control, stream);
+    }
 }
 
 // Cached per device index: a model split over several GPUs launches each layer on its own device.

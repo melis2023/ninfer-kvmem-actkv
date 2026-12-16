@@ -1,0 +1,36 @@
+{
+  "architectures": [
+    "LoopedQwen4ExpAdapter"
+  ],
+  "core_layers": [
+    12,
+    28
+  ],
+  "coda_lora_layers": 8,
+  "lora_rank": 0,
+  "coda_lora_rank": 0,
+  "router_rank": 0,
+  "coda_router_rank": 0,
+  "lora_alpha": 32.0,
+  "mixer_rank": 128,
+  "entry_rank": 128,
+  "mixer_layers": [
+    15,
+    19,
+    23,
+    27
+  ],
+  "mixer_source": "core_exit",
+  "entry_scale": "rms_match",
+  "gate_slots": 7,
+  "trained_passes": 3,
+  "max_passes": 8,
+  "passes": 3,
+  "loop_cd": {
+    "omega": 0.0,
+    "reference": "first",
+    "rms_match": true,
+    "scope": "stream"
+  },
+  "delta_scale": "rms_match"
+}

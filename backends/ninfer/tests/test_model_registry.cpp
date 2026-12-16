@@ -3,7 +3,9 @@
 // by putting the least recently used idle model to sleep (or unloading it when it cannot sleep),
 // waking a sleeping model, leases holding a model in place, a busy model making way for a waiting
 // one after the switch delay and not before its hold time, idle sleep, explicit load/unload/sleep,
-// the event stream, and the preset/models-directory catalog with its option precedence.
+// the event stream, the preset/models-directory catalog with its option precedence, and the choice
+// between a model's copies: a conversation returns to the copy that read it, new ones spread out,
+// and a busy or failed copy is passed over.
 
 #include "product/launch_config/launch_config.h"
 #include "serve/model_catalog.h"
@@ -317,6 +319,100 @@ void single_model_mode() {
     expect(lease.model() == "only", "a request naming no model gets the one model");
 }
 
+GenerationRequest chat(const std::vector<std::string>& turns) {
+    GenerationRequest out;
+    for (std::size_t index = 0; index < turns.size(); ++index) {
+        ChatTurn turn;
+        turn.role = index % 2 == 0 ? ninfer::ChatRole::User : ninfer::ChatRole::Assistant;
+        turn.content.push_back({.kind = ContentKind::Text, .text = turns[index]});
+        // Clients drop it from later requests, so it must not tell two requests apart.
+        if (turn.role == ninfer::ChatRole::Assistant && index + 2 >= turns.size()) {
+            turn.reasoning_content = "thinking";
+        }
+        out.messages.push_back(std::move(turn));
+    }
+    return out;
+}
+
+ModelDefinition copy(std::string id, std::string of, std::uint32_t lanes) {
+    ModelDefinition out         = model(std::move(id));
+    out.copy_of                 = std::move(of);
+    out.options.max_concurrency = lanes;
+    return out;
+}
+
+void copies_of_one_model() {
+    Journal journal;
+    for (const char* id : {"m", "m@2"}) { journal.failing[id] = false; }
+    RegistryPolicy policy;
+    policy.models_max = 0;
+    ModelRegistry registry({copy("m", "", 2), copy("m@2", "m", 2)}, policy, factory(journal),
+                           false);
+    registry.load_startup_models();
+    expect(state_of(registry, "m") == ModelState::Loaded &&
+               state_of(registry, "m@2") == ModelState::Loaded,
+           "every copy loads at startup");
+    expect(registry.has_copies("m") && registry.has_copies("") && !registry.has_copies("m@2"),
+           "requests for the model choose, a copy named by its id does not");
+
+    const std::string document(100000, 'd');
+    const auto first_turn  = conversation_marks(chat({document + "one"}));
+    const auto second_turn = conversation_marks(chat({document + "one", "answer", "next"}));
+    const auto third_turn =
+        conversation_marks(chat({document + "one", "answer", "next", "answer 2", "and then"}));
+    {
+        auto a = registry.acquire("m", std::nullopt, first_turn);
+        expect(a.model() == "m" && a.instance() == "m", "the first copy takes the first request");
+        auto b = registry.acquire("", std::nullopt, conversation_marks(chat({"hello"})));
+        expect(b.model() == "m" && b.instance() == "m@2",
+               "a second conversation goes to the idle copy, under the model's name");
+    }
+    {
+        auto other = registry.acquire("m", std::nullopt, conversation_marks(chat({"hi"})));
+        expect(other.instance() == "m", "an idle server's first copy takes a new conversation");
+        auto next = registry.acquire("m", std::nullopt, second_turn);
+        expect(next.instance() == "m", "the next turn returns to the copy that read it");
+        auto after = registry.acquire("m", std::nullopt, third_turn);
+        expect(after.instance() == "m@2",
+               "waiting for a lane costs more than reading 100 KB again");
+    }
+    {
+        auto again = registry.acquire("m", std::nullopt, third_turn);
+        expect(again.instance() == "m@2", "the copy that read the most of it serves");
+    }
+    journal.failing["m@2"] = true;
+    {
+        auto next = registry.acquire("m", std::nullopt, third_turn);
+        expect(next.instance() == "m", "a copy whose Engine failed takes no request");
+        auto named = registry.acquire("m@2");
+        expect(named.instance() == "m@2", "a copy answers to its own id");
+    }
+    bool refused = false;
+    try {
+        ModelRegistry wrong({model("a"), model("b")}, policy, factory(journal), false);
+    } catch (const std::invalid_argument&) { refused = true; }
+    expect(refused, "a single-model server takes copies of its model only");
+}
+
+void conversation_prefixes() {
+    const auto shorter = conversation_marks(chat({"a", "b", "c"}));
+    const auto longer  = conversation_marks(chat({"a", "b", "c", "d", "e"}));
+    expect(shorter.size() == 3 && longer.size() == 5 &&
+               std::equal(shorter.begin(), shorter.end(), longer.begin()),
+           "a longer conversation starts with the marks of the shorter one");
+    expect(conversation_marks(chat({"ab"})) != conversation_marks(chat({"a", "b"})),
+           "a message's end is part of its mark");
+    GenerationRequest raw;
+    raw.raw_prompt   = std::vector<RawPromptPiece>{{.text = std::string(10000, 'x')}};
+    const auto marks = conversation_marks(raw);
+    expect(marks.size() == 3 && marks[0].bytes == 4096 && marks.back().bytes == 10000,
+           "a raw prompt has a mark every 4 KiB and at its end");
+    ConversationHomes homes(2);
+    homes.record(shorter);
+    expect(homes.known_bytes(longer) == 3 && homes.known_bytes({shorter[0]}) == 0,
+           "the marks are bounded and the oldest goes first");
+}
+
 void catalog() {
     const auto preset = ninfer::product::parse_config_text(R"(
 version = 1
@@ -393,6 +489,8 @@ int main() {
         observing_is_not_use();
         failed_model_reloads();
         single_model_mode();
+        copies_of_one_model();
+        conversation_prefixes();
         catalog();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';

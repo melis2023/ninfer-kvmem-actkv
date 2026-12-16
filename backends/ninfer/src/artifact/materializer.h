@@ -56,6 +56,14 @@ struct PinnedPlacement {
     bool files_fallback = false;
 };
 
+// A run of a Residency::PinnedOrFiles object's stored bytes (an expert's rows of its layer's bank,
+// say) that the pinned block can hold without the rest of the object.
+struct PinnedPiece {
+    ObjectHandle object;
+    std::uint64_t begin = 0; // in the object's stored bytes
+    std::uint64_t bytes = 0;
+};
+
 struct HostPlacement {
     ObjectHandle object;
     // Already-read resources move into final storage without invalidating their byte views.
@@ -84,6 +92,10 @@ struct MaterializationPlan {
     std::vector<PinnedPlacement> pinned_objects;
     std::vector<PinnedPlacement> mapped_objects;
     std::vector<HostPlacement> host_objects;
+    // What the pinned block takes when it cannot hold every Residency::PinnedOrFiles object:
+    // these pieces of them, the first ones first, in place of whole objects. Empty: whole objects
+    // in their own order.
+    std::vector<PinnedPiece> pinned_pieces;
 
     [[nodiscard]] std::size_t device_rank_count() const noexcept {
         return device_capacity_by_rank.empty() ? 1 : device_capacity_by_rank.size();
@@ -168,10 +180,17 @@ public:
     // Whether the pinned block holds the object (a Residency::PinnedOrFiles object may stay in the
     // artifact's files).
     [[nodiscard]] bool pinned(ObjectHandle handle) const noexcept;
+    // Where the pinned block holds `bytes` of the object's stored bytes from `begin` on, in the whole
+    // object or in one of MaterializationPlan::pinned_pieces; null when it does not hold them.
+    [[nodiscard]] const std::byte* pinned_bytes(ObjectHandle handle, std::uint64_t begin,
+                                                std::uint64_t bytes) const noexcept;
     [[nodiscard]] std::span<const std::byte> pinned_block() const noexcept;
     // Device address for a subrange within a single registration of the pinned host block.
     // nullptr means the input is not in that block; crossing registration boundaries is rejected.
     [[nodiscard]] const void* pinned_device_alias(const void* data, std::size_t bytes) const;
+    // Where the registration of the pinned host block that holds `data` begins; nullptr outside it.
+    // One copy may read across neighbours of one registration.
+    [[nodiscard]] const std::byte* pinned_registration(const void* data) const;
     // A Residency::Mapped object: its data addresses the primary device's mapping of the mapped
     // Host block, which only device code may dereference.
     [[nodiscard]] const WeightParent& mapped_parent(ObjectHandle handle) const;
@@ -235,6 +254,11 @@ private:
     // ever touches.
     std::vector<std::unique_ptr<DeviceArena>> arenas_;
     std::unique_ptr<HostPages> pinned_;
+    struct HeldPiece {
+        PinnedPiece piece;
+        const std::byte* data = nullptr;
+    };
+    std::vector<HeldPiece> held_pieces_; // by object, then by begin
     // Never released by a model suspend: a captured graph keeps reading it at the same address.
     std::unique_ptr<HostPages> mapped_;
     std::vector<ObjectStorage> objects_;

@@ -44,5 +44,5 @@ Verify committed files without loading a tokenizer:
 python3 tools/bench/ttft/build_fixtures.py --check
 ```
 
-See [the benchmark contract](../../../tools/bench/ttft/README.md) for formulas, Serve profiles,
+See [the benchmark contract](https://iamwavecut.github.io/ninfer-all/tools/bench/ttft/) for formulas, Serve profiles,
 and the audited case catalog.

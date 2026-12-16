@@ -158,6 +158,12 @@ struct ThinkingControlOptions {
     // Effective thinking budget derived from capacity and control requirements.
     // When omitted, defaults to budget.
     std::optional<std::uint32_t> effective_budget;
+    // The output tokens kept for the answer, with a budget or without. Reasoning still open when
+    // only these (at most a third of the request's output, or 64) and the close control are left
+    // closes as a reached budget does. 0 keeps none.
+    std::uint32_t answer_reserve = 0;
+    // What ninfer-cli and ninfer-serve keep by default.
+    static constexpr std::uint32_t kDefaultAnswerReserve = 512;
     // Whether canonical early-close guidance and control tokens can be inserted.
     bool early_close_available = true;
     ReasoningLoopAction loop   = ReasoningLoopAction::Off;

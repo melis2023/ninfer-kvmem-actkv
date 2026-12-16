@@ -1,0 +1,20 @@
+# What setup-chat.ps1 offers for a GPU, the suggested model of each size first. Every other model of
+# model-catalog.txt is served the same way by its key.
+#
+# gib|key|profile|ram
+#
+# gib: the memory, in GiB, of the smallest card the launch configuration was measured on
+#   (https://iamwavecut.github.io/ninfer-all/docs/gpus.html, "What fits by memory"; https://iamwavecut.github.io/ninfer-all/docs/recipes.html).
+# key: a model of model-catalog.txt.
+# profile: the second argument of run.bat, or - for the model's own configuration.
+# ram: the free host memory, in GiB, the configuration pins for experts, or 0.
+32|flint|flint-device|0
+24|qwen38-27b|-|0
+24|qwen4-35b-a3b-ud-iq4_xs|-|0
+24|inkling2-mini-ud-iq4_xs|-|0
+24|gemma4-31b|-|0
+16|gemma4-26b-a4b|-|0
+12|bonsai2-27b|bonsai2-27b-12gb|0
+11|bonsai2-27b|bonsai2-27b-11gb|0
+8|bonsai2-27b|bonsai2-27b-8gb|0
+8|inkling2-mini-ud-iq4_xs|inkling2-mini-host|14

@@ -273,6 +273,14 @@ DeepSeekToolCallDecoder::Terminal DeepSeekToolCallDecoder::finish() {
 
 std::string deepseek_structured_tool_call_format(const ToolCallOutputContract& contract) {
     if (contract.tools.empty()) { return {}; }
+    if (!contract.forced_tool_name.empty()) {
+        // The prompt ends inside the forced call's block, after its invoke opener.
+        Json::array_t elements = invoke_after_opener(forced_tool(contract));
+        elements.push_back(Json{{"type", "star"}, {"content", any_invoke(contract)}});
+        elements.push_back(literal(std::string(kDeepSeekCallsClose)));
+        elements.push_back(whitespace_format());
+        return sequence(std::move(elements)).dump();
+    }
     return sequence({whitespace_format(), literal(std::string(kDeepSeekCallsOpen)),
                      whitespace_format(), Json{{"type", "plus"}, {"content", any_invoke(contract)}},
                      literal(std::string(kDeepSeekCallsClose)), whitespace_format()})
@@ -295,13 +303,7 @@ std::string deepseek_tool_call_text_format(const ToolCallOutputContract& contrac
                 {"stop_after_first", false}};
     if (contract.forced_tool_name.empty()) { return blocks.dump(); }
     // The prompt ends inside the forced call's block, after its invoke opener.
-    const auto forced =
-        std::find_if(contract.tools.begin(), contract.tools.end(),
-                     [&](const auto& t) { return t.name == contract.forced_tool_name; });
-    if (forced == contract.tools.end()) {
-        throw std::invalid_argument("the forced tool is not declared");
-    }
-    Json::array_t elements = invoke_after_opener(*forced);
+    Json::array_t elements = invoke_after_opener(forced_tool(contract));
     elements.push_back(Json{{"type", "star"}, {"content", invoke}});
     elements.push_back(literal(std::string(kDeepSeekCallsClose)));
     elements.push_back(std::move(blocks));

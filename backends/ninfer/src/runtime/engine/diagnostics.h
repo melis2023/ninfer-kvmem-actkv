@@ -1,9 +1,11 @@
 #pragma once
 
+#include "core/gpu_socket.h"
 #include "ninfer/engine_options.h"
 
 #include <cstdarg>
 #include <cstdio>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -38,6 +40,17 @@ inline void publish_diagnostic(const DiagnosticObserver& observer, DiagnosticLev
     try {
         observer.callback(Diagnostic{.level = level, .message = std::move(message)});
     } catch (...) {}
+}
+
+// Before CUDA starts: the calling thread, and the Engine's threads that it starts, move to the CPUs
+// of the devices' socket (core/gpu_socket.h).
+inline void run_beside_gpus(const DiagnosticObserver& observer, std::span<const int> devices) {
+    if (const auto socket = join_gpu_socket(devices)) {
+        publish_diagnostic(observer, DiagnosticLevel::Info,
+                           "CPUs: the Engine's threads run on the %zu CPUs of the GPU's socket "
+                           "(NUMA node %d)",
+                           socket->cpus.size(), socket->node);
+    }
 }
 
 } // namespace ninfer::runtime
