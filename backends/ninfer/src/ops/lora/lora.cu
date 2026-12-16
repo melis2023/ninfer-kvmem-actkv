@@ -1,0 +1,99 @@
+// The draft pass's LoRA product: z = A x, then y += scale * B z. Both products
+// are warp reductions over the narrow dimension, one warp a row of the output
+// for one token.
+
+#include "ninfer/ops/lora.h"
+
+#include "core/device_launch.h"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+
+#include <stdexcept>
+#include <string>
+
+namespace ninfer::ops {
+namespace {
+
+constexpr int kWarps = 4;
+
+__device__ __forceinline__ float warp_sum(float value) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        value += __shfl_xor_sync(0xffffffffU, value, offset);
+    }
+    return value;
+}
+
+// z [rank, tokens] = A [rank, in] * x [in, tokens]. One CTA a token, a warp a row.
+__global__ void lora_down_kernel(const __nv_bfloat16* __restrict__ x,
+                                 const __nv_bfloat16* __restrict__ a,
+                                 float* __restrict__ z, int in, int rank, int tokens) {
+    const int token = static_cast<int>(blockIdx.x);
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    for (int row = warp; row < rank; row += kWarps) {
+        float sum = 0.0f;
+        for (int i = lane; i < in; i += 32) {
+            sum += __bfloat162float(a[static_cast<std::int64_t>(row) * in + i]) *
+                   __bfloat162float(x[static_cast<std::int64_t>(i) * tokens + token]);
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) { z[static_cast<std::int64_t>(row) * tokens + token] = sum; }
+    }
+}
+
+// y [out, tokens] += scale * B [out, rank] * z [rank, tokens]. A warp an output row
+// of one token; a token's rows run as a block's warps over the grid's y dimension.
+__global__ void lora_up_kernel(const float* __restrict__ z, const __nv_bfloat16* __restrict__ b,
+                               float* __restrict__ y, float scale, int rank, int out,
+                               int tokens) {
+    const int token = static_cast<int>(blockIdx.x);
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    const int warp  = static_cast<int>(threadIdx.x) >> 5;
+    for (int row = static_cast<int>(blockIdx.y) * kWarps + warp; row < out;
+         row += static_cast<int>(gridDim.y) * kWarps) {
+        float sum = 0.0f;
+        for (int r = lane; r < rank; r += 32) {
+            sum += __bfloat162float(b[static_cast<std::int64_t>(row) * rank + r]) *
+                   z[static_cast<std::int64_t>(r) * tokens + token];
+        }
+        sum = warp_sum(sum);
+        if (lane == 0) {
+            y[static_cast<std::int64_t>(row) * tokens + token] += scale * sum;
+        }
+    }
+}
+
+void require(bool condition, const char* message) {
+    if (!condition) { throw std::invalid_argument(std::string("lora_apply: ") + message); }
+}
+
+} // namespace
+
+void lora_apply(const Tensor& x, const Tensor& a, const Tensor& b, Tensor& y, Tensor& z,
+                float scale, cudaStream_t stream) {
+    require(x.dtype == DType::BF16 && a.dtype == DType::BF16 && b.dtype == DType::BF16 &&
+                y.dtype == DType::FP32 && z.dtype == DType::FP32,
+            "x, a and b must be BF16 and y, z FP32");
+    const int in     = static_cast<int>(x.ne[0]);
+    const int tokens = static_cast<int>(x.ne[1]);
+    const int rank   = static_cast<int>(a.ne[0]);
+    const int out    = static_cast<int>(b.ne[0]);
+    require(a.ne[1] == in && b.ne[1] == rank, "a is [rank, in] and b [out, rank]");
+    require(y.ne[0] == out && y.ne[1] == tokens && z.ne[0] == rank && z.ne[1] == tokens,
+            "y is [out, tokens] and z [rank, tokens]");
+    require(in > 0 && rank > 0 && out > 0 && tokens > 0, "sizes must be positive");
+
+    lora_down_kernel<<<static_cast<unsigned>(tokens), kWarps * 32, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const __nv_bfloat16*>(a.data),
+        static_cast<float*>(z.data), in, rank, tokens);
+    const dim3 grid(static_cast<unsigned>(tokens),
+                    static_cast<unsigned>((out + kWarps - 1) / kWarps));
+    lora_up_kernel<<<grid, kWarps * 32, 0, stream>>>(
+        static_cast<const float*>(z.data), static_cast<const __nv_bfloat16*>(b.data),
+        static_cast<float*>(y.data), scale, rank, out, tokens);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace ninfer::ops
