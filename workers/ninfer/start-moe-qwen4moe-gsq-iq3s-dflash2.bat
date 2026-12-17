@@ -1,25 +1,23 @@
 @echo off
 setlocal EnableExtensions
 
-title Qwen4-35B-A3B GSQ IQ3_S DFlash2 (128K, q4, rk8v4, kv32768, cache 12000)
+title Qwen4-35B-A3B GSQ IQ3_S DFlash2 (int8 KV, kv-resident auto)
 
-REM Tuned on RTX 5060 Ti 16 GB + 32 GB system RAM, 2026-12-10.
-REM 128K: kv-resident 32768 (Strata's default) keeps the window in VRAM and
-REM streams the rest from host KV; the freed VRAM goes to the expert cache.
-REM Measured: cache 10500 -> decode 79.0 at 127K, free about 935 MiB.
+REM Tuned on RTX 5060 Ti 16 GB + 32 GB system RAM.
+REM This launcher streams QSA KV from pinned host memory (--kv-resident auto):
+REM the window that fits the device stays there and the rest is read per query.
 set "BIN=%~dp0"
-set "EXE=I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe"
-if not exist "%EXE%" set "EXE=%BIN%ninfer-serve.exe"
+set "EXE=%BIN%ninfer-serve.exe"
+if not exist "%EXE%" set "EXE=I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe"
 
 REM GSQ-RCO IQ3_S model WITH the dflash2 component (required by --spec dflash2).
-set "MODEL=I:\model\gsq\ninfer-newmtp\Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.ninfer"
+set "MODEL=I:\model\gsq\Qwen4-35B-A3B-GSQ-RCO-IQ3_S.ninfer"
 
 REM q4 IQ4_NL table; rows are read from the file on demand.
 set "NGRAM=I:\model\q4km\q4-ngram.ninfer"
 
 set "CTX=256000"
 set "KV=int8"
-set "CACHE=7000"
 set "HOSTKV=4096"
 set "KVRES=auto"
 set "PREFILL=1024"
@@ -45,7 +43,7 @@ if not exist "%NGRAM%" (
 cd /d "%~dp0"
 
 echo.
-echo Qwen4-35B-A3B GSQ IQ3_S DFlash2  ctx=%CTX%  kv=%KV%  kvres=%KVRES%  cache=%CACHE%  table=q4
+echo Qwen4-35B-A3B GSQ IQ3_S DFlash2  ctx=%CTX%  kv=%KV%  kvres=%KVRES%  table=q4
 echo Server output follows; the request lines show prefill/decode/accept live.
 echo.
 
