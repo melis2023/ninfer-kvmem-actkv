@@ -195,13 +195,21 @@ __launch_bounds__(32) __global__
     __shared__ float cost_b[L::kStates];
     __shared__ std::uint16_t bp[kSealCodecDim * 32];
 
-    const int lane    = static_cast<int>(threadIdx.x);
-    const int first   = positions[0];
-    const int p_block = ((first >> 4) + static_cast<int>(blockIdx.x)) * kSealBlockTokens;
+    const int lane     = static_cast<int>(threadIdx.x);
+    const int first    = positions[0];
+    const int block    = static_cast<int>(blockIdx.x) / kSealBlockTokens;
+    const int row_slot = static_cast<int>(blockIdx.x) % kSealBlockTokens;
+    const int p_block  = ((first >> 4) + block) * kSealBlockTokens;
     if ((p_block >> kPagedKVPageShift) >= page_count) { return; }
     const int old_rows = min(max(first - p_block, 0), kSealBlockTokens);
     const int new_rows = min(first + tokens - p_block, kSealBlockTokens) - old_rows;
     if (new_rows <= 0) { return; }
+    // A block's first rows share one mean computed over all of them, so one CTA writes them in
+    // order. Once the mean is fixed every new row is independent and takes its own CTA: a
+    // verification's five rows encode in parallel instead of one after another in one warp.
+    if (old_rows == 0 ? row_slot != 0 : row_slot >= new_rows) { return; }
+    const int first_new = old_rows == 0 ? 0 : row_slot;
+    const int rows_here = old_rows == 0 ? new_rows : 1;
     const int page      = table[p_block >> kPagedKVPageShift];
     const int block_in_page = (p_block >> 4) & 3;
     const int head      = static_cast<int>(blockIdx.y);
@@ -215,8 +223,8 @@ __launch_bounds__(32) __global__
     __syncwarp();
 
     // Rotate each new row into the rotated domain the codec and the attention share.
-    for (int r = 0; r < new_rows; ++r) {
-        const int token = p_block + old_rows + r - first;
+    for (int r = 0; r < rows_here; ++r) {
+        const int token = p_block + old_rows + first_new + r - first;
         float values[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -281,8 +289,8 @@ __launch_bounds__(32) __global__
         __syncwarp();
     }
 
-    for (int r = 0; r < new_rows; ++r) {
-        const int row = old_rows + r;
+    for (int r = 0; r < rows_here; ++r) {
+        const int row = old_rows + first_new + r;
         float residual[8];
         float sum = 0.0f;
 #pragma unroll
@@ -333,6 +341,8 @@ void kv_cache_append_seal_launch(const Tensor& k, const Tensor& v, const Tensor&
     // against the cache's page count, so no host round trip is needed to size the grid.
     const int blocks = (tokens + kSealBlockTokens - 1) / kSealBlockTokens + 1;
     const dim3 grid(blocks, heads, 2);
+    // The incremental kernel gives every new row of a block its own CTA.
+    const dim3 row_grid(blocks * kSealBlockTokens, heads, 2);
     const int page_count = static_cast<int>(cache.k_pages.ne[3]);
     // seppia's seal_step seals a block once and reuses its stored mean; it never re-encodes a
     // row. The incremental kernel is the same contract on this layout: existing rows keep their
@@ -342,7 +352,7 @@ void kv_cache_append_seal_launch(const Tensor& k, const Tensor& v, const Tensor&
     const bool incremental = tokens <= kSealBlockTokens;
     if (cache.storage == KvCacheStorage::Seal2) {
         if (incremental) {
-            seal_append_incremental_kernel<2><<<grid, 32, 0, stream>>>(
+            seal_append_incremental_kernel<2><<<row_grid, 32, 0, stream>>>(
                 k_src, v_src, pos, k_pages, v_pages, table, heads, tokens, page_count);
         } else {
             seal_append_block_kernel<2><<<grid, 32, 0, stream>>>(
@@ -350,7 +360,7 @@ void kv_cache_append_seal_launch(const Tensor& k, const Tensor& v, const Tensor&
         }
     } else if (cache.storage == KvCacheStorage::Seal3) {
         if (incremental) {
-            seal_append_incremental_kernel<3><<<grid, 32, 0, stream>>>(
+            seal_append_incremental_kernel<3><<<row_grid, 32, 0, stream>>>(
                 k_src, v_src, pos, k_pages, v_pages, table, heads, tokens, page_count);
         } else {
             seal_append_block_kernel<3><<<grid, 32, 0, stream>>>(
@@ -358,7 +368,7 @@ void kv_cache_append_seal_launch(const Tensor& k, const Tensor& v, const Tensor&
         }
     } else {
         if (incremental) {
-            seal_append_incremental_kernel<4><<<grid, 32, 0, stream>>>(
+            seal_append_incremental_kernel<4><<<row_grid, 32, 0, stream>>>(
                 k_src, v_src, pos, k_pages, v_pages, table, heads, tokens, page_count);
         } else {
             seal_append_block_kernel<4><<<grid, 32, 0, stream>>>(
