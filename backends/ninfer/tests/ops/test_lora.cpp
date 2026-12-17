@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <iostream>
 #include <filesystem>
+#include <string>
 #include <fstream>
 #include <random>
 #include <vector>
@@ -284,6 +285,41 @@ int run_blend() {
     return failures;
 }
 
+// The LiteTree file: one named tensor of two dimensions.
+int run_tree_file() {
+    const auto path = std::filesystem::temp_directory_path() / "ninfer-test-tree.bin";
+    {
+        std::ofstream out(path, std::ios::binary);
+        const auto u32 = [&](std::uint32_t v) {
+            out.write(reinterpret_cast<const char*>(&v), sizeof(v));
+        };
+        out.write("SLTR", 4);
+        u32(1);
+        u32(1);
+        const std::string name = "M.weight";
+        u32(static_cast<std::uint32_t>(name.size()));
+        out.write(name.data(), static_cast<std::streamsize>(name.size()));
+        u32(2);
+        u32(2);
+        u32(3);
+        for (int i = 0; i < 6; ++i) {
+            const float v = static_cast<float>(i) * 0.5f;
+            out.write(reinterpret_cast<const char*>(&v), sizeof(v));
+        }
+    }
+    int failures = 0;
+    const auto tensors = ops::read_tree_file(path);
+    if (tensors.size() != 1 || tensors[0].name != "M.weight" ||
+        tensors[0].shape != std::vector<std::int32_t>{2, 3} || tensors[0].values.size() != 6 ||
+        tensors[0].values[5] != 2.5f) {
+        std::cout << "  FAIL: the LiteTree file did not read back\n";
+        ++failures;
+    }
+    std::filesystem::remove(path);
+    std::cout << "  tree: " << tensors.size() << " tensors\n";
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -300,6 +336,7 @@ int main() {
     failures += run_file();
     failures += run_carry();
     failures += run_blend();
+    failures += run_tree_file();
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " lora failures=" << failures << '\n';
     return failures == 0 ? 0 : 1;
 }

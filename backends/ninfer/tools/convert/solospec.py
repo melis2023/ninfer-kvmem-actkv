@@ -234,6 +234,58 @@ def read_lora_bin(path: Path) -> list[tuple[int, int, LoraFactors]]:
     return out
 
 
+# The LiteTree head at run time: "SLTR", a version, a count, then one record a
+# tensor (name, dimensions, float32 values). src/ops/lora/lora_file.cpp reads it.
+TREE_MAGIC = b"SLTR"
+TREE_VERSION = 1
+
+
+def write_tree_bin(head: LiteTreeHead, path: Path) -> None:
+    """Writes the LiteTree head's parameters in the runtime's binary form."""
+    import struct
+
+    with Path(path).open("wb") as fh:
+        fh.write(TREE_MAGIC)
+        fh.write(struct.pack("<II", TREE_VERSION, len(head.tensors)))
+        for name in sorted(head.tensors):
+            values = np.ascontiguousarray(head.tensors[name], dtype="<f4")
+            raw = name.encode("utf-8")
+            fh.write(struct.pack("<I", len(raw)))
+            fh.write(raw)
+            fh.write(struct.pack("<I", values.ndim))
+            fh.write(struct.pack(f"<{values.ndim}I", *values.shape))
+            fh.write(values.tobytes())
+
+
+def read_tree_bin(path: Path) -> dict[str, np.ndarray]:
+    """Reads what write_tree_bin wrote (the tests' reader)."""
+    import struct
+
+    data = Path(path).read_bytes()
+    if data[:4] != TREE_MAGIC:
+        raise ValueError(f"{path} is not a LiteTree file")
+    version, count = struct.unpack_from("<II", data, 4)
+    if version != TREE_VERSION:
+        raise ValueError(f"{path} has version {version}, expected {TREE_VERSION}")
+    at = 12
+    out = {}
+    for _ in range(count):
+        (name_length,) = struct.unpack_from("<I", data, at)
+        at += 4
+        name = data[at:at + name_length].decode("utf-8")
+        at += name_length
+        (ndim,) = struct.unpack_from("<I", data, at)
+        at += 4
+        dims = struct.unpack_from(f"<{ndim}I", data, at)
+        at += 4 * ndim
+        values = np.frombuffer(data, dtype="<f4", count=int(np.prod(dims)), offset=at)
+        at += values.nbytes
+        out[name] = values.reshape(dims).copy()
+    if at != len(data):
+        raise ValueError(f"{path} has {len(data) - at} trailing bytes")
+    return out
+
+
 def _module_of(name: str, suffix: str) -> str:
     return name[: -len(suffix)].removeprefix(_PEFT_PREFIX)
 

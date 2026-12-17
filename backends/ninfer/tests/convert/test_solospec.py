@@ -193,3 +193,16 @@ def test_lora_bin_round_trip(tmp_path):
     assert [(layer, kind) for layer, kind, _ in entries] == [(0, 0), (1, 1)]
     assert entries[1][2].scale == pytest.approx(2.0)
     np.testing.assert_allclose(entries[1][2].a, np.arange(12, dtype=np.float32).reshape(4, 3))
+
+def test_tree_bin_round_trip(tmp_path):
+    from tools.convert.solospec import read_tree_bin, write_tree_bin
+
+    head = read_solospec(RELEASED).litetree if (RELEASED / "manifest.json").exists() else None
+    if head is None:
+        pytest.skip("the released LiteTree head is not downloaded")
+    path = tmp_path / "head.tree"
+    write_tree_bin(head, path)
+    back = read_tree_bin(path)
+    assert sorted(back) == sorted(head.tensors)
+    for name, value in head.tensors.items():
+        np.testing.assert_array_equal(back[name], value)

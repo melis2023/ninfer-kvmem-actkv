@@ -73,4 +73,56 @@ std::vector<LoraFileEntry> read_lora_file(const std::filesystem::path& path) {
     return out;
 }
 
+std::vector<TreeTensor> read_tree_file(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) { throw std::runtime_error("cannot open LiteTree file: " + path.string()); }
+    const std::vector<std::uint8_t> data{std::istreambuf_iterator<char>(file),
+                                        std::istreambuf_iterator<char>()};
+    if (data.size() < 12 || std::memcmp(data.data(), "SLTR", 4) != 0) {
+        throw std::runtime_error("not a LiteTree file: " + path.string());
+    }
+    if (word_at(data, 4) != kVersion) {
+        throw std::runtime_error("unsupported LiteTree file version in " + path.string());
+    }
+    const std::uint32_t count = word_at(data, 8);
+    std::size_t at            = 12;
+    std::vector<TreeTensor> out;
+    out.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if (at + 4 > data.size()) { throw std::runtime_error("truncated LiteTree file: " + path.string()); }
+        const std::uint32_t name_length = word_at(data, at);
+        at += 4;
+        if (at + name_length + 4 > data.size()) {
+            throw std::runtime_error("truncated LiteTree name: " + path.string());
+        }
+        TreeTensor tensor;
+        tensor.name.assign(reinterpret_cast<const char*>(data.data() + at), name_length);
+        at += name_length;
+        const std::uint32_t ndim = word_at(data, at);
+        at += 4;
+        if (ndim == 0 || ndim > 4 || at + std::size_t(ndim) * 4 > data.size()) {
+            throw std::runtime_error("invalid LiteTree shape: " + path.string());
+        }
+        std::size_t count_values = 1;
+        for (std::uint32_t d = 0; d < ndim; ++d) {
+            const auto extent = static_cast<std::int32_t>(word_at(data, at));
+            at += 4;
+            if (extent <= 0) { throw std::runtime_error("invalid LiteTree extent: " + path.string()); }
+            tensor.shape.push_back(extent);
+            count_values *= static_cast<std::size_t>(extent);
+        }
+        if (at + count_values * 4 > data.size()) {
+            throw std::runtime_error("truncated LiteTree values: " + path.string());
+        }
+        tensor.values.resize(count_values);
+        std::memcpy(tensor.values.data(), data.data() + at, count_values * 4);
+        at += count_values * 4;
+        out.push_back(std::move(tensor));
+    }
+    if (at != data.size()) {
+        throw std::runtime_error("trailing bytes in LiteTree file: " + path.string());
+    }
+    return out;
+}
+
 } // namespace ninfer::ops

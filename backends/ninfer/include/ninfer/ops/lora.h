@@ -54,6 +54,18 @@ struct LoraFileEntry {
 // std::runtime_error for a truncated or foreign file.
 [[nodiscard]] std::vector<LoraFileEntry> read_lora_file(const std::filesystem::path& path);
 
+// One LiteTree parameter of the runtime tree file (tools/convert/solospec.py's
+// write_tree_bin): its name, its shape and its float32 values.
+struct TreeTensor {
+    std::string name;
+    std::vector<std::int32_t> shape;
+    std::vector<float> values;
+};
+
+// Reads the LiteTree head's parameters: "SLTR", a version, a count, then one
+// record a tensor. Throws std::runtime_error for a truncated or foreign file.
+[[nodiscard]] std::vector<TreeTensor> read_tree_file(const std::filesystem::path& path);
+
 // The draft block's input rows: the top-k token ids and their softmax weights of
 // each row, blended into one embedding row before the draft pass.
 struct CarryRows {
