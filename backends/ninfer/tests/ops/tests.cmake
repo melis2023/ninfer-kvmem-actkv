@@ -165,8 +165,16 @@ ninfer_add_op_test(ninfer_kv_seal_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_seal.cpp"
   LIBRARIES ninfer_ops)
 
-ninfer_add_op_test(ninfer_lora_test
+ninfer_add_op_test(ninfer_lora_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_solospec_attention_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_solospec_attention.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_litetree_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_litetree.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_kv_plane_types_test

@@ -1415,6 +1415,9 @@ ProgramImpl::decode_raw(std::span<const std::uint32_t> lanes,
         }
         return decode_mtp_batch(lanes, budgets, failed_timing);
     }
+    if (speculative_backend == SpeculativeBackend::SoloSpec) {
+        return decode_solospec_batch(lanes, budgets, failed_timing);
+    }
     return decode_dflash_batch(lanes, budgets, failed_timing);
 }
 

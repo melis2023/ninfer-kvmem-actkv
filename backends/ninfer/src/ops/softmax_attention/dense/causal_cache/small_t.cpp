@@ -424,7 +424,8 @@ void causal_attention_small_t_load_modules(std::int32_t q_heads, std::int32_t kv
         std::int32_t widest_tile = 0;
         for (std::int32_t width = 4; width <= std::min(max_width, 2 * kWidest); ++width) {
             widest_tile = std::max(widest_tile, causal_attention_parallel_tile_width(
-                                                    Geometry::ModelQHeads, width, 1, storage));
+                                                    Geometry::ModelQHeads, width, 1, storage,
+                                                    false));
         }
         small_t_i8_load_modules<Geometry, CausalCachedInput>(widest_tile);
     });
@@ -432,8 +433,8 @@ void causal_attention_small_t_load_modules(std::int32_t q_heads, std::int32_t kv
 
 std::int32_t causal_attention_parallel_tile_width(std::int32_t q_heads, std::int32_t width,
                                                   std::int32_t batch_size,
-                                                  KvCacheStorage storage) {
-    if (batch_size != 1 || !kv_cache_is_int8_family(storage)) { return 0; }
+                                                  KvCacheStorage storage, bool full_visible) {
+    if (full_visible || batch_size != 1 || !kv_cache_is_int8_family(storage)) { return 0; }
     static const int forced = [] {
         const char* value = std::getenv("NINFER_ATTN_PARALLEL_TILES");
         return value == nullptr ? -1 : (value[0] == '1' ? 1 : 0);

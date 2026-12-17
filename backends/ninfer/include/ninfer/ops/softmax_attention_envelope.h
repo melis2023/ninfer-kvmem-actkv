@@ -33,6 +33,13 @@ struct CausalAttentionExecutionEnvelope {
     // engine's whole context, so every envelope of one engine carries the same value. Workspace
     // planned with it reserves for calls of either schedule.
     std::uint32_t invariant_segment_keys = 0;
+    // Every query column attends every key 0..max_visible_keys-1 whatever its own position: the
+    // SoloSpec draft block reads the committed prefix and the whole draft block at once. Only the
+    // cached entry point implements it, on the split-KV routes; a single launch holds at most
+    // 8 (24 query heads) or 6 (16) columns, so wider blocks run as chunks of those widths with
+    // the caller passing one uniform position per chunk. Workspace planning and execution must
+    // use the same hint.
+    bool full_visible = false;
 };
 
 struct ContextAttentionExecutionEnvelope {

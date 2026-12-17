@@ -140,7 +140,8 @@ class WindowMemoryTransfer final : public kvmem::MemoryTransfer {
 public:
     WindowMemoryTransfer(WindowMemoryBackend& backend, const kvmem::WorkingSetPlan& plan,
                          bool verify_restore = true)
-        : backend(backend), plan(plan), asynchronous(backend.program.memory_io && verify_restore && !backend.resident_native) {
+        : backend(backend), plan(plan), asynchronous(backend.program.memory_io &&
+              backend.program.kvmem_options.disk_bytes && verify_restore && !backend.resident_native) {
         auto& seq = backend.sequence;
         auto& p = backend.program;
         const auto count = kv_pages_for_tokens(seq.text_kv_valid);
@@ -214,6 +215,9 @@ public:
         auto& p = backend.program;
         auto& seq = backend.sequence;
         bind_staging();
+        // Every row is a slot of the one pinned batch: logical page IDs are not allocation
+        // groups, so leave record_groups empty to keep physical run merging enabled.
+        const std::span<const std::uint32_t> record_groups;
         if (!spill_ids.empty())
             std::memset(p.memory_kv_staging->data(), 0, spill_ids.size() * backend.page_bytes);
         if (before) {
@@ -222,12 +226,12 @@ public:
                 rows, p.state_images->host_layout().image_bytes, p.compute_streams);
         }
         p.text_kv_pages->physical_pool().copy_to_host_records(sources, spill_records,
-            spill_ids, backend.layout, p.compute_streams);
+            record_groups, backend.layout, p.compute_streams);
         if (backend.mtp_layout) {
             std::vector<std::byte*> mtp_records;
             for (auto* record : spill_records) mtp_records.push_back(record + backend.layout.page_stride);
             p.backend_kv_pages->physical_pool().copy_to_host_records(mtp_sources, mtp_records,
-                spill_ids, *backend.mtp_layout, p.compute_streams);
+                record_groups, *backend.mtp_layout, p.compute_streams);
         }
         p.device.synchronize();
         for (std::size_t i = 0; i < spill_ids.size(); ++i) {
@@ -336,8 +340,9 @@ public:
         for (std::uint32_t i = 0; i < selected.size(); ++i) {
             destinations.push_back(p.text_kv_addresses->physical_page(seq.kv->text, i));
         }
+        const std::span<const std::uint32_t> record_groups;
         auto& pool = p.text_kv_pages->physical_pool();
-        pool.copy_from_host_records(restore_records, selected, destinations, backend.layout, p.compute_streams);
+        pool.copy_from_host_records(restore_records, record_groups, destinations, backend.layout, p.compute_streams);
         std::vector<DeviceKVPageHandle> mtp_destinations;
         if (backend.mtp_layout) {
             std::vector<const std::byte*> mtp_records;
@@ -346,7 +351,7 @@ public:
                     static_cast<std::uint32_t>(i)));
                 mtp_records.push_back(restore_records[i] + backend.layout.page_stride);
             }
-            p.backend_kv_pages->physical_pool().copy_from_host_records(mtp_records, selected,
+            p.backend_kv_pages->physical_pool().copy_from_host_records(mtp_records, record_groups,
                 mtp_destinations, *backend.mtp_layout, p.compute_streams);
         }
         p.device.synchronize();
@@ -1022,7 +1027,7 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
         }
         const kvmem::MemoryBudget budget{kvmem_options.selected_tokens, kvmem_options.reserve_tokens,
             kvmem_window_tokens, memory_retained_budget};
-        if (memory_io) {
+        if (memory_io && kvmem_options.disk_bytes) {
             auto session = std::make_unique<kvmem::MemorySession>(backend);
             session->prepare(backend->stamp(), selected, mandatory, budget);
             sequence.window.pending_window_begin = begin;
@@ -1064,10 +1069,15 @@ bool ProgramImpl::prepare_decode_memory(SequenceHandle handle) {
     if (!valid_sequence(handle)) throw std::logic_error("KVMem decode preparation has a stale sequence");
     if (memory_pending(handle)) return false;
     auto& sequence = active_sequence(ContractAccess::lane(handle).value);
-    const auto append = backend_kv_pages ? std::max(draft_window, ngram_draft_window) + draft_window : 1U;
+    const auto append =
+        speculative_backend == SpeculativeBackend::SoloSpec
+            ? draft_window + 1U
+            : (backend_kv_pages ? std::max(draft_window, ngram_draft_window) + draft_window : 1U);
+    // Host-only KVMem waits inline: a pending background append must not return the decode
+    // row to the Engine, whose idle wait is a full timer tick. The SSD tier still overlaps.
     return prepare_window(sequence, sequence.execution_frontier,
-        std::min(capacity, sequence.execution_frontier + append), false, true,
-        kvmem::SelectionReason::DecodePressure);
+        std::min(capacity, sequence.execution_frontier + append), false,
+        kvmem_options.disk_bytes != 0, kvmem::SelectionReason::DecodePressure);
 }
 std::uint32_t ProgramImpl::memory_control_chunk() const noexcept {
     return memory_io ? std::min(prefill_chunk, kvmem_options.reserve_tokens) : UINT32_MAX;
@@ -1078,7 +1088,8 @@ bool ProgramImpl::prepare_control_memory(SequenceHandle handle, std::uint32_t to
     if (memory_pending(handle)) return false;
     auto& sequence = active_sequence(ContractAccess::lane(handle).value);
     return prepare_window(sequence, sequence.execution_frontier,
-                          sequence.execution_frontier + tokens, false, true,
+                          sequence.execution_frontier + tokens, false,
+                          kvmem_options.disk_bytes != 0,
                           kvmem::SelectionReason::DecodePressure);
 }
 bool ProgramImpl::cancel_memory_ready(SequenceHandle handle) noexcept {
@@ -1115,8 +1126,10 @@ void ProgramImpl::archive_memory_window(SequenceState& sequence) {
 
 bool ProgramImpl::memory_query_probe(const SequenceState& sequence, std::uint32_t prompt_tokens) const {
     const auto& window = sequence.window;
-    const auto workspace = backend_kv_pages
-        ? std::max(draft_window, ngram_draft_window) + draft_window : 0U;
+    const auto workspace =
+        backend_kv_pages
+            ? std::max(draft_window, ngram_draft_window) + draft_window
+            : (speculative_backend == SpeculativeBackend::SoloSpec ? draft_window + 1U : 0U);
     const auto admission = kvmem::query_replay_plan(
         {window.query_begin, window.query_end}, window.query_begin, prompt_tokens,
         kvmem_options.query_replay_max_tokens, page_tokens,
@@ -1375,8 +1388,10 @@ bool ProgramImpl::rewind_memory_query(SequenceState& sequence) {
     window.query_selected = window.selector->pick_scored_blocks(
         candidates, scores, window.query_required,
         static_cast<std::uint32_t>(kvmem_options.selected_tokens / page_tokens), true);
-    const auto workspace = backend_kv_pages
-        ? std::max(draft_window, ngram_draft_window) + draft_window : 0U;
+    const auto workspace =
+        backend_kv_pages
+            ? std::max(draft_window, ngram_draft_window) + draft_window
+            : (speculative_backend == SpeculativeBackend::SoloSpec ? draft_window + 1U : 0U);
     const auto admission = kvmem::query_replay_plan(
         {window.query_begin, window.query_end}, frontier, sequence.text_kv_valid,
         kvmem_options.query_replay_max_tokens, page_tokens,

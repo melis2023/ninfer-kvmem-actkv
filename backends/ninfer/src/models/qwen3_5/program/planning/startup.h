@@ -245,6 +245,13 @@ struct SequencePlanImpl {
     return std::max(plan.draft_window, plan.ngram_draft_window);
 }
 
+// The SoloSpec draft pass advances each lane's GDN state into a scratch slot without disturbing
+// the committed state the verifier reads. The slots sit past the catalog's slots and before the
+// stop-string hold images.
+[[nodiscard]] inline std::uint32_t solo_spec_scratch_slots(const SequencePlanImpl& plan) noexcept {
+    return plan.speculative_backend == SpeculativeBackend::SoloSpec ? plan.max_concurrency : 0U;
+}
+
 // The widest proposal a masked drafter makes: its draft window, or above one request the copy
 // window when wider, since a copy round of several rows runs the drafter at the round's width
 // (execution/draft.cpp). A copy window past 15 holds one request, whose copy rounds skip it.

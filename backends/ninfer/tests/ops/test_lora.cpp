@@ -56,7 +56,7 @@ int run(const Case& c) {
             double sum = 0.0;
             for (int i = 0; i < c.in; ++i) {
                 sum += static_cast<double>(round_bf16(a[r * c.in + i])) *
-                       static_cast<double>(round_bf16(x[i * c.tokens + t]));
+                       static_cast<double>(round_bf16(x[i + c.in * t]));
             }
             z[r * c.tokens + t] = sum;
         }
@@ -67,7 +67,7 @@ int run(const Case& c) {
             for (int r = 0; r < c.rank; ++r) {
                 sum += static_cast<double>(round_bf16(b[o * c.rank + r])) * z[r * c.tokens + t];
             }
-            y[o * c.tokens + t] += static_cast<double>(c.scale) * sum;
+            y[o + c.out * t] += static_cast<double>(c.scale) * sum;
         }
     }
 
@@ -96,8 +96,8 @@ int run(const Case& c) {
     }
 
     Tensor xv(xd.data(), DType::BF16, {c.in, c.tokens});
-    Tensor av(ad.data(), DType::BF16, {c.rank, c.in});
-    Tensor bv(bd.data(), DType::BF16, {c.out, c.rank});
+    Tensor av(ad.data(), DType::BF16, {c.in, c.rank});
+    Tensor bv(bd.data(), DType::BF16, {c.rank, c.out});
     Tensor yv(yd.data(), c.bf16_out ? DType::BF16 : DType::FP32, {c.out, c.tokens});
     Tensor zv(zd.data(), DType::FP32, {c.rank, c.tokens});
     ops::lora_apply(xv, av, bv, yv, zv, c.scale, nullptr);

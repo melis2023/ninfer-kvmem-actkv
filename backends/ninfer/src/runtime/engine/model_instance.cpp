@@ -387,6 +387,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     }
     // An automatic count with a block drafter looks no further than a speculative round's rows;
     // MTP runs ordinary rounds past them.
+    if (options.speculative.backend == SpeculativeBackend::SoloSpec &&
+        options.speculative.draft_tokens == 0) {
+        options.speculative.draft_tokens = 31;
+    }
     if (options.max_concurrency_auto && options.speculative.backend != SpeculativeBackend::None &&
         options.speculative.backend != SpeculativeBackend::Mtp) {
         options.max_concurrency = std::min(options.max_concurrency, kMaximumSpeculativeRows);

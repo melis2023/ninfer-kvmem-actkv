@@ -286,6 +286,80 @@ def read_tree_bin(path: Path) -> dict[str, np.ndarray]:
     return out
 
 
+# The runtime vocabulary tables of the LiteTree head: "SLTT", a version, vocab, r, then
+# unary [vocab], child [vocab][512] and parent [vocab][512], little-endian float32.
+TABLES_MAGIC = b"SLTT"
+TABLES_VERSION = 1
+
+
+def write_litetree_tables(embedding, head: LiteTreeHead, path: Path, device: str | None = None,
+                          chunk_rows: int = 16384) -> None:
+    """Projects the base BF16 embedding through the LiteTree head's vocabulary matrices.
+
+    `embedding` is (vocab, 5120) BF16 values: a path to a raw little-endian BF16 matrix (as
+    extracted from the base model's safetensors) or a 2-D array-like. The projection follows
+    NVlabs/SoloSpec's `litetree_head._project_vocab`: per-row RMS normalization with eps 1e-5,
+    BF16 linear projections through w, Wv and Wu, and layer normalization of the parent rows.
+    """
+    import struct
+
+    import torch
+    import torch.nn.functional as F
+
+    if isinstance(embedding, (str, Path)):
+        raw = Path(embedding)
+        values = np.memmap(raw, dtype="<u2", mode="r")
+        if values.size % 5120 != 0:
+            raise ValueError(f"{raw} is not a row-major BF16 [vocab, 5120] matrix")
+        embedding = torch.from_numpy(np.array(values, dtype="<u2").reshape(-1, 5120)).view(
+            torch.bfloat16)
+    elif not isinstance(embedding, torch.Tensor):
+        embedding = torch.from_numpy(np.ascontiguousarray(embedding, dtype=np.float32)).to(
+            torch.bfloat16)
+    if embedding.ndim != 2 or embedding.shape[1] != 5120 or embedding.dtype != torch.bfloat16:
+        raise ValueError("the LiteTree scorer needs the target's BF16 [vocab, 5120] embedding")
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    target = torch.device(device)
+    state = {name: torch.from_numpy(np.asarray(value, dtype=np.float32)).to(target)
+             for name, value in head.tensors.items()}
+    vocab = int(embedding.shape[0])
+    tiles = [torch.empty((vocab, width), device=target, dtype=torch.float32)
+             for width in (1, 512, 512)]
+    embedding = embedding.to(device=target)
+    autocast = "cuda" if target.type == "cuda" else "cpu"
+    with torch.no_grad():
+        for start in range(0, vocab, chunk_rows):
+            stop = min(start + chunk_rows, vocab)
+            rows = embedding[start:stop].to(dtype=torch.float32)
+            rows = rows * torch.rsqrt(rows.pow(2).mean(-1, keepdim=True) + 1e-5)
+            with torch.autocast(autocast, dtype=torch.bfloat16):
+                unary = F.linear(rows, state["w.weight"]).float()
+                child = F.linear(rows, state["Wv.weight"]).float()
+                parent = F.linear(rows, state["Wu.weight"]).float()
+            tiles[0][start:stop] = unary
+            tiles[1][start:stop] = child
+            tiles[2][start:stop] = F.layer_norm(parent, (512,))
+    unary = tiles[0][:, 0].contiguous().cpu().numpy().astype("<f4")
+    child = tiles[1].contiguous().cpu().numpy().astype("<f4")
+    parent = tiles[2].contiguous().cpu().numpy().astype("<f4")
+    with Path(path).open("wb") as fh:
+        fh.write(TABLES_MAGIC)
+        fh.write(struct.pack("<III", TABLES_VERSION, vocab, 512))
+        fh.write(unary.tobytes())
+        fh.write(child.tobytes())
+        fh.write(parent.tobytes())
+
+
+def write_litetree_runtime(adapter: SoloSpecAdapter, embedding, device: str | None = None) -> None:
+    """Writes the LiteTree runtime files beside the adapter's head.safetensors."""
+    if adapter.litetree is None:
+        raise ValueError("the adapter has no LiteTree head")
+    tree = Path(adapter.directory) / "litetree"
+    write_tree_bin(adapter.litetree, tree / "head.bin")
+    write_litetree_tables(embedding, adapter.litetree, tree / "tables.bin", device)
+
+
 def _module_of(name: str, suffix: str) -> str:
     return name[: -len(suffix)].removeprefix(_PEFT_PREFIX)
 
@@ -302,3 +376,30 @@ def _load_safetensors(path: Path) -> dict[str, np.ndarray]:
     from safetensors.numpy import load_file
 
     return load_file(str(path))
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Writes adapter.lora and the LiteTree runtime files for an official adapter directory."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adapter", required=True, type=Path,
+                        help="official SoloSpec adapter directory with adapter_model.safetensors")
+    parser.add_argument("--embedding", type=Path, default=None,
+                        help="raw BF16 [vocab, 5120] base token embedding file for the LiteTree "
+                             "vocabulary tables")
+    parser.add_argument("--lora-only", action="store_true",
+                        help="write adapter.lora without requiring the embedding")
+    parser.add_argument("--device", default=None, help="torch device for the vocabulary tables")
+    args = parser.parse_args(argv)
+    adapter = read_solospec(args.adapter)
+    write_lora_bin(adapter, args.adapter / "adapter.lora")
+    if not args.lora_only:
+        if args.embedding is None:
+            parser.error("--embedding is required unless --lora-only is given")
+        write_litetree_runtime(adapter, args.embedding, args.device)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

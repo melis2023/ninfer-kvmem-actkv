@@ -433,6 +433,7 @@ int main(int argc, char** argv) {
         engine_options.loop_kv                  = cli.loop_kv;
         engine_options.loop_depth               = cli.loop_depth;
         engine_options.speculative              = cli.speculative;
+        engine_options.solospec_adapter         = cli.solospec_adapter;
         engine_options.gumbel_sampling          = cli.gumbel_sampling;
         engine_options.enable_vision            = cli.enable_vision;
         engine_options.vision_residency         = cli.vision_residency;

@@ -1344,6 +1344,7 @@ public:
     DecodeGraphFamily mtp_graphs;
     DecodeGraphFamily dflash_graphs;
     DecodeGraphFamily ngram_graphs;
+    DecodeGraphFamily solospec_graphs;
 
     std::optional<PinnedHostBuffer> round_host;
     std::optional<PinnedHostBuffer> score_logprobs_host;
@@ -1817,6 +1818,14 @@ private:
         bool tail_hidden_valid           = false;
     };
     std::uint32_t stop_hold_slots_ = 0;
+    // SoloSpec's per-lane draft GDN scratch slots, reserved just before the stop-string holds.
+    std::uint32_t solo_scratch_slots_ = 0;
+    // SoloSpec carry validity: a lane's carried block matches its frontier and pending token.
+    std::array<bool, kMaximumConcurrency> solospec_carry_valid_{};
+    std::array<std::uint32_t, kMaximumConcurrency> solospec_carry_frontier_{};
+    std::array<TokenId, kMaximumConcurrency> solospec_carry_pending_{};
+    std::int32_t solospec_mask_token_id_ = 0;
+    [[nodiscard]] std::int32_t solo_scratch_slot(std::uint32_t lane) const noexcept;
     std::array<std::optional<StopHold>, kMaximumConcurrency> stop_holds_;
     // The hold image each lane holds (an index among the last stop_hold_slots_ pool slots), and
     // the free ones (bit i: image i). Past kDefaultCheckpointImages lanes the images are shared.
@@ -2237,6 +2246,10 @@ private:
     decode_dflash_batch(std::span<const std::uint32_t> lanes,
                         std::span<const runtime::RoundBudget> budgets,
                         runtime::ExecutionTiming* failed_timing);
+    [[nodiscard]] runtime::BatchedGeneratedRound
+    decode_solospec_batch(std::span<const std::uint32_t> lanes,
+                          std::span<const runtime::RoundBudget> budgets,
+                          runtime::ExecutionTiming* failed_timing);
     void resize_sequence_kv_entitlement(SequenceState& sequence, std::uint32_t text_pages,
                                         std::uint32_t backend_pages);
     void bind_sequence_kv(SequenceState& sequence);

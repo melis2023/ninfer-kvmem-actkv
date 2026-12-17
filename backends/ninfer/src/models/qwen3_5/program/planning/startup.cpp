@@ -149,7 +149,8 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     }
     const std::int32_t state_image_slots = checked_i32(
         static_cast<std::uint64_t>(plan.max_concurrency) + *plan.context_cache.device_state_slots +
-            stop_hold_slots(plan.context_cache, plan.max_concurrency),
+            stop_hold_slots(plan.context_cache, plan.max_concurrency) +
+            solo_spec_scratch_slots(plan),
         "Qwen3.5 StateImage slot count exceeds int32");
     const auto effective_prefill_chunk =
         static_cast<std::int32_t>(std::min(plan.prefill_chunk, plan.capacity));
@@ -628,7 +629,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
     const ops::CausalAttentionExecutionEnvelope verify_envelope{
         .min_visible_keys       = 1,
         .max_visible_keys       = plan.capacity,
-        .wide_verification      = plan.ngram_draft_window > 15,
+        .wide_verification      = plan.ngram_draft_window > 15 ||
+                             plan.speculative_backend == SpeculativeBackend::SoloSpec,
         .invariant_segment_keys = segment_keys};
 
     const auto matrix  = [](WorkspaceLayoutBuilder& layout, DType dtype, std::int32_t rows,
@@ -1283,6 +1285,45 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
         }
     }
 
+    if (plan.speculative_backend == SpeculativeBackend::SoloSpec) {
+        const ops::CausalAttentionExecutionEnvelope draft_envelope{
+            .min_visible_keys = 1, .max_visible_keys = plan.capacity, .full_visible = true};
+        const auto draft_drafts = static_cast<std::int32_t>(kSoloSpecDrafts);
+        const auto draft_width  = static_cast<std::int32_t>(kSoloSpecWidth);
+        WorkspaceLayoutBuilder draft;
+        // The blended draft inputs: the per-slot gathered embeddings and the blended matrix.
+        matrix(draft, DType::BF16, dimension(config.hidden_size) * kSoloSpecCarryTopK, draft_width);
+        matrix(draft, DType::BF16, dimension(config.hidden_size), draft_width);
+        (void)draft.alloc(DType::I32, {draft_width});
+        (void)draft.alloc(DType::I32, {1});
+        (void)draft.alloc(DType::I32, {1});
+        (void)draft.alloc(DType::I32, {1});
+        matrix(draft, DType::BF16, dimension(config.hidden_size), draft_width);
+        target_body(draft, draft_width, draft_width, qwen3_5::TextPhase::Verify,
+                    GdnWorkspacePath::Prefill, 1, draft_width, draft_width, draft_envelope);
+
+        WorkspaceLayoutBuilder verify;
+        matrix(verify, DType::BF16, dimension(config.hidden_size), draft_width);
+        target_body(verify, draft_width, draft_width, qwen3_5::TextPhase::Verify,
+                    GdnWorkspacePath::ReplayRecord, 1, draft_width, draft_width, verify_envelope);
+        const std::size_t accept = ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(
+            dimension(parameters.model.resources().public_token_count), draft_drafts,
+            draft_drafts, 1, 1);
+        const std::size_t gather = ops::logprob_topk_workspace_capacity_bytes(
+            dimension(parameters.model.resources().public_token_count), draft_width);
+        WorkspaceLayoutBuilder tree;
+        (void)tree.alloc(DType::I32, {20, 31});
+        (void)tree.alloc(DType::FP32, {20, 31});
+        (void)tree.alloc(DType::FP32, {20, 21, 31});
+        (void)tree.alloc(DType::BF16, {5120, 31});
+        (void)tree.alloc(DType::BF16, {512, 31});
+        (void)tree.alloc(DType::FP32, {512, 31});
+        (void)tree.alloc(DType::FP32, {544, 31});
+        (void)tree.alloc(DType::FP32, {31});
+        out.mtp_round =
+            std::max({accept, finish(draft), finish(verify), gather, finish(tree)});
+    }
+
     if (plan.features.masked_draft()) {
         {
             const auto* draft = &*parameters.model.config().draft;
@@ -1790,6 +1831,28 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
     }
     case SpeculativeBackend::DSpark:
         throw std::invalid_argument("--spec dspark drafts for DeepSeek-V4.1 only");
+    case SpeculativeBackend::SoloSpec:
+        if (options.solospec_adapter.empty()) {
+            throw std::invalid_argument("--spec solospec requires --solospec-adapter DIR");
+        }
+        if (options.speculative.draft_tokens != kSoloSpecDrafts) {
+            throw std::invalid_argument("SoloSpec drafts a fixed 32-slot block (31 drafts)");
+        }
+        if (parameters.text.rank_count != 1 || parameters.text.tensor_parallel() ||
+            device.size() != 1) {
+            throw std::invalid_argument("--spec solospec runs on one device");
+        }
+        if (options.max_concurrency > kMaximumSpeculativeRows) {
+            throw std::invalid_argument("--spec solospec runs at most " +
+                                        std::to_string(kMaximumSpeculativeRows) +
+                                        " concurrent requests");
+        }
+        if (options.kvmem.selected_tokens != 0 &&
+            options.kvmem.reserve_tokens < kSoloSpecWidth) {
+            throw std::invalid_argument(
+                "--spec solospec with KVMem needs --kvmem-gen-reserve at least 32 tokens");
+        }
+        break;
     }
     // 12.0 is admitted alongside the qualified capabilities: consumer Blackwell runs the same
     // warp-level mma.sync schedules this family is written against, with the same 100 KiB of shared
@@ -1990,6 +2053,25 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                 checked_mul(family_allowance(impl->ngram_draft_window),
                                             copy_batches, "ngram MTP graph allowance"),
                                 "MTP exact-b graph allowance");
+            }
+        } else if (impl->speculative_backend == SpeculativeBackend::SoloSpec) {
+            // Full-width SoloSpec rounds run two target passes (the LoRA draft block and the
+            // target verification) per frontier over the device KV window.
+            if (impl->parameters->model.litetree() != nullptr && graph_capacity > kSoloSpecWidth) {
+                const auto profiles = solospec_graph_profiles(
+                    graph_capacity, attention_geometry, impl->kv_storage);
+                impl->graph_allowance_bytes = checked_mul(
+                    graph_topology_allowance(
+                        profiles,
+                        [&](GraphExecutionProfile profile) -> std::size_t {
+                            if (inputs.measured_graph_price) { return measured_draft_class; }
+                            const std::uint64_t final_visible = std::min<std::uint64_t>(
+                                graph_capacity,
+                                static_cast<std::uint64_t>(profile.max) + kSoloSpecWidth);
+                            return (final_visible <= 4096 ? 64ULL : 96ULL) * kMiB;
+                        },
+                        "SoloSpec graph allowance"),
+                    graph_rows(impl->max_concurrency), "SoloSpec exact-b graph allowance");
             }
         } else {
             // Each DFlash family's profiles are captured at the family's own window for every
@@ -2268,6 +2350,13 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     };
     inputs.kvmem_window_tokens = static_cast<std::uint32_t>(options.kvmem.device_tokens());
     inputs.kvmem               = options.kvmem;
+    if (options.speculative.backend == SpeculativeBackend::SoloSpec) {
+        const std::uint32_t graph_capacity =
+            inputs.kvmem_window_tokens ? inputs.kvmem_window_tokens : inputs.capacity;
+        if (parameters.model.litetree() == nullptr || graph_capacity <= kSoloSpecWidth) {
+            inputs.use_cuda_graph = false;
+        }
+    }
     const std::uint32_t logical_pages =
         page_count(inputs.kvmem_window_tokens ? inputs.kvmem_window_tokens : inputs.capacity);
     // Injected graft prefixes hold their Main pages for good, on top of what requests use.

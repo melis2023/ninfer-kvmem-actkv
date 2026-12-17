@@ -18,6 +18,7 @@ namespace ninfer::product {
     if (value == "dflash2") { return SpeculativeBackend::DFlash2; }
     if (value == "dspark") { return SpeculativeBackend::DSpark; }
     if (value == "dspine") { return SpeculativeBackend::DSpine; }
+    if (value == "solospec") { return SpeculativeBackend::SoloSpec; }
     throw std::invalid_argument("invalid speculative backend: " + std::string(value));
 }
 
@@ -35,6 +36,8 @@ namespace ninfer::product {
         return "dspark";
     case SpeculativeBackend::DSpine:
         return "dspine";
+    case SpeculativeBackend::SoloSpec:
+        return "solospec";
     }
     return "unknown";
 }
@@ -48,7 +51,8 @@ inline void apply_default_ngram_draft_tokens(SpeculativeOptions& options,
                                              bool width_explicit) noexcept {
     if (!width_explicit && options.backend != SpeculativeBackend::None &&
         options.backend != SpeculativeBackend::DSpark &&
-        options.backend != SpeculativeBackend::DSpine) {
+        options.backend != SpeculativeBackend::DSpine &&
+        options.backend != SpeculativeBackend::SoloSpec) {
         options.ngram_draft_tokens = kDefaultNgramDraftTokens;
     }
 }
@@ -176,6 +180,18 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         if (options.draft_tokens == 0 || options.draft_tokens > 15) {
             throw OptionConflict({"spec", "draft-tokens"},
                                  "--spec dspine requires --draft-tokens in [1,15]");
+        }
+        return;
+    case SpeculativeBackend::SoloSpec:
+        // The SoloSpec draft block is fixed at 32 slots: the anchor plus 31 proposals.
+        if (options.draft_tokens != 0 && options.draft_tokens != 31) {
+            throw OptionConflict({"spec", "draft-tokens"},
+                                 "--spec solospec drafts a fixed 32-token block; omit "
+                                 "--draft-tokens or set it to 31");
+        }
+        if (options.proposal_head != ProposalHead::Auto) {
+            throw OptionConflict({"spec", "lm-head-draft"},
+                                 "--spec solospec uses the target's full output head");
         }
         return;
     }

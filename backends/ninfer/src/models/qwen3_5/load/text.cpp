@@ -859,7 +859,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
     std::vector<std::string> head_inputs{"text/final_hidden"};
     // A standalone DSpine drafter reads the head through the target's own use of it.
     if (options.speculative != SpeculativeBackend::None && !options.proposal_enabled() &&
-        !options.dspine()) {
+        !options.dspine() && !options.speculative_component().empty()) {
         head_inputs.push_back(std::string(options.speculative_component()) + "/final_hidden");
     }
     if (options.tensor_parallel && !options.lm_head_q4 && !options.lm_head_q6) {

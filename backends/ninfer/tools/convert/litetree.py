@@ -3,7 +3,9 @@
 This is the readable form of `_head_scores_kernel`, `_lattice_sort_kernel` and
 `_lattice_tree_lazy_kernel` in NVlabs/SoloSpec's `litetree_kernels.py`: one
 score lattice of 31 draft rows by 21 slots by K children, then a best-first
-32-node verification tree. Everything is float32 unless a step says otherwise.
+32-node verification tree and its greedy root-to-leaf chain. Everything is
+float32 unless a step says otherwise; the BF16 boundaries of the reference are
+spelled out where they apply.
 """
 
 import numpy as np
@@ -42,33 +44,37 @@ def head_scores(state: dict, ids: np.ndarray, lp: np.ndarray, root: int,
     """The normalized log-scores [31, 21, 20] the tree builder consumes.
 
     ids [31, K] and lp [31, K] are the proposal and its log-probabilities,
-    hidden [31, R] the draft hidden states, and unary [V], child [V, R] and
-    parent [V, R] the vocabulary projections of the target embedding.
+    hidden [31, R] the draft hidden states (BF16-rounded as the draft emits
+    them), and unary [V], child [V, R] and parent [V, R] the vocabulary
+    projections of the target embedding.
     """
-    hidden = np.ascontiguousarray(hidden, dtype=np.float32)
+    hidden = bf16(np.ascontiguousarray(hidden, dtype=np.float32))
     square = hidden.astype(np.float64) ** 2
     mean_square = square.mean(-1)
     norm = bf16(hidden / np.sqrt(mean_square[..., None] + 1e-5).astype(np.float32))
     none0 = none_mass(lp)
 
-    raw = norm @ state["Wh.weight"].T  # [31, R]
+    # The reference matmul rounds its operands and result to BF16.
+    wh = bf16(np.asarray(state["Wh.weight"], dtype=np.float32))
+    raw = bf16(norm @ wh.T)  # [31, R]
     mu = raw.mean(-1, keepdims=True)
     variance = ((raw - mu) ** 2).mean(-1, keepdims=True)
     hp = (raw - mu) / np.sqrt(variance + 1e-5)  # the layer norm the mix reads and keeps
     mix = np.concatenate((state["M.weight"], state["Wm.weight"]), axis=0).T
     mixed = hp @ mix
 
+    # The reference splits mlp.0.weight into (72, 21, 1, 21, 32) columns; the hidden part
+    # starts at column 72 + 21 + 1 + 21 = 115 and the row one-hots at columns 41..71.
     row_weight = np.concatenate(
-        (state["mlp.0.weight"][:, :72], state["mlp.0.weight"][:, 2 * K + 1 + 21 + 1 + 21:]),
-        axis=1).T
+        (state["mlp.0.weight"][:, :72], state["mlp.0.weight"][:, 72 + SLOTS + 1 + SLOTS:]), axis=1).T
     slot_weight = state["mlp.0.weight"][:, 72:72 + SLOTS].T
     parent_log_p = state["mlp.0.weight"][:, 72 + SLOTS].reshape(-1)
     parent_rank = state["mlp.0.weight"][:, 73 + SLOTS:73 + SLOTS + SLOTS].T
     second_weight = state["mlp.2.weight"].T
-    w_plp = parent_log_p
-    q_next, q_previous = state["q.weight"][0][:21], state["q.weight"][0][21:]
+    q_next, q_previous = state["q.weight"][0][:SLOTS], state["q.weight"][0][SLOTS:]
 
     result = np.empty((ROWS, SLOTS, K), dtype=np.float32)
+    s_idx = np.arange(SLOTS)
     for j in range(ROWS):
         xa = np.zeros(64, dtype=np.float32)
         xa[:K] = lp[j]
@@ -80,7 +86,6 @@ def head_scores(state: dict, ids: np.ndarray, lp: np.ndarray, root: int,
 
         ids_j = ids[j]
         lp_j = lp[j]
-        s_idx = np.arange(SLOTS)
         has_par = (j >= 1) & (s_idx < K)
         ptok = np.where(has_par, ids[j - 1][np.minimum(s_idx, K - 1)], root)
         plp = np.where(has_par, lp[j - 1][np.minimum(s_idx, K - 1)], 0.0)
@@ -98,12 +103,10 @@ def head_scores(state: dict, ids: np.ndarray, lp: np.ndarray, root: int,
         a = state["mlp.0.bias"].astype(np.float32) + row_weight[2 * K + 1 + j]
         a = a + (xa[:, None] * row_weight[ia]).sum(0)
         a = a + (xh[:, None] * row_weight[2 * K + 1 + ROWS:2 * K + 1 + ROWS + MH]).sum(0)
-        live = s_idx < K
-        ws = np.zeros((SLOTS, HID), dtype=np.float32)
-        wp = np.zeros((SLOTS, HID), dtype=np.float32)
-        ws[live] = slot_weight[s_idx[live]]
-        wp[live] = parent_rank[pin[live]]
-        pre = a[None, :] + ws + plp[:, None] * w_plp[None, :] + wp
+        # Slot 20 is the no-parent slot (the root at row 0); it reads its own weights too.
+        ws = slot_weight[s_idx]
+        wp = parent_rank[pin]
+        pre = a[None, :] + ws + plp[:, None] * parent_log_p[None, :] + wp
         act = pre * (1.0 / (1.0 + np.exp(-pre)))
         acc = act @ second_weight + state["mlp.2.bias"]
 
@@ -128,66 +131,67 @@ def head_scores(state: dict, ids: np.ndarray, lp: np.ndarray, root: int,
 
 
 def lattice_sort(scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Per row and slot, the children's rank and score in descending order."""
+    """Per row and slot, the sorted candidate indices and their scores.
+
+    As the Triton sort kernel writes them: srank[j, s, pos] is the candidate index
+    with the pos-th highest score (lowest index on ties) and sscore[j, s, pos] is
+    that score.
+    """
     ranks = np.zeros(scores.shape, dtype=np.int32)
     ordered = np.zeros(scores.shape, dtype=np.float32)
     for j in range(scores.shape[0]):
         for s in range(SLOTS):
             row = scores[j, s]
-            order = sorted(range(K), key=lambda c: (-row[c], c))
-            for rank, c in enumerate(order):
-                ranks[j, s, c] = rank
-                ordered[j, s, c] = row[c]
+            order = sorted(range(K), key=lambda c: (-float(row[c]), c))
+            for pos, c in enumerate(order):
+                ranks[j, s, pos] = c
+                ordered[j, s, pos] = row[c]
     return ranks, ordered
 
 
 def build_tree(scores: np.ndarray, ids: np.ndarray, seed: int,
                budget: int = BUDGET) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """The best-first verification tree: token ids, parents and depths."""
-    ranks, ordered = lattice_sort(scores)
-    ranks = ranks.reshape(-1)
-    ordered = ordered.reshape(-1)
+    srank, sscore = lattice_sort(scores)
     tokens = np.zeros(budget, dtype=np.int64)
     parents = np.zeros(budget, dtype=np.int32)
     depths = np.zeros(budget, dtype=np.int64)
     tokens[0] = seed
     parents[0] = -1
 
-    entries = budget
-    sc = np.full(entries, -np.inf, dtype=np.float64)
-    cum = np.zeros(entries, dtype=np.float64)
-    row = np.zeros(entries, dtype=np.int32)
-    slot = np.zeros(entries, dtype=np.int32)
-    ptr = np.zeros(entries, dtype=np.int32)
-    rk = np.zeros(entries, dtype=np.int32)
+    sc = np.full(budget, -np.inf, dtype=np.float64)
+    cum = np.zeros(budget, dtype=np.float64)
+    row = np.zeros(budget, dtype=np.int32)
+    slot = np.zeros(budget, dtype=np.int32)
+    ptr = np.zeros(budget, dtype=np.int32)
+    rk = np.zeros(budget, dtype=np.int32)
 
-    sc[0] = ordered[((ROWS - 1) * SLOTS + SLOTS - 1) * K]
+    sc[0] = sscore[0, SLOTS - 1, 0]
     slot[0] = SLOTS - 1
-    rk[0] = ranks[((ROWS - 1) * SLOTS + SLOTS - 1) * K]
+    rk[0] = srank[0, SLOTS - 1, 0]
 
     for node in range(1, budget):
         best = int(np.argmax(sc))
-        rank = int(rk[best])
-        r_w, s_w, p_w, c_w = int(row[best]), int(slot[best]), int(ptr[best]), float(cum[best])
+        w = best
+        rank = int(rk[w])
+        r_w, s_w, p_w, c_w = int(row[w]), int(slot[w]), int(ptr[w]), float(cum[w])
         depth = r_w + 1
         tokens[node] = ids[r_w, rank]
-        parents[node] = best
+        parents[node] = w
         depths[node] = depth
-        mx = sc[best]
+        mx = float(sc[w])
 
         nxt = p_w + 1
         has_next = nxt < K
-        base = (r_w * SLOTS + s_w) * K
-        nr = int(ranks[base + nxt]) if has_next else 0
-        ns = float(ordered[base + nxt]) if has_next else 0.0
+        nr = int(srank[r_w, s_w, nxt]) if has_next else 0
+        ns = float(sscore[r_w, s_w, nxt]) if has_next else 0.0
         has_child = depth < ROWS
-        cbase = (depth * SLOTS + rank) * K
-        cr = int(ranks[cbase]) if has_child else 0
-        cs = float(ordered[cbase]) if has_child else 0.0
+        cr = int(srank[depth, rank, 0]) if has_child else 0
+        cs = float(sscore[depth, rank, 0]) if has_child else 0.0
 
-        sc[best] = c_w + ns if has_next else -np.inf
-        rk[best] = nr
-        ptr[best] = nxt
+        sc[w] = c_w + ns if has_next else -np.inf
+        rk[w] = nr
+        ptr[w] = nxt
         sc[node] = mx + cs if has_child else -np.inf
         cum[node] = mx
         row[node] = depth
@@ -195,3 +199,15 @@ def build_tree(scores: np.ndarray, ids: np.ndarray, seed: int,
         ptr[node] = 0
         rk[node] = cr
     return tokens, parents, depths
+
+
+def greedy_chain(scores: np.ndarray, ids: np.ndarray) -> np.ndarray:
+    """The best single root-to-leaf chain through the score lattice: [ROWS] token ids."""
+    chain = np.zeros(ROWS, dtype=np.int64)
+    slot = SLOTS - 1
+    for j in range(ROWS):
+        row = scores[j, slot]
+        best = min(range(K), key=lambda c: (-float(row[c]), c))
+        chain[j] = ids[j, best]
+        slot = best
+    return chain

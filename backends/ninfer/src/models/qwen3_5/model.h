@@ -9,6 +9,8 @@
 #include "models/qwen3_5/expert_sources.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/weights.h"
+#include "ninfer/ops/litetree.h"
+#include "ninfer/ops/lora.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <memory>
@@ -69,6 +71,12 @@ public:
                                                     ops::LoraModule module) const noexcept {
         const std::size_t at = std::size_t(layer) * 2 + static_cast<std::size_t>(module);
         return at < lora_.size() && lora_[at].b.data != nullptr ? &lora_[at] : nullptr;
+    }
+
+    // --solospec-adapter's LiteTree head and the vocabulary tables projected from the base
+    // embedding; null without the runtime LiteTree files.
+    [[nodiscard]] const ops::LiteTreeWeights* litetree() const noexcept {
+        return litetree_.valid() ? &litetree_ : nullptr;
     }
 
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
@@ -165,8 +173,11 @@ private:
     // The draft adapter's factors, one entry a projection (layer * 2 + module), and the device
     // buffers behind their A and B tensors. Filled by load_solospec.
     void load_solospec(const std::filesystem::path& directory, DeviceContext& device);
+    void load_litetree(const std::filesystem::path& directory);
     std::vector<ops::LoraMatrices> lora_;
     std::vector<DeviceBuffer> lora_a_, lora_b_;
+    ops::LiteTreeWeights litetree_;
+    std::vector<DeviceBuffer> litetree_buffers_;
 };
 
 } // namespace ninfer::models::qwen3_5

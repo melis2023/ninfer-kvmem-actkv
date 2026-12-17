@@ -372,7 +372,7 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                             Tensor& out, cudaStream_t stream, const void* gate,
                             float* partial_out) {
     if (const std::int32_t tile = detail::causal_attention_parallel_tile_width(
-            q.ne[1], q.ne[2], q.ne[3], cache.storage);
+            q.ne[1], q.ne[2], q.ne[3], cache.storage, envelope.full_visible);
         tile > 0) {
         // One batched append, then every tile reads the cache at once; the reduce applies the gate.
         detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, table_rows, cache,
@@ -409,8 +409,8 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
                                    const PagedKVLayerView& cache,
                                    CausalAttentionExecutionEnvelope envelope,
                                    WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
-    if (const std::int32_t tile =
-            detail::causal_attention_parallel_tile_width(q.ne[1], q.ne[2], 1, cache.storage);
+    if (const std::int32_t tile = detail::causal_attention_parallel_tile_width(
+            q.ne[1], q.ne[2], 1, cache.storage, envelope.full_visible);
         tile > 0) {
         auto tile_scope = workspace.scope();
         SmallTTileWorkspace tiles = allocate_small_t_tile_workspace(
@@ -441,6 +441,12 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t call_q_heads, s
     (void)causal_cache_profile(storage);
     // A tensor-parallel share takes the routes measured for its model.
     const std::int32_t q_heads = causal_attention_model_query_heads(call_q_heads);
+    if (envelope.full_visible) {
+        // Only the split-KV routes read every visible key from every query column; a launch
+        // holds at most the geometry's small-T token capacity, so wider blocks run as chunks.
+        return width <= (q_heads == 24 ? 8 : 6) ? CausalAttentionRoute::SmallT
+                                               : CausalAttentionRoute::ChunkedSmallT;
+    }
     if (envelope.small_prefill && batch_size == 1 && width > kMaximumVerifyTokens &&
         width <= kMaximumSingleRowVerifyTokens) {
         const std::uint32_t keys_per_row =
@@ -559,7 +565,7 @@ int causal_softmax_attention_small_t_launches(AttentionHeadGeometry geometry,
         // Parallel query tiles run as one launch; otherwise launch_chunked_small_t's loop runs
         // one per chunk of this width.
         if (detail::causal_attention_parallel_tile_width(geometry.query_heads, width, batch_size,
-                                                         cache_storage) > 0) {
+                                                         cache_storage, envelope.full_visible) > 0) {
             return 1;
         }
         const std::int32_t chunk = causal_attention_chunk_tokens(geometry.query_heads, width,
@@ -665,7 +671,7 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
         if (route == detail::CausalAttentionRoute::SmallT) { return chunk_capacity(width); }
         std::size_t maximum = 0;
         if (const std::int32_t tile = detail::causal_attention_parallel_tile_width(
-                q_heads, width, batch_size, cache_storage);
+                q_heads, width, batch_size, cache_storage, envelope.full_visible);
             tile > 0) {
             WorkspaceLayoutBuilder layout;
             (void)allocate_small_t_tile_workspace(layout, q_heads, width, tile, cache_storage,
@@ -686,7 +692,8 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
 
     std::size_t maximum = 0;
     const std::int32_t maximum_verify_tokens =
-        batch_size == 1 && (envelope.wide_verification || envelope.small_prefill)
+        batch_size == 1 &&
+                (envelope.wide_verification || envelope.small_prefill || envelope.full_visible)
             ? kMaximumSingleRowVerifyTokens
             : kMaximumVerifyTokens;
     if (min_width <= maximum_verify_tokens) {
@@ -783,6 +790,10 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                               Tensor& out, cudaStream_t stream, const Tensor* gate,
                               Tensor* partial) {
     constexpr const char* op = "causal_softmax_attention";
+    if (envelope.full_visible) {
+        throw std::invalid_argument(
+            "causal_softmax_attention: full-visible attention takes the cached entry point");
+    }
     validate_batched_attention_tensors(q, positions, valid_columns, kv_table_rows, out, cache,
                                        geometry, envelope, scale, op);
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
@@ -902,6 +913,10 @@ void causal_softmax_attention_append(const Tensor& k, const Tensor& v, const Ten
                                      CausalAttentionExecutionEnvelope envelope,
                                      cudaStream_t stream) {
     constexpr const char* op = "causal_softmax_attention_append";
+    if (envelope.full_visible) {
+        throw std::invalid_argument(
+            "causal_softmax_attention_append: full-visible attention takes the cached entry point");
+    }
     require_causal_geometry(geometry, op);
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
         throw std::invalid_argument("causal_softmax_attention_append: k/v must be BF16");
@@ -961,6 +976,10 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
                                      WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
     constexpr const char* op = "causal_softmax_attention_cached";
     validate_attention_tensors(q, positions, out, geometry, cache, envelope, scale, op);
+    if (envelope.full_visible && envelope.invariant_segment_keys != 0) {
+        throw std::invalid_argument(
+            "causal_softmax_attention_cached: full-visible attention needs the tuned splits");
+    }
     if (cache.page_stride != 1) {
         throw std::invalid_argument(
             "causal_softmax_attention_cached: a position-split cache takes the batched form");

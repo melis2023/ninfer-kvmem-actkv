@@ -438,7 +438,8 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
             std::min(base->summary.effective_output_tokens, kv_lease_growth_margin_tokens());
         const std::uint32_t widest             = widest_verify_window();
         const std::uint32_t main_window_tokens =
-            std::max({leased_output_tokens, widest + 1U, branch_output});
+            std::max({leased_output_tokens, widest + 1U, branch_output}) +
+            (speculative_backend == SpeculativeBackend::SoloSpec ? draft_window + 1U : 0U);
         base->text_kv_page_entitlement         = kv_pages_for_tokens(
             std::min(capacity, base->summary.prompt_tokens + main_window_tokens - 1U));
         if (speculative_backend == SpeculativeBackend::Mtp) {

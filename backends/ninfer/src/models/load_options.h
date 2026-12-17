@@ -153,6 +153,8 @@ struct LoadOptions {
             return "dspark";
         case SpeculativeBackend::DSpine:
             return "dspine";
+        case SpeculativeBackend::SoloSpec:
+            return {};
         }
         return {};
     }

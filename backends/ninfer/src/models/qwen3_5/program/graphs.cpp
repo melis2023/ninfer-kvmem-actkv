@@ -302,10 +302,24 @@ void ProgramImpl::prepare_graphs() {
                 mtp_host_ingress->mtp_kv_table_rows[row]       = static_cast<std::int32_t>(row);
                 mtp_host_ingress->state_source_slots[row]      = capture_state_slot(row);
                 mtp_host_ingress->state_destination_slots[row] = capture_state_slot(row);
-                mtp_host_ingress->rope_deltas[row]             = 0;
-                mtp_host_ingress->sampling[row]                = {};
+                if (speculative_backend == SpeculativeBackend::SoloSpec) {
+                    // SoloSpec draft scalars are captured per row: active lane r owns state slot
+                    // r, KV table row r and scratch slot solo_scratch_slot(r).
+                    mtp_host_ingress->state_source_slots[row]      = static_cast<std::int32_t>(row);
+                    mtp_host_ingress->state_destination_slots[row] = static_cast<std::int32_t>(row);
+                    mtp_host_ingress->text_kv_table_rows[row]      = static_cast<std::int32_t>(row);
+                    mtp_host_ingress->active_lanes[row]            = static_cast<std::int32_t>(row);
+                }
+                mtp_host_ingress->rope_deltas[row] = 0;
+                mtp_host_ingress->sampling[row]    = {};
                 mtp_host_ingress->draft_sampling[row] =
                     runtime::draft_sampling(ops::SamplingConfig{});
+            }
+            if (speculative_backend == SpeculativeBackend::SoloSpec) {
+                for (std::uint32_t row = 0; row < batch_size; ++row) {
+                    state_images->zero_slot(static_cast<std::int32_t>(row), compute_streams);
+                    state_images->zero_slot(solo_scratch_slot(row), compute_streams);
+                }
             }
         }
         if (io.ordinary) {
@@ -493,6 +507,59 @@ void ProgramImpl::prepare_graphs() {
             }
         }
     }
+    if (speculative_backend == SpeculativeBackend::SoloSpec &&
+        parameters.model.litetree() != nullptr && capacity > kSoloSpecWidth) {
+        // SoloSpec full-width rounds: verify 31 drafts and draft a 32-column block through the
+        // target's layers with LoRA. Both attention passes see frontier + 32 keys.
+        const std::uint32_t max_frontier = capacity - kSoloSpecWidth;
+        const auto planned_profiles =
+            solospec_graph_profiles(capacity, attention_geometry, kv_storage);
+        validate_graph_profiles(planned_profiles, max_frontier, "SoloSpec");
+        qwen3_5::MtpDecodeState frame = io.mtp_decode->verification_view(kSoloSpecDrafts);
+        execution::SoloSpecBatchContext solo_state{
+            execution_core(),
+            decoder->text_kv,
+            frame,
+            *io.solospec_carry,
+            *mtp_host_ingress,
+            *mtp_host_egress,
+            state_images->continuation_hidden_store(),
+            solospec_mask_token_id_,
+            solo_scratch_slot(0),
+            0,
+            parameters.model.litetree()};
+        const auto envelope_for = [&](std::uint32_t frontier) {
+            return ops::CausalAttentionExecutionEnvelope{
+                .min_visible_keys = 1,
+                .max_visible_keys = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                    capacity, static_cast<std::uint64_t>(frontier) + kSoloSpecWidth)),
+                .wide_verification = true};
+        };
+        const GraphExecutionProfile code_warm = planned_profiles.front();
+        prepare_representative(code_warm.min, 1, 0);
+        device.synchronize();
+        execution::solospec_decode_batch(solo_state, 1, kSoloSpecWidth,
+                                         envelope_for(code_warm.max), nullptr);
+        device.synchronize();
+
+        solospec_graphs.profiles.reserve(planned_profiles.size() * capture_rows);
+        for (std::uint32_t batch_size = 1; batch_size <= capture_rows; ++batch_size) {
+            for (const GraphExecutionProfile planned : planned_profiles) {
+                prepare_representative(planned.min, batch_size, 0);
+                solospec_graphs.profiles.emplace_back();
+                DecodeGraphProfile& profile    = solospec_graphs.profiles.back();
+                profile.batch_size             = batch_size;
+                profile.min_execution_frontier = planned.min;
+                profile.max_execution_frontier = planned.max;
+                profile.verify_window          = 0;
+                profile.topology_class =
+                    planned.topology_class * capture_rows + (batch_size - 1U);
+                execution::capture_solospec_decode_batch(
+                    solo_state, static_cast<std::int32_t>(batch_size), kSoloSpecWidth,
+                    envelope_for(planned.max), profile.definition);
+            }
+        }
+    }
     if (is_masked_draft_backend(speculative_backend)) {
         // Neural rounds verify at each width they may select (the draft window, and its half under
         // --adaptive-mtp), copy rounds at the ngram window. A width is its own topology, since its
@@ -584,6 +651,9 @@ void ProgramImpl::prepare_graphs() {
     }
     if (speculative_backend == SpeculativeBackend::Mtp) {
         instantiate_graph_family(mtp_graphs, "MTP", device, prepare_profile);
+    }
+    if (speculative_backend == SpeculativeBackend::SoloSpec && !solospec_graphs.profiles.empty()) {
+        instantiate_graph_family(solospec_graphs, "SoloSpec", device, prepare_profile);
     }
     if (is_masked_draft_backend(speculative_backend)) {
         instantiate_graph_family(dflash_graphs, "DFlash", device, prepare_profile);

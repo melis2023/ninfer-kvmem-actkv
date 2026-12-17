@@ -966,7 +966,9 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     std::array<std::optional<std::int32_t>, kMaximumConcurrency> hold_slots{};
     std::array<std::uint32_t, kMaximumConcurrency> hold_columns{};
     std::size_t hold_span = 0;
-    const bool mtp_holds  = speculative_backend == SpeculativeBackend::Mtp && io.mtp_decode;
+    const bool mtp_holds  = (speculative_backend == SpeculativeBackend::Mtp ||
+                             speculative_backend == SpeculativeBackend::SoloSpec) &&
+                            io.mtp_decode;
     const bool draft_holds =
         is_masked_draft_backend(speculative_backend) && io.dflash_decode && dflash;
     if (mtp_holds || draft_holds) {
@@ -1080,7 +1082,9 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             Tensor hidden;
             Tensor selected;
             Tensor destinations;
-            if (speculative_backend == SpeculativeBackend::Mtp && io.mtp_decode) {
+            if ((speculative_backend == SpeculativeBackend::Mtp ||
+                 speculative_backend == SpeculativeBackend::SoloSpec) &&
+                io.mtp_decode) {
                 // The round's target hidden is laid out at the width it verified.
                 const qwen3_5::MtpDecodeState frame =
                     io.mtp_decode->verification_view(verify_drafts);
@@ -1221,7 +1225,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             }
             settle_state_fork(sequence);
             const TokenId* token_base =
-                speculative_backend == SpeculativeBackend::Mtp
+                speculative_backend == SpeculativeBackend::Mtp ||
+                        speculative_backend == SpeculativeBackend::SoloSpec
                     ? mtp_host_egress->licensed_tokens.data() + row * width
                     : dflash_host_egress->licensed_tokens.data() + row * width;
             sequence.ledger.insert(sequence.ledger.end(), token_base, token_base + committed);
@@ -1262,9 +1267,12 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                         if (found != 0) { sequence.mtp_draft_count = found; }
                     }
                 }
-            } else {
+            } else if (is_masked_draft_backend(speculative_backend)) {
                 sequence.dflash_context_frontier =
                     terminal[row] ? sequence.execution_frontier : pending.base_E;
+            } else {
+                // SoloSpec has no draft-side backend KV or context frontier.
+                sequence.dflash_context_frontier = 0;
             }
 
             commit_sequence_kv(sequence, sequence.text_kv_valid, backend_kv_valid(sequence));

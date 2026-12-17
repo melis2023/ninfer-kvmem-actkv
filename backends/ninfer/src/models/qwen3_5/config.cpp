@@ -533,6 +533,7 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             throw ArtifactError("CausalScoring loads the Text backbone only");
         }
         if (options.speculative != SpeculativeBackend::None &&
+            options.speculative != SpeculativeBackend::SoloSpec &&
             options.speculative_component().empty()) {
             throw ArtifactError("unknown speculative backend");
         }

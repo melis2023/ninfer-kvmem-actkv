@@ -34,6 +34,7 @@ enum class SpeculativeBackend : std::uint8_t {
     DFlash2,
     DSpark, // the release's DSpark drafter (DeepSeek-V4.1, Inkling 2)
     DSpine, // a standalone DSpine drafter artifact (SpeculativeOptions::draft_model)
+    SoloSpec, // a LoRA draft pass and the target's own verification (--solospec-adapter)
 };
 
 // How many of its drafts an MTP round verifies: always all of them, or a width the Engine adapts

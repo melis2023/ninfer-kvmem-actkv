@@ -5,6 +5,7 @@
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "ninfer/ops/kv_cache_append.h"
+#include "ninfer/ops/litetree.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/sliding_window_attention.h"
@@ -150,6 +151,32 @@ struct DFlashBatchContext {
     bool ngram                           = false;
     std::uint32_t neural_proposal_drafts = 0;
 };
+
+struct SoloSpecBatchContext {
+    ExecutionCore execution;
+    const qwen3_5::PagedKVCache& text_cache;
+    qwen3_5::MtpDecodeState& frame;
+    qwen3_5::SoloSpecCarryState& carry;
+    const qwen3_5::MtpDecodeIngress& host_ingress;
+    qwen3_5::MtpDecodeEgress& host_egress;
+    Tensor& continuation_hidden_store;
+    std::int32_t mask_token_id     = 0;
+    // The draft pass's Linear Attention scratch slot for lane 0; lane l uses base + l.
+    std::int32_t scratch_slot_base = 0;
+    // Bit r: batch row r's carry must be initialized from its pending anchor this round.
+    std::uint32_t initialize_carry = 0;
+    // The adapter's LiteTree head, or null when the adapter has no runtime tree.
+    const ops::LiteTreeWeights* litetree = nullptr;
+};
+
+void solospec_decode_batch(SoloSpecBatchContext& state, std::int32_t batch_size,
+                           std::uint32_t round_width,
+                           ops::CausalAttentionExecutionEnvelope verify_envelope,
+                           DecodeGraphExecutable* executable = nullptr);
+void capture_solospec_decode_batch(SoloSpecBatchContext& state, std::int32_t batch_size,
+                                   std::uint32_t round_width,
+                                   ops::CausalAttentionExecutionEnvelope verify_envelope,
+                                   DecodeGraphDefinition& definition);
 
 struct DFlashAppendContext {
     ExecutionCore execution;

@@ -22,6 +22,11 @@ inline constexpr std::uint32_t kDFlashDecodeMaximumDrafts = 15;
 inline constexpr std::uint32_t kDFlashDecodeMaximumWidth  = kDFlashDecodeMaximumDrafts + 1;
 inline constexpr std::uint32_t kDFlashVerifyMaximumDrafts = 63;
 inline constexpr std::uint32_t kDFlashVerifyMaximumWidth  = kDFlashVerifyMaximumDrafts + 1;
+// The SoloSpec draft block: 32 slots (the anchor plus 31 positions) whose inputs are a top-8
+// weighted embedding blend carried from the previous verifier's uncommitted tail.
+inline constexpr std::uint32_t kSoloSpecDrafts = 31;
+inline constexpr std::uint32_t kSoloSpecWidth  = kSoloSpecDrafts + 1;
+inline constexpr std::int32_t kSoloSpecCarryTopK = 8;
 
 struct RoundStateSpec {
     std::int32_t hidden          = 0;
@@ -93,6 +98,8 @@ struct MtpDecodeIngress {
     std::array<ops::SamplingConfig, kMaximumSpeculativeRows> sampling{};
     // Each row's proposal sampler (runtime::draft_sampling of its request's).
     std::array<ops::SamplingConfig, kMaximumSpeculativeRows> draft_sampling{};
+    // SoloSpec: each row's lane index, for its persistent carry state.
+    std::array<std::int32_t, kMaximumSpeculativeRows> active_lanes{};
 };
 
 struct MtpDecodeEgress {
@@ -100,7 +107,8 @@ struct MtpDecodeEgress {
     std::array<std::int32_t, kMaximumSpeculativeRows> licensed_counts{};
     std::array<std::int32_t, kMaximumSpeculativeRows> accepted_drafts{};
     // Step-major: all B rows for proposal step 0, followed by all B rows for step 1, etc.
-    std::array<TokenId, kMaximumSpeculativeRows * kMtpDecodeMaximumDrafts> next_drafts{};
+    // A SoloSpec round does not use these slots, but its 31-draft frame shares this struct.
+    std::array<TokenId, kMaximumSpeculativeRows * kMtpVerifyMaximumDrafts> next_drafts{};
     std::array<std::int32_t, kMaximumSpeculativeRows> next_extents{};
 };
 
@@ -212,6 +220,11 @@ struct DFlashDecodeStateLayout {
     TensorRegion target_continuation_hidden;
 };
 
+struct SoloSpecCarryStateLayout {
+    TensorRegion ids;
+    TensorRegion weights;
+};
+
 struct RoundStateLayout {
     RoundStateSpec spec;
     std::optional<OrdinaryDecodeStateLayout> ordinary;
@@ -234,6 +247,7 @@ struct RoundStateLayout {
     std::optional<DFlashPrefillStateLayout> dflash_prefill;
     std::optional<MtpDecodeStateLayout> mtp_decode;
     std::optional<DFlashDecodeStateLayout> dflash_decode;
+    std::optional<SoloSpecCarryStateLayout> solospec_carry;
     bool complete = false;
 };
 
@@ -340,6 +354,11 @@ struct MtpDecodeState {
     [[nodiscard]] MtpDecodeState verification_view(std::uint32_t verify_window) const;
 };
 
+struct SoloSpecCarryState {
+    Tensor ids;
+    Tensor weights;
+};
+
 struct DFlashDecodeState {
     DeviceSpan ingress;
     DeviceSpan egress;
@@ -416,6 +435,7 @@ struct RoundState {
     std::optional<DFlashPrefillState> dflash_prefill;
     std::optional<MtpDecodeState> mtp_decode;
     std::optional<DFlashDecodeState> dflash_decode;
+    std::optional<SoloSpecCarryState> solospec_carry;
 
     RoundState() = default;
     RoundState(DeviceSpan backing, const RoundStateLayout& layout);

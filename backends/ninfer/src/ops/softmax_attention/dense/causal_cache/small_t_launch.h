@@ -30,11 +30,12 @@ void causal_attention_small_t_launch(const Tensor& q, const Tensor& k, const Ten
 // Parallel query tiles for a single row's chunked small-T width over an INT8-family cache: the
 // tile width (0 when off) whose tiles run as the batch rows of one split-KV launch and one reduce,
 // after one batched append, instead of the serial fused chunks. Opt-in: NINFER_ATTN_PARALLEL_TILES
-// or the device profile's "attn_parallel_tiles".
+// or the device profile's "attn_parallel_tiles". A full-visible block has no tiles.
 [[nodiscard]] std::int32_t causal_attention_parallel_tile_width(std::int32_t q_heads,
                                                                 std::int32_t width,
                                                                 std::int32_t batch_size,
-                                                                KvCacheStorage storage);
+                                                                KvCacheStorage storage,
+                                                                bool full_visible);
 
 // Runs those tiles over keys already in the cache. tile_valid (only with valid_columns) and
 // tile_rows hold one I32 per tile; the partials are sized for tile_width columns, the split

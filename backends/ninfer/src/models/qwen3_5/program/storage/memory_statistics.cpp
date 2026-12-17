@@ -105,17 +105,24 @@ void ProgramImpl::observe_memory_attention(SequenceState& sequence, std::uint32_
     std::vector<std::uint32_t> rows;
     std::uint32_t decode_column_base = 0;
     if (!prefill) {
-        // Decode: the model's own output rows. Sample at a fixed interval so the
-        // per-round cost stays bounded while the answer's attention still feeds the graph.
+        // Decode: the model's own output rows. Sample one row per 16 eligible tokens, as the
+        // reference does; sampling every accepted row of a speculative round made the
+        // attention_page_mass calls outside the decode batch cost a fifth of decode time.
+        const auto eligible_before = state.output_eligible;
         state.output_eligible += accepted;
         if (state.output_eligible < 16 || row_width == 0 ||
             first_column + accepted > row_width) {
             advance_empty();
             return;
         }
-        state.output_eligible = 0;
-        rows.resize(accepted);
-        std::iota(rows.begin(), rows.end(), 0);
+        for (std::uint32_t i = 0; i < accepted; ++i) {
+            if ((eligible_before + i + 1U) % 16U == 0U) rows.push_back(i);
+        }
+        state.output_eligible %= 16U;
+        if (rows.empty()) {
+            advance_empty();
+            return;
+        }
         decode_column_base = first_column;
     } else if (state.output_begin && state.output_begin > begin) {
         // The previous request's generated tokens, re-processed as this prefill's chunk.

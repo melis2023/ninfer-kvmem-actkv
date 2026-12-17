@@ -29,6 +29,7 @@
 #include "ninfer/ops/loop.h"
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/lora.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/linear_add.h"
@@ -1388,6 +1389,150 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
     work_.reset();
 }
 
+void TextContext::solospec_draft_batch(const Tensor& ids, const Tensor& weights,
+                                       Tensor& cache_positions, const Tensor& rope_positions,
+                                       const Tensor& kv_table_rows, std::int32_t kv_row,
+                                       const Tensor& base_frontier,
+                                       const ops::CausalAttentionExecutionEnvelope& envelope,
+                                       std::int32_t state_source_slot,
+                                       std::int32_t state_draft_slot, Tensor& hidden,
+                                       Tensor& logits) {
+    const std::int32_t width = ids.ne[0];
+    const std::int32_t topk  = ids.ne[1];
+    if (width <= 0 || topk <= 0 ||
+        width > static_cast<std::int32_t>(kDFlashVerifyMaximumWidth)) {
+        throw std::invalid_argument("SoloSpec draft batch shape is outside the supported domain");
+    }
+    if (state_source_slot < 0 || state_source_slot >= state_.slot_count() ||
+        state_draft_slot < 0 || state_draft_slot >= state_.slot_count() ||
+        state_source_slot == state_draft_slot) {
+        throw std::invalid_argument("SoloSpec draft Linear Attention slots are invalid");
+    }
+    const auto hidden_size = dimension(config_.hidden_size);
+    require_tensor_shape(ids, DType::I32, {width, topk}, "SoloSpec draft ids");
+    require_tensor_shape(weights, DType::FP32, {width, topk}, "SoloSpec draft weights");
+    require_tensor_shape(cache_positions, DType::I32, {width}, "SoloSpec draft cache positions");
+    require_tensor_shape(rope_positions, DType::I32, {width}, "SoloSpec draft RoPE positions");
+    require_tensor_shape(kv_table_rows, DType::I32, {1}, "SoloSpec draft KV row");
+    require_tensor_shape(hidden, DType::BF16, {hidden_size, width}, "SoloSpec draft hidden");
+    require_tensor_shape(logits, target_logits_dtype(*lm_head_),
+                         {dimension(config_.vocab_size), width}, "SoloSpec draft logits");
+
+    cudaStream_t stream = ctx_.stream;
+    work_.reset();
+    {
+        // Each slot's embeddings come through the model's own table (which may be quantized),
+        // then the top-k rows blend into one draft input row per column.
+        Tensor gathered = work_.alloc(DType::BF16, {hidden_size, width, topk});
+        for (std::int32_t k = 0; k < topk; ++k) {
+            Tensor ids_k = ids.slice(1, k, 1).view({width});
+            Tensor slot  = gathered.slice(2, k, 1).view({hidden_size, width});
+            embed_tokens(ids_k, *embed_, parameters_.text.token_embedding_signs, slot, stream);
+        }
+        Tensor x = work_.alloc(DType::BF16, {hidden_size, width});
+        ops::blend_weighted_embeddings(gathered, weights, x, width, topk, stream);
+        solospec_draft_run(x, width, base_frontier, cache_positions, rope_positions,
+                           kv_table_rows, kv_row, envelope, state_source_slot, state_draft_slot,
+                           hidden, logits);
+    }
+    work_.reset();
+}
+
+void TextContext::solospec_draft_tokens(const Tensor& root, std::int32_t mask_token,
+                                        Tensor& cache_positions, const Tensor& rope_positions,
+                                        const Tensor& kv_table_rows, std::int32_t kv_row,
+                                        const Tensor& base_frontier,
+                                        const ops::CausalAttentionExecutionEnvelope& envelope,
+                                        std::int32_t state_source_slot,
+                                        std::int32_t state_draft_slot, Tensor& hidden,
+                                        Tensor& logits) {
+    const std::int32_t width = cache_positions.ne[0];
+    const auto hidden_size   = dimension(config_.hidden_size);
+    if (width <= 0 || width > static_cast<std::int32_t>(kDFlashVerifyMaximumWidth)) {
+        throw std::invalid_argument("SoloSpec draft block shape is outside the supported domain");
+    }
+    if (state_source_slot < 0 || state_source_slot >= state_.slot_count() ||
+        state_draft_slot < 0 || state_draft_slot >= state_.slot_count() ||
+        state_source_slot == state_draft_slot) {
+        throw std::invalid_argument("SoloSpec draft Linear Attention slots are invalid");
+    }
+    require_tensor_shape(cache_positions, DType::I32, {width}, "SoloSpec draft cache positions");
+    require_tensor_shape(rope_positions, DType::I32, {width}, "SoloSpec draft RoPE positions");
+    require_tensor_shape(kv_table_rows, DType::I32, {1}, "SoloSpec draft KV row");
+    require_tensor_shape(hidden, DType::BF16, {hidden_size, width}, "SoloSpec draft hidden");
+    require_tensor_shape(logits, target_logits_dtype(*lm_head_),
+                         {dimension(config_.vocab_size), width}, "SoloSpec draft logits");
+    cudaStream_t stream = ctx_.stream;
+    work_.reset();
+    {
+        Tensor tokens = work_.alloc(DType::I32, {width});
+        ops::solospec_draft_ids(root, mask_token, width, tokens, stream);
+        Tensor x = work_.alloc(DType::BF16, {hidden_size, width});
+        embed_tokens(tokens, *embed_, parameters_.text.token_embedding_signs, x, stream);
+        solospec_draft_run(x, width, base_frontier, cache_positions, rope_positions,
+                           kv_table_rows, kv_row, envelope, state_source_slot, state_draft_slot,
+                           hidden, logits);
+    }
+    work_.reset();
+}
+
+void TextContext::solospec_draft_run(Tensor& x, std::int32_t width,
+                                     const Tensor& base_frontier, Tensor& cache_positions,
+                                     const Tensor& rope_positions, const Tensor& kv_table_rows,
+                                     std::int32_t kv_row,
+                                     const ops::CausalAttentionExecutionEnvelope& envelope,
+                                     std::int32_t state_source_slot,
+                                     std::int32_t state_draft_slot, Tensor& hidden,
+                                     Tensor& logits) {
+    cudaStream_t stream    = ctx_.stream;
+    const auto hidden_size = dimension(config_.hidden_size);
+    Tensor uniform_positions = work_.alloc(DType::I32, {width});
+    ops::solospec_draft_positions(base_frontier, width, cache_positions, uniform_positions,
+                                  stream);
+    Tensor source_slots  = work_.alloc(DType::I32, {1});
+    Tensor draft_slots   = work_.alloc(DType::I32, {1});
+    Tensor valid_columns = work_.alloc(DType::I32, {1});
+    std::int32_t source = state_source_slot, draft = state_draft_slot, valid = width;
+    copy_i32(&source, source_slots, stream);
+    copy_i32(&draft, draft_slots, stream);
+    copy_i32(&valid, valid_columns, stream);
+
+    auto draft_envelope = envelope;
+    draft_envelope.min_visible_keys      = draft_envelope.max_visible_keys;
+    draft_envelope.full_visible         = true;
+    draft_envelope.invariant_segment_keys = 0;
+    draft_envelope.wide_verification    = false;
+    draft_envelope.small_prefill        = false;
+    draft_envelope.fast_prompt_kernel   = false;
+    ScopedValue<bool> draft_binding(solospec_draft_, true);
+    ScopedValue<std::int32_t> row_binding(solospec_kv_row_, kv_row);
+    ScopedValue<const Tensor*> attention_binding(solospec_attention_positions_,
+                                                 &uniform_positions);
+    ScopedPositions cache_binding(active_cache_positions_, cache_positions);
+    ScopedPositions rope_binding(active_rope_positions_, rope_positions);
+    ScopedEnvelope envelope_binding(active_causal_attention_envelope_, draft_envelope);
+    ScopedValue<const Tensor*> kv_binding(active_kv_table_rows_, &kv_table_rows);
+    ScopedValue<const Tensor*> source_binding(active_linear_state_source_slots_,
+                                              &source_slots);
+    ScopedValue<const Tensor*> destination_binding(active_linear_state_destination_slots_,
+                                                   &draft_slots);
+    ScopedValue<const Tensor*> valid_binding(active_valid_columns_, &valid_columns);
+    ScopedValue<std::int32_t> batch_binding(active_sequence_batch_, 1);
+    ScopedValue<std::int32_t> width_binding(active_sequence_width_, width);
+    ScopedValue<std::int32_t> source_slot_binding(linear_state_source_slot_,
+                                                  state_source_slot);
+    ScopedValue<std::int32_t> destination_slot_binding(linear_state_destination_slot_,
+                                                       state_draft_slot);
+    ScopedValue<GdnStateAction> action_binding(gdn_state_action_, GdnStateAction::Snapshot);
+    ScopedValue<const GdnReplayRecords*> records_binding(replay_records_, nullptr);
+
+    run_layers(x, Phase::Verify);
+    Tensor flat_hidden = hidden.view({hidden_size, width});
+    Tensor flat_logits = logits.view({dimension(config_.vocab_size), width});
+    ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, flat_hidden, stream);
+    project_head(flat_hidden, *lm_head_, &parameters_.text.output_head_shares, flat_logits);
+}
+
 template <class Tap>
 void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cache_positions,
                                            const Tensor& rope_positions,
@@ -1727,9 +1872,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     Tensor kn = results.normalized_key.view({dimension(config.attention->head_dim),
                                              dimension(config.attention->num_key_value_heads), T});
     const Tensor& cache_positions =
-        solospec_draft_ && solospec_positions_.data != nullptr
-            ? solospec_positions_
-            : (active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos);
+        active_cache_positions_ != nullptr ? *active_cache_positions_ : io_.pos;
     const Tensor& rope_positions =
         active_rope_positions_ != nullptr ? *active_rope_positions_ : io_.rope_pos;
     Tensor rope_for_op = active_sequence_batch_ != 0 ? rope_positions.view({T}) : rope_positions;
@@ -1772,7 +1915,54 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
     }
     const Tensor& kv_table_rows =
         active_kv_table_rows_ != nullptr ? *active_kv_table_rows_ : io_.text_kv_table_row;
-    if (kv_only) {
+    if (solospec_draft_) {
+        if (active_sequence_batch_ == 0 || active_sequence_width_ != T || positions) {
+            throw std::logic_error("SoloSpec draft attention needs one full block");
+        }
+        if (solospec_attention_positions_ == nullptr) {
+            throw std::logic_error("SoloSpec draft attention positions are not set");
+        }
+        const ops::AttentionHeadGeometry geometry{dimension(config.attention->head_dim),
+                                                  dimension(config.attention->num_attention_heads),
+                                                  dimension(config.attention->num_key_value_heads)};
+        const PagedKVLayerView view = [&] {
+            if (kv_.valid()) { return kv_.layer_view(static_cast<std::uint32_t>(fidx), kv_rank); }
+            if (batch_text_kv_ == nullptr) {
+                throw std::logic_error("SoloSpec draft attention has no KV cache");
+            }
+            const PagedKVBatchLayerView batch_view = batch_text_kv_->batch_layer_view(
+                static_cast<std::uint32_t>(fidx), kv_rank);
+            if (solospec_kv_row_ < 0 || solospec_kv_row_ >= batch_view.block_tables.ne[1]) {
+                throw std::logic_error("SoloSpec draft KV row is out of range");
+            }
+            return PagedKVLayerView{
+                .k_pages       = batch_view.k_pages,
+                .v_pages       = batch_view.v_pages,
+                .k_scale_pages = batch_view.k_scale_pages,
+                .v_scale_pages = batch_view.v_scale_pages,
+                .block_table   = batch_view.block_tables
+                                   .slice(1, solospec_kv_row_, 1)
+                                   .view({batch_view.block_tables.ne[0]}),
+                .head_dim      = batch_view.head_dim,
+                .num_kv_heads  = batch_view.num_kv_heads,
+                .storage       = batch_view.storage,
+                .page_stride   = batch_view.page_stride,
+                .page_residue  = batch_view.page_residue};
+        }();
+        // The draft block's K/V rows land at their own real positions; the verifier overwrites
+        // every committed one and the rest are scratch past the committed frontier.
+        ops::kv_cache_append(kn, v, cache_positions, view, s);
+        ops::CausalAttentionExecutionEnvelope draft_envelope = envelope;
+        draft_envelope.full_visible         = true;
+        draft_envelope.invariant_segment_keys = 0;
+        draft_envelope.wide_verification    = false;
+        draft_envelope.small_prefill        = false;
+        ops::causal_softmax_attention_cached(
+            qn, *solospec_attention_positions_, geometry,
+            static_cast<float>(1.0 / std::sqrt(static_cast<double>(config.attention->head_dim))),
+            view, draft_envelope, work_, a, s);
+        if (!rotated_output) { ops::sigmoid_mul(gate, a, s); }
+    } else if (kv_only) {
         // The rows the attention call would append, through the same launch on its prompt route;
         // a call on a small-T route appends inside its kernels, so it runs whole below and its
         // output goes unused.
@@ -1790,7 +1980,9 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
             return;
         }
     }
-    if (active_sequence_batch_ != 0) {
+    if (solospec_draft_) {
+        // The draft block's attention already ran above.
+    } else if (active_sequence_batch_ != 0) {
         const std::int32_t width = active_sequence_width_;
         if (width <= 0 || width * active_sequence_batch_ != T) {
             throw std::logic_error("Text sequence batch binding does not match aggregate columns");
@@ -1938,10 +2130,18 @@ void TextContext::project_residual(const Tensor& input, const LinearParameters& 
     if (residual_partial_ == nullptr) {
         project_add(input, p, x, work_, ctx_.stream, basis, wide_verification, vector_input);
         if (p.lora != nullptr && solospec_draft_) {
-            // The draft adapter's product on the projection's own input, added to the residual.
-            auto scope = work_.scope();
-            Tensor z   = work_.alloc(DType::FP32, {p.lora->a.ne[0], input.ne[1]});
-            ops::lora_apply(input, p.lora->a, p.lora->b, x, z, p.lora->scale, ctx_.stream);
+            // The draft adapter's product on the projection's own primal input, added to the
+            // residual. A Hadamard-rotated projection receives its input already rotated when
+            // the producer fused the transform, so undo it before the adapter reads it.
+            auto scope          = work_.scope();
+            Tensor lora_input   = input;
+            if (rotated(p.hadamard_signs) && basis == InputBasis::Rotated) {
+                Tensor primal = work_.alloc(DType::BF16, {input.ne[0], input.ne[1]});
+                ops::hadamard_transform(input, p.hadamard_signs, true, primal, ctx_.stream);
+                lora_input = primal;
+            }
+            Tensor z = work_.alloc(DType::FP32, {p.lora->a.ne[1], input.ne[1]});
+            ops::lora_apply(lora_input, p.lora->a, p.lora->b, x, z, p.lora->scale, ctx_.stream);
         }
         return;
     }
@@ -2087,7 +2287,23 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
         const GdnStateRef gdn_pool = gdn_state(static_cast<std::uint32_t>(gidx));
         Tensor conv_states         = gdn_pool.pool->layer_view(gdn_pool.local).conv;
         const Tensor valid = active_valid_columns_ != nullptr ? *active_valid_columns_ : Tensor{};
-        if (qkv_update != nullptr) {
+        if (gdn_state_action_ == GdnStateAction::Snapshot) {
+            // A draft pass advances the convolution from the committed state into a scratch slot.
+            if (active_sequence_batch_ != 1) {
+                throw std::logic_error("GDN snapshot supports one sequence");
+            }
+            Tensor qkv    = workspace::gdn_prefill_conv(work_, config, T);
+            Tensor z_flat = z.view({dimension(config.gdn->value_width()), T});
+            gdn_projection(h, p, qkv, z_flat, work_, s, projection_basis, vector_input, &z_branch);
+            if (qkv_update != nullptr) {
+                loop_expand(loop_u, loop_offsets[0], *qkv_update, qkv_update->up, qkv);
+            }
+            Tensor conv_in =
+                gdn_pool.pool->conv_slot(gdn_pool.local, linear_state_source_slot_);
+            Tensor conv_out =
+                gdn_pool.pool->conv_slot(gdn_pool.local, linear_state_destination_slot_);
+            ops::causal_conv1d_silu_split(qkv, p.convolution, conv_in, conv_out, qc, kc, vc, s);
+        } else if (qkv_update != nullptr) {
             // The update lands on the projected plane before the convolution: the plane is the
             // replay record itself, or scratch for the snapshot.
             const auto channels = dimension(config.gdn->conv_channels());
@@ -2234,6 +2450,20 @@ void TextContext::gdn_mix(const BlockParameters& w, Tensor& x, int gidx, Phase p
                     1.0 / std::sqrt(static_cast<double>(config.gdn->linear_key_head_dim))),
                 recurrent_states, valid, *active_linear_state_source_slots_, records.key,
                 records.value, records.gate, out_batch, s);
+        } else if (gdn_state_action_ == GdnStateAction::Snapshot) {
+            if (active_sequence_batch_ != 1) {
+                throw std::logic_error("GDN snapshot supports one sequence");
+            }
+            const GdnStateRef pool = gdn_state(static_cast<std::uint32_t>(gidx));
+            Tensor state_in =
+                pool.pool->recurrent_slot(pool.local, linear_state_source_slot_);
+            Tensor state_out =
+                pool.pool->recurrent_slot(pool.local, linear_state_destination_slot_);
+            ops::gated_delta_net(
+                q_recurrent, k_recurrent, vv, g, beta,
+                static_cast<float>(
+                    1.0 / std::sqrt(static_cast<double>(config.gdn->linear_key_head_dim))),
+                /*normalize_qk=*/true, work_, state_in, state_out, o, s);
         } else {
             ops::gated_delta_net_batch_update(
                 q_batch, k_batch, v_batch, g_batch, beta_batch,

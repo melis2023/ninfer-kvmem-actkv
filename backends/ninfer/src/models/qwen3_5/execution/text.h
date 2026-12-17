@@ -41,6 +41,9 @@ using Phase = qwen3_5::TextPhase;
 enum class GdnStateAction : std::uint8_t {
     UpdateInPlace,
     RecordForReplay,
+    // A speculative draft pass: read the source slot and write the advanced state to a
+    // scratch destination slot, keeping the committed state for the target verification.
+    Snapshot,
 };
 
 struct NullTap {
@@ -284,6 +287,30 @@ public:
                                const Tensor& linear_state_destination_slots,
                                ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                                Tensor& logits);
+    // The SoloSpec draft block: `ids` I32 [width, topk] and `weights` FP32 [width, topk] carry
+    // one row's top-k draft tokens per slot; `cache_positions` I32 [width] are the real sequential
+    // compact positions frontier..frontier+width-1 and `rope_positions` I32 [width] their RoPE
+    // positions. The blended embeddings run the target's layers with the adapter enabled,
+    // full-visible attention over prefix plus block (every query at `attention_position`, the
+    // block's last compact position), and GDN state advanced from `state_source_slot` into the
+    // scratch `state_draft_slot`. Writes the final-norm hidden [hidden, width] and the draft
+    // head's logits [vocab, width]; the committed KV/GDN state is unchanged.
+    void solospec_draft_batch(const Tensor& ids, const Tensor& weights,
+                              Tensor& cache_positions, const Tensor& rope_positions,
+                              const Tensor& kv_table_rows, std::int32_t kv_row,
+                              const Tensor& base_frontier,
+                              const ops::CausalAttentionExecutionEnvelope& envelope,
+                              std::int32_t state_source_slot, std::int32_t state_draft_slot,
+                              Tensor& hidden, Tensor& logits);
+    // The same draft block with the target's own token embeddings: slot 0 is the pending token
+    // and every later slot is the mask token (the LiteTree draft block).
+    void solospec_draft_tokens(const Tensor& root, std::int32_t mask_token,
+                               Tensor& cache_positions, const Tensor& rope_positions,
+                               const Tensor& kv_table_rows, std::int32_t kv_row,
+                               const Tensor& base_frontier,
+                               const ops::CausalAttentionExecutionEnvelope& envelope,
+                               std::int32_t state_source_slot, std::int32_t state_draft_slot,
+                               Tensor& hidden, Tensor& logits);
     void target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
                              const Tensor& rope_positions, const Tensor& valid_columns,
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
@@ -335,6 +362,14 @@ private:
                   const ops::SparseMoeHints& hints);
     // The main model's token embedding of `ids` into x, with the adapters' edit of it.
     void embed_input(const Tensor& ids, Tensor& x, cudaStream_t stream);
+    // The SoloSpec draft layers over an embedding matrix x [hidden, width] already in the
+    // workspace; writes final-norm hidden and the head's logits.
+    void solospec_draft_run(Tensor& x, std::int32_t width, const Tensor& base_frontier,
+                            Tensor& cache_positions, const Tensor& rope_positions,
+                            const Tensor& kv_table_rows, std::int32_t kv_row,
+                            const ops::CausalAttentionExecutionEnvelope& envelope,
+                            std::int32_t state_source_slot, std::int32_t state_draft_slot,
+                            Tensor& hidden, Tensor& logits);
     // One steering step over x on the rank the context is bound to: `site` names the adapters'
     // factors (frontend/steering.h); `layer` adds that layer's control vector to a Write, -1 none.
     void steer(ops::SteerResidualStep step, std::uint32_t site, std::int32_t layer, Tensor& x);
@@ -414,14 +449,11 @@ private:
                           const void* vector_input = nullptr);
     // The SoloSpec draft pass: while set, an adapted projection adds its adapter product and
     // every attention row reads the whole prompt plus the draft block, as the reference
-    // rollout's all-visible mask does. `positions` replaces the rows' positions for the
-    // attention call only ([T] I32, every row the block's last position); RoPE keeps the real
-    // ones. Off for ordinary decoding, whose output must stay the target's.
+    // rollout's all-visible mask does. Off for ordinary decoding, whose output must stay the
+    // target's.
     void set_solospec_draft(bool on) noexcept { solospec_draft_ = on; }
     [[nodiscard]] bool solospec_draft() const noexcept { return solospec_draft_; }
-    void set_solospec_positions(const Tensor& positions) noexcept {
-        solospec_positions_ = positions;
-    }
+
     // The Linear Attention state pool holding GDN layer `layer`, and its index within that pool.
     struct GdnStateRef {
         LinearAttentionStatePool* pool;
@@ -588,7 +620,8 @@ private:
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
     bool solospec_draft_                        = false;
-    Tensor solospec_positions_{};
+    std::int32_t solospec_kv_row_               = 0;
+    const Tensor* solospec_attention_positions_ = nullptr;
     const SteeringView* steering_               = nullptr;
     // The MTP stem's hidden is the head's own previous output, not the target's (a draft chain).
     bool mtp_draft_hidden_                      = false;

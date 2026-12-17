@@ -8,7 +8,7 @@ set "BIN=%~dp0"
 set "EXE=%BIN%ninfer-serve.exe"
 
 REM model (DFlash2 drafter is embedded in the artifact's dflash2 component)
-set "MODEL=I:\model\ninfer\Qwen3.8-27B-GSQ-RCO-IQ3_S-q4km-mtp-dflash2.ninfer"
+set "MODEL=I:\model\Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer"
 
 if not exist "%EXE%" (
     echo ERROR: worker missing: "%EXE%"

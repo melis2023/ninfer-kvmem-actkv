@@ -364,7 +364,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
               ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::OrdinaryDecodeIngress) +
                                                      sizeof(qwen3_5::OrdinaryDecodeEgress))
               : std::nullopt),
-      mtp_host(plan.speculative_backend == SpeculativeBackend::Mtp
+      mtp_host(plan.speculative_backend == SpeculativeBackend::Mtp ||
+                       plan.speculative_backend == SpeculativeBackend::SoloSpec
                    ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::MtpDecodeIngress) +
                                                           sizeof(qwen3_5::MtpDecodeEgress))
                    : std::nullopt),
@@ -514,14 +515,18 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         host_state_phase.complete(host_state_bytes, host_state_bytes);
     }
     // The pool's last slots are the lanes' stop-string hold images, outside the catalog.
-    stop_hold_slots_ = stop_hold_slots(context_cache, max_concurrency);
+    stop_hold_slots_  = stop_hold_slots(context_cache, max_concurrency);
+    solo_scratch_slots_ =
+        speculative_backend == SpeculativeBackend::SoloSpec ? max_concurrency : 0U;
     if (state_images->slot_count() <= 0 ||
-        stop_hold_slots_ >= static_cast<std::uint32_t>(state_images->slot_count())) {
+        stop_hold_slots_ + solo_scratch_slots_ >=
+            static_cast<std::uint32_t>(state_images->slot_count())) {
         throw std::logic_error("Qwen3.5 StateImage pool does not cover its stop-string holds");
     }
     stop_hold_free_ = stop_hold_slots_ >= 64U ? ~0ULL : (1ULL << stop_hold_slots_) - 1ULL;
     const std::uint32_t catalog_state_slots =
-        static_cast<std::uint32_t>(state_images->slot_count()) - stop_hold_slots_;
+        static_cast<std::uint32_t>(state_images->slot_count()) - stop_hold_slots_ -
+        solo_scratch_slots_;
     const std::uint64_t logical_state_capacity =
         static_cast<std::uint64_t>(catalog_state_slots) + context_cache.host_state_slots;
     if (logical_state_capacity > std::numeric_limits<std::uint32_t>::max()) {
@@ -778,8 +783,22 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (io.mtp.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
         throw std::logic_error("round-state MTP extension does not match the sequence plan");
     }
-    if (io.mtp_decode.has_value() != (speculative_backend == SpeculativeBackend::Mtp)) {
+    if (io.mtp_decode.has_value() != (speculative_backend == SpeculativeBackend::Mtp ||
+                                      speculative_backend == SpeculativeBackend::SoloSpec)) {
         throw std::logic_error("MTP decode frame does not match the sequence plan");
+    }
+    if (io.solospec_carry.has_value() != (speculative_backend == SpeculativeBackend::SoloSpec)) {
+        throw std::logic_error("SoloSpec carry state does not match the sequence plan");
+    }
+    if (speculative_backend == SpeculativeBackend::SoloSpec) {
+        const auto& tokenizer = parameters.model.resources().tokenizer;
+        if (!tokenizer) { throw std::logic_error("SoloSpec requires the model tokenizer"); }
+        const std::vector<int> mask_ids = tokenizer->encode("<|fim_pad|>");
+        if (mask_ids.size() != 1 || mask_ids[0] < 0 ||
+            mask_ids[0] >= dimension(parameters.model.resources().public_token_count)) {
+            throw std::invalid_argument("SoloSpec needs the model's single <|fim_pad|> token");
+        }
+        solospec_mask_token_id_ = static_cast<std::int32_t>(mask_ids[0]);
     }
     if (io.ordinary.has_value() != qwen3_5::needs_ordinary_frame(speculative_backend, causal_scoring)) {
         throw std::logic_error("ordinary decode frame does not match the sequence plan");
@@ -963,6 +982,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             static_cast<std::int32_t>(std::max(prefill_chunk, widest_verify_window() + 1U)));
         if (speculative_backend == SpeculativeBackend::Mtp) {
             ops::causal_softmax_attention_load_modules(geometry, kv_storage, true, 1);
+        } else if (speculative_backend == SpeculativeBackend::SoloSpec) {
+            ops::causal_softmax_attention_load_modules(
+                geometry, kv_storage, true, static_cast<std::int32_t>(kSoloSpecWidth));
         }
     }
     if (use_cuda_graph) {
