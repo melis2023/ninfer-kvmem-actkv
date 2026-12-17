@@ -203,6 +203,10 @@ stride. That the quantized formats score below F16 is this text's spread, not a 
 tokens the planes decode 3-7% slower than F16, and the staging buffer adds 80 MiB of workspace at
 40,960 tokens (805 against 725 MiB).
 
+`sk4v4`, `sk4v2` and `sk2v2` store the full blocks in trellis-coded pages of 64 tokens
+([Sealed KV](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv)): 7.8, 6.0 and 4.3 KiB a
+token. Prompts and decode steps read the pages as they are, without the F16 staging buffer.
+
 Not built for Flint: `fp8` and `k8v4`, which `rk8v4` beats on size, speed and quality together on
 the Qwen models ([CLI](cli.md#context-and-memory)); `nvfp4`, 144 bytes per 128-value row against
 `rk4v4`'s 140 at a higher perplexity there; `rk4v4-e8`, `rk4v4`'s size with a per-value error no

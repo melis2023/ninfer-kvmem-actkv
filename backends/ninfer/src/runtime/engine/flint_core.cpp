@@ -276,8 +276,9 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
                        "Flint: %u sequence(s), prompt chunks of %u tokens%s, %s KV %.0f MiB%s, "
                        "workspace %.0f MiB",
                        executor.sequences, executor.prefill_chunk, spans.c_str(),
-                       flint_kv.quantized() ? models::kv_storage_name(options.kv_cache)
-                                             : "F16",
+                       flint_kv.quantized() || flint_kv.sealed()
+                           ? models::kv_storage_name(options.kv_cache)
+                           : "F16",
                        double(instance->executor->memory().kv_bytes) / 1048576.0,
                        instance->executor->memory().kv_grows
                            ? " at most, growing with the sequences beside an elastic expert cache"

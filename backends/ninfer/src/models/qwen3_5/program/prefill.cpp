@@ -347,10 +347,8 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 sequence.state = ActiveStateBinding{.read = current, .write = current};
             } else {
                 const StateImageSelectors selectors = state_store->begin_fork(selected, current);
-                if (is_masked_draft_backend(speculative_backend)) {
-                    state_images->copy_dflash_local(selectors.source, selectors.destination,
-                                                    device.stream);
-                }
+                state_images->copy_in_place(selectors.source, selectors.destination,
+                                            compute_streams);
                 sequence.state = ActiveStateBinding{
                     .read           = selected,
                     .write          = current,
@@ -542,10 +540,8 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                                                      : StateReadOwnership::ExternalOwner;
                 const StateImageSelectors selectors =
                     state_store->begin_fork(selected, destination);
-                if (is_masked_draft_backend(speculative_backend)) {
-                    state_images->copy_dflash_local(selectors.source, selectors.destination,
-                                                    device.stream);
-                }
+                state_images->copy_in_place(selectors.source, selectors.destination,
+                                            compute_streams);
                 sequence.state = ActiveStateBinding{
                     .read           = selected,
                     .write          = destination,
@@ -1035,6 +1031,9 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
                 // A masked-draft image is whole once its context is (below).
                 if (draft_holds) { continue; }
                 SequenceState& sequence = active_sequence(lanes[row]);
+                // The round wrote its rows at the destination slot, whichever it accepts.
+                state_images->copy_in_place(state_selectors(sequence).destination, *hold_slots[row],
+                                            compute_streams);
                 if (holds[row]) {
                     hybrid_hold_keep(sequence, *holds[row]);
                     holds[row].reset();
@@ -1158,8 +1157,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             for (std::size_t row = 0; row < hold_span; ++row) {
                 if (!hold_slots[row]) { continue; }
                 const SequenceState& sequence = active_sequence(lanes[row]);
-                state_images->copy_dflash_local(state_selectors(sequence).source, *hold_slots[row],
-                                                device.stream);
+                state_images->copy_in_place(state_selectors(sequence).source, *hold_slots[row],
+                                            compute_streams);
                 hold_lanes[hold_size]        = lanes[row];
                 hold_starts[hold_size]       = requests[lanes[row]].pending.base_E;
                 hold_counts[hold_size]       = hold_columns[row];
@@ -2172,17 +2171,18 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
             }
             if (pass.prompt != 0) {
                 pass_segments.push_back(execution::PrefillSegment{
-                    .ids                    = std::span<const int>(staged.prompt.token_ids)
-                                                  .subspan(staged.cursor, pass.prompt),
+                    .ids = std::span<const int>(staged.prompt.token_ids)
+                               .subspan(staged.cursor, pass.prompt),
                     .begin                  = staged.cursor,
                     .kv_table_row           = kv_row,
                     .state_source_slot      = pass.selectors.source,
                     .state_destination_slot = pass.selectors.destination,
+                    .state_edge_slot        = pass.selectors.destination,
                     .output                 = branched ? execution::SegmentOutput::None
                                                        : execution::SegmentOutput::Sample,
                     .sampling               = sampling,
-                    .readout = branched ? std::span<const std::int32_t>{}
-                                        : std::span<const std::int32_t>(request.readout_tokens),
+                    .readout                = branched ? std::span<const std::int32_t>{}
+                                                       : std::span<const std::int32_t>(request.readout_tokens),
                 });
                 column += static_cast<std::int32_t>(pass.prompt);
                 pass.prompt_end = column;
@@ -2207,6 +2207,7 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
                         .kv_table_row           = kv_row,
                         .state_source_slot      = block_source,
                         .state_destination_slot = -1,
+                        .state_edge_slot        = pass.selectors.destination,
                         .output                 = execution::SegmentOutput::Read,
                         .sampling               = sampling,
                         .readout = std::span<const std::int32_t>(branch.readout_tokens),

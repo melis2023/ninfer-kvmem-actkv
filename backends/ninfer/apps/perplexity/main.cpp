@@ -148,9 +148,9 @@ std::string usage_text() {
            "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
            "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
            "                                    (LoopCD scores every token)\n"
-           "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8] "
-           "[--output "
-           "<directory>]\n"
+           "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|"
+           "sk4v4|sk4v2|sk2v2|mxfp8]\n"
+           "       [--output <directory>]\n"
            "       [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
            "[--gdn-state-fp16]\n"
            "       [--embedding-residency device|host]\n"
@@ -168,10 +168,10 @@ std::string usage_text() {
            "        is the NINFER_LINEAR_ROUTES env, legacy=own MMQ, unified=grouped mainloop)\n"
            "       [--ada-fp8]         (FP8 A8 routes on sm_89 cards where the shape is\n"
            "        registered; a build without the sm_89 A8 unit refuses the flag)\n"
-            "       [--ada-fp8-fallback int8|a16]\n"
-            "        (Qwen4Exp FP8 expert fallback when the FP8 A8 route is not live: a16\n"
-            "        (default) runs the A16 expert route on the stored E4M3 codes exactly;\n"
-            "        int8 re-quantizes to Q8 group-32)\n"
+           "       [--ada-fp8-fallback int8|a16]\n"
+           "        (Qwen4Exp FP8 expert fallback when the FP8 A8 route is not live: a16\n"
+           "        (default) runs the A16 expert route on the stored E4M3 codes exactly;\n"
+           "        int8 re-quantizes to Q8 group-32)\n"
            "       (--prefill-cublas scores through the cuBLAS prefill route, which is how its\n"
            "        perplexity cost is measured; the projections flag keeps the attention and GDN\n"
            "        input projections off it)\n"
@@ -276,18 +276,19 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 out.kv = ninfer::KvCacheStorage::Fp8KeyNvfp4Value;
             } else if (dtype == "bf16p") {
                 out.kv = ninfer::KvCacheStorage::Bf16Packed;
+            } else if (dtype == "sk4v4") {
+                out.kv = ninfer::KvCacheStorage::SealedK4V4;
+            } else if (dtype == "sk4v2") {
+                out.kv = ninfer::KvCacheStorage::SealedK4V2;
+            } else if (dtype == "sk2v2") {
+                out.kv = ninfer::KvCacheStorage::SealedK2V2;
             } else if (dtype == "mxfp8") {
                 out.kv = ninfer::KvCacheStorage::Mxfp8;
-            } else if (dtype == "seal2") {
-                out.kv = ninfer::KvCacheStorage::Seal2;
-            } else if (dtype == "seal3") {
-                out.kv = ninfer::KvCacheStorage::Seal3;
-            } else if (dtype == "seal4") {
-                out.kv = ninfer::KvCacheStorage::Seal4;
             } else {
-                usage_error("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, fp8, rk8v4, rk4v4, "
-                            "rk4v4-e8, "
-                            "rk2v4-e8, nvfp4, k8v4, bf16p, mxfp8 (Inkling 2), seal2, seal3 or seal4");
+                usage_error("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, "
+                            "fp8, rk8v4, rk4v4, "
+                            "rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2 "
+                            "or mxfp8 (Inkling 2)");
             }
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
@@ -461,14 +462,14 @@ std::string kv_name(ninfer::KvCacheStorage value) {
         return "k8v4";
     case ninfer::KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case ninfer::KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case ninfer::KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case ninfer::KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     case ninfer::KvCacheStorage::Mxfp8:
         return "mxfp8";
-    case ninfer::KvCacheStorage::Seal2:
-        return "seal2";
-    case ninfer::KvCacheStorage::Seal3:
-        return "seal3";
-    case ninfer::KvCacheStorage::Seal4:
-        return "seal4";
     }
     throw std::logic_error("unknown KV dtype");
 }

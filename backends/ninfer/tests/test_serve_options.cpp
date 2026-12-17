@@ -633,9 +633,17 @@ int main() {
     const ServeOptions k8v4 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "k8v4"});
     failures += check(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value,
                       "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
+    for (const auto& [name, storage] : {std::pair{"sk4v4", ninfer::KvCacheStorage::SealedK4V4},
+                                        std::pair{"sk4v2", ninfer::KvCacheStorage::SealedK4V2},
+                                        std::pair{"sk2v2", ninfer::KvCacheStorage::SealedK2V2}}) {
+        failures +=
+            check(parse({"ninfer-serve", "model.ninfer", "--kv-dtype", name}).kv_cache == storage,
+                  "--kv-dtype sk4v4, sk4v2 or sk2v2 did not select its sealed KV storage");
+    }
     const std::string kv_help = serve_usage_text("ninfer-serve");
     failures += check(kv_help.find("nvfp4") != std::string::npos &&
-                          kv_help.find("k8v4") != std::string::npos,
+                          kv_help.find("k8v4") != std::string::npos &&
+                          kv_help.find("sk4v4, sk4v2 or sk2v2") != std::string::npos,
                       "serve help omits a production KV storage mode");
 
     // Every one of these parses without error whether or not the service carries it to the Engine,

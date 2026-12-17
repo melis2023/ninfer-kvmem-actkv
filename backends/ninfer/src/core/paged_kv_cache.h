@@ -241,6 +241,9 @@ public:
     [[nodiscard]] KVPlaneByteRange plane_page_range(std::size_t plane, std::int32_t first_page,
                                                     std::uint32_t count) const;
 
+    // The bytes of a leased page in one page-major plane, on the rank that holds the plane.
+    [[nodiscard]] void* plane_page(std::size_t plane, DeviceKVPageHandle page) const;
+
     // Device bytes the free pages occupy: one extent per plane and free run on page-major planes,
     // one per plane, run and head on head-major ones. A free page is written before it is ever
     // read, so a model suspend copies everything in its arena except these.

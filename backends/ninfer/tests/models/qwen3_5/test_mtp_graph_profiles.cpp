@@ -4,6 +4,7 @@
 // class and installs every other profile of that class through cudaGraphExecUpdate, which cannot
 // cross a change of node count.
 
+#include "core/sealed_kv.h"
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "ninfer/ops/softmax_attention.h"
@@ -31,10 +32,18 @@ constexpr AttentionHeadGeometry kGeometries[] = {{256, 24, 4}, {256, 16, 2}};
 // Every KV storage the engine can be configured with. The route table branches on storage, so a
 // planner that is right for one of them is not thereby right for the rest.
 constexpr KvCacheStorage kStorages[] = {
-    KvCacheStorage::BFloat16,     KvCacheStorage::Int8Group64,      KvCacheStorage::Fp8E4M3Row256,
-    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
-    KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, KvCacheStorage::RotatedLloyd4KeyInt4Value,
-    KvCacheStorage::RotatedInt4KeyInt4ValueE8, KvCacheStorage::RotatedE8RootKeyInt4Value,
+    KvCacheStorage::BFloat16,
+    KvCacheStorage::Int8Group64,
+    KvCacheStorage::Fp8E4M3Row256,
+    KvCacheStorage::Nvfp4Group16,
+    KvCacheStorage::Fp8KeyNvfp4Value,
+    KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
+    KvCacheStorage::RotatedLloyd4KeyInt4Value,
+    KvCacheStorage::RotatedInt4KeyInt4ValueE8,
+    KvCacheStorage::RotatedE8RootKeyInt4Value,
+    KvCacheStorage::SealedK4V4,
+    KvCacheStorage::SealedK4V2,
+    KvCacheStorage::SealedK2V2,
 };
 
 CausalAttentionRoute route_at(AttentionHeadGeometry geometry, std::uint32_t capacity,
@@ -59,11 +68,12 @@ int launches_at(AttentionHeadGeometry geometry, std::uint32_t capacity, std::uin
 
 int failures = 0;
 
+// The profiles planned for `--kv-dtype planned`, against the calls over a cache of `storage`.
 void check(AttentionHeadGeometry geometry, std::uint32_t capacity, std::uint32_t draft_window,
-           KvCacheStorage storage) {
+           KvCacheStorage planned, KvCacheStorage storage) {
     const int kv        = static_cast<int>(storage);
     const auto profiles = ninfer::models::qwen3_5::detail::mtp_graph_profiles(
-        capacity, draft_window, geometry, storage);
+        capacity, draft_window, geometry, planned);
     if (profiles.empty()) {
         std::cerr << "capacity=" << capacity << " k=" << draft_window << ": no profiles\n";
         ++failures;
@@ -194,7 +204,12 @@ int main() {
         for (std::uint32_t draft_window = 1; draft_window <= kSweptDraftWindows; ++draft_window) {
             for (const KvCacheStorage storage : kStorages) {
                 for (const AttentionHeadGeometry geometry : kGeometries) {
-                    check(geometry, capacity, draft_window, storage);
+                    check(geometry, capacity, draft_window, storage, storage);
+                    // The MTP block's own cache beside a sealed one.
+                    if (ninfer::kv_storage_sealed(storage)) {
+                        check(geometry, capacity, draft_window, storage,
+                              ninfer::unsealed_kv_storage(storage));
+                    }
                 }
             }
         }

@@ -8,6 +8,7 @@
 #include "core/mapped_host_copy.h"
 #include "core/paged_kv_view.h"
 #include "core/paged_kv_storage.h"
+#include "core/sealed_kv.h"
 #include "core/stage_plan.h"
 #include "core/tensor_split.h"
 #include "models/qwen3_5/load/bindings.h"
@@ -312,9 +313,19 @@ std::uint64_t head_stage_bytes(const artifact::Reader& reader, loading::Bindings
 std::uint64_t mtp_kv_bytes_per_token(const Config& config, KvCacheStorage kv_storage) {
     if (!config.mtp || !config.text.attention) { return 0; }
     const auto& attention = *config.text.attention;
-    const PagedKVStorageLayout storage =
-        paged_kv_storage_layout(kv_storage, static_cast<std::int32_t>(attention.head_dim));
+    const PagedKVStorageLayout storage = paged_kv_storage_layout(
+        unsealed_kv_storage(kv_storage), static_cast<std::int32_t>(attention.head_dim));
     return std::uint64_t(attention.num_key_value_heads) * storage.physical_bytes_per_token_head();
+}
+
+// The edge rows of `kv_heads` heads of one attention layer in every state slot (a sealed cache).
+std::uint64_t sealed_edge_bytes(const TextConfig& text, const StageSizing& sizing,
+                                std::uint64_t kv_heads) {
+    if (!kv_storage_sealed(sizing.kv_storage) || !text.attention) { return 0; }
+    return 2ULL * sizing.state_slots *
+           static_cast<std::uint64_t>(
+               sealed_kv_edge_role_bytes(static_cast<std::int32_t>(text.attention->head_dim),
+                                         static_cast<std::int32_t>(kv_heads)));
 }
 
 } // namespace
@@ -359,6 +370,7 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
             cost.kv_bytes_per_page_group = static_cast<std::uint64_t>(kPagedKVPageSize) *
                                            text.attention->num_key_value_heads *
                                            storage.physical_bytes_per_token_head();
+            cost.state_bytes = sealed_edge_bytes(text, sizing, text.attention->num_key_value_heads);
         } else if (text.gdn) {
             // The convolution window and the recurrent matrix of every state slot.
             const auto& gdn = *text.gdn;
@@ -450,8 +462,9 @@ std::uint64_t attention_kv_bytes(const TextConfig& text, const StageSizing& sizi
     if (!text.attention) { return 0; }
     const PagedKVStorageLayout storage = paged_kv_storage_layout(
         sizing.kv_storage, static_cast<std::int32_t>(text.attention->head_dim));
-    return sizing.kv_tokens * text.full_attention_layers * kv_heads *
-           storage.physical_bytes_per_token_head();
+    return text.full_attention_layers *
+           (sizing.kv_tokens * kv_heads * storage.physical_bytes_per_token_head() +
+            sealed_edge_bytes(text, sizing, kv_heads));
 }
 
 SplitSizes split_sizes(const artifact::Reader& reader, LoadOptions options,

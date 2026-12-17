@@ -214,7 +214,8 @@ Qwen3.6-35B-A3B DFlash K=7 and `dflash2_7` for Qwen3.8-27B DFlash2 K=7, with com
 in the selected artifact. `--sampling greedy` selects exact argmax; the default is stochastic.
 Run commands with a selected Python 3.11 interpreter.
 Both serving runners accept every `ninfer-serve --kv-dtype` value (`bf16`, `int8`, `fp8`, `rk8v4`,
-`rk4v4`, `rk4v4-e8`, `rk2v4-e8`, `nvfp4`, `k8v4`; default `int8`). Specify it explicitly when
+`rk4v4`, `rk4v4-e8`, `rk2v4-e8`, `nvfp4`, `k8v4`, `bf16p`, `sk4v4`, `sk4v2`, `sk2v2`; default
+`int8`). Specify it explicitly when
 recording a run; the launcher profiles choose `rk4v4` or `int8`. The runner verifies the loaded KV representation and records the selection in
 its results. A serial run cannot resume records collected with a different KV dtype.
 

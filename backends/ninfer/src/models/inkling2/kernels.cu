@@ -796,7 +796,8 @@ __device__ __forceinline__ void kv_post_block(const KvArgs& a, int t, int kh) {
         }
     } else {
         const std::int64_t at = std::int64_t(sequence) * a.seq_stride +
-                                std::int64_t(kh) * a.head_stride + std::int64_t(slot) * kD + d;
+                                std::int64_t(kh) * a.head_stride +
+                                std::int64_t(slot) * a.slot_stride + d;
         a.k_cache[at] = __float2half(k * kf);
         a.v_cache[at] = __float2half(v * vn);
     }

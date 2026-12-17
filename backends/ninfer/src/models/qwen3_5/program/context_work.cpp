@@ -111,14 +111,14 @@ retained_requirement_after_drops(const qwen3_5::ContinuationSummary& summary,
 
 runtime::ContextTransferRequirement
 state_transfer_requirement(const StateImageHostLayout& layout,
-                           runtime::ContextTransferDirection direction, bool dflash_local_only) {
+                           runtime::ContextTransferDirection direction, bool in_place_only) {
     return runtime::ContextTransferRequirement{
         .resource   = runtime::ContextResourceClass::State,
         .direction  = direction,
         .units      = 1,
         .page_count = 0,
-        .work       = dflash_local_only ? dflash_local_transfer_work(layout)
-                                        : state_image_transfer_work(layout),
+        .work       = in_place_only ? in_place_state_transfer_work(layout)
+                                    : state_image_transfer_work(layout),
     };
 }
 

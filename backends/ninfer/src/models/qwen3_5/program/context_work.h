@@ -46,8 +46,7 @@ retained_requirement_after_drops(const qwen3_5::ContinuationSummary& summary,
 
 runtime::ContextTransferRequirement
 state_transfer_requirement(const StateImageHostLayout& layout,
-                           runtime::ContextTransferDirection direction,
-                           bool dflash_local_only = false);
+                           runtime::ContextTransferDirection direction, bool in_place_only = false);
 
 runtime::ContextTransferRequirement
 kv_transfer_requirement(runtime::ContextResourceClass resource,

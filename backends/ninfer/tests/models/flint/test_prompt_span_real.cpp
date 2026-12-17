@@ -1,6 +1,7 @@
 // Flint: prompt spans with host or disk experts on a real artifact (skipped without one), as
 // tests/models/prompt_span_check.h checks them:
 //   NINFER_FLINT_ARTIFACT  a .ninfer of the family
+//   NINFER_TEST_KV         the KV storage by its --kv-dtype name (F16 by default)
 //   NINFER_SPAN_EXPERTS  host (the default) or disk
 //   NINFER_SPAN_CACHE_MIB  a fixed expert cache (its span rows then live in the workspace);
 //                          unset, an automatic cache (elastic where the device allows), which
@@ -11,6 +12,7 @@
 #include "core/device.h"
 #include "models/flint/executor.h"
 #include "models/flint/model.h"
+#include "../real_test_env.h"
 #include "../prompt_span_check.h"
 
 #include <cstdlib>
@@ -45,6 +47,7 @@ int main() {
     if (const char* mib = std::getenv("NINFER_SPAN_CACHE_MIB")) {
         options.expert_cache_bytes = std::stoull(mib) << 20;
     }
+    options.kv_cache = test::kv_from_env();
     models::flint::Executor executor(*model, device, options);
     executor.warm_up();
     const int failures = test::prompt_span_check(executor, history, options.prefill_chunk);

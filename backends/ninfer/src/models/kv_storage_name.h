@@ -19,10 +19,13 @@ namespace ninfer::models {
     case KvCacheStorage::RotatedInt4KeyInt4ValueE8: return "rk4v4-e8";
     case KvCacheStorage::RotatedE8RootKeyInt4Value: return "rk2v4-e8";
     case KvCacheStorage::Bf16Packed: return "bf16p";
+    case KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     case KvCacheStorage::Mxfp8: return "mxfp8";
-    case KvCacheStorage::Seal2: return "seal2";
-    case KvCacheStorage::Seal3: return "seal3";
-    case KvCacheStorage::Seal4: return "seal4";
     }
     return "unknown";
 }

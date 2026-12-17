@@ -161,8 +161,8 @@ ninfer_add_op_test(ninfer_kv_bf16p_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_bf16p.cpp"
   LIBRARIES ninfer_ops)
 
-ninfer_add_op_test(ninfer_kv_seal_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_seal.cpp"
+ninfer_add_op_test(ninfer_kv_sealed_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_sealed.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_lora_test STANDALONE

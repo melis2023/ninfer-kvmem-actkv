@@ -154,6 +154,13 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
  * non-overlapping. The Op overwrites every addressed cache row but owns no cache allocation,
  * frontier, request identity, or commit authority.
  *
+ * A sealed cache (sk4v4, sk4v2, sk2v2; docs/maintainer/sealed-kv.md) also takes the sequence's edge
+ * store, PagedKVBatchLayerView::edges. The call writes its rows there as INT8, reads the sequence's
+ * first page and its last one to two pages from it, and every other page from the pool. A prompt
+ * call seals the pages its rows complete; after a call of at most 64 columns the caller seals a
+ * completed page (kv_cache_seal) before a later call's columns reach two pages past it. The sealed
+ * pages' and the edge rows' decoded values take the place of the stored rows in the oracle above.
+ *
  * An optional gate asks the Op to finish with out *= sigmoid(gate). When present it is a contiguous
  * BF16 tensor shaped exactly like out and disjoint from every other operand. Where the route allows
  * it the multiply is folded into the reduce epilogue; every other route applies the standalone
@@ -177,13 +184,14 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
  * cache row that call appends, including a position-split rank's rows, and writes no other byte.
  * A caller that needs only the cache takes it, for example the last layer of a prompt chunk that
  * produces no logits and no final hidden state. A call that resolves to another route throws: the
- * small-T kernels append inside the attention.
+ * small-T kernels append inside the attention. A sealed cache draws the chunk's edge pages from
+ * `workspace`, no more than the attention call does; every other storage draws nothing.
  */
 void causal_softmax_attention_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                                      const Tensor& valid_columns, const Tensor& kv_table_rows,
                                      AttentionHeadGeometry geometry, PagedKVBatchLayerView cache,
                                      CausalAttentionExecutionEnvelope envelope,
-                                     cudaStream_t stream);
+                                     WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
  * Position-split attention (--tensor-attention positions). Each rank of a position-split pool

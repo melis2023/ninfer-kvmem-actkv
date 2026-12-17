@@ -41,13 +41,13 @@ enum class KvCacheStorage : std::uint8_t {
     // group's absolute maximum over 448 rounded up to a power of two (the release's MXFP8 rule),
     // the format Inkling 2's release trained its KV with and that family's default.
     Mxfp8,
-    // seal3/seal4 (this fork): the SealKV CPTC L=10 trellis over a rotated D256 row at 3 or 4 bits
-    // a value, one row a position in 132 / 100 bytes (ops/kv_cache/seal_codec.cuh). Rows are
-    // independent, so the paged cache, its 4-position stream pool, rollback and snapshots need no
-    // block bookkeeping. Opt-in through --kv-dtype seal3 / seal4.
-    Seal2,
-    Seal3,
-    Seal4,
+    // sk4v4, sk4v2, sk2v2 (docs/maintainer/sealed-kv.md): pages of 64 rotated rows sealed whole,
+    // their block means taken out and the residuals trellis-coded at 4 or 2 bits a key and value;
+    // the first page and the last 64 to 127 rows of a sequence are read as INT8 rows. Opt-in
+    // through --kv-dtype.
+    SealedK4V4,
+    SealedK4V2,
+    SealedK2V2,
 };
 
 } // namespace ninfer

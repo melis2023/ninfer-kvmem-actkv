@@ -391,7 +391,7 @@ int attention_case(int q_heads, int kv_heads, int history, int width, std::vecto
             const auto attended = snapshot();
             restore(before);
             ops::causal_softmax_attention_append(tk, tv, tp, tvalid, trows, geometry,
-                                                 caches.view(packed), envelope, nullptr);
+                                                 caches.view(packed), envelope, workspace, nullptr);
             cuda_synchronize();
             if (snapshot() != attended) {
                 std::cerr << "FAIL " << label << (packed ? " bf16p" : " bf16")

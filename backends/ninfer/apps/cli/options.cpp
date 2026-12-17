@@ -135,6 +135,10 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     // bf16p: BF16 rows packed losslessly into 392 bytes (bf16p_codec.cuh). Opt-in.
     if (text == "bf16p") { return KvCacheStorage::Bf16Packed; }
+    // sk4v4, sk4v2, sk2v2: pages sealed with a trellis code, N bits a key and M a value. Opt-in.
+    if (text == "sk4v4") { return KvCacheStorage::SealedK4V4; }
+    if (text == "sk4v2") { return KvCacheStorage::SealedK4V2; }
+    if (text == "sk2v2") { return KvCacheStorage::SealedK2V2; }
     // mxfp8: E4M3 values over a power-of-two scale per 32 (Inkling 2, its default).
     if (text == "mxfp8") { return KvCacheStorage::Mxfp8; }
     throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
@@ -257,7 +261,8 @@ std::string usage_text(const char* argv0) {
            "                                memory the GPU reads across the bus (default 0,\n"
            "                                off); auto: enough for --max-context\n"
            "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
-           "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4 or bf16p;\n"
+           "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
+           "                                sk4v4, sk4v2 or sk2v2;\n"
            "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
            "                                Inkling 2 (its default)\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +

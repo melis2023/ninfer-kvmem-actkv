@@ -43,6 +43,9 @@ KV_CACHE_NAMES = {
     "nvfp4": "nvfp4",
     "k8v4": "k8v4",
     "bf16p": "bf16p",
+    "sk4v4": "sk4v4",
+    "sk4v2": "sk4v2",
+    "sk2v2": "sk2v2",
 }
 
 SEEDS = (

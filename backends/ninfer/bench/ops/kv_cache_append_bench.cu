@@ -551,6 +551,12 @@ const char* storage_name(KvCacheStorage storage) {
         return "k8v4";
     case KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     }
     return "unknown";
 }

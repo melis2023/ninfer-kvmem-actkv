@@ -88,6 +88,11 @@ TestCacheLayout test_cache_layout(KvCacheStorage storage) {
         throw std::invalid_argument("test_cache_layout: fp16 uses native_half_append_case");
     case KvCacheStorage::Mxfp8:
         throw std::invalid_argument("test_cache_layout: mxfp8 is Inkling 2's own cache");
+    case KvCacheStorage::SealedK4V4:
+    case KvCacheStorage::SealedK4V2:
+    case KvCacheStorage::SealedK2V2:
+        throw std::invalid_argument(
+            "test_cache_layout: the sealed formats are covered by test_kv_sealed.cpp");
     }
     throw std::invalid_argument("unsupported test KV storage");
 }

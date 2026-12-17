@@ -1,4 +1,5 @@
 #include "guarded_main.h"
+#include "../real_test_env.h"
 #include "ninfer/engine.h"
 
 #include <cuda_runtime.h>
@@ -24,6 +25,7 @@
 // The full model needs two 24 GiB cards; NINFER_FLASH_NEXT_DEVICES defaults to 0,1.
 // NINFER_FLASH_NEXT_LOOP_ADAPTER runs every check with a loop adapter overlay
 // (NINFER_FLASH_NEXT_LOOP_PASSES and NINFER_FLASH_NEXT_LOOP_CD_OMEGA set its run).
+// NINFER_TEST_KV names the --kv-dtype (default int8).
 namespace {
 int failures = 0;
 int target_differences = 0, batch_differences = 0;
@@ -47,7 +49,8 @@ ninfer::EngineOptions options(const char* artifact, std::uint32_t drafts = 0) {
     }
     o.max_context = 4096;
     o.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(12288);
-    o.kv_cache = ninfer::KvCacheStorage::Int8Group64;
+    o.kv_cache              = std::getenv("NINFER_TEST_KV") != nullptr ? ninfer::test::kv_from_env()
+                                                                       : ninfer::KvCacheStorage::Int8Group64;
     o.max_concurrency = 3;
     o.max_pending_requests = 3;
     o.prefill_chunk = 512;

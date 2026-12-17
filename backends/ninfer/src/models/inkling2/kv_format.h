@@ -14,7 +14,11 @@
 // unrotated: Inkling's K and V come out of their convolutions clipped and RMS-normed, and rotating
 // the keys as Flint's rk4v4 does (row128.h) raised the mean NLL over 67,977 tokens, rk8v4's from
 // 1.784735 to 1.784842 and rk4v4's from 1.785611 to 1.785690.
+//
+// With sk4v4, sk4v2 and sk2v2 the full visits store sealed pages beside an edge store a sequence
+// (models/sealed_sequences.h).
 
+#include "core/sealed_kv.h"
 #include "ninfer/kv_cache_storage.h"
 #include "ops/kv_cache/row128.h"
 
@@ -35,9 +39,11 @@ struct KvPlane {
 struct KvFormat {
     KvCacheStorage storage = KvCacheStorage::BFloat16;
     KvPlane key, value;
-    [[nodiscard]] bool quantized() const noexcept {
-        return storage != KvCacheStorage::BFloat16 && storage != KvCacheStorage::Float16;
-    }
+
+    // Stores its rows in quantized planes; a sealed cache has none.
+    [[nodiscard]] bool quantized() const noexcept { return key.coding != KvCoding::F16; }
+
+    [[nodiscard]] bool sealed() const noexcept { return kv_storage_sealed(storage); }
     // MXFP8: attention_inputs encodes the full visits' planes itself; the other quantized formats
     // stage F16 rows for kv_store.
     [[nodiscard]] bool mxfp8() const noexcept { return storage == KvCacheStorage::Mxfp8; }

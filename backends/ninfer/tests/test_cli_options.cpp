@@ -665,6 +665,14 @@ int run_tests() {
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "k8v4"});
     failures += check(k8v4.kv_cache == ninfer::KvCacheStorage::Fp8KeyNvfp4Value,
                       "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
+    for (const auto& [name, storage] : {std::pair{"sk4v4", ninfer::KvCacheStorage::SealedK4V4},
+                                        std::pair{"sk4v2", ninfer::KvCacheStorage::SealedK4V2},
+                                        std::pair{"sk2v2", ninfer::KvCacheStorage::SealedK2V2}}) {
+        failures +=
+            check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", name})
+                          .kv_cache == storage,
+                  "--kv-dtype sk4v4, sk4v2 or sk2v2 did not select its sealed KV storage");
+    }
     const std::string help = ninfer::cli::usage_text("ninfer-cli");
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).rope_yarn_factor ==
                           1.0F,
@@ -768,7 +776,8 @@ int run_tests() {
         failures += check(help.find(section) != std::string::npos, "CLI help omits a category");
     }
     failures +=
-        check(help.find("nvfp4") != std::string::npos && help.find("k8v4") != std::string::npos,
+        check(help.find("nvfp4") != std::string::npos && help.find("k8v4") != std::string::npos &&
+                  help.find("sk4v4, sk4v2 or sk2v2") != std::string::npos,
               "CLI help omits a production KV storage mode");
     const ninfer::cli::Options route_defaults =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello"});

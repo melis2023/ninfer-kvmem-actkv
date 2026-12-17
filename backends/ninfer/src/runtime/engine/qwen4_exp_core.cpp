@@ -9,6 +9,7 @@
 #include "core/file_read_error.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
+#include "core/sealed_kv.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -470,16 +471,22 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // sparse-attention indexer selects the blocks a call reads while the rest of each
     // sequence's KV streams from the pinned Host tier. Device experts stream it only where every
     // position's KV would crowd the device (on an RTX 3090, A3B's 262,144 positions with the MTP
-    // block, which keeping them resident does not fit).
-    std::uint32_t kv_resident = options.kv_resident_positions.value_or(
-        options.expert_residency == ExpertResidency::Device ? 0 : kDefaultKvResidentPositions);
-    if (!options.kv_resident_positions && options.kvmem.selected_tokens != 0) {
+    // block, which keeping them resident does not fit). A sealed cache never streams.
+    const bool sealed_kv = kv_storage_sealed(options.kv_cache);
+    std::uint32_t kv_resident =
+        sealed_kv ? 0
+                  : options.kv_resident_positions.value_or(
+                        options.expert_residency == ExpertResidency::Device
+                            ? 0
+                            : kDefaultKvResidentPositions);
+    if (!sealed_kv && !options.kv_resident_positions && options.kvmem.selected_tokens != 0) {
         kv_resident = static_cast<std::uint32_t>(std::min<std::uint64_t>(
             options.kvmem.device_tokens(), std::numeric_limits<std::uint32_t>::max()));
     }
     executor.kv_resident = kv_resident;
     executor.kv_resident_when_short =
-        !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
+        !sealed_kv && !options.kv_resident_positions &&
+        options.expert_residency == ExpertResidency::Device;
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;

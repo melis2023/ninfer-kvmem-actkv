@@ -58,6 +58,13 @@ bool same_dflash_spec(const std::optional<DFlashLocalStateSpec>& left,
            left->kv_heads == right->kv_heads && left->head_dim == right->head_dim;
 }
 
+bool same_edge_spec(const std::optional<SealedEdgeStateSpec>& left,
+                    const std::optional<SealedEdgeStateSpec>& right) noexcept {
+    if (left.has_value() != right.has_value()) { return false; }
+    return !left || (left->layers == right->layers && left->kv_heads == right->kv_heads &&
+                     left->head_dim == right->head_dim);
+}
+
 bool same_region(const LayoutRegion& left, const LayoutRegion& right) noexcept {
     return left.offset == right.offset && left.bytes == right.bytes &&
            left.alignment == right.alignment;
@@ -73,6 +80,7 @@ bool same_host_layout(const StateImageHostLayout& left,
     return same_linear_spec(left.spec.linear, right.spec.linear) &&
            left.spec.hidden == right.spec.hidden &&
            same_dflash_spec(left.spec.dflash_local, right.spec.dflash_local) &&
+           same_edge_spec(left.spec.sealed_edges, right.spec.sealed_edges) &&
            same_region(left.linear_conv, right.linear_conv) &&
            left.linear_conv_layer_bytes == right.linear_conv_layer_bytes &&
            same_region(left.linear_recurrent, right.linear_recurrent) &&
@@ -81,6 +89,8 @@ bool same_host_layout(const StateImageHostLayout& left,
            same_optional_region(left.dflash_local_k, right.dflash_local_k) &&
            same_optional_region(left.dflash_local_v, right.dflash_local_v) &&
            left.dflash_local_layer_bytes == right.dflash_local_layer_bytes &&
+           same_optional_region(left.sealed_edges, right.sealed_edges) &&
+           left.sealed_edge_role_bytes == right.sealed_edge_role_bytes &&
            left.image_bytes == right.image_bytes;
 }
 
@@ -97,6 +107,10 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
     if (spec.dflash_local && (spec.dflash_local->layers == 0 || spec.dflash_local->kv_heads <= 0 ||
                               spec.dflash_local->head_dim <= 0)) {
         throw std::invalid_argument("StateImage host DFlash geometry is invalid");
+    }
+    if (spec.sealed_edges && (spec.sealed_edges->layers == 0 || spec.sealed_edges->kv_heads <= 0 ||
+                              spec.sealed_edges->head_dim <= 0)) {
+        throw std::invalid_argument("StateImage host edge store geometry is invalid");
     }
 
     LayoutBuilder builder;
@@ -134,14 +148,16 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
         host.dflash_local_v =
             builder.add(component_bytes, kStateImageAlignment, "StateImage host DFlash local V");
     }
+    if (spec.sealed_edges) {
+        host.sealed_edge_role_bytes = static_cast<std::size_t>(
+            sealed_kv_edge_role_bytes(spec.sealed_edges->head_dim, spec.sealed_edges->kv_heads));
+        host.sealed_edges =
+            builder.add(checked_mul(host.sealed_edge_role_bytes, 2ULL * spec.sealed_edges->layers,
+                                    "StateImage host edge store bytes overflow"),
+                        kStateImageAlignment, "StateImage host edge store");
+    }
     host.image_bytes = builder.finish(kStateImageAlignment, "StateImage host image");
     return host;
-}
-
-std::byte* byte_offset(std::byte* base, std::size_t offset) noexcept { return base + offset; }
-
-const std::byte* byte_offset(const std::byte* base, std::size_t offset) noexcept {
-    return base + offset;
 }
 
 void validate_slot(std::int32_t slot, std::int32_t slot_count, const char* label) {
@@ -154,12 +170,18 @@ StateImageDeviceLayout plan_state_image_device_pool(LayoutBuilder& builder,
                                                     const StateImageSpec& spec) {
     LayoutBuilder* const builders[] = {&builder};
     const StateImageShard whole[]   = {{.rank = 0, .first_layer = 0, .layers = spec.linear.layers}};
-    return plan_state_image_device_pool(builders, whole, spec);
+    std::vector<SealedEdgeShard> edges;
+    if (spec.sealed_edges) {
+        edges.push_back(
+            {.layers = spec.sealed_edges->layers, .kv_heads = spec.sealed_edges->kv_heads});
+    }
+    return plan_state_image_device_pool(builders, whole, spec, edges);
 }
 
 StateImageDeviceLayout plan_state_image_device_pool(std::span<LayoutBuilder* const> builders,
                                                     std::span<const StateImageShard> shards,
-                                                    const StateImageSpec& spec) {
+                                                    const StateImageSpec& spec,
+                                                    std::span<const SealedEdgeShard> edge_shards) {
     if (spec.hidden <= 0) {
         throw std::invalid_argument("StateImage hidden width must be positive");
     }
@@ -219,29 +241,66 @@ StateImageDeviceLayout plan_state_image_device_pool(std::span<LayoutBuilder* con
                                  dflash.head_dim, spec.linear.slot_count);
     }
 
+    if (spec.sealed_edges.has_value() == edge_shards.empty()) {
+        throw std::invalid_argument("StateImage edge shards do not match the edge store");
+    }
+    std::uint64_t edge_parts = 0;
+    for (std::size_t index = 0; index < edge_shards.size(); ++index) {
+        const SealedEdgeShard& shard     = edge_shards[index];
+        const SealedEdgeStateSpec& edges = *spec.sealed_edges;
+        if (shard.rank >= builders.size() || builders[shard.rank] == nullptr || shard.layers == 0 ||
+            shard.kv_heads <= 0 || shard.first_head < 0 ||
+            shard.first_layer + shard.layers > edges.layers ||
+            shard.first_head + shard.kv_heads > edges.kv_heads) {
+            throw std::invalid_argument("StateImage edge shard is outside the edge store");
+        }
+        for (const SealedEdgeShard& other : edge_shards.first(index)) {
+            if (shard.first_layer < other.first_layer + other.layers &&
+                other.first_layer < shard.first_layer + shard.layers &&
+                shard.first_head < other.first_head + other.kv_heads &&
+                other.first_head < shard.first_head + shard.kv_heads) {
+                throw std::invalid_argument("StateImage edge shards overlap");
+            }
+        }
+        edge_parts += std::uint64_t(shard.layers) * static_cast<std::uint64_t>(shard.kv_heads);
+        out.sealed_edge_shards.push_back(shard);
+        out.sealed_edges.push_back(builders[shard.rank]->add(
+            checked_mul(
+                static_cast<std::size_t>(sealed_kv_edge_role_bytes(edges.head_dim, shard.kv_heads)),
+                2ULL * shard.layers * static_cast<std::size_t>(spec.linear.slot_count),
+                "StateImage edge store bytes overflow"),
+            kStateImageAlignment, "StateImage sealed KV edges"));
+    }
+    if (spec.sealed_edges &&
+        edge_parts != std::uint64_t(spec.sealed_edges->layers) *
+                          static_cast<std::uint64_t>(spec.sealed_edges->kv_heads)) {
+        throw std::invalid_argument("StateImage edge shards do not cover the edge store");
+    }
+
     out.host = plan_host_state_image(spec);
     return out;
 }
 
-TransferWork state_image_transfer_work(const StateImageHostLayout& layout) {
-    std::size_t payload = checked_add(layout.linear_conv.bytes, layout.linear_recurrent.bytes,
-                                      "StateImage transfer payload overflow");
-    payload             = checked_add(payload, layout.continuation_hidden.bytes,
-                                      "StateImage transfer payload overflow");
-    if (layout.dflash_local_k) {
-        if (!layout.spec.dflash_local || !layout.dflash_local_v) {
+TransferWork in_place_state_transfer_work(const StateImageHostLayout& layout) {
+    std::size_t payload      = 0;
+    std::uint64_t operations = 0;
+    if (layout.spec.dflash_local) {
+        if (!layout.dflash_local_k || !layout.dflash_local_v) {
             throw std::invalid_argument("StateImage DFlash transfer layout is incomplete");
         }
-        const std::size_t component_bytes =
-            checked_mul(layout.dflash_local_layer_bytes, layout.spec.dflash_local->layers,
+        payload =
+            checked_mul(layout.dflash_local_layer_bytes, 2ULL * layout.spec.dflash_local->layers,
                         "StateImage transfer payload overflow");
-        payload = checked_add(
-            payload, checked_mul(component_bytes, 2U, "StateImage transfer payload overflow"),
-            "StateImage transfer payload overflow");
+        operations += 2ULL * layout.spec.dflash_local->layers;
     }
-    const std::uint64_t operations =
-        2ULL * layout.spec.linear.layers + 1ULL +
-        (layout.spec.dflash_local ? 2ULL * layout.spec.dflash_local->layers : 0ULL);
+    if (layout.spec.sealed_edges) {
+        payload = checked_add(payload,
+                              checked_mul(layout.sealed_edge_role_bytes,
+                                          2ULL * layout.spec.sealed_edges->layers,
+                                          "StateImage transfer payload overflow"),
+                              "StateImage transfer payload overflow");
+        operations += 1;
+    }
     if (operations > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("StateImage transfer operation count exceeds uint32");
     }
@@ -249,19 +308,20 @@ TransferWork state_image_transfer_work(const StateImageHostLayout& layout) {
                         .copy_operations = static_cast<std::uint32_t>(operations)};
 }
 
-TransferWork dflash_local_transfer_work(const StateImageHostLayout& layout) {
-    if (!layout.spec.dflash_local || !layout.dflash_local_k || !layout.dflash_local_v) {
-        throw std::invalid_argument("StateImage has no DFlash local component");
+TransferWork state_image_transfer_work(const StateImageHostLayout& layout) {
+    const TransferWork in_place = in_place_state_transfer_work(layout);
+    std::size_t payload = checked_add(layout.linear_conv.bytes, layout.linear_recurrent.bytes,
+                                      "StateImage transfer payload overflow");
+    payload             = checked_add(payload, layout.continuation_hidden.bytes,
+                                      "StateImage transfer payload overflow");
+    payload             = checked_add(payload, static_cast<std::size_t>(in_place.payload_bytes),
+                                      "StateImage transfer payload overflow");
+    const std::uint64_t operations =
+        2ULL * layout.spec.linear.layers + 1ULL + in_place.copy_operations;
+    if (operations > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::overflow_error("StateImage transfer operation count exceeds uint32");
     }
-    const std::size_t component_bytes =
-        checked_mul(layout.dflash_local_layer_bytes, layout.spec.dflash_local->layers,
-                    "StateImage DFlash transfer payload overflow");
-    const std::uint64_t operations = 2ULL * layout.spec.dflash_local->layers;
-    if (component_bytes > std::numeric_limits<std::uint64_t>::max() / 2U ||
-        operations > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::overflow_error("StateImage DFlash transfer work exceeds its representation");
-    }
-    return TransferWork{.payload_bytes   = static_cast<std::uint64_t>(2U * component_bytes),
+    return TransferWork{.payload_bytes   = static_cast<std::uint64_t>(payload),
                         .copy_operations = static_cast<std::uint32_t>(operations)};
 }
 
@@ -396,6 +456,8 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
             .head_dim = layout.dflash_local->head_dim,
         };
     }
+    // The edge shards were checked against this spec when they were planned.
+    device_spec.sealed_edges = host_layout_.spec.sealed_edges;
     if (!same_host_layout(host_layout_, plan_host_state_image(device_spec))) {
         throw std::invalid_argument("StateImage host layout does not match its device components");
     }
@@ -404,6 +466,19 @@ StateImageDevicePool::StateImageDevicePool(std::span<const DeviceSpan> backings,
             throw std::invalid_argument("StateImage components do not share one slot geometry");
         }
         dflash_local_.emplace(backings.front(), *layout.dflash_local);
+    }
+    if (layout.sealed_edge_shards.size() != layout.sealed_edges.size() ||
+        layout.sealed_edge_shards.empty() == host_layout_.spec.sealed_edges.has_value()) {
+        throw std::invalid_argument("StateImage edge store layout is inconsistent");
+    }
+    for (std::size_t index = 0; index < layout.sealed_edges.size(); ++index) {
+        const SealedEdgeShard& shard = layout.sealed_edge_shards[index];
+        if (shard.rank >= backings.size()) {
+            throw std::invalid_argument("StateImage edge shard names a rank with no backing");
+        }
+        edge_shards_.push_back(shard);
+        edge_stores_.push_back(
+            static_cast<std::byte*>(layout.sealed_edges[index].bind(backings[shard.rank]).data));
     }
 }
 
@@ -436,6 +511,45 @@ const CyclicKVCache* StateImageDevicePool::dflash_local() const noexcept {
     return dflash_local_ ? &*dflash_local_ : nullptr;
 }
 
+std::size_t StateImageDevicePool::edge_slot_bytes(std::size_t shard) const noexcept {
+    return static_cast<std::size_t>(sealed_kv_edge_role_bytes(
+               host_layout_.spec.sealed_edges->head_dim, edge_shards_[shard].kv_heads)) *
+           2U * edge_shards_[shard].layers;
+}
+
+std::byte* StateImageDevicePool::edge_slot(std::size_t shard, std::int32_t slot) const noexcept {
+    return edge_stores_[shard] + static_cast<std::size_t>(slot) * edge_slot_bytes(shard);
+}
+
+SealedKVEdges StateImageDevicePool::sealed_edges(std::uint32_t layer, std::size_t share) const {
+    for (std::size_t index = 0; index < edge_shards_.size(); ++index) {
+        const SealedEdgeShard& shard = edge_shards_[index];
+        if (layer < shard.first_layer || layer >= shard.first_layer + shard.layers) { continue; }
+        if (share != 0) {
+            --share;
+            continue;
+        }
+        const std::size_t role = edge_slot_bytes(index) / (2U * shard.layers);
+        auto* keys             = reinterpret_cast<std::uint8_t*>(edge_stores_[index]) +
+                     2U * (layer - shard.first_layer) * role;
+        return SealedKVEdges{.keys       = keys,
+                             .values     = keys + role,
+                             .slot_bytes = static_cast<std::int64_t>(edge_slot_bytes(index))};
+    }
+    throw std::out_of_range("StateImage holds no edge store of the layer");
+}
+
+void StateImageDevicePool::copy_edges(std::int32_t source, std::int32_t destination,
+                                      RankStreams streams) {
+    for (std::size_t index = 0; index < edge_shards_.size(); ++index) {
+        const std::size_t rank = edge_shards_[index].rank;
+        const HoldingDeviceBinding bind(rank_devices_[rank]);
+        CUDA_CHECK(cudaMemcpyAsync(edge_slot(index, destination), edge_slot(index, source),
+                                   edge_slot_bytes(index), cudaMemcpyDeviceToDevice,
+                                   streams[rank]));
+    }
+}
+
 void StateImageDevicePool::zero_slot(std::int32_t slot, RankStreams streams) {
     validate_slot(slot, slot_count(), "StateImage zero slot is out of range");
     for (std::size_t index = 0; index < linear_.size(); ++index) {
@@ -455,6 +569,7 @@ void StateImageDevicePool::zero_slot(std::int32_t slot, RankStreams streams) {
             CUDA_CHECK(cudaMemsetAsync(v.data, 0, v.bytes(), stream));
         }
     }
+    // A sealed cache's edges need no reset: an attention call reads only rows its sequence wrote.
 }
 
 void StateImageDevicePool::zero_all(RankStreams streams) {
@@ -492,18 +607,20 @@ void StateImageDevicePool::copy_slot(std::int32_t source, std::int32_t destinati
     if (dflash_local_) {
         dflash_local_->copy_slot_from(*dflash_local_, source, destination, stream);
     }
+    copy_edges(source, destination, streams);
 }
 
-void StateImageDevicePool::copy_dflash_local(std::int32_t source, std::int32_t destination,
-                                             RankStreams streams) {
-    const HoldingDeviceBinding bind(rank_devices_[0]);
-    const cudaStream_t stream = streams[0];
-    validate_slot(source, slot_count(), "StateImage DFlash copy source is out of range");
-    validate_slot(destination, slot_count(), "StateImage DFlash copy destination is out of range");
-    if (!dflash_local_) { throw std::logic_error("StateImage has no DFlash local component"); }
-    if (source != destination) {
-        dflash_local_->copy_slot_from(*dflash_local_, source, destination, stream);
+void StateImageDevicePool::copy_in_place(std::int32_t source, std::int32_t destination,
+                                         RankStreams streams) {
+    validate_slot(source, slot_count(), "StateImage in-place copy source is out of range");
+    validate_slot(destination, slot_count(),
+                  "StateImage in-place copy destination is out of range");
+    if (source == destination) { return; }
+    if (dflash_local_) {
+        const HoldingDeviceBinding bind(rank_devices_[0]);
+        dflash_local_->copy_slot_from(*dflash_local_, source, destination, streams[0]);
     }
+    copy_edges(source, destination, streams);
 }
 
 void StateImageDevicePool::validate_host_layout(const StateImageHostLayout* layout,
@@ -570,54 +687,34 @@ void StateImageDevicePool::for_each_host_component(std::int32_t slot, StateImage
                   v.bytes());
         }
     }
+    for (std::size_t index = 0; index < edge_shards_.size(); ++index) {
+        const SealedEdgeShard& shard = edge_shards_[index];
+        const std::size_t role       = edge_slot_bytes(index) / (2U * shard.layers);
+        const std::size_t first      = static_cast<std::size_t>(
+            sealed_kv_edge_role_bytes(host_layout_.spec.sealed_edges->head_dim, shard.first_head));
+        // A shard with every head is one run; with a part of them, one run a layer and role.
+        const std::size_t runs =
+            shard.kv_heads == host_layout_.spec.sealed_edges->kv_heads ? 1U : 2U * shard.layers;
+        const std::size_t run_bytes = edge_slot_bytes(index) / runs;
+        for (std::size_t run = 0; run < runs; ++run) {
+            visit(shard.rank, edge_slot(index, slot) + run * role,
+                  host_layout_.sealed_edges->offset +
+                      (2U * shard.first_layer + run) * host_layout_.sealed_edge_role_bytes + first,
+                  run_bytes);
+        }
+    }
 }
 
 void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView destination,
                                         RankStreams streams) const {
     validate_slot(source, slot_count(), "StateImage copy-to-host source is out of range");
     validate_host_layout(destination.layout, destination.data);
-    // Each shard's layers land at their global offsets in the one host image.
-    for (std::size_t index = 0; index < linear_.size(); ++index) {
-        const cudaStream_t shard_stream = streams[shards_[index].rank];
-        const HoldingDeviceBinding bind(rank_devices_[shards_[index].rank]);
-        for (std::uint32_t local = 0; local < linear_[index]->layer_count(); ++local) {
-            const std::size_t layer = shards_[index].first_layer + local;
-            const Tensor conv       = linear_[index]->conv_slot(local, source);
-            CUDA_CHECK(cudaMemcpyAsync(
-                byte_offset(destination.data, host_layout_.linear_conv.offset +
-                                                  layer * host_layout_.linear_conv_layer_bytes +
-                                                  conv_part_offset_[index]),
-                conv.data, conv.bytes(), cudaMemcpyDeviceToHost, shard_stream));
-            const Tensor recurrent = linear_[index]->recurrent_slot(local, source);
-            CUDA_CHECK(cudaMemcpyAsync(
-                byte_offset(destination.data,
-                            host_layout_.linear_recurrent.offset +
-                                layer * host_layout_.linear_recurrent_layer_bytes +
-                                recurrent_part_offset_[index]),
-                recurrent.data, recurrent.bytes(), cudaMemcpyDeviceToHost, shard_stream));
-        }
-    }
-    const HoldingDeviceBinding bind(rank_devices_[0]);
-    const cudaStream_t stream = streams[0];
-    const Tensor hidden       = continuation_hidden_slot(source);
-    CUDA_CHECK(
-        cudaMemcpyAsync(byte_offset(destination.data, host_layout_.continuation_hidden.offset),
-                        hidden.data, hidden.bytes(), cudaMemcpyDeviceToHost, stream));
-    if (dflash_local_) {
-        for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
-            const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
-            const Tensor k                    = view.k.slice(3, source, 1);
-            const Tensor v                    = view.v.slice(3, source, 1);
-            CUDA_CHECK(cudaMemcpyAsync(
-                byte_offset(destination.data, host_layout_.dflash_local_k->offset +
-                                                  layer * host_layout_.dflash_local_layer_bytes),
-                k.data, k.bytes(), cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(
-                byte_offset(destination.data, host_layout_.dflash_local_v->offset +
-                                                  layer * host_layout_.dflash_local_layer_bytes),
-                v.data, v.bytes(), cudaMemcpyDeviceToHost, stream));
-        }
-    }
+    for_each_host_component(
+        source, [&](std::size_t rank, void* device, std::size_t offset, std::size_t bytes) {
+            const HoldingDeviceBinding bind(rank_devices_[rank]);
+            CUDA_CHECK(cudaMemcpyAsync(destination.data + offset, device, bytes,
+                                       cudaMemcpyDeviceToHost, streams[rank]));
+        });
 }
 
 void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::int32_t destination,
@@ -625,50 +722,12 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
     validate_slot(destination, slot_count(),
                   "StateImage copy-from-host destination is out of range");
     validate_host_layout(source.layout, source.data);
-    for (std::size_t index = 0; index < linear_.size(); ++index) {
-        const cudaStream_t shard_stream = streams[shards_[index].rank];
-        const HoldingDeviceBinding bind(rank_devices_[shards_[index].rank]);
-        for (std::uint32_t local = 0; local < linear_[index]->layer_count(); ++local) {
-            const std::size_t layer = shards_[index].first_layer + local;
-            const Tensor conv       = linear_[index]->conv_slot(local, destination);
-            CUDA_CHECK(cudaMemcpyAsync(
-                conv.data,
-                byte_offset(source.data, host_layout_.linear_conv.offset +
-                                             layer * host_layout_.linear_conv_layer_bytes +
-                                             conv_part_offset_[index]),
-                conv.bytes(), cudaMemcpyHostToDevice, shard_stream));
-            const Tensor recurrent = linear_[index]->recurrent_slot(local, destination);
-            CUDA_CHECK(cudaMemcpyAsync(
-                recurrent.data,
-                byte_offset(source.data, host_layout_.linear_recurrent.offset +
-                                             layer * host_layout_.linear_recurrent_layer_bytes +
-                                             recurrent_part_offset_[index]),
-                recurrent.bytes(), cudaMemcpyHostToDevice, shard_stream));
-        }
-    }
-    const HoldingDeviceBinding bind(rank_devices_[0]);
-    const cudaStream_t stream = streams[0];
-    const Tensor hidden       = continuation_hidden_slot(destination);
-    CUDA_CHECK(cudaMemcpyAsync(hidden.data,
-                               byte_offset(source.data, host_layout_.continuation_hidden.offset),
-                               hidden.bytes(), cudaMemcpyHostToDevice, stream));
-    if (dflash_local_) {
-        for (std::uint32_t layer = 0; layer < dflash_local_->layer_count(); ++layer) {
-            const CyclicKVCacheLayerView view = dflash_local_->layer_view(layer);
-            const Tensor k                    = view.k.slice(3, destination, 1);
-            const Tensor v                    = view.v.slice(3, destination, 1);
-            CUDA_CHECK(cudaMemcpyAsync(
-                k.data,
-                byte_offset(source.data, host_layout_.dflash_local_k->offset +
-                                             layer * host_layout_.dflash_local_layer_bytes),
-                k.bytes(), cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(
-                v.data,
-                byte_offset(source.data, host_layout_.dflash_local_v->offset +
-                                             layer * host_layout_.dflash_local_layer_bytes),
-                v.bytes(), cudaMemcpyHostToDevice, stream));
-        }
-    }
+    for_each_host_component(
+        destination, [&](std::size_t rank, void* device, std::size_t offset, std::size_t bytes) {
+            const HoldingDeviceBinding bind(rank_devices_[rank]);
+            CUDA_CHECK(cudaMemcpyAsync(device, source.data + offset, bytes, cudaMemcpyHostToDevice,
+                                       streams[rank]));
+        });
 }
 
 namespace {

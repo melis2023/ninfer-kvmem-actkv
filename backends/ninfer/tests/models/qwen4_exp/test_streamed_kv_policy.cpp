@@ -2,6 +2,7 @@
 
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 using namespace ninfer;
@@ -12,12 +13,23 @@ int main() {
     auto check = [&](bool yes, const char* label) {
         if (!yes) { std::cerr << "FAIL: " << label << '\n'; ++failures; }
     };
-    check(resident_positions({}, true, ExpertResidency::Device) == 0, "TP auto keeps all");
-    check(resident_positions({}, true, ExpertResidency::Host) == 0, "TP auto never streams");
-    check(resident_positions({}, false, ExpertResidency::Host) == kDefaultKvResidentPositions,
+    const auto resident = [](std::optional<std::uint32_t> requested, bool tensor_parallel,
+                             ExpertResidency experts,
+                             KvCacheStorage storage = KvCacheStorage::BFloat16) {
+        return resident_positions(requested, tensor_parallel, experts, storage);
+    };
+    check(resident({}, true, ExpertResidency::Device) == 0, "TP auto keeps all");
+    check(resident({}, true, ExpertResidency::Host) == 0, "TP auto never streams");
+    check(resident({}, false, ExpertResidency::Host) == kDefaultKvResidentPositions,
           "single device host expert default");
-    check(resident_positions(0, true, ExpertResidency::Device) == 0, "explicit all");
-    check(resident_positions(32768, true, ExpertResidency::Device) == 32768, "numeric option");
+    check(resident(0, true, ExpertResidency::Device) == 0, "explicit all");
+    check(resident(32768, true, ExpertResidency::Device) == 32768, "numeric option");
+    check(resident({}, false, ExpertResidency::Host, KvCacheStorage::SealedK4V4) == 0,
+          "a sealed KV cache stays on the device");
+    try {
+        (void)resident(32768, false, ExpertResidency::Host, KvCacheStorage::SealedK4V4);
+        check(false, "a sealed KV cache does not stream");
+    } catch (const std::invalid_argument&) {}
     check(streamed_slots(32768, 65536, 3) == 8192, "numeric pool size");
     check(streamed_slots(1, 65536, 3) == 1539, "MTP minimum");
     check(streamed_slots(32765, 65536, 3) == 8192, "round up");

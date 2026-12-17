@@ -11,15 +11,6 @@
 
 namespace ninfer::ops {
 
-namespace detail {
-// seal3/seal4: decode the host rows [0, tokens) into the BF16 staging a prompt chunk reads, so a
-// chunk decodes each position once instead of once per query.
-void seal_stage_decode(const void* k_pages, const void* v_pages, const std::int32_t* table,
-                       std::int32_t heads, std::int32_t tokens, KvCacheStorage storage,
-                       void* staging_k, void* staging_v, cudaStream_t stream);
-} // namespace detail
-
-
 /**
  * Host launch-resource promise for device-selected prefix append. It bounds every device count
  * during capture/replay but neither selects nor publishes a committed frontier.
@@ -116,6 +107,17 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  * and an 8-byte side record of the base, the escape count and up to six escaped exponents
  * (ops/kv_cache/bf16p_codec.cuh). Decoding yields the appended BF16 bits. A row whose exponents
  * need more escapes is stored as the poison row, which decodes to BF16 NaN everywhere.
+ *
+ * KvCacheStorage::SealedK4V4, SealedK4V2 and SealedK2V2 (sk4v4, sk4v2, sk2v2;
+ * docs/maintainer/sealed-kv.md) are written here for sparse_softmax_attention, in a single-sequence
+ * cache with `edges`. Every rotated K and V row x enters slot `edges.slot` of the edge store as
+ * INT8 with one scale a row, s = BF16_RNE(max_i abs(x[i]) / 127), code = clamp(RNE(x / s), -127,
+ * 127); a page's row bytes are in SealedKVReader::SelectedBlocks order. A call of at most
+ * kSealedKVStoreColumns rows writes no other byte, and its caller seals the pages it completes
+ * (kv_cache_seal) before a call reads two pages past them. A longer call also writes
+ * `edges.key_window` and `edges.value_window`, sealed_kv_window_bytes each, and seals the pages its
+ * rows complete into the pool itself. `edges.taps` copies what a sequence stopped at a frontier
+ * inside the call would hold into other slots.
  *
  * Except for Float16's FP32 source, V starts from represented BF16 source values. Values remain
  * unrotated except under NVFP4 and K8V4, which apply the same fixed orthogonal preparation as K

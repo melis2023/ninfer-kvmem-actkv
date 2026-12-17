@@ -65,9 +65,14 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     if (text == "bf16p") { return KvCacheStorage::Bf16Packed; }
+    if (text == "sk4v4") { return KvCacheStorage::SealedK4V4; }
+    if (text == "sk4v2") { return KvCacheStorage::SealedK4V2; }
+    if (text == "sk2v2") { return KvCacheStorage::SealedK2V2; }
     if (text == "mxfp8") { return KvCacheStorage::Mxfp8; }
-    throw std::invalid_argument("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, fp8, rk8v4, "
-                                "rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, or mxfp8 (Inkling 2)");
+    throw std::invalid_argument(
+        "--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, fp8, rk8v4, "
+        "rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2, "
+        "or mxfp8 (Inkling 2)");
 }
 
 std::vector<int> parse_int_list(std::string_view value, const char* label) {
@@ -328,7 +333,8 @@ std::string usage_text(std::string_view program) {
            "                              cache misses, the CPU computing the rest (default: "
            "auto)\n"
         << "  --expert-cpu-threads <N>    host or disk experts: CPU workers (default: automatic)\n"
-        << "  --kv-dtype <bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8>  "
+        << "  --kv-dtype <bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|sk4v4|"
+           "sk4v2|sk2v2|mxfp8>  "
            "KV cache storage (default: bf16; mxfp8 for Inkling 2)\n"
         << "  --fast-prefill-kernel       fast INT8/FP8-KV prompt kernel, wave-aligned chunks\n"
         << "  --spec <mtp|dflash|dflash2|dspine> speculative backend (default: none)\n"
@@ -1093,6 +1099,12 @@ std::string kv_cache_name(KvCacheStorage storage) {
         return "k8v4";
     case KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     case KvCacheStorage::Float16:
         return "fp16";
     case KvCacheStorage::Mxfp8:

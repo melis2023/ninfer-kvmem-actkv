@@ -504,6 +504,16 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     state_images = std::make_unique<qwen3_5::StateImageDevicePool>(backings,
                                                                     plan.persistent.state_images);
+    if (kv_storage_sealed(kv_storage)) {
+        qwen3_5::PagedKVCache& text = decoder->text_kv;
+        std::vector<SealedKVEdges> edges;
+        for (std::uint32_t layer = 0; layer < text.layers(); ++layer) {
+            for (std::size_t share = 0; share < text.shares(); ++share) {
+                edges.push_back(state_images->sealed_edges(layer, share));
+            }
+        }
+        text.bind_sealed_edges(std::move(edges));
+    }
     if (plan.context_cache.host_state_slots != 0) {
         const std::uint64_t host_state_bytes =
             static_cast<std::uint64_t>(state_images->host_layout().image_bytes) *
@@ -981,10 +991,12 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             geometry, kv_storage, false,
             static_cast<std::int32_t>(std::max(prefill_chunk, widest_verify_window() + 1U)));
         if (speculative_backend == SpeculativeBackend::Mtp) {
-            ops::causal_softmax_attention_load_modules(geometry, kv_storage, true, 1);
+            ops::causal_softmax_attention_load_modules(geometry, unsealed_kv_storage(kv_storage),
+                                                       true, 1);
         } else if (speculative_backend == SpeculativeBackend::SoloSpec) {
             ops::causal_softmax_attention_load_modules(
-                geometry, kv_storage, true, static_cast<std::int32_t>(kSoloSpecWidth));
+                geometry, unsealed_kv_storage(kv_storage), true,
+                static_cast<std::int32_t>(kSoloSpecWidth));
         }
     }
     if (use_cuda_graph) {
@@ -1258,6 +1270,7 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
             const std::uint32_t chunk_begin = cursor;
             cursor += result.processed_tokens;
             text_kv_addresses->commit_frontier(*address, cursor);
+            seal_text_page(*address, state_slot, chunk_begin, cursor);
 
             std::uint32_t selected = std::max(chunk_begin, scored_predictor_begin);
             while (selected < cursor) {

@@ -138,6 +138,7 @@ export const sidebar = [
   group('Cache architecture', [
     ['Resource scheduling', 'maintainer/resource-scheduling-and-context-cache'],
     ['Paged KV store', 'maintainer/paged-kv-cache'],
+    ['Sealed KV cache', 'maintainer/sealed-kv'],
     ['Hybrid prefix cache', 'maintainer/hybrid-prefix-cache-spec'],
     ['Admission and taps', 'maintainer/hybrid-admission'],
     ['Eviction', 'maintainer/hybrid-eviction'],

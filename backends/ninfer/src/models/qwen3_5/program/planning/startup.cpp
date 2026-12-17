@@ -185,9 +185,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
         // share under position-split attention, and its GDN heads' share of every GDN layer's
         // state.
         if (parameters.text.tensor_shares.front().attention_positions) {
-            if (plan.kv_storage == KvCacheStorage::Bf16Packed) {
-                throw std::invalid_argument(
-                    "--kv-dtype bf16p does not take --tensor-attention positions");
+            if (plan.kv_storage == KvCacheStorage::Bf16Packed ||
+                kv_storage_sealed(plan.kv_storage)) {
+                throw std::invalid_argument("--kv-dtype bf16p and the sealed formats do not take "
+                                            "--tensor-attention positions");
             }
             kv_position_ranks = static_cast<std::uint32_t>(ranks);
         } else {
@@ -231,6 +232,31 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     std::vector<std::int32_t> mtp_kv_head_shares;
     if (plan.features.mtp() && parameters.mtp && !parameters.mtp->rank_attention.empty()) {
         mtp_kv_head_shares = kv_head_shares;
+    }
+    // A sealed cache keeps each layer's edges beside its pages, on the ranks that hold them.
+    std::vector<qwen3_5::SealedEdgeShard> edge_shards;
+    if (kv_storage_sealed(plan.kv_storage)) {
+        const auto kv_heads = dimension(config.attention->num_key_value_heads);
+        if (!kv_head_shares.empty()) {
+            std::int32_t first_head = 0;
+            for (std::size_t rank = 0; rank < kv_head_shares.size(); ++rank) {
+                edge_shards.push_back({.rank       = rank,
+                                       .layers     = config.full_attention_layers,
+                                       .first_head = first_head,
+                                       .kv_heads   = kv_head_shares[rank]});
+                first_head += kv_head_shares[rank];
+            }
+        } else {
+            for (std::uint32_t layer = 0; layer < config.full_attention_layers; ++layer) {
+                const std::size_t rank =
+                    attention_layer_rank.empty() ? 0U : attention_layer_rank[layer];
+                if (edge_shards.empty() || edge_shards.back().rank != rank) {
+                    edge_shards.push_back(
+                        {.rank = rank, .first_layer = layer, .layers = 0, .kv_heads = kv_heads});
+                }
+                ++edge_shards.back().layers;
+            }
+        }
     }
     PersistentLayout out;
     out.decoder = qwen3_5::plan_decoder_state(
@@ -287,8 +313,14 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             };
         }
     }
-    out.state_images =
-        qwen3_5::plan_state_image_device_pool(builder_pointers, state_shards, state_image_spec);
+    if (!edge_shards.empty()) {
+        state_image_spec.sealed_edges = qwen3_5::SealedEdgeStateSpec{
+            .layers   = config.full_attention_layers,
+            .kv_heads = dimension(config.attention->num_key_value_heads),
+            .head_dim = dimension(config.attention->head_dim)};
+    }
+    out.state_images = qwen3_5::plan_state_image_device_pool(builder_pointers, state_shards,
+                                                             state_image_spec, edge_shards);
     if (plan.speculative_backend != SpeculativeBackend::None) {
         // A stage records only the GDN layers it holds, in its own device's memory; a
         // tensor-parallel rank only its heads.
@@ -999,6 +1031,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
     };
     // A divided decode attention: a rank's projections, normalized q and k, windowed table and
     // attention, as mtp_full_core's below for its heads.
+    const KvCacheStorage mtp_storage = unsealed_kv_storage(plan.kv_storage);
     const auto mtp_divided_decode = [&](WorkspaceLayoutBuilder& layout, std::int32_t width,
                                         std::int32_t batch,
                                         ops::CausalAttentionExecutionEnvelope envelope) {
@@ -1019,7 +1052,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                                       {dimension(share.attention->head_dim),
                                        dimension(share.attention->num_attention_heads),
                                        dimension(share.attention->num_key_value_heads)},
-                                      plan.kv_storage, envelope, batch, width, width));
+                                      mtp_storage, envelope, batch, width, width));
         });
     };
     const auto mtp_full_core = [&](WorkspaceLayoutBuilder& layout, std::int32_t tokens,
@@ -1042,7 +1075,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                             {dimension(config.attention->head_dim),
                              dimension(config.attention->num_attention_heads),
                              dimension(config.attention->num_key_value_heads)},
-                            plan.kv_storage, envelope, 1, tokens, tokens));
+                            mtp_storage, envelope, 1, tokens, tokens));
         (void)workspace::mtp_post_attention(layout, config, tokens);
         mtp_post_mixer(layout, tokens, tokens);
     };
@@ -1087,7 +1120,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                                           {dimension(share.attention->head_dim),
                                            dimension(share.attention->num_attention_heads),
                                            dimension(share.attention->num_key_value_heads)},
-                                          plan.kv_storage, text_envelope, 1, 1, 1));
+                                          mtp_storage, text_envelope, 1, 1, 1));
             });
             proposal_scratch(layout, 1);
             return;
@@ -1114,7 +1147,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                             {dimension(config.attention->head_dim),
                              dimension(config.attention->num_attention_heads),
                              dimension(config.attention->num_key_value_heads)},
-                            plan.kv_storage, text_envelope, 1, 1, 1));
+                            mtp_storage, text_envelope, 1, 1, 1));
         matrix(layout, DType::BF16, dimension(config.hidden_size), 1);
         matrix(layout, DType::BF16, dimension(config.hidden_size), 1);
         mtp_post_mixer(layout, 1, 1);
@@ -1257,7 +1290,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
                                     {dimension(config.attention->head_dim),
                                      dimension(config.attention->num_attention_heads),
                                      dimension(config.attention->num_key_value_heads)},
-                                    plan.kv_storage, verify_envelope, batch, width, width));
+                                    mtp_storage, verify_envelope, batch, width, width));
                 (void)workspace::mtp_post_attention(layout, config, tokens);
                 mtp_post_mixer(layout, tokens, tokens);
             };
@@ -1699,6 +1732,11 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
     }
     if (options.prefill_chunk == 0 || options.prefill_chunk % kPrefillChunkAlignment != 0) {
         throw std::invalid_argument("prefill_chunk must be a nonzero multiple of 128");
+    }
+    if (kv_storage_sealed(options.kv_cache) && !options.grafts.empty()) {
+        throw std::invalid_argument(
+            "--graft writes its KV rows outside a pass, which a sealed --kv-dtype (sk4v4, sk4v2, "
+            "sk2v2) cannot store; use another KV format");
     }
     if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
         throw std::invalid_argument("max_concurrency must be in [1," +

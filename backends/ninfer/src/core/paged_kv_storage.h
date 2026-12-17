@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/dtype.h"
+#include "core/sealed_kv.h"
 #include "ninfer/kv_cache_storage.h"
 
 #include <cstddef>
@@ -128,16 +129,18 @@ struct PagedKVStorageLayout {
     case KvCacheStorage::Mxfp8:
         // Inkling 2's own planes (models/inkling2/kv_format.h); no paged form.
         break;
-    case KvCacheStorage::Seal2:
-    case KvCacheStorage::Seal3:
-    case KvCacheStorage::Seal4:
-        // One 16-token sealed block a 16-row record (ops/kv_cache/seal_layout.h): block mean,
-        // rows and scales. A 64-token page holds four blocks; a row is block_bytes / 16.
-        if (head_dim == kD256KVCacheHeadDim) {
-            const std::int32_t row = storage == KvCacheStorage::Seal2   ? 80
-                                     : storage == KvCacheStorage::Seal3 ? 112
-                                                                        : 140;
-            return symmetric({DType::U8, row, DType::U8, 0});
+    case KvCacheStorage::SealedK4V4:
+    case KvCacheStorage::SealedK4V2:
+    case KvCacheStorage::SealedK2V2:
+        // A page of one role and head is one block of bytes (ops/kv_cache/sealed/format.h): codes,
+        // block means and scales, `sealed_kv_row_bytes` a row.
+        if (head_dim == kD256KVCacheHeadDim || head_dim == 128) {
+            const int key_bits   = storage == KvCacheStorage::SealedK2V2 ? 2 : 4;
+            const int value_bits = storage == KvCacheStorage::SealedK4V4 ? 4 : 2;
+            return {storage,
+                    head_dim,
+                    {DType::U8, sealed_kv_row_bytes(key_bits, head_dim), DType::U8, 0},
+                    {DType::U8, sealed_kv_row_bytes(value_bits, head_dim), DType::U8, 0}};
         }
         break;
     }

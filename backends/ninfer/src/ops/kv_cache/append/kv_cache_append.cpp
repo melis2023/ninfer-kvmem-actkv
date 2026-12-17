@@ -2,6 +2,7 @@
 
 #include "ops/kv_cache/append/launch.h"
 #include "ops/kv_cache/d256_profile.h"
+#include "ops/softmax_attention/dense/sealed/sealed_attention.h"
 
 #include <cstdint>
 #include <limits>
@@ -250,17 +251,12 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
     require_contiguous_nonnull(k, kAppendOp, "k");
     require_contiguous_nonnull(v, kAppendOp, "v");
     require_contiguous_nonnull(positions, kAppendOp, "positions");
+    if (kv_storage_sealed(cache.storage)) {
+        return sealed::store_selected(k, v, positions, cache, stream);
+    }
     const std::uint32_t capacity = validate_full_cache(cache, kv_heads);
     if (static_cast<std::uint32_t>(tokens) > capacity) {
         throw std::invalid_argument("kv_cache_append: T exceeds cache capacity");
-    }
-    if (cache.storage == KvCacheStorage::Seal2 || cache.storage == KvCacheStorage::Seal3 ||
-            cache.storage == KvCacheStorage::Seal4) {
-        if (cache.page_stride != 1 || cache.page_residue != 0) {
-            throw std::invalid_argument("kv_cache_append: seal KV does not divide pages by rank");
-        }
-        detail::kv_cache_append_seal_launch(k, v, positions, cache, stream);
-        return;
     }
     detail::kv_cache_append_launch(k, v, positions, cache, stream);
 }
@@ -268,10 +264,6 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                      const Tensor& valid_columns, const Tensor& table_rows,
                      PagedKVBatchLayerView cache, cudaStream_t stream) {
-    if (cache.storage == KvCacheStorage::Seal2 || cache.storage == KvCacheStorage::Seal3 ||
-            cache.storage == KvCacheStorage::Seal4) {
-        throw std::invalid_argument("kv_cache_append: seal KV is single-sequence only");
-    }
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16) {
         throw std::invalid_argument("kv_cache_append: batched k/v must be BF16");
     }

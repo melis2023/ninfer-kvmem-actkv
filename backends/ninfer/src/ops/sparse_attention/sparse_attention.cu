@@ -30,7 +30,8 @@
 #include "ops/kv_cache/hadamard_d256.cuh"
 #include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/kv_cache/nvfp4_group16_codec.cuh"
-#include "ops/kv_cache/seal_codec.cuh"
+#include "ops/sparse_attention/byte_attention.h"
+#include "ops/sparse_attention/sealed.h"
 #include "ops/sparse_attention/split.h"
 
 #include <cuda_bf16.h>
@@ -220,27 +221,6 @@ using TileElement = std::conditional_t<Storage == KvCacheStorage::BFloat16 ||
                                            Storage == KvCacheStorage::Bf16Packed,
                                        __nv_bfloat16, __half>;
 
-// SealKV: decode the 256-value row the paged 4-token selection needs, still in the rotated basis
-// the append stored it in. This port codes one 256-value row per 16-token block; seppia codes two
-// independent 128-value subblocks per row, so the shared LUT and window layout are the same but
-// the block record is wider here.
-template <int Bits, int Shift>
-__device__ __forceinline__ void seal_decode_plane(const void* __restrict__ plane,
-                                                  const std::int32_t* __restrict__ table, int heads,
-                                                  int head, int p,
-                                                  const std::uint16_t* __restrict__ cb,
-                                                  const std::uint16_t* __restrict__ cb_rev,
-                                                  __half* __restrict__ out, int lane) {
-    using L = SealBlockLayout<Bits>;
-    const int page  = table[p >> kPagedKVPageShift];
-    const int block = (p >> 4) & 3;
-    const int row   = p & (kSealBlockTokens - 1);
-    const auto* base =
-        static_cast<const std::uint8_t*>(plane) +
-        std::size_t((((page * 4 + block)) * heads) + head) * L::kBlockBytes;
-    seal_detail::decode_block_row_into_half<Bits>(base, row, cb, out, lane, cb_rev);
-}
-
 __device__ __forceinline__ float2 to_float2(const __nv_bfloat162& pair) {
     return __bfloat1622float2(pair);
 }
@@ -262,17 +242,13 @@ __global__ void __launch_bounds__(Group * 32)
     constexpr bool kPacked    = Storage == KvCacheStorage::Bf16Packed;
     constexpr bool kQuantized =
         Storage != KvCacheStorage::BFloat16 && Storage != KvCacheStorage::Float16 && !kPacked;
-    constexpr bool kSeal = Storage == KvCacheStorage::Seal2 ||
-                            Storage == KvCacheStorage::Seal3 || Storage == KvCacheStorage::Seal4;
-    // NVFP4, K8V4 and the seal rows store their values rotated as well as their keys.
+    // NVFP4 and K8V4 store their values rotated as well as their keys.
     constexpr bool kRotatedValues = Storage == KvCacheStorage::Nvfp4Group16 ||
-                                    Storage == KvCacheStorage::Fp8KeyNvfp4Value || kSeal;
+                                    Storage == KvCacheStorage::Fp8KeyNvfp4Value;
     constexpr int kThreads = Group * 32;
     __shared__ float query[Group][kHeadDim];
     __shared__ Element keys[kTile * kRowStride];
     __shared__ Element values[kTile * kRowStride];
-    __shared__ std::uint16_t seal_cb[1024];
-    __shared__ std::uint16_t seal_cb_rev[1024];
     if constexpr (Split) {
         // A call of a few queries follows its appends and its selection in the captured chain.
         pdl::arch_enter();
@@ -312,15 +288,6 @@ __global__ void __launch_bounds__(Group * 32)
 #pragma unroll
         for (int r = 0; r < kHeadDim / 32; ++r) { query[warp][lane + 32 * r] = row[r]; }
     }
-    if constexpr (kSeal) {
-        seal_detail::fill_codebook_half(seal_cb, static_cast<int>(threadIdx.x), kThreads);
-        if constexpr (Storage == KvCacheStorage::Seal2) {
-            seal_detail::fill_codebook_half_rev(seal_cb_rev, static_cast<int>(threadIdx.x),
-                                                kThreads);
-        }
-        __syncthreads();
-    }
-
     // A thread takes 16-byte pieces of a tile's BF16 or FP16 rows and loads all of them before it
     // stores one. A store to shared memory may alias the planes, so a load after it waits for it: a
     // load and a store by turns cross the memory one latency at a time. A split call loads its two
@@ -360,41 +327,7 @@ __global__ void __launch_bounds__(Group * 32)
     for (int base = begin; base < end; base += kTile) {
         __syncthreads();
         // Stage the tile: 32 rows of K and V, 4-byte words (the padded rows are not 16B aligned).
-        if constexpr (kSeal) {
-            constexpr int kWarps = kThreads / 32;
-            for (int row = warp; row < kTile; row += kWarps) {
-                const int index = base + row;
-                if (index < end) {
-                    const int p = position_at(blocks, count, tail_begin, index);
-                    if constexpr (Storage == KvCacheStorage::Seal2) {
-                        seal_decode_plane<2, Shift>(planes.k, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, seal_cb_rev, &keys[row * kRowStride],
-                                                    lane);
-                        seal_decode_plane<2, Shift>(planes.v, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, seal_cb_rev, &values[row * kRowStride],
-                                                    lane);
-                    } else if constexpr (Storage == KvCacheStorage::Seal3) {
-                        seal_decode_plane<3, Shift>(planes.k, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, nullptr, &keys[row * kRowStride], lane);
-                        seal_decode_plane<3, Shift>(planes.v, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, nullptr, &values[row * kRowStride],
-                                                    lane);
-                    } else {
-                        seal_decode_plane<4, Shift>(planes.k, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, nullptr, &keys[row * kRowStride], lane);
-                        seal_decode_plane<4, Shift>(planes.v, block_table, planes.heads, kv_head, p,
-                                                    seal_cb, nullptr, &values[row * kRowStride],
-                                                    lane);
-                    }
-                } else {
-                    const __half zero = __float2half_rn(0.0f);
-                    for (int i = lane; i < kHeadDim; i += 32) {
-                        keys[row * kRowStride + i]   = zero;
-                        values[row * kRowStride + i] = zero;
-                    }
-                }
-            }
-        } else if constexpr (kQuantized) {
+        if constexpr (kQuantized) {
             for (int i = threadIdx.x; i < kTile * kChunks; i += kThreads) {
                 const int row = i / kChunks, c = i % kChunks;
                 const int index             = base + row;
@@ -1097,12 +1030,7 @@ template <int Group, KvCacheStorage Storage, int Shift>
 bool launch_tensor_cores(const __nv_bfloat16* q, const int* first, const int* selected,
                          const int* counts, const KvPlanes& planes, const std::int32_t* table,
                          float scale, std::int32_t tokens, __nv_bfloat16* out, cudaStream_t stream) {
-    if constexpr (Storage == KvCacheStorage::Seal2 || Storage == KvCacheStorage::Seal3 ||
-                  Storage == KvCacheStorage::Seal4) {
-        // The decoded tile is FP16 and the SIMT kernel stages it; the tensor-core kernel's tile
-        // path has no seal decoder, and the measured tiers do not choose it for decoded storages.
-        return false;
-    } else {
+    {
         if (!tensor_cores_faster<Group, Storage>(current_device_tier())) { return false; }
         constexpr int kBytes =
             TcLayout<!std::is_same_v<TileElement<Storage>, __nv_bfloat16>>::kBytes;
@@ -1171,10 +1099,71 @@ void launch(int group, const __nv_bfloat16* q, const int* first, const int* sele
                                                       scale, tokens, partial, gate, out, stream);
 }
 
+// What the query whose position is `first` reads of a sealed `cache`.
+sealed::SparseCache sealed_cache(const PagedKVLayerView& cache, const int* first) {
+    const SealedKVEdges& edges = cache.edges;
+    require(edges.keys != nullptr && edges.values != nullptr && edges.slots == nullptr,
+            "a sealed cache needs its sequence's edge store");
+    require(cache.head_dim == kHeadDim && cache.block_table.data != nullptr &&
+                cache.k_pages.ne[1] == kPagedKVPageSize && cache.page_stride == 1,
+            "a sealed cache holds whole pages");
+    return {.first       = first,
+            .key_pages   = static_cast<const std::uint8_t*>(cache.k_pages.data),
+            .value_pages = static_cast<const std::uint8_t*>(cache.v_pages.data),
+            .table       = static_cast<const std::int32_t*>(cache.block_table.data),
+            .key_store   = edges.keys + edges.slot_bytes * edges.slot,
+            .value_store = edges.values + edges.slot_bytes * edges.slot};
+}
+
 } // namespace
 
-std::size_t sparse_softmax_attention_workspace_bytes(std::int32_t tokens) {
+void sparse_decode_rows(const Tensor& q, const Tensor& positions, const Tensor& selected,
+                        const Tensor& counts, std::span<const PagedKVLayerView> caches, float scale,
+                        WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
+    const int n = static_cast<int>(caches.size());
+    require(n >= 2 && n <= sealed::kSparseSplitTokens, "a decode group is two to eight sequences");
+    const KvCacheStorage storage = caches.front().storage;
+    const int heads              = caches.front().num_kv_heads;
+    const int q_heads            = q.ne[1];
+    const int group              = heads > 0 && q_heads % heads == 0 ? q_heads / heads : 0;
+    const auto plane = [](const Tensor& x, DType type, int width, int height, int depth) {
+        return x.data != nullptr && x.dtype == type && x.is_contiguous() && x.ne[0] == width &&
+               x.ne[1] == height && x.ne[2] == depth && x.ne[3] == 1;
+    };
+    require(kv_storage_sealed(storage) &&
+                (group == kWideGroup || group == kMiddleGroup || group == kNarrowGroup ||
+                 group == kSmallGroup) &&
+                q_heads <= kQueryHeads && plane(q, DType::BF16, kHeadDim, q_heads, n) &&
+                plane(out, DType::BF16, kHeadDim, q_heads, n) &&
+                plane(positions, DType::I32, n, 1, 1) && plane(counts, DType::I32, n, 1, 1) &&
+                plane(selected, DType::I32, kTopBlocks, n, 1) && std::isfinite(scale) &&
+                scale > 0.0F,
+            "invalid decode group over sealed caches");
+    std::array<sealed::SparseCache, sealed::kSparseSplitTokens> rows;
+    for (int j = 0; j < n; ++j) {
+        const PagedKVLayerView& cache = caches[static_cast<std::size_t>(j)];
+        require(cache.storage == storage && cache.num_kv_heads == heads,
+                "the caches of a decode group are of one kind");
+        rows[static_cast<std::size_t>(j)] =
+            sealed_cache(cache, static_cast<const int*>(positions.data) + j);
+    }
+    sealed::sparse_attention({.q        = static_cast<const __nv_bfloat16*>(q.data),
+                              .selected = static_cast<const int*>(selected.data),
+                              .counts   = static_cast<const int*>(counts.data),
+                              .scale    = scale,
+                              .tokens   = n,
+                              .kv_heads = heads,
+                              .group    = group,
+                               .format = sealed::format_of(storage, sealed::ValueOrder::Runs)},
+                              std::span(rows.data(), caches.size()), workspace,
+                              static_cast<__nv_bfloat16*>(out.data), {}, stream);
+}
+
+std::size_t sparse_softmax_attention_workspace_bytes(std::int32_t tokens, KvCacheStorage storage) {
     require(tokens > 0, "tokens must be positive");
+    if (kv_storage_sealed(storage)) {
+        return sealed::sparse_attention_workspace_bytes(kQueryHeads, tokens);
+    }
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::FP32,
                        {kPartialFloats, kQueryHeads, kSplits, std::min(tokens, kSplitTokens)});
@@ -1212,6 +1201,29 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
     require(out.dtype == DType::BF16 && out.is_contiguous() && out.data != nullptr &&
                 out.ne[0] == kHeadDim && out.ne[1] == q_heads && out.ne[2] == tokens,
             "out must be contiguous BF16 [256, q heads, tokens]");
+    require(std::isfinite(scale) && scale > 0.0f, "scale must be positive and finite");
+    if (kv_storage_sealed(cache.storage)) {
+        const SealedKVEdges& edges = cache.edges;
+        const bool windowed        = tokens > kSealedKVStoreColumns;
+        require(!windowed || (edges.key_window != nullptr && edges.value_window != nullptr),
+                "a prompt call over a sealed cache needs the window of its append");
+        const sealed::SparseCache own =
+            sealed_cache(cache, static_cast<const int*>(first_position.data));
+        sealed::sparse_attention(
+            {.q            = static_cast<const __nv_bfloat16*>(q.data),
+             .selected     = static_cast<const int*>(selected.data),
+             .counts       = static_cast<const int*>(counts.data),
+             .key_window   = windowed ? edges.key_window : nullptr,
+             .value_window = windowed ? edges.value_window : nullptr,
+             .window_pages = sealed_kv_window_pages(tokens),
+             .scale        = scale,
+             .tokens       = tokens,
+             .kv_heads     = heads,
+             .group        = group,
+             .format       = sealed::format_of(cache.storage, sealed::ValueOrder::Runs)},
+            std::span(&own, 1), workspace, static_cast<__nv_bfloat16*>(out.data), gate, stream);
+        return;
+    }
     const PagedKVStorageLayout layout = paged_kv_storage_layout(cache.storage, kHeadDim);
     const std::int32_t page_tokens   = cache.k_pages.ne[1];
     require(page_tokens == kPagedKVPageSize || page_tokens == kKvStreamPageTokens,
@@ -1229,8 +1241,7 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
                       layout.value.scale_leading_extent, page_tokens, heads,
                       "the value scale plane does not match the cache storage");
     }
-    const bool streamed = page_tokens == kKvStreamPageTokens;
-    require(std::isfinite(scale) && scale > 0.0f, "scale must be positive and finite");
+    const bool streamed  = page_tokens == kKvStreamPageTokens;
     const auto* q_p      = static_cast<const __nv_bfloat16*>(q.data);
     const auto* first_p  = static_cast<const int*>(first_position.data);
     const auto* select_p = static_cast<const int*>(selected.data);
@@ -1288,11 +1299,11 @@ void sparse_softmax_attention(const Tensor& q, const Tensor& first_position, con
         NINFER_SPARSE_ATTENTION_CASE(RotatedInt4KeyInt4ValueE8)
         NINFER_SPARSE_ATTENTION_CASE(RotatedE8RootKeyInt4Value)
         NINFER_SPARSE_ATTENTION_CASE(Bf16Packed)
-        NINFER_SPARSE_ATTENTION_CASE(Seal2)
-        NINFER_SPARSE_ATTENTION_CASE(Seal3)
-        NINFER_SPARSE_ATTENTION_CASE(Seal4)
 #undef NINFER_SPARSE_ATTENTION_CASE
     case KvCacheStorage::Mxfp8: // Inkling 2's own cache
+    case KvCacheStorage::SealedK4V4:
+    case KvCacheStorage::SealedK4V2:
+    case KvCacheStorage::SealedK2V2:
         break;
     }
     require(false, "unsupported cache storage");

@@ -10,7 +10,6 @@
 #include "core/device_wait.h"
 #include "core/paged_kv_storage.h"
 #include "ops/common/device_route.h"
-#include "ops/kv_cache/seal_codec.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -54,10 +53,6 @@ struct Planes {
     Plane plane[4];
     int count = 0;
     int heads = 0;
-    // Seal host blocks are self-contained 16-token records while the pool holds ordinary BF16
-    // rows: the copy decodes a block and undoes the D256 rotation on the way in, so the
-    // sparse-attention kernel reads the pool through its normal BF16 path.
-    int seal_bits = 0;
 };
 
 // Block-wide exclusive prefix sum of one int per thread; `total` is the sum over the block.
@@ -258,63 +253,6 @@ __global__ void __launch_bounds__(kCopyThreads) copy_kernel(KvStreamMap m, Plane
     }
 }
 
-// SealKV: the host copy holds self-contained 16-token sealed records, but the pool is a plain
-// BF16 4-token layout. One warp decodes one of this block's four rows, undoes the D256 rotation
-// and writes the four BF16 positions into the slot, so attention reads the same pool as BF16.
-template <int Bits>
-__global__ void __launch_bounds__(kCopyThreads) seal_copy_kernel(KvStreamMap m, Planes planes) {
-    using L = SealBlockLayout<Bits>;
-    __shared__ std::uint16_t cb[1024];
-    __shared__ __half rows[kCopyThreads / 32][kSealDim];
-    __shared__ std::uint8_t code_scratch[kCopyThreads / 32]
-                                        [seal_detail::kSealDecodeScratchBytes];
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    const int warp = static_cast<int>(threadIdx.x) >> 5;
-    constexpr int kWarps = kCopyThreads / 32;
-    // A decode step copies far fewer blocks than this grid has CTAs; every idle CTA used to fill
-    // the 1024-entry codebook before finding no copy to do. Leave before the fill instead.
-    const int copies = m.control[2];
-    if (static_cast<int>(blockIdx.x) >= copies) { return; }
-    seal_detail::fill_codebook_half(cb, static_cast<int>(threadIdx.x), kCopyThreads);
-    __syncthreads();
-    const int heads  = planes.heads;
-    const int tasks  = heads * 2 * kKvStreamPageTokens;
-    for (int k = static_cast<int>(blockIdx.x); k < copies; k += gridDim.x) {
-        const long long b    = m.copy_block[k];
-        const long long slot = m.copy_slot[k];
-        const int seal_block = static_cast<int>(b >> 2); // four 4-token blocks per sealed block
-        const int row_base   = static_cast<int>(b & 3) * kKvStreamPageTokens;
-        for (int task = warp; task < tasks; task += kWarps) {
-            const int row   = task % kKvStreamPageTokens;
-            const int head  = (task / kKvStreamPageTokens) % heads;
-            const int plane = task / (kKvStreamPageTokens * heads);
-            const Plane& p  = planes.plane[plane];
-            const auto* blk =
-                p.host + static_cast<std::size_t>(seal_block * heads + head) * L::kBlockBytes;
-            seal_detail::decode_block_row_into_half_smem<Bits>(blk, row_base + row, cb,
-                                                               code_scratch[warp], rows[warp],
-                                                               lane);
-            __syncwarp();
-            float values[8];
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                values[j] = __half2float(rows[warp][lane + 32 * j]);
-            }
-            normalized_hadamard_d256_inplace(values, lane);
-            // The pool of a seal layer is Float16 (executor.cpp): the decoded halves are written
-            // as they are, the element type attention reads.
-            auto* dst = reinterpret_cast<__half*>(
-                p.pool + static_cast<std::size_t>(
-                             ((slot * heads + head) * kKvStreamPageTokens + row) * kSealDim * 2));
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                dst[lane + 32 * j] = __float2half_rn(values[j]);
-            }
-            __syncwarp();
-        }
-    }
-}
-
 __global__ void reset_kernel(KvStreamMap m) {
     const long long stride = static_cast<long long>(gridDim.x) * blockDim.x;
     const long long start  = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -398,38 +336,19 @@ void require(bool condition, const char* message) {
 std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
 // The planes of a storage that a block's copy moves, checked against the host copy's and the
-// pool's tensors. Seal is the mixed case: self-contained host block records are decoded into a
-// Float16 pool by seal_copy_kernel, everything else is copied byte for byte.
+// pool's tensors.
 Planes planes_of(const KvStreamMap& map, const PagedKVLayerView& host,
                  const PagedKVLayerView& pool) {
-    const bool seal = host.storage == KvCacheStorage::Seal2 ||
-                      host.storage == KvCacheStorage::Seal3 ||
-                      host.storage == KvCacheStorage::Seal4;
-    require((!seal || pool.storage == KvCacheStorage::Float16) &&
-                (seal || host.storage == pool.storage) && host.head_dim == pool.head_dim &&
+    require(host.storage == pool.storage && host.head_dim == pool.head_dim &&
                 host.head_dim == kD256KVCacheHeadDim &&
                 host.num_kv_heads == pool.num_kv_heads && host.num_kv_heads > 0,
             "the host copy and the pool must share one geometry");
-    const KvCacheStorage pool_storage = seal ? KvCacheStorage::Float16 : pool.storage;
-    const PagedKVStorageLayout layout = paged_kv_storage_layout(pool_storage, host.head_dim);
+    const PagedKVStorageLayout layout = paged_kv_storage_layout(pool.storage, host.head_dim);
     const std::int32_t pages          = host.k_pages.ne[3];
     require(pages > 0 && static_cast<std::int64_t>(pages) * kBlocksPerPage >= map.blocks,
             "the host copy must hold every block of the map");
     Planes out;
     out.heads     = host.num_kv_heads;
-    out.seal_bits = seal ? (host.storage == KvCacheStorage::Seal2   ? 2
-                            : host.storage == KvCacheStorage::Seal3 ? 3
-                                                                    : 4)
-                         : 0;
-    if (seal) {
-        const PagedKVStorageLayout coded = paged_kv_storage_layout(host.storage, host.head_dim);
-        const int block_bytes = out.seal_bits == 2   ? SealBlockLayout<2>::kBlockBytes
-                                : out.seal_bits == 3 ? SealBlockLayout<3>::kBlockBytes
-                                                     : SealBlockLayout<4>::kBlockBytes;
-        require(coded.key.data_leading_extent * kSealBlockTokens >= block_bytes &&
-                    coded.value.data_leading_extent * kSealBlockTokens >= block_bytes,
-                "the host copy must hold whole sealed blocks");
-    }
     const auto plane = [&](const Tensor& h, const Tensor& p, std::int32_t host_leading,
                            DType host_dtype, std::int32_t pool_leading, DType pool_dtype) {
         require(h.data != nullptr && p.data != nullptr && h.dtype == host_dtype &&
@@ -446,26 +365,18 @@ Planes planes_of(const KvStreamMap& map, const PagedKVLayerView& host,
                                        static_cast<unsigned char*>(p.data),
                                        row_bytes * kKvStreamPageTokens / 8, row_bytes};
     };
-    if (seal) {
-        const PagedKVStorageLayout coded = paged_kv_storage_layout(host.storage, host.head_dim);
-        plane(host.k_pages, pool.k_pages, coded.key.data_leading_extent, coded.key.data_dtype,
-              layout.key.data_leading_extent, layout.key.data_dtype);
-        plane(host.v_pages, pool.v_pages, coded.value.data_leading_extent, coded.value.data_dtype,
-              layout.value.data_leading_extent, layout.value.data_dtype);
-    } else {
-        plane(host.k_pages, pool.k_pages, layout.key.data_leading_extent, layout.key.data_dtype,
-              layout.key.data_leading_extent, layout.key.data_dtype);
-        plane(host.v_pages, pool.v_pages, layout.value.data_leading_extent,
-              layout.value.data_dtype, layout.value.data_leading_extent, layout.value.data_dtype);
-        if (layout.key.has_scale()) {
-            plane(host.k_scale_pages, pool.k_scale_pages, layout.key.scale_leading_extent,
-                  layout.key.scale_dtype, layout.key.scale_leading_extent, layout.key.scale_dtype);
-        }
-        if (layout.value.has_scale()) {
-            plane(host.v_scale_pages, pool.v_scale_pages, layout.value.scale_leading_extent,
-                  layout.value.scale_dtype, layout.value.scale_leading_extent,
-                  layout.value.scale_dtype);
-        }
+    plane(host.k_pages, pool.k_pages, layout.key.data_leading_extent, layout.key.data_dtype,
+          layout.key.data_leading_extent, layout.key.data_dtype);
+    plane(host.v_pages, pool.v_pages, layout.value.data_leading_extent,
+          layout.value.data_dtype, layout.value.data_leading_extent, layout.value.data_dtype);
+    if (layout.key.has_scale()) {
+        plane(host.k_scale_pages, pool.k_scale_pages, layout.key.scale_leading_extent,
+              layout.key.scale_dtype, layout.key.scale_leading_extent, layout.key.scale_dtype);
+    }
+    if (layout.value.has_scale()) {
+        plane(host.v_scale_pages, pool.v_scale_pages, layout.value.scale_leading_extent,
+              layout.value.scale_dtype, layout.value.scale_leading_extent,
+              layout.value.scale_dtype);
     }
     require(pool.block_table.data == map.table && pool.block_table.dtype == DType::I32 &&
                 pool.block_table.ne[0] == map.blocks,
@@ -533,24 +444,11 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
         map, static_cast<const int*>(first_position.data), static_cast<const int*>(selected.data),
         static_cast<const int*>(counts.data), tokens);
     CUDA_CHECK(cudaGetLastError());
-    // Seal decodes every copy (LUT + window + D256 rotation) instead of moving bytes, so one CTA
-    // a copy is the natural shape; the kernel strides when a call has more copies than CTAs. A
-    // decode step copies one block (measured with NINFER_KV_STREAM_DIAG), so a 512-CTA grid only
-    // launched 511 empty CTAs a call on every layer.
-    constexpr int kSealCopyBlocks = 64;
-    if (planes.seal_bits == 2) {
-        seal_copy_kernel<2><<<kSealCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
-    } else if (planes.seal_bits == 3) {
-        seal_copy_kernel<3><<<kSealCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
-    } else if (planes.seal_bits == 4) {
-        seal_copy_kernel<4><<<kSealCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
-    } else {
-        copy_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
-    }
+    copy_kernel<<<kCopyBlocks, kCopyThreads, 0, stream>>>(map, planes);
     CUDA_CHECK(cudaGetLastError());
 
     // Diagnostic only: NINFER_KV_STREAM_DIAG=1 prints the map's counters every 2,000 calls, so a
-    // run can show how many blocks each decode step copies (seal decodes each one into BF16).
+    // run can show how many blocks each decode step copies.
     static const bool diag = [] {
         const char* value = std::getenv("NINFER_KV_STREAM_DIAG");
         return value != nullptr && *value == '1';
@@ -560,9 +458,9 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
         if (++seen == 1 || seen % 1000 == 0) {
             const KvStreamCounters c = kv_stream_counters(map, stream);
             std::fprintf(stderr,
-                         "[kv_stream-diag] seal_bits=%d calls=%llu lookups=%llu copies=%llu "
+                         "[kv_stream-diag] calls=%llu lookups=%llu copies=%llu "
                          "copies/call=%.2f overflow=%d\n",
-                         planes.seal_bits, static_cast<unsigned long long>(c.calls),
+                         static_cast<unsigned long long>(c.calls),
                          static_cast<unsigned long long>(c.lookups),
                          static_cast<unsigned long long>(c.copies),
                          c.calls != 0 ? static_cast<double>(c.copies) / static_cast<double>(c.calls)

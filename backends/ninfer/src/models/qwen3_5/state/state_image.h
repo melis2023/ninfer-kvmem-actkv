@@ -5,7 +5,9 @@
 #include "core/device.h"
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
+#include "core/paged_kv_view.h"
 #include "core/pinned_memory.h"
+#include "core/sealed_kv.h"
 #include "core/tensor.h"
 #include "core/transfer_work.h"
 
@@ -27,10 +29,19 @@ struct DFlashLocalStateSpec {
     std::int32_t head_dim  = 0;
 };
 
+// The edge store of a sealed text KV cache (core/sealed_kv.h): each attention layer's first page
+// and latest rows.
+struct SealedEdgeStateSpec {
+    std::uint32_t layers  = 0;
+    std::int32_t kv_heads = 0;
+    std::int32_t head_dim = 0;
+};
+
 struct StateImageSpec {
     LinearAttentionStatePoolSpec linear;
     std::int32_t hidden = 0;
     std::optional<DFlashLocalStateSpec> dflash_local;
+    std::optional<SealedEdgeStateSpec> sealed_edges;
 };
 
 struct StateImageHostLayout {
@@ -43,7 +54,10 @@ struct StateImageHostLayout {
     std::optional<LayoutRegion> dflash_local_k;
     std::optional<LayoutRegion> dflash_local_v;
     std::size_t dflash_local_layer_bytes = 0;
-    std::size_t image_bytes              = 0;
+    // [layer][keys, values][KV head][page]
+    std::optional<LayoutRegion> sealed_edges;
+    std::size_t sealed_edge_role_bytes = 0;
+    std::size_t image_bytes            = 0;
 };
 
 // A run of consecutive Linear Attention layers whose state one rank holds. The host image keeps the
@@ -61,6 +75,16 @@ struct StateImageShard {
     std::int32_t conv_channels  = 0;
 };
 
+// The attention layers and KV heads of a sealed cache whose edges one rank holds, beside their
+// pages.
+struct SealedEdgeShard {
+    std::size_t rank          = 0;
+    std::uint32_t first_layer = 0;
+    std::uint32_t layers      = 0;
+    std::int32_t first_head   = 0;
+    std::int32_t kv_heads     = 0;
+};
+
 struct StateImageDeviceLayout {
     // One shard per rank that holds Linear Attention layers, in layer order, and each shard's pool.
     // The continuation hidden and the DFlash local state stay on rank 0.
@@ -68,20 +92,27 @@ struct StateImageDeviceLayout {
     std::vector<LinearAttentionStatePoolLayout> linear;
     TensorRegion continuation_hidden;
     std::optional<CyclicKVCacheLayout> dflash_local;
+    // Each shard's store: [slot][layer][keys, values][KV head][page].
+    std::vector<SealedEdgeShard> sealed_edge_shards;
+    std::vector<LayoutRegion> sealed_edges;
     StateImageHostLayout host;
 };
 
 [[nodiscard]] TransferWork state_image_transfer_work(const StateImageHostLayout& layout);
-[[nodiscard]] TransferWork dflash_local_transfer_work(const StateImageHostLayout& layout);
+// The state a pass writes in place at its destination slot (StateImageDevicePool::copy_in_place):
+// none where the image has no such component.
+[[nodiscard]] TransferWork in_place_state_transfer_work(const StateImageHostLayout& layout);
 
 // Every Linear Attention layer in one shard on rank 0.
 [[nodiscard]] StateImageDeviceLayout plan_state_image_device_pool(LayoutBuilder& builder,
                                                                   const StateImageSpec& spec);
-// `shards` must cover spec.linear.layers exactly, in order, every run of layers in all of its parts;
-// each is laid out in its rank's builder.
+// `shards` must cover spec.linear.layers exactly, in order, every run of layers in all of its
+// parts; each is laid out in its rank's builder. `edge_shards` together hold every layer and KV
+// head of spec.sealed_edges once.
 [[nodiscard]] StateImageDeviceLayout
 plan_state_image_device_pool(std::span<LayoutBuilder* const> builders,
-                             std::span<const StateImageShard> shards, const StateImageSpec& spec);
+                             std::span<const StateImageShard> shards, const StateImageSpec& spec,
+                             std::span<const SealedEdgeShard> edge_shards = {});
 
 struct HostStateImageView {
     std::byte* data                    = nullptr;
@@ -148,7 +179,8 @@ struct StateImageDeviceSlotView {
 };
 
 // A part of one StateImage a consumer can take on its own: one linear-attention layer's conv and
-// recurrent state, or everything else (the continuation hidden and any DFlash local state).
+// recurrent state, or everything else (the continuation hidden and any DFlash local state and
+// sealed cache edges).
 struct StateImagePart {
     enum class Kind : std::uint8_t {
         LinearLayer,
@@ -163,7 +195,8 @@ struct StateImagePart {
  * Caller-backed fixed storage for Qwen3.6 continuation state.
  *
  * Every absolute slot contains common GDN/hidden state and, for a DFlash Program, its local cyclic
- * K/V state. The pool owns neither slot roles nor logical checkpoint identity.
+ * K/V state, and, for a sealed text cache, the edges of its pages. The pool owns neither slot roles
+ * nor logical checkpoint identity.
  */
 class StateImageDevicePool {
 public:
@@ -204,15 +237,26 @@ public:
     [[nodiscard]] CyclicKVCache* dflash_local() noexcept;
     [[nodiscard]] const CyclicKVCache* dflash_local() const noexcept;
 
+    // One attention layer's edge store on the `share`th rank that holds KV heads of it
+    // (SealedKVEdges without its slots and taps).
+    [[nodiscard]] SealedKVEdges sealed_edges(std::uint32_t layer, std::size_t share) const;
+
     [[nodiscard]] const StateImageHostLayout& host_layout() const noexcept { return host_layout_; }
+
+    // Whether a pass writes part of the state in place: it reads and writes the DFlash local state
+    // and a sealed cache's edges at the destination slot, while the GDN state goes from the source
+    // slot to the destination. A fork copies that part first.
+    [[nodiscard]] bool has_in_place_state() const noexcept {
+        return dflash_local_.has_value() || !edge_shards_.empty();
+    }
 
     // Each shard's copies go on the stream of the rank that holds it; the continuation hidden and
     // the DFlash local state are rank 0's.
     void zero_slot(std::int32_t slot, RankStreams streams = {});
     void zero_all(RankStreams streams = {});
     void copy_slot(std::int32_t source, std::int32_t destination, RankStreams streams = {});
-    void copy_dflash_local(std::int32_t source, std::int32_t destination,
-                           RankStreams streams = {});
+    // The in-place part of the state alone; nothing where there is none.
+    void copy_in_place(std::int32_t source, std::int32_t destination, RankStreams streams = {});
     void copy_to_host(std::int32_t source, HostStateImageView destination,
                       RankStreams streams = {}) const;
     void copy_from_host(HostStateImageConstView source, std::int32_t destination,
@@ -232,6 +276,9 @@ public:
 
 private:
     void validate_host_layout(const StateImageHostLayout* layout, const std::byte* data) const;
+    [[nodiscard]] std::size_t edge_slot_bytes(std::size_t shard) const noexcept;
+    [[nodiscard]] std::byte* edge_slot(std::size_t shard, std::int32_t slot) const noexcept;
+    void copy_edges(std::int32_t source, std::int32_t destination, RankStreams streams);
     [[nodiscard]] LinearAttentionStatePool* single_shard() const;
     // Visit Device components of one slot as (rank, device pointer, packed host offset, bytes):
     // all of them, or those of one part.
@@ -251,6 +298,8 @@ private:
     std::vector<std::unique_ptr<LinearAttentionStatePool>> linear_;
     Tensor continuation_hidden_;
     std::optional<CyclicKVCache> dflash_local_;
+    std::vector<SealedEdgeShard> edge_shards_;
+    std::vector<std::byte*> edge_stores_;
     StateImageHostLayout host_layout_;
 };
 

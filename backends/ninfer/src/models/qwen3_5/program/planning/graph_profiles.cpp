@@ -1,9 +1,12 @@
-﻿#include "models/qwen3_5/program/planning/graph_profiles.h"
+#include "models/qwen3_5/program/planning/graph_profiles.h"
+#include "core/sealed_kv.h"
 #include "models/load_options.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "ninfer/ops/softmax_attention.h"
 #include <algorithm>
+#include <array>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -159,13 +162,19 @@ std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
     // count. The attention route turns on the visible-key count where the storage sets a prompt
     // cutoff (BF16 below 128 keys at four columns, the INT8 family below 256 past eight columns),
     // so the frontier breaks where the route flips and the class is the profile's route.
-    const std::uint32_t flip_target =
-        verify_route_flip_target(attention, storage, verify_window, capacity);
-    if (flip_target != 0U) { add_shifted(flip_target, verify_window + 1); }
+    // Beside a sealed cache the MTP block keeps its own in another format (unsealed_kv_storage).
+    const std::array<KvCacheStorage, 2> storages{storage, unsealed_kv_storage(storage)};
+    const std::span<const KvCacheStorage> formats(storages.data(),
+                                                  storages[0] == storages[1] ? 1U : 2U);
+    for (const KvCacheStorage format : formats) {
+        const std::uint32_t flip_target =
+            verify_route_flip_target(attention, format, verify_window, capacity);
+        if (flip_target != 0U) { add_shifted(flip_target, verify_window + 1); }
+    }
     std::sort(ends.begin(), ends.end());
     ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
 
-    std::vector<GraphExecutionProfile> profiles = graph_profiles_through(capacity, ends);
+    std::vector<GraphExecutionProfile> profiles = graph_profiles_through(capacity - 1, ends);
     // Profiles share an executable when every attention call they capture launches the same node
     // sequence: the target verify and the MTP batch (verify_window + 1 columns up to
     // max + V + 1) and each autoregressive draft step (one column up to max + V + 2 + step), the
@@ -177,13 +186,16 @@ std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
     };
     std::vector<std::vector<int>> signatures;
     for (GraphExecutionProfile& profile : profiles) {
-        std::vector<int> signature{launch_shape(
-            attention, storage, verify_window + 1U,
-            visible(static_cast<std::uint64_t>(profile.max) + verify_window + 1ULL))};
-        for (std::uint32_t step = 0; step + 1 < draft_window; ++step) {
+        std::vector<int> signature;
+        for (const KvCacheStorage format : formats) {
             signature.push_back(launch_shape(
-                attention, storage, 1U,
-                visible(static_cast<std::uint64_t>(profile.max) + verify_window + step + 2ULL)));
+                attention, format, verify_window + 1U,
+                visible(static_cast<std::uint64_t>(profile.max) + verify_window + 1ULL)));
+            for (std::uint32_t step = 0; step + 1 < draft_window; ++step) {
+                signature.push_back(launch_shape(attention, format, 1U,
+                                                 visible(static_cast<std::uint64_t>(profile.max) +
+                                                         verify_window + step + 2ULL)));
+            }
         }
         const auto found = std::find(signatures.begin(), signatures.end(), signature);
         profile.topology_class = static_cast<std::uint32_t>(found - signatures.begin());
@@ -266,4 +278,3 @@ std::vector<GraphExecutionProfile> dflash_graph_profiles(SpeculativeBackend back
 }
 
 } // namespace ninfer::models::qwen3_5::detail
-

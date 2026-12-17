@@ -1,6 +1,7 @@
 // Flint's branched passes and its second sequence on a real artifact (skipped without one):
 //   NINFER_FLINT_ARTIFACT  a Flint .ninfer
 //   NINFER_FLINT_EXPERTS   host or disk places the routed experts (device by default)
+//   NINFER_TEST_KV         the KV storage by its --kv-dtype name (F16 by default)
 // The prompt route's rounding depends on a pass's width (its rows, and how its tokens spread over
 // the experts), so a branch is compared with a pass of the same shape, bit for bit: alone, it reads
 // as a plain chunk of its tokens; beside another branch, it reads the same whatever that branch's
@@ -14,6 +15,7 @@
 #include "core/device.h"
 #include "models/flint/executor.h"
 #include "models/flint/model.h"
+#include "../real_test_env.h"
 
 #include <cuda_bf16.h>
 
@@ -97,17 +99,14 @@ int main() {
     device.bind_to_current_thread();
     const artifact::Reader reader(artifact_path);
     flint::LoadOptions load{.artifact = artifact_path};
-    if (const char* experts = std::getenv("NINFER_FLINT_EXPERTS")) {
-        const std::string_view place(experts);
-        if (place == "host") { load.experts = ExpertResidency::Host; }
-        if (place == "disk") { load.experts = ExpertResidency::Disk; }
-    }
+    load.experts      = test::experts_from_env("NINFER_FLINT_EXPERTS");
     auto model = flint::load_model(reader, load, device);
     const auto domain = std::int32_t(model->resources().public_token_count);
     flint::ExecutorOptions options;
     options.max_context   = 4096;
     options.prefill_chunk = 2048;
     options.sequences     = 2;
+    options.kv_cache      = test::kv_from_env();
     flint::Executor executor(*model, device, options);
     executor.warm_up();
 

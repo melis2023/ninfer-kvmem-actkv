@@ -14,6 +14,7 @@
 #include "core/paged_kv_storage.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
+#include "core/sealed_kv.h"
 #include "core/stage_link.h"
 #include "core/tensor_parallel.h"
 #include "core/weight_view.h"
@@ -38,6 +39,7 @@
 #include "ninfer/ops/gdn_gating.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/kv_cache_append.h"
+#include "ninfer/ops/kv_cache_seal.h"
 #include "ninfer/ops/kv_stream.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_swiglu.h"
@@ -60,6 +62,8 @@
 #include "ninfer/ops/weight_input.h"
 #include "ops/common/device_tier.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/softmax_attention/dense/sealed/sealed_attention.h"
+#include "ops/sparse_attention/sealed.h"
 
 #include <algorithm>
 #include <array>
@@ -767,6 +771,9 @@ struct LayerState {
     bool paged_index = false;
     void* index_base() const { return pooled.p; }
     DeviceBuffer pooled, tail; // the indexer's pooled keys and incomplete block
+    // A sealed KV's first and latest rows (core/sealed_kv.h): the keys' edge pages, then the
+    // values'.
+    DeviceBuffer edges;
     // A streamed layer (ExecutorOptions::kv_resident): `kv` lives in host memory and the device
     // keeps a pool of 4-position pages of the same planes, with its residency map.
     std::array<DeviceBuffer, 4> pool;
@@ -1429,6 +1436,9 @@ struct Executor::Impl {
     // A span's last expert call of a layer: the disk cache releases the layer's experts the span's
     // earlier calls read and this one does not route to.
     bool span_last = false;
+    // The pass runs eagerly and its positions are final: qsa_part seals the pages its calls
+    // complete (seal_sequence).
+    bool seal_appends = false;
 
     // Vision (a model loaded with its tower), on rank 0 beside the token embedding: the encoder's
     // workspace, whose handoff region receives one item at a time, and the merged embeddings of
@@ -1513,6 +1523,9 @@ struct Executor::Impl {
         pooled_slots   = options.max_context / config.indexer_compress_ratio + 1;
         kv_layout =
             paged_kv_storage_layout(options.kv_cache, static_cast<std::int32_t>(config.head_dim));
+        if (sealed_kv() && (options.kv_resident != 0 || options.kv_resident_when_short)) {
+            throw std::invalid_argument("qwen4_exp: a sealed KV cache stays on the device whole");
+        }
         if (options.kv_resident != 0) { stream_kv(options.kv_resident); }
         if (model.tensor_parallel() && stream_slots != 0) {
             throw std::invalid_argument("qwen4_exp: tensor parallelism keeps every KV position on "
@@ -1590,8 +1603,9 @@ struct Executor::Impl {
                 }
             }
             if (mtp) {
-                for (std::size_t i = 0; i < kv_planes(options.mtp_kv_storage).size(); ++i) {
-                    whole += kv_plane_bytes(options.mtp_kv_storage, i, kPagedKVPageSize, pages);
+                const KvCacheStorage mtp_storage = unsealed_kv_storage(options.mtp_kv_storage);
+                for (std::size_t i = 0; i < kv_planes(mtp_storage).size(); ++i) {
+                    whole += kv_plane_bytes(mtp_storage, i, kPagedKVPageSize, pages);
                 }
             }
             RankBinding bind(device, 0);
@@ -1617,15 +1631,10 @@ struct Executor::Impl {
                                             static_cast<std::int32_t>(pooled_slots));
             // Every position's KV, which more than the free memory cannot keep on the device.
             const std::uint64_t kv = whole * options.sequences;
-            // The staging copy one layer reads: the cache's own rows, or for seal the decoded
-            // BF16 rows (one pair of planes, shared by every layer).
+            // The staging copy one layer reads: the cache's own rows.
             std::uint64_t stage = 0;
-            if (seal_storage(options.kv_cache)) {
-                stage = staging_plane_bytes(0, pages) + staging_plane_bytes(1, pages);
-            } else {
-                for (std::size_t i = 0; i < kv_planes(options.kv_cache).size(); ++i) {
-                    stage += kv_plane_bytes(options.kv_cache, i, kPagedKVPageSize, pages);
-                }
+            for (std::size_t i = 0; i < kv_planes(options.kv_cache).size(); ++i) {
+                stage += kv_plane_bytes(options.kv_cache, i, kPagedKVPageSize, pages);
             }
             // Count the FP32 Gated DeltaNet matrices in the live state, snapshot and hold
             // (snapshot_reserve). They take 180 MiB for one A3B sequence. Without them the
@@ -1670,6 +1679,14 @@ struct Executor::Impl {
         allocate_device_span();
         allocate_cache();
         require_wide_route();
+        // A kernel that loads at its first launch waits for the device, behind a graph that may
+        // itself wait for the host.
+        for (std::size_t r = 0; sealed_kv() && r < ranks.size(); ++r) {
+            RankBinding bind(device, r);
+            ops::sealed::load_selected(static_cast<std::int32_t>(config.head_dim),
+                                       options.kv_cache);
+            ops::sealed::load_sparse(options.kv_cache);
+        }
         if (drafter && follows() && follow_words.p == nullptr) {
             RankBinding bind(device, model.head_rank());
             allocate_follow(FollowPlanes::words(options.draft_tokens));
@@ -2603,7 +2620,9 @@ struct Executor::Impl {
                 bytes = std::max({bytes,
                                   ops::qsa_indexer_select_workspace_bytes(
                                       t, static_cast<std::int32_t>(pooled_slots), select_key_bytes),
-                                  ops::sparse_softmax_attention_workspace_bytes(t)});
+                                  2 * kv_window_bytes(plan.qsa->kv_heads, t) +
+                                      ops::sparse_softmax_attention_workspace_bytes(
+                                          t, options.kv_cache)});
             }
             if (plan.ple) {
                 bytes = std::max(
@@ -3141,34 +3160,14 @@ struct Executor::Impl {
                (heads != 0 ? heads : config.num_key_value_heads) * count * dtype_size(dtype);
     }
 
-    [[nodiscard]] static bool seal_storage(KvCacheStorage storage) noexcept {
-        return storage == KvCacheStorage::Seal2 || storage == KvCacheStorage::Seal3 ||
-               storage == KvCacheStorage::Seal4;
-    }
+    [[nodiscard]] bool sealed_kv() const noexcept { return kv_storage_sealed(options.kv_cache); }
 
-    // The staging copy a prompt chunk reads: the cache's own rows, or for seal the decoded BF16 rows
-    // (a chunk then decodes each position once, not once per query).
-    [[nodiscard]] std::uint64_t staging_plane_bytes(std::size_t plane, std::uint64_t count) const {
-        if (seal_storage(options.kv_cache)) {
-            return std::uint64_t(config.head_dim) * 2 * kPagedKVPageSize *
-                   config.num_key_value_heads * count;
-        }
-        return kv_plane_bytes(options.kv_cache, plane, kPagedKVPageSize, count);
-    }
-
-    [[nodiscard]] PagedKVLayerView seal_staging_view(const RankState& rank, std::int32_t heads,
-                                                     std::int32_t count) const {
-        PagedKVLayerView view{};
-        const auto head_dim = static_cast<std::int32_t>(config.head_dim);
-        view.k_pages = Tensor(rank.stage_planes[0], DType::BF16,
-                              {head_dim, static_cast<std::int32_t>(kPagedKVPageSize), heads, count});
-        view.v_pages = Tensor(rank.stage_planes[1], DType::BF16,
-                              {head_dim, static_cast<std::int32_t>(kPagedKVPageSize), heads, count});
-        view.block_table  = Tensor(rank.block_table.p, DType::I32, {count});
-        view.head_dim     = head_dim;
-        view.num_kv_heads = heads;
-        view.storage      = KvCacheStorage::BFloat16;
-        return view;
+    // One role of the window in which a call of `tokens` positions of a sealed layer keeps its rows
+    // from the append to the attention.
+    [[nodiscard]] std::size_t kv_window_bytes(std::int32_t heads, std::int32_t tokens) const {
+        if (!sealed_kv()) { return 0; }
+        return static_cast<std::size_t>(
+            sealed_kv_window_bytes(static_cast<std::int32_t>(config.head_dim), heads, tokens));
     }
 
     // A view of a sparse-attention layer's KV planes `data(i)`: pages of `page_tokens` positions,
@@ -3219,15 +3218,8 @@ struct Executor::Impl {
             if (streamed) {
                 plane.host    = std::make_unique<PinnedHostBuffer>(plane.bytes);
                 plane.p       = plane.host->data();
-                // Seal stays sealed in host memory, but the device pool keeps ordinary BF16 rows:
-                // kv_stream_resolve decodes a 16-token block into four 4-token pool slots. Seal
-                // decodes to FP16 halves, the attention tile's element type, so the pool keeps
-                // them as Float16: a BF16 pool would round every value twice more (half to bf16,
-                // bf16 back to half).
-                const KvCacheStorage pool_storage =
-                    seal_storage(storage) ? KvCacheStorage::Float16 : storage;
                 state.pool[i] = DeviceBuffer(
-                    kv_plane_bytes(pool_storage, i, ops::kKvStreamPageTokens, stream_slots));
+                    kv_plane_bytes(storage, i, ops::kKvStreamPageTokens, stream_slots));
                 device_kv += state.pool[i].bytes;
                 memory.host_kv_bytes += plane.bytes;
             } else {
@@ -3247,8 +3239,84 @@ struct Executor::Impl {
         state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pooled_slots * 4);
         state.tail   = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
                                     (config.indexer_compress_ratio - 1) * 4);
-        memory.ranks[rank].state_bytes += device_kv + bytes + state.pooled.bytes + state.tail.bytes;
+        if (kv_storage_sealed(storage) && heads != 0) {
+            state.edges = DeviceBuffer(2 * static_cast<std::size_t>(sealed_kv_edge_role_bytes(
+                                               static_cast<std::int32_t>(config.head_dim),
+                                               static_cast<std::int32_t>(heads))));
+        }
+        memory.ranks[rank].state_bytes +=
+            device_kv + bytes + state.pooled.bytes + state.tail.bytes + state.edges.bytes;
         memory.kv_bytes += device_kv;
+    }
+
+    // The view of a sparse-attention state: its KV planes, page table and, for a sealed cache,
+    // the sequence's edge pages.
+    [[nodiscard]] PagedKVLayerView sequence_kv(const LayerState& state, const RankState& rank,
+                                               std::int32_t heads) const {
+        const auto paged_count = static_cast<std::int32_t>(pages);
+        PagedKVLayerView view =
+            kv_view([&](std::size_t i) { return state.kv[i].p; }, kPagedKVPageSize,
+                    paged_count, rank.block_table.p, paged_count, heads, state.storage);
+        if (state.edges.p != nullptr) {
+            view.edges.keys       = static_cast<std::uint8_t*>(state.edges.p);
+            view.edges.values     = view.edges.keys + state.edges.bytes / 2;
+            view.edges.slot_bytes = static_cast<std::int64_t>(state.edges.bytes);
+        }
+        return view;
+    }
+
+    // A sealed layer's pages that the positions [first, end) complete. The first page is never
+    // read from the pool.
+    void completed_pages(const LayerState& state, std::int32_t heads, std::uint32_t first,
+                         std::uint32_t end, std::vector<ops::SealedKVPage>& out) const {
+        if (state.edges.p == nullptr) { return; }
+        const auto d          = static_cast<std::int32_t>(config.head_dim);
+        const auto* edges     = static_cast<const std::uint8_t*>(state.edges.p);
+        const auto* values    = edges + state.edges.bytes / 2;
+        const std::size_t row = std::size_t(sealed_kv_edge_page_bytes(d));
+        for (std::uint32_t page = std::max(first / kPagedKVPageSize, 1U);
+             page < end / kPagedKVPageSize; ++page) {
+            const std::size_t at = row * std::size_t(sealed_kv_edge_index(static_cast<int>(page)));
+            const auto plane     = [&](std::size_t i) {
+                return static_cast<std::uint8_t*>(state.kv[i].p) +
+                       kv_plane_bytes(state.storage, i, kPagedKVPageSize, 1,
+                                      std::uint64_t(heads)) * page;
+            };
+            out.push_back({.key_edges   = edges + at,
+                           .value_edges = values + at,
+                           .key_page    = plane(0),
+                           .value_page  = plane(1)});
+        }
+    }
+
+    void seal(std::span<const ops::SealedKVPage> completed, std::int32_t heads,
+              cudaStream_t stream) const {
+        if (completed.empty()) { return; }
+        ops::kv_cache_seal(completed, options.kv_cache, static_cast<std::int32_t>(config.head_dim),
+                           heads, stream, ops::SealedKVReader::SelectedBlocks);
+    }
+
+    // Seals the pages that a sequence's positions [first, end) complete in every sparse-attention
+    // layer, each rank's on `stream_of(rank)`. A call of more than kSealedKVStoreColumns positions
+    // sealed its own; every other one leaves them to its caller, before another call reads past
+    // them: to qsa_part where the pass runs eagerly, else to whoever advances the position.
+    template <class StreamOf>
+    void seal_sequence(SequenceState& sequence, std::uint32_t first, std::uint32_t end,
+                       StreamOf&& stream_of) {
+        if (!sealed_kv() || first / kPagedKVPageSize == end / kPagedKVPageSize) { return; }
+        std::vector<std::vector<ops::SealedKVPage>> completed(ranks.size());
+        std::vector<std::int32_t> heads(ranks.size(), 0);
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            each_part(sequence, i, [&](std::size_t r, const LayerPlan& plan, LayerState& state) {
+                if (!plan.qsa) { return; }
+                heads[r] = plan.qsa->kv_heads;
+                completed_pages(state, heads[r], first, end, completed[r]);
+            });
+        }
+        for (RankState& rank : ranks) {
+            RankBinding bind(device, rank.rank);
+            seal(completed[rank.rank], heads[rank.rank], stream_of(rank));
+        }
     }
 
     // Streamed layers: each rank that runs one gets the staging copy a prompt chunk reads.
@@ -3267,7 +3335,7 @@ struct Executor::Impl {
             std::uint64_t total = 0;
             for (std::size_t i = 0; i < planes.size(); ++i) {
                 if (planes[i].first == 0) { continue; }
-                bytes[i] = staging_plane_bytes(i, pages);
+                bytes[i] = kv_plane_bytes(options.kv_cache, i, kPagedKVPageSize, pages);
                 total += bytes[i];
             }
             // The streamed tower finishes before the text calls. Its window may overwrite the
@@ -3300,23 +3368,12 @@ struct Executor::Impl {
     void stage(const LayerState& state, RankState& rank, std::uint32_t first) {
         if (rank.kv_staged == &state && rank.kv_staged_end >= first) { return; }
         const std::uint64_t used = (std::uint64_t(first) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-        if (seal_storage(state.storage)) {
-            if (first > 0) {
-                ops::detail::seal_stage_decode(
-                    state.kv[0].p, state.kv[1].p,
-                    static_cast<const std::int32_t*>(rank.block_table.p),
-                    static_cast<std::int32_t>(config.num_key_value_heads),
-                    static_cast<std::int32_t>(first), state.storage, rank.stage_planes[0],
-                    rank.stage_planes[1], rank.stream);
-            }
-        } else {
-            for (std::size_t i = 0; i < state.kv.size(); ++i) {
-                const KvPlane& plane = state.kv[i];
-                if (plane.p == nullptr || used == 0) { continue; }
-                CUDA_CHECK(cudaMemcpyAsync(rank.stage_planes[i], plane.p,
-                                           plane.bytes / pages * used, cudaMemcpyDefault,
-                                           rank.stream));
-            }
+        for (std::size_t i = 0; i < state.kv.size(); ++i) {
+            const KvPlane& plane = state.kv[i];
+            if (plane.p == nullptr || used == 0) { continue; }
+            CUDA_CHECK(cudaMemcpyAsync(rank.stage_planes[i], plane.p,
+                                       plane.bytes / pages * used, cudaMemcpyDefault,
+                                       rank.stream));
         }
         rank.kv_staged = &state;
     }
@@ -3398,7 +3455,8 @@ struct Executor::Impl {
             if (mtp) {
                 const std::size_t head = model.head_rank();
                 RankBinding bind(device, head);
-                allocate_attention_state(sequence.mtp, head, 0, options.mtp_kv_storage, false);
+                allocate_attention_state(sequence.mtp, head, 0,
+                                         unsealed_kv_storage(options.mtp_kv_storage), false);
                 sequence.mtp_pending = DeviceBuffer(width * 4);
                 memory.ranks[head].state_bytes += sequence.mtp_pending.bytes;
             }
@@ -4250,13 +4308,17 @@ struct Executor::Impl {
     }
 
     // The state regions a reset zeroes, a snapshot keeps and a restore puts back: the recurrent
-    // state, the convolution window, the indexer's tail and the PLE history, where the layer has
-    // them; null where it does not.
-    static std::array<std::pair<void*, std::size_t>, 4> recurrent_regions(const LayerState& state) {
+    // state, the convolution window, the indexer's tail, the PLE history and a sealed KV's edge
+    // pages, where the layer has them; null where it does not.
+    static constexpr std::size_t kRegions = 5;
+
+    static std::array<std::pair<void*, std::size_t>, kRegions>
+    recurrent_regions(const LayerState& state) {
         return {{{state.ssm.data, state.ssm.data != nullptr ? state.ssm.bytes() : 0},
                  {state.conv.data, state.conv.data != nullptr ? state.conv.bytes() : 0},
                  {state.tail.p, state.tail.bytes},
-                 {state.history.p, state.history.bytes}}};
+                 {state.history.p, state.history.bytes},
+                 {state.edges.p, state.edges.bytes}}};
     }
 
     void reset(std::uint32_t s) {
@@ -5246,6 +5308,9 @@ struct Executor::Impl {
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
         const QsaPlanes p    = qsa_planes(a, rank, t, nullptr);
+        // The call's scratch, the sealed window included, lives until it returns: the window is
+        // written by the append and read by the attention that follows it.
+        auto held            = ws.scope();
         const auto n         = part.count;
         const auto column    = part.column;
         const auto d         = static_cast<std::int32_t>(config.head_dim);
@@ -5269,18 +5334,37 @@ struct Executor::Impl {
         const PagedKVLayerView cache =
             kv_view([&](std::size_t i) { return state.kv[i].p; }, kPagedKVPageSize, paged_count,
                     rank.block_table.p, paged_count, nk, state.storage);
+        if (!state.edges.p && kv_storage_sealed(state.storage)) {
+            throw std::invalid_argument("qwen4_exp: a sealed KV cache needs its edge store");
+        }
+        PagedKVLayerView sealed_cache = cache;
+        if (state.edges.p != nullptr) {
+            sealed_cache.edges.keys       = static_cast<std::uint8_t*>(state.edges.p);
+            sealed_cache.edges.values     = sealed_cache.edges.keys + state.edges.bytes / 2;
+            sealed_cache.edges.slot_bytes = static_cast<std::int64_t>(state.edges.bytes);
+            if (n > kSealedKVStoreColumns) {
+                const std::size_t window = kv_window_bytes(nk, n);
+                sealed_cache.edges.key_window =
+                    static_cast<std::uint8_t*>(ws.alloc_bytes(window).data);
+                sealed_cache.edges.value_window =
+                    static_cast<std::uint8_t*>(ws.alloc_bytes(window).data);
+            }
+        }
         const bool streamed = state.map.table != nullptr;
-        // Seal uses the pool too: its host blocks stay sealed (host/device split preserved),
-        // while the pool holds BF16 rows the sparse-attention kernel reads directly.
         const bool pooled_read = streamed && n <= static_cast<std::int32_t>(stream_width);
-        const bool selective = streamed && !pooled_read && !seal_storage(options.kv_cache) &&
+        const bool selective = streamed && !pooled_read &&
                                std::uint32_t(n) < options.prefill_chunk &&
                                rank.kv_staged != &state && nk == config.num_key_value_heads &&
                                ops::kv_stream_selective_stage(options.kv_cache, nk, in.first, n);
         const auto block       = [](std::uint32_t position) {
             return static_cast<std::int32_t>(position / ops::kKvStreamPageTokens);
         };
-        ops::kv_cache_append(ko, v3, positions, cache, s);
+        ops::kv_cache_append(ko, v3, positions, sealed_cache, s);
+        if (seal_appends && n <= kSealedKVStoreColumns && state.edges.p != nullptr) {
+            std::vector<ops::SealedKVPage> completed;
+            completed_pages(state, nk, in.first, in.first + std::uint32_t(n), completed);
+            seal(completed, nk, s);
+        }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
         Tensor pooled(state.index_base(), DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
         Tensor tail(in.tail, DType::FP32,
@@ -5298,14 +5382,9 @@ struct Executor::Impl {
                     if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
                 } else if (rank.kv_staged == &state && rank.kv_staged_end >= in.first) {
                     const PagedKVLayerView staged =
-                        seal_storage(state.storage)
-                            ? seal_staging_view(rank,
-                                                static_cast<std::int32_t>(
-                                                    config.num_key_value_heads),
-                                                paged_count)
-                            : kv_view([&](std::size_t i) { return rank.stage_planes[i]; },
-                                      kPagedKVPageSize, paged_count, rank.block_table.p,
-                                      paged_count, 0, state.storage);
+                        kv_view([&](std::size_t i) { return rank.stage_planes[i]; },
+                                kPagedKVPageSize, paged_count, rank.block_table.p,
+                                paged_count, 0, state.storage);
                     ops::kv_cache_append(ko, v3, positions, staged, s);
                     rank.kv_staged_end = in.first + std::uint32_t(n);
                 }
@@ -5320,18 +5399,12 @@ struct Executor::Impl {
             if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
             read = kv_view([&](std::size_t i) { return state.pool[i].p; }, ops::kKvStreamPageTokens,
                            static_cast<std::int32_t>(stream_slots), state.map.table,
-                           state.map.blocks, 0,
-                           seal_storage(state.storage) ? KvCacheStorage::Float16
-                                                       : state.storage);
+                           state.map.blocks, 0, state.storage);
         } else if (streamed) {
             if (!selective) { stage(state, rank, in.first); }
-            read = seal_storage(state.storage)
-                       ? seal_staging_view(
-                             rank, static_cast<std::int32_t>(config.num_key_value_heads),
-                             paged_count)
-                       : kv_view([&](std::size_t i) { return rank.stage_planes[i]; },
-                                 kPagedKVPageSize, paged_count, rank.block_table.p, paged_count,
-                                 0, state.storage);
+            read = kv_view([&](std::size_t i) { return rank.stage_planes[i]; },
+                           kPagedKVPageSize, paged_count, rank.block_table.p, paged_count,
+                           0, state.storage);
             if (!selective) {
                 ops::kv_cache_append(ko, v3, positions, read, s);
                 rank.kv_staged_end = in.first + std::uint32_t(n);
@@ -5361,7 +5434,13 @@ struct Executor::Impl {
         Tensor attention(columns(p.attention, d * nq, column, 2), DType::BF16, {d, nq, n});
         {
             auto scope = ws.scope();
-            ops::sparse_softmax_attention(qo, first, selected, counts, read,
+            PagedKVLayerView attend_cache = read;
+            if (state.edges.p != nullptr) {
+                attend_cache.edges             = sealed_cache.edges;
+                attend_cache.edges.key_window  = sealed_cache.edges.key_window;
+                attend_cache.edges.value_window = sealed_cache.edges.value_window;
+            }
+            ops::sparse_softmax_attention(qo, first, selected, counts, attend_cache,
                                           1.0F / std::sqrt(float(d)), ws, attention, s);
         }
         if (streamed && !pooled_read) {
@@ -6889,6 +6968,9 @@ struct Executor::Impl {
         PassGraphs* shape = decode_graph   ? &decode_graphs
                             : verify_graph ? &verify_graphs.at(std::size_t(t))
                                            : nullptr;
+        // Where the pass is eager, qsa_part seals the pages its calls complete; a replayed or
+        // verifying pass seals them after the positions are the sequence's.
+        seal_appends = !verifying && shape == nullptr;
         const bool replay = shape != nullptr && bind_segments(*shape, first, t);
         for (std::size_t i = 0; i < segments.size(); ++i) {
             const Segment& segment = segments[i];
@@ -6916,7 +6998,12 @@ struct Executor::Impl {
         // A verification commits its positions later (commit()).
         if (!verifying) {
             for (const Part& part : parts) {
+                const std::uint32_t at = part.sequence->position + part.offset;
                 part.sequence->position += static_cast<std::uint32_t>(part.count);
+                if (!seal_appends) {
+                    seal_sequence(*part.sequence, at, part.sequence->position,
+                                  [](const RankState& rank) { return rank.stream; });
+                }
             }
         }
         record_routes(static_cast<std::uint32_t>(t), layers.size() - (kv_only_pass ? 1 : 0));
@@ -7958,15 +8045,15 @@ struct Executor::Impl {
     }
 
     // Each part after a branch pass's first starts a layer from the origin's state of it: its
-    // mixers' (Gated DeltaNet, convolution, indexer tail) before them, its PLE history before the
-    // PLE (recurrent_regions order).
-    static constexpr std::array<bool, 4> kMixerRegions{true, true, true, false};
-    static constexpr std::array<bool, 4> kPleRegions{false, false, false, true};
+    // mixers' (Gated DeltaNet, convolution, indexer tail, edge pages) before them, its PLE history
+    // before the PLE (recurrent_regions order).
+    static constexpr std::array<bool, kRegions> kMixerRegions{true, true, true, false, true};
+    static constexpr std::array<bool, kRegions> kPleRegions{false, false, false, true, false};
 
     // The prompt part's state of a layer on a rank (snapshot layer `slot`, state_slot()), into the
     // snapshot the pass's branches start from.
     void capture_branch_layer(const LayerState& state, std::size_t slot, RankState& rank,
-                              const std::array<bool, 4>& which) {
+                              const std::array<bool, kRegions>& which) {
         if (branch_capture == nullptr) { return; }
         const auto regions = recurrent_regions(state);
         auto& kept         = branch_capture->layers.at(slot).buffers;
@@ -7978,7 +8065,7 @@ struct Executor::Impl {
     }
 
     void restore_branch_layer(const LayerState& state, std::size_t slot, RankState& rank,
-                              const std::array<bool, 4>& which) {
+                              const std::array<bool, kRegions>& which) {
         if (branch_origin == nullptr) { return; }
         const auto regions = recurrent_regions(state);
         const auto& kept   = branch_origin->layers.at(slot).buffers;
@@ -9654,6 +9741,9 @@ struct Executor::Impl {
             committed.push_back({&sequence, verified_columns[j],
                                  static_cast<std::int32_t>(kept[j]), sequence.position, tokens});
             sequence.position += kept[j];
+            seal_sequence(sequence, committed.back().position,
+                          committed.back().position + kept[j],
+                          [](const RankState& rank) { return rank.stream; });
         }
         verified.clear();
         if (drafter) {
@@ -9813,10 +9903,12 @@ struct Executor::Impl {
                                                          const SequenceSnapshot* at,
                                                          std::uint32_t position) const {
         std::vector<ImageRegion> out;
-        const std::uint64_t used =
-            (std::uint64_t(position) + kPagedKVPageSize - 1) / kPagedKVPageSize;
         const std::uint64_t blocks = position / config.indexer_compress_ratio;
         const auto attention       = [&](const LayerState& state, std::size_t rank) {
+            // A sealed KV's rows of its last page lie in its edge pages until the page is whole.
+            const std::uint64_t partial =
+                state.edges.p != nullptr ? 0 : kPagedKVPageSize - 1;
+            const std::uint64_t used = (std::uint64_t(position) + partial) / kPagedKVPageSize;
             for (const KvPlane& plane : state.kv) {
                 if (plane.p == nullptr) { continue; }
                 out.push_back({plane.p, std::size_t(plane.bytes / pages * used), rank});

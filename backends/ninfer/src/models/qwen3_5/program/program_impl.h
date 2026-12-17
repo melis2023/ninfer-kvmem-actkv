@@ -2358,6 +2358,11 @@ private:
     void release_sequence_kv(SequenceState& sequence) noexcept;
     void commit_sequence_kv(SequenceState& sequence, std::uint32_t main_tokens,
                             std::uint32_t backend_tokens = 0);
+    // A sealed text cache: seal the page that the committed rows [begin, end) complete, from its
+    // rows in the edge store of StateImage `state_slot`. A pass of more than 64 columns sealed its
+    // own.
+    void seal_text_page(KVAddressSpaceHandle address, std::int32_t state_slot, std::uint32_t begin,
+                        std::uint32_t end);
     [[nodiscard]] qwen3_5::PagedKVCache* backend_kv_cache() noexcept;
     [[nodiscard]] const qwen3_5::PagedKVCache* backend_kv_cache() const noexcept;
     [[nodiscard]] std::uint32_t backend_kv_valid(const SequenceState& sequence) const noexcept;

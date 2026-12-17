@@ -13,7 +13,8 @@ target_link_libraries(ninfer_model_runtime
   PUBLIC ninfer_model_loading ninfer_ops ninfer_runtime_support
   PRIVATE ninfer_media_decode ninfer_jinja
   PUBLIC kvmem)
-target_sources(ninfer_model_runtime PRIVATE expert_profile.cpp divided_head.cpp)
+target_sources(ninfer_model_runtime PRIVATE expert_profile.cpp divided_head.cpp
+  sealed_sequences.cpp)
 
 include(dexter/sources.cmake)
 include(qwen3_5/loading_sources.cmake)

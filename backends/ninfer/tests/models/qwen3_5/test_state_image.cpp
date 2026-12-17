@@ -35,7 +35,8 @@ struct PlannedPool {
     std::size_t bytes = 0;
 };
 
-PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false) {
+PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false,
+                      bool sealed = false) {
     q36::StateImageSpec spec{
         .linear =
             {
@@ -58,6 +59,9 @@ PlannedPool plan_pool(bool dflash, std::int32_t slots = 4, bool dflash2 = false)
                                                             .head_dim = 128}
                                 : q36::DFlashLocalStateSpec{
                                       .layers = 2, .capacity = 17, .kv_heads = 2, .head_dim = 4};
+    }
+    if (sealed) {
+        spec.sealed_edges = q36::SealedEdgeStateSpec{.layers = 3, .kv_heads = 2, .head_dim = 128};
     }
     ninfer::LayoutBuilder builder;
     q36::StateImageDeviceLayout layout = q36::plan_state_image_device_pool(builder, spec);
@@ -83,6 +87,20 @@ void expect_bytes(const ninfer::Tensor& tensor, unsigned char expected, std::str
     }
 }
 
+// One role of a layer's edges in a slot, on the only rank.
+ninfer::Tensor edge_bytes(const q36::StateImageDevicePool& pool, std::uint32_t layer, bool values,
+                          std::int32_t slot) {
+    const ninfer::SealedKVEdges edges = pool.sealed_edges(layer, 0);
+    return ninfer::Tensor((values ? edges.values : edges.keys) + slot * edges.slot_bytes,
+                          ninfer::DType::U8,
+                          {static_cast<std::int32_t>(pool.host_layout().sealed_edge_role_bytes)});
+}
+
+std::uint32_t edge_layers(const q36::StateImageDevicePool& pool) {
+    const auto& spec = pool.host_layout().spec.sealed_edges;
+    return spec ? spec->layers : 0;
+}
+
 void fill_slot(q36::StateImageDevicePool& pool, std::int32_t slot, unsigned char base) {
     for (std::uint32_t layer = 0; layer < pool.linear().layer_count(); ++layer) {
         set_bytes(pool.linear().conv_slot(layer, slot), static_cast<unsigned char>(base + layer));
@@ -96,6 +114,12 @@ void fill_slot(q36::StateImageDevicePool& pool, std::int32_t slot, unsigned char
             set_bytes(view.k.slice(3, slot, 1), static_cast<unsigned char>(base + 0x30 + layer));
             set_bytes(view.v.slice(3, slot, 1), static_cast<unsigned char>(base + 0x40 + layer));
         }
+    }
+    for (std::uint32_t layer = 0; layer < edge_layers(pool); ++layer) {
+        set_bytes(edge_bytes(pool, layer, false, slot),
+                  static_cast<unsigned char>(base + 0x50 + layer));
+        set_bytes(edge_bytes(pool, layer, true, slot),
+                  static_cast<unsigned char>(base + 0x60 + layer));
     }
 }
 
@@ -118,6 +142,12 @@ void expect_slot(q36::StateImageDevicePool& pool, std::int32_t slot, unsigned ch
                          label);
         }
     }
+    for (std::uint32_t layer = 0; layer < edge_layers(pool); ++layer) {
+        expect_bytes(edge_bytes(pool, layer, false, slot),
+                     static_cast<unsigned char>(base + 0x50 + layer), label);
+        expect_bytes(edge_bytes(pool, layer, true, slot),
+                     static_cast<unsigned char>(base + 0x60 + layer), label);
+    }
 }
 
 void expect_zero_slot(q36::StateImageDevicePool& pool, std::int32_t slot, std::string_view label) {
@@ -133,12 +163,17 @@ void expect_zero_slot(q36::StateImageDevicePool& pool, std::int32_t slot, std::s
             expect_bytes(view.v.slice(3, slot, 1), 0, label);
         }
     }
+    for (std::uint32_t layer = 0; layer < edge_layers(pool); ++layer) {
+        expect_bytes(edge_bytes(pool, layer, false, slot), 0, label);
+        expect_bytes(edge_bytes(pool, layer, true, slot), 0, label);
+    }
 }
 
-void test_host_roundtrip(bool dflash, ninfer::DeviceContext& device, bool dflash2 = false) {
-    PlannedPool planned = plan_pool(dflash, 2, dflash2);
+void test_host_roundtrip(bool dflash, ninfer::DeviceContext& device, bool dflash2 = false,
+                         bool sealed = false) {
+    PlannedPool planned = plan_pool(dflash, 2, dflash2, sealed);
     if (dflash2) {
-        expect(q36::dflash_local_transfer_work(planned.layout.host).payload_bytes ==
+        expect(q36::in_place_state_transfer_work(planned.layout.host).payload_bytes ==
                    40ULL * 1024 * 1024,
                "DFlash2 local snapshot must transfer exactly 40 MiB");
     }
@@ -178,8 +213,9 @@ void test_host_roundtrip(bool dflash, ninfer::DeviceContext& device, bool dflash
 // Segmented Host images (hybrid prefix cache slabs): the packed image split into fixed-size
 // segments at scattered addresses must hold exactly the contiguous packed bytes, and restore them.
 // An odd segment size splits components mid-way.
-void test_segmented_roundtrip(bool dflash, ninfer::DeviceContext& device, bool dflash2 = false) {
-    PlannedPool planned = plan_pool(dflash, 2, dflash2);
+void test_segmented_roundtrip(bool dflash, ninfer::DeviceContext& device, bool dflash2 = false,
+                              bool sealed = false) {
+    PlannedPool planned = plan_pool(dflash, 2, dflash2, sealed);
     ninfer::DeviceArena arena(planned.bytes);
     q36::StateImageDevicePool pool({arena.base(), arena.capacity()}, planned.layout);
     fill_slot(pool, 0, dflash ? 0x31 : 0x47);
@@ -252,6 +288,34 @@ void test_segmented_roundtrip(bool dflash, ninfer::DeviceContext& device, bool d
     (void)contiguous.release(*handle);
 }
 
+// A fork copies the state that a pass writes in place, the DFlash local state and the sealed edges,
+// and leaves the Linear Attention state that the pass reads from the source slot.
+void test_in_place_copy(ninfer::DeviceContext& device) {
+    PlannedPool common = plan_pool(false, 2);
+    ninfer::DeviceArena common_arena(common.bytes);
+    expect(!q36::StateImageDevicePool({common_arena.base(), common_arena.capacity()}, common.layout)
+                .has_in_place_state(),
+           "a common StateImage has in-place state");
+    PlannedPool planned = plan_pool(true, 2, false, true);
+    ninfer::DeviceArena arena(planned.bytes);
+    q36::StateImageDevicePool pool({arena.base(), arena.capacity()}, planned.layout);
+    expect(pool.has_in_place_state(), "a sealed StateImage has no in-place state");
+    fill_slot(pool, 0, 0x03);
+    fill_slot(pool, 1, 0x80);
+    pool.copy_in_place(0, 1, device.stream);
+    device.synchronize();
+    expect_slot(pool, 0, 0x03, "in-place copy source isolation");
+    expect_bytes(pool.linear().conv_slot(0, 1), 0x80, "in-place copy touched the GDN state");
+    expect_bytes(pool.continuation_hidden_slot(1), 0xA0, "in-place copy touched the hidden");
+    expect_bytes(pool.dflash_local()->layer_view(1).v.slice(3, 1, 1), 0x44, "in-place DFlash copy");
+    for (std::uint32_t layer = 0; layer < edge_layers(pool); ++layer) {
+        expect_bytes(edge_bytes(pool, layer, false, 1), static_cast<unsigned char>(0x53 + layer),
+                     "in-place copy of the key edges");
+        expect_bytes(edge_bytes(pool, layer, true, 1), static_cast<unsigned char>(0x63 + layer),
+                     "in-place copy of the value edges");
+    }
+}
+
 // Tensor parallelism: two shards hold unequal parts of every layer's channels and heads (one value
 // head and four channels, two and six). A host image keeps each layer's parts side by side in part
 // order and restores each part to its shard.
@@ -270,15 +334,19 @@ void test_parted_roundtrip() {
                 .slot_count     = 2,
                 .conv_dtype     = ninfer::DType::BF16,
             },
-        .hidden = 7,
+        .hidden       = 7,
+        .sealed_edges = q36::SealedEdgeStateSpec{.layers = 2, .kv_heads = 3, .head_dim = 128},
     };
     ninfer::LayoutBuilder first, second;
     ninfer::LayoutBuilder* builders[] = {&first, &second};
     const q36::StateImageShard shards[] = {
         {.rank = 0, .first_layer = 0, .layers = 3, .part = 0, .value_heads = 1, .conv_channels = 4},
         {.rank = 1, .first_layer = 0, .layers = 3, .part = 1, .value_heads = 2, .conv_channels = 6}};
+    const q36::SealedEdgeShard edge_shards[] = {
+        {.rank = 0, .first_layer = 0, .layers = 2, .first_head = 0, .kv_heads = 1},
+        {.rank = 1, .first_layer = 0, .layers = 2, .first_head = 1, .kv_heads = 2}};
     const q36::StateImageDeviceLayout layout =
-        q36::plan_state_image_device_pool(builders, shards, spec);
+        q36::plan_state_image_device_pool(builders, shards, spec, edge_shards);
     ninfer::DeviceArena arena0(first.finish(256)), arena1(second.finish(256));
     const ninfer::DeviceSpan backings[] = {{arena0.base(), arena0.capacity()},
                                            {arena1.base(), arena1.capacity()}};
@@ -287,6 +355,17 @@ void test_parted_roundtrip() {
                pool.linear(0).conv_slot(0, 0).ne[0] == 4 &&
                pool.linear(1).conv_slot(0, 0).ne[0] == 6,
            "each part holds every layer with its own channels");
+    // A part's heads of one role of a layer's edges.
+    const std::size_t edge_head_bytes = layout.host.sealed_edge_role_bytes / 3;
+    const auto edges = [&](std::uint32_t layer, std::size_t part, bool values, std::int32_t slot) {
+        const ninfer::SealedKVEdges view = pool.sealed_edges(layer, part);
+        return ninfer::Tensor((values ? view.values : view.keys) + slot * view.slot_bytes,
+                              ninfer::DType::U8,
+                              {static_cast<std::int32_t>(edge_head_bytes * (part + 1))});
+    };
+    const auto edge_mark = [](std::uint32_t layer, std::size_t part, bool values) {
+        return static_cast<unsigned char>(0xB0 + 8 * layer + 2 * part + (values ? 1 : 0));
+    };
     const auto fill = [&](std::int32_t slot, unsigned char base) {
         for (std::size_t part = 0; part < 2; ++part) {
             for (std::uint32_t layer = 0; layer < 3; ++layer) {
@@ -297,6 +376,12 @@ void test_parted_roundtrip() {
             }
         }
         set_bytes(pool.continuation_hidden_slot(slot), static_cast<unsigned char>(base + 0x80));
+        for (int i = 0; i < 8; ++i) {
+            const std::uint32_t layer = i / 4;
+            const std::size_t part    = i / 2 % 2;
+            set_bytes(edges(layer, part, i % 2 != 0, slot),
+                      slot == 0 ? edge_mark(layer, part, i % 2 != 0) : 0);
+        }
     };
     fill(0, 0x01);
     fill(1, 0x00);
@@ -330,6 +415,16 @@ void test_parted_roundtrip() {
     expect(laid_out && conv[0] + conv[1] == layout.host.linear_conv_layer_bytes &&
                recurrent[0] + recurrent[1] == layout.host.linear_recurrent_layer_bytes,
            "a host image keeps a layer's parts side by side");
+    for (int i = 0; i < 8; ++i) {
+        const std::uint32_t layer = i / 4;
+        const std::size_t part    = i / 2 % 2;
+        const std::size_t offset  = layout.host.sealed_edges->offset +
+                                   (2 * layer + i % 2) * layout.host.sealed_edge_role_bytes +
+                                   part * edge_head_bytes;
+        const auto mark = std::byte(edge_mark(layer, part, i % 2 != 0));
+        expect(image[offset] == mark && image[offset + edge_head_bytes * (part + 1) - 1] == mark,
+               "a host image keeps a sealed layer's KV heads in order");
+    }
     pool.copy_from_host(host.view(*handle), 1, streams);
     device.synchronize();
     for (std::size_t part = 0; part < 2; ++part) {
@@ -340,11 +435,17 @@ void test_parted_roundtrip() {
                          static_cast<unsigned char>(mark + 0x40), "parted recurrent restore");
         }
     }
+    for (int i = 0; i < 8; ++i) {
+        const std::uint32_t layer = i / 4;
+        const std::size_t part    = i / 2 % 2;
+        expect_bytes(edges(layer, part, i % 2 != 0, 1), edge_mark(layer, part, i % 2 != 0),
+                     "parted sealed edge restore");
+    }
     ninfer::LayoutBuilder unused, unused2;
     ninfer::LayoutBuilder* two[] = {&unused, &unused2};
     const auto refused = [&](std::span<const q36::StateImageShard> bad) {
         try {
-            (void)q36::plan_state_image_device_pool(two, bad, spec);
+            (void)q36::plan_state_image_device_pool(two, bad, spec, edge_shards);
         } catch (const std::invalid_argument&) { return true; }
         return false;
     };
@@ -410,6 +511,9 @@ int main() {
     test_segmented_roundtrip(true, device);
     test_parted_roundtrip();
     test_segmented_roundtrip(true, device, true);
+    test_host_roundtrip(false, device, false, true);
+    test_segmented_roundtrip(true, device, false, true);
+    test_in_place_copy(device);
 
     return failures == 0 ? 0 : 1;
 }

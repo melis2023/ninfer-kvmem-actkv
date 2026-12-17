@@ -371,6 +371,16 @@ KVPlaneByteRange DeviceKVPagePool::plane_page_range(std::size_t plane_index,
                             .bytes = page_bytes * count};
 }
 
+void* DeviceKVPagePool::plane_page(std::size_t plane_index, DeviceKVPageHandle page) const {
+    if (spec_.geometry.device_plane_order != PagedKVPlaneOrder::PageMajor ||
+        spec_.geometry.planes.at(plane_index).page_stride != 1) {
+        throw std::logic_error("Paged KV page bytes require a page-major plane with every page");
+    }
+    const Tensor& plane = planes_.at(plane_index);
+    return static_cast<std::byte*>(plane.data) +
+           static_cast<std::size_t>(physical_index(page)) * static_cast<std::size_t>(plane.nb[3]);
+}
+
 std::vector<DeviceKVPagePool::FreeExtent> DeviceKVPagePool::free_extents() const {
     std::vector<FreeExtent> out;
     for (std::size_t plane_index = 0; plane_index < planes_.size(); ++plane_index) {

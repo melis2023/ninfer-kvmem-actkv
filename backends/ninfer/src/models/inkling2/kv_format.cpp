@@ -23,6 +23,10 @@ KvFormat kv_format(KvCacheStorage storage) {
         return {storage, {KvCoding::Lloyd4}, {KvCoding::Int4G32}};
     // mxfp8: the release's MXFP8 keys and values.
     case KvCacheStorage::Mxfp8: return {storage, {KvCoding::Mxfp8}, {KvCoding::Mxfp8}};
+    case KvCacheStorage::SealedK4V4:
+    case KvCacheStorage::SealedK4V2:
+    case KvCacheStorage::SealedK2V2:
+        return {storage, f16, f16};
     case KvCacheStorage::Fp8E4M3Row256:
     case KvCacheStorage::Nvfp4Group16:
     case KvCacheStorage::Fp8KeyNvfp4Value:
@@ -31,8 +35,8 @@ KvFormat kv_format(KvCacheStorage storage) {
     case KvCacheStorage::Bf16Packed:
         throw std::invalid_argument(
             "Inkling 2: --kv-dtype " + std::string(kv_storage_name(storage)) +
-            " is not built for this family (mxfp8, the default, int8, rk8v4 or rk4v4, or the F16 "
-            "cache: bf16 or fp16)");
+            " is not built for this family (mxfp8, the default, int8, rk8v4, rk4v4, sk4v4, sk4v2 "
+            "or sk2v2, or the F16 cache: bf16 or fp16)");
     }
     throw std::invalid_argument("Inkling 2: unknown KV-cache storage");
 }

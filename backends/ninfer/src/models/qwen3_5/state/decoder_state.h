@@ -136,6 +136,17 @@ public:
         return attention_segment_keys_;
     }
 
+    [[nodiscard]] KvCacheStorage storage() const noexcept { return storage_; }
+
+    // The ranks that hold KV heads of a layer.
+    [[nodiscard]] std::size_t shares() const noexcept {
+        return head_shares_.empty() ? 1U : head_shares_.size();
+    }
+
+    // A sealed cache: the edge store of layer l on the sth rank that holds heads of it at
+    // [l * shares() + s], which batch_layer_view passes on.
+    void bind_sealed_edges(std::vector<SealedKVEdges> edges);
+
 private:
     friend class PagedKVCacheView;
     [[nodiscard]] PagedKVLayerView layer_view(std::uint32_t layer, const KVExecutionRowHandle* row,
@@ -154,6 +165,7 @@ private:
     std::vector<std::int32_t> head_shares_;
     std::uint32_t position_ranks_         = 0;
     std::uint32_t attention_segment_keys_ = 0;
+    std::vector<SealedKVEdges> sealed_edges_;
 };
 
 struct DecoderStateLayout {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/dtype.h"
+#include "core/paged_kv_storage.h"
 
 #include "ninfer/kv_cache_storage.h"
 
@@ -9,7 +10,7 @@
 
 namespace ninfer::ops {
 
-inline constexpr std::int32_t kD256KVCacheHeadDim = 256;
+using ninfer::kD256KVCacheHeadDim;
 
 // K and V are described separately because the rk8v4 and nvfp4-family profiles pair differently
 // coded key and value planes (and, for k8v4, differently coded key and value *scale* planes too).
@@ -140,26 +141,24 @@ inline constexpr D256KVCacheProfile d256_kv_cache_profile(ninfer::KvCacheStorage
         // A row's 384 bytes of codes and exponent nibbles, and its 8-byte side record as the scale
         // plane (ops/kv_cache/bf16p_codec.cuh); no quantization group.
         return {DType::U8, DType::U8, 384, 384, 0, DType::U8, 8, DType::U8, 8};
-    case ninfer::KvCacheStorage::Mxfp8:
-        // Inkling 2's D128 planes only (models/inkling2/kv_format.h).
-        break;
-    case ninfer::KvCacheStorage::Seal2:
-    case ninfer::KvCacheStorage::Seal3:
-    case ninfer::KvCacheStorage::Seal4:
-        // One 16-token block a 16-row record; a row is block_bytes / 16. No scale plane.
+    case ninfer::KvCacheStorage::SealedK4V4:
+    case ninfer::KvCacheStorage::SealedK4V2:
+    case ninfer::KvCacheStorage::SealedK2V2:
+        // One plane of whole-page blocks a role (ops/kv_cache/sealed/format.h), no scale plane.
         return {DType::U8,
                 DType::U8,
-                storage == ninfer::KvCacheStorage::Seal2   ? 80
-                : storage == ninfer::KvCacheStorage::Seal3 ? 112
-                                                           : 140,
-                storage == ninfer::KvCacheStorage::Seal2   ? 80
-                : storage == ninfer::KvCacheStorage::Seal3 ? 112
-                                                           : 140,
+                ninfer::sealed_kv_row_bytes(storage == ninfer::KvCacheStorage::SealedK2V2 ? 2 : 4,
+                                            kD256KVCacheHeadDim),
+                ninfer::sealed_kv_row_bytes(storage == ninfer::KvCacheStorage::SealedK4V4 ? 4 : 2,
+                                            kD256KVCacheHeadDim),
                 0,
                 DType::U8,
                 0,
                 DType::U8,
                 0};
+    case ninfer::KvCacheStorage::Mxfp8:
+        // Inkling 2's D128 planes only (models/inkling2/kv_format.h).
+        break;
     }
     throw std::invalid_argument("unknown KV-cache storage profile");
 }

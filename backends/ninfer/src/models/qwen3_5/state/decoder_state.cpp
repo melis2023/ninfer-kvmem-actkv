@@ -54,7 +54,7 @@ PagedKVCacheLayout plan_cache(std::span<LayoutBuilder* const> builders,
         }
     }
     const bool positions = position_ranks > 1;
-    if (positions && (!head_shares.empty() || !layer_rank.empty() ||
+    if (positions && (kv_storage_sealed(storage) || !head_shares.empty() || !layer_rank.empty() ||
                       position_ranks > static_cast<std::uint32_t>(builders.size()) ||
                       position_ranks > physical_page_groups)) {
         throw std::invalid_argument("Paged KV position ranks are invalid");
@@ -161,10 +161,11 @@ DecoderStateLayout plan_decoder_state(std::span<LayoutBuilder* const> builders,
                                 spec.kv_storage, spec.kv_table_rows,
                                 spec.text_physical_page_groups, spec.invariant_attention);
     if (spec.enable_mtp) {
-        layout.mtp_kv = plan_cache(spec.mtp_kv_head_shares.empty() ? builders.first(1) : builders,
-                                   {}, spec.mtp_kv_head_shares, 0, spec.mtp_layers, spec.capacity,
-                                   spec.kv_heads, spec.attention_head_dim, spec.mtp_kv_storage,
-                                   spec.kv_table_rows, spec.mtp_physical_page_groups, false);
+        layout.mtp_kv =
+            plan_cache(spec.mtp_kv_head_shares.empty() ? builders.first(1) : builders, {},
+                       spec.mtp_kv_head_shares, 0, spec.mtp_layers, spec.capacity, spec.kv_heads,
+                       spec.attention_head_dim, unsealed_kv_storage(spec.kv_storage),
+                       spec.kv_table_rows, spec.mtp_physical_page_groups, false);
     }
     return layout;
 }
@@ -249,7 +250,16 @@ PagedKVBatchLayerView PagedKVCache::batch_layer_view(std::uint32_t layer, std::s
         .storage       = direct.storage,
         .page_stride   = direct.page_stride,
         .page_residue  = direct.page_residue,
+        .edges =
+            sealed_edges_.empty() ? SealedKVEdges{} : sealed_edges_.at(layer * shares() + rank),
     };
+}
+
+void PagedKVCache::bind_sealed_edges(std::vector<SealedKVEdges> edges) {
+    if (!kv_storage_sealed(storage_) || edges.size() != layers_ * shares()) {
+        throw std::invalid_argument("Paged KV edge stores do not match the cache");
+    }
+    sealed_edges_ = std::move(edges);
 }
 
 std::size_t DecoderStateLayout::kv_payload_bytes() const noexcept {
