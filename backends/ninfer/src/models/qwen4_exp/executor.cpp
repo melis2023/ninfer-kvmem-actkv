@@ -25,6 +25,7 @@
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_draft_prefetch.h"
 #include "models/expert_profile.h"
+#include "models/qwen4_exp/expert_budget.h"
 #include "models/qwen4_exp/expert_misses.h"
 #include "models/qwen4_exp/expert_stream.h"
 #include "models/qwen4_exp/ngram_table.h"
@@ -1280,6 +1281,9 @@ struct Executor::Impl {
     std::unique_ptr<ExpertCache> cache;
     // The routing profile that filled the cache's slots; grow_expert_cache fills its new ones.
     std::optional<ExpertRouteCounts> cache_profile;
+    // An explicit expert cache's ceiling: growth and workspace loans stay within it, as upstream
+    // keeps the total at --expert-cache-mib.
+    std::vector<ExpertBudget> cache_budgets;
     std::unique_ptr<HybridExperts> hybrid;
     const std::atomic<bool>* cancelled = nullptr;
     // Disk-resident experts: made resident before each layer's experts run.
@@ -3860,6 +3864,15 @@ struct Executor::Impl {
                            ? available
                            : std::min<std::uint64_t>(available,
                                                      options.expert_cache_bytes / device.size());
+            // An explicit cache is a ceiling from the start: construction stays within it, as
+            // upstream's ExpertBudget does, so later growth and loans have room left.
+            if (options.expert_cache_bytes != ExecutorOptions::kAutoExpertCache) {
+                if (cache_budgets.empty()) {
+                    cache_budgets.assign(device.size(),
+                                         ExpertBudget{options.expert_cache_bytes / device.size()});
+                }
+                bytes[r] = std::min<std::uint64_t>(bytes[r], cache_budgets[r].remaining());
+            }
         }
         // The automatic cache starts at half (the disk stream's pools at least at their widest
         // call): grow_expert_cache completes it once the warm-up and the rest of startup have
@@ -8338,17 +8351,28 @@ struct Executor::Impl {
     void grow_expert_cache(std::uint64_t keep, std::uint64_t target = 0) {
         if (!cache && !stream && !hybrid) { return; }
         const std::uint64_t target_rank = target != 0 ? target / device.size() : 0;
+        if (target != 0 && cache_budgets.empty()) {
+            cache_budgets.assign(device.size(), ExpertBudget{target_rank});
+        }
         std::vector<std::uint64_t> bytes(device.size(), 0);
         for (std::size_t r = 0; r < device.size(); ++r) {
-            if (target != 0 && memory.ranks[r].expert_cache_bytes >= target_rank) { continue; }
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_device());
+            // What the cache holds already counts against the ceiling, as upstream's
+            // `cache_budgets[r].fixed = memory.ranks[r].expert_cache_bytes` before a loan.
+            if (!cache_budgets.empty()) {
+                cache_budgets[r].fixed = memory.ranks[r].expert_cache_bytes;
+            }
+            if (target != 0 && memory.ranks[r].expert_cache_bytes >= target_rank) { continue; }
             std::size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
             bytes[r] = free_bytes > keep ? free_bytes - keep : 0;
             if (target != 0) {
                 bytes[r] = std::min<std::uint64_t>(
                     bytes[r], target_rank - memory.ranks[r].expert_cache_bytes);
+            }
+            if (!cache_budgets.empty()) {
+                bytes[r] = std::min<std::uint64_t>(bytes[r], cache_budgets[r].remaining());
             }
         }
         const auto added = cache    ? cache->grow(bytes)
@@ -8377,6 +8401,16 @@ struct Executor::Impl {
                                  .base  = static_cast<std::byte*>(ranks[0].workspace->base()) +
                                           group_workspace_from,
                                  .bytes = ranks[0].workspace->capacity() - group_workspace_from});
+            }
+            // A loan counts against the explicit cache's ceiling: the cache's slots and the memory
+            // lent to them stay within --expert-cache-mib, as upstream budgets them.
+            if (!cache_budgets.empty()) {
+                for (auto& loan : loans) {
+                    auto& budget = cache_budgets[loan.rank];
+                    loan.bytes   = budget.reserve_loan(loan.bytes);
+                    bytes[loan.rank] = std::min(bytes[loan.rank], budget.remaining());
+                }
+                std::erase_if(loans, [](const auto& loan) { return loan.bytes == 0; });
             }
             if (!loans.empty()) {
                 lent_ranks.assign(device.size(), 0);
