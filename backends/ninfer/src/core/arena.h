@@ -6,12 +6,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
-#include <memory>
 #include <vector>
 
 namespace ninfer {
-
-namespace core { class ResidentMemorySession; }
 
 struct DeviceSpan {
     void* data        = nullptr;
@@ -20,13 +17,6 @@ struct DeviceSpan {
 
 // Owning device allocation for long-lived buffers. DeviceArena remains the
 // suballocation primitive for workspaces; this type owns exactly one cudaMalloc.
-namespace core {
-// WDDM residency (Windows builds with NINFER_D3D12_RESIDENCY, --wddm-evictable-budget): owning
-// DeviceArenas come from a D3D12 heap held resident at maximum priority, so WDDM evicts other
-// allocations on the adapter rather than paging the arena out. Elsewhere enabling it throws.
-void set_wddm_residency_lock_enabled(bool enabled);
-[[nodiscard]] bool wddm_residency_lock_enabled() noexcept;
-} // namespace core
 class DeviceArena {
 public:
     class Scope {
@@ -110,14 +100,12 @@ private:
     // arena while a borrowed rank is active frees storage this arena does not own and leaks the
     // rank-0 allocation it does.
     void* owned_base_ = nullptr;
-    std::shared_ptr<core::ResidentMemorySession> resident_session_;
 
     // Empty until a second rank is attached, so the single-device path carries no extra state and
     // no extra work.
     std::vector<RankBacking> ranks_;
     std::size_t active_rank_ = 0;
 };
-
 
 using WorkspaceArena = DeviceArena;
 

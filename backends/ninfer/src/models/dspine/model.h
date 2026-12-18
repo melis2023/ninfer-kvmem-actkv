@@ -5,6 +5,7 @@
 // to the Drafter a target builds over this Model (models/dspine/drafter.h).
 
 #include "artifact/materializer.h"
+#include "artifact/reader.h"
 #include "core/device.h"
 #include "core/startup.h"
 #include "core/tensor.h"
@@ -75,7 +76,8 @@ public:
 private:
     friend std::unique_ptr<Model> load_model(const std::filesystem::path&, DeviceContext&,
                                              const StartupObserver*,
-                                             const artifact::MaterializeOptions&);
+                                             const artifact::MaterializeOptions&,
+                                             artifact::WeightValues);
     Model() = default;
 
     std::shared_ptr<const artifact::Reader> reader_;
@@ -95,6 +97,8 @@ private:
                                                 DeviceContext& device,
                                                 const StartupObserver* observer = nullptr,
                                                 const artifact::MaterializeOptions& materialize =
-                                                    {});
+                                                    {},
+                                                artifact::WeightValues weights =
+                                                    artifact::WeightValues::Stored);
 
 } // namespace ninfer::models::dspine

@@ -4,6 +4,8 @@
 #include "core/weight.h"
 
 #include <cuda_runtime.h>
+
+#include <algorithm>
 #include <string>
 
 namespace ninfer::artifact {
@@ -18,6 +20,13 @@ void check_cuda(cudaError_t status, const char* operation) {
                             cudaGetErrorString(status));
     }
 }
+
+struct ScopedDeviceScratch {
+    std::byte* ptr = nullptr;
+    ~ScopedDeviceScratch() {
+        if (ptr != nullptr) { (void)cudaFree(ptr); }
+    }
+};
 
 // One block owns one panel and rewrites it in place through shared memory. The permutation never
 // crosses a panel, so blocks are independent and the object needs no scratch: the panel is exactly
@@ -48,21 +57,83 @@ __global__ void permute_panel_kernel(std::byte* __restrict__ data, int groups, i
     }
 }
 
+// Out-of-place panel permute into bounded device scratch when one panel exceeds the device's
+// per-block shared memory limit (for example wide Q8 rows on Pascal's 48 KiB limit).
+__global__ void permute_panel_chunk_kernel(const std::byte* __restrict__ src,
+                                           std::byte* __restrict__ dst, int groups,
+                                           int bytes_per_group, long long chunk_panels) {
+    const long long panel = blockIdx.x;
+    if (panel >= chunk_panels) { return; }
+
+    const int row_bytes   = groups * bytes_per_group;
+    const int panel_bytes = kPanel * row_bytes;
+    const auto* in_base   = reinterpret_cast<const unsigned int*>(src + panel * panel_bytes);
+    auto* out_base        = reinterpret_cast<unsigned int*>(dst + panel * panel_bytes);
+    const int words       = panel_bytes / 4;
+
+    for (int i = static_cast<int>(threadIdx.x); i < words; i += kThreads) {
+        const int byte = i * 4;
+        const int g    = byte / (kPanel * bytes_per_group);
+        const int rem  = byte - g * (kPanel * bytes_per_group);
+        const int r    = rem / bytes_per_group;
+        const int j    = rem - r * bytes_per_group;
+        out_base[i]    = in_base[(r * row_bytes + g * bytes_per_group + j) / 4];
+    }
+}
+
+std::size_t current_device_max_shared_memory() {
+    int device = 0;
+    check_cuda(cudaGetDevice(&device), "query current device for panel permute");
+    int optin   = 0;
+    int standard = 0;
+    check_cuda(cudaDeviceGetAttribute(&standard, cudaDevAttrMaxSharedMemoryPerBlock, device),
+               "query standard shared memory for panel permute");
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) !=
+        cudaSuccess) {
+        (void)cudaGetLastError();
+        optin = 0;
+    }
+    return static_cast<std::size_t>(std::max(standard, optin));
+}
+
 void permute_plane(std::byte* data, int groups, int bytes_per_group, long long rows,
                    cudaStream_t stream) {
     if (!bytes_per_group || !groups || rows <= 0) { return; }
-    const long long panels     = rows / kPanel;
-    const std::size_t shared   = static_cast<std::size_t>(kPanel) * groups * bytes_per_group;
-    if (shared > 96u * 1024u) {
-        throw ArtifactError("panel permute needs more shared memory than the device offers");
+    const long long panels   = rows / kPanel;
+    const std::size_t shared = static_cast<std::size_t>(kPanel) * groups * bytes_per_group;
+    const std::size_t limit  = current_device_max_shared_memory();
+    if (shared <= limit) {
+        if (shared > 48u * 1024u) {
+            check_cuda(cudaFuncSetAttribute(permute_panel_kernel,
+                                            cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                            static_cast<int>(shared)),
+                       "raise shared memory for the panel permute");
+        }
+        permute_panel_kernel<<<static_cast<unsigned>(panels), kThreads, shared, stream>>>(
+            data, groups, bytes_per_group, panels);
+        check_cuda(cudaGetLastError(), "launch the panel permute");
+        return;
     }
-    check_cuda(cudaFuncSetAttribute(permute_panel_kernel,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                    static_cast<int>(shared)),
-               "raise shared memory for the panel permute");
-    permute_panel_kernel<<<static_cast<unsigned>(panels), kThreads, shared, stream>>>(
-        data, groups, bytes_per_group, panels);
-    check_cuda(cudaGetLastError(), "launch the panel permute");
+
+    constexpr std::size_t kChunkBudget = std::size_t{16} << 20;
+    const long long max_chunk          = std::max<long long>(1, kChunkBudget / shared);
+    const long long chunk_panels       = std::min(panels, max_chunk);
+    const std::size_t scratch_bytes    = static_cast<std::size_t>(chunk_panels) * shared;
+    ScopedDeviceScratch scratch;
+    check_cuda(cudaMalloc(reinterpret_cast<void**>(&scratch.ptr), scratch_bytes),
+               "allocate scratch for wide panel permute");
+    for (long long offset = 0; offset < panels; offset += chunk_panels) {
+        const long long count     = std::min(chunk_panels, panels - offset);
+        std::byte* chunk_data     = data + static_cast<std::size_t>(offset) * shared;
+        const std::size_t n_bytes = static_cast<std::size_t>(count) * shared;
+        permute_panel_chunk_kernel<<<static_cast<unsigned>(count), kThreads, 0, stream>>>(
+            chunk_data, scratch.ptr, groups, bytes_per_group, count);
+        check_cuda(cudaGetLastError(), "launch wide panel permute");
+        check_cuda(
+            cudaMemcpyAsync(chunk_data, scratch.ptr, n_bytes, cudaMemcpyDeviceToDevice, stream),
+            "copy permuted panel chunk back");
+    }
+    check_cuda(cudaStreamSynchronize(stream), "synchronize wide panel permute");
 }
 
 } // namespace
@@ -80,8 +151,8 @@ void permute_row_split_to_panel(const WeightGeometry& geometry, std::byte* data,
     if (!row_split_panel_supported(geometry)) {
         throw ArtifactError("weight cannot take the panel layout");
     }
-    const auto rows   = static_cast<long long>(geometry.shape[0]);
-    const int groups  = static_cast<int>(geometry.padded_columns / geometry.group_size);
+    const auto rows  = static_cast<long long>(geometry.shape[0]);
+    const int groups = static_cast<int>(geometry.padded_columns / geometry.group_size);
     permute_plane(data, groups, static_cast<int>(geometry.code_bytes_per_row / groups), rows,
                   stream);
     if (geometry.high_bytes) {

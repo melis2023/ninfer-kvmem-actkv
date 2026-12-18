@@ -321,7 +321,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
          .width   = config.moe_intermediate,
          .input   = config.expert_latent_size});
     if (options.experts == ExpertResidency::Host) {
-        order_pinned_experts(materialization, device, info.artifact_id, "hy4-flash",
+        order_pinned_experts(materialization, device, reader, "hy4-flash",
                              stored_experts.pieces(), options.expert_pinning);
     }
     auto backing         = artifact::materialize(

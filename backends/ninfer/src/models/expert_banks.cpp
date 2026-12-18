@@ -64,8 +64,8 @@ StoredBank stored_bank(const artifact::Reader& reader,
 StoredExpertBanks::StoredExpertBanks(const artifact::Reader& reader,
                                      std::span<const ExpertBankReferences> layers,
                                      const ExpertBankShape& shape)
-    : width_(shape.width) {
-    const std::uint64_t gate_up_rows = 2 * shape.width, down_rows = shape.input;
+    : width_(shape.gated ? shape.width : 0) {
+    const std::uint64_t gate_up_rows = shape.width + width_, down_rows = shape.input;
     for (const auto& [gate_up_reference, down_reference] : layers) {
         const StoredBank gate_up = stored_bank(reader, gate_up_reference,
                                                shape.experts * gate_up_rows, shape.input,

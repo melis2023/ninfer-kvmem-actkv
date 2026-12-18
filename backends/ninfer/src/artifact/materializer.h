@@ -12,7 +12,6 @@
 #include "ninfer/startup.h"
 
 #include <memory>
-#include <map>
 #include <optional>
 #include <span>
 #include <vector>
@@ -34,7 +33,6 @@ struct DevicePlacement {
     std::size_t rank = 0;
     // Zero bytes reserved right after the object (Binder::device_tail), written by every upload.
     std::uint64_t tail = 0;
-    bool replica = false;
     // Set when the row-split object is permuted into the panel layout after every upload
     // (Binder::panel_device); the device parent then carries QuantLayout::RowSplitPanel.
     bool panel = false;
@@ -172,7 +170,6 @@ public:
     MaterializedArtifact& operator=(const MaterializedArtifact&)     = delete;
 
     [[nodiscard]] const WeightParent& device_parent(ObjectHandle handle) const;
-    [[nodiscard]] const WeightParent& device_replica(ObjectHandle handle, std::size_t rank) const;
     [[nodiscard]] const WeightParent& host_parent(ObjectHandle handle) const;
     [[nodiscard]] std::span<const std::byte> host_bytes(ObjectHandle handle) const;
     [[nodiscard]] bool has_device(ObjectHandle handle) const noexcept;
@@ -230,8 +227,6 @@ private:
 
     struct ObjectStorage {
         std::optional<WeightParent> device;
-        std::size_t device_rank = 0;
-        std::map<std::size_t, WeightParent> replicas;
         std::optional<WeightParent> pinned;
         std::optional<WeightParent> mapped;
         std::optional<WeightParent> host;

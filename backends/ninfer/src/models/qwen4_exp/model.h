@@ -17,10 +17,10 @@
 #include "models/expert_pinning.h"
 #include "models/qwen3_5/auxiliary_replicas.h"
 #include "models/qwen3_5/frontend/resources.h"
-#include "models/qwen3_5/load/vision_cpu_cache.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/weights.h"
 #include "models/qwen4_exp/config.h"
+#include "models/qwen4_exp/dmtp_model.h"
 #include "models/qwen4_exp/expert_location.h"
 #include "ninfer/ops/weight_input.h"
 #include "ninfer/model_enums.h"
@@ -231,6 +231,7 @@ struct DFlash2Weights {
 struct LoadOptions {
     // The artifact's entry file; its part files sit next to it.
     std::filesystem::path artifact;
+    std::optional<std::uint32_t> experts_per_token;
     // Pipeline stages, one per device rank; `stage_layers` lists each one's layer count (empty:
     // balanced by the bytes each stage holds).
     std::size_t ranks = 1;
@@ -240,6 +241,8 @@ struct LoadOptions {
     // (--expert-host-mib), chosen by `expert_pinning`; unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
     ExpertPinning expert_pinning;
+    // Use the shared stream slots when a GPU-only host placement spills to files.
+    bool stream_partial = false;
     // The token embedding in pinned host memory mapped into the device (--embedding-residency
     // host): a step gathers its rows over the bus, and the table's device memory goes to the KV
     // cache and the experts. One device: tensor parallelism keeps a replica on each.
@@ -247,8 +250,8 @@ struct LoadOptions {
     // Loads the Vision tower the artifact carries (its `vision` component, the Qwen3.5 tower) onto
     // the first stage's device, beside the token embedding its output joins.
     bool vision = false;
-    // Keeps the Vision tower's weights in pinned host memory and streams each block through a
-    // temporary device window on demand (--vision-residency overlay); requires `vision`.
+    // Keeps the Vision tower's weights in pinned host memory, each item's blocks streamed through
+    // a window of the first device's workspace (--vision-residency overlay); requires `vision`.
     bool vision_overlay = false;
     // Loads the MTP block the artifact carries (its `mtp` component) onto the last stage's device,
     // beside the head it shares; its experts take the text layers' residency.
@@ -263,6 +266,8 @@ struct LoadOptions {
     // Loads the standalone DSpine drafter artifact at this path (--draft-model) onto the device of
     // the head; empty for none. One device or tensor parallelism, as DFlash2.
     std::filesystem::path dspine;
+    // DMTP extends the artifact's MTP block with an external masked drafter.
+    std::filesystem::path dmtp;
     // Tensor parallelism (`--tensor-parallel`): each rank's relative share of every layer, one
     // positive weight per rank; empty for none. Each rank holds a run of every Gated DeltaNet
     // layer's heads, of the sparse-attention layers' KV heads (as far as the two allow) and of the
@@ -275,8 +280,6 @@ struct LoadOptions {
     LoopDepthOptions loop_depth;
     // Admit the FP8 A8 routes on sm_89 ranks; see EngineOptions::ada_fp8.
     bool ada_fp8 = false;
-    // Which fallback the FP8 experts run when their FP8 A8 route is not live; see AdaFp8Fallback.
-    AdaFp8Fallback ada_fp8_fallback = AdaFp8Fallback::A16;
 };
 
 class Model {
@@ -316,6 +319,13 @@ public:
         return backing_.pinned_device_alias(data, bytes);
     }
 
+    // A CUDA host-to-device copy cannot span two registrations, even when
+    // adjacent projections have contiguous host addresses.
+    [[nodiscard]] bool same_pinned_registration(const void* a, const void* b) const {
+        const auto* region = backing_.pinned_registration(a);
+        return region && region == backing_.pinned_registration(b);
+    }
+
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
 
     // The weight's one mathematical use, as a projection operand, its auxiliaries on the weight's
@@ -342,6 +352,8 @@ public:
         return dflash2_weights_;
     }
 
+    [[nodiscard]] const DmtpModel* dmtp() const noexcept { return dmtp_.get(); }
+
     // The standalone DSpine drafter when the model was loaded with one (LoadOptions::dspine).
     [[nodiscard]] const dspine::Model* dspine() const noexcept { return dspine_.get(); }
 
@@ -361,7 +373,9 @@ public:
     [[nodiscard]] const std::optional<qwen3_5::VisionWeights>& vision_weights() const noexcept {
         return vision_weights_;
     }
-    [[nodiscard]] const std::optional<qwen3_5::VisionOverlayLayout>& vision_overlay() const noexcept {
+    // A streamed tower's groups in the pinned block (LoadOptions::vision_overlay).
+    [[nodiscard]] const std::optional<qwen3_5::VisionOverlayLayout>&
+    vision_overlay() const noexcept {
         return vision_overlay_;
     }
     [[nodiscard]] std::span<const std::byte> pinned_weights() const noexcept {
@@ -374,7 +388,8 @@ public:
 
 private:
     friend std::unique_ptr<Model> load_model(const artifact::Reader&, const LoadOptions&,
-                                             DeviceContext&, const StartupObserver*);
+                                             DeviceContext&, const StartupObserver*,
+                                             const DiagnosticObserver*);
     Model(TextConfig config, LoadOptions options, TextWeights weights, StagePlan stages,
           std::vector<BoundWeight> bound, FrontendResources resources, InstanceInfo info,
           artifact::MaterializedArtifact backing);
@@ -398,6 +413,7 @@ private:
     std::optional<DFlash2Config> dflash2_config_;
     std::optional<DFlash2Weights> dflash2_weights_;
     std::unique_ptr<dspine::Model> dspine_;
+    std::unique_ptr<DmtpModel> dmtp_;
     std::vector<TensorShare> shares_; // by rank under tensor parallelism
 };
 
@@ -409,7 +425,8 @@ private:
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,
-                                                const StartupObserver* observer = nullptr);
+                                                const StartupObserver* observer = nullptr,
+                                                const DiagnosticObserver* diagnostics = nullptr);
 
 // The routed experts [out[r], out[r + 1]) of `experts` each rank holds under `split`.
 [[nodiscard]] std::vector<std::uint64_t> expert_ends(std::uint32_t experts,

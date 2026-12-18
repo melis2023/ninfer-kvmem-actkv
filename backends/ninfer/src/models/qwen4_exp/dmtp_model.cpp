@@ -12,8 +12,8 @@
 namespace ninfer::models::qwen4_exp {
 
 DmtpModel::DmtpModel(const std::filesystem::path& path, DeviceContext& device,
-                     const StartupObserver* observer) {
-    const artifact::Reader reader(path);
+                     const StartupObserver* observer, artifact::WeightValues weights) {
+    const artifact::Reader reader(path, {}, weights);
     const auto& components = reader.directory().components;
     if (components.size() != 1 || !components.contains("dmtp")) {
         throw std::invalid_argument("DMTP requires a standalone dmtp_bf16 artifact");

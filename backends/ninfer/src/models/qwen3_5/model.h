@@ -17,6 +17,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace ninfer::models::qwen3_5 {
 
@@ -27,6 +28,7 @@ struct InstanceInfo {
     std::string metadata_json;
     std::string provenance_json;
     artifact::ArtifactId artifact_id{};
+    std::vector<std::vector<std::uint64_t>> expert_counts;
 };
 
 class LoadPlan;

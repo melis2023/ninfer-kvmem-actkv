@@ -69,8 +69,21 @@ void write_expert_profile(const std::filesystem::path& path,
 std::optional<ExpertRouteCounts> expert_profile(const std::filesystem::path& path,
                                                 const artifact::ArtifactId& artifact,
                                                 std::string_view family,
-                                                std::span<const std::size_t> experts) {
+                                                std::span<const std::size_t> experts,
+                                                const ExpertRouteCounts& embedded) {
     if (!path.empty()) { return read_expert_profile(path, artifact, experts); }
+    if (!embedded.empty()) {
+        if (embedded.size() < experts.size()) {
+            throw std::invalid_argument("embedded expert profile has too few layers");
+        }
+        for (std::size_t i = 0; i < experts.size(); ++i) {
+            if (embedded[i].size() != experts[i]) {
+                throw std::invalid_argument(
+                    "embedded expert profile bank width differs from model");
+            }
+        }
+        return ExpertRouteCounts(embedded.begin(), embedded.begin() + experts.size());
+    }
     return builtin_expert_profile(family, experts);
 }
 
@@ -106,8 +119,9 @@ std::optional<ExpertRouteCounts> builtin_expert_profile(std::string_view family,
 
 ExpertRouteCounts placement_profile(const std::filesystem::path& path,
                                     const artifact::ArtifactId& artifact, std::string_view family,
-                                    std::span<const std::size_t> experts) {
-    auto profile = expert_profile(path, artifact, family, experts);
+                                    std::span<const std::size_t> experts,
+                                    const ExpertRouteCounts& embedded) {
+    auto profile = expert_profile(path, artifact, family, experts, embedded);
     if (!profile) {
         throw std::invalid_argument("--expert-placement hot: no built-in routing profile of these "
                                     "experts; give one with --expert-profile");

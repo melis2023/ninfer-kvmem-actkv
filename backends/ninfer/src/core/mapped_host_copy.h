@@ -40,11 +40,14 @@ private:
 };
 
 // Whether a host service copies with SegmentCopies instead of the copy engine:
-// NINFER_MISS_COPY_KERNEL=0|1 forces either copy for A/B runs and diagnosis; else where
-// serialized_copy_queue() holds and a replayed graph may wait on the device for the service
-// (`device_waits`). Without CUDA Graphs only the host waits for the service, so no copy-engine
-// copy can sit behind a device-side wait.
-[[nodiscard]] bool copy_kernel_default(bool device_waits);
+// NINFER_MISS_COPY_KERNEL=0|1 forces either copy for A/B runs and diagnosis; else where a replayed
+// graph may wait on the device for the service (`device_waits`) and either serialized_copy_queue()
+// holds or that graph has a branch beside its wait (`branches`): the device work the service
+// submitted for an expert's admission then never finished, with its table patch as a kernel and as
+// copy-engine copies alike (Qwen3.8-Flash-Next and Qwen4-35B-A3B host experts beside the weight
+// read-ahead, RTX 5090, Linux, CUDA 13.4). Without CUDA Graphs only the host waits for the
+// service, so no copy-engine copy can sit behind a device-side wait.
+[[nodiscard]] bool copy_kernel_default(bool device_waits, bool branches = false);
 
 // A non-blocking stream for such a service's copies on the current device. With `kernel` (its
 // copies are SegmentCopies launches) it has the device's greatest priority, so the copies' few

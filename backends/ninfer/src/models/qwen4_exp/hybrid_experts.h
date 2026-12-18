@@ -19,8 +19,7 @@ namespace ninfer::models::qwen4_exp {
 
 struct HybridExpertLayer {
     std::size_t rank = 0;
-    // The experts each token selects (moe_route's top-k): 10 for Qwen3.8-Flash-Next, 8 for
-    // Qwen4-35B-A3B. The hidden width is the experts' gate input width.
+    // Routed experts per token. The hidden width is the experts' gate input width.
     std::uint32_t top = 0;
     // Host-readable operands borrowed from the immutable Model, including each Use's policy.
     std::vector<ops::CpuExpertWeights> experts;

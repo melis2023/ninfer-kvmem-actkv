@@ -6,10 +6,10 @@
 // mapping (Mapped). Disk caches recently read rows within its RAM budget. The Ram residency reads
 // the whole table into RAM at startup; RamHot reads the
 // rows a hot-row profile ranks most frequent, as many as a budget holds, and reads the rest from
-// the files. Every mode returns the files' bytes.
+// the files. Every mode returns the staged rows. NF4 expands to BF16 after the read.
 
 #include "core/file_read_queue.h"
-#include "models/qwen4_exp/read_pool.h"
+#include "core/read_pool.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/observability/resources.h"
 
@@ -38,6 +38,26 @@ struct NgramTableLayout {
     std::vector<NgramTableSegment> segments; // the table's bytes, in order
     std::uint32_t row_bytes = 0;
     std::uint64_t rows      = 0; // addressable rows
+    std::uint32_t page_bytes = 0; // zero for dense rows
+
+    // NF4 carries one BF16 word for each (scale, code) of each equal-size shard.
+    static constexpr std::size_t kShardBytes = 127 * 16 * 2;
+    std::vector<std::byte> nf4_lut{};
+
+    [[nodiscard]] std::uint32_t staged_row_bytes() const noexcept {
+        return nf4_lut.empty() ? row_bytes : row_bytes / 9 * 32;
+    }
+
+    [[nodiscard]] std::uint64_t stored_bytes() const noexcept {
+        if (!page_bytes) { return rows * row_bytes; }
+        return (1 + (rows - 1) / (page_bytes / row_bytes)) * page_bytes;
+    }
+
+    [[nodiscard]] std::uint64_t position(std::uint64_t row) const noexcept {
+        if (!page_bytes) { return row * row_bytes; }
+        const auto per = page_bytes / row_bytes;
+        return row / per * page_bytes + row % per * row_bytes;
+    }
 };
 
 struct NgramReadOptions {
@@ -52,6 +72,8 @@ struct NgramReadOptions {
     // A batch's rows that the files serve are read once each however often the batch addresses
     // them (repeated n-grams, image positions); the others get copies.
     bool dedupe = true;
+    // Ram and RamHot take their memory and leave its rows zero (EngineOptions::memory_plan).
+    bool zero_rows = false;
 };
 
 class NgramTableReader {
@@ -77,9 +99,9 @@ public:
     [[nodiscard]] const char* io_backend() const noexcept;
 
     // Starts copying the rows `row_ids` addresses, in order, into `out` (row_ids.size() *
-    // row_bytes); the resident rows are copied before it returns. Both spans stay untouched by
-    // the caller until wait(), which also copies a row the batch repeats (options().dedupe). One
-    // batch at a time. A row id past the table throws std::out_of_range.
+    // staged_row_bytes()); the resident rows are copied before it returns. Both spans stay
+    // untouched by the caller until wait(), which also copies a row the batch repeats
+    // (options().dedupe). One batch at a time. A row id past the table throws std::out_of_range.
     void submit(std::span<const std::uint64_t> row_ids, std::span<std::uint8_t> out);
     // Waits for the batch submit() started, reading with the pool, and rethrows a failed read as
     // std::runtime_error.
@@ -116,6 +138,7 @@ public:
     [[nodiscard]] NgramTableStats counters() const;
 
 private:
+    void expand_nf4();
     struct File;
     class Memory;
     class RowCache;
@@ -125,6 +148,7 @@ private:
     class Warmer;
 
     // Reads `bytes` of the table at table offset `offset`, across segments, from the files.
+    void read_physical(std::uint64_t offset, std::uint8_t* destination, std::size_t bytes) const;
     void read(std::uint64_t offset, std::uint8_t* destination, std::size_t bytes) const;
     // Copies [first, first + count) table rows into `destination` for a residency's load.
     void load(std::uint64_t first, std::uint64_t count, std::uint8_t* destination) const;
@@ -157,6 +181,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint32_t>> order_, order_scratch_;
     std::vector<std::uint32_t> radix_counts_;
     std::vector<std::uint32_t> admissions_;
+    std::vector<std::size_t> page_groups_;
     std::span<const std::uint64_t> batch_ids_;
     std::span<std::uint8_t> batch_out_;
     std::chrono::steady_clock::time_point batch_start_;

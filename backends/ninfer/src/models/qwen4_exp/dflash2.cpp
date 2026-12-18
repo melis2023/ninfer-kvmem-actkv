@@ -94,7 +94,7 @@ DFlash2Drafter::DFlash2Drafter(DFlash2Operands operands, const DFlash2Config& co
                     "BF16 codebooks are contiguous [vocab rows of rank]");
         }
     }
-    require(domain_ >= kCandidates && domain_ <= vocab_ && head_.project != nullptr &&
+    require(domain_ >= kCandidates && domain_ <= vocab_ && (head_.project || head_.select_shards) &&
                 (head_.ids != nullptr ? head_.rows >= kCandidates && head_.rows <= domain_
                                       : head_.rows == vocab_),
             "the head and its vocabulary");
@@ -272,7 +272,10 @@ void DFlash2Drafter::propose(const DFlash2ProposalCall& call, WorkspaceArena& wo
                                      std::size_t(b), cudaMemcpyDeviceToDevice, stream));
     }
     Tensor scores = work.alloc(DType::FP32, {kCandidates, k, b});
-    {
+    if (head_.select_shards) {
+        Tensor candidates = call.candidates;
+        head_.select_shards(hidden, candidates, scores, work, stream);
+    } else {
         auto head_scope = work.scope();
         Tensor logits   = work.alloc(DType::BF16, {head_.rows, masks});
         head_.project(hidden, logits, work, stream);
@@ -306,9 +309,8 @@ void DFlash2Drafter::propose(const DFlash2ProposalCall& call, WorkspaceArena& wo
 }
 
 std::size_t DFlash2Drafter::workspace_bytes(const DFlash2Operands& p, const DFlash2Config& config,
-                                            std::uint32_t hidden, std::uint32_t head_rows,
-                                            std::int32_t max_batch, std::int32_t max_width,
-                                            std::int32_t context_columns,
+                                            std::uint32_t hidden, std::int32_t max_batch,
+                                            std::int32_t max_width, std::int32_t context_columns,
                                             std::uint32_t max_context, std::size_t head_bytes) {
     const std::uint64_t h = hidden, d = config.attention.head_dim;
     const std::uint64_t q = config.attention.query_width(), kv = config.attention.key_width();
@@ -364,8 +366,7 @@ std::size_t DFlash2Drafter::workspace_bytes(const DFlash2Operands& p, const DFla
     }
     const std::size_t tail =
         plane(h, cells, 2) + plane(h, masks, 2) + plane(kCandidates, masks, 4) +
-        std::max(plane(head_rows, masks, 2) +
-                     std::max(head_bytes, ops::candidate_topk_workspace_capacity_bytes(dim(masks))),
+        std::max(head_bytes,
                  plane(rank, masks, 2) +
                      std::max(linear_bytes(p.selector_projection, dim(masks)), selector));
     const std::size_t propose = plane(h, cells, 2) + std::max({attention, mlp, tail});

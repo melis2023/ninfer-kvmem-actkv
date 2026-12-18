@@ -372,7 +372,18 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.ranks        = device.size();
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
+    // A3B with part of its banks in files and an explicit all-GPU split decodes faster from shared
+    // slots; with a cache or the automatic CPU share it stays a host-expert model (f4a64c6a6).
+    const auto& experts = options.hybrid_experts;
+    load.stream_partial =
+        load.experts == ExpertResidency::Host && text.hidden_size == 2048 &&
+        text.num_experts == 256 && device.size() == 1 && options.max_concurrency == 1 &&
+        experts.dma_share == 1.0F && !options.expert_cache_bytes && !experts.mapped_misses &&
+        !experts.prefill_buffers && !experts.tail_skip_rank && !experts.route_bias &&
+        experts.routing_profile.empty() && experts.record_profile.empty() &&
+        options.cuda_graph_mode != CudaGraphMode::On;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
+    load.expert_pinning    = {options.hybrid_experts.routing_profile, options.expert_cache_bytes};
     load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
     load.vision            = options.enable_vision;
     load.vision_overlay    = options.enable_vision &&

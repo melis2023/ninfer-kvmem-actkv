@@ -31,6 +31,7 @@ using ExpertBankReferences = std::array<artifact::ParameterReference, 2>;
 
 struct ExpertBankShape {
     std::uint64_t experts = 0, width = 0, input = 0; // of a layer; gate and up are width x input
+    bool gated = true; // An ungated MLP has only the up rows in the first bank.
     bool native_rows = false; // the family's products also take BF16 and MXFP8 rows
 };
 

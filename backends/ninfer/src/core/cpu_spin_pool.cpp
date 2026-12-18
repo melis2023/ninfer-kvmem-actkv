@@ -1,6 +1,7 @@
 #include "core/cpu_spin_pool.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <set>
@@ -39,6 +40,16 @@ std::vector<int> allowed_cpus() {
     return cpus;
 }
 
+// The efficiency cores' CPUs of a hybrid Intel processor, whose performance monitoring unit the
+// kernel lists apart; empty on any other.
+std::set<int> efficiency_cpus() {
+    std::ifstream in("/sys/devices/cpu_atom/cpus");
+    std::string list;
+    if (!(in >> list)) { return {}; }
+    const std::vector<int> cpus = parse_cpu_list(list);
+    return {cpus.begin(), cpus.end()};
+}
+
 long topology(int cpu, const char* field) {
     std::ifstream in("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/" + field);
     long value = -1;
@@ -60,21 +71,35 @@ double cpu_quota() {
     return quota > 0 && period > 0 ? quota / period : 0;
 }
 
-void pin_current(int cpu) {
-    if (cpu < 0 || cpu >= CPU_SETSIZE) { return; }
+bool pin_current(int cpu) {
+    if (cpu < 0 || cpu >= CPU_SETSIZE) { return false; }
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
-    // A refusal (a mask the container does not allow) leaves the thread where the OS puts it.
-    (void)pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    return pthread_setaffinity_np(pthread_self(), sizeof(set), &set) == 0;
 }
 #elif defined(_WIN32)
-void pin_current(int cpu) {
-    if (cpu < 0 || cpu >= 64) { return; }
-    (void)SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << cpu);
+// A process mask names CPUs in one group only. When Windows returns zero masks
+// for a multi-group process, stay within the calling thread's allowed group.
+GROUP_AFFINITY allowed_group() {
+    GROUP_AFFINITY group{};
+    if (!GetThreadGroupAffinity(GetCurrentThread(), &group)) { return {}; }
+    DWORD_PTR process = 0, system = 0;
+    if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) && process != 0) {
+        group.Mask &= process;
+    }
+    return group;
+}
+
+bool pin_current(int cpu) {
+    if (cpu < 0) { return false; }
+    GROUP_AFFINITY group{};
+    group.Group = WORD(cpu / 64);
+    group.Mask  = KAFFINITY{1} << (cpu % 64);
+    return SetThreadGroupAffinity(GetCurrentThread(), &group, nullptr) != 0;
 }
 #else
-void pin_current(int) {}
+bool pin_current(int) { return false; }
 #endif
 
 } // namespace
@@ -86,8 +111,45 @@ unsigned usable_cpus() {
     if (const double quota = cpu_quota(); quota > 0) {
         count = std::min(count, std::max(1U, unsigned(quota)));
     }
+#elif defined(_WIN32)
+    count = std::max(1U, unsigned(std::popcount(allowed_group().Mask)));
 #endif
     return count;
+}
+
+std::vector<int> parse_cpu_list(const std::string& list) {
+    std::vector<int> cpus;
+    const char* at = list.c_str();
+    while (*at >= '0' && *at <= '9') {
+        char* end        = nullptr;
+        const long first = std::strtol(at, &end, 10);
+        long last        = first;
+        if (*end == '-') { last = std::strtol(end + 1, &end, 10); }
+        for (long cpu = first; cpu <= last; ++cpu) { cpus.push_back(int(cpu)); }
+        at = *end == ',' ? end + 1 : end;
+    }
+    return cpus;
+}
+
+std::vector<int> select_core_cpus(std::span<const CpuCore> cores, unsigned group,
+                                  std::uint64_t allowed) {
+    std::vector<std::pair<unsigned, int>> ranked;
+    for (const auto& core : cores) {
+        const auto mask = core.mask & allowed;
+        if (core.group == group && mask != 0) {
+            ranked.emplace_back(core.efficiency, int(group) * 64 + std::countr_zero(mask));
+        }
+    }
+    std::stable_sort(ranked.begin(), ranked.end(),
+                     [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<int> cpus;
+    for (const auto& core : ranked) { cpus.push_back(core.second); }
+    if (cpus.empty()) {
+        for (; allowed; allowed &= allowed - 1) {
+            cpus.push_back(int(group) * 64 + std::countr_zero(allowed));
+        }
+    }
+    return cpus;
 }
 
 std::vector<int> physical_core_cpus() {
@@ -103,7 +165,12 @@ std::vector<int> physical_core_cpus() {
         }
         if (seen.emplace(package, core).second) { out.push_back(cpu); }
     }
+    const std::set<int> efficiency = efficiency_cpus();
+    std::stable_partition(out.begin(), out.end(),
+                          [&](int cpu) { return !efficiency.contains(cpu); });
 #elif defined(_WIN32)
+    // The class of each core: the higher, the faster; all alike on a processor of one kind.
+    std::vector<CpuCore> cores;
     DWORD length = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &length);
     std::vector<char> buffer(length);
@@ -115,15 +182,12 @@ std::vector<int> physical_core_cpus() {
             const auto* entry =
                 reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buffer.data() + at);
             const GROUP_AFFINITY& group = entry->Processor.GroupMask[0];
-            for (int bit = 0; bit < 64; ++bit) {
-                if (group.Mask & (KAFFINITY(1) << bit)) {
-                    out.push_back(int(group.Group) * 64 + bit);
-                    break;
-                }
-            }
+            cores.push_back({group.Group, group.Mask, entry->Processor.EfficiencyClass});
             at += entry->Size;
         }
     }
+    const auto allowed = allowed_group();
+    return select_core_cpus(cores, allowed.Group, allowed.Mask);
 #endif
     if (out.empty()) {
         for (unsigned cpu = 0; cpu < std::max(1U, std::thread::hardware_concurrency()); ++cpu) {
@@ -134,8 +198,19 @@ std::vector<int> physical_core_cpus() {
 }
 
 std::uint32_t pool_cpu_count() {
-    const auto cores = std::uint32_t(physical_core_cpus().size());
-    return std::max(1U, std::min(cores, usable_cpus() / 2));
+#ifdef __linux__
+    const auto logical = std::uint32_t(allowed_cpus().size());
+#else
+    const auto logical = std::uint32_t(usable_cpus());
+#endif
+    return pool_cpu_count(std::uint32_t(physical_core_cpus().size()), logical, usable_cpus());
+}
+
+std::uint32_t pool_cpu_count(std::uint32_t cores, std::uint32_t logical, std::uint32_t usable) {
+    const auto share =
+        std::uint32_t(std::uint64_t{usable} * cores / std::max({1U, cores, logical}));
+    const auto spare = (usable + 7) / 8;
+    return std::max(1U, std::min(share, usable - spare));
 }
 
 std::vector<RowTask> row_tasks(std::span<const RowPart> parts, std::uint32_t threads, int quantum) {
@@ -175,8 +250,9 @@ CpuSpinPool::CpuSpinPool(std::uint32_t threads, bool pin) {
     std::vector<int> cpus;
     if (pin) {
         cpus = physical_core_cpus();
-        // More threads than physical cores: the rest go unpinned rather than onto a busy core.
-        pinned_ = true;
+#ifdef _WIN32
+        threads = std::min(threads, std::uint32_t(cpus.size()));
+#endif
     }
     const auto cpu_of = [&](std::size_t i) { return i < cpus.size() ? cpus[i] : -1; };
     caller_cpu_ = cpu_of(0);
@@ -204,9 +280,9 @@ void CpuSpinPool::spin(bool on) {
 }
 
 void CpuSpinPool::pin_caller() {
-    if (!pinned_ || caller_ == std::this_thread::get_id()) { return; }
+    if (caller_cpu_ < 0 || caller_ == std::this_thread::get_id()) { return; }
     caller_ = std::this_thread::get_id();
-    pin_current(caller_cpu_);
+    caller_pinned_ = pin_current(caller_cpu_);
 }
 
 void CpuSpinPool::drain() {
@@ -240,7 +316,7 @@ void CpuSpinPool::finish(std::uint64_t size, std::size_t ran) {
 }
 
 void CpuSpinPool::work(int cpu) {
-    pin_current(cpu);
+    if (pin_current(cpu)) { ++pinned_workers_; }
     std::uint64_t seen = 0;
     for (;;) {
         if (wake_line_.stop.load()) { return; }

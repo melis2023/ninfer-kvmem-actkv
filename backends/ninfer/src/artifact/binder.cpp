@@ -83,19 +83,6 @@ bool Binder::contains(std::string_view parameter) const {
     return reader_.directory().bindings.contains(parameter);
 }
 
-void Binder::replicate_device(ObjectHandle object, std::size_t rank) {
-    const auto& tensor = reader_.directory().tensor(object);
-    auto& demand       = demands_.at(object.index);
-    if (!demand.device || demand.evict_rank || demand.pinned_order) {
-        throw ArtifactError(tensor.id + ": a replica requires a resident device placement");
-    }
-    if (rank == demand.device_rank.value_or(0)) { return; }
-    if (std::find(demand.device_replicas.begin(), demand.device_replicas.end(), rank) ==
-        demand.device_replicas.end()) {
-        demand.device_replicas.push_back(rank);
-    }
-}
-
 ObjectHandle Binder::select_device(ObjectHandle source, ObjectSelection selection,
                                    std::size_t rank) {
     if (selected(source)) { throw ArtifactError("a selection cannot select from another one"); }
@@ -242,6 +229,20 @@ void Binder::device_rank(ObjectHandle object, std::size_t rank) {
         throw ArtifactError(tensor.id + ": conflicting pipeline ranks");
     }
     demand.device_rank = rank;
+}
+
+void Binder::replicate_device(ObjectHandle object, std::size_t rank) {
+    reader_.validate_object(object);
+    const auto& tensor = reader_.directory().tensor(object);
+    auto& demand       = demands_.at(object.index);
+    if (!demand.device || demand.evict_rank || demand.pinned_order) {
+        throw ArtifactError(tensor.id + ": a replica requires a resident device placement");
+    }
+    if (rank == demand.device_rank.value_or(0)) { return; }
+    if (std::find(demand.device_replicas.begin(), demand.device_replicas.end(), rank) ==
+        demand.device_replicas.end()) {
+        demand.device_replicas.push_back(rank);
+    }
 }
 
 void Binder::require_pinned(ObjectHandle object, bool files_fallback) {
