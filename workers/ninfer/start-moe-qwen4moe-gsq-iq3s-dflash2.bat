@@ -17,7 +17,7 @@ REM q4 IQ4_NL table; rows are read from the file on demand.
 set "NGRAM=I:\model\q4km\q4-ngram.ninfer"
 
 set "CTX=256000"
-set "KV=int8"
+set "KV=rk8v4"
 set "HOSTKV=4096"
 set "KVRES=auto"
 set "PREFILL=1024"
