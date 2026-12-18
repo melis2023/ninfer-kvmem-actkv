@@ -94,6 +94,25 @@ sealed 必须整段 KV 常驻显存：不接受 `--kv-resident`、`--host-kv-mib
 质量对比（PPL/KL）与 WebUI HTML 对比尚未在最新 sealed 参数下重测；sealed 的数值正确性
 目前由 `ninfer_kv_sealed_test`（FP64 oracle）保证。
 
+#### HTML 生成测试：鹈鹕骑车（max 32768 token，2026-12-18）
+
+GSQ-RCO IQ3_S，单次运行，`--prefill-chunk 1024 --expert-cache-mib auto`，q8 表；sealed 为
+`--kv-resident all`，rk8v4/int8 为 `--kv-resident 4096 --host-kv-mib 2048`；`--max-context 262144`，
+请求 `max_tokens 32768`（ignore_eos，跑满）。`accept` 为 DFlash2/MTP 草稿的接受比例，
+`HTML` 为返回内容的 UTF-8 字节数。
+
+| KV | spec | decode | accept | HTML |
+|---|---|---:|---:|---:|
+| sk4v4 | DFlash2 4 | 111.5 | 23,403/37,456 (62.5%) | 90.3 KB |
+| sk4v4 | MTP 3 | 122.9 | 23,654/27,339 (86.5%) | 68.8 KB |
+| rk8v4 | DFlash2 4 | **183.2** | 25,093/30,696 (81.7%) | 108.9 KB |
+| rk8v4 | MTP 3 | 115.1 | 23,689/27,234 (87.0%) | 85.5 KB |
+| int8 | DFlash2 4 | 135.1 | 24,115/34,608 (69.7%) | 79.3 KB |
+| int8 | MTP 3 | 120.4 | 23,878/26,667 (89.5%) | 75.7 KB |
+
+32768 token 的长输出下：DFlash2 以 rk8v4 最快（183.2 tok/s），int8 次之（135.1），sk4v4 为 111.5；
+MTP 的三种格式接近（115.1-122.9），sk4v4 最高。生成物是完整的 HTML5 鹈鹕骑车动画文件。
+
 #### 35B · DFlash2 4（推荐，sealed KV）
 
 **UD-IQ4_XS + q4（sk4v4，sealed）：**
