@@ -17,117 +17,61 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 RTX 5060 Ti 16 GB + 32 GB 系统内存。
 
-#### 128K 固定测试（124,223 prompt / 32 output，2026-12-18 重测）
+#### 128K 固定测试（124,223 prompt / 32 output，2026-12-18）
 
-127K 固定词表 prompt（`speedtest-127k.json`，124,223 token），输出 32，单并发。
-`prefill` / `decode` 为 CLI 汇总值，`accept` 为 DFlash2 草稿接受率（4 drafts）。
-UD-IQ4_XS，RTX 5060 Ti 16 GB + 32 GB 系统内存，host experts `--expert-cache-mib 8000`，
-`--max-context 131072 --prefill-chunk 2048`，q8 表。
+测试配置：RTX 5060 Ti 16 GB + 32 GB 系统内存，127K 固定词表 prompt
+（`speedtest-127k.json`，124,223 token），输出 32，单并发，`--max-context 131072 --prefill-chunk 2048`，
+host experts `--expert-cache-mib 8000`，q8 表。`prefill` / `decode` 为 CLI 汇总值，decode 取 2-4 次运行
+的中位数（运行间波动约 ±10 tok/s）。`device KV` 为 `gpu sequence used`，`KV payload` 为
+`kv cache payload`。
 
-**Sealed KV（最新参数：sk4v4 / sk4v2 / sk2v2，独立分类）**
+**Seal（sealed KV：sk4v4 / sk4v2 / sk2v2）**
 
-sealed 必须整段 KV 常驻设备：不接受 `--kv-resident`、`--host-kv-mib`、`--kvmem`。
-下表不传这些参数（等价于 `--kv-resident all` 的常驻语义）。
+sealed 必须整段 KV 常驻显存：不接受 `--kv-resident`、`--host-kv-mib`、`--kvmem`，
+下表均未传这些参数（等价于 `--kv-resident all` 的常驻语义）。
 
-| KV | prefill | decode | device KV（序列 state） | KV payload |
-|---|---:|---:|---:|---:|
-| sk4v4 | 2.24k | 46.7 | 1.04 GiB | 824.0 MiB |
-| sk4v2 | **2.45k** | 47.3 | 904.3 MiB | 664.0 MiB |
-| **sk2v2** | 2.13k | 58.3 | **744.3 MiB** | **504.0 MiB** |
-
-**经典量化 KV（int8 / rk8v4，可流式）**
-
-| KV | --kv-resident | prefill | decode | device KV | KV payload |
+| KV | 模型 | prefill | decode | device KV | KV payload |
 |---|---|---:|---:|---:|---:|
-| rk8v4 | all | 2.05k | **65.1** | 1.35 GiB | 1.12 GiB |
-| rk8v4 | 4096 | 2.02k | 65.3 | **496.5 MiB** | **256.7 MiB** |
-| int8 | all | 1.83k | 45.6 | 1.65 GiB | 1.42 GiB |
-| int8 | 4096 | 1.97k | 47.8 | **534.1 MiB** | **294.3 MiB** |
+| sk4v4 | UD-IQ4_XS | 2.40k | 46.7 | 1.04 GiB | 824.0 MiB |
+| sk4v2 | UD-IQ4_XS | 2.45k | 45.6 | 904.3 MiB | 664.0 MiB |
+| sk2v2 | UD-IQ4_XS | 2.40k | 58.7 | 744.3 MiB | 504.0 MiB |
+| sk4v4 | GSQ IQ3_S | 3.04k | 47.1 | 1.04 GiB | 824.0 MiB |
+| sk4v2 | GSQ IQ3_S | 3.05k | 63.5 | 904.3 MiB | 664.0 MiB |
+| **sk2v2** | **GSQ IQ3_S** | 3.05k | **65.3** | 744.3 MiB | 504.0 MiB |
 
-`--kv-resident 4096` 与 `all` 的差异：
+**rk8v4**
 
-- rk8v4：device KV 从 1.35 GiB 降到 496.5 MiB（省 63%），decode 持平（65.1 vs 65.3）。
-- int8：device KV 从 1.65 GiB 降到 534.1 MiB（省 68%），decode 反而略高（47.8 vs 45.6）。
-  短生成下差异在波动范围内，主要收获取自显存。
-- 4096 只把最近 4096 个位置留在设备上，其余从 host KV 按查询读取；更适合长上下文与多并发。
+| KV | 模型 | --kv-resident | prefill | decode | device KV | KV payload |
+|---|---|---:|---:|---:|---:|---:|
+| rk8v4 | UD-IQ4_XS | 4096 | 2.12k | **69.0** | 496.5 MiB | 256.7 MiB |
+| rk8v4 | UD-IQ4_XS | all | 2.10k | 67.0 | 1.35 GiB | 1.12 GiB |
+| rk8v4 | GSQ IQ3_S | 4096 | 2.44k | 59.4 | 496.5 MiB | 256.7 MiB |
+| rk8v4 | GSQ IQ3_S | all | 1.98k | 48.3 | 1.35 GiB | 1.12 GiB |
 
-**普通解码（无 spec，128 token，16K 上下文）**
+**int8**
 
-| KV | prefill | decode |
-|---|---:|---:|
-| int8 | 54.7 | 48.5 |
-| rk8v4 | 55.0 | 57.7 |
-| sk4v4 | 54.7 | 57.1 |
+| KV | 模型 | --kv-resident | prefill | decode | device KV | KV payload |
+|---|---|---:|---:|---:|---:|---:|
+| int8 | UD-IQ4_XS | 4096 | 2.06k | 52.0 | 534.1 MiB | 294.3 MiB |
+| int8 | UD-IQ4_XS | all | 1.83k | 48.4 | 1.65 GiB | 1.42 GiB |
+| int8 | GSQ IQ3_S | 4096 | 2.44k | **58.4** | 534.1 MiB | 294.3 MiB |
+| int8 | GSQ IQ3_S | all | 1.96k | 49.9 | 1.65 GiB | 1.42 GiB |
+
+`--kv-resident 4096` 与 `all` 的差异（rk8v4/int8 可流式，sealed 不可）：
+
+- device KV 降低 63-68%（如 rk8v4 1.35 GiB → 496.5 MiB）。
+- decode 持平或更好：4096 只把最近 4096 位置留在设备上，all 则整段常驻。
+- sealed 不能选 4096，必须全部常驻；它的 KV payload 最小（sk2v2 504.0 MiB）。
 
 具体参数差异：
 
 - sealed：`--kv-dtype sk4v4|sk4v2|sk2v2`，不传 `--kv-resident` / `--host-kv-mib` / `--kvmem`；
   MTP 草稿 KV 自动使用 `unsealed_kv_storage` 的 rk4v4。
-- rk8v4：`--kv-dtype rk8v4`，可配 `--kv-resident N|all`、`--host-kv-mib`、`--kvmem`。
-- int8：`--kv-dtype int8`，同上可流式。
+- rk8v4：`--kv-dtype rk8v4`，可配 `--kv-resident 4096|all`、`--host-kv-mib`、`--kvmem`。
+- int8：`--kv-dtype int8`，同上。
 
-注意：短样本的接受率与 decode 有运行间波动，只看同一表内的相对排序。
-
-#### KV 内存占用（16K，实测）
-
-| KV | KV payload | 每 token | 相对 BF16 | 序列 state（含 GDN 与 indexer） |
-|---|---:|---:|---:|---:|
-| BF16 | 336.1 MiB | 21.0 KiB | 1.00× | 419.9 MiB |
-| int8 | 181.1 MiB | 11.3 KiB | 0.54× | 264.9 MiB |
-| rk8v4 | 143.6 MiB | 9.0 KiB | 0.43× | 227.4 MiB |
-| nvfp4 | 106.1 MiB | 6.6 KiB | 0.32× | 189.9 MiB |
-| sk4v4（sealed） | 103.0 MiB | 6.4 KiB | 0.31× | 189.3 MiB |
-| sk4v2（sealed） | 83.0 MiB | 5.2 KiB | 0.25× | 169.3 MiB |
-| **sk2v2（sealed）** | **63.0 MiB** | **3.9 KiB** | **0.19×** | **149.3 MiB** |
-
-同一配置（16K、单序列、q4 表、host experts）下的 CLI 汇总：`kv cache payload` 与
-`gpu sequence used`。sealed 页按 64 行整页封存，另需每序列的 INT8 edge store
-（`sealed_kv_edge_role_bytes`，随层数与 KV heads 增加）。
-MTP 草稿 KV 另算，sealed 时使用 `unsealed_kv_storage` 的 rk4v4 行。
-
-结论：
-
-- KV 最省的是最新 sealed 参数 **sk2v2**（63 MiB），约为 BF16 的 19%、rk8v4 的 44%。
-- 速度上 sealed 与经典量化同样快或更快（16K 512-token DFlash2 4：sk2v2 83.3，sk4v2 80.5，
-  sk4v4 78.6，rk8v4 71.7，int8 62.4 tok/s 解码）。
-- sealed 不支持流式 KV（`--kv-resident` 会报错），必须整段常驻设备。
-
-> **Sealed KV 来源**：sk4v4/sk4v2/sk2v2 移植自
-> [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) 的 sealed KV cache
-> （方法参考 SealKV，[arXiv:2612.02036](https://arxiv.org/abs/2612.02036)），
-> 文档见 [sealed-kv.md](backends/ninfer/docs/maintainer/sealed-kv.md)。
-
-#### GSQ-RCO IQ3_S 对比（16K 上下文，512 token，DFlash2 4）
-
-同一配置下的 GSQ-RCO IQ3_S（速度优先工件，`I:\model\gsq\Qwen4-35B-A3B-GSQ-RCO-IQ3_S.ninfer`）。
-
-| KV | prefill | decode | accept | KV payload |
-|---|---:|---:|---:|---:|
-| sk4v4 | 90.8 | 91.3 | 31.2% | 86.9 MiB |
-| sk4v2 | 106.3 | 93.7 | 30.8% | 66.9 MiB |
-| **sk2v2** | 105.0 | **97.5** | **33.4%** | **46.9 MiB** |
-| rk8v4 | 103.5 | 93.9 | 31.2% | 127.5 MiB |
-| int8 | **106.8** | 93.2 | 30.5% | 165.0 MiB |
-
-GSQ 比 UD-IQ4_XS 快约 15-20%（同样显存下 IQ3_S 更小），但质量低于 IQ4_XS，按质量/速度取舍。
-GSQ 工件只带 n-gram 配置，需显式传 `--ngram-table`；Qwen4 的 DFlash2 不支持 ngram copy proposals。
-
-#### 4K KV 质量对比（待重测）
-
-旧的 PPL / KL / Top-1 表针对已删除的旧 seal 参数与经典量化混合测得。sealed 格式改用
-新的内核与页布局，当前构建尚未统一重测；sealed 的数值正确性目前由 `ninfer_kv_sealed_test`
-（FP64 oracle、所有格式与 128/256 头维）保证。重测命令：
-
-```bat
-ninfer-perplexity "<model.ninfer>" --kv-dtype sk4v4 --context 4096 --stride 2048
-```
-
-#### WebUI · 鹈鹕骑车 HTML（xhigh）
-
-旧的完整 HTML 对比针对已删除的旧 seal 参数测得，已作废。最新 sealed 参数下该场景尚未重测；
-短 prompt 的 prefill 由固定开销主导，主要看 decode 与 xhigh 的思考长度。
-
-### 启动命令
+质量对比（PPL/KL）与 WebUI HTML 对比尚未在最新 sealed 参数下重测；sealed 的数值正确性
+目前由 `ninfer_kv_sealed_test`（FP64 oracle）保证。
 
 #### 35B · DFlash2 4（推荐，sealed KV）
 
@@ -183,17 +127,12 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
 
 #### 35B 配置选择
 
-| 场景 | 模型 | KV | spec | decode（128K 固定测试） |
+| 场景 | 模型 | KV | spec | decode（128K） |
 |---|---|---|---:|---:|
-| 最省 KV · DFlash2 | UD-IQ4_XS | sk2v2 | DFlash2 4 | 58.3 |
-| 均衡 · DFlash2 | UD-IQ4_XS | sk4v2 | DFlash2 4 | 47.3 |
-| 高质量 · DFlash2 | UD-IQ4_XS | sk4v4 | DFlash2 4 | 46.7 |
-| 经典量化 · DFlash2 | UD-IQ4_XS | rk8v4 | DFlash2 4 | **65.1** |
-| 经典量化 · DFlash2 | UD-IQ4_XS | int8 | DFlash2 4 | 45.6 |
-
-- sealed（sk4v4/sk4v2/sk2v2）必须整段 KV 常驻设备：不能配 `--kv-resident`、`--host-kv-mib` 或 `--kvmem`。
-- rk8v4/int8 可配 `--kv-resident 4096`（显存省 63-68%，速度持平）或 `all`。
-- 16 GB 卡上专家缓存是解码速度的关键（2 GiB 时约 25 tok/s，8 GiB 时约 58-79 tok/s）。
+| 最省 KV | UD-IQ4_XS | sk2v2 | DFlash2 4 | 58.7 |
+| 最省 KV | GSQ IQ3_S | sk2v2 | DFlash2 4 | **65.3** |
+| 经典量化 | UD-IQ4_XS | rk8v4（4096） | DFlash2 4 | **69.0** |
+| 经典量化 | GSQ IQ3_S | rk8v4（4096） | DFlash2 4 | 59.4 |
 
 #### 27B（历史配置）
 
@@ -336,15 +275,16 @@ restore；没有持久副本时降级丢弃并打日志，不再让 worker 退�
 
 ### KV 精度
 
-| | `nvfp4` | `rk8v4` | `sk4v4`（sealed） | `sk2v2`（sealed） |
-|---|---:|---:|---:|---:|
-| 16K KV payload | 106.1 MiB | 143.6 MiB | 103.0 MiB | **63.0 MiB** |
-| 16K 序列 state | 189.9 MiB | 227.4 MiB | 189.3 MiB | **149.3 MiB** |
-| DFlash2 4 decode（16K） | 未测 | 71.7 tok/s | 78.6 tok/s | **83.3 tok/s** |
-| 接受率 | 未测 | 31.9% | 35.0% | **35.1%** |
+128K 同一配置下的实测 KV 占用（UD-IQ4_XS）：
 
-`nvfp4` 是 16 GB 卡默认；`rk8v4` 的 key 保持 INT8，可流式 KV；最新 sealed 参数
-`sk4v4/sk4v2/sk2v2` 的页按 4/2 bits 封存，payload 最小但不支持流式 KV，长上下文必须整段驻留设备。
+| | `int8` | `rk8v4` | `sk4v4` | `sk4v2` | `sk2v2` |
+|---|---:|---:|---:|---:|---:|
+| KV payload（全部常驻） | 1.42 GiB | 1.12 GiB | 824.0 MiB | 664.0 MiB | **504.0 MiB** |
+| device KV（全部常驻） | 1.65 GiB | 1.35 GiB | 1.04 GiB | 904.3 MiB | **744.3 MiB** |
+| KV payload（`--kv-resident 4096`） | 294.3 MiB | 256.7 MiB | 不支持 | 不支持 | 不支持 |
+
+rk8v4/int8 可流式（`--kv-resident 4096`），sealed 必须整段常驻；
+sealed 的 payload 最小，但不能像 rk8v4/int8 一样把历史 KV 放到 host。
 
 ### 召回
 
