@@ -8,6 +8,8 @@
 - **ActKV**：面向行动的检索保持策略（LRFU 历史排序等），提升长会话关键块召回。
 
 QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前往 kvmem 原作者。
+近期ninfer更新比较频繁，可自行尝试编译，目前在qwen4 35b下，gsqiq3xs，在deepseek harness中，能够实现95+的decode，2000+的prefill，与其他引擎扔有差异。
+后续会逐步同步ninfer上游，本项目扔作为研究使用。
 
 **完整修补记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。**
 
@@ -94,24 +96,22 @@ sealed 必须整段 KV 常驻显存：不接受 `--kv-resident`、`--host-kv-mib
 质量对比（PPL/KL）与 WebUI HTML 对比尚未在最新 sealed 参数下重测；sealed 的数值正确性
 目前由 `ninfer_kv_sealed_test`（FP64 oracle）保证。
 
-#### HTML 生成测试：鹈鹕骑车（max 32768 token，2026-12-18）
+**HTML 生成：不限输出（2026-12-18，WebUI 接口）**
 
-GSQ-RCO IQ3_S，单次运行，`--prefill-chunk 1024 --expert-cache-mib auto`，q8 表；sealed 为
-`--kv-resident all`，rk8v4/int8 为 `--kv-resident 4096 --host-kv-mib 2048`；`--max-context 262144`，
-请求 `max_tokens 32768`（ignore_eos，跑满）。`accept` 为 DFlash2/MTP 草稿的接受比例，
-`HTML` 为返回内容的 UTF-8 字节数。
+GSQ-RCO IQ3_S，`--kv-dtype sk4v4 --kv-resident all --prefill-chunk 1024 --expert-cache-mib auto`，
+q8 表，`--max-context 262144`；请求不传 `max_tokens`、不传 `ignore_eos`、不传 `reasoning_effort`
+（服务端默认 xhigh），等模型自行停止。`output` 为完成 token 数（含思考），`accept` 为草稿接受比例。
 
-| KV | spec | decode | accept | HTML |
-|---|---|---:|---:|---:|
-| sk4v4 | DFlash2 4 | 111.5 | 23,403/37,456 (62.5%) | 90.3 KB |
-| sk4v4 | MTP 3 | 122.9 | 23,654/27,339 (86.5%) | 68.8 KB |
-| rk8v4 | DFlash2 4 | **183.2** | 25,093/30,696 (81.7%) | 108.9 KB |
-| rk8v4 | MTP 3 | 115.1 | 23,689/27,234 (87.0%) | 85.5 KB |
-| int8 | DFlash2 4 | 135.1 | 24,115/34,608 (69.7%) | 79.3 KB |
-| int8 | MTP 3 | 120.4 | 23,878/26,667 (89.5%) | 75.7 KB |
+| KV | spec | output | decode | accept | 耗时 | HTML |
+|---|---|---:|---:|---:|---:|---:|
+| sk4v4 | DFlash2 4 | 30,794 | 86.0 | 19,589/44,824 (43.7%) | 359.1 s | 17.3 KB |
+| sk4v4 | MTP 3 | 26,578 | 80.8 | 17,172/28,221 (60.8%) | 329.3 s | 15.0 KB |
+| rk8v4 | DFlash2 4 | 24,166 | 85.3 | 15,253/35,652 (42.8%) | 284.0 s | 15.1 KB |
+| rk8v4 | MTP 3 | 53,518 | **91.1** | 34,881/55,914 (62.4%) | 588.4 s | 17.4 KB |
+| int8 | DFlash2 4 | 26,749 | **92.5** | 16,727/40,088 (41.7%) | 289.6 s | 18.7 KB |
+| int8 | MTP 3 | 36,590 | 90.7 | 23,587/39,012 (60.5%) | 403.9 s | 15.5 KB |
 
-32768 token 的长输出下：DFlash2 以 rk8v4 最快（183.2 tok/s），int8 次之（135.1），sk4v4 为 111.5；
-MTP 的三种格式接近（115.1-122.9），sk4v4 最高。生成物是完整的 HTML5 鹈鹕骑车动画文件。
+六次都以 `finish_reason: stop` 自行结束（xhigh 思考约 4.7-11 万字符后才写 HTML）。decode 在 80.8-92.5 tok/s：DFlash2 的接受率约 42-44%，MTP 约 61-63%，不同 KV 格式之间的差别小于输出长度的差别。
 
 #### 35B · DFlash2 4（推荐，sealed KV）
 
