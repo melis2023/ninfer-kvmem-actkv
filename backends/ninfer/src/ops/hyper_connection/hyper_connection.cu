@@ -20,6 +20,7 @@
 // another order.
 #include "ninfer/ops/hyper_connection.h"
 #include "ops/common/direct_weight.cuh"
+#include "ops/hyper_connection/prompt_read.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
@@ -1380,7 +1381,87 @@ void normalize(const Tensor& stack, const Tensor* y, const Tensor* previous_inje
     CUDA_CHECK(cudaGetLastError());
 }
 
+// A read of more than kColumnChunk tokens on the launches of prompt_read.h.
+template <class G>
+std::size_t prompt_workspace_bytes(std::int32_t tokens) {
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc(DType::BF16, {G::kWidth, tokens});
+    (void)layout.alloc(DType::BF16, {G::kLowrank, tokens});
+    (void)layout.alloc(DType::FP32, {kStreams, tokens});
+    (void)layout.alloc(DType::FP32, {kStreams * kStreams, tokens});
+    if (tokens <= detail::prompt_down_tokens(G::kHidden)) {
+        (void)layout.alloc(DType::FP32,
+                           {G::kLowrank, tokens, detail::prompt_down_parts(G::kHidden)});
+        return layout.peak_bytes(1);
+    }
+    (void)layout.alloc(DType::FP32, {G::kLowrank, tokens});
+    (void)layout.alloc(DType::BF16, {G::kWidth, G::kLowrank}); // the down matrix's BF16 operand
+    return std::max(layout.peak_bytes(1),
+                    prompt_workspace_bytes<G>(detail::prompt_down_tokens(G::kHidden)));
+}
+
+// A matrix as the tensor cores read it: a Q8_0 one is rounded to BF16 in the workspace.
+template <class G>
+const __nv_bfloat16* bf16_operand(const HyperConnectionMatrix& matrix, std::int32_t n0,
+                                  std::int32_t n1, WorkspaceArena& workspace, cudaStream_t stream) {
+    if (!q8(matrix)) { return static_cast<const __nv_bfloat16*>(matrix.data); }
+    auto* out = static_cast<__nv_bfloat16*>(workspace.alloc(DType::BF16, {n0, n1}).data);
+    dequantize(matrix, std::int64_t(n0) * n1, out, stream);
+    return out;
+}
+
+template <class G>
+void read_prompt(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
+                 const HyperConnectionWeights& weights, float eps, WorkspaceArena& workspace,
+                 Tensor& mixed, Tensor* inject_weights, cudaStream_t stream) {
+    const std::int32_t tokens = stack.ne[2];
+    auto* const normalized =
+        static_cast<__nv_bfloat16*>(workspace.alloc(DType::BF16, {G::kWidth, tokens}).data);
+    auto* const low =
+        static_cast<__nv_bfloat16*>(workspace.alloc(DType::BF16, {G::kLowrank, tokens}).data);
+    auto* const scales = static_cast<float*>(workspace.alloc(DType::FP32, {kStreams, tokens}).data);
+    auto* const parts =
+        static_cast<float*>(workspace.alloc(DType::FP32, {kStreams * kStreams, tokens}).data);
+    const detail::PromptRead prompt{.hidden      = G::kHidden,
+                                    .tokens      = tokens,
+                                    .stack       = static_cast<float*>(stack.data),
+                                    .norm        = direct_weight(*weights.norm),
+                                    .eps         = eps,
+                                    .unit_offset = weights.unit_offset,
+                                    .scales      = scales};
+    detail::PromptWrite write;
+    if (y != nullptr) {
+        write = {.y        = y->data,
+                 .fp32     = y->dtype == DType::FP32,
+                 .previous = static_cast<const float*>(previous_inject->data)};
+    }
+    detail::launch_prompt_norm(
+        prompt, write, weights.inject, normalized, parts,
+        inject_weights != nullptr ? static_cast<float*>(inject_weights->data) : nullptr, stream);
+    if (tokens <= detail::prompt_down_tokens(G::kHidden)) {
+        Tensor partial = workspace.alloc(
+            DType::FP32, {G::kLowrank, tokens, detail::prompt_down_parts(G::kHidden)});
+        detail::launch_prompt_down(prompt, weights.down, normalized,
+                                   static_cast<float*>(partial.data), low, stream);
+    } else {
+        auto* const products =
+            static_cast<float*>(workspace.alloc(DType::FP32, {G::kLowrank, tokens}).data);
+        gemm_bf16(stream, G::kLowrank, tokens, G::kWidth,
+                  bf16_operand<G>(weights.down, G::kWidth, G::kLowrank, workspace, stream),
+                  normalized, products);
+        const std::int64_t values = std::int64_t(G::kLowrank) * tokens;
+        hc_low_kernel<<<static_cast<unsigned>(div_up(values, std::int64_t{256})), 256, 0, stream>>>(
+            products, low, values);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    detail::launch_prompt_mix(prompt, weights.up, low, static_cast<__nv_bfloat16*>(mixed.data),
+                              stream);
+}
+
 template <class G> std::size_t read_workspace_bytes(std::int32_t tokens) {
+    if (tokens > kColumnChunk && detail::runs_prompt_read(G::kHidden, tokens)) {
+        return std::max(prompt_workspace_bytes<G>(tokens), read_workspace_bytes<G>(kColumnChunk));
+    }
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::FP32, {G::kWidth, tokens});
     (void)layout.alloc(DType::FP32, {G::kLowrank, tokens});
@@ -1423,6 +1504,10 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
             "mixed must be contiguous BF16 [hidden, tokens]");
 
     auto scope         = workspace.scope();
+    if (tokens > kColumnChunk && detail::runs_prompt_read(G::kHidden, tokens)) {
+        return read_prompt<G>(stack, y, previous_inject, weights, eps, workspace, mixed,
+                              inject_weights, stream);
+    }
     Tensor normalized  = workspace.alloc(DType::FP32, {G::kWidth, tokens});
     Tensor low         = workspace.alloc(DType::FP32, {G::kLowrank, tokens});
     Tensor scratch     = workspace.alloc(DType::FP32, {kStreams, tokens});

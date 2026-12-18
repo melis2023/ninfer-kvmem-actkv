@@ -1058,6 +1058,28 @@ void launch_group(const __nv_bfloat16* q, const int* first, const int* selected,
                   __nv_bfloat16* out, cudaStream_t stream) {
     const int q_heads = planes.heads * Group;
     if (partial == nullptr) {
+        if constexpr (Storage == KvCacheStorage::Int8Group64) {
+            if (tokens > 8 && detail::byte_attention_faster(current_device_tier())) {
+                detail::launch_byte_attention(
+                    {.q           = q,
+                     .first       = first,
+                     .selected    = selected,
+                     .counts      = counts,
+                     .k_pages     = planes.k,
+                     .v_pages     = planes.v,
+                     .k_scales    = planes.k_scale,
+                     .v_scales    = planes.v_scale,
+                     .block_table = table,
+                     .out         = out,
+                     .scale       = scale,
+                     .tokens      = tokens,
+                     .kv_heads    = planes.heads,
+                     .group       = Group,
+                     .streamed    = Shift == 2},
+                    stream);
+                return;
+            }
+        }
         if (launch_tensor_cores<Group, Storage, Shift>(q, first, selected, counts, planes, table,
                                                        scale, tokens, out, stream)) {
             return;
