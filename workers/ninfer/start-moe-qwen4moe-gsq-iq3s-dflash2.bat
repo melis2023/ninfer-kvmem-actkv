@@ -56,7 +56,7 @@ echo.
   --host-kv-mib %HOSTKV% ^
   --kv-resident %KVRES% --kv-dtype %KV% ^
   --ngram-table "%NGRAM%" ^
-  --ngram-residency disk ^
+  --ngram-residency ram-hot  ^
   --temperature 0.9 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
   --spec dflash2 --draft-tokens 4 ^
   --vision --vision-residency overlay --vision-max-merged 16384 ^
