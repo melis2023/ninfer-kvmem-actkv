@@ -10,7 +10,7 @@
 namespace ninfer::models {
 
 void order_pinned_experts(artifact::MaterializationPlan& plan, DeviceContext& device,
-                          const artifact::ArtifactId& artifact, std::string_view family,
+                          const artifact::Reader& reader, std::string_view family,
                           std::span<const std::vector<ExpertPieces>> experts,
                           const ExpertPinning& options) {
     std::vector<std::size_t> widths;
@@ -23,7 +23,8 @@ void order_pinned_experts(artifact::MaterializationPlan& plan, DeviceContext& de
         }
     }
     if (bytes == 0) { return; }
-    const auto profile = expert_profile(options.profile, artifact, family, widths);
+    const auto profile = expert_profile(options.profile, reader.artifact_id(), family, widths,
+                                        reader.directory().expert_counts);
     if (!profile) { return; }
     // The cache is sized once the context has its memory. Half of what each device has free beside
     // its weights is an estimate it reaches, so no expert is pinned too late.

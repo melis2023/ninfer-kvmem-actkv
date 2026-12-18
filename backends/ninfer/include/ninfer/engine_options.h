@@ -941,6 +941,9 @@ struct EngineOptions {
     std::vector<ControlVectorSource> control_vectors;
     // Unset steers every layer a control vector names.
     std::optional<ControlVectorLayers> control_vector_layers;
+    // Print the memory plan and exit without reading the weights. The Engine refuses requests and
+    // neither reads nor writes its caches' files or a routing profile.
+    bool memory_plan = false;
     StartupObserver startup_observer;
     DiagnosticObserver diagnostic_observer;
     SlotAutoSaveOptions slot_auto_save;

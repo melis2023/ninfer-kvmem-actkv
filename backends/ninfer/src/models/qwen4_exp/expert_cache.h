@@ -74,6 +74,15 @@ struct ExpertCacheStats {
     std::uint32_t slots        = 0;
     std::uint64_t cpu_routes   = 0; // native hybrid: routed (token, expert) pairs computed on CPU
     std::uint64_t dma_routes   = 0; // native hybrid: uncached pairs staged to GPU slots
+    // Flash-Next GGUF. Buffered reads in miss service and in the cache/prompt
+    // ring are disjoint. Service time includes those misses' reads.
+    std::uint64_t miss_requests        = 0;
+    std::uint64_t miss_service_ns      = 0;
+    std::uint64_t miss_read_bytes      = 0;
+    std::uint64_t miss_read_ns         = 0;
+    std::uint64_t cache_read_bytes     = 0;
+    std::uint64_t cache_grown_bytes    = 0;
+    std::uint64_t cache_released_bytes = 0;
 };
 
 class ExpertCache {
@@ -129,6 +138,12 @@ public:
 
     [[nodiscard]] bool elastic() const noexcept { return !elastic_.empty(); }
 
+    [[nodiscard]] const ExpertReader* reader() const noexcept {
+        return files_ ? &files_->reader() : nullptr;
+    }
+
+    // Bytes allocated at construction, after rounding to whole slots.
+    [[nodiscard]] std::uint64_t base_bytes(std::size_t rank) const;
     // The bytes of `rank`'s elastic slots backed now.
     [[nodiscard]] std::uint64_t elastic_bytes(std::size_t rank) const;
     // Between passes: up to `bytes` more of `rank`'s memory become slots. With `refill` they take

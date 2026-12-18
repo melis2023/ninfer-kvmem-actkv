@@ -102,10 +102,12 @@ off_t file_offset(std::uint64_t offset) {
 
 #ifdef _WIN32
 
-InputFile::InputFile(std::filesystem::path path) : path_(std::move(path)) {
-    const HANDLE file = ::CreateFileW(path_.c_str(), GENERIC_READ, kShareMode, nullptr,
-                                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
-                                      nullptr);
+InputFile::InputFile(std::filesystem::path path, Access access) : path_(std::move(path)) {
+    const HANDLE file =
+        ::CreateFileW(path_.c_str(), GENERIC_READ, kShareMode, nullptr, OPEN_EXISTING,
+                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
+                          (access == Access::Random ? FILE_FLAG_RANDOM_ACCESS : 0),
+                      nullptr);
     if (file == INVALID_HANDLE_VALUE) { fail(path_, "CreateFileW", ::GetLastError()); }
     file_ = file;
     BY_HANDLE_FILE_INFORMATION information{};
@@ -180,7 +182,7 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
 
 #else
 
-InputFile::InputFile(std::filesystem::path path) : path_(std::move(path)) {
+InputFile::InputFile(std::filesystem::path path, Access access) : path_(std::move(path)) {
     fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd_ < 0) { fail(path_, "open"); }
 
@@ -198,6 +200,11 @@ InputFile::InputFile(std::filesystem::path path) : path_(std::move(path)) {
         fd_ = -1;
         throw ArtifactError(path_.string() + ": expected a regular file");
     }
+#    ifdef POSIX_FADV_RANDOM
+    if (access == Access::Random) { (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_RANDOM); }
+#    else
+    (void)access;
+#    endif
     bytes_ = static_cast<std::uint64_t>(status.st_size);
 }
 

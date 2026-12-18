@@ -26,7 +26,7 @@ using ExpertPieces = std::vector<artifact::PinnedPiece>;
 // profile). Does nothing without a profile of these layers: the block then takes whole banks in the
 // artifact's order.
 void order_pinned_experts(artifact::MaterializationPlan& plan, DeviceContext& device,
-                          const artifact::ArtifactId& artifact, std::string_view family,
+                          const artifact::Reader& reader, std::string_view family,
                           std::span<const std::vector<ExpertPieces>> experts,
                           const ExpertPinning& options);
 

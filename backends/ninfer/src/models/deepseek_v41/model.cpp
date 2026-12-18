@@ -431,7 +431,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         reader, expert_references,
         {.experts = e, .width = w, .input = h});
     if (options.experts == ExpertResidency::Host) {
-        order_pinned_experts(materialization, device, info.artifact_id, "deepseek-v4.1",
+        order_pinned_experts(materialization, device, reader, "deepseek-v4.1",
                              stored_experts.pieces(), options.expert_pinning);
     }
     auto backing         = artifact::materialize(

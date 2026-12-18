@@ -114,8 +114,10 @@ std::string Model::artifact_hex() const {
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, DeviceContext& device,
                                   const StartupObserver* observer,
-                                  const artifact::MaterializeOptions& materialize) {
-    auto reader    = std::make_shared<const artifact::Reader>(path);
+                                  const artifact::MaterializeOptions& materialize,
+                                  artifact::WeightValues weights) {
+    auto reader    = std::make_shared<const artifact::Reader>(
+        path, std::span<const std::filesystem::path>{}, weights);
     auto model     = std::unique_ptr<Model>(new Model());
     model->config_ = read_config(*reader, path);
     artifact::Binder binder(*reader);

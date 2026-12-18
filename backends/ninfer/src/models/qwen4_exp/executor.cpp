@@ -503,9 +503,15 @@ ExpertTable make_located_table(std::span<const ExpertLocation> locations) {
             throw std::invalid_argument("every expert of a bank must share its block type");
         }
     }
-    out.pointers.assign(locations.size(), nullptr);
-    out.table = std::make_shared<DeviceBuffer>(out.pointers.size() * sizeof(void*));
-    out.table->copy_from_host(out.pointers.data(), out.pointers.size() * sizeof(void*));
+    for (const auto& location : locations) {
+        out.pointers.push_back(location.pinned);
+        out.device_pointers.push_back(location.pinned_device != nullptr ? location.pinned_device
+                                                                        : location.pinned);
+    }
+    out.table = std::make_shared<DeviceBuffer>(out.device_pointers.size() * sizeof(void*));
+    out.table->copy_from_host(out.device_pointers.data(),
+                              out.device_pointers.size() * sizeof(void*));
+    out.seal();
     return out;
 }
 
@@ -1278,6 +1284,9 @@ struct Executor::Impl {
     const std::atomic<bool>* cancelled = nullptr;
     // Disk-resident experts: made resident before each layer's experts run.
     std::unique_ptr<ExpertStream> stream;
+    // Partly pinned host experts: their file places, which the cache, the misses and the slot
+    // pools read from (ExpertFiles), shared with the stream where one runs.
+    std::unique_ptr<ExpertFiles> expert_files;
     // GGUF host experts: a decode step's, verification's or short prompt chunk's missing experts,
     // staged (or computed by the CPU: up to kVectorTokens any, up to kCpuMissTokens those with
     // few pairs) while its cached ones run.
@@ -2679,7 +2688,6 @@ struct Executor::Impl {
             bytes = std::max(bytes, DFlash2Drafter::workspace_bytes(
                                         *dflash2_operands, *model.dflash2_config(),
                                         config.hidden_size,
-                                        static_cast<std::uint32_t>(dflash2_head_rows),
                                         static_cast<std::int32_t>(options.sequences),
                                         static_cast<std::int32_t>(verify_width),
                                         static_cast<std::int32_t>(planned_feature_columns()),
@@ -3745,6 +3753,19 @@ struct Executor::Impl {
         const std::uint64_t pairs =
             std::uint64_t(config.num_experts_per_tok) * options.prefill_chunk;
         const auto expert = expert_layers();
+        const bool partly_pinned =
+            model.options().experts == ExpertResidency::Host &&
+            std::any_of(expert.begin(), expert.end(), [](const auto& item) {
+                return std::any_of(item.second->located_gate.begin(),
+                                   item.second->located_gate.end(),
+                                   [](const ExpertLocation& place) {
+                                       return place.pinned == nullptr;
+                                   });
+            });
+        if (partly_pinned) {
+            expert_files =
+                std::make_unique<ExpertFiles>(device, model.files(), options.hybrid_experts.mirror);
+        }
         // A route record per call: every visit's, then the MTP block's, a rank's calls side by side.
         std::vector<std::size_t> calls;
         for (const LayerPlan& plan : layers) { calls.push_back(plan.rank); }
@@ -3880,17 +3901,19 @@ struct Executor::Impl {
         }
         std::vector<ExpertCacheLayer> cache_layers;
         for (const auto& [plan, moe] : expert) {
-            const auto bank = [](const ExpertTable& table) {
+            const auto bank = [](const ExpertTable& table,
+                                 std::span<const ExpertLocation> located) {
                 return ExpertBank{.expert_bytes = std::int64_t(table.rows) * table.row_bytes,
                                   .host         = table.pointers,
                                   .table        = table.table_p(),
-                                  .device       = table.device_pointers};
+                                  .device       = table.device_pointers,
+                                  .located      = located};
             };
             cache_layers.push_back(ExpertCacheLayer{.rank   = plan->rank,
                                                     .stream = ranks[plan->rank].stream,
-                                                    .gate   = bank(plan->moe.gate),
-                                                    .up     = bank(plan->moe.up),
-                                                    .down   = bank(plan->moe.down)});
+                                                    .gate = bank(plan->moe.gate, moe->located_gate),
+                                                    .up   = bank(plan->moe.up, moe->located_up),
+                                                    .down = bank(plan->moe.down, moe->located_down)});
         }
         // The routing profile: the one given, else the one recorded on this family's release.
         std::vector<std::size_t> widths;
@@ -3905,7 +3928,8 @@ struct Executor::Impl {
         }
         cache = std::make_unique<ExpertCache>(device, std::move(cache_layers), bytes,
                                               profile ? &*profile : nullptr,
-                                              expert.size() > text_experts());
+                                              expert.size() > text_experts(), ExpertTierOptions(),
+                                              expert_files.get());
         for (std::size_t r = 0; r < bytes.size(); ++r) {
             memory.ranks[r].expert_cache_bytes += bytes[r];
         }
@@ -3954,9 +3978,8 @@ struct Executor::Impl {
                                               : plan->moe.latent ? std::uint32_t(plan->moe.latent->width)
                                                                  : config.hidden_size);
                 p.expert_bytes = std::int64_t(p.rows) * p.row_bytes;
-                if (stream) {
-                    p.located = located[k];
-                } else {
+                p.located = located[k];
+                if (!stream) {
                     p.host = tables[k]->pointers;
                     p.device = tables[k]->device_pointers;
                 }
@@ -4108,12 +4131,29 @@ struct Executor::Impl {
         };
         const std::array<void*, 3> cache_tables =
             cache ? cache->tables(layer) : std::array<void*, 3>{};
+        // Experts in the files: their copies follow their reads, after the pinned ones are queued.
+        const MoeWeights& stored                    = model.weights().layers[layer].moe;
+        const std::vector<ExpertLocation>* files[3] = {&stored.located_gate, &stored.located_up,
+                                                       &stored.located_down};
+        std::array<std::vector<ExpertFiles::Item>, 3> items;
+        std::vector<std::int32_t> read_admissions;
+        // Their copies overlap the pinned ones, behind what `stream` waits for and runs already.
+        if (expert_files) { expert_files->follow(layers[index].rank, stream); }
         const auto admitted = [&](std::size_t e) {
             ExpertCache::Admitted slot;
             if (!cache || !cache->admit_free(layer, std::int32_t(e), slot)) { return false; }
             for (int k = 0; k < 3; ++k) {
-                CUDA_CHECK(cudaMemcpyAsync(slot.slot[k], tables[k]->pointers[e],
-                                           std::size_t(bytes[k]), cudaMemcpyHostToDevice, stream));
+                if (tables[k]->pointers[e] != nullptr) {
+                    CUDA_CHECK(cudaMemcpyAsync(slot.slot[k], tables[k]->pointers[e],
+                                               std::size_t(bytes[k]), cudaMemcpyHostToDevice,
+                                               stream));
+                } else {
+                    items[k].push_back({&files[k]->at(e), static_cast<std::byte*>(slot.slot[k])});
+                    if (read_admissions.empty() ||
+                        read_admissions.back() != std::int32_t(e)) {
+                        read_admissions.push_back(std::int32_t(e));
+                    }
+                }
                 entries[k * experts + e] = slot.slot[k];
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<const void**>(cache_tables[k]) + e,
                                            entries + k * experts + e, sizeof(void*),
@@ -4128,6 +4168,12 @@ struct Executor::Impl {
                 std::byte* bank = storage + pool.offset[k];
                 for (std::size_t a = run; a < end;) {
                     std::size_t b = a + 1;
+                    if (tables[k]->pointers[a] == nullptr) {
+                        items[k].push_back({&files[k]->at(a), bank + a * bytes[k]});
+                        a = b;
+                        continue;
+                    }
+                    const auto& pointers = tables[k]->pointers;
                     while (b < end && static_cast<const std::byte*>(tables[k]->pointers[b - 1]) +
                                               bytes[k] ==
                                           tables[k]->pointers[b]) {
@@ -4162,6 +4208,18 @@ struct Executor::Impl {
             if (run == experts) { run = e; }
         }
         flush(experts);
+        // `stream` goes on once both have landed.
+        std::vector<ExpertFiles::Item> reads;
+        for (const auto& bank : items) { reads.insert(reads.end(), bank.begin(), bank.end()); }
+        if (reads.empty()) { return; }
+        try {
+            expert_files->copy(layers[index].rank, reads, stream);
+        } catch (...) {
+            // The admissions' entries are queued: they go before the tables without them do.
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            if (!read_admissions.empty()) { cache->revoke(layer, read_admissions); }
+            throw;
+        }
     }
 
     // The pool buffer that text call `index`'s wide calls read: with two, consecutive calls
@@ -5987,7 +6045,7 @@ struct Executor::Impl {
                                        cudaMemcpyDeviceToHost, s));
             CUDA_CHECK(ninfer::wait_for_stream(s));
             stream->prepare(layer, std::span<const std::int32_t>(host, std::size_t(top) * t),
-                            span_last);
+                            span_last ? SpanCall::Last : SpanCall::None);
         }
         Tensor y(rank.y, DType::FP32, {h, t});
         auto scope = ws.scope();

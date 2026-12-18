@@ -1,10 +1,10 @@
-#include "models/qwen4_exp/read_pool.h"
+#include "core/read_pool.h"
 
 #include <stdexcept>
 #include <string>
 #include <utility>
 
-namespace ninfer::models::qwen4_exp {
+namespace ninfer {
 
 ReadPool::ReadPool(std::size_t threads, const char* name) : name_(name) {
     for (std::size_t i = 0; i < threads; ++i) {
@@ -90,4 +90,4 @@ void ReadPool::work() {
     }
 }
 
-} // namespace ninfer::models::qwen4_exp
+} // namespace ninfer

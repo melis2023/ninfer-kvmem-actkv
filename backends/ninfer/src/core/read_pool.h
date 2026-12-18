@@ -14,7 +14,7 @@
 #include <thread>
 #include <vector>
 
-namespace ninfer::models::qwen4_exp {
+namespace ninfer {
 
 class ReadPool {
 public:
@@ -47,4 +47,4 @@ private:
     const char* name_;
 };
 
-} // namespace ninfer::models::qwen4_exp
+} // namespace ninfer

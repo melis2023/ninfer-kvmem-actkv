@@ -1023,6 +1023,14 @@ void ExpertCache::make_elastic() {
     }
 }
 
+std::uint64_t ExpertCache::base_bytes(std::size_t rank) const {
+    std::uint64_t bytes = 0;
+    for (const Layer& layer : layers_) {
+        if (layer.banks.rank == rank) { bytes += layer.storage.bytes; }
+    }
+    return bytes;
+}
+
 std::uint64_t ExpertCache::elastic_bytes(std::size_t rank) const {
     std::lock_guard lock(mutex_);
     return rank < elastic_.size() ? elastic_[rank].region.mapped_bytes() : 0;

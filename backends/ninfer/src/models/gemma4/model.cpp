@@ -436,7 +436,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         reader, expert_references,
         {.experts = config.num_experts, .width = config.moe_intermediate_size, .input = h});
     if (options.experts == ExpertResidency::Host) {
-        order_pinned_experts(materialization, device, info.artifact_id, "gemma4",
+        order_pinned_experts(materialization, device, reader, "gemma4",
                              stored_experts.pieces(), options.expert_pinning);
     }
     auto backing =

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "artifact/materializer.h"
+#include "artifact/reader.h"
 #include "core/tensor.h"
 #include "models/qwen3_5/weights.h"
 #include "ninfer/ops/weight_input.h"
@@ -42,7 +43,9 @@ struct DmtpModel {
     Mixer final;
     std::array<Layer, 5> layers;
 
-    DmtpModel(const std::filesystem::path&, DeviceContext&, const StartupObserver*);
+    // `weights` is the target's (artifact::Reader::weights).
+    DmtpModel(const std::filesystem::path&, DeviceContext&, const StartupObserver*,
+              artifact::WeightValues weights);
 };
 
 } // namespace ninfer::models::qwen4_exp

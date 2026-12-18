@@ -13,7 +13,8 @@ namespace ninfer::artifact {
 // at once.
 class InputFile {
 public:
-    explicit InputFile(std::filesystem::path path);
+    enum class Access { Normal, Random };
+    explicit InputFile(std::filesystem::path path, Access access = Access::Normal);
     ~InputFile();
     InputFile(const InputFile&)            = delete;
     InputFile& operator=(const InputFile&) = delete;

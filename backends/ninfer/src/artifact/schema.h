@@ -95,7 +95,16 @@ struct FileRecord {
     std::uint64_t logical_begin = 0;
 };
 
+// Logical positions refer to the unpadded encoded weights. Physical positions
+// address the concatenated file payloads. A zero block denotes a linear run.
+struct StorageExtent {
+    std::uint64_t logical, physical, bytes;
+    std::uint32_t block, stride;
+};
+
 struct Directory {
+    std::vector<StorageExtent> extents;
+    std::vector<std::vector<std::uint64_t>> expert_counts;
     std::map<std::string, Component, std::less<>> components;
     std::vector<Object> objects;
     std::map<std::string, ObjectHandle, std::less<>> object_index;

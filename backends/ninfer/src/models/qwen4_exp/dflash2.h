@@ -48,6 +48,9 @@ struct DFlash2Operands {
 struct DFlash2Head {
     std::function<void(const Tensor& hidden, Tensor& logits, WorkspaceArena&, cudaStream_t)>
         project;
+    // A divided vocabulary head returns the global candidates and their represented scores.
+    std::function<void(const Tensor&, Tensor& ids, Tensor& scores, WorkspaceArena&, cudaStream_t)>
+        select_shards;
     std::int32_t rows       = 0;
     const std::int32_t* ids = nullptr;
 };
@@ -93,15 +96,13 @@ public:
     void propose(const DFlash2ProposalCall& call, WorkspaceArena& work, cudaStream_t stream) const;
 
     // Workspace of materialize over up to `context_columns` columns in rows of up to max_batch and
-    // of propose at widths [2, max_width] over up to max_batch rows, beside `head_bytes` (the
-    // head's own workspace at (max_width - 1) * max_batch columns); `head_rows` the head's rows.
-    [[nodiscard]] static std::size_t workspace_bytes(const DFlash2Operands& operands,
-                                                     const DFlash2Config& config,
-                                                     std::uint32_t hidden, std::uint32_t head_rows,
-                                                     std::int32_t max_batch, std::int32_t max_width,
-                                                     std::int32_t context_columns,
-                                                     std::uint32_t max_context,
-                                                     std::size_t head_bytes);
+    // of propose at widths [2, max_width] over up to max_batch rows, with `head_bytes` for the head
+    // projection and candidate selection.
+    [[nodiscard]] static std::size_t
+    workspace_bytes(const DFlash2Operands& operands, const DFlash2Config& config,
+                    std::uint32_t hidden, std::int32_t max_batch, std::int32_t max_width,
+                    std::int32_t context_columns, std::uint32_t max_context,
+                    std::size_t head_bytes);
 
     [[nodiscard]] std::uint32_t taps() const noexcept {
         return static_cast<std::uint32_t>(config_.target_layer_ids.size());

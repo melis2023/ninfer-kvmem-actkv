@@ -1,5 +1,6 @@
 add_library(ninfer_artifact STATIC
   schema.cpp
+  package.cpp
   formats.cpp
   layouts.cpp
   file_io.cpp

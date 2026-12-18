@@ -53,8 +53,7 @@ namespace ninfer::models::qwen4_exp {
 struct MissLayer {
     std::size_t rank   = 0;
     std::size_t experts = 0;
-    // The experts each token selects, its routes' rows: 10 (Qwen3.8-Flash-Next) or 8
-    // (Qwen4-35B-A3B). The hidden width is the down projection's rows.
+    // Routed experts per token. The hidden width is the down projection's rows.
     std::uint32_t top  = 0;
     struct Projection {
         QType format              = QType::GGUF_Q2_0;
@@ -93,6 +92,15 @@ inline constexpr std::uint32_t kNarrowMissTokens = 8;
 // The widest call whose missing experts with few pairs the CPU may compute: the widest whose
 // few-pair experts ops::moe_experts_gguf runs on the vector products.
 inline constexpr std::uint32_t kCpuMissTokens = std::uint32_t(ops::kGgufMoeSplitTokens);
+// The widest narrow call that copies with the copy kernel where only the executor's read-ahead asks
+// for that kernel (MissOptions::read_ahead); a wider narrow call copies with the copy engine and
+// reads nothing ahead. Host experts on an RTX 5090, the copy kernel with the read-ahead against
+// the copy engine: Qwen3.8-Flash-Next IQ1_M ran 159.2 against 150.6 tok/s at one request without
+// drafts and, in calls of two tokens, 197.4 against 203.1 at two requests (six passes each) and
+// 297.6 against 294.5 in MTP rounds. Qwen4-35B-A3B UD-IQ4_XS, whose experts all fit the card's
+// cache, ran 372.4 against 343.6 at two. Latent experts ask for no such kernel (the executor
+// leaves MissOptions::read_ahead off for them).
+inline constexpr std::uint32_t kReadAheadMissTokens = 1;
 
 // How long keep_alive() and each served request keep the service and its CPU workers spinning.
 inline constexpr std::chrono::milliseconds kMissKeepAlive{500};
@@ -110,7 +118,7 @@ struct MissOptions {
     // halves, each the larger of a device half and a narrow call's every missing expert.
     std::uint64_t staging_bytes = 128ULL << 20;
     // 1..9: a call leaves out each missing expert that all its tokens rank past this many places
-    // of their top ten (lossy); 0 serves every miss.
+    // of their selected experts (lossy); 0 serves every miss.
     std::uint32_t tail_skip_rank = 0;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
@@ -122,9 +130,13 @@ struct MissOptions {
     // copies queue behind one another (serialized_copy_queue), the service's copy-engine copies
     // would wait behind the copies a graph queued after a replayed layer's wait for them, and under
     // WDDM a copy kernel the service launched beside that wait never ran either (#357). Unset:
-    // NINFER_MISS_COPY_KERNEL=0|1 for A/B runs and diagnosis, else serialized_copy_queue(). Wide
-    // calls copy with the copy engine.
+    // NINFER_MISS_COPY_KERNEL=0|1 for A/B runs and diagnosis, else serialized_copy_queue() or
+    // `read_ahead` (copy_kernel_default). Wide calls copy with the copy engine.
     std::optional<bool> copy_kernel;
+    // The graphs of narrow calls up to kReadAheadMissTokens tokens read weights ahead on a lane
+    // beside their wait for the service (the executor's weight read-ahead). Where nothing else
+    // asks for the copy kernel, it then serves those calls only.
+    bool read_ahead = false;
 };
 
 struct MissStats {
@@ -135,6 +147,7 @@ struct MissStats {
     std::uint64_t admitted    = 0; // of the staged, copied straight into cache slots
     std::uint64_t cpu_pairs   = 0;
     std::uint64_t staged_bytes = 0;
+    std::uint64_t buffered_bytes = 0, buffered_read_ns = 0;
     double service_seconds     = 0; // host time from a request to its readiness, summed
 };
 
@@ -198,6 +211,10 @@ public:
     [[nodiscard]] ExpertRouteBias route_bias(std::size_t layer, float bias) const;
     [[nodiscard]] MissStats stats() const;
     [[nodiscard]] bool cpu_enabled() const noexcept;
+    // Whether the service itself submits the device work of a narrow request of `tokens` tokens
+    // (copies and the table patch on the rank's copy stream) while the call waits on the device;
+    // false where the copy kernel serves the call (MissOptions::copy_kernel).
+    [[nodiscard]] bool service_submits(std::int32_t tokens) const noexcept;
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads, avx2"; else
     // empty.
     [[nodiscard]] std::string cpu_description() const;
