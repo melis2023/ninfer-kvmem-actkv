@@ -17,12 +17,13 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 RTX 5060 Ti 16 GB + 32 GB 系统内存。
 
-#### 128K 固定测试（124,223 prompt / 32 output，2026-12-18）
+#### 128K 固定测试（124,104 prompt / 32 output，2026-12-18）
 
-测试配置：RTX 5060 Ti 16 GB + 32 GB 系统内存，127K 固定词表 prompt
-（`speedtest-127k.json`，124,223 token），输出 32，单并发，`--max-context 131072 --prefill-chunk 2048`，
-host experts `--expert-cache-mib 8000`，q8 表。`prefill` / `decode` 为 CLI 汇总值，decode 取 2-4 次运行
-的中位数（运行间波动约 ±10 tok/s）。`device KV` 为 `gpu sequence used`，`KV payload` 为
+测试配置：RTX 5060 Ti 16 GB + 32 GB 系统内存，124,104 token 固定 prompt（`p124k.txt`），
+输出 32 个 token，`--max-context 131072 --prefill-chunk 1024 --expert-cache-mib auto`，q8 表。
+seal 模式为 `--kv-resident all`；rk8v4/int8 为 `--kv-resident 4096 --host-kv-mib 2048`；
+MTP 为 3 drafts、`--mtp-kv-dtype bf16`。`prefill` / `decode` 为 CLI 日志值，decode 为单次运行
+（32 token，约 8 轮），波动约 ±10 tok/s。`device KV` 为 `gpu sequence used`，`KV payload` 为
 `kv cache payload`。
 
 **Seal（sealed KV：sk4v4 / sk4v2 / sk2v2）**
@@ -32,30 +33,45 @@ sealed 必须整段 KV 常驻显存：不接受 `--kv-resident`、`--host-kv-mib
 
 | KV | 模型 | prefill | decode | device KV | KV payload |
 |---|---|---:|---:|---:|---:|
-| sk4v4 | UD-IQ4_XS | 2.40k | 46.7 | 1.04 GiB | 824.0 MiB |
-| sk4v2 | UD-IQ4_XS | 2.45k | 45.6 | 904.3 MiB | 664.0 MiB |
-| sk2v2 | UD-IQ4_XS | 2.40k | 58.7 | 744.3 MiB | 504.0 MiB |
-| sk4v4 | GSQ IQ3_S | 3.04k | 47.1 | 1.04 GiB | 824.0 MiB |
-| sk4v2 | GSQ IQ3_S | 3.05k | 63.5 | 904.3 MiB | 664.0 MiB |
-| **sk2v2** | **GSQ IQ3_S** | 3.05k | **65.3** | 744.3 MiB | 504.0 MiB |
+| sk4v4 | UD-IQ4_XS | 1.87k | 71.1 | 1.04 GiB | 824.0 MiB |
+| sk4v2 | UD-IQ4_XS | 2.07k | 96.6 | 904.3 MiB | 664.0 MiB |
+| sk2v2 | UD-IQ4_XS | 2.10k | 91.0 | 744.3 MiB | 504.0 MiB |
+| sk4v4 | GSQ IQ3_S | 2.63k | 119.2 | 1.04 GiB | 824.0 MiB |
+| sk4v2 | GSQ IQ3_S | 2.73k | 45.8 | 904.3 MiB | 664.0 MiB |
+| **sk2v2** | **GSQ IQ3_S** | 2.75k | **135.6** | 744.3 MiB | 504.0 MiB |
 
 **rk8v4**
 
 | KV | 模型 | --kv-resident | prefill | decode | device KV | KV payload |
 |---|---|---:|---:|---:|---:|---:|
-| rk8v4 | UD-IQ4_XS | 4096 | 2.12k | **69.0** | 496.5 MiB | 256.7 MiB |
+| rk8v4 | UD-IQ4_XS | 4096 | 1.81k | **71.1** | 496.5 MiB | 256.7 MiB |
 | rk8v4 | UD-IQ4_XS | all | 2.10k | 67.0 | 1.35 GiB | 1.12 GiB |
-| rk8v4 | GSQ IQ3_S | 4096 | 2.44k | 59.4 | 496.5 MiB | 256.7 MiB |
+| rk8v4 | GSQ IQ3_S | 4096 | 2.26k | 68.5 | 496.5 MiB | 256.7 MiB |
 | rk8v4 | GSQ IQ3_S | all | 1.98k | 48.3 | 1.35 GiB | 1.12 GiB |
 
 **int8**
 
 | KV | 模型 | --kv-resident | prefill | decode | device KV | KV payload |
 |---|---|---:|---:|---:|---:|---:|
-| int8 | UD-IQ4_XS | 4096 | 2.06k | 52.0 | 534.1 MiB | 294.3 MiB |
+| int8 | UD-IQ4_XS | 4096 | 1.77k | 36.5 | 534.1 MiB | 294.3 MiB |
 | int8 | UD-IQ4_XS | all | 1.83k | 48.4 | 1.65 GiB | 1.42 GiB |
-| int8 | GSQ IQ3_S | 4096 | 2.44k | **58.4** | 534.1 MiB | 294.3 MiB |
+| int8 | GSQ IQ3_S | 4096 | 2.26k | **59.5** | 534.1 MiB | 294.3 MiB |
 | int8 | GSQ IQ3_S | all | 1.96k | 49.9 | 1.65 GiB | 1.42 GiB |
+
+**MTP 3（draft KV bf16）**
+
+| KV | --kv-resident | 模型 | prefill | decode |
+|---|---|---|---:|---:|
+| sk4v4 | all | UD-IQ4_XS | 1.93k | 67.0 |
+| sk4v4 | all | GSQ IQ3_S | 2.54k | 76.3 |
+| sk4v2 | all | UD-IQ4_XS | 1.96k | 90.9 |
+| sk4v2 | all | GSQ IQ3_S | 2.56k | 40.7 |
+| sk2v2 | all | UD-IQ4_XS | 1.97k | 95.9 |
+| sk2v2 | all | GSQ IQ3_S | 2.57k | 108.9 |
+| rk8v4 | 4096 | UD-IQ4_XS | 1.74k | 66.3 |
+| rk8v4 | 4096 | GSQ IQ3_S | 2.16k | 57.3 |
+| int8 | 4096 | UD-IQ4_XS | 1.69k | 39.4 |
+| int8 | 4096 | GSQ IQ3_S | 2.17k | 56.4 |
 
 `--kv-resident 4096` 与 `all` 的差异（rk8v4/int8 可流式，sealed 不可）：
 
@@ -129,10 +145,10 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
 
 | 场景 | 模型 | KV | spec | decode（128K） |
 |---|---|---|---:|---:|
-| 最省 KV | UD-IQ4_XS | sk2v2 | DFlash2 4 | 58.7 |
-| 最省 KV | GSQ IQ3_S | sk2v2 | DFlash2 4 | **65.3** |
-| 经典量化 | UD-IQ4_XS | rk8v4（4096） | DFlash2 4 | **69.0** |
-| 经典量化 | GSQ IQ3_S | rk8v4（4096） | DFlash2 4 | 59.4 |
+| 最省 KV | UD-IQ4_XS | sk2v2 | DFlash2 4 | 91.0 |
+| 最省 KV | GSQ IQ3_S | sk2v2 | DFlash2 4 | **135.6** |
+| 经典量化 | UD-IQ4_XS | rk8v4（4096） | DFlash2 4 | **71.1** |
+| 经典量化 | GSQ IQ3_S | rk8v4（4096） | DFlash2 4 | 68.5 |
 
 #### 27B（历史配置）
 
