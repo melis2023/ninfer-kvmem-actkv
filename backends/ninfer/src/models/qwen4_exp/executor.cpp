@@ -7585,6 +7585,10 @@ struct Executor::Impl {
         for (std::size_t k = 0; k < chunks.size(); ++k) {
             if (narrow_chunk(chunks[k].count)) { calls.push_back({k, k + 1}); }
         }
+        std::size_t last_group = calls.size(); // the last call that fills span_y, if any does
+        for (std::size_t c = 0; c < calls.size(); ++c) {
+            if (calls[c].last > calls[c].first + 1) { last_group = c; }
+        }
         const SpanChunk& recorded = chunks[calls.back().last - 1];
         // DFlash2: each following sequence's positions within its drafter window before its next
         // kept state (state_at) or the end of its chunks, whichever is later, chunk by chunk; their
@@ -7688,6 +7692,10 @@ struct Executor::Impl {
             // Each layer runs in two phases: attention over every chunk of the span, then the
             // experts over every chunk. The next layer's experts are copied into the pool while its
             // attention phase runs, so its first expert call rarely waits for them.
+            //
+            // The chunks of the last group that filled span_y, where its write is left to the next
+            // layer: that layer's first read of each chunk's stack adds its rows.
+            ExpertCall owed;
             for (std::size_t i = 0; i < layers.size(); ++i) {
                 const LayerPlan& plan = layers[i];
                 if (plan.ple && !rows_waited) {
@@ -7732,9 +7740,18 @@ struct Executor::Impl {
                     if (plan.ple) { run_ple(plan, state, rank, part); }
                     {
                         auto scope = rank.workspace->scope();
-                        ops::hyper_connection_read(stack, plan.attn_hc.weights(true),
-                                                   config.rms_norm_eps, *rank.workspace, mixed,
-                                                   &inject, st);
+                        if (k >= owed.first && k < owed.last) {
+                            const Tensor y(static_cast<float*>(span_y.p) +
+                                               (chunk.at - chunks[owed.first].at) * std::size_t(h),
+                                           DType::FP32, {h, t});
+                            ops::hyper_connection_write_read(
+                                stack, y, inject, plan.attn_hc.weights(true), config.rms_norm_eps,
+                                *rank.workspace, mixed, &inject, st);
+                        } else {
+                            ops::hyper_connection_read(stack, plan.attn_hc.weights(true),
+                                                       config.rms_norm_eps, *rank.workspace,
+                                                       mixed, &inject, st);
+                        }
                     }
                     const bool kv_only = i + 1 == layers.size() && last_whole[k] == 0;
                     if (plan.gdn) {
@@ -7757,6 +7774,10 @@ struct Executor::Impl {
                         keep_layer(state, cut.state->layers.at(state_slot(i, 0)), st);
                     }
                 }
+                owed                 = {};
+                const bool completes = i + 1 == layers.size() || layers[i + 1].ple ||
+                                       loop_enters(layers[i + 1]) || loop_exits(plan) ||
+                                       (drafter && tap_of[i] >= 0);
                 for (std::size_t c = 0; c < calls.size(); ++c) {
                     if (i + 1 == layers.size() && last_runs[c] == 0) { continue; }
                     const auto [k, last] = calls[c];
@@ -7774,8 +7795,12 @@ struct Executor::Impl {
                                                     inject, st);
                     } else {
                         run_group(plan, rank, i, chunks, k, last);
-                        ops::hyper_connection_write(stack, Tensor(span_y.p, DType::FP32, {h, t}),
-                                                    inject, st);
+                        if (!completes && c == last_group) {
+                            owed = calls[c];
+                        } else {
+                            ops::hyper_connection_write(
+                                stack, Tensor(span_y.p, DType::FP32, {h, t}), inject, st);
+                        }
                         if (span_last) {
                             // record_routes() reads the last call's last chunk's routes from the
                             // layer's record, where run_moe() leaves them.
