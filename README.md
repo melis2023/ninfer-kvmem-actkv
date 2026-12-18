@@ -17,124 +17,107 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 RTX 5060 Ti 16 GB + 32 GB 系统内存。
 
-#### 128K 固定测试（127K prompt / 128 output，2026-12-14 重测）
+#### 16K 实测（2026-12-18 重测）
 
-测试配置：RTX 5060 Ti 16 GB + 32 GB 系统内存，`--max-context 131072 --prefill-chunk 2048`，
-host experts `--expert-cache-mib 8000`，`--host-kv-mib 2048 --kv-resident 8192`，q4 表，
-vision overlay 16384。不是 `--kv-resident all`；日志中 device KV 为 seal2 277 MiB、seal4 297 MiB。
+测试配置：RTX 5060 Ti 16 GB + 32 GB 系统内存，`--max-context 16384 --prefill-chunk 1024`，
+host experts `--expert-cache-mib 8192`，q4 表。KV 常驻设备（sealed 不支持流式 KV，不传 `--kv-resident`）。
+512-token 生成（稳定值），短 prompt，DFlash2 为 4 drafts；prefill / decode 为 CLI 汇总值。
 
-llm_speedtest 固定词表 prompt（127,070 token），输出 128，单并发，temperature 0.9 / top_p 0.1。
-`prefill` / `decode` 为服务端日志值，`accept` 为草稿接受率。MTP 为 3 drafts（草稿 KV bf16），
-DFlash2 为 4 drafts。
-
-**UD-IQ4_XS + q4 表（质量优先）**
+**Sealed KV（最新参数：sk4v4 / sk4v2 / sk2v2，独立分类）**
 
 | KV | spec | prefill | decode | accept |
 |---|---|---:|---:|---:|
-| seal2 | MTP 3 | 1.81k | 47.6 | 50.7% |
-| **seal3** | **MTP 3** | **1.84k** | **54.3** | 56.0% |
-| seal4 | MTP 3 | 1.83k | 43.6 | 52.4% |
-| rk8v4 | MTP 3 | 1.68k | 47.2 | **56.0%** |
-| **seal2** | **DFlash2 4** | 1.68k | **60.2** | **53.8%** |
-| seal3 | DFlash2 4 | 1.73k | 58.2 | 45.6% |
-| seal4 | DFlash2 4 | 1.82k | 49.4 | 41.1% |
-| rk8v4 | DFlash2 4 | 1.82k | 52.8 | 44.0% |
+| sk4v4 | DFlash2 4 | 61.5 | 78.6 | 35.0% |
+| sk4v2 | DFlash2 4 | 63.7 | 80.5 | 33.7% |
+| **sk2v2** | **DFlash2 4** | 61.9 | **83.3** | **35.1%** |
 
-**GSQ-RCO IQ3_S + q4 表（速度优先）**
+**经典量化 KV（int8 / rk8v4）**
 
 | KV | spec | prefill | decode | accept |
 |---|---|---:|---:|---:|
-| seal2 | MTP 3 | 2.37k | 54.0 | 58.7% |
-| **seal3** | **MTP 3** | 2.35k | **65.0** | **66.7%** |
-| seal4 | MTP 3 | 2.41k | 47.9 | 51.3% |
-| rk8v4 | MTP 3 | 2.24k | 56.4 | 52.4% |
-| seal2 | DFlash2 4 | 2.12k | 80.4 | 56.4% |
-| **seal3** | **DFlash2 4** | 2.47k | **84.7** | 42.6% |
-| seal4 | DFlash2 4 | **2.57k** | 66.4 | 37.3% |
-| rk8v4 | DFlash2 4 | 2.52k | 79.6 | 43.5% |
+| int8 | DFlash2 4 | 52.8 | 62.4 | 31.5% |
+| rk8v4 | DFlash2 4 | 61.5 | 71.7 | 31.9% |
 
-#### KV 内存占用（128K）
+**普通解码（无 spec，128 token）**
 
-| KV | 128K host KV | 每 token | 相对 BF16 | 相对 rk8v4 | 32K 全驻留 device |
-|---|---:|---:|---:|---:|---:|
-| BF16（理论） | ~3,072 MiB | 24 KiB | 1.00× | 3.01× | — |
-| rk8v4 | 1,020 MiB | 8.0 KiB | 3.0× | 1.00× | 255 MiB |
-| seal4 | 660 MiB | 5.2 KiB | 4.6× | 0.65× | 165 MiB |
-| seal3 | 500 MiB | 3.9 KiB | 6.1× | 0.49× | 125 MiB |
-| **seal2** | **340 MiB** | **2.7 KiB** | **9.0×** | **0.33×** | **85 MiB** |
+| KV | prefill | decode |
+|---|---:|---:|
+| int8 | 54.7 | 48.5 |
+| rk8v4 | 55.0 | 57.7 |
+| sk4v4 | 54.7 | 57.1 |
 
-host KV 为 128K 上下文、`--host-kv-mib` 模式实测；32K 全驻留是 `--kv-resident 32768` 的 device KV。
-128K 全驻留 state（含 GDN 与 indexer，不是纯 KV）：rk8v4 1,252 MiB，seal2 572 MiB，seal4 892 MiB。
-MTP 草稿 KV（128K，1 层）：bf16 约 256 MiB，fp8/int8 约 128 MiB。
+注意：sealed 与经典量化使用不同内核，上表按格式分类给出；短样本的接受率与 decode 有运行间波动，
+只看同一表内的相对排序。旧参数 seal2/seal3/seal4 已删除，其历史数据作废。
+
+#### KV 内存占用（16K，实测）
+
+| KV | KV payload | 每 token | 相对 BF16 | 序列 state（含 GDN 与 indexer） |
+|---|---:|---:|---:|---:|
+| BF16 | 336.1 MiB | 21.0 KiB | 1.00× | 419.9 MiB |
+| int8 | 181.1 MiB | 11.3 KiB | 0.54× | 264.9 MiB |
+| rk8v4 | 143.6 MiB | 9.0 KiB | 0.43× | 227.4 MiB |
+| nvfp4 | 106.1 MiB | 6.6 KiB | 0.32× | 189.9 MiB |
+| sk4v4（sealed） | 103.0 MiB | 6.4 KiB | 0.31× | 189.3 MiB |
+| sk4v2（sealed） | 83.0 MiB | 5.2 KiB | 0.25× | 169.3 MiB |
+| **sk2v2（sealed）** | **63.0 MiB** | **3.9 KiB** | **0.19×** | **149.3 MiB** |
+
+同一配置（16K、单序列、q4 表、host experts）下的 CLI 汇总：`kv cache payload` 与
+`gpu sequence used`。sealed 页按 64 行整页封存，另需每序列的 INT8 edge store
+（`sealed_kv_edge_role_bytes`，随层数与 KV heads 增加）。
+MTP 草稿 KV 另算，sealed 时使用 `unsealed_kv_storage` 的 rk4v4 行。
 
 结论：
 
-- **UD-IQ4_XS**：DFlash2 用 **seal2**（60.2 tok/s），MTP 用 **seal3**（54.3）。
-- **GSQ-RCO IQ3_S**：DFlash2 用 **seal3**（84.7），MTP 用 **seal3**（65.0）；rk8v4 虽接近（DFlash2 79.6），但 KV 约 3 倍大。
-- GSQ 在这组上快约 20–45%，但 IQ3_S 的质量低于 IQ4_XS；按质量/速度取舍。
-- prefill 最高是 GSQ seal4/seal3（2.47–2.57k），UD-IQ4_XS 最高是 seal4/rk8v4（1.82k）。
-- 这组是固定测试口径，与更早的生产测速（host KV + resident 8192、temp 0）不可直接混比。
+- KV 最省的是最新 sealed 参数 **sk2v2**（63 MiB），约为 BF16 的 19%、rk8v4 的 44%。
+- 速度上 sealed 与经典量化同样快或更快（16K 512-token DFlash2 4：sk2v2 83.3，sk4v2 80.5，
+  sk4v4 78.6，rk8v4 71.7，int8 62.4 tok/s 解码）。
+- sealed 不支持流式 KV（`--kv-resident` 会报错），必须整段常驻设备。
 
-> **SealKV 来源**：seal2/seal3/seal4 的行内量化与窗口解码借鉴了
-> [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia) 的 `kv_sealkv` 实现；
-> 本仓库的逐行布局、BF16 staging、QSA 接入和 paged KV 适配是在其基础上的移植，该kv量化精度属于实验性移植，具体可等后续测试。
+> **Sealed KV 来源**：sk4v4/sk4v2/sk2v2 移植自
+> [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) 的 sealed KV cache
+> （方法参考 SealKV，[arXiv:2612.02036](https://arxiv.org/abs/2612.02036)），
+> 文档见 [sealed-kv.md](backends/ninfer/docs/maintainer/sealed-kv.md)。
 
-#### 4K KV 质量对比（PPL / KL / Top-1）
+#### 4K KV 质量对比（待重测）
 
-同一段 7,199-token 文本，`--context 4096 --stride 2048`，`--kv-resident all`，host experts，
-`--no-ngram-table`；以 BF16 KV 为参考，取前 4,096 个位置。KL/RMSE/Cosine 用 top-20 logprob
-近似（覆盖率约 30%），绝对值只用于同一测试内的相对比较。
+旧的 PPL / KL / Top-1 表针对已删除的旧 seal 参数与经典量化混合测得。sealed 格式改用
+新的内核与页布局，当前构建尚未统一重测；sealed 的数值正确性目前由 `ninfer_kv_sealed_test`
+（FP64 oracle、所有格式与 128/256 头维）保证。重测命令：
 
-| KV | 128K host KV | PPL | 4K Mean KL | 4K Max KL | 4K Top-1 | 4K RMSE | 4K Cosine |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| BF16 | ~3,072 MiB | 18.703 | — | — | — | — | — |
-| int8 | ~1,320 MiB | 18.713 | **0.1510** | **3.394** | **94.46%** | **3.330** | **0.8706** |
-| nvfp4 | ~720 MiB | 18.755 | 0.2076 | 4.663 | 93.11% | 3.897 | 0.8468 |
-| rk8v4 | 1,020 MiB | **18.688** | 0.1871 | 3.449 | 93.97% | 3.781 | 0.8518 |
-| seal4 | 660 MiB | 18.763 | 0.1694 | 5.092 | **94.46%** | 3.520 | 0.8627 |
-| seal3 | 500 MiB | 18.887 | 0.2338 | 8.630 | 92.60% | 4.100 | 0.8379 |
-| **seal2** | **340 MiB** | 18.774 | 0.3935 | 11.436 | 88.25% | 5.004 | 0.7983 |
-
-128K host KV：seal/rk8v4/BF16 为实测，int8/nvfp4 按 `paged_kv_storage` 的每向量字节比例估算
-（int8 为 BF16 的约 52%，nvfp4 约 28%）。本表为当前代码统一重测结果，替换了此前 block 实验的旧记录；
-seal2/3/4 的 Max KL 因 tail-biting Viterbi 出现少数离群位置而高于旧值，均值/RMSE/Top-1 持平或更优。
-
-指标注释：
-
-- **PPL**：`exp(平均 token 负对数似然)`，越低越好；rk8v4 最低，seal2/3/4 比 BF16 高 0.2–0.9%。
-- **4K Mean / Max KL**：与 BF16 next-token 分布的 KL，越低越好；top-20 近似，绝对值偏大，只看相对排序。
-- **4K Top-1**：与 BF16 的“最可能 token”一致率，越高越好；94.46% 表示约 5.5% 的位置 argmax 不同，不是 5.5% 的句子错误。
-- **4K RMSE / Cosine**：top-20 logprob 向量的误差/余弦相似度，RMSE 越低、Cosine 越接近 1 越好。
-- 结论：int8 的 KL/RMSE/Cosine 全面最优；seal4 的 Mean KL 优于 rk8v4、Top-1 与 int8 并列最高，是最省的 seal 精度；
-  nvfp4 居中；seal2 最省内存但 argmax 差异最大。BF16/int8/rk8v4 的 top-k dump 与基线逐字节一致，
-  说明本表的 seal 精度改动未影响其他渠道。
+```bat
+ninfer-perplexity "<model.ninfer>" --kv-dtype sk4v4 --context 4096 --stride 2048
+```
 
 #### WebUI · 鹈鹕骑车 HTML（xhigh）
 
-同一组参数（UD-IQ4_XS + q4，`--kv-resident 8192`，DFlash2 4），通过 OpenAI chat 接口让模型生成
-“鹈鹕骑车”的单文件 HTML（SVG + CSS 动画），`reasoning_effort: xhigh`，`max_tokens 65536`。
-
-| KV | prompt | output | prefill | decode | accept | TTFT | total | HTML |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| seal2 | 181 | 54,770 | 101.4 | 70.1 | 54.2% | 1.8s | 13m 3.2s | 16.0 KB |
-| seal3 | 181 | 39,492 | 78.1 | 67.1 | 51.3% | 2.3s | 9m 51.2s | 19.0 KB |
-| seal4 | 181 | 54,021 | 59.5 | 63.6 | 54.8% | 3.0s | 14m 13.1s | 15.4 KB |
-| rk8v4 | 181 | 22,108 | 54.9 | 82.9 | 50.3% | 3.3s | 4m 29.9s | 11.5 KB |
-
-短 prompt 的 prefill 由固定开销主导；这组主要看 decode、总生成 token 和完成时间。四组都正常 `stop`，
-但 xhigh 的思考长度差异很大（seal2 54.8K、seal4 54.0K、seal3 39.5K、rk8v4 22.1K token），
-所以总耗时不能直接横向比较。按单 token decode：rk8v4 82.9 > seal2 70.1 > seal3 67.1 > seal4 63.6。
-seal2/3/4 为优化后重跑的完整 HTML 成品（seal4 用全块编码保证品质），rk8v4 沿用成品、数字为重测值。生成文件：
-[seal2](docs/performance/pelican-bike-seal2.html)、
-[seal3](docs/performance/pelican-bike-seal3.html)、
-[seal4](docs/performance/pelican-bike-seal4.html)、
-[rk8v4](docs/performance/pelican-bike-rk8v4.html)。
+旧的完整 HTML 对比针对已删除的旧 seal 参数测得，已作废。最新 sealed 参数下该场景尚未重测；
+短 prompt 的 prefill 由固定开销主导，主要看 decode 与 xhigh 的思考长度。
 
 ### 启动命令
 
-#### 35B · DFlash2 4（推荐）
+#### 35B · DFlash2 4（推荐，sealed KV）
 
-**UD-IQ4_XS + q4（质量优先，seal4）：**
+**UD-IQ4_XS + q4（sk4v4，sealed）：**
+
+```bat
+I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\start-moe-qwen4-35b-iq4-sk4v4-dflash2.bat
+```
+
+或直接：
+
+```bat
+I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
+  "I:\model\q4km\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer" ^
+  --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
+  --max-context 65536 --prefill-chunk 1024 ^
+  --expert-residency host --expert-cache-mib 8192 ^
+  --kv-dtype sk4v4 ^
+  --ngram-table "I:\model\q4km\q8-ngram.ninfer" ^
+  --temperature 0.9 --top-p 0.95 --top-k 20 --min-p 0.0 ^
+  --spec dflash2 --draft-tokens 4
+```
+
+**经典量化（rk8v4，可流式 KV）：**
 
 ```bat
 I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
@@ -142,31 +125,15 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
   --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
   --max-context 131072 --prefill-chunk 2048 ^
   --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
-  --kv-resident 8192 --kv-dtype seal4 ^
+  --kv-resident 8192 --kv-dtype rk8v4 ^
   --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
   --temperature 0.9 --top-p 0.1 --top-k 20 --min-p 0.0 --presence-penalty 0.0 ^
-  --spec dflash2 --draft-tokens 4 ^
-  --vision --vision-residency overlay --vision-max-merged 16384
-```
-
-**GSQ-RCO IQ3_S + q4（速度优先，seal3）：**
-
-```bat
-I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
-  "I:\model\gsq\Qwen4-35B-A3B-GSQ-RCO-IQ3_S.ninfer" ^
-  --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
-  --max-context 131072 --prefill-chunk 2048 ^
-  --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
-  --kv-resident 8192 --kv-dtype seal3 ^
-  --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
-  --temperature 0.9 --top-p 0.1 --top-k 20 --min-p 0.0 --presence-penalty 0.0 ^
-  --spec dflash2 --draft-tokens 4 ^
-  --vision --vision-residency overlay --vision-max-merged 16384
+  --spec dflash2 --draft-tokens 4
 ```
 
 #### 35B · MTP 3（草稿 KV bf16）
 
-**UD-IQ4_XS + q4（质量优先，seal4）：**
+**UD-IQ4_XS + q4（rk8v4）：**
 
 ```bat
 I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
@@ -174,39 +141,25 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
   --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
   --max-context 131072 --prefill-chunk 2048 ^
   --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
-  --kv-resident 8192 --kv-dtype seal4 ^
+  --kv-resident 8192 --kv-dtype rk8v4 ^
   --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
   --temperature 0.9 --top-p 0.1 --top-k 20 --min-p 0.0 --presence-penalty 0.0 ^
-  --spec mtp --draft-tokens 3 --mtp-kv-dtype bf16 ^
-  --vision --vision-residency overlay --vision-max-merged 16384
-```
-
-**GSQ-RCO IQ3_S + q4（速度优先，seal3）：**
-
-```bat
-I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
-  "I:\model\gsq\Qwen4-35B-A3B-GSQ-RCO-IQ3_S.ninfer" ^
-  --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
-  --max-context 131072 --prefill-chunk 2048 ^
-  --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
-  --kv-resident 8192 --kv-dtype seal3 ^
-  --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
-  --temperature 0.9 --top-p 0.1 --top-k 20 --min-p 0.0 --presence-penalty 0.0 ^
-  --spec mtp --draft-tokens 3 --mtp-kv-dtype bf16 ^
-  --vision --vision-residency overlay --vision-max-merged 16384
+  --spec mtp --draft-tokens 3 --mtp-kv-dtype bf16
 ```
 
 #### 35B 配置选择
 
-| 场景 | 模型 | KV | spec | decode（128K 固定测试） |
+| 场景 | 模型 | KV | spec | decode（16K 实测，512 token） |
 |---|---|---|---:|---:|
-| 质量优先 · DFlash2 | UD-IQ4_XS | seal2 | DFlash2 4 | 60.2 |
-| 速度优先 · DFlash2 | GSQ IQ3_S | seal3 | DFlash2 4 | 84.7 |
-| 质量优先 · MTP | UD-IQ4_XS | seal3 | MTP 3 bf16 | 54.3 |
-| 速度优先 · MTP | GSQ IQ3_S | seal3 | MTP 3 bf16 | 65.0 |
+| 最省 KV · DFlash2 | UD-IQ4_XS | sk2v2 | DFlash2 4 | 83.3 |
+| 均衡 · DFlash2 | UD-IQ4_XS | sk4v2 | DFlash2 4 | 80.5 |
+| 高质量 · DFlash2 | UD-IQ4_XS | sk4v4 | DFlash2 4 | 78.6 |
+| 经典量化 · DFlash2 | UD-IQ4_XS | rk8v4 | DFlash2 4 | 71.7 |
 
-- 公共参数：`--expert-cache-mib 8000 --host-kv-mib 2048 --kv-resident 8192 --prefill-chunk 2048`
-- 短上下文可把 `--kv-resident` 调大；128K 下 resident 8192 的 prefill/decode 最平衡
+
+- sealed（sk4v4/sk4v2/sk2v2）必须整段常驻设备：不能配 `--kv-resident` 或 `--kvmem` 流式窗口。
+- rk8v4/int8 可配合 `--kv-resident 8192` 与 `--host-kv-mib` 做长上下文流式。
+- 16 GB 卡上专家缓存是解码速度的关键（2 GiB 时约 25 tok/s，8 GiB 时约 58-79 tok/s）。
 
 #### 27B（历史配置）
 
@@ -240,7 +193,7 @@ I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
 
 | 表 | 大小 | 用途 | 地址 |
 |---|---:|---|---|
-| q4-ngram（IQ4_NL） | 10.7 GiB（源 11.52 GB） | **默认**；128K MTP 3 接受率：UD-IQ4_XS seal3 56.0% / rk8v4 56.0%，GSQ seal3 66.7% / seal2 58.7% | [unsloth engram](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/file/view/master/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file) |
+| q4-ngram（IQ4_NL） | 10.7 GiB（源 11.52 GB） | **默认**；16K DFlash2 4 实测接受率：sk2v2 35.1% / sk4v4 35.0% / sk4v2 33.7% / rk8v4 31.9% / int8 31.5% | [unsloth engram](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/file/view/master/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file) |
 | q8-ngram（Q8_0） | 20.3 GiB（源 21.76 GB） | 高精度对照；128K 固定测试未重测 | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/file/view/master/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) |
 
 GSQ 工件只带 n-gram 配置，不带表数据，需要显式传入：
@@ -349,15 +302,15 @@ restore；没有持久副本时降级丢弃并打日志，不再让 worker 退�
 
 ### KV 精度
 
-| | `nvfp4` | `rk8v4` |
-|---|---:|---:|
-| 52,864 窗口 runtime | **1.62 GiB** | 1.99 GiB |
-| 启动 free | **835.8 MiB** | 645.9 MiB |
-| 鹈鹕 decode（draft 4） | **73.2 tok/s** | 68.6 tok/s |
-| 接受率 | **58.6%** | 51.3% |
+| | `nvfp4` | `rk8v4` | `sk4v4`（sealed） | `sk2v2`（sealed） |
+|---|---:|---:|---:|---:|
+| 16K KV payload | 106.1 MiB | 143.6 MiB | 103.0 MiB | **63.0 MiB** |
+| 16K 序列 state | 189.9 MiB | 227.4 MiB | 189.3 MiB | **149.3 MiB** |
+| DFlash2 4 decode（16K） | 未测 | 71.7 tok/s | 78.6 tok/s | **83.3 tok/s** |
+| 接受率 | 未测 | 31.9% | 35.0% | **35.1%** |
 
-`nvfp4` 是 16 GB 卡默认；`rk8v4` 的 key 保持 INT8，理论长上下文检索更稳，
-代价是多约 0.37 GiB、decode 慢约 6%。
+`nvfp4` 是 16 GB 卡默认；`rk8v4` 的 key 保持 INT8，可流式 KV；最新 sealed 参数
+`sk4v4/sk4v2/sk2v2` 的页按 4/2 bits 封存，payload 最小但不支持流式 KV，长上下文必须整段驻留设备。
 
 ### 召回
 
