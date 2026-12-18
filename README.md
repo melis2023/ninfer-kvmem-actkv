@@ -110,6 +110,19 @@ GSQ-RCO IQ3_S，单次运行，`--prefill-chunk 1024 --expert-cache-mib auto`，
 | int8 | DFlash2 4 | 135.1 | 24,115/34,608 (69.7%) | 79.3 KB |
 | int8 | MTP 3 | 120.4 | 23,878/26,667 (89.5%) | 75.7 KB |
 
+**HTML 生成：不限输出（2026-12-18，WebUI 接口）**
+
+GSQ-RCO IQ3_S，`--kv-dtype sk4v4 --kv-resident all --prefill-chunk 1024 --expert-cache-mib auto`，
+q8 表，`--max-context 262144`；请求不传 `max_tokens`、不传 `ignore_eos`、不传 `reasoning_effort`
+（服务端默认 xhigh），等模型自行停止。`output` 为完成 token 数（含思考），`accept` 为草稿接受比例。
+
+| KV | spec | output | decode | accept | 耗时 | HTML |
+|---|---|---:|---:|---:|---:|---:|
+| sk4v4 | DFlash2 4 | 30,794 | **86.0** | 19,589/44,824 (43.7%) | 359.1 s | 17.3 KB |
+| sk4v4 | MTP 3 | 26,578 | 80.8 | 17,172/28,221 (60.8%) | 329.3 s | 15.0 KB |
+
+两次都以 `finish_reason: stop` 自行结束（xhigh 思考约 5-6 万字符后才写 HTML）。
+
 32768 token 的长输出下：DFlash2 以 rk8v4 最快（183.2 tok/s），int8 次之（135.1），sk4v4 为 111.5；
 MTP 的三种格式接近（115.1-122.9），sk4v4 最高。生成物是完整的 HTML5 鹈鹕骑车动画文件。
 
