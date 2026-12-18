@@ -58,20 +58,25 @@ sealed 必须整段 KV 常驻显存：不接受 `--kv-resident`、`--host-kv-mib
 | int8 | GSQ IQ3_S | 4096 | 2.26k | **59.5** | 534.1 MiB | 294.3 MiB |
 | int8 | GSQ IQ3_S | all | 1.96k | 49.9 | 1.65 GiB | 1.42 GiB |
 
-**MTP 3（draft KV bf16）**
+**MTP 3（draft KV bf16）：sealed（--kv-resident all）**
 
-| KV | --kv-resident | 模型 | prefill | decode |
-|---|---|---|---:|---:|
-| sk4v4 | all | UD-IQ4_XS | 1.93k | 67.0 |
-| sk4v4 | all | GSQ IQ3_S | 2.54k | 76.3 |
-| sk4v2 | all | UD-IQ4_XS | 1.96k | 90.9 |
-| sk4v2 | all | GSQ IQ3_S | 2.56k | 40.7 |
-| sk2v2 | all | UD-IQ4_XS | 1.97k | 95.9 |
-| sk2v2 | all | GSQ IQ3_S | 2.57k | 108.9 |
-| rk8v4 | 4096 | UD-IQ4_XS | 1.74k | 66.3 |
-| rk8v4 | 4096 | GSQ IQ3_S | 2.16k | 57.3 |
-| int8 | 4096 | UD-IQ4_XS | 1.69k | 39.4 |
-| int8 | 4096 | GSQ IQ3_S | 2.17k | 56.4 |
+| KV | 模型 | prefill | decode |
+|---|---|---:|---:|
+| sk4v4 | UD-IQ4_XS | 1.93k | 67.0 |
+| sk4v4 | GSQ IQ3_S | 2.54k | 76.3 |
+| sk4v2 | UD-IQ4_XS | 1.96k | 90.9 |
+| sk4v2 | GSQ IQ3_S | 2.56k | 40.7 |
+| sk2v2 | UD-IQ4_XS | 1.97k | 95.9 |
+| sk2v2 | GSQ IQ3_S | 2.57k | 108.9 |
+
+**MTP 3（draft KV bf16）：rk8v4 / int8（--kv-resident 4096）**
+
+| KV | 模型 | prefill | decode |
+|---|---|---:|---:|
+| rk8v4 | UD-IQ4_XS | 1.74k | 66.3 |
+| rk8v4 | GSQ IQ3_S | 2.16k | 57.3 |
+| int8 | UD-IQ4_XS | 1.69k | 39.4 |
+| int8 | GSQ IQ3_S | 2.17k | 56.4 |
 
 `--kv-resident 4096` 与 `all` 的差异（rk8v4/int8 可流式，sealed 不可）：
 
