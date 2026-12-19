@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
         o.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(512);
         o.kv_cache = ninfer::test::kvmem_test_storage(argv[2]);
         o.context_cache.enabled = false;
-        o.use_cuda_graph = ninfer::test::kvmem_test_graph(argv[3]); o.device_profile = "off";
+        o.cuda_graph_mode = ninfer::test::kvmem_test_graph(argv[3]); o.device_profile = "off";
         if (argc >= 6 && std::stoul(argv[5]) != 0) {
             o.speculative.backend = ninfer::SpeculativeBackend::Mtp;
             o.speculative.draft_tokens = static_cast<std::uint32_t>(std::stoul(argv[5]));

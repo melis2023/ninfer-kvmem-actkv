@@ -781,6 +781,7 @@ std::string format_server_start_json(
         {"default_thinking",
          options.enable_thinking ? Json(*options.enable_thinking) : Json(nullptr)},
         {"default_thinking_budget", std::move(default_thinking_budget)},
+        {"thinking_answer_reserve", options.thinking_answer_reserve},
         {"reasoning_loop", product::reasoning_loop_name(options.reasoning_loop)},
         {"default_reasoning_effort", std::move(default_reasoning_effort)},
         {"default_preserve_thinking",

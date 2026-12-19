@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
         o.prefill_chunk = 128;
         o.kv_cache = ninfer::test::kvmem_test_storage(argv[2]);
         o.context_cache.enabled = false;
-        o.use_cuda_graph = ninfer::test::kvmem_test_graph(argv[4]);
+        o.cuda_graph_mode = ninfer::test::kvmem_test_graph(argv[4]);
         o.device_profile = "off";
         ninfer::Engine engine(o);
         const auto memory = engine.memory_summary();

@@ -88,6 +88,14 @@ void cases(const fs::path& root) {
 } // namespace
 
 int run_peer_preflight_test() {
+    // The tree this test fabricates is Linux sysfs, whose device directories are spelled with
+    // colons ("0000:01:00.0"), which Windows cannot create. There is no sysfs on Windows either, so
+    // the reader under test is never given one here: the cases are skipped rather than made to
+    // pass against a directory layout the reader would not meet.
+#ifdef _WIN32
+    std::cout << "SKIP: peer preflight reads Linux sysfs\n";
+    return 0;
+#else
     const fs::path root =
         fs::temp_directory_path() / ("ninfer-peer-preflight-" + std::to_string(std::rand()));
     try {
@@ -102,4 +110,5 @@ int run_peer_preflight_test() {
     if (failures != 0) { return 1; }
     std::cout << "peer preflight tests passed\n";
     return 0;
+#endif
 }

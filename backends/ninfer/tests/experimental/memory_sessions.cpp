@@ -53,7 +53,7 @@ int main(int argc, char** argv) {
         options.prefill_chunk = 128;
         options.kv_cache = argc >= 4 ? ninfer::test::kvmem_test_storage(argv[3])
                                     : ninfer::KvCacheStorage::Int8Group64;
-        if (argc == 5) options.use_cuda_graph = ninfer::test::kvmem_test_graph(argv[4]);
+        if (argc == 5) options.cuda_graph_mode = ninfer::test::kvmem_test_graph(argv[4]);
         options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(512);
         options.kvmem = {.selected_tokens = 384, .reserve_tokens = 128,
             .host_bytes = ninfer::test::kvmem_test_host_bytes(230ULL << 20, options.kv_cache),

@@ -907,6 +907,17 @@ const WeightParent& MaterializedArtifact::device_parent(ObjectHandle handle) con
     return *objects_[handle.index].device;
 }
 
+const WeightParent& MaterializedArtifact::device_replica(ObjectHandle handle,
+                                                         std::size_t rank) const {
+    const auto& storage = objects_.at(handle.index);
+    if (storage.device && storage.device_rank == rank) { return *storage.device; }
+    const auto found = storage.replicas.find(rank);
+    if (found == storage.replicas.end()) {
+        throw ArtifactError("object has no replica on requested rank");
+    }
+    return found->second;
+}
+
 const WeightParent& MaterializedArtifact::host_parent(ObjectHandle handle) const {
     if (handle.index >= objects_.size() || !objects_[handle.index].host) {
         throw ArtifactError("object has no Host weight backing");
@@ -1290,7 +1301,8 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         }
         const auto& arena    = out.arenas_[placement.rank];
         const auto rank_capacity = plan.device_capacity(placement.rank);
-        if (object.device || !arena || geometry.bytes != placement.bytes ||
+        if ((!placement.replica && object.device) || object.replicas.contains(placement.rank) ||
+            !arena || geometry.bytes != placement.bytes ||
             (placement.transcode && object.host)) {
             throw ArtifactError("invalid or duplicate device placement");
         }
@@ -1309,8 +1321,14 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             divisor = read_divisor(reader, stored, stored_geometry, {}, out.stats_,
                                    placement.selection ? placement.selection->rows.front().first : 0);
         }
-        object.device = WeightParent{geometry, static_cast<const std::byte*>(storage.data),
-                                     divisor, stored_geometry.format};
+        WeightParent parent{geometry, static_cast<const std::byte*>(storage.data), divisor,
+                            stored_geometry.format};
+        if (placement.replica) {
+            object.replicas.emplace(placement.rank, std::move(parent));
+        } else {
+            object.device      = std::move(parent);
+            object.device_rank = placement.rank;
+        }
     }
     const UploadTotals upload =
         zeroed ? clear_device_objects(plan, out.arena_bases(), device, phase, host_total)

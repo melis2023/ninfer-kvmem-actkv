@@ -91,6 +91,9 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                                     "artifacts");
     }
     options.context_cache.mode = ContextCacheMode::Legacy;
+    if (!options.context_cache.host_cache_sharing) {
+        options.context_cache.host_cache_sharing = true;
+    }
     return options;
 }
 

@@ -525,7 +525,7 @@ void download(const Reference& reference, const std::string& commit, const std::
 // developer mode), as that client does too.
 void link_snapshot(const fs::path& repository, const std::string& commit, const std::string& file,
                    const fs::path& blob) {
-    const fs::path entry = repository / "snapshots" / commit / fs::path(file);
+    const fs::path entry = (repository / "snapshots" / commit / fs::path(file)).make_preferred();
     fs::create_directories(entry.parent_path());
     std::error_code error;
     fs::remove(entry, error);
@@ -610,7 +610,7 @@ fs::path fetch(const Reference& reference, const Report& report) {
             const std::string file = choose_file(reference, files);
             report("using the cached " + reference.repository + ":" + file + " at revision " +
                    commit.substr(0, 10) + (offline ? " (HF_HUB_OFFLINE)" : " (the Hub is out of reach)"));
-            return snapshot / fs::path(file);
+            return (snapshot / fs::path(file)).make_preferred();
         }
         throw std::runtime_error(offline ? "HF_HUB_OFFLINE is set and the cache holds no " +
                                                reference.repository
@@ -618,7 +618,8 @@ fs::path fetch(const Reference& reference, const Report& report) {
                                                reference.repository + ", and the cache holds none");
     }
     const std::string file  = choose_file(reference, revision->files);
-    const fs::path snapshot = repository / "snapshots" / revision->commit / fs::path(file);
+    const fs::path snapshot =
+        (repository / "snapshots" / revision->commit / fs::path(file)).make_preferred();
     std::error_code error;
     if (fs::exists(snapshot, error)) {
         record_commit(repository, revision->commit);

@@ -94,6 +94,17 @@ bool wddm_evictable_budget() noexcept {
 DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
     if (bytes == 0) { return; }
 
+    // Under WDDM the driver overcommits a cudaMalloc and only fails once the pages are touched, so
+    // a request past the device would otherwise succeed here. Asking first keeps the refusal (and
+    // its DeviceMemoryExhausted) at the allocation, which is what callers that size an attempt
+    // against the device handle; a device that cannot be asked falls through to cudaMalloc's own
+    // answer.
+    std::size_t free_bytes = 0, total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess && bytes > free_bytes) {
+        throw DeviceMemoryExhausted("cudaMalloc of " + std::to_string(bytes >> 20) + " MiB does not fit " +
+                                    std::to_string(free_bytes >> 20) + " MiB free on the device");
+    }
+
     void* ptr             = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, bytes);
     if (err != cudaSuccess) { throw_malloc_failure(err); }

@@ -618,6 +618,11 @@ int failure_control(DeviceContext& device, const std::filesystem::path& path, bo
     options.pair_capacity = kPairs;
     options.cache_bytes = 0;
     options.staging_bytes = 4096;
+#ifdef _WIN32
+    // Windows does not allow truncating a file the delivery holds open, so shorten it before it
+    // opens them; the read fails the same way.
+    if (!omit_wait) { std::filesystem::resize_file(fixture.paths.front(), 0); }
+#endif
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
     failures.fill();
@@ -630,8 +635,10 @@ int failure_control(DeviceContext& device, const std::filesystem::path& path, bo
     CUDA_CHECK(cudaStreamSynchronize(device.stream));
     std::fill(routes.begin(), routes.end(), 0);
     ids.copy_from_host(routes.data(), ids.bytes);
-    if (!omit_wait) { std::filesystem::resize_file(fixture.paths.front(), 0); }
     const auto call = delivery.begin(0, static_cast<const std::int32_t*>(ids.p), kPairs, device.stream);
+#ifndef _WIN32
+    if (!omit_wait) { std::filesystem::resize_file(fixture.paths.front(), 0); }
+#endif
     if (omit_wait) {
         inspect<<<kPairs, 32, 0, device.stream>>>(delivery.tables(0), call.missing_ids, kPairs, 0,
             static_cast<unsigned long long*>(failures.p), static_cast<unsigned long long*>(visited.p));
@@ -669,7 +676,7 @@ int admission_boundaries(DeviceContext& device) {
         options.cache_bytes = 0;
         bool rejected = false;
         try { ExpertDelivery delivery(device.rank(0), {}, {layer}, options); }
-        catch (const std::invalid_argument& error) {
+        catch (const DeviceMemoryExhausted& error) {
             rejected = std::string(error.what()).find("expert delivery: a layer bank needs ") == 0;
         }
         if (!rejected) { throw std::runtime_error("a layer bank consumed the reserved budget"); }

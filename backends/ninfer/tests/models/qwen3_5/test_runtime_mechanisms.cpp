@@ -326,13 +326,12 @@ void test_round_layout() {
         auto address = reinterpret_cast<std::uintptr_t>(storage.data());
         address      = (address + 255) & ~std::uintptr_t(255);
         q36::RoundState wide({reinterpret_cast<void*>(address), bytes}, wide_layout);
-        const bool ordinary = rows > ninfer::kMaximumSpeculativeRows;
-        expect(wide.ordinary.has_value() == ordinary,
-               "MTP keeps an ordinary frame exactly past eight rows");
+        expect(wide.ordinary.has_value(),
+               "MTP keeps an ordinary frame at every batch size");
         expect(wide.mtp_decode && wide.mtp_decode->next_drafts.ne[0] == std::min(int(rows), 8) &&
                    wide.mtp_decode->target_hidden.ne[2] == std::min(int(rows), 8),
                "MTP speculative frames hold at most eight rows");
-        if (ordinary) {
+        {
             expect(wide.ordinary->hidden.ne[1] == int(rows) &&
                        wide.ordinary->mtp_hidden.ne[0] == 32 &&
                        wide.ordinary->mtp_hidden.ne[1] == int(rows) &&

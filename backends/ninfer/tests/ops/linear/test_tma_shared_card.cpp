@@ -149,6 +149,14 @@ int main() {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
+#ifdef NINFER_TMA_STAGED_DESCRIPTORS
+    // The descriptors are staged through one device buffer per device, which is ordered by the
+    // device's single compute stream: two streams on one card would overwrite each other's
+    // descriptors before either kernel reads them. This harness needs the by-value descriptors of
+    // a build without staging; ninfer_nvfp4_tma_staging_race_test covers the staged path.
+    std::cout << "SKIP: descriptors are staged per device, one stream per device\n";
+    return 77;
+#endif
     try {
         const QType fp8 = QType::FP8_E4M3FN_ROW_BF16;
         int failures    = 0;

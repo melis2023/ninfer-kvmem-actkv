@@ -240,13 +240,21 @@ double rel_error(const std::vector<float>& got, const std::vector<double>& want)
     return worst / std::sqrt(ss / double(want.size()));
 }
 
-// BF16 rows: every value within BF16 rounding of the oracle (2^-8 relative, plus a margin for the
-// FP32 arithmetic before the rounding).
-int bf16_wrong(const std::vector<__nv_bfloat16>& got, const std::vector<double>& want) {
+// Only residual sums can cancel before normalization. Use their RMS for the FP32 margin.
+// For a standalone norm keep the pointwise relative margin, even near zero.
+enum class NormInput { Direct, Residual };
+
+int bf16_wrong(const std::vector<__nv_bfloat16>& got, const std::vector<double>& want,
+               NormInput input) {
+    double ss = 0;
+    for (const double w : want) { ss += w * w; }
+    const double rms        = want.empty() ? 0.0 : std::sqrt(ss / double(want.size()));
     int wrong = 0;
     for (std::size_t i = 0; i < want.size(); ++i) {
         const double g = __bfloat162float(got[i]);
-        if (std::abs(g - want[i]) > std::abs(want[i]) * (1.0 / 256 + 1e-5) + 1e-30) { ++wrong; }
+        const double scale = input == NormInput::Residual ? rms : std::abs(want[i]);
+        const double limit = std::abs(want[i]) / 256 + scale * 1e-5 + 1e-30;
+        if (!(std::abs(g - want[i]) <= limit)) { ++wrong; }
     }
     return wrong;
 }
@@ -329,7 +337,7 @@ void row_kernels(int hidden, int tokens, bool moe, std::mt19937& rng) {
         std::vector<std::int8_t> qs;
         std::vector<half2> ds;
         q8_read(q8, qs, ds);
-        expect(bf16_wrong(got, want) == 0, name + " rms_norm bf16");
+        expect(bf16_wrong(got, want, NormInput::Direct) == 0, name + " rms_norm bf16");
         expect(q8_wrong(qs, ds, want) == 0, name + " rms_norm q8");
     }
 
@@ -379,7 +387,7 @@ void row_kernels(int hidden, int tokens, bool moe, std::mt19937& rng) {
         std::vector<__nv_bfloat16> got_mlp(n);
         mlp_in.copy_to_host(got_mlp.data(), n * 2);
         expect(rel_error(got_h, h) < 1e-5, name + " attn_residual h");
-        expect(bf16_wrong(got_mlp, mlp) == 0, name + " attn_residual mlp_in");
+        expect(bf16_wrong(got_mlp, mlp, NormInput::Residual) == 0, name + " attn_residual mlp_in");
         if (moe) {
             std::vector<std::int8_t> qs;
             std::vector<half2> ds;
@@ -454,13 +462,13 @@ void row_kernels(int hidden, int tokens, bool moe, std::mt19937& rng) {
     std::vector<half2> ds;
     q8_read(next_q8, qs, ds);
     expect(rel_error(got_h, h2) < 1e-5, name + " ffn_combine h");
-    expect(bf16_wrong(got_next, next) == 0, name + " ffn_combine next bf16");
+    expect(bf16_wrong(got_next, next, NormInput::Residual) == 0, name + " ffn_combine next bf16");
     expect(q8_wrong(qs, ds, next) == 0, name + " ffn_combine next q8");
     std::cout << "ran  " << name << '\n';
 }
 
-void route(int tokens, std::mt19937& rng) {
-    constexpr int kHidden = 2816, kExperts = 128, kTopK = 8;
+void route(int tokens, std::mt19937& rng, int kTopK = 8) {
+    constexpr int kHidden = 2816, kExperts = 128;
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<float> x(std::size_t(tokens) * kHidden), router(std::size_t(kExperts) * kHidden),
         scale(kExperts);
@@ -1013,6 +1021,7 @@ int main() {
             row_kernels(5376, tokens, false, rng);
         }
         for (const int tokens : {1, 3, 4, 8}) { route(tokens, rng); }
+        route(8, rng, 16);
         for (const int tokens : {9, 16, 37, 64}) { route_decode_rows(tokens, rng); }
         for (const int tokens : {9, 100}) { route_prompt(tokens, rng); }
         route_nan(false, rng);

@@ -376,7 +376,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         options.speculative          = {};
         options.enable_vision        = false;
         options.cuda_graph_mode      = CudaGraphMode::Off;
-        options.context_cache        = ContextCacheOptions{.enabled = false};
+        // No context cache; the families that keep whole state images read the sharing choice
+        // at startup, so it stays resolved.
+        options.context_cache                    = ContextCacheOptions{.enabled = false};
+        options.context_cache.host_cache_sharing = false;
         break;
     default:
         throw std::invalid_argument("Engine purpose is invalid");

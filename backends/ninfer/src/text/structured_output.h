@@ -32,11 +32,13 @@ struct StructuredOutputEnvelope {
 };
 
 class BadWordsFilter;
+class BannedTokens;
 
-// A request's token constraint: a grammar (structured output, strict tool arguments), banned words
-// (bad_words), or both. Its masks admit the tokens that the grammar admits and, while completions
-// are banned (the default), that complete no banned word; accept() throws GrammarViolation for a
-// token the grammar does not admit or that completes a banned word. With completions left to the
+// A request's token constraint: a grammar (structured output, strict tool arguments), banned scripts
+// (banned_scripts), banned words (bad_words), or any of them together. Its masks admit the tokens
+// that the grammar admits, that write no banned script and, while completions are banned (the
+// default), that complete no banned word; accept() throws GrammarViolation for a token the grammar
+// does not admit, that writes a banned script or that completes a banned word. With completions left to the
 // caller (OutputSession, which takes the output back to where such a word began), the masks keep
 // out only the tokens banned at the position the caller returned to.
 class GrammarState {
@@ -49,8 +51,13 @@ public:
     [[nodiscard]] static std::shared_ptr<GrammarState>
     with_bad_words(std::shared_ptr<GrammarState> grammar,
                    std::shared_ptr<const BadWordsFilter> filter);
+    // `grammar` (a state nobody else holds yet, or null for none) keeping `tokens` out of every
+    // column too. Null tokens return `grammar` unchanged.
+    [[nodiscard]] static std::shared_ptr<GrammarState>
+    with_banned_tokens(std::shared_ptr<GrammarState> grammar,
+                       std::shared_ptr<const BannedTokens> tokens);
     [[nodiscard]] std::unique_ptr<GrammarState> fork() const;
-    // False for a state that only bans words: the output is otherwise free.
+    // False for a state that only bans words or scripts: the output is otherwise free.
     [[nodiscard]] bool has_grammar() const noexcept;
     void accept(std::span<const TokenId> tokens);
     // The tokens accepted so far: the generated position of the next column.
@@ -72,14 +79,12 @@ private:
 
 class StructuredCompiler {
 public:
-    StructuredCompiler(std::vector<std::string> decoded_vocab, std::vector<int> stop_tokens);
+    static constexpr std::int64_t kCacheBytes = 256 * 1024 * 1024;
+    StructuredCompiler(std::vector<std::string> decoded_vocab, std::vector<int> stop_tokens,
+                       std::int64_t cache_bytes = kCacheBytes);
     ~StructuredCompiler();
     std::shared_ptr<GrammarState> compile(const StructuredOutputOptions& options,
                                           const StructuredOutputEnvelope& envelope = {});
-    std::shared_ptr<GrammarState> compile_model(const std::string& grammar_source,
-                                               const StructuredOutputOptions& body,
-                                               const std::string& reasoning_close,
-                                               const std::string& continuation = {});
     // A response with no final format of its own: `format`, an XGrammar structural-tag format
     // (free text with a model's tool calls), after the reasoning close when the envelope has one.
     std::shared_ptr<GrammarState> compile_format(const std::string& format,

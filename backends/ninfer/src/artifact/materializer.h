@@ -11,6 +11,7 @@
 #include "core/weight_view.h"
 #include "ninfer/startup.h"
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -36,6 +37,10 @@ struct DevicePlacement {
     // Set when the row-split object is permuted into the panel layout after every upload
     // (Binder::panel_device); the device parent then carries QuantLayout::RowSplitPanel.
     bool panel = false;
+    // Set for a copy of an object on a rank that does not hold its primary placement: a shared
+    // auxiliary (an input gather, say) that several ranks' weights read. The copy is looked up by
+    // rank through MaterializedArtifact::device_replica().
+    bool replica = false;
     // Set for a piece of a stored object (Binder::select_device): `object` is then a handle past
     // the artifact's objects, and the bytes are `selection` of `source`.
     std::optional<ObjectHandle> source;
@@ -170,6 +175,9 @@ public:
     MaterializedArtifact& operator=(const MaterializedArtifact&)     = delete;
 
     [[nodiscard]] const WeightParent& device_parent(ObjectHandle handle) const;
+    // The copy of `handle`'s bytes on `rank`, for an auxiliary several ranks read. Throws when the
+    // rank holds none.
+    [[nodiscard]] const WeightParent& device_replica(ObjectHandle handle, std::size_t rank) const;
     [[nodiscard]] const WeightParent& host_parent(ObjectHandle handle) const;
     [[nodiscard]] std::span<const std::byte> host_bytes(ObjectHandle handle) const;
     [[nodiscard]] bool has_device(ObjectHandle handle) const noexcept;
@@ -227,6 +235,10 @@ private:
 
     struct ObjectStorage {
         std::optional<WeightParent> device;
+        // The rank whose arena holds `device`.
+        std::size_t device_rank = 0;
+        // Copies of the object on the ranks that hold no primary placement, by rank.
+        std::map<std::size_t, WeightParent> replicas;
         std::optional<WeightParent> pinned;
         std::optional<WeightParent> mapped;
         std::optional<WeightParent> host;

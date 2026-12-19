@@ -51,9 +51,9 @@ inline KvCacheStorage kvmem_test_storage(std::string_view name) {
     throw std::invalid_argument("unknown KVMem test KV format: " + std::string(name));
 }
 
-inline bool kvmem_test_graph(std::string_view name) {
-    if (name == "graph") return true;
-    if (name == "eager") return false;
+inline ninfer::CudaGraphMode kvmem_test_graph(std::string_view name) {
+    if (name == "graph") return ninfer::CudaGraphMode::On;
+    if (name == "eager") return ninfer::CudaGraphMode::Off;
     throw std::invalid_argument("unknown KVMem test execution mode: " + std::string(name));
 }
 

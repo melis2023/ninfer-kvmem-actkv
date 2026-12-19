@@ -54,6 +54,11 @@ struct LoadOptions {
     bool prefill_a8 = true;
     // Admit the NVFP4 W4A8 (int8-activation) family; see EngineOptions::nvfp4_w4a8_int.
     bool nvfp4_w4a8_int = false;
+    // See EngineOptions::fp8_fuse_rmsnorm / fp8_fuse_gated_norm: the FP8 A8 producer-norm fusions.
+    bool fp8_fuse_rmsnorm = false;
+    bool fp8_fuse_gated_norm = false;
+    // Admit the FP8 A8 routes on sm_89 ranks; see EngineOptions::ada_fp8.
+    bool ada_fp8 = false;
     // Prefer the dequantising NVFP4 A16 routes over a native-FP4 card's A4 permission; see
     // EngineOptions::nvfp4_w4a16.
     bool nvfp4_w4a16 = false;

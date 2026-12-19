@@ -1,5 +1,7 @@
 #include "models/gemma4/kernels.h"
 
+#include "ninfer/expert_limits.h"
+
 #include "core/device_launch.h"
 #include "core/pdl_arch.cuh"
 #include "models/gemma4/kv_codec.cuh"
@@ -1171,8 +1173,8 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int experts,
                                   ExpertRouteBias held) {
     ninfer::pdl::arch_enter_glue();
     __shared__ float v[kTopkMaxExperts];
-    __shared__ float chosen[8];
-    __shared__ int chosen_id[8];
+    __shared__ float chosen[kMaxExpertsPerToken];
+    __shared__ int chosen_id[kMaxExpertsPerToken];
     const int t = blockIdx.x, e = threadIdx.x;
     const float logit = e < experts ? ops::route_order(logits[std::int64_t(t) * experts + e]) : 0.0f;
     if (e < experts) { v[e] = logit; }
@@ -1236,8 +1238,8 @@ __global__ void route_select_kernel(const float* __restrict__ logits, int tokens
     ninfer::pdl::arch_enter_glue();
     for (int i = threadIdx.x; i < clear_count; i += blockDim.x) { clear[i] = 0; }
     __shared__ __align__(16) float v[kRouteTokens][kTopkMaxExperts];
-    __shared__ float chosen[kRouteTokens * 8];
-    __shared__ int chosen_id[kRouteTokens * 8];
+    __shared__ float chosen[kRouteTokens * kMaxExpertsPerToken];
+    __shared__ int chosen_id[kRouteTokens * kMaxExpertsPerToken];
     __shared__ int cursor[kTopkMaxExperts];
     __shared__ int warp_total[kTopkMaxExperts / 32][2];
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
@@ -1695,8 +1697,8 @@ void route_logits(const float* x, int hidden, int tokens, const float* router, i
 void route(const float* x, int hidden, int tokens, const float* router, const float* expert_scale,
            int experts, int top_k, float* logits, std::int32_t* ids, float* weights,
            cudaStream_t stream, const ExpertRouteBias& held, bool decode) {
-    if (top_k > 8 || top_k > experts || experts > kTopkMaxExperts || hidden % 4 != 0) {
-        throw std::invalid_argument("gemma4 route: at most 8 of 256 experts over whole float4s");
+    if (top_k > kMaxExpertsPerToken || top_k > experts || experts > kTopkMaxExperts || hidden % 4 != 0) {
+        throw std::invalid_argument("gemma4 route: at most 16 of 256 experts over whole float4s");
     }
     if (tokens <= kRouteTokens || (decode && tokens <= kRouteDecodeTokens)) {
         const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
@@ -1718,9 +1720,9 @@ void route_select(const float* x, int hidden, int tokens, const float* router,
                   std::int32_t* ids, float* weights, std::int32_t* bounds, std::int32_t* sorted,
                   std::int32_t* active, std::int32_t* active_count, cudaStream_t stream,
                   const ExpertRouteBias& held, unsigned long long* clear) {
-    if (tokens > kRouteTokens || top_k > 8 || top_k > experts || experts > kTopkMaxExperts ||
+    if (tokens > kRouteTokens || top_k > kMaxExpertsPerToken || top_k > experts || experts > kTopkMaxExperts ||
         hidden % 4 != 0) {
-        throw std::invalid_argument("gemma4 route_select: at most 8 tokens, 8 of 256 experts");
+        throw std::invalid_argument("gemma4 route_select: at most 8 tokens, 16 of 256 experts");
     }
     ninfer::pdl::launch_arch(experts, kRouteSmallThreads, 0, stream, small_route_kernel(tokens), x,
                              hidden, tokens, router, experts, logits);

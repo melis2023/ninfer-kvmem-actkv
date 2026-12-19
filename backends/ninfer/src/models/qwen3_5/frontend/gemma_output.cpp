@@ -39,13 +39,93 @@ struct Reader {
         return text.substr(at).starts_with(token);
     }
 
+    // Whether a value that ends at `end` is followed by a separator or the end of the region.
+    [[nodiscard]] bool separates(std::size_t end) const {
+        while (end < text.size() && std::isspace(static_cast<unsigned char>(text[end])) != 0) {
+            ++end;
+        }
+        return end >= text.size() ||
+               std::string_view(",}]:").find(text[end]) != std::string_view::npos;
+    }
+
     std::optional<std::string> quoted() {
         if (!take(kGemmaQuote)) { return std::nullopt; }
         const std::size_t end = text.find(kGemmaQuote, at);
-        if (end == std::string_view::npos) { return std::nullopt; }
-        std::string out(text.substr(at, end - at));
-        at = end + kGemmaQuote.size();
-        return out;
+        if (end != std::string_view::npos && separates(end + kGemmaQuote.size())) {
+            std::string out(text.substr(at, end - at));
+            at = end + kGemmaQuote.size();
+            return out;
+        }
+        return closed_otherwise(end);
+    }
+
+    // The model sometimes closes a string it opened with the quote token by a plain `"` or a stray
+    // HTML closing tag. The next quote token then opens the following argument's value, so the text
+    // before it ends with `,NAME:`; after the last argument only the closing brackets follow.
+    std::optional<std::string> closed_otherwise(std::size_t end) {
+        std::string_view body = text.substr(at, end == std::string_view::npos ? end : end - at);
+        const auto trim       = [&body] {
+            while (!body.empty() && std::isspace(static_cast<unsigned char>(body.back())) != 0) {
+                body.remove_suffix(1);
+            }
+        };
+        trim();
+        if (end != std::string_view::npos) {
+            if (!body.ends_with(':')) { return std::nullopt; }
+            body.remove_suffix(1);
+            trim();
+            const std::size_t named = body.size();
+            while (!body.empty() && (std::isalnum(static_cast<unsigned char>(body.back())) != 0 ||
+                                     body.back() == '_' || body.back() == '-')) {
+                body.remove_suffix(1);
+            }
+            if (body.size() == named) { return std::nullopt; }
+            trim();
+            if (!body.ends_with(',')) { return std::nullopt; }
+            body.remove_suffix(1);
+        } else {
+            const std::size_t open = body.size();
+            while (!body.empty() && (body.back() == '}' || body.back() == ']')) {
+                body.remove_suffix(1);
+                trim();
+            }
+            if (body.size() == open) { return std::nullopt; }
+        }
+        trim();
+        const std::size_t next = at + body.size();
+        if (body.ends_with('"')) {
+            body.remove_suffix(1);
+        } else if (const std::size_t tag = body.rfind("</");
+                   body.ends_with('>') && tag != std::string_view::npos) {
+            const std::string_view name = body.substr(tag + 2, body.size() - tag - 3);
+            if (name.empty() || name.find_first_of("<> \t\r\n") != std::string_view::npos ||
+                body.find("<" + std::string(name)) != std::string_view::npos) {
+                return std::nullopt;
+            }
+            body = body.substr(0, tag);
+        } else {
+            return std::nullopt;
+        }
+        at = next;
+        return std::string(body);
+    }
+
+    // A value in plain double quotes, as JSON writes one, up to the first unescaped quote that a
+    // separator follows. Text that is no JSON string (a raw line break) is taken as it stands.
+    std::optional<std::string> plain_quoted() {
+        for (std::size_t close = at + 1; close < text.size(); ++close) {
+            if (text[close] == '\\') {
+                ++close;
+                continue;
+            }
+            if (text[close] != '"' || !separates(close + 1)) { continue; }
+            const std::string_view whole = text.substr(at, close + 1 - at);
+            at                           = close + 1;
+            const Json parsed            = Json::parse(whole, nullptr, false);
+            if (parsed.is_string()) { return parsed.get<std::string>(); }
+            return std::string(whole.substr(1, whole.size() - 2));
+        }
+        return std::nullopt;
     }
 
     std::optional<std::string> key() {
@@ -78,6 +158,9 @@ struct Reader {
             return Json(std::move(*s));
         }
         if (at >= text.size()) { return std::nullopt; }
+        if (text[at] == '"') {
+            if (auto s = plain_quoted()) { return Json(std::move(*s)); }
+        }
         if (text[at] == '{') { return object(); }
         if (text[at] == '[') {
             ++at;
@@ -245,7 +328,9 @@ std::string GemmaToolCallDecoder::feed(std::string_view text) {
         if (parse_gemma_call(region_, call)) {
             calls_.push_back(std::move(call));
             ++diagnostics_.structured_call_count;
-        } else {
+        } else if (seeded_bytes_ != 0 ||
+                   region_.find_first_not_of(" \t\r\n") != std::string::npos) {
+            // A marker pair with nothing in it is dropped: it names no call and holds no text.
             diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
             // Only what the model produced: a forced call's head came from the prompt.
             if (seeded_bytes_ == 0) { published.append(kGemmaCallOpen); }

@@ -229,13 +229,14 @@ int test_output_capacity() {
     return failures;
 }
 
+constexpr std::uint32_t kAnswer = 512;
+
 int test_answer_reserve() {
     using ninfer::ThinkingControlOptions;
     using ninfer::runtime::apply_effective_thinking_budget;
     using ninfer::runtime::reserved_thinking_budget;
     int failures                    = 0;
     constexpr std::uint32_t control = 27;
-    constexpr std::uint32_t kAnswer = 512;
     const auto reserved             = [](std::uint32_t capacity) {
         return reserved_thinking_budget(kAnswer, capacity, control);
     };

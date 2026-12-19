@@ -351,15 +351,18 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
         }
     }
     for (const auto& entry : selected_) { rank_count = std::max(rank_count, entry.rank + 1); }
+    for (const auto& demand : demands_) {
+        for (const auto rank : demand.device_replicas) { rank_count = std::max(rank_count, rank + 1); }
+    }
     plan.device_capacity_by_rank.assign(rank_count, 0);
-    const auto place_device = [&](std::size_t index) {
+    const auto place_device = [&](std::size_t index, std::size_t rank) {
         const auto& demand  = demands_[index];
-        const auto rank     = demand.device_rank.value_or(0);
         const auto bytes    = device_bytes(index);
         auto& capacity      = plan.device_capacity_by_rank[rank];
         const auto offset   = align_up(capacity, demand.alignment, "device offset");
         plan.device_objects.push_back({ObjectHandle{index}, offset, bytes, demand.alignment,
-                                       demand.transcode, rank, demand.tail, demand.panel});
+                                       demand.transcode, rank, demand.tail, demand.panel,
+                                       rank != demand.device_rank.value_or(0)});
         capacity = checked_add(checked_add(offset, bytes, "device capacity"), demand.tail,
                                "device capacity");
     };
@@ -394,6 +397,9 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
             evictable.push_back(i);
         } else {
             resident[demand.device_rank.value_or(0)].push_back(i);
+            for (const auto rank : demand.device_replicas) {
+                if (rank != demand.device_rank.value_or(0)) { resident[rank].push_back(i); }
+            }
         }
     }
     // Selected pieces follow their rank's stored objects; on rank 0 they stay ahead of the
@@ -416,7 +422,7 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
                                    entry.tail, "device capacity");
         }
     };
-    for (const std::size_t index : resident[0]) { place_device(index); }
+    for (const std::size_t index : resident[0]) { place_device(index, 0); }
     place_selected(0);
     if (!evictable.empty()) {
         std::stable_sort(evictable.begin(), evictable.end(), [&](std::size_t a, std::size_t b) {
@@ -425,11 +431,11 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
         plan.evictable_tail_offset = align_up(plan.device_capacity_by_rank[0], evictable_alignment,
                                               "evictable tail offset");
         plan.device_capacity_by_rank[0] = plan.evictable_tail_offset;
-        for (const std::size_t index : evictable) { place_device(index); }
+        for (const std::size_t index : evictable) { place_device(index, 0); }
         plan.evictable_tail_bytes = plan.device_capacity_by_rank[0] - plan.evictable_tail_offset;
     }
     for (std::size_t rank = 1; rank < rank_count; ++rank) {
-        for (const std::size_t index : resident[rank]) { place_device(index); }
+        for (const std::size_t index : resident[rank]) { place_device(index, rank); }
         place_selected(rank);
     }
     // The objects that must be pinned lead; those that may stay in the files follow, so the

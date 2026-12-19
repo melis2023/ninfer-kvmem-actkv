@@ -51,8 +51,8 @@ bool refuses(const std::function<void()>& operation, const std::string& fragment
 }
 
 void references() {
-    const auto plain = parse_reference("WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3");
-    expect(plain && plain->repository == "WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3" &&
+    const auto plain = parse_reference("WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all");
+    expect(plain && plain->repository == "WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all" &&
                plain->file.empty(),
            "OWNER/REPO is a reference to the repository's artifact");
     const auto named = parse_reference("neroued/Qwen3.8-27B-nvfp4-NInfer:sub/model.ninfer");

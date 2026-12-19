@@ -75,7 +75,7 @@ int main(int argc, char** argv) {
         options.vision_max_merged_tokens = 256;
         options.kv_cache = argc >= 7 ? ninfer::test::kvmem_test_storage(argv[6])
                                     : ninfer::KvCacheStorage::Int8Group64;
-        if (argc >= 8) options.use_cuda_graph = ninfer::test::kvmem_test_graph(argv[7]);
+        if (argc >= 8) options.cuda_graph_mode = ninfer::test::kvmem_test_graph(argv[7]);
         options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(memory ? 896 : 8192);
         options.context_cache.enabled = false;
         if (memory) options.kvmem = {.selected_tokens = 768, .reserve_tokens = 128,

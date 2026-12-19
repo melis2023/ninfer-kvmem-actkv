@@ -1,6 +1,7 @@
 #include "text/structured_output.h"
 #include "ninfer/request.h"
 #include "text/bad_words.h"
+#include "text/banned_scripts.h"
 #include "text/schema_normalization.h"
 #include "text/string_constraints.h"
 #include <bit>
@@ -307,6 +308,8 @@ struct GrammarState::Impl {
     std::shared_ptr<const std::vector<std::string>> vocabulary;
     std::shared_ptr<const std::vector<std::uint8_t>> stops;
     std::unique_ptr<StringConstraintState> strings;
+    // The tokens of the request's banned scripts, out of every column.
+    std::shared_ptr<const BannedTokens> banned_tokens;
     // The request's banned words, and the filter's state after the text accepted so far.
     std::shared_ptr<const BadWordsFilter> banned;
     BadWordsFilter::State banned_at = BadWordsFilter::kStart;
@@ -339,6 +342,7 @@ std::unique_ptr<GrammarState> GrammarState::fork() const {
     if (impl_->matcher) { matcher = impl_->matcher->Fork(); }
     auto impl = std::make_unique<Impl>(std::move(matcher), impl_->vocab_size, impl_->vocabulary,
                                        impl_->stops, std::move(strings));
+    impl->banned_tokens            = impl_->banned_tokens;
     impl->banned                   = impl_->banned;
     impl->banned_at                = impl_->banned_at;
     impl->accepted                 = impl_->accepted;
@@ -361,6 +365,20 @@ GrammarState::with_bad_words(std::shared_ptr<GrammarState> grammar,
     }
     grammar->impl_->banned    = std::move(filter);
     grammar->impl_->banned_at = BadWordsFilter::kStart;
+    return grammar;
+}
+
+std::shared_ptr<GrammarState>
+GrammarState::with_banned_tokens(std::shared_ptr<GrammarState> grammar,
+                                 std::shared_ptr<const BannedTokens> tokens) {
+    if (!tokens) { return grammar; }
+    if (!grammar) {
+        grammar = std::shared_ptr<GrammarState>(new GrammarState(std::make_unique<Impl>(
+            std::nullopt, static_cast<int>(tokens->vocab_size()), nullptr, nullptr, nullptr)));
+    } else if (tokens->vocab_size() != static_cast<std::size_t>(grammar->impl_->vocab_size)) {
+        throw std::logic_error("banned_scripts tokens and grammar have different vocabularies");
+    }
+    grammar->impl_->banned_tokens = std::move(tokens);
     return grammar;
 }
 
@@ -394,6 +412,9 @@ void GrammarState::accept(std::span<const TokenId> tokens) {
         if (token < 0 || token >= impl_->vocab_size ||
             (impl_->matcher && impl_->matcher->IsTerminated()))
             throw GrammarViolation("generated token violates the structured output grammar");
+        if (impl_->banned_tokens && impl_->banned_tokens->banned(token))
+            throw GrammarViolation("generated token " + std::to_string(token) +
+                                   " writes a banned script (banned_scripts)");
         if (impl_->matcher) {
             auto next = impl_->strings ? std::make_unique<StringConstraintState>(*impl_->strings) : nullptr;
             if ((next && !next->accept(impl_->semantic_bytes(token))) || !impl_->matcher->AcceptToken(token))
@@ -420,8 +441,8 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
     std::fill(masks.begin(), masks.end(), ~std::uint32_t{0});
     // The grammar after each prefix of the drafts the grammar admits, made in order (accepting a
     // token is cheap); the masks, the costly part, then fill one column per thread. A draft the
-    // grammar rejects, or one that completes a banned word, leaves the columns after it
-    // unrestricted.
+    // grammar rejects, one that writes a banned script or one that completes a banned word leaves
+    // the columns after it unrestricted.
     struct Column {
         std::optional<xgrammar::GrammarMatcher> matcher;
         std::unique_ptr<StringConstraintState> strings;
@@ -442,7 +463,10 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
                            banned_at});
         if (col == drafts.size()) break;
         const TokenId token = drafts[col];
-        if (token < 0 || token >= impl_->vocab_size || (matcher && !matcher->AcceptToken(token))) break;
+        if (token < 0 || token >= impl_->vocab_size ||
+            (impl_->banned_tokens && impl_->banned_tokens->banned(token)) ||
+            (matcher && !matcher->AcceptToken(token)))
+            break;
         if (strings && !strings->accept(impl_->semantic_bytes(token))) break;
         if (impl_->banned) {
             const auto next = impl_->banned->advance(banned_at, token);
@@ -467,6 +491,7 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
         if (impl_->banned &&
             (impl_->ban_completions || (ban_position && impl_->ban_position_completions)))
             impl_->banned->clear_banned(column.banned_at, row);
+        if (impl_->banned_tokens) impl_->banned_tokens->clear_banned(row);
         if (ban_position) {
             for (const TokenId token : impl_->ban_tokens)
                 row[static_cast<std::size_t>(token) / 32] &=
@@ -490,11 +515,11 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
         if (std::none_of(row.begin(), row.end(), [](auto word) { return word != 0; }))
             throw std::runtime_error(impl_->matcher
                                          ? "structured output grammar has no admissible next token"
-                                         : "bad_words leave no admissible next token");
+                                         : "the request's bans leave no admissible next token");
     };
     std::vector<std::exception_ptr> errors(columns.size());
     std::vector<std::thread> threads;
-    // Banned words alone cost microseconds a column: without a grammar the columns fill here.
+    // Banned words and scripts alone cost microseconds a column: without a grammar the columns fill here.
     const std::size_t here = impl_->matcher ? std::min<std::size_t>(1, columns.size()) : columns.size();
     for (std::size_t col = here; col < columns.size(); ++col) {
         threads.emplace_back([&, col] {
@@ -517,10 +542,10 @@ struct StructuredCompiler::Impl {
     xgrammar::GrammarCompiler compiler;
     std::mutex mutex;
 
-    Impl(std::vector<std::string> vocab, std::vector<int> stop_ids)
+    Impl(std::vector<std::string> vocab, std::vector<int> stop_ids, std::int64_t cache_bytes)
         : vocabulary(std::make_shared<const std::vector<std::string>>(std::move(vocab))),
           tokenizer(*vocabulary, xgrammar::VocabType::RAW, static_cast<int>(vocabulary->size()), stop_ids),
-          compiler(tokenizer, 4, true, 256 * 1024 * 1024) {
+          compiler(tokenizer, 4, true, cache_bytes) {
         auto flags = std::make_shared<std::vector<std::uint8_t>>(vocabulary->size());
         for (int token : stop_ids) {
             if (token < 0 || static_cast<std::size_t>(token) >= flags->size())
@@ -531,8 +556,9 @@ struct StructuredCompiler::Impl {
     }
 };
 
-StructuredCompiler::StructuredCompiler(std::vector<std::string> vocab, std::vector<int> stops)
-    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(stops))) {}
+StructuredCompiler::StructuredCompiler(std::vector<std::string> vocab, std::vector<int> stops,
+                                       std::int64_t cache_bytes)
+    : impl_(std::make_unique<Impl>(std::move(vocab), std::move(stops), cache_bytes)) {}
 
 StructuredCompiler::~StructuredCompiler() = default;
 
@@ -658,33 +684,5 @@ StructuredCompiler::compile_format(const std::string& format,
     } catch (const std::exception& e) {
         throw std::invalid_argument(std::string("cannot compile tool calls: ") + e.what());
     }
-}
-std::shared_ptr<GrammarState> StructuredCompiler::compile_model(
-    const std::string& source, const StructuredOutputOptions& body, const std::string& close,
-    const std::string& continuation) {
-    validate_structured_output(body);
-    std::lock_guard lock(impl_->mutex);
-    auto compiled = impl_->compiler.CompileGrammar(source);
-    if (!close.empty()) {
-        Json content{{"type", "grammar"}, {"grammar", source}};
-        content = Json{{"type", "sequence"}, {"elements", Json::array({
-            Json{{"type", "any_text"}, {"excludes", Json::array({close})}},
-            Json{{"type", "const_string"}, {"value", close}},
-            Json{{"type", "regex"}, {"pattern", "[ \\t\\r\\n]{0,8}"}}, content})}};
-        compiled = impl_->compiler.CompileStructuralTag(
-            Json{{"type", "structural_tag"}, {"format", content}}.dump());
-    }
-    std::unique_ptr<StringConstraintState> strings;
-    if (body.kind == StructuredOutputKind::JsonSchema) {
-        strings = std::make_unique<StringConstraintState>(normalize_json_schema(body.schema), close);
-        if (!strings->has_constraints()) strings.reset();
-    }
-    xgrammar::GrammarMatcher matcher(compiled);
-    if (!continuation.empty() && !matcher.AcceptString(continuation))
-        throw RequestError(RequestErrorKind::InvalidToolConstraint,
-                           "assistant continuation is not a prefix of the tool grammar");
-    return std::shared_ptr<GrammarState>(new GrammarState(std::make_unique<GrammarState::Impl>(
-        std::move(matcher), impl_->tokenizer.GetVocabSize(),
-        impl_->vocabulary, impl_->stops, std::move(strings))));
 }
 } // namespace ninfer::text

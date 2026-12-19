@@ -34,6 +34,7 @@ enum class SpeculativeBackend : std::uint8_t {
     DFlash2,
     DSpark, // the release's DSpark drafter (DeepSeek-V4.1, Inkling 2)
     DSpine, // a standalone DSpine drafter artifact (SpeculativeOptions::draft_model)
+    DMtp, // Qwen4-35B-A3B MTP followed by a standalone DMTP block
     SoloSpec, // a LoRA draft pass and the target's own verification (--solospec-adapter)
 };
 

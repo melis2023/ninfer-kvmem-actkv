@@ -242,7 +242,7 @@ int main(int argc, char** argv) {
         options.kvmem = {.selected_tokens = 384, .reserve_tokens = 128,
             .host_bytes = 512ULL << 20, .retained_sessions = 2, .verify_transfers = true};
         options.kv_cache = ninfer::test::kvmem_test_storage(argv[2]);
-        options.use_cuda_graph = ninfer::test::kvmem_test_graph(argv[3]);
+        options.cuda_graph_mode = ninfer::test::kvmem_test_graph(argv[3]);
         if (const auto* fast = std::getenv("NINFER_TEST_FAST_PREFILL")) {
             require(std::string(fast) == "0" || std::string(fast) == "1", "NINFER_TEST_FAST_PREFILL must be 0 or 1");
             options.fast_prefill_kernel = fast[0] == '1';

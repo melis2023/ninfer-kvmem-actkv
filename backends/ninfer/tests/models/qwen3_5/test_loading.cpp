@@ -292,6 +292,11 @@ void logical_data_and_instances() {
 
 void shared_stage_auxiliaries() {
     ModelFixture fixture;
+    // An input gather is a GGUF linear's, so the gate and up this test shares are GGUF blocks.
+    fixture.tensor("gate-storage", {24, 128}, QType::GGUF_Q8_0, QuantLayout::GgufBlocks);
+    fixture.tensor("up-storage", {24, 128}, QType::GGUF_Q8_0, QuantLayout::GgufBlocks);
+    fixture.file.root["bindings"]["text/layers/0/mlp/gate"] = {{"object", "gate-storage"}};
+    fixture.file.root["bindings"]["text/layers/0/mlp/up"]   = {{"object", "up-storage"}};
     fixture.tensor("permutation", {128}, QType::INT32);
     fixture.file.root["files"][0]["payload_bytes"] = fixture.file.payload.size();
     const auto offset = fixture.file.root["objects"].back()["offset"].get<std::size_t>();

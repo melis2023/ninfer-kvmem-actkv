@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
             options.speculative.draft_tokens = drafts;
         }
         if (argc >= 8) options.speculative.ngram_draft_tokens = static_cast<std::uint32_t>(std::stoul(argv[7]));
-        if (argc >= 10) options.use_cuda_graph = ninfer::test::kvmem_test_graph(argv[9]);
+        if (argc >= 10) options.cuda_graph_mode = ninfer::test::kvmem_test_graph(argv[9]);
         if (argc == 11) {
             require(std::string(argv[10]) == "adaptive", "expected adaptive");
             options.speculative.mtp_policy = ninfer::MtpDraftPolicy::Adaptive;

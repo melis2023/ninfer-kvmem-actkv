@@ -249,7 +249,12 @@ private:
             if (matches(start, ngram)) { return propose(start + ngram); }
         }
     }
-    if (cursor.matched > size || size - cursor.matched > kLookupHotSpan) { cursor = {}; }
+    // A source is kept only while it is recent: past the span, or older than the ledger it was
+    // matched in, it is forgotten. One that never matched (a lag handed in without its match) is
+    // no source at all, so a miss clears it too.
+    if (cursor.matched == 0 || cursor.matched > size || size - cursor.matched > kLookupHotSpan) {
+        cursor = {};
+    }
     return 0;
 }
 

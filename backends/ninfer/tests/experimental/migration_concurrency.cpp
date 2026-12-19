@@ -23,7 +23,7 @@ int main(int argc, char** argv) {
         o.kvmem = {.selected_tokens = 128, .reserve_tokens = 128,
             .host_bytes = 512ULL << 20, .retained_sessions = 8, .verify_transfers = true};
         o.context_cache.enabled = false;
-        o.use_cuda_graph = true;
+        o.cuda_graph_mode = ninfer::CudaGraphMode::On;
         o.speculative.backend = ninfer::SpeculativeBackend::Mtp;
         o.speculative.draft_tokens = 4;
         o.speculative.mtp_policy = ninfer::MtpDraftPolicy::Adaptive;

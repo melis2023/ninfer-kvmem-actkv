@@ -13,6 +13,14 @@
 
 namespace ninfer::models::qwen3_5::frontend {
 
+// Qwen's call envelope, shared by the parser and by the formats a frontend builds around it.
+inline constexpr std::string_view kToolOpen  = "<tool_call>";
+inline constexpr std::string_view kToolClose = "</tool_call>";
+
+[[nodiscard]] constexpr bool is_qwen_call_delimiter(std::string_view bytes) {
+    return bytes == kToolOpen || bytes == kToolClose;
+}
+
 // Qwen's tool syntax carries each argument as untyped text. This terminal contract records only
 // the supported top-level JSON Schema types needed to normalize that text. A type mismatch remains
 // a structured call for consumer validation; recursive validation is outside this non-strict
