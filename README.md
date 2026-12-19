@@ -13,6 +13,58 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 **完整修补记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。**
 
+#### 8 GB 显卡推荐参数（KVMem）
+
+8 GB 卡上，权重和专家缓存占满显存，长上下文靠 KVMem：完整 KV 历史放 host，GPU 只留
+`budget + gen reserve` 的窗口，省下的显存给 MoE 专家。实测在 RTX 5060 Ti 16 GB 上用
+nvidia-smi 峰值验证整卡显存（含桌面约 1 GiB），均不超过 8 GiB。
+
+```bat
+workers\ninfer\ninfer-serve.exe ^
+  "I:\model\gsq\Qwen4-35B-A3B-GSQ-RCO-IQ3_S.ninfer" ^
+  --host 127.0.0.1 --port 8080 --api-key sk123 --model-id ninfer-35b ^
+  --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
+  --ngram-residency disk ^
+  --max-context 262144 ^
+  --prefill-chunk 256 ^
+  --expert-residency host ^
+  --expert-cache-mib 800 ^
+  --kv-dtype rk8v4 ^
+  --spec mtp --draft-tokens 3 ^
+  --kvmem-budget 16384 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288
+```
+
+要点：
+
+- `--kvmem-budget 16384 --kvmem-gen-reserve 2048`：B+R 的设备窗口，历史 KV 在 host。
+- `--kvmem-host-mib 12288`：host 归档 KV 预算。
+- `--expert-cache-mib 800`：专家缓存严格计入上限（ExpertBudget）。
+- `--prefill-chunk 256`：工作区随 chunk 增长，256 是 8 GB 内的关键折中。
+- `--max-context 262144`：上下文可以开到 256K，KV 在 host，不会撑爆显存。
+- 想更快可以加大 `--expert-cache-mib`（decode 提升最明显），但要相应减小 chunk 或上下文。
+
+### 8 GB 显卡（KVMem）
+
+RTX 5060 Ti 16 GB，8 GB 显存上限配置（`--max-context 262144 --prefill-chunk 256
+--expert-cache-mib 800 --kv-dtype rk8v4 --spec mtp --draft-tokens 3
+--kvmem-budget 16384 --kvmem-gen-reserve 2048`），15,408 token prompt，128 输出：
+
+| 模型 | prefill | decode | MTP 接受率 | 整卡峰值 |
+|---|---:|---:|---:|---:|
+| **GSQ IQ3_S** | 1.20k | **52.3** | 69.7% | 7.74 GiB |
+| UD-IQ4_XS | 841.5 | 38.5 | 70.7% | 7.47 GiB |
+
+同配置的参数扫描（GSQ，单次测量，波动约 ±10%）：
+
+| KV/上下文变体 | prefill | decode |
+|---|---:|---:|
+| rk8v4，128K 上下文 | 1.19k | 51.6 |
+| rk8v4，256K 上下文 | 1.20k | 52.3 |
+| sk4v4，256K 上下文 | 1.31k | 48.1（峰值 8.74 GiB，超出 8 GB） |
+| budget 32K，缓存 800 | 993.1 | 41.7 |
+| budget 16K，缓存 850 | 1.05k | 48.0 |
+
+
 ## Qwen4-35B-A3B 支持（2026-12-07）
 
 ### 速度
@@ -173,36 +225,6 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
 | 最省 KV | GSQ IQ3_S | sk2v2 | DFlash2 4 | **135.6** |
 | 经典量化 | UD-IQ4_XS | rk8v4（4096） | DFlash2 4 | **71.1** |
 | 经典量化 | GSQ IQ3_S | rk8v4（4096） | DFlash2 4 | 68.5 |
-
-#### 8 GB 显卡推荐参数（KVMem）
-
-8 GB 卡上，权重和专家缓存占满显存，长上下文靠 KVMem：完整 KV 历史放 host，GPU 只留
-`budget + gen reserve` 的窗口，省下的显存给 MoE 专家。实测在 RTX 5060 Ti 16 GB 上用
-nvidia-smi 峰值验证整卡显存（含桌面约 1 GiB），均不超过 8 GiB。
-
-```bat
-workers\ninfer\ninfer-serve.exe ^
-  "I:\model\gsq\Qwen4-35B-A3B-GSQ-RCO-IQ3_S.ninfer" ^
-  --host 127.0.0.1 --port 8080 --api-key sk123 --model-id ninfer-35b ^
-  --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
-  --ngram-residency disk ^
-  --max-context 262144 ^
-  --prefill-chunk 256 ^
-  --expert-residency host ^
-  --expert-cache-mib 800 ^
-  --kv-dtype rk8v4 ^
-  --spec mtp --draft-tokens 3 ^
-  --kvmem-budget 16384 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288
-```
-
-要点：
-
-- `--kvmem-budget 16384 --kvmem-gen-reserve 2048`：B+R 的设备窗口，历史 KV 在 host。
-- `--kvmem-host-mib 12288`：host 归档 KV 预算。
-- `--expert-cache-mib 800`：专家缓存严格计入上限（ExpertBudget）。
-- `--prefill-chunk 256`：工作区随 chunk 增长，256 是 8 GB 内的关键折中。
-- `--max-context 262144`：上下文可以开到 256K，KV 在 host，不会撑爆显存。
-- 想更快可以加大 `--expert-cache-mib`（decode 提升最明显），但要相应减小 chunk 或上下文。
 
 #### 27B（历史配置）
 
@@ -367,28 +389,6 @@ sealed 的 payload 最小，但不能像 rk8v4/int8 一样把历史 KV 放到 ho
 | LongMemEval 54 题 | **54/60**（ActKV） |
 | Agent 220K | **30/30** 逐轮工具召回 |
 
-### 8 GB 显卡（KVMem）
-
-RTX 5060 Ti 16 GB，8 GB 显存上限配置（`--max-context 262144 --prefill-chunk 256
---expert-cache-mib 800 --kv-dtype rk8v4 --spec mtp --draft-tokens 3
---kvmem-budget 16384 --kvmem-gen-reserve 2048`），15,408 token prompt，128 输出：
-
-| 模型 | prefill | decode | MTP 接受率 | 整卡峰值 |
-|---|---:|---:|---:|---:|
-| **GSQ IQ3_S** | 1.20k | **52.3** | 69.7% | 7.74 GiB |
-| UD-IQ4_XS | 841.5 | 38.5 | 70.7% | 7.47 GiB |
-
-同配置的参数扫描（GSQ，单次测量，波动约 ±10%）：
-
-| KV/上下文变体 | prefill | decode |
-|---|---:|---:|
-| rk8v4，128K 上下文 | 1.19k | 51.6 |
-| rk8v4，256K 上下文 | 1.20k | 52.3 |
-| sk4v4，256K 上下文 | 1.31k | 48.1（峰值 8.74 GiB，超出 8 GB） |
-| budget 32K，缓存 800 | 993.1 | 41.7 |
-| budget 16K，缓存 850 | 1.05k | 48.0 |
-
-## 快速开始
 ## 快速开始
 
 1. 下载 `.ninfer` 工件，或按下方自行转换。
