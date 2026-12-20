@@ -12,9 +12,9 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 后续会逐步同步ninfer上游，本项目扔作为研究使用。
 # QWEN4 35B-8G RAM
 
-### 8192 token MTP 测速（2026-12-20）
+### 8192 token MTP 测速（2026-12-21）
 
-条件：约 8192 token 的英文长 prompt（实际 8,213–8,217 token，请求开头带随机 nonce 避免前缀缓存命中），
+条件：约 8192 token 的英文长 prompt（实际 8,211–8,215 token，请求开头带随机 nonce 避免前缀缓存命中），
 `max_tokens 128`、流式；MTP 3 drafts；q4 n-gram 表；rk8v4；KVMem 36834/2048。
 速度取自服务日志的 `req#N done` 统计（prefill / decode），显存为 `nvidia-smi` 整卡 used 峰值
 （含桌面基线）。每个模型跑两次。
@@ -41,10 +41,10 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
 
 | 模型 | model-id | prompt tokens | prefill tok/s | decode tok/s | MTP 接受率 | 整卡显存峰值 MiB |
 |---|---|---:|---:|---:|---:|---:|
-| GSQ IQ3_S | ninfer-35b | 8,215 / 8,217 | 1,350 / 1,380 | 43.2 / 44.3 | 65.7% / 67.6% | 7,882 |
-| UD-IQ4_XS | ninfer-35b | 8,213 / 8,215 | 1,330 / 1,710 | 30.4 / 32.2 | 65.7% / 58.6% | 7,498 |
+| GSQ IQ3_S | ninfer-35b | 8,211 / 8,215 | 1,360 / 1,380 | 29.8 / 45.6 | 41.8% / 74.0% | 7,805 / 7,806 |
+| UD-IQ4_XS | ninfer-35b | 8,214 / 8,214 | 1,320 / 1,620 | 23.3 / 33.9 | 38.3% / 65.0% | 7,425 / 7,423 |
 
-两次运行依次列出；prefill 单次波动较大（IQ4 为 1,330 / 1,710），如需调整显存峰值占用，可修改budget大小，以及expert-cache-mib专家数量。
+两次运行依次列出；decode 单次波动较大（GSQ 为 29.8 / 45.6），如需调整显存峰值占用，可修改budget大小，以及expert-cache-mib专家数量。
 
 # QWEN4 35B-16G RAM
 
@@ -86,6 +86,22 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\infer-serve.exe 
 
 两次运行依次列出；128 output 较短，decode 波动较大（MTP GSQ 86.4 / 153.5）。
 该配置 `--expert-cache-mib auto` + `--host-kv-mib 8192`，整卡显存接近 16 GB 上限。
+
+### 128K DFlash2 实测（2026-12-21）
+
+条件：`llm_speedtest` Python 后端（`I:\llama\llm_speedtest-main\python`），128K prompt（131,072 token）、
+128 output、并发 1；GSQ IQ3_S，DFlash2 4 drafts、bf16 草稿 KV；rk8v4 off-stream
+（`--kv-resident 4096 --host-kv-mib 8192`），其余参数同上。
+
+| 指标 | 值 |
+|---|---:|
+| prompt tokens | 131,072 |
+| prefill tok/s | 1,547 |
+| decode tok/s | 96.3 |
+| TTFT | 84.8 s |
+| DFlash2 接受率 | 26.5% |
+
+128K 下接受率低于 8K 的 41.7%：draft 在长上下文里的预测质量下降，decode 也随之下降。
 
 # QWEN3.8 27B
 
