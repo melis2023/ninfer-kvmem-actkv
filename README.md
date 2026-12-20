@@ -86,6 +86,17 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\infer-serve.exe 
 
 该配置 `--expert-cache-mib auto` + `--host-kv-mib 8192`，整卡显存接近 16 GB 上限。
 
+### 64K sk4v4 对比（2026-12-21）
+
+条件：同上，KV 换成 `--kv-dtype sk4v4 --kv-resident all`（sealed KV 整段驻留设备）。
+
+| 模型 | spec | prompt tokens | prefill tok/s | decode tok/s | 接受率 | 整卡显存峰值 MiB |
+|---|---|---:|---:|---:|---:|---:|
+| GSQ IQ3_S | DFlash2 4 | 65,536 | 1,810 | 110.4 | 26.5% | 15,416 |
+| GSQ IQ3_S | MTP 3 | 65,536 | 1,664 | 124.7 | 54.8% | 15,800 |
+| UD-IQ4_XS | DFlash2 4 | 65,536 | 2,569 | 100.3 | 40.3% | 15,588 |
+| UD-IQ4_XS | MTP 3 | 65,536 | 2,629 | 86.2 | 39.0% | 15,581 |
+
 # QWEN3.8 27B
 
 GSQ-RCO IQ3_S + DFlash2 4，256K KVMem：
