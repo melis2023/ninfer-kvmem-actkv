@@ -75,6 +75,9 @@ struct ProposalCall {
     Tensor candidates;                             // I32 [16, K, B]
     Tensor proposal_q;                             // FP32 [16, K, B]
     Tensor confidence;                             // FP32 [K, B], or empty
+    // A positive-temperature row whose config draws by Gumbel takes the selector's coupled draw
+    // (candidate_selector_path's `coupled`) where the drafter selects through it.
+    bool coupled = false;
 };
 
 class Drafter {

@@ -30,9 +30,27 @@ struct DeviceArgs {
     float* confidence; // FP32 [K,B] or null: the selected candidate's softmax(edge) probability
     int steps;
     float softcap; // > 0: each edge becomes softcap * tanh(edge / softcap)
+    bool coupled;  // a Gumbel row draws at the decode key of the position its draft fills
 };
 
+// Whether row `batch` draws by Gumbel-max at the decode key (DeviceArgs::coupled).
+__device__ __forceinline__ bool coupled_row(const DeviceArgs& a, int batch) {
+    return a.coupled && a.configs[batch].draw == kSampleDrawGumbel &&
+           a.configs[batch].temperature > 0.0F;
+}
+
 constexpr int kQ4BlockBytes = 18, kQ4RowBytes = kRank / 32 * kQ4BlockBytes;
+
+// A Gumbel row's truncation of its candidates, the target's filters (SamplingConfig): top_k <= 0
+// keeps every candidate.
+struct Truncation {
+    int top_k   = 0;
+    float top_p = 1.0F, min_p = 0.0F;
+};
+
+__device__ __forceinline__ Truncation truncation(const SamplingConfig& config) {
+    return {config.top_k, config.top_p, config.min_p};
+}
 
 struct alignas(16) SelectorShared {
     union {
@@ -44,11 +62,21 @@ struct alignas(16) SelectorShared {
     int predecessor, base_position;
     float temperature;
     unsigned long long seed;
+    bool gumbel;
+    Truncation cut;
 };
 
-// The probabilities written here are the same FP32 values consumed by the draw.
+// The probabilities written here are the same FP32 values consumed by the draw. A Gumbel row
+// (`gumbel`, coupled_row()) first truncates its candidates as the target truncates its own
+// (sampling_normalize_support): the `cut.top_k` highest edges (the lower lane first on a tie), of
+// those the ones whose weight is at least `cut.min_p` of the largest, and of those the shortest
+// run in edge order whose weight reaches `cut.top_p` of the top-k candidates' weight. It then takes
+// the lane whose log probability plus the Gumbel noise of its token `token` at (seed, position,
+// kSamplePurposeDecode) is largest, as sampling_pick() scores the target's candidates; the lower
+// lane wins a tie. Without the truncation a draw would often fall on a candidate the target's
+// filters exclude, which no verification keeps.
 __device__ int draw_from(float edge, float maximum, float temperature, unsigned long long seed,
-                         int position, float* q) {
+                         int position, bool gumbel, const Truncation& cut, int token, float* q) {
     const int lane = threadIdx.x & 31;
     if (temperature <= 0.0F) {
         const unsigned winners =
@@ -57,9 +85,42 @@ __device__ int draw_from(float edge, float maximum, float temperature, unsigned 
         if (lane < kCandidates) q[lane] = lane == selected ? 1.0F : 0.0F;
         return selected;
     }
-    const float weight      = lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F;
+    float weight = lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F;
+    if (gumbel) {
+        // This lane's rank by edge and the weight of the lanes ranked ahead of it.
+        const float mine = lane < kCandidates ? edge : -CUDART_INF_F;
+        int rank         = 0;
+        float ahead      = 0.0F;
+#pragma unroll
+        for (int j = 0; j < kCandidates; ++j) {
+            const float other  = __shfl_sync(kFullWarpMask, mine, j);
+            const float before = __shfl_sync(kFullWarpMask, weight, j);
+            if (other > mine || (other == mine && j < lane)) {
+                ++rank;
+                ahead += before;
+            }
+        }
+        const int k      = cut.top_k <= 0 ? kCandidates : min(cut.top_k, kCandidates);
+        const bool top_k = lane < kCandidates && rank < k;
+        const float pool = warp_sum(top_k ? weight : 0.0F);
+        bool kept        = top_k;
+        if (cut.min_p > 0.0F && weight < cut.min_p) kept = false; // the largest weight is 1
+        if (cut.top_p < 1.0F && rank > 0 && !(ahead < cut.top_p * pool)) kept = false;
+        weight = kept ? weight : 0.0F;
+    }
     const float probability = weight / warp_sum(weight);
     if (lane < kCandidates) q[lane] = probability;
+    if (gumbel) {
+        float score = -CUDART_INF_F;
+        if (lane < kCandidates && probability > 0.0F) {
+            const float u = sampling_uniform_open(seed, position, kSamplePurposeDecode,
+                                                  static_cast<unsigned int>(token) + 1U);
+            score         = logf(probability) - logf(-logf(u));
+        }
+        const float best       = warp_max(score);
+        const unsigned winners = __ballot_sync(kFullWarpMask, lane < kCandidates && score == best);
+        return winners == 0 ? 0 : __ffs(winners) - 1;
+    }
     float uniform =
         lane == 0 ? sampling_uniform(seed, position, kSamplePurposeDFlash2Proposal, 0U) : 0.0F;
     uniform          = __shfl_sync(kFullWarpMask, uniform, 0);
@@ -76,10 +137,12 @@ __device__ int draw_from(float edge, float maximum, float temperature, unsigned 
 // A warp's draw; with `confidence`, lane 0 also stores the drawn candidate's probability under
 // the softmax of the edges at temperature 1.
 __device__ int draw_rank(float edge, float temperature, unsigned long long seed, int position,
-                         float* q, float* confidence) {
+                         bool gumbel, const Truncation& cut, int token, float* q,
+                         float* confidence) {
     const int lane      = threadIdx.x & 31;
     const float maximum = warp_max(edge);
-    const int selected  = draw_from(edge, maximum, temperature, seed, position, q);
+    const int selected =
+        draw_from(edge, maximum, temperature, seed, position, gumbel, cut, token, q);
     if (confidence != nullptr) {
         const float weight = lane < kCandidates ? __expf(edge - maximum) : 0.0F;
         const float total  = warp_sum(weight);
@@ -158,6 +221,8 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
         shared.base_position = a.positions[batch];
         shared.temperature   = a.configs[batch].temperature;
         shared.seed          = a.configs[batch].seed;
+        shared.gumbel        = coupled_row(a, batch);
+        shared.cut           = truncation(a.configs[batch]);
     }
 #pragma unroll 1
     for (int step = 0; step < a.steps; ++step) {
@@ -165,8 +230,12 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
         score_row(a, column, shared);
         if (warp == 0) {
             const float edge   = lane < kCandidates ? shared.edge[lane] : -CUDART_INF_F;
-            const int selected = draw_rank(edge, shared.temperature, shared.seed,
-                                           shared.base_position + step, a.q + column * kCandidates,
+            const int token    = lane < kCandidates ? a.ids[column * kCandidates + lane] : 0;
+            // A Gumbel row keys the position its draft fills, one past the anchor's.
+            const int position = shared.base_position + step + (shared.gumbel ? 1 : 0);
+            const int selected = draw_rank(edge, shared.temperature, shared.seed, position,
+                                           shared.gumbel, shared.cut, token,
+                                           a.q + column * kCandidates,
                                            a.confidence ? a.confidence + column : nullptr);
             if (lane == 0) {
                 shared.predecessor = a.ids[column * kCandidates + selected];
@@ -196,7 +265,10 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
     const int lane = threadIdx.x, batch = blockIdx.x;
     const auto seed         = a.configs[batch].seed;
     const float temperature = a.configs[batch].temperature;
-    const int position      = a.positions[batch];
+    const bool gumbel       = coupled_row(a, batch);
+    const Truncation cut    = truncation(a.configs[batch]);
+    // A Gumbel row keys the position its draft fills, one past the anchor's.
+    const int position      = a.positions[batch] + (gumbel ? 1 : 0);
     int predecessor_rank    = 0;
 #pragma unroll 1
     for (int step = 0; step < a.steps; ++step) {
@@ -207,9 +279,10 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
                             kCandidates +
                         lane]
                 : -CUDART_INF_F;
-        int selected = draw_rank(edge, temperature, seed, position + step,
-                                 a.q + column * kCandidates,
-                                 a.confidence ? a.confidence + column : nullptr);
+        const int token = lane < kCandidates ? a.ids[column * kCandidates + lane] : 0;
+        int selected    = draw_rank(edge, temperature, seed, position + step, gumbel, cut, token,
+                                    a.q + column * kCandidates,
+                                    a.confidence ? a.confidence + column : nullptr);
         predecessor_rank = selected;
         if (lane == 0) a.drafts[column] = a.ids[column * kCandidates + selected];
     }
@@ -223,7 +296,8 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                                     const Tensor& base_positions,
                                     const SamplingConfig* configs, Tensor& drafts,
                                     Tensor& proposal_q, float* confidence, float edge_softcap,
-                                    const SelectorWorkspace& workspace, cudaStream_t stream) {
+                                    bool coupled, const SelectorWorkspace& workspace,
+                                    cudaStream_t stream) {
     const DeviceArgs args{static_cast<const std::int32_t*>(candidate_ids.data),
                           static_cast<const float*>(unary_scores.data),
                           static_cast<const __nv_bfloat16*>(projected_hidden.data),
@@ -237,7 +311,8 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                           static_cast<float*>(proposal_q.data),
                           confidence,
                           candidate_ids.ne[1],
-                          edge_softcap};
+                          edge_softcap,
+                          coupled};
     if (route == SelectorRoute::Direct) {
         CUDA_CHECK(pdl::launch_consumer({dim3(candidate_ids.ne[2]), dim3(512), 0, stream},
                                         selector_walk_kernel, args));

@@ -18,6 +18,8 @@
 
 namespace {
 
+using ninfer::runtime::BatchWidthPlanner;
+using ninfer::runtime::DraftYield;
 using ninfer::runtime::MaskedWidthController;
 using ninfer::runtime::MaskedWidthSignal;
 using ninfer::runtime::MtpAdaptiveBatchController;
@@ -283,6 +285,32 @@ void the_gate_runs_the_faster_mode() {
     require(losing.speculates() && losing.switches() == 0, "a reset gate did not speculate");
 }
 
+void the_batch_width_follows_drafts_and_cost() {
+    BatchWidthPlanner planner;
+    const std::array<std::uint32_t, 3> widths{2, 4, 7};
+    // Two requests on an RTX 4090.
+    planner.seed(2, 2, 0.0085);
+    planner.seed(2, 4, 0.0109);
+    planner.seed(2, 7, 0.0160);
+    const std::array<std::uint32_t, 2> limits{6, 6}, last{0, 0};
+    const std::array<float, 2> ratios{1.0F, 1.0F}, poor{0.25F, 0.25F};
+    std::array<float, 12> sure{}, unsure{};
+    sure.fill(0.97F);
+    unsure.fill(0.35F);
+    require(planner.select(widths, sure, limits, ratios) == 7, "sure drafts took a narrow round");
+    require(planner.select(widths, unsure, limits, ratios) == 2, "unsure drafts took a wide round");
+    require(planner.select(widths, sure, last, ratios) == 2, "requests at their end took drafts");
+    require(planner.select(widths, sure, limits, poor) == 4,
+            "drafts that fail took the widest round");
+    for (int i = 0; i < 200; ++i) { planner.observe(2, 7, 0.0400); }
+    require(planner.select(widths, sure, limits, ratios) == 4, "a slower width was kept");
+
+    DraftYield yield;
+    require(yield.ratio() == 1.0F, "a new request's drafts were not taken at their probabilities");
+    for (int i = 0; i < 200; ++i) { yield.observe(3.0F, 1); }
+    require(yield.ratio() > 0.3F && yield.ratio() < 0.36F, "the yield missed the kept drafts");
+}
+
 } // namespace
 
 int main() {
@@ -293,11 +321,12 @@ int main() {
         the_masked_width_follows_survival_and_cost();
         the_packed_plan_spends_rows_on_survival();
         the_gate_runs_the_faster_mode();
+        the_batch_width_follows_drafts_and_cost();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());
         return 1;
     }
-    std::puts("adaptive MTP: survival, costs, width selection, masked widths, packed plans and the "
-              "speculation gate ok");
+    std::puts("adaptive MTP: survival, costs, width selection, masked widths, packed plans, the "
+              "speculation gate and batch widths ok");
     return 0;
 }

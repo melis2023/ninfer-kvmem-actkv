@@ -1304,7 +1304,7 @@ Fixed seed when a request omits one.
 
 **Default** off
 
-Draw sampled tokens by Gumbel-max over keyed noise, and MTP-style and DSpark drafts as the drafter's own draws under that noise ([the CLI's coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)); a seed gives other tokens than the default draw.
+Draw sampled tokens by Gumbel-max over keyed noise, and the drafts of MTP-style and DSpark drafters, of the DFlash2 drafters of Muse Glimmer, Inkling 2 and Qwen3.8-Flash-Next and of the Gemma 4 31B's DSpark drafter as the drafter's own draws under that noise ([the CLI's coupled draws](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)); a seed gives other tokens than the default draw.
 
 #### `--greedy`
 

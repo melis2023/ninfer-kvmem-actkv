@@ -384,7 +384,8 @@ public:
     // the MTP block draws draft i of sequence j from its distribution under configs[j] with the key
     // (configs[j].seed, lengths[j] + i + 1, kSamplePurposeDecode), the key of the verification
     // column that draws the target's token at its place; a row at temperature 0 takes the argmax.
-    // The DFlash2 drafter ignores `configs` and proposes greedily.
+    // The DFlash2 drafter proposes greedily, except that under --gumbel-sampling a row whose
+    // config draws by Gumbel at a positive temperature takes its selector's draws under that key.
     std::uint32_t draft(std::span<const std::uint32_t> sequences,
                         std::span<const std::int32_t> anchors, std::span<std::int32_t> out,
                         std::span<std::uint32_t> extents = {}, std::uint32_t steps = 0,

@@ -2726,8 +2726,9 @@ struct Inkling2Core::Impl {
         if (block_drafts != 0) { steps = std::min(steps, block_drafts); }
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> anchors;
-        // DSpark draws each row's drafts with the keys its verification columns draw the target's
-        // tokens with (runtime::draft_sampling); the other drafters stay greedy.
+        // DSpark, and DFlash2 under Gumbel sampling, draw each row's drafts with the keys its
+        // verification columns draw the target's tokens with (runtime::draft_sampling); DSpine
+        // stays greedy.
         std::vector<ops::SamplingConfig> configs;
         std::vector<std::int32_t> lengths;
         for (const auto& request : rows) {

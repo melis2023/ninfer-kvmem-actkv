@@ -80,6 +80,9 @@ struct DFlash2ProposalCall {
     Tensor candidates;                             // I32 [16, K, B]
     Tensor proposal_q;                             // FP32 [16, K, B]
     Tensor confidence;                             // FP32 [K, B]
+    // A row whose config draws by Gumbel at a positive temperature takes the selector's coupled
+    // draw under the target's keyed noise at its frontier (candidate_selector_path's `coupled`).
+    bool coupled = false;
 };
 
 class DFlash2Drafter {

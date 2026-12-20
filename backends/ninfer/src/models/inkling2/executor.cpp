@@ -4250,7 +4250,12 @@ struct Executor::Impl {
             lanes.push_back(spine->lane(s));
             at.push_back(positions[s]);
         }
-        spine->draft(lanes, anchors, at, k, drafts, confidence, stream);
+        // A Gumbel row's DFlash2 drafts are the drafter's own draws under the target's keys there.
+        const bool gumbel = std::any_of(
+            configs.begin(), configs.end(),
+            [](const ops::SamplingConfig& c) { return c.draw == ops::kSampleDrawGumbel; });
+        spine->draft(lanes, anchors, at, k, drafts, confidence, stream,
+                     gumbel ? configs : std::span<const ops::SamplingConfig>{});
     }
 
     void warm_up() {

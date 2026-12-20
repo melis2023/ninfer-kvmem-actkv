@@ -286,7 +286,7 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
                                  p_.predecessor_codebook, p_.successor_codebook, call.frontiers,
                                  call.configs, drafts, proposal_q, work, stream,
                                  confidence.data != nullptr ? &confidence : nullptr,
-                                 c.selector_softcap);
+                                 c.selector_softcap, call.coupled);
 }
 
 std::size_t Drafter::context_workspace_bytes(const Config& c, const Operands& p,

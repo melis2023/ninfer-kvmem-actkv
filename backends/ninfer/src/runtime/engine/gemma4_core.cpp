@@ -2877,7 +2877,14 @@ struct Gemma4Core::Impl {
             std::vector<std::uint32_t> lengths(mtp_sequences.size(), steps);
             if (dspine) {
                 std::vector<float> confidence(mtp_drafts.size());
-                executor.draft(mtp_sequences, mtp_anchors, steps, mtp_drafts, confidence);
+                // A DSpark drafter draws a Gumbel row's drafts under the same keys; without one
+                // every row drafts greedily.
+                const bool gumbel = std::any_of(
+                    mtp_configs.begin(), mtp_configs.end(),
+                    [](const ops::SamplingConfig& c) { return c.draw == ops::kSampleDrawGumbel; });
+                executor.draft(mtp_sequences, mtp_anchors, steps, mtp_drafts, confidence,
+                               gumbel ? std::span<const ops::SamplingConfig>(mtp_configs)
+                                      : std::span<const ops::SamplingConfig>{});
                 for (std::size_t m = 0; m < lengths.size(); ++m) {
                     for (std::uint32_t i = 0; i < steps; ++i) {
                         const float p = confidence[m * steps + i];

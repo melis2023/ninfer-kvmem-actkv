@@ -248,9 +248,12 @@ public:
     // (distinct), the k (1..draft_tokens) greedy drafts after its anchor, the token its next
     // position takes, and each draft's probability under the drafter's refined law;
     // drafts[j * k + i] and confidence[j * k + i] are sequence j's i-th. Returns once both are on
-    // the host.
+    // the host. With `samplers` (one a sequence, runtime/contract/draft_sampling.h) a Gumbel row's
+    // DSpark drafts are the drafter's own draws under the noise of the target's decode keys there;
+    // a DFlash drafter without a Markov head and a DSpine drafter stay greedy.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence);
+               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers = {});
     // widths[j] (1..verify_tokens() + 1) tokens of sequence j (its anchor, then its drafts; without
     // widths, tokens.size() / sequences.size() each) at its next positions, as decode rows: logits
     // one column each, sequence by sequence. The positions advance only with commit().

@@ -193,7 +193,9 @@ selection does not apply target penalties, temperature or top-k/top-p/min-p.
 
 Let predecessor/successor codebooks have shape `[vocab_size,R]` and the hidden projection have
 shape `[R,H]`. The current selector receives its projected hidden g_i as BF16, candidate scores as
-FP32 and codebooks as BF16. For predecessor candidate p and current candidate c:
+FP32 and codebooks as BF16. The codebooks stay in mapped host memory (`Residency::Mapped`): the
+selector reads only the rows of a round's candidates, over the bus. For predecessor candidate p
+and current candidate c:
 
 ```text
 g_i = W_hidden h_i

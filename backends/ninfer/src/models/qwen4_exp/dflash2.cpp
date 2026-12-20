@@ -300,11 +300,13 @@ void DFlash2Drafter::propose(const DFlash2ProposalCall& call, WorkspaceArena& wo
         ops::candidate_selector_path(call.candidates, scores, projected, call.anchors,
                                      codebook_rows(p_.predecessor_codebook),
                                      codebook_rows(p_.successor_codebook), call.frontiers,
-                                     call.configs, drafts, proposal_q, work, stream, &confidence);
+                                     call.configs, drafts, proposal_q, work, stream, &confidence,
+                                     0.0F, call.coupled);
     } else {
         ops::candidate_selector_path(call.candidates, scores, projected, call.anchors,
                                      p_.predecessor_codebook, p_.successor_codebook, call.frontiers,
-                                     call.configs, drafts, proposal_q, work, stream, &confidence);
+                                     call.configs, drafts, proposal_q, work, stream, &confidence,
+                                     0.0F, call.coupled);
     }
 }
 

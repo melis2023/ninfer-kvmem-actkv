@@ -40,9 +40,21 @@ namespace ninfer::ops {
  * A row with configs[b].temperature<=0 selects the lowest candidate rank attaining max(edge) and
  * writes its exact one-hot distribution. A positive-temperature row writes the FP32 softmax of
  * edge/temperature, then draws a candidate with counter key
- * (configs[b].seed,base_positions[b]+i,kSamplePurposeDFlash2Proposal). The selected global id is
- * written to drafts[i,b] and becomes the next predecessor. The Op ignores all other
- * SamplingConfig fields and never updates token_counts.
+ * (configs[b].seed,base_positions[b]+i,kSamplePurposeDFlash2Proposal). With `coupled`, a
+ * positive-temperature row whose configs[b].draw is kSampleDrawGumbel instead first truncates its
+ * candidates as sample() truncates the target's: the configs[b].top_k highest edges (all 16 when
+ * top_k<=0 or top_k>=16; the lower rank first on a tie), of those the ones whose
+ * exp((edge-max)/temperature) is at least configs[b].min_p, and of those the shortest run in edge
+ * order whose weight reaches configs[b].top_p of the top-k candidates' weight; proposal_q is the
+ * renormalized softmax over the kept candidates and zero elsewhere. It then takes the kept
+ * candidate whose log probability plus the Gumbel noise of its token, -log(-log u) with u the
+ * open keyed uniform (configs[b].seed,base_positions[b]+i+1,kSamplePurposeDecode,id+1), is
+ * largest (the lower rank on a tie): the decode key of the position the draft fills, with
+ * base_positions[b] the anchor's position, so the draft and the target's Gumbel draw there
+ * (sample(), speculative_accept_coupled_drafts) agree wherever their distributions do. The
+ * selected global id is written to drafts[i,b] and becomes the next predecessor. The Op ignores
+ * all other SamplingConfig fields (the filters too, in every other row) and never updates
+ * token_counts.
  *
  * drafts is contiguous I32 [K,B] and proposal_q is contiguous FP32 [16,K,B]. With `confidence`,
  * contiguous FP32 [K,B], the Op also stores at [i,b] the selected candidate's probability under
@@ -57,7 +69,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
                              cudaStream_t stream, Tensor* confidence = nullptr,
-                             float edge_softcap = 0.0F);
+                             float edge_softcap = 0.0F, bool coupled = false);
 
 /**
  * The same Op over codebooks stored as ggml Q4_0 rows (a GGUF drafter's, kept as stored): each
@@ -72,7 +84,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
                              cudaStream_t stream, Tensor* confidence = nullptr,
-                             float edge_softcap = 0.0F);
+                             float edge_softcap = 0.0F, bool coupled = false);
 
 // Transient bytes candidate_topk() needs for U columns.
 [[nodiscard]] std::size_t candidate_topk_workspace_capacity_bytes(std::int32_t columns);

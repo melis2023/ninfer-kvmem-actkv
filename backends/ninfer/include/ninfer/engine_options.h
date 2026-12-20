@@ -585,7 +585,7 @@ struct KvmemOptions {
     KvmemQuerySource query_source = KvmemQuerySource::Auto;
     // Draft ring KV storage, independent of the target's kv_cache. BF16 keeps proposal quality;
     // int8 trades some draft accuracy for capacity. There is no requirement to match the target.
-    KvCacheStorage draft_kv_storage = KvCacheStorage::Int8Group64;
+    KvCacheStorage draft_kv_storage = KvCacheStorage::BFloat16;
     // DSpine only (--spec dspine): a separate FP16 ring holding the most recent N target KV
     // tokens, read by the target verify alongside the existing nvfp4 B/R window. DFlash2 and
     // MTP never allocate or read it. A DSpine request without an explicit --kv-dspine-f16

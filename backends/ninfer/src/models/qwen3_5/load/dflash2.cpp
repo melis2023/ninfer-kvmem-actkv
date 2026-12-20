@@ -30,13 +30,17 @@ void bind_dflash2(Bindings& b, DraftWeights& weights, const DraftConfig& config,
         weights.layers[i].attention_conv = convolution("attention_conv");
         weights.layers[i].mlp_conv       = convolution("mlp_conv");
     }
+    // The selector reads a few of the codebooks' rows a round, so they stay in mapped host memory
+    // and the GPU reads those rows over the bus (DFlash2 drafting in docs/drafting.md).
     weights.selector =
         SelectorWeights{b.parameter("dflash2/candidate_selector/hidden_projection",
                                     {extra.selector_rank, h}, {"dflash2/final_hidden"}),
                         b.direct("dflash2/candidate_selector/predecessor_codebook",
-                                 {target.vocab_size, extra.selector_rank}),
+                                 {target.vocab_size, extra.selector_rank}, QType::BF16,
+                                 artifact::Residency::Mapped),
                         b.direct("dflash2/candidate_selector/successor_codebook",
-                                 {target.vocab_size, extra.selector_rank})};
+                                 {target.vocab_size, extra.selector_rank}, QType::BF16,
+                                 artifact::Residency::Mapped)};
 }
 
 } // namespace ninfer::models::qwen3_5::loading

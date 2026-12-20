@@ -176,7 +176,8 @@ python3.11 -m scripts.pods.attach_dflash2 \
 ```
 
 The drafter keeps its BF16 words; `--matrix-format q8_0` stores its projections as Q8_0 blocks,
-251 MB less in the artifact and on the GPU (0.5 GiB of weights instead of 0.8). Without `--spec`
+251 MB less in the artifact and on the GPU. Its two selector codebooks (0.24 GiB in BF16) stay
+in mapped host memory with either format. Without `--spec`
 the engine still drafts with the MTP block; `--spec dflash2 --draft-tokens 4 --draft-min-p 0.7`
 drafts with RadixArk's drafter (up to seven tokens a round), which pays on math and code; on greedy
 prose it ran from 0.89 to 1.09 times as fast as the block, depending on the prompt, the card and the

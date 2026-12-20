@@ -121,10 +121,14 @@ public:
     // (1..draft_tokens) positions after the row's anchor, the token at its position, against the
     // context its lane holds before that position, and each draft's probability under the
     // drafter's refined law, k a row in `drafts` and `confidence`; returns once both are on the
-    // host.
+    // host. With `samplers` (one a row, runtime/contract/draft_sampling.h), a DFlash2, DFlash or
+    // DSpark drafter draws a Gumbel row's drafts instead: its own draws under the noise of the
+    // target's decode keys at the positions they fill (candidate_selector_path's `coupled`). A
+    // DSpine drafter's drafts stay greedy.
     void draft(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> anchors,
                std::span<const std::uint32_t> positions, std::uint32_t k,
-               std::span<std::int32_t> drafts, std::span<float> confidence, cudaStream_t stream);
+               std::span<std::int32_t> drafts, std::span<float> confidence, cudaStream_t stream,
+               std::span<const ops::SamplingConfig> samplers = {});
     // Copies one lane's whole ring into another.
     void copy_lane(std::uint32_t from, std::uint32_t to, cudaStream_t stream);
 
@@ -197,6 +201,8 @@ private:
         bool warmed = false;
     };
     std::unordered_map<std::uint32_t, GraphSlot> draft_graphs_;
+    // The operands hold a coupled call's sampling configs rather than greedy ones.
+    bool sampled_configs_ = false;
     std::unordered_map<std::uint32_t, GraphSlot> commit_graphs_;
 };
 

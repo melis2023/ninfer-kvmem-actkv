@@ -2,8 +2,9 @@
 
 // Adaptive MTP verification width (--adaptive-mtp), shared by the Qwen3.5 Programs and the
 // Qwen3.8-Flash-Next core, the width of a masked drafter's round in the Qwen3.5 Programs
-// (MaskedWidthController), the per-row extents of a packed verification (MtpPackedPlanner), and
-// whether a lone request's rounds commit tokens faster than plain decode steps (SpeculationGate).
+// (MaskedWidthController), the per-row extents of a packed verification (MtpPackedPlanner),
+// whether a lone request's rounds commit tokens faster than plain decode steps (SpeculationGate),
+// and the width of a round of several block-drafted requests (BatchWidthPlanner).
 // Each request keeps an estimate of how far its drafts survive; a batch
 // controller picks the verification width that maximizes expected committed tokens per unit of
 // round cost, moving between widths only after a candidate has won several rounds and a width has
@@ -799,6 +800,99 @@ private:
     double probe_seconds_  = 0.0;
     double plain_tokens_   = 0.0;
     double plain_seconds_  = 0.0;
+};
+
+// How many of a request's drafts survive against what the drafter's probabilities predict: moving
+// averages of both over about 16 rounds, from one draft each.
+class DraftYield final {
+public:
+    void reset() noexcept { *this = DraftYield{}; }
+
+    void observe(float predicted, std::uint32_t accepted) noexcept {
+        predicted_ += kAlpha * (predicted - predicted_);
+        accepted_ += kAlpha * (static_cast<float>(accepted) - accepted_);
+    }
+
+    [[nodiscard]] float ratio() const noexcept {
+        return std::clamp(accepted_ / std::max(predicted_, 0.05F), 0.25F, 2.0F);
+    }
+
+private:
+    static constexpr float kAlpha = 1.0F / 16.0F;
+    float predicted_              = 1.0F;
+    float accepted_               = 1.0F;
+};
+
+// The width, anchor included, of a round whose requests all verify the same number of tokens: of
+// the widths offered, the one with the most expected tokens a second. A draft is expected to
+// survive with the product of the drafter's probabilities up to it, times its request's
+// DraftYield. Round times start from measurements at startup (seed) and follow the rounds run.
+class BatchWidthPlanner final {
+public:
+    static constexpr std::uint32_t kMaximumWidth = kAdaptiveMtpMaximumDrafts + 1;
+
+    void seed(std::size_t batch, std::uint32_t width, double seconds) noexcept {
+        if (valid(batch, width) && seconds > 0.0) {
+            seconds_[batch - 1U][width - 1U] = static_cast<float>(seconds);
+        }
+    }
+
+    void observe(std::size_t batch, std::uint32_t width, double seconds) noexcept {
+        if (!valid(batch, width) || !(seconds > 0.0)) { return; }
+        float& cost = seconds_[batch - 1U][width - 1U];
+        if (cost <= 0.0F) {
+            cost = static_cast<float>(seconds);
+            return;
+        }
+        // A round delayed by the host counts at most twice its width's time.
+        cost += kAlpha * (std::min(static_cast<float>(seconds), 2.0F * cost) - cost);
+    }
+
+    // The drafts expected to survive of the first `drafts` of a row with these probabilities.
+    [[nodiscard]] static float expected(std::span<const float> probabilities, std::uint32_t drafts,
+                                        float ratio) noexcept {
+        float survival = 1.0F, sum = 0.0F;
+        for (std::size_t i = 0; i < std::min<std::size_t>(drafts, probabilities.size()); ++i) {
+            survival *= probabilities[i];
+            sum += std::min(1.0F, ratio * survival);
+        }
+        return sum;
+    }
+
+    // `probabilities` holds each row's, row after row; `limits` the drafts a row can keep.
+    [[nodiscard]] std::uint32_t select(std::span<const std::uint32_t> widths,
+                                       std::span<const float> probabilities,
+                                       std::span<const std::uint32_t> limits,
+                                       std::span<const float> ratios) const noexcept {
+        const std::size_t batch = limits.size();
+        if (widths.empty() || batch == 0) { return 0; }
+        const std::size_t stride = probabilities.size() / batch;
+        std::uint32_t best       = widths.front();
+        float best_rate          = 0.0F;
+        for (const std::uint32_t width : widths) {
+            if (!valid(batch, width) || seconds_[batch - 1U][width - 1U] <= 0.0F) { continue; }
+            float tokens = static_cast<float>(batch);
+            for (std::size_t row = 0; row < batch; ++row) {
+                tokens += expected(probabilities.subspan(row * stride, stride),
+                                   std::min(width - 1U, limits[row]), ratios[row]);
+            }
+            const float rate = tokens / seconds_[batch - 1U][width - 1U];
+            if (rate > best_rate) {
+                best_rate = rate;
+                best      = width;
+            }
+        }
+        return best;
+    }
+
+private:
+    [[nodiscard]] static bool valid(std::size_t batch, std::uint32_t width) noexcept {
+        return batch != 0 && batch <= kAdaptiveMtpMaximumBatch && width != 0 &&
+               width <= kMaximumWidth;
+    }
+
+    static constexpr float kAlpha = 1.0F / 16.0F;
+    std::array<std::array<float, kMaximumWidth>, kAdaptiveMtpMaximumBatch> seconds_{};
 };
 
 } // namespace ninfer::runtime

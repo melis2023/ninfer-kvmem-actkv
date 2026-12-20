@@ -1332,7 +1332,8 @@ struct Executor::Impl {
     }
 
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence) {
+               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers = {}) {
         if (!spine) { throw std::logic_error("gemma4: an executor without a DSpine drafter"); }
         std::vector<std::uint32_t> lanes, at;
         for (std::size_t j = 0; j < sequences.size(); ++j) {
@@ -1344,7 +1345,7 @@ struct Executor::Impl {
             lanes.push_back(spine->lane(s));
             at.push_back(positions[s]);
         }
-        spine->draft(lanes, anchors, at, k, drafts, confidence, stream);
+        spine->draft(lanes, anchors, at, k, drafts, confidence, stream, samplers);
     }
 
     // ---- Workspace -----------------------------------------------------------------------------
@@ -3884,8 +3885,9 @@ void Executor::draft(std::span<const std::uint32_t> sequences,
 
 void Executor::draft(std::span<const std::uint32_t> sequences,
                      std::span<const std::int32_t> anchors, std::uint32_t k,
-                     std::span<std::int32_t> drafts, std::span<float> confidence) {
-    impl_->draft(sequences, anchors, k, drafts, confidence);
+                     std::span<std::int32_t> drafts, std::span<float> confidence,
+                     std::span<const ops::SamplingConfig> samplers) {
+    impl_->draft(sequences, anchors, k, drafts, confidence, samplers);
 }
 
 void Executor::verify(std::span<const std::uint32_t> sequences,

@@ -337,7 +337,8 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
     ops::candidate_selector_path(call.candidates, scores, ones, call.anchors, p_.markov_embedding,
                                  p_.markov_output, call.frontiers, call.configs, drafts,
                                  proposal_q, work, stream,
-                                 confidence.data != nullptr ? &confidence : nullptr, 0.0F);
+                                 confidence.data != nullptr ? &confidence : nullptr, 0.0F,
+                                 call.coupled);
 }
 
 std::size_t Drafter::context_workspace_bytes(const Config& c, const Operands& p,

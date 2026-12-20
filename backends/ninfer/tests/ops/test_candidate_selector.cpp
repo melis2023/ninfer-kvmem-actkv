@@ -31,6 +31,9 @@ constexpr std::int32_t kMaxBatch    = 8;
 // after the correction (0: none; Inkling 2's DFlash2 drafter: 30).
 std::int32_t kCodebookRows = 248320;
 float kEdgeCap             = 0.0F;
+// The Op's `coupled` argument: positive-temperature rows draw by Gumbel-max at the decode key of
+// the position each draft fills.
+bool kCoupled = false;
 
 constexpr PointwiseCriterion kProbabilityCriterion{/*absolute=*/2.0e-6,
                                                    /*relative=*/2.0e-5};
@@ -194,13 +197,94 @@ std::uint64_t splitmix64(std::uint64_t value) {
     return value ^ (value >> 31);
 }
 
-float oracle_uniform(std::uint64_t seed, std::int32_t position) {
+float keyed_uniform(std::uint64_t seed, std::int32_t position, std::int32_t purpose,
+                    std::uint32_t sub) {
     std::uint64_t key = seed;
     key = splitmix64(key ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(position)) *
                             0xD1B54A32D192ED03ULL));
-    key = splitmix64(key ^ (static_cast<std::uint64_t>(ops::kSamplePurposeDFlash2Proposal) << 21));
+    key = splitmix64(key ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(purpose)) << 21) ^
+                     (static_cast<std::uint64_t>(sub) * 0x2545F4914F6CDD1DULL));
     const std::uint32_t bits = static_cast<std::uint32_t>(key >> 40);
     return static_cast<float>(bits) * (1.0F / 16777216.0F);
+}
+
+float oracle_uniform(std::uint64_t seed, std::int32_t position) {
+    return keyed_uniform(seed, position, ops::kSamplePurposeDFlash2Proposal, 0U);
+}
+
+// The Gumbel noise of `token` at the decode key of `position`, as sample() draws it.
+double gumbel_noise(std::uint64_t seed, std::int32_t position, std::int32_t token) {
+    const float u = keyed_uniform(seed, position, ops::kSamplePurposeDecode,
+                                  static_cast<std::uint32_t>(token) + 1U) +
+                    0.5F / 16777216.0F;
+    return -std::log(-std::log(static_cast<double>(u)));
+}
+
+bool coupled_row(const ops::SamplingConfig& config) {
+    return kCoupled && config.draw == ops::kSampleDrawGumbel && config.temperature > 0.0F;
+}
+
+// A coupled row's truncation of its probabilities `q`, as the target truncates its own: the top_k
+// largest (all with top_k <= 0), of those the ones at least min_p of the largest, and of those the
+// shortest run in descending order whose mass reaches top_p of the top-k mass; the kept ones are
+// renormalized. `margin` takes the smallest relative gap to a threshold: between the k-th and the
+// next probability, between a weight and min_p, and between a run's mass and top_p of the pool
+// (sums of at most 1, where single precision errs by about 1e-7).
+void truncate(const ops::SamplingConfig& config, std::span<double> q, double* margin) {
+    std::array<std::int32_t, kCandidates> order{};
+    for (std::int32_t c = 0; c < kCandidates; ++c) { order[c] = c; }
+    std::stable_sort(order.begin(), order.end(),
+                     [&](std::int32_t x, std::int32_t y) { return q[x] > q[y]; });
+    const std::int32_t k =
+        config.top_k <= 0 ? kCandidates : std::min<std::int32_t>(config.top_k, kCandidates);
+    const double largest = q[order[0]];
+    double pool          = 0.0;
+    for (std::int32_t r = 0; r < k; ++r) { pool += q[order[r]]; }
+    if (k < kCandidates) {
+        *margin = std::min(*margin, (q[order[k - 1]] - q[order[k]]) / q[order[k - 1]]);
+    }
+    std::array<bool, kCandidates> kept{};
+    double ahead = 0.0;
+    for (std::int32_t r = 0; r < k; ++r) {
+        const double weight = q[order[r]] / largest;
+        bool keep           = true;
+        if (config.min_p > 0.0F) {
+            *margin = std::min(*margin, std::abs(weight - config.min_p) / config.min_p);
+            keep    = weight >= config.min_p;
+        }
+        if (config.top_p < 1.0F && r > 0) {
+            *margin = std::min(*margin, std::abs(ahead - config.top_p * pool));
+            keep    = keep && ahead < config.top_p * pool;
+        }
+        kept[order[r]] = keep;
+        ahead += q[order[r]];
+    }
+    double mass = 0.0;
+    for (std::int32_t c = 0; c < kCandidates; ++c) { mass += kept[c] ? q[c] : 0.0; }
+    for (std::int32_t c = 0; c < kCandidates; ++c) { q[c] = kept[c] ? q[c] / mass : 0.0; }
+}
+
+// A coupled row's rank: the largest log q plus its token's noise at the position the draft fills,
+// one past the anchor's; `margin` takes the gap to the runner-up. A truncated candidate (q = 0)
+// never wins.
+std::int32_t gumbel_rank(const ops::SamplingConfig& config, std::int32_t position,
+                         std::span<const std::int32_t> ids, std::span<const double> q,
+                         double* margin) {
+    std::int32_t best = 0;
+    double best_score = -std::numeric_limits<double>::infinity();
+    double second     = -std::numeric_limits<double>::infinity();
+    for (std::int32_t c = 0; c < kCandidates; ++c) {
+        const double score = std::log(q[c]) + gumbel_noise(config.seed, position + 1, ids[c]);
+        if (score > best_score) {
+            second     = best_score;
+            best_score = score;
+            best       = c;
+        } else {
+            second = std::max(second, score);
+        }
+    }
+    if (margin != nullptr) { *margin = best_score - second; }
+    return best;
 }
 
 struct WalkResult {
@@ -209,6 +293,8 @@ struct WalkResult {
     // The drawn candidate's probability under the softmax of the edges at temperature 1.
     std::vector<double> confidence;
     std::array<double, kMaxBatch> minimum_decision_margin;
+    // A coupled row's smallest relative gap to a truncation threshold (truncate()).
+    std::array<double, kMaxBatch> minimum_cut_margin;
 };
 
 WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
@@ -220,6 +306,7 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
     result.probabilities.resize(static_cast<std::size_t>(kMaxBatch) * kSteps * kCandidates);
     result.confidence.resize(static_cast<std::size_t>(kMaxBatch) * kSteps);
     result.minimum_decision_margin.fill(std::numeric_limits<double>::infinity());
+    result.minimum_cut_margin.fill(std::numeric_limits<double>::infinity());
     for (std::int32_t batch = 0; batch < kMaxBatch; ++batch) {
         std::int32_t predecessor_rank = 0;
         for (std::int32_t step = 0; step < kSteps; ++step) {
@@ -240,21 +327,41 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
                 for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
                     result.probabilities[candidate_offset(batch, step, candidate)] /= sum;
                 }
-                const double uniform =
-                    oracle_uniform(configs[batch].seed, base_positions[batch] + step);
-                double lower      = 0.0;
-                double cumulative = 0.0;
-                selected          = kCandidates - 1;
-                for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-                    cumulative += result.probabilities[candidate_offset(batch, step, candidate)];
-                    if (uniform < cumulative) {
-                        selected = candidate;
-                        result.minimum_decision_margin[batch] =
-                            std::min(result.minimum_decision_margin[batch],
-                                     std::min(uniform - lower, cumulative - uniform));
-                        break;
+                if (coupled_row(configs[batch])) {
+                    truncate(configs[batch],
+                             std::span<double>(
+                                 result.probabilities.data() + candidate_offset(batch, step, 0),
+                                 kCandidates),
+                             &result.minimum_cut_margin[batch]);
+                    double margin = 0.0;
+                    selected      = gumbel_rank(
+                        configs[batch], base_positions[batch] + step,
+                        std::span<const std::int32_t>(
+                            candidate_ids.data() + candidate_offset(batch, step, 0), kCandidates),
+                        std::span<const double>(
+                            result.probabilities.data() + candidate_offset(batch, step, 0),
+                            kCandidates),
+                        &margin);
+                    result.minimum_decision_margin[batch] =
+                        std::min(result.minimum_decision_margin[batch], margin);
+                } else {
+                    const double uniform =
+                        oracle_uniform(configs[batch].seed, base_positions[batch] + step);
+                    double lower      = 0.0;
+                    double cumulative = 0.0;
+                    selected          = kCandidates - 1;
+                    for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
+                        cumulative +=
+                            result.probabilities[candidate_offset(batch, step, candidate)];
+                        if (uniform < cumulative) {
+                            selected = candidate;
+                            result.minimum_decision_margin[batch] =
+                                std::min(result.minimum_decision_margin[batch],
+                                         std::min(uniform - lower, cumulative - uniform));
+                            break;
+                        }
+                        lower = cumulative;
                     }
-                    lower = cumulative;
                 }
             } else {
                 double best   = lattice[edge_base];
@@ -307,12 +414,23 @@ std::vector<ops::SamplingConfig> choose_configs(const std::vector<std::int32_t>&
             continue;
         }
         configs[batch].temperature = 0.75F + 0.1F * static_cast<float>(batch % 3);
+        configs[batch].draw        = kCoupled ? ops::kSampleDrawGumbel : ops::kSampleDrawInverseCdf;
+        if (kCoupled) {
+            // Filters that cut: every coupled row truncates its candidates as the target would.
+            constexpr std::array<std::int32_t, 4> top_k{64, 12, 16, 8};
+            constexpr std::array<float, 4> top_p{0.9F, 1.0F, 0.8F, 0.95F};
+            constexpr std::array<float, 4> min_p{0.0F, 0.05F, 0.02F, 0.0F};
+            configs[batch].top_k = top_k[(batch / 2) % 4];
+            configs[batch].top_p = top_p[(batch / 2) % 4];
+            configs[batch].min_p = min_p[(batch / 2) % 4];
+        }
         bool found                 = false;
         for (std::uint64_t seed = 1; seed < 100000; ++seed) {
             configs[batch].seed = seed;
             const WalkResult candidate =
                 walk_oracle(candidate_ids, lattice, configs, base_positions);
-            if (candidate.minimum_decision_margin[batch] > 5.0e-3) {
+            if (candidate.minimum_decision_margin[batch] > 5.0e-3 &&
+                candidate.minimum_cut_margin[batch] > 1.0e-4) {
                 found = true;
                 break;
             }
@@ -322,7 +440,8 @@ std::vector<ops::SamplingConfig> choose_configs(const std::vector<std::int32_t>&
     const WalkResult final = walk_oracle(candidate_ids, lattice, configs, base_positions);
     for (std::int32_t batch = 0; batch < kMaxBatch; ++batch) {
         const double minimum_margin = configs[batch].temperature > 0.0F ? 5.0e-3 : 5.0e-4;
-        if (final.minimum_decision_margin[batch] <= minimum_margin) {
+        if (final.minimum_decision_margin[batch] <= minimum_margin ||
+            final.minimum_cut_margin[batch] <= 1.0e-4) {
             throw std::runtime_error(
                 "selector fixture has an unstable decision boundary at B=" + std::to_string(batch) +
                 ": " + std::to_string(final.minimum_decision_margin[batch]));
@@ -346,6 +465,14 @@ int verify_draws(const std::string& label, int batch, const std::vector<int>& id
                 if (configs[b].temperature <= 0 && value != 0 && value != 1) ++failures;
             }
             if (std::abs(mass - 1.0) > 2.0e-6) ++failures;
+            if (coupled_row(configs[b])) {
+                const std::vector<double> qd(q.begin() + base, q.begin() + base + kCandidates);
+                const int selected = gumbel_rank(
+                    configs[b], positions[b] + i,
+                    std::span<const int>(ids.data() + base, kCandidates), qd, nullptr);
+                if (drafts[b * kSteps + i] != ids[base + selected]) ++failures;
+                continue;
+            }
             const float uniform = configs[b].temperature > 0
                                       ? oracle_uniform(configs[b].seed, positions[b] + i)
                                       : 0.0F;
@@ -436,9 +563,14 @@ int run(bool ties = false, bool dependent = false) {
     std::vector<int> host_counts(kTokenDomain, 7);
     DeviceBuffer counts = to_device(host_counts);
     for (auto& config : configs) {
-        config.top_k             = 1;
-        config.top_p             = 0.01F;
-        config.min_p             = 0.9F;
+        // Without `coupled` the Op ignores the draw, as every other field below; a coupled row
+        // keeps its filters, and ignores the rest.
+        if (!kCoupled) { config.draw = ops::kSampleDrawGumbel; }
+        if (!coupled_row(config)) {
+            config.top_k = 1;
+            config.top_p = 0.01F;
+            config.min_p = 0.9F;
+        }
         config.presence_penalty  = 2.0F;
         config.frequency_penalty = 3.0F;
         config.token_counts      = static_cast<int*>(counts.p);
@@ -490,7 +622,8 @@ int run(bool ties = false, bool dependent = false) {
             ops::candidate_selector_path(ids, unary, hidden, anchor, predecessor, successor,
                                          positions,
                                          static_cast<const ops::SamplingConfig*>(config_device.p),
-                                         drafts, q, workspace, stream, &confidence, kEdgeCap);
+                                         drafts, q, workspace, stream, &confidence, kEdgeCap,
+                                         kCoupled);
         };
         launch(nullptr);
         cuda_synchronize();
@@ -617,7 +750,7 @@ int run(bool ties = false, bool dependent = false) {
             tq(dq.data(), DType::FP32, {kCandidates, kSteps, 3});
         ops::candidate_selector_path(ti, tu, th, ta, predecessor, successor, tp,
                                      static_cast<const ops::SamplingConfig*>(dc.p), td, tq,
-                                     workspace, nullptr, nullptr, kEdgeCap);
+                                     workspace, nullptr, nullptr, kEdgeCap, kCoupled);
         cuda_synchronize();
         const auto actual_d = from_device<int>(dd.data(), 3 * kSteps);
         const auto actual_q = from_device<float>(dq.data(), 3 * kSteps * kCandidates);
@@ -671,6 +804,21 @@ int main() {
                 kSteps = steps;
                 failures += run();
             }
+        }
+        {
+            // Coupled Gumbel draws: Qwen's and Inkling 2's codebooks.
+            kCoupled      = true;
+            kCodebookRows = 248320;
+            kEdgeCap      = 0.0F;
+            for (const int steps : {1, 4, 7, 15}) {
+                kSteps = steps;
+                failures += run();
+            }
+            kCodebookRows = 201024;
+            kEdgeCap      = 30.0F;
+            kSteps        = 5;
+            failures += run();
+            kCoupled = false;
         }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " candidate_selector_path\n";
         return failures == 0 ? 0 : 1;

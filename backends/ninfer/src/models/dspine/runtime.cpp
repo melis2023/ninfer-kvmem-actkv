@@ -80,8 +80,11 @@ OperandLayout operand_layout(std::uint32_t k, std::uint32_t rows) {
 }
 
 // Pinned staging: a proposal's inputs (4 x kMaxRows I32), then its drafts and confidences.
+// A proposal's inputs, its drafts and confidences back, then its rows' sampling configs (256
+// aligned).
 std::size_t staging_bytes(std::uint32_t k, std::uint32_t rows) {
-    return 4 * kMaxRows * 4 + 2 * std::size_t(k) * rows * 4;
+    return aligned(4 * kMaxRows * 4 + 2 * std::size_t(k) * rows * 4) +
+           std::size_t(rows) * sizeof(ops::SamplingConfig);
 }
 
 // The commit widths and proposal shape these options reach.
@@ -489,11 +492,11 @@ void Runtime::materialize(const ContextCall& call, cudaStream_t stream) {
 void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> anchors,
                     std::span<const std::uint32_t> positions, std::uint32_t k,
                     std::span<std::int32_t> drafts, std::span<float> confidence,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, std::span<const ops::SamplingConfig> samplers) {
     const std::size_t b = lanes.size();
     require(b >= 1 && b <= options_.draft_rows && anchors.size() == b && positions.size() == b &&
                 k >= 1 && k <= options_.draft_tokens && drafts.size() == b * k &&
-                confidence.size() == b * k,
+                confidence.size() == b * k && (samplers.empty() || samplers.size() == b),
             "a draft names 1..draft_rows rows of 1..draft_tokens drafts");
     for (std::size_t j = 0; j < b; ++j) {
         require(lanes[j] < std::uint32_t(rings_.front()->lane_capacity()) && anchors[j] >= 0 &&
@@ -512,6 +515,34 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     auto* operands = static_cast<std::uint8_t*>(operands_.p);
     CUDA_CHECK(cudaMemcpyAsync(operands + o.inputs, host, 4 * kMaxRows * 4,
                                cudaMemcpyHostToDevice, stream));
+    // Coupled when a row draws by Gumbel at a positive temperature; the operands keep greedy
+    // configs otherwise. Every other row of a coupled call selects greedily.
+    const bool coupled =
+        std::any_of(samplers.begin(), samplers.end(), [](const ops::SamplingConfig& c) {
+            return c.draw == ops::kSampleDrawGumbel && c.temperature > 0.0F;
+        });
+    if (coupled || sampled_configs_) {
+        auto* configs = reinterpret_cast<ops::SamplingConfig*>(
+            static_cast<std::uint8_t*>(staging_->data()) +
+            aligned(4 * kMaxRows * 4 + 2 * std::size_t(options_.draft_tokens) *
+                                           options_.draft_rows * 4));
+        for (std::size_t j = 0; j < options_.draft_rows; ++j) {
+            ops::SamplingConfig config;
+            if (coupled && j < b) {
+                config.temperature = samplers[j].temperature;
+                config.top_k       = samplers[j].top_k;
+                config.top_p       = samplers[j].top_p;
+                config.min_p       = samplers[j].min_p;
+                config.seed        = samplers[j].seed;
+                config.draw        = samplers[j].draw;
+            }
+            configs[j] = config;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(operands + o.configs, configs,
+                                   options_.draft_rows * sizeof(ops::SamplingConfig),
+                                   cudaMemcpyHostToDevice, stream));
+        sampled_configs_ = coupled;
+    }
     const auto rows  = static_cast<std::int32_t>(b);
     const auto steps = static_cast<std::int32_t>(k);
     auto* inputs     = reinterpret_cast<std::int32_t*>(operands + o.inputs);
@@ -533,9 +564,11 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
                        .drafts     = out_drafts,
                        .candidates = candidates,
                        .proposal_q = q,
-                       .confidence = out_confidence};
-    const std::uint32_t key =
-        (static_cast<std::uint32_t>(rows) << 8) | static_cast<std::uint32_t>(steps);
+                       .confidence = out_confidence,
+                       .coupled    = coupled};
+    const std::uint32_t key = (coupled ? 1U << 16 : 0U) |
+                              (static_cast<std::uint32_t>(rows) << 8) |
+                              static_cast<std::uint32_t>(steps);
     replay_graph(draft_graphs_[key], options_.cuda_graphs, stream, [&] {
         work_->reset();
         if (dflash2_) {

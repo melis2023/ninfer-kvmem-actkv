@@ -44,7 +44,9 @@ the launchers pass. DFlash2 accepts every draft count from 1 through 15. Both `g
 `nvfp4` artifacts use the same Engine route, including CUDA Graph, concurrent requests, sampling
 penalties, and prefix reuse. An artifact without the companion weights reports a missing DFlash2
 component when selected. Vision, MTP and DFlash follow the same rule: their weights are required
-only when that component is enabled at startup.
+only when that component is enabled at startup. In every family, DFlash2's two selector codebooks
+stay in mapped host memory, from which a round reads a few of their rows: with Qwen3.8-27B's
+248,320 tokens they would take 0.24 GiB of device memory in BF16.
 
 A Qwen3.6-35B-A3B artifact converted with
 [incoai's DFlash2 drafter](https://huggingface.co/incoai/Qwen3.6-35B-A3B-DFlash2)
@@ -98,20 +100,23 @@ What can still separate a speculative answer from a plain one with the same seed
 floating-point effect of the verification width, as for greedy decoding. DFlash2 verifies its
 retained proposal distribution by rejection sampling.
 
-`--gumbel-sampling` draws each sampled token by Gumbel-max instead: the token whose logit plus
-keyed Gumbel noise (keyed by the seed, the position and the token) is largest. The tokens follow the
-same distribution, but a seed gives other tokens than the default draw, so the option is off by
-default. Drafts from an MTP block (Qwen3.5-core models, Qwen3.8-Flash-Next), from Gemma 4's
-assistant and from the DSpark drafters of Inkling 2 and DeepSeek-V4.1 then are the drafter's own
-draws under the same noise (Inkling 2's among each draft row's 16,384 candidates), so a draft and
-the target's draw agree wherever the two distributions agree. Whether the target keeps more of these
-drafts than of greedy ones depends on the drafter and the temperature: Qwen3.6-35B-A3B's MTP block
-kept fewer at 0.7 and more at 1.0. Lookup drafts, and DSpine's outside the Qwen3.5 core, stay
-greedy; DFlash2 and DSpine on Qwen3.5-core models keep their rejection sampling for the tokens they
-verify. A greedy request drafts and decodes as without the option (on Qwen3.6-35B-A3B, 3 of 3
-answers with the same bytes and log probabilities). One request, three prompts, seeds 1 to 3, 256
-tokens a response, on an A40 (2026-11-11) and, for
-Qwen3.6-35B-A3B, an RTX 5090 (2026-11-12):
+`--gumbel-sampling` draws each sampled token by Gumbel-max instead: the token whose logit plus keyed
+Gumbel noise (keyed by the seed, the position and the token) is largest. The tokens follow the same
+distribution, but a seed gives other tokens than the default draw, so the option is off by default.
+Drafts from an MTP block (Qwen3.5-core models, Qwen3.8-Flash-Next), from Gemma 4's assistant and
+from the DSpark drafters of Inkling 2 and DeepSeek-V4.1 then are the drafter's own draws under the
+same noise (Inkling 2's among each draft row's 16,384 candidates), so a draft and the target's draw
+agree wherever the two distributions agree. So are the drafts of the DFlash2 drafters of Muse
+Glimmer, Inkling 2 and Qwen3.8-Flash-Next and of the Gemma 4 31B's DSpark drafter: each is drawn
+among its 16 candidates after the request's top-k, min-p and top-p cut them as they cut the target's
+own candidates, since a draw outside the target's cut is never kept. Whether the target keeps more
+of these drafts than of greedy ones depends on the drafter and the temperature: Qwen3.6-35B-A3B's
+MTP block kept fewer at 0.7 and more at 1.0. Lookup drafts, DFlash drafts without a Markov head (the
+Gemma 4 31B's `dflash`) and DSpine's outside the Qwen3.5 core stay greedy; DFlash2 and DSpine on
+Qwen3.5-core models keep their rejection sampling for the tokens they verify. A greedy request
+drafts and decodes as without the option (on Qwen3.6-35B-A3B, 3 of 3 answers with the same bytes and
+log probabilities). One request, three prompts, seeds 1 to 3, 256 tokens a response, on an A40
+(2026-11-11) and, for Qwen3.6-35B-A3B, an RTX 5090 (2026-11-12):
 
 | Model and drafter | Temperature | Acceptance, default | Acceptance, `--gumbel-sampling` | tok/s, default | tok/s, `--gumbel-sampling` |
 |---|---|---|---|---|---|

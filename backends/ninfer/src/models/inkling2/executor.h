@@ -249,7 +249,9 @@ public:
     // draft's probability under it, sequence-major; returns once they are on the host. DSpark runs
     // one block per sequence. A block needs a committed token before it. With sampled_drafts and
     // `configs`, a DSpark row whose config samples draws its draft i among its candidates with
-    // that config at the key lengths[j] + i + 1 instead.
+    // that config at the key lengths[j] + i + 1 instead. With `configs`, a DFlash2 row whose config
+    // draws by Gumbel takes the drafter's own draws under the noise of the target's decode keys at
+    // the positions they fill; a DSpine drafter's drafts stay greedy.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
                std::span<const ops::SamplingConfig> configs = {},

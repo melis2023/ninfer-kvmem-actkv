@@ -1207,11 +1207,14 @@ DFlash2Weights bind_dflash2(Bindings& b, const TextConfig& c, const DFlash2Confi
     }
     out.selector_projection = b.parameter(n + "candidate_selector/hidden_projection",
                                           {extra.selector_rank, h}, {n + "final_hidden"});
-    // The codebooks are rows the selector gathers, BF16 or as a GGUF drafter stores them.
-    out.predecessor_codebook = b.parameter(n + "candidate_selector/predecessor_codebook",
-                                           {c.vocab_size, extra.selector_rank});
-    out.successor_codebook   = b.parameter(n + "candidate_selector/successor_codebook",
-                                           {c.vocab_size, extra.selector_rank});
+    // The codebooks are rows the selector gathers, BF16 or as a GGUF drafter stores them. It reads
+    // a few rows a round, so they stay in mapped host memory and the GPU reads them over the bus.
+    out.predecessor_codebook =
+        b.parameter(n + "candidate_selector/predecessor_codebook",
+                    {c.vocab_size, extra.selector_rank}, {}, {}, artifact::Residency::Mapped);
+    out.successor_codebook =
+        b.parameter(n + "candidate_selector/successor_codebook",
+                    {c.vocab_size, extra.selector_rank}, {}, {}, artifact::Residency::Mapped);
     return out;
 }
 
@@ -1380,6 +1383,8 @@ std::uint64_t weight_bytes(const artifact::Reader& reader, const LoadOptions& op
     return drafter_bytes(options) + models::stored_bytes(reader, [&](std::string_view name) {
                return loads(options, name) &&
                       !(options.host_embedding && name == "text/token_embedding") &&
+                      !name.starts_with("dflash2/candidate_selector/predecessor_codebook") &&
+                      !name.starts_with("dflash2/candidate_selector/successor_codebook") &&
                       !(options.vision_overlay && name.starts_with("vision/"));
            });
 }
