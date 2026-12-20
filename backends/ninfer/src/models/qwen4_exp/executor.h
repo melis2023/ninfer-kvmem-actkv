@@ -95,11 +95,6 @@ struct ExecutorOptions {
     // spans (--kv-resident auto with device experts), so a long context leaves room for the
     // drafter and the workspace.
     bool kv_resident_when_short = false;
-    // The indexer's pooled keys' format (ops::qsa_indexer_select): FP32, BF16 (256 bytes a block
-    // instead of 512), INT8 with a scale a key (132) or E4M3 (128): half or about a quarter of
-    // their device memory and of the bytes a query's scoring reads. The selection follows the
-    // stored keys, so it can differ from FP32's near ties.
-    QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32;
     bool fit_prefill_chunk = false; // The Engine may narrow its automatic prompt chunk.
     // Drafts per speculative round (1..15), for a model loaded with its MTP block (or with
     // `dflash2`, its DFlash2 drafter); 0 runs without speculation.

@@ -495,7 +495,6 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
             options.kvmem.device_tokens(), std::numeric_limits<std::uint32_t>::max()));
     }
     executor.kv_resident = kv_resident;
-    executor.qsa_indexer_dtype = options.qsa_indexer_dtype;
     executor.kv_resident_when_short =
         !sealed_kv && !options.kv_resident_positions &&
         options.expert_residency == ExpertResidency::Device;
@@ -1661,10 +1660,6 @@ struct Qwen4ExpCore::Impl {
                id + loop +
                "-kv" +
                std::to_string(static_cast<int>(options.kv_cache)) +
-               (options.qsa_indexer_dtype == QsaIndexerDtype::Fp32
-                    ? std::string()
-                    : std::string("-indexer-") +
-                          qsa_indexer_dtype_name(options.qsa_indexer_dtype)) +
                (options.speculative.backend == SpeculativeBackend::DFlash2 ? "-dflash2" : "") +
                (instance.model->dspine() != nullptr
                     ? "-dspine" + instance.model->dspine()->artifact_hex() + "-ring" +

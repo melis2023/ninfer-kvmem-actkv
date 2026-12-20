@@ -72,9 +72,8 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
                        const Tensor& selected, const Tensor& counts, const PagedKVLayerView& host,
                        const PagedKVLayerView& pool, cudaStream_t stream);
 
-// Evicts the resident blocks of the `tokens` positions from the device I32 word
-// `first_position` (first / 4 .. (first + tokens - 1) / 4). Capturable.
-void kv_stream_evict(const KvStreamMap& map, const Tensor& first_position, std::int32_t tokens,
+// Evicts the resident blocks among [first_block, end_block).
+void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,
                      cudaStream_t stream);
 
 // Copy only the 64-position identity-layout pages referenced by a call's selected

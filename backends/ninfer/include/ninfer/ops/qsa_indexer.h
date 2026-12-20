@@ -41,20 +41,12 @@ namespace ninfer::ops {
  * positions `first_position` .. `first_position + tokens - 1`; `first_position` is a device I32
  * word, so a call captured in a graph replays at whatever position the word holds. `pooled` is
  * FP32 [128, capacity], the sequence's pooled keys by block, sized by the caller for every
- * position it will reach (blocks at or past `capacity` are neither pooled nor selected), or the
- * same keys in BF16 [128, capacity] (rounded to nearest even), FP8_E4M3FN [128, capacity]
- * (rounded to nearest even without a scale, saturated at +-448) or I8 [132, capacity], where a row
- * holds the key quantized symmetrically (q_d = round(127 K_d / max_d |K_d|), the scale
- * max_d |K_d| / 127 in its last four bytes as FP32) and is read as q_d * scale. The ops widen a
- * stored key to FP32 as they load it, so a selection follows the stored keys; `tail`
+ * position it will reach (blocks at or past `capacity` are neither pooled nor selected); `tail`
  * FP32 [128, 3] the raw keys of the incomplete block before `first_position` (slot = position
  * mod 4). The oracle evaluates in FP64 from the
  * represented inputs (angles as above); pooled keys are compared as FP32, and a selection must
  * equal the oracle's up to blocks whose FP64 scores tie the 512th within 1e-5 relative.
  */
-// Bytes of a row of INT8 pooled keys: the 128 values, then their FP32 scale.
-inline constexpr std::int32_t kQsaPooledInt8Row = 132;
-
 struct QsaIndexerWeights {
     const Tensor* query_norm = nullptr; // BF16 or FP32 [128]
     const Tensor* key_norm   = nullptr; // BF16 or FP32 [128]
