@@ -210,23 +210,24 @@ __device__ __forceinline__ void
 speculative_sparse_warp_greedy(const int* target_tokens, const Logit* logits, const int* drafts,
                                int* lengths, int* anchors, int* licensed_tokens,
                                int* licensed_counts, int* accepted, int row, int extent, int k,
-                               int physical_rows) {
-    const int lane = threadIdx.x & 31;
+                               int physical_rows, std::int64_t first_column) {
+    const int lane          = threadIdx.x & 31;
+    const int* row_targets  = target_tokens + first_column;
     // A copy round verifies up to 63 drafts, so the columns take one ballot per 32. The first
     // rejection wins, and `a` stays warp-uniform.
     int a = extent;
     for (int base = 0; base < k; base += 32) {
         const int column = base + lane;
         const bool reject =
-            column < extent && target_tokens[row * (k + 1) + column] != drafts[row * k + column];
+            column < extent && row_targets[column] != drafts[row * k + column];
         const unsigned mask = __ballot_sync(0xffffffffU, reject);
         if (mask) a = min(a, base + __ffs(mask) - 1);
     }
-    const int terminal = target_tokens[row * (k + 1) + a];
+    const int terminal = row_targets[a];
     // `a` and `terminal` are warp-uniform -- `a` comes from ballots, `terminal` from a uniform
     // load -- so every lane computes the same answer here. That is deliberate: the alternative is
     // computing it on one lane and shuffling, which costs more than the redundant load.
-    const Logit* row_logits = logits + static_cast<std::int64_t>(row) * (k + 1) * physical_rows;
+    const Logit* row_logits = logits + first_column * physical_rows;
     // One lane per column of the committed span, so the span costs one ballot per 32 columns
     // rather than the sequential loop the single-threaded routes need.
     bool span_is_finite = true;
@@ -235,7 +236,7 @@ speculative_sparse_warp_greedy(const int* target_tokens, const Logit* logits, co
         const bool lane_is_non_finite =
             column <= a && !sampling_selected_logit_is_finite(
                                row_logits, static_cast<std::int64_t>(column) * physical_rows,
-                               target_tokens[row * (k + 1) + column]);
+                               row_targets[column]);
         if (__ballot_sync(0xffffffffU, lane_is_non_finite) != 0u) { span_is_finite = false; }
     }
     speculative_sparse_warp_store(drafts, k, row, a, terminal, lengths, anchors, licensed_tokens,
@@ -246,11 +247,14 @@ template <typename Logit>
 __global__ __launch_bounds__(256) void speculative_accept_sparse_warp_greedy_kernel(
     const int* target_tokens, const Logit* logits, const int* drafts, const int* current_extents,
     int* lengths, int* anchors, int* licensed_tokens, int* licensed_counts, int* accepted, int k,
-    int physical_rows) {
+    int physical_rows, const std::int32_t* column_starts) {
     const int row    = threadIdx.x / 32;
     const int extent = min(k, max(0, current_extents[row]));
+    const std::int64_t first_column =
+        column_starts != nullptr ? column_starts[row] : static_cast<std::int64_t>(row) * (k + 1);
     speculative_sparse_warp_greedy(target_tokens, logits, drafts, lengths, anchors, licensed_tokens,
-                                   licensed_counts, accepted, row, extent, k, physical_rows);
+                                   licensed_counts, accepted, row, extent, k, physical_rows,
+                                   first_column);
 }
 
 template <typename Logit>
@@ -259,7 +263,8 @@ speculative_sparse_warp_accept(SamplingWorkspace workspace, const Logit* logits,
                                const int* candidate_ids, const float* proposal_q,
                                const SamplingConfig& cfg, int k, int row, int extent, bool greedy,
                                int* lengths, int* anchors, int* licensed_tokens,
-                               int* licensed_counts, int* accepted, int physical_rows) {
+                               int* licensed_counts, int* accepted, int physical_rows,
+                               std::int64_t first_column) {
     const int lane       = threadIdx.x & 31;
     const int old_length = lengths[row];
     int a                = extent;
@@ -307,7 +312,7 @@ speculative_sparse_warp_accept(SamplingWorkspace workspace, const Logit* logits,
     bool terminal_is_finite;
     if (greedy) {
         terminal = workspace.dist_idx[sampling_dist_offset(a, 0)];
-        const Logit* row_logits = logits + static_cast<std::int64_t>(row) * (k + 1) * physical_rows;
+        const Logit* row_logits = logits + first_column * physical_rows;
         // The whole committed span, one lane per column and one ballot per 32 columns, for the
         // reason given at speculative_commit_span_is_finite: a matched column whose logits are all
         // NaN matched by accident. The tokens come from dist_idx here rather than from target ids,
@@ -683,7 +688,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
             if (tid < 32 && col == 0 && group == 0)
                 speculative_sparse_warp_greedy(target_tokens, logits, drafts, lengths, anchors,
                                                licensed_tokens, licensed_counts, accepted, row,
-                                               extent, k, physical_rows);
+                                               extent, k, physical_rows, first_column);
         } else {
 
             if (tid == 0 && col == 0 && group == 0) {
@@ -760,7 +765,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
                 speculative_sparse_warp_accept(workspace, logits, drafts, candidate_ids, proposal_q,
                                                cfg, k, row, extent, true, lengths, anchors,
                                                licensed_tokens, licensed_counts, accepted,
-                                               physical_rows);
+                                               physical_rows, first_column);
             if (last_column && tid == 0) *workspace.speculative_finalize_count = 0;
             return;
         }
@@ -780,7 +785,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
         if (last_column && tid < 32)
             speculative_sparse_warp_accept(workspace, logits, drafts, candidate_ids, proposal_q, cfg,
                                            k, row, extent, false, lengths, anchors, licensed_tokens,
-                                           licensed_counts, accepted, physical_rows);
+                                           licensed_counts, accepted, physical_rows, first_column);
         if (last_column && tid == 0) *workspace.speculative_finalize_count = 0;
         return;
     } else {

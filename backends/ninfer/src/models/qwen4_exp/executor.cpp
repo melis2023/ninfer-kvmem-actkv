@@ -9152,18 +9152,22 @@ struct Executor::Impl {
         ops::mtp_prepare_follow(licensed, count, sequence.verify_tokens.front(),
                                 std::int32_t(position), before, rope, length, domain, out,
                                 rank.stream);
-        // A Gumbel sampler couples the drafter's filtered candidates to the target's keyed noise.
-        const bool coupled = sampler && options.sampled_drafts &&
-                             sampler->draw == ops::kSampleDrawGumbel &&
-                             sampler->temperature > 0.0F;
-        if (coupled) {
+        // A positive-temperature sampler makes the selector draw from its candidate distribution;
+        // a Gumbel sampler additionally couples the drafter's filtered candidates to the target's
+        // keyed noise.
+        const bool sampled = sampler && sampler->temperature > 0.0F;
+        const bool coupled = sampled && options.sampled_drafts &&
+                             sampler->draw == ops::kSampleDrawGumbel;
+        if (sampled) {
             dflash2_configs.copy_from_host(sampler, sizeof(*sampler));
         } else if (dflash2_sampled_configs) {
-            // Back to greedy: reset the row so the last sampled request's config is not reused.
-            const ops::SamplingConfig greedy{};
-            dflash2_configs.copy_from_host(&greedy, sizeof(greedy));
+            // Back to greedy: reset every row so the last sampled request's config is not reused.
+            const std::vector<ops::SamplingConfig> greedy(
+                dflash2_configs.bytes / sizeof(ops::SamplingConfig));
+            dflash2_configs.copy_from_host(greedy.data(),
+                                           greedy.size() * sizeof(ops::SamplingConfig));
         }
-        dflash2_sampled_configs = coupled;
+        dflash2_sampled_configs = sampled;
         replay_chain((coupled ? sampled_follow_graphs : follow_graphs).at(std::size_t(width)),
                      &sequence, true,
                      [&] { follow_masked(sequence, width, coupled); });
@@ -9175,13 +9179,15 @@ struct Executor::Impl {
                     .position = position,
                     .width    = width,
                     .length   = length,
-                    .sampler  = std::nullopt};
+                    .sampler  = sampled ? std::optional<ops::SamplingConfig>(*sampler)
+                                        : std::nullopt};
         return true;
     }
 
     // The masked drafter's chain: the context of the run's tokens into the sequence's ring lane
     // (its columns past the run are inert), then the block from the run's last token, greedy or
-    // `coupled` (dflash2_configs' first row draws under the target's keyed noise).
+    // sampled (dflash2_configs' first row draws, coupled to the target's keyed noise when
+    // `coupled`).
     void follow_masked(SequenceState& sequence, std::int32_t width, bool coupled) {
         RankState& rank = ranks[model.head_rank()];
         const FollowPlanes f(follow_words.p, options.draft_tokens);
@@ -9250,7 +9256,10 @@ struct Executor::Impl {
                 if (!std::isfinite(logprobs[i])) {
                     throw std::runtime_error("qwen4_exp: non-finite draft confidence");
                 }
-                if (logprobs[i] <= floor) { ran = i + 1; }
+                if (logprobs[i] <= floor) {
+                    ran = i + 1;
+                    break;
+                }
             }
         }
         for (std::size_t i = 0; i < k; ++i) { out[i] = i < ran ? proposed[i] : -1; }
@@ -9503,14 +9512,13 @@ struct Executor::Impl {
             drafting.push_back(sequence);
         }
         if (drafter) {
-            // A Gumbel row's drafts are the drafter's draws under the target's noise.
-            const bool coupled = options.sampled_drafts && !configs.empty() &&
-                                 configs.front().draw == ops::kSampleDrawGumbel &&
-                                 configs.front().temperature > 0.0F;
+            // A positive-temperature config samples the selector's candidates; a Gumbel row
+            // couples its draws to the target's noise.
+            const bool sampled = !configs.empty() && configs.front().temperature > 0.0F;
             if (b != 1 ||
                 !take_follow(*drafting.front(), anchors.front(), out, extents, k,
-                             coupled ? &configs.front() : nullptr,
-                             coupled && !verify_lengths.empty() ? verify_lengths.front() : 0)) {
+                             sampled ? &configs.front() : nullptr,
+                             sampled && !verify_lengths.empty() ? verify_lengths.front() : 0)) {
                 draft_dflash2(drafting, anchors, out, extents, k, configs);
             }
             return static_cast<std::uint32_t>(k);
@@ -10418,6 +10426,14 @@ std::uint32_t Executor::draft(std::span<const std::uint32_t> sequences,
 
 Tensor Executor::draft_confidence(std::int32_t k, std::int32_t batch) const {
     return Tensor(impl_->io.confidence, DType::FP32, {k, batch});
+}
+
+Tensor Executor::draft_candidates(std::int32_t k, std::int32_t batch) const {
+    return Tensor(impl_->io.candidates, DType::I32, {16, k, batch});
+}
+
+Tensor Executor::draft_proposal_q(std::int32_t k, std::int32_t batch) const {
+    return Tensor(impl_->io.q, DType::FP32, {16, k, batch});
 }
 
 bool Executor::follow(std::uint32_t sequence, const Tensor& licensed, const Tensor& count,

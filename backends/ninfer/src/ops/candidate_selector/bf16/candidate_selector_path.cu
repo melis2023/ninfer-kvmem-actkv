@@ -67,15 +67,16 @@ struct alignas(16) SelectorShared {
     Truncation cut;
 };
 
-// The probabilities written here are the same FP32 values consumed by the draw. A Gumbel row
-// (`gumbel`, coupled_row()) first truncates its candidates as the target truncates its own
+// The probabilities written here are the same FP32 values consumed by the draw. A
+// positive-temperature row first truncates its candidates as the target truncates its own
 // (sampling_normalize_support): the `cut.top_k` highest edges (the lower lane first on a tie), of
 // those the ones whose weight is at least `cut.min_p` of the largest, and of those the shortest
-// run in edge order whose weight reaches `cut.top_p` of the top-k candidates' weight. It then takes
-// the lane whose log probability plus the Gumbel noise of its token `token` at (seed, position,
-// kSamplePurposeDecode) is largest, as sampling_pick() scores the target's candidates; the lower
-// lane wins a tie. Without the truncation a draw would often fall on a candidate the target's
-// filters exclude, which no verification keeps.
+// run in edge order whose weight reaches `cut.top_p` of the top-k candidates' weight. A Gumbel row
+// then takes the lane whose log probability plus the Gumbel noise of its token `token` at (seed,
+// position, kSamplePurposeDecode) is largest, as sampling_pick() scores the target's candidates;
+// the lower lane wins a tie. Any other positive-temperature row draws by inverse CDF from the
+// truncated distribution. Without the truncation a draw would often fall on a candidate the
+// target's filters exclude, which no verification keeps.
 __device__ int draw_from(float edge, float maximum, float temperature, unsigned long long seed,
                          int position, bool gumbel, const Truncation& cut, int token, float* q) {
     const int lane = threadIdx.x & 31;
@@ -87,28 +88,33 @@ __device__ int draw_from(float edge, float maximum, float temperature, unsigned 
         return selected;
     }
     float weight = lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F;
-    if (gumbel) {
-        // This lane's rank by edge and the weight of the lanes ranked ahead of it.
-        const float mine = lane < kCandidates ? edge : -CUDART_INF_F;
-        int rank         = 0;
-        float ahead      = 0.0F;
+    // Every positive-temperature row truncates its candidates as the target truncates its own
+    // (sampling_normalize_support): the `cut.top_k` highest edges (the lower lane first on a tie),
+    // of those the ones whose weight is at least `cut.min_p` of the largest, and of those the
+    // shortest run in edge order whose weight reaches `cut.top_p` of the top-k candidates' weight.
+    // A Gumbel row couples its filtered candidates to the target's keyed noise afterwards; any
+    // other positive-temperature row draws by inverse CDF from the same truncated distribution.
+    // Without the truncation a draw would often fall on a candidate the target's filters exclude,
+    // which no verification keeps.
+    const float mine = lane < kCandidates ? edge : -CUDART_INF_F;
+    int rank         = 0;
+    float ahead      = 0.0F;
 #pragma unroll
-        for (int j = 0; j < kCandidates; ++j) {
-            const float other  = __shfl_sync(kFullWarpMask, mine, j);
-            const float before = __shfl_sync(kFullWarpMask, weight, j);
-            if (other > mine || (other == mine && j < lane)) {
-                ++rank;
-                ahead += before;
-            }
+    for (int j = 0; j < kCandidates; ++j) {
+        const float other  = __shfl_sync(kFullWarpMask, mine, j);
+        const float before = __shfl_sync(kFullWarpMask, weight, j);
+        if (other > mine || (other == mine && j < lane)) {
+            ++rank;
+            ahead += before;
         }
-        const int k      = cut.top_k <= 0 ? kCandidates : min(cut.top_k, kCandidates);
-        const bool top_k = lane < kCandidates && rank < k;
-        const float pool = warp_sum(top_k ? weight : 0.0F);
-        bool kept        = top_k;
-        if (cut.min_p > 0.0F && weight < cut.min_p) kept = false; // the largest weight is 1
-        if (cut.top_p < 1.0F && rank > 0 && !(ahead < cut.top_p * pool)) kept = false;
-        weight = kept ? weight : 0.0F;
     }
+    const int k         = cut.top_k <= 0 ? kCandidates : min(cut.top_k, kCandidates);
+    const bool in_top_k = lane < kCandidates && rank < k;
+    const float pool    = warp_sum(in_top_k ? weight : 0.0F);
+    bool kept           = in_top_k;
+    if (cut.min_p > 0.0F && weight < cut.min_p) kept = false; // the largest weight is 1
+    if (cut.top_p < 1.0F && rank > 0 && !(ahead < cut.top_p * pool)) kept = false;
+    weight = kept ? weight : 0.0F;
     const float probability = weight / warp_sum(weight);
     if (lane < kCandidates) q[lane] = probability;
     if (gumbel) {
@@ -136,7 +142,8 @@ __device__ int draw_from(float edge, float maximum, float temperature, unsigned 
 }
 
 // A warp's draw; with `confidence`, lane 0 also stores the drawn candidate's probability under
-// the softmax of the edges at temperature 1.
+// the draw's own proposal distribution (the truncated selector law at a positive temperature, the
+// greedy one-hot at zero).
 __device__ int draw_rank(float edge, float temperature, unsigned long long seed, int position,
                          bool gumbel, const Truncation& cut, int token, float* q,
                          float* confidence) {
@@ -145,10 +152,8 @@ __device__ int draw_rank(float edge, float temperature, unsigned long long seed,
     const int selected =
         draw_from(edge, maximum, temperature, seed, position, gumbel, cut, token, q);
     if (confidence != nullptr) {
-        const float weight = lane < kCandidates ? __expf(edge - maximum) : 0.0F;
-        const float total  = warp_sum(weight);
-        const float mine   = __shfl_sync(kFullWarpMask, weight, selected);
-        if (lane == 0) *confidence = mine / total;
+        __syncwarp(kFullWarpMask);
+        if (lane == 0) *confidence = q[selected];
     }
     return selected;
 }

@@ -1140,6 +1140,12 @@ struct Qwen4ExpCore::Impl {
                                         static_cast<std::int32_t>(domain), 1,
                                         static_cast<std::int32_t>(verify_drafts), 1,
                                         static_cast<std::int32_t>(rows)));
+            workspace = std::max(
+                workspace,
+                ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                    static_cast<std::int32_t>(domain), ops::SpeculativeAcceptExecutionEnvelope{},
+                    1, static_cast<std::int32_t>(verify_drafts), 1,
+                    static_cast<std::int32_t>(std::min<std::size_t>(rows, kMaximumSpeculativeRows))));
             const auto plane = [&](std::size_t count) {
                 return DeviceBuffer(rows * count * sizeof(std::int32_t));
             };
@@ -3543,21 +3549,24 @@ struct Qwen4ExpCore::Impl {
                 }
             }
         }
+        // A row the sparse verifier checks samples its drafts from the selector's (or the
+        // block's) proposal distribution at the keys its verification columns draw the target's
+        // tokens with (runtime::draft_sampling_probabilistic), so the verifier can accept with
+        // min(1, p/q). The coupled verifier (MTP, DSpine, lookup rows) keeps the greedy draft
+        // unless the target draws by Gumbel (runtime::draft_sampling), since it keeps a draft
+        // only when it equals the target's own draw.
+        const bool probabilistic_drafts = executor.options().dflash2 && lookups == 0;
         if (lookups < b) {
             std::vector<std::uint32_t> mtp_sequences;
             std::vector<TokenId> mtp_anchors;
-            // Each row's MTP block draws its drafts with the keys its verification columns draw
-            // the target's tokens with (runtime::draft_sampling).
             std::vector<ops::SamplingConfig> mtp_configs;
             std::vector<std::int32_t> mtp_lengths;
-            static const bool probabilistic_draft_accept =
-                std::getenv("NINFER_SPARSE_DRAFT_ACCEPT") != nullptr;
             for (std::size_t j = 0; j < b; ++j) {
                 if (looked_up[j]) { continue; }
                 mtp_sequences.push_back(sequences[j]);
                 mtp_anchors.push_back(anchors[j]);
                 const auto params = *sample_row(*batch[j]).params;
-                mtp_configs.push_back(probabilistic_draft_accept
+                mtp_configs.push_back(probabilistic_drafts
                                           ? runtime::draft_sampling_probabilistic(params)
                                           : runtime::draft_sampling(params));
                 mtp_lengths.push_back(static_cast<std::int32_t>(batch[j]->position));
@@ -3589,8 +3598,12 @@ struct Qwen4ExpCore::Impl {
             const std::vector<std::uint32_t> limits = draft_extents;
             packed_planner.plan(signals, limits, draft_extents);
         }
+        // The DFlash2 selector leaves its candidates at the draft step count's stride; keep the
+        // round at least that wide so the sparse verifier reads each row's candidate slot at the
+        // same stride the drafter wrote it.
         const std::size_t k = std::max<std::size_t>(
-            1, *std::max_element(draft_extents.begin(), draft_extents.end()));
+            executor.options().dflash2 ? steps : 1,
+            *std::max_element(draft_extents.begin(), draft_extents.end()));
         const std::size_t w = k + 1;
         const auto columns = static_cast<std::int32_t>(w);
         std::vector<TokenId> proposed;
@@ -3738,19 +3751,29 @@ struct Qwen4ExpCore::Impl {
         {
             auto scope = sample_workspace->scope();
             const Tensor column_starts(inputs + b * (k + 2), DType::I32, {rows_n});
-            static const bool probabilistic_draft_accept =
-                std::getenv("NINFER_SPARSE_DRAFT_ACCEPT") != nullptr;
-            const float* draft_q = nullptr;
-            Tensor confidence;
-            if (probabilistic_draft_accept) {
-                confidence = executor.draft_confidence(static_cast<std::int32_t>(k),
-                                                       static_cast<std::int32_t>(b));
-                draft_q    = static_cast<const float*>(confidence.data);
+            // DFlash2's selector leaves the exact candidate law (ids and probabilities) of each
+            // draft on the device, so its verifier accepts with min(1, p/q) over the sparse
+            // proposal. Lookup-proposed rows have no selector law and keep the coupled verifier.
+            if (executor.options().dflash2 && lookups == 0) {
+                ops::SpeculativeAcceptExecutionEnvelope envelope;
+                envelope.all_rows_greedy_without_penalties =
+                    std::all_of(configs, configs + b, [](const ops::SamplingConfig& c) {
+                        return c.temperature <= 0.0F && c.presence_penalty == 0.0F &&
+                               c.frequency_penalty == 0.0F && c.token_mask == nullptr;
+                    });
+                ops::speculative_accept_sparse_drafts(
+                    targets, logits, drafted,
+                    executor.draft_candidates(static_cast<std::int32_t>(k), rows_n),
+                    executor.draft_proposal_q(static_cast<std::int32_t>(k), rows_n), extents,
+                    lengths, round_anchors, licensed, counts, accepted,
+                    static_cast<std::int32_t>(domain), device_config, envelope, *sample_workspace,
+                    stream, &column_starts);
+            } else {
+                ops::speculative_accept_coupled_drafts(
+                    targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
+                    accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
+                    stream, &column_starts);
             }
-            ops::speculative_accept_coupled_drafts(
-                targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
-                accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
-                stream, &column_starts, draft_q);
         }
         auto* host = staged + b * (k + 3);
         CUDA_CHECK(
@@ -3760,7 +3783,9 @@ struct Qwen4ExpCore::Impl {
         bool chained = false;
         if (b == 1 && !adapts && lookups == 0) {
             spec_taken->record(stream);
-            const ops::SamplingConfig sampler = runtime::draft_sampling(*rows.front().params);
+            const ops::SamplingConfig sampler =
+                probabilistic_drafts ? runtime::draft_sampling_probabilistic(*rows.front().params)
+                                     : runtime::draft_sampling(*rows.front().params);
             chained =
                 executor.follow(sequences.front(), Tensor(run_words, DType::I32, {columns}), counts,
                                 static_cast<std::int32_t>(batch.front()->position), &sampler);
@@ -3811,8 +3836,8 @@ struct Qwen4ExpCore::Impl {
                 }
             }
             r.speculative.rounds += 1;
-            // The MTP draft chain's steps run for the round; a lookup proposes what it found.
-            r.speculative.drafted_tokens += looked_up[j] ? draft_extents[j] : mtp_steps;
+            // The draft chain's steps run for the round; a lookup proposes what it found.
+            r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
             if (looked_up[j]) {
                 // Reported with the n-gram proposals: what the context, not the model, proposed.

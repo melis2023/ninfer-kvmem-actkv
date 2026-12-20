@@ -164,7 +164,10 @@ void speculative_accept_coupled_drafts(const Tensor& target_tokens, const Tensor
  *   All Tensor storage is contiguous. target_tokens/licensed_tokens are I32 [K+1,B].
  *   logits is BF16 or FP32 [248320,K+1,B]; drafts is I32 [K,B]; candidate_ids is I32 [16,K,B];
  *   proposal_q is FP32 [16,K,B]. current_extents, round_lengths, round_anchors,
- *   licensed_counts, and accepted_drafts are I32 [B].
+ *   licensed_counts, and accepted_drafts are I32 [B]. With column_starts (device I32 [B]) the
+ *   rows are packed at their own widths instead: target_tokens is I32 [columns] and logits BF16
+ *   or FP32 [248320,columns], row b's column i at column_starts[b]+i for i<=current_extents[b];
+ *   licensed_tokens stays [K+1,B], and drafts/candidate_ids/proposal_q keep [K,B] and [16,K,B].
  *   The registered domain is token_domain=248077, K=1..31 at B=1..8, or K=32..63
  *   at B=1. Each live draft
  *   position has distinct global candidate ids in [0,token_domain). proposal_q is the
@@ -201,7 +204,8 @@ void speculative_accept_sparse_drafts(
     const Tensor& candidate_ids, const Tensor& proposal_q, const Tensor& current_extents,
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
-    SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream);
+    SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream,
+    const Tensor* column_starts = nullptr);
 
 /**
  * Op: speculative_select_accepted_hidden
