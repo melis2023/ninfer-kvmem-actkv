@@ -10,7 +10,7 @@
 QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前往 kvmem 原作者。
 近期ninfer更新比较频繁，可自行尝试编译，目前在qwen4 35b下，gsqiq3xs，在deepseek harness中，能够实现95+的decode，2000+的prefill，与其他引擎扔有差异。
 后续会逐步同步ninfer上游，本项目扔作为研究使用。
-# QWEN4 35B
+# QWEN4 35B-8G RAM
 
 ### 8192 token MTP 测速（2026-12-20）
 
