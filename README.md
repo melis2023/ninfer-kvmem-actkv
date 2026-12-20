@@ -102,21 +102,18 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\infer-serve.exe 
 ### 鹈鹕骑车 HTML（2026-12-21）
 
 条件：WebUI 同款 OpenAI 请求，prompt「制作一个鹈鹕骑车html文件」，`max_tokens 16384`；
-GSQ IQ3_S，DFlash2 4 drafts、bf16 草稿 KV；16G 参数（rk8v4 off-stream
-`--kv-resident 4096 --host-kv-mib 8192`），T=0.9。
+DFlash2 4 drafts、bf16 草稿 KV，MTP 3 drafts；16G 参数（rk8v4 off-stream
+`--kv-resident 4096 --host-kv-mib 8192`），T=0.9。prompt 均为 31 token，模型都在上限内自行结束。
 
-| 指标 | 值 |
-|---|---:|
-| prompt tokens | 31 |
-| output tokens | 4,432 |
-| prefill tok/s | 87.2 |
-| decode tok/s | 194.4 |
-| TTFT | 357 ms |
-| 总耗时 | 23.1 s |
-| DFlash2 接受率 | 70.9%（3,277/4,624） |
+| 模型 | spec | output tokens | prefill tok/s | decode tok/s | TTFT | 总耗时 | 接受率 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| GSQ IQ3_S | DFlash2 4 | 4,432 | 87.2 | 194.4 | 357 ms | 23.1 s | 70.9% |
+| GSQ IQ3_S | MTP 3 | 3,540 | 134.0 | 167.5 | 233 ms | 21.4 s | 81.3% |
+| UD-IQ4_XS | DFlash2 4 | 8,606 | 49.0 | 116.8 | 634 ms | 74.3 s | 50.0% |
+| UD-IQ4_XS | MTP 3 | 3,775 | 102.9 | 131.6 | 303 ms | 29.0 s | 73.9% |
 
-生成结果为 10,691 字符的 HTML（说明文字 + `html` 代码块），模型在 16,384 上限内自行结束。
 短 prompt 的 prefill 数值由固定开销主导，不代表长 prompt 的 prefill 能力。
+UD-IQ4_XS 的 DFlash2 这次生成了 8,606 token（含大段 reasoning），耗时也最长。
 
 # QWEN3.8 27B
 
