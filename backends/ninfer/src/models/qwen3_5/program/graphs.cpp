@@ -413,7 +413,7 @@ void ProgramImpl::prepare_graphs() {
              ++verify_window) {
             const auto planned_profiles = mtp_graph_profiles(capacity, verify_window, draft_window,
                                                              attention_geometry, kv_storage);
-            validate_graph_profiles(planned_profiles, capacity, "MTP");
+            validate_graph_profiles(planned_profiles, capacity - 1U, "MTP");
             for (const GraphExecutionProfile& planned : planned_profiles) {
                 if (planned.topology_class >= kMtpClassesPerWidth) {
                     throw std::logic_error("MTP graph profiles exceed the classes of one width");
@@ -467,7 +467,7 @@ void ProgramImpl::prepare_graphs() {
             const std::uint32_t batch_limit   = verify_window > 15U ? 1U : capture_rows;
             const auto planned_profiles = mtp_graph_profiles(capacity, verify_window, draft_window,
                                                              attention_geometry, kv_storage);
-            validate_graph_profiles(planned_profiles, capacity, "ngram MTP");
+            validate_graph_profiles(planned_profiles, capacity - 1U, "ngram MTP");
             qwen3_5::MtpDecodeState frame = io.mtp_decode->verification_view(verify_window);
             execution::MtpBatchContext mtp_state{execution_core(),
                                                  decoder->text_kv,
@@ -578,8 +578,7 @@ void ProgramImpl::prepare_graphs() {
             // proposal.
             DecodeGraphFamily& family         = copy ? ngram_graphs : dflash_graphs;
             const std::uint32_t batch_limit   = copy && family_window > 15U ? 1U : capture_rows;
-            const std::uint32_t dflash_frontier =
-                is_sparse_draft_backend(speculative_backend) ? capacity : capacity - 1U;
+            const std::uint32_t dflash_frontier = capacity - 1U;
             const auto batch_one_profiles =
                 dflash_graph_profiles(speculative_backend, capacity, family_window, 1);
             validate_graph_profiles(batch_one_profiles, dflash_frontier, "DFlash");
