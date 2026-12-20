@@ -12,12 +12,12 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 后续会逐步同步ninfer上游，本项目扔作为研究使用。
 # QWEN4 35B-8G RAM
 
-### 8192 token MTP 测速（2026-12-21）
+### 64K llm_speedtest 测速（2026-12-21）
 
-条件：约 8192 token 的英文长 prompt（实际 8,211–8,215 token，请求开头带随机 nonce 避免前缀缓存命中），
-`max_tokens 128`、流式；MTP 3 drafts；q4 n-gram 表；rk8v4；KVMem 36834/2048。
+条件：`llm_speedtest` Python 后端（`I:\llama\llm_speedtest-main\python`），64K prompt（65,536 token）、
+`max_tokens 128`、并发 1；MTP 3 drafts；q4 n-gram 表；rk8v4；KVMem 36834/2048。
 速度取自服务日志的 `req#N done` 统计（prefill / decode），显存为 `nvidia-smi` 整卡 used 峰值
-（含桌面基线）。每个模型跑两次。
+（含桌面基线）。每个模型跑一次。
 
 启动参数（两个模型相同，仅模型文件不同）：
 
@@ -41,20 +41,20 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
 
 | 模型 | model-id | prompt tokens | prefill tok/s | decode tok/s | MTP 接受率 | 整卡显存峰值 MiB |
 |---|---|---:|---:|---:|---:|---:|
-| GSQ IQ3_S | ninfer-35b | 8,211 / 8,215 | 1,360 / 1,380 | 29.8 / 45.6 | 41.8% / 74.0% | 7,805 / 7,806 |
-| UD-IQ4_XS | ninfer-35b | 8,214 / 8,214 | 1,320 / 1,620 | 23.3 / 33.9 | 38.3% / 65.0% | 7,425 / 7,423 |
+| GSQ IQ3_S | ninfer-35b | 65,536 | 1,355 | 38.0 | 52.5% | 7,748 |
+| UD-IQ4_XS | ninfer-35b | 65,536 | 1,525 | 28.8 | 42.4% | 7,343 |
 
-两次运行依次列出；decode 单次波动较大（GSQ 为 29.8 / 45.6），如需调整显存峰值占用，可修改budget大小，以及expert-cache-mib专家数量。
+如需调整显存峰值占用，可修改budget大小，以及expert-cache-mib专家数量。
 
 # QWEN4 35B-16G RAM
 
-### 8192 token DFlash2 / MTP 对比（2026-12-21）
+### 64K llm_speedtest 对比（2026-12-21）
 
-条件：约 8192 token 的英文长 prompt（实际 8,210–8,218 token，请求开头带随机 nonce 避免前缀缓存命中），
-`max_tokens 128`、流式；q4 n-gram 表；rk8v4；off-stream（`--kv-resident 4096`，未启用 KVMem）；
-草稿 KV 全部为 `--draft-kv-dtype bf16`。
+条件：`llm_speedtest` Python 后端（`I:\llama\llm_speedtest-main\python`），64K prompt（65,536 token）、
+`max_tokens 128`、并发 1；q4 n-gram 表；rk8v4；off-stream（`--kv-resident 4096`，未启用 KVMem）；
+DFlash2 草稿 KV 为 `--draft-kv-dtype bf16`。
 速度取自服务日志的 `req#N done` 统计（prefill / decode），显存为 `nvidia-smi` 整卡 used 峰值
-（含桌面基线）。每个模型、每种 spec 跑两次。
+（含桌面基线）。每个模型、每种 spec 跑一次。
 
 启动参数（DFlash2 为 `--spec dflash2 --draft-tokens 4`；MTP 对照换成
 `--spec mtp --draft-tokens 3`，其余相同）：
@@ -79,43 +79,12 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\infer-serve.exe 
 
 | 模型 | spec | prompt tokens | prefill tok/s | decode tok/s | 接受率 | 整卡显存峰值 MiB |
 |---|---|---:|---:|---:|---:|---:|
-| GSQ IQ3_S | DFlash2 4 | 8,213 / 8,218 | 1,520 / 1,720 | 107.4 / 121.4 | 41.7% / 41.7% | 15,595 / 15,604 |
-| GSQ IQ3_S | MTP 3 | 8,217 / 8,218 | 1,510 / 1,600 | 86.4 / 153.5 | 62.9% / 68.7% | 15,537 / 15,501 |
-| UD-IQ4_XS | DFlash2 4 | 8,216 / 8,217 | 1,700 / 2,710 | 69.8 / 127.6 | 26.8% / 44.4% | 15,649 / 15,637 |
-| UD-IQ4_XS | MTP 3 | 8,215 / 8,210 | 2,310 / 2,580 | 79.4 / 124.8 | 62.3% / 59.6% | 15,569 / 15,549 |
+| GSQ IQ3_S | DFlash2 4 | 65,536 | 1,579 | 125.7 | 38.6% | 15,402 |
+| GSQ IQ3_S | MTP 3 | 65,536 | 1,530 | 122.2 | 50.0% | 15,382 |
+| UD-IQ4_XS | DFlash2 4 | 65,536 | 2,201 | 94.7 | 38.4% | 15,508 |
+| UD-IQ4_XS | MTP 3 | 65,536 | 2,074 | 90.8 | 38.3% | 15,476 |
 
-两次运行依次列出；128 output 较短，decode 波动较大（MTP GSQ 86.4 / 153.5）。
 该配置 `--expert-cache-mib auto` + `--host-kv-mib 8192`，整卡显存接近 16 GB 上限。
-
-### 64K DFlash2 实测（2026-12-21）
-
-条件：同下方 128K 实测（`llm_speedtest` Python 后端、GSQ IQ3_S、DFlash2 4 drafts、bf16 草稿 KV、
-rk8v4 off-stream `--kv-resident 4096 --host-kv-mib 8192`），64K prompt（65,536 token）、
-128 output、并发 1。
-
-| 指标 | 值 |
-|---|---:|
-| prompt tokens | 65,536 |
-| prefill tok/s | 1,521 |
-| decode tok/s | 130.0 |
-| TTFT | 43.2 s |
-| DFlash2 接受率 | 43.5% |
-
-### 128K DFlash2 实测（2026-12-21）
-
-条件：`llm_speedtest` Python 后端（`I:\llama\llm_speedtest-main\python`），128K prompt（131,072 token）、
-128 output、并发 1；GSQ IQ3_S，DFlash2 4 drafts、bf16 草稿 KV；rk8v4 off-stream
-（`--kv-resident 4096 --host-kv-mib 8192`），其余参数同上。
-
-| 指标 | 值 |
-|---|---:|
-| prompt tokens | 131,072 |
-| prefill tok/s | 1,547 |
-| decode tok/s | 96.3 |
-| TTFT | 84.8 s |
-| DFlash2 接受率 | 26.5% |
-
-128K 下接受率低于 8K 的 41.7%：draft 在长上下文里的预测质量下降，decode 也随之下降。
 
 # QWEN3.8 27B
 
