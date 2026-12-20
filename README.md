@@ -48,10 +48,11 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
 
 # QWEN4 35B-16G RAM
 
-### 8192 token DFlash2 / MTP 对比（2026-12-20）
+### 8192 token DFlash2 / MTP 对比（2026-12-21）
 
-条件：约 8192 token 的英文长 prompt（实际 8,213–8,216 token，请求开头带随机 nonce 避免前缀缓存命中），
-`max_tokens 128`、流式；q4 n-gram 表；rk8v4；off-stream（`--kv-resident 4096`，未启用 KVMem）。
+条件：约 8192 token 的英文长 prompt（实际 8,210–8,218 token，请求开头带随机 nonce 避免前缀缓存命中），
+`max_tokens 128`、流式；q4 n-gram 表；rk8v4；off-stream（`--kv-resident 4096`，未启用 KVMem）；
+草稿 KV 全部为 `--draft-kv-dtype bf16`。
 速度取自服务日志的 `req#N done` 统计（prefill / decode），显存为 `nvidia-smi` 整卡 used 峰值
 （含桌面基线）。每个模型、每种 spec 跑两次。
 
@@ -67,7 +68,7 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\infer-serve.exe 
   --temperature 0.9 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
   --kv-resident 4096 --host-kv-mib 8192 ^
   --ngram-table I:\model\q4km\q4-ngram.ninfer --ngram-residency disk ^
-  --spec dflash2 --draft-tokens 4 ^
+  --spec dflash2 --draft-tokens 4 --draft-kv-dtype bf16 ^
   --vision --vision-residency overlay --vision-max-merged 16384
 ```
 
@@ -78,12 +79,12 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\infer-serve.exe 
 
 | 模型 | spec | prompt tokens | prefill tok/s | decode tok/s | 接受率 | 整卡显存峰值 MiB |
 |---|---|---:|---:|---:|---:|---:|
-| GSQ IQ3_S | DFlash2 4 | 8,216 / 8,213 | 1,560 / 1,720 | 82.1 / 103.7 | 20.5% / 21.4% | 15,841 / 15,677 |
-| GSQ IQ3_S | MTP 3 | 8,214 / 8,216 | 1,620 / 1,680 | 95.2 / 144.9 | 56.1% / 61.1% | 15,638 / 15,645 |
-| UD-IQ4_XS | DFlash2 4 | 8,213 / 8,213 | 1,790 / 2,810 | 89.3 / 124.1 | 41.4% / 33.0% | 15,674 / 15,628 |
-| UD-IQ4_XS | MTP 3 | 8,215 / 8,214 | 2,430 / 2,650 | 84.3 / 125.4 | 62.0% / 61.1% | 15,673 / 15,675 |
+| GSQ IQ3_S | DFlash2 4 | 8,213 / 8,218 | 1,520 / 1,720 | 107.4 / 121.4 | 41.7% / 41.7% | 15,595 / 15,604 |
+| GSQ IQ3_S | MTP 3 | 8,217 / 8,218 | 1,510 / 1,600 | 86.4 / 153.5 | 62.9% / 68.7% | 15,537 / 15,501 |
+| UD-IQ4_XS | DFlash2 4 | 8,216 / 8,217 | 1,700 / 2,710 | 69.8 / 127.6 | 26.8% / 44.4% | 15,649 / 15,637 |
+| UD-IQ4_XS | MTP 3 | 8,215 / 8,210 | 2,310 / 2,580 | 79.4 / 124.8 | 62.3% / 59.6% | 15,569 / 15,549 |
 
-两次运行依次列出；128 output 较短，decode 波动较大（MTP GSQ 95.2 / 144.9）。
+两次运行依次列出；128 output 较短，decode 波动较大（MTP GSQ 86.4 / 153.5）。
 该配置 `--expert-cache-mib auto` + `--host-kv-mib 8192`，整卡显存接近 16 GB 上限。
 
 # QWEN3.8 27B
