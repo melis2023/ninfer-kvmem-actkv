@@ -46,6 +46,46 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
 
 两次运行依次列出；prefill 单次波动较大（IQ4 为 1,330 / 1,710），如需调整显存峰值占用，可修改budget大小，以及expert-cache-mib专家数量。
 
+# QWEN4 35B-16G RAM
+
+### 8192 token DFlash2 / MTP 对比（2026-12-20）
+
+条件：约 8192 token 的英文长 prompt（实际 8,213–8,216 token，请求开头带随机 nonce 避免前缀缓存命中），
+`max_tokens 128`、流式；q4 n-gram 表；rk8v4；off-stream（`--kv-resident 4096`，未启用 KVMem）。
+速度取自服务日志的 `req#N done` 统计（prefill / decode），显存为 `nvidia-smi` 整卡 used 峰值
+（含桌面基线）。每个模型、每种 spec 跑两次。
+
+启动参数（DFlash2 为 `--spec dflash2 --draft-tokens 4`；MTP 对照换成
+`--spec mtp --draft-tokens 3`，其余相同）：
+
+```bat
+I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\infer-serve.exe <model.ninfer> ^
+  --host 127.0.0.1 --port 8080 --model-id ninfer-35b ^
+  --max-context 256000 --prefill-chunk 256 ^
+  --expert-residency host --expert-cache-mib auto ^
+  --kv-dtype rk8v4 ^
+  --temperature 0.9 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
+  --kv-resident 4096 --host-kv-mib 8192 ^
+  --ngram-table I:\model\q4km\q4-ngram.ninfer --ngram-residency disk ^
+  --spec dflash2 --draft-tokens 4 ^
+  --vision --vision-residency overlay --vision-max-merged 16384
+```
+
+模型文件：
+
+- GSQ：`I:\model\gsq\Qwen4-35B-A3B-GSQ-RCO-IQ3_S.ninfer`
+- UD-IQ4_XS：`I:\model\gsq\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer`
+
+| 模型 | spec | prompt tokens | prefill tok/s | decode tok/s | 接受率 | 整卡显存峰值 MiB |
+|---|---|---:|---:|---:|---:|---:|
+| GSQ IQ3_S | DFlash2 4 | 8,216 / 8,213 | 1,560 / 1,720 | 82.1 / 103.7 | 20.5% / 21.4% | 15,841 / 15,677 |
+| GSQ IQ3_S | MTP 3 | 8,214 / 8,216 | 1,620 / 1,680 | 95.2 / 144.9 | 56.1% / 61.1% | 15,638 / 15,645 |
+| UD-IQ4_XS | DFlash2 4 | 8,213 / 8,213 | 1,790 / 2,810 | 89.3 / 124.1 | 41.4% / 33.0% | 15,674 / 15,628 |
+| UD-IQ4_XS | MTP 3 | 8,215 / 8,214 | 2,430 / 2,650 | 84.3 / 125.4 | 62.0% / 61.1% | 15,673 / 15,675 |
+
+两次运行依次列出；128 output 较短，decode 波动较大（MTP GSQ 95.2 / 144.9）。
+该配置 `--expert-cache-mib auto` + `--host-kv-mib 8192`，整卡显存接近 16 GB 上限。
+
 # QWEN3.8 27B
 
 GSQ-RCO IQ3_S + DFlash2 4，256K KVMem：
