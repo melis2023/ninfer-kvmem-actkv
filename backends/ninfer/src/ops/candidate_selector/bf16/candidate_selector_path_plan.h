@@ -12,12 +12,15 @@ struct SelectorWorkspace {
     Tensor edges;
 };
 
-// The two codebooks' rows: BF16, or (q4) ggml Q4_0 rows of 256 values in 8 blocks of 18 bytes.
+// A codebook row's format: BF16 values, ggml Q4_0 blocks (18 bytes a block), or Q8_0 (34).
+inline constexpr int kCodebookBf16 = 0, kCodebookQ4 = 1, kCodebookQ8 = 2;
+
+// The two codebooks' rows: BF16, or ggml Q4_0 / Q8_0 rows of 256 values in 8 blocks.
 struct SelectorCodebooks {
     const void* predecessor = nullptr;
     const void* successor   = nullptr;
     std::size_t bytes       = 0; // each codebook's
-    bool q4                 = false;
+    int format              = kCodebookBf16;
 };
 
 SelectorRoute candidate_selector_path_route(int steps, int batch);
