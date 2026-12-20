@@ -227,25 +227,6 @@ restore；没有持久副本时降级丢弃并打日志，不再让 worker 退�
 | agent 9.8K（ngram 0） | 87.8 tok/s | 70.8% |
 | agent 9.8K（ngram 31 仲裁） | 89.2 tok/s | 68.1% |
 
-### KV 内存占用（128K，UD-IQ4_XS，build 100-gb80551b93）
-
-新构建日志（`--expert-cache-mib auto`）可直接观测的 128K KV 占用：
-
-| KV | 模式 | host pinned | device 块 | capacity runtime |
-|---|---|---:|---:|---:|
-| rk8v4 | off-stream 4096 | 1020 MiB | 80 MiB | 1.89 GiB |
-| rk8v4 | off-all | — | 整段常驻 | 2.71 GiB |
-| rk8v4 | kvmem 16K/2K | 1020 MiB | 143 MiB | 1.96 GiB |
-| int8 | off-stream 4096 | 1320 MiB | 103 MiB | 1.95 GiB |
-| int8 | off-all | — | 整段常驻 | 3.00 GiB |
-| int8 | kvmem 16K/2K | 1320 MiB | 186 MiB | 2.03 GiB |
-| sk4v4 | sealed | — | 整段常驻 | 2.40 GiB |
-| sk4v2 | sealed | — | 整段常驻 | 2.24 GiB |
-| sk2v2 | sealed | — | 整段常驻 | 2.08 GiB |
-
-- 流式 KV（rk8v4/int8）历史始终按 `max_context` 分配在 pinned host（rk8v4 1020 MiB / int8 1320 MiB），设备内只留窗口块；`--host-kv-mib` 控制的是 `context cache | host images`，不是这块 KV。
-- sealed（sk*）整段 KV 常驻设备，不能流式，也不能 KVMem；128K 下 sk2v2 设备占用最小，但 8 GB 配方仍以 rk8v4 + KVMem 为主。
-- MTP draft KV 增加设备块：rk8v4 off-stream 80→320 MiB、kvmem 143→399 MiB；int8 off-stream 103→339 MiB、kvmem 186→442 MiB（MTP bf16）；默认 fp8 时 rk8v4 为 193/272 MiB。
 
 ### 召回
 
