@@ -13,11 +13,17 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 **完整修补记录见 [docs/CHANGELOG.md](docs/CHANGELOG.md)。**
 
-#### 8 GB 显卡推荐参数（KVMem）
+## 显存推荐参数（2026-12-20 实测，build 100-gb80551b93）
 
-8 GB 卡上，权重和专家缓存占满显存，长上下文靠 KVMem：完整 KV 历史放 host，GPU 只留
-`budget + gen reserve` 的窗口，省下的显存给 MoE 专家。实测在 RTX 5060 Ti 16 GB 上用
-nvidia-smi 峰值验证整卡显存（含桌面约 1 GiB），均不超过 8 GiB。
+以下参数均在 RTX 5060 Ti 16 GB + 32 GB 系统内存、build `100-gb80551b93` 上实测。
+`workers\ninfer\ninfer-serve.exe` 与 `build-backends\ninfer\apps\ninfer-serve.exe` 为同一构建
+（SHA256 一致，`--version` 报告 `untagged+ninfer-actkv-1.8-100-gb80551b93`）。
+整卡峰值由 `nvidia-smi` 连续采样得到，包含桌面/空闲基线（本次 390-442 MiB）。
+
+### 8 GB 显卡推荐参数（KVMem）
+
+8 GB 卡上权重和专家缓存占显存，256K 上下文靠 KVMem：KV 历史放 host，GPU 只留
+`budget + gen reserve` 的设备窗口，省下的显存给 MoE 专家。推荐配置实测整卡峰值均不超过 8 GiB（8192 MiB）。
 
 ```bat
 workers\ninfer\ninfer-serve.exe ^
@@ -28,7 +34,7 @@ workers\ninfer\ninfer-serve.exe ^
   --max-context 262144 ^
   --prefill-chunk 256 ^
   --expert-residency host ^
-  --expert-cache-mib 800 ^
+  --expert-cache-mib 1024 ^
   --kv-dtype rk8v4 ^
   --spec mtp --draft-tokens 3 ^
   --kvmem-budget 16384 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288
@@ -36,123 +42,232 @@ workers\ninfer\ninfer-serve.exe ^
 
 要点：
 
-- `--kvmem-budget 16384 --kvmem-gen-reserve 2048`：B+R 的设备窗口，历史 KV 在 host。
-- `--kvmem-host-mib 12288`：host 归档 KV 预算。
-- `--expert-cache-mib 800`：专家缓存严格计入上限（ExpertBudget）。
-- `--prefill-chunk 256`：工作区随 chunk 增长，256 是 8 GB 内的关键折中。
-- `--max-context 262144`：上下文可以开到 256K，KV 在 host，不会撑爆显存。
-- 想更快可以加大 `--expert-cache-mib`（decode 提升最明显），但要相应减小 chunk 或上下文。
+- `--kvmem-budget 16384 --kvmem-gen-reserve 2048`：设备窗口 B+R=18,432 位置（256K 中只把窗口内块留显存）；`gen_reserve` 同时是 prefill chunk 上限，`chunk` 不能超过它。
+- `--kvmem-host-mib 12288`：保留以兼容 27B 等模型；当前 Qwen4-35B 路径未使用该开关，host images 预算由 `--host-kv-mib` 控制（kvmem 模式未传时显示默认 8.00 GiB，传入 2048 则 2.00 GiB）。
+- `--expert-cache-mib 1024`：实测 GSQ/IQ4 配置整卡峰值 7.09-7.60 GiB；若桌面显存占用高于本机，回退 800 MiB（峰值 6.72-7.44 GiB）。
+- `--prefill-chunk 256`：工作区随 chunk 增长；512 时整卡峰值 8.31 GiB，超出 8 GiB，256 是 8 GB 内的关键折中。
+- `--max-context 262144`：上下文可开到 256K，KV 留在 host/窗口内，不撑爆显存。
+- q4 n-gram 表（源 11.52 GB）比 q8 表（源 21.76 GB）省主机内存，显存峰值不变（15K 测试 7787 vs 7783 MiB）。
+- `--expert-dma-share` 用默认 `auto`（设 0 会明显降速）；`--gdn-state-fp16` 收益不稳定，按需开启（见下文 128K 对照）。想更快可以加 `--expert-cache-mib`（需同步减小 chunk/上下文保持上限）。
 
-### 8 GB 显卡（KVMem）
+**8 GB 实测：15,207 token prompt / 128 output（q4 表、256K 上下文、chunk 256、cache 1024）**
 
-RTX 5060 Ti 16 GB，8 GB 显存上限配置（`--max-context 262144 --prefill-chunk 256
---expert-cache-mib 800 --kv-dtype rk8v4 --spec mtp --draft-tokens 3
---kvmem-budget 16384 --kvmem-gen-reserve 2048`），15,408 token prompt，128 输出：
-
-| 模型 | prefill | decode | MTP 接受率 | 整卡峰值 |
-|---|---:|---:|---:|---:|
-| **GSQ IQ3_S** | 1.20k | **52.3** | 69.7% | 7.74 GiB |
-| UD-IQ4_XS | 841.5 | 38.5 | 70.7% | 7.47 GiB |
-
-同配置的参数扫描（GSQ，单次测量，波动约 ±10%）：
-
-| KV/上下文变体 | prefill | decode |
-|---|---:|---:|
-| rk8v4，128K 上下文 | 1.19k | 51.6 |
-| rk8v4，256K 上下文 | 1.20k | 52.3 |
-| sk4v4，256K 上下文 | 1.31k | 48.1（峰值 8.74 GiB，超出 8 GB） |
-| budget 32K，缓存 800 | 993.1 | 41.7 |
-| budget 16K，缓存 850 | 1.05k | 48.0 |
-
-
-## Qwen4-35B-A3B 支持（2026-12-07）
-
-### 速度
-
-RTX 5060 Ti 16 GB + 32 GB 系统内存。
-
-#### 128K 固定测试（124,104 prompt / 32 output，2026-12-18）
-
-测试配置：RTX 5060 Ti 16 GB + 32 GB 系统内存，124,104 token 固定 prompt（`p124k.txt`），
-输出 32 个 token，`--max-context 131072 --prefill-chunk 1024 --expert-cache-mib auto`，q8 表。
-seal 模式为 `--kv-resident all`；rk8v4/int8 为 `--kv-resident 4096 --host-kv-mib 2048`；
-MTP 为 3 drafts、`--mtp-kv-dtype bf16`。`prefill` / `decode` 为 CLI 日志值，decode 为单次运行
-（32 token，约 8 轮），波动约 ±10 tok/s。`device KV` 为 `gpu sequence used`，`KV payload` 为
-`kv cache payload`。
-
-**Seal（sealed KV：sk4v4 / sk4v2 / sk2v2）**
-
-sealed 必须整段 KV 常驻显存：不接受 `--kv-resident`、`--host-kv-mib`、`--kvmem`，
-下表均未传这些参数（等价于 `--kv-resident all` 的常驻语义）。
-
-| KV | 模型 | prefill | decode | device KV | KV payload |
-|---|---|---:|---:|---:|---:|
-| sk4v4 | UD-IQ4_XS | 1.87k | 71.1 | 1.04 GiB | 824.0 MiB |
-| sk4v2 | UD-IQ4_XS | 2.07k | 96.6 | 904.3 MiB | 664.0 MiB |
-| sk2v2 | UD-IQ4_XS | 2.10k | 91.0 | 744.3 MiB | 504.0 MiB |
-| sk4v4 | GSQ IQ3_S | 2.63k | 119.2 | 1.04 GiB | 824.0 MiB |
-| sk4v2 | GSQ IQ3_S | 2.73k | 45.8 | 904.3 MiB | 664.0 MiB |
-| **sk2v2** | **GSQ IQ3_S** | 2.75k | **135.6** | 744.3 MiB | 504.0 MiB |
-
-**rk8v4**
-
-| KV | 模型 | --kv-resident | prefill | decode | device KV | KV payload |
+| 模型 | spec | prefill | decode | 接受率 | cache MiB | 整卡峰值 MiB |
 |---|---|---:|---:|---:|---:|---:|
-| rk8v4 | UD-IQ4_XS | 4096 | 1.81k | **71.1** | 496.5 MiB | 256.7 MiB |
-| rk8v4 | UD-IQ4_XS | all | 2.10k | 67.0 | 1.35 GiB | 1.12 GiB |
-| rk8v4 | GSQ IQ3_S | 4096 | 2.26k | 68.5 | 496.5 MiB | 256.7 MiB |
-| rk8v4 | GSQ IQ3_S | all | 1.98k | 48.3 | 1.35 GiB | 1.12 GiB |
+| **GSQ IQ3_S** | DFlash2 4 | 1.48k | **83.9** | 99/112 (88.4%) | 1024 | 7783（7.60 GiB） |
+| GSQ IQ3_S | MTP 3 | 1.42k | 69.0 | 95/96 (99.0%) | 1024 | 7567（7.39 GiB） |
+| UD-IQ4_XS | DFlash2 4 | 1.86k | 49.1 | 100/108 (92.6%) | 1024 | 7511（7.33 GiB） |
+| UD-IQ4_XS | MTP 3 | 1.78k | 48.9 | 95/96 (99.0%) | 1024 | 7263（7.09 GiB） |
 
-**int8**
+`--expert-cache-mib 800` 重复对照（两次）：GSQ DFlash2 75.3/77.8、MTP 61.4/62.3；
+IQ4 DFlash2 51.7/51.3、MTP 44.5/44.5 tok/s；整卡峰值 6883-7619 MiB。
+缓存从 800 提到 1024：GSQ 约 +8-12%，IQ4 MTP 约 +10%；IQ4 DFlash2 为 49.1 vs 51.3-51.7（-4%~-5%，视为噪声）。
 
-| KV | 模型 | --kv-resident | prefill | decode | device KV | KV payload |
+参数扫描（GSQ IQ3_S + rk8v4 + DFlash2 4，15,207 prompt / 128 output，q4 表；
+除注明外为 256K 上下文、chunk 256、cache 1024、budget 16K/2K）：
+
+| 变体 | prefill | decode | 整卡峰值 MiB | 说明 |
+|---|---:|---:|---:|---|
+| 推荐基准 | 1.48k | 83.9 | 7783 | 在 8 GiB 内 |
+| `--max-context 131072` | 1.48k | 81.6 | 7521 | 省 262 MiB，可用 |
+| `--kvmem-budget 32768` | 1.48k | 81.1 | 7911 | 仍在 8 GiB 内，收益不大 |
+| `--prefill-chunk 512` | 2.03k | 80.7 | **8511** | 超出 8 GiB（8.31 GiB） |
+| `--kv-dtype int8` | 1.59k | 81.4 | 7881 | 峰值更高、速度无优势，推荐 rk8v4 |
+| `--kv-dtype sk4v4`（128K） | 1.61k | 83.8 | 7977 | 整段常驻，仅剩 215 MiB；256K 不可用 |
+| `--kv-dtype sk4v4`（128K，cache 800） | 1.60k | 80.3 | 7813 | 同上，8 GB 不推荐 sealed |
+| q8 n-gram 表 | 1.40k | 87.8 | 7787 | 显存不变（输出不同，接受率 100/108） |
+
+### 16 GB 显卡推荐参数（128K）
+
+新构建下 `--expert-cache-mib auto` 会随可用显存自动增大（128K 核心矩阵 cache 7562-9813 MiB），
+整卡峰值 15147-15643 MiB（14.79-15.28 GiB），余量约 0.7-1.2 GiB。
+显式 `--expert-cache-mib 8000` 时整卡峰值 15225-15415 MiB（14.87-15.05 GiB）；
+GSQ rk8v4 off-stream 128K DFlash2 实测 165.9 vs auto 171.4 tok/s（-3%），接近 auto。
+
+**速度优先：GSQ IQ3_S + DFlash2 4 + rk8v4（流式 KV）**
+
+```bat
+workers\ninfer\ninfer-serve.exe ^
+  "I:\model\gsq\Qwen4-35B-A3B-GSQ-RCO-IQ3_S.ninfer" ^
+  --host 127.0.0.1 --port 8080 --api-key sk123 --model-id ninfer-35b ^
+  --max-context 131072 --prefill-chunk 1024 ^
+  --expert-residency host --expert-cache-mib auto ^
+  --host-kv-mib 2048 --kv-resident 4096 --kv-dtype rk8v4 ^
+  --ngram-table "I:\model\q4km\q8-ngram.ninfer" ^
+  --ngram-residency disk ^
+  --temperature 0.9 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
+  --spec dflash2 --draft-tokens 4
+```
+
+等价 KVMem 写法：去掉 `--kv-resident 4096`，改传
+`--kvmem-budget 16384 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288`；未显式传
+`--kv-resident` 时设备窗口默认为 B+R=18,432。若同时传 `--host-kv-mib 2048`，
+`context cache | host images` 会显示 2.00 GiB。
+
+**质量优先：UD-IQ4_XS + DFlash2 4 + sk4v4（sealed 整段常驻）**
+
+```bat
+workers\ninfer\ninfer-serve.exe ^
+  "I:\model\gsq\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer" ^
+  --host 127.0.0.1 --port 8080 --api-key sk123 --model-id ninfer-35b ^
+  --max-context 131072 --prefill-chunk 1024 ^
+  --expert-residency host --expert-cache-mib auto ^
+  --kv-dtype sk4v4 ^
+  --ngram-table "I:\model\q4km\q8-ngram.ninfer" ^
+  --ngram-residency disk ^
+  --temperature 0.9 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
+  --spec dflash2 --draft-tokens 4
+```
+
+128K、128 output 实测（q8 表；整卡峰值含桌面/空闲基线约 0.4 GiB）：
+
+| 模型 | KV / 模式 | cache MiB | prefill | decode | 接受率 | 整卡峰值 MiB |
 |---|---|---:|---:|---:|---:|---:|
-| int8 | UD-IQ4_XS | 4096 | 1.77k | 36.5 | 534.1 MiB | 294.3 MiB |
-| int8 | UD-IQ4_XS | all | 1.83k | 48.4 | 1.65 GiB | 1.42 GiB |
-| int8 | GSQ IQ3_S | 4096 | 2.26k | **59.5** | 534.1 MiB | 294.3 MiB |
-| int8 | GSQ IQ3_S | all | 1.96k | 49.9 | 1.65 GiB | 1.42 GiB |
+| GSQ IQ3_S | rk8v4 off-stream (4096) | auto | 3.32k | 171.4 | 99/112 (88.4%) | 15443 |
+| GSQ IQ3_S | rk8v4 off-stream (4096) | 8000 | 3.28k | 165.9 | 99/112 (88.4%) | 15337 |
+| GSQ IQ3_S | rk8v4 kvmem 16K/2K | 8000 | 3.33k | 172.1 | 99/112 (88.4%) | 15225 |
+| GSQ IQ3_S | sk4v4 sealed | 8000 | 4.26k | 197.9 | 100/108 (92.6%) | 15385 |
+| UD-IQ4_XS | rk8v4 off-stream (4096) | auto | 3.28k | 119.8 | 100/108 (92.6%) | 15501 |
+| UD-IQ4_XS | rk8v4 off-stream (4096) + `--gdn-state-fp16` | auto | 3.42k | 128.0 | 100/108 (92.6%) | 15501 |
+| UD-IQ4_XS | sk4v4 sealed | 8000 | 4.35k | 139.7 | 100/108 (92.6%) | 15415 |
 
-**MTP 3（draft KV bf16）：sealed（--kv-resident all）**
+不同行因生成内容与接受率不同，decode 不能只按 KV 格式排序；更完整的 128K 矩阵（32 output）及
+MTP 数据见下方「Qwen4-35B-A3B 支持」。
 
-| KV | 模型 | prefill | decode |
+## Qwen4-35B-A3B 支持（2026-12-20 更新）
+
+### 128K 固定测试（2026-12-20，build 100-gb80551b93）
+
+RTX 5060 Ti 16 GB + 32 GB 系统内存。条件：124,103 token 固定 prompt
+（`C:\temp\p124k.txt` + 40 次重复行指令），请求 `temperature 0`、`reasoning_effort none`、
+`--max-context 131072 --prefill-chunk 1024 --expert-cache-mib auto`、
+`--ngram-table I:\model\q4km\q8-ngram.ninfer --ngram-residency disk`。
+默认请求 `max_tokens 32`（与旧表可比），另设 `max_tokens 128` 长输出对照。
+`--expert-dma-share` 用默认 `auto`；MTP 显式 `--mtp-kv-dtype bf16`（另设默认 fp8 对照）。
+DFlash2 为 4 drafts，MTP 为 3 drafts。表中 `decode [prefill]` 单位 tok/s；
+整卡峰值为 `nvidia-smi` 采样（含桌面基线 390-442 MiB）。
+
+模式：
+
+- off-stream：`--kv-resident 4096 --host-kv-mib 2048`（最近 4096 位置留显存，历史在 pinned host）
+- off-all：`--kv-resident all --host-kv-mib 2048`（整段 KV 常驻显存）
+- kvmem 16K/2K：`--kvmem-budget 16384 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288`（不传 `--kv-resident`，设备窗口 B+R=18,432）
+- sealed：只传 `--kv-dtype sk*`
+
+#### rk8v4 / int8（32 output）
+
+| 模型 | spec | KV | off-stream (4096) | off-all | kvmem 16K/2K | 接受率 | cache MiB s/all/kv | 整卡峰值 MiB s/all/kv |
+|---|---|---|---:|---:|---:|---:|---|---|
+| **GSQ IQ3_S** | DFlash2 4 | rk8v4 | **119.6 [3.32k]** | **144.7 [3.39k]** | **132.3 [3.33k]** | 24/28 (85.7%) | 8754 / 7859 / 8624 | 15427 / 15271 / 15285 |
+| GSQ IQ3_S | DFlash2 4 | int8 | 125.2 [4.26k] | 133.1 [4.38k] | 114.2 [4.28k] | 23/28 (82.1%) | 8779 / 7562 / 8541 | 15421 / 15275 / 15331 |
+| GSQ IQ3_S | MTP 3 | rk8v4 | 92.1 [3.08k] | 94.1 [3.14k] | 98.9 [3.09k] | 23/24 (95.8%) | 9320 / 8445 / 9132 | 15419 / 15399 / 15313 |
+| GSQ IQ3_S | MTP 3 | int8 | 92.1 [4.00k] | 95.7 [4.10k] | 100.5 [4.00k] | 23/24 (95.8%) | 9244 / 8035 / 9098 | 15393 / 15293 / 15301 |
+| UD-IQ4_XS | DFlash2 4 | rk8v4 | 77.4 [3.26k] | 74.9 [3.41k] | 74.8 [3.35k] | 23/32 (71.9%) | 9228 / 8172 / 9001 | 15643 / 15174 / 15309 |
+| UD-IQ4_XS | DFlash2 4 | int8 | 83.9 [4.34k] | 91.4 [4.52k] | 86.1 [4.41k] | 24/28 (85.7%) | 9139 / 7827 / 8967 | 15445 / 15147 / 15372 |
+| UD-IQ4_XS | MTP 3 | rk8v4 | 71.1 [3.17k] | 77.0 [3.22k] | 87.1 [3.17k] | 23/24 (95.8%) | 9813 / 8937 / 9647 | 15480 / 15467 / 15383 |
+| UD-IQ4_XS | MTP 3 | int8 | 76.0 [4.11k] | 85.4 [4.24k] | 71.7 [4.12k] | 23/24 (95.8%) | 9789 / 8653 / 9545 | 15529 / 15439 / 15367 |
+
+#### sealed（32 output）
+
+| KV | 模型 | spec | prefill | decode | 接受率 | cache MiB | 整卡峰值 MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| sk4v4 | GSQ IQ3_S | DFlash2 4 | 4251.7 | 142.1 | 24/28 (85.7%) | 8155 | 15275 |
+| sk4v2 | GSQ IQ3_S | DFlash2 4 | 4290.6 | 74.5 | 17/52 (32.7%) | 8430 | 15429 |
+| sk2v2 | GSQ IQ3_S | DFlash2 4 | 4314.5 | 86.5 | 19/48 (39.6%) | 8559 | 15411 |
+| sk4v4 | GSQ IQ3_S | MTP 3 | 3979.4 | 87.0 | 23/24 (95.8%) | 8803 | 15459 |
+| sk4v2 | GSQ IQ3_S | MTP 3 | 4005.0 | 55.7 | 19/36 (52.8%) | 8987 | 15443 |
+| sk2v2 | GSQ IQ3_S | MTP 3 | 4027.1 | 54.5 | 19/33 (57.6%) | 9119 | 15439 |
+| sk4v4 | UD-IQ4_XS | DFlash2 4 | 4387.6 | 86.3 | 24/28 (85.7%) | 8711 | 15522 |
+| sk4v2 | UD-IQ4_XS | DFlash2 4 | 4425.2 | 93.9 | 24/28 (85.7%) | 8856 | 15522 |
+| sk2v2 | UD-IQ4_XS | DFlash2 4 | 4458.4 | 102.8 | 24/28 (85.7%) | 9001 | 15442 |
+| sk4v4 | UD-IQ4_XS | MTP 3 | 4108.8 | 81.2 | 23/24 (95.8%) | 9287 | 15427 |
+| sk4v2 | UD-IQ4_XS | MTP 3 | 4135.5 | 84.4 | 23/24 (95.8%) | 9502 | 15513 |
+| sk2v2 | UD-IQ4_XS | MTP 3 | 4164.3 | 72.0 | 23/24 (95.8%) | 9649 | 15517 |
+
+sealed 必须整段 KV 常驻显存；向 sealed 传入 `--kvmem`、`--kv-resident` 会被接受但不改变
+sealed 的整段常驻行为（不报错），不会开启流式 KV 或 KVMem。`--host-kv-mib` 仍生效，
+只影响 `context cache | host images`（8.00→2.00 GiB）。
+
+#### 128 output 长输出对照（rk8v4，q8 表）
+
+| 模型 | spec | 模式 | prefill | decode | 接受率 | 整卡峰值 MiB |
+|---|---|---|---:|---:|---:|---:|
+| GSQ IQ3_S | DFlash2 4 | off-stream (4096) | 3319.6 | 171.4 | 99/112 (88.4%) | 15443 |
+| GSQ IQ3_S | MTP 3 | off-stream (4096) | 3080.2 | 147.5 | 95/96 (99.0%) | 15435 |
+| UD-IQ4_XS | DFlash2 4 | off-stream (4096) | 3280.7 | 119.8 | 100/108 (92.6%) | 15501 |
+| UD-IQ4_XS | MTP 3 | off-stream (4096) | 3167.2 | 111.2 | 95/96 (99.0%) | 15499 |
+| GSQ IQ3_S | DFlash2 4 | off-stream (4096) + `--gdn-state-fp16` | 3335.2 | 178.7 (+4.3%) | 99/112 (88.4%) | 15443 |
+| GSQ IQ3_S | MTP 3 | off-stream (4096) + `--gdn-state-fp16` | 3090.4 | 148.2 (+0.5%) | 95/96 (99.0%) | 15435 |
+| UD-IQ4_XS | DFlash2 4 | off-stream (4096) + `--gdn-state-fp16` | 3424.6 | 128.0 (+6.8%) | 100/108 (92.6%) | 15501 |
+| UD-IQ4_XS | MTP 3 | off-stream (4096) + `--gdn-state-fp16` | 3170.8 | 106.0 (-4.7%) | 95/96 (99.0%) | 15499 |
+
+说明：
+
+- `--gdn-state-fp16` 在 32 output 单次看似 -8%~+14%（GSQ DFlash2 +11.3%、GSQ MTP -7.9%、
+  IQ4 DFlash2 +13.6%、IQ4 MTP +11.5%），128 output 重测仅 -4.7%~+6.8%，无稳定收益；
+  默认关闭，按需开启。
+- `--expert-dma-share 0`（缺失专家全部交 CPU 计算）在 32 output 明显变慢：
+  GSQ DFlash2 119.6→63.0（-47.3%）、GSQ MTP 92.1→60.0（-34.9%）、
+  IQ4 DFlash2 77.4→55.7（-28.0%）、IQ4 MTP 71.1→64.6（-9.2%）；
+  即使叠加 `--gdn-state-fp16` 也仍比默认慢（GSQ DFlash2 69.3、GSQ MTP 59.3、
+  IQ4 DFlash2 62.0、IQ4 MTP 68.0）。使用默认 `--expert-dma-share auto`。
+- 32 output 太短，decode 对生成内容与接受率极敏感，跨输出长度不可直接比较：
+  GSQ DFlash2 off-stream rk8v4 为 119.6（32 out）→171.4（128 out），
+  IQ4 DFlash2 为 77.4（32 out）→119.8（128 out）。相对比较优先看 128 out 对照。
+- 重复测量（同配置 128 out）：IQ4 MTP 111.2 / 107.1；GSQ MTP 147.5 / 146.0。
+
+#### MTP 3：draft KV bf16 与默认 fp8（rk8v4，q8 表）
+
+`--mtp-kv-dtype` 默认 `Fp8E4M3Row256`；比较显式 `--mtp-kv-dtype bf16` 与不传（默认 fp8）。
+
+128 output：
+
+| 模型 | 模式 | prefill bf16 → fp8 | decode bf16 → fp8 | 接受率 | device KV bf16 → fp8 | 整卡峰值 MiB bf16 / fp8 |
+|---|---|---:|---:|---:|---:|---:|
+| GSQ IQ3_S | off-stream (4096) | 3075-3080 → 3058.1 | 146.0-147.5 → 143.3 | 95/96 (99.0%) | 320 → 193 | 15435 / 15455 |
+| GSQ IQ3_S | kvmem 16K/2K | 3090.7 → 3054.6 | 142.7 → 145.0 | 95/96 (99.0%) | 399 → 272 | 15329 / 15395 |
+| UD-IQ4_XS | off-stream (4096) | 3153.9-3167.2 → 3133.6 | 107.1-111.2 → 109.0 | 95/96 (99.0%) | 320 → 193 | 15499 / 15455 |
+| UD-IQ4_XS | kvmem 16K/2K | 3172.8 → 3131.7 | 116.8 → 116.7 | 95/96 (99.0%) | 399 → 272 | 15399 / 15355 |
+
+32 output（单次，波动大）：
+
+| 模型 | 模式 | decode bf16 → fp8 | 接受率 |
 |---|---|---:|---:|
-| sk4v4 | UD-IQ4_XS | 1.93k | 67.0 |
-| sk4v4 | GSQ IQ3_S | 2.54k | 76.3 |
-| sk4v2 | UD-IQ4_XS | 1.96k | 90.9 |
-| sk4v2 | GSQ IQ3_S | 2.56k | 40.7 |
-| sk2v2 | UD-IQ4_XS | 1.97k | 95.9 |
-| sk2v2 | GSQ IQ3_S | 2.57k | 108.9 |
+| GSQ IQ3_S | off-stream (4096) | 92.1 → 93.9 | 23/24 (95.8%) |
+| GSQ IQ3_S | kvmem 16K/2K | 98.9 → 86.2 | 23/24 (95.8%) |
+| UD-IQ4_XS | off-stream (4096) | 71.1 → 81.3 | 23/24 (95.8%) |
+| UD-IQ4_XS | kvmem 16K/2K | 87.1 → 84.8 | 23/24 (95.8%) |
 
-**MTP 3（draft KV bf16）：rk8v4 / int8（--kv-resident 4096）**
+128 output 下两种 draft KV 差异在 ±3% 内，性能基本持平；默认 fp8 的 device KV 少约 127 MiB
+（host pinned KV 不变，1020 MiB）。无需强制 `--mtp-kv-dtype bf16`；保留 bf16 只为与旧表可比。
+DFlash2 草稿 KV 由 `--draft-kv-dtype` 控制，默认 `Int8Group64`。
 
-| KV | 模型 | prefill | decode |
-|---|---|---:|---:|
-| rk8v4 | UD-IQ4_XS | 1.74k | 66.3 |
-| rk8v4 | GSQ IQ3_S | 2.16k | 57.3 |
-| int8 | UD-IQ4_XS | 1.69k | 39.4 |
-| int8 | GSQ IQ3_S | 2.17k | 56.4 |
+#### 机制与参数说明（新构建实测）
 
-`--kv-resident 4096` 与 `all` 的差异（rk8v4/int8 可流式，sealed 不可）：
+- Qwen4-35B 上 KVMem 当前的实际作用：启用后若未显式传 `--kv-resident`，令设备 KV 窗口为
+  `--kvmem-budget` + `--kvmem-gen-reserve`；`gen_reserve` 同时限制 prefill chunk 上限
+  （按 128 对齐）；自动专家缓存增长余量由 384 MiB 变为 512 MiB。`--kvmem` 等价于默认
+  `--kvmem-budget 32768 --kvmem-gen-reserve 1024 --kvmem-host-mib 16384`。
+- 当前 Qwen4-35B 实现没有独立的 KVMem host 归档程序：流式 KV 始终按 `max_context` 为每层分配全量
+  pinned host 缓冲（128K 时 rk8v4 1020 MiB、int8 1320 MiB），设备内只保留窗口块
+  （kvmem 16K/2K：rk8v4 143 MiB、int8 186 MiB；off-stream 4096：80/103 MiB）。
+  MTP 的 draft KV 使设备块增加：rk8v4 off-stream 80→320 MiB、kvmem 143→399 MiB；
+  int8 off-stream 103→339 MiB、kvmem 186→442 MiB。
+- `--kvmem-host-mib` 在 Qwen4-35B 上不生效/未使用；`context cache | host images` 由
+  `--host-kv-mib` 控制（默认 8.00 GiB，传 2048 则 2.00 GiB）。kvmem 模式未传该开关时显示 8.00 GiB。
+- sealed（sk*）强制整段 KV 常驻设备；`--kvmem`、`--kv-resident` 被接受但不生效（不报错），
+  `--host-kv-mib` 仍生效（只影响 `context cache | host images`，8.00→2.00 GiB）。
+- rk8v4 / int8 支持流式：`--kv-resident 4096` 只留最近 4096 位置块，`all` 整段常驻。
+- `--expert-cache-mib auto` 会随可用显存自动增大（本次核心矩阵 cache 7562-9813 MiB），
+  整卡峰值 15147-15643 MiB（14.79-15.28 GiB）；需要留固定余量时显式设置缓存大小。
+- `--expert-dma-share` 默认 `auto`；`--gdn-state-fp16` 默认关闭。
 
-- device KV 降低 63-68%（如 rk8v4 1.35 GiB → 496.5 MiB）。
-- decode 持平或更好：4096 只把最近 4096 位置留在设备上，all 则整段常驻。
-- sealed 不能选 4096，必须全部常驻；它的 KV payload 最小（sk2v2 504.0 MiB）。
-
-具体参数差异：
-
-- sealed：`--kv-dtype sk4v4|sk4v2|sk2v2`，不传 `--kv-resident` / `--host-kv-mib` / `--kvmem`；
-  MTP 草稿 KV 自动使用 `unsealed_kv_storage` 的 rk4v4。
-- rk8v4：`--kv-dtype rk8v4`，可配 `--kv-resident 4096|all`、`--host-kv-mib`、`--kvmem`。
-- int8：`--kv-dtype int8`，同上。
-
-质量对比（PPL/KL）与 WebUI HTML 对比尚未在最新 sealed 参数下重测；sealed 的数值正确性
-目前由 `ninfer_kv_sealed_test`（FP64 oracle）保证。
-
-**HTML 生成：不限输出（2026-12-18，WebUI 接口）**
+**HTML 生成：不限输出（2026-12-18，旧构建，WebUI 接口）**
 
 GSQ-RCO IQ3_S，`--kv-dtype sk4v4 --kv-resident all --prefill-chunk 1024 --expert-cache-mib auto`，
 q8 表，`--max-context 262144`；请求不传 `max_tokens`、不传 `ignore_eos`、不传 `reasoning_effort`
 （服务端默认 xhigh），等模型自行停止。`output` 为完成 token 数（含思考），`accept` 为草稿接受比例。
+该表为旧构建历史数据，本次未重测。
 
 | KV | spec | output | decode | accept | 耗时 | HTML |
 |---|---|---:|---:|---:|---:|---:|
@@ -165,68 +280,10 @@ q8 表，`--max-context 262144`；请求不传 `max_tokens`、不传 `ignore_eos
 
 六次都以 `finish_reason: stop` 自行结束（xhigh 思考约 4.7-11 万字符后才写 HTML）。decode 在 80.8-92.5 tok/s：DFlash2 的接受率约 42-44%，MTP 约 61-63%，不同 KV 格式之间的差别小于输出长度的差别。
 
-#### 35B · DFlash2 4（推荐，sealed KV）
+质量对比（PPL/KL）与 WebUI HTML 对比尚未在最新 sealed 参数下重测；sealed 的数值正确性
+目前由 `ninfer_kv_sealed_test`（FP64 oracle）保证。
 
-**UD-IQ4_XS + q4（sk4v4，sealed）：**
-
-```bat
-I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\start-moe-qwen4-35b-iq4-sk4v4-dflash2.bat
-```
-
-或直接：
-
-```bat
-I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
-  "I:\model\q4km\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer" ^
-  --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
-  --max-context 65536 --prefill-chunk 1024 ^
-  --expert-residency host --expert-cache-mib 8192 ^
-  --kv-dtype sk4v4 ^
-  --ngram-table "I:\model\q4km\q8-ngram.ninfer" ^
-  --temperature 0.9 --top-p 0.95 --top-k 20 --min-p 0.0 ^
-  --spec dflash2 --draft-tokens 4
-```
-
-**经典量化（rk8v4，可流式 KV）：**
-
-```bat
-I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
-  "I:\model\q4km\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer" ^
-  --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
-  --max-context 131072 --prefill-chunk 2048 ^
-  --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
-  --kv-resident 8192 --kv-dtype rk8v4 ^
-  --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
-  --temperature 0.9 --top-p 0.1 --top-k 20 --min-p 0.0 --presence-penalty 0.0 ^
-  --spec dflash2 --draft-tokens 4
-```
-
-#### 35B · MTP 3（草稿 KV bf16）
-
-**UD-IQ4_XS + q4（rk8v4）：**
-
-```bat
-I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe ^
-  "I:\model\q4km\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer" ^
-  --host 127.0.0.1 --port 8080 --model-id ninfer-35b --api-key sk123 ^
-  --max-context 131072 --prefill-chunk 2048 ^
-  --expert-residency host --expert-cache-mib 8000 --host-kv-mib 2048 ^
-  --kv-resident 8192 --kv-dtype rk8v4 ^
-  --ngram-table "I:\model\q4km\q4-ngram.ninfer" ^
-  --temperature 0.9 --top-p 0.1 --top-k 20 --min-p 0.0 --presence-penalty 0.0 ^
-  --spec mtp --draft-tokens 3 --mtp-kv-dtype bf16
-```
-
-#### 35B 配置选择
-
-| 场景 | 模型 | KV | spec | decode（128K） |
-|---|---|---|---:|---:|
-| 最省 KV | UD-IQ4_XS | sk2v2 | DFlash2 4 | 91.0 |
-| 最省 KV | GSQ IQ3_S | sk2v2 | DFlash2 4 | **135.6** |
-| 经典量化 | UD-IQ4_XS | rk8v4（4096） | DFlash2 4 | **71.1** |
-| 经典量化 | GSQ IQ3_S | rk8v4（4096） | DFlash2 4 | 68.5 |
-
-#### 27B（历史配置）
+### 27B（历史配置）
 
 GSQ-RCO IQ3_S + DFlash2 4，256K KVMem：
 
@@ -248,18 +305,20 @@ I:\llama\infer-kvmem-rebase-build\apps\ninfer-serve.exe ^
 
 ### 模型推荐
 
-| 模型 | 下载 | 显存 | 场景 | 地址 |
+| 模型 | 下载 | 显存 | 场景与 128K DFlash2 4 实测（32 output） | 地址 |
 |---|---:|---:|---|---|
-| Qwen4-35B-A3B GSQ-RCO IQ3_S + q4 表 | 17.6 GB 工件 | 16 GB（专家在 host/disk） | 速度优先，128K；16K DFlash2 4：sk2v2 97.5 / sk4v4 91.3 tok/s | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
-| Qwen4-35B-A3B UD-IQ4_XS + q4 表 | 32.04 GB（2 分片） | 16 GB（专家在 host/disk） | 质量优先，128K；128K DFlash2 4：sk2v2 58.3 / rk8v4 65.1 tok/s | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
+| Qwen4-35B-A3B GSQ-RCO IQ3_S + q4 表（8 GB）/ q8 表（16 GB） | 17.6 GB 工件 | 16 GB（专家在 host/disk）；8 GB 可用上方 KVMem 配方 | 速度优先；128K：rk8v4 off-stream 119.6 / kvmem 132.3 / sk4v4 142.1；128 out off-stream 171.4 tok/s | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) |
+| Qwen4-35B-A3B UD-IQ4_XS + q4 表（8 GB）/ q8 表（16 GB） | 32.04 GB（2 分片） | 16 GB（专家在 host/disk）；8 GB 可用上方 KVMem 配方 | 质量优先；128K：rk8v4 off-stream 77.4 / kvmem 74.8 / sk4v4 86.3；128 out off-stream 119.8 tok/s | [unsloth](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
 | Qwen3.8-27B GSQ-RCO IQ3_S + DFlash2 | 12.94 GiB 工件 | 16 GB | 27B 通用，256K KVMem | — |
 
 ### n-gram 表推荐
 
 | 表 | 大小 | 用途 | 地址 |
 |---|---:|---|---|
-| q4-ngram（IQ4_NL） | 10.7 GiB（源 11.52 GB） | **默认**；16K DFlash2 4 实测接受率：sk2v2 35.1% / sk4v4 35.0% / sk4v2 33.7% / rk8v4 31.9% / int8 31.5% | [unsloth engram](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/file/view/master/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file) |
-| q8-ngram（Q8_0） | 20.3 GiB（源 21.76 GB） | 高精度对照；128K 固定测试未重测 | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/file/view/master/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) |
+| q4-ngram（IQ4_NL） | 10.7 GiB（源 11.52 GB） | **8 GB 配方默认**，更省主机内存；15,207 token / 128 out 实测接受率：GSQ DFlash2 88.4% / MTP 99.0%；IQ4 DFlash2 92.6% / MTP 99.0% | [unsloth engram](https://modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/file/view/master/engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file) |
+| q8-ngram（Q8_0） | 20.3 GiB（源 21.76 GB） | **128K 固定矩阵使用**；32 out 接受率：GSQ DFlash2 85.7% / MTP 95.8%；IQ4 DFlash2 71.9%（rk8v4）/85.7%（int8）/MTP 95.8%；128 out：GSQ DFlash2 88.4%、IQ4 92.6%。15K 8 GB 配置对照 q4（q8 表 87.8 tok/s，峰值 7787 vs 7783 MiB） | [ISTA-DASLab](https://modelscope.cn/models/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/file/view/master/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) |
+
+两个表只影响主机内存/映射与查表，**不改变 GPU 显存峰值**；8 GB 卡优先 q4，128K 固定矩阵与 16 GB 推荐用 q8。
 
 GSQ 工件只带 n-gram 配置，不带表数据，需要显式传入：
 
@@ -365,18 +424,25 @@ restore；没有持久副本时降级丢弃并打日志，不再让 worker 退�
 | agent 9.8K（ngram 0） | 87.8 tok/s | 70.8% |
 | agent 9.8K（ngram 31 仲裁） | 89.2 tok/s | 68.1% |
 
-### KV 精度
+### KV 内存占用（128K，UD-IQ4_XS，build 100-gb80551b93）
 
-128K 同一配置下的实测 KV 占用（UD-IQ4_XS）：
+新构建日志（`--expert-cache-mib auto`）可直接观测的 128K KV 占用：
 
-| | `int8` | `rk8v4` | `sk4v4` | `sk4v2` | `sk2v2` |
-|---|---:|---:|---:|---:|---:|
-| KV payload（全部常驻） | 1.42 GiB | 1.12 GiB | 824.0 MiB | 664.0 MiB | **504.0 MiB** |
-| device KV（全部常驻） | 1.65 GiB | 1.35 GiB | 1.04 GiB | 904.3 MiB | **744.3 MiB** |
-| KV payload（`--kv-resident 4096`） | 294.3 MiB | 256.7 MiB | 不支持 | 不支持 | 不支持 |
+| KV | 模式 | host pinned | device 块 | capacity runtime |
+|---|---|---:|---:|---:|
+| rk8v4 | off-stream 4096 | 1020 MiB | 80 MiB | 1.89 GiB |
+| rk8v4 | off-all | — | 整段常驻 | 2.71 GiB |
+| rk8v4 | kvmem 16K/2K | 1020 MiB | 143 MiB | 1.96 GiB |
+| int8 | off-stream 4096 | 1320 MiB | 103 MiB | 1.95 GiB |
+| int8 | off-all | — | 整段常驻 | 3.00 GiB |
+| int8 | kvmem 16K/2K | 1320 MiB | 186 MiB | 2.03 GiB |
+| sk4v4 | sealed | — | 整段常驻 | 2.40 GiB |
+| sk4v2 | sealed | — | 整段常驻 | 2.24 GiB |
+| sk2v2 | sealed | — | 整段常驻 | 2.08 GiB |
 
-rk8v4/int8 可流式（`--kv-resident 4096`），sealed 必须整段常驻；
-sealed 的 payload 最小，但不能像 rk8v4/int8 一样把历史 KV 放到 host。
+- 流式 KV（rk8v4/int8）历史始终按 `max_context` 分配在 pinned host（rk8v4 1020 MiB / int8 1320 MiB），设备内只留窗口块；`--host-kv-mib` 控制的是 `context cache | host images`，不是这块 KV。
+- sealed（sk*）整段 KV 常驻设备，不能流式，也不能 KVMem；128K 下 sk2v2 设备占用最小，但 8 GB 配方仍以 rk8v4 + KVMem 为主。
+- MTP draft KV 增加设备块：rk8v4 off-stream 80→320 MiB、kvmem 143→399 MiB；int8 off-stream 103→339 MiB、kvmem 186→442 MiB（MTP bf16）；默认 fp8 时 rk8v4 为 193/272 MiB。
 
 ### 召回
 
