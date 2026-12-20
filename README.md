@@ -12,6 +12,40 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 后续会逐步同步ninfer上游，本项目扔作为研究使用。
 # QWEN4 35B
 
+### 8192 token MTP 测速（2026-12-20）
+
+条件：约 8192 token 的英文长 prompt（实际 8,213–8,217 token，请求开头带随机 nonce 避免前缀缓存命中），
+`max_tokens 128`、流式；MTP 3 drafts；q4 n-gram 表；rk8v4；KVMem 36834/2048。
+速度取自服务日志的 `req#N done` 统计（prefill / decode），显存为 `nvidia-smi` 整卡 used 峰值
+（含桌面基线）。每个模型跑两次。
+
+启动参数（两个模型相同，仅模型文件不同）：
+
+```bat
+I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe <model.ninfer> ^
+  --host 127.0.0.1 --port 8080 --model-id ninfer-35b ^
+  --max-context 256000 --prefill-chunk 256 ^
+  --expert-residency host --expert-cache-mib 750 ^
+  --kv-dtype rk8v4 ^
+  --temperature 0.9 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
+  --host-kv-mib 4096 --kvmem-budget 36834 --kvmem-gen-reserve 2048 ^
+  --ngram-table I:\model\q4km\q4-ngram.ninfer --ngram-residency disk ^
+  --spec mtp --draft-tokens 3 ^
+  --vision --vision-residency overlay --vision-max-merged 16384
+```
+
+模型文件：
+
+- GSQ：`I:\model\gsq\Qwen4-35B-A3B-GSQ-RCO-IQ3_S.ninfer`
+- UD-IQ4_XS：`I:\model\gsq\Qwen4-35B-A3B-UD-IQ4_XS-builtin.ninfer`
+
+| 模型 | model-id | prompt tokens | prefill tok/s | decode tok/s | MTP 接受率 | 整卡显存峰值 MiB |
+|---|---|---:|---:|---:|---:|---:|
+| GSQ IQ3_S | ninfer-35b | 8,215 / 8,217 | 1,350 / 1,380 | 43.2 / 44.3 | 65.7% / 67.6% | 7,882 |
+| UD-IQ4_XS | ninfer-35b | 8,213 / 8,215 | 1,330 / 1,710 | 30.4 / 32.2 | 65.7% / 58.6% | 7,498 |
+
+两次运行依次列出；prefill 单次波动较大（IQ4 为 1,330 / 1,710）。
+
 # QWEN3.8 27B
 
 GSQ-RCO IQ3_S + DFlash2 4，256K KVMem：
