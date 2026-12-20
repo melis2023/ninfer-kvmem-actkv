@@ -304,8 +304,8 @@ public:
         append(t, stream);
         append_kernels(t, layer_.host_view, stream);
         append_kernels(t, layer_.resident_view, stream);
-        ops::kv_stream_evict(layer_.map, position_ / kBlock, (position_ + t - 1) / kBlock + 1,
-                             stream);
+        const Tensor first(in_.first.p, DType::I32, {1});
+        ops::kv_stream_evict(layer_.map, first, t, stream);
         position_ += t;
     }
 

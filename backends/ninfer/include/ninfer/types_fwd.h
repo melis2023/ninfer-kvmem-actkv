@@ -67,6 +67,7 @@ enum class SuspendWeightSource : std::uint8_t;
 struct ModelSuspendOptions;
 struct HybridExpertOptions;
 struct NgramTableOptions;
+enum class QsaIndexerDtype : std::uint8_t;
 struct EngineOptions;
 
 // ninfer/request.h

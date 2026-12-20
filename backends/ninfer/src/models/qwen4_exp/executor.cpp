@@ -1637,8 +1637,7 @@ struct Executor::Impl {
                 if (plan.qsa) { ++states; }
             }
             states += verify_width > 0 && !masked;
-            const auto keys = states * options.sequences * config.indexer_head_dim * pooled_slots *
-                              sizeof(float);
+            const auto keys = states * options.sequences * pooled_row_bytes() * pooled_slots;
             const auto indexer = keys + ops::qsa_indexer_select_workspace_bytes(
                                             static_cast<std::int32_t>(options.prefill_chunk),
                                             static_cast<std::int32_t>(pooled_slots));
@@ -3136,6 +3135,23 @@ struct Executor::Impl {
         return encoded;
     }
 
+    // The bytes of one block's pooled key in the qsa_indexer_dtype format.
+    [[nodiscard]] std::size_t pooled_row_bytes() const noexcept {
+        return qsa_indexer_row_bytes(options.qsa_indexer_dtype, config.indexer_head_dim);
+    }
+    // A sparse-attention state's pooled keys as the indexer ops take them: `rows` rows in the
+    // qsa_indexer_dtype format (the logical capacity; a paged index finds them through its table).
+    [[nodiscard]] Tensor pooled_tensor(void* keys, std::int32_t rows) const {
+        const auto dim = static_cast<std::int32_t>(config.indexer_head_dim);
+        switch (options.qsa_indexer_dtype) {
+        case QsaIndexerDtype::Int8: return Tensor(keys, DType::I8, {ops::kQsaPooledInt8Row, rows});
+        case QsaIndexerDtype::Bf16: return Tensor(keys, DType::BF16, {dim, rows});
+        case QsaIndexerDtype::Fp8E4m3: return Tensor(keys, DType::FP8_E4M3FN, {dim, rows});
+        case QsaIndexerDtype::Fp32: break;
+        }
+        return Tensor(keys, DType::FP32, {dim, rows});
+    }
+
     // Streams the sparse-attention layers' KV (stream_slots) when `resident` positions' blocks,
     // at least what one decode, verification or MTP call reads at once, stay below max_context.
     void stream_kv(std::uint32_t resident) {
@@ -3248,7 +3264,7 @@ struct Executor::Impl {
             state.map         = ops::kv_stream_map(state.map_memory.p, blocks, slots);
             bytes += state.map_memory.bytes;
         }
-        state.pooled = DeviceBuffer(std::uint64_t(config.indexer_head_dim) * pooled_slots * 4);
+        state.pooled = DeviceBuffer(std::uint64_t(pooled_row_bytes()) * pooled_slots);
         state.tail   = DeviceBuffer(std::uint64_t(config.indexer_head_dim) *
                                     (config.indexer_compress_ratio - 1) * 4);
         if (kv_storage_sealed(storage) && heads != 0) {
@@ -5427,9 +5443,6 @@ struct Executor::Impl {
                                std::uint32_t(n) < options.prefill_chunk &&
                                rank.kv_staged != &state && nk == config.num_key_value_heads &&
                                ops::kv_stream_selective_stage(options.kv_cache, nk, in.first, n);
-        const auto block       = [](std::uint32_t position) {
-            return static_cast<std::int32_t>(position / ops::kKvStreamPageTokens);
-        };
         ops::kv_cache_append(ko, v3, positions, sealed_cache, s);
         if (seal_appends && n <= kSealedKVStoreColumns && state.edges.p != nullptr) {
             std::vector<ops::SealedKVPage> completed;
@@ -5437,7 +5450,7 @@ struct Executor::Impl {
             seal(completed, nk, s);
         }
         const auto di = static_cast<std::int32_t>(config.indexer_head_dim);
-        Tensor pooled(state.index_base(), DType::FP32, {di, static_cast<std::int32_t>(pooled_slots)});
+        Tensor pooled = pooled_tensor(state.index_base(), static_cast<std::int32_t>(pooled_slots));
         Tensor tail(in.tail, DType::FP32,
                     {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -5459,8 +5472,7 @@ struct Executor::Impl {
                     ops::kv_cache_append(ko, v3, positions, staged, s);
                     rank.kv_staged_end = in.first + std::uint32_t(n);
                 }
-                ops::kv_stream_evict(state.map, block(in.first),
-                                     block(in.first + std::uint32_t(n) - 1) + 1, s);
+                ops::kv_stream_evict(state.map, first, n, s);
             }
             ops::qsa_indexer_append(index, first, iw, config.rms_norm_eps, yarn, pooled, tail, s);
             return;
@@ -5515,8 +5527,7 @@ struct Executor::Impl {
                                           1.0F / std::sqrt(float(d)), ws, attention, s);
         }
         if (streamed && !pooled_read) {
-            ops::kv_stream_evict(state.map, block(in.first),
-                                 block(in.first + std::uint32_t(n) - 1) + 1, s);
+            ops::kv_stream_evict(state.map, first, n, s);
         }
     }
 
@@ -9088,7 +9099,7 @@ struct Executor::Impl {
 
     // Whether follow() takes a verification of `width` tokens of `sequence`: a drafted round's,
     // with room for the next round; with the MTP block its cells are one attention call of vector
-    // products, from a position with one RoPE axis, the MTP layer's KV on the device.
+    // products, from a position with one RoPE axis.
     [[nodiscard]] bool followable(const SequenceState& sequence, std::uint32_t width) const {
         if (!follows() || width < 2 || width > options.draft_tokens + 1 ||
             !sequence.drafter_follows || sequence.position == 0 ||
@@ -9096,9 +9107,7 @@ struct Executor::Impl {
             return false;
         }
         if (drafter) { return true; }
-        if (width + 1 > std::uint32_t(kVectorTokens) || sequence.mtp.map.table != nullptr) {
-            return false;
-        }
+        if (width + 1 > std::uint32_t(kVectorTokens)) { return false; }
         const std::size_t before = sequence.position - 1;
         const std::int32_t rope  = rope_at(sequence, before, 0);
         return rope_at(sequence, before, 1) == rope && rope_at(sequence, before, 2) == rope;
@@ -9805,8 +9814,8 @@ struct Executor::Impl {
                                                 index_rows * 2,
                                         DType::BF16, {a.index.rows, m});
                 const Tensor first(rank.positions + verified_columns[j], DType::I32, {1});
-                Tensor pooled(state.pooled.p, DType::FP32,
-                              {di, static_cast<std::int32_t>(pooled_slots)});
+                Tensor pooled = pooled_tensor(state.pooled.p,
+                                              static_cast<std::int32_t>(pooled_slots));
                 Tensor tail(state.tail.p, DType::FP32,
                             {di, static_cast<std::int32_t>(config.indexer_compress_ratio - 1)});
                 const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
@@ -10031,7 +10040,7 @@ struct Executor::Impl {
                 out.push_back({plane.p, std::size_t(plane.bytes / pages * used), rank});
             }
             out.push_back(
-                {state.pooled.p, std::size_t(config.indexer_head_dim) * 4 * blocks, rank});
+                {state.pooled.p, std::size_t(pooled_row_bytes()) * blocks, rank});
         };
         std::size_t kept = 0;
         for (std::size_t i = 0; i < layers.size(); ++i) {

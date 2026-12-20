@@ -629,6 +629,45 @@ struct KvmemOptions {
     }
 };
 
+// The format of Qwen3.8-Flash-Next's indexer pooled keys (--qsa-indexer-dtype): FP32 (512 bytes
+// a block), BF16 (256), INT8 with an FP32 scale a key (132) or E4M3 without a scale (128).
+enum class QsaIndexerDtype : std::uint8_t {
+    Fp32,
+    Bf16,
+    Int8,
+    Fp8E4m3,
+};
+
+// --qsa-indexer-dtype's names: fp32, bf16, int8, fp8_e4m3.
+inline std::optional<QsaIndexerDtype> parse_qsa_indexer_dtype(const std::string& name) {
+    if (name == "fp32") { return QsaIndexerDtype::Fp32; }
+    if (name == "bf16") { return QsaIndexerDtype::Bf16; }
+    if (name == "int8") { return QsaIndexerDtype::Int8; }
+    if (name == "fp8_e4m3") { return QsaIndexerDtype::Fp8E4m3; }
+    return std::nullopt;
+}
+
+inline const char* qsa_indexer_dtype_name(QsaIndexerDtype dtype) {
+    switch (dtype) {
+    case QsaIndexerDtype::Bf16: return "bf16";
+    case QsaIndexerDtype::Int8: return "int8";
+    case QsaIndexerDtype::Fp8E4m3: return "fp8_e4m3";
+    case QsaIndexerDtype::Fp32: break;
+    }
+    return "fp32";
+}
+
+// The bytes of one block's pooled key of `head_dim` values.
+inline std::size_t qsa_indexer_row_bytes(QsaIndexerDtype dtype, std::size_t head_dim) {
+    switch (dtype) {
+    case QsaIndexerDtype::Bf16: return head_dim * 2;
+    case QsaIndexerDtype::Int8: return head_dim + 4;
+    case QsaIndexerDtype::Fp8E4m3: return head_dim;
+    case QsaIndexerDtype::Fp32: break;
+    }
+    return head_dim * 4;
+}
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
@@ -687,6 +726,9 @@ struct EngineOptions {
     HybridExpertOptions hybrid_experts;
     // Qwen3.8-Flash-Next only.
     NgramTableOptions ngram_table;
+    // Qwen3.8-Flash-Next only: the indexer's pooled keys' format. BF16 halves their device memory,
+    // INT8 and E4M3 take about a quarter; the block selection follows the stored keys.
+    QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32;
     // Qwen3.8-Flash-Next only: positions of each sparse-attention layer's KV a sequence keeps in
     // device memory. A longer context streams those layers: their KV lives in pinned host memory
     // and the device keeps the blocks the indexer selected most recently, which leaves the rest

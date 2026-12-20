@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer {
 
@@ -144,7 +145,9 @@ struct PagedKVStorageLayout {
         }
         break;
     }
-    throw std::invalid_argument("unsupported paged KV-cache storage geometry");
+    throw std::invalid_argument(
+        "unsupported paged KV-cache storage geometry: storage " +
+        std::to_string(static_cast<int>(storage)) + ", head_dim " + std::to_string(head_dim));
 }
 
 } // namespace ninfer

@@ -265,7 +265,11 @@ __global__ void reset_kernel(KvStreamMap m) {
     if (start < kControlWords) m.control[start] = 0;
 }
 
-__global__ void evict_kernel(KvStreamMap m, int first_block, int end_block) {
+// The blocks of the `tokens` positions from the device word's first one.
+__global__ void evict_kernel(KvStreamMap m, const int* __restrict__ first_word, int tokens) {
+    const int first       = *first_word;
+    const int first_block = max(first / kKvStreamPageTokens, 0);
+    const int end_block   = min((first + tokens - 1) / kKvStreamPageTokens + 1, m.blocks);
     for (int b = first_block + static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
          b < end_block; b += static_cast<int>(gridDim.x * blockDim.x)) {
         const int slot = m.table[b];
@@ -470,14 +474,16 @@ void kv_stream_resolve(const KvStreamMap& map, const Tensor& first_position,
     }
 }
 
-void kv_stream_evict(const KvStreamMap& map, std::int32_t first_block, std::int32_t end_block,
+void kv_stream_evict(const KvStreamMap& map, const Tensor& first_position, std::int32_t tokens,
                      cudaStream_t stream) {
     require(map.table != nullptr, "an empty map");
-    first_block = std::max(first_block, 0);
-    end_block   = std::min(end_block, map.blocks);
-    if (first_block >= end_block) { return; }
-    const int grid = std::clamp((end_block - first_block + 255) / 256, 1, 1024);
-    evict_kernel<<<grid, 256, 0, stream>>>(map, first_block, end_block);
+    require(first_position.dtype == DType::I32 && first_position.data != nullptr,
+            "first_position must be a device I32 word");
+    require(tokens > 0, "an eviction needs the positions of one call");
+    // `tokens` positions span at most tokens / 4 + 2 blocks.
+    const int grid = std::clamp((tokens / kKvStreamPageTokens + 2 + 255) / 256, 1, 1024);
+    evict_kernel<<<grid, 256, 0, stream>>>(map, static_cast<const int*>(first_position.data),
+                                           tokens);
     CUDA_CHECK(cudaGetLastError());
 }
 
