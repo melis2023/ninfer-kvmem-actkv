@@ -44,7 +44,7 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
 | GSQ IQ3_S | ninfer-35b | 8,215 / 8,217 | 1,350 / 1,380 | 43.2 / 44.3 | 65.7% / 67.6% | 7,882 |
 | UD-IQ4_XS | ninfer-35b | 8,213 / 8,215 | 1,330 / 1,710 | 30.4 / 32.2 | 65.7% / 58.6% | 7,498 |
 
-两次运行依次列出；prefill 单次波动较大（IQ4 为 1,330 / 1,710）。
+两次运行依次列出；prefill 单次波动较大（IQ4 为 1,330 / 1,710），如需调整显存峰值占用，可修改budget大小，以及expert-cache-mib专家数量。
 
 # QWEN3.8 27B
 
