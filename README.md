@@ -87,6 +87,20 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\infer-serve.exe 
 两次运行依次列出；128 output 较短，decode 波动较大（MTP GSQ 86.4 / 153.5）。
 该配置 `--expert-cache-mib auto` + `--host-kv-mib 8192`，整卡显存接近 16 GB 上限。
 
+### 64K DFlash2 实测（2026-12-21）
+
+条件：同下方 128K 实测（`llm_speedtest` Python 后端、GSQ IQ3_S、DFlash2 4 drafts、bf16 草稿 KV、
+rk8v4 off-stream `--kv-resident 4096 --host-kv-mib 8192`），64K prompt（65,536 token）、
+128 output、并发 1。
+
+| 指标 | 值 |
+|---|---:|
+| prompt tokens | 65,536 |
+| prefill tok/s | 1,521 |
+| decode tok/s | 130.0 |
+| TTFT | 43.2 s |
+| DFlash2 接受率 | 43.5% |
+
 ### 128K DFlash2 实测（2026-12-21）
 
 条件：`llm_speedtest` Python 后端（`I:\llama\llm_speedtest-main\python`），128K prompt（131,072 token）、
