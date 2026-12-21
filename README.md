@@ -12,20 +12,22 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 后续会逐步同步ninfer上游，本项目扔作为研究使用。
 # QWEN4 35B-8G RAM
 
-### 64K llm_speedtest 测速（2026-12-21）
+### 64K llm_speedtest 测速（2026-12-21，新 8G 配方）
 
-条件：`llm_speedtest` Python 后端（`I:\llama\llm_speedtest-main\python`），64K prompt（65,536 token）、
-`max_tokens 128`、并发 1；MTP 3 drafts；q4 n-gram 表；rk8v4；KVMem 36834/2048。
+条件：`llm_speedtest` Python 后端（`I:\llama\llm_speedtest-main\python`），64K prompt（65,573 token）、
+`max_tokens 128`、并发 1；MTP 3 drafts；q4 n-gram 表；rk8v4；KVMem 36834/2048；
+`--embedding-residency host --device-state-slots 0` 腾出显存，专家缓存从 750 提到 1400 MiB。
 速度取自服务日志的 `req#N done` 统计（prefill / decode），显存为 `nvidia-smi` 整卡 used 峰值
-（含桌面基线）。每个模型跑一次。
+（含桌面基线）。
 
-启动参数（两个模型相同，仅模型文件不同）：
+启动参数（两个模型相同，仅模型文件不同；即 `kvmem-8g.bat` 的配方）：
 
 ```bat
-I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe <model.ninfer> ^
+I:\llama\kvmem-llama.cpp-multi-backend-framework\dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe <model.ninfer> ^
   --host 127.0.0.1 --port 8080 --model-id ninfer-35b ^
   --max-context 256000 --prefill-chunk 256 ^
-  --expert-residency host --expert-cache-mib 750 ^
+  --expert-residency host --expert-cache-mib 1400 ^
+  --embedding-residency host --device-state-slots 0 ^
   --kv-dtype rk8v4 ^
   --temperature 0.9 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
   --host-kv-mib 4096 --kvmem-budget 36834 --kvmem-gen-reserve 2048 ^
@@ -41,9 +43,21 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\ninfer-serve.exe
 
 | 模型 | model-id | prompt tokens | prefill tok/s | decode tok/s | MTP 接受率 | 整卡显存峰值 MiB |
 |---|---|---:|---:|---:|---:|---:|
-| GSQ IQ3_S | ninfer-35b | 65,536 | 1,355 | 38.0 | 52.5% | 7,748 |
-| UD-IQ4_XS | ninfer-35b | 65,536 | 1,525 | 28.8 | 42.4% | 7,343 |
+| GSQ IQ3_S | ninfer-35b | 65,573 | 1,450 | 50.4 | 60.6% | 7,506 |
+| UD-IQ4_XS | ninfer-35b | 65,573 | 1,730 | 36.2 / 39.8（两次） | 55.7% / 57.1% | 7,840 |
 
+与原 8G 配方（专家缓存 750 MiB）对比：
+
+| 模型 | 原配方 decode | 新配方 decode | 原配方显存 | 新配方显存 |
+|---|---:|---:|---:|---:|
+| GSQ IQ3_S | 38.0 | 50.4 | 7,748 | 7,506 |
+| UD-IQ4_XS | 28.8 | 36.2~39.8 | 7,343 | 7,840 |
+
+受控对比（`--temperature 0`，生成 token 与 MTP 接受率 66/108 完全相同）：UD-IQ4_XS 31.8 → 38.9 tok/s（+22%）。
+GSQ IQ3_S 在 1200 MiB 缓存下：temp 0.9 为 45.2 tok/s（峰值 7,360 MiB），temp 0 为 54.1 tok/s（峰值 7,370 MiB）。
+
+8G 卡若显存吃紧（OOM），把 `--expert-cache-mib` 降到 1200 / 1000 即可；同一份配方封装在
+`dist` 两个版本目录和 `workers\ninfer` 下的 `kvmem-8g.bat`（默认 GSQ IQ3_S + 1400 MiB）。
 如需调整显存峰值占用，可修改budget大小，以及expert-cache-mib专家数量。
 
 # QWEN4 35B-16G RAM
