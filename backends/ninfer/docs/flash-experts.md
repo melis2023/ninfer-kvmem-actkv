@@ -253,6 +253,34 @@ submitted there never finished. Latent experts read nothing ahead there and keep
 
 ## The CPU share
 
+Requests that miss the expert cache give priority to experts with more token assignments.
+On a tie the lower expert ID comes first. The GPU gets the front of the list and the CPU can
+take eligible experts from the end. The shared expert delivery path reads counts from the
+device. Flash-Next and Qwen4-35B-A3B count the assignments in one pass on the host. Their
+cache also protects each routed expert that is already resident from eviction during the call.
+A list that already has this order needs no sort.
+
+On a Linux EPYC 7713 host (GCC, `-O3`), ranking Qwen4-35B-A3B misses took the following
+time per call. The test rotated through 32 lists of eight distinct random experts per token
+out of 256. Odd IDs were missing. The previous loop scanned all assignments for each miss.
+The lists and eviction masks matched for all 224 inputs.
+
+| Tokens | 1 | 8 | 32 | 64 | 256 | 1,024 | 2,048 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Repeated scans, 碌s | 0.146 | 0.725 | 5.11 | 11.91 | 48.53 | 183.02 | 362.33 |
+| One pass, 碌s | 0.101 | 0.343 | 1.32 | 2.77 | 6.94 | 11.40 | 17.22 |
+
+These are host operation times. On a 450 W RTX 4090 with CUDA 13.4, Qwen4-35B-A3B
+UD-IQ4_XS, IQ4_NL table, disk experts, an 8,192 MiB cache and no drafts, prompts of
+2,684 and 2,070 tokens returned the same 128 greedy IDs per prompt as before.
+Both runs kept the same expert hit rates (75.1% and 74.3%) and transfer volumes.
+
+The disk service reads on demand. In a trace of those prompts, the previous miss list
+for the same layer predicted none of the next misses at 8,192 MiB. At 512 MiB only
+25.3% and 23.3% of those predictions hit. Replaying a list would spend most of the
+reads on experts the next request for that layer did not need. This trace counts only
+single-token requests with at least one miss.
+
 With `--expert-residency disk`, the GPU computes every expert. This also applies to Qwen4-35B-A3B
 and Edge0. The disk path does not split the arithmetic with the CPU or apply a routing bias. Changing
 `--expert-dma-share` or `--expert-cpu-threads` has no effect on that split.

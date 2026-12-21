@@ -30,6 +30,7 @@
 // queue behind one another (WDDM), a copy-engine service would wait behind that copy, so there
 // only the copy kernel runs. NINFER_MISS_COPY_KERNEL=0|1 runs only the copy it names.
 
+#include "models/qwen4_exp/expert_demand.h"
 #include "models/qwen4_exp/expert_misses.h"
 
 #include "core/device.h"
@@ -790,7 +791,21 @@ void use_geometry(int hidden) {
     WideFixture::kTokens   = a3b ? 32 : 16;
 }
 
+// Missing ties keep the split kernel's ascending order. The cache must protect experts
+// that the split excludes from the miss list, even if a rank also has no local expert.
+void check_demand() {
+    const std::int32_t ids[] = {7, 3, 511, -1, 0, 3, 7, 511, 9, 511, 0, 3};
+    const std::int32_t missing[] = {0, 3, 7, 511};
+    RoutedExperts in_use{};
+    const auto order = expert_demand(ids, missing, in_use);
+    const std::vector<std::pair<int, std::int32_t>> expected = {{3, 3}, {3, 511}, {2, 0}, {2, 7}};
+    if (order != expected || !in_use[9] || !in_use[511] || in_use[1]) {
+        throw std::runtime_error("Incorrect expert demand order or eviction protection");
+    }
+}
+
 int run() {
+    check_demand();
     int count = 0;
     const cudaError_t status = cudaGetDeviceCount(&count);
     if (ninfer::test::cuda_unavailable(status) || (status == cudaSuccess && count == 0)) {

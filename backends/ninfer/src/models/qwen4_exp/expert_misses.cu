@@ -1,4 +1,5 @@
 #include "ninfer/expert_limits.h"
+#include "models/qwen4_exp/expert_demand.h"
 #include "models/qwen4_exp/expert_misses.h"
 
 #include "core/cpu_spin_pool.h"
@@ -37,7 +38,6 @@ namespace {
 
 // Buffers hold the largest MissLayer::top across layers and the widest hidden state.
 constexpr int kMaxHidden      = 2560;
-constexpr int kMaxExperts     = 512;
 constexpr int kSplitThreads   = kMaxExperts / 2; // two expert flags a thread
 constexpr std::uint64_t kTail = 256;
 constexpr std::uint64_t kAlign = 256;
@@ -1165,15 +1165,8 @@ struct ExpertMisses::Impl {
             disk ? static_cast<std::byte*>(rank.file_staging->data()) + half * file_half_bytes
                  : nullptr;
         // Experts with the most pairs go to the GPU; the CPU takes its share from the rest.
-        std::vector<std::pair<int, std::int32_t>> order;
-        for (std::uint32_t i = 0; i < missing; ++i) {
-            const std::int32_t e = list[i];
-            int uses             = 0;
-            for (std::uint32_t p = 0; p < pairs; ++p) { uses += ids[p] == e; }
-            order.emplace_back(uses, e);
-        }
-        std::stable_sort(order.begin(), order.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        RoutedExperts in_use{};
+        auto order = expert_demand({ids, pairs}, {list, missing}, in_use);
         std::size_t cpu_count = 0;
         if (cpu_capable(layer)) {
             cpu_count = options.cpu_balance
@@ -1189,10 +1182,6 @@ struct ExpertMisses::Impl {
         bool copies = false;
         auto* patches       = static_cast<TablePatch*>(rank.patches->data());
         int patch_count     = 0;
-        std::array<unsigned char, kMaxExperts> in_use{};
-        for (std::uint32_t p = 0; p < pairs; ++p) {
-            if (ids[p] >= 0 && ids[p] < kMaxExperts) { in_use[std::size_t(ids[p])] = 1; }
-        }
         // The GPU's share: admissions, staged copies and the second stage's missing pairs. With
         // the copy kernel the list holds them all: each expert at most once, and its segments
         // within segment_capacity's share. `choose` lists the reads of the experts in the files,
@@ -1526,20 +1515,9 @@ struct ExpertMisses::Impl {
         auto* tables               = static_cast<const void**>(rank.tables->data());
         auto* patches              = static_cast<TablePatch*>(rank.patches->data());
         int patch_count            = 0;
-        std::array<unsigned char, kMaxExperts> in_use{};
-        for (std::uint32_t p = 0; p < pairs; ++p) {
-            if (ids[p] >= 0 && ids[p] < kMaxExperts) { in_use[std::size_t(ids[p])] = 1; }
-        }
         // The cache is offered the most used first, as a narrow call offers them.
-        std::vector<std::pair<int, std::int32_t>> order;
-        for (std::uint32_t i = 0; i < missing; ++i) {
-            const std::int32_t e = list[i];
-            int uses             = 0;
-            for (std::uint32_t p = 0; p < pairs; ++p) { uses += ids[p] == e; }
-            order.emplace_back(uses, e);
-        }
-        std::stable_sort(order.begin(), order.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        RoutedExperts in_use{};
+        auto order = expert_demand({ids, pairs}, {list, missing}, in_use);
         // The CPU's share: of the experts with at most kGgufMoeVectorPairs pairs, which the GPU
         // would run on the vector products, the last of the order. The others reach the device.
         std::size_t cpu_count = 0;

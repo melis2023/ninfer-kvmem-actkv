@@ -8,6 +8,7 @@
 #include "core/device_wait.h"
 #include "core/expert_direct.h"
 #include "core/expert_mirror.h"
+#include "core/expert_order.h"
 #include "core/expert_split.h"
 #include "core/file_read_pool.h"
 #include "core/growable_region.h"
@@ -1636,26 +1637,27 @@ struct ExpertDelivery::Impl {
     // work grows with each). Marks them in call_cpu.
     std::vector<std::int32_t> cpu_share(std::size_t li, const std::uint32_t* needed, int held) {
         const auto& layer = layers[li];
-        std::vector<std::pair<std::uint32_t, std::int32_t>> order;
+        ExpertOrder order;
         for (int e = 0; e < int(layer.source.experts.size()); ++e) {
             if (!(needed[e] & kMiss)) { continue; }
             const auto s = layer.slot_of[std::size_t(e)];
             if (s >= 0 && !slots[std::size_t(s)].pending) { continue; }
             if (held >= 0 && bank_state[std::size_t(held)].valid[std::size_t(e)]) { continue; }
-            order.emplace_back(needed[e] & kCountMask, e);
+            order.emplace_back(int(needed[e] & kCountMask), e);
         }
-        std::stable_sort(order.begin(), order.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        rank_expert_misses(order);
         std::size_t count = 0;
         if (options.cpu.balance) {
             std::vector<int> pairs;
-            for (const auto& [n, e] : order) { pairs.push_back(int(n)); }
+            pairs.reserve(order.size());
+            for (const auto& [n, e] : order) { pairs.push_back(n); }
             count = split.cpu_count(pairs, megabytes(li));
         } else {
             count = std::min(order.size(),
                              std::size_t(std::lround(double(order.size()) * options.cpu.share)));
         }
         std::vector<std::int32_t> out;
+        out.reserve(count);
         for (std::size_t i = order.size() - count; i < order.size(); ++i) {
             out.push_back(order[i].second);
             call_cpu[std::size_t(order[i].second)] = 1;
