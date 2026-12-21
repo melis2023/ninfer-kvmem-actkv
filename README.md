@@ -56,17 +56,17 @@ GSQ IQ3_S 在 1200 MiB 缓存下：temp 0.9 为 45.2 tok/s（峰值 7,360 MiB）
 
 ### 64K llm_speedtest 对比（2026-12-21）
 
-条件：`llm_speedtest` Python 后端（`I:\llama\llm_speedtest-main\python`），64K prompt（65,536 token）、
+条件：`llm_speedtest` Python 后端（`I:\llama\llm_speedtest-main\python`），64K prompt（65,573 token）、
 `max_tokens 128`、并发 1；q4 n-gram 表；rk8v4；off-stream（`--kv-resident 4096`，未启用 KVMem）；
 DFlash2 草稿 KV 为 `--draft-kv-dtype bf16`。
 速度取自服务日志的 `req#N done` 统计（prefill / decode），显存为 `nvidia-smi` 整卡 used 峰值
-（含桌面基线）。每个模型、每种 spec 跑一次。
+（含桌面基线）。每个模型、每种 spec 单次运行，采样随机性会带来约 10% 波动。
 
 启动参数（DFlash2 为 `--spec dflash2 --draft-tokens 4`；MTP 对照换成
-`--spec mtp --draft-tokens 3`，其余相同）：
+`--spec mtp --draft-tokens 3`，其余相同；即 `kvmem-16g.bat` 的配方）：
 
 ```bat
-I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\infer-serve.exe <model.ninfer> ^
+I:\llama\kvmem-llama.cpp-multi-backend-framework\dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe <model.ninfer> ^
   --host 127.0.0.1 --port 8080 --model-id ninfer-35b ^
   --max-context 256000 --prefill-chunk 256 ^
   --expert-residency host --expert-cache-mib auto ^
@@ -85,12 +85,12 @@ I:\llama\kvmem-llama.cpp-multi-backend-framework\workers\ninfer\infer-serve.exe 
 
 | 模型 | spec | prompt tokens | prefill tok/s | decode tok/s | 接受率 | 整卡显存峰值 MiB |
 |---|---|---:|---:|---:|---:|---:|
-| GSQ IQ3_S | DFlash2 4 | 65,536 | 1,579 | 125.7 | 38.6% | 15,402 |
-| GSQ IQ3_S | MTP 3 | 65,536 | 1,530 | 122.2 | 50.0% | 15,382 |
-| UD-IQ4_XS | DFlash2 4 | 65,536 | 2,201 | 94.7 | 38.4% | 15,508 |
-| UD-IQ4_XS | MTP 3 | 65,536 | 2,074 | 90.8 | 38.3% | 15,476 |
+| GSQ IQ3_S | DFlash2 4 | 65,573 | 1,780 | 114.0 | 48.9% | 15,681 |
+| GSQ IQ3_S | MTP 3 | 65,573 | 1,660 | 100.0 | 57.7% | 15,638 |
+| UD-IQ4_XS | DFlash2 4 | 65,573 | 2,600 | 91.0 | 50.7% | 15,718 |
 
 该配置 `--expert-cache-mib auto` + `--host-kv-mib 8192`，整卡显存接近 16 GB 上限。
+`kvmem-16g.bat` 默认 GSQ IQ3_S + DFlash2 4 drafts，`kvmem-16g.bat <model.ninfer> mtp` 切 MTP 3。
 
 ### 64K sk4v4 对比（2026-12-21）
 
