@@ -219,6 +219,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
             mg::load_lora(options.lora_adapters, model->config(), *steering));
     }
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
+    // KVMem bounds the device KV window to B+R (its Host tier holds the rest); without it the
+    // logical context ceiling is the whole cache.
+    const bool kvmem_on = options.kvmem.selected_tokens != 0;
+    const std::uint32_t kv_capacity =
+        kvmem_on ? static_cast<std::uint32_t>(options.kvmem.device_tokens()) : options.max_context;
     auto instance = std::make_unique<MuseGlimmerInstance>(MuseGlimmerInstance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
@@ -232,7 +237,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                  .vision_max_merged_tokens = media_bound,
                                  .steering                 = steering}),
         .executor = nullptr,
-        .capacity = options.max_context});
+        .capacity = kv_capacity});
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     mg::ExecutorOptions executor;
@@ -243,7 +248,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
             models::qwen3_5::lora_identity(*steering, instance->default_lora);
     }
     executor.image_blocks  = options.context_cache.host_cache_sharing.value();
-    executor.max_context   = options.max_context;
+    executor.max_context   = kv_capacity;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, false);
     executor.draft_tokens  = draft_tokens;
@@ -264,7 +269,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                             !options.nvfp4_w4a8_int;
     executor.kv_cache      = options.kv_cache;
     executor.tensor_transport = options.tensor_parallel_transport;
-    executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
+    // KVMem drives the pool's Host tier, so it needs a pool even when --kv-page-budget is not
+    // given: half a GiB of device pages is enough for the B+R window of a 16 GB card.
+    std::uint64_t page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
+    if (page_budget_bytes == 0 && kvmem_on) { page_budget_bytes = 512ULL << 20; }
+    executor.kv_page_budget_bytes = page_budget_bytes;
     // KVMem's Host tier: the KV page pool spills its oldest granules to pinned host memory up to
     // this budget (the policy layer is still the simple FIFO spill, not KVMem's selection).
     executor.kv_host_bytes = options.kvmem.host_bytes;
