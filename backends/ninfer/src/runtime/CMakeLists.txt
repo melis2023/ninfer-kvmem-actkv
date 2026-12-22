@@ -53,6 +53,7 @@ add_library(ninfer_engine STATIC
   engine/action_engine.cpp
   engine/model_instance.cpp
   engine/qwen4_exp_core.cpp
+  engine/muse_glimmer_core.cpp
   engine/gemma4_core.cpp
   engine/flint_core.cpp
   engine/inkling2_core.cpp

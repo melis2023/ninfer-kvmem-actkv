@@ -310,6 +310,65 @@ fi::InklingMediaOptions inkling_media_options(const FrontendResources& resources
     return out;
 }
 
+// Muse Glimmer 1.5's processor_config.json (the release's, kept as stored): patches of 14 in pairs
+// of frames merged 2 x 2, values (x / 255 - 0.5) / 0.5, an image's cell budget; a video's frames a
+// second, its most frames, its cell budget a pair and its compression ratio, the square of the
+// tower's pooling.
+fi::MuseMediaOptions muse_media_options(const FrontendResources& resources) {
+    constexpr std::string_view kResource = "processor_config.json";
+    const Json config = parse_resource_json(resources.processor_config_json, kResource);
+    const Json& image = require_object(config, "image_processor", kResource);
+    const Json& video = require_object(config, "video_processor", kResource);
+    fi::MuseMediaOptions out;
+    const auto values = [](const Json& processor, const char* field, double expected) {
+        const Json& v = processor.contains(field) ? processor.at(field) : Json();
+        return v.is_array() && v.size() == 3 &&
+               std::all_of(v.begin(), v.end(), [&](const Json& x) {
+                   return x.is_number() && x.get<double>() == expected;
+               });
+    };
+    for (const Json* processor : {&image, &video}) {
+        if (require_integer(*processor, "patch_size", kResource) != out.patch ||
+            require_integer(*processor, "merge_size", kResource) != out.merge ||
+            require_integer(*processor, "temporal_patch_size", kResource) != 2 ||
+            number_or_default(*processor, "rescale_factor", kResource, 1.0 / 255.0) !=
+                1.0 / 255.0 ||
+            !values(*processor, "image_mean", 0.5) || !values(*processor, "image_std", 0.5)) {
+            throw std::invalid_argument(
+                "processor_config.json does not match the compiled Muse Glimmer media processing");
+        }
+    }
+    // torchvision resizes Lanczos (1) as it does bicubic (3).
+    if (const std::int64_t resample = integer_or_default(image, "resample", kResource, 1);
+        resample != 1 && resample != 3) {
+        throw std::invalid_argument(
+            "processor_config.json resample must select Lanczos or bicubic interpolation");
+    }
+    const auto bounded = [&](const Json& processor, const char* field) {
+        const std::uint64_t value =
+            positive_u64(require_integer(processor, field, kResource), field);
+        if (value > std::numeric_limits<std::uint32_t>::max()) {
+            throw std::invalid_argument("processor_config.json " + std::string(field) +
+                                        " is out of range");
+        }
+        return static_cast<std::uint32_t>(value);
+    };
+    out.image_tokens = bounded(image, "max_image_tokens");
+    out.frame_tokens = bounded(video, "max_video_frame_tokens");
+    out.frames       = static_cast<int>(std::min<std::uint64_t>(
+        bounded(video, "num_frames"), std::uint64_t(std::numeric_limits<int>::max())));
+    out.fps          = number_or_default(video, "fps", kResource, 2.0);
+    const std::uint32_t ratio = bounded(video, "video_compression_ratio");
+    out.pool                  = 1;
+    while (std::uint64_t(out.pool + 1) * std::uint64_t(out.pool + 1) <= ratio) { ++out.pool; }
+    if (std::uint32_t(out.pool * out.pool) != ratio || !(out.fps > 0.0) || out.frames < 2) {
+        throw std::invalid_argument(
+            "processor_config.json video_compression_ratio must be a square and fps and "
+            "num_frames positive");
+    }
+    return out;
+}
+
 void validate_tokenizer_config(const FrontendResources& resources) {
     const Json tokenizer_config =
         parse_resource_json(resources.tokenizer_config_json, "tokenizer_config.json");
@@ -1958,8 +2017,12 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
     } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
 }
 
-MediaCacheSummary Frontend::media_cache_summary() const {
-    if (impl_ == nullptr || !impl_->media_cache) { return {}; }
+runtime::VisionEmbeddingCache* Frontend::vision_embedding_cache() const noexcept {
+    // The local media cache keeps preprocessed payloads, not encoded embeddings.
+    return nullptr;
+}
+
+MediaCacheSummary Frontend::media_cache_summary() const {    if (impl_ == nullptr || !impl_->media_cache) { return {}; }
     const fi::MediaCacheStats stats = impl_->media_cache->stats();
     return MediaCacheSummary{
         .capacity_bytes      = stats.capacity_bytes,
@@ -2346,6 +2409,14 @@ std::uint32_t Frontend::thinking_control_token_count() const noexcept {
     // Zero when the template has no early-close control; the caller then plans for a bare close.
     if (!impl_->thinking_control_tokens) { return 0U; }
     return static_cast<std::uint32_t>(impl_->thinking_control_tokens->size());
+}
+
+MuseMediaCells muse_media_cells(const FrontendResources& resources, std::uint32_t bound) {
+    const fi::MuseMediaOptions m = muse_media_options(resources);
+    const auto within = [bound](std::uint32_t cells) {
+        return bound != 0 ? std::min(cells, bound) : cells;
+    };
+    return {.image = within(m.image_tokens), .frame = within(m.frame_tokens)};
 }
 
 } // namespace ninfer::models::qwen3_5

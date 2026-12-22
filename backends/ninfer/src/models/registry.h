@@ -17,7 +17,8 @@ enum class Architecture {
     Flint,
     DeepSeekV41,
     Inkling2,
-    Hy4Flash
+    Hy4Flash,
+    MuseGlimmer
 };
 
 [[nodiscard]] Architecture resolve_architecture(std::string_view architecture,

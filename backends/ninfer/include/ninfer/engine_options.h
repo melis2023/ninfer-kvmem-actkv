@@ -53,6 +53,10 @@ struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     // Startup-fixed K: MTP, DFlash and DFlash2 1..15 (query width K+1).
     std::uint32_t draft_tokens = 0;
+    // Muse Glimmer: proposal trees and single-token GEMV order (upstream flags; no local option
+    // sets them, and every local family keeps them off).
+    bool draft_tree          = false;
+    bool draft_gemv_order    = false;
     // Qwen3.8-Flash-Next: MTP ends drafting and verification at the first draft whose absolute
     // probability is at or below this floor; DFlash2 verifies through the first draft whose
     // selector confidence is at or below it. Inkling 2's DSpark drafter (and DSpine on the families
@@ -888,6 +892,14 @@ struct EngineOptions {
     // row-form kernel under either chain. On a native-FP4 card it replaces the A4 permission.
     // Where both this and nvfp4_w4a16 are set, nvfp4_w4a16 wins.
     bool nvfp4_w4a8_int                    = false;
+    // Muse Glimmer: run prompt passes' NVFP4 block matrices on the int8 tensor cores where they
+    // beat the card's default route (--fast-prefill).
+    bool fast_prefill = false;
+    // Muse Glimmer: device bytes of the shared KV page pool in MiB (--kv-page-budget); 0 leaves
+    // each sequence owning rows for its whole context.
+    std::uint64_t kv_page_budget_mib = 0;
+    // Keep encoded media embeddings in the frontend's cache (--vision-embedding-cache).
+    bool vision_embedding_cache = true;
     // Fold the producer-side RMSNorm into the FP8 A8 activation quantizer (the post-attention norm
     // feeding the MLP gate_up, and the attention input norm feeding the QKV projection): the
     // normalized row is quantized without being materialized. Opt in to the fused kernel for registered shapes.

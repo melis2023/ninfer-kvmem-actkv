@@ -8,6 +8,7 @@
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/registry.h"
 #include "runtime/contract/request.h"
+#include "runtime/contract/vision_embedding_cache.h"
 
 #include <array>
 #include <cstddef>
@@ -149,6 +150,9 @@ public:
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
+    // The cache of encoded media an Engine reads and fills; null when this frontend keeps none
+    // (the local media cache holds preprocessed payloads only).
+    [[nodiscard]] runtime::VisionEmbeddingCache* vision_embedding_cache() const noexcept;
     [[nodiscard]] OutputSession
     make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
                         const OutputOptions& output               = {},
@@ -174,5 +178,14 @@ private:
 };
 
 [[nodiscard]] Frontend make_frontend(const FrontendResources& resources, FrontendOptions options);
+
+// Muse Glimmer 1.5's media bounds from its processor_config.json, within a bound of prompt
+// positions an item takes (0: none): the cells of the largest image and of a video's largest pair
+// of frames, as the frontend prepares them.
+struct MuseMediaCells {
+    std::uint32_t image = 0, frame = 0;
+};
+[[nodiscard]] MuseMediaCells muse_media_cells(const FrontendResources& resources,
+                                              std::uint32_t bound);
 
 } // namespace ninfer::models::qwen3_5

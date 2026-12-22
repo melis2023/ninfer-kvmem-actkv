@@ -150,6 +150,33 @@ struct MessageCheckpoint {
     }
 };
 
+// What an image's state was computed with beside its tokens and media (a family's LoRA scales):
+// images of the same tokens and media with another identity hold other states. Zero for none.
+using ContextImageIdentity = std::array<std::uint64_t, 2>;
+
+// An image's LoRA identity (Snapshot::lora) crosses a record beside its position: its 16 bytes
+// when the state ran with a nonzero scale, none when it did not. It is the image's identity in the
+// store: images of one prompt at other scales hold other states.
+template <class Header>
+struct LoraImageHeader {
+    static void write(const Header& header, std::vector<std::byte>& extra) {
+        extra.clear();
+        if (header.lora == std::array<std::uint64_t, 2>{}) { return; }
+        extra.resize(sizeof(header.lora));
+        std::memcpy(extra.data(), header.lora.data(), sizeof(header.lora));
+    }
+
+    static bool read(std::span<const std::byte> extra, Header& header) {
+        header.lora = {};
+        if (extra.empty()) { return true; }
+        if (extra.size() != sizeof(header.lora)) { return false; }
+        std::memcpy(header.lora.data(), extra.data(), sizeof(header.lora));
+        return header.lora != std::array<std::uint64_t, 2>{};
+    }
+
+    static ContextImageIdentity identity(const Header& header) { return header.lora; }
+};
+
 // An image's header fields past `position` in a record: none by default.
 struct PositionOnlyImageHeader {
     template <class Header>

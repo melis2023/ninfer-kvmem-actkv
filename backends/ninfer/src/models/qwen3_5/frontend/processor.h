@@ -97,6 +97,20 @@ struct GemmaMediaOptions {
 // The largest budget of kGemmaSoftTokenBudgets at most `bound`; throws when every one exceeds it.
 [[nodiscard]] std::uint32_t gemma_budget_at_most(std::uint64_t bound);
 
+// Muse Glimmer 1.5's media geometry (processor_config.json of the artifact's vision component):
+// patches of `patch` pixels in pairs of frames merged `merge` x `merge`, values (x / 255 - 0.5) /
+// 0.5; an image's cell budget and a video pair's, sampled at `fps` up to `frames` frames, the
+// tower averaging `pool` x `pool` patches a cell.
+struct MuseMediaOptions {
+    int patch                  = 14;
+    int merge                  = 2;
+    int pool                   = 2;
+    std::uint32_t image_tokens = 4096;
+    std::uint32_t frame_tokens = 256;
+    double fps                 = 2.0;
+    int frames                 = 600;
+};
+
 // DeepSeek-V4.1's image preprocessing (the release's image_processor.py; processor_config.json
 // of the artifact's vision component): patches of `patch` pixels, `merge` x `merge` patches per
 // aligner row, an image upscaled to min_pixels before planning and shrunk until its span takes at
@@ -175,6 +189,8 @@ struct ProcessorOptions {
     std::optional<DeepSeekMediaOptions> deepseek;
     // Present for Inkling 2, likewise.
     std::optional<InklingMediaOptions> inkling;
+    // Present for Muse Glimmer 1.5, likewise.
+    std::optional<MuseMediaOptions> muse;
     std::uint64_t image_min_pixels = 32ULL * 32ULL;
     std::uint64_t image_max_pixels = 1024ULL * 1024ULL;
     std::uint64_t video_min_pixels = 128ULL * 32ULL * 32ULL;
