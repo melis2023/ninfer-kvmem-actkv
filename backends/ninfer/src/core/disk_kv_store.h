@@ -112,6 +112,8 @@ public:
     // Drops the page if it is live and not being read.
     bool evict(const DiskKVIdentity& id);
     [[nodiscard]] std::vector<DiskKVIdentity> live_identities() const;
+    // Drops every page nobody is reading and publishes the index.
+    void clear();
 
     // Publishes pending index changes (atomic replacement, not a durability barrier).
     void flush_index();

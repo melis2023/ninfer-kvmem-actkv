@@ -17,6 +17,8 @@ struct SparseMoeWeights {
     Weight routed_down;
     Weight shared_gate_up;
     Weight shared_down;
+    std::int32_t top = 8;
+    bool token_alpha = false; // normalize by the eight trained routes
 };
 
 enum class SparseMoeEpilogue : std::uint8_t {
@@ -45,15 +47,16 @@ struct SparseMoeHints {
 [[nodiscard]] std::size_t sparse_moe_workspace_capacity_bytes(QType routed_gate_up,
                                                               QType routed_down,
                                                               std::int32_t min_tokens,
-                                                              std::int32_t max_tokens);
+                                                              std::int32_t max_tokens,
+                                                              std::int32_t top = 8);
 
 /**
- * Closed sparse-MoE Op for the exact future 35B-A3B geometry.
+ * Sparse-MoE Op for the Qwen3.5 family at the 35B-A3B geometry.
  *
- * For contiguous BF16 x [2048,T] and destination [2048,T] with T>0, 256 routed experts, top-8
+ * For contiguous BF16 x [2048,T] and destination [2048,T] with T>0, 256 routed experts, top-K (1..16)
  * selection, and one always-on shared expert, this Op owns router projection and selection,
  * selected routed and shared SwiGLU projections, down projections, their merge, and the
- * AddResidual epilogue independently for every token column. At an exact top-8 boundary tie the
+ * AddResidual epilogue independently for every token column. At an exact top-K boundary tie the
  * lower expert id wins. destination is the only observable mutation: its incoming value is the
  * residual and its outgoing value is the BF16 sparse-MoE result plus that residual.
  *
@@ -124,7 +127,8 @@ struct SparseMoeShare {
 [[nodiscard]] std::size_t sparse_moe_share_workspace_capacity_bytes(QType routed_gate_up,
                                                                     QType routed_down,
                                                                     std::int32_t min_tokens,
-                                                                    std::int32_t max_tokens);
+                                                                    std::int32_t max_tokens,
+                                                                    std::int32_t top = 8);
 void sparse_moe_share(const Tensor& x, const SparseMoeWeights& weights, const SparseMoeShare& share,
                       Tensor& partial, WorkspaceArena& workspace, cudaStream_t stream);
 

@@ -29,16 +29,21 @@ if(_ninfer_architecture_count EQUAL 0 OR NOT _ninfer_architecture_count EQUAL _n
     "'${CMAKE_CUDA_ARCHITECTURES}'")
 endif()
 foreach(_ninfer_architecture IN LISTS _ninfer_architectures)
-  if(NOT _ninfer_architecture MATCHES "^(70|75|80|86|89|120a)$")
+  if(NOT _ninfer_architecture MATCHES "^(60|61|70|75|80|86|89|120a)$")
     message(FATAL_ERROR
-      "NInfer supports CMAKE_CUDA_ARCHITECTURES of 70, 75, 80, 86, 89 and 120a, alone or as a list; "
+      "NInfer supports CMAKE_CUDA_ARCHITECTURES of 60, 61, 70, 75, 80, 86, 89 and 120a, alone or as a list; "
       "got '${CMAKE_CUDA_ARCHITECTURES}'")
   endif()
 endforeach()
+set(NINFER_ARCH_PASCAL OFF)
 set(NINFER_ARCH_VOLTA OFF)
 set(NINFER_ARCH_TURING OFF)
 set(NINFER_ARCH_AMPERE OFF)
+set(NINFER_ARCH_ADA OFF)
 set(NINFER_ARCH_BLACKWELL OFF)
+if("60" IN_LIST _ninfer_architectures OR "61" IN_LIST _ninfer_architectures)
+  set(NINFER_ARCH_PASCAL ON)
+endif()
 if("70" IN_LIST _ninfer_architectures)
   set(NINFER_ARCH_VOLTA ON)
 endif()
@@ -49,20 +54,26 @@ if("80" IN_LIST _ninfer_architectures OR "86" IN_LIST _ninfer_architectures OR
    "89" IN_LIST _ninfer_architectures)
   set(NINFER_ARCH_AMPERE ON)
 endif()
+# 89 (early Ada) is the tier's only architecture with FP8 tensor cores: it runs the plain E4M3
+# m16n8k32 MMA the FP8 A8 unit emits in an sm_89 image.
+if("89" IN_LIST _ninfer_architectures)
+  set(NINFER_ARCH_ADA ON)
+endif()
 if("120a" IN_LIST _ninfer_architectures)
   set(NINFER_ARCH_BLACKWELL ON)
 endif()
-if(NINFER_ARCH_VOLTA AND NINFER_ARCH_BLACKWELL)
+if((NINFER_ARCH_PASCAL OR NINFER_ARCH_VOLTA) AND NINFER_ARCH_BLACKWELL)
   message(FATAL_ERROR
-    "70 and 120a need different CUDA releases (12.x and 13.1 or newer) and cannot share a build")
+    "60/61/70 and 120a need different CUDA releases (12.x and 13.1 or newer) and cannot share a build")
 endif()
 
 project(ninfer LANGUAGES C CXX CUDA)
 
-# CUDA 13 removed Volta from nvcc's offline targets, so a build with 70 stays on the CUDA 12 branch.
-if(NINFER_ARCH_VOLTA AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+# CUDA 13 removed Pascal and Volta from nvcc's offline targets, so builds with 60, 61 or 70 stay on
+# the CUDA 12 branch.
+if((NINFER_ARCH_PASCAL OR NINFER_ARCH_VOLTA) AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
   message(FATAL_ERROR
-    "A build with 70 needs CUDA 12.x; CUDA ${CMAKE_CUDA_COMPILER_VERSION} no longer compiles sm_70")
+    "A build with 60, 61 or 70 needs CUDA 12.x; CUDA ${CMAKE_CUDA_COMPILER_VERSION} no longer compiles sm_60/sm_61/sm_70")
 endif()
 
 # CUDA 12.8 and 12.9 miscompile sm_120a code. 12.8's ptxas reads a register under one predicate
@@ -115,9 +126,13 @@ if(NOT NINFER_SM120_NATIVE)
 else()
   set(NINFER_COMPAT_PATH OFF)
 endif()
-# The tiers this binary carries code for (src/ops/common/device_tier.h): Volta (70), Turing (75),
-# Ampere (80, 86, 89) and Blackwell (120a). Host code asks a device's tier at run time; device code
-# selects instructions by __CUDA_ARCH__ (NINFER_SM70_DEVICE, NINFER_SM75_DEVICE).
+# The tiers this binary carries code for (src/ops/common/device_tier.h): Pascal (60, 61), Volta
+# (70), Turing (75), Ampere (80, 86, 89) and Blackwell (120a). Host code asks a device's tier at
+# run time; device code selects instructions by __CUDA_ARCH__ (NINFER_PASCAL_DEVICE,
+# NINFER_SM70_DEVICE, NINFER_SM75_DEVICE).
+if(NINFER_ARCH_PASCAL)
+  add_compile_definitions(NINFER_TIER_PASCAL=1)
+endif()
 if(NINFER_ARCH_VOLTA)
   add_compile_definitions(NINFER_TIER_VOLTA=1)
 endif()
@@ -158,20 +173,37 @@ endif()
 if(NINFER_ARCH_BLACKWELL)
   add_compile_definitions(NINFER_SM120_NVFP4=1 NINFER_SM120_FP8=1)
 endif()
-# Every listed architecture gets its machine code, and the objects carry PTX for one architecture
-# only: 89, or the newest listed below it, whose PTX the driver compiles at load time for a card
-# outside the list (a Hopper or data-center Blackwell card, say). compute_120a PTX runs only on a
-# card that already has the sm_120a code, and older PTX only on cards that newer PTX serves too, so
-# leaving it out costs no card and spares nvcc its embedding. NINFER_ARCHITECTURES keeps the listed
-# names for the build's own records; CMAKE_CUDA_ARCHITECTURES from here on is the generated set.
+# Every build listing 89 includes Ada's plain E4M3 MMA. Only --ada-fp8 enables it
+# at load time. Use the requested architectures before sharing common 86 images.
+if(NINFER_ARCH_ADA)
+  add_compile_definitions(NINFER_SM89_FP8=1)
+endif()
+# The driver compiles embedded PTX at load time for a card that no listed architecture covers (a
+# Hopper or data-center Blackwell card, say). The objects carry it for one architecture: the newest
+# generated one below 120a, whose PTX every newer card accepts. compute_120a PTX runs only on a card
+# that already has the sm_120a code. The release packages admit only the cards they list
+# (apps/launcher), so they are built without PTX, a quarter of their device code.
+option(NINFER_CUDA_PTX "Embed PTX, which the driver compiles for a card outside the listed architectures" ON)
+# NINFER_ARCHITECTURES keeps the listed names for the build's own records; CMAKE_CUDA_ARCHITECTURES
+# from here on is the generated set: machine code for every listed architecture, with one exception.
+# Ada runs ordinary sm_86 code. When the build lists both architectures, keep a separate
+# sm_89 image for FP8 conversions and E4M3 MMA. Mixed kernels use ninfer_cuda_fp8_units
+# (cmake/NinferTargets.cmake). The FP8 A8 kernels have their own targets in src/ops.
 set(NINFER_ARCHITECTURES ${_ninfer_architectures})
+set(NINFER_SM86_SERVES_SM89 OFF)
+if("86" IN_LIST _ninfer_architectures AND "89" IN_LIST _ninfer_architectures)
+  set(NINFER_SM86_SERVES_SM89 ON)
+  list(REMOVE_ITEM _ninfer_architectures 89)
+endif()
 set(_ninfer_ptx_architecture "")
-foreach(_ninfer_architecture IN ITEMS 89 86 80 75 70)
-  if(_ninfer_architecture IN_LIST _ninfer_architectures)
-    set(_ninfer_ptx_architecture ${_ninfer_architecture})
-    break()
-  endif()
-endforeach()
+if(NINFER_CUDA_PTX)
+  foreach(_ninfer_architecture IN ITEMS 89 86 80 75 70 61 60)
+    if(_ninfer_architecture IN_LIST _ninfer_architectures)
+      set(_ninfer_ptx_architecture ${_ninfer_architecture})
+      break()
+    endif()
+  endforeach()
+endif()
 set(CMAKE_CUDA_ARCHITECTURES "")
 foreach(_ninfer_architecture IN LISTS _ninfer_architectures)
   if(_ninfer_architecture STREQUAL _ninfer_ptx_architecture)
@@ -237,8 +269,6 @@ if(NOT NINFER_NVCC_SPLIT_COMPILE STREQUAL "")
   add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--split-compile=${NINFER_NVCC_SPLIT_COMPILE}>)
 endif()
 option(NINFER_PTXAS_VERBOSE "Print each kernel's registers and local-memory spills (-Xptxas=-v)" OFF)
-option(NINFER_CUDA_PRUNE_PTX
-       "Remove PTX from CUDA archives while retaining every configured machine-code image" OFF)
 option(NINFER_WINDOWS_KERNEL_DLL
        "Link the GGML and INT8 small-T attention kernels as a Windows DLL to keep every multi-architecture PE image within what the Windows loader maps" OFF)
 if(NINFER_WINDOWS_KERNEL_DLL AND NOT WIN32)

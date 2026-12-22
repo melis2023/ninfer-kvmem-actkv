@@ -506,25 +506,44 @@ double stream_rms(const std::vector<double>& v, std::int32_t first, std::int32_t
     return std::sqrt(sum / double(count) + 1e-6);
 }
 
+// A stream's low-rank deltas d (FP64) with the magnitudes of their sums, matched to the RMS
+// `reference` of the value they update: d_hat = d * reference / rms(d). `slack` is the relative
+// error bound of `reference` over the criterion's 1e-5 (0 for an RMS of exact inputs). The error
+// magnitude of d_hat carries d's own, rms(d)'s (the RMS of the magnitudes) and the reference's.
+void match_stream(std::vector<double>& delta, std::vector<double>& size, std::int32_t first,
+                  std::int32_t count, double reference, double slack) {
+    const double rms = stream_rms(delta, first, count);
+    const double rms_size = stream_rms(size, first, count);
+    for (std::int32_t i = first; i < first + count; ++i) {
+        const double matched = delta[i] * reference / rms;
+        size[i] = size[i] * reference / rms + std::abs(matched) * (rms_size / rms + slack + 1.0);
+        delta[i] = matched;
+    }
+}
+
 // An FP32 stack result against FP64 within 1e-5 of its magnitude plus 1e-6 (verify_sums).
 int run_stack_entry(std::int32_t streams, std::int32_t hidden, std::int32_t rank,
-                    std::int32_t columns, ops::LoopEntryScale scale, bool tables,
-                    std::uint32_t seed) {
+                    std::int32_t columns, ops::LoopEntryScale scale, ops::LoopDeltaScale delta_scale,
+                    bool tables, std::uint32_t seed, float gate_span = 1.0F) {
+    const bool matched       = delta_scale == ops::LoopDeltaScale::RmsMatch;
     const std::int32_t width = streams * hidden;
     const std::string label  = "loop_stack_entry S=" + std::to_string(streams) + " H=" +
                               std::to_string(hidden) + " R=" + std::to_string(rank) + " T=" +
                               std::to_string(columns) +
-                              (scale == ops::LoopEntryScale::RmsMatch ? " rms_match" : "");
+                              (scale == ops::LoopEntryScale::RmsMatch ? " rms_match" : "") +
+                              (matched ? " matched delta" : "") + (gate_span == 0 ? " shut" : "");
     const auto anchor   = uniform(std::size_t(width) * columns, seed, -8.0F, 8.0F);
     const auto previous = uniform(std::size_t(width) * columns, seed + 1, -12.0F, 12.0F);
     const auto ws       = uniform(width, seed + 2, 0.2F, 1.8F);
     const auto wa       = uniform(width, seed + 3, 0.2F, 1.8F);
     const auto down     = uniform(std::size_t(2 * width) * rank, seed + 4, -0.03F, 0.03F);
     const auto up       = uniform(std::size_t(rank) * width, seed + 5, -0.1F, 0.1F);
-    const GateRow gs(width, seed + 6, 0.8F, tables), gm(width, seed + 9, 0.5F, tables);
+    const GateRow gs(width, seed + 6, 0.8F * gate_span, tables),
+        gm(width, seed + 9, 0.5F * gate_span, tables);
     std::vector<double> expected(std::size_t(width) * columns), magnitude(expected.size());
     for (std::int32_t t = 0; t < columns; ++t) {
         std::vector<double> m(width), a(width), ns(width), cat(2 * width), shat(width);
+        std::vector<double> anchor_rms(streams);
         for (std::int32_t i = 0; i < width; ++i) {
             m[i] = previous[std::size_t(t) * width + i];
             a[i] = anchor[std::size_t(t) * width + i];
@@ -532,6 +551,7 @@ int run_stack_entry(std::int32_t streams, std::int32_t hidden, std::int32_t rank
         for (std::int32_t s = 0; s < streams; ++s) {
             const double rm = stream_rms(m, s * hidden, hidden);
             const double ra = stream_rms(a, s * hidden, hidden);
+            anchor_rms[s]   = ra;
             for (std::int32_t i = s * hidden; i < (s + 1) * hidden; ++i) {
                 ns[i]            = m[i] / rm * double(ws[i]);
                 cat[i]           = ns[i];
@@ -549,17 +569,23 @@ int run_stack_entry(std::int32_t streams, std::int32_t hidden, std::int32_t rank
                 u_size[r] += std::abs(term);
             }
         }
+        std::vector<double> delta(width, 0.0), size(width, 0.0);
         for (std::int32_t i = 0; i < width; ++i) {
-            double delta = 0.0, size = 0.0;
             for (std::int32_t r = 0; r < rank; ++r) {
-                delta += double(up[std::size_t(i) * rank + r]) * u[r];
-                size += std::abs(double(up[std::size_t(i) * rank + r])) * u_size[r];
+                delta[i] += double(up[std::size_t(i) * rank + r]) * u[r];
+                size[i] += std::abs(double(up[std::size_t(i) * rank + r])) * u_size[r];
             }
+        }
+        for (std::int32_t s = 0; matched && s < streams; ++s) {
+            match_stream(delta, size, s * hidden, hidden, anchor_rms[s], 0.0);
+        }
+        for (std::int32_t i = 0; i < width; ++i) {
             const double g          = std::tanh(gs.value(i));
+            const double mix        = matched ? std::tanh(gm.value(i)) : gm.value(i);
             const std::size_t index = std::size_t(t) * width + i;
-            expected[index]  = a[i] + g * (shat[i] - a[i]) + gm.value(i) * delta;
+            expected[index]  = a[i] + g * (shat[i] - a[i]) + mix * delta[i];
             magnitude[index] = std::abs(a[i]) + std::abs(g) * (std::abs(shat[i]) + std::abs(a[i])) +
-                               std::abs(gm.value(i)) * size;
+                               std::abs(mix) * size[i];
         }
     }
     DeviceBuffer da = to_device_f32(anchor), dm = to_device_f32(previous);
@@ -574,12 +600,37 @@ int run_stack_entry(std::int32_t streams, std::int32_t hidden, std::int32_t rank
                           Tensor(dws.p, DType::FP32, {width}), Tensor(dwa.p, DType::FP32, {width}),
                           Tensor(dd.p, DType::FP32, {2 * width, rank}),
                           Tensor(du.p, DType::FP32, {rank, width}), gs.row(width), gm.row(width),
-                          scale, out, arena, nullptr);
+                          scale, delta_scale, out, arena, nullptr);
     cuda_synchronize();
     std::vector<float> got_f(expected.size());
     dout.copy_to_host(got_f.data(), got_f.size() * sizeof(float));
-    return verify_sums(label, std::vector<double>(got_f.begin(), got_f.end()), expected, magnitude) +
-           dout.verify_guards(label);
+    int failures =
+        verify_sums(label, std::vector<double>(got_f.begin(), got_f.end()), expected, magnitude) +
+        dout.verify_guards(label);
+    if (gate_span == 0 && !std::equal(got_f.begin(), got_f.end(), anchor.begin())) {
+        std::cerr << label << ": shut gates changed the anchor\n";
+        ++failures;
+    }
+    if (matched && columns > 1 && columns <= 64) {
+        // Token 0 alone gives the same values bit for bit: a decode step and a verification row.
+        GuardedDeviceBuffer single(std::size_t(width) * sizeof(float));
+        Tensor one(single.data(), DType::FP32, {width, 1});
+        ops::loop_stack_entry(Tensor(da.p, DType::FP32, {width, 1}),
+                              Tensor(dm.p, DType::FP32, {width, 1}), streams,
+                              Tensor(dws.p, DType::FP32, {width}),
+                              Tensor(dwa.p, DType::FP32, {width}),
+                              Tensor(dd.p, DType::FP32, {2 * width, rank}),
+                              Tensor(du.p, DType::FP32, {rank, width}), gs.row(width),
+                              gm.row(width), scale, delta_scale, one, arena, nullptr);
+        cuda_synchronize();
+        std::vector<float> alone(width);
+        single.copy_to_host(alone.data(), alone.size() * sizeof(float));
+        if (!std::equal(alone.begin(), alone.end(), got_f.begin())) {
+            std::cerr << label << ": token 0 differs from a one-token call\n";
+            ++failures;
+        }
+    }
+    return failures;
 }
 
 // The stream form (DeepSeek-V4.1): every stream its own column through one shared projection,
@@ -678,27 +729,32 @@ int run_stream_entry(std::int32_t streams, std::int32_t hidden, std::int32_t ran
 
 // A pass's stack mixers: their u rows and x after each mixer lands, against FP64.
 int run_stack_mix(std::int32_t streams, std::int32_t hidden, std::int32_t mixers, std::int32_t rank,
-                  std::int32_t columns, std::uint32_t seed) {
+                  std::int32_t columns, ops::LoopDeltaScale delta_scale, std::uint32_t seed,
+                  float gate_span = 1.0F) {
+    const bool matched       = delta_scale == ops::LoopDeltaScale::RmsMatch;
     const std::int32_t width = streams * hidden;
     const std::string label  = "loop_stack_mix S=" + std::to_string(streams) + " H=" +
                               std::to_string(hidden) + " mixers=" + std::to_string(mixers) +
-                              " R=" + std::to_string(rank) + " T=" + std::to_string(columns);
+                              " R=" + std::to_string(rank) + " T=" + std::to_string(columns) +
+                              (matched ? " matched delta" : "") + (gate_span == 0 ? " shut" : "");
     const auto x        = uniform(std::size_t(width) * columns, seed, -8.0F, 8.0F);
     const auto previous = uniform(std::size_t(width) * columns, seed + 1, -12.0F, 12.0F);
     struct Mixer {
         std::vector<float> w, down, up;
         GateRow kappa, gamma;
         DeviceBuffer dw, dd, du;
-        Mixer(std::int32_t width, std::int32_t rank, std::uint32_t seed)
+        Mixer(std::int32_t width, std::int32_t rank, std::uint32_t seed, float span)
             : w(uniform(width, seed, 0.2F, 1.8F)),
               down(uniform(std::size_t(width) * rank, seed + 1, -0.03F, 0.03F)),
               up(uniform(std::size_t(rank) * width, seed + 2, -0.1F, 0.1F)),
-              kappa(width, seed + 3, 0.2F, seed % 2 == 0), gamma(width, seed + 6, 0.5F, true),
+              kappa(width, seed + 3, 0.2F * span, seed % 2 == 0),
+              gamma(width, seed + 6, 0.5F * span, true),
               dw(to_device_f32(w)), dd(to_device_f32(down)), du(to_device_f32(up)) {}
     };
     std::vector<std::unique_ptr<Mixer>> all;
     for (std::int32_t i = 0; i < mixers; ++i) {
-        all.push_back(std::make_unique<Mixer>(width, rank, seed + 10 + 10 * std::uint32_t(i)));
+        all.push_back(
+            std::make_unique<Mixer>(width, rank, seed + 10 + 10 * std::uint32_t(i), gate_span));
     }
     const std::int32_t total = mixers * rank;
     std::vector<double> u(std::size_t(total) * columns), u_size(u.size());
@@ -725,19 +781,36 @@ int run_stack_mix(std::int32_t streams, std::int32_t hidden, std::int32_t mixers
         }
         // The mixers land one after another, each on the previous one's x.
         for (std::int32_t i = 0; i < mixers; ++i) {
+            std::vector<double> delta(width, 0.0), size(width, 0.0);
             for (std::int32_t n = 0; n < width; ++n) {
-                double delta = 0.0, size = 0.0;
                 for (std::int32_t r = 0; r < rank; ++r) {
                     const std::size_t at = std::size_t(t) * total + std::size_t(i) * rank + r;
-                    delta += double(all[i]->up[std::size_t(n) * rank + r]) * u[at];
-                    size += std::abs(double(all[i]->up[std::size_t(n) * rank + r])) * u_size[at];
+                    delta[n] += double(all[i]->up[std::size_t(n) * rank + r]) * u[at];
+                    size[n] += std::abs(double(all[i]->up[std::size_t(n) * rank + r])) * u_size[at];
                 }
+            }
+            for (std::int32_t s = 0; matched && s < streams; ++s) {
+                // rms(x) of the stream before this mixer, x carrying the earlier mixers' errors.
+                const std::size_t first = std::size_t(t) * width + std::size_t(s) * hidden;
+                const std::vector<double> x_now(expected.begin() + first,
+                                                expected.begin() + first + hidden);
+                const std::vector<double> x_size(magnitude.begin() + first,
+                                                 magnitude.begin() + first + hidden);
+                const double rms = stream_rms(x_now, 0, hidden);
+                match_stream(delta, size, s * hidden, hidden, rms,
+                             stream_rms(x_size, 0, hidden) / rms);
+            }
+            for (std::int32_t n = 0; n < width; ++n) {
                 const std::size_t index = std::size_t(t) * width + n;
                 const double v          = expected[index];
-                const double k = all[i]->kappa.value(n), g = all[i]->gamma.value(n);
-                expected[index]  = v + k * v + g * delta;
+                double k = all[i]->kappa.value(n), g = all[i]->gamma.value(n);
+                if (matched) {
+                    k = std::tanh(k);
+                    g = std::tanh(g);
+                }
+                expected[index]  = v + k * v + g * delta[n];
                 magnitude[index] = (1.0 + std::abs(k)) * (magnitude[index] + std::abs(v)) +
-                                   std::abs(g) * size;
+                                   std::abs(g) * size[n];
             }
         }
     }
@@ -754,9 +827,14 @@ int run_stack_mix(std::int32_t streams, std::int32_t hidden, std::int32_t mixers
     ops::loop_stack_mix_project(Tensor(dm.p, DType::FP32, {width, columns}), streams, downs, ut,
                                 stats_t, nullptr);
     Tensor xt(dx.p, DType::FP32, {width, columns});
+    Workspace scratch(
+        ops::loop_stack_mix_apply_workspace_bytes(width, columns, columns, delta_scale));
+    WorkspaceArena arena = scratch.arena();
     for (std::int32_t i = 0; i < mixers; ++i) {
-        ops::loop_stack_mix_apply(xt, ut, i * rank, Tensor(all[i]->du.p, DType::FP32, {rank, width}),
-                                  all[i]->kappa.row(width), all[i]->gamma.row(width), nullptr);
+        ops::loop_stack_mix_apply(xt, streams, ut, i * rank,
+                                  Tensor(all[i]->du.p, DType::FP32, {rank, width}),
+                                  all[i]->kappa.row(width), all[i]->gamma.row(width), delta_scale,
+                                  arena, nullptr);
     }
     cuda_synchronize();
     std::vector<float> got_u(u.size());
@@ -765,7 +843,31 @@ int run_stack_mix(std::int32_t streams, std::int32_t hidden, std::int32_t mixers
                                u_size) +
                    du.verify_guards(label);
     const auto got = from_device_f32(dx, x.size());
-    return failures + verify_sums(label, got, expected, magnitude);
+    failures += verify_sums(label, got, expected, magnitude);
+    if (gate_span == 0 && !std::equal(got.begin(), got.end(), x.begin(),
+                                      [](double a, float b) { return a == double(b); })) {
+        std::cerr << label << ": shut gates changed x\n";
+        ++failures;
+    }
+    if (matched && columns > 1 && columns <= 64) {
+        // Token 0 alone gives the same values bit for bit: a decode step and a verification row.
+        DeviceBuffer single = to_device_f32(std::vector<float>(x.begin(), x.begin() + width));
+        Tensor one(single.p, DType::FP32, {width, 1});
+        const Tensor u_one(du.data(), DType::FP32, {total, 1});
+        for (std::int32_t i = 0; i < mixers; ++i) {
+            ops::loop_stack_mix_apply(one, streams, u_one, i * rank,
+                                      Tensor(all[i]->du.p, DType::FP32, {rank, width}),
+                                      all[i]->kappa.row(width), all[i]->gamma.row(width),
+                                      delta_scale, arena, nullptr);
+        }
+        cuda_synchronize();
+        const auto alone = from_device_f32(single, width);
+        if (!std::equal(alone.begin(), alone.end(), got.begin())) {
+            std::cerr << label << ": token 0 differs from a one-token call\n";
+            ++failures;
+        }
+    }
+    return failures;
 }
 
 int run_stack_cd(std::int32_t streams, std::int32_t hidden, std::int32_t groups,
@@ -1334,7 +1436,8 @@ int run_refusals() {
         ops::loop_stack_entry(Tensor(s.p, DType::FP32, {48, 2}), Tensor(s.p, DType::FP32, {48, 2}),
                               8, Tensor(f.p, DType::FP32, {48}), Tensor(f.p, DType::FP32, {48}),
                               Tensor(f.p, DType::FP32, {96, 4}), Tensor(f.p, DType::FP32, {4, 48}),
-                              {}, {}, ops::LoopEntryScale::RmsMatch, out, arena, nullptr);
+                              {}, {}, ops::LoopEntryScale::RmsMatch, ops::LoopDeltaScale::Raw, out,
+                              arena, nullptr);
     });
     refuse("loop_stack_entry out aliases anchor", [&] {
         DeviceBuffer s(64 * 2 * 4), p(64 * 2 * 4);
@@ -1342,7 +1445,15 @@ int run_refusals() {
         ops::loop_stack_entry(out, Tensor(p.p, DType::FP32, {64, 2}), 4,
                               Tensor(f.p, DType::FP32, {64}), Tensor(f.p, DType::FP32, {64}),
                               Tensor(f.p, DType::FP32, {128, 4}), Tensor(f.p, DType::FP32, {4, 64}),
-                              {}, {}, ops::LoopEntryScale::RmsMatch, out, arena, nullptr);
+                              {}, {}, ops::LoopEntryScale::RmsMatch, ops::LoopDeltaScale::RmsMatch,
+                              out, arena, nullptr);
+    });
+    refuse("loop_stack_mix_apply streams apart from W", [&] {
+        DeviceBuffer s(64 * 2 * 4);
+        Tensor xs(s.p, DType::FP32, {64, 2});
+        ops::loop_stack_mix_apply(xs, 3, Tensor(u.p, DType::FP32, {8, 2}), 0,
+                                  Tensor(f.p, DType::FP32, {8, 64}), {}, {},
+                                  ops::LoopDeltaScale::RmsMatch, arena, nullptr);
     });
     refuse("loop_stream_entry down over the stack", [&] {
         DeviceBuffer s(64 * 2 * 4), p(64 * 2 * 4), o(64 * 2 * 4);
@@ -1462,13 +1573,29 @@ int main() {
     // Qwen3.8-Flash-Next's stack (four streams of 2560): the entry of rank 128 under both scales,
     // a pass's sixteen mixers of rank 128, LoopCD over the stack or per stream; decode,
     // verification and prompt widths, and small odd shapes past the tiles.
+    const auto raw = ops::LoopDeltaScale::Raw, match = ops::LoopDeltaScale::RmsMatch;
     for (const std::int32_t columns : {1, 9, 70}) {
-        failures += run_stack_entry(4, 2560, 128, columns, ops::LoopEntryScale::ReferenceRms,
+        failures += run_stack_entry(4, 2560, 128, columns, ops::LoopEntryScale::ReferenceRms, raw,
                                     columns != 9, 120 + columns);
     }
-    failures += run_stack_entry(4, 2560, 128, 5, ops::LoopEntryScale::RmsMatch, true, 121);
-    failures += run_stack_entry(2, 12, 8, 130, ops::LoopEntryScale::RmsMatch, false, 122);
-    failures += run_stack_entry(3, 20, 4, 65, ops::LoopEntryScale::ReferenceRms, true, 123);
+    failures += run_stack_entry(4, 2560, 128, 5, ops::LoopEntryScale::RmsMatch, raw, true, 121);
+    failures += run_stack_entry(2, 12, 8, 130, ops::LoopEntryScale::RmsMatch, raw, false, 122);
+    failures += run_stack_entry(3, 20, 4, 65, ops::LoopEntryScale::ReferenceRms, raw, true, 123);
+    // Qwen4-35B-A3B's stack (four streams of 2048) with its adapter's matched deltas: the entry
+    // and a pass's four mixers of rank 128 at decode, verification and prompt widths (a prompt of
+    // more columns than one turn of the mixer's delta holds), shut gates, and small odd shapes.
+    for (const std::int32_t columns : {1, 9, 64, 70}) {
+        failures += run_stack_entry(4, 2048, 128, columns, ops::LoopEntryScale::RmsMatch, match,
+                                    columns != 9, 160 + columns);
+        failures += run_stack_mix(4, 2048, 4, 128, columns, match, 260 + columns);
+    }
+    failures += run_stack_entry(4, 2560, 128, 3, ops::LoopEntryScale::ReferenceRms, match, true, 161);
+    failures += run_stack_entry(3, 20, 4, 67, ops::LoopEntryScale::RmsMatch, match, true, 162);
+    failures += run_stack_entry(4, 2048, 128, 2, ops::LoopEntryScale::RmsMatch, match, true, 163,
+                                0.0F);
+    failures += run_stack_mix(2, 36, 3, 8, 600, match, 261);
+    failures += run_stack_mix(3, 252, 2, 16, 300, match, 262);
+    failures += run_stack_mix(4, 2048, 4, 128, 2, match, 263, 0.0F);
     // DeepSeek-V4.1's entry (four streams of 5120, rank 128, RMS-matched), its two gate rows per
     // pass: decode and verification widths (up to 64 stream columns), prompt widths past them, and
     // small odd shapes.
@@ -1488,10 +1615,10 @@ int main() {
     failures += run_project_groups(4096, 8, 16, 130, ops::LowRankGroupLayout::Groups, 152);
     failures += run_project_groups(100, 3, 4, 70, ops::LowRankGroupLayout::Columns, 153);
     failures += run_project_groups(102, 2, 8, 5, ops::LowRankGroupLayout::Groups, 154);
-    failures += run_stack_mix(4, 2560, 16, 128, 1, 124);
-    failures += run_stack_mix(4, 2560, 16, 128, 9, 125);
-    failures += run_stack_mix(4, 2560, 3, 128, 70, 126);
-    failures += run_stack_mix(2, 36, 17, 8, 65, 127);
+    failures += run_stack_mix(4, 2560, 16, 128, 1, raw, 124);
+    failures += run_stack_mix(4, 2560, 16, 128, 9, raw, 125);
+    failures += run_stack_mix(4, 2560, 3, 128, 70, raw, 126);
+    failures += run_stack_mix(2, 36, 17, 8, 65, raw, 127);
     failures += run_stack_cd(4, 2560, 1, 4, {0.15F, 0.0F}, {0, 1, 0, 3}, true, 128);
     failures += run_stack_cd(4, 2560, 4, 3, {0.3F}, {0, 0, 0}, true, 129);
     failures += run_stack_cd(4, 2560, 1, 2, {-0.2F}, {0, 0}, false, 130);

@@ -140,8 +140,20 @@ int run() {
         "a <answer_policy> b",
         "<|channel>thought\n<channel|>",
     };
-    for (const std::string& reply : replies) {
-        const std::vector<int> ids = tokenizer.encode(reply, fi::EncodeOptions{});
+    const auto check_reply = [&](const std::string& reply, fi::EncodeOptions options) {
+        const std::vector<int> ids = tokenizer.encode(reply, options);
+        // Special tokens delimit ordinary text. The same spelling can be a special
+        // token in one vocabulary and several ordinary pieces in another.
+        bool should_cut = false;
+        std::string segment;
+        for (const int id : ids) {
+            if (tokenizer.is_special_token(id)) {
+                segment.clear();
+                continue;
+            }
+            segment += tokenizer.decode_token_bytes(id, false);
+            should_cut = should_cut || vocabulary.contains_word(segment);
+        }
         std::string pieces;
         BadWordsFilter::State state = BadWordsFilter::kStart;
         std::string tail;
@@ -164,10 +176,11 @@ int run() {
             tail  = bytes.empty() ? std::string() : tail + bytes;
         }
         std::cout << (cut ? "cut  " : "free ") << printable(reply) << "\n     " << pieces << '\n';
-        expect(cut == vocabulary.contains_word(reply) ||
-                   reply.find("<|channel>") != std::string::npos,
-               "a reply holding a banned word is cut: " + printable(reply));
-    }
+        expect(cut == should_cut, "unexpected filter result for " + printable(reply));
+    };
+    for (const std::string& reply : replies) { check_reply(reply, {}); }
+    // Qwen4 treats <think> as a special token. Also check the literal spelling.
+    check_reply("<think>hmm</think>", {.parse_added_tokens = false});
 
     // The whole mask against the oracle after texts that end in most of a word, in the splits
     // the tokenizer gives them.

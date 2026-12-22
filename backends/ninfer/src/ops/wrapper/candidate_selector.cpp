@@ -98,7 +98,7 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
                  const detail::SelectorCodebooks& codebooks, const Tensor& base_positions,
                  const SamplingConfig* configs, Tensor& drafts, Tensor& proposal_q,
                  Tensor* confidence, float edge_softcap, bool coupled,
-                 WorkspaceArena& workspace, cudaStream_t stream) {
+                 WorkspaceArena& workspace, cudaStream_t stream, const Tensor* edges = nullptr) {
     if (!(edge_softcap >= 0.0F) || !std::isfinite(edge_softcap)) {
         throw std::invalid_argument("candidate_selector_path: edge_softcap must be finite and "
                                     "nonnegative");
@@ -115,6 +115,7 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
     require_tensor(projected_hidden, DType::BF16, kRank, kSteps, batch_size, 1, "projected_hidden");
     require_tensor(anchors, DType::I32, batch_size, 1, 1, 1, "anchors");
     require_tensor(base_positions, DType::I32, batch_size, 1, 1, 1, "base_positions");
+    if (edges) { require_tensor(*edges, DType::FP32, 16, 16, kSteps, batch_size, "edges"); }
     require_tensor(drafts, DType::I32, kSteps, batch_size, 1, 1, "drafts");
     require_tensor(proposal_q, DType::FP32, kCandidates, kSteps, batch_size, 1, "proposal_q");
     if (!aligned_to(configs, alignof(SamplingConfig))) {
@@ -137,15 +138,13 @@ void select_path(const Tensor& candidate_ids, const Tensor& unary_scores,
     detail::candidate_selector_path_dispatch(
         candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions, configs,
         drafts, proposal_q, confidence != nullptr ? static_cast<float*>(confidence->data) : nullptr,
-        edge_softcap, coupled, workspace, stream);
+        edge_softcap, coupled, workspace, stream, edges);
 }
 
-void require_codebook(const Weight& codebook, const char* label) {
-    const bool q4                = codebook.qtype == QType::GGUF_Q4_0;
-    const bool q8                = codebook.qtype == QType::GGUF_Q8_0;
-    const std::uint64_t row_bytes = kRank / 32 * (q4 ? 18 : 34);
-    if ((!q4 && !q8) || codebook.n < kCandidates || codebook.k != kRank ||
-        codebook.qdata == nullptr || codebook.payload_bytes < row_bytes * codebook.n ||
+void require_q4_codebook(const Weight& codebook, const char* label) {
+    constexpr std::uint64_t kRowBytes = kRank / 32 * 18;
+    if (codebook.qtype != QType::GGUF_Q4_0 || codebook.n < kCandidates || codebook.k != kRank ||
+        codebook.qdata == nullptr || codebook.payload_bytes < kRowBytes * codebook.n ||
         codebook.input_columns != nullptr || !aligned_to(codebook.qdata, 2)) {
         throw std::invalid_argument(std::string("candidate_selector_path: invalid ") + label);
     }
@@ -159,7 +158,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
                              cudaStream_t stream, Tensor* confidence, float edge_softcap,
-                             bool coupled) {
+                             bool coupled, const Tensor* edges) {
     const std::int32_t rows = predecessor_codebook.ne[1];
     if (rows < kCandidates) {
         throw std::invalid_argument("candidate_selector_path: a codebook holds fewer rows than "
@@ -168,10 +167,9 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
     require_tensor(predecessor_codebook, DType::BF16, kRank, rows, 1, 1, "predecessor_codebook");
     require_tensor(successor_codebook, DType::BF16, kRank, rows, 1, 1, "successor_codebook");
     const detail::SelectorCodebooks codebooks{predecessor_codebook.data, successor_codebook.data,
-                                              predecessor_codebook.bytes(),
-                                              detail::kCodebookBf16};
+                                              predecessor_codebook.bytes(), false};
     select_path(candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions,
-                configs, drafts, proposal_q, confidence, edge_softcap, coupled, workspace, stream);
+                configs, drafts, proposal_q, confidence, edge_softcap, coupled, workspace, stream, edges);
 }
 
 void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
@@ -181,19 +179,15 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
                              cudaStream_t stream, Tensor* confidence, float edge_softcap,
                              bool coupled) {
-    require_codebook(predecessor_codebook, "predecessor_codebook");
-    require_codebook(successor_codebook, "successor_codebook");
+    require_q4_codebook(predecessor_codebook, "predecessor_codebook");
+    require_q4_codebook(successor_codebook, "successor_codebook");
     if (predecessor_codebook.n != successor_codebook.n) {
         throw std::invalid_argument("candidate_selector_path: codebooks differ in rows");
     }
-    if (predecessor_codebook.qtype != successor_codebook.qtype) {
-        throw std::invalid_argument("candidate_selector_path: codebooks differ in format");
-    }
-    const bool q4 = predecessor_codebook.qtype == QType::GGUF_Q4_0;
-    const detail::SelectorCodebooks codebooks{
-        predecessor_codebook.qdata, successor_codebook.qdata,
-        std::size_t(kRank / 32 * (q4 ? 18 : 34)) * predecessor_codebook.n,
-        q4 ? detail::kCodebookQ4 : detail::kCodebookQ8};
+    const detail::SelectorCodebooks codebooks{predecessor_codebook.qdata,
+                                              successor_codebook.qdata,
+                                              std::size_t(kRank / 32 * 18) * predecessor_codebook.n,
+                                              true};
     select_path(candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions,
                 configs, drafts, proposal_q, confidence, edge_softcap, coupled, workspace, stream);
 }

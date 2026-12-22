@@ -220,9 +220,9 @@ sparse_moe_prefill_select_count_kernel(const float* __restrict__ scores, int* __
                                        float* __restrict__ alpha, float* __restrict__ shared_scale,
                                        int* __restrict__ local_rank, int* __restrict__ tile_counts,
                                        int tokens, SparseMoeShareArgs share,
-                                       ExpertRouteBias held) {
+                                       ExpertRouteBias held, int top, bool normalize_trained) {
     __shared__ int counts[kExperts];
-    __shared__ float selected_logits[kSparseMoeRouteTileTokens][kTopK];
+    __shared__ float selected_logits[kSparseMoeRouteTileTokens][kMaxExpertsPerToken];
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -231,17 +231,17 @@ sparse_moe_prefill_select_count_kernel(const float* __restrict__ scores, int* __
 
     const int token = static_cast<int>(blockIdx.x) * kSparseMoeRouteTileTokens + warp;
     if (token < tokens) {
-        sparse_moe_select_top8_warp(scores + static_cast<std::int64_t>(token) *
+        sparse_moe_select_warp(scores + static_cast<std::int64_t>(token) *
                                                  kSparseMoeRouterScoreRows,
-                                    ids + token * kTopK, alpha + token * kTopK,
-                                    shared_scale + token, selected_logits[warp], held);
+                                    ids + token * top, alpha + token * top,
+                                    shared_scale + token, selected_logits[warp], held, top, normalize_trained);
         __syncwarp();
         if (lane == 0) {
             // A device's share counts its own experts under their bank ids; another device's
             // assignment gets -1 and no column.
 #pragma unroll
-            for (int rank = 0; rank < kTopK; ++rank) {
-                const int assignment   = token * kTopK + rank;
+            for (int rank = 0; rank < top; ++rank) {
+                const int assignment   = token * top + rank;
                 const int expert       = ids[assignment] - share.begin;
                 const bool held        = expert >= 0 && expert < share.count;
                 ids[assignment]        = held ? expert : -1;
@@ -322,12 +322,12 @@ sparse_moe_prefill_gather_kernel(const __nv_bfloat16* __restrict__ x, const int*
                                  const int* __restrict__ local_rank, int* __restrict__ packed_index,
                                  const int* __restrict__ tile_bases,
                                  __nv_bfloat16* __restrict__ gathered,
-                                 const int* __restrict__ route_job_count) {
+                                 const int* __restrict__ route_job_count, int top) {
     if constexpr (Adaptive) {
         if (*route_job_count < 0) { return; }
     }
     const int assignment = static_cast<int>(blockIdx.x);
-    const int token      = assignment / kTopK;
+    const int token      = assignment / top;
     const int expert     = ids[assignment];
     if (expert < 0) {
         if (threadIdx.x == 0) { packed_index[assignment] = -1; }
@@ -350,14 +350,14 @@ __global__ void
 sparse_moe_prefill_index_kernel(const int* __restrict__ ids, const int* __restrict__ local_rank,
                                 int* __restrict__ packed_index, const int* __restrict__ tile_bases,
                                 int* __restrict__ packed_token, int assignments,
-                                const int* __restrict__ route_job_count) {
+                                const int* __restrict__ route_job_count, int top) {
     if constexpr (Adaptive) {
         if (*route_job_count < 0) { return; }
     }
     const int assignment =
         static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
     if (assignment >= assignments) { return; }
-    const int token  = assignment / kTopK;
+    const int token  = assignment / top;
     const int expert = ids[assignment];
     if (expert < 0) {
         packed_index[assignment] = -1;
@@ -1705,19 +1705,20 @@ struct Nvfp4SharedDownOutput {
     const int* __restrict__ packed_index;
     const float* __restrict__ alpha;
     const float* __restrict__ shared_scale;
+    int top;
 
     // The routed sum is formed here rather than by a kernel of its own. This epilogue already
     // visits every (token, hidden) element once and already had to read the sum back, so reading
-    // the eight expert rows instead costs the same traffic and saves a graph node per layer.
+    // the selected expert rows instead costs the same traffic and saves a graph node per layer.
     __device__ __forceinline__ void store_vector(std::int32_t row, std::int32_t column,
                                                  uint4 values) const {
         const std::int64_t base = static_cast<std::int64_t>(column) * kHidden + row;
         const float gain        = shared_scale[column];
         float routed[8]         = {};
 #pragma unroll
-        for (int route = 0; route < kTopK; ++route) {
-            const int packed   = packed_index[column * kTopK + route];
-            const float weight = alpha[column * kTopK + route];
+        for (int route = 0; route < top; ++route) {
+            const int packed   = packed_index[column * top + route];
+            const float weight = alpha[column * top + route];
             const uint4 raw =
                 load_vec<uint4>(grouped_output + static_cast<std::int64_t>(packed) * kHidden + row);
             const std::uint32_t words[4]{raw.x, raw.y, raw.z, raw.w};
@@ -1752,23 +1753,23 @@ __global__ void sparse_moe_prefill_reduce_kernel(const __nv_bfloat16* __restrict
                                                  const int* __restrict__ packed_index,
                                                  const float* __restrict__ alpha,
                                                  float* __restrict__ routed_sum,
-                                                 const int* __restrict__ route_job_count) {
+                                                 const int* __restrict__ route_job_count, int top) {
     if constexpr (Adaptive) {
         if (*route_job_count < 0) { return; }
     }
-    __shared__ int columns[kTopK];
-    __shared__ float weights[kTopK];
+    __shared__ int columns[kMaxExpertsPerToken];
+    __shared__ float weights[kMaxExpertsPerToken];
     const int token = static_cast<int>(blockIdx.x);
     const int tid   = static_cast<int>(threadIdx.x);
-    if (tid < kTopK) {
-        columns[tid] = packed_index[token * kTopK + tid];
-        weights[tid] = alpha[token * kTopK + tid];
+    if (tid < top) {
+        columns[tid] = packed_index[token * top + tid];
+        weights[tid] = alpha[token * top + tid];
     }
     __syncthreads();
 
     float values[8] = {};
 #pragma unroll
-    for (int route = 0; route < kTopK; ++route) {
+    for (int route = 0; route < top; ++route) {
         if (columns[route] < 0) { continue; }
         SparseMoeBf16x8 packed;
         packed.raw = load_vec<uint4>(grouped_output +
@@ -1934,7 +1935,7 @@ void launch_sparse_moe_prefill_nvfp4(const __nv_bfloat16* input, const SparseMoe
         const float scale                         = 1.0F / weights.shared_down.input_scale_divisor;
         const Nvfp4SourceDivisorEpilogue epilogue = nvfp4_divisor_epilogue(weights.shared_down);
         const Nvfp4SharedDownOutput output{destination, grouped_io, packed_index, alpha,
-                                           shared_scale};
+                                           shared_scale, weights.top};
         const auto launch = [&](auto tag) {
             using Schedule = typename decltype(tag)::type;
             const dim3 grid(kHidden / Schedule::kBlockN,
@@ -2027,14 +2028,15 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
             whole ? nullptr : share.partial + static_cast<std::int64_t>(token0) * kHidden;
         const int route_tiles =
             (tokens + kSparseMoeRouteTileTokens - 1) / kSparseMoeRouteTileTokens;
-        const int assignments   = tokens * kTopK;
+        const int top           = weights.top;
+        const int assignments   = tokens * top;
         const bool nvfp4        = weights.routed_gate_up.qtype == QType::NVFP4;
         const auto candidate = sparse_moe_prefill_tile_candidate(
             tokens, weights.routed_gate_up.qtype, weights.routed_down.qtype, plan.candidate);
         const int adaptive_last = weights.routed_down.qtype == QType::Q5_G64_FP16   ? 51
                                   : weights.routed_down.qtype == QType::Q6_G64_FP16 ? 52
                                                                                     : 0;
-        const bool adaptive     = whole && !Indirect && !nvfp4 && tokens >= 47 &&
+        const bool adaptive     = top == kTopK && whole && !Indirect && !nvfp4 && tokens >= 47 &&
                                   tokens <= adaptive_last &&
                                   candidate != SparseMoeCandidate::PrefillNarrow &&
                                   candidate != SparseMoeCandidate::PrefillWide;
@@ -2064,10 +2066,11 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
         // two graph nodes fewer per layer. Restricted to this profile: the Q4 route would take it
         // on the ragged tail of a sliced call, where it replaces three kernels whose result it has
         // to reproduce exactly, and that is a separate claim with a separate gate.
-        const bool fused_route = nvfp4 && tokens <= kSparseMoeRouteTileTokens;
+        const bool fused_route = top == kTopK && nvfp4 && tokens <= kSparseMoeRouteTileTokens;
         if (!fused_route) {
             sparse_moe_prefill_select_count_kernel<<<route_tiles, kRouterThreads, 0, stream>>>(
-                scores, ids, alpha, shared_scale, local_rank, tile_counts, tokens, share, held);
+                scores, ids, alpha, shared_scale, local_rank, tile_counts, tokens, share, held, top,
+                weights.token_alpha);
         }
         CUDA_CHECK(cudaGetLastError());
 
@@ -2112,7 +2115,7 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
             // with a Q4 routed gate/up, so this path is always the indexed one.
             sparse_moe_prefill_index_kernel<true><<<index_blocks, kExpertThreads, 0, stream>>>(
                 ids, local_rank, packed_index, tile_bases, packed_token, assignments,
-                route_job_count);
+                route_job_count, top);
         } else if (needs_packed_token) {
             if (fused_route) {
                 sparse_moe_prefill_small_route_kernel<<<1, kExpertThreads, 0, stream>>>(
@@ -2121,11 +2124,11 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
                     packed_token, route_job_bn, tokens, held);
             } else {
                 sparse_moe_prefill_index_kernel<false><<<index_blocks, kExpertThreads, 0, stream>>>(
-                    ids, local_rank, packed_index, tile_bases, packed_token, assignments, nullptr);
+                    ids, local_rank, packed_index, tile_bases, packed_token, assignments, nullptr, top);
             }
         } else {
             sparse_moe_prefill_gather_kernel<false><<<assignments, kExpertThreads, 0, stream>>>(
-                input, ids, local_rank, packed_index, tile_bases, grouped_io, nullptr);
+                input, ids, local_rank, packed_index, tile_bases, grouped_io, nullptr, top);
         }
         CUDA_CHECK(cudaGetLastError());
 
@@ -2246,11 +2249,11 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
 
             if (adaptive) {
                 sparse_moe_prefill_reduce_kernel<true><<<tokens, kExpertThreads, 0, stream>>>(
-                    grouped_io, packed_index, alpha, routed_sum, route_job_count);
+                    grouped_io, packed_index, alpha, routed_sum, route_job_count, top);
             } else {
                 // Without the shared expert, a share's routed sum is its partial.
                 sparse_moe_prefill_reduce_kernel<false><<<tokens, kExpertThreads, 0, stream>>>(
-                    grouped_io, packed_index, alpha, share.shared ? routed_sum : partial, nullptr);
+                    grouped_io, packed_index, alpha, share.shared ? routed_sum : partial, nullptr, top);
             }
             CUDA_CHECK(cudaGetLastError());
             if (!share.shared) { return; }

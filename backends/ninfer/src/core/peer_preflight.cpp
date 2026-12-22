@@ -79,19 +79,25 @@ PeerDeviceFacts read_peer_device_facts(std::string_view sysfs_root, std::string_
     return facts;
 }
 
-std::string peer_preflight_refusal(const PeerDeviceFacts& from, const PeerDeviceFacts& to) {
+std::string peer_preflight_refusal(const PeerDeviceFacts& from, const PeerDeviceFacts& to,
+                                   bool nvlink_pair) {
     for (const PeerDeviceFacts* facts : {&from, &to}) {
         if (facts->iommu_type && *facts->iommu_type != "identity") {
             return label(*facts) + " is in an IOMMU group of type '" + *facts->iommu_type +
                    "'; peer DMA needs identity domains (boot with iommu=pt)";
         }
     }
-    for (const PeerDeviceFacts* facts : {&from, &to}) {
-        if (is_geforce(*facts) && facts->bar1_bytes && *facts->bar1_bytes < facts->memory_bytes) {
-            return label(*facts) + " exposes a " + mib(*facts->bar1_bytes) + " BAR1 for its " +
-                   mib(facts->memory_bytes) +
-                   " of memory; GeForce peer access needs a resizable BAR that covers the memory "
-                   "(a ReBAR VBIOS)";
+    // The BAR1 rule covers PCIe peer access only: an NVLink-joined pair transfers outside the
+    // BAR1 aperture, so the mailbox fallback that motivates the rule does not apply to it.
+    if (!nvlink_pair) {
+        for (const PeerDeviceFacts* facts : {&from, &to}) {
+            if (is_geforce(*facts) && facts->bar1_bytes &&
+                *facts->bar1_bytes < facts->memory_bytes) {
+                return label(*facts) + " exposes a " + mib(*facts->bar1_bytes) + " BAR1 for its " +
+                       mib(facts->memory_bytes) +
+                       " of memory; GeForce peer access needs a resizable BAR that covers the "
+                       "memory (a ReBAR VBIOS)";
+            }
         }
     }
     return {};

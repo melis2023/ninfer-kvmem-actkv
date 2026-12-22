@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <stdexcept>
 #include <string>
 
@@ -118,6 +119,16 @@ void mtp_prepare_follow(const Tensor& licensed, const Tensor& count, std::int32_
     }
     detail::mtp_prepare_follow_launch(licensed, count, anchor, position, rope_before, rope, length,
                                       token_domain, out, stream);
+}
+
+void mtp_continue_if(const Tensor& prefix, float log_floor, cudaGraphConditionalHandle handle,
+                     cudaStream_t stream) {
+    if (prefix.ne[0] < 1 || prefix.ne[0] > 15 || !std::isfinite(log_floor) || log_floor > 0) {
+        throw std::invalid_argument(
+            "mtp_continue_if requires 1..15 probabilities and a finite log floor <= 0");
+    }
+    require_vector(prefix, DType::FP32, prefix.ne[0], "mtp_continue_if", "prefix");
+    detail::mtp_continue_if_launch(prefix, log_floor, handle, stream);
 }
 
 void take_columns(std::span<const ColumnTake> planes, const Tensor& column, cudaStream_t stream) {

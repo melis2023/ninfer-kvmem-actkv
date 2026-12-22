@@ -62,14 +62,18 @@ int check_tiers(int count) {
                                         ? DeviceTier::Blackwell
                                     : ops::kBuildAmpere && capability >= 80 ? DeviceTier::Ampere
                                     : ops::kBuildTuring && capability >= 75 ? DeviceTier::Turing
-                                                                            : DeviceTier::Volta;
+                                    : ops::kBuildVolta && capability >= 70  ? DeviceTier::Volta
+                                                                            : DeviceTier::Pascal;
         if (ops::device_tier(id) != expected) {
             std::cerr << "CUDA device " << id << " (" << props.name << ")\n";
             return fail("a device runs another tier than its compute capability selects");
         }
         CUDA_CHECK(cudaSetDevice(id));
         if (ops::current_device_tier() != expected ||
+            ops::current_device_pascal() != (expected == DeviceTier::Pascal) ||
             ops::current_device_volta() != (expected == DeviceTier::Volta) ||
+            ops::current_device_pre_turing() !=
+                (expected == DeviceTier::Pascal || expected == DeviceTier::Volta) ||
             ops::current_device_turing() != (expected == DeviceTier::Turing) ||
             ops::current_device_blackwell() != (expected == DeviceTier::Blackwell) ||
             ops::turing_shapes_here() != (expected == DeviceTier::Turing)) {

@@ -203,6 +203,7 @@ struct Q8RowsProducts {
     const std::uint8_t* codes[kQ8RowsTogether];
     const std::uint8_t* scales[kQ8RowsTogether];
     void* out[kQ8RowsTogether];
+    int stride[kQ8RowsTogether]; // elements from one column of out to the next
     int rows[kQ8RowsTogether];
     int first_block[kQ8RowsTogether];
     int count;
@@ -217,6 +218,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_a16_row
     const std::uint8_t* codes  = products.codes[0];
     const std::uint8_t* scales = products.scales[0];
     __nv_bfloat16* out         = static_cast<__nv_bfloat16*>(products.out[0]);
+    int stride                 = products.stride[0];
     int rows                   = products.rows[0];
     int first_block            = products.first_block[0];
 #pragma unroll
@@ -225,11 +227,12 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_a16_row
             codes       = products.codes[i];
             scales      = products.scales[i];
             out         = static_cast<__nv_bfloat16*>(products.out[i]);
+            stride      = products.stride[i];
             rows        = products.rows[i];
             first_block = products.first_block[i];
         }
     }
-    q8_a16_rows_block<Schedule, T, false>(x, codes, scales, LinearBf16Output{out, rows},
+    q8_a16_rows_block<Schedule, T, false>(x, codes, scales, LinearBf16Output{out, stride},
                                           LinearIdentityEpilogue{}, block - first_block, rows, k,
                                           padded_k, 0);
 }

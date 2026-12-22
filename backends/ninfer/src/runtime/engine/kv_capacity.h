@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/device_buffer.h"
 #include "ninfer/types_fwd.h"
 #include "runtime/contract/resources.h"
 
@@ -10,6 +11,13 @@
 
 namespace ninfer::runtime {
 
+// The device's memory after the weights does not hold the Engine's runtime reservation for the KV
+// capacity asked for. The device's memory runs short, so an Engine that chose drafts without
+// --spec loads again without them (Engine::Impl::construct).
+struct KvCapacityShortage : DeviceMemoryExhausted {
+    using DeviceMemoryExhausted::DeviceMemoryExhausted;
+};
+
 // `available_runtime_bytes` is the primary device's free memory after weights;
 // `extra_rank_available_bytes` is the same for each further device, in the order of
 // `curve.extra_ranks`. The capacity is the largest that fits every device, and a failure names the
@@ -19,14 +27,6 @@ resolve_kv_capacity(const KvCapacityPolicy& policy, const SequenceCapacityCurve&
                     std::size_t available_runtime_bytes,
                     std::span<const std::size_t> extra_rank_available_bytes = {});
 
-// Mixed allows the driver to satisfy an allocation beyond its reported free bytes. Explicit
-// capacity is preserved; automatic capacity is bounded by one full context window per lane and
-// the plan's representable page count. There is no memory probe or fallback to a smaller pool.
-// `available_runtime_bytes` remains the observed free memory, used only for reporting.
-[[nodiscard]] KvCapacityResolution
-resolve_mixed_kv_capacity(const KvCapacityPolicy& policy, const SequenceCapacityCurve& curve,
-                          std::uint32_t max_context, std::uint32_t max_concurrency,
-                          std::size_t available_runtime_bytes);
 // Whether the capacity asked for fits every device: the explicit capacity, or under automatic
 // capacity the smallest reservation beside the headroom.
 [[nodiscard]] bool kv_capacity_fits(const KvCapacityPolicy& policy,

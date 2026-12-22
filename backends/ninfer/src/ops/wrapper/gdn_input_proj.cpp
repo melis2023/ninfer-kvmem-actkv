@@ -40,6 +40,8 @@
 #include <vector>
 
 namespace ninfer::ops {
+
+using detail::sm70::Product;
 namespace {
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
@@ -357,8 +359,8 @@ void sm70_project_gdn(const Tensor& x, const Weight& first, const Weight* second
 }
 
 bool sm70_takes(const Tensor& x, const Weight& first, const Weight* second) {
-    return detail::sm70::covers(first, x.ne[1]) &&
-           (second == nullptr || detail::sm70::covers(*second, x.ne[1]));
+    return detail::sm70::covers(first, x.ne[1], Product::Gdn) &&
+           (second == nullptr || detail::sm70::covers(*second, x.ne[1], Product::Gdn));
 }
 
 // The Q8 parent's projection for the conv forms: the A16 routes, or sm_70's wide route.
@@ -370,26 +372,60 @@ void project_pair(const Tensor& x, const Weight& qk_weight, const Weight& value_
                   Tensor& qkv, Tensor& z, LinearPolicy policy, WorkspaceArena& workspace,
                   cudaStream_t stream);
 
-// Whether the sm_70 routes take both parents' format (they then take every width).
-bool sm70_formats(QType first, QType second, std::int32_t input_rows) {
-    return detail::sm70::enabled() && detail::sm70::covered_format(first, input_rows) &&
-           detail::sm70::covered_format(second, input_rows);
+// The widths at which the sm_70 routes take both parents (sm70::band); empty where they lack a
+// route for either format.
+detail::sm70::Band sm70_band(QType first, QType second, std::int32_t input_rows) {
+    if (!detail::sm70::covered_format(first, input_rows) ||
+        !detail::sm70::covered_format(second, input_rows)) {
+        return {};
+    }
+    detail::sm70::Band both    = detail::sm70::band(first, Product::Gdn);
+    const detail::sm70::Band b = detail::sm70::band(second, Product::Gdn);
+    if (both.first <= 0 || b.first <= 0) { return {}; }
+    both.first = std::max(both.first, b.first);
+    both.last  = std::min(both.last, b.last);
+    return both.first <= both.last ? both : detail::sm70::Band{};
 }
 
-// The sm_70 routes' workspace over [min_tokens, max_tokens] where sm70_formats holds; zero where it
-// does not.
+// The sm_70 routes' workspace over the widths of [min_tokens, max_tokens] they take, with
+// routes(lo, hi), the Op's own routes, over the others.
+template <class Routes>
+std::size_t sm70_projection_bytes(QType first, QType second, std::int32_t rows,
+                                  std::int32_t input_rows, std::int32_t min_tokens,
+                                  std::int32_t max_tokens, LinearPolicy policy, Routes&& routes) {
+    return detail::sm70::over_band(
+        sm70_band(first, second, input_rows), min_tokens, max_tokens,
+        [&](std::int32_t lo, std::int32_t hi) {
+            // The integer route quantizes x for both parents or for neither.
+            const LinearPolicy shared =
+                detail::sm70::integer_format(first, input_rows, lo, policy) &&
+                        detail::sm70::integer_format(second, input_rows, lo, policy)
+                    ? policy
+                    : LinearPolicy::A16Only;
+            return detail::sm70::covered_bytes(first, rows, input_rows, lo, hi, shared);
+        },
+        routes);
+}
+
 std::size_t sm70_projection_bytes(QType first, QType second, std::int32_t rows,
                                   std::int32_t input_rows, std::int32_t min_tokens,
                                   std::int32_t max_tokens,
                                   LinearPolicy policy = LinearPolicy::A16Only) {
-    if (!sm70_formats(first, second, input_rows)) { return 0; }
-    // The integer route quantizes x for both parents or for neither.
-    const LinearPolicy shared =
-        detail::sm70::integer_format(first, input_rows, min_tokens, policy) &&
-                detail::sm70::integer_format(second, input_rows, min_tokens, policy)
-            ? policy
-            : LinearPolicy::A16Only;
-    return detail::sm70::covered_bytes(first, rows, input_rows, min_tokens, max_tokens, shared);
+    return sm70_projection_bytes(first, second, rows, input_rows, min_tokens, max_tokens, policy,
+                                 [](std::int32_t, std::int32_t) { return std::size_t{0}; });
+}
+
+// The conv forms of an NVFP4 or FP8 parent whose projection the sm_70 routes take, in widths of a
+// batch: they materialize the projected plane and the snapshot and record read the same one. A
+// single decode column keeps its fused kernel, and the NVFP4 int8 family its own routes.
+detail::sm70::Band conv_band(QType format, std::int32_t input_rows, LinearPolicy policy,
+                             std::int32_t batch) {
+    if (policy == LinearPolicy::AllowNvfp4Int8) { return {}; }
+    const detail::sm70::Band band = sm70_band(format, format, input_rows);
+    if (band.first <= 0) { return {}; }
+    const std::int32_t first = std::max(band.first, 2);
+    return {(first + batch - 1) / batch, band.last / batch, (band.gap_first + batch - 1) / batch,
+            band.gap_last / batch};
 }
 
 // The registered conv-form shapes name their parents: query/key/value 2048/2048/6144 is the
@@ -407,11 +443,10 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
     policy = without_integer(policy);
     const std::int32_t cols = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("gdn_input_proj: T must be positive"); }
-    // NVFP4 and FP8 parents keep their own composites (and workspace contracts) on sm_70; NVFP4
-    // artifacts need a 120a build anyway.
-    if (workspace != nullptr && weight.qtype != QType::NVFP4 &&
-        weight.qtype != QType::FP8_E4M3FN_ROW_BF16 && sm70_takes(x, weight, nullptr) &&
-        weight.n == qkv.ne[0] + z.ne[0] && qkv.ne[1] == cols && z.ne[1] == cols) {
+    // The NVFP4 int8 family keeps its own routes on every tier.
+    if (workspace != nullptr && policy != LinearPolicy::AllowNvfp4Int8 &&
+        sm70_takes(x, weight, nullptr) && weight.n == qkv.ne[0] + z.ne[0] && qkv.ne[1] == cols &&
+        z.ne[1] == cols) {
         sm70_project_gdn(x, weight, nullptr, qkv, z, policy, *workspace, stream);
         return;
     }
@@ -575,10 +610,12 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
                             "gdn_input_proj_conv_snapshot", "value");
         require_conv_tensor(z, kZRows, geometry.width, geometry.batch,
                             "gdn_input_proj_conv_snapshot", "z");
-        const detail::Nvfp4GdnConvPlan plan =
-            detail::nvfp4_gdn_conv_resolve_plan(policy, geometry.width, geometry.batch);
-        if (geometry.batch > 1) {
-            if (plan.schedule != detail::Nvfp4GdnConvScheduleId::Materialized) {
+        const bool separate =
+            conv_band(weight.qtype, kHidden, policy, geometry.batch).contains(geometry.width);
+        if (geometry.batch > 1 || separate) {
+            if (!separate &&
+                detail::nvfp4_gdn_conv_resolve_plan(policy, geometry.width, geometry.batch)
+                        .schedule != detail::Nvfp4GdnConvScheduleId::Materialized) {
                 throw std::logic_error("batched NVFP4 GDN conv selected a fused schedule");
             }
             compose_batched_snapshot(x, conv_weight, conv_states, valid_columns,
@@ -633,6 +670,16 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
                                                     &value,
                                                     &z};
         require_parent_nonoverlap(weight, tensors, workspace, "fp8 gdn_input_proj_conv_snapshot");
+        if (conv_band(weight.qtype, kHidden, policy, geometry.batch).contains(geometry.width)) {
+            compose_batched_snapshot(x, conv_weight, conv_states, valid_columns,
+                                     initial_state_slots, snapshot_base_slots, query, key, value, z,
+                                     kQueryRows, kKeyRows, kValueRows, geometry, workspace, stream,
+                                     [&](const Tensor& x_flat, Tensor& projected, Tensor& z_flat) {
+                                         gdn_input_proj(x_flat, weight, projected, z_flat, policy,
+                                                        workspace, stream);
+                                     });
+            return;
+        }
         detail::fp8_gdn_snapshot_dispatch(x, weight, conv_weight, conv_states, valid_columns,
                                           initial_state_slots, snapshot_base_slots, query, key,
                                           value, z, policy, workspace, stream);
@@ -667,19 +714,19 @@ void dispatch_single_parent_snapshot(const Tensor& x, const Weight& weight,
         return;
     }
 
-    // sm_70 materializes every width: its projection routes beat the emulated fused kernels.
+    // The sm_70 routes materialize the widths they take: their projections beat the fused kernels'
+    // emulated products.
+    const bool separate = detail::sm70::covers(weight, geometry.width, Product::Gdn);
     const detail::Q8GdnInputConvPlan plan =
-        detail::sm70::enabled() ? detail::Q8GdnInputConvPlan{}
-                                : resolve_q8_conv_plan(geometry.width, geometry.batch);
-    if (!detail::sm70::enabled() &&
-        plan.schedule == detail::Q8GdnInputConvScheduleId::DecodeFused) {
+        separate ? detail::Q8GdnInputConvPlan{}
+                 : resolve_q8_conv_plan(geometry.width, geometry.batch);
+    if (!separate && plan.schedule == detail::Q8GdnInputConvScheduleId::DecodeFused) {
         detail::q8_gdn_input_decode_conv_snapshot_launch(
             x, weight, conv_weight, conv_states, valid_columns, initial_state_slots,
             snapshot_base_slots, query, key, value, z, stream);
         return;
     }
-    if (!detail::sm70::enabled() &&
-        plan.schedule == detail::Q8GdnInputConvScheduleId::SplitKMmaFused) {
+    if (!separate && plan.schedule == detail::Q8GdnInputConvScheduleId::SplitKMmaFused) {
         detail::q8_gdn_input_splitk_conv_snapshot_launch(
             x, weight, conv_weight, conv_states, valid_columns, initial_state_slots,
             snapshot_base_slots, query, key, value, z, stream);
@@ -733,7 +780,8 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
 
         const detail::Nvfp4GdnConvPlan plan =
             detail::nvfp4_gdn_conv_resolve_plan(policy, geometry.width, geometry.batch);
-        if (plan.schedule == detail::Nvfp4GdnConvScheduleId::Materialized && geometry.batch > 1) {
+        if ((plan.schedule == detail::Nvfp4GdnConvScheduleId::Materialized && geometry.batch > 1) ||
+            conv_band(weight.qtype, kHidden, policy, geometry.batch).contains(geometry.width)) {
             compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                            conv_record, query, key, value, z, geometry, workspace, stream,
                            [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
@@ -787,6 +835,15 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
             &x,           &conv_weight, &conv_states, &valid_columns, &initial_state_slots,
             &conv_record, &query,       &key,         &value,         &z};
         require_parent_nonoverlap(weight, tensors, workspace, "fp8 gdn_input_proj_conv_record");
+        if (conv_band(weight.qtype, kHidden, policy, geometry.batch).contains(geometry.width)) {
+            compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots,
+                           conv_record, query, key, value, z, geometry, workspace, stream,
+                           [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
+                               gdn_input_proj(x_flat, weight, record_flat, z_flat, policy,
+                                              workspace, stream);
+                           });
+            return;
+        }
         detail::fp8_gdn_record_dispatch(x, weight, conv_weight, conv_states, valid_columns,
                                         initial_state_slots, conv_record, query, key, value, z,
                                         policy, workspace, stream);
@@ -816,7 +873,8 @@ void dispatch_single_parent_record(const Tensor& x, const Weight& weight, const 
     require_record_nonoverlap(x, conv_weight, conv_states, valid_columns, initial_state_slots,
                               conv_record, query, key, value, z, workspace);
 
-    if (geometry.batch > 1 || geometry.width > 16 || detail::sm70::enabled()) {
+    if (geometry.batch > 1 || geometry.width > 16 ||
+        detail::sm70::covers(weight, geometry.width, Product::Gdn)) {
         compose_record(x, conv_weight, conv_states, valid_columns, initial_state_slots, conv_record,
                        query, key, value, z, geometry, workspace, stream,
                        [&](const Tensor& x_flat, Tensor& record_flat, Tensor& z_flat) {
@@ -946,8 +1004,12 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
         return;
     }
     require_split_profile(x, qk_weight, value_z_weight, qkv, z);
-    if (sm70_takes(x, qk_weight, &value_z_weight)) {
+    const bool fp16         = sm70_takes(x, qk_weight, &value_z_weight);
+    const auto project_fp16 = [&] {
         sm70_project_gdn(x, qk_weight, &value_z_weight, qkv, z, policy, workspace, stream);
+    };
+    if (fp16 && detail::sm70::precedes_int8_prompts()) {
+        project_fp16();
         return;
     }
     // qk fills the head of `qkv`; value_z fills its tail and, from its own second row range, `z`.
@@ -969,6 +1031,10 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
             detail::w4_cublas_projection_launch(x, parents, 2, workspace, stream);
             return;
         }
+    }
+    if (fp16) {
+        project_fp16();
+        return;
     }
     if (allows_a8_int(policy) &&
         detail::q4_q5_gdn_input_a8_supported(qk_weight, value_z_weight, x.ne[1])) {
@@ -1009,11 +1075,13 @@ std::size_t gdn_input_proj_split_workspace_capacity_bytes(
         }
         return a8;
     };
-    if (sm70_formats(qk_qtype, value_z_qtype, input_rows)) {
-        return sm70_projection_bytes(qk_qtype, value_z_qtype, std::max(qk_rows, value_z_rows),
-                                     input_rows, min_tokens, max_tokens, policy);
-    }
-    return routes(min_tokens, max_tokens);
+    const std::size_t bytes =
+        sm70_projection_bytes(qk_qtype, value_z_qtype, std::max(qk_rows, value_z_rows), input_rows,
+                              min_tokens, max_tokens, policy, routes);
+    // The INT8 prompt route keeps its widths inside the band.
+    return allows_cublas_prefill(policy) && !detail::sm70::precedes_int8_prompts()
+               ? std::max(bytes, routes(min_tokens, max_tokens))
+               : bytes;
 }
 
 void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& value_z_weight,
@@ -1077,14 +1145,13 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("gdn_input_proj workspace: invalid token interval");
     }
-    // NVFP4 and FP8 parents keep their own routes (dispatch_single_parent).
-    if (parent_qtype != QType::NVFP4 && parent_qtype != QType::FP8_E4M3FN_ROW_BF16 &&
-        sm70_formats(parent_qtype, parent_qtype, input_rows)) {
-        return sm70_projection_bytes(parent_qtype, parent_qtype, parent_rows, input_rows,
-                                     min_tokens, max_tokens, without_integer(policy));
-    }
-    return single_parent_route_bytes(parent_qtype, parent_rows, input_rows, policy, min_tokens,
-                                     max_tokens);
+    const auto routes = [&](std::int32_t lo, std::int32_t hi) {
+        return single_parent_route_bytes(parent_qtype, parent_rows, input_rows, policy, lo, hi);
+    };
+    // The NVFP4 int8 family keeps its own routes on every tier (dispatch_single_parent).
+    if (policy == LinearPolicy::AllowNvfp4Int8) { return routes(min_tokens, max_tokens); }
+    return sm70_projection_bytes(parent_qtype, parent_qtype, parent_rows, input_rows, min_tokens,
+                                 max_tokens, without_integer(policy), routes);
 }
 
 
@@ -1130,7 +1197,13 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
     } else {
         (void)resolve_q8_conv_plan(min_width, 1);
         (void)resolve_q8_conv_plan(max_width, 1);
-        if (max_width >= 17 || detail::sm70::enabled()) { largest_materialized_width = max_width; }
+        // The widest call whose planes are materialized: past the fused schedules, or one the
+        // sm_70 routes take.
+        const detail::sm70::Band band = sm70_band(QType::Q8_G32_FP16, QType::Q8_G32_FP16, 2048);
+        const std::int32_t lo         = std::max(min_width, band.first);
+        const std::int32_t hi         = std::min(max_width, band.last);
+        if (band.first > 0 && lo <= hi) { largest_materialized_width = hi; }
+        if (max_width >= 17) { largest_materialized_width = max_width; }
     }
     if (largest_materialized_width == 0) { return 0; }
     WorkspaceLayoutBuilder layout;
@@ -1147,29 +1220,35 @@ std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
     std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width) {
     validate_policy(policy);
     require_snapshot_capacity_domain(batch_size, min_width, max_width);
-    if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
-        parent_rows == detail::Fp8N16384K5120::kOutputRows &&
-        input_rows == detail::Fp8N16384K5120::kInputRows) {
-        return detail::fp8_gdn_snapshot_workspace_capacity_bytes(policy, batch_size, min_width,
-                                                                 max_width);
-    }
-    if (parent_qtype != QType::NVFP4 || parent_rows != detail::Nvfp4N16384K5120::kOutputRows ||
-        input_rows != detail::Nvfp4N16384K5120::kInputRows) {
+    const bool fp8 = parent_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                     parent_rows == detail::Fp8N16384K5120::kOutputRows &&
+                     input_rows == detail::Fp8N16384K5120::kInputRows;
+    if (!fp8 &&
+        (parent_qtype != QType::NVFP4 || parent_rows != detail::Nvfp4N16384K5120::kOutputRows ||
+         input_rows != detail::Nvfp4N16384K5120::kInputRows)) {
         throw std::invalid_argument(
             "gdn_input_proj_conv_snapshot workspace: unsupported single-parent profile");
     }
-    if (batch_size == 1) {
-        return detail::nvfp4_gdn_snapshot_workspace_capacity_bytes(policy, min_width, max_width);
-    }
-
-    (void)detail::nvfp4_gdn_conv_resolve_plan(policy, min_width, batch_size);
-    (void)detail::nvfp4_gdn_conv_resolve_plan(policy, max_width, batch_size);
-
-    constexpr std::int32_t kChannels       = 10240;
-    const std::int32_t aggregate_columns   = batch_size * max_width;
-    const std::size_t projection_workspace = gdn_input_proj_workspace_capacity_bytes(
-        parent_qtype, parent_rows, input_rows, policy, batch_size * min_width, aggregate_columns);
-    return composed_snapshot_capacity(kChannels, aggregate_columns, projection_workspace);
+    const auto composed = [&](std::int32_t lo, std::int32_t hi) {
+        constexpr std::int32_t kChannels = 10240;
+        return composed_snapshot_capacity(
+            kChannels, batch_size * hi,
+            gdn_input_proj_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows, policy,
+                                                    batch_size * lo, batch_size * hi));
+    };
+    const auto routes = [&](std::int32_t lo, std::int32_t hi) -> std::size_t {
+        if (fp8) {
+            return detail::fp8_gdn_snapshot_workspace_capacity_bytes(policy, batch_size, lo, hi);
+        }
+        if (batch_size == 1) {
+            return detail::nvfp4_gdn_snapshot_workspace_capacity_bytes(policy, lo, hi);
+        }
+        (void)detail::nvfp4_gdn_conv_resolve_plan(policy, lo, batch_size);
+        (void)detail::nvfp4_gdn_conv_resolve_plan(policy, hi, batch_size);
+        return composed(lo, hi);
+    };
+    return detail::sm70::over_band(conv_band(parent_qtype, input_rows, policy, batch_size),
+                                   min_width, max_width, composed, routes);
 }
 
 std::size_t gdn_input_proj_split_conv_snapshot_workspace_capacity_bytes(QType qk_qtype,
@@ -1248,31 +1327,36 @@ std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width) {
     validate_policy(policy);
     require_record_capacity_domain(batch_size, min_width, max_width);
-    if (parent_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
-        parent_rows == detail::Fp8N16384K5120::kOutputRows &&
-        input_rows == detail::Fp8N16384K5120::kInputRows) {
-        return detail::fp8_gdn_record_workspace_capacity_bytes(policy, batch_size, min_width,
-                                                               max_width);
-    }
-    if (parent_qtype != QType::NVFP4 || parent_rows != detail::Nvfp4N16384K5120::kOutputRows ||
-        input_rows != detail::Nvfp4N16384K5120::kInputRows) {
+    const bool fp8 = parent_qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                     parent_rows == detail::Fp8N16384K5120::kOutputRows &&
+                     input_rows == detail::Fp8N16384K5120::kInputRows;
+    if (!fp8 &&
+        (parent_qtype != QType::NVFP4 || parent_rows != detail::Nvfp4N16384K5120::kOutputRows ||
+         input_rows != detail::Nvfp4N16384K5120::kInputRows)) {
         throw std::invalid_argument(
             "gdn_input_proj_conv_record workspace: unsupported single-parent profile");
     }
-    const detail::Nvfp4GdnConvPlan minimum_plan =
-        detail::nvfp4_gdn_conv_resolve_plan(policy, min_width, batch_size);
-    const detail::Nvfp4GdnConvPlan maximum_plan =
-        detail::nvfp4_gdn_conv_resolve_plan(policy, max_width, batch_size);
-    if (batch_size == 1) {
+    const auto projection = [&](std::int32_t lo, std::int32_t hi) {
+        return gdn_input_proj_workspace_capacity_bytes(parent_qtype, parent_rows, input_rows,
+                                                       policy, batch_size * lo, batch_size * hi);
+    };
+    const auto routes = [&](std::int32_t lo, std::int32_t hi) -> std::size_t {
+        if (fp8) {
+            return detail::fp8_gdn_record_workspace_capacity_bytes(policy, batch_size, lo, hi);
+        }
+        const detail::Nvfp4GdnConvPlan minimum_plan =
+            detail::nvfp4_gdn_conv_resolve_plan(policy, lo, batch_size);
+        const detail::Nvfp4GdnConvPlan maximum_plan =
+            detail::nvfp4_gdn_conv_resolve_plan(policy, hi, batch_size);
+        if (batch_size > 1) { return projection(lo, hi); }
         if (minimum_plan.schedule == detail::Nvfp4GdnConvScheduleId::DecodeFusedA16) {
             throw std::logic_error("ReplaySSM record planner admitted NVFP4 decode");
         }
         if (maximum_plan.schedule == detail::Nvfp4GdnConvScheduleId::SmallTFusedA16) { return 0; }
-        return detail::nvfp4_gdn_input_workspace_capacity_bytes(policy, std::max(min_width, 4),
-                                                                max_width);
-    }
-    return detail::nvfp4_gdn_input_workspace_capacity_bytes(policy, batch_size * min_width,
-                                                            batch_size * max_width);
+        return projection(std::max(lo, 4), hi);
+    };
+    return detail::sm70::over_band(conv_band(parent_qtype, input_rows, policy, batch_size),
+                                   min_width, max_width, projection, routes);
 }
 
 void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
@@ -1612,7 +1696,9 @@ void project_pair(const Tensor& x, const Weight& qk_weight, const Weight& value_
                   Tensor& qkv, Tensor& z, LinearPolicy policy, WorkspaceArena& workspace,
                   cudaStream_t stream) {
     if (sm70_takes(x, qk_weight, &value_z_weight)) {
-        gdn_input_proj(x, qk_weight, value_z_weight, qkv, z, policy, workspace, stream);
+        // The forms' capacity queries plan the FP16 projections, not the wider INT8 prompt route.
+        gdn_input_proj(x, qk_weight, value_z_weight, qkv, z, LinearPolicy::A16Only, workspace,
+                       stream);
         return;
     }
     gdn_input_proj(x, qk_weight, value_z_weight, qkv, z, stream);

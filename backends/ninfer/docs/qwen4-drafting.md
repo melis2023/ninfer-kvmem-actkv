@@ -1,6 +1,11 @@
 # Qwen4 drafting
 
-Compare MTP, DMTP and DFlash2 at the same workload.
+For one request on RTX 4090 and 5090, compare [MTP on UD-IQ4_XS](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-ud-iq4_xs-draft-settings)
+and [MTP and DFlash2 on GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings).
+Each sweep lists the draft limit and confidence floor for IQ4_NL in RAM and BF16 on disk.
+With either table, six DFlash2 drafts led the IQ2_S median at 512 tokens and six MTP drafts
+led at 32,768. Use [BF16 for quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
+The tests below also cover DMTP and automatic drafting.
 
 [Return to Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html)
 
@@ -16,9 +21,8 @@ decide how much of the drafts' gain is left. For one request on one GPU that hol
   drafters take the run's features into their ring and draft one block (the DSpine form has not
   run). What the host then keeps can be shorter (a stop string, a budget): the drafts are then made
   again from the last kept token. `--adaptive-mtp`, which chooses a width between the rounds,
-  several requests ([DFlash2 drafting](#dflash2-drafting)), host or disk experts, several devices,
-  streamed MTP KV and the rounds of a context lookup wider than the drafter's keep the separate
-  steps.
+  several requests ([DFlash2 drafting](#dflash2-drafting)), host or disk experts, several devices
+  and the rounds of a context lookup wider than the drafter's keep the separate steps.
 - **Text tokens beside the proposal head.** A proposal head lists frequent tokens, so it could never
   draft the rare ones that a text repeats (names, identifiers). The drafts now also score the last
   512 tokens of the running requests' texts that the head does not list, each with its row of the
@@ -300,7 +304,8 @@ drafts at the floor 0.5, 14 prompts of 400 tokens, one greedy and one sampled pa
 | before, automatic MTP | 450.2 | 459.9 | 417.6 | 444.4 | 545.8 | 416.4 | 446.7 |
 | now, automatic MTP | 535.7 | 552.7 | 500.4 | 522.4 | 619.5 | 508.7 | 528.3 |
 
-The proposal head takes 178 MiB more device memory. Under tensor parallelism, which has no rows of
+The proposal head took 178 MiB more device memory; the drafts now read its rows from the output
+head, whose GGUF rows they are, and the copy stays in the file. Under tensor parallelism, which has no rows of
 the text's tokens, the drafts keep the whole head unless `--lm-head-draft` asks for the proposal
 head: without those rows it had been 2.6% slower on code and 1.7-2.2% faster on prose. A drafter
 attached without that Use keeps the whole head and refuses `--lm-head-draft` until it is attached

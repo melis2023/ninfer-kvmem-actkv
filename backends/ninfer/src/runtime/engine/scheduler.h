@@ -3,7 +3,9 @@
 #include "ninfer/base.h"
 #include "runtime/contract/execution.h"
 #include "runtime/engine/admission_policy.h"
+#include "runtime/engine/prefill_policy.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstddef>
@@ -187,17 +189,17 @@ public:
             if (!request->budget || !request->sequence) {
                 throw std::logic_error("control-ready request has no generation state");
             }
-            auto control = request->output.pending_control_tokens();
-            control = control.first(std::min<std::size_t>(control.size(), chunk_limit));
+            std::span<const TokenId> control = request->output.pending_control_tokens();
             if (control.empty() || control.size() > request->budget->remaining()) {
                 throw std::logic_error("control-ready request has no admissible control span");
             }
+            control = control.first(std::min<std::size_t>(control.size(), chunk_limit));
             if (membership.row_stride == 0) {
                 membership.row_stride = static_cast<std::uint32_t>(control.size());
                 membership.tokens.reserve(static_cast<std::size_t>(membership.row_stride) *
                                           max_concurrency);
             } else if (control.size() != membership.row_stride) {
-                continue; // a peer may already have committed more control chunks
+                throw std::logic_error("compact control membership has ragged target spans");
             }
             membership.lanes[membership.size]     = lane;
             membership.sequences[membership.size] = *request->sequence;
@@ -253,6 +255,16 @@ public:
                (!have_decode || decode_run != 0);
     }
 
+    // Prefill progress re-arms the admission check even with an empty queue. Only a
+    // waiting request can use a free lane at the next chunk boundary.
+    [[nodiscard]] static bool yield_prefill_for_admission(bool have_pending,
+                                                          bool admission_check_pending,
+                                                          bool materializing,
+                                                          std::span<const RequestPtr> lanes) {
+        return have_pending && admission_check_pending && !materializing &&
+               std::any_of(lanes.begin(), lanes.end(), [](const auto& lane) { return !lane; });
+    }
+
     void allow_concurrent_prefill(bool allowed) noexcept { concurrent_prefill_ = allowed; }
 
     // Decode (or control) units that run before a prefill unit while decode work exists: `rounds`
@@ -270,9 +282,7 @@ public:
 
     // Decode units due before a prefill unit of `unit_tokens`.
     [[nodiscard]] std::uint32_t decode_rounds_before(std::uint32_t unit_tokens) const noexcept {
-        const std::uint64_t unit = std::min(unit_tokens, chunk_tokens_);
-        return static_cast<std::uint32_t>(std::max<std::uint64_t>(
-            1, (std::uint64_t(decode_rounds_) * unit + chunk_tokens_ - 1) / chunk_tokens_));
+        return prefill_delay(decode_rounds_, chunk_tokens_, std::min(unit_tokens, chunk_tokens_));
     }
 
     // `next_unit_tokens` is the size of the prefill unit that would run next.
@@ -316,8 +326,7 @@ public:
     [[nodiscard]] std::optional<std::uint32_t>
     select_runnable_prefill_lane(std::uint32_t max_concurrency, Remaining&& remaining) const {
         std::optional<std::uint32_t> best;
-        std::uint32_t best_remaining = 0;
-        bool best_starved            = false;
+        PrefillPriority first{};
         std::uint64_t mask           = prefill_lanes_;
         while (mask != 0) {
             const auto lane = static_cast<std::uint32_t>(std::countr_zero(mask));
@@ -325,15 +334,10 @@ public:
             if (lane >= max_concurrency) { continue; }
             const std::optional<std::uint32_t> left = remaining(lane);
             if (!left) { continue; }
-            const bool starved = prefill_skips_[lane] >= kPrefillMaxSkip;
-            const bool better =
-                !best || (starved && !best_starved) ||
-                (starved == best_starved &&
-                 (starved ? prefill_skips_[lane] > prefill_skips_[*best] : *left < best_remaining));
-            if (better) {
-                best           = lane;
-                best_remaining = *left;
-                best_starved   = starved;
+            const PrefillPriority candidate{*left, lane, prefill_skips_[lane]};
+            if (!best || candidate < first) {
+                best  = lane;
+                first = candidate;
             }
         }
         return best;
@@ -475,7 +479,7 @@ public:
 
 private:
     std::uint64_t prefill_lanes_ = 0; // bit i set when lane i owns staged prefill
-    bool concurrent_prefill_     = false;
+    bool concurrent_prefill_     = true;
     std::uint32_t decode_rounds_ = 1;
     std::uint32_t chunk_tokens_  = 1;
     // Prefill units each lane owning staged prefill has been passed over since its last one.

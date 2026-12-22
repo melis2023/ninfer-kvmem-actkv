@@ -119,11 +119,11 @@ void causal_attention_prompt_attention_launch_for(const CacheView& cache, Prompt
             // A Volta card emulates these tiles and takes one variant per coding: no packed GQA
             // and no FP16 PV sums. rk2v4-e8 and INT8 values sum in FP32 everywhere.
             launch.pack_gqa =
-                Geometry::GroupSize > 1 && prompt_pack_gqa() && !current_device_volta();
+                Geometry::GroupSize > 1 && prompt_pack_gqa() && !current_device_pre_turing();
             const bool pv_coding = launch.coding == CausalI8Coding::Lloyd4 ||
                                    launch.coding == CausalI8Coding::Int4E8 ||
                                    launch.coding == CausalI8Coding::PackedValues;
-            launch.pv_f16 = pv_coding && !current_device_volta() && prompt_pv_f16();
+            launch.pv_f16 = pv_coding && !current_device_pre_turing() && prompt_pv_f16();
             if (launch.coding == CausalI8Coding::Int8) {
                 launch_prompt_i8<Geometry, Form, false>(launch);
             } else {
@@ -144,9 +144,9 @@ bool causal_prompt_i8_fast_wide(KvCacheStorage storage) {
 }
 
 bool causal_attention_prompt_fast_kernel(KvCacheStorage storage, bool requested) {
-    // The INT8-family and nvfp4 fast kernels hold 100 KiB of shared memory, past a Volta card's
-    // 96 KiB, and the FP8 fast kernel compiles empty for Volta.
-    if (current_device_volta()) { return false; }
+    // The INT8-family and nvfp4 fast kernels hold 100 KiB of shared memory, past a Volta or Pascal
+    // card's limit, and the FP8 fast kernel compiles empty on pre-Turing targets.
+    if (current_device_pre_turing()) { return false; }
     const bool supported = storage == KvCacheStorage::Int8Group64 ||
                            storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 ||
                            storage == KvCacheStorage::RotatedLloyd4KeyInt4Value ||

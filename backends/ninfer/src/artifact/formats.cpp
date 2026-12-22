@@ -46,6 +46,8 @@ constexpr std::array kFormats = {
     std::pair{QType::UINT16, std::string_view{"uint16"}},
     std::pair{QType::MXFP8, std::string_view{"mxfp8"}},
     std::pair{QType::BF16_C12_G256, std::string_view{"bf16_c12_g256"}},
+    std::pair{QType::FRACTIONAL_Q4_G256_MMA, std::string_view{"fractional_q4_g256_mma"}},
+    std::pair{QType::FRACTIONAL_Q4_G256, std::string_view{"fractional_q4_g256"}},
     std::pair{QType::BF16_C12_G320, std::string_view{"bf16_c12_g320"}},
 };
 constexpr std::array kLayouts = {

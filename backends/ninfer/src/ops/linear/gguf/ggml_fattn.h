@@ -27,6 +27,11 @@ struct FlashAttentionArgs {
     std::int64_t row_bytes   = 0;
     std::int64_t head_bytes  = 0;
     int slots                = 0; // a whole number of 256
+    // The piece starts at first_position. Full attention (window == 0) has a prefix
+    // through the last query. A ring holds the first query's window and the remaining
+    // queries, at position % slots. The mask can restrict that span further.
+    int first_position = 0;
+    int window         = 0;
     // F16 [tokens][mask_row_halves]: added to the scores, -inf where a slot is not visible.
     const void* mask             = nullptr;
     std::int64_t mask_row_halves = 0;

@@ -453,9 +453,19 @@ const func_builtins& global_builtins() {
          }},
         {"test_is_sameas",
          [](const func_args& args) -> value {
-             // Check if an object points to the same memory address as another object
-             (void)args;
-             throw not_implemented_exception("sameas test not implemented");
+             // Python's identity for the singletons templates compare this way
+             // (`x is sameas false`): booleans of one value, and none; any other value only when
+             // both sides are the same object.
+             args.ensure_count(2);
+             const auto lhs = args.get_pos(0);
+             const auto rhs = args.get_pos(1);
+             if (is_val<value_bool>(lhs) && is_val<value_bool>(rhs)) {
+                 return mk_val<value_bool>(lhs->as_bool() == rhs->as_bool());
+             }
+             if (is_val<value_none>(lhs) && is_val<value_none>(rhs)) {
+                 return mk_val<value_bool>(true);
+             }
+             return mk_val<value_bool>(lhs.get() == rhs.get());
          }},
         {"test_is_escaped",
          [](const func_args& args) -> value {
@@ -796,8 +806,41 @@ const func_builtins& value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args&) {
-    throw not_implemented_exception("Array unique builtin not implemented");
+// Jinja's unique: the first item of each distinct value (of `attribute` when given), in order;
+// strings compare lowercased unless case_sensitive is true.
+static value array_unique(const func_args& args) {
+    args.ensure_count(1, 3);
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("unique: first argument must be an array");
+    }
+    const value val            = args.get_pos(0);
+    const bool case_sensitive  = args.get_kwarg_or_pos("case_sensitive", 1)->as_bool();
+    const value attribute      = args.get_kwarg_or_pos("attribute", 2);
+    const auto key             = [&](const value& item) -> value {
+        value out = item;
+        if (!attribute->is_undefined()) {
+            if (is_val<value_int>(attribute) && is_val<value_array>(item)) {
+                out = item->at(attribute->as_int());
+            } else if (is_val<value_object>(item)) {
+                out = item->at(attribute);
+            }
+        }
+        if (!case_sensitive && is_val<value_string>(out)) {
+            out = mk_val<value_string>(out->as_string().lowercase());
+        }
+        return out;
+    };
+    std::vector<value> kept;
+    std::vector<value> keys;
+    for (const auto& item : val->as_array()) {
+        const value k = key(item);
+        if (std::none_of(keys.begin(), keys.end(), [&](const value& seen) { return *seen == *k; })) {
+            keys.push_back(k);
+            kept.push_back(item);
+        }
+    }
+    return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(kept))
+                                    : mk_val<value_array>(std::move(kept));
 }
 
 const func_builtins& value_array_t::get_builtins() const {
@@ -1018,7 +1061,7 @@ const func_builtins& value_array_t::get_builtins() const {
              }
              return result;
          }},
-        {"unique", array_unique_not_implemented},
+        {"unique", array_unique},
     };
     return builtins;
 }

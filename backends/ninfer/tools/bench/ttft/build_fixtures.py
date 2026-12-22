@@ -27,7 +27,13 @@ IMAGE_SIZE = 1024
 IMAGE_VISION_TOKENS = 1024
 MANY_IMAGE_COUNT = 28
 GENERATED_IMAGE_COUNT = 56
-VISION_TOKEN_LIMIT = 32_768
+MEDIA_CONTEXT = 32_768
+MEDIA_LIVE_BYTES = 512 << 20
+BOUNDARY_CONTEXT = 65_536
+BOUNDARY_MEDIA_LIVE_BYTES = 256 << 20
+# Prepared bytes of one merged Vision token: four 16x16 patches of two frames and three channels in
+# 16-bit values.
+PREPARED_BYTES_PER_VISION_TOKEN = 4 * 1536 * 2
 ROTATION_55K_LABELS = ("ALPHA", "BRAVO", "COBALT", "DELTA", "EMBER", "FOXTROT")
 ROTATION_55K_SECOND_LABELS = ("OMEGA", "SIGMA", "VIOLET", "THETA", "APPLE", "CHARLIE")
 
@@ -586,10 +592,10 @@ def build(tokenizer_path: Path) -> None:
     over_expanded = _expanded_media_tokens(
         tokenizer, image_paths[:33], "Inspect every image and answer with one short word."
     )
-    if many_a_expanded + 31 > VISION_TOKEN_LIMIT or many_b_expanded + 31 > VISION_TOKEN_LIMIT:
-        raise RuntimeError("28-image fixture exceeds its 32768-token execution envelope")
-    if over_expanded <= VISION_TOKEN_LIMIT:
-        raise RuntimeError("33-image fixture does not exceed the Vision token envelope")
+    if many_a_expanded + 31 > MEDIA_CONTEXT or many_b_expanded + 31 > MEDIA_CONTEXT:
+        raise RuntimeError("28-image fixture does not fit the 32768-token context")
+    if over_expanded + 31 > BOUNDARY_CONTEXT:
+        raise RuntimeError("33-image fixture does not fit the 65536-token boundary context")
 
     encoded_a = sum(path.stat().st_size for path in many_a_paths)
     encoded_b = sum(path.stat().st_size for path in many_b_paths)
@@ -768,14 +774,19 @@ def check() -> None:
         raise RuntimeError("client tool fixture is outside its qualification bounds")
     for name in ("many-image-28-a", "many-image-28-b"):
         media = manifest["media"][name]
-        if media["media_items"] != 28 or media["vision_tokens"] >= VISION_TOKEN_LIMIT:
-            raise RuntimeError(f"{name} is outside the legal Vision envelope")
-        if media["expanded_prompt_tokens"] + 31 > VISION_TOKEN_LIMIT:
+        if media["media_items"] != 28:
+            raise RuntimeError(f"{name} does not hold 28 images")
+        if media["expanded_prompt_tokens"] + 31 > MEDIA_CONTEXT:
             raise RuntimeError(f"{name} does not fit the 32768-token context")
+        if media["vision_tokens"] * PREPARED_BYTES_PER_VISION_TOKEN > MEDIA_LIVE_BYTES:
+            raise RuntimeError(f"{name} prepares more than 512 MiB of media")
         if media["encoded_media_bytes"] >= 256 * 1024 * 1024:
             raise RuntimeError(f"{name} exceeds the media byte envelope")
-    if manifest["media"]["many-image-33"]["vision_tokens"] <= VISION_TOKEN_LIMIT:
-        raise RuntimeError("33-image rejection fixture does not exceed the Vision envelope")
+    over = manifest["media"]["many-image-33"]
+    if over["expanded_prompt_tokens"] + 31 > BOUNDARY_CONTEXT:
+        raise RuntimeError("33-image rejection fixture does not fit the 65536-token context")
+    if over["vision_tokens"] * PREPARED_BYTES_PER_VISION_TOKEN <= BOUNDARY_MEDIA_LIVE_BYTES:
+        raise RuntimeError("33-image rejection fixture does not pass 256 MiB of prepared media")
 
     rotation = [manifest["shapes"].get(f"rotation-55k-{index}") for index in range(6)]
     if any(

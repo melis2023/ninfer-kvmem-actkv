@@ -1,3 +1,4 @@
+#include "proposal_tree.h"
 #include "models/dspine/runtime.h"
 
 #include "core/device_launch.h"
@@ -79,9 +80,8 @@ OperandLayout operand_layout(std::uint32_t k, std::uint32_t rows) {
     return o;
 }
 
-// Pinned staging: a proposal's inputs (4 x kMaxRows I32), then its drafts and confidences.
-// A proposal's inputs, its drafts and confidences back, then its rows' sampling configs (256
-// aligned).
+// Pinned staging: a proposal's inputs (4 x kMaxRows I32), its drafts and confidences back, then
+// its rows' sampling configs (256 aligned).
 std::size_t staging_bytes(std::uint32_t k, std::uint32_t rows) {
     return aligned(4 * kMaxRows * 4 + 2 * std::size_t(k) * rows * 4) +
            std::size_t(rows) * sizeof(ops::SamplingConfig);
@@ -229,6 +229,7 @@ Sizes sizes(const Runtime::Plan& plan, const RuntimeOptions& o) {
     }
     s.features = aligned(g.target_layer_ids.size() * std::size_t(g.hidden) * o.feature_columns * 2);
     s.operands = operand_layout(o.draft_tokens, o.draft_rows).bytes;
+    if (o.tree) { s.operands += 256 * o.draft_tokens * sizeof(float); }
     const std::uint32_t piece = shapes(o, plan.window).piece;
     const std::size_t store =
         aligned(std::size_t(g.hidden) * std::min(o.piece_columns, o.feature_columns) * 2);
@@ -302,6 +303,9 @@ void Runtime::allocate(const Plan& plan) {
     workspace_backing_ = DeviceBuffer(s.workspace);
     work_    = std::make_unique<WorkspaceArena>(
         DeviceSpan{workspace_backing_.p, workspace_backing_.bytes});
+    if (options_.tree) {
+        tree_staging_ = std::make_unique<PinnedHostBuffer>(272 * options_.draft_tokens * 4);
+    }
     staging_ = std::make_unique<PinnedHostBuffer>(
         staging_bytes(options_.draft_tokens, options_.draft_rows));
 }
@@ -492,11 +496,16 @@ void Runtime::materialize(const ContextCall& call, cudaStream_t stream) {
 void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> anchors,
                     std::span<const std::uint32_t> positions, std::uint32_t k,
                     std::span<std::int32_t> drafts, std::span<float> confidence,
-                    cudaStream_t stream, std::span<const ops::SamplingConfig> samplers) {
+                    cudaStream_t stream, std::span<const ops::SamplingConfig> samplers,
+                    ProposalTree* tree) {
     const std::size_t b = lanes.size();
+    require(!tree || (b == 1 && tree_staging_ && dflash2_ && samplers.empty()),
+            "a proposal tree needs one greedy DFlash2 row");
     require(b >= 1 && b <= options_.draft_rows && anchors.size() == b && positions.size() == b &&
-                k >= 1 && k <= options_.draft_tokens && drafts.size() == b * k &&
-                confidence.size() == b * k && (samplers.empty() || samplers.size() == b),
+                k >= 1 && k <= options_.draft_tokens &&
+                (tree ? (drafts.empty() || drafts.size() == k) && confidence.empty()
+                      : drafts.size() == b * k && confidence.size() == b * k) &&
+                (samplers.empty() || samplers.size() == b),
             "a draft names 1..draft_rows rows of 1..draft_tokens drafts");
     for (std::size_t j = 0; j < b; ++j) {
         require(lanes[j] < std::uint32_t(rings_.front()->lane_capacity()) && anchors[j] >= 0 &&
@@ -565,8 +574,11 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
                        .candidates = candidates,
                        .proposal_q = q,
                        .confidence = out_confidence,
-                       .coupled    = coupled};
-    const std::uint32_t key = (coupled ? 1U << 16 : 0U) |
+                       .coupled    = coupled,
+                       .edges = tree ? Tensor(operands + o.bytes, DType::FP32,
+                                              {16, 16, steps, rows})
+                                     : Tensor{}};
+    const std::uint32_t key = (tree ? 1U << 17 : 0U) | (coupled ? 1U << 16 : 0U) |
                               (static_cast<std::uint32_t>(rows) << 8) |
                               static_cast<std::uint32_t>(steps);
     replay_graph(draft_graphs_[key], options_.cuda_graphs, stream, [&] {
@@ -581,12 +593,37 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
         work_->reset();
     });
     auto* back = host + 4 * kMaxRows;
-    CUDA_CHECK(cudaMemcpyAsync(back, out_drafts.data, b * k * 4, cudaMemcpyDeviceToHost, stream));
+    if (!drafts.empty()) {
+        CUDA_CHECK(cudaMemcpyAsync(back, out_drafts.data, b * k * 4, cudaMemcpyDeviceToHost, stream));
+    }
+    if (tree) {
+        auto* ids = static_cast<std::int32_t*>(tree_staging_->data());
+        auto* edges = reinterpret_cast<float*>(ids + 16 * k);
+        CUDA_CHECK(cudaMemcpyAsync(ids, candidates.data, 16 * k * 4, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(edges, call.edges.data, 256 * k * 4, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        if (!drafts.empty()) { std::memcpy(drafts.data(), back, k * 4); }
+        tree->build(anchors.front(), static_cast<int>(k), ids, edges);
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync(back + b * k, out_confidence.data, b * k * 4,
                                cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(ninfer::wait_for_stream(stream));
     std::memcpy(drafts.data(), back, b * k * 4);
     std::memcpy(confidence.data(), back + b * k, b * k * 4);
+}
+
+void Runtime::compact_features(std::span<const std::int32_t> path, cudaStream_t stream) {
+    auto* base = static_cast<std::uint8_t*>(features_.p);
+    const auto stride = std::size_t(geometry_.hidden) * taps() * 2;
+    // The parent precedes its children. Each source is still intact at its turn.
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        require(path[i] >= 0 && std::size_t(path[i]) < options_.feature_columns &&
+                    (!i || path[i] > path[i - 1]), "expected increasing feature columns");
+        if (std::size_t(path[i]) == i) { continue; }
+        CUDA_CHECK(cudaMemcpyAsync(base + i * stride, base + path[i] * stride, stride,
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
 }
 
 void Runtime::copy_lane(std::uint32_t from, std::uint32_t to, cudaStream_t stream) {

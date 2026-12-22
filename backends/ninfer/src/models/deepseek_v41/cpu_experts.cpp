@@ -142,7 +142,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         const std::size_t at = std::size_t(j) * width_;
         ops::gguf_cpu_clamped_swiglu_bf16(job.gate.data() + at, job.up.data() + at,
                                           std::size_t(width_), scales[job.tokens[std::size_t(j)]],
-                                          limit_, job.middle_bf16.data() + at, backend_);
+                                          limit_, true, job.middle_bf16.data() + at, backend_);
         job.middle.quantize_bf16(j, job.middle_bf16.data() + at, 0, job.middle.groups());
     });
     const RowPart down{hidden_, cost};

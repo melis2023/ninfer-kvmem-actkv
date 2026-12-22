@@ -12,6 +12,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/prompt.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/int8/prompt_fast_merge.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/fp8/prompt.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/sm60/prompt.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/sm70/prompt.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/nvfp4/prompt.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/k8v4/prompt.cu"
@@ -32,26 +33,29 @@ target_sources(ninfer_ops PRIVATE
 # kernel compiles only its units, and the units compile in parallel. BF16, bf16p, FP8, NVFP4 and
 # K8V4 have one unit per geometry and input, over every query width. The INT8 family has one per
 # tier, query width, geometry and input: the host router picks a tier per launch, and the tiers
-# built for a launch's 16-row Q tiles are those of small_t_i8_tier_built() (int8/small_t_tier.h); a
-# unit asserts that its tier is one, and the router names each one, so a list below that differs
-# fails to compile or to link. Volta's kernels have units of their own, compiled for sm_70 alone in
-# a build of several architectures: only a Volta card launches them, so the other images would hold
-# only code no launch reaches. CUDA 12 merges the host stubs of identical template instantiations
-# across units: those units instantiate no kernel template that any other unit does. The INT8-family
-# units carry more than half of the release's device code; Windows kernel-DLL builds link them into
-# the kernel DLL (src/ops/CMakeLists.txt) so that no PE image passes what the Windows loader maps.
-# There they form an archive of their own, pruned like the others, and the DLL exports only their
-# launch instantiations.
-set(_ninfer_small_t_i8_rows1
-  W2C4K32 W4C2K32 W8C2K32 W16C1K32 W2C2K32Q W4C2K32Q W4C2K32E W8C2K32E W16C1K32E W4C2K32QE)
-set(_ninfer_small_t_i8_rows2
-  W4C2K32 W8C2K32 W16C1K32 W32C1K32 W4C2K32Q W8C2K32Q W4C2K32E W8C2K32E W16C1K32E W4C2K32QE
-  W8C2K32QE)
-set(_ninfer_small_t_i8_rows3
+# built for a geometry and a launch's 16-row Q tiles are those of small_t_i8_tier_built()
+# (int8/small_t_tier.h); a unit asserts that its tier is one, and the router names each one, so a
+# list below that differs fails to compile or to link. Volta's kernels have units of their own,
+# compiled for sm_70 alone in a build of several architectures: only a Volta card launches them, so
+# the other images would hold only code no launch reaches. CUDA 12 merges the host stubs of
+# identical template instantiations across units: those units instantiate no kernel template that
+# any other unit does. Windows kernel-DLL builds link the INT8-family units into the kernel DLL
+# (src/ops/CMakeLists.txt) so that no PE image passes what the Windows loader maps. There they form
+# an archive of their own, and the DLL exports only their launch instantiations.
+set(_ninfer_small_t_i8_h24_rows1
+  W4C2K32 W8C2K32 W16C1K32 W2C2K32Q W4C2K32Q W4C2K32E W8C2K32E W16C1K32E W4C2K32QE)
+set(_ninfer_small_t_i8_h24_rows2
+  W4C2K32 W8C2K32 W16C1K32 W32C1K32 W4C2K32Q W8C2K32Q W4C2K32E W16C1K32E W4C2K32QE W8C2K32QE)
+set(_ninfer_small_t_i8_h24_rows3
   W6C2K32 W12C1K32 W12C1K64D W24C1K32 W6C2K32Q W12C1K32Q W6C2K32E W12C1K32E W6C2K32QE W12C1K32QE)
+set(_ninfer_small_t_i8_h16_rows1 W8C2K32)
+set(_ninfer_small_t_i8_h16_rows2 W8C2K32 W16C1K32)
+set(_ninfer_small_t_i8_h16_rows3 W6C2K32 W12C1K32 W12C1K64D W24C1K32)
 set(_ninfer_small_t_i8_sources "")
+set(_ninfer_small_t_i8_sm60_sources "")
 set(_ninfer_small_t_i8_sm70_sources "")
 set(_ninfer_causal_cache_sources "")
+set(_ninfer_causal_cache_sm60_sources "")
 set(_ninfer_causal_cache_sm70_sources "")
 # _ninfer_causal_cache_launches(list name description header function arguments parameters ...)
 # generates a unit of one or more launch instantiations, each given by four arguments: the launch
@@ -165,6 +169,17 @@ foreach(_ninfer_small_t_geometry IN ITEMS h24 h16)
     if(_ninfer_small_t_input STREQUAL packed)
       continue()
     endif()
+    if(NINFER_ARCH_PASCAL)
+      _ninfer_causal_cache_unit(_ninfer_causal_cache_sm60_sources
+        "small_t_bf16_sm60_${_ninfer_small_t_suffix}" sm60/small_t_launch.cuh
+        launch_small_t_bf16_sm60 "${_ninfer_small_t_shape}" "${_ninfer_small_t_parameters}"
+        "Pascal's BF16 kernel, ${_ninfer_small_t_about}")
+      _ninfer_causal_cache_unit(_ninfer_small_t_i8_sm60_sources
+        "small_t_i8_sm60_${_ninfer_small_t_suffix}" sm60/small_t_launch.cuh
+        launch_small_t_i8_sm60 "${_ninfer_small_t_shape}"
+        "const SmallTI8Launch&, ${_ninfer_small_t_input_type}"
+        "Pascal's INT8-family kernel, ${_ninfer_small_t_about}")
+    endif()
     if(NINFER_ARCH_VOLTA)
       _ninfer_causal_cache_unit(_ninfer_causal_cache_sm70_sources
         "small_t_bf16_sm70_${_ninfer_small_t_suffix}" bf16/small_t_sm70_launch.cuh
@@ -185,6 +200,13 @@ foreach(_ninfer_small_t_geometry IN ITEMS h24 h16)
           "${_ninfer_small_t_format}/small_t_launch.cuh" "launch_small_t_${_ninfer_small_t_format}"
           "${_ninfer_small_t_shape}" "${_ninfer_small_t_parameters}"
           "the ${_ninfer_small_t_format} kernel, ${_ninfer_small_t_about}")
+      endif()
+      if(NINFER_ARCH_PASCAL)
+        _ninfer_causal_cache_unit(_ninfer_causal_cache_sm60_sources
+          "small_t_${_ninfer_small_t_format}_sm60_${_ninfer_small_t_suffix}"
+          sm60/small_t_launch.cuh launch_small_t_quantized_sm60
+          "${_ninfer_small_t_shape}, ${_ninfer_small_t_codings}" "${_ninfer_small_t_parameters}"
+          "Pascal's ${_ninfer_small_t_format} kernel, ${_ninfer_small_t_about}")
       endif()
       if(NINFER_ARCH_VOLTA)
         _ninfer_causal_cache_unit(_ninfer_causal_cache_sm70_sources
@@ -212,7 +234,8 @@ foreach(_ninfer_small_t_geometry IN ITEMS h24 h16)
       set(_ninfer_small_t_about
         "width ${_ninfer_small_t_width}, ${_ninfer_small_t_type}, ${_ninfer_small_t_input_type}")
       if(_ninfer_small_t_post_volta)
-        foreach(_ninfer_small_t_tier IN LISTS _ninfer_small_t_i8_rows${_ninfer_small_t_rows})
+        foreach(_ninfer_small_t_tier IN LISTS
+            _ninfer_small_t_i8_${_ninfer_small_t_geometry}_rows${_ninfer_small_t_rows})
           string(TOLOWER "${_ninfer_small_t_tier}" _ninfer_small_t_tier_name)
           _ninfer_causal_cache_unit(_ninfer_small_t_i8_sources
             "${_ninfer_small_t_prefix}_${_ninfer_small_t_tier_name}" int8/small_t_tiled.cuh
@@ -221,10 +244,12 @@ foreach(_ninfer_small_t_geometry IN ITEMS h24 h16)
             "${_ninfer_small_t_i8_parameters}"
             "tier ${_ninfer_small_t_tier}, ${_ninfer_small_t_about}")
         endforeach()
-        _ninfer_causal_cache_unit(_ninfer_small_t_i8_sources "${_ninfer_small_t_prefix}_pipelined"
-          int8/small_t_pipelined_launch.cuh launch_small_t_i8_pipelined "${_ninfer_small_t_shape}"
-          "${_ninfer_small_t_i8_parameters}"
-          "the pipelined kernel, ${_ninfer_small_t_about}")
+        if(_ninfer_small_t_geometry STREQUAL h24)
+          _ninfer_causal_cache_unit(_ninfer_small_t_i8_sources "${_ninfer_small_t_prefix}_pipelined"
+            int8/small_t_pipelined_launch.cuh launch_small_t_i8_pipelined "${_ninfer_small_t_shape}"
+            "${_ninfer_small_t_i8_parameters}"
+            "the pipelined kernel, ${_ninfer_small_t_about}")
+        endif()
       endif()
       if(NINFER_ARCH_VOLTA)
         _ninfer_causal_cache_unit(_ninfer_small_t_i8_sm70_sources "${_ninfer_small_t_prefix}_sm70"
@@ -245,6 +270,33 @@ else()
 endif()
 list(LENGTH NINFER_ARCHITECTURES _ninfer_small_t_architectures)
 set(_ninfer_small_t_libraries "")
+set(_ninfer_small_t_pascal_archs "")
+if("60" IN_LIST NINFER_ARCHITECTURES)
+  list(APPEND _ninfer_small_t_pascal_archs 60-real)
+endif()
+if("61" IN_LIST NINFER_ARCHITECTURES)
+  list(APPEND _ninfer_small_t_pascal_archs 61-real)
+endif()
+if(_ninfer_small_t_i8_sm60_sources AND _ninfer_small_t_architectures GREATER 1)
+  add_library(ninfer_small_t_i8_sm60 OBJECT ${_ninfer_small_t_i8_sm60_sources})
+  set_target_properties(ninfer_small_t_i8_sm60 PROPERTIES
+    CUDA_ARCHITECTURES "${_ninfer_small_t_pascal_archs}")
+  ninfer_cuda_archive(ninfer_small_t_i8_sm60)
+  target_sources(${_ninfer_small_t_i8_target} PRIVATE $<TARGET_OBJECTS:ninfer_small_t_i8_sm60>)
+  list(APPEND _ninfer_small_t_libraries ninfer_small_t_i8_sm60)
+else()
+  target_sources(${_ninfer_small_t_i8_target} PRIVATE ${_ninfer_small_t_i8_sm60_sources})
+endif()
+if(_ninfer_causal_cache_sm60_sources AND _ninfer_small_t_architectures GREATER 1)
+  add_library(ninfer_causal_cache_sm60 OBJECT ${_ninfer_causal_cache_sm60_sources})
+  set_target_properties(ninfer_causal_cache_sm60 PROPERTIES
+    CUDA_ARCHITECTURES "${_ninfer_small_t_pascal_archs}")
+  ninfer_cuda_archive(ninfer_causal_cache_sm60)
+  target_sources(ninfer_ops PRIVATE $<TARGET_OBJECTS:ninfer_causal_cache_sm60>)
+  list(APPEND _ninfer_small_t_libraries ninfer_causal_cache_sm60)
+else()
+  target_sources(ninfer_ops PRIVATE ${_ninfer_causal_cache_sm60_sources})
+endif()
 if(_ninfer_small_t_i8_sm70_sources AND _ninfer_small_t_architectures GREATER 1)
   # Volta's units compile for sm_70 alone (see above); they carry no PTX either.
   add_library(ninfer_small_t_i8_sm70 OBJECT ${_ninfer_small_t_i8_sm70_sources})
@@ -280,9 +332,10 @@ foreach(_ninfer_small_t_target IN LISTS _ninfer_small_t_libraries)
   endif()
 endforeach()
 list(LENGTH _ninfer_small_t_i8_sources _ninfer_small_t_i8_tiered)
+list(LENGTH _ninfer_small_t_i8_sm60_sources _ninfer_small_t_i8_pascal)
 list(LENGTH _ninfer_small_t_i8_sm70_sources _ninfer_small_t_i8_volta)
 math(EXPR NINFER_SMALL_T_I8_INSTANTIATIONS
-  "${_ninfer_small_t_i8_tiered} + ${_ninfer_small_t_i8_volta}")
+  "${_ninfer_small_t_i8_tiered} + ${_ninfer_small_t_i8_pascal} + ${_ninfer_small_t_i8_volta}")
 
 # The fast NVFP4 prompt kernel runs QK on block-scaled FP4 Tensor Cores (kind::mxf4nvf4), which
 # only Blackwell has: a build with 120a carries it, and only a card running the 120a code takes it.

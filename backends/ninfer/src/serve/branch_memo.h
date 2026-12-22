@@ -36,6 +36,7 @@ public:
     [[nodiscard]] std::optional<BranchResult> find(const BranchKey& key);
     void keep(const BranchKey& key, const BranchResult& record);
     [[nodiscard]] std::size_t size() const;
+    void clear();
 
 private:
     struct KeyHash {

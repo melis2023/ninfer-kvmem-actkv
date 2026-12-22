@@ -172,13 +172,29 @@ struct Revision {
 };
 
 // The repository's main revision: its commit and files. Empty when the Hub cannot be reached; a
-// refusal (missing, private or gated) throws.
+// refusal (missing, private or gated) throws. A renamed repository's old name answers with a
+// redirect to the new one on the Hub, which is followed.
 std::optional<Revision> remote_revision(const Reference& reference, const std::string& bearer) {
-    const Url url{std::string(kHubHost), 443,
-                  "/api/models/" + reference.repository + "/revision/" + std::string(kRevision)};
-    const auto client = client_for(url);
-    const httplib::Result result = client->Get(url.target, headers_for(url, bearer));
-    if (!result) { return std::nullopt; }
+    std::string address = "https://" + std::string(kHubHost) + "/api/models/" +
+                          reference.repository + "/revision/" + std::string(kRevision);
+    httplib::Result result;
+    for (int hop = 0;; ++hop) {
+        const Url url     = parse_https(address);
+        const auto client = client_for(url);
+        result            = client->Get(url.target, headers_for(url, bearer));
+        if (!result) { return std::nullopt; }
+        if (result->status < 300 || result->status >= 400) { break; }
+        const std::string location = result->get_header_value("Location");
+        if (location.empty()) { throw std::runtime_error("the Hub redirected nowhere"); }
+        address = follow(url, location);
+        if (parse_https(address).host != kHubHost) {
+            throw std::runtime_error("the Hub redirected " + reference.repository +
+                                     " away from " + std::string(kHubHost));
+        }
+        if (hop == kRedirects) {
+            throw std::runtime_error("too many redirects for " + reference.repository);
+        }
+    }
     if (result->status != 200) { refuse(reference, result->status); }
     const nlohmann::json body = nlohmann::json::parse(result->body, nullptr, false);
     if (body.is_discarded() || !body.contains("sha") || !body["sha"].is_string()) {

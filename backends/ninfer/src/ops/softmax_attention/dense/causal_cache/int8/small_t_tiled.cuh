@@ -1,7 +1,7 @@
 #pragma once
 
 // Definition of launch_small_t_i8_tiled (int8/small_t_launch.h): the tiled INT8-family partial
-// kernel (int8/small_t.cuh) at one tier, over every coding, batch form and PV accumulation.
+// kernel (int8/small_t.cuh) at one tier, over every coding and PV accumulation.
 // Included only by the generated tier units (kernel_unit.cu.in).
 
 #include "core/device_launch.h" // CUDA_CHECK, raise_dynamic_shared_memory
@@ -29,8 +29,9 @@ template <typename Geometry, int TokenTile, typename CacheInput, SmallTI8Tier Ti
 void launch_small_t_i8_tiled(const SmallTI8Launch& launch, CacheInput input) {
     static_assert(Tier != SmallTI8Tier::Pipelined);
     static_assert(
-        small_t_i8_tier_built(small_t_i8_row_tiles(Geometry::GroupSize, TokenTile), Tier),
-        "the tier is not built for this query width");
+        small_t_i8_tier_built(Geometry::GroupSize,
+                              small_t_i8_row_tiles(Geometry::GroupSize, TokenTile), Tier),
+        "the tier is not built for this geometry and query width");
     if (launch.load_module_only) {
         cudaKernel_t kernel = nullptr;
         CUDA_CHECK(cudaGetKernel(
@@ -47,13 +48,12 @@ void launch_small_t_i8_tiled(const SmallTI8Launch& launch, CacheInput input) {
             kShape.dynamic_arena ? static_cast<std::size_t>(4 * kShape.key_block * kCausalHeadDim)
                                  : 0u;
         const dim3 grid(launch.q_heads / Geometry::GroupSize, launch.splits, launch.batch_size);
-        const auto issue = [&]<bool MultiBatch, bool Masked, bool PackedValues, KvKeyCoding Keys,
-                               bool PvF16>() {
+        const auto issue = [&]<bool PackedValues, KvKeyCoding Keys, bool PvF16>() {
             constexpr SmallTI8TierShape kTier = kSmallTI8TierShape<Tier>;
             constexpr auto kernel             = causal_attention_small_t_i8_tiled_kernel<
                 Geometry, TokenTile, kTier.warps, kTier.ctas_per_sm, kTier.key_block,
-                kTier.dynamic_arena, MultiBatch, Masked, CacheInput, PackedValues, Keys, PvF16,
-                kTier.qk_split, kTier.early_fetch>;
+                kTier.dynamic_arena, CacheInput, PackedValues, Keys, PvF16, kTier.qk_split,
+                kTier.early_fetch>;
             if constexpr (kTier.dynamic_arena) {
                 raise_dynamic_shared_memory(kernel, static_cast<int>(kDynamicBytes));
             }
@@ -67,43 +67,29 @@ void launch_small_t_i8_tiled(const SmallTI8Launch& launch, CacheInput input) {
                 launch.column_begin, launch.logical_capacity, launch.wave_splits, launch.scale,
                 launch.partial_acc, launch.partial_m, launch.partial_l, launch.partition);
         };
-        const auto accumulate = [&]<bool MultiBatch, bool Masked, bool PackedValues,
-                                    KvKeyCoding Keys>() {
+        const auto accumulate = [&]<bool PackedValues, KvKeyCoding Keys>() {
             if (launch.pv_f16) {
-                issue.template operator()<MultiBatch, Masked, PackedValues, Keys, true>();
+                issue.template operator()<PackedValues, Keys, true>();
             } else {
-                issue.template operator()<MultiBatch, Masked, PackedValues, Keys, false>();
+                issue.template operator()<PackedValues, Keys, false>();
             }
         };
-        const auto decode = [&]<bool MultiBatch, bool Masked>() {
-            switch (launch.coding) {
-            case CausalI8Coding::Lloyd4:
-                accumulate.template operator()<MultiBatch, Masked, true, KvKeyCoding::Lloyd4>();
-                break;
-            case CausalI8Coding::Int4E8:
-                accumulate.template operator()<MultiBatch, Masked, true, KvKeyCoding::Int4E8>();
-                break;
-            case CausalI8Coding::RootE8:
-                accumulate.template operator()<MultiBatch, Masked, true, KvKeyCoding::RootE8>();
-                break;
-            case CausalI8Coding::PackedValues:
-                accumulate.template operator()<MultiBatch, Masked, true, KvKeyCoding::Int8>();
-                break;
-            case CausalI8Coding::Int8:
-                accumulate.template operator()<MultiBatch, Masked, false, KvKeyCoding::Int8>();
-                break;
-            }
-        };
-        if (launch.multi_batch) {
-            if (launch.masked) {
-                decode.template operator()<true, true>();
-            } else {
-                decode.template operator()<true, false>();
-            }
-        } else if (launch.masked) {
-            decode.template operator()<false, true>();
-        } else {
-            decode.template operator()<false, false>();
+        switch (launch.coding) {
+        case CausalI8Coding::Lloyd4:
+            accumulate.template operator()<true, KvKeyCoding::Lloyd4>();
+            break;
+        case CausalI8Coding::Int4E8:
+            accumulate.template operator()<true, KvKeyCoding::Int4E8>();
+            break;
+        case CausalI8Coding::RootE8:
+            accumulate.template operator()<true, KvKeyCoding::RootE8>();
+            break;
+        case CausalI8Coding::PackedValues:
+            accumulate.template operator()<true, KvKeyCoding::Int8>();
+            break;
+        case CausalI8Coding::Int8:
+            accumulate.template operator()<false, KvKeyCoding::Int8>();
+            break;
         }
         CUDA_CHECK(cudaGetLastError());
     }

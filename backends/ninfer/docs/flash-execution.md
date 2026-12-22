@@ -158,10 +158,10 @@ Trace the model and its buffers through a forward pass.
   every layer with mapped misses, and after a prompt chunk with staged ones. With disk experts the
   cache works per layer instead: once a layer has routed its tokens, the experts it lacks are read
   into [slots](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#slots-of-the-expert-stream) the call does not need, and only then do the layer's
-  experts run. A prompt longer than a chunk runs in the same spans as with host experts,
-  each chunk's experts on their own: the chunks of a span reach a layer one after another, so the
-  experts the first chunks read are still in their slots for the later ones, and an expert is read
-  once per span rather than once per chunk.
+  experts run. A prompt longer than a chunk runs in spans. On one GPU the standard GGUF layers
+  can run several chunks' experts in one call. Wide calls can read the next layer's experts
+  while the current layer runs, keeping its slots until it finishes. Other layouts run each
+  chunk's experts separately and reuse the slots across the span.
   The MTP block's experts
   (stored as Q8_0, wider than the text layers') have slots of their own, for the experts of one
   draft step of eight tokens (80 slots), when the rest of the budget still holds a text layer's
@@ -173,11 +173,13 @@ Trace the model and its buffers through a forward pass.
 - A decode step (one token) replays a CUDA graph per pipeline stage, captured at startup and
   shared by the sequences: a step of another sequence than the last captures it again and updates
   the graph in place; the token's position reaches the sparse-attention kernels in device memory.
-  Disk experts need the host between a layer's routing and its experts, so their steps stay eager.
-  `--no-cuda-graph` decodes eagerly everywhere.
+  Disk experts replay them as well: the staged misses bring each layer's missing experts into the
+  expert stream's slots while the step waits on the device. With `--expert-misses mapped` or
+  row-scaled FP8 experts, whose native kernel reads the operands the stream writes into its tables,
+  their steps stay eager. `--no-cuda-graph` decodes eagerly everywhere.
 - With MTP, a verification of one request (at most eight tokens, so its experts take the vector
   products) replays graphs of its own the same way, and so does the draft chain of one request on
-  one GPU, host experts included; several requests' rounds, the MTP catch-up and disk experts run
+  one GPU, host and disk experts included; several requests' rounds and the MTP catch-up run
   eagerly. With staged host misses the MTP block serves its draft steps' missing experts (at most
   eight tokens a step) as a decode layer does, copied or computed by the CPU, so the drafts follow
   the block's own routing. On an RTX 4090 with the IQ3_S release's host experts (EPYC 7742, 64K

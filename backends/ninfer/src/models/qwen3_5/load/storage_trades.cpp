@@ -81,7 +81,7 @@ void apply_storage_trades(Bindings& bindings, const Config& config, const ModelW
 
 void apply_device_layouts(Bindings& bindings, const ModelWeights& weights,
                           std::span<const ops::DeviceTier> rank_tiers) {
-    if constexpr (!ops::kBuildVolta) {
+    if constexpr (!ops::kBuildPreTuring) {
         (void)bindings;
         (void)weights;
         (void)rank_tiers;
@@ -99,7 +99,8 @@ void apply_device_layouts(Bindings& bindings, const ModelWeights& weights,
             throw std::logic_error("device layouts: no device tier for pipeline rank " +
                                    std::to_string(rank));
         }
-        return rank_tiers[rank] == ops::DeviceTier::Volta;
+        return rank_tiers[rank] == ops::DeviceTier::Volta ||
+               rank_tiers[rank] == ops::DeviceTier::Pascal;
     };
     std::vector<bool> selected(bindings.weights.size(), false);
     std::vector<WeightId> projections;

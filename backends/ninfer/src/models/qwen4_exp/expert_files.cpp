@@ -4,6 +4,7 @@
 #include "core/device_wait.h"
 #include "core/expert_mirror.h"
 #include "core/file_read_error.h"
+#include "core/stream_copy.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -67,6 +68,15 @@ ExpertFiles::~ExpertFiles() {
 
 void ExpertReader::plan(const ExpertLocation& location, std::byte* out,
                         std::vector<Read>& reads) const {
+    if (location.locked != nullptr) {
+        for (std::uint64_t at = 0; at < location.bytes;) {
+            const std::size_t bytes =
+                std::size_t(std::min<std::uint64_t>(kPiece, location.bytes - at));
+            reads.push_back({0, 0, out + at, bytes, location.locked + at});
+            at += bytes;
+        }
+        return;
+    }
     for (const auto& run : location.runs) {
         const std::size_t file =
             run.file + (mirrored_ && expert_mirror_copy(run.offset) == 1 ? originals_ : 0);
@@ -80,6 +90,10 @@ void ExpertReader::plan(const ExpertLocation& location, std::byte* out,
 }
 
 void ExpertReader::run(const Read& read) const {
+    if (read.source != nullptr) {
+        stream_copy(read.out, read.source, read.bytes);
+        return;
+    }
     try {
         files_.at(read.file)->read_exact(read.offset, {read.out, read.bytes});
     } catch (const artifact::ArtifactError& error) { throw FileReadError(error.what()); }

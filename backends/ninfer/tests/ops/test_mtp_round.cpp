@@ -1,10 +1,15 @@
+#include "core/decode_graph.h"
+#include "core/device.h"
 #include "core/device_buffer.h"
 #include "ninfer/ops/mtp_round.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -245,6 +250,56 @@ int take_case(int column) {
            first.verify_guards(label.c_str()) + last.verify_guards(label.c_str());
 }
 
+// A stopped suffix can contain values left by a previous replay. Check the prefix and
+// the values on the floor, then run the same graph with new inputs in both directions.
+int conditional_prefix_case() {
+    DeviceContext device(0);
+    DeviceBuffer logprobs(16 * sizeof(float)), result(sizeof(std::uint32_t));
+    int failures = 0;
+    DecodeGraphDefinition body;
+    body.capture(device.stream, [&] {
+        CUDA_CHECK(cudaMemsetAsync(result.p, 0x11, sizeof(std::uint32_t), device.stream));
+    });
+    DecodeGraphDefinition definition;
+    definition.capture(device.stream, [&] {
+        body.append_if(device.stream, [&](cudaGraphConditionalHandle handle) {
+            const Tensor prefix(logprobs.p, DType::FP32, {3});
+            const auto expect_rejection = [&](const Tensor& tensor, float floor) {
+                try {
+                    ops::mtp_continue_if(tensor, floor, handle, device.stream);
+                    ++failures;
+                } catch (const std::invalid_argument&) {}
+            };
+            for (float floor : {0.01F, std::numeric_limits<float>::quiet_NaN(),
+                                -std::numeric_limits<float>::infinity()}) {
+                expect_rejection(prefix, floor);
+            }
+            expect_rejection(Tensor(logprobs.p, DType::I32, {3}), -1.0F);
+            expect_rejection(Tensor(logprobs.p, DType::FP32, {16}), -1.0F);
+            expect_rejection(Tensor(logprobs.p, DType::FP32, {3, 2}), -1.0F);
+            ops::mtp_continue_if(prefix, -1.0F, handle, device.stream);
+        });
+    });
+    DecodeGraphExecutable executable;
+    executable.instantiate(definition);
+    for (const float p :
+         {0.0F, -1.0F, std::nextafter(-1.0F, 0.0F), -2.0F, std::numeric_limits<float>::quiet_NaN(),
+          std::numeric_limits<float>::infinity(), -0.5F}) {
+        for (int position = 0; position < 3; ++position) {
+            std::array<float, 3> input{-0.5F, -0.5F, -0.5F};
+            input[position] = p;
+            logprobs.copy_from_host(input.data(), sizeof(input));
+            CUDA_CHECK(cudaMemsetAsync(result.p, 0x77, sizeof(std::uint32_t), device.stream));
+            executable.launch(device.stream);
+            device.synchronize();
+            const auto actual            = from_device<std::uint32_t>(result.p, 1);
+            const std::uint32_t expected = std::isfinite(p) && p > -1.0F ? 0x11111111 : 0x77777777;
+            failures += verify_exact("conditional draft prefix", actual, {expected});
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -254,6 +309,7 @@ int main() {
     }
 
     int failures = 0;
+    failures += conditional_prefix_case();
     failures += run_case(1, 1, {0});
     failures += run_case(5, 5, {0, 2, 5});
     failures += run_case(15, 15, {0, 7, 15});

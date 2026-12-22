@@ -7,6 +7,17 @@
 #   model             profiles
 #   qwen38-27b        tuned (default), int8, c8   <- recommended
 #   qwen36-35b-a3b    tuned (default)
+#   any other model or adapter key of model-catalog.txt (download-model.sh --list): its launch
+#   configuration from configs/, or the server's defaults where it has none; the profile names
+#   another file of configs/, without .ini (run.sh bonsai2-27b bonsai2-27b-8gb)
+#
+# A catalog key starts `ninfer-serve <model> --config <its configuration>`, with the n-gram table
+# the model needs (--ngram-table) and, for an adapter key, the adapter over its base model
+# (--loop-adapter). Each configuration's header says what it was measured on. Environment overrides
+# for these: NINFER_MODEL_DIR, NINFER_SERVER, NINFER_HOST, NINFER_PORT, NINFER_CHAT_TEMPLATE and the
+# graft variables below; any further option goes after the key, past the profile slot:
+#
+#   run.sh qwen4-35b-a3b-ud-iq4_xs -- --max-context 131072
 #
 # `tuned` is the recommended profile: rk4v4 KV, speculation plus the draft head, the memory flags,
 # vision in overlay residency, and the tuned context cache with automatic prefix grid. `int8` and
@@ -14,9 +25,9 @@
 # default), and eight lanes at 8K -- with every serving flag fixed.
 #
 # Every measurement behind these defaults, the memory model, and the reasoning for each flag are
-# in docs/maintainer/launcher-profiles.md. What follows is what you need to run it.
+# in https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html. What follows is what you need to run it.
 #
-# QWEN3.8-27B, `tuned`: two flag sets, each measured (docs/maintainer/launcher-profiles.md),
+# QWEN3.8-27B, `tuned`: two flag sets, each measured (https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html),
 # chosen with NINFER_SPEC. The default is the fast one.
 #
 #   NINFER_SPEC=dflash2 (default): fastest at one stream, the full 262,144-token context headless
@@ -34,7 +45,7 @@
 #     --vision --vision-residency overlay
 #
 #   MTP accepts NINFER_DRAFT_TOKENS up to 15. Three suits chat and prose; for coding work that
-#   returns edited files, 11-15 decodes up to 1.85x faster (docs/performance.md has the table).
+#   returns edited files, 11-15 decodes up to 1.85x faster (https://iamwavecut.github.io/ninfer-all/docs/performance.html has the table).
 #
 # rk4v4 KV (Lloyd-Max 4-bit keys) is 31% smaller than rk8v4 at the same decode speed, for +0.10%
 # perplexity over it. Measured beside a desktop on an RTX 3090 (2026-09-24), the DFlash2 set starts
@@ -67,30 +78,81 @@
 #
 # PROMPT GRAFTS are optional and never shipped: nothing here needs one to start. Every NAME.bin with
 # its NAME.json sidecar in grafts/<model>/ (beside models/, or NINFER_GRAFT_DIR) is loaded as
-# --graft NAME=<file>, and a request selects it with "graft": "NAME" (docs/serving.md). No
+# --graft NAME=<file>, and a request selects it with "graft": "NAME" (https://iamwavecut.github.io/ninfer-all/docs/adapters.html#prompt-grafts). No
 # directory or an empty one serves without grafts. NINFER_GRAFTS=off skips them;
 # NINFER_DEFAULT_GRAFT=NAME applies one to every request that names none.
 # ------------------------------------------------------------------------------------------------
 set -euo pipefail
 
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd -- "$script_dir/.." && pwd)"
+catalog="$script_dir/model-catalog.txt"
+entry() { [[ -f "$catalog" ]] && grep -v '^#' -- "$catalog" | awk -F'|' -v k="$1" '$1 == k'; }
+
 usage() {
-  printf 'usage: %s <model> [profile]\n' "${0##*/}"
+  printf 'usage: %s <model> [profile] [-- server options]\n' "${0##*/}"
   printf '  qwen38-27b       tuned (default), int8, c8   (recommended)\n'
   printf '  qwen36-35b-a3b   tuned (default)\n'
+  [[ -f "$catalog" ]] || return 0
+  printf 'and with its launch configuration:\n'
+  grep -v '^#' -- "$catalog" | awk -F'|' '($2 == "model" || $2 == "adapter") && $1 != "qwen38-27b" &&
+    $1 != "qwen36-35b-a3b" { printf "  %-36s %s\n", $1, $10 }'
 }
 
 model_key="${1:-}"
-profile="${2:-tuned}"
+profile="${2:-}"
+[[ "$profile" != '--' ]] || profile=''
 case "$model_key" in
   -h|--help) usage; exit 0 ;;
   qwen38-27b)     artifact='qwen3_8_27b.ninfer';     title='Qwen3.8-27B' ;;
   qwen36-35b-a3b) artifact='qwen3_6_35b_a3b.ninfer'; title='Qwen3.6-35B-A3B' ;;
   '') usage >&2; exit 2 ;;
-  *) printf 'Unknown model: %s\n' "$model_key" >&2; usage >&2; exit 2 ;;
+  *)
+    # A catalog key: the model's file, its tables and, for an adapter, the adapter over its base
+    # model. Tables and drafters are not served by themselves.
+    line="$(entry "$model_key")"
+    if [[ -z "$line" ]]; then
+      printf 'Unknown model: %s\n' "$model_key" >&2; usage >&2; exit 2
+    fi
+    IFS='|' read -r _ kind _ _ file _ _ needs config title <<< "$line"
+    case "$kind" in
+      model|adapter) ;;
+      *) printf '%s is a %s, not a model: download-model.sh fetches it with the models that need it.\n' \
+           "$model_key" "$kind" >&2; exit 2 ;;
+    esac
+    given_config="$profile"
+    [[ -z "$given_config" ]] || config="$given_config.ini"
+    profile='catalog'
+    catalog_key=1
+    adapter=''
+    base_needs="$needs"
+    if [[ "$kind" == 'adapter' ]]; then
+      adapter="$file"
+      for need in ${needs//,/ }; do
+        IFS='|' read -r _ need_kind _ _ need_file _ _ need_needs _ _ <<< "$(entry "$need")"
+        [[ "$need_kind" == 'model' ]] || continue
+        file="$need_file"; base_needs="$need_needs"
+      done
+    fi
+    tables=()
+    for need in ${base_needs//,/ }; do
+      [[ "$need" == '-' ]] && continue
+      IFS='|' read -r _ need_kind _ _ need_file _ _ _ _ _ <<< "$(entry "$need")"
+      [[ "$need_kind" != 'table' ]] || tables+=("$need_file")
+    done
+    artifact="$file" ;;
 esac
+profile="${profile:-tuned}"
+if [[ "$profile" == 'catalog' && -z "${catalog_key:-}" ]]; then
+  printf 'Model %s has no profile %s\n' "$model_key" "$profile" >&2; usage >&2; exit 2
+fi
+# Options after the key and profile go to the server as they are.
+server_extra=()
+if (( $# > 2 )); then
+  server_extra=("${@:3}")
+  [[ "${server_extra[0]}" != '--' ]] || server_extra=("${server_extra[@]:1}")
+fi
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-root="$(cd -- "$script_dir/.." && pwd)"
 # Two layouts reach this script: a checkout, where the artifacts sit in the repository's own
 # models/ directory beside build-linux/, and an unpacked release archive, where the launcher
 # sits next to ninfer-serve and models/. Probe for the checkout first, then the archive -- the
@@ -218,6 +280,36 @@ case "$model_key/$profile" in
     )
     label='up to eight requests  |  8K context  |  INT8 KV  |  MTP3, ReplaySSM' ;;
 
+  */catalog)
+    # The launch configuration sets the serving shape; the model, table and adapter paths given
+    # here win over the ones it names, which are relative to the directory the server starts in.
+    # Same two layouts as models/: the checkout's configs/ first, then the one beside the launcher.
+    if [[ "$config" == '-' ]]; then
+      label='server defaults'
+    else
+      config_path="$root/configs/$config"
+      [[ -f "$config_path" ]] || config_path="$script_dir/configs/$config"
+      if [[ ! -f "$config_path" && -n "$given_config" ]]; then
+        printf 'Model %s has no profile %s: configs/ has no %s\n' "$model_key" "$given_config" "$config" >&2
+        exit 2
+      fi
+      if [[ ! -f "$config_path" ]]; then
+        printf 'Missing launch configuration %s (looked in %s and %s)\n' "$config" "$root/configs" \
+          "$script_dir/configs" >&2
+        exit 1
+      fi
+      profile_args+=(--config "$config_path")
+      label="configs/$config"
+    fi
+    for table in ${tables[@]+"${tables[@]}"}; do
+      profile_args+=(--ngram-table "$model_dir/$table")
+      label="$label  |  table $table"
+    done
+    if [[ -n "$adapter" ]]; then
+      profile_args+=(--loop-adapter "$model_dir/$adapter")
+      label="$label  |  adapter $adapter"
+    fi ;;
+
   *)
     printf 'Model %s has no profile %s\n' "$model_key" "$profile" >&2
     usage >&2
@@ -286,6 +378,15 @@ if [[ ! -f "$MODEL" ]]; then
   printf 'Download it first:  ./download-model.sh %s\n' "$model_key" >&2
   exit 1
 fi
+if [[ "$profile" == 'catalog' ]]; then
+  for needed in ${tables[@]+"${tables[@]}"} $adapter; do
+    [[ -f "$model_dir/$needed" ]] && continue
+    printf 'Missing %s\n' "$model_dir/$needed" >&2
+    printf 'Download it first:  ./download-model.sh %s\n' "$model_key" >&2
+    exit 1
+  done
+fi
+profile_args+=(${server_extra[@]+"${server_extra[@]}"})
 
 printf '%s  |  %s\n' "$title" "$label"
 [[ -z "${prefill_note:-}" ]] || printf '%s\n' "$prefill_note"
@@ -313,9 +414,9 @@ fi
 # --host-kv-mib 8192 is honoured in full here: on Linux this really does pin 8 GiB of host RAM, and
 # it is host RAM, not device memory. run.bat passes the same number and gets far less -- WDDM
 # charges a pinned host allocation against the card, so the runtime clamps to
-# (free VRAM - 1 GiB) / 2. See docs/maintainer/launcher-profiles.md.
+# (free VRAM - 1 GiB) / 2. See https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html.
 if (( ! ladder )); then
-  exec "$server" "$MODEL" --host "$HOST" --port "$PORT" "${profile_args[@]}"
+  exec "$server" "$MODEL" --host "$HOST" --port "$PORT" ${profile_args[@]+"${profile_args[@]}"}
 fi
 
 # Run the server with its output shown and kept, so a refusal for lack of memory can be told apart
@@ -336,7 +437,7 @@ trap 'rm -f -- "$server_log" "$server_pipe"' EXIT
 # again would count as the confirming second press.
 tee -- "$server_log" < "$server_pipe" &
 tee_pid=$!
-"$server" "$MODEL" --host "$HOST" --port "$PORT" "${profile_args[@]}" > "$server_pipe" 2>&1 &
+"$server" "$MODEL" --host "$HOST" --port "$PORT" ${profile_args[@]+"${profile_args[@]}"} > "$server_pipe" 2>&1 &
 server_pid=$!
 trap 'kill -TERM "$server_pid" 2>/dev/null || true' TERM
 if [[ -t 0 ]]; then

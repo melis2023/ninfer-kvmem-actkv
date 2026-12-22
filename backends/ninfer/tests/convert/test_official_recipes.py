@@ -192,6 +192,134 @@ def test_flash_next_q8_recipe_writes_every_expert_as_gguf_q8_0_banks(tmp_path):
     assert ((decoded - blocks).abs() <= step * 0.5 + 1e-3 * step).all()
 
 
+def test_flash_next_nvfp4_recipe_keeps_modelopt_expert_words_and_multipliers(tmp_path):
+    import json
+
+    import numpy as np
+    from safetensors.torch import save_file
+
+    from tools.artifact.reader import Artifact
+    from tools.artifact.schema import binding_parts
+    from tools.convert.gguf_blocks import dequantize_nvfp4
+    from tools.convert.pipeline import convert
+    from tools.convert.sources.logical import LogicalSource
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    h, w, experts, source_layer = 128, 64, 2, 5
+    generator = torch.Generator().manual_seed(3)
+    tensors, weights, multipliers = {}, {}, torch.empty((experts, 3))
+    e2m1 = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6])
+    for expert in range(experts):
+        for column, (role, (n, k)) in enumerate(
+                {"gate": (w, h), "up": (w, h), "down": (h, w)}.items()):
+            prefix = f"model.language_model.layers.{source_layer}.mlp.experts.{expert}.{role}_proj"
+            codes = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, generator=generator)
+            scales = torch.randint(1, 0x7F, (n, k // 16), dtype=torch.uint8, generator=generator)
+            multiplier = torch.rand((), generator=generator) * 0.01 + 0.001
+            tensors[prefix + ".weight"] = codes
+            if expert == 0:
+                tensors[prefix + ".weight_scale"] = scales.view(torch.float8_e4m3fn)
+            else:
+                # CSF32 and ordinary matrices can share one bank. One exception
+                # changes the first scale. The smallest FP32 has no FP32 reciprocal.
+                if role == "down":
+                    multiplier = torch.tensor(2. ** -149)
+                scales.fill_(0x38)
+                scales[0, 0] = 0x0F
+                plane = prefix + ".weight_scale.csf32_"
+                tensors[plane + "bases"] = torch.full((n,), 0x38, dtype=torch.uint8)
+                tensors[plane + "codes"] = torch.zeros(n * k // 32, dtype=torch.uint8)
+                offsets = torch.ones(n // 32 * (k // 32) + 1, dtype=torch.uint16)
+                offsets[0] = 0
+                tensors[plane + "offsets"] = offsets
+                tensors[plane + "page_bases"] = torch.zeros(1, dtype=torch.uint32)
+                tensors[plane + "exceptions"] = torch.tensor([0x0F00], dtype=torch.uint16)
+            tensors[prefix + ".weight_scale_2"] = multiplier
+            tensors[prefix + ".input_scale"] = torch.tensor(0.5)
+            nibbles = torch.stack((codes & 15, codes >> 4), dim=-1).reshape(n, k)
+            weights[f"text/layers/0/moe/experts/{expert}/{role}"] = (
+                e2m1[nibbles.long()]
+                * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=1))
+            multipliers[expert, column] = multiplier
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "config.json").write_text(json.dumps({}))
+    save_file(tensors, root / "model.safetensors")
+
+    def unavailable(begin, end):
+        raise AssertionError("the recipe must replace this source")
+
+    model = Model({
+        "text": {"config": {"architectures": ["Qwen4ExpForCausalLM"],
+                            "expert_output_scales": True}},
+        "mtp": {"config": {"architectures": ["Qwen4ExpMTP"]}, "target": "text"},
+    }, source_layers=(source_layer,))
+    gate_up, downs = [], []
+    for name, value in weights.items():
+        model.add(Parameter(name, value.shape, LogicalSource(value.shape, name, unavailable),
+                            inputs=(name + "/input",)))
+        (downs if name.endswith("/down") else gate_up).append(name)
+    model.packing_groups.extend((tuple(gate_up), tuple(downs)))
+    model.add(Parameter("text/layers/0/moe/expert_scales", (experts, 3),
+                        LogicalSource((experts, 3), "scales", unavailable), None, (), "fp32"))
+    dense = {}
+    for index, name in enumerate(("text/layers/0/moe/shared/gate", "text/layers/0/moe/shared/down",
+                                  "mtp/layer/moe/experts/0/up", "mtp/layer/moe/shared/up",
+                                  "text/layers/0/attention/query", "text/layers/0/moe/router",
+                                  "text/layers/0/attn_hc/down", "mtp/layer/mlp_hc/up")):
+        dense[name] = (torch.arange(256).float() * .13 + index).sin().reshape(2, 128).bfloat16()
+        model.add(Parameter(name, (2, 128), array_source(dense[name], name),
+                            inputs=(name + "/input",)))
+    expected = {name: "gguf_nvfp4" for name in weights} | {
+        "text/layers/0/moe/shared/gate": "gguf_q8_0", "text/layers/0/moe/shared/down": "gguf_q8_0",
+        "mtp/layer/moe/experts/0/up": "gguf_q8_0", "mtp/layer/moe/shared/up": "gguf_q8_0",
+        "text/layers/0/attention/query": Q8, "text/layers/0/moe/router": "bf16",
+        "text/layers/0/attn_hc/down": "bf16", "mtp/layer/mlp_hc/up": "bf16",
+        "text/layers/0/moe/expert_scales": "fp32"}
+    hc8 = tmp_path / "nvfp4-hc8.ninfer"
+    output = tmp_path / "nvfp4.ninfer"
+    with SafetensorsSource(root) as store:
+        # The HC8 form differs in the hyper-connection matrices alone.
+        recipe = Recipe(model)
+        RECIPES["qwen3_8_flash_next_nvfp4_hc8"](model, recipe, {"base": store})
+        convert(model, recipe, hc8, device="cpu", rows_per_chunk=32, artifact_version=3)
+        recipe = Recipe(model)
+        RECIPES["qwen3_8_flash_next_nvfp4"](model, recipe, {"base": store})
+        convert(model, recipe, output, device="cpu", rows_per_chunk=32)
+    with Artifact(hc8) as artifact:
+        assert artifact.version == 3
+        for name, format in expected.items():
+            (parent, _, _), = binding_parts(artifact.directory.bindings[name], artifact.by_id)
+            stored = "gguf_q8_0" if "_hc/" in name else format
+            assert artifact.object(parent).format == stored, name
+    with Artifact(output) as artifact:
+        assert artifact.version == 4 and not artifact.storage.extents
+        parents = {}
+        for name, format in expected.items():
+            parts = binding_parts(artifact.directory.bindings[name], artifact.by_id)
+            (parent, begin, end), = parts
+            assert artifact.object(parent).format == format, name
+            parents[name] = (parent, begin, end)
+        # One bank of [gate; up] rows in expert order and one of down rows, as the kernels read.
+        assert len({parents[name][0] for name in gate_up}) == 1
+        assert len({parents[name][0] for name in downs}) == 1
+        for name, value in weights.items():
+            parent, begin, end = parents[name]
+            n, k = value.shape
+            stored = np.frombuffer(artifact.read_object(parent), dtype=np.uint8)
+            rows = stored.reshape(-1, k // 64 * 36)[begin // k:end // k]
+            assert np.array_equal(dequantize_nvfp4(rows), value.numpy()), name
+        parent, _, _ = parents["text/layers/0/moe/expert_scales"]
+        stored = np.frombuffer(artifact.read_object(parent), dtype="<f4").reshape(experts, 3)
+        assert np.array_equal(stored, multipliers.numpy())
+        uses = {u["parameter"]: u for u in artifact.directory.uses}
+        assert uses["text/layers/0/moe/experts/1/down"]["activation_policy"] == "AllowA8"
+
+    bare = Model({"text": {"config": {"architectures": ["Qwen4ExpForCausalLM"]}}})
+    with pytest.raises(ValueError, match="select it with --recipe"):
+        RECIPES["qwen3_8_flash_next_nvfp4"](bare, Recipe(bare), {})
+
+
 def test_flash_next_quality_recipe_refuses_another_family_before_reading_the_table():
     model = _dense_model()
     with pytest.raises(ValueError, match="Flash-Next mathematics"):

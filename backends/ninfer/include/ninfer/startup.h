@@ -37,6 +37,7 @@ enum class StartupProgressUnit : std::uint8_t {
     Bytes,
 };
 
+// elapsed_ns measures time since this phase began, including on progress events.
 struct StartupEvent {
     StartupPhase phase                = StartupPhase::EngineStartup;
     StartupStatus status              = StartupStatus::Begin;

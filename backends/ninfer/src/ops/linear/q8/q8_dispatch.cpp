@@ -74,8 +74,30 @@ Q8Launch select_q8_fp32_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     return select_q8_general_launch(t, DType::FP32);
 }
 
+bool q8_rows_route(const Weight& w, std::int32_t t) {
+    if (t > kQ8RowsColumns || !q8_rows_supported(w)) { return false; }
+    // Measured on the RTX 5090, 4090 and 3090 at K of 2048 and 4096 (docs/qwen4-35b-a3b.md), and at
+    // a DFlash2 drafter's 6144 and 10240 on the RTX 5090. Turing and Volta keep their own routes:
+    // no card of theirs has run it.
+    const DeviceTier tier = current_device_tier();
+    return w.k == 2048 || w.k == 4096
+               ? tier >= DeviceTier::Ampere
+               : (w.k == 6144 || w.k == 10240) && w.n == 2048 && tier == DeviceTier::Blackwell;
+}
+
+bool q8_tile_route(const Weight& w, std::int32_t t) {
+    // Measured on the RTX 5090 (docs/qwen4-35b-a3b.md).
+    return t >= kQ8TileColumns && q8_rows_route(w, t) &&
+           current_device_tier() == DeviceTier::Blackwell;
+}
+
 void q8_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                  cudaStream_t stream) {
+    if (q8_tile_route(w, x.ne[1])) {
+        const Q8RowsProduct product{.weight = &w, .out = &out};
+        return launch_q8_a16_tiles(x, {&product, 1}, stream);
+    }
+    if (q8_rows_route(w, x.ne[1])) { return launch_q8_a16_rows_w4_r4(x, w, out, stream); }
     const Q8Launch launch = out.dtype == DType::FP32 ? select_q8_fp32_launch(w.n, w.k, x.ne[1])
                                                      : select_q8_launch(w.n, w.k, x.ne[1], policy);
     launch(x, w, out, stream);

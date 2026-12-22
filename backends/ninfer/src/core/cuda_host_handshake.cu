@@ -1,6 +1,7 @@
 #include "core/cuda_host_handshake.h"
 
 #include "core/cuda_host_handshake.cuh"
+#include "core/device_poll.cuh"
 #include "core/device_wait.h"
 #include "core/host_service_watch.h"
 
@@ -43,14 +44,16 @@ __global__ void publish_request(DeviceMailbox mailbox, std::uint32_t tag, std::u
 __global__ void wait_phase(DeviceMailbox mailbox, bool complete) {
     const auto sequence = *mailbox.sequence;
     auto& phase         = complete ? mailbox.box->completed : mailbox.box->prepared;
-    while (Atomic(phase).load(cuda::memory_order_acquire) != sequence) { __nanosleep(256); }
+    while (Atomic(phase).load(cuda::memory_order_acquire) != sequence) {
+        core::device_poll_pause(256);
+    }
 }
 
 __global__ void retire_request(DeviceMailbox mailbox) {
     const auto sequence = *mailbox.sequence;
     Atomic(mailbox.box->retired).store(sequence, cuda::memory_order_release);
     while (Atomic(mailbox.box->released).load(cuda::memory_order_acquire) != sequence) {
-        __nanosleep(256);
+        core::device_poll_pause(256);
     }
 }
 } // namespace

@@ -43,7 +43,7 @@ inline constexpr int kSmallChunk     = 64; // the K granularity every format's c
 
 __device__ __forceinline__ void hmma884(float (&c)[8], unsigned a0, unsigned a1, unsigned b0,
                                         unsigned b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 750)
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]),
@@ -406,6 +406,14 @@ struct Fp8Decoder {
     }
 };
 
+// E2M1 codes j and j + 4 of an eight-code word as the FP16 pair (e2m1_j, e2m1_j+4) * 2^-14, P8
+// order: the code's sign to bit 15 and its exponent and mantissa to [11:9] of each lane, where FP16
+// subnormals put the zero-exponent codes on the same 2^-14 factor (exact for all sixteen codes).
+__device__ __forceinline__ unsigned e2m1_p8_pair_x2m14(unsigned word, int j) {
+    const unsigned v = word >> (4 * j);
+    return ((v << 9) & 0x0e000e00u) | ((v << 12) & 0x80008000u);
+}
+
 struct Nvfp4Decoder {
     static constexpr int kChunk       = 64;
     static constexpr int kUnroll      = 2;
@@ -433,22 +441,22 @@ struct Nvfp4Decoder {
     }
 
     // Group g: codes 8g..8g+7 in the nibbles of word g, scaled by the block scale of 16-value
-    // block g / 2.
+    // block g / 2. The code pairs' 2^-14 is raised by 2^14 and the scale's seven low bits in
+    // FP16's exponent and mantissa fields (scale * 2^-8 for unsigned E4M3, 0x00..0x7e) by 2^8.
+    // Every product of an E2M1 code and an E4M3 scale lies in [2^-10, 2688] with at most six
+    // significant bits, so all three FP16 products are exact: the fragments hold the values the
+    // vendor conversions give in FP32, without their outlined calls.
     __device__ __forceinline__ void decode(const Raw& raw, int g, Fragments& a) const {
-        const unsigned w = reinterpret_cast<const unsigned*>(raw.v)[g];
-        __nv_fp8_e4m3 scale_word;
-        scale_word.__x =
-            static_cast<__nv_fp8_storage_t>((raw.scale_bytes >> ((g >> 1) * 8)) & 0xffu);
-        const float scale = float(scale_word);
-        unsigned natural[4];
+        const unsigned w     = reinterpret_cast<const unsigned*>(raw.v)[g];
+        const unsigned byte  = (raw.scale_bytes >> ((g >> 1) * 8)) & 0x7fu;
+        const __half2 scale  = __hmul2(bits_half2((byte << 7) | (byte << 23)),
+                                       bits_half2(0x5c005c00u)); // * 2^8
 #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            __nv_fp4x2_e2m1 pair;
-            pair.__x       = static_cast<__nv_fp4x2_storage_t>((w >> (8 * p)) & 0xffu);
-            const float2 f = static_cast<float2>(pair);
-            natural[p]     = half2_bits(__floats2half2_rn(f.x * scale, f.y * scale));
+        for (int j = 0; j < 4; ++j) {
+            const __half2 code = __hmul2(bits_half2(e2m1_p8_pair_x2m14(w, j)),
+                                         bits_half2(0x74007400u)); // * 2^14
+            a[j]               = half2_bits(__hmul2(code, scale));
         }
-        p8_from_natural(natural[0], natural[1], natural[2], natural[3], a);
     }
 };
 

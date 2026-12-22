@@ -1,3 +1,4 @@
+#include "ops/common/device_route.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 
@@ -6,10 +7,13 @@
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
 #include "core/qtype.h"
+#include "ops/common/device_tier.h"
 #include "ops/direct_bf16_weight.h"
+#include "ops/linear/sm70/sm70_project.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <exception>
@@ -340,16 +344,22 @@ int run_general_bf16_linear() {
 
 // The GEMV form gives each column the bits a one-token call on that column gives it, at every
 // width it takes (1..16), into BF16 and FP32 outputs: a verification's columns and a decode step
-// read the same products. sm_70 takes BF16 projections on its own route (ops/linear/sm70).
+// read the same products. A card whose FP16 routes (ops/linear/sm70) take these widths has no GEMV
+// form there.
 int run_gemv_column_identity() {
     int failures = 0;
-    int device = 0, major = 0, minor = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device));
-    CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
-    if (major == 7 && minor == 0) { return 0; }
+    const auto fp16 = ops::detail::sm70::band(QType::BF16, ops::detail::sm70::Product::Linear);
+    if (fp16.first > 0 && fp16.first <= 16) { return 0; }
     for (const auto& [n, k] : std::vector<std::pair<int, int>>{{1024, 5120}, {5120, 512}, {640, 2560}}) {
         DeviceWeight weight(make_patterned(n, k, 433U));
+        // The caller's question (ops::linear_columns_alone) has the answer this case checks.
+        if (!ops::linear_columns_alone(weight.view(), 8) ||
+            !ops::linear_columns_alone(weight.view(), 15) ||
+            ops::linear_columns_alone(weight.view(), 0)) {
+            std::cerr << "BF16 GEMV [" << n << "," << k
+                      << "]: linear_columns_alone refuses the widths the form takes\n";
+            ++failures;
+        }
         for (const bool fp32 : {false, true}) {
             const std::size_t element = fp32 ? sizeof(float) : sizeof(std::uint16_t);
             const DType dtype         = fp32 ? DType::FP32 : DType::BF16;
@@ -393,7 +403,7 @@ int run_gemv_column_identity() {
 
 // linear_together writes into every output the bytes of that output's own linear call: the
 // GEMV-form BF16 problems in shared launches (six of them at K=2560: two launches), a registered
-// shape, an FP32 result and the widths past the GEMV form in calls of their own; eager and in a
+// shape, an FP32 result and the widths past the GEMV form, eager and in a
 // captured graph.
 int run_linear_together() {
     struct Problem {
@@ -500,6 +510,99 @@ int run_linear_together() {
     return failures;
 }
 
+int run_partial_rows() {
+    constexpr int k = 2048, pitch = 207, first = 3, second = 138;
+    // One power of two per row makes the FP64 dot exactly representable in both result types.
+    auto sparse = [](int rows, int phase) {
+        HostWeight w{rows, k, std::vector<std::uint16_t>(std::size_t(rows) * k)};
+        for (int r = 0; r < rows; ++r) {
+            w.bits[std::size_t(r) * k + ((17 * r + phase) % k)] =
+                f32_to_bf16((r + phase) % 2 ? 2.0F : -4.0F);
+        }
+        return w;
+    };
+    DeviceWeight left(sparse(128, 7)), right(sparse(64, 46));
+    const Weight a = left.view(), b = right.view();
+    DeviceContext context;
+    int failures = 0;
+    for (const int tokens : {1, 3, 8, 16, 17}) {
+        const auto bits = make_activation_bits(k, tokens);
+        const auto values = materialize(bits);
+        DeviceBuffer input = to_device(bits);
+        Tensor x(input.p, DType::BF16, {k, tokens});
+        const auto capacity = [&](int n) {
+            return ops::linear_workspace_capacity_bytes(QType::BF16, n, k,
+                        ops::LinearPolicy::A16Only, tokens, tokens);
+        };
+        // The individual fallback may allocate a packed result before its own workspace.
+        DeviceArena scratch(std::size_t(a.n) * tokens * sizeof(float) + 256 +
+                            std::max(capacity(a.n), capacity(b.n)));
+        const auto cells = std::size_t(pitch) * tokens;
+        GuardedDeviceBuffer bf16(cells * 2), fp32(cells * 4);
+        Tensor out16(bf16.data(), DType::BF16, {pitch, tokens});
+        Tensor out32(fp32.data(), DType::FP32, {pitch, tokens});
+        const ops::LinearInto products[] = {{&a, &out16, ops::LinearPolicy::A16Only, first},
+                                            {&a, &out32, ops::LinearPolicy::A16Only, first},
+                                            {&b, &out16, ops::LinearPolicy::A16Only, second},
+                                            {&b, &out32, ops::LinearPolicy::A16Only, second}};
+        std::vector<std::uint16_t> expected16(cells, 0xa5a5);
+        std::vector<std::uint32_t> expected32(cells, 0xa5a5a5a5U);
+        for (int t = 0; t < tokens; ++t) {
+            const auto column = std::span(values).subspan(std::size_t(t) * k, k);
+            for (const auto* weight : {&left.host, &right.host}) {
+                const int start = weight == &left.host ? first : second;
+                for (int r = 0; r < weight->n; ++r) {
+                    const auto index = std::size_t(t) * pitch + start + r;
+                    const float dot = static_cast<float>(dot_fp64(*weight, r, column));
+                    expected16[index] = f32_to_bf16(dot);
+                    expected32[index] = std::bit_cast<std::uint32_t>(dot);
+                }
+            }
+        }
+        const auto run = [&] { ops::linear_together(x, products, scratch, context.stream); };
+        for (const bool replay : {false, true}) {
+            bf16.fill(0xa5);
+            fp32.fill(0xa5);
+            if (replay) {
+                DecodeGraphDefinition definition;
+                DecodeGraphExecutable graph;
+                definition.capture(context.stream, run);
+                graph.instantiate(definition);
+                graph.launch(context.stream);
+            } else {
+                run();
+            }
+            cuda_synchronize(context.stream);
+            failures += bf16.verify_guards("BF16 partial rows");
+            failures += fp32.verify_guards("FP32 partial rows");
+            if (from_device<std::uint16_t>(bf16.data(), cells) != expected16 ||
+                from_device<std::uint32_t>(fp32.data(), cells) != expected32) {
+                std::cerr << "Partial rows differ from FP64 or changed a gap at T=" << tokens
+                          << " graph=" << replay << '\n';
+                ++failures;
+            }
+        }
+        if (tokens == 3) {
+            auto reject = [&](Tensor shape, int row) {
+                const ops::LinearInto invalid{&a, &shape, ops::LinearPolicy::A16Only, row};
+                try {
+                    ops::linear_together(x, {&invalid, 1}, scratch, context.stream);
+                } catch (const std::invalid_argument&) {
+                    return;
+                }
+                std::cerr << "Partial rows accepted an invalid output\n";
+                ++failures;
+            };
+            reject(Tensor(out16.data, out16.dtype, {pitch, 2}), first);
+            GuardedDeviceBuffer extra_plane(out16.bytes() * 2);
+            reject(Tensor(extra_plane.data(), out16.dtype, {pitch, tokens, 2}), first);
+            reject(out16, -1);
+            reject(out16, pitch - a.n + 1);
+        }
+    }
+    return failures;
+}
+
 int run_bf16_linear() {
     int failures = 0;
     {
@@ -525,8 +628,19 @@ int run_bf16_linear() {
     }
     failures += run_selector_linear();
     failures += run_general_bf16_linear();
+    {
+        DeviceWeight vision(make_patterned(1152, 768, 422U));
+        const ops::DeviceRouteForce force("bf16_projection/bf16/1152x768/1152", "lt");
+        failures += run_bf16_linear_case(vision, 64);
+    }
+    {
+        DeviceWeight indexer(make_patterned(640, 2560, 426U));
+        const ops::DeviceRouteForce force("bf16_projection/fp32/640x2560/640", "lt");
+        failures += run_bf16_linear_case(indexer, 129, false, true);
+    }
     failures += run_gemv_column_identity();
     failures += run_linear_together();
+    failures += run_partial_rows();
     return failures;
 }
 

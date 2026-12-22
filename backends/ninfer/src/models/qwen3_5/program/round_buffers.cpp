@@ -43,14 +43,6 @@ void validate_spec(const RoundStateSpec& spec) {
     if (spec.backend == SpeculativeBackend::Mtp && spec.draft_window > kMtpDecodeMaximumDrafts) {
         throw std::invalid_argument("RoundState MTP draft window exceeds the decode frame domain");
     }
-    if (spec.backend == SpeculativeBackend::SoloSpec && spec.draft_window != kSoloSpecDrafts) {
-        throw std::invalid_argument("RoundState SoloSpec needs the fixed 32-slot draft block");
-    }
-    if (spec.backend == SpeculativeBackend::SoloSpec &&
-        spec.batch_capacity > kMaximumSpeculativeRows) {
-        throw std::invalid_argument("RoundState SoloSpec holds at most " +
-                                    std::to_string(kMaximumSpeculativeRows) + " rows");
-    }
     if (is_masked_draft_backend(spec.backend) &&
         (spec.draft_window == 0 || spec.draft_window > kDFlashDecodeMaximumDrafts)) {
         throw std::invalid_argument(
@@ -165,7 +157,6 @@ OrdinaryDecodeState::OrdinaryDecodeState(DeviceSpan backing,
     };
     tokens          = ingress_tensor(offsetof(OrdinaryDecodeIngress, tokens), DType::I32);
     cache_positions = ingress_tensor(offsetof(OrdinaryDecodeIngress, cache_positions), DType::I32);
-    logical_frontiers = ingress_tensor(offsetof(OrdinaryDecodeIngress, logical_frontiers), DType::I32);
     rope_positions  = ingress_tensor(offsetof(OrdinaryDecodeIngress, rope_positions), DType::I32);
     text_kv_table_rows =
         ingress_tensor(offsetof(OrdinaryDecodeIngress, text_kv_table_rows), DType::I32);
@@ -209,21 +200,19 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
     const auto i32            = [&](std::int32_t count, const char* label) {
         return add_tensor(builder, DType::I32, {count}, label);
     };
-    const bool solo_spec = layout.spec.backend == SpeculativeBackend::SoloSpec;
     if (layout.spec.backend == SpeculativeBackend::Mtp) {
         layout.mtp.emplace();
+        const auto ar_steps =
+            checked_i32(std::max<std::uint64_t>(1ULL, layout.spec.draft_window - 1ULL),
+                        "RoundState MTP AR steps exceed int32");
         layout.mtp->position         = i32(1, "MTP prefill autoregressive position");
         layout.mtp->ar_hidden        = add_tensor(builder, DType::BF16, {layout.spec.hidden, 1},
                                                   "MTP prefill autoregressive hidden");
         layout.mtp->draft_tokens     = i32(drafts, "MTP prefill draft tokens");
         layout.mtp->target_input_ids = i32(columns, "MTP prefill target input ids");
         layout.mtp->target_positions = i32(columns, "MTP prefill target positions");
-    }
-    if (layout.spec.backend == SpeculativeBackend::Mtp || solo_spec) {
+
         layout.mtp_decode.emplace();
-        const auto ar_steps = checked_i32(
-            std::max<std::uint64_t>(1ULL, layout.spec.draft_window - 1ULL),
-            "RoundState MTP AR steps exceed int32");
         MtpDecodeStateLayout& decode = *layout.mtp_decode;
         decode.ingress = builder.add(sizeof(MtpDecodeIngress), kArenaAlign, "MTP decode ingress");
         decode.egress  = builder.add(sizeof(MtpDecodeEgress), kArenaAlign, "MTP decode egress");
@@ -261,17 +250,6 @@ void complete_round_state_layout(LayoutBuilder& builder, RoundStateLayout& layou
                                               "MTP decode autoregressive rope positions");
         decode.ar_valid_columns  = add_tensor(builder, DType::I32, {batch, ar_steps},
                                               "MTP decode autoregressive valid columns");
-    }
-    if (solo_spec) {
-        SoloSpecCarryStateLayout& carry = layout.solospec_carry.emplace();
-        const auto lanes = checked_i32(layout.spec.batch_capacity,
-                                       "RoundState SoloSpec carry lanes exceed int32");
-        carry.ids     = add_tensor(builder, DType::I32,
-                                   {verify_columns, kSoloSpecCarryTopK, lanes},
-                                   "SoloSpec carry token ids");
-        carry.weights = add_tensor(builder, DType::FP32,
-                                   {verify_columns, kSoloSpecCarryTopK, lanes},
-                                   "SoloSpec carry weights");
     }
     if (is_masked_draft_backend(layout.spec.backend)) {
         layout.dflash_prefill.emplace().produced_count = i32(1, "DFlash prefill produced count");
@@ -328,7 +306,7 @@ MtpDecodeState::MtpDecodeState(DeviceSpan backing, const MtpDecodeStateLayout& l
                                std::uint32_t batch_capacity, std::uint32_t draft_window,
                                std::uint32_t verify_window) {
     if (batch_capacity == 0 || batch_capacity > kMaximumSpeculativeRows || draft_window == 0 ||
-        draft_window > kMtpVerifyMaximumDrafts || verify_window < draft_window ||
+        draft_window > kMtpDecodeMaximumDrafts || verify_window < draft_window ||
         verify_window > kMtpVerifyMaximumDrafts) {
         throw std::invalid_argument("MTP decode state dimensions are outside the supported domain");
     }
@@ -492,12 +470,6 @@ DFlashDecodeState::DFlashDecodeState(DeviceSpan backing, const DFlashDecodeState
         ingress_tensor(offsetof(DFlashDecodeIngress, execution_frontiers), DType::I32, {batch});
     context_frontiers =
         ingress_tensor(offsetof(DFlashDecodeIngress, context_frontiers), DType::I32, {batch});
-    draft_frontiers =
-        ingress_tensor(offsetof(DFlashDecodeIngress, draft_frontiers), DType::I32, {batch});
-    draft_contexts =
-        ingress_tensor(offsetof(DFlashDecodeIngress, draft_contexts), DType::I32, {batch});
-    draft_floors =
-        ingress_tensor(offsetof(DFlashDecodeIngress, draft_floors), DType::I32, {batch});
     proposal_extents =
         ingress_tensor(offsetof(DFlashDecodeIngress, proposal_extents), DType::I32, {batch});
     target_valid_columns =
@@ -573,10 +545,6 @@ RoundState::RoundState(DeviceSpan backing, const RoundStateLayout& layout) {
     if (layout.dflash_decode) {
         dflash_decode.emplace(backing, *layout.dflash_decode, layout.spec.batch_capacity,
                               verify_window);
-    }
-    if (layout.solospec_carry) {
-        solospec_carry.emplace(SoloSpecCarryState{layout.solospec_carry->ids.bind(backing),
-                                                  layout.solospec_carry->weights.bind(backing)});
     }
 }
 

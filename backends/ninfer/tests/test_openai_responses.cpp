@@ -648,6 +648,68 @@ int test_assistant_item_boundaries_and_errors() {
     return failures;
 }
 
+int test_reasoning_metadata_replay() {
+    const Json summary     = Json::array({Json{{"type", "summary_text"}, {"text", "display"}}});
+    const Json message     = {{"role", "assistant"}, {"content", "visible"}};
+    const Json user        = {{"role", "user"}, {"content", "continue"}};
+    const ChatTurn visible = text_turn(ninfer::ChatRole::Assistant, "visible");
+    RequestLimits lenient  = limits();
+    lenient.lenient_assistant_history = true;
+    int failures                      = 0;
+    for (const Json& meta :
+         {Json{{"type", "reasoning"}, {"summary", summary}},
+          Json{{"type", "reasoning"}, {"encrypted_content", "opaque"}},
+          Json{{"type", "reasoning"},
+               {"content", nullptr},
+               {"summary", summary},
+               {"encrypted_content", "opaque"}},
+          Json{{"type", "reasoning"}, {"content", Json::array()}, {"summary", summary}}}) {
+        const Json body = {{"model", "m"}, {"input", Json::array({meta, message, user})}};
+        const auto error =
+            api_error([&] { (void)parse_openai_responses_create_request(body, limits()); });
+        failures += check(error.status == 400 && error.code == "reasoning_content_not_supported",
+                          "strict history accepted reasoning metadata without raw text");
+
+        const auto replay = parse_openai_responses_create_request(body, lenient);
+        const auto count  = parse_openai_responses_input_tokens_request(body, lenient);
+        failures += check(replay.prompt.input_turns.size() == 2 && count.input_turns.size() == 2 &&
+                              same_assistant_turn(replay.prompt.input_turns[0], visible) &&
+                              same_assistant_turn(count.input_turns[0], visible),
+                          "reasoning metadata changed the prompt or token counting input");
+        const auto& saved = replay.prompt.input_items.at(0);
+        failures +=
+            check(saved.at("type") == "reasoning" && saved.at("content").empty() &&
+                      saved.at("summary") == meta.value("summary", Json::array()) &&
+                      saved.value("encrypted_content", "") == meta.value("encrypted_content", ""),
+                  "replay lost reasoning metadata in the canonical input");
+    }
+
+    const Json raw = {
+        {"type", "reasoning"},
+        {"content", Json::array({Json{{"type", "reasoning_text"}, {"text", "raw"}}})}};
+    const Json call = {
+        {"type", "function_call"}, {"call_id", "call_1"}, {"name", "lookup"}, {"arguments", "{}"}};
+    const Json result = {
+        {"type", "function_call_output"}, {"call_id", "call_1"}, {"output", "answer"}};
+    const Json meta   = {{"type", "reasoning"}, {"summary", summary}};
+    const auto replay = parse_openai_responses_create_request(
+        Json{{"model", "m"}, {"input", Json::array({raw, message, call, meta, result})}}, lenient);
+    const auto& turns = replay.prompt.input_turns;
+    failures +=
+        check(turns.size() == 2 && turns[0].reasoning_content == "raw" &&
+                  turns[0].tool_calls.size() == 1 && turns[0].tool_calls[0].id == "call_1" &&
+                  turns[1].tool_call_id == "call_1" && turns[1].content.at(0).text == "answer",
+              "metadata after a call added a separator or changed the tool interaction");
+
+    const Json invalid = {{"type", "reasoning"}, {"summary", summary}, {"content", summary}};
+    const auto error   = api_error([&] {
+        (void)parse_openai_responses_create_request(
+            Json{{"model", "m"}, {"input", Json::array({invalid, message})}}, lenient);
+    });
+    failures += check(error.status == 400, "lenient history accepted a summary as reasoning_text");
+    return failures;
+}
+
 int test_tools_and_effective_subset() {
     const Json weather = {{"type", "function"},
                           {"name", "weather"},
@@ -1784,6 +1846,7 @@ int main() {
     failures += test_contiguous_assistant_items();
     failures += test_response_output_history_round_trip();
     failures += test_assistant_item_boundaries_and_errors();
+    failures += test_reasoning_metadata_replay();
     failures += test_tools_and_effective_subset();
     failures += test_namespace_tools();
     failures += test_explicit_rejections();

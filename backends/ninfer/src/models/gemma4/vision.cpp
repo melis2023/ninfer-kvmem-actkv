@@ -56,7 +56,9 @@ struct ScratchPlan {
     std::size_t patches_in, residual, input, attention, mlp, pooled, tokens;
 
     [[nodiscard]] std::size_t total() const {
-        return patches_in + residual + input + std::max(attention, mlp) + pooled + tokens;
+        // Patches and output rows share the caller's buffer. Pooling starts after
+        // the last block releases its attention and MLP temporaries.
+        return std::max(patches_in, tokens) + residual + input + std::max({attention, mlp, pooled});
     }
 };
 

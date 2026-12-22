@@ -68,4 +68,10 @@ std::size_t BranchMemo::size() const {
     return entries_.size();
 }
 
+void BranchMemo::clear() {
+    const std::lock_guard lock(mutex_);
+    entries_.clear();
+    index_.clear();
+}
+
 } // namespace ninfer::serve

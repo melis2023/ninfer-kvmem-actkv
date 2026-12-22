@@ -9,6 +9,7 @@
 
 #include "../../common/device_tier.h"
 #include "../../common/fixed_point.cuh"
+#include "../../common/bf16_lt.h"
 
 #include "ggml-cuda/dequantize.cuh"
 
@@ -55,9 +56,12 @@ const DeviceFacts& device_facts() {
     std::call_once(once[device], [&] {
         cudaDeviceProp properties{};
         check(cudaGetDeviceProperties(&properties, device), "device properties");
-        facts[device].cc                     = 100 * properties.major + 10 * properties.minor;
-        facts[device].sm_count               = properties.multiProcessorCount;
-        facts[device].shared_per_block_optin = properties.sharedMemPerBlockOptin;
+        facts[device].cc       = 100 * properties.major + 10 * properties.minor;
+        facts[device].sm_count = properties.multiProcessorCount;
+        // On Pascal (sm_60, sm_61), sharedMemPerBlockOptin is 0; the usable limit is
+        // sharedMemPerBlock (48 KiB).
+        facts[device].shared_per_block_optin =
+            std::max(properties.sharedMemPerBlock, properties.sharedMemPerBlockOptin);
     });
     return facts[device];
 }
@@ -308,6 +312,83 @@ __launch_bounds__(kSortThreads) __global__
     // Positions past the kept pairs name pair 0, so a consumer that reads every position (the
     // matrix activation's gather) reads a real column.
     for (int p = bounds[experts] + threadIdx.x; p < pairs; p += blockDim.x) { sorted[p] = 0; }
+}
+
+constexpr int kFastSortThreads = 128;
+
+__launch_bounds__(kFastSortThreads) __global__
+    void moe_local_sort_vector_kernel(const std::int32_t* __restrict__ ids, int pairs, int begin,
+                                      int experts, std::int32_t* __restrict__ local,
+                                      std::int32_t* __restrict__ bounds,
+                                      std::int32_t* __restrict__ sorted,
+                                      std::int32_t* __restrict__ active,
+                                      std::int32_t* __restrict__ active_count) {
+    __shared__ int count[512];
+    __shared__ int cursor[512];
+    __shared__ int warp_own[4];
+    __shared__ int warp_act[4];
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int e = tid; e < experts; e += kFastSortThreads) { count[e] = 0; }
+    __syncthreads();
+    int expert = -1;
+    if (tid < pairs) {
+        const int id = ids[tid];
+        if (id >= begin && id < begin + experts) {
+            expert = id - begin;
+            atomicAdd(count + expert, 1);
+        }
+        local[tid] = expert;
+    }
+    __syncthreads();
+    const int per   = (experts + kFastSortThreads - 1) / kFastSortThreads;
+    const int first = tid * per;
+    const int last  = min(first + per, experts);
+    int owned = 0, used = 0;
+    for (int e = first; e < last; ++e) {
+        owned += count[e];
+        used += count[e] != 0 ? 1 : 0;
+    }
+    int o_scan = owned, u_scan = used;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int po = __shfl_up_sync(0xFFFFFFFFu, o_scan, d);
+        const int pu = __shfl_up_sync(0xFFFFFFFFu, u_scan, d);
+        if (lane >= d) {
+            o_scan += po;
+            u_scan += pu;
+        }
+    }
+    if (lane == 31) {
+        warp_own[warp] = o_scan;
+        warp_act[warp] = u_scan;
+    }
+    __syncthreads();
+    int o_base = o_scan - owned;
+    int u_base = u_scan - used;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        if (w < warp) {
+            o_base += warp_own[w];
+            u_base += warp_act[w];
+        }
+    }
+    int run = o_base, listed = u_base;
+    for (int e = first; e < last; ++e) {
+        bounds[e] = run;
+        cursor[e] = run;
+        run += count[e];
+        if (count[e] != 0) { active[listed++] = e; }
+    }
+    if (tid == kFastSortThreads - 1) {
+        bounds[experts] = run;
+        *active_count   = listed;
+    }
+    __syncthreads();
+    if (expert >= 0) { sorted[atomicAdd(cursor + expert, 1)] = tid; }
+    __syncthreads();
+    for (int p = bounds[experts] + tid; p < pairs; p += kFastSortThreads) { sorted[p] = 0; }
 }
 
 VectorLaunch vector_launch(GgmlType type) {
@@ -771,8 +852,9 @@ void vector_products(GgmlType type, std::int64_t row_bytes, int k,
     }
     detail::VecJobs jobs{};
     for (const VectorJob& p : products) {
-        jobs.job[jobs.count++] = detail::vector_args(p.weight, row_bytes, p.rows, k, p.activation,
-                                                     columns, vector_store(p.out));
+        jobs.job[jobs.count] = detail::vector_args(p.weight, row_bytes, p.rows, k, p.activation,
+                                                   columns, vector_store(p.out));
+        jobs.job[jobs.count++].row_map = p.row_map;
     }
     detail::vector_launch(type)(jobs, columns, false, stream);
 }
@@ -945,6 +1027,24 @@ void moe_local_experts(const std::int32_t* ids, int pairs, int begin, int end, s
     detail::check(cudaGetLastError(), "moe_local_experts launch");
 }
 
+MoeRouting moe_local_sort_vector(const std::int32_t* ids, int pairs, int begin, int end,
+                                 std::int32_t* local, void* workspace, cudaStream_t stream) {
+    const int experts = end - begin;
+    if (pairs <= 0 || pairs > 64 || begin < 0 || experts <= 0 || experts > 512 || ids == nullptr ||
+        local == nullptr || workspace == nullptr) {
+        throw std::invalid_argument("gguf moe_local_sort_vector: invalid arguments");
+    }
+    auto* base                 = static_cast<std::int32_t*>(workspace);
+    std::int32_t* bounds       = base;
+    std::int32_t* sorted       = bounds + experts + 1;
+    std::int32_t* active       = sorted + pairs;
+    std::int32_t* active_count = active + experts;
+    detail::moe_local_sort_vector_kernel<<<1, detail::kFastSortThreads, 0, stream>>>(
+        ids, pairs, begin, experts, local, bounds, sorted, active, active_count);
+    detail::check(cudaGetLastError(), "moe_local_sort_vector launch");
+    return MoeRouting{bounds, sorted, active, active_count, nullptr, nullptr, 0};
+}
+
 void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* weights, int tokens,
                        int per_token, int row_values, unsigned long long* fixed,
                        cudaStream_t stream) {
@@ -994,6 +1094,7 @@ detail::MoeVecArgs moe_args(const MoeTable& first, const MoeTable* second,
     args.active_count = routing.active_count;
     args.column_group = column_group;
     args.per_token    = per_token;
+    args.pairs        = columns * column_group;
     args.qs           = reinterpret_cast<const std::int8_t*>(base);
     args.ds = reinterpret_cast<const half2*>(base + detail::vec_scales_offset(first.k, columns));
     return args;
@@ -1031,7 +1132,8 @@ void moe_vector_swiglu(GgmlType type, const MoeTable& gate, const MoeTable& up,
 }
 
 void moe_decode_up(GgmlType type, const MoeDecodeUpArgs& args, int chunk, cudaStream_t stream) {
-    if (args.m == nullptr || args.gate == nullptr || args.up == nullptr || args.middle == nullptr) {
+    if ((args.m == nullptr && args.qs == nullptr) || args.gate == nullptr || args.up == nullptr ||
+        args.middle == nullptr) {
         throw std::invalid_argument("gguf moe decode: invalid up arguments");
     }
     detail::decode_launcher<detail::DecodeLaunch<MoeDecodeUpArgs>, detail::PickUp>(type)(args, chunk,
@@ -1060,6 +1162,79 @@ void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t 
 bool moe_decode_transposed(GgmlType type) {
     // Decoder<type>::kTransposed of ggml_bridge_vec.cuh.
     return type == GgmlType::Q2_0;
+}
+
+namespace {
+
+int grouped_chunk(int tokens) { return tokens <= 2 ? 2 : tokens <= 4 ? 4 : 8; }
+
+// A call's records, then the up kernel's counts.
+MoeDecodeRecord* grouped_records(const MoeGroupedCall& call) {
+    return static_cast<MoeDecodeRecord*>(call.state);
+}
+
+} // namespace
+
+bool moe_grouped_supported(GgmlType gate_up_type, GgmlType down_type, int k, int width,
+                           int tokens, int per_token, GateActivation gate_activation) {
+    if (tokens < 2 || tokens > kMaxVectorColumns) { return false; }
+    // The down kernel holds up to 10 pairs a token.
+    if (per_token > 10 || moe_decode_transposed(gate_up_type) || moe_decode_transposed(down_type)) {
+        return false;
+    }
+    // kDecodeHidden, kDecodeWidth and kDecodeActivation of ggml_bridge_vec.cuh.
+    if (k == 2048 && width == 512) { return gate_activation == GateActivation::Silu; }
+    return k == 2816 && width == 704 && gate_activation == GateActivation::GeluTanh &&
+           gate_up_type == GgmlType::Q4_0 && down_type == GgmlType::Q4_0;
+}
+
+std::size_t moe_grouped_state_bytes(int per_token, int width) {
+    return std::size_t(kMaxVectorColumns) * per_token *
+           (sizeof(MoeDecodeRecord) + std::size_t(width / QK8_1) * sizeof(unsigned int));
+}
+
+void moe_grouped_up(const MoeGroupedCall& call, bool quantize, cudaStream_t stream) {
+    const int pairs = call.tokens * call.per_token, k = call.gate.k, width = call.gate.rows;
+    MoeDecodeUpArgs up;
+    up.k         = k;
+    up.rows      = width;
+    up.slots     = pairs;
+    up.per_token = call.per_token;
+    up.gate      = reinterpret_cast<const std::uint8_t* const*>(call.gate.experts);
+    up.up        = reinterpret_cast<const std::uint8_t* const*>(call.up.experts);
+    up.row_bytes = call.gate.row_bytes;
+    up.middle    = call.middle;
+    up.qs        = static_cast<const std::int8_t*>(call.activation);
+    up.ds        = reinterpret_cast<const half2*>(up.qs + vector_activation_scales_offset(k, call.tokens));
+    up.routed    = call.routing;
+    if (quantize) {
+        up.middle_qs  = static_cast<std::int8_t*>(call.middle_activation);
+        up.middle_ds  = reinterpret_cast<half2*>(up.middle_qs + vector_activation_scales_offset(width, pairs));
+        up.group_done = reinterpret_cast<unsigned int*>(grouped_records(call) +
+                                                        kMaxVectorColumns * call.per_token);
+    }
+    up.write_records = grouped_records(call);
+    up.record_source = 0;
+    moe_decode_up(call.gate_up_type, up, grouped_chunk(call.tokens), stream);
+}
+
+void moe_grouped_down(const MoeGroupedCall& call, cudaStream_t stream) {
+    const int pairs = call.tokens * call.per_token, width = call.down.k;
+    MoeDecodeDownArgs down;
+    down.rows      = call.down.rows;
+    down.k         = width;
+    down.slots     = pairs;
+    down.per_token = call.per_token;
+    down.table_a   = reinterpret_cast<const std::uint8_t* const*>(call.down.experts);
+    down.row_bytes = call.down.row_bytes;
+    down.middle    = call.middle;
+    down.weights   = call.weights;
+    down.fixed     = call.fixed;
+    down.tokens    = call.tokens;
+    down.records   = grouped_records(call);
+    down.qs        = static_cast<const std::int8_t*>(call.middle_activation);
+    down.ds        = reinterpret_cast<const half2*>(down.qs + vector_activation_scales_offset(width, pairs));
+    moe_decode_down(call.down_type, down, grouped_chunk(call.tokens), stream);
 }
 
 
@@ -1385,30 +1560,35 @@ void quantize_moe_matrix_activation_f32(const MoeMatrixActivation& plan, const f
     detail::check(cudaGetLastError(), "moe matrix activation launch");
 }
 
-std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns) {
+std::size_t matrix_fixup_capacity_bytes() {
+    // When the grid needs a fixup each SM owns at most one 128 x 128 FP32 tile.
+    return std::size_t(multiprocessor_count()) * 128 * 128 * sizeof(float);
+}
+
+std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns, int k) {
     switch (type) {
-    case GgmlType::Q8_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q8_0>(rows, columns);
+    case GgmlType::Q8_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q8_0>(rows, columns, k);
     case GgmlType::Q4_0:
-        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_0>(rows, columns);
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_0>(rows, columns, k);
     case GgmlType::Q5_0:
-        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_0>(rows, columns);
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_0>(rows, columns, k);
     case GgmlType::Q2_0:
-        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_0>(rows, columns);
-    case GgmlType::Q2_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_K>(rows, columns);
-    case GgmlType::Q3_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q3_K>(rows, columns);
-    case GgmlType::Q4_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_K>(rows, columns);
-    case GgmlType::Q5_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_K>(rows, columns);
-    case GgmlType::Q6_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q6_K>(rows, columns);
-    case GgmlType::IQ2_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XXS>(rows, columns);
-    case GgmlType::IQ2_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XS>(rows, columns);
-    case GgmlType::IQ2_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_S>(rows, columns);
-    case GgmlType::IQ3_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_XXS>(rows, columns);
-    case GgmlType::IQ3_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_S>(rows, columns);
-    case GgmlType::IQ1_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ1_S>(rows, columns);
-    case GgmlType::IQ4_NL: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_NL>(rows, columns);
-    case GgmlType::IQ4_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_XS>(rows, columns);
-    case GgmlType::NVFP4: return detail::matrix_fixup_bytes_impl<GGML_TYPE_NVFP4>(rows, columns);
-    case GgmlType::PTQ1_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_PTQ1_0>(rows, columns);
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_0>(rows, columns, k);
+    case GgmlType::Q2_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_K>(rows, columns, k);
+    case GgmlType::Q3_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q3_K>(rows, columns, k);
+    case GgmlType::Q4_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_K>(rows, columns, k);
+    case GgmlType::Q5_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_K>(rows, columns, k);
+    case GgmlType::Q6_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q6_K>(rows, columns, k);
+    case GgmlType::IQ2_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XXS>(rows, columns, k);
+    case GgmlType::IQ2_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_XS>(rows, columns, k);
+    case GgmlType::IQ2_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ2_S>(rows, columns, k);
+    case GgmlType::IQ3_XXS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_XXS>(rows, columns, k);
+    case GgmlType::IQ3_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ3_S>(rows, columns, k);
+    case GgmlType::IQ1_S: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ1_S>(rows, columns, k);
+    case GgmlType::IQ4_NL: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_NL>(rows, columns, k);
+    case GgmlType::IQ4_XS: return detail::matrix_fixup_bytes_impl<GGML_TYPE_IQ4_XS>(rows, columns, k);
+    case GgmlType::NVFP4: return detail::matrix_fixup_bytes_impl<GGML_TYPE_NVFP4>(rows, columns, k);
+    case GgmlType::PTQ1_0: return detail::matrix_fixup_bytes_impl<GGML_TYPE_PTQ1_0>(rows, columns, k);
     case GgmlType::IQ1_M:
     case GgmlType::MXFP4: break;
     }
@@ -1502,7 +1682,8 @@ bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail, bool a4) {
         return detail::moe_matrix_fits_impl<GGML_TYPE_NVFP4, GGML_PREC_Q4>(rows, k, tail);
     }
     if (moe_matrix_sm70()) {
-        return has_matrix_kernel(type) && rows > 0 && rows % 32 == 0 && k > 0 &&
+        return (has_matrix_kernel(type) || type == GgmlType::MXFP4) && rows > 0 &&
+               rows % 32 == 0 && k > 0 &&
                k % block_shape(type).elements == 0;
     }
 #define NINFER_GGUF_MOE_FITS_CASE(NAME)                                                            \
@@ -1752,8 +1933,8 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
             NINFER_GGUF_MOE_SM70_CASE(IQ4_NL);
             NINFER_GGUF_MOE_SM70_CASE(IQ4_XS);
             NINFER_GGUF_MOE_SM70_CASE(NVFP4);
+            NINFER_GGUF_MOE_SM70_CASE(MXFP4);
         case GgmlType::IQ1_M:
-        case GgmlType::MXFP4:
         case GgmlType::PTQ1_0:
             break;
         }
@@ -1846,6 +2027,9 @@ void dequantized_product(GgmlType type, const void* weight, std::int64_t row_byt
         const int count = std::min(pass, rows - first);
         dequantize_rows(type, static_cast<const char*>(weight) + first * row_bytes, row_bytes, k,
                         nullptr, count, rows_bf16, k, stream);
+        if (ninfer::ops::detail::bf16_lt::try_projection(
+                x, rows_bf16, out + first, columns, count, k,
+                static_cast<int>(out_column_stride), CUDA_R_32F, stream)) { continue; }
         const cublasStatus_t status = cublasGemmEx(
             blas, CUBLAS_OP_T, CUBLAS_OP_N, count, columns, k, &alpha, rows_bf16, CUDA_R_16BF, k,
             x, CUDA_R_16BF, k, &beta, out + first, CUDA_R_32F,

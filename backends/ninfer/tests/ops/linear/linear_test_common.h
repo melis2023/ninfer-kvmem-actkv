@@ -118,6 +118,12 @@ bool cuda_available();
 int run_shape(std::string_view label, ActivationCompute activation_compute,
               WeightGenerator generator, const ShapeCase& shape);
 
+// Where ops::linear_columns_alone accepts the weight for `columns` columns on this device: a call of
+// 2..columns columns gives each column the bytes of the call of that column alone, into `out`
+// (BF16 or FP32). Elsewhere it prints a SKIP line and returns 0.
+int run_columns_alone(std::string_view label, WeightGenerator generator, std::int32_t n,
+                      std::int32_t k, std::uint32_t seed, std::int32_t columns, DType out);
+
 // A declared token interval must reserve enough space for every public point it contains.
 int verify_workspace_envelopes(QType qtype, std::int32_t n, std::int32_t k);
 

@@ -87,6 +87,10 @@ void capacity() {
     expect(memo.size() == 2, "a full memo keeps its capacity");
     expect(!memo.find(b), "the least recently used record goes first");
     expect(memo.find(a).has_value() && memo.find(c).has_value(), "the recent records stay");
+    memo.clear();
+    expect(memo.size() == 0 && !memo.find(a) && !memo.find(c), "a cleared memo holds none");
+    memo.keep(a, record(1, 1, 0.0F));
+    expect(memo.find(a).has_value(), "a cleared memo takes records again");
     BranchMemo none(0);
     none.keep(a, record(1, 1, 0.0F));
     expect(!none.find(a), "a memo of no records holds none");

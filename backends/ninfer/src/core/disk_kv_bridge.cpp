@@ -86,6 +86,13 @@ void DiskKVBridge::wait_idle() {
     queue_cv_.wait(lock, [this] { return queue_.empty() && in_flight_ == 0; });
 }
 
+void DiskKVBridge::clear() {
+    wait_idle();
+    for (Family& target : families_) {
+        if (target.store != nullptr) { target.store->clear(); }
+    }
+}
+
 void DiskKVBridge::worker_loop() {
     for (;;) {
         Job job;

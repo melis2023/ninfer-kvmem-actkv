@@ -27,6 +27,34 @@ void write(const std::filesystem::path& path, const std::string& text) {
     std::ofstream(path) << text;
 }
 
+int check_registration_budget() {
+    using ninfer::pinnable_prefix_bytes;
+    using ninfer::weight_registration_room;
+    constexpr std::size_t ends[] = {64 * 1024, kGiB, 2 * kGiB};
+    int failures = 0;
+    constexpr int one[] = {2, 2};
+    constexpr int pair[] = {2, 0, 2};
+    constexpr int three[] = {2, 0, 1};
+    failures += check(!weight_registration_room(std::nullopt, pair),
+                      "a platform without a segment budget limited registrations");
+    failures += check(weight_registration_room(60 * kGiB, one) == 60 * kGiB,
+                      "logical ranks on one adapter divided its budget");
+    failures += check(weight_registration_room(60 * kGiB, pair) == 30 * kGiB &&
+                          weight_registration_room(60 * kGiB + 2, three) == 20 * kGiB,
+                      "portable mappings did not share the registration allowance");
+    failures += check(weight_registration_room(0, pair) == 0,
+                      "an exhausted segment lost its limit");
+    failures += check(pinnable_prefix_bytes(ends, true, 6 * kGiB, 4 * kGiB) == 2 * kGiB,
+                      "an exact registration fit lost a part");
+    failures += check(pinnable_prefix_bytes(ends, true, 6 * kGiB - 1, 4 * kGiB) == kGiB,
+                      "a reduced budget admitted a partial registration");
+    failures += check(pinnable_prefix_bytes(ends, true, 0, 4 * kGiB) == ends[0],
+                      "a tight budget dropped the mandatory prefix");
+    failures += check(pinnable_prefix_bytes(ends, false, kGiB, 4 * kGiB) == 0,
+                      "optional registrations consumed the reserve");
+    return failures;
+}
+
 // A limit may sit on any ancestor of the process's cgroup, not the mount root, and the tightest
 // level decides. Each case is a fabricated tree under a scratch directory.
 int check_cgroup_probe() {
@@ -113,7 +141,7 @@ int check_budget() {
 } // namespace
 
 int main() {
-    const int failures = check_cgroup_probe() + check_budget();
+    const int failures = check_cgroup_probe() + check_budget() + check_registration_budget();
     if (failures == 0) { std::cout << "host memory tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

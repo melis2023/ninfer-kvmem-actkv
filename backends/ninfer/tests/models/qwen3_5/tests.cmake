@@ -38,6 +38,10 @@ ninfer_add_test(ninfer_qwen3_5_loading_real_test
 ninfer_add_test(ninfer_qwen3_5_loading_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loading.cpp"
   LIBRARIES ninfer_model_loading)
+# Check the advertised architectures independently of the loader's feature macros.
+if("89" IN_LIST NINFER_ARCHITECTURES)
+  target_compile_definitions(ninfer_qwen3_5_loading_test PRIVATE NINFER_TEST_EXPECT_ADA=1)
+endif()
 
 set_tests_properties(
   ninfer_qwen3_5_loading_real_test

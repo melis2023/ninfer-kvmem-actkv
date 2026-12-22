@@ -4,6 +4,7 @@
 #include "artifact/schema.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <limits>
@@ -17,12 +18,20 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#    ifdef __linux__
+#        include <sys/mman.h>
+#    endif
+#    include <sys/stat.h>
+#    include <unistd.h>
 #endif
 
 namespace ninfer::artifact {
 namespace {
+
+bool aligned_block(std::uint64_t offset, std::span<std::byte> destination) noexcept {
+    return offset % kPayloadAlignment == 0 && destination.size() % kPayloadAlignment == 0 &&
+           reinterpret_cast<std::uintptr_t>(destination.data()) % kPayloadAlignment == 0;
+}
 
 #ifdef _WIN32
 
@@ -98,7 +107,39 @@ off_t file_offset(std::uint64_t offset) {
 
 #endif
 
+#ifdef __linux__
+// Probe a staging block without faulting in any pages or touching the mapped bytes.
+// A failed probe, a cold page or an unsupported page size keeps the direct path.
+bool resident_block(int fd, std::uint64_t offset, std::size_t bytes) {
+    static const long page = ::sysconf(_SC_PAGESIZE);
+    if (page <= 0 || offset % page != 0) { return false; }
+    std::array<unsigned char, 2048> state; // 8 MiB with 4 KiB pages
+    const auto pages = 1 + (bytes - 1) / std::size_t(page);
+    if (pages > state.size()) { return false; }
+    void* view = ::mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE, fd, file_offset(offset));
+    if (view == MAP_FAILED) { return false; }
+    const int result = ::mincore(view, bytes, state.data());
+    ::munmap(view, bytes);
+    return result == 0 && std::all_of(state.begin(), state.begin() + pages,
+                                      [](unsigned char bit) { return (bit & 1) != 0; });
+}
+#endif
+
 } // namespace
+
+std::size_t InputFile::read_upload(std::uint64_t offset, std::span<std::byte> destination) const {
+#ifdef __linux__
+    if (can_probe_ && offset < bytes_ && !destination.empty() &&
+        aligned_block(offset, destination)) {
+        const auto count = std::min<std::uint64_t>(destination.size(), bytes_ - offset);
+        if (resident_block(fd_, offset, count)) {
+            read_exact(offset, destination.first(count));
+            return count;
+        }
+    }
+#endif
+    return read_direct(offset, destination);
+}
 
 #ifdef _WIN32
 
@@ -147,8 +188,7 @@ void InputFile::read_exact(std::uint64_t offset, std::span<std::byte> destinatio
 }
 
 std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> destination) const {
-    if (offset % kPayloadAlignment || destination.size() % kPayloadAlignment ||
-        reinterpret_cast<std::uintptr_t>(destination.data()) % kPayloadAlignment) {
+    if (!aligned_block(offset, destination)) {
         throw ArtifactError(path_.string() + ": unaligned direct read");
     }
     if (destination.empty()) { return 0; }
@@ -205,6 +245,10 @@ InputFile::InputFile(std::filesystem::path path, Access access) : path_(std::mov
 #    else
     (void)access;
 #    endif
+#    ifdef __linux__
+    // Linux may report every page resident when the caller lacks permission to inspect it.
+    can_probe_ = status.st_uid == ::geteuid();
+#    endif
     bytes_ = static_cast<std::uint64_t>(status.st_size);
 }
 
@@ -231,8 +275,7 @@ void InputFile::read_exact(std::uint64_t offset, std::span<std::byte> destinatio
 }
 
 std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> destination) const {
-    if (offset % kPayloadAlignment || destination.size() % kPayloadAlignment ||
-        reinterpret_cast<std::uintptr_t>(destination.data()) % kPayloadAlignment ||
+    if (!aligned_block(offset, destination) ||
         destination.size() > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())) {
         throw ArtifactError(path_.string() + ": unaligned or oversized direct read");
     }

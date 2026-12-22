@@ -1,6 +1,7 @@
 #include "core/file_read_pool.h"
 
 #include "core/file_read_error.h"
+#include "core/stream_copy.h"
 
 #include <algorithm>
 #include <limits>
@@ -131,7 +132,7 @@ void FileReadPool::read(std::span<const FileRead> reads,
     for (std::size_t i = 0; i < reads.size(); ++i) {
         const auto& read        = reads[i];
         const std::size_t whole = read.destination.size();
-        if (read.file >= files_.size() ||
+        if ((read.source == nullptr && read.file >= files_.size()) ||
             read.offset > std::uint64_t(std::numeric_limits<std::int64_t>::max()) - whole) {
             throw std::invalid_argument("file read pool: invalid file or offset");
         }
@@ -154,7 +155,10 @@ void FileReadPool::read(std::span<const FileRead> reads,
             if (left.fetch_sub(1, std::memory_order_acq_rel) == 1) { left.notify_one(); }
         };
         try {
-            if (!failed.load(std::memory_order_relaxed)) {
+            if (!failed.load(std::memory_order_relaxed) && read.source != nullptr) {
+                stream_copy(read.destination.data() + part.begin, read.source + part.begin,
+                            part.bytes);
+            } else if (!failed.load(std::memory_order_relaxed)) {
                 files_[read.file]->read(read.offset + part.begin,
                                         read.destination.data() + part.begin, part.bytes);
             }

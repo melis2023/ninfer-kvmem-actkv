@@ -507,7 +507,10 @@ void test_call_in_open_thought() {
             }
         };
         std::vector<ninfer::TokenId> tokens = tokens_of({kChannelOpenId}, "thought\nPlan");
-        for (const ninfer::TokenId id : tokens_of({kCallOpenId}, "call:get_weather{city:")) {
+        // The session names the declared tool a namespaced call means, in every dialect.
+        for (const ninfer::TokenId id :
+             tokens_of({kCallOpenId}, tools ? "call:functions.get_weather{city:"
+                                            : "call:get_weather{city:")) {
             tokens.push_back(id);
         }
         tokens.push_back(kQuoteId);
@@ -647,6 +650,64 @@ int main() {
                    nlohmann::json({{"a:b", 1}, {"c", "x"}}),
                "quoted keys keep no quotes: " + call.arguments_json);
         expect(!parse_gemma_call("call:f{\"a:1}", call), "reject an unclosed quoted key");
+    }
+    {
+        // Values the model writes as JSON strings: separators and braces inside them, escapes, an
+        // empty one, in an array, with spaces around them.
+        ninfer::GeneratedToolCall call;
+        expect(parse_gemma_call(R"(call:f{city:"Paris, France",b:"x}",c:"a \"b\"\n",d:"",)"
+                                R"(e:["1", "2,3"] , g: "z" ,h:3})",
+                                call),
+               "parse plain quoted values");
+        expect(nlohmann::json::parse(call.arguments_json) ==
+                   nlohmann::json({{"city", "Paris, France"},
+                                   {"b", "x}"},
+                                   {"c", "a \"b\"\n"},
+                                   {"d", ""},
+                                   {"e", {"1", "2,3"}},
+                                   {"g", "z"},
+                                   {"h", 3}}),
+               "plain quotes are no part of the value: " + call.arguments_json);
+        // Quotes inside the text that nothing separates, a raw line break, and text that only
+        // starts with a quote.
+        expect(parse_gemma_call("call:f{a:\"say \"hi\" now\",b:\"x\ny\",c:\"d\" e}", call),
+               "parse irregular plain quotes");
+        expect(nlohmann::json::parse(call.arguments_json) ==
+                   nlohmann::json({{"a", "say \"hi\" now"}, {"b", "x\ny"}, {"c", "\"d\" e"}}),
+               "irregular plain quotes: " + call.arguments_json);
+    }
+    {
+        // A string opened by the quote token and closed by something else: the next argument's
+        // quote token shows where it ended, or the call's closing brackets.
+        ninfer::GeneratedToolCall call;
+        for (const std::string closer : {"\"", "</td>"}) {
+            expect(parse_gemma_call("call:f{caption:" + q + "a, <b>cat</b>" + closer +
+                                        ",prompt:" + q + "b" + q + "}",
+                                    call),
+                   "parse a string closed by " + closer);
+            expect(nlohmann::json::parse(call.arguments_json) ==
+                       nlohmann::json({{"caption", "a, <b>cat</b>"}, {"prompt", "b"}}),
+                   "a string closed by " + closer + ": " + call.arguments_json);
+            expect(parse_gemma_call("call:f{n:1,caption:" + q + "a" + closer + "}", call) &&
+                       nlohmann::json::parse(call.arguments_json) ==
+                           nlohmann::json({{"n", 1}, {"caption", "a"}}),
+                   "a last string closed by " + closer + ": " + call.arguments_json);
+        }
+        // Nothing marks the end, or the tag is the text's own.
+        expect(!parse_gemma_call("call:f{caption:" + q + "a,prompt:" + q + "b" + q + "}", call),
+               "reject a string without an end");
+        expect(
+            !parse_gemma_call("call:f{caption:" + q + "<b>a</b>,prompt:" + q + "b" + q + "}", call),
+            "reject a string whose last tag is its own");
+    }
+    {
+        // An empty marker pair beside a call leaves no text.
+        std::string streamed;
+        const auto terminal =
+            run_bytewise("<|tool_call>call:a{x:1}<tool_call|><|tool_call><tool_call|>", streamed);
+        expect(terminal.tool_calls.size() == 1 && streamed.empty() &&
+                   terminal.diagnostics.fallback_reason == ToolCallParseFallbackReason::None,
+               "an empty marker pair is dropped: '" + streamed + "'");
     }
     {
         // Streamed with the markers split across feeds, text before the call kept as content.

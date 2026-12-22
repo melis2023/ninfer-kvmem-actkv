@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/deepseek_v41/model.h"
 
 #include "artifact/binder.h"
@@ -147,6 +148,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw artifact::ArtifactError("the artifact's text component is not DeepseekV41ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory(), options.loop_depth);
+    override_experts_per_token(config.top_k_experts, config.num_experts,
+                               options.experts_per_token);
     if (!options.dspine.empty()) {
         if (options.dspark) {
             throw std::invalid_argument("DeepSeek-V4.1 drafts with one drafter: its DSpark drafter "
@@ -322,7 +325,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         drafter.tap_norm         = b.direct("dspark/tap_norm", {h}, QType::FP32);
         drafter.final_norm       = b.direct("dspark/final_norm", {h}, QType::FP32);
-        drafter.markov_embed     = b.direct("dspark/markov_embed", {config.vocab_size, rank});
+        // A step reads one row of the Markov embedding (the predecessor's) and the whole head:
+        // the embedding stays in mapped host memory, the head on the device.
+        drafter.markov_embed     = b.direct("dspark/markov_embed", {config.vocab_size, rank},
+                                            QType::BF16, artifact::Residency::Mapped);
         drafter.markov_head      = b.direct("dspark/markov_head", {config.vocab_size, rank});
         drafter.confidence       = b.direct("dspark/confidence", {h + rank}, QType::FP32);
         const std::uint64_t de   = dspark_config->experts;
@@ -425,6 +431,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
     StoredExpertBanks stored_experts(
@@ -437,6 +444,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto backing         = artifact::materialize(
         reader, std::move(materialization), device, observer, nullptr,
         {.files_after_bytes    = options.expert_host_bytes,
+         .locked_after_bytes   = options.expert_locked_bytes,
          .device_shortage_hint = qwen3_5::loading::device_experts_hint(options.experts, true)});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
@@ -458,7 +466,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
     }
     if (!options.dspine.empty()) {
-        model->dspine_ = dspine::load_model(options.dspine, device, observer);
+        model->dspine_ = dspine::load_model(options.dspine, device, observer, {}, reader.weights());
     }
     return model;
 }

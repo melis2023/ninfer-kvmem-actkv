@@ -1313,7 +1313,7 @@ void residual_case(const std::string& name, const RowsCase& c, Product kind, boo
 
 // ---- Routing ------------------------------------------------------------------------------------
 
-void route_case(int tokens, bool scales, std::mt19937& rng) {
+void route_case(int tokens, bool scales, std::mt19937& rng, int top = kTopK) {
     auto logits = normal(std::size_t(tokens) * kExperts, 2.0f, rng);
     auto bias   = normal(kExperts, 0.05f, rng);
     // Row 0: experts 100, 40, 9 and 3 tie on the selection, in three warps; lower ids go first.
@@ -1324,14 +1324,14 @@ void route_case(int tokens, bool scales, std::mt19937& rng) {
     for (auto& v : gu_scale) { v = unit(rng); }
     for (auto& v : down_scale) { v = unit(rng); }
     DeviceBuffer d_logits = upload(logits), d_bias = upload(bias), d_gu = upload(gu_scale),
-                 d_down = upload(down_scale), ids(std::size_t(tokens) * kTopK * 4),
-                 weights(std::size_t(tokens) * kTopK * 4), pair(std::size_t(tokens) * kTopK * 4);
+                 d_down = upload(down_scale), ids(std::size_t(tokens) * top * 4),
+                 weights(std::size_t(tokens) * top * 4), pair(std::size_t(tokens) * top * 4);
     k::RouteArgs a;
     a.hidden        = kHidden;
     a.tokens        = tokens;
     a.bias          = as<float>(d_bias);
     a.experts       = kExperts;
-    a.top_k         = kTopK;
+    a.top_k         = top;
     a.scale         = 8.0f;
     a.gate_up_scale = scales ? as<float>(d_gu) : nullptr;
     a.down_scale    = scales ? as<float>(d_down) : nullptr;
@@ -1352,9 +1352,9 @@ void route_case(int tokens, bool scales, std::mt19937& rng) {
     k::route(a, nullptr);
     sync("route");
     const bool route_zeroed = zeroed();
-    const auto gi = download<std::int32_t>(ids, std::size_t(tokens) * kTopK);
-    const auto gw = download<float>(weights, std::size_t(tokens) * kTopK);
-    const auto gp = download<float>(pair, std::size_t(tokens) * kTopK);
+    const auto gi = download<std::int32_t>(ids, std::size_t(tokens) * top);
+    const auto gw = download<float>(weights, std::size_t(tokens) * top);
+    const auto gp = download<float>(pair, std::size_t(tokens) * top);
     int wrong = 0, near = 0;
     Error e;
     for (int t = 0; t < tokens; ++t) {
@@ -1366,15 +1366,15 @@ void route_case(int tokens, bool scales, std::mt19937& rng) {
             return l.first > r.first || (l.first == r.first && l.second < r.second);
         });
         // A margin below FP32's resolution may order either way.
-        if (std::abs(sel[kTopK - 1].first - sel[kTopK].first) < 1e-6 && t != 0) {
+        if (std::abs(sel[top - 1].first - sel[top].first) < 1e-6 && t != 0) {
             ++near;
             continue;
         }
         double sum = 0;
-        for (int j = 0; j < kTopK; ++j) { sum += sigmoid(logits[std::size_t(t) * kExperts + sel[j].second]); }
-        for (int j = 0; j < kTopK; ++j) {
+        for (int j = 0; j < top; ++j) { sum += sigmoid(logits[std::size_t(t) * kExperts + sel[j].second]); }
+        for (int j = 0; j < top; ++j) {
             const int x = sel[j].second;
-            const std::size_t at = std::size_t(t) * kTopK + j;
+            const std::size_t at = std::size_t(t) * top + j;
             wrong += gi[at] != x ? 1 : 0;
             const double w = sigmoid(logits[std::size_t(t) * kExperts + x]) / (sum + 1e-20) * 8.0 *
                              (scales ? down_scale[x] : 1.0);
@@ -1393,7 +1393,7 @@ void route_case(int tokens, bool scales, std::mt19937& rng) {
     // The sorted route: the same choices and weights, and the pairs grouped as
     // gguf::moe_sort_routes groups route_kernel's ids (each expert's pairs as a set: its order
     // within an expert is its own).
-    const int pairs = tokens * kTopK;
+    const int pairs = tokens * top;
     DeviceBuffer ids2(std::size_t(pairs) * 4), weights2(std::size_t(pairs) * 4),
         pair2(std::size_t(pairs) * 4), space(gguf::moe_routing_bytes(kExperts, pairs)),
         space2(gguf::moe_routing_bytes(kExperts, pairs));
@@ -2138,6 +2138,7 @@ int main() {
         route_case(3, true, rng);
         route_case(8, false, rng);
         route_case(64, true, rng);
+        route_case(8, true, rng, 16);
         situ_case(rng);
         elementwise_case(rng);
         for (const int tokens : {1, 8, 300}) {

@@ -36,7 +36,7 @@ def main():
     if not table.exists() or not table_receipt.exists():
         table_dir.mkdir(exist_ok=True)
         print(json.dumps({"stage": "download_public_iq4_table"}), flush=True)
-        downloaded = Path(hf_hub_download("WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-v3",
+        downloaded = Path(hf_hub_download("WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all",
             "Qwen3.8-Flash-Next-ngram-table-IQ4_NL-ninfer-v3.ninfer",
             revision="6d7c2a69e8c5fd7813c864c6f6fa4be6f0e17cc3", local_dir=table_dir))
         expected = "261c5beae5dcec0a0dfe1914e15fc09c398099fdb08f2715379eb89867f6673a"

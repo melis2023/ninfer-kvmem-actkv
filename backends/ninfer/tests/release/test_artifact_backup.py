@@ -47,7 +47,7 @@ class ArtifactBackupTest(unittest.TestCase):
         (self.root / self.name).mkdir()
         (self.root / self.name / "BUILD-INFO.json").write_text(json.dumps(
             dict(source_revision=self.revision, platform="linux-x64")))
-        self.volume = self.root / (self.name + ".tar.gz.001")
+        self.volume = self.root / (self.name + ".tar.zst.001")
         self.volume.write_bytes(b"archive content")
         self.manifest = self.root / ("SHA256SUMS-" + self.name + ".txt")
         self.manifest.write_text(f"{BACKUP.digest(self.volume)}  {self.volume.name}\n")
@@ -70,8 +70,8 @@ class ArtifactBackupTest(unittest.TestCase):
     def test_universal_linux_archive_is_preserved(self):
         name = 'ninfer-linux-x64-cuda12.9-13.4-' + 'a' * 12
         (self.root / self.name).rename(self.root / name)
-        self.volume.rename(self.root / (name + '.tar.gz.001'))
-        volume = self.root / (name + '.tar.gz.001')
+        self.volume.rename(self.root / (name + '.tar.zst.001'))
+        volume = self.root / (name + '.tar.zst.001')
         manifest = self.root / ('SHA256SUMS-' + name + '.txt')
         manifest.write_text(f'{BACKUP.digest(volume)}  {volume.name}\n')
         api = Bucket()
@@ -112,7 +112,7 @@ class ArtifactBackupTest(unittest.TestCase):
         BACKUP.archive(api, self.manifest, self.revision, "100", self.ref)
         BACKUP.archive(api, self.manifest, self.revision, "300", "refs/heads/other")
         kind = next(key for key in api.files if "/100/" in key).rsplit("/100/", 1)[0]
-        api.files[f"{kind}/400/partial.tar.gz.001"] = b"upload of a newer run in progress"
+        api.files[f"{kind}/400/partial.tar.zst.001"] = b"upload of a newer run in progress"
         BACKUP.archive(api, self.manifest, self.revision, "200", self.ref)
         # A rerun of an older run must not replace the newer backup.
         BACKUP.archive(api, self.manifest, self.revision, "150", self.ref)

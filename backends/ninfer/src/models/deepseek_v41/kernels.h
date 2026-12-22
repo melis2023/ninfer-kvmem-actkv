@@ -239,6 +239,20 @@ void index_scores(const ScoreArgs& args, cudaStream_t stream);
 void candidate_lists(const std::uint32_t* mask, int words, int tokens, int group, int capacity,
                      std::int32_t* list, std::int32_t* counts, cudaStream_t stream);
 
+// A split selection (select_candidates, select_topk): `parts` CTAs a row, each of a part of the
+// row's values, the last of them to finish selecting among the parts' choices `chosen`
+// [T][parts][k], with a counter a row, `done` [T], zero before each call and after it. One part
+// selects each row in one CTA. The result is the one CTA's.
+struct SelectSplit {
+    int parts            = 1;
+    std::int32_t* chosen = nullptr;
+    unsigned* done       = nullptr;
+};
+// The parts of a split selection of each of `count` rows' k of at most n values on a device of
+// `multiprocessors` SMs: about sqrt(n / k), where the parts' and the choices' selections take as
+// long; 1 below three parts and where the rows alone fill half the SMs.
+int select_parts(int n, int k, int count, int multiprocessors);
+
 // The candidate blocks of each row (scores [T][width] of its visible positions): the `keep` blocks
 // of `block` positions with the highest maximum score, the block of its last visible position
 // always among them, blocks without a finite score never (lower block first among equal maxima);
@@ -246,7 +260,8 @@ void candidate_lists(const std::uint32_t* mask, int words, int tokens, int group
 // `stride` is at least the blocks of `width` positions.
 void select_candidates(const float* scores, int width, int tokens, const std::int32_t* positions,
                        int ratio, int block, int keep, std::uint32_t* mask, int words,
-                       float* scratch, int stride, cudaStream_t stream);
+                       float* scratch, int stride, cudaStream_t stream,
+                       const SelectSplit& split = {});
 
 // The k highest finite scores of each row's visible positions (lower position first among equal
 // scores), as positions in ascending order, -1 past the row's count: out [T][k].
@@ -262,7 +277,7 @@ struct ListedRows {
 };
 void select_topk(const float* scores, int width, int tokens, const std::int32_t* positions,
                  int ratio, int k, const ListedRows& listed, std::int32_t* out,
-                 cudaStream_t stream);
+                 cudaStream_t stream, const SelectSplit& split = {});
 
 // Sparse attention of each row's heads over its window (positions p - window_size + 1 .. p, none
 // below window_floor, from slot position % ring of the window cache, window_size at most the ring
@@ -323,6 +338,9 @@ void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
                            const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
+// Fused clamped_swiglu + quantize_vector_activation (non-transposed planar q8_1) for decode.
+void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                           const float* scale, int per_token, void* out_q8, cudaStream_t stream);
 
 // y[t] += the routed experts' output: sum_k weights[t * top_k + k] rows[t * top_k + k], or the
 // 2^-32 fixed-point sums fixed[t].

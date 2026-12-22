@@ -4,7 +4,7 @@
 // decoder (kv_sealed_host.h), on sequences of calls of every width: the edge store's rows, the
 // pages a call seals, taps, batches with masked columns, gates, and bytes that do not depend on how
 // the rows were cut into calls. The same for kv_cache_append and the sparse attention that follows
-// it, over selected blocks.
+// it, over selected blocks, and over selected single positions (Mistral 5: blocks with row masks).
 
 #include "core/arena.h"
 #include "core/device_buffer.h"
@@ -18,6 +18,7 @@
 #include "ops/kv_sealed_host.h"
 #include "ops/op_tester.h"
 #include "ops/softmax_attention/dense/sealed/sealed_attention.h"
+#include "ops/sparse_attention/sealed.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1342,6 +1343,195 @@ int sparse_case(Geometry geometry, KvCacheStorage storage, const std::vector<int
     return failures + cache.verify_guards("sparse");
 }
 
+// Mistral 5's lists: each query reads `share` of the positions up to its own, at most 2048, as the
+// blocks that hold them with a mask of their rows and no own block apart, `group` query heads a CTA.
+int positions_case(Geometry geometry, KvCacheStorage storage, const std::vector<int>& widths,
+                   double share, double peak, std::uint32_t seed, Worst& worst) {
+    constexpr int kMost = ops::sealed::kSparseMostEntries;
+    const int rows = std::accumulate(widths.begin(), widths.end(), 0), dim = geometry.dim;
+    const int group = std::min(16, geometry.q_heads / geometry.kv_heads);
+    const int head_groups = geometry.q_heads / geometry.kv_heads / group;
+    std::mt19937 g(seed);
+    Sequence sequence = make_sequence(geometry, rows, 1, g);
+    Cache cache(geometry, storage, 2, (rows + kPage - 1) / kPage, 5, seed + 1, true);
+    const std::size_t width_kv = static_cast<std::size_t>(geometry.kv_heads) * dim;
+    const std::size_t q_row    = static_cast<std::size_t>(geometry.q_heads) * dim;
+    std::map<std::array<int, 3>, std::vector<double>> decoded;
+    const auto stored = [&](bool role, int position, int head, int window) {
+        const int page = position / kPage;
+        if (page == 0 || page >= window) {
+            return edge_row((role ? sequence.values : sequence.keys).row(position, head), dim);
+        }
+        auto [at, fresh] = decoded.try_emplace({role ? 1 : 0, page, head});
+        if (fresh) { at->second = cache.sealed_rows(role, 1, page, head); }
+        const auto row = at->second.begin() + static_cast<std::ptrdiff_t>(position % kPage) * dim;
+        return std::vector<double>(row, row + dim);
+    };
+    int failures = 0;
+    for (const int width : widths) {
+        const int first = sequence.length;
+        const std::string label =
+            std::string("positions ") + name_of(storage) + " h" + std::to_string(geometry.q_heads) +
+            "kv" + std::to_string(geometry.kv_heads) + " T=" + std::to_string(width) + " at " +
+            std::to_string(first) + " share " + std::to_string(share);
+        const auto part = [&](const Rows& from) {
+            const auto begin = from.data.begin() + static_cast<std::ptrdiff_t>(first * width_kv);
+            return std::vector<float>(begin, begin + static_cast<std::ptrdiff_t>(width * width_kv));
+        };
+        std::vector<float> queries(static_cast<std::size_t>(width) * q_row);
+        std::normal_distribution<float> normal;
+        std::vector<std::int32_t> positions(static_cast<std::size_t>(width)), counts, blocks;
+        std::vector<std::uint8_t> masks;
+        std::vector<std::vector<int>> chosen;
+        for (int w = 0; w < width; ++w) {
+            const int position = first + w;
+            positions[static_cast<std::size_t>(w)] = position;
+            std::vector<int> all(static_cast<std::size_t>(position + 1));
+            std::iota(all.begin(), all.end(), 0);
+            std::shuffle(all.begin(), all.end(), g);
+            const int taken = std::clamp(static_cast<int>(std::ceil((position + 1) * share)), 1,
+                                         std::min(kMost, position + 1));
+            all.resize(static_cast<std::size_t>(taken));
+            std::sort(all.begin(), all.end());
+            std::vector<std::int32_t> list;
+            std::vector<std::uint8_t> rows_of;
+            for (const int t : all) {
+                if (list.empty() || list.back() != t / 4) {
+                    list.push_back(t / 4);
+                    rows_of.push_back(0);
+                }
+                rows_of.back() = static_cast<std::uint8_t>(rows_of.back() | 1U << (t % 4));
+            }
+            counts.push_back(static_cast<std::int32_t>(list.size()));
+            list.resize(kMost, -1);
+            rows_of.resize(kMost, 0);
+            blocks.insert(blocks.end(), list.begin(), list.end());
+            masks.insert(masks.end(), rows_of.begin(), rows_of.end());
+            for (int h = 0; h < geometry.q_heads; ++h) {
+                float* q = queries.data() + static_cast<std::size_t>(w) * q_row +
+                           static_cast<std::size_t>(h) * dim;
+                // Pulled towards a chosen row of the KV head.
+                const int toward = all[g() % all.size()];
+                const float* key = sequence.keys.row(toward, h / (group * head_groups));
+                for (int d = 0; d < dim; ++d) {
+                    q[d] = normal(g) + static_cast<float>(peak * (h % 3)) * key[d];
+                }
+            }
+            chosen.push_back(std::move(all));
+        }
+        round_to_bf16(queries);
+        DeviceBuffer dk = to_device_bf16(part(sequence.keys)), dq = to_device_bf16(queries),
+                     dv = to_device_bf16(part(sequence.values)), dp = to_device(positions),
+                     dn = to_device(counts), ds = to_device(blocks), dm = to_device(masks);
+        PagedKVLayerView view   = cache.layer(1, sequence.slot);
+        const auto window_bytes = static_cast<std::size_t>(
+            std::max<std::int64_t>(64, sealed_kv_window_bytes(dim, geometry.kv_heads, width)));
+        GuardedDeviceBuffer window[2] = {GuardedDeviceBuffer(window_bytes),
+                                         GuardedDeviceBuffer(window_bytes)};
+        for (auto& plane : window) { plane.fill(0xFF); }
+        const bool windowed = width > kSealedKVStoreColumns;
+        if (windowed) {
+            view.edges.key_window   = static_cast<std::uint8_t*>(window[0].data());
+            view.edges.value_window = static_cast<std::uint8_t*>(window[1].data());
+        }
+        ops::kv_cache_append(Tensor(dk.p, DType::BF16, {dim, geometry.kv_heads, width}),
+                             Tensor(dv.p, DType::BF16, {dim, geometry.kv_heads, width}),
+                             Tensor(dp.p, DType::I32, {width}), view, nullptr);
+        GuardedDeviceBuffer memory(
+            std::max<std::size_t>(64, ops::sealed::sparse_attention_workspace_bytes(geometry.q_heads, width)));
+        GuardedDeviceBuffer out(queries.size() * 2);
+        memory.fill(0xFF);
+        out.fill(0x77);
+        WorkspaceArena workspace(DeviceSpan{memory.data(), memory.bytes()});
+        const ops::sealed::SparseCache own{
+            .first       = static_cast<const int*>(dp.p),
+            .key_pages   = static_cast<const std::uint8_t*>(view.k_pages.data),
+            .value_pages = static_cast<const std::uint8_t*>(view.v_pages.data),
+            .table       = static_cast<const std::int32_t*>(view.block_table.data),
+            .key_store   = view.edges.keys + view.edges.slot_bytes * view.edges.slot,
+            .value_store = view.edges.values + view.edges.slot_bytes * view.edges.slot};
+        ops::sealed::sparse_attention({.q            = static_cast<const __nv_bfloat16*>(dq.p),
+                                  .selected     = static_cast<const int*>(ds.p),
+                                  .counts       = static_cast<const int*>(dn.p),
+                                  .masks        = static_cast<const std::uint8_t*>(dm.p),
+                                  .stride       = kMost,
+                                  .own          = false,
+                                  .key_window   = windowed ? view.edges.key_window : nullptr,
+                                  .value_window = windowed ? view.edges.value_window : nullptr,
+                                  .window_pages = sealed_kv_window_pages(width),
+                                  .scale        = kScale,
+                                  .tokens       = width,
+                                  .kv_heads     = geometry.kv_heads,
+                                  .group        = group,
+                                  .head_groups  = head_groups,
+                                  .format = ops::sealed::format_of(storage, ops::sealed::ValueOrder::Runs)},
+                                 std::span(&own, 1), workspace,
+                                 static_cast<__nv_bfloat16*>(out.data()), {}, nullptr);
+        cuda_synchronize();
+        const auto got = from_device<std::uint16_t>(out.data(), queries.size());
+        sequence.length += width;
+        if (!windowed) {
+            for (int page = std::max(1, first / kPage); page < sequence.length / kPage; ++page) {
+                cache.seal(1, sequence.slot, page);
+            }
+        }
+        failures += out.verify_guards(label.c_str()) + memory.verify_guards(label.c_str()) +
+                    window[0].verify_guards(label.c_str()) + window[1].verify_guards(label.c_str());
+        failures += check_store(label, cache, sequence);
+        const int cells = width * geometry.q_heads;
+        for (int i = 0; i < 24 && failures < 8; ++i) {
+            const int cell =
+                i < 2 ? i * (cells - 1) : static_cast<int>(g() % static_cast<unsigned>(cells));
+            const int w = cell / geometry.q_heads, h = cell % geometry.q_heads,
+                      position = first + w;
+            const int edge     = std::max(1, position / kPage - 1);
+            const int head     = h / (group * head_groups);
+            const float* row   = queries.data() + static_cast<std::size_t>(cell) * dim;
+            std::vector<double> q(row, row + dim);
+            sealed::rotate(q.data(), dim);
+            std::vector<std::vector<double>> keys, values;
+            for (const int t : chosen[static_cast<std::size_t>(w)]) {
+                keys.push_back(stored(false, t, head, edge));
+                values.push_back(stored(true, t, head, edge));
+            }
+            const auto error_of = [&](const std::vector<double>& read) {
+                std::vector<double> score, want(static_cast<std::size_t>(dim), 0.0);
+                for (const auto& key : keys) {
+                    score.push_back(kScale *
+                                    std::inner_product(key.begin(), key.end(), read.begin(), 0.0));
+                }
+                const double top = *std::max_element(score.begin(), score.end());
+                double mass = 0.0, norms = 0.0;
+                for (std::size_t t = 0; t < values.size(); ++t) {
+                    const double p = std::exp(score[t] - top);
+                    for (std::size_t d = 0; d < want.size(); ++d) { want[d] += p * values[t][d]; }
+                    mass += p;
+                    norms += p * std::sqrt(std::inner_product(values[t].begin(), values[t].end(),
+                                                              values[t].begin(), 0.0));
+                }
+                sealed::rotate(want.data(), dim);
+                double miss = 0.0;
+                for (std::size_t d = 0; d < want.size(); ++d) {
+                    const std::size_t at = static_cast<std::size_t>(cell) * dim + d;
+                    miss += std::pow(bf16_to_f32(got[at]) - want[d] / mass, 2);
+                }
+                return std::sqrt(miss) / (norms / mass);
+            };
+            const double rounded = error_of(query_row(q)), given = error_of(q);
+            worst.row   = std::max(worst.row, rounded);
+            worst.query = std::max(worst.query, given);
+            if (!(rounded <= kWorstRow && given <= kWorstQuery)) {
+                std::cerr << label << ": position " << position << " query head " << h << ": error "
+                          << rounded << " against the rounded query, " << given
+                          << " against the query\n";
+                ++failures;
+            }
+        }
+        if (failures != 0) { break; }
+    }
+    return failures + cache.verify_guards("positions");
+}
+
 // A decode group: the sequences of `lengths` rows attend each with one query, in one call with the
 // bytes of their own calls.
 int group_case(Geometry geometry, KvCacheStorage storage, const std::vector<int>& lengths,
@@ -1448,6 +1638,16 @@ int main() {
             failures += sparse_case(geometry, storage, {1500, 7, 130, 1}, 0.02, 0.0, ++seed, worst);
             failures += group_case(geometry, storage, {900, 3, 64, 2700, 130, 193, 1, 77}, ++seed);
             failures += group_case(geometry, storage, {2048, 1}, ++seed);
+        }
+        // Mistral 5 Nano and Flash: one KV head of 16 and of 32 query heads.
+        for (const Geometry& geometry : {Geometry{256, 16, 1}, Geometry{256, 32, 1}}) {
+            failures +=
+                positions_case(geometry, storage, {1, 2, 5, 300, 1, 8, 3, 9, 64, 33, 2, 200, 1, 70},
+                               1.0, 0.2, ++seed, worst);
+            failures += positions_case(geometry, storage, {2100, 1, 1024, 4, 2, 1, 60, 500, 1},
+                                       0.45, 0.4, ++seed, worst);
+            failures +=
+                positions_case(geometry, storage, {1500, 7, 130, 1}, 0.02, 0.0, ++seed, worst);
         }
         std::cout << name_of(storage) << " sparse failures=" << failures << " worst row error "
                   << worst.row << " against the rounded query, " << worst.query

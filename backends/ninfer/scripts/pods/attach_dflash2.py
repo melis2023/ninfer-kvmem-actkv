@@ -3,10 +3,12 @@
 
 From a llama.cpp GGUF (``--gguf``), every drafter matrix keeps its ggml blocks as stored
 (``gguf_blocks_v1``); the norms and the convolution bases, F32 words in the GGUF whose values are
-BF16, become BF16 words (a value that is not BF16 is refused). From an SGLang safetensors release
+BF16, become BF16 words (a value that is not BF16 is refused). The selector reads its two codebooks
+as Q4_0 rows or BF16 words; ``--codebooks-gguf`` takes them from a Q4_0 GGUF of the same drafter
+where ``--gguf`` stores another type (Q8_0). From an SGLang safetensors release
 (``--safetensors``, RadixArk's Qwen4-35B-A3B drafter), every tensor keeps its BF16 words, or
-``--matrix-format q8_0`` stores the projections as ggml Q8_0 blocks (quantize_row_q8_0_ref); the
-selector's codebooks stay BF16 either way. Each layer's context K/V projections share the block's
+``--matrix-format q8_0`` or ``q4_0`` stores the projections as ggml Q8_0 or Q4_0 blocks
+(quantize_row_q8_0_ref, quantize_row_q4_0_ref); the selector's codebooks stay BF16 either way. Each layer's context K/V projections share the block's
 own K/V objects, as in the official recipe, and the drafter invokes the target's output head with
 the activation contract the target declares for its own final hidden state. The component's config
 is the release's ``config.json``, checked against the target's text geometry, with the feature the
@@ -15,6 +17,7 @@ release (incoai's Flash-Next drafter), the next layer's attention read of them f
 release (as SGLang serves RadixArk's Qwen4-35B-A3B drafter).
 """
 import argparse
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -26,12 +29,15 @@ from scripts.pods.attach_mtp import spec, verify_copy
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import TensorSpec
 from tools.artifact.writer import ArtifactWriter
-from tools.artifact.formats import GGUF_Q8_0
-from tools.convert.gguf_blocks import quantize_q8_0
+from tools.artifact.formats import GGUF_Q4_0, GGUF_Q8_0
+from tools.convert.gguf_blocks import quantize_q4_0, quantize_q8_0
 from tools.convert.qwen3_5 import draft_config
 from tools.convert.sources.gguf import BLOCK_FORMATS, TYPE_F32, GGUFFile
 
 PREFIX = "dflash2-import/"
+
+# The selector's two codebooks in a GGUF release.
+CODEBOOKS = ("selector_predecessor.weight", "selector_successor.weight")
 
 # Logical parameter (after "dflash2/") -> GGUF tensor, the drafter-wide tensors.
 GLOBAL = {
@@ -143,13 +149,14 @@ def safetensors_name(parameter):
 
 
 class Encoded:
-    """The drafter's objects, read from the GGUF in the form the artifact stores them."""
+    """The drafter's objects, read from the GGUF in the form the artifact stores them. ``codebooks``,
+    another GGUF of the same drafter, supplies the selector's two codebooks instead."""
 
     # A GGUF projection must keep its blocks: its F32 words hold only the norms and bases.
     bf16_projections = False
 
-    def __init__(self, gguf):
-        self.gguf, self.objects = gguf, {}
+    def __init__(self, gguf, codebooks=None):
+        self.gguf, self.codebooks, self.objects = gguf, codebooks, {}
         self.tensors = set(gguf.tensors)
 
     @staticmethod
@@ -157,40 +164,48 @@ class Encoded:
         return source_name(parameter)
 
     def add(self, object_id, tensor, shape):
-        info = self.gguf.info(tensor)
+        codebook = tensor in CODEBOOKS
+        source = self.codebooks if codebook and self.codebooks is not None else self.gguf
+        info = source.info(tensor)
         if tuple(info.shape) != tuple(shape):
             raise ValueError(f"{tensor}: shape {info.shape}, expected {shape}")
         if info.type_id in BLOCK_FORMATS:
             fmt = BLOCK_FORMATS[info.type_id]
-            self.objects[object_id] = ("blocks", tensor)
+            # The selector reads its codebooks as Q4_0 rows or BF16 words.
+            if codebook and fmt.name != GGUF_Q4_0.name:
+                raise ValueError(f"{tensor}: {info.type_name} codebook; the selector reads Q4_0 "
+                                 "rows or BF16 (--codebooks-gguf takes both codebooks from a Q4_0 "
+                                 "GGUF of the same drafter)")
+            self.objects[object_id] = ("blocks", source, tensor)
             return TensorSpec(object_id, tuple(shape), fmt.name, "gguf_blocks_v1")
         if info.type_id != TYPE_F32:
             raise ValueError(f"{tensor}: unsupported GGUF type {info.type_name}")
-        words = self.gguf.read_direct(tensor).astype("<f4").view("<u4")
+        words = source.read_direct(tensor).astype("<f4").view("<u4")
         if np.any(words & 0xFFFF):
             raise ValueError(f"{tensor}: F32 words are not BF16 values")
         self.objects[object_id] = ("bf16", (words >> 16).astype("<u2").tobytes())
         return TensorSpec(object_id, tuple(shape), "bf16", "contiguous_le_v1")
 
     def iter_object(self, object_id):
-        kind, value = self.objects[object_id]
+        kind, *value = self.objects[object_id]
         if kind == "bf16":
-            yield value
+            yield value[0]
             return
-        data = self.gguf.tensor_bytes(value)
+        source, tensor = value
+        data = source.tensor_bytes(tensor)
         for begin in range(0, len(data), 8 << 20):
             yield data[begin:begin + (8 << 20)].tobytes()
 
 
 class SafetensorsEncoded:
     """The drafter's objects from an SGLang safetensors release: BF16 words as stored, or the
-    projections as Q8_0 blocks (``matrix_format="q8_0"``)."""
+    projections as Q8_0 or Q4_0 blocks (``matrix_format="q8_0"`` or ``"q4_0"``)."""
 
     bf16_projections = True
 
     def __init__(self, path, matrix_format="bf16"):
-        if matrix_format not in ("bf16", "q8_0"):
-            raise ValueError(f"matrix format {matrix_format!r}: expected bf16 or q8_0")
+        if matrix_format not in ("bf16", "q8_0", "q4_0"):
+            raise ValueError(f"matrix format {matrix_format!r}: expected bf16, q8_0 or q4_0")
         self.path, self.matrix_format, self.objects = Path(path), matrix_format, {}
         with self.path.open("rb") as stream:
             size = int.from_bytes(stream.read(8), "little")
@@ -217,11 +232,12 @@ class SafetensorsEncoded:
         info = self.header[tensor]
         if info["dtype"] != "BF16" or tuple(info["shape"]) != tuple(shape):
             raise ValueError(f"{tensor}: {info['dtype']} {info['shape']}, expected BF16 {shape}")
-        if projection and self.matrix_format == "q8_0":
+        if projection and self.matrix_format != "bf16":
             if shape[-1] % 32:
-                raise ValueError(f"{tensor}: rows are not whole Q8_0 blocks")
-            self.objects[object_id] = ("q8_0", tensor, shape)
-            return TensorSpec(object_id, tuple(shape), GGUF_Q8_0.name, "gguf_blocks_v1")
+                raise ValueError(f"{tensor}: rows are not whole {self.matrix_format} blocks")
+            self.objects[object_id] = (self.matrix_format, tensor, shape)
+            block = GGUF_Q8_0 if self.matrix_format == "q8_0" else GGUF_Q4_0
+            return TensorSpec(object_id, tuple(shape), block.name, "gguf_blocks_v1")
         self.objects[object_id] = ("bf16", tensor, shape)
         return TensorSpec(object_id, tuple(shape), "bf16", "contiguous_le_v1")
 
@@ -234,9 +250,10 @@ class SafetensorsEncoded:
                 yield data[begin:begin + (8 << 20)]
             return
         rows = words.reshape(shape[0], -1)
+        quantize = quantize_q8_0 if kind == "q8_0" else quantize_q4_0
         for begin in range(0, shape[0], 4096):
             values = (rows[begin:begin + 4096].astype("<u4") << 16).view("<f4")
-            yield quantize_q8_0(values).tobytes()
+            yield quantize(values).tobytes()
 
 
 def plan(base, encoded, raw_config, target_feature=None):
@@ -365,8 +382,11 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--gguf", type=Path, help="the drafter's llama.cpp GGUF")
     source.add_argument("--safetensors", type=Path, help="the drafter's SGLang safetensors")
-    parser.add_argument("--matrix-format", choices=("bf16", "q8_0"), default="bf16",
-                        help="safetensors projections: BF16 as released, or Q8_0 blocks")
+    parser.add_argument("--codebooks-gguf", type=Path,
+                        help="the selector's two codebooks from this GGUF of the same drafter "
+                             "(Q4_0), the other tensors from --gguf")
+    parser.add_argument("--matrix-format", choices=("bf16", "q8_0", "q4_0"), default="bf16",
+                        help="safetensors projections: BF16 as released, or Q8_0 or Q4_0 blocks")
     parser.add_argument("--config", type=Path, required=True, help="the drafter's config.json")
     parser.add_argument("--target-feature", choices=("stream_mean", "attention_read"),
                         help="what the drafter reads at its taps (default: stream_mean from "
@@ -382,10 +402,18 @@ def main():
         if args.matrix_format != "bf16":
             parser.error("--matrix-format applies to --safetensors")
         provenance["gguf_sha256"] = file_sha(args.gguf)
-        with Artifact(args.base) as base, GGUFFile(args.gguf) as gguf:
-            report = attach(base, Encoded(gguf), raw, args.output, provenance=provenance,
-                            target_feature=args.target_feature)
+        with contextlib.ExitStack() as stack:
+            base = stack.enter_context(Artifact(args.base))
+            gguf = stack.enter_context(GGUFFile(args.gguf))
+            codebooks = None
+            if args.codebooks_gguf is not None:
+                provenance["codebooks_gguf_sha256"] = file_sha(args.codebooks_gguf)
+                codebooks = stack.enter_context(GGUFFile(args.codebooks_gguf))
+            report = attach(base, Encoded(gguf, codebooks), raw, args.output,
+                            provenance=provenance, target_feature=args.target_feature)
     else:
+        if args.codebooks_gguf is not None:
+            parser.error("--codebooks-gguf applies to --gguf")
         provenance["safetensors_sha256"] = file_sha(args.safetensors)
         provenance["matrix_format"] = args.matrix_format
         with Artifact(args.base) as base:

@@ -40,6 +40,7 @@ ninfer_add_op_test(ninfer_linear_capture_first_use_test
 
 ninfer_add_op_test(ninfer_linear_nvfp4_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_a16.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_pairs.cu"
   LIBRARIES ninfer_linear_test_support)
 
 ninfer_add_op_test(ninfer_linear_nvfp4_a4_test

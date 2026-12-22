@@ -19,14 +19,12 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iostream>
 #include <new>
 #include <optional>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -84,8 +82,7 @@ struct Cache {
     Cache& operator=(const Cache&) = delete;
 };
 
-void build_cache(Cache& cache, const ninfer::KVPageGeometry& geometry, std::size_t ranks,
-                 const ninfer::DeviceContext& context) {
+void build_cache(Cache& cache, const ninfer::KVPageGeometry& geometry, std::size_t ranks) {
     const ninfer::DeviceKVPagePoolSpec spec{.page_group_count = kPages, .geometry = geometry};
     const std::vector<std::size_t> plane_rank = alternating_ranks(geometry.planes.size(), ranks);
     std::vector<ninfer::LayoutBuilder> builders(ranks);
@@ -100,9 +97,7 @@ void build_cache(Cache& cache, const ninfer::KVPageGeometry& geometry, std::size
     }
     std::vector<ninfer::DeviceSpan> backings;
     cache.arenas.reserve(ranks);
-    for (std::size_t rank = 0; rank < ranks; ++rank) {
-        auto& builder = builders[rank];
-        ninfer::DeviceBinding binding(context.rank(rank).device);
+    for (auto& builder : builders) {
         cache.arenas.emplace_back(builder.finish(256));
         backings.push_back({cache.arenas.back().base(), cache.arenas.back().capacity()});
     }
@@ -111,7 +106,6 @@ void build_cache(Cache& cache, const ninfer::KVPageGeometry& geometry, std::size
 }
 
 std::vector<std::int32_t> read_row(const ninfer::Tensor& row, std::size_t count) {
-    ninfer::HoldingDeviceBinding binding(ninfer::memory_device(row.data));
     std::vector<std::int32_t> out(count);
     CUDA_CHECK(cudaMemcpy(out.data(), row.data, out.size() * sizeof(std::int32_t),
                           cudaMemcpyDeviceToHost));
@@ -139,7 +133,6 @@ std::vector<ninfer::DeviceKVPageHandle> handles(std::span<const ninfer::DeviceKV
 void fill(ninfer::DeviceKVPagePool& pool, ninfer::RankStreams streams) {
     for (std::size_t plane_index = 0; plane_index < pool.plane_count(); ++plane_index) {
         const ninfer::Tensor& plane = pool.plane(plane_index);
-        ninfer::HoldingDeviceBinding binding(ninfer::memory_device(plane.data));
         std::vector<unsigned char> host(plane.bytes());
         for (std::size_t index = 0; index < host.size(); ++index) {
             host[index] =
@@ -194,8 +187,8 @@ int exercise(const ninfer::DeviceContext& context, ninfer::PagedKVPlaneOrder ord
     int failures                    = 0;
     const ninfer::KVPageGeometry g = make_geometry(order);
     Cache reference_cache, ranked_cache;
-    build_cache(reference_cache, g, 1, context);
-    build_cache(ranked_cache, g, 2, context);
+    build_cache(reference_cache, g, 1);
+    build_cache(ranked_cache, g, 2);
     ninfer::DeviceKVPagePool& reference = *reference_cache.pool;
     ninfer::DeviceKVPagePool& ranked    = *ranked_cache.pool;
     const ninfer::RankStreams one_stream(context.rank(0).stream);
@@ -275,7 +268,7 @@ int exercise(const ninfer::DeviceContext& context, ninfer::PagedKVPlaneOrder ord
 
     // 4. A round trip through the host restores a ranked pool page for page.
     Cache other_cache;
-    build_cache(other_cache, g, 2, context);
+    build_cache(other_cache, g, 2);
     ninfer::DeviceKVPagePool& other        = *other_cache.pool;
     std::vector<ninfer::DeviceKVPageLease> restored = materialize(other, 5);
     const auto restored_handles                     = handles(restored);
@@ -304,11 +297,28 @@ int exercise(const ninfer::DeviceContext& context, ninfer::PagedKVPlaneOrder ord
     if (order == ninfer::PagedKVPlaneOrder::PageMajor) {
         failures += expect(reference.plane_page_range(0, 0, 1).bytes != 0,
                            label + ": a single-rank pool still serves page ranges");
+        bool same_base = true, same_offset = true;
+        for (std::size_t plane = 0; plane < reference.plane_count(); ++plane) {
+            for (std::size_t page = 0; page < rk_handles.size(); ++page) {
+                const auto offset = [&](const ninfer::DeviceKVPagePool& pool, const auto& pages) {
+                    return static_cast<const std::byte*>(pool.plane_page(plane, pages[page])) -
+                           static_cast<const std::byte*>(pool.plane(plane).data);
+                };
+                same_base &= reference.plane_page(plane, ref_handles[page]) ==
+                             reference.plane_page_range(plane, ref_handles[page]).base;
+                same_offset &= offset(ranked, rk_handles) == offset(reference, ref_handles);
+            }
+        }
+        failures += expect(same_base, label + ": a plane's page is the base of its page range");
+        failures += expect(same_offset, label + ": a ranked pool gives each plane's own page");
+    } else {
+        failures += expect_throws([&] { (void)ranked.plane_page(0, rk_handles[0]); },
+                                  label + ": a head-major plane has no page of its own");
     }
     return failures;
 }
 
-int exercise_layout_errors(const ninfer::DeviceContext& context) {
+int exercise_layout_errors() {
     int failures = 0;
     const ninfer::KVPageGeometry g = make_geometry(ninfer::PagedKVPlaneOrder::PageMajor);
     const ninfer::DeviceKVPagePoolSpec spec{.page_group_count = kPages, .geometry = g};
@@ -329,7 +339,7 @@ int exercise_layout_errors(const ninfer::DeviceContext& context) {
 
     // A layout that names rank 1 needs two backings.
     Cache cache;
-    build_cache(cache, g, 2, context);
+    build_cache(cache, g, 2);
     ninfer::LayoutBuilder c, d;
     ninfer::LayoutBuilder* const two[] = {&c, &d};
     const auto layout = ninfer::plan_device_kv_page_pool(two, alternating_ranks(g.planes.size(), 2), spec);
@@ -354,21 +364,13 @@ int run() {
     CUDA_CHECK(count_err);
     CUDA_CHECK(cudaSetDevice(0));
 
-    int device_ids[2] = {0, 0};
-    if (const auto* ids = std::getenv("NINFER_TEST_DEVICE_IDS")) {
-        std::istringstream list{std::string(ids)};
-        for (auto& id : device_ids) {
-            std::string item;
-            if (!std::getline(list, item, ',')) throw std::invalid_argument("expected two device ids");
-            id = std::stoi(item);
-        }
-    }
+    const int device_ids[2] = {0, 0};
     ninfer::DeviceContext context(std::span<const int>(device_ids, 2));
 
     int failures = 0;
     failures += exercise(context, ninfer::PagedKVPlaneOrder::PageMajor, "page-major");
     failures += exercise(context, ninfer::PagedKVPlaneOrder::HeadMajor, "head-major");
-    failures += exercise_layout_errors(context);
+    failures += exercise_layout_errors();
     if (failures != 0) { return 1; }
     std::cout << "multi-rank kv pool matches the single-rank pool\n";
     return 0;

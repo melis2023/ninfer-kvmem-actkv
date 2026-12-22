@@ -22,6 +22,10 @@ delete_other_versions() {
   done
 }
 
+# Merged Dockerfile changes only need the registry copy. The tag hashes the toolchain stage.
+if [[ "${1:-}" == --publish-only ]] && docker buildx imagetools inspect "$ref" >/dev/null 2>&1; then
+  exit 0
+fi
 if docker pull --quiet "$ref" > /dev/null 2>&1; then
   printf 'pulled %s\n' "$ref" >&2
 else
@@ -32,6 +36,7 @@ else
     if docker push --quiet "$ref" >&2; then
       delete_other_versions
     else
+      [[ "${1:-}" != --publish-only ]] || exit 1
       printf 'could not push %s; using the local build\n' "$ref" >&2
     fi
   fi

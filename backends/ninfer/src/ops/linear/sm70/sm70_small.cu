@@ -196,7 +196,7 @@ std::size_t plane_bytes(std::int32_t k, std::int32_t tokens) {
 
 } // namespace
 
-bool small_takes(std::int32_t tokens) { return enabled() && tokens >= 1 && !takes(tokens); }
+bool small_takes(std::int32_t tokens) { return available() && tokens >= 1 && !takes(tokens); }
 
 bool small_shape(const Weight& w) {
     // A T2 chunk is its whole G128 group (Quartet2Decoder<true>).
@@ -205,8 +205,8 @@ bool small_shape(const Weight& w) {
 }
 
 std::size_t small_workspace_bytes(std::int32_t k, std::int32_t tokens) {
-    return tokens <= kSmallDirectTokens ? 0
-                                        : plane_bytes(k, tokens) + beyond_chunk_bytes(k, tokens);
+    if (current_device_pascal() || tokens <= kSmallDirectTokens) { return 0; }
+    return plane_bytes(k, tokens) + beyond_chunk_bytes(k, tokens);
 }
 
 namespace {
@@ -223,7 +223,7 @@ void require_activation(const Tensor& x) {
 
 Activation small_direct(const Tensor& x) {
     require_activation(x);
-    if (x.ne[1] > kSmallDirectTokens) {
+    if (!current_device_pascal() && x.ne[1] > kSmallDirectTokens) {
         throw std::invalid_argument("sm70 small-T: a direct activation is at most eight columns");
     }
     Activation out;
@@ -235,7 +235,7 @@ Activation small_direct(const Tensor& x) {
 
 Activation small_prepare(const Tensor& x, WorkspaceArena& workspace, cudaStream_t stream) {
     require_activation(x);
-    if (x.ne[1] <= kSmallDirectTokens) { return small_direct(x); }
+    if (current_device_pascal() || x.ne[1] <= kSmallDirectTokens) { return small_direct(x); }
     Activation out;
     out.k      = x.ne[0];
     out.tokens = x.ne[1];
@@ -262,7 +262,7 @@ void small_project(const Activation& x, const Weight& w, std::span<const Destina
         destinations.size() > kMaxDestinations) {
         throw std::invalid_argument("sm70 small-T: unsupported weight or destinations");
     }
-#if defined(NINFER_TIER_VOLTA)
+#if defined(NINFER_TIER_VOLTA) || defined(NINFER_TIER_TURING)
     DestinationEpilogue epilogue;
     for (const Destination& d : destinations) { epilogue.set[epilogue.count++] = d; }
     epilogue.factor = row_factor(w);
@@ -282,7 +282,7 @@ void small_project(const Activation& x, const Weight& w, std::span<const Destina
     });
 #else
     (void)stream;
-    throw std::logic_error("sm70 small-T: this build does not target sm_70");
+    throw std::logic_error("sm70 small-T: this build targets neither sm_70 nor sm_75");
 #endif
 }
 
@@ -297,7 +297,7 @@ void small_swiglu(const Activation& x, const Weight& gate, const Weight* up, Ten
                    !small_shape(*up)))) {
         throw std::invalid_argument("sm70 small-T swiglu: unsupported weights or output");
     }
-#if defined(NINFER_TIER_VOLTA)
+#if defined(NINFER_TIER_VOLTA) || defined(NINFER_TIER_TURING)
     const std::int32_t up_first   = joined ? rows : 0;
     const std::int32_t gate_limit = joined ? rows : gate.n;
     const std::int32_t up_limit   = joined ? 2 * rows : up_weight.n;
@@ -326,7 +326,7 @@ void small_swiglu(const Activation& x, const Weight& gate, const Weight* up, Ten
     });
 #else
     (void)stream;
-    throw std::logic_error("sm70 small-T: this build does not target sm_70");
+    throw std::logic_error("sm70 small-T: this build targets neither sm_70 nor sm_75");
 #endif
 }
 

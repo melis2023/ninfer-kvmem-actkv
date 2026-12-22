@@ -2,6 +2,7 @@
 
 #include "core/qtype.h"
 #include "models/qwen3_5/model.h"
+#include "models/weight_read_ahead.h"
 #include "ninfer/ops/loop.h"
 #include "ninfer/ops/weight_input.h"
 
@@ -80,6 +81,11 @@ struct BlockParameters {
     std::variant<AttentionParameters, GdnParameters> mixer;
     FfnParameters ffn;
     ops::SparseMoeHints projection_prefetch;
+    // What a narrow decode pass reads ahead at this layer's start (models::WeightReadAhead), in the
+    // order its kernels come to them: the mixer's output matrix, the FFN's resident matrices (a
+    // MoE layer's router and shared expert) and the next layer's input projections. Empty where
+    // the layers run on several devices.
+    models::WeightSpans read_ahead;
     // Which stage's device holds this layer: its weights, its KV cache or recurrent state, and the
     // scratch it runs in. Always 0 on one GPU.
     std::size_t rank = 0;

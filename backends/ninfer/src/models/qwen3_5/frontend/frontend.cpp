@@ -9,7 +9,9 @@
 #include "models/qwen3_5/frontend/gemma_output.h"
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
+#include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/frontend/steering.h"
 #include "models/qwen3_5/frontend/test_access.h"
@@ -19,6 +21,7 @@
 #include "models/qwen3_5/program/prefix/block_keys.h"
 #include "text/unicode.h"
 #include "text/bad_words.h"
+#include "text/banned_scripts.h"
 #include "text/structured_output.h"
 #include <mutex>
 
@@ -280,11 +283,11 @@ fi::DeepSeekMediaOptions deepseek_media_options(const FrontendResources& resourc
 // Inkling 2's processor_config.json (the converter's description of the release's image
 // processing): patches of 20 merged 2 x 2, the cell budget of an image, padding -1, values
 // (x / 255 - 0.5) / 0.5.
-fi::InklingMediaOptions inkling_media_options(const FrontendResources& resources) {
+fi::ImageGridOptions inkling_media_options(const FrontendResources& resources) {
     constexpr std::string_view kResource = "processor_config.json";
     const Json config = parse_resource_json(resources.processor_config_json, kResource);
     const Json& image = require_object(config, "image_processor", kResource);
-    fi::InklingMediaOptions out;
+    fi::ImageGridOptions out;
     const auto values = [&](const char* field, double expected) {
         const Json& v = image.contains(field) ? image.at(field) : Json();
         return v.is_array() && v.size() == 3 &&
@@ -490,8 +493,31 @@ std::vector<fi::ChatMessage> convert_messages(std::vector<ChatMessage> messages)
     return result;
 }
 
+// PromptOptions::response_format as OpenAI's response format object, the two forms mistral-common
+// reads, with the schema's members in their given order.
+std::string template_response_format(const StructuredOutputOptions& format) {
+    using Ordered = nlohmann::ordered_json;
+    switch (format.kind) {
+    case StructuredOutputKind::None:
+        return {};
+    case StructuredOutputKind::JsonObject:
+        return Ordered{{"type", "json_object"}}.dump();
+    case StructuredOutputKind::JsonSchema: {
+        Ordered schema = Ordered::parse(format.schema, nullptr, false);
+        if (schema.is_discarded()) {
+            throw std::invalid_argument("prompt response_format schema is not JSON");
+        }
+        return Ordered{{"type", "json_schema"}, {"json_schema", {{"schema", std::move(schema)}}}}
+            .dump();
+    }
+    default:
+        throw std::invalid_argument("prompt response_format takes a JSON object or a JSON Schema");
+    }
+}
+
 fi::ChatRenderOptions render_options(const PromptOptions& options, fi::ToolCallSyntax syntax,
                                      std::span<const PromptCacheMarker> cache_markers = {}) {
+    std::string response_format = template_response_format(options.response_format);
     fi::ChatRenderOptions rendered{.continuation              = options.continuation,
                                    .enable_thinking           = options.enable_thinking,
                                    .reasoning_effort          = options.reasoning_effort,
@@ -499,6 +525,7 @@ fi::ChatRenderOptions render_options(const PromptOptions& options, fi::ToolCallS
                                    .chat_template_kwargs_json = options.chat_template_kwargs_json,
                                    .add_vision_id             = options.add_vision_id,
                                    .tool_jsons                = options.tool_jsons,
+                                   .response_format_json      = std::move(response_format),
                                    .forced_tool_name          = options.forced_tool_name,
                                    .open_answer               = options.open_answer,
                                    .tool_call_syntax          = syntax};
@@ -658,6 +685,51 @@ VisionItem convert_vision_item(fi::VisionItem item) {
         result.token_spans.push_back(TokenSpan{.begin = span.begin, .count = span.count});
     }
     return result;
+}
+
+void append_vision_execution_items(PreparedPromptData& result, VisionItem item,
+                                   std::shared_ptr<const PreparedMediaPayload> payload,
+                                   std::uint32_t batch_tokens) {
+    if (batch_tokens == 0 || item.modality != PromptModality::Video) {
+        result.vision_items.push_back(std::move(item));
+        result.media_payloads.push_back(std::move(payload));
+        return;
+    }
+    const std::size_t groups        = item.grid.temporal;
+    const std::size_t group_patches = std::size_t(item.grid.height) * item.grid.width;
+    const std::size_t group_tokens  = group_patches / kRawPatchesPerVisionToken;
+    if (!group_tokens || group_tokens > batch_tokens || !payload ||
+        item.token_spans.size() != groups || item.timestamps.size() != groups ||
+        item.patch_count != groups * group_patches ||
+        payload->patch_elements != item.patch_count * kPreparedVisionPatchFeatures) {
+        throw std::logic_error("invalid native video execution geometry");
+    }
+    const std::size_t per_batch = batch_tokens / group_tokens;
+    if (groups <= per_batch) {
+        result.vision_items.push_back(std::move(item));
+        result.media_payloads.push_back(std::move(payload));
+        return;
+    }
+    for (std::size_t first = 0; first < groups; first += per_batch) {
+        const std::size_t count = std::min(per_batch, groups - first);
+        VisionItem slice;
+        slice.modality       = item.modality;
+        slice.grid           = item.grid;
+        slice.grid.temporal  = static_cast<std::int32_t>(count);
+        slice.patch_begin    = item.patch_begin + first * group_patches;
+        slice.patch_count    = count * group_patches;
+        slice.content_digest = item.content_digest;
+        slice.timestamps.assign(item.timestamps.begin() + first,
+                                item.timestamps.begin() + first + count);
+        slice.token_spans.assign(item.token_spans.begin() + first,
+                                 item.token_spans.begin() + first + count);
+        auto view            = std::make_shared<PreparedMediaPayload>();
+        view->backing        = payload;
+        view->backing_offset = first * group_patches * kPreparedVisionPatchFeatures;
+        view->patch_elements = slice.patch_count * kPreparedVisionPatchFeatures;
+        result.vision_items.push_back(std::move(slice));
+        result.media_payloads.push_back(std::move(view));
+    }
 }
 
 StopPolicy merge_stop_policy(const fi::Tokenizer& tokenizer, const StopPolicy& caller) {
@@ -1021,6 +1093,13 @@ ModelSamplingDefaults with_post_thinking(ModelSamplingDefaults sampling) {
 
 ModelSamplingDefaults default_sampling(Architecture architecture) {
     ModelSamplingDefaults sampling;
+    if (architecture == Architecture::Mistral5) {
+        // Nano Preview recommends min-p 0.005 at temperature and top-p 1.
+        sampling.thinking = {.temperature = 1.0F, .top_k = kSamplingTopKCap, .top_p = 1.0F,
+                             .min_p = 0.005F, .presence_penalty = 0.0F, .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
+    }
     if (architecture == Architecture::Flint) {
         // Flint's generation_config.json, whether or not it reasons (it decides that itself).
         sampling.thinking      = {.temperature       = 1.0F,
@@ -1067,6 +1146,18 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
         sampling.non_thinking = sampling.thinking;
         return with_post_thinking(sampling);
     }
+    if (architecture == Architecture::MuseGlimmer) {
+        // Muse Glimmer 1.5's generation_config.json (temperature 1.0, top_p 0.95, top_k 64),
+        // whether or not it reasons (it decides that itself).
+        sampling.thinking      = {.temperature       = 1.0F,
+                                  .top_k             = 64,
+                                  .top_p             = 0.95F,
+                                  .min_p             = 0.0F,
+                                  .presence_penalty  = 0.0F,
+                                  .frequency_penalty = 0.0F};
+        sampling.non_thinking = sampling.thinking;
+        return with_post_thinking(sampling);
+    }
     if (architecture == Architecture::Gemma4) {
         // generation_config.json of the Gemma 4 releases, thinking or not.
         sampling.thinking      = {.temperature       = 1.0F,
@@ -1099,16 +1190,20 @@ public:
         : chat_template(
               compile_chat_template(resources, options.chat_template_path,
                                     options.architecture != Architecture::Gemma4 &&
+                                        options.architecture != Architecture::Mistral5 &&
                                         options.architecture != Architecture::Flint &&
                                         options.architecture != Architecture::DeepSeekV41 &&
                                         options.architecture != Architecture::Inkling2 &&
-                                        options.architecture != Architecture::Hy4Flash)),
+                                        options.architecture != Architecture::Hy4Flash &&
+                                        options.architecture != Architecture::MuseGlimmer)),
           tokenizer(resources.tokenizer),
           processor(!options.vision_enabled                             ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Gemma4      ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::DeepSeekV41 ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::Mistral5    ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Inkling2    ? fi::ProcessorOptions{}
                     : options.architecture == Architecture::Hy4Flash    ? fi::ProcessorOptions{}
+                    : options.architecture == Architecture::MuseGlimmer ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
           automatic_long_anchors(options.automatic_long_anchors),
@@ -1123,9 +1218,19 @@ public:
         const bool gemma_media = options.architecture == Architecture::Gemma4 && vision_enabled;
         const bool deepseek_media =
             options.architecture == Architecture::DeepSeekV41 && vision_enabled;
-        const bool inkling_media = options.architecture == Architecture::Inkling2 && vision_enabled;
-        if (inkling_media) {
-            fi::InklingMediaOptions& k = processor.inkling.emplace(inkling_media_options(resources));
+        const bool pixtral = options.architecture == Architecture::Mistral5;
+        const bool grid_media = (options.architecture == Architecture::Inkling2 || pixtral) && vision_enabled;
+        const bool muse_media = options.architecture == Architecture::MuseGlimmer && vision_enabled;
+        if (muse_media) {
+            fi::MuseMediaOptions& m = processor.muse.emplace(muse_media_options(resources));
+            if (options.vision_max_merged_tokens != 0) {
+                m.image_tokens = std::min(m.image_tokens, options.vision_max_merged_tokens);
+                m.frame_tokens = std::min(m.frame_tokens, options.vision_max_merged_tokens);
+            }
+            // Each sampled frame is resized as it is decoded; bound the source work apart.
+            processor.max_decoded_video_pixels = 8ULL << 30;
+        } else if (grid_media) {
+            fi::ImageGridOptions& k = processor.image_grid.emplace(pixtral ? fi::ImageGridOptions{14,2,3025,true} : inkling_media_options(resources));
             if (options.vision_max_merged_tokens != 0) {
                 k.max_tokens = std::min(k.max_tokens, options.vision_max_merged_tokens);
             }
@@ -1146,36 +1251,61 @@ public:
         } else {
             fi::bound_merged_tokens(processor, options.vision_max_merged_tokens);
         }
+        if (options.vision_adaptive_video && vision_enabled &&
+            (options.architecture == Architecture::Qwen4Exp ||
+             options.architecture == Architecture::Qwen4)) {
+            video_batch_tokens = options.vision_max_merged_tokens == 0
+                                     ? static_cast<std::uint32_t>(kMaximumVisionItemTokens)
+                                     : options.vision_max_merged_tokens;
+            processor.video_group_tokens = std::max<std::uint32_t>(1, video_batch_tokens / 2);
+            // Bound source work separately from retained frames (each is resized immediately).
+            processor.max_decoded_video_pixels = 8ULL << 30;
+        }
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
-        const std::uint64_t vision_tokens =
-            std::min<std::uint64_t>(options.max_context, kMaximumPromptVisionTokens);
+        // A prompt's media count against its context and the live-byte account only: their merged
+        // tokens are prompt tokens, and their prepared patches, all referenced until the request's
+        // tower has run, take at most the live-byte capacity, which holds at least one item.
+        const std::uint64_t vision_tokens = options.max_context;
         // Raw patches per soft token and values per patch: Gemma 4 pools 3 x 3 patches of
         // 3 x 16 x 16, DeepSeek-V4.1 merges 3 x 3 of 3 x 14 x 14, Inkling 2 2 x 2 of 3 x 20 x 20,
         // Qwen 2 x 2 of 2 x 3 x 16 x 16.
+        // Muse Glimmer: an image's 2 x 2 patches of 2 x 3 x 14 x 14 (a video pair's 4 x 4 take
+        // the raw-patch bound).
+        const std::uint64_t muse_video_side =
+            muse_media ? std::uint64_t(processor.muse->merge) * processor.muse->pool : 0;
         const std::uint64_t patches_per_token =
-            inkling_media    ? std::uint64_t(processor.inkling->merge) * processor.inkling->merge
+            muse_media ? std::uint64_t(processor.muse->merge) * processor.muse->merge
+            : grid_media       ? std::uint64_t(processor.image_grid->merge) * processor.image_grid->merge
             : deepseek_media ? std::uint64_t(processor.deepseek->merge) * processor.deepseek->merge
             : gemma_media  ? std::uint64_t(processor.gemma->pooling) * processor.gemma->pooling
                            : kRawPatchesPerVisionToken;
         const std::uint64_t patch_features =
-            inkling_media    ? std::uint64_t(3) * processor.inkling->patch * processor.inkling->patch
+            muse_media ? std::uint64_t(6) * processor.muse->patch * processor.muse->patch
+            : grid_media       ? std::uint64_t(3) * processor.image_grid->patch * processor.image_grid->patch
             : deepseek_media ? std::uint64_t(3) * processor.deepseek->patch * processor.deepseek->patch
             : gemma_media  ? std::uint64_t(3) * processor.gemma->patch * processor.gemma->patch
                            : kPreparedVisionPatchFeatures;
         processor.max_vision_tokens = vision_tokens;
-        processor.max_raw_patches   = vision_tokens * patches_per_token;
+        processor.max_raw_patches =
+            vision_tokens * std::max(patches_per_token, muse_video_side * muse_video_side);
         if (vision_enabled) {
-            const std::uint64_t minimum_live =
-                processor.max_raw_patches * patch_features * sizeof(std::uint16_t);
-            if (minimum_live > options.media_live_bytes) {
+            processor.max_patch_bytes = options.media_live_bytes;
+            const std::uint64_t token_bytes =
+                patches_per_token * patch_features * sizeof(std::uint16_t);
+            const std::uint64_t item_tokens =
+                std::min<std::uint64_t>(vision_tokens, kMaximumVisionItemTokens);
+            if (item_tokens * token_bytes > options.media_live_bytes) {
                 throw std::invalid_argument(
-                    "media live-byte capacity cannot hold the maximum supported Vision prompt");
+                    "the media live-byte capacity (--media-live-mib) cannot hold one Vision item "
+                    "of " + std::to_string(item_tokens) + " merged tokens (" +
+                    std::to_string((item_tokens * token_bytes + (1ULL << 20) - 1) >> 20) +
+                    " MiB)");
             }
             media_cache = std::make_shared<fi::MediaPreprocessCache>(
                 options.media_cache_bytes, options.media_live_bytes,
-                options.media_preprocess_threads, static_cast<std::size_t>(minimum_live));
+                options.media_preprocess_threads);
         }
         if (!tokenizer || resources.public_token_count != tokenizer->vocab_size()) {
             throw std::invalid_argument(
@@ -1209,6 +1339,21 @@ public:
                 thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
                                                               "<channel|>", gemma->channel_close);
             }
+            return;
+        }
+        if (options.architecture == Architecture::Mistral5) {
+            // Like Flint, the model opens its own reasoning. The v15 control IDs are part of
+            // the tokenizer contract.
+            const fi::Mistral5Markers markers = fi::Mistral5Markers::from(*tokenizer);
+            if (markers.think_open != 34 || markers.think_close != 35 || markers.call_open != 9 ||
+                markers.arguments != 32) {
+                throw std::invalid_argument("Mistral 5 needs Tekken v15 control tokens");
+            }
+            mistral5 = std::make_shared<const fi::Mistral5Markers>(markers);
+            flint    = std::make_shared<const fi::FlintMarkers>(
+                fi::FlintMarkers{.think_open = 34, .think_close = 35, .call_open = 9});
+            thinking_control_tokens = model_close_control(options, *tokenizer, defaults,
+                                                          "[/THINK]", 35);
             return;
         }
         if (options.architecture == Architecture::Flint) {
@@ -1252,6 +1397,25 @@ public:
             }
             thinking_control_tokens =
                 std::make_shared<const std::vector<TokenId>>(std::move(encoded));
+            return;
+        }
+        if (options.architecture == Architecture::MuseGlimmer) {
+            // Muse Glimmer names each message's recipient itself: `to=self` opens its reasoning
+            // and <|eom|> ends it. A reached thinking budget (or --reasoning-loop conclude) ends it
+            // with the guidance (or --thinking-budget-message) and <|eom|>, then opens the next
+            // message's header, `<|start|>assistant`; the model names that message's recipient.
+            muse = std::make_shared<const fi::MuseMarkers>(fi::MuseMarkers::from(*tokenizer));
+            if (!muse->complete()) {
+                throw std::invalid_argument("Muse Glimmer's tokenizer lacks its message markers");
+            }
+            muse_header_open.push_back(muse->start);
+            for (const TokenId token : tokenizer->encode(fi::kMuseAssistant)) {
+                muse_header_open.push_back(token);
+            }
+            std::vector<TokenId> control =
+                *model_close_control(options, *tokenizer, defaults, fi::kMuseEom, muse->eom);
+            control.insert(control.end(), muse_header_open.begin(), muse_header_open.end());
+            thinking_control_tokens = std::make_shared<const std::vector<TokenId>>(std::move(control));
             return;
         }
         if (options.architecture == Architecture::Hy4Flash) {
@@ -1345,11 +1509,13 @@ public:
 
     // The syntax the model writes its calls in, which a forced call's opener has to match.
     [[nodiscard]] fi::ToolCallSyntax tool_call_syntax() const noexcept {
-        return gemma      ? fi::ToolCallSyntax::Gemma
+        return mistral5   ? fi::ToolCallSyntax::Mistral5
+               : gemma    ? fi::ToolCallSyntax::Gemma
                : flint    ? fi::ToolCallSyntax::Flint
                : deepseek ? fi::ToolCallSyntax::DeepSeek
                : inkling  ? fi::ToolCallSyntax::Inkling
                : hy4      ? fi::ToolCallSyntax::Hy4
+               : muse     ? fi::ToolCallSyntax::Muse
                           : fi::ToolCallSyntax::Qwen;
     }
 
@@ -1366,23 +1532,34 @@ public:
     mutable std::unique_ptr<text::StructuredCompiler> grammar_compiler;
     // The vocabulary with the call markup of tokenizers that store it as special tokens.
     mutable std::unique_ptr<text::StructuredCompiler> call_compiler;
+    mutable bool separate_call_vocabulary = false;
     // The tokens as text for banned words (bad_words), made with the first request that bans any.
     mutable std::unique_ptr<text::BadWordsVocabulary> bad_words_vocabulary;
+    // The tokens' masks for banned scripts (banned_scripts), made with the first request that
+    // bans any.
+    mutable std::unique_ptr<text::BannedScriptsVocabulary> banned_scripts_vocabulary;
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
     fi::ProcessorOptions processor;
+    std::uint32_t video_batch_tokens = 0;
     std::shared_ptr<fi::MediaPreprocessCache> media_cache;
     StopPolicy defaults;
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     std::shared_ptr<const fi::GemmaMarkers> gemma; // the Gemma 4 dialect, null for Qwen
-    std::shared_ptr<const fi::FlintMarkers> flint; // the Flint dialect, null for Qwen
+    // Mistral 5's control tokens; its reasoning goes through `flint`, its calls through its own
+    // decoder. Null for the other dialects.
+    std::shared_ptr<const fi::Mistral5Markers> mistral5;
+    std::shared_ptr<const fi::FlintMarkers> flint; // model-initiated thought delimiters
     std::shared_ptr<const fi::DeepSeekMarkers> deepseek; // the DeepSeek dialect, null for Qwen
     std::shared_ptr<const fi::InklingMarkers> inkling;   // the Inkling dialect, null for Qwen
     // Qwen4's </think> token, which closes the reasoning whatever follows it; empty for a template
     // that writes Qwen3.5's spaced close and for the other dialects.
     std::optional<TokenId> compact_close;
     std::shared_ptr<const fi::Hy4Markers> hy4; // the Hy4-Flash dialect, null for Qwen
+    std::shared_ptr<const fi::MuseMarkers> muse; // the Muse Glimmer dialect, null for Qwen
+    // `<|start|>assistant`, the tokens a Muse generation prompt ends with.
+    std::vector<TokenId> muse_header_open;
     bool ngram_sources_enabled = false;
     bool ngram_archive_enabled = false;
     std::vector<TokenId> ngram_think_open, ngram_think_close;
@@ -1629,72 +1806,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         impl_->max_context - (graft ? graft_context_slots(*graft) : 0U);
     std::vector<ChatRole> message_roles;
     message_roles.reserve(input.messages.size());
-    struct ToolMessageMeta {
-        PreparedPromptData::ToolMessageKind kind = PreparedPromptData::ToolMessageKind::Result;
-        std::string file_key;
-        std::string tool_name;
-    };
-    const auto normalize_tool_name = [](std::string name) {
-        std::transform(name.begin(), name.end(), name.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return name;
-    };
-    const auto tool_file_key = [](const std::string& arguments) -> std::string {
-        try {
-            const Json value = Json::parse(arguments);
-            std::string path;
-            if (value.contains("file_path") && value["file_path"].is_string()) {
-                path = value["file_path"].get<std::string>();
-            } else if (value.contains("path") && value["path"].is_string()) {
-                path = value["path"].get<std::string>();
-            }
-            // WorkBuddy mixes C:/... and C:\... for the same file. Normalize the
-            // separator so both spellings share one keep anchor.
-            std::replace(path.begin(), path.end(), '\\', '/');
-            return path;
-        } catch (...) {
-        }
-        return {};
-    };
-    std::vector<ToolMessageMeta> tool_meta;
-    tool_meta.reserve(input.messages.size());
-    std::unordered_map<std::string, std::pair<std::string, std::string>> tool_calls;
-    for (const ChatMessage& message : input.messages) {
-        message_roles.push_back(message.role);
-        ToolMessageMeta meta;
-        if (message.role == ChatRole::Assistant && !message.tool_calls.empty()) {
-            meta.kind      = PreparedPromptData::ToolMessageKind::Call;
-            meta.tool_name = normalize_tool_name(message.tool_calls.front().name);
-            meta.file_key  = tool_file_key(message.tool_calls.front().arguments_json);
-            for (const ToolCall& call : message.tool_calls) {
-                tool_calls[call.id] = {normalize_tool_name(call.name),
-                                       tool_file_key(call.arguments_json)};
-            }
-        } else if (message.role == ChatRole::Tool) {
-            std::string text;
-            for (const MessagePart& part : message.parts) {
-                if (part.kind == MessagePartKind::Text) { text += part.text; }
-            }
-            const bool is_error =
-                text.rfind("Error:", 0) == 0 ||
-                text.find("unknown tool") != std::string::npos ||
-                text.find("not found") != std::string::npos ||
-                text.find("file changed since it was read") != std::string::npos;
-            const auto call = tool_calls.find(message.tool_call_id);
-            const std::string name =
-                call == tool_calls.end() ? std::string{} : call->second.first;
-            meta.tool_name = name;
-            if (call != tool_calls.end()) { meta.file_key = call->second.second; }
-            if (is_error) {
-                meta.kind = PreparedPromptData::ToolMessageKind::Error;
-            } else if (name == "write" || name == "edit") {
-                meta.kind = PreparedPromptData::ToolMessageKind::Mutation;
-            } else if (name == "read") {
-                meta.kind = PreparedPromptData::ToolMessageKind::Read;
-            }
-        }
-        tool_meta.push_back(std::move(meta));
-    }
+    for (const ChatMessage& message : input.messages) { message_roles.push_back(message.role); }
     const auto tool_call_output = fi::build_tool_call_output_contract(
         options.tool_jsons, !options.tool_jsons.empty(), options.forced_tool_name);
     const std::optional<std::uint32_t> leading_boundary =
@@ -1765,26 +1877,15 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.token_types         = std::move(processed.token_types);
         result.positions           = std::move(processed.positions);
         result.rope_delta          = processed.rope_delta;
-        result.media_payloads      = std::move(processed.media_payloads);
-        result.memory_query        = processed.memory_query
-                                         ? std::optional<TokenSpan>(TokenSpan{processed.memory_query->begin,
-                                                                              processed.memory_query->count})
-                                         : std::nullopt;
-        result.first_user_region   = processed.first_user_region
-                                         ? std::optional<TokenSpan>(TokenSpan{processed.first_user_region->begin,
-                                                                              processed.first_user_region->count})
-                                         : std::nullopt;
-        result.tools_region        = processed.tools_region
-                                         ? std::optional<TokenSpan>(TokenSpan{processed.tools_region->begin,
-                                                                              processed.tools_region->count})
-                                         : std::nullopt;
-        result.action_query        = processed.action_region
-                                         ? std::optional<TokenSpan>(TokenSpan{processed.action_region->begin,
-                                                                              processed.action_region->count})
-                                         : std::nullopt;
         result.vision_items.reserve(processed.vision_items.size());
-        for (fi::VisionItem& item : processed.vision_items) {
-            result.vision_items.push_back(convert_vision_item(std::move(item)));
+        result.media_payloads.reserve(processed.media_payloads.size());
+        if (processed.vision_items.size() != processed.media_payloads.size()) {
+            throw std::logic_error("prepared Vision items and payloads disagree");
+        }
+        for (std::size_t i = 0; i < processed.vision_items.size(); ++i) {
+            append_vision_execution_items(
+                result, convert_vision_item(std::move(processed.vision_items[i])),
+                std::move(processed.media_payloads[i]), impl_->video_batch_tokens);
         }
         result.prepare.media_items              = processed.stats.media_items;
         result.prepare.media_bytes              = processed.stats.media_bytes;
@@ -1823,22 +1924,6 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             throw_context_length_exceeded(impl_->max_context);
         }
         result.token_ids                   = std::move(encoded.input_ids);
-        result.memory_query                = encoded.memory_query
-                                                 ? std::optional<TokenSpan>(TokenSpan{encoded.memory_query->begin,
-                                                                                      encoded.memory_query->count})
-                                                 : std::nullopt;
-        result.first_user_region           = encoded.first_user_region
-                                                 ? std::optional<TokenSpan>(TokenSpan{encoded.first_user_region->begin,
-                                                                                      encoded.first_user_region->count})
-                                                 : std::nullopt;
-        result.tools_region                = encoded.tools_region
-                                                 ? std::optional<TokenSpan>(TokenSpan{encoded.tools_region->begin,
-                                                                                      encoded.tools_region->count})
-                                                 : std::nullopt;
-        result.action_query                = encoded.action_region
-                                                 ? std::optional<TokenSpan>(TokenSpan{encoded.action_region->begin,
-                                                                                      encoded.action_region->count})
-                                                 : std::nullopt;
         result.identity.rewrite_checkpoint = encoded.rewrite_checkpoint;
         result.identity.rewrite_execution_frontiers =
             std::move(encoded.rewrite_execution_frontiers);
@@ -1860,59 +1945,6 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     // request builds on, so it publishes no prefix of its own; a prefill graft is replayed, and its
     // end is published as a shared prefix.
     const bool is_direct_graft = graft && graft->kind != GraftKind::PrefillKV;
-    if (options.continuation == PromptContinuationMode::NewAssistantTurn &&
-        !message_boundaries.empty()) {
-        result.memory_input_end = message_boundaries.back().value_or(0);
-    }
-    for (std::size_t i = 0; i + 1 < message_boundaries.size(); ++i) {
-        if ((message_boundaries[i] || i == 0) && message_boundaries[i + 1]) {
-            const auto begin = message_boundaries[i].value_or(0), end = *message_boundaries[i + 1];
-            if (begin < end && end <= result.token_ids.size()) {
-                const TokenSpan span{begin, end - begin};
-                result.memory_messages.push_back(span);
-                if (i < message_roles.size()) {
-                    const ChatRole role = message_roles[i];
-                    // Keep the assistant tool-call message paired with its tool result. A result
-                    // alone shows the output but not the tool name/arguments the model should
-                    // imitate.
-                    const bool tool_result = role == ChatRole::Tool;
-                    const bool tool_call = role == ChatRole::Assistant &&
-                        i + 1 < message_roles.size() && message_roles[i + 1] == ChatRole::Tool;
-                    if (tool_result || tool_call) {
-                        PreparedPromptData::ToolMessageSpan entry;
-                        entry.span = span;
-                        if (i < tool_meta.size()) {
-                            entry.kind      = tool_meta[i].kind;
-                            entry.file_key  = tool_meta[i].file_key;
-                            entry.tool_name = tool_meta[i].tool_name;
-                        }
-                        if (tool_result &&
-                            entry.kind != PreparedPromptData::ToolMessageKind::Error) {
-                            // One success per (tool, file), newest wins. A successful
-                            // Edit replaces the older Read anchor for the same file.
-                            const auto same = std::find_if(
-                                result.memory_tool_successes.begin(),
-                                result.memory_tool_successes.end(),
-                                [&](const PreparedPromptData::ToolMessageSpan& existing) {
-                                    return existing.tool_name == entry.tool_name &&
-                                        existing.file_key == entry.file_key;
-                                });
-                            if (same != result.memory_tool_successes.end()) {
-                                result.memory_tool_successes.erase(same);
-                            }
-                            result.memory_tool_successes.push_back(entry);
-                            constexpr std::size_t kMaximumToolSuccesses = 8;
-                            if (result.memory_tool_successes.size() > kMaximumToolSuccesses) {
-                                result.memory_tool_successes.erase(
-                                    result.memory_tool_successes.begin());
-                            }
-                        }
-                        result.memory_tool_messages.push_back(std::move(entry));
-                    }
-                }
-            }
-        }
-    }
     if (impl_->ngram_archive_enabled && options.speculative_drafting) {
         const std::span<const TokenId> tokens(result.token_ids);
         auto add = [&](std::span<const TokenId> span, NgramSourceKind kind, int priority) {
@@ -2018,11 +2050,21 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
 }
 
 runtime::VisionEmbeddingCache* Frontend::vision_embedding_cache() const noexcept {
-    // The local media cache keeps preprocessed payloads, not encoded embeddings.
-    return nullptr;
+    return impl_ ? impl_->media_cache.get() : nullptr;
 }
 
-MediaCacheSummary Frontend::media_cache_summary() const {    if (impl_ == nullptr || !impl_->media_cache) { return {}; }
+void Frontend::clear_media_cache() const noexcept {
+    if (impl_ && impl_->media_cache) { impl_->media_cache->clear(); }
+}
+
+std::shared_ptr<PreparedMediaPayload>
+Frontend::try_allocate_vision_output(std::size_t elements) const {
+    if (!impl_ || !impl_->media_cache) { return {}; }
+    return impl_->media_cache->try_allocate_payload(elements);
+}
+
+MediaCacheSummary Frontend::media_cache_summary() const {
+    if (impl_ == nullptr || !impl_->media_cache) { return {}; }
     const fi::MediaCacheStats stats = impl_->media_cache->stats();
     return MediaCacheSummary{
         .capacity_bytes      = stats.capacity_bytes,
@@ -2237,26 +2279,29 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                             const OutputOptions& output,
                                             const ThinkingControlOptions& thinking,
                                             const StructuredOutputOptions& structured,
-                                            std::span<const std::string> bad_words) const {
+                                            std::span<const std::string> bad_words,
+                                            std::span<const std::string> banned_scripts) const {
     if (prompt.data_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     StopPolicy policy = merge_stop_policy(*impl_->tokenizer, caller_stop);
     std::shared_ptr<text::GrammarState> grammar;
+    // The call opener that ends open thinking under this grammar; empty where none does.
     std::string_view reasoning_call;
     text::validate_structured_output(structured);
     const auto& tools       = prompt.data_->tool_call_output;
     const bool strict_tools = tools && fi::has_strict_tools(*tools);
-    if (strict_tools && (impl_->gemma || impl_->flint || impl_->hy4)) {
-        throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's or Inkling's "
-                                    "tool-call syntax, which " +
-                                    std::string(impl_->gemma  ? "Gemma 4"
-                                                : impl_->hy4 ? "Hy4-Flash"
-                                                             : "Flint") +
+    const bool flint_syntax = impl_->flint && !impl_->mistral5;
+    if (strict_tools && (impl_->gemma || flint_syntax || impl_->hy4)) {
+        throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's, Inkling's, "
+                                    "Mistral 5's or Muse Glimmer's tool-call syntax, which " +
+                                    std::string(impl_->gemma   ? "Gemma 4"
+                                                : flint_syntax ? "Flint"
+                                                               : "Hy4-Flash") +
                                     " does not use");
     }
-    if (structured.kind != StructuredOutputKind::None && tools && impl_->flint) {
+    if (structured.kind != StructuredOutputKind::None && tools && flint_syntax) {
         throw std::invalid_argument("structured output beside tool calls needs Qwen's, "
-                                    "DeepSeek's or Inkling's tool-call syntax, which Flint does "
-                                    "not use");
+                                    "DeepSeek's, Inkling's, Mistral 5's or Muse Glimmer's "
+                                    "tool-call syntax, which Flint does not use");
     }
     if (structured.kind != StructuredOutputKind::None || strict_tools) {
         if (structured.kind != StructuredOutputKind::None &&
@@ -2285,13 +2330,42 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                          {"excludes", Json::array({fi::kInklingText, fi::kInklingCallOpen})}}
                         .dump();
             }
+        } else if (impl_->muse) {
+            // Muse names each message's recipient itself: any reasoning, commentary and, beside
+            // tools, call messages, then the response's `to=user` message; beside tools, a turn of
+            // messages with calls and without it instead.
+            envelope.reasoning_close = std::string(fi::kMuseResponseHeader);
+            if (tools) {
+                envelope.reasoning_format = fi::muse_messages_before_response_format(*tools);
+                envelope.response_alternative_format = fi::muse_calls_turn_format(*tools);
+            } else {
+                envelope.reasoning_format =
+                    Json{{"type", "any_text"}, {"excludes", Json::array({envelope.reasoning_close})}}
+                        .dump();
+            }
         } else if (structured.kind != StructuredOutputKind::None && tools) {
             envelope.alternative_format =
-                impl_->deepseek ? fi::deepseek_structured_tool_call_format(*tools)
-                : impl_->hy4    ? fi::hy4_structured_tool_call_format(*tools)
-                : impl_->gemma  ? fi::gemma_structured_tool_call_format(*tools)
-                                : fi::structured_tool_call_format(*tools);
+                impl_->deepseek   ? fi::deepseek_structured_tool_call_format(*tools)
+                : impl_->hy4      ? fi::hy4_structured_tool_call_format(*tools)
+                : impl_->gemma    ? fi::gemma_structured_tool_call_format(*tools)
+                : impl_->mistral5 ? fi::mistral5_structured_tool_call_format(*tools)
+                                  : fi::structured_tool_call_format(*tools);
         }
+        std::lock_guard lock(impl_->grammar_mutex);
+        // Qwen4, Gemma 4 and Mistral 5 store their call markup as special tokens. The tool grammar
+        // needs their bytes to enter and leave a call (and Mistral 5's to reason before its
+        // calls). Keep them out of plain response grammars regardless of which kind of request
+        // populated the compiler cache first.
+        const bool qwen        = impl_->tool_call_syntax() == fi::ToolCallSyntax::Qwen;
+        const auto call_markup = [&](std::int32_t token, std::string_view bytes) {
+            if (impl_->mistral5) {
+                return impl_->mistral5->call_markup(token) ||
+                       token == impl_->mistral5->think_open ||
+                       token == impl_->mistral5->think_close;
+            }
+            return qwen ? fi::is_qwen_call_delimiter(bytes)
+                        : impl_->gemma != nullptr && impl_->gemma->markup(token);
+        };
         // A model can open a call without closing its thinking. Left as thinking, that call is not
         // constrained and the stop token stays masked after it, so the model writes calls until
         // its output limit. It ends the thinking instead, in the grammar and in the session.
@@ -2309,65 +2383,83 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             envelope.response_alternative_format =
                 fi::calls_ending_reasoning_format(envelope.reasoning_format, calls);
         }
-        std::lock_guard lock(impl_->grammar_mutex);
-        // A request with tools compiles against the call vocabulary, one without against the plain
-        // one. The choice is the request's, not a flag some earlier request set: whichever kind
-        // populated a cache first, each later request finds the vocabulary its own format needs.
-        const bool call_vocabulary = tools != nullptr;
-        auto& compiler_slot = call_vocabulary ? impl_->call_compiler : impl_->grammar_compiler;
-        if (!compiler_slot) {
+        const auto compiler_for_request = [&]() -> std::unique_ptr<text::StructuredCompiler>& {
+            return tools && impl_->separate_call_vocabulary ? impl_->call_compiler
+                                                            : impl_->grammar_compiler;
+        };
+        if (!compiler_for_request()) {
             std::vector<std::string> vocab(impl_->tokenizer->vocab_size());
             const auto markup = [&](std::size_t id) {
                 const auto token = static_cast<std::int32_t>(id);
+                if (impl_->muse) { return impl_->muse->markup(token); }
                 return impl_->inkling && (token == impl_->inkling->header ||
                                           token == impl_->inkling->thinking ||
                                           token == impl_->inkling->text ||
                                           token == impl_->inkling->call ||
                                           token == impl_->inkling->end);
             };
-            // Call markup a tokenizer stores as special tokens: Qwen's call delimiters, Gemma's
-            // markup. The plain vocabulary leaves them out, so a response grammar never admits
-            // them; the call vocabulary keeps them, for the formats that write calls.
-            const bool qwen        = impl_->tool_call_syntax() == fi::ToolCallSyntax::Qwen;
-            const auto call_markup = [&](std::int32_t token, std::string_view bytes) {
-                return qwen ? fi::is_qwen_call_delimiter(bytes)
-                            : impl_->gemma != nullptr && impl_->gemma->markup(token);
-            };
             for (std::size_t id = 0; id < vocab.size(); ++id) {
                 if (!impl_->tokenizer->is_valid_token(id)) { continue; }
                 const auto bytes = impl_->tokenizer->decode_token_bytes(id, false);
                 if (impl_->tokenizer->is_special_token(id) && !markup(id) && bytes != "</think>") {
-                    if (!call_vocabulary ||
-                        !call_markup(static_cast<std::int32_t>(id), bytes)) {
-                        continue;
-                    }
+                    if (!call_markup(id, bytes)) { continue; }
+                    impl_->separate_call_vocabulary = true;
+                    if (!tools) { continue; }
                 }
                 vocab[id] = bytes;
             }
-            const auto cache_bytes =
-                text::StructuredCompiler::kCacheBytes / (call_vocabulary ? 2 : 1);
-            compiler_slot = std::make_unique<text::StructuredCompiler>(
+            const auto cache_bytes = text::StructuredCompiler::kCacheBytes /
+                                     (impl_->separate_call_vocabulary ? 2 : 1);
+            compiler_for_request() = std::make_unique<text::StructuredCompiler>(
                 std::move(vocab), impl_->tokenizer->default_stop_token_ids(), cache_bytes);
         }
-        auto& compiler = *compiler_slot;
-        // Inkling's call blocks come anywhere in the turn, so its calls' format holds the whole
-        // turn, with no reasoning close.
+        auto& compiler = *compiler_for_request();
         if (structured.kind != StructuredOutputKind::None && tools && !impl_->inkling &&
-            !tools->forced_tool_name.empty()) {
+            !impl_->muse && !tools->forced_tool_name.empty()) {
             // The turn is the call the prompt opened and any further calls, with no final response
             // for the format to constrain.
             grammar = compiler.compile_format(envelope.alternative_format);
+        } else if (structured.kind != StructuredOutputKind::None) {
+            grammar = compiler.compile(structured, envelope);
+        } else if (impl_->inkling) {
+            // Inkling's call blocks can appear anywhere in the turn, with no reasoning close.
+            grammar = compiler.compile_format(fi::inkling_tool_call_text_format(*tools));
+        } else if (impl_->mistral5) {
+            // The model opens its reasoning itself: the format holds it, and no envelope does.
+            grammar = compiler.compile_format(fi::mistral5_tool_call_text_format(*tools));
+        } else if (impl_->muse) {
+            // Muse's messages name their recipients: the format holds every message of the turn.
+            grammar = compiler.compile_format(fi::muse_tool_call_text_format(*tools));
         } else {
-            grammar = structured.kind != StructuredOutputKind::None
-                          ? compiler.compile(structured, envelope)
-                      : impl_->inkling ? compiler.compile_format(
-                                             fi::inkling_tool_call_text_format(*tools))
-                                       : compiler.compile_format(
-                                             impl_->deepseek
-                                                 ? fi::deepseek_tool_call_text_format(*tools)
-                                                 : fi::tool_call_text_format(*tools),
-                                             envelope);
+            const auto format = impl_->deepseek ? fi::deepseek_tool_call_text_format(*tools)
+                                                : fi::tool_call_text_format(*tools);
+            grammar = compiler.compile_format(format, envelope);
         }
+    }
+    // The tokens as text: a special token has none, and separates the text around it.
+    const auto token_text = [&] {
+        std::vector<std::string> text(impl_->tokenizer->vocab_size());
+        for (std::size_t id = 0; id < text.size(); ++id) {
+            if (impl_->tokenizer->is_valid_token(static_cast<int>(id)) &&
+                !impl_->tokenizer->is_special_token(static_cast<int>(id))) {
+                text[id] = impl_->tokenizer->decode_token_bytes(static_cast<int>(id), false);
+            }
+        }
+        return text;
+    };
+    if (!banned_scripts.empty()) {
+        const std::vector<std::string> scripts = text::normalize_banned_scripts(banned_scripts);
+        const text::BannedScriptsVocabulary* vocabulary = nullptr;
+        {
+            std::lock_guard lock(impl_->grammar_mutex);
+            if (!impl_->banned_scripts_vocabulary) {
+                impl_->banned_scripts_vocabulary =
+                    std::make_unique<text::BannedScriptsVocabulary>(token_text());
+            }
+            vocabulary = impl_->banned_scripts_vocabulary.get();
+        }
+        grammar = text::GrammarState::with_banned_tokens(std::move(grammar),
+                                                         vocabulary->tokens(scripts));
     }
     std::shared_ptr<const text::BadWordsFilter> filter;
     if (!bad_words.empty()) {
@@ -2376,16 +2468,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         {
             std::lock_guard lock(impl_->grammar_mutex);
             if (!impl_->bad_words_vocabulary) {
-                // A special token has no text: it separates the text around it.
-                std::vector<std::string> text(impl_->tokenizer->vocab_size());
-                for (std::size_t id = 0; id < text.size(); ++id) {
-                    if (impl_->tokenizer->is_valid_token(static_cast<int>(id)) &&
-                        !impl_->tokenizer->is_special_token(static_cast<int>(id))) {
-                        text[id] = impl_->tokenizer->decode_token_bytes(static_cast<int>(id), false);
-                    }
-                }
-                impl_->bad_words_vocabulary =
-                    std::make_unique<text::BadWordsVocabulary>(std::move(text));
+                impl_->bad_words_vocabulary = std::make_unique<text::BadWordsVocabulary>(token_text());
             }
             vocabulary = impl_->bad_words_vocabulary.get();
         }
@@ -2393,12 +2476,23 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
         grammar = text::GrammarState::with_bad_words(std::move(grammar), filter);
     }
     if (output.raw) { policy.publish_stop_token = true; }
-    return OutputSession(impl_->tokenizer, std::move(policy), output,
-                         prompt.data_->starts_in_reasoning, thinking,
-                         impl_->thinking_control_tokens, prompt.data_->tool_call_output,
-                         std::move(grammar), impl_->gemma, impl_->flint, impl_->deepseek,
-                         impl_->inkling, std::move(filter), impl_->compact_close, impl_->hy4,
-                         reasoning_call);
+    // The Muse message the prompt leaves open: a forced call's body, the header of a new turn's
+    // first message (`<|start|>assistant`), or else a continued content body.
+    std::optional<fi::MuseBlock> muse_start;
+    if (impl_->muse) {
+        const std::vector<TokenId>& ids    = prompt.data_->token_ids;
+        const std::vector<TokenId>& opener = impl_->muse_header_open;
+        const bool header = ids.size() >= opener.size() &&
+                            std::equal(opener.begin(), opener.end(), ids.end() - opener.size());
+        muse_start = tools && !tools->forced_tool_name.empty() ? fi::MuseBlock::Call
+                     : header                                  ? fi::MuseBlock::Header
+                                                               : fi::MuseBlock::Content;
+    }
+    return OutputSession(
+        impl_->tokenizer, std::move(policy), output, prompt.data_->starts_in_reasoning, thinking,
+        impl_->thinking_control_tokens, prompt.data_->tool_call_output, std::move(grammar),
+        impl_->gemma, impl_->flint, impl_->deepseek, impl_->inkling, std::move(filter),
+        impl_->compact_close, impl_->hy4, reasoning_call, impl_->mistral5, impl_->muse, muse_start);
 }
 
 const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }

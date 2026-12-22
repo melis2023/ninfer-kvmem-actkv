@@ -21,6 +21,7 @@
 //   * Nothing between here and the store rounds: the accumulator is FP32, the cross-warp reduction
 //     is FP32, and the adapter owns the one conversion.
 
+#include "ops/common/pre_sm80.cuh"
 #include "ops/linear/common/output.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec_unified.cuh"
 #include "ops/linear/nvfp4/nvfp4_int8_grouped_mma.cuh" // e2m1_word, the E4M3 LUT
@@ -127,10 +128,10 @@ __global__ __launch_bounds__(kThreads) void nvfp4_mmvq_kernel(
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 int sum = 0;
-                sum = __dp4a(static_cast<int>(q[r][0]), static_cast<int>(xw.x), sum);
-                sum = __dp4a(static_cast<int>(q[r][1]), static_cast<int>(xw.y), sum);
-                sum = __dp4a(static_cast<int>(q[r][2]), static_cast<int>(xw.z), sum);
-                sum = __dp4a(static_cast<int>(q[r][3]), static_cast<int>(xw.w), sum);
+                sum = pre_sm80::dp4a_s8(static_cast<int>(q[r][0]), static_cast<int>(xw.x), sum);
+                sum = pre_sm80::dp4a_s8(static_cast<int>(q[r][1]), static_cast<int>(xw.y), sum);
+                sum = pre_sm80::dp4a_s8(static_cast<int>(q[r][2]), static_cast<int>(xw.z), sum);
+                sum = pre_sm80::dp4a_s8(static_cast<int>(q[r][3]), static_cast<int>(xw.w), sum);
                 // One product per (group, column): the int32 sum is exact, both scales are exact, and
                 // this fmaf is the same operation the grouped mainloop spends on the same sixteen
                 // terms.

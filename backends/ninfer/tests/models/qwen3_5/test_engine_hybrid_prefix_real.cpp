@@ -701,12 +701,12 @@ int exercise_full_pool(const char* artifact) {
         std::uint32_t budget = 0;
         ninfer::GenerationResult result;
     };
-    const auto run = [&] {
+    const auto run = [&](std::uint32_t limit = 0) {
         ninfer::PreparedPrompt prompt = engine.prepare(conversation(messages));
         Run out{.budget = engine.concurrent_output_budget(prompt), .result = {}};
         CancelAfterTokensSink sink(kBlock + 16U);
         out.result = engine
-                         .submit(std::move(prompt), greedy(out.budget),
+                         .submit(std::move(prompt), greedy(limit == 0 ? out.budget : limit),
                                  ninfer::OutputConsumerMode::Streaming,
                                  ninfer::GenerationObservationOptions{.live_timings = true})
                          .wait(&sink, ninfer::CancellationView([&sink] { return sink.reached(); }));
@@ -740,6 +740,14 @@ int exercise_full_pool(const char* artifact) {
         std::cerr << "full-pool: taps=" << stats.hybrid_taps_created
                   << " skipped=" << stats.hybrid_taps_skipped
                   << " hits=" << stats.hybrid_snapshot_hits << '\n';
+        ++failures;
+    }
+    // An explicit limit may need every page, including the cached opener's tail. It must
+    // start even if that means foregoing the hit, and produce the same greedy prefix.
+    const Run full = run(context - n);
+    if (first.result.generated_token_ids.empty() || full.result.generated_token_ids.empty() ||
+        full.result.generated_token_ids.front() != first.result.generated_token_ids.front()) {
+        std::cerr << "full-pool: an explicit full-context request failed to resume generation\n";
         ++failures;
     }
     return failures;

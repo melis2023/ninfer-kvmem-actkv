@@ -7,11 +7,23 @@ from .logical import LogicalSource
 from .safetensors import SafetensorsSource
 
 
+def _modelopt_block_fp8(config: dict, name: str) -> bool:
+    """Whether a ModelOpt checkpoint declares `name` under a module of per-block FP8 weights with
+    128-value blocks (`FP8_PB_WO`): the same codes and `weight_scale_inv` multipliers."""
+    if config.get("quant_method") != "modelopt":
+        return False
+    layers = config.get("quantized_layers")
+    return isinstance(layers, dict) and any(
+        name.startswith(module + ".") and entry == {"quant_algo": "FP8_PB_WO", "group_size": 128}
+        for module, entry in layers.items())
+
+
 def block_fp8_matrix_source(
     store: SafetensorsSource, name: str, shape: tuple[int, int]
 ) -> LogicalSource:
     config = store.config.get("quantization_config", {})
-    if config.get("quant_method") != "fp8" or config.get("weight_block_size") != [128, 128]:
+    if not (config.get("quant_method") == "fp8" and config.get("weight_block_size") == [128, 128]
+            or _modelopt_block_fp8(config, name)):
         raise ValueError(f"{name}: block FP8 requires the HF fp8 128x128 weight contract")
     n, k = shape
     weight = store.describe(name)

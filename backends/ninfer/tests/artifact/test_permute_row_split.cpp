@@ -135,6 +135,9 @@ int main() {
         permutation_is_the_expected_one(QType::Q5_G64_FP16, 512);
         permutation_is_the_expected_one(QType::Q2_G64_FP16, 640);
         permutation_is_the_expected_one(QType::Q2_G64_FP16, 2560);
+        // Exercises the out-of-place chunked scratch fallback when one 4-row panel exceeds
+        // Pascal's 48 KiB per-block shared-memory limit (4 * 17408 = 69,632 bytes).
+        permutation_is_the_expected_one(QType::Q8_G32_FP16, 17408);
         std::cout << "row-split panel permute checks passed\n";
         return 0;
     } catch (const std::exception& error) {

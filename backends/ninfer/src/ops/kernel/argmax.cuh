@@ -173,6 +173,51 @@ void argmax_second_kernel(const __nv_bfloat16* logits, const std::int32_t* first
     }
 }
 
+// Compare BF16 values by ordered bits, with the smaller token ID winning a tie.
+__device__ __forceinline__ unsigned long long shard_argmax_key(unsigned bits, unsigned id) {
+    const unsigned magnitude = bits & 0x7fffU;
+    if (magnitude > 0x7f80U) {
+        // argmax initializes the winner to global row zero. A NaN there retains it.
+        return id == 0 ? ~0ULL : 0ULL;
+    }
+    if (magnitude == 0) { bits = 0; }
+    const unsigned ordered = (bits & 0x8000U) ? (bits ^ 0xffffU) : (bits ^ 0x8000U);
+    return (static_cast<unsigned long long>(ordered + 1U) << 32) | ~id;
+}
+
+__global__ void argmax_shard_kernel(const unsigned short* logits, int pitch, int valid_rows,
+                                    unsigned first_row, unsigned long long* keys) {
+    constexpr int items     = 4;
+    const auto tile         = static_cast<std::int64_t>(blockIdx.x) * blockDim.x * items;
+    unsigned long long best = 0;
+    for (int i = 0; i < items; ++i) {
+        const auto row = tile + i * blockDim.x + threadIdx.x;
+        if (row < valid_rows) {
+            const unsigned bits = logits[static_cast<std::int64_t>(blockIdx.y) * pitch + row];
+            best = max(best, shard_argmax_key(bits, first_row + static_cast<unsigned>(row)));
+        }
+    }
+    for (int d = 16; d != 0; d >>= 1) { best = max(best, __shfl_down_sync(0xffffffffU, best, d)); }
+    __shared__ unsigned long long warps[4];
+    if ((threadIdx.x & 31) == 0) { warps[threadIdx.x >> 5] = best; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        best = max(max(warps[0], warps[1]), max(warps[2], warps[3]));
+        if (best) { atomicMax(keys + blockIdx.y, best); }
+    }
+}
+
+__global__ void argmax_merge_shards_kernel(const unsigned long long* keys, int columns, int shards,
+                                           int* tokens) {
+    const auto column = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (column >= columns) { return; }
+    unsigned long long best = 0;
+    for (int rank = 0; rank < shards; ++rank) {
+        best = max(best, keys[static_cast<std::int64_t>(rank) * columns + column]);
+    }
+    tokens[column] = best ? static_cast<int>(~static_cast<unsigned>(best)) : 0;
+}
+
 // argmax_logprobs in two launches: a CTA a tile of kLogprobTileVectors 16-byte vectors leaves the
 // tile's maximum, its lowest row and the sum of exp(l - maximum); a CTA a column joins the tiles.
 inline constexpr int kLogprobTileVectors = 128;

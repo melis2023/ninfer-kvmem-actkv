@@ -4,10 +4,12 @@
 // experts belongs to group g; the routed experts read the encoded column of their group and add
 // their weighted down rows into the 2^-32 fixed-point group sums, which U then reads. The shared
 // expert is moe_experts_gguf's.
+#include "ninfer/expert_limits.h"
 #include "ninfer/ops/moe_experts.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
+#include "ops/common/device_route_lookup.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/gguf_linear.h"
@@ -17,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -25,7 +28,6 @@ namespace {
 
 constexpr int kHidden       = 2560;
 constexpr int kMiddle       = 640;
-constexpr int kTopK         = 10;
 constexpr int kVectorTokens = 8;
 constexpr int kMaxGroups    = 16;
 // The vector kernel's columns of one expert per pass in a divided call (moe_experts_gguf.cu).
@@ -63,7 +65,7 @@ bool matrix_capable(std::int32_t tokens, const GgufExpertTable& bank, int rows, 
 void check_banks(const GgufLatentWeights& banks) {
     require(banks.width > 0 && banks.width % 256 == 0, "the latent width must be a multiple of 256");
     require(banks.groups > 0 && banks.groups <= kMaxGroups, "one to sixteen groups");
-    require(banks.experts >= kTopK && banks.experts <= 512, "experts must be in [10, 512]");
+    require(banks.experts >= 10 && banks.experts <= 512, "experts must be in [10, 512]");
     require(banks.labels != nullptr, "the experts' group labels are required");
 }
 
@@ -81,15 +83,15 @@ GgufMoeWeights shared_banks(const GgufLatentWeights& banks) {
 // weight one), and the encoded column each of its pairs reads (sources; -1 for an empty pair).
 __global__ void latent_routes_kernel(const std::int32_t* __restrict__ ids,
                                      const std::int32_t* __restrict__ labels, int tokens,
-                                     int groups, int group_begin, int group_end,
+                                     int groups, int top, int group_begin, int group_end,
                                      std::int32_t* __restrict__ group_ids,
                                      float* __restrict__ group_weights,
                                      std::int32_t* __restrict__ sources) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= tokens) { return; }
     unsigned used = 0;
-    for (int j = 0; j < kTopK; ++j) {
-        const int p = t * kTopK + j;
+    for (int j = 0; j < top; ++j) {
+        const int p = t * top + j;
         const int e = ids[p];
         if (e < 0) {
             sources[p] = -1;
@@ -164,24 +166,39 @@ struct LatentSwigluMiddle {
 };
 
 // S[t * groups + label][r] += fixed(s_down * down[p][r], weights[p]) over token t's pairs with an
-// expert. One thread per (token, row): it owns every group sum of that row, so no atomics.
+// expert. Each thread owns every group sum of its adjacent rows, so no atomics.
+template <int Rows>
 __global__ void latent_accumulate_kernel(const float* __restrict__ down,
                                          const float* __restrict__ weights,
                                          const std::int32_t* __restrict__ ids,
                                          const std::int32_t* __restrict__ labels,
-                                         const float* __restrict__ scales, int groups, int width,
+                                         const float* __restrict__ scales, int groups, int width, int top,
                                          std::int64_t count, unsigned long long* __restrict__ latent) {
-    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t i = Rows * (std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x);
     if (i >= count) { return; }
     const std::int64_t t = i / width, r = i % width;
-    for (int j = 0; j < kTopK; ++j) {
-        const std::int64_t p = t * kTopK + j;
-        const int e          = ids[p];
+    for (int j = 0; j < top; ++j) {
+        const std::int64_t p = t * top + j;
+        const int e = ids[p];
         if (e < 0) { continue; }
-        float value = down[p * width + r];
-        if (scales != nullptr) { value = __fmul_rn(scales[3 * e + 2], value); }
-        latent[(t * groups + labels[e]) * width + r] +=
-            static_cast<unsigned long long>(fixed_product(value, weights[p]));
+        const float* src = down + p * width + r;
+        auto* dst = latent + (t * groups + labels[e]) * width + r;
+        float values[Rows];
+        if constexpr (Rows == 4) {
+            const float4 v = *reinterpret_cast<const float4*>(src);
+            values[0] = v.x;
+            values[1] = v.y;
+            values[2] = v.z;
+            values[3] = v.w;
+        } else {
+            values[0] = *src;
+        }
+#pragma unroll
+        for (int x = 0; x < Rows; ++x) {
+            const float value =
+                scales != nullptr ? __fmul_rn(scales[3 * e + 2], values[x]) : values[x];
+            dst[x] += static_cast<unsigned long long>(fixed_product(value, weights[p]));
+        }
     }
 }
 
@@ -192,7 +209,7 @@ __global__ void latent_products_kernel(const float* __restrict__ values,
                                        const std::int32_t* __restrict__ ids,
                                        const std::int32_t* __restrict__ labels,
                                        const float* __restrict__ scales,
-                                       const float* __restrict__ weights, int groups, int width,
+                                       const float* __restrict__ weights, int groups, int width, int top,
                                        unsigned long long* __restrict__ latent) {
     const int i = blockIdx.y;
     if (i >= *count) { return; }
@@ -200,7 +217,7 @@ __global__ void latent_products_kernel(const float* __restrict__ values,
     const int e    = ids[pair];
     if (e < 0) { return; }
     unsigned long long* row =
-        latent + (std::int64_t(pair / kTopK) * groups + labels[e]) * width;
+        latent + (std::int64_t(pair / top) * groups + labels[e]) * width;
     for (int r = blockIdx.x * blockDim.x + threadIdx.x; r < width; r += gridDim.x * blockDim.x) {
         float value = values[std::int64_t(i) * width + r];
         if (scales != nullptr) { value = __fmul_rn(scales[3 * e + 2], value); }
@@ -243,16 +260,19 @@ GgufLatentStage latent_begin(const Tensor& m, const Tensor& ids, const Tensor* s
                              std::int32_t group_end, WorkspaceArena& workspace,
                              cudaStream_t stream, const GgufMoeSide* side) {
     check_banks(banks);
-    const std::int32_t tokens = m.ne[1];
+    const std::int32_t tokens = m.ne[1], top = ids.ne[0];
+    require(top >= 1 && top <= kMaxExpertsPerToken && top <= banks.experts,
+            "invalid routed expert count");
     require(tokens > 0 && shaped(m, DType::BF16, kHidden, tokens), "m must be BF16 [2560, tokens]");
-    require(tokens * kTopK <= 65535, "at most 6553 tokens per call");
-    require(shaped(ids, DType::I32, kTopK, tokens), "ids must be I32 [10, tokens]");
+    require(tokens <= 65535 / top, "at most 65535 routed pairs per call");
+    require(shaped(ids, DType::I32, top, tokens), "ids must be I32 [top-k, tokens]");
     require(tokens <= kVectorTokens || banks.device_resident,
             "a call of more than eight tokens needs device-resident banks");
     const int G = banks.groups, L = banks.width;
     GgufLatentStage stage;
     stage.tokens       = tokens;
-    stage.pairs        = tokens * kTopK;
+    stage.top          = top;
+    stage.pairs        = tokens * top;
     const int columns  = tokens * G;
     stage.fixed        = static_cast<unsigned long long*>(
         workspace.alloc(DType::I64, {kHidden, tokens}).data);
@@ -274,7 +294,7 @@ GgufLatentStage latent_begin(const Tensor& m, const Tensor& ids, const Tensor* s
     CUDA_CHECK(cudaMemsetAsync(stage.fixed, 0, sizeof(unsigned long long) * kHidden * tokens, stream));
     CUDA_CHECK(cudaMemsetAsync(stage.latent, 0, sizeof(unsigned long long) * L * columns, stream));
     latent_routes_kernel<<<blocks_for(tokens, 128), 128, 0, stream>>>(
-        static_cast<const std::int32_t*>(ids.data), banks.labels, tokens, G, group_begin,
+        static_cast<const std::int32_t*>(ids.data), banks.labels, tokens, G, top, group_begin,
         group_end, stage.group_ids, stage.group_weights, stage.sources);
     CUDA_CHECK(cudaGetLastError());
     if (shared != nullptr) {
@@ -317,10 +337,10 @@ GgufLatentStage latent_begin(const Tensor& m, const Tensor& ids, const Tensor* s
 void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& weights,
                 const GgufLatentWeights& banks, WorkspaceArena& workspace, cudaStream_t stream) {
     check_banks(banks);
-    const std::int32_t tokens = stage.tokens, pairs = stage.pairs;
+    const std::int32_t tokens = stage.tokens, pairs = stage.pairs, top = stage.top;
     require(stage.latent != nullptr, "the stage has not begun");
-    require(shaped(ids, DType::I32, kTopK, tokens), "ids must be I32 [10, tokens]");
-    require(shaped(weights, DType::FP32, kTopK, tokens), "weights must be FP32 [10, tokens]");
+    require(shaped(ids, DType::I32, top, tokens), "ids must be I32 [top-k, tokens]");
+    require(shaped(weights, DType::FP32, top, tokens), "weights must be FP32 [top-k, tokens]");
     require(tokens <= kVectorTokens || banks.device_resident,
             "a call of more than eight tokens needs device-resident banks");
     const int L = banks.width, experts = banks.experts;
@@ -375,9 +395,9 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
         auto* up_f    = static_cast<float*>(up_p.data);
         // The vector kernel's gate and up products of `routing`'s experts into the planes.
         const auto vector_planes = [&](const gguf::MoeRouting& routing) {
-            gguf::moe_vector_product(gate_t, gate_table, routing, active, 1, kTopK, stage.inputs,
+            gguf::moe_vector_product(gate_t, gate_table, routing, active, 1, top, stage.inputs,
                                      pairs, gguf::MoeOutput{.f32 = gate_f}, chunk, stream);
-            gguf::moe_vector_product(up_t, up_table, routing, active, 1, kTopK, stage.inputs,
+            gguf::moe_vector_product(up_t, up_table, routing, active, 1, top, stage.inputs,
                                      pairs, gguf::MoeOutput{.f32 = up_f}, chunk, stream);
         };
         if (gate_up_matrix) {
@@ -427,7 +447,7 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
         Tensor middle_q = workspace.alloc(
             DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(kMiddle, pairs))});
         gguf::quantize_vector_activation(middle_p, kMiddle, pairs, nullptr, middle_q.data, stream);
-        gguf::moe_vector_product(down_t, down_table, routing, active, 1, kTopK, middle_q.data,
+        gguf::moe_vector_product(down_t, down_table, routing, active, 1, top, middle_q.data,
                                  pairs, gguf::MoeOutput{.f32 = down_p}, chunk, stream);
     };
     if (down_matrix) {
@@ -446,9 +466,21 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
         down_vector(split.all);
     }
     const std::int64_t count = std::int64_t(L) * tokens;
-    latent_accumulate_kernel<<<blocks_for(count), 256, 0, stream>>>(
-        down_p, static_cast<const float*>(weights.data), ids_p, banks.labels, banks.expert_scales,
-        banks.groups, L, count, stage.latent);
+    char key[96];
+    std::snprintf(key, sizeof(key), "gguf_latent_reduce/%d/%d/%s", L, banks.groups,
+                  banks.expert_scales != nullptr ? "scaled" : "unscaled");
+    const auto schedule = device_route_schedule(key, tokens);
+    const auto launch = [&]<int Rows>() {
+        latent_accumulate_kernel<Rows><<<blocks_for(count / Rows), 256, 0, stream>>>(
+            down_p, static_cast<const float*>(weights.data), ids_p, banks.labels,
+            banks.expert_scales, banks.groups, L, top, count, stage.latent);
+    };
+    if (schedule == "vec4" && L % 4 == 0 &&
+        reinterpret_cast<std::uintptr_t>(down_p) % alignof(float4) == 0) {
+        launch.template operator()<4>();
+    } else {
+        launch.template operator()<1>();
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -507,9 +539,10 @@ gguf::MoeRouting stage_routing(const GgufLatentStage& stage, const GgufLatentWei
 } // namespace
 
 std::size_t moe_latent_gguf_workspace_bytes(std::int32_t tokens, std::int32_t width,
-                                            std::int32_t groups) {
-    require(tokens > 0 && width > 0 && groups > 0, "invalid latent shape");
-    const std::int32_t pairs = tokens * kTopK, columns = tokens * groups;
+                                            std::int32_t groups, std::int32_t top) {
+    require(tokens > 0 && width > 0 && groups > 0 && top >= 1 && top <= kMaxExpertsPerToken,
+            "invalid latent shape");
+    const std::int32_t pairs = tokens * top, columns = tokens * groups;
     const bool wide = tokens > kVectorTokens;
     WorkspaceLayoutBuilder layout;
     (void)layout.alloc(DType::I64, {kHidden, tokens});
@@ -597,15 +630,16 @@ void moe_latent_gguf_add_products(const GgufLatentStage& stage, const float* val
                                   std::int32_t max_count, const Tensor& ids,
                                   const Tensor& weights, const GgufLatentWeights& banks,
                                   cudaStream_t stream) {
+    const int top = stage.top;
     require(stage.latent != nullptr && max_count >= 0 && max_count <= stage.pairs,
             "invalid product count");
-    require(shaped(ids, DType::I32, kTopK, stage.tokens), "ids must be I32 [10, tokens]");
-    require(shaped(weights, DType::FP32, kTopK, stage.tokens), "weights must be FP32 [10, tokens]");
+    require(shaped(ids, DType::I32, top, stage.tokens), "ids must be I32 [top-k, tokens]");
+    require(shaped(weights, DType::FP32, top, stage.tokens), "weights must be FP32 [top-k, tokens]");
     if (max_count == 0) { return; }
     latent_products_kernel<<<dim3(4, static_cast<unsigned>(max_count)), 512, 0, stream>>>(
         values, pairs, count, static_cast<const std::int32_t*>(ids.data), banks.labels,
         banks.expert_scales, static_cast<const float*>(weights.data), banks.groups, banks.width,
-        stage.latent);
+        top, stage.latent);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -625,9 +659,11 @@ void moe_latent_gguf_finish(const GgufLatentStage& stage, const GgufLatentWeight
 void moe_latent_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
                      const Tensor& shared, const GgufLatentWeights& banks,
                      WorkspaceArena& workspace, Tensor& y, cudaStream_t stream) {
-    const std::int32_t tokens = m.ne[1];
+    const std::int32_t tokens = m.ne[1], top = ids.ne[0];
+    require(top >= 1 && top <= kMaxExpertsPerToken && top <= banks.experts,
+            "invalid routed expert count");
     require(tokens > 0 && shaped(m, DType::BF16, kHidden, tokens), "m must be BF16 [2560, tokens]");
-    require(shaped(ids, DType::I32, kTopK, tokens) && shaped(weights, DType::FP32, kTopK, tokens) &&
+    require(shaped(ids, DType::I32, top, tokens) && shaped(weights, DType::FP32, top, tokens) &&
                 shared.dtype == DType::FP32 && shared.numel() == tokens &&
                 shaped(y, DType::FP32, kHidden, tokens),
             "ids, weights, shared and y must hold the call's tokens");
@@ -637,10 +673,10 @@ void moe_latent_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
         const std::int32_t n = std::min(step, tokens - first);
         const Tensor m_s(static_cast<std::byte*>(m.data) + std::size_t(first) * kHidden * 2,
                          DType::BF16, {kHidden, n});
-        const Tensor ids_s(static_cast<std::int32_t*>(ids.data) + std::size_t(first) * kTopK,
-                           DType::I32, {kTopK, n});
-        const Tensor weights_s(static_cast<float*>(weights.data) + std::size_t(first) * kTopK,
-                               DType::FP32, {kTopK, n});
+        const Tensor ids_s(static_cast<std::int32_t*>(ids.data) + std::size_t(first) * top,
+                           DType::I32, {top, n});
+        const Tensor weights_s(static_cast<float*>(weights.data) + std::size_t(first) * top,
+                               DType::FP32, {top, n});
         const Tensor shared_s(static_cast<float*>(shared.data) + first, DType::FP32, {n});
         Tensor y_s(static_cast<float*>(y.data) + std::size_t(first) * kHidden, DType::FP32,
                    {kHidden, n});
@@ -657,17 +693,19 @@ void moe_latent_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weig
                           WorkspaceArena& workspace, Tensor& fixed, cudaStream_t stream,
                           const GgufMoeSide* side) {
     check_banks(banks);
-    const std::int32_t tokens = m.ne[1];
+    const std::int32_t tokens = m.ne[1], top = ids.ne[0];
+    require(top >= 1 && top <= kMaxExpertsPerToken && top <= banks.experts,
+            "invalid routed expert count");
     require(group_begin >= 0 && group_begin <= group_end && group_end <= banks.groups,
             "the group range must lie in the layer");
     require(fixed.dtype == DType::I64 && fixed.is_contiguous() && fixed.data != nullptr &&
                 fixed.numel() == std::int64_t(kHidden) * tokens,
             "fixed must be I64 [2560, tokens]");
-    require(shaped(ids, DType::I32, kTopK, tokens), "ids must be I32 [10, tokens]");
+    require(shaped(ids, DType::I32, top, tokens), "ids must be I32 [top-k, tokens]");
     auto scope = workspace.scope();
     const auto stage = latent_begin(m, ids, shared, banks, group_begin, group_end, workspace,
                                     stream, side);
-    Tensor kept = workspace.alloc(DType::I32, {kTopK, tokens});
+    Tensor kept = workspace.alloc(DType::I32, {top, tokens});
     keep_groups_kernel<<<blocks_for(stage.pairs), 256, 0, stream>>>(
         static_cast<const std::int32_t*>(ids.data), banks.labels, stage.pairs, group_begin,
         group_end, static_cast<std::int32_t*>(kept.data));

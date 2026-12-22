@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cmath>
 #include <functional>
 #include <iostream>
 #include <string>
@@ -167,9 +168,32 @@ void controls() {
     expect(refusal(R"({"prompt": "x", "suffix": "tail"})", TextCompletionDialect::OpenAI) ==
                "suffix_not_supported",
            "fill-in-the-middle is refused");
-    expect(refusal(R"({"prompt": "x", "logprobs": 3})", TextCompletionDialect::OpenAI) ==
-               "logprobs_not_supported",
-           "OpenAI logprobs are refused");
+    expect(!refusal(R"({"prompt": "x", "logprobs": 21})", TextCompletionDialect::OpenAI).empty(),
+           "more than 20 logprobs are refused");
+    expect(refusal(R"({"prompt": "x", "logprobs": 1, "stream": true})",
+                   TextCompletionDialect::OpenAI) == "logprobs_stream_not_supported",
+           "logprobs on a stream are refused");
+    const auto streamed =
+        parse(R"({"prompt": "x", "logprobs": 0, "stream": true})", TextCompletionDialect::OpenAI);
+    expect(!streamed.response.logprobs && !streamed.generation.logprobs,
+           "logprobs 0 on a stream asks for nothing");
+
+    const auto plain = parse(R"({"prompt": "x", "echo": true})", TextCompletionDialect::OpenAI);
+    expect(!plain.response.logprobs && !plain.generation.logprobs &&
+               !plain.generation.prompt_logprobs,
+           "echo alone asks for no logprobs");
+    const auto generated =
+        parse(R"({"prompt": "x", "logprobs": 0})", TextCompletionDialect::OpenAI);
+    expect(generated.response.logprobs == 0 && generated.generation.logprobs &&
+               !generated.generation.prompt_logprobs,
+           "logprobs 0 reports the generated tokens' own log probabilities");
+    const auto scored = parse(R"({"prompt": "x", "echo": true, "logprobs": 5, "max_tokens": 0,
+                                 "return_tokens_as_token_ids": true})",
+                              TextCompletionDialect::OpenAI);
+    expect(scored.response.logprobs == 5 && scored.generation.top_logprobs == 5 &&
+               scored.generation.prompt_logprobs && scored.generation.max_tokens == 0 &&
+               scored.response.tokens_as_ids,
+           "echo with logprobs scores the prompt");
 }
 
 GenerationOutcome outcome() {
@@ -245,6 +269,58 @@ void llama_responses() {
            "the rest of the text, then the final object, and no [DONE]");
 }
 
+ninfer::TokenLogprob record(ninfer::TokenId id, std::string bytes, float logprob,
+                            std::vector<std::pair<ninfer::TokenId, float>> top) {
+    ninfer::TokenLogprob out;
+    out.id      = id;
+    out.bytes   = std::move(bytes);
+    out.logprob = logprob;
+    out.top_ids.fill(-1);
+    for (std::size_t k = 0; k < top.size(); ++k) {
+        out.top_ids[k]    = top[k].first;
+        out.top_values[k] = top[k].second;
+        out.top_bytes[k]  = "t" + std::to_string(top[k].first);
+    }
+    return out;
+}
+
+void openai_logprobs() {
+    const auto request =
+        parse(R"({"prompt": "Say:", "echo": true, "logprobs": 1, "max_tokens": 1})",
+              TextCompletionDialect::OpenAI);
+    GenerationOutcome scored = outcome();
+    scored.text              = "!";
+    scored.prompt_logprobs   = {record(1, "Sa", std::nanf(""), {}),
+                                record(2, "y:", -0.5F, {{2, -0.5F}, {9, -1.5F}})};
+    // A generated token outside its top set reports OpenAI's -9999.
+    scored.content_logprobs = {record(3, "!", -9999.0F, {{7, -0.25F}})};
+    const Json full = Json::parse(make_text_completion_response(context(request), scored));
+    const Json& logprobs = full["choices"][0]["logprobs"];
+    expect(logprobs["tokens"] == Json::array({"Sa", "y:", "!"}),
+           "the prompt's tokens, then the generated one");
+    expect(logprobs["token_logprobs"][0].is_null() && logprobs["token_logprobs"][1] == -0.5 &&
+               logprobs["token_logprobs"][2] == -9999.0,
+           "no logprob for the first token");
+    expect(logprobs["top_logprobs"][0].is_null() &&
+               logprobs["top_logprobs"][1] == Json{{"t2", -0.5}, {"y:", -0.5}} &&
+               logprobs["top_logprobs"][2] == Json{{"t7", -0.25}},
+           "the top alternatives and the token itself");
+    expect(logprobs["text_offset"] == Json::array({0, 2, 4}), "offsets in the returned text");
+
+    const auto ids = parse(R"({"prompt": "Say:", "echo": true, "logprobs": 0,
+                              "return_tokens_as_token_ids": true})",
+                           TextCompletionDialect::OpenAI);
+    const Json named = Json::parse(make_text_completion_response(context(ids), scored));
+    expect(named["choices"][0]["logprobs"]["tokens"] ==
+                   Json::array({"token_id:1", "token_id:2", "token_id:3"}) &&
+               named["choices"][0]["logprobs"]["top_logprobs"][1] == Json{{"token_id:2", -0.5}},
+           "vLLM's return_tokens_as_token_ids");
+
+    const Json none = Json::parse(make_text_completion_response(
+        context(parse(R"({"prompt": "Say:"})", TextCompletionDialect::OpenAI)), scored));
+    expect(none["choices"][0]["logprobs"].is_null(), "no logprobs object unless asked for");
+}
+
 void openai_responses() {
     const auto request =
         parse(R"({"prompt": "Say:", "echo": true})", TextCompletionDialect::OpenAI);
@@ -284,6 +360,7 @@ int main() {
         controls();
         llama_responses();
         openai_responses();
+        openai_logprobs();
     } catch (const std::exception& error) {
         std::cerr << "error: " << error.what() << '\n';
         return 1;

@@ -265,6 +265,9 @@ public:
     // segments[o / segment_bytes] + o % segment_bytes (fixed-size slabs of a shared pinned pool).
     void copy_to_host_segments(std::int32_t source, std::span<std::byte* const> segments,
                                std::size_t segment_bytes, RankStreams streams = {}) const;
+    // The bytes [begin, begin + bytes) of the packed host image.
+    void copy_to_host_range(std::int32_t source, std::size_t begin, std::size_t bytes,
+                            std::byte* destination, RankStreams streams = {}) const;
     void copy_from_host_segments(std::span<const std::byte* const> segments,
                                  std::size_t segment_bytes, std::int32_t destination,
                                  RankStreams streams = {});

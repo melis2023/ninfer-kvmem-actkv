@@ -27,6 +27,9 @@ inline constexpr std::uint32_t kMaximumMtpRows = 32;
 // need.
 inline constexpr std::uint32_t kDefaultCheckpointImages          = 8;
 
+// The most LoRA adapters one Engine loads (EngineOptions::lora_adapters).
+inline constexpr std::size_t kMaximumLoraAdapters = 8;
+
 inline constexpr std::size_t kMaximumContextCacheSessionKeyBytes = 256;
 
 inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;

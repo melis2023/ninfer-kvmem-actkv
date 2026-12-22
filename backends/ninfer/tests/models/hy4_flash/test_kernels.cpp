@@ -8,10 +8,19 @@
 //    and mla_gate_mul
 //  - engram_decode_norm (independent FP64 decoding of packed Q4_0, IQ4_NL and Q8_0 blocks) and
 //    engram_apply (HY_V4_FLASH_ENGRAM_EPS, kv_b bias, signed-sqrt gate + hc_scale, valid=0 no-op)
-//  - route_sigmoid_bias, swiglu, clamped_swiglu (min(g, 10) * clamp(u, -10, 10))
+//  - route_sigmoid_bias, swiglu, clamped_swiglu (min(g, 10) * clamp(u, -10, 10)), and its middles
+//    bit for bit as the CPU's share of the decode misses computes them (gguf_cpu_clamped_swiglu_bf16
+//    with FP32 inputs, every CPU backend, rows scaled per token)
 
 #include "core/device_buffer.h"
+#include "core/expert_delivery.h"
+#include "core/qtype.h"
+#include "models/hy4_flash/cpu_experts.h"
 #include "models/hy4_flash/kernels.h"
+#include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/common/fixed_point.cuh"
+#include "ops/linear/gguf/gguf_linear.h"
+#include "ops/moe_experts/gguf_expert_cpu.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -22,6 +31,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -527,6 +537,307 @@ void test_engram_and_moe_ops(std::mt19937& rng, cudaStream_t stream) {
     std::vector<float> sw_f(pairs * w);
     for (std::size_t i = 0; i < sw_f.size(); ++i) { sw_f[i] = __bfloat162float(sw_b[i]); }
     require(max_abs_diff(sw_f, sw_ref) < 0.8F, "clamped_swiglu mismatch");
+
+    // The same middles from the CPU's expert products, which add a share of a decode call's misses
+    // into the GPU's fixed-point sums: equal words, rows scaled per token (the guard's factor).
+    {
+        constexpr int kPairs = 6, kTopK = 3, kWidth = 1536;
+        auto x             = rand_vec(rng, std::size_t(kPairs) * 2 * kWidth, -14.0F, 14.0F);
+        const std::vector<float> scales{1.0F, 4.0F};
+        DeviceBuffer dx(x.size() * 4), dsc(scales.size() * 4), dmid(std::size_t(kPairs) * kWidth * 2);
+        dx.copy_from_host(x.data(), x.size() * 4);
+        dsc.copy_from_host(scales.data(), scales.size() * 4);
+        for (const bool scaled : {false, true}) {
+            K::clamped_swiglu(static_cast<const float*>(dx.p), 2 * kWidth, kPairs, kWidth, 10.0F,
+                              scaled ? static_cast<const float*>(dsc.p) : nullptr, kTopK,
+                              static_cast<__nv_bfloat16*>(dmid.p), kWidth, stream);
+            check_cuda_test(cudaStreamSynchronize(stream), "clamped_swiglu sync");
+            std::vector<std::uint16_t> gpu(std::size_t(kPairs) * kWidth);
+            dmid.copy_to_host(gpu.data(), gpu.size() * 2);
+            for (const auto backend : {ops::GgufCpuBackend::Scalar, ops::GgufCpuBackend::Avx2}) {
+                if (!ops::gguf_cpu_backend_available(backend)) { continue; }
+                std::vector<std::uint16_t> cpu(gpu.size());
+                for (int p = 0; p < kPairs; ++p) {
+                    const float* row = x.data() + std::size_t(p) * 2 * kWidth;
+                    ops::gguf_cpu_clamped_swiglu_bf16(row, row + kWidth, kWidth,
+                                                      scaled ? scales[std::size_t(p / kTopK)] : 1.0F,
+                                                      10.0F, false, cpu.data() + std::size_t(p) * kWidth,
+                                                      backend);
+                }
+                require(cpu == gpu, std::string("the CPU's clamped middle (") +
+                                        ops::gguf_cpu_backend_name(backend) +
+                                        (scaled ? ", scaled" : "") + ") differs from the GPU's");
+            }
+        }
+    }
+}
+
+const char* format_name(QType q) {
+    switch (q) {
+    case QType::GGUF_IQ1_S: return "IQ1_S";
+    case QType::GGUF_Q2_K: return "Q2_K";
+    case QType::GGUF_IQ2_S: return "IQ2_S";
+    case QType::GGUF_IQ3_S: return "IQ3_S";
+    default: return "?";
+    }
+}
+
+// Random stored blocks with binary16 scales in range (Q2_K keeps d and dmin after its codes).
+std::vector<std::uint8_t> expert_blocks(QType q, int rows, int depth, std::mt19937& rng) {
+    const auto block = gguf_block_shape(q);
+    std::vector<std::uint8_t> bytes(std::size_t(rows) * (depth / block.elements) * block.bytes);
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::uniform_real_distribution<float> scale(0.002F, 0.02F);
+    for (auto& b : bytes) { b = static_cast<std::uint8_t>(byte(rng)); }
+    const auto half_bits = [](float v) {
+        const __half h = __float2half(v);
+        std::uint16_t d = 0;
+        std::memcpy(&d, &h, 2);
+        return d;
+    };
+    for (std::size_t at = 0; at < bytes.size(); at += block.bytes) {
+        if (q == QType::GGUF_Q2_K) {
+            const std::uint16_t d = half_bits(scale(rng)), m = half_bits(scale(rng));
+            std::memcpy(&bytes[at + 80], &d, 2);
+            std::memcpy(&bytes[at + 82], &m, 2);
+        } else {
+            const std::uint16_t d = half_bits(scale(rng));
+            std::memcpy(&bytes[at], &d, 2);
+        }
+    }
+    return bytes;
+}
+
+// A decode call's routed experts as the executor runs them on the GPU (run_experts_gpu: the
+// guarded latent input's q8_1 activation, the [gate; up] vector product, the clamped middle, its
+// activation, the weighted down rows) and as the CPU computes them from the inputs ExpertDelivery
+// copies (CpuExperts), at Hy4-Flash's shape (latent 1536, width 1536, 16 experts a token): their
+// 2^-32 fixed-point sums must be the same bits, all on the CPU and split between the two.
+void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19937& rng,
+                      cudaStream_t stream) {
+    namespace gguf     = ops::gguf;
+    namespace md       = models::hy4_flash;
+    constexpr int kLat = 1536, kWidth = 1536, kTopK = 16, kExperts = 64, distinct = 3;
+    constexpr float limit = 10.0F;
+    const int pairs       = tokens * kTopK;
+    const auto gu_block = gguf_block_shape(gate_up_type), dn_block = gguf_block_shape(down_type);
+    const std::int64_t gu_row = std::int64_t(kLat / gu_block.elements) * gu_block.bytes;
+    const std::int64_t dn_row = std::int64_t(kWidth / dn_block.elements) * dn_block.bytes;
+    std::vector<std::vector<std::uint8_t>> gate_up, down;
+    std::vector<DeviceBuffer> banks;
+    for (int i = 0; i < distinct; ++i) {
+        gate_up.push_back(expert_blocks(gate_up_type, 2 * kWidth, kLat, rng));
+        down.push_back(expert_blocks(down_type, kLat, kWidth, rng));
+        banks.emplace_back(gate_up.back().size());
+        banks.back().copy_from_host(gate_up.back().data(), gate_up.back().size());
+        banks.emplace_back(down.back().size());
+        banks.back().copy_from_host(down.back().data(), down.back().size());
+    }
+    std::vector<const void*> table(2 * std::size_t(kExperts));
+    for (int e = 0; e < kExperts; ++e) {
+        table[std::size_t(e)]            = banks[2 * std::size_t(e % distinct)].p;
+        table[std::size_t(kExperts + e)] = banks[2 * std::size_t(e % distinct) + 1].p;
+    }
+    DeviceBuffer d_table(table.size() * sizeof(void*));
+    d_table.copy_from_host(table.data(), d_table.bytes);
+    const auto* tables = static_cast<const void* const*>(d_table.p);
+    const gguf::MoeTable gu_table{tables, gu_row, 2 * kWidth, kLat, true, false};
+    const gguf::MoeTable dn_table{tables + kExperts, dn_row, kLat, kWidth, true, false};
+    const auto gu_type = ops::detail::gguf_type(gate_up_type);
+    const auto dn_type = ops::detail::gguf_type(down_type);
+
+    // The last token large enough that the guard scales it.
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<__nv_bfloat16> x(std::size_t(tokens) * kLat);
+    for (int t = 0; t < tokens; ++t) {
+        const float magnitude = t == tokens - 1 && tokens > 1 ? 3e4F : 1.0F;
+        for (int i = 0; i < kLat; ++i) {
+            x[std::size_t(t) * kLat + i] = __float2bfloat16(magnitude * normal(rng));
+        }
+    }
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(pairs));
+    std::vector<float> weights(ids.size());
+    std::uniform_real_distribution<float> unit(0.05F, 2.5F);
+    std::vector<int> pool(24);
+    std::iota(pool.begin(), pool.end(), 37);
+    for (int t = 0; t < tokens; ++t) {
+        std::shuffle(pool.begin(), pool.end(), rng);
+        for (int j = 0; j < kTopK; ++j) {
+            ids[std::size_t(t) * kTopK + j]     = pool[std::size_t(j) % pool.size()] % kExperts;
+            weights[std::size_t(t) * kTopK + j] = unit(rng);
+        }
+    }
+    DeviceBuffer d_x(x.size() * 2), d_scale(std::size_t(tokens) * 4), d_ids(ids.size() * 4),
+        d_w(weights.size() * 4);
+    d_x.copy_from_host(x.data(), d_x.bytes);
+    d_ids.copy_from_host(ids.data(), d_ids.bytes);
+    d_w.copy_from_host(weights.data(), d_w.bytes);
+    K::guard_columns(static_cast<__nv_bfloat16*>(d_x.p), kLat, tokens,
+                     static_cast<float*>(d_scale.p), stream);
+    DeviceBuffer d_xq(gguf::vector_activation_bytes(kLat, tokens));
+    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_x.p), kLat, tokens,
+                                     nullptr, d_xq.p, stream,
+                                     gguf::vector_activation_transposed(gu_type, tokens));
+    DeviceBuffer d_routing(gguf::moe_routing_bytes(kExperts, pairs));
+    const gguf::MoeRouting routing = gguf::moe_sort_routes(
+        static_cast<const std::int32_t*>(d_ids.p), pairs, kExperts, d_routing.p, stream);
+
+    const std::size_t sums = std::size_t(tokens) * kLat;
+    DeviceBuffer d_gu(std::size_t(pairs) * 2 * kWidth * 4), d_mid(std::size_t(pairs) * kWidth * 2),
+        d_act(gguf::vector_activation_bytes(kWidth, pairs)), d_fixed(sums * 8);
+    const int chunk      = tokens <= 1 ? 1 : tokens <= 2 ? 2 : tokens <= 4 ? 4 : 8;
+    const int max_active = std::min(pairs, kExperts);
+    const auto gpu       = [&](const gguf::MoeRouting& part) {
+        check_cuda_test(cudaMemsetAsync(d_fixed.p, 0, sums * 8, stream), "zero the sums");
+        check_cuda_test(cudaMemsetAsync(d_gu.p, 0, d_gu.bytes, stream), "zero the rows");
+        gguf::MoeOutput rows;
+        rows.f32 = static_cast<float*>(d_gu.p);
+        gguf::moe_vector_product(gu_type, gu_table, part, max_active, kTopK, kTopK, d_xq.p, tokens,
+                                 rows, chunk, stream);
+        K::clamped_swiglu(static_cast<const float*>(d_gu.p), 2 * kWidth, pairs, kWidth, limit,
+                          static_cast<const float*>(d_scale.p), kTopK,
+                          static_cast<__nv_bfloat16*>(d_mid.p), kWidth, stream);
+        gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_mid.p), kWidth, pairs,
+                                         nullptr, d_act.p, stream,
+                                         gguf::vector_activation_transposed(dn_type, pairs));
+        gguf::MoeOutput out;
+        out.weighted = static_cast<unsigned long long*>(d_fixed.p);
+        out.weights  = static_cast<const float*>(d_w.p);
+        gguf::moe_vector_product(dn_type, dn_table, part, max_active, 1, kTopK, d_act.p, pairs, out,
+                                 chunk, stream);
+    };
+    gpu(routing);
+    check_cuda_test(cudaStreamSynchronize(stream), "routed experts");
+    std::vector<unsigned long long> whole(sums);
+    d_fixed.copy_to_host(whole.data(), sums * 8);
+
+    // The stages apart, for a diagnosis: the GPU's [gate; up] rows against the CPU's from the
+    // GPU's own activation, the middle's activation against the CPU's from the GPU's middle, and
+    // the weighted down rows from the GPU's middle activation.
+    const auto backend = ops::gguf_cpu_backend_selected(ops::GgufCpuBackend::Automatic);
+    std::vector<std::uint8_t> xq(d_xq.bytes), act(d_act.bytes);
+    d_xq.copy_to_host(xq.data(), xq.size());
+    d_act.copy_to_host(act.data(), act.size());
+    std::vector<float> gu(std::size_t(pairs) * 2 * kWidth);
+    d_gu.copy_to_host(gu.data(), gu.size() * 4);
+    std::vector<std::uint16_t> mid(std::size_t(pairs) * kWidth);
+    d_mid.copy_to_host(mid.data(), mid.size() * 2);
+    std::vector<int> all_tokens(static_cast<std::size_t>(tokens)), all_pairs(ids.size());
+    std::iota(all_tokens.begin(), all_tokens.end(), 0);
+    std::iota(all_pairs.begin(), all_pairs.end(), 0);
+    ops::GgufCpuActivation in(tokens, kLat);
+    in.load_q8_1(gate_up_type, reinterpret_cast<const std::int8_t*>(xq.data()),
+                 reinterpret_cast<const std::uint16_t*>(
+                     xq.data() + gguf::vector_activation_scales_offset(kLat, tokens)),
+                 all_tokens);
+    std::size_t gu_wrong = 0;
+    std::vector<float> rows(std::size_t(tokens) * 2 * kWidth);
+    for (int p = 0; p < pairs; ++p) {
+        const auto b = std::size_t(ids[std::size_t(p)] % distinct);
+        ops::gguf_cpu_rows({gate_up_type, gate_up[b].data(), gu_row, 2 * kWidth, kLat}, in, 0,
+                           2 * kWidth, rows.data(), std::size_t(2 * kWidth), backend);
+        const float* want = rows.data() + std::size_t(p / kTopK) * 2 * kWidth;
+        for (int r = 0; r < 2 * kWidth; ++r) {
+            gu_wrong += std::memcmp(&want[r], &gu[std::size_t(p) * 2 * kWidth + r], 4) != 0 ? 1 : 0;
+        }
+    }
+    ops::GgufCpuActivation g_mid(pairs, kWidth), c_mid(pairs, kWidth);
+    g_mid.load_q8_1(down_type, reinterpret_cast<const std::int8_t*>(act.data()),
+                    reinterpret_cast<const std::uint16_t*>(
+                        act.data() + gguf::vector_activation_scales_offset(kWidth, pairs)),
+                    all_pairs);
+    c_mid.prepare_bf16(down_type, mid.data(), kWidth, pairs);
+    std::size_t act_wrong = 0;
+    for (int p = 0; p < pairs; ++p) {
+        act_wrong += std::memcmp(g_mid.codes(p), c_mid.codes(p), kWidth) != 0 ? 1 : 0;
+        for (int gi = 0; gi < kWidth / 32; ++gi) {
+            act_wrong += g_mid.scales(p)[gi] != c_mid.scales(p)[gi] ? 1 : 0;
+            act_wrong += g_mid.value_sums(p)[gi] != c_mid.value_sums(p)[gi] ? 1 : 0;
+            act_wrong += g_mid.sums(p)[gi] != c_mid.sums(p)[gi] ? 1 : 0;
+        }
+    }
+    std::vector<unsigned long long> down_sums(sums, 0);
+    std::vector<float> down_rows(std::size_t(pairs) * kLat);
+    for (int b = 0; b < distinct; ++b) {
+        ops::gguf_cpu_rows({down_type, down[std::size_t(b)].data(), dn_row, kLat, kWidth}, g_mid, 0,
+                           kLat, down_rows.data(), std::size_t(kLat), backend);
+        for (int p = 0; p < pairs; ++p) {
+            if (ids[std::size_t(p)] % distinct != b) { continue; }
+            for (int r = 0; r < kLat; ++r) {
+                down_sums[std::size_t(p / kTopK) * kLat + r] += static_cast<unsigned long long>(
+                    ops::fixed_product(down_rows[std::size_t(p) * kLat + r], weights[std::size_t(p)]));
+            }
+        }
+    }
+    std::size_t down_wrong = 0;
+    for (std::size_t i = 0; i < sums; ++i) { down_wrong += down_sums[i] != whole[i] ? 1 : 0; }
+
+    md::CpuExperts cpu({md::CpuExpertLayer{gate_up_type, down_type, gu_row, dn_row}}, kLat, kWidth,
+                       kTopK, limit);
+    std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
+    std::memcpy(inputs.data(), xq.data(), cpu.activation_bytes(tokens));
+    d_w.copy_to_host(inputs.data() + cpu.activation_bytes(tokens), cpu.weight_bytes(tokens));
+    d_scale.copy_to_host(inputs.data() + cpu.activation_bytes(tokens) + cpu.weight_bytes(tokens),
+                         md::CpuExperts::scale_bytes(tokens));
+    const auto on_cpu = [&](const std::vector<std::int32_t>& experts) {
+        std::vector<std::vector<const std::byte*>> blobs;
+        for (const std::int32_t e : experts) {
+            const auto b = std::size_t(e % distinct);
+            blobs.push_back({reinterpret_cast<const std::byte*>(gate_up[b].data()),
+                             reinterpret_cast<const std::byte*>(down[b].data())});
+        }
+        ExpertCpuProducts::Work work;
+        work.experts  = experts;
+        work.blobs    = blobs;
+        work.ids      = ids;
+        work.inputs   = inputs.data();
+        work.products = products.data();
+        (void)cpu.compute(work);
+        std::vector<unsigned long long> out(sums);
+        std::memcpy(out.data(), products.data(), sums * 8);
+        return out;
+    };
+    std::vector<std::int32_t> active(ids.begin(), ids.end()), even, odd;
+    std::sort(active.begin(), active.end());
+    active.erase(std::unique(active.begin(), active.end()), active.end());
+    for (const std::int32_t e : active) { (e % 2 == 0 ? even : odd).push_back(e); }
+    const auto all_cpu = on_cpu(active);
+    std::size_t wrong = 0, zero = 0;
+    for (std::size_t i = 0; i < sums; ++i) {
+        wrong += all_cpu[i] != whole[i] ? 1 : 0;
+        zero += whole[i] == 0 ? 1 : 0;
+    }
+    std::vector<std::int32_t> set{std::int32_t(even.size())};
+    set.insert(set.end(), even.begin(), even.end());
+    const auto odd_sums = on_cpu(odd);
+    DeviceBuffer d_set(set.size() * 4), d_products(sums * 8), d_on(4);
+    d_set.copy_from_host(set.data(), d_set.bytes);
+    d_products.copy_from_host(odd_sums.data(), d_products.bytes);
+    const std::int32_t on = 1;
+    d_on.copy_from_host(&on, 4);
+    gguf::MoeRouting part = routing;
+    part.active_count     = static_cast<std::int32_t*>(d_set.p);
+    part.active           = static_cast<std::int32_t*>(d_set.p) + 1;
+    gpu(part);
+    K::add_fixed(static_cast<unsigned long long*>(d_fixed.p), d_products.p,
+                 static_cast<const std::int32_t*>(d_on.p), std::int64_t(sums), stream);
+    check_cuda_test(cudaStreamSynchronize(stream), "the split call");
+    std::vector<unsigned long long> split(sums);
+    d_fixed.copy_to_host(split.data(), sums * 8);
+    std::size_t split_wrong = 0;
+    for (std::size_t i = 0; i < sums; ++i) { split_wrong += split[i] != whole[i] ? 1 : 0; }
+    const std::string what = std::string("Hy4-Flash CPU experts ") + format_name(gate_up_type) + "/" +
+                             format_name(down_type) + " T=" + std::to_string(tokens) + " (" +
+                             ops::gguf_cpu_backend_name(backend) + "): " +
+                             std::to_string(active.size()) + " experts, " + std::to_string(wrong) +
+                             " sums differ all on the CPU, " + std::to_string(split_wrong) +
+                             " split, " + std::to_string(zero) + " zero; stages: " +
+                             std::to_string(gu_wrong) + " gate/up rows, " +
+                             std::to_string(act_wrong) + " middle activation words, " +
+                             std::to_string(down_wrong) + " down sums";
+    std::cout << what << '\n';
+    require(wrong == 0 && split_wrong == 0 && zero * 100 < sums && !even.empty() && !odd.empty(),
+            what);
 }
 
 } // namespace
@@ -541,6 +852,11 @@ int main() {
         test_ihc(rng, stream);
         test_indexer_and_mla(rng, stream);
         test_engram_and_moe_ops(rng, stream);
+        for (const int tokens : {1, 3, 8}) {
+            test_cpu_experts(QType::GGUF_IQ1_S, QType::GGUF_IQ1_S, tokens, rng, stream);
+            test_cpu_experts(QType::GGUF_IQ1_S, QType::GGUF_Q2_K, tokens, rng, stream);
+            test_cpu_experts(QType::GGUF_IQ2_S, QType::GGUF_IQ3_S, tokens, rng, stream);
+        }
         check_cuda_test(cudaStreamDestroy(stream), "stream destroy");
         std::cout << "hy4_flash_kernels_test: PASS\n";
     } catch (const std::exception& e) {

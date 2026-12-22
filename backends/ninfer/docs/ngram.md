@@ -6,10 +6,10 @@ a model quantization mode, or a change to thinking settings.
 
 ## Defaults
 
-Copy drafting is on whenever a drafter is: with `--spec mtp|dflash|dflash2` the CLI, the server
+With `--spec mtp|dflash|dflash2` the CLI, the server
 and `ninfer_bench` default to `--ngram-draft-tokens 15 --ngram-min-match 12`. Fifteen is the
 widest copy a multi-request batch verifies, so the default holds at every `--max-concurrency`.
-`--ngram-draft-tokens 0` turns it off; without `--spec` it stays off.
+`--ngram-draft-tokens 0` turns it off. DMTP requires copy drafting to stay off.
 
 ```sh
 build/apps/ninfer-serve /path/to/model.ninfer \
@@ -43,7 +43,8 @@ The width stays fixed even while only one request is active; concurrency one pre
 up to 63. Zero remains off, and values outside 0..63 remain invalid.
 
 `--lookup-ngram N` is a different, older source: it replaces an MTP round's neural drafts with
-what followed the last `N` tokens earlier in the sequence, inside the neural window. Copy
+what followed the last `N` tokens earlier in the sequence, inside the neural window (on the other
+families a lookup round takes its own width, `--lookup-draft-tokens`). Copy
 proposals match at least `--ngram-min-match` tokens, reach past the neural window and draw on
 tool results and retained sessions as well; the two can be combined.
 

@@ -12,6 +12,7 @@
 
 #include "core/device.h"
 #include "core/device_buffer.h"
+#include "core/expert_parallel.h"
 #include "core/stage_link.h"
 #include "cuda_availability.h"
 
@@ -22,7 +23,9 @@
 #include <cstdint>
 #include <deque>
 #include <exception>
+#include <initializer_list>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -163,6 +166,87 @@ bool depends_on(cudaGraph_t graph, cudaGraphNode_t from, cudaGraphNode_t to) {
 constexpr std::size_t kSizes[] = {4096, 100U << 10, 1U << 20, (3U << 20) + 37};
 constexpr std::size_t kSlotBytes = (3U << 20) + 4096;
 
+// Every peer sends its input back and rank 0 keeps the replies side by side. Calls alternate between
+// the two slots and between one piece and four, eagerly, inside one capture that is replayed, and
+// eagerly again.
+int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged) {
+    int failures = 0;
+    constexpr std::size_t large = ninfer::kLinkMinimumPipelinedBytes + 13;
+    constexpr std::size_t sizes[] = {large, 4096, 4096, large, large};
+    ninfer::ExpertParallelExchange exchange(ctx, large, large, force_staged);
+    const auto root = ctx.rank(0).stream;
+    std::vector<std::unique_ptr<DeviceBytes>> inputs, outputs;
+    for (const std::size_t bytes : sizes) {
+        inputs.push_back(std::make_unique<DeviceBytes>(bytes));
+        outputs.push_back(std::make_unique<DeviceBytes>((ctx.size() - 1) * bytes));
+    }
+    const auto fill = [&](std::uint32_t seed) {
+        for (std::size_t call = 0; call < inputs.size(); ++call) {
+            inputs[call]->upload(pattern(sizes[call], seed + std::uint32_t(call)));
+            outputs[call]->clear();
+        }
+        ctx.synchronize();
+    };
+    const auto queue = [&] {
+        for (std::size_t call = 0; call < inputs.size(); ++call) {
+            const std::size_t bytes = sizes[call];
+            const auto slot         = exchange.send(inputs[call]->get(), bytes, root);
+            for (std::size_t rank = 1; rank < ctx.size(); ++rank) {
+                ninfer::RankBinding bind(ctx, rank);
+                const auto stream    = ctx.rank(rank).stream;
+                const auto* received = exchange.receive(rank, bytes, slot, stream);
+                CUDA_CHECK(cudaMemcpyAsync(exchange.part(rank), received, bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
+                exchange.reply(rank, bytes, slot, stream);
+            }
+            const auto replies = exchange.collect(bytes, slot, root);
+            for (std::size_t peer = 0; peer < replies.size(); ++peer) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<std::byte*>(outputs[call]->get()) + peer * bytes,
+                    replies[peer], bytes, cudaMemcpyDeviceToDevice, root));
+            }
+        }
+    };
+    const auto check_round = [&](std::uint32_t seed, const char* label) {
+        ctx.synchronize();
+        for (std::size_t call = 0; call < inputs.size(); ++call) {
+            const auto sent = pattern(sizes[call], seed + std::uint32_t(call));
+            std::vector<std::uint8_t> want;
+            for (std::size_t peer = 1; peer < ctx.size(); ++peer) {
+                want.insert(want.end(), sent.begin(), sent.end());
+            }
+            failures += expect_payload(outputs[call]->download(), want, label);
+        }
+    };
+    fill(200);
+    queue();
+    check_round(200, "an eager expert exchange delivers every peer's bytes");
+
+    cudaGraph_t graph = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(root, cudaStreamCaptureModeThreadLocal));
+    queue();
+    const cudaError_t end = cudaStreamEndCapture(root, &graph);
+    failures += expect(end == cudaSuccess && graph != nullptr,
+                       "the calls of an expert exchange capture into one graph");
+    if (end == cudaSuccess && graph != nullptr) {
+        cudaGraphExec_t executable = nullptr;
+        CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+        for (const std::uint32_t seed : {300U, 400U}) {
+            fill(seed);
+            CUDA_CHECK(cudaGraphLaunch(executable, root));
+            check_round(seed, "a replayed expert exchange delivers every peer's bytes");
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(executable));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    } else {
+        (void)cudaGetLastError();
+    }
+    fill(500);
+    queue();
+    check_round(500, "an eager expert exchange after a capture delivers every peer's bytes");
+    return failures;
+}
+
 int run() {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
@@ -204,6 +288,20 @@ int run() {
         }
         failures += expect(exhausted, "device slots past the card are DeviceMemoryExhausted");
         failures += expect(cudaGetLastError() == cudaSuccess, "the refusal leaves no last error");
+    }
+
+    // The expert exchange: three ranks of one card, by links and forced to the shared download, then
+    // ranks over the cards of the host, where one on rank 0's card keeps its link beside the others'
+    // download.
+    failures += check_expert_exchange(ctx, false);
+    failures += check_expert_exchange(ctx, true);
+    if (count > 2) {
+        const int spread[4] = {0, 1, 2, 0};
+        for (const std::size_t ranks : {3U, 4U}) {
+            ninfer::DeviceContext cards(std::span<const int>(spread, ranks));
+            failures += check_expert_exchange(cards, false);
+        }
+        CUDA_CHECK(cudaSetDevice(ctx.rank(0).device)); // the last context left another card current
     }
 
     // 1. Byte integrity, every transport and size, ring reused many times over.
@@ -441,7 +539,16 @@ int run() {
 
 int run_stage_link_test() {
     try {
-        return run();
+        const auto shares = [](std::initializer_list<int> devices) {
+            return ninfer::share_expert_input(std::span<const int>(devices.begin(), devices.size()));
+        };
+        int failures = expect(!shares({0, 1}), "one rank on another card has a link of its own");
+        failures += expect(shares({0, 1, 2}), "two cards share a download");
+        failures += expect(shares({0, 1, 1}), "two ranks of one other card share a download");
+        failures += expect(!shares({0, 0, 0}), "ranks of one card have links of their own");
+        failures += expect(!shares({0, 0, 1}), "a rank on rank 0's card does not count");
+        failures += expect(shares({0, 0, 1, 2}), "two cards share beside a rank on rank 0's card");
+        return failures + run();
     } catch (const std::exception& error) {
         std::cerr << "unexpected exception: " << error.what() << '\n';
         return 1;

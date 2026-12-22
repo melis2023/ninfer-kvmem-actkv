@@ -8,6 +8,78 @@ import shutil
 import subprocess
 
 
+NINJA_STEP = re.compile(rb"^(\[\d+/\d+\]) (.+)")
+OBJECT = re.compile(rb"Building \w+ object (.+)")
+
+
+def planned_objects(command, env):
+    """Ask Ninja which objects this CMake invocation needs, including cache hits."""
+    if not (Path(command[2]) / "build.ninja").is_file():
+        return set()
+    dry_run = command + (["-n"] if "--" in command else ["--", "-n"])
+    try:
+        plan = subprocess.run(dry_run, env=env, capture_output=True, check=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        # A missing plan must not prevent the build or hide its diagnostics.
+        return set()
+    return {match[1].replace(b"\\", b"/") for line in plan.stdout.splitlines()
+            if (step := NINJA_STEP.match(line)) and (match := OBJECT.fullmatch(step[2]))}
+
+
+class BuildProgress:
+    """Track Ninja steps and successful object outputs across all batches of a build."""
+
+    def __init__(self, log, command, env):
+        self.log = log
+        self.step = ""
+        cmake = len(command) >= 3 and command[:2] == ["cmake", "--build"]
+        build = Path(command[2]) if cmake else log.parent
+        self.shard = any(Path(arg).name == "build-object-shard.py" for arg in command)
+        self.objects = planned_objects(command, env) if cmake else set()
+        self.completed = set()
+        self.ninja_log = build / ".ninja_log"
+        start = self.ninja_log.stat().st_size if self.ninja_log.is_file() else 0
+        self.offsets = {log: 0, self.ninja_log: start}
+
+    def new_lines(self, path):
+        with path.open("rb") as stream:
+            stream.seek(self.offsets[path])
+            for line in stream:
+                if not line.endswith(b"\n"):
+                    break
+                self.offsets[path] += len(line)
+                yield line.rstrip()
+
+    def object_summary(self):
+        # A shard can use several Ninja invocations, each with its own step counter.
+        manifest = self.log.with_name("object-shard.json")
+        if self.shard and not self.objects and manifest.is_file():
+            self.objects = {name.encode() for name in json.loads(manifest.read_text())}
+        if not self.objects:
+            return ""
+        if self.ninja_log.is_file():
+            for line in self.new_lines(self.ninja_log):
+                fields = line.split(b"\t")
+                if len(fields) >= 5:
+                    self.completed.add(fields[3].replace(b"\\", b"/"))
+        return f"{len(self.completed & self.objects)}/{len(self.objects)} objects"
+
+    def summary(self):
+        try:
+            # Keep the last complete step even after a long include trace or a quiet minute.
+            for line in self.new_lines(self.log):
+                if step := NINJA_STEP.match(line):
+                    self.step = "last step " + step[1].decode()
+                    action = step[2].split(maxsplit=1)[0]
+                    if action in (b"Building", b"Linking", b"Generating", b"Scanning", b"Running"):
+                        self.step += " " + step[2][:140].replace(b"\r", b" ").decode(errors="replace")
+            objects = self.object_summary()
+        except (OSError, json.JSONDecodeError):
+            # The build may still be writing its manifest or logs. Retry next minute.
+            objects = ""
+        return ", ".join(part for part in (objects, self.step) if part)
+
+
 def available_memory():
     if os.name == "nt":
         class MemoryStatus(ctypes.Structure):

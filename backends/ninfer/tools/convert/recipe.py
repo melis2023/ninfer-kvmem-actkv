@@ -10,7 +10,7 @@ from typing import Sequence
 
 from tools.artifact.layouts import encoded_size
 from tools.artifact.formats import (
-    CodedBf16Format,
+    RowBlockFormat,
     DirectFormat,
     Fp8RowFormat,
     GgufFormat,
@@ -73,7 +73,7 @@ def default_layout(format: str) -> str:
         return "block_scale_k16_m128x4_v1"
     if isinstance(kind, GgufFormat):
         return "gguf_blocks_v1"
-    if isinstance(kind, CodedBf16Format):
+    if isinstance(kind, RowBlockFormat):
         return "row_blocks_v1"
     return "row_split_k128_v1"
 

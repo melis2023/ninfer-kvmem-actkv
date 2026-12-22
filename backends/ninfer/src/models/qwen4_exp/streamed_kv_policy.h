@@ -2,6 +2,7 @@
 
 #include "core/sealed_kv.h"
 #include "models/qwen4_exp/executor.h"
+#include "models/qwen4_exp/verification.h"
 #include "ninfer/ops/kv_stream.h"
 
 #include <algorithm>
@@ -25,6 +26,16 @@ namespace ninfer::models::qwen4_exp {
     }
     return requested.value_or(tensor_parallel || experts == ExpertResidency::Device
                                   ? 0U : kDefaultKvResidentPositions);
+}
+
+// The most queries one call that reads the pool resolves at once: the widest decode,
+// verification or MTP call (`verify_width`, at least one), or kVectorTokens where passes of more
+// columns keep a decode step's bits (`wide_exact`), since such a pass resolves kVectorTokens
+// queries a call (qsa_part_wide) at any verification width, a plain run of a control span's
+// tokens included.
+[[nodiscard]] inline std::uint32_t streamed_width(std::uint32_t verify_width, bool wide_exact) {
+    return wide_exact ? static_cast<std::uint32_t>(kVectorTokens)
+                      : std::max<std::uint32_t>(verify_width, 1);
 }
 
 [[nodiscard]] inline std::uint32_t streamed_slots(std::uint32_t resident,

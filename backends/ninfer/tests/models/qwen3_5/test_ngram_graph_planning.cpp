@@ -129,7 +129,7 @@ std::size_t expected_family_bytes(unsigned capacity, unsigned verify, unsigned n
 
 void verify_real_plan(const char* artifact) {
     ninfer::DeviceContext device;
-    ninfer::models::LoadOptions selected;
+    auto selected          = ninfer::models::load_options(ninfer::EngineOptions{});
     selected.vision        = false;
     selected.speculative   = ninfer::SpeculativeBackend::Mtp;
     selected.proposal_head = ninfer::ProposalHead::Optimized;

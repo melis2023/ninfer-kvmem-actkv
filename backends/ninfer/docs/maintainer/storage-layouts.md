@@ -17,7 +17,7 @@ The storage registry contains exactly these identities:
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
 | `row_interleaved_v1` | tensor layout | `fp8_e4m3fn_row_fp16` | rank 2 `[N,K]` | 256 bytes |
 | `gguf_blocks_v1` | tensor layout | the nineteen `gguf_*` formats | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
-| `row_blocks_v1` | tensor layout | `bf16_c12_g256`, `bf16_c12_g320` | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
+| `row_blocks_v1` | tensor layout | `bf16_c12_g256`, `bf16_c12_g320`, `fractional_q4_g256`, `fractional_q4_g256_mma` | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
@@ -376,7 +376,15 @@ Blocks carry their own scales; the layout adds none.
 ## 7. `row_blocks_v1`
 
 The payload is the matrix's rows in order, each row its `K / block_values` blocks in order, without
-padding. A block holds `G = block_values` BF16 words (256 or 320) in `3 * G / 2 + 16` bytes, 400 or
+padding. For [fractional Q4](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#38-fractional-q4),
+a block holds 256 codes in 128 bytes, even columns in the low nibble, then the FP16 scale at
+byte 128 and FP16 offset at byte 130, both little-endian.
+The plain format stores pairs in column order. The MMA format transposes each 4 × 4 array
+of 16 consecutive code bytes. Within the array, logical byte `i` is at `4 * (i % 4) + i / 4`
+with integer division, so one word holds the four pairs a lane of a 32-column tile reads.
+The payload has `N * (K / 256) * 132` bytes in both.
+
+For coded BF16, a block holds `G = block_values` BF16 words (256 or 320) in `3 * G / 2 + 16` bytes, 400 or
 496:
 
 | Bytes | Content |

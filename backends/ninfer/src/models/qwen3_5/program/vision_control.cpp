@@ -107,10 +107,43 @@ VisionControlPlan plan_vision_control(const PreparedPromptData& prompt,
     return plan;
 }
 
+VisionControlRound select_vision_round(const VisionControlPlan& plan, std::uint32_t position,
+                                       std::uint32_t max_merged_tokens,
+                                       std::uint32_t prompt_tokens) {
+    const auto first = std::upper_bound(
+        plan.items.begin(), plan.items.end(), position,
+        [](std::uint32_t pos, const VisionItemControlPlan& item) { return pos < item.token_end; });
+    auto last          = first;
+    std::size_t merged = 0;
+    for (; last != plan.items.end(); ++last) {
+        if (last->merged_count > max_merged_tokens - merged) {
+            if (last == first) {
+                throw std::invalid_argument("a media item exceeds the Vision merged-token "
+                                            "limit (--vision-max-merged)");
+            }
+            break;
+        }
+        merged += last->merged_count;
+    }
+    const auto ready = last == plan.items.end() ? prompt_tokens : last->token_begin - 1;
+    return {static_cast<std::uint32_t>(first - plan.items.begin()),
+            static_cast<std::uint32_t>(last - plan.items.begin()), ready};
+}
+
 VisionControl build_vision_control(const PreparedPromptData& prompt, const VisionControlPlan& plan,
                                    std::uint32_t prepared_item_begin) {
+    if (prompt.vision_items.size() > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::overflow_error("Vision item count exceeds uint32");
+    }
+    return build_vision_control(prompt, plan, prepared_item_begin,
+                                static_cast<std::uint32_t>(prompt.vision_items.size()));
+}
+
+VisionControl build_vision_control(const PreparedPromptData& prompt, const VisionControlPlan& plan,
+                                   std::uint32_t prepared_item_begin,
+                                   std::uint32_t prepared_item_end) {
     if (plan.items.size() != prompt.vision_items.size() ||
-        prepared_item_begin > prompt.vision_items.size()) {
+        prepared_item_begin > prepared_item_end || prepared_item_end > prompt.vision_items.size()) {
         throw std::invalid_argument("vision control plan does not cover the prepared media");
     }
     const auto merge         = plan.spatial_merge_size;
@@ -120,8 +153,8 @@ VisionControl build_vision_control(const PreparedPromptData& prompt, const Visio
     }
     VisionControl out;
     out.prepared_item_begin = prepared_item_begin;
-    out.items.reserve(prompt.vision_items.size() - prepared_item_begin);
-    for (std::size_t item_index = prepared_item_begin; item_index < prompt.vision_items.size();
+    out.items.reserve(prepared_item_end - prepared_item_begin);
+    for (std::size_t item_index = prepared_item_begin; item_index < prepared_item_end;
          ++item_index) {
         const VisionItem& item             = prompt.vision_items[item_index];
         const VisionItemControlPlan& input = plan.items[item_index];
@@ -203,7 +236,7 @@ VisionControl build_vision_control(const PreparedPromptData& prompt, const Visio
         }
         out.items.push_back(std::move(control));
     }
-    if (out.items.size() != prompt.vision_items.size() - prepared_item_begin) {
+    if (out.items.size() != prepared_item_end - prepared_item_begin) {
         throw std::invalid_argument("vision control metadata does not cover prepared prompt");
     }
     return out;

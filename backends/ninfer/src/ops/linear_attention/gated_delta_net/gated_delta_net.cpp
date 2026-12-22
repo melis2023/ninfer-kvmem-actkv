@@ -5,6 +5,7 @@
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "ops/common/device_route.h"
+#include "ops/common/device_tier.h"
 #include "ops/common/math.h"
 #include "ops/linear_attention/gated_delta_net/common.h"
 #include "ops/linear_attention/gated_delta_net/launch.h"
@@ -230,6 +231,8 @@ ChunkedWorkspace allocate_chunked_workspace(Allocator& allocator, std::int32_t q
 // The two-stage prefill against the WY/state-passing/output pipeline, per prompt width: the device
 // profile's "gdn_two_stage/h<value heads>" entry, or NINFER_GDN_TWO_STAGE=0/1 for every width.
 bool two_stage_route(std::int32_t value_heads, std::int32_t tokens) {
+    // The two-stage kernels stage more than Pascal's 48 KiB per-block shared-memory limit.
+    if (current_device_pascal()) { return false; }
     if (tokens < detail::gated_delta_net::two_stage::kMinTokens) { return false; }
     static const int forced = [] {
         const char* value = std::getenv("NINFER_GDN_TWO_STAGE");

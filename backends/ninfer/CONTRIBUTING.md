@@ -123,8 +123,10 @@ on long prompts: a perplexity run does not reach every prompt path.
 
 ### Every family
 
-A change to a shared mechanism covers every model family that uses that mechanism: Qwen3.5-core
-(dense and MoE releases), Qwen3.8-Flash-Next, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2. Shared
+When proposing a change, requesting code or reviewing a PR, identify every model architecture,
+variant and GPU architecture that uses the affected mechanism. Cover them in the implementation
+and tests, including equivalent paths with separate owners. Select behavior by capability, geometry
+and measured resources. Do not special-case the reporting checkpoint, model or GPU. Shared
 mechanisms include KV formats, rotary scaling, prompt chunking, CUDA Graphs, concurrency,
 speculative decoding, sampling, expert residency and the CPU share, pipeline stages, tensor
 parallelism, serving features, and kernels that several families call.

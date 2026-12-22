@@ -13,6 +13,7 @@ from tools.artifact.writer import ArtifactWriter
 from tools.convert.sources.gguf import TYPE_F32, TYPE_IDS, GGUFFile, write_gguf
 
 TYPE_Q4_0 = TYPE_IDS["Q4_0"]
+TYPE_Q8_0 = TYPE_IDS["Q8_0"]
 H, Q, K, I, RANK, VOCAB, PROJ = 64, 32, 16, 32, 32, 64, 16
 
 RAW = {
@@ -136,6 +137,41 @@ def test_attachment_keeps_blocks_and_target_bytes(tmp_path):
             assert report["dflash2_objects_verified"] == 21
             with pytest.raises(ValueError, match="already contains"):
                 plan(d, Encoded(gguf), RAW)
+
+
+def as_q8_0(entries):
+    # The same tensors with each Q4_0 matrix as Q8_0 blocks (34 bytes a block of 32 values).
+    out = []
+    for name, shape, type_id, data in entries:
+        if type_id == TYPE_Q4_0:
+            data = np.random.default_rng(len(name)).integers(
+                0, 256, int(np.prod(shape)) // 32 * 34, dtype=np.uint8).tobytes()
+            type_id = TYPE_Q8_0
+        out.append((name, shape, type_id, data))
+    return out
+
+
+def test_codebooks_from_another_gguf(tmp_path):
+    # The selector reads Q4_0 or BF16 codebooks: a Q8_0 release's are refused, and a Q4_0 release
+    # of the same drafter supplies them beside the Q8_0 matrices.
+    q4_path, base_path = inputs(tmp_path)
+    q8_path, out = tmp_path / "drafter-q8_0.gguf", tmp_path / "mixed.ninfer"
+    write_gguf(q8_path, {"general.architecture": "dflash2"}, as_q8_0(tensors()))
+    with Artifact(base_path) as base, GGUFFile(q8_path) as q8, GGUFFile(q4_path) as q4:
+        with pytest.raises(ValueError, match="Q8_0 codebook"):
+            plan(base.directory, Encoded(q8), RAW)
+        report = attach(base, Encoded(q8, q4), RAW, out)
+        with Artifact(out) as result:
+            d = result.directory
+            for role in ("predecessor", "successor"):
+                codebook = d.bindings[f"dflash2/candidate_selector/{role}_codebook"]["object"]
+                assert result.by_id[codebook].format == "gguf_q4_0"
+                assert result.read_object(codebook) == bytes(
+                    q4.tensor_bytes(f"selector_{role}.weight"))
+            q = d.bindings["dflash2/layers/0/attention/query"]["object"]
+            assert result.by_id[q].format == "gguf_q8_0"
+            assert result.read_object(q) == bytes(q8.tensor_bytes("blk.0.attn_q.weight"))
+    assert report["dflash2_objects_verified"] == 21
 
 
 @pytest.mark.parametrize("kwargs, message", [({"norm": 1.0000001}, "not BF16"),

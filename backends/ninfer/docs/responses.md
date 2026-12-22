@@ -99,7 +99,7 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `refusal` | assistant-message replay part; its text enters assistant history |
 | `input_image` | user- or assistant-message part with a data-URI or ([`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls)) HTTP(S) `image_url`; `detail` `auto`, `high` or `low` (see [image detail](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#image-detail)); requires server `--vision` |
 | `input_video` | NInfer extension with a data-URI or ([`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls)) HTTP(S) `video_url`; requires server `--vision` |
-| `reasoning` | raw replay Item with `reasoning_text` content (`content` itself may be omitted); summary/encrypted metadata may accompany raw text but cannot replace it |
+| `reasoning` | only `reasoning_text` enters the prompt. Replaying a summary or `encrypted_content` without raw text fails with `reasoning_content_not_supported` by default. With `--lenient-assistant-history`, the server retains these fields as input metadata |
 | `function_call` | completed assistant call with optional `id` and namespace, plus required `call_id`, `name`, and JSON-object string `arguments`; `async` may only be `false` |
 | `function_call_output` | completed result with required `call_id` and optional matching name/namespace assertion; `output` may be a string or a non-empty array of `input_text`/`input_image` parts |
 
@@ -107,8 +107,10 @@ Contiguous assistant-owned Items form one assistant history turn: `reasoning` an
 message content, then `function_call`. Multiple message Items append their content parts, multiple
 reasoning Items join in order, before or after content (a response whose model reasoned after its
 content streams its reasoning that way), multiple calls retain declaration order, and a
-reasoning-only turn is retained. A user, system, developer, or `function_call_output` Item ends the
-group; content or reasoning after a call, which the turn would render before it, fails with
+reasoning-only turn is retained when it contains raw text. With `--lenient-assistant-history`,
+metadata alone creates no turn and adds no separators. A user, system, developer, or
+`function_call_output` Item ends the group. Content or reasoning after a call would render
+before the call, so the server rejects that order with
 `invalid_assistant_history` unless `--lenient-assistant-history` joins it. Results are validated by
 `call_id` and reordered to call declaration order before prompt rendering; unknown, duplicate, or
 unrepresentable partial result sets fail with `invalid_tool_history`. Canonical input Items retain
@@ -124,8 +126,8 @@ An `input_text`, `input_image`, or tool-result part may carry
 boundaries; they affect reuse opportunities, not prompt identity or output semantics. String
 message status/phase metadata is accepted but has no Qwen prompt representation.
 
-`input_file`, `input_audio`, image `file_id`, reasoning metadata without raw reasoning text,
-partial tool Items, and other Item/content types are not supported. HTTP media URLs
+`input_file`, `input_audio`, image `file_id`, partial tool Items, and other Item/content types
+are unsupported. HTTP media URLs
 stored in a response chain are fetched again when that chain is continued; use data URIs when the
 historical media bytes must be immutable.
 
@@ -209,9 +211,9 @@ A terminal wire response has `object: "response"`, one of `completed`, `incomple
 - an assistant `message` containing an `output_text` part;
 - one or more `function_call` Items.
 
-When `include:["reasoning.encrypted_content"]` is requested, reasoning Items also
-carries en `encrypted_content` equal to its raw `reasoning_text`. This field is **not**
-**encrypted** and provides no confidentiality.
+When the client requests `include:["reasoning.encrypted_content"]`, each reasoning Item also
+carries its raw `reasoning_text` in `encrypted_content`. This field contains **plaintext**.
+When replaying an Item, supply `reasoning_text` in `content` to retain that text in the prompt.
 
 Ordinary model/string stops produce `completed`. Output-token or context-capacity exhaustion
 produces `incomplete` with `incomplete_details.reason: "max_output_tokens"`. Errors accepted after

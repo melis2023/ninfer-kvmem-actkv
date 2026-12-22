@@ -1,4 +1,4 @@
-"""Convert the QUASAR Qwen3.8-27B NVFP4 checkpoint to a v3 artifact.
+"""Convert the QUASAR Qwen3.8-27B NVFP4 checkpoint to a NInfer artifact.
 
 The public ``qwen3_8_27b_nvfp4`` recipe produces a mixed layout (NVFP4 MLP plus
 FP8 attention) and does not match the QUASAR checkpoint, which quantises every
@@ -6,12 +6,12 @@ Linear layer to NVFP4 and keeps the embeddings, visual encoder, and MTP head in
 BF16. This driver therefore uses a dedicated recipe that preserves the original
 NVFP4 codes, group scales and weight divisor verbatim (``import_encoded``) for
 every quantised Linear projection, keeps the BF16/FP32 parameters in their
-source format, and grafts the DFlash2 draft verbatim from a reference v3
+source format, and grafts the DFlash2 draft verbatim from a reference NInfer
 artifact (its draft weights keep the reference's exact storage, so nothing is
 re-quantised there either).
 
 One unavoidable representation change: the GDN ``a``/``b`` projections are
-48-row NVFP4 tensors, but the v3 NVFP4 layout requires 128-row tiles, so they
+48-row NVFP4 tensors, but the NVFP4 layout requires 128-row tiles, so they
 cannot be imported as NVFP4. They are dequantised to BF16 (an upcast, not a
 re-quantisation) and stored as a single BF16 object.
 """
@@ -26,6 +26,7 @@ from pathlib import Path
 import json
 import time
 
+from tools.artifact.cli import add_artifact_version
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import ResourceSpec, TensorSpec
 from tools.artifact.tensor_output import TensorOutput
@@ -53,7 +54,7 @@ _NVFP4_PROJECTIONS = (
     "/mlp/up",
     "/mlp/down",
 )
-# GDN a/b are 48-row NVFP4 in the source; the v3 NVFP4 layout needs 128-row
+# GDN a/b are 48-row NVFP4 in the source; the NVFP4 layout needs 128-row
 # tiles, so dequantise them to BF16 instead of importing the codes.
 _DEQUANTISE_TO_BF16 = ("/gdn/a_projection", "/gdn/b_projection")
 
@@ -190,11 +191,12 @@ def _add_dflash2_head_uses(recipe, params) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    add_artifact_version(parser)
     parser.add_argument("--model", required=True, help="QUASAR safetensors directory")
     parser.add_argument(
         "--dflash2",
         required=True,
-        help="reference v3 artifact to graft the dflash2 draft from",
+        help="reference NInfer artifact to graft the dflash2 draft from",
     )
     parser.add_argument("--out", required=True, help="output .ninfer path")
     parser.add_argument(
@@ -317,6 +319,7 @@ def main() -> None:
         metadata={"name": args.name},
         provenance=provenance,
         max_file_bytes=args.max_file_bytes,
+        version=args.artifact_version,
     ) as writer:
         for object_id, data in model.resources.items():
             writer.write_object(object_id, data)
@@ -329,6 +332,7 @@ def main() -> None:
             writer.write_object(spec.id, data)
         for new_id, data in dflash2_data.items():
             writer.write_object(new_id, data)
+        report["artifact_version"] = writer.version
         report["artifact_id"] = writer.artifact_id.hex()
         report["files"] = [
             {

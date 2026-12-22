@@ -67,12 +67,6 @@ std::uint32_t validate_full_cache(const PagedKVLayerView& cache, std::int32_t kv
         }
         return static_cast<std::uint32_t>(capacity);
     }
-    if (profile.scale_leading_extent == 0 && profile.value_scale_leading_extent == 0) {
-        if (cache.k_scale_pages.data != nullptr || cache.v_scale_pages.data != nullptr) {
-            throw std::invalid_argument("kv_cache_append: cache must not have scales");
-        }
-        return static_cast<std::uint32_t>(capacity);
-    }
 
     if (cache.k_scale_pages.dtype != profile.key_scale_dtype ||
         cache.v_scale_pages.dtype != profile.value_scale_dtype) {

@@ -47,6 +47,8 @@ struct Inkling2Instance {
     std::unique_ptr<models::inkling2::Model> model;
     models::qwen3_5::Frontend frontend;
     std::unique_ptr<models::inkling2::Executor> executor;
+    std::vector<float> default_lora;
+    std::array<std::uint64_t, 2> default_lora_key{};
     std::uint32_t capacity = 0;
     std::size_t free_after_weights = 0;
     std::size_t free_after_startup = 0;
@@ -106,6 +108,7 @@ public:
     [[nodiscard]] std::pair<std::uint32_t, std::string>
     restore_slot(std::uint32_t slot, std::span<const std::uint8_t> record);
     std::uint32_t erase_slot(std::uint32_t slot, const std::string& expected_digest);
+    void clear_context_cache();
     [[nodiscard]] std::vector<SlotState> slot_states() const;
 
     Submission submit(models::qwen3_5::PreparedPrompt prompt, PromptSummary prompt_summary,

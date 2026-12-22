@@ -6,6 +6,7 @@
 #include "ninfer/engine.h"
 #include "product/media_acquire/acquire.h"
 #include "serve/branch_memo.h"
+#include "serve/prefix_trace.h"
 #include "serve/request.h"
 #include "serve/serve_options.h"
 
@@ -23,7 +24,7 @@
 namespace ninfer::serve {
 
 struct RequestLifetime;
-struct RequestCapacity;
+class RequestCapacity;
 
 struct GenerationMetrics {
     double prepare_seconds = 0.0;
@@ -75,6 +76,8 @@ struct GenerationOutcome {
     std::string reasoning;
     // The content tokens' logprob records, when the request asked for them.
     std::vector<ninfer::TokenLogprob> content_logprobs;
+    // The prompt tokens' records, when the request scored its prompt (prompt_logprobs).
+    std::vector<ninfer::TokenLogprob> prompt_logprobs;
     // A branched read's records (GenerationService::submit_branches), one per read.
     std::vector<ninfer::BranchResult> branches;
     std::vector<ninfer::GeneratedToolCall> tool_calls;
@@ -151,6 +154,8 @@ struct PreparedRequest {
     std::shared_ptr<void> answer_now_enrollment;
     // Set by submit_branches. Without `generation`, the memo held every read.
     std::optional<HeldBranches> held_branches;
+    // Only ordinary generations with NINFER_PREFIX_DEBUG=1 retain prompt IDs.
+    std::vector<TokenId> trace_prompt;
 };
 
 // A request prepared up to its Engine submission: its prompt is rendered and tokenized and it
@@ -170,6 +175,15 @@ struct BranchRead {
     // reads out of the memo: a near tie read again alone.
     bool memo = true;
 };
+
+// A branch carries token IDs only. Check the actual reads, since even a vision request can
+// include a separate pass of text-only calibration probes.
+[[nodiscard]] inline bool text_only_reads(std::span<const BranchRead> reads) noexcept {
+    for (const auto& read : reads) {
+        if (read.request->media_item_count() != 0) { return false; }
+    }
+    return true;
+}
 
 // The Engine configuration a serve invocation selects. Separate from the service so the mapping
 // from parsed options to what the Engine is actually started with can be checked without a model.
@@ -246,6 +260,12 @@ public:
         return engine_->erase_slot(slot, expected_digest);
     }
 
+    // Forgets every earlier prompt: the Engine's context cache and the answers of repeated reads.
+    void clear_cache() {
+        engine_->clear_context_cache();
+        branch_memo_->clear();
+    }
+
     // Requests currently holding ingress capacity (max_concurrency + max_pending_requests).
     [[nodiscard]] std::size_t admitted_requests() const;
     // The most requests that have held ingress capacity at once since startup.
@@ -295,6 +315,8 @@ public:
                                                   const ContextCacheHints& context_cache) const;
 
     [[nodiscard]] bool runs_branches() const { return engine_->runs_branches(); }
+    // ninfer::Engine::scores_prompts: whether a request may set prompt_logprobs.
+    [[nodiscard]] bool scores_prompts() const { return engine_->scores_prompts(); }
     // ninfer::Engine::read_endpoints_need_drafting.
     [[nodiscard]] bool read_endpoints_need_drafting() const {
         return engine_->read_endpoints_need_drafting();
@@ -347,6 +369,7 @@ private:
     // a flood of counts is rejected before it can occupy the threads generation prepares on.
     std::shared_ptr<RequestCapacity> count_capacity_;
     std::shared_ptr<BranchMemo> branch_memo_;
+    std::unique_ptr<PrefixTrace> prefix_trace_;
 };
 
 } // namespace ninfer::serve

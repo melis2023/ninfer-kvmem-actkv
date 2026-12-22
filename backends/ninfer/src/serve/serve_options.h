@@ -115,6 +115,9 @@ struct ServeOptions {
     std::optional<std::uint64_t> expert_cache_bytes;
     HybridExpertOptions hybrid_experts;
     NgramTableOptions ngram_table;
+    // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
+    std::uint32_t kv_page_budget_mib = 0;
+    QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32; // Flash-Next: --qsa-indexer-dtype
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     // --mtp-kv-dtype: the MTP layer's own cache, BF16 by default.
@@ -136,11 +139,14 @@ struct ServeOptions {
     bool enable_vision      = false;
     VisionResidency vision_residency            = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
-    bool vision_adaptive_video             = false;
+    bool vision_adaptive_video                  = false;
+    bool vision_embedding_cache                 = true;
     // --solospec-adapter DIR: a SoloSpec draft adapter's directory; empty for none.
     std::filesystem::path solospec_adapter;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
+    // --memory-plan: report what the start would take and exit (EngineOptions::memory_plan).
+    bool memory_plan = false;
     bool lm_head_q4         = false;
     bool lm_head_q6         = false;
     bool embedding_q4       = false;
@@ -188,6 +194,7 @@ struct ServeOptions {
     bool nvfp4_w4a8_int     = false;
     bool nvfp4_w4a16        = false;
     bool prefill_cublas     = false;
+    bool fast_prefill       = false;
     bool prefill_cublas_projections = true;
     // Explicit total CUDA Graph driver-state allowance in MiB; 0 keeps the computed allowance.
     std::uint64_t cuda_graph_allowance_mib = 0;
@@ -253,7 +260,16 @@ struct ServeOptions {
     // ui_settings, which llama.cpp's WebUI applies as its defaults. Empty without the option.
     std::string ui_settings;
     bool structured_output = false; // accept JSON/JSON Schema constrained requests
-    bool concurrent_prefill = false; // admit to free lanes while other requests prefill
+    // ninfer::EngineOptions::prompt_logprobs: score the prompt of /v1/completions echo + logprobs.
+    bool prompt_logprobs = false;
+    // --decision-max-cot-share (0..1, unset = uncapped) and --decision-cot-window (0 = all-time,
+    // default 1000): sliding-window escalation cap shared across decision requests.
+    std::optional<double> decision_max_cot_share;
+    std::size_t decision_cot_window = 1000;
+    // --banned-script (repeatable): the scripts whose letters the reply to a request that names
+    // none (banned_scripts) never contains, normalized; needs structured_output. Empty bans none.
+    std::vector<std::string> banned_scripts;
+    bool concurrent_prefill = true; // admit to free lanes while other requests prefill
     // --recover-invariant-failures: a worker logic_error fails the active requests, not the Engine.
     bool recover_invariant_failures = false;
     // --unconstrained-response-format: without structured_output, generate a JSON or JSON Schema

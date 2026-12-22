@@ -82,8 +82,13 @@ struct TextWeights {
 
 struct LoadOptions {
     std::filesystem::path artifact;
+    std::optional<std::uint32_t> experts_per_token;
     ExpertResidency experts = ExpertResidency::Device;
     std::optional<std::uint64_t> expert_host_bytes;
+    // Of the host experts not pinned, at most this many bytes held in locked host memory instead
+    // of read from the artifact's files (--expert-locked-mib); unset, as many as the host's
+    // available memory less 4 GiB holds.
+    std::optional<std::uint64_t> expert_locked_bytes;
     ExpertPinning expert_pinning; // which experts those bytes hold
     std::vector<double> expert_split;
     std::vector<std::vector<std::uint64_t>> expert_counts;

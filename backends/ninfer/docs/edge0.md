@@ -5,8 +5,8 @@ hyper-connections, the n-gram embedding, the router, the shared expert and the M
 replace every text layer's 512 routed experts by latent experts: each expert belongs to one of 8
 groups and computes in its group's latent width (1792 for Edge0-145B, 1280 for Edge0-120B), which a
 group encoder and decoder project from and back to the model's 2560 ([the
-mathematics](maintainer/qwen4-exp-model.md#17a-edge0s-latent-moe-text_configlatent_moe)). NInfer
-runs them as a form of the Qwen3.8-Flash-Next family: the [Flash-Next guide](qwen3-8-flash-next.md)'s
+mathematics](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen4-exp-model.html#17a-edge0s-latent-moe-text_configlatent_moe)). NInfer
+runs them as a form of the Qwen3.8-Flash-Next family: the [Flash-Next guide](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)'s
 options, placements and modes apply unless this page says otherwise.
 
 The publisher releases each model as a folder that its engine (`edge0-strata`, a fork of Strata)
@@ -20,7 +20,7 @@ reads, in two expert builds:
 | [Edge0-120B-q3k](https://huggingface.co/Edge0/Edge0-120B-q3k) | Q3_K, IQ4_NL, with per-layer column scales | 28.6 GB | Q4_0 |
 
 Prompt chunks stage the matrix kernel's tiles through `cp.async` (`gguf_moe_matrix/<format>`,
-[device profiles](device-profiles.md#what-is-calibrated)) at every column tile, 16 to 128 columns,
+[device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated)) at every column tile, 16 to 128 columns,
 for the Q4_0 and Q8_0 group encoders and decoders, the NVFP4 builds' experts and the q3k builds'
 IQ4_NL down experts, where the card's profile takes them; Q3_K experts keep their own loop. The
 values are those of the synchronous loop.
@@ -35,12 +35,14 @@ and the NInfer artifacts carry that tower. The models are under the Edge0 Commun
 licenses.
 
 NInfer artifacts of the four releases are published with the Vision tower and without the table:
-[Edge0-145B-NVFP4](https://huggingface.co/WaveCut/Edge0-145B-NVFP4-NInfer-v3),
-[Edge0-145B-q3k](https://huggingface.co/WaveCut/Edge0-145B-q3k-NInfer-v3),
-[Edge0-120B-NVFP4](https://huggingface.co/WaveCut/Edge0-120B-NVFP4-NInfer-v3) and
-[Edge0-120B-q3k](https://huggingface.co/WaveCut/Edge0-120B-q3k-NInfer-v3). The table is published
-once, as [Edge0-ngram-table-FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-v3)
-([downloads](recipes.md#edge0-145b-and-edge0-120b)). The commands below use their file names.
+[Edge0-145B-NVFP4](https://huggingface.co/WaveCut/Edge0-145B-NVFP4-NInfer-all),
+[Edge0-145B-q3k](https://huggingface.co/WaveCut/Edge0-145B-q3k-NInfer-all),
+[Edge0-120B-NVFP4](https://huggingface.co/WaveCut/Edge0-120B-NVFP4-NInfer-all) and
+[Edge0-120B-q3k](https://huggingface.co/WaveCut/Edge0-120B-q3k-NInfer-all). The table is published
+once, as [Edge0-ngram-table-FP8](https://huggingface.co/WaveCut/Edge0-ngram-table-FP8-NInfer-all)
+([downloads](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#edge0-145b-and-edge0-120b)). It is the recommended table; Flash-Next's smaller
+IQ4_NL table is for machines short of disk space
+([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)). The commands below use their file names.
 
 ## Convert
 
@@ -75,15 +77,18 @@ instead. `--components text,ngram` writes one self-contained file. Every convers
 
 Every expert row, every encoder and decoder row and the table's codes are stored byte for byte as
 the release holds them. NVFP4 rows keep ggml's NVFP4 blocks (`gguf_nvfp4`, [GGUF block
-formats](gguf.md)), and their record tails become the FP32 `expert_scales`; the Q3_K builds'
+formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html)), and their record tails become the FP32 `expert_scales`; the Q3_K builds'
 column scales become their reciprocals, one FP32 division each as `edge0-strata` computes them. The
 table becomes `fp8_e4m3fn_row_fp16` rows of 160 codes with the release's global scale in every row
 (exact in FP16). The MTP block's Q2_0 experts become `gguf_q2_0` blocks, its norms drop their stored
 `1 + w`, and its BF16 hyper-connection matrices become Q8_0 rows, as in every Flash-Next GGUF
 conversion. The Vision tower keeps the mmproj's BF16 tensors (0.9 GB), as for
-[Flash-Next](qwen3-8-flash-next.md#convert).
+[Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#convert).
 
 ## Run
+
+To change the number of routed experts per token, see
+[experimental MoE routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing).
 
 ```bash
 M=models/Edge0-120B-q3k-ninfer-v3.ninfer
@@ -122,11 +127,12 @@ without the tower:
 The table is read 16 rows a token from its file, as for Flash-Next; `--ngram-residency ram` loads
 all 51.2 GB, and `ram-hot` keeps the rows its embedded profile ranks first in 4 GiB of RAM
 (`--ngram-ram-mib`). The published table holds the broad profile of Flash-Next's IQ4_NL table byte
-for byte ([the n-gram rows](qwen3-8-flash-next.md#the-n-gram-rows)): the same hash addresses the
+for byte ([the n-gram rows](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#the-n-gram-rows)): the same hash addresses the
 same rows. With `ram-hot`, Flash-Next Q2_0 bound to the FP8 table scores the first 40 KB of
 WikiText (9,234 tokens) at perplexity 2.531971, as with `disk`. Flash-Next's 26.92 GiB IQ4_NL table, the same table at lower precision, works in its
-place (`--ngram-table`, [another table of the same shape](qwen3-8-flash-next.md#another-table-of-the-same-shape))
-at 0.6% to 1.2% higher perplexity ([measurements](#with-flash-nexts-table)).
+place (`--ngram-table`, [another table of the same shape](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#another-table-of-the-same-shape))
+at 0.6% to 1.2% higher perplexity ([measurements](#with-flash-nexts-table)). It is not recommended:
+use it only when disk space is short.
 
 What differs from Flash-Next:
 
@@ -139,7 +145,14 @@ What differs from Flash-Next:
   device experts, as for Flash-Next.
 - **Host and disk experts** keep the CPU share: CPU threads compute their share of a call's missing
   experts from the GPU's quantized latent inputs, bit for bit as the GPU's vector kernel would, and
-  the GPU runs the encoder and decoder of every token.
+  the GPU runs the encoder and decoder of every token. Host experts' misses reach the device by the
+  copy engine in every call (by the copy kernel under WDDM, as for Flash-Next); a call reads no
+  weights ahead beside them, and their devices create no lanes
+  ([weight read-ahead](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#weight-read-ahead)): with the copy kernel and the lanes in
+  calls of one token, Edge0-120B-q3k's MTP rounds ran at 156.4 tok/s on an RTX 5090 against 165.7.
+  Disk experts read ahead in calls of up to eight tokens, as Flash-Next's do: one request without
+  drafts decoded at 121.8 and 115.4 tok/s in two runs against 118.8 and 115.5 without the
+  read-ahead, on a host whose other tenants kept its CPU busy.
 - **Prompt calls** past 2048 tokens of one call run in equal slices of the call's width, which take
   the unsliced call's kernels, so the slices store the same bits in one slice's workspace.
 - **Expert profiles**: host experts fill the GPU cache at startup from Edge0's built-in routing
@@ -158,7 +171,7 @@ point.
 ## Drafting
 
 `--spec mtp` drafts with the release's MTP block and `--lookup-ngram` by context lookup, as for
-Flash-Next. `--spec dspine --draft-model PATH` drafts with a [DSpine](maintainer/dspine.md) drafter
+Flash-Next. `--spec dspine --draft-model PATH` drafts with a [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter
 trained for the release through Flash-Next's DSpine path; Edge0 publishes none, and no DSpine
 drafter has run on a latent MoE yet. Without `--spec`, an Edge0 model drafts three tokens a round
 with `--draft-min-p 0.5` with host experts, as Flash-Next does, and also with device experts when
@@ -168,6 +181,8 @@ pays on prose as well ([measurements](#mtp)). With disk experts, or device exper
 requests, it decodes without drafts unless `--spec mtp` asks for them.
 
 ## Measurements
+
+Image observations below give the meaning of the Chinese responses in English.
 
 One A40 (48 GB, 300 W, driver 595.91.07) in a RunPod container with a 7.65-CPU quota of a Xeon Gold
 6342 and 50 GB of RAM, the CUDA 12.8 `sm_86` build, November 12-13, 2026. Disk experts read the
@@ -186,7 +201,7 @@ that fits gives the same value:
 | Edge0-120B-q3k | 4.964565 | 4.964565 | 4.964565 |
 
 On a card that runs the 120a code the NVFP4 releases' latent experts take NVFP4 activations in calls
-of more than eight tokens ([NVFP4 activations](gguf.md#products)). On an RTX 5090 (the `cuda13.4`
+of more than eight tokens ([NVFP4 activations](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)). On an RTX 5090 (the `cuda13.4`
 build, December 1, 2026), Edge0-120B-NVFP4 with host experts, the FP8 table and INT8 KV scores the
 same text at 4.745058, against 4.794105 with `--nvfp4-w4a8-int`'s `q8_1` activations, and
 prefilled a 12K-token prompt at 6.95k instead of 6.85-6.86k tokens/s (one run each).
@@ -266,12 +281,12 @@ the repository's CLI examples (`examples/cli/messages/`). Each answer is the exp
 
 | Release | Experts | `image_chart` | `image_natural` |
 |---|---|---|---|
-| Edge0-145B-NVFP4 | disk | NIFER VISION 731；3；左侧 | the scene; mailbox 24; the sun on the right |
-| Edge0-145B-q3k | disk | NIFER VISION 731；3；左侧 | the scene; mailbox 24; the sun on the right |
-| Edge0-120B-NVFP4 | device | NIFER VISION 731；3；左侧 | the scene; mailbox 24; the sun on the right |
-| Edge0-120B-q3k | device | NIFER VISION 731；3；左侧 | the scene; mailbox 24; the sun on the right |
+| Edge0-145B-NVFP4 | disk | NIFER VISION 731 / 3 / left | the scene; mailbox 24; the sun on the right |
+| Edge0-145B-q3k | disk | NIFER VISION 731 / 3 / left | the scene; mailbox 24; the sun on the right |
+| Edge0-120B-NVFP4 | device | NIFER VISION 731 / 3 / left | the scene; mailbox 24; the sun on the right |
+| Edge0-120B-q3k | device | NIFER VISION 731 / 3 / left | the scene; mailbox 24; the sun on the right |
 
-Edge0-120B-q3k with device experts also answered `multi_image_compare` (2；3；五角星) and
+Edge0-120B-q3k with device experts also answered `multi_image_compare` (2 / 3 / five-pointed star) and
 `mixed_image_video` (NIFER-9, the picture's first word and the video's last number). Its
 `image_chart` answer was the same with host experts and with the default MTP drafting, which kept
 every draft and decoded at 100.8 tokens per second. The tower encoded a picture in 30 ms beside

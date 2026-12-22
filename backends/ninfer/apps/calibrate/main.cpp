@@ -122,7 +122,7 @@ int main(int argc, char** argv) {
             ninfer::runtime::calibrated_device_profile_entry(
                 ninfer::calibration::calibrate_device_routes(options),
                 ninfer::calibration::calibration_route_catalog_digest(
-                    ninfer::ops::device_tier(device)));
+                    ninfer::ops::device_tier(device), properties.major * 10 + properties.minor));
         entry.profile.hardware_class = ninfer::runtime::context_cost_hardware_class(
             properties.name, properties.major, properties.minor);
         entry.profile.origin = std::string("ninfer-calibrate on ") + properties.name;

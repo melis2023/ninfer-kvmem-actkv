@@ -93,6 +93,56 @@ int run() {
     }
     const NgramTableLayout split_layout{
         {{path, kOffset, split}, {second, 4096, kRows * kRowBytes - split}}, kRowBytes, kRows};
+    const auto paged_path = std::filesystem::path(path.string() + ".paged");
+    constexpr auto per    = 4096 / kRowBytes;
+    constexpr auto stored = ((kRows + per - 1) / per) * 4096;
+    const NgramTableLayout paged{{{paged_path, 0, stored}}, kRowBytes, kRows, 4096};
+    {
+        std::vector<char> packed(stored, 'p');
+        for (std::size_t row = 0; row < kRows; ++row) {
+            std::copy_n(payload.data() + row * kRowBytes, kRowBytes,
+                        packed.data() + row / per * 4096 + row % per * kRowBytes);
+        }
+        std::ofstream file(paged_path, std::ios::binary);
+        file.write(packed.data(), static_cast<std::streamsize>(packed.size()));
+    }
+    {
+        // A 128-wide NF4 table. Each shard covers 57 rows. The last row
+        // of shard zero starts a page. A duplicate must survive expansion.
+        const auto nf4_path = std::filesystem::path(path.string() + ".nf4");
+        NgramTableLayout nf4{{{nf4_path, 0, 3 * 4096}}, 72, 114, 4096};
+        std::vector<char> packed(3 * 4096);
+        for (std::size_t row = 0; row < 114; ++row) {
+            const auto start = nf4.position(row);
+            std::fill_n(packed.data() + start, 64, char(0xf0));
+            std::fill_n(packed.data() + start + 64, 8, char(row));
+        }
+        packed[nf4.position(113) + 64] = char(127);
+        std::ofstream(nf4_path, std::ios::binary).write(packed.data(), packed.size());
+        nf4.nf4_lut.resize(2 * NgramTableLayout::kShardBytes);
+        for (std::size_t i = 0; i < nf4.nf4_lut.size(); i += 2) {
+            nf4.nf4_lut[i]     = std::byte((i / 32) % 127);
+            nf4.nf4_lut[i + 1] = std::byte((i / 2) % 16 + 16 * (i / NgramTableLayout::kShardBytes));
+        }
+        const std::vector<std::uint64_t> rows{57, 55, 56, 57, 0, 112};
+        std::vector<std::uint8_t> result(rows.size() * 256);
+        for (const auto mode : {NgramResidency::Disk, NgramResidency::Ram}) {
+            NgramTableReader reader(nf4, {.residency = mode, .budget_bytes = 16384});
+            reader.read_rows(rows, result);
+            for (std::size_t i = 0; i < result.size(); i += 2) {
+                const auto row = rows[i / 256];
+                require(result[i] == row && result[i + 1] == (row / 57) * 16 + (i % 4 ? 15 : 0),
+                        "NF4 row, code or shard mismatch");
+            }
+            const std::uint64_t bad = 113;
+            bool failed             = false;
+            try {
+                reader.read_rows({&bad, 1}, {result.data(), 256});
+            } catch (const std::runtime_error&) { failed = true; }
+            require(failed, "reserved NF4 scale was accepted");
+        }
+        std::filesystem::remove(nf4_path);
+    }
     std::vector<std::uint64_t> ids;
     for (int i = 0; i < 300; ++i) ids.push_back(random() % kRows);
     ids.push_back(0);
@@ -120,68 +170,70 @@ int run() {
     for (const auto io : {NgramIo::Buffered, NgramIo::Direct, NgramIo::Mapped})
         for (const auto residency :
              {NgramResidency::Disk, NgramResidency::Ram, NgramResidency::RamHot})
-            for (const NgramTableLayout* table : {&layout, &split_layout})
-            for (const bool dedupe : {true, false}) {
-                NgramReadOptions options{
-                    .residency = residency, .io = io, .depth = 5, .dedupe = dedupe};
-                if (residency == NgramResidency::RamHot) {
-                    options.budget_bytes = kIndexBytes + kHot * kRowBytes + kRowBytes - 1;
-                    options.hot_rows     = profile;
-                }
-                const std::string name = "io " + std::to_string(int(io)) + ", residency " +
-                                         std::to_string(int(residency)) + ", " +
-                                         std::to_string(table->segments.size()) + " file(s)" +
-                                         (dedupe ? ", dedupe" : "");
-                std::unique_ptr<NgramTableReader> reader;
-                try {
-                    reader = std::make_unique<NgramTableReader>(*table, options);
-                } catch (const std::runtime_error& error) {
-                    if (io == NgramIo::Direct &&
-                        std::string(error.what()).find("without direct I/O") != std::string::npos) {
-                        direct_skipped = true;
-                        continue;
+            for (const NgramTableLayout* table : {&layout, &split_layout, &paged})
+                for (const bool dedupe : {true, false}) {
+                    NgramReadOptions options{
+                        .residency = residency, .io = io, .depth = 5, .dedupe = dedupe};
+                    if (residency == NgramResidency::RamHot) {
+                        options.budget_bytes = kIndexBytes + kHot * kRowBytes + kRowBytes - 1;
+                        options.hot_rows     = profile;
                     }
-                    throw;
-                }
-                const std::uint64_t resident = residency == NgramResidency::Ram      ? kRows
-                                               : residency == NgramResidency::RamHot ? kHot
-                                                                                     : 0;
-                require(reader->resident_rows() == resident, name + ": resident rows");
-                std::cout << name << ": " << reader->io_backend() << '\n';
-                for (int pass = 0; pass < 2; ++pass) {
-                    std::vector<std::uint8_t> out(ids.size() * kRowBytes);
-                    reader->prefetch(ids);
-                    // The deferred hints run beside the reads of the same rows.
-                    reader->prefetch_deferred(ids);
-                    if (pass == 0) {
-                        reader->read_rows(ids, out);
-                    } else {
-                        reader->submit(ids, out);
-                        refused<std::logic_error>([&] { reader->submit(ids, out); },
-                                                   name + ": overlapping batch");
-                        reader->wait();
-                        reader->wait(); // completed batches do not leave native I/O pending
+                    const std::string name = "io " + std::to_string(int(io)) + ", residency " +
+                                             std::to_string(int(residency)) + ", " +
+                                             std::to_string(table->segments.size()) + " file(s)" +
+                                             (dedupe ? ", dedupe" : "");
+                    std::unique_ptr<NgramTableReader> reader;
+                    try {
+                        reader = std::make_unique<NgramTableReader>(*table, options);
+                    } catch (const std::runtime_error& error) {
+                        if (io == NgramIo::Direct &&
+                            std::string(error.what()).find("without direct I/O") !=
+                                std::string::npos) {
+                            direct_skipped = true;
+                            continue;
+                        }
+                        throw;
                     }
-                    require(out == expected, name + ": rows differ from the file");
+                    const std::uint64_t resident = residency == NgramResidency::Ram      ? kRows
+                                                   : residency == NgramResidency::RamHot ? kHot
+                                                                                         : 0;
+                    require(reader->resident_rows() == resident, name + ": resident rows");
+                    std::cout << name << ": " << reader->io_backend() << '\n';
+                    for (int pass = 0; pass < 2; ++pass) {
+                        std::vector<std::uint8_t> out(ids.size() * kRowBytes);
+                        reader->prefetch(ids);
+                        // The deferred hints run beside the reads of the same rows.
+                        reader->prefetch_deferred(ids);
+                        if (pass == 0) {
+                            reader->read_rows(ids, out);
+                        } else {
+                            reader->submit(ids, out);
+                            refused<std::logic_error>([&] { reader->submit(ids, out); },
+                                                      name + ": overlapping batch");
+                            reader->wait();
+                            reader->wait(); // completed batches do not leave native I/O pending
+                        }
+                        require(out == expected, name + ": rows differ from the file");
+                    }
+                    const NgramTableStats stats = reader->counters();
+                    const std::uint64_t served  = residency == NgramResidency::Ram      ? ids.size()
+                                                  : residency == NgramResidency::RamHot ? hot_reads
+                                                                                        : 0;
+                    const bool staged = stages_hints(io) && residency != NgramResidency::Ram;
+                    require(stats.rows == 2 * ids.size() && stats.batches == 2 &&
+                                stats.resident_rows >= 2 * served &&
+                                stats.resident_rows <= (staged ? 2 * ids.size() : 2 * served),
+                            name + ": counters");
+                    const std::uint64_t past = kRows;
+                    std::vector<std::uint8_t> one(kRowBytes);
+                    refused<std::out_of_range>([&] { reader->read_rows(std::span(&past, 1), one); },
+                                               name + ": a row past the table");
+                    refused<std::out_of_range>([&] { reader->prefetch(std::span(&past, 1)); },
+                                               name + ": prefetch past the table");
+                    refused<std::out_of_range>(
+                        [&] { reader->prefetch_deferred(std::span(&past, 1)); },
+                        name + ": deferred prefetch past the table");
                 }
-                const NgramTableStats stats = reader->counters();
-                const std::uint64_t served  = residency == NgramResidency::Ram      ? ids.size()
-                                              : residency == NgramResidency::RamHot ? hot_reads
-                                                                                    : 0;
-                const bool staged = stages_hints(io) && residency != NgramResidency::Ram;
-                require(stats.rows == 2 * ids.size() && stats.batches == 2 &&
-                            stats.resident_rows >= 2 * served &&
-                            stats.resident_rows <= (staged ? 2 * ids.size() : 2 * served),
-                        name + ": counters");
-                const std::uint64_t past = kRows;
-                std::vector<std::uint8_t> one(kRowBytes);
-                refused<std::out_of_range>([&] { reader->read_rows(std::span(&past, 1), one); },
-                                           name + ": a row past the table");
-                refused<std::out_of_range>([&] { reader->prefetch(std::span(&past, 1)); },
-                                           name + ": prefetch past the table");
-                refused<std::out_of_range>([&] { reader->prefetch_deferred(std::span(&past, 1)); },
-                                           name + ": deferred prefetch past the table");
-            }
     if (direct_skipped) { std::cout << "SKIP direct I/O: the file system has none\n"; }
 
     // The page-cache warm-up: once, for buffered reads of a table that is not in memory whole,
@@ -348,7 +400,7 @@ int run() {
 #ifndef _WIN32
     // A failed multi-row batch must not admit even the rows that happened to finish first.
     // Windows opens immutable artifacts without write sharing; mapped truncation is not valid.
-    for (const auto io : {NgramIo::Buffered, NgramIo::Direct}) {
+    for (const auto io : {NgramIo::Buffered, NgramIo::Direct, NgramIo::Mapped}) {
         if (io == NgramIo::Direct && direct_skipped) { continue; }
         NgramTableReader reader(layout, {.io = io, .budget_bytes = 8192, .depth = 2});
         std::filesystem::resize_file(path, kOffset + 2 * kRowBytes);
@@ -371,6 +423,16 @@ int run() {
             require(std::equal(out.begin() + i * kRowBytes, out.begin() + (i + 1) * kRowBytes,
                                payload.begin() + rows[i] * kRowBytes), "retry row bytes");
         }
+    }
+    // The second file ends inside a page. A mapped copy can silently supply a zero for
+    // the missing byte instead of failing the batch.
+    {
+        NgramTableReader reader(split_layout, {.io = NgramIo::Mapped, .budget_bytes = 8192});
+        std::filesystem::resize_file(second, std::filesystem::file_size(second) - 1);
+        const std::vector<std::uint64_t> rows{0, 2500, kRows - 1};
+        std::vector<std::uint8_t> out(rows.size() * kRowBytes);
+        refused<FileReadError>([&] { reader.read_rows(rows, out); }, "short mapped second file");
+        require(reader.resident_rows() == 0, "short mapped file admitted partial data");
     }
 #endif
 
@@ -396,6 +458,7 @@ int run() {
                                    "no reads in flight");
     std::filesystem::remove(path);
     std::filesystem::remove(second);
+    std::filesystem::remove(paged_path);
 
 #ifndef _WIN32
     if (const auto available = ninfer::available_host_memory_bytes()) {

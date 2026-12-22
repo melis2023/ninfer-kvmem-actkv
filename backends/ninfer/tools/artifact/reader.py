@@ -1,21 +1,19 @@
-"""Demand-driven reads of a NInfer v3 entry and its recorded continuation files."""
+"""Demand-driven reads of a NInfer v3 or v4 entry and its recorded continuation files."""
 
 from __future__ import annotations
 
-from bisect import bisect_right
 import os
+from bisect import bisect_right
 from pathlib import Path
 from typing import Iterator
 
+from . import v4
+from .file_io import IO_CHUNK_BYTES, discard_cached_pages, open_read, pread
 from .framing import HEADER, MAGIC, PART_MAGIC, PAYLOAD_ALIGNMENT
 from .layouts import align_up
-from .file_io import discard_cached_pages, IO_CHUNK_BYTES, open_read, pread
 from .schema import (
     ArtifactError,
     ArtifactObject,
-    Directory,
-    ResourceObject,
-    TensorObject,
     decode_directory,
     integer,
     validate_encoding,
@@ -37,21 +35,29 @@ class Artifact:
             entry_bytes = os.fstat(fd).st_size
             raw = pread(fd, HEADER.size, 0)
             if len(raw) != HEADER.size:
-                raise ArtifactError("truncated v3 entry header")
-            magic, json_bytes, self.artifact_id = HEADER.unpack(raw)
-            if magic != MAGIC:
-                raise ArtifactError("expected NInfer v3 entry magic")
-            integer(json_bytes, "json_bytes", positive=True)
-            if json_bytes > entry_bytes - HEADER.size:
-                raise ArtifactError("directory JSON exceeds entry file")
-            raw_json = pread(fd, json_bytes, HEADER.size)
-            if len(raw_json) != json_bytes:
-                raise ArtifactError("truncated directory JSON")
-            self.directory: Directory = decode_directory(
-                raw_json, entry_name=self.path.name
-            )
+                raise ArtifactError("truncated entry header")
+            magic, directory_bytes, self.artifact_id = HEADER.unpack(raw)
+            if magic not in (MAGIC, v4.MAGIC):
+                raise ArtifactError("expected NInfer v3 or v4 entry magic")
+            integer(directory_bytes, "directory_bytes", positive=True)
+            if directory_bytes > entry_bytes - HEADER.size:
+                raise ArtifactError("directory exceeds entry file")
+            raw_directory = pread(fd, directory_bytes, HEADER.size)
+            if len(raw_directory) != directory_bytes:
+                raise ArtifactError("truncated directory")
+            self.version = magic[-1]
+            self.storage = v4.Storage()
+            self.profile = self.hashes = None
+            if magic == v4.MAGIC:
+                self.directory, self.storage, self.profile, self.hashes = v4.decode(
+                    raw_directory, self.path.name
+                )
+            else:
+                self.directory = decode_directory(
+                    raw_directory, entry_name=self.path.name
+                )
             self.payload_offset = integer(
-                align_up(HEADER.size + json_bytes, PAYLOAD_ALIGNMENT),
+                align_up(HEADER.size + directory_bytes, PAYLOAD_ALIGNMENT),
                 "entry payload offset",
             )
             expected = integer(
@@ -80,13 +86,13 @@ class Artifact:
 
     @property
     def payload_bytes(self) -> int:
-        return self.directory.payload_bytes
+        return self.storage.logical_bytes or self.directory.payload_bytes
 
     @property
     def file_bytes(self) -> int:
         """Total declared file bytes, including framing in unopened files."""
         return (
-            self.payload_bytes
+            self.directory.payload_bytes
             + self.payload_offset
             + (len(self.directory.files) - 1) * 4096
         )
@@ -105,7 +111,7 @@ class Artifact:
                 raise ArtifactError(f"{path}: truncated continuation header")
             magic, actual_index, artifact_id = HEADER.unpack(raw)
             if (
-                magic != PART_MAGIC
+                magic != (v4.PART_MAGIC if self.version == 4 else PART_MAGIC)
                 or actual_index != index
                 or artifact_id != self.artifact_id
             ):
@@ -139,6 +145,19 @@ class Artifact:
             )
         if 0 not in self._fds:
             raise ArtifactError("artifact is closed")
+        for physical, size, pages in self.storage.ranges(offset, length):
+            if pages is None:
+                yield from self._read_physical(physical, physical + size, chunk_bytes)
+                continue
+            end = physical + size // pages.block * pages.stride
+            packed = b"".join(self._read_physical(physical, end, READ_CHUNK_BYTES))
+            dense = b"".join(
+                packed[i : i + pages.block] for i in range(0, len(packed), pages.stride)
+            )
+            for i in range(0, size, chunk_bytes):
+                yield dense[i : i + chunk_bytes]
+
+    def _read_physical(self, offset, end, chunk_bytes):
         while offset < end:
             index = bisect_right(self._prefixes, offset) - 1
             count = min(end - offset, self._prefixes[index + 1] - offset, chunk_bytes)

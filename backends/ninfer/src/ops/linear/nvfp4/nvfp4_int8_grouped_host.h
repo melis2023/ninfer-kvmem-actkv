@@ -19,6 +19,7 @@
 // weight element exactly once no matter how narrow it is; surplus tile columns are computed and
 // discarded by the epilogue guard rather than launched.
 
+#include "ops/common/device_tier.h"
 #include "ops/linear/nvfp4/nvfp4_int8_route.h"
 
 #include <cstddef>
@@ -74,15 +75,21 @@ constexpr bool nvfp4_int8_j_admitted(int j) {
     return false;
 }
 
+// Maximum token tile admitted on the current device: Pascal's 48 KiB shared-memory limit admits
+// MMQ stages up to J = 32 (46.5 KiB; J = 48 needs 48.75 KiB past 48 KiB).
+inline int nvfp4_int8_max_tile_tokens() {
+    return current_device_pascal() ? 32 : kInt8MaxTileTokens;
+}
+
 // The token tile a call of `tokens` columns stages: the smallest stage covering the width, capped at
-// 128 -- above the cap a call is served by several whole tiles.
-constexpr int nvfp4_int8_select_j(std::int32_t tokens) {
+// max_tile (128 on Volta+, 32 on Pascal) -- above the cap a call is served by several whole tiles.
+inline int nvfp4_int8_select_j(std::int32_t tokens, int max_tile = nvfp4_int8_max_tile_tokens()) {
     if (tokens <= 0) { return 0; }
-    const int capped = tokens > kInt8MaxTileTokens ? kInt8MaxTileTokens : static_cast<int>(tokens);
+    const int capped = tokens > max_tile ? max_tile : static_cast<int>(tokens);
     for (int stage : kInt8TileStages) {
         if (stage >= capped) { return stage; }
     }
-    return kInt8MaxTileTokens;
+    return max_tile;
 }
 
 // The token count a padded launch actually runs. The mainloop has no predicated tail -- its grid is
@@ -90,15 +97,15 @@ constexpr int nvfp4_int8_select_j(std::int32_t tokens) {
 // not a whole tile is served by running the tile full and discarding the surplus: the quantiser
 // zeroes the padding rows' planes instead of reading activations that do not exist, and the epilogue
 // stores only the tokens the caller asked for.
-constexpr std::int32_t nvfp4_int8_padded_tokens(std::int32_t tokens) {
+inline std::int32_t nvfp4_int8_padded_tokens(std::int32_t tokens) {
     const int j = nvfp4_int8_select_j(tokens);
     return tokens <= 0 ? 0
                        : ((tokens + j - 1) / j) * j;
 }
 
 // Width admission of the int8 *family*: every positive width is answered -- the MMA mainloops pad
-// rather than refuse above the crossover, and the MMVQ-shaped row-form kernel takes T <= 8 on top
-// of whichever wide mainloop the table selected (mmvq::applies). This is a family question, not a
+// rather than refuse above the narrow band, and a row-form kernel takes the band on top of whichever
+// wide mainloop the table selected (narrow::row_form). This is a family question, not a
 // mainloop question: the label a plan declares is decided here, so it stays `Int8Grouped` at narrow
 // widths even though the row-form kernel is what runs there. Whether the family is registered at
 // all is the model layer's decision (--nvfp4-w4a8-int), not a property of a width.
@@ -129,7 +136,7 @@ constexpr std::size_t nvfp4_int8_plane_bytes(std::int32_t addressed_tokens, std:
 // The same two planes for a tile-padded launch: sized for the PADDED token count, because that is
 // what the launch addresses. An exact whole-tile width is unchanged by this, and a ragged one is
 // covered by the pad rather than by the count of its own tokens.
-constexpr std::size_t nvfp4_int8_grouped_workspace_bytes(std::int32_t tokens, std::int32_t k) {
+inline std::size_t nvfp4_int8_grouped_workspace_bytes(std::int32_t tokens, std::int32_t k) {
     return nvfp4_int8_plane_bytes(nvfp4_int8_padded_tokens(tokens), k);
 }
 

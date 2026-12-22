@@ -46,4 +46,19 @@ struct VisionControlPlan {
                                                  const VisionControlPlan& plan,
                                                  std::uint32_t prepared_item_begin);
 
+// Only materialize the controls the next execution round will actually use.
+struct VisionControlRound {
+    std::uint32_t begin = 0;
+    std::uint32_t end   = 0;
+    std::uint32_t ready = 0;
+};
+
+[[nodiscard]] VisionControlRound select_vision_round(const VisionControlPlan& plan,
+                                                     std::uint32_t position,
+                                                     std::uint32_t max_merged_tokens,
+                                                     std::uint32_t prompt_tokens);
+[[nodiscard]] VisionControl build_vision_control(const PreparedPromptData& prompt,
+                                                 const VisionControlPlan& plan, std::uint32_t begin,
+                                                 std::uint32_t end);
+
 } // namespace ninfer::models::qwen3_5

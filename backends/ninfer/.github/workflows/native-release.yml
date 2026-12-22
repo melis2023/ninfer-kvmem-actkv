@@ -1,10 +1,13 @@
 name: Native release
 
 on:
-  push:
-    branches: [master]
+  workflow_call:
   workflow_dispatch:
     inputs:
+      diagnostics:
+        description: Upload detailed build logs for seven days
+        type: boolean
+        default: false
       publish:
         description: Publish native release assets and both Docker images (master only)
         type: boolean
@@ -19,16 +22,22 @@ on:
         type: choice
         options: [full, package]
         default: full
+      windows_package_shards:
+        description: Windows object jobs per Toolkit to restore for a package retry (0 uses the aggregate alone)
+        type: choice
+        options: ['0', '2', '4', '8']
+        default: '8'
       linux_runner:
-        description: Linux runner (configured follows the NINFER_LINUX_RUNNER repository variable; the temporary runner must already provide Debian 13)
+        description: Linux runner (configured takes the temporary runner while one is online, see NINFER_LINUX_RUNNER; it must already provide Debian 13)
         type: choice
         options: [configured, github-hosted, ninfer-native-debian13]
         default: configured
 
 permissions:
   contents: read
+  packages: read
 
-# A newer commit cancels the running build of its branch: building a superseded revision wastes
+# A newer admitted release cancels the running build of its branch: building a superseded revision wastes
 # runners. The cancelled object jobs save what they compiled (and their periodic checkpoints keep
 # the rest), so the newer run starts from those objects; only units in flight compile again.
 # Master compares with the published release, so a cancelled build hides no source change.
@@ -42,8 +51,10 @@ jobs:
     name: Native inputs changed
     runs-on: ubuntu-24.04
     outputs:
-      native: ${{ steps.compare.outputs.native }}
-      release_tools: ${{ steps.compare.outputs.release_tools }}
+      images: ${{ steps.images.outputs.images }}
+      objects: ${{ steps.compare.outputs.objects }}
+      shards: ${{ steps.compare.outputs.shards }}
+      shard_count: ${{ steps.compare.outputs.shard_count }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -56,14 +67,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/build-inputs.sh --native >> "$GITHUB_OUTPUT"
 
+      - id: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: .github/scripts/linux-toolchain.sh resolve >> "$GITHUB_OUTPUT"
+
   checks:
     needs: changes
-    if: needs.changes.outputs.native == 'true' || needs.changes.outputs.release_tools == 'true'
     uses: ./.github/workflows/build-workflow-checks.yml
 
   validate:
     needs: [changes, checks]
-    if: needs.changes.outputs.native == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Listing draft releases, whose tags reserve daily numbers, needs write access.
@@ -78,20 +93,15 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      # A push follows the repository variable NINFER_LINUX_RUNNER, which names a temporary runner
-      # while one is registered; a dispatch may choose either runner.
+      # A push takes the temporary runner while one is online (.github/scripts/choose-linux-runner.py);
+      # a dispatch may choose either runner.
       - name: Choose the Linux runner
         id: runner
         env:
           CHOICE: ${{ inputs.linux_runner || 'configured' }}
           CONFIGURED: ${{ vars.NINFER_LINUX_RUNNER }}
-        run: |
-          label="$CHOICE"
-          [[ "$label" != configured ]] || label="${CONFIGURED:-github-hosted}"
-          case "$label" in
-            github-hosted|ninfer-native-debian13) echo "label=$label" >> "$GITHUB_OUTPUT" ;;
-            *) echo "Unknown Linux runner: $label" >&2; exit 1 ;;
-          esac
+          RUNNER_TOKEN: ${{ secrets.NINFER_RUNNER_TOKEN }}
+        run: python .github/scripts/choose-linux-runner.py
       - name: Check publication scope
         env:
           PUBLISH: ${{ inputs.publish }}
@@ -114,26 +124,28 @@ jobs:
             --releases releases.json --refs release-refs.json --revision "$GITHUB_SHA")
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
+  # Package jobs compile small changes over the aggregate, including local CUDA edits.
   windows-objects:
-    needs: validate
-    if: inputs.platforms != 'linux' && inputs.windows_phase != 'package'
+    needs: [changes, validate]
+    if: inputs.platforms != 'linux' && inputs.windows_phase != 'package' && needs.changes.outputs.objects == 'true'
     strategy:
       fail-fast: false
       max-parallel: 8
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
         toolkit:
           - cuda: '12.9.2'
-            archs: '70;75;80;86;89'
-            packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump", "nvprune"]'
+            archs: '60;61;70;75;80;86;89'
+            packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
           - cuda: '13.4.3'
             archs: '75;80;86;89;120a'
-            packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump", "nvprune"]'
+            packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
     uses: ./.github/workflows/native-windows.yml
     with:
       cuda: ${{ matrix.toolkit.cuda }}
       archs: ${{ matrix.toolkit.archs }}
       packages: ${{ matrix.toolkit.packages }}
+      count: ${{ fromJSON(needs.changes.outputs.shard_count) }}
       phase: objects
       shard: ${{ matrix.shard }}
       version: ${{ needs.validate.outputs.version }}
@@ -141,77 +153,88 @@ jobs:
       HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
 
   windows:
-    needs: [validate, windows-objects]
+    needs: [changes, validate, windows-objects]
     if: >-
       ${{ always() && !cancelled() && needs.validate.result == 'success' && inputs.platforms != 'linux' &&
           (needs.windows-objects.result == 'success' ||
-           (inputs.windows_phase == 'package' && needs.windows-objects.result == 'skipped')) }}
+           ((inputs.windows_phase == 'package' || needs.changes.outputs.objects != 'true') &&
+            needs.windows-objects.result == 'skipped')) }}
     strategy:
       fail-fast: false
       matrix:
         toolkit:
           - cuda: '12.9.2'
-            archs: '70;75;80;86;89'
-            packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump", "nvprune"]'
+            archs: '60;61;70;75;80;86;89'
+            packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
           - cuda: '13.4.3'
             archs: '75;80;86;89;120a'
-            packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump", "nvprune"]'
+            packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
     uses: ./.github/workflows/native-windows.yml
     with:
       cuda: ${{ matrix.toolkit.cuda }}
       archs: ${{ matrix.toolkit.archs }}
       packages: ${{ matrix.toolkit.packages }}
       phase: package
+      count: ${{ fromJSON(inputs.windows_phase == 'package' && inputs.windows_package_shards || needs.changes.outputs.shard_count) }}
+      shards: ${{ inputs.windows_phase == 'package' && inputs.windows_package_shards != '0' || inputs.windows_phase != 'package' && needs.changes.outputs.objects == 'true' }}
       version: ${{ needs.validate.outputs.version }}
     secrets:
       HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
 
-  # Hosted runners compile the objects in eight shards per Toolkit, as Windows does; a rented
+  # Hosted runners compile the objects in up to eight shards per Toolkit, as Windows does; a rented
   # runner (the validate job's linux_runner) compiles, links and packages in one job.
   linux-objects:
-    needs: validate
-    if: inputs.platforms != 'windows' && needs.validate.outputs.linux_runner != 'ninfer-native-debian13'
+    needs: [changes, validate]
+    if: >-
+      inputs.platforms != 'windows' && needs.validate.outputs.linux_runner != 'ninfer-native-debian13' &&
+      needs.changes.outputs.objects == 'true'
     strategy:
       fail-fast: false
       max-parallel: 8
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
         toolkit:
           - cuda: '12.9.2'
-            archs: '70;75;80;86;89'
+            archs: '60;61;70;75;80;86;89'
           - cuda: '13.4.3'
             archs: '75;80;86;89;120a'
     uses: ./.github/workflows/native-linux.yml
     with:
+      image: ${{ fromJSON(needs.changes.outputs.images)[matrix.toolkit.cuda] || 'debian:13-slim' }}
       cuda: ${{ matrix.toolkit.cuda }}
       archs: ${{ matrix.toolkit.archs }}
+      count: ${{ fromJSON(needs.changes.outputs.shard_count) }}
       phase: objects
       shard: ${{ matrix.shard }}
       version: ${{ needs.validate.outputs.version }}
     secrets: inherit
 
   linux:
-    needs: [validate, linux-objects]
+    needs: [changes, validate, linux-objects]
     if: >-
       ${{ always() && !cancelled() && needs.validate.result == 'success' && inputs.platforms != 'windows' &&
           (needs.linux-objects.result == 'success' ||
-           (needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && needs.linux-objects.result == 'skipped')) }}
+           ((needs.validate.outputs.linux_runner == 'ninfer-native-debian13' || needs.changes.outputs.objects != 'true') &&
+            needs.linux-objects.result == 'skipped')) }}
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
         include:
           - cuda: '12.9.2'
-            archs: '70;75;80;86;89'
+            archs: '60;61;70;75;80;86;89'
           - cuda: '13.4.3'
             archs: '75;80;86;89;120a'
     uses: ./.github/workflows/native-linux.yml
     with:
+      image: ${{ fromJSON(needs.changes.outputs.images)[matrix.cuda] || 'debian:13-slim' }}
       cuda: ${{ matrix.cuda }}
       archs: ${{ matrix.archs }}
       runner: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'ninfer-native-debian13' || 'ubuntu-24.04' }}
       jobs: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 32 || 4 }}
-      phase: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'full' || 'package' }}
+      phase: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && needs.changes.outputs.objects == 'true' && 'full' || 'package' }}
+      count: ${{ fromJSON(needs.changes.outputs.shard_count) }}
+      shards: ${{ needs.changes.outputs.objects == 'true' }}
       version: ${{ needs.validate.outputs.version }}
     secrets: inherit
 
@@ -227,10 +250,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Reserve archive space
+      - name: Reserve archive space when the disk is short
+        # Deleting the runner's preinstalled toolchains takes a minute and a half.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          sudo apt-get update && sudo apt-get install -y p7zip-full
+          avail=$(df -B1 --output=avail . | tail -1)
+          echo "Free disk: $((avail >> 30)) GiB"
+          if (( avail < 24 << 30 )); then sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; fi
       - uses: actions/download-artifact@v8
         with:
           pattern: native-linux-cuda-*
@@ -246,7 +271,7 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
           HF_HUB_DISABLE_TELEMETRY: '1'
         run: |
-          python3.11 -m pip install --disable-pip-version-check huggingface_hub==1.17.0
+          python3.11 -m pip install -qq --disable-pip-version-check huggingface_hub==1.17.0
           python3.11 .github/scripts/archive-linux-artifact.py
       - uses: actions/upload-artifact@v7
         env:
@@ -255,19 +280,20 @@ jobs:
           name: native-linux-universal
           path: |
             dist/*.7z.*
-            dist/*.tar.gz.*
+            dist/*.tar.zst.*
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish != 'true' && 7 || 1 }}
       - uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         with:
           name: universal-linux-logs
           path: universal-package.log
           if-no-files-found: ignore
+          retention-days: 7
 
   universal-windows:
     name: Assemble universal windows package
@@ -281,10 +307,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Reserve archive space
+      - name: Reserve archive space when the disk is short
+        # Deleting the runner's preinstalled toolchains takes a minute and a half.
         run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          sudo apt-get update && sudo apt-get install -y p7zip-full
+          avail=$(df -B1 --output=avail . | tail -1)
+          echo "Free disk: $((avail >> 30)) GiB"
+          if (( avail < 24 << 30 )); then sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc; fi
+          command -v 7z > /dev/null || .github/scripts/install-ubuntu-packages.sh p7zip-full
       - uses: actions/download-artifact@v8
         with:
           pattern: native-windows-cuda-*
@@ -302,19 +331,20 @@ jobs:
           name: native-windows-universal
           path: |
             dist/*.7z.*
-            dist/*.tar.gz.*
+            dist/*.tar.zst.*
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish != 'true' && 7 || 1 }}
       - uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         with:
           name: universal-windows-logs
           path: universal-package.log
           if-no-files-found: ignore
+          retention-days: 7
 
   containers:
     name: Docker images from Linux artifacts

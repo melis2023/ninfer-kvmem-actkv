@@ -1,10 +1,10 @@
-"""Inspect NInfer v3 configurations, objects, bindings and files without numerical libraries."""
+"""Inspect NInfer v3 and v4 configurations, objects, bindings and files without numerical libraries."""
 
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 import json
+from collections import Counter
 from pathlib import Path
 
 from .reader import Artifact
@@ -15,7 +15,17 @@ def artifact_summary(artifact: Artifact) -> dict:
     tensors = [obj for obj in artifact.objects if isinstance(obj, TensorObject)]
     return {
         "path": str(artifact.path),
-        "version": 3,
+        "version": artifact.version,
+        **(
+            {
+                "model_id": artifact.hashes[:32].hex(),
+                "layout_id": artifact.hashes[32:64].hex(),
+                "extents": len(artifact.storage.extents),
+                "profile_layers": len(artifact.profile or []),
+            }
+            if artifact.hashes
+            else {}
+        ),
         "artifact_id": artifact.artifact_id.hex(),
         "name": artifact.directory.metadata.get("name"),
         "components": artifact.directory.components,

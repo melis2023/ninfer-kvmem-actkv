@@ -13,7 +13,7 @@ function Read-Cache([string]$Name) {
 }
 $Archs = (Read-Cache 'CMAKE_CUDA_ARCHITECTURES').Split(';')
 foreach ($arch in $Archs) {
-    if ($arch -notmatch '^(70|75|80|86|89|120a)$') { throw "Unsupported architecture: $arch" }
+    if ($arch -notmatch '^(60|61|70|75|80|86|89|120a)$') { throw "Unsupported architecture: $arch" }
 }
 $Nvcc = Read-Cache 'CMAKE_CUDA_COMPILER'
 # Use the compiler that produced the build, even when another Toolkit is on PATH.
@@ -90,7 +90,7 @@ foreach ($name in "cublas64_$CudaMajor.dll", "cublasLt64_$CudaMajor.dll") {
 Copy-Item -LiteralPath $Eula -Destination (Join-Path $BackendRoot 'NVIDIA-CUDA-EULA.txt')
 Copy-Item -LiteralPath (Join-Path $RepoRoot 'LICENSE') -Destination $ProductRoot
 Copy-Item -LiteralPath (Join-Path $RepoRoot 'docs\release-archive-windows.md') -Destination (Join-Path $ProductRoot 'README.md')
-foreach ($script in 'run.bat', 'download-model.bat') {
+foreach ($script in 'run.bat', 'chat.bat', 'setup-chat.ps1', 'chat-models.txt', 'download-model.bat', 'model-catalog.txt') {
     Copy-Item -LiteralPath (Join-Path $RepoRoot "scripts\$script") -Destination $ProductRoot
 }
 # Launch configurations for the published models (docs/recipes.md).
@@ -168,7 +168,7 @@ foreach ($product in $Products) {
 }
 @{ source_revision = $Revision; modified_sources = [bool]$SourceState.Count; version = $Version;
    cuda = $CudaVersion; cuda_compiler = $CudaVersionText; architectures = $Archs; platform = 'windows-x64';
-   cuda_archive_ptx_pruned = ((Read-Cache 'NINFER_CUDA_PRUNE_PTX') -eq 'ON');
+   cuda_ptx = ((Read-Cache 'NINFER_CUDA_PTX') -ne 'OFF');
    kernel_dll = $KernelDll; layout = 'shared-runtime-v1'; commands = $Commands;
    validation = 'Device images present; all launchers passed --help without Toolkit on PATH. GPU inference was not tested.'
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ProductRoot 'BUILD-INFO.json') -Encoding utf8

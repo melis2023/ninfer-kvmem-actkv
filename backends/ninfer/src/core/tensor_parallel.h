@@ -226,6 +226,10 @@ public:
     // A PeerWrite inbox row holds an owner's range of a full slot or this much, whichever is more
     // (never more than the slot): the largest partial PeerWrite reduces whole.
     static constexpr std::size_t kPeerWriteWholeBytes = 1U << 20U;
+    // The startup measurement times every exchange after a kernel of this long on each rank's
+    // stream, as an exchange follows the computation of its partial in a pass, and reports the
+    // time less it.
+    static constexpr unsigned long long kMeasureComputeNs = 20'000ULL;
 
     TensorParallelExchange(const DeviceContext& context, TensorParallelExchangeOptions options);
     ~TensorParallelExchange();

@@ -24,8 +24,9 @@ struct Config {
     std::uint32_t head_dim            = 0;
     // The selector's codebook rows: the target's token rows.
     std::uint32_t vocab_size = 0;
-    // The target head's padded rows beyond vocab_size (the family's padded_vocab_size).
+    // The target may pad the output projection. These rows have no selector codebook entries.
     std::uint32_t head_padding = 0;
+    [[nodiscard]] std::uint32_t head_rows() const noexcept { return vocab_size + head_padding; }
     // The tap positions the target_layer_ids index (the family states what position p is).
     std::uint32_t num_target_layers = 0;
     // The trained block: the anchor and block_size - 1 masks, the most drafts a round takes.

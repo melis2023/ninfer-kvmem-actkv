@@ -1,30 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Downloads one pinned model artifact, verifies it, and only then promotes it to its final name.
+# Downloads one pinned artifact and the artifacts it needs, verifies each, and only then promotes
+# it to its final name.
 #
-#   download-model.sh <model>
+#   download-model.sh <key>     the artifact and what it needs (a model's n-gram table, an
+#                               adapter's base model)
+#   download-model.sh --list    every key with its size
 #
-#   qwen38-27b       Qwen3.8-27B, 19.0 GiB. Recommended. The default 27B for every benchmark in this
-#                    repository and the one docs/config-calculator.html's "27b" rows are measured against. It is
-#                    the official v3 artifact with the DFlash2 bundle, and it carries the MTP weights
-#                    too, so one file serves both --spec mtp and --spec dflash2. Published
-#                    measurements were taken against the v2 pin 18dfc887, whose weight bytes the v3
-#                    container preserves.
-#   qwen36-27b       Qwen3.6-27B groupwise-int, 16.3 GiB, target_key qwen3_6_27b. A different model
-#                    family from qwen3_8_27b, which is why having the latter does not satisfy the
-#                    former: four real-model tests -- ninfer_qwen3_6_27b_prefix_real_test,
-#                    _score_real_test, _load_plan_test and the Qwen3.6 27B half of the engine suite --
-#                    skip without it.
-#   qwen36-35b-a3b   Qwen3.6-35B-A3B, 21.2 GiB, the RTX 3090-compatible vision model. The official v3
-#                    artifact revision: its artifact-manifest.json lists the text, vision, mtp and
-#                    dflash components, and the DFlash bundle (from z-lab/Qwen3.6-35B-A3B-DFlash) is
-#                    what --spec dflash needs.
-#
-# To repin a model, edit its block below: take the size and sha256 from what HuggingFace reports for
-# the new revision (X-Linked-Size and X-Linked-ETag on the resolve URL, or the revision's
-# artifact-manifest.json), and for qwen36-35b-a3b check the manifest still lists a dflash component.
-# Changing a pin makes the staging hazard below live rather than hypothetical.
+# The file model-catalog.txt lists the repositories, revisions, sizes, digests and dependencies.
+# See https://iamwavecut.github.io/ninfer-all/docs/models.html
+# The qwen38-27b file includes MTP and DFlash2. It also supplies the reference 27B weights
+# for the calculator at https://iamwavecut.github.io/ninfer-all/docs/config-calculator.html
+# Tests that require qwen36-27b need that exact artifact.
 #
 # Environment: NINFER_MODEL_DIR (default: models/ beside this script), NINFER_SKIP_SHA256=1 to accept
 # a file on size alone.
@@ -33,60 +21,46 @@ set -euo pipefail
 # artifacts has been observed to throttle to ~1 MB/s or stall outright; falls back to curl
 # otherwise. `apt-get install aria2` / `brew install aria2` to opt in.
 
-usage() {
-  printf 'usage: %s <model>\n\n  qwen38-27b (recommended)\n  qwen36-27b\n  qwen36-35b-a3b\n' "${0##*/}" >&2
+root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+catalog="$root/model-catalog.txt"
+
+entries() { grep -v -e '^#' -e '^[[:space:]]*$' -- "$catalog"; }
+gib() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1073741824 }'; }
+
+list() {
+  local key kind repository revision file bytes sha256 needs config title
+  while IFS='|' read -r key kind repository revision file bytes sha256 needs config title; do
+    printf '  %-36s %-7s %6s GiB  %s\n' "$key" "$kind" "$(gib "$bytes")" "$title"
+  done < <(entries)
 }
 
+usage() {
+  printf 'usage: %s <key> | --list\n\n' "${0##*/}"
+  list
+}
+
+if [[ ! -f "$catalog" ]]; then
+  printf 'Missing %s\n' "$catalog" >&2
+  exit 1
+fi
 case "${1:-}" in
-  qwen38-27b)
-    artifact='qwen3_8_27b.ninfer'
-    repo='Qwen3.8-27B-NInfer'
-    revision='1cbd84e7221e51186bd7f093a149912d2489625b'
-    expected_size=20437521664
-    expected_sha256='81f924d440c27261d820c19a9f8d45794c5aee410f8a68bd358133fa8c0375da'
-    label='the Qwen3.8-27B model (19.0 GiB)'
-    tests_variable='NINFER_QWEN3_8_27B_WEIGHTS'
-    ;;
-  qwen36-27b)
-    artifact='qwen3_6_27b.ninfer'
-    repo='Qwen3.6-27B-NInfer'
-    revision='3e3d9a3951c452c1ca80bd7a2860c7f3bfc5a829'
-    expected_size=17495538688
-    expected_sha256='9b610a7d051e7c4dbf89adb604bd269d248b643c8f6c7ef75bdb871af92c6f6b'
-    label='the Qwen3.6-27B model (16.3 GiB)'
-    tests_variable='NINFER_QWEN3_6_27B_WEIGHTS'
-    ;;
-  qwen36-35b-a3b)
-    artifact='qwen3_6_35b_a3b.ninfer'
-    repo='Qwen3.6-35B-A3B-NInfer'
-    revision='ee4495803bc4f8015b8a7e22d4cf9b67de8e27c6'
-    expected_size=22790484480
-    expected_sha256='3e33297645dc33557751be1a3c407a74ed7c00f34909b5d4e8cfdce91b3dbe84'
-    label='the RTX 3090-compatible Qwen3.6-35B-A3B vision model (21.2 GiB)'
-    tests_variable='NINFER_QWEN3_6_35B_A3B_WEIGHTS'
-    ;;
   -h|--help) usage; exit 0 ;;
-  *) usage; exit 2 ;;
+  --list) list; exit 0 ;;
+  '') usage >&2; exit 2 ;;
 esac
+if ! entries | cut -d'|' -f1 | grep -Fxq -- "$1"; then
+  printf 'Unknown key: %s\n\n' "$1" >&2
+  usage >&2
+  exit 2
+fi
 
-root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 model_dir="${NINFER_MODEL_DIR:-$root/models}"
-model="$model_dir/$artifact"
-
-# Staged under a revision-scoped name so that curl -C - can only ever resume the same artifact.
-# curl -C - resumes by appending at the current file length, without checking what wrote those
-# bytes, so a leftover partial from a different revision -- for instance the previous pin's, on any
-# machine that ran an older script -- would be spliced onto the head of this one: a file of entirely
-# plausible size that is corrupt throughout. A name that carries the revision means a resume can only
-# ever continue the same artifact, and the checks below are what promote it to the final name.
-part="$model.$revision.part"
-
 file_size() { wc -c < "$1" | tr -d '[:space:]'; }
 
 # Verifies a file against expected_size and, unless NINFER_SKIP_SHA256=1, expected_sha256.
-# Used both for an existing "$model" (so a same-sized-but-corrupt file is not accepted forever
+# Used both for an existing artifact (so a same-sized-but-corrupt file is not accepted forever
 # just because it happened to pass once, or was replaced out from under this script) and for a
-# freshly downloaded "$part" -- one check that cannot drift out of sync with itself. A missing
+# freshly downloaded part -- one check that cannot drift out of sync with itself. A missing
 # sha256sum/shasum fails closed rather than silently promoting an unverified file: the whole
 # reason these artifacts are checksummed is to catch a same-sized-but-corrupt file, and silently
 # skipping that would defeat it, not just once, but for every future run on that host.
@@ -105,42 +79,85 @@ verify() {
   [ "$actual" = "$expected_sha256" ]
 }
 
-mkdir -p -- "$model_dir"
-
-if [ -f "$model" ]; then
-  if verify "$model"; then
-    printf 'Model already present: %s\n' "$model"
-    exit 0
+# The key first, then what it needs, each once: an adapter needs its base model, which needs its
+# table.
+order=()
+add() {
+  local key="$1" line needs need
+  [[ " ${order[*]-} " == *" $key "* ]] && return 0
+  line="$(entries | awk -F'|' -v k="$key" '$1 == k')"
+  if [[ -z "$line" ]]; then
+    printf 'model-catalog.txt: %s needs %s, which it does not list\n' "${2:-a key}" "$key" >&2
+    exit 1
   fi
-  printf '%s\n' "Existing $model did not verify against revision $revision; fetching the pinned one." >&2
-  # A v2 file from an earlier release does not load any more, but it does not need to be fetched
-  # again either: tools/upgrade_ninfer_v2_to_v3.py rewrites it locally in a couple of minutes.
-  printf '%s\n' "If it is the v2 file from an earlier release, you can upgrade it instead of downloading:" \
-    "  python tools/upgrade_ninfer_v2_to_v3.py $model $model.v3 && mv $model.v3 $model" >&2
-fi
+  order+=("$key")
+  needs="$(cut -d'|' -f8 <<< "$line")"
+  [[ "$needs" == '-' ]] && return 0
+  for need in ${needs//,/ }; do add "$need" "$key"; done
+}
+add "$1"
 
-printf '%s\n' "Downloading $label..."
-url="https://huggingface.co/neroued/$repo/resolve/$revision/$artifact"
-if command -v aria2c >/dev/null 2>&1; then
-  # 16 parallel ranges over one file, not single-stream curl. On the Vast rental boxes this repo
-  # downloads at ~98 MB/s over aria2c against the same throttled-to-~1MB/s (and once outright
-  # stalled at 11 of 21 GiB) single-stream curl -- see scripts/multi-gpu-testing/README.md. -c
-  # resumes into the same .part name curl would use, and HuggingFace serves ranges fine.
-  aria2c -x16 -s16 -c --file-allocation=none -d "$model_dir" -o "$(basename -- "$part")" "$url"
-else
-  curl -L -C - --fail --output "$part" "$url"
-fi
-if [ $? -ne 0 ]; then
-  printf '%s\n' 'Download failed. Run this script again to resume.' >&2
-  exit 1
-fi
+fetch() {
+  local key="$1" kind repository revision file bytes sha256 needs config title
+  IFS='|' read -r key kind repository revision file bytes sha256 needs config title \
+    < <(entries | awk -F'|' -v k="$key" '$1 == k')
+  expected_size="$bytes"
+  expected_sha256="$sha256"
+  local model="$model_dir/$file"
+  # Staged under a digest-scoped name so that curl -C - can only ever resume the same artifact.
+  # curl -C - resumes by appending at the current file length, without checking what wrote those
+  # bytes, so a leftover partial of another file under the same name -- for instance the one an
+  # older catalog listed, on any machine that ran an older script -- would be spliced onto the head
+  # of this one: a file of entirely plausible size that is corrupt throughout. A name that carries
+  # the catalog's sha256 means a resume can only ever continue the same artifact, and the checks
+  # below are what promote it to the final name.
+  local part="$model.${sha256:0:16}.part"
 
-if ! verify "$part"; then
-  printf 'Downloaded file at %s failed verification against revision %s. Delete it and run this script again.\n' \
-    "$part" "$revision" >&2
-  exit 1
-fi
+  if [ -f "$model" ]; then
+    if verify "$model"; then
+      printf 'Model already present: %s\n' "$model"
+      return 0
+    fi
+    printf '%s\n' "Existing $model does not match the catalog's size and sha256; fetching the listed file." >&2
+    # A v2 file from an earlier release does not load any more, but it does not need to be fetched
+    # again either: tools/upgrade_ninfer_v2_to_v3.py rewrites it locally in a couple of minutes.
+    printf '%s\n' "If it is the v2 file from an earlier release, you can upgrade it instead of downloading:" \
+      "  python tools/upgrade_ninfer_v2_to_v3.py $model $model.v3 && mv $model.v3 $model" >&2
+  fi
 
-mv -f -- "$part" "$model"
-printf 'Model ready: %s\n' "$model"
-printf 'Point the tests at it with:  export %s=%s\n' "$tests_variable" "$model"
+  printf 'Downloading %s (%s GiB)...\n' "$title" "$(gib "$bytes")"
+  local url="https://huggingface.co/$repository/resolve/$revision/$file" status=0
+  if command -v aria2c >/dev/null 2>&1; then
+    # 16 parallel ranges over one file, not single-stream curl. On the Vast rental boxes this repo
+    # downloads at ~98 MB/s over aria2c against the same throttled-to-~1MB/s (and once outright
+    # stalled at 11 of 21 GiB) single-stream curl -- see https://iamwavecut.github.io/ninfer-all/scripts/multi-gpu-testing/. -c
+    # resumes into the same .part name curl would use, and HuggingFace serves ranges fine.
+    aria2c -x16 -s16 -c --file-allocation=none -d "$model_dir" -o "$(basename -- "$part")" "$url" || status=$?
+  else
+    curl -L -C - --fail --output "$part" "$url" || status=$?
+  fi
+  if [ "$status" -ne 0 ]; then
+    printf '%s\n' 'Download failed. Run this script again to resume.' >&2
+    exit 1
+  fi
+
+  if ! verify "$part"; then
+    printf 'Downloaded file at %s does not match the catalog (%s bytes, sha256 %s).\n' \
+      "$part" "$bytes" "$sha256" >&2
+    printf '%s\n' "Delete it and run this script again. If it fails again, $repository has published" \
+      'a newer file: download the latest NInfer-all release, whose catalog lists it.' >&2
+    exit 1
+  fi
+  mv -f -- "$part" "$model"
+  printf 'Model ready: %s\n' "$model"
+  case "$key" in
+    qwen38-27b) tests_variable='NINFER_QWEN3_8_27B_WEIGHTS' ;;
+    qwen36-27b) tests_variable='NINFER_QWEN3_6_27B_WEIGHTS' ;;
+    qwen36-35b-a3b) tests_variable='NINFER_QWEN3_6_35B_A3B_WEIGHTS' ;;
+    *) tests_variable='' ;;
+  esac
+  [[ -z "$tests_variable" ]] || printf 'Point the tests at it with:  export %s=%s\n' "$tests_variable" "$model"
+}
+
+mkdir -p -- "$model_dir"
+for key in "${order[@]}"; do fetch "$key"; done

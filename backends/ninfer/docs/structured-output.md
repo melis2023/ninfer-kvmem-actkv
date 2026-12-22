@@ -18,11 +18,11 @@ that needs them: the next token's mask, or in a speculative round one mask per d
 filled in parallel. Speculation is automatic: a constrained request verifies drafts (MTP,
 DFlash/DFlash2, a context lookup) while its masks take at most 4 ms, which the verification
 hides, and decodes without drafts while they cost more, resuming once they are cheap again.
-A costly mask holds only its own request. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next run the decode step
+A costly mask holds only its own request. The other families' Engines run the decode step
 without it: the row keeps its logits and samples once the mask is ready, while the other requests
 go on. The Qwen3.5 family computes such a request's next mask after each of its tokens and leaves
 the request out of decode rounds until the mask is ready. A mask over 5 s fails its request with
-an explicit error, and so does a Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 or Flash-Next decoding request without a token for 120 s
+an explicit error, and so does a decoding request of another family without a token for 120 s
 ([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#structured-output)). A generated token the grammar does not admit, which the
 masks should have excluded, fails its own request with an internal error (HTTP 500) and leaves
 the others running; in the Qwen3.5 family it still fails the whole engine when it arrives while
@@ -155,7 +155,12 @@ declared properties, as OpenAI's strict mode requires; Anthropic `output_config.
 always strict.
 
 Structured responses default to thinking disabled when no reasoning mode or budget is requested.
-Explicit thinking and thinking budgets are supported: reasoning is returned in its normal channel,
+This default takes precedence over `--default-reasoning-effort`. On Mistral 5 it selects
+low effort. Its response grammar starts with final content even if the request sets a higher
+effort in the prompt.
+
+On models that start in reasoning, the server supports explicit thinking and thinking budgets.
+The server returns reasoning in its normal channel,
 and the first reasoning-close delimiter transitions to constrained final content. Active tools are
 also supported. After reasoning, a response can emit native Qwen tool calls or the final JSON value.
 The schema applies to final content, not reasoning or tool arguments. Tool responses have their normal
@@ -173,13 +178,18 @@ Requests without an explicit response format receive no format instruction or gr
 Start the server with `--no-structured-output-instruction` to keep a constrained request's messages
 as the caller sent them, for example when the caller's prompt already describes the format, or when
 a request must reach the model as it would on another engine. The token grammar still enforces the
-format.
+format. A JSON object or JSON Schema format also reaches the chat template as `response_format`,
+with or without the instruction: Mistral 5 Nano's template writes the schema into its model
+settings as mistral-common does ([Mistral 5 prompts](mistral5.md#prompts-and-generation)); the
+other families' templates do not read it. `chat_template_kwargs` cannot set `response_format`.
 
 The native tool envelope restricts calls to declared names and emits each declared parameter at most
 once, in the declaration order shown in the prompt. A non-strict tool's parameter values are free
 text; delimiter spellings that would make Qwen XML ambiguous are excluded. Every family but Flint
 writes these calls in its own markup: DeepSeek-V4.1's DSML, Inkling 2's and Hy4-Flash's call
-blocks, and Gemma 4's `<|tool_call>call:NAME{...}<tool_call|>`, whose arguments are free text. When
+blocks, Muse Glimmer's ATEM blocks, Mistral 5 Nano's `[TOOL_CALLS]NAME[ARGS]{...}`, whose
+arguments are any JSON object, and Gemma 4's `<|tool_call>call:NAME{...}<tool_call|>`, whose
+arguments are free text. When
 `tool_choice` forced a call, the turn is that call and any further calls, and the response format
 does not apply to it.
 
@@ -196,7 +206,13 @@ strict calls follow the same rules in its DSML form (`<｜DSML｜ parameter name
 string="true">` for a string value, `string="false">` and the JSON for any other). Inkling 2's
 strict calls hold the JSON its call blocks carry, `{"name":NAME,"args":{...}}` with the arguments
 under the schema; beside a response format its call blocks come before the text block that holds
-the response, or the turn holds call blocks and no text block. Gemma 4, Hy4-Flash and
+the response, or the turn holds call blocks and no text block. Mistral 5 Nano's strict calls hold
+the JSON object after `[ARGS]` under the schema; beside a response format the turn is the response
+or the calls, without a reasoning block. Muse Glimmer's strict calls hold each parameter as its
+template writes it (`<atem:parameter name="NAME">`, the value, `</atem:parameter>`), a string value
+raw and any other value JSON, under the schema; beside a response format its reasoning, commentary
+and call messages come before the `to=user` message that holds the response, or the turn holds
+calls and no `to=user` message. Gemma 4, Hy4-Flash and
 Flint refuse strict tools with HTTP 400, as their own tool-call markup has no grammar for a
 schema's arguments here; Flint also refuses a response format beside tools. Without
 `--structured-output`, Chat Completions treats `strict` as the advisory flag OpenAI-compatible
@@ -279,6 +295,8 @@ stops it, and it continues with another token. How each family goes back:
 | Flint | The rings keep 768 positions for a window of 513; full-attention rows are kept by position. No state is copied. | 255 positions less a round's drafts. |
 | DeepSeek-V4.1 | The window rings and compressor tails are copied when the hold begins and restored; compressed rows are kept by position. | Any distance. With `--structured-output` and the context cache off, the copies take two more copies of each sequence's window rings (5.3 MiB each), as the context cache's checkpoints do. A hold that begins inside a speculative round is copied as the round commits, with no extra pass. |
 | Inkling 2 | The rings and the convolution and recurrent-head histories keep the last 32 positions. No state is copied. | 29 positions less a round's drafts. |
+| Muse Glimmer | The rings keep 2,112 positions for a window of 2,048, and 2,128 with drafts; full-attention rows are kept by position. No state is copied. | 64 positions without drafts, 65 to 79 with them. |
+| Mistral 5 Nano | The recurrent state is copied when the hold begins, into a buffer of its size that `--structured-output` allocates for each sequence, and restored; attention rows are kept by position. | Any distance. The buffer takes a sequence's recurrent state (27 MiB). A hold that begins inside a speculative round is copied from the round's per-token states as it commits; where the round keeps only the state before it (drafts × sequences × that state above 1 GiB), the commit runs the kept tokens again in two parts. |
 
 The kept logits take one BF16 row of the vocabulary a sequence (0.5 MiB for Gemma 4). Bans hold at
 every speculative position: each column of a verification round masks after the drafts before it,

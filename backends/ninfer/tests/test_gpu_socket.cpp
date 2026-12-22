@@ -4,13 +4,17 @@
 
 #include "core/gpu_socket.h"
 
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <numeric>
+#include <random>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+#    include <sched.h>
+#endif
 
 namespace {
 
@@ -103,6 +107,25 @@ void cases(const fs::path& root) {
     const auto node = socket(vm, {"0000:01:00.0"}, first(4));
     check(node && node->cpus == Cpus({2, 3}), "packages of one CPU: the GPU's node");
 }
+
+#    if defined(__linux__)
+// Where the host has several sockets the scope narrows the thread's CPUs; it always gives them
+// back.
+void scope_returns_the_cpus() {
+    cpu_set_t before, inside, after;
+    sched_getaffinity(0, sizeof before, &before);
+    {
+        const ninfer::GpuSocketScope scope(0);
+        sched_getaffinity(0, sizeof inside, &inside);
+    }
+    sched_getaffinity(0, sizeof after, &after);
+    cpu_set_t both;
+    CPU_AND(&both, &before, &inside);
+    check(CPU_COUNT(&inside) > 0 && CPU_EQUAL(&both, &inside),
+          "a scope stays within the thread's CPUs");
+    check(CPU_EQUAL(&before, &after), "a scope gives the thread's CPUs back");
+}
+#    endif
 #endif
 
 } // namespace
@@ -111,10 +134,13 @@ int run_gpu_socket_test() {
     // NTFS forbids the ':' of PCI address directories, and Windows places the threads itself.
 #if !defined(_WIN32)
     const fs::path root =
-        fs::temp_directory_path() / ("ninfer-gpu-socket-" + std::to_string(std::rand()));
+        fs::temp_directory_path() / ("ninfer-gpu-socket-" + std::to_string(std::random_device{}()));
     try {
         fs::remove_all(root);
         cases(root);
+#    if defined(__linux__)
+        scope_returns_the_cpus();
+#    endif
     } catch (const std::exception& error) {
         std::cerr << "unexpected exception: " << error.what() << '\n';
         ++failures;

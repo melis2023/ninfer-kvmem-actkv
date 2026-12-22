@@ -1,4 +1,4 @@
-"""Convert a Flash-Next .basalt pack to NInfer v3, keeping its effective weights.
+"""Convert a Flash-Next .basalt pack to NInfer, keeping its effective weights.
 
 Run with python -m tools.convert.basalt INPUT.basalt --output MODEL.ninfer.
 Only small frontend files and the vision GGUF are staged; table and expert reads go directly
@@ -16,6 +16,8 @@ import tempfile
 
 import numpy as np
 import torch
+
+from tools.artifact.cli import add_artifact_version
 
 from . import qwen4_exp, qwen4_exp_gguf as q
 from .basalt_config import pack_sampling
@@ -260,6 +262,7 @@ def configure(pack, source, model, recipe, vision=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    add_artifact_version(parser)
     parser.add_argument("input", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--rows-per-chunk", type=int, default=512)
@@ -298,7 +301,7 @@ def main(argv=None):
         if "mtp/draft_vocab" in pack.sections:
             model.resources["resource/basalt/mtp/draft_vocab"] = pack.read("mtp/draft_vocab").tobytes()
         report = convert(model, recipe, args.output, device="cpu", rows_per_chunk=args.rows_per_chunk,
-                         name=pack.meta.get("name"),
+                         name=pack.meta.get("name"), artifact_version=args.artifact_version,
                          max_file_bytes=None if args.max_file_gib is None else int(args.max_file_gib * (1 << 30)),
                          provenance={"source": str(args.input), "format": "basalt", "version": pack.version,
                                      "sections": {name: entry.sha256 for name, entry in pack.sections.items()},

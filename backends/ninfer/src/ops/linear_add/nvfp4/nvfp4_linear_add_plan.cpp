@@ -29,6 +29,13 @@ constexpr const char* route_key(LinearPolicy policy) {
 // bounds check. A capability boundary of the kernel, not a measured crossover.
 constexpr std::int32_t kOwnSmallTMaxTokens = 32;
 
+// The int8 mainloop of this table: MMQ, except between its row form's eight columns and the narrow
+// kernel's sixteen, where the narrow kernel gives the same rows in 0.39-0.45 of MMQ's time on an
+// RTX 5090 and in 0.62-0.84 on an RTX 3090.
+constexpr Nvfp4Int8Mainloop own_int8_mainloop(std::int32_t tokens) {
+    return tokens > 8 && tokens <= 16 ? Nvfp4Int8Mainloop::Grouped : Nvfp4Int8Mainloop::Mmq;
+}
+
 } // namespace
 namespace {
 
@@ -49,7 +56,8 @@ Nvfp4LinearAddRoute resolve_route(std::int32_t output_rows, std::int32_t input_r
     }
     if (policy == LinearPolicy::AllowNvfp4Int8) {
         // --nvfp4-w4a8-int registers this policy and nothing else switches the family, so the
-        // call takes int8 at every width. This table runs MMQ; the unified table runs grouped.
+        // call takes int8 at every width. This table runs own_int8_mainloop; the unified table runs
+        // grouped.
         return Nvfp4LinearAddRoute::Int8Grouped;
     }
     if (!allows_a4(policy)) { throw std::invalid_argument("nvfp4 linear_add: unsupported policy"); }
@@ -103,7 +111,7 @@ void nvfp4_linear_add_dispatch(const Tensor& x, const Weight& weight, Tensor& re
     }
     if (resolve_route(weight.n, weight.k, policy, x.ne[1]) == Nvfp4LinearAddRoute::Int8Grouped) {
         unified::nvfp4_linear_add_int8_launch(x, weight, residual, workspace,
-                                              Nvfp4Int8Mainloop::Mmq, stream);
+                                              own_int8_mainloop(x.ne[1]), stream);
         return;
     }
     if (resolve_route(weight.n, weight.k, policy, x.ne[1]) == Nvfp4LinearAddRoute::A16) {

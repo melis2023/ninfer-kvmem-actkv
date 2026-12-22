@@ -26,6 +26,7 @@
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
+#include "runtime/engine/weight_values.h"
 #include "runtime/contract/rope_scaling.h"
 
 #include <algorithm>
@@ -99,8 +100,8 @@ void validate_options(const EngineOptions& options) {
         throw std::invalid_argument("Engine max_concurrency must be in [1," +
                                     std::to_string(kMaximumConcurrency) + "]");
     }
-    if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
-        throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
+    if (options.pending_timeout_ms == 0) {
+        throw std::invalid_argument("Engine pending timeout must be nonzero");
     }
     const ContextCacheOptions& cache = options.context_cache;
     if (cache.host_cache_auto ? cache.host_cache_budget_bytes.has_value()
@@ -390,10 +391,6 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     }
     // An automatic count with a block drafter looks no further than a speculative round's rows;
     // MTP runs ordinary rounds past them.
-    if (options.speculative.backend == SpeculativeBackend::SoloSpec &&
-        options.speculative.draft_tokens == 0) {
-        options.speculative.draft_tokens = 31;
-    }
     if (options.max_concurrency_auto && options.speculative.backend != SpeculativeBackend::None &&
         options.speculative.backend != SpeculativeBackend::Mtp) {
         options.max_concurrency = std::min(options.max_concurrency, kMaximumSpeculativeRows);
@@ -662,8 +659,8 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
     const std::filesystem::path path = options.device_profile_path.empty()
                                            ? default_device_profile_path()
                                            : options.device_profile_path;
-    const std::string& route_catalog =
-        calibration::calibration_route_catalog_digest(ops::device_tier(device));
+    const std::string& route_catalog = calibration::calibration_route_catalog_digest(
+        ops::device_tier(device), props.major * 10 + props.minor);
     std::optional<ops::DeviceRouteProfile> profile;
     if (!calibrate) {
         try {
@@ -842,7 +839,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const auto retained_reader =
-        std::make_shared<artifact::Reader>(options.artifact_path, overlays);
+        std::make_shared<artifact::Reader>(options.artifact_path, overlays, weight_values(options));
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it
@@ -942,14 +939,16 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
         auto plan = models::qwen3_5::plan_load(reader, models::load_options(options),
                                                options.artifact_path,
-                                               models::qwen3_5::rank_tiers(device));
+                                               models::qwen3_5::rank_tiers(device),
+                                               models::qwen3_5::rank_compute_capabilities(device));
         binding.complete();
         auto model = models::qwen3_5::materialize_model(
-            std::move(plan), device, &options.startup_observer,
+            std::move(plan), device, &options.startup_observer, &options.diagnostic_observer,
             artifact::MaterializeOptions{
                 .suspendable       = options.suspend.enabled,
                 .retained_reader   = options.suspend.enabled ? retained_reader : nullptr,
-                .files_after_bytes = options.hybrid_experts.host_bytes});
+                .files_after_bytes  = options.hybrid_experts.host_bytes,
+                .locked_after_bytes = options.hybrid_experts.locked_bytes});
         device.synchronize();
         // An automatic Host budget is sized now that the weights are in place, from what the host
         // still has; the media caches grow after startup, so they are reserved too.
@@ -959,7 +958,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 options.enable_vision
                     ? std::uint64_t(options.media_cache_bytes) + options.media_live_bytes
                     : 0U;
-            options.context_cache = resolve_auto_host_cache_now(options.context_cache, media_bytes);
+            options.context_cache =
+                resolve_auto_host_cache_now(options.context_cache, media_bytes, device);
             // The checkpoint catalog sizes its Host pools from a nonzero budget; a host with no
             // memory to spare has none.
             if (options.context_cache.mode == ContextCacheMode::Legacy &&
@@ -1029,7 +1029,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                               free_by_rank.front(), extra_free);
         auto refit = models::qwen3_5::refit_tensor_split(
             reader, models::load_options(options), split_sizing, spare, split_speed,
-            options.artifact_path, models::qwen3_5::rank_tiers(device));
+            options.artifact_path, models::qwen3_5::rank_tiers(device),
+            models::qwen3_5::rank_compute_capabilities(device));
         if (!refit) {
             if (std::ranges::any_of(spare, [](std::int64_t bytes) { return bytes < 0; })) {
                 publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -1280,12 +1281,9 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         // The routing profile given, else the one recorded on this family's release.
         models::qwen3_5::execution::NativeExpertProfile profile;
         const auto widths = models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
-        if (!options.hybrid_experts.routing_profile.empty()) {
-            profile.counts = models::read_expert_profile(options.hybrid_experts.routing_profile,
-                                                         instance->model->info().artifact_id, widths);
-        } else {
-            profile.counts = models::builtin_expert_profile("qwen3.5-moe", widths);
-        }
+        profile.counts = models::expert_profile(options.hybrid_experts.routing_profile,
+                                                instance->model->info().artifact_id, "qwen3.5-moe",
+                                                widths, instance->model->info().expert_counts);
         profile.record   = options.hybrid_experts.record_profile;
         profile.artifact = instance->model->info().artifact_id;
         experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
@@ -1328,7 +1326,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     instance->program = models::qwen3_5::create_program(
         instance->parameters, std::move(sequence), device, options.startup_observer,
-        std::move(experts), instance->steering.get());
+        std::move(experts), instance->steering.get(),
+        {instance->frontend.vision_embedding_cache(), options});
     if (const std::string routes = instance->program->tensor_parallel_routes(); !routes.empty()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s",
                            routes.c_str());
@@ -1370,8 +1369,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     const auto& stats = instance->model->storage_stats();
     if (stats.files_bytes > 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "host experts: %.0f MiB pinned, %.0f MiB read from the artifact's files%s",
-                           double(stats.pinned_bytes) / 1048576, double(stats.files_bytes) / 1048576,
+                           "host experts: %.0f MiB pinned, %.0f MiB outside the pinned block%s",
+                           double(stats.pinned_or_files_bytes) / 1048576, double(stats.files_bytes) / 1048576,
                            pinned_block_end_note(stats).c_str());
     }
     LoadSummary summary;

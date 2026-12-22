@@ -26,9 +26,6 @@ struct ParameterReference {
     Shape shape;
     Binding binding;
     Residency residency = Residency::Device;
-    // Explicit replica selected by a stage-local auxiliary binding; ordinary weights use their
-    // sole placement as before.
-    std::optional<std::size_t> device_replica;
 };
 
 struct HostValues {
@@ -82,8 +79,6 @@ public:
     // so the artifact is still validated in full and every consumer keeps reading one
     // MaterializedArtifact. Rank 0 is the default and the only rank a single-device load uses.
     void device_rank(ObjectHandle object, std::size_t rank);
-    // Shared immutable auxiliaries may need a local copy on multiple pipeline devices.
-    void replicate_device(ObjectHandle object, std::size_t rank);
     // Materializes `selection` of a stored object as a device object of its own on `rank`, and
     // returns its handle, which lies past the artifact's objects. The stored object gets no device
     // demand from this. A tensor-parallel rank holds its pieces of the projections this way.
@@ -122,7 +117,6 @@ private:
         std::uint32_t evict_rank = 0;
         std::uint64_t tail       = 0;
         std::optional<std::size_t> device_rank;
-        std::vector<std::size_t> device_replicas;
         std::optional<std::uint64_t> pinned_order;
         bool pinned_required = false; // some caller requires the object pinned
         bool mapped = false;

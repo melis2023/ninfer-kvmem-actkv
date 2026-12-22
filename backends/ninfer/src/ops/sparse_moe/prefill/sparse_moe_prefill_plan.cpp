@@ -66,19 +66,19 @@ bool sparse_moe_uses_prefill(std::int32_t tokens, QType routed_gate_up,
     return minimum != 0 && tokens >= minimum;
 }
 
-std::size_t sparse_moe_prefill_workspace_bytes(std::int32_t max_tokens, bool nvfp4) {
+std::size_t sparse_moe_prefill_workspace_bytes(std::int32_t max_tokens, bool nvfp4, int top) {
     if (max_tokens < kSparseMoePrefillWorkspaceMin) {
         throw std::invalid_argument("sparse_moe prefill: max_tokens must be at least 20");
     }
     const std::int32_t capacity_tokens = std::min(max_tokens, kSparseMoePrefillSliceMax);
     WorkspaceLayoutBuilder layout;
-    (void)allocate_sparse_moe_prefill_workspace(layout, capacity_tokens, nvfp4);
+    (void)allocate_sparse_moe_prefill_workspace(layout, capacity_tokens, nvfp4, top);
     return layout.peak_bytes(1);
 }
 
 namespace {
 SparseMoePrefillPlan resolve_prefill_plan(std::int32_t tokens, QType routed_gate_up,
-                                         std::int32_t minimum, SparseMoeCandidate candidate) {
+                                         std::int32_t minimum, SparseMoeCandidate candidate, int top) {
     if (minimum == 0) {
         throw std::invalid_argument("sparse_moe prefill: unsupported routed codec profile");
     }
@@ -102,16 +102,16 @@ SparseMoePrefillPlan resolve_prefill_plan(std::int32_t tokens, QType routed_gate
     const std::int32_t slice_tokens =
         std::max(std::min(tokens, kSparseMoePrefillSliceMax), kSparseMoePrefillWorkspaceMin);
     const bool nvfp4 = routed_gate_up == QType::NVFP4;
-    return {tokens, slice_tokens, sparse_moe_prefill_workspace_bytes(slice_tokens, nvfp4), nvfp4,
+    return {tokens, slice_tokens, sparse_moe_prefill_workspace_bytes(slice_tokens, nvfp4, top), nvfp4,
             candidate};
 }
 } // namespace
 
 SparseMoePrefillPlan resolve_sparse_moe_prefill_plan(std::int32_t tokens, QType routed_gate_up,
                                                      QType routed_down,
-                                                     SparseMoeCandidate candidate) {
+                                                     SparseMoeCandidate candidate, int top) {
     return resolve_prefill_plan(tokens, routed_gate_up,
-                               sparse_moe_prefill_min_tokens(routed_gate_up, routed_down), candidate);
+                               sparse_moe_prefill_min_tokens(routed_gate_up, routed_down), candidate, top);
 }
 
 } // namespace ninfer::ops::detail

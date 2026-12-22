@@ -11,10 +11,12 @@
 #include "ninfer/ops/sliding_window_attention.h"
 #include "ninfer/ops/softmax_attention_envelope.h"
 #include "models/qwen3_5/program/storage/draft_context.h"
+#include "models/qwen3_5/execution/memory_statistics.h"
 #include "models/qwen3_5/execution/stage_runtime.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_prefill.h"
+#include "models/weight_read_ahead.h"
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 
@@ -24,6 +26,8 @@
 #include <functional>
 #include <optional>
 #include <span>
+
+namespace ninfer::models { class WeightReadAhead; }
 
 namespace ninfer::models::qwen3_5::execution {
 
@@ -51,6 +55,8 @@ struct ExecutionCore {
     const SteeringView* steering = nullptr;
     // Null unless an ordinary decode pass reads its experts ahead (ExpertReadAhead).
     ExpertReadAhead* read_ahead = nullptr;
+    // Null unless a narrow decode or verification pass reads its weights ahead (WeightReadAhead).
+    WeightReadAhead* weight_ahead = nullptr;
     // KVMem score/selection taps; null runs the chunk without them.
     const MemoryStatistics* memory_statistics = nullptr;
 };
@@ -114,6 +120,9 @@ struct PrefillContext {
     // The lane's MTP proposal sampler (runtime::draft_sampling of `sampling`), or null for argmax
     // proposals.
     const ops::SamplingConfig* draft_sampling = nullptr;
+    // Across pipeline stages: lets the call run chunk after chunk, overlapping the stages
+    // (TextContext::set_prompt_proceed). Empty runs one chunk.
+    PromptProceed proceed;
 };
 
 struct OrdinaryBatchContext {

@@ -39,12 +39,16 @@ std::optional<std::vector<ninfer::LoraScale>> parse_lora_field(const RequestJson
 // with invalid_bad_words.
 std::vector<std::string> parse_bad_words_field(const RequestJson& body);
 
+// NInfer's `banned_scripts`: an array of Unicode script names whose letters the generated text
+// never contains, normalized by text::normalize_banned_scripts(); absent or null (nullopt) takes
+// the server's --banned-scripts, and an empty array bans none. A malformed field fails with
+// invalid_banned_scripts.
+std::optional<std::vector<std::string>> parse_banned_scripts_field(const RequestJson& body);
+
 // The NInfer `thinking_budget` extension field: a positive cap on model-origin thinking tokens for
 // this request, or absent/null (nullopt) to take the server default. Ignored when the request does
 // not think. Anthropic Messages carries the same cap as `thinking.budget_tokens`.
 std::optional<std::uint32_t> parse_thinking_budget_field(const RequestJson& body);
-
-void parse_tool_constraints(const RequestJson& body, GenerationRequest& request);
 
 [[nodiscard]] bool valid_tool_name(std::string_view name, std::size_t maximum_length) noexcept;
 

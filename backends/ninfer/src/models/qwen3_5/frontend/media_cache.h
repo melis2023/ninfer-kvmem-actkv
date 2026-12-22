@@ -1,19 +1,27 @@
 #pragma once
 
 #include "models/qwen3_5/frontend/processor.h"
+#include "runtime/contract/vision_embedding_cache.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string_view>
 
 namespace ninfer::models::qwen3_5::frontend {
 
+enum class MediaCacheStage : std::uint8_t {
+    Patches,
+    VisionEmbedding,
+};
+
 struct MediaCacheKey {
     std::array<std::uint8_t, 32> digest{};
     Modality modality = Modality::Image;
+    MediaCacheStage stage = MediaCacheStage::Patches;
 
     [[nodiscard]] bool operator==(const MediaCacheKey&) const noexcept = default;
 };
@@ -39,9 +47,10 @@ public:
     void reset() noexcept { release(); }
 
 private:
-    explicit MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate) noexcept;
+    MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate, std::size_t bytes) noexcept;
     void release() noexcept;
     std::shared_ptr<MediaPreparationGate> gate_;
+    std::size_t bytes_ = 0;
 
     friend class MediaPreprocessCache;
 };
@@ -82,16 +91,17 @@ struct MediaCacheStats {
     std::uint64_t singleflight_waits = 0;
     std::uint64_t evictions          = 0;
     std::uint64_t oversize_bypasses  = 0;
+    std::uint64_t embedding_hits     = 0;
+    std::uint64_t embedding_misses   = 0;
 };
 
-class MediaPreprocessCache {
+class MediaPreprocessCache : public runtime::VisionEmbeddingCache {
 public:
     using Builder = std::function<PreparedMedia()>;
 
     MediaPreprocessCache(std::size_t capacity_bytes, std::size_t live_capacity_bytes,
-                         std::uint32_t preprocess_threads  = 0,
-                         std::size_t maximum_request_bytes = 0);
-    ~MediaPreprocessCache();
+                         std::uint32_t preprocess_threads = 0);
+    ~MediaPreprocessCache() override;
 
     MediaPreprocessCache(const MediaPreprocessCache&)            = delete;
     MediaPreprocessCache& operator=(const MediaPreprocessCache&) = delete;
@@ -99,7 +109,15 @@ public:
     [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
     allocate_payload(std::size_t elements, const PreparationControl& control);
 
-    [[nodiscard]] MediaPreparationPermit acquire_request(const PreparationControl& control) const;
+    // Optional execution-time scratch, charged to the same live account.
+    // Never waits for a request or evicts retained patches to make room.
+    [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+    try_allocate_payload(std::size_t elements);
+
+    // Waits, in arrival order, until a request may hold `bytes` of prepared patches (at most the
+    // live-byte capacity) beside the requests already preparing.
+    [[nodiscard]] MediaPreparationPermit acquire_request(const PreparationControl& control,
+                                                         std::size_t bytes) const;
 
     [[nodiscard]] PendingMedia begin_prepare(const MediaCacheKey& key,
                                              const PreparationControl& control, Builder builder);
@@ -109,6 +127,24 @@ public:
     [[nodiscard]] PreparedMedia await(const PendingMedia& pending,
                                       const PreparationControl& control,
                                       MediaCacheRequestStats& request_stats) const;
+
+    // Model-instance scoped, optional, exact BF16 results. The caller must
+    // supply a digest of the complete encoder identity and input/control
+    // identity, excluding prompt-dependent placement. The stage must be
+    // VisionEmbedding. Never call these with an unqualified raw media digest.
+    [[nodiscard]] std::shared_ptr<const qwen3_5::PreparedMediaPayload>
+    find_vision_embedding(const MediaCacheKey& key, std::size_t elements);
+
+    // The written allocation, retained or not; null when it did not fit the live budget.
+    [[nodiscard]] std::shared_ptr<const qwen3_5::PreparedMediaPayload>
+    capture_vision_embedding(const MediaCacheKey& key, std::size_t elements, const Writer& write);
+    [[nodiscard]] runtime::VisionEmbeddingLease
+    lookup(const runtime::VisionEmbeddingKey& key) noexcept override;
+    runtime::VisionEmbeddingLease capture(const runtime::VisionEmbeddingKey& key,
+                                          const Writer& write) override;
+
+    // Drops every retained entry; what a request holds lives until the request ends.
+    void clear() noexcept;
 
     [[nodiscard]] MediaCacheStats stats() const;
 

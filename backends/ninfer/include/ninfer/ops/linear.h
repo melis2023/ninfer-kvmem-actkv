@@ -48,7 +48,8 @@ namespace ninfer::ops {
  *
  * @par Supported execution domain
  * Registered execution uses RowSplit Q4_G64_FP16, Q5_G64_FP16, Q6_G64_FP16, or Q8_G32_FP16 weights
- * with FP16 scales, block-scaled NVFP4 weights, row-scaled FP8_E4M3FN_ROW_BF16 weights, plus
+ * with FP16 scales, fractional Q4 blocks (A16Only, N divisible by 16, K by 256),
+ * block-scaled NVFP4 weights, row-scaled FP8_E4M3FN_ROW_BF16 weights, plus
  * registered contiguous BF16 problems. Each format owns a finite registry of exact physical
  * weight problems and selects its kernel internally. A RowSplit Q4/Q5/Q6/Q8 problem no registry
  * names, and every one with an FP32 `out`, runs a runtime-shape route over the same templates (any
@@ -125,10 +126,12 @@ void linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
 void linear(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream);
 
 /// One projection of linear_together: its weight, its output and the compute policy of its call.
+/// It writes the weight's rows from row `row` of `out` on; an `out` of more rows keeps the others.
 struct LinearInto {
     const Weight* weight = nullptr;
     Tensor* out          = nullptr;
     LinearPolicy policy  = LinearPolicy::A16Only;
+    std::int32_t row     = 0;
 };
 
 /**
@@ -136,15 +139,29 @@ struct LinearInto {
  *
  * @details Every `out` receives the bytes that `linear(x, *weight, *out, policy, workspace,
  * stream)` writes, under the same requirements on each problem. The BF16 problems whose own call
- * runs the runtime-shape route's GEMV form (no registered shape, T up to 16, K a multiple of 8, a
- * BF16 `out`) share one launch, four at a time, and every row runs that form's arithmetic. The GGUF
- * problems without an input gather (off the sm_70 routes) of one block type, whose rows are all
- * whole 128-row tiles or all not, quantize x once together and share the vector kernel's launches;
- * every other problem takes a call of its own. The outputs must not overlap each other, `x` or any
- * weight plane. `workspace` is sized for the largest problem's linear_workspace_capacity_bytes().
+ * runs the runtime-shape GEMV (up to 16 columns) share one launch per four products, including mixed BF16
+ * and FP32 outputs. The GEMV writes directly to the given row interval of each output.
+ * The Q8 rows route groups BF16 outputs and the Q8 tile route groups outputs of one type. The GGUF
+ * problems without an input gather (off the sm_70 routes) of one block type,
+ * whose rows are all whole 128-row tiles or all not, quantize x once together and share the vector
+ * kernel's launches; every other problem takes a call of its own. The rows written must not overlap
+ * each other, `x` or any weight plane. `workspace` is sized for the largest problem's
+ * linear_workspace_capacity_bytes(), plus, for a problem that writes part of its `out`'s rows, those
+ * rows over every column (aligned to 256 bytes): a problem that takes a call of its own writes them
+ * there first.
  */
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
                      cudaStream_t stream);
+
+// Whether one call of up to `columns` columns of `w`, into a BF16 or an FP32 `out`, reads the
+// weight once instead of once a column: the Q8 rows and tile routes on the calling thread's device
+// and BF16's runtime-shape GEMV form. A caller with that many one-column inputs then does better
+// with one call of them.
+[[nodiscard]] bool linear_columns_together(const Weight& w, std::int32_t columns);
+
+// Whether such a call also gives every column the bytes of a call of that column alone: not the Q8
+// tile route, which Blackwell takes from five columns on.
+[[nodiscard]] bool linear_columns_alone(const Weight& w, std::int32_t columns);
 
 // Whether Linear writes an FP32 `out` for `format` and takes it at runtime shapes: BF16, GGUF and
 // the RowSplit, FP8 and NVFP4 formats; a tensor-parallel rank's piece of a projection is one.

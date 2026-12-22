@@ -20,8 +20,6 @@ constexpr std::size_t kDequantizedScratchBytes = std::size_t{16} << 20;
 // Up to this many columns such a type loops the vector kernel instead: those are decode and verify
 // batches, captured in graphs, where a cuBLAS call is best avoided.
 constexpr std::int32_t kDequantizedVectorColumns = 64;
-// The widest stream-k fixup plane any launch can ask for: one 128 x 128 FP32 tile per SM.
-constexpr std::size_t kFixupTileBytes = 128 * 128 * sizeof(float);
 
 std::int64_t row_bytes(const Weight& w) {
     const auto block = gguf_block_shape(w.qtype);
@@ -162,10 +160,6 @@ void require_product(const Tensor& x, const GgufProduct& p) {
     }
 }
 
-std::size_t fixup_bound() {
-    return std::size_t(gguf::multiprocessor_count()) * kFixupTileBytes;
-}
-
 // The destination of rows [first, ...) of an output.
 gguf::VectorOutput from_row(gguf::VectorOutput out, std::int32_t first) {
     if (out.bf16 != nullptr) { out.bf16 += first; }
@@ -253,7 +247,22 @@ bool transposed(const Weight& w, std::int32_t t) {
     return gguf::vector_activation_transposed(gguf_type(w.qtype), t);
 }
 
+thread_local bool columns_alone = false;
+
+// Whether a call of `t` columns of these types takes the vector kernel's wide form.
+bool wide_vector(std::int32_t t, std::int32_t vector, auto&& types) {
+    if (!columns_alone || t <= vector || t > gguf::kWideVectorColumns) { return false; }
+    for (const QType q : types) {
+        if (q == QType::GGUF_PTQ1_0) { return false; }
+    }
+    return true;
+}
+
 } // namespace
+
+GgufColumnsAlone::GgufColumnsAlone(bool on) : previous_(columns_alone) { columns_alone = on; }
+GgufColumnsAlone::~GgufColumnsAlone() { columns_alone = previous_; }
+bool gguf_columns_alone() { return columns_alone; }
 
 gguf::GgmlType gguf_type(QType format) {
     switch (format) {
@@ -324,15 +333,17 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
     // Every product may carry its own input gather, so each may quantize its own activation.
     const std::size_t activations = shapes.size();
     std::size_t widest            = 0;
-    if (detail::sm70::takes(max_tokens)) {
+    if (current_device_volta() && detail::sm70::takes(max_tokens)) {
         widest = sm70_project_bytes(activations, static_cast<std::int32_t>(rows), k, max_tokens);
     }
     std::int32_t vector = gguf::kMaxTypeVectorColumns;
     for (const GgufShape& shape : shapes) {
         vector = std::min(vector, gguf::vector_columns(gguf_type(shape.qtype)));
     }
-    if (min_tokens <= vector) {
-        const std::int32_t t = std::min(max_tokens, vector);
+    // A scope of GgufColumnsAlone takes up to gguf::kWideVectorColumns columns on the vector
+    // kernel.
+    if (min_tokens <= gguf::kWideVectorColumns) {
+        const std::int32_t t = std::min(max_tokens, std::max(vector, gguf::kWideVectorColumns));
         WorkspaceLayoutBuilder layout;
         for (std::size_t i = 0; i < activations; ++i) {
             (void)layout.alloc_bytes(gguf::vector_activation_bytes(k, t));
@@ -343,7 +354,7 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
         const std::int32_t t = max_tokens;
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc_bytes(rows * t * sizeof(float));
-        (void)layout.alloc_bytes(fixup_bound());
+        (void)layout.alloc_bytes(gguf::matrix_fixup_capacity_bytes());
         if (dequantized) {
             (void)layout.alloc_bytes(gguf::vector_activation_bytes(k, gguf::kMaxVectorColumns));
             (void)layout.alloc_bytes(kDequantizedScratchBytes);
@@ -402,7 +413,8 @@ void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32
         // A product whose epilogue reads an output launches alone, in its place.
         if (products[begin].out.epilogue != gguf::Epilogue::Store) {
             const Weight& w = *products[begin].weight;
-            const gguf::VectorJob job{w.qdata, w.n, products[begin].activation, products[begin].out};
+            const gguf::VectorJob job{w.qdata, w.n, products[begin].activation, products[begin].out,
+                                      w.output_rows};
             launch(w, {&job, 1});
             ++begin;
             continue;
@@ -419,11 +431,17 @@ void gguf_vector_project(std::span<const GgufVectorProduct> products, std::int32
         for (std::size_t first = begin; first < end; ++first) {
             if (taken[first]) { continue; }
             Group& group = groups.emplace_back(Group{products[first].weight, {}});
+            // An output-row gather takes a launch of its own (gguf::VectorJob::row_map).
+            const bool alone = group.weight->output_rows != nullptr;
             for (std::size_t i = first; i < end; ++i) {
                 const auto& p = products[i];
-                if (taken[i] || !same(*group.weight, *p.weight)) { continue; }
+                if (taken[i] || (i != first && (alone || p.weight->output_rows != nullptr)) ||
+                    !same(*group.weight, *p.weight)) {
+                    continue;
+                }
                 taken[i] = true;
-                group.jobs.push_back({p.weight->qdata, p.weight->n, p.activation, p.out});
+                group.jobs.push_back(
+                    {p.weight->qdata, p.weight->n, p.activation, p.out, p.weight->output_rows});
                 group.rows += p.weight->n;
             }
         }
@@ -455,13 +473,52 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
     const std::int32_t t = x.ne[1];
     const auto* xb       = static_cast<const __nv_bfloat16*>(x.data);
     auto scope           = workspace.scope();
+    std::vector<QType> types;
+    for (const auto& p : products) { types.push_back(p.weight->qtype); }
+    // An output-row gather (Weight::output_rows) reads its rows on the vector kernels only: such
+    // a call takes their wide form past the type's own columns.
+    const bool indexed = std::any_of(products.begin(), products.end(), [](const GgufProduct& p) {
+        return p.weight->output_rows != nullptr;
+    });
+    if (indexed && std::find(types.begin(), types.end(), QType::GGUF_PTQ1_0) != types.end()) {
+        throw std::invalid_argument("gguf product: PTQ1_0 takes no output-row gather");
+    }
+    if (indexed && t > gguf::kWideVectorColumns) {
+        // Calls of at most gguf::kWideVectorColumns columns: the vector kernels give each column
+        // the bits of a call of that column alone, so the split changes no value.
+        for (const auto& p : products) {
+            if (p.epilogue != GgufEpilogue::Store || p.branch != nullptr) {
+                throw std::invalid_argument("gguf product: an output-row gather of more than " +
+                                            std::to_string(gguf::kWideVectorColumns) +
+                                            " columns takes Store products off a branch only");
+            }
+        }
+        std::vector<GgufProduct> part(products.begin(), products.end());
+        std::vector<Tensor> outs(products.size());
+        for (std::int32_t c = 0; c < t; c += gguf::kWideVectorColumns) {
+            const std::int32_t n = std::min(gguf::kWideVectorColumns, t - c);
+            for (std::size_t i = 0; i < products.size(); ++i) {
+                part[i] = products[i];
+                if (part[i].f32 != nullptr) {
+                    part[i].f32 += std::int64_t(c) * part[i].f32_rows;
+                } else {
+                    outs[i]     = products[i].out->slice(1, c, n);
+                    part[i].out = &outs[i];
+                }
+            }
+            gguf_project(x.slice(1, c, n), part, workspace, stream, nullptr);
+        }
+        return;
+    }
+    const bool wide = wide_vector(t, vector_columns(products), types) ||
+                      (indexed && t > vector_columns(products));
 
-    if (detail::sm70::takes(t)) {
+    if (!wide && !indexed && current_device_volta() && detail::sm70::takes(t)) {
         sm70_project(x, products, workspace, stream);
         return;
     }
 
-    if (t <= vector_columns(products)) {
+    if (t <= vector_columns(products) || wide) {
         struct Activation {
             const std::int32_t* columns;
             bool transposed;
@@ -512,7 +569,7 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
     }
     auto* plane = static_cast<float*>(
         workspace.alloc_bytes(std::size_t(plane_rows) * t * sizeof(float)).data);
-    void* fixup = workspace.alloc_bytes(fixup_bound()).data;
+    void* fixup = workspace.alloc_bytes(gguf::matrix_fixup_capacity_bytes()).data;
     void* vector_activation = nullptr;
     void* scratch           = nullptr;
     if (dequantized) {
@@ -626,6 +683,9 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
                  gguf::GateActivation activation, const void* quantized_x) {
     require_activation(x, "gguf swiglu");
     require_gguf(gate, "gguf swiglu gate");
+    if (gate.output_rows != nullptr || (up != nullptr && up->output_rows != nullptr)) {
+        throw std::invalid_argument("gguf swiglu: an output-row gather is not supported");
+    }
     const std::int32_t t    = x.ne[1];
     const std::int32_t rows = out.ne[0];
     if (out.dtype != DType::BF16 || !out.is_contiguous() || out.ne[1] != t) {
@@ -636,7 +696,9 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
     Weight up_rows;
     if (up == nullptr) {
         if (gate.n != 2 * rows) { throw std::invalid_argument("gguf swiglu: parent is not [gate; up]"); }
-        if (t <= gguf::vector_columns(gguf_type(gate.qtype))) {
+        const QType type[] = {gate.qtype};
+        if (t <= gguf::vector_columns(gguf_type(gate.qtype)) ||
+            wide_vector(t, gguf::vector_columns(gguf_type(gate.qtype)), type)) {
             const void* vector_input = quantized_x;
             if (vector_input == nullptr || gate.input_columns != nullptr) {
                 void* own = workspace.alloc_bytes(gguf::vector_activation_bytes(gate.k, t)).data;

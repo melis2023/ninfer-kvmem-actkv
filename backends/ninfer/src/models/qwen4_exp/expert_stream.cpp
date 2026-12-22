@@ -9,6 +9,7 @@
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
 #include "core/read_pool.h"
+#include "core/stream_copy.h"
 #include "core/weight.h"
 
 #include <algorithm>
@@ -16,7 +17,9 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -46,6 +49,10 @@ constexpr std::size_t kReadThreads = 8;
 // bytes there (the next slot's gate, or a larger down an earlier layer left) can hold a non-finite
 // scale, which times the activation's zero padding is NaN.
 constexpr std::uint64_t kTail = 256;
+// A route's weight in its expert's share of the layer's routes.
+constexpr float kRouteWeight = 1.0F / 256.0F;
+// The blocks a pool borrows at most: a span's stack and its expert groups' workspace.
+constexpr std::size_t kLoans = 2;
 
 std::uint64_t aligned(std::uint64_t value) { return (value + kAlign - 1) / kAlign * kAlign; }
 
@@ -150,6 +157,7 @@ struct Read {
     std::uint64_t offset   = 0;
     std::byte* destination = nullptr;
     std::size_t bytes      = 0;
+    const std::byte* source = nullptr; // ExpertLocation::locked: copied from there, not read
 };
 
 struct Slot {
@@ -163,10 +171,14 @@ struct Slot {
 
 struct Pool {
     // The slots: the pool's own block's, grow's or an elastic pool's after them, and lent_count
-    // lent ones from lent_first on.
+    // lent ones from lent_first on, those of each lent block after the one before.
+    struct Loan {
+        std::byte* base   = nullptr;
+        std::size_t count = 0;
+    };
     DeviceBuffer storage, grown;
     GrowableRegion elastic;
-    std::byte* lent        = nullptr;
+    std::vector<Loan> loans;
     std::size_t lent_first = 0, lent_count = 0;
     bool holding           = false; // the lent slots may hold experts
     std::size_t rank = 0;
@@ -216,9 +228,17 @@ struct ExpertStream::Impl {
         std::size_t entry_size = sizeof(void*);
         std::array<std::vector<std::byte>, 3> mirror;
         std::unique_ptr<PinnedHostBuffer> table_staging;
+        // The last copy out of table_staging, and whether an expert left the layer's slots since
+        // the device tables last followed the mirror.
+        cudaEvent_t uploaded = nullptr;
+        bool stale           = false;
+        // ExpertStream::prefetched().
+        bool whole = false;
     };
 
     DeviceContext& device;
+    // The misses' service thread admits while the engine's thread may call anything else.
+    mutable std::mutex mutex;
     std::vector<std::unique_ptr<File>> files, mirror_files; // the artifact's, a drive mirror's
     std::vector<Layer> layers;
     std::vector<Pool> pools;
@@ -296,6 +316,8 @@ struct ExpertStream::Impl {
         std::map<std::size_t, std::vector<std::size_t>> on_rank;
         for (std::size_t i = 0; i < layers.size(); ++i) {
             on_rank[layers[i].spec.rank].push_back(i);
+            RankBinding bind(device, layers[i].spec.rank);
+            CUDA_CHECK(cudaEventCreateWithFlags(&layers[i].uploaded, cudaEventDisableTiming));
         }
         for (const auto& [rank, members] : on_rank) {
             const std::uint64_t budget = rank < bytes_by_rank.size() ? bytes_by_rank[rank] : 0;
@@ -347,8 +369,17 @@ struct ExpertStream::Impl {
                            first > own_bytes ? first - own_bytes : 0, shared_slot,
                            widest_shared_call));
         }
-        // Every serving rank reads directly, or none does.
-        if (disk.direct != ExpertDirect::Off && !on_rank.empty()) {
+        // Every serving rank reads directly, or none does; experts in the locked block pass through
+        // host staging, so with any there none does.
+        bool locked = false;
+        for (const Layer& layer : layers) {
+            for (const auto& projection : layer.spec.experts) {
+                for (const ExpertLocation& location : projection) {
+                    locked = locked || location.locked != nullptr;
+                }
+            }
+        }
+        if (disk.direct != ExpertDirect::Off && !on_rank.empty() && !locked) {
             std::vector<std::filesystem::path> all = paths;
             const auto mirror                      = expert_mirror_files(paths, disk.mirror);
             all.insert(all.end(), mirror.begin(), mirror.end());
@@ -510,12 +541,10 @@ struct ExpertStream::Impl {
             if (less == 0) { continue; }
             const std::size_t count = pool.storage.bytes / pool.slot_bytes + pool.lent_count +
                                       (backed - less) / pool.slot_bytes;
-            for (std::size_t s = count; s < pool.slots.size(); ++s) {
-                const Slot& slot = pool.slots[s];
-                if (slot.expert >= 0) { layers[slot.layer].slot_of[slot.expert] = -1; }
-            }
+            for (std::size_t s = count; s < pool.slots.size(); ++s) { leave(pool.slots[s]); }
             std::erase_if(pool.empty, [&](std::uint32_t s) { return s >= count; });
             forget_coldest(pool);
+            upload_stale();
             RankBinding bind(device, rank);
             pool.elastic.unmap(backed - less, less);
             count_elastic(pool);
@@ -542,17 +571,30 @@ struct ExpertStream::Impl {
     std::uint64_t lend(std::size_t rank, void* base, std::uint64_t bytes) {
         Pool* const pool = shared_pool(rank);
         if (pool == nullptr || bytes < pool->slot_bytes) { return 0; }
-        if (pool->lent != nullptr) { throw std::logic_error("expert stream: lent slots already"); }
+        if (pool->loans.size() == kLoans ||
+            (!pool->loans.empty() && pool->lent_first + pool->lent_count != pool->slots.size())) {
+            throw std::logic_error("expert stream: a pool lends once more than its blocks allow");
+        }
         if (pool->elastic.mapped_bytes() != 0) {
             throw std::logic_error("expert stream: an elastic pool borrows before it expands");
         }
         const auto count = static_cast<std::size_t>(bytes / pool->slot_bytes);
-        pool->lent       = static_cast<std::byte*>(base);
-        pool->lent_first = pool->slots.size();
-        pool->lent_count = count;
+        if (pool->loans.empty()) { pool->lent_first = pool->slots.size(); }
+        const std::size_t first = pool->slots.size();
+        pool->loans.push_back({static_cast<std::byte*>(base), count});
+        pool->lent_count += count;
         pool->slots.resize(pool->slots.size() + count);
         stats.slots += static_cast<std::uint32_t>(count);
-        give_back(rank);
+        if (pool->holding) {
+            // Given back already: the block's slots join the others, zeroed.
+            RankBinding bind(device, rank);
+            CUDA_CHECK(cudaMemsetAsync(base, 0, count * pool->slot_bytes, pool_stream(*pool)));
+            std::vector<std::uint32_t> lent(count);
+            std::iota(lent.rbegin(), lent.rend(), static_cast<std::uint32_t>(first));
+            pool->empty.insert(pool->empty.begin(), lent.begin(), lent.end());
+        } else {
+            give_back(rank);
+        }
         return count * pool->slot_bytes;
     }
 
@@ -563,24 +605,26 @@ struct ExpertStream::Impl {
             return s >= pool->lent_first && s < pool->lent_first + pool->lent_count;
         };
         for (std::size_t i = 0; i < pool->lent_count; ++i) {
-            const std::size_t s = pool->lent_first + i;
-            Slot& slot          = pool->slots[s];
-            if (slot.expert >= 0) { layers[slot.layer].slot_of[slot.expert] = -1; }
+            Slot& slot = pool->slots[pool->lent_first + i];
+            leave(slot);
             slot = {};
         }
         std::erase_if(pool->empty, is_lent);
         forget_coldest(*pool);
+        upload_stale();
         pool->holding = false;
     }
 
     void give_back(std::size_t rank) {
         Pool* const pool = shared_pool(rank);
-        if (pool == nullptr || pool->lent == nullptr || pool->holding) { return; }
+        if (pool == nullptr || pool->loans.empty() || pool->holding) { return; }
         // After the span's last calls, on the stream they and the slots' copies run on. Zeroed,
         // as a pool's own slots are: copies write the matrices only.
         RankBinding bind(device, rank);
-        CUDA_CHECK(cudaMemsetAsync(pool->lent, 0, pool->lent_count * pool->slot_bytes,
-                                   pool_stream(*pool)));
+        for (const Pool::Loan& loan : pool->loans) {
+            CUDA_CHECK(cudaMemsetAsync(loan.base, 0, loan.count * pool->slot_bytes,
+                                       pool_stream(*pool)));
+        }
         // Taken after the pool's own empty slots, which keep their experts through a span.
         std::vector<std::uint32_t> lent(pool->lent_count);
         std::iota(lent.rbegin(), lent.rend(), static_cast<std::uint32_t>(pool->lent_first));
@@ -592,7 +636,11 @@ struct ExpertStream::Impl {
     static std::byte* slot_base(const Pool& pool, std::size_t s) {
         if (pool.lent_count != 0 && s >= pool.lent_first) {
             if (s < pool.lent_first + pool.lent_count) {
-                return pool.lent + (s - pool.lent_first) * pool.slot_bytes;
+                std::size_t at = s - pool.lent_first;
+                for (const Pool::Loan& loan : pool.loans) {
+                    if (at < loan.count) { return loan.base + at * pool.slot_bytes; }
+                    at -= loan.count;
+                }
             }
             s -= pool.lent_count;
         }
@@ -603,6 +651,11 @@ struct ExpertStream::Impl {
     }
 
     ~Impl() {
+        for (const Layer& layer : layers) {
+            if (layer.uploaded == nullptr) { continue; }
+            RankBinding bind(device, layer.spec.rank);
+            cudaEventDestroy(layer.uploaded);
+        }
         for (std::size_t rank = 0; rank < half_done.size(); ++rank) {
             for (auto& event : half_done[rank]) {
                 if (event == nullptr) { continue; }
@@ -643,7 +696,12 @@ struct ExpertStream::Impl {
             pool.add_empty(0, pool.lent_first);
             forget_coldest(pool);
         }
-        for (Layer& layer : layers) { std::fill(layer.slot_of.begin(), layer.slot_of.end(), -1); }
+        for (Layer& layer : layers) {
+            std::fill(layer.slot_of.begin(), layer.slot_of.end(), -1);
+            for (auto& mirror : layer.mirror) { std::fill(mirror.begin(), mirror.end(), std::byte{0}); }
+            layer.stale = true;
+            layer.whole = false;
+        }
         batch_reads.clear();
         direct_batch.clear();
         batch_copies.clear();
@@ -657,7 +715,11 @@ struct ExpertStream::Impl {
             } else {
                 reads.run(batch_reads.size(), [&](std::size_t i) {
                     const Read& read = batch_reads[i];
-                    read.file->read(read.offset, read.destination, read.bytes);
+                    if (read.source != nullptr) {
+                        stream_copy(read.destination, read.source, read.bytes);
+                    } else {
+                        read.file->read(read.offset, read.destination, read.bytes);
+                    }
                 });
             }
         } catch (const FileReadError&) {
@@ -716,6 +778,49 @@ struct ExpertStream::Impl {
         for (const std::size_t m : pool.members) { layers[m].coldest.known = false; }
     }
 
+    // The slot's expert leaves it: its layer's mirror names no slot for it, and the layer's device
+    // tables follow at its next upload().
+    void leave(Slot& slot) {
+        if (slot.expert < 0) { return; }
+        Layer& owner = layers[std::size_t(slot.layer)];
+        forget_entries(owner, slot.expert);
+        owner.stale  = true;
+        slot.layer   = -1;
+        slot.expert  = -1;
+    }
+
+    static void forget_entries(Layer& layer, std::int32_t expert) {
+        layer.whole = false;
+        layer.slot_of[std::size_t(expert)] = -1;
+        for (auto& mirror : layer.mirror) {
+            std::memset(mirror.data() + std::size_t(expert) * layer.entry_size, 0, layer.entry_size);
+        }
+    }
+
+    // The layer's device tables from its mirror, on its stream, once the last copy out of its
+    // pinned staging has run.
+    void upload(Layer& layer) {
+        RankBinding bind(device, layer.spec.rank);
+        CUDA_CHECK(ninfer::wait_for_event(layer.uploaded));
+        auto* tables = static_cast<std::byte*>(layer.table_staging->data());
+        for (int k = 0; k < 3; ++k) {
+            // The whole mirror per projection: void* base pointers, or the FP8 kernel's Weight
+            // operands, at the layer's entry size.
+            const std::size_t bytes = layer.mirror[k].size();
+            std::memcpy(tables + k * bytes, layer.mirror[k].data(), bytes);
+            CUDA_CHECK(cudaMemcpyAsync(layer.spec.tables[k], tables + k * bytes, bytes,
+                                       cudaMemcpyHostToDevice, layer.spec.stream));
+        }
+        CUDA_CHECK(cudaEventRecord(layer.uploaded, layer.spec.stream));
+        layer.stale = false;
+    }
+
+    void upload_stale() {
+        for (Layer& layer : layers) {
+            if (layer.stale) { upload(layer); }
+        }
+    }
+
     [[nodiscard]] Coldest find_coldest(const Layer& layer, const Pool& pool) const {
         Coldest out;
         out.known = true;
@@ -735,8 +840,8 @@ struct ExpertStream::Impl {
     // share of its layer's routes. A span runs the layers in order and each of them routes to
     // nearly all its experts, so there the layers that already ran give theirs first, beginning
     // with what they hold beyond three quarters of an equal part of the pool, and then those still
-    // to run, the last one first. The caller has checked that the call fits the pool.
-    std::size_t victim(Pool& pool, std::size_t index, SpanCall span) {
+    // to run, the last one first. None when the running call holds every slot.
+    std::optional<std::size_t> victim(Pool& pool, std::size_t index, SpanCall span) {
         if (!pool.empty.empty()) {
             const auto slot = pool.empty.back();
             pool.empty.pop_back();
@@ -773,19 +878,17 @@ struct ExpertStream::Impl {
                 expert = coldest.expert;
             }
         }
+        if (from == nullptr) { return std::nullopt; }
         from->coldest.known = false;
         return static_cast<std::size_t>(from->slot_of[expert]);
     }
 
-    void prepare(std::size_t index, std::span<const std::int32_t> ids, SpanCall span) {
-        Layer& layer = layers.at(index);
-        Pool& pool   = pools.at(layer.pool);
-        ++call;
-        needed.clear();
+    // A call's routes join the layer's shares: each weighs kRouteWeight, a call half at most.
+    static void route(Layer& layer, std::span<const std::int32_t> ids) {
         const auto experts = static_cast<std::int32_t>(layer.slot_of.size());
         if (!ids.empty()) {
             const auto routes  = static_cast<float>(ids.size());
-            const float weight = std::min(1.0F / 256.0F, 0.5F / routes);
+            const float weight = std::min(kRouteWeight, 0.5F / routes);
             // The small term ends a decay at zero, before its numbers turn subnormal and slow.
             for (float& share : layer.share) {
                 share = std::max(share * (1.0F - weight * routes) - 1e-20F, 0.0F);
@@ -795,6 +898,15 @@ struct ExpertStream::Impl {
             }
         }
         layer.coldest.known = false;
+    }
+
+    void prepare(std::size_t index, std::span<const std::int32_t> ids, SpanCall span) {
+        Layer& layer = layers.at(index);
+        Pool& pool   = pools.at(layer.pool);
+        ++call;
+        needed.clear();
+        const auto experts = static_cast<std::int32_t>(layer.slot_of.size());
+        route(layer, ids);
         if (ids.size() >= layer.slot_of.size()) {
             // Prompts repeat experts. Emit their IDs in the same order as the short path.
             marks.assign(layer.slot_of.size(), 0);
@@ -833,13 +945,66 @@ struct ExpertStream::Impl {
             }
         }
         if (missing.empty()) { return; }
+        load_missing(index, span, layer.spec.stream);
+    }
+
+    // A prompt call's whole layer ahead of its call (ExpertStream::prefetch).
+    bool prefetch(std::size_t index, std::size_t keep, cudaStream_t copies, cudaEvent_t after,
+                  cudaEvent_t ready) {
+        Layer& layer = layers.at(index);
+        Pool& pool   = pools.at(layer.pool);
+        Layer& kept            = layers.at(keep);
+        const bool keeps       = keep != index && kept.pool == layer.pool;
+        const std::size_t need = layer.slot_of.size() + (keeps ? kept.slot_of.size() : 0);
+        if (layer.fp8 || pool.live() < need) { return false; }
+        ++call;
+        if (keeps) {
+            for (const std::int32_t slot : kept.slot_of) {
+                if (slot >= 0) { pool.slots[std::size_t(slot)].call = call; }
+            }
+            // Its coldest expert, found before, now runs in this call.
+            kept.coldest.known = false;
+        }
+        missing.clear();
+        for (std::size_t e = 0; e < layer.slot_of.size(); ++e) {
+            ++stats.routes;
+            const std::int32_t slot = layer.slot_of[e];
+            if (slot >= 0) {
+                ++stats.hits;
+                pool.slots[std::size_t(slot)].call = call;
+            } else {
+                missing.push_back(static_cast<std::int32_t>(e));
+            }
+        }
+        layer.coldest.known = false;
         RankBinding bind(device, layer.spec.rank);
-        const cudaStream_t stream = layer.spec.stream;
-        const auto start          = std::chrono::steady_clock::now();
+        if (!missing.empty()) {
+            CUDA_CHECK(cudaStreamWaitEvent(copies, after, 0));
+            load_missing(index, SpanCall::Inner, copies);
+            // Victim selection can cache an empty candidate for the protected layer.
+            // Its slots are eligible again on the next call.
+            if (keeps) { kept.coldest.known = false; }
+        }
+        CUDA_CHECK(cudaEventRecord(ready, copies));
+        layer.whole = true;
+        return true;
+    }
+
+    // The experts of `missing` into slots of layer `index`'s pool, read now and copied on
+    // `stream`; then the layer's tables and those of the layers that gave slots go up on their
+    // streams.
+    void load_missing(std::size_t index, SpanCall span, cudaStream_t stream) {
+        Layer& layer = layers.at(index);
+        Pool& pool   = pools.at(layer.pool);
+        RankBinding bind(device, layer.spec.rank);
+        const auto start = std::chrono::steady_clock::now();
         for (const std::int32_t expert : missing) {
-            const std::size_t s = victim(pool, index, span);
+            // The size check above leaves a slot the call does not hold for each miss.
+            const auto taken = victim(pool, index, span);
+            if (!taken) { throw std::logic_error("expert stream: no eligible slot for a miss"); }
+            const std::size_t s = *taken;
             Slot& slot          = pool.slots[s];
-            if (slot.expert >= 0) { layers[slot.layer].slot_of[slot.expert] = -1; }
+            leave(slot);
             auto* base = slot_base(pool, s);
             for (int k = 0; k < 3; ++k) {
                 const ExpertLocation& location = layer.spec.experts[k][expert];
@@ -891,8 +1056,23 @@ struct ExpertStream::Impl {
                         static_cast<std::size_t>(location.bytes + location.scale_bytes);
                     std::byte* buffer = stage(region, layer.spec.rank, stream);
                     std::uint64_t at   = 0;
+                    if (location.locked != nullptr) {
+                        // The locked block holds the codes, and a row-scaled FP8 expert's scales.
+                        if (location.scale_bytes != 0 && !location.locked_scales) {
+                            throw std::invalid_argument("expert stream: missing locked FP8 scales");
+                        }
+                        batch_reads.push_back({nullptr, 0, buffer,
+                                               static_cast<std::size_t>(location.bytes),
+                                               location.locked});
+                        if (location.scale_bytes != 0) {
+                            batch_reads.push_back(
+                                {nullptr, 0, buffer + location.bytes,
+                                 static_cast<std::size_t>(location.scale_bytes),
+                                 location.locked_scales});
+                        }
+                    }
                     for (const auto& run : location.runs) {
-                        if (run.bytes == 0) { continue; }
+                        if (run.bytes == 0 || location.locked != nullptr) { continue; }
                         const auto& copies =
                             mirror_files.empty() || expert_mirror_copy(run.offset) == 0
                                 ? files
@@ -905,7 +1085,7 @@ struct ExpertStream::Impl {
                     // out of it carries both into the slot.
                     std::uint64_t scale_at = location.bytes;
                     for (const auto& run : location.scale_runs) {
-                        if (run.bytes == 0) { continue; }
+                        if (run.bytes == 0 || location.locked != nullptr) { continue; }
                         const auto& copies =
                             mirror_files.empty() || expert_mirror_copy(run.offset) == 0
                                 ? files
@@ -946,17 +1126,98 @@ struct ExpertStream::Impl {
             layer.slot_of[expert] = static_cast<std::int32_t>(s);
         }
         flush(stream);
-        auto* tables = static_cast<std::byte*>(layer.table_staging->data());
-        for (int k = 0; k < 3; ++k) {
-            // The whole mirror per projection: void* base pointers, or the FP8 kernel's Weight
-            // operands, at the layer's entry size.
-            const std::size_t bytes = layer.mirror[k].size();
-            std::memcpy(tables + k * bytes, layer.mirror[k].data(), bytes);
-            CUDA_CHECK(cudaMemcpyAsync(layer.spec.tables[k], tables + k * bytes, bytes,
-                                       cudaMemcpyHostToDevice, stream));
-        }
+        // This layer's tables, and those of the layers whose experts gave their slots, before any
+        // later call reads them (one the misses serve splits by them).
+        upload(layer);
+        upload_stale();
         stats.read_seconds +=
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+
+    bool admit(std::size_t index, std::int32_t expert, std::span<const unsigned char> in_use,
+               Admitted& out) {
+        Layer& layer = layers.at(index);
+        Pool& pool   = pools.at(layer.pool);
+        const std::size_t experts = layer.slot_of.size();
+        if (layer.fp8 || expert < 0 || std::size_t(expert) >= experts ||
+            layer.slot_of[std::size_t(expert)] >= 0 || in_use.size() < experts ||
+            pool.live() == 0) {
+            return false;
+        }
+        // The call's resident experts are protected as prepare() protects a call's; its routes
+        // counted before its admissions (observe()).
+        ++call;
+        for (std::size_t e = 0; e < experts; ++e) {
+            if (in_use[e] != 0 && layer.slot_of[e] >= 0) {
+                pool.slots[std::size_t(layer.slot_of[e])].call = call;
+            }
+        }
+        layer.coldest.known = false;
+        const auto taken = victim(pool, index, SpanCall::None);
+        if (!taken) { return false; }
+        Slot& slot = pool.slots[*taken];
+        out        = Admitted{};
+        if (slot.expert >= 0) {
+            // The caller patches the victim's device entries (to none) with the expert's.
+            out.victim       = slot.expert;
+            out.victim_layer = std::size_t(slot.layer);
+            forget_entries(layers[std::size_t(slot.layer)], slot.expert);
+        }
+        auto* base = slot_base(pool, *taken);
+        for (int k = 0; k < 3; ++k) {
+            std::byte* target = base + pool.offset[k];
+            out.slot[std::size_t(k)] = target;
+            const void* entry = target;
+            std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(void*), &entry,
+                        sizeof(void*));
+        }
+        const std::uint64_t down = layer.spec.experts[2][std::size_t(expert)].bytes;
+        if (slot.down_written > down) {
+            out.zero       = base + pool.offset[2] + down;
+            out.zero_bytes = std::min(slot.down_written - down, kTail);
+        }
+        slot.down_written     = std::max(slot.down_written, down);
+        slot.layer            = static_cast<std::int32_t>(index);
+        slot.expert           = expert;
+        slot.call             = call;
+        layer.slot_of[std::size_t(expert)] = static_cast<std::int32_t>(*taken);
+        return true;
+    }
+
+    // A call the misses serve: its routes join the shares, and its distinct experts the counts,
+    // as prepare() counts them; `missing` of them the device did not hold.
+    void observe(std::size_t index, std::span<const std::int32_t> ids, std::uint32_t missing) {
+        Layer& layer = layers.at(index);
+        route(layer, ids);
+        const auto experts = static_cast<std::int32_t>(layer.slot_of.size());
+        needed.clear();
+        for (const std::int32_t id : ids) {
+            if (id >= 0 && id < experts) { needed.push_back(id); }
+        }
+        std::sort(needed.begin(), needed.end());
+        needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
+        const std::uint64_t missed = std::min<std::uint64_t>(missing, needed.size());
+        stats.routes += needed.size();
+        stats.hits += needed.size() - missed;
+        stats.served += missed;
+    }
+
+    void revoke(std::size_t index, std::span<const std::int32_t> experts) {
+        Layer& layer = layers.at(index);
+        Pool& pool   = pools.at(layer.pool);
+        for (const std::int32_t expert : experts) {
+            if (expert < 0 || std::size_t(expert) >= layer.slot_of.size()) { continue; }
+            const std::int32_t s = layer.slot_of[std::size_t(expert)];
+            if (s < 0) { continue; }
+            leave(pool.slots[std::size_t(s)]);
+            pool.slots[std::size_t(s)].call = 0;
+            pool.empty.push_back(static_cast<std::uint32_t>(s));
+        }
+        // The admissions' victims left the mirror while the device tables still name their slots:
+        // every layer of the pool goes up again at the next publish(), after the pass still
+        // queued (this one's later calls patch theirs).
+        for (const std::size_t m : pool.members) { layers[m].stale = true; }
+        forget_coldest(pool);
     }
 };
 
@@ -970,41 +1231,120 @@ ExpertStream::~ExpertStream() = default;
 
 void ExpertStream::prepare(std::size_t layer, std::span<const std::int32_t> ids,
                            SpanCall span) {
+    std::lock_guard lock(impl_->mutex);
     impl_->prepare(layer, ids, span);
 }
 
-ExpertStreamStats ExpertStream::stats() const noexcept { return impl_->stats; }
+bool ExpertStream::admit(std::size_t layer, std::int32_t expert,
+                         std::span<const unsigned char> in_use, Admitted& out) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->admit(layer, expert, in_use, out);
+}
+
+bool ExpertStream::prefetch(std::size_t layer, std::size_t keep, cudaStream_t copies,
+                            cudaEvent_t after, cudaEvent_t ready) {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->prefetch(layer, keep, copies, after, ready);
+}
+
+bool ExpertStream::prefetched(std::size_t layer) const {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->layers.at(layer).whole;
+}
+
+void ExpertStream::learn(std::size_t layer, std::span<const std::int32_t> ids) {
+    std::lock_guard lock(impl_->mutex);
+    Impl::route(impl_->layers.at(layer), ids);
+}
+
+void ExpertStream::revoke(std::size_t layer, std::span<const std::int32_t> experts) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->revoke(layer, experts);
+}
+
+void ExpertStream::observe(std::size_t layer, std::span<const std::int32_t> ids,
+                           std::uint32_t missing) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->observe(layer, ids, missing);
+}
+
+void ExpertStream::publish() {
+    std::vector<cudaStream_t> queued;
+    {
+        std::lock_guard lock(impl_->mutex);
+        for (const auto& layer : impl_->layers) {
+            if (layer.stale &&
+                std::find(queued.begin(), queued.end(), layer.spec.stream) == queued.end()) {
+                queued.push_back(layer.spec.stream);
+            }
+        }
+    }
+    if (queued.empty()) { return; }
+    // Outside the lock: the queued passes' calls wait for admissions, which take it.
+    for (const cudaStream_t stream : queued) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }
+    std::lock_guard lock(impl_->mutex);
+    impl_->upload_stale();
+}
+
+std::array<void*, 3> ExpertStream::tables(std::size_t layer) const {
+    return impl_->layers.at(layer).spec.tables;
+}
+
+ExpertStreamStats ExpertStream::stats() const noexcept {
+    std::lock_guard lock(impl_->mutex);
+    return impl_->stats;
+}
 
 ExpertStream::Ranges ExpertStream::storage(std::size_t layer) const {
+    std::lock_guard lock(impl_->mutex);
     const auto& pool  = impl_->pools.at(impl_->layers.at(layer).pool);
     const auto range = [](const DeviceBuffer& block) {
         const auto begin = reinterpret_cast<std::uintptr_t>(block.p);
         return std::pair<std::uintptr_t, std::uintptr_t>{begin, begin + block.bytes};
     };
-    const auto lent = reinterpret_cast<std::uintptr_t>(pool.lent);
-    auto further    = range(pool.grown);
+    const auto lent = [&](std::size_t i) {
+        if (i >= pool.loans.size()) { return std::pair<std::uintptr_t, std::uintptr_t>{}; }
+        const auto begin = reinterpret_cast<std::uintptr_t>(pool.loans[i].base);
+        return std::pair<std::uintptr_t, std::uintptr_t>{
+            begin, begin + pool.loans[i].count * pool.slot_bytes};
+    };
+    auto further = range(pool.grown);
     if (pool.elastic) {
+        // The whole region: an entry names a slot only while it holds the expert, so the backed
+        // part need not be followed as it grows and shrinks.
         const auto begin = reinterpret_cast<std::uintptr_t>(pool.elastic.data());
-        further          = {begin, begin + pool.elastic.mapped_bytes()};
+        further          = {begin, begin + pool.elastic.bytes()};
     }
-    return {range(pool.storage), further, {lent, lent + pool.lent_count * pool.slot_bytes}};
+    return {range(pool.storage), further, lent(0), lent(1)};
 }
 
 std::vector<std::uint64_t> ExpertStream::grow(std::span<const std::uint64_t> bytes_by_rank) {
+    std::lock_guard lock(impl_->mutex);
     return impl_->grow(bytes_by_rank);
 }
 
 std::uint64_t ExpertStream::lend(std::size_t rank, void* base, std::uint64_t bytes) {
+    std::lock_guard lock(impl_->mutex);
     return impl_->lend(rank, base, bytes);
 }
 
-void ExpertStream::reclaim(std::size_t rank) { impl_->reclaim(rank); }
+void ExpertStream::reclaim(std::size_t rank) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->reclaim(rank);
+}
 
-void ExpertStream::give_back(std::size_t rank) { impl_->give_back(rank); }
+void ExpertStream::give_back(std::size_t rank) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->give_back(rank);
+}
 
-void ExpertStream::make_elastic() { impl_->make_elastic(); }
+void ExpertStream::make_elastic() {
+    std::lock_guard lock(impl_->mutex);
+    impl_->make_elastic();
+}
 
 std::uint64_t ExpertStream::elastic_bytes(std::size_t rank) const {
+    std::lock_guard lock(impl_->mutex);
     std::uint64_t bytes = 0;
     for (const auto& pool : impl_->pools) {
         if (pool.rank == rank) { bytes += pool.elastic.mapped_bytes(); }
@@ -1013,15 +1353,18 @@ std::uint64_t ExpertStream::elastic_bytes(std::size_t rank) const {
 }
 
 std::uint64_t ExpertStream::expand(std::size_t rank, std::uint64_t bytes) {
+    std::lock_guard lock(impl_->mutex);
     return impl_->expand(rank, bytes);
 }
 
 std::uint64_t ExpertStream::shrink(std::size_t rank, std::uint64_t bytes) {
+    std::lock_guard lock(impl_->mutex);
     return impl_->shrink(rank, bytes);
 }
 
 std::uint64_t ExpertStream::pool_bytes(std::size_t rank) const {
     std::uint64_t bytes = elastic_bytes(rank);
+    std::lock_guard lock(impl_->mutex);
     for (const auto& pool : impl_->pools) {
         if (pool.rank == rank) { bytes += pool.storage.bytes + pool.grown.bytes; }
     }

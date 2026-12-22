@@ -32,6 +32,11 @@ enum class Epilogue : int {
     GateProduct, // out = act(gate) * y, gate read from a float plane
 };
 
+// The most columns of the vector kernel's wide form (every type but PTQ1_0): past eight
+// (kMaxVectorColumns), each warp takes its rows' columns eight at a time, every column with the
+// bits of a call of up to eight columns, the weight read once.
+inline constexpr int kWideVectorColumns = 64;
+
 // The activation a gated product applies to its gate: SiLU (SwiGLU) or tanh-approximated GELU
 // (GeGLU, Gemma 4).
 enum class GateActivation : int {
@@ -93,8 +98,12 @@ struct MoeDecodeUpArgs {
     const std::int8_t* qs          = nullptr;
     const half2* ds                = nullptr;
     const int* qsum                = nullptr;
+    // Grouped (instead of records or ids): slot y below *routed.active_count serves the pairs of
+    // expert routed.active[y].
+    MoeRouting routed;
     // When given, the middles are also quantized for the down kernel (transposed when its decoder
-    // reads them so): [slots][rows], and [slots][rows / 32] (d, sum) and integer sums. Requires
+    // reads them so): [slots][rows], and [slots][rows / 32] (d, sum) and integer sums (the last
+    // only when given). Requires
     // rows to be whole groups of 32 and `group_done`, a count per slot and group [slots][rows / 32]
     // that is zero before the launch and left zero after it.
     std::int8_t* middle_qs         = nullptr;
@@ -102,12 +111,12 @@ struct MoeDecodeUpArgs {
     int* middle_qsum               = nullptr;
     bool middle_transposed         = false;
     unsigned int* group_done       = nullptr;
-    // Scanning `ids`, a block row also lists its slot in `write_records` as `record_source`: the
-    // first stage (0) every slot, the second (1) the slots it serves.
+    // Scanning `ids` or grouped, a block row also lists its slot in `write_records` as
+    // `record_source`: the first stage (0) every slot, the second (1) the slots it serves.
     MoeDecodeRecord* write_records = nullptr;
     int record_source              = 1;
-    // FP32 [experts][3] by expert id when given: the gate and up sums are multiplied by entries 0
-    // and 1 before SiLU and their product.
+    // FP32 [experts][3] by expert id when given, NVFP4 matrices only: the gate and up sums are
+    // multiplied by entries 0 and 1 before SiLU and their product.
     const float* scales = nullptr;
 };
 struct MoeDecodeDownArgs {
@@ -135,8 +144,8 @@ struct MoeDecodeDownArgs {
     const std::int8_t* qs          = nullptr;
     const half2* ds                = nullptr;
     const int* qsum                = nullptr;
-    // FP32 [experts][3] by expert id when given: a down sum is multiplied by entry 2 before its
-    // weight.
+    // FP32 [experts][3] by expert id when given, NVFP4 matrices only: a down sum is multiplied by
+    // entry 2 before its weight.
     const float* scales = nullptr;
 };
 

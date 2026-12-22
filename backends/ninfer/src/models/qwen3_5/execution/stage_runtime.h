@@ -87,6 +87,12 @@ struct StageRuntime {
     // Alternates per forward pass so consecutive passes use different slots of every link.
     std::uint32_t next_slot = 0;
 
+    // Recorded on the last stage's stream as it finishes a prompt chunk, one event for each chunk a
+    // prompt step that overlaps the stages may have issued (TextContext::set_prompt_proceed): one
+    // per stage and one waiting behind them. Empty where prompt steps do not overlap
+    // (prefill_overlap in program/planning/startup.h).
+    std::vector<CudaCompletionEvent> chunk_done;
+
     // Tensor parallelism (`--tensor-parallel`) instead of stages: every rank runs a share of each
     // layer's GDN heads, KV heads and dense FFN rows or experts, and the ranks add their output
     // projections' FP32 partials into identical replicas of the residual through `exchange`. The

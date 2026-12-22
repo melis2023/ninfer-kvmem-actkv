@@ -77,11 +77,6 @@ int main(int argc, char** argv) {
         if (!r) continue;
         printf("root-peer%d=%d peer%d-root=%d\n", r, device.peer_access(0, r), r,
                device.peer_access(r, 0));
-        if (device.peer_access(0, r) || device.peer_access(r, 0) ||
-            device.rank(0).device == device.rank(r).device) {
-            fprintf(stderr, "not host-staged; skipping\n");
-            return 3;
-        }
     }
     CUDA_CHECK(cudaSetDevice(device.rank(0).device));
     const unsigned mask = (1u << R) - 2;

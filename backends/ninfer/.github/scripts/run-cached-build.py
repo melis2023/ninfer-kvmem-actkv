@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from build_telemetry import cache_summary, sample
+from build_telemetry import BuildProgress, cache_summary, sample
 
 
 def show_failure(log):
@@ -76,12 +76,13 @@ def main():
         with args.log.open("wb") as log:
             options = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
                        if os.name == "nt" else {"start_new_session": True})
+            # The bucket credential serves the checkpoints only, not the build's own code.
+            build_env = {name: value for name, value in os.environ.items() if name != "HF_TOKEN"}
+            progress = BuildProgress(args.log, command, build_env) if args.cache_stats else None
             if os.name == "nt":
                 from windows_build_job import WindowsBuildJob
                 windows_job = WindowsBuildJob()
                 command = windows_job.command(command)
-            # The bucket credential serves the checkpoints only, not the build's own code.
-            build_env = {name: value for name, value in os.environ.items() if name != "HF_TOKEN"}
             child = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=build_env, **options)
             next_report = started + 60
             if args.cache_stats:
@@ -102,6 +103,8 @@ def main():
                 now = time.monotonic()
                 if now >= next_report:
                     status = f"{args.log.stem} running for {int((now - started) / 60)} min"
+                    if progress and (summary := progress.summary()):
+                        status += ", " + summary
                     if args.cache_stats:
                         status += ", " + cache_summary(sample(args.cache_stats))
                     print(status, flush=True)
@@ -134,7 +137,10 @@ def main():
                 print(f"{args.log.stem} failed (exit {child.returncode}). See {args.log}.", flush=True)
                 show_failure(args.log)
             else:
-                print(f"{args.log.stem} completed in {time.monotonic() - started:.1f}s", flush=True)
+                status = f"{args.log.stem} completed in {time.monotonic() - started:.1f}s"
+                if progress and (summary := progress.summary()):
+                    status += ", " + summary
+                print(status, flush=True)
             return child.returncode
     finally:
         if windows_job is not None:

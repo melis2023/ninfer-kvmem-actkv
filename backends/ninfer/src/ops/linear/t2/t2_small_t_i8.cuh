@@ -21,6 +21,7 @@
 // lane's word looked up in a {0, +1, -2, -1} byte table, on the B side byte permutes of its sixteen
 // activation bytes. The int32 sums of each group are rescaled once per row and column.
 
+#include "ops/common/grid_constant.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/linear/t2/t2_rowsplit_storage.cuh"
@@ -112,7 +113,7 @@ struct T2I8Parents {
 template <class Schedule, class Epilogue>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) void t2_small_t_i8_kernel(
     const std::int8_t* __restrict__ x_codes, const __half* __restrict__ x_scales,
-    const __grid_constant__ T2I8Parents<Epilogue> parents, std::int32_t k, std::int32_t col0,
+    const NINFER_GRID_CONSTANT T2I8Parents<Epilogue> parents, std::int32_t k, std::int32_t col0,
     std::int32_t cols) {
     constexpr int kTpw    = Schedule::kTilesPerWarp;
     constexpr int kNt     = Schedule::kColumnTiles;

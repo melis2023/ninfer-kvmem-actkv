@@ -133,6 +133,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
             return;
         }
         try {
+            set_lora_header(res, service->options().steering, request.generation);
             set_ngram_generation_header(res, outcome.metrics.ngram_archive);
             set_owned_json_content(
                 res, make_anthropic_messages_response(identity, outcome, request.hide_thinking),
@@ -158,6 +159,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         auto encoder = std::make_shared<AnthropicMessagesStream>(identity, input_tokens,
                                                                  request.hide_thinking);
 
+        set_lora_header(res, service->options().steering, request.generation);
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             "text/event-stream",

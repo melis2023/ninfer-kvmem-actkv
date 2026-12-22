@@ -8,7 +8,6 @@
 //    pairs by the column position, the second by the row, the class row at 0, patch (x, y) at
 //    (x + 1, y + 1)) on wide and tall grids, V with its bias only, allowing the error FP32 angles
 //    carry;
-//  - softmax_rows over key counts within and past one block's threads;
 //  - residual: h += (y + bias) * scale in FP32;
 //  - gelu with and without its bias (the erf GELU, its negative tail too);
 //  - merge: each 2 x 2 cell of patches into one row (value dy * 2 hidden + dx * hidden + c), the
@@ -251,26 +250,6 @@ void rotate_qkv(int grid_w, int grid_h, std::mt19937& rng) {
                                         std::to_string(grid_h) + ": " + tally.str());
 }
 
-void softmax_rows(int rows, int keys, std::mt19937& rng) {
-    const auto s = normal(std::size_t(rows) * keys, 4.0f, rng);
-    Device<float> ds(s);
-    Device<bf16> p(s.size());
-    vk::softmax_rows(ds.p, rows, keys, p.p, nullptr);
-    const auto got = p.host();
-    Tally tally;
-    for (int r = 0; r < rows; ++r) {
-        const float* row = s.data() + std::size_t(r) * keys;
-        const double m   = *std::max_element(row, row + keys);
-        double sum       = 0.0;
-        for (int j = 0; j < keys; ++j) { sum += std::exp(row[j] - m); }
-        for (int j = 0; j < keys; ++j) {
-            tally.add(got[std::size_t(r) * keys + j], std::exp(row[j] - m) / sum);
-        }
-    }
-    report(tally.within(0.01, 1.0), "softmax_rows " + std::to_string(rows) + " x " +
-                                        std::to_string(keys) + ": " + tally.str());
-}
-
 void residual(int rows, std::mt19937& rng) {
     const auto h0    = normal(std::size_t(rows) * kHidden, 2.0f, rng);
     const auto y     = normal(h0.size(), 1.0f, rng);
@@ -354,8 +333,6 @@ int main() {
         layer_norm(5, rng);
         rotate_qkv(40, 3, rng);
         rotate_qkv(2, 64, rng);
-        softmax_rows(4, 37, rng);
-        softmax_rows(3, 4097, rng);
         residual(7, rng);
         gelu(3, true, rng);
         gelu(2, false, rng);

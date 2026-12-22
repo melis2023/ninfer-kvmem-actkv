@@ -14,6 +14,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -202,6 +203,13 @@ void concurrent_direct_reads() {
         require(out.good(), "direct read fixture was not written");
     }
     const InputFile file(path);
+    alignas(kPayloadAlignment) std::array<std::byte, kPayloadAlignment> page;
+    rejects([&] { (void)file.read_upload(1, page); }, "unaligned resident offset accepted");
+    rejects([&] { (void)file.read_upload(0, std::span(page).subspan(1)); },
+            "unaligned resident buffer accepted");
+    require(file.read_upload(0, {}) == 0, "empty upload read returned data");
+    require(file.read_upload((kPieces + 1) * kPieceBytes, page) == 0,
+            "upload read returned bytes past EOF");
     std::atomic<std::size_t> next{0};
     std::mutex mutex;
     std::exception_ptr failure;
@@ -219,7 +227,10 @@ void concurrent_direct_reads() {
                 for (std::size_t index; (index = next++) < kRounds * (kPieces + 1);) {
                     const auto begin    = index % (kPieces + 1) * kPieceBytes;
                     const auto expected = std::min(kPieceBytes, bytes.size() - begin);
-                    const auto received = file.read_direct(begin, {staging.get(), kPieceBytes});
+                    const std::span<std::byte> block(staging.get(), kPieceBytes);
+                    const auto received = index / (kPieces + 1) % 2 == 0
+                                              ? file.read_direct(begin, block)
+                                              : file.read_upload(begin, block);
                     require(received == expected &&
                                 std::memcmp(staging.get(), bytes.data() + begin, expected) == 0,
                             "a concurrent direct read returned other bytes");
@@ -339,6 +350,50 @@ void invalid_directories() {
 #endif
 }
 
+// Readers of the same directory bytes share one parse, and edited bytes are parsed again.
+void parsed_directory_reuse() {
+    Fixture fixture;
+    fixture.root["metadata"]["name"] = "concurrent first open";
+    fixture.write(true);
+    std::array<std::future<Reader>, 4> opens;
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    for (auto& open : opens) {
+        open = std::async(std::launch::async, [&, ready] {
+            ready.get();
+            return Reader(fixture.entry);
+        });
+    }
+    start.set_value();
+    const Reader first = opens.front().get();
+    for (std::size_t i = 1; i < opens.size(); ++i) {
+        const Reader other = opens[i].get();
+        require(&other.directory() == &first.directory(),
+                "simultaneous opens parsed separate directories");
+    }
+
+    // Only the header ID changes. A hit must still read and validate the current file.
+    {
+        std::fstream file(fixture.entry, std::ios::binary | std::ios::in | std::ios::out);
+        file.exceptions(std::ios::badbit | std::ios::failbit);
+        file.seekp(16);
+        file.put('Z');
+    }
+    const Reader changed_id(fixture.entry);
+    require(changed_id.artifact_id() != first.artifact_id() &&
+                &changed_id.directory() == &first.directory(),
+            "a directory hit reused the file identity");
+    Json root                                            = fixture.root;
+    root["components"]["vision"]["config"]["model_type"] = "edited";
+    fixture.write(true, root.dump());
+    const Reader edited(fixture.entry);
+    require(&edited.directory() != &first.directory() &&
+                edited.directory().component("vision").config.at("model_type") == "edited",
+            "edited directory served from the kept parse");
+    require(first.directory().component("vision").config.at("model_type") == "unused",
+            "an open Reader's directory changed");
+}
+
 // An overlay's components replace the base's of the same names with their bindings and uses, its
 // objects read from its own file after the base's payload, and the identity covers both files.
 void overlays() {
@@ -396,6 +451,9 @@ void overlays() {
                 merged.artifact_id() == Reader(base.entry, layers).artifact_id(),
             "overlay identity is not distinct and deterministic");
     require(merged.file_bytes() > plain.file_bytes(), "overlay file bytes not counted");
+    require(!Reader(base.entry).directory().components.contains("loop") &&
+                !plain.directory().components.contains("loop"),
+            "an overlay merged into the shared base directory");
 
     rejects([&] { Reader alone(overlay.entry); }, "overlay opened as an artifact");
     const std::vector<std::filesystem::path> artifact{base.entry};
@@ -430,6 +488,7 @@ int main(int argc, char** argv) {
         concurrent_direct_reads();
         direct_reads_without_o_direct();
         invalid_directories();
+        parsed_directory_reuse();
         overlays();
         // Optional production-writer fixture or explicitly selected real artifact.
         if (argc == 2) {

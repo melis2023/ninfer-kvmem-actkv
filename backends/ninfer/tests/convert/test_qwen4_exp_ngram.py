@@ -240,5 +240,44 @@ def interop_main(binary):
     return 0
 
 
+def test_narrow_fp8_rows_are_written_in_large_chunks():
+    """Rows of the n-gram table's width quantize 16384 at a time whatever --rows-per-chunk says,
+    and give the same bytes as one call over every row."""
+    from tools.convert.methods import fp8_row_maxabs
+    from tools.convert.model import Model, Parameter
+    from tools.convert.sources.logical import LogicalSource
+
+    rows, width = 40000, 128
+    data = torch.randn(rows, width, generator=torch.Generator().manual_seed(7)).to(torch.bfloat16)
+    reads = []
+
+    def read(begin, end):
+        reads.append(end - begin)
+        return data.reshape(-1)[begin:end]
+
+    model = Model({"ngram": {"config": {}}})
+    model.add(Parameter("ngram/table", (rows, width), LogicalSource((rows, width), "table", read)))
+    recipe = Recipe(model)
+    recipe.assign("ngram/table", format="fp8_e4m3fn_row_fp16", method=fp8_row_maxabs)
+    (job,) = recipe.prepare(device="cpu", rows_per_chunk=512).weights
+    reads.clear()
+    codes, scales = [], []
+
+    class Output:
+        def note_error(self, source, stored):
+            pass
+
+        def write_codes(self, begin, chunk_codes, chunk_scales):
+            assert begin == sum(len(part) for part in codes)
+            codes.append(chunk_codes)
+            scales.append(chunk_scales)
+
+    job.prepared.produce(Output())
+    assert reads == [16384 * width, 16384 * width, (rows - 32768) * width]
+    whole = quantize_bf16_rows(data, scale_dtype=torch.float16)
+    assert torch.equal(torch.cat(codes), whole.codes)
+    assert torch.equal(torch.cat(scales).view(torch.int16), whole.scales.view(torch.int16))
+
+
 if __name__ == "__main__":
     raise SystemExit(interop_main(sys.argv[1]))

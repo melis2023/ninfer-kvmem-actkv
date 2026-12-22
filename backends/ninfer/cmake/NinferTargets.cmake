@@ -63,33 +63,32 @@ function(ninfer_check_source_owners)
 endfunction()
 
 # Device code is compressed in every fatbin: the INT8-family small-T attention alone instantiates
-# several hundred kernels per query width (route tiers x KV codings x batch and mask forms), and
-# uncompressed the ops archive passed the 2 GiB that a linked image can address with 32-bit
-# relocations. Compressed for size it is about 3.5x smaller; the driver expands a module when it
-# loads.
+# over a hundred kernels per query width (route tiers x KV codings x inputs), and uncompressed the
+# ops archive passed the 2 GiB that a linked image can address with 32-bit relocations. Compressed
+# for size it is about 3.5x smaller; the driver expands a module when it loads.
 set(NINFER_CUDA_FATBIN_OPTIONS "-Xfatbin=-compress-all")
 # The default (speed) mode barely shrinks these kernels; the size mode, from CUDA 12.8, does.
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
   list(APPEND NINFER_CUDA_FATBIN_OPTIONS "-compress-mode=size")
 endif()
 
-if(NINFER_CUDA_PRUNE_PTX)
-  get_filename_component(_ninfer_cuda_bin "${CMAKE_CUDA_COMPILER}" DIRECTORY)
-  find_program(NINFER_NVPRUNE nvprune HINTS "${_ninfer_cuda_bin}" REQUIRED)
-endif()
-
-function(ninfer_prune_cuda_ptx target)
-  get_target_property(_ninfer_library_type ${target} TYPE)
-  if(NINFER_CUDA_PRUNE_PTX AND _ninfer_library_type STREQUAL "STATIC_LIBRARY")
-    # Archive-only processing preserves compiler-cache entries and all selected GPU targets.
-    add_custom_command(TARGET ${target} POST_BUILD
-      COMMAND ${CMAKE_COMMAND}
-        "-DNVPRUNE=${NINFER_NVPRUNE}"
-        "-DARCHIVE=$<TARGET_FILE:${target}>"
-        "-DARCHITECTURES=$<TARGET_PROPERTY:${target},CUDA_ARCHITECTURES>"
-        -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/PruneCudaPtx.cmake"
-      VERBATIM)
+# ninfer_cuda_fp8_units(target pattern): the target's CUDA units that match the pattern convert FP8
+# values in device code. A build whose sm_86 code serves sm_89 cards (CMakeLists.txt) compiles an
+# sm_89 image for them as well: a conversion is one instruction there and a software routine on
+# sm_86, which makes an FP8 kernel up to eight times as long. Called from the directory that adds
+# the target, for units that compile for the build's architectures.
+function(ninfer_cuda_fp8_units target pattern)
+  if(NOT NINFER_SM86_SERVES_SM89)
+    return()
   endif()
+  get_target_property(units ${target} SOURCES)
+  list(FILTER units INCLUDE REGEX "${pattern}")
+  if(NOT units)
+    message(FATAL_ERROR "No source of ${target} matches ${pattern}")
+  endif()
+  set_property(SOURCE ${units} APPEND PROPERTY COMPILE_OPTIONS
+    "--generate-code=arch=compute_89,code=[sm_89]")
+  set_property(SOURCE ${units} APPEND PROPERTY COMPILE_DEFINITIONS NINFER_SM89_IMAGE=1)
 endfunction()
 
 # Whole-program device code: every device symbol is defined and used in one translation unit (no
@@ -102,19 +101,17 @@ function(ninfer_cuda_archive target)
   endif()
   target_compile_options(${target} PRIVATE
     "$<$<COMPILE_LANGUAGE:CUDA>:${NINFER_CUDA_FATBIN_OPTIONS}>")
-  ninfer_prune_cuda_ptx(${target})
+  if(NINFER_SM86_SERVES_SM89)
+    target_compile_definitions(${target} PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:NINFER_SM86_SERVES_SM89=1>)
+  endif()
 endfunction()
 
 function(ninfer_cuda_non_rdc_archive target)
   set_target_properties(${target} PROPERTIES
     CUDA_SEPARABLE_COMPILATION OFF
     CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
-  if(WIN32)
-    set_target_properties(${target} PROPERTIES CUDA_RUNTIME_LIBRARY Static)
-  endif()
-  target_compile_options(${target} PRIVATE
-    "$<$<COMPILE_LANGUAGE:CUDA>:${NINFER_CUDA_FATBIN_OPTIONS}>")
-  ninfer_prune_cuda_ptx(${target})
+  ninfer_cuda_archive(${target})
 endfunction()
 
 # Links a static archive whole into a Windows DLL and exports the `expected` explicit
@@ -158,10 +155,13 @@ function(ninfer_runtime_dll_list out_var)
   if(WIN32 AND NINFER_WINDOWS_KERNEL_DLL AND TARGET ninfer_kernels)
     list(APPEND _list "$<TARGET_FILE:ninfer_kernels>")
   endif()
+  if(WIN32 AND NINFER_SYSTEMONE_ZSTD_TARGET STREQUAL "zstd::libzstd_shared")
+    list(APPEND _list "$<TARGET_FILE:zstd::libzstd_shared>")
+  endif()
   if(WIN32 AND DEFINED FFMPEG_VCPKG_TREE)
     foreach(_ninfer_dll_glob
       "avutil-*.dll" "avcodec-*.dll" "avformat-*.dll" "swscale-*.dll"
-      "swresample-*.dll" "z.dll" "zlib1.dll" "zlib.dll")
+      "swresample-*.dll" "z.dll" "libz.dll" "zlib1.dll" "zlib.dll")
       file(GLOB _ninfer_dlls "${FFMPEG_VCPKG_TREE}/bin/${_ninfer_dll_glob}")
       list(APPEND _list ${_ninfer_dlls})
     endforeach()
@@ -201,5 +201,6 @@ function(ninfer_stage_test_runtime_dlls anchor_target)
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             ${_ninfer_test_rt_dlls}
             "$<TARGET_FILE_DIR:${anchor_target}>"
+    DEPENDS ${anchor_target}
     COMMENT "Staging runtime DLLs (FFmpeg) next to test executables")
 endfunction()

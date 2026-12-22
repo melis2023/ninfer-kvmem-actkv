@@ -27,7 +27,8 @@ bool contiguous_rows(const Tensor& out, const ProjectionPart& part) {
 bool t2_integer_parts(const PartProjectionWeights& weights, std::int32_t columns) {
     if (!t2_a8_admits(weights.policy)) { return false; }
     for (const auto& part : weights.parts) {
-        if (part.weight.qtype != QType::T2_G128_FP16 || sm70::covers(part.weight, columns) ||
+        if (part.weight.qtype != QType::T2_G128_FP16 ||
+            sm70::covers(part.weight, columns, sm70::Product::Linear) ||
             !t2_a8_supported(part.weight, columns)) {
             return false;
         }

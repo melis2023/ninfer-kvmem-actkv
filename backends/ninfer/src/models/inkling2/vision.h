@@ -9,7 +9,8 @@
 // learned scale. The class row is dropped, each 2 x 2 cell of patches becomes one row, and the
 // projector (two matrices without biases, the erf GELU between) takes it to the text model's
 // width. Matrices multiply BF16 inputs into FP32 results (cuBLAS); a matrix of GGUF block rows (a
-// llama.cpp Q8_0 mmproj) first decodes to BF16 rows in the workspace.
+// llama.cpp Q8_0 mmproj) first decodes to BF16 rows in the workspace. The attention runs in the
+// dense flash Op (16 heads of 64, no score matrix).
 //
 // The matrices are resident on the device, or (VisionPlacement::Pinned) the blocks' stay in pinned
 // host memory and pass through a window of two device slots, a block's matrices uploading on a copy
@@ -53,6 +54,8 @@ public:
 
     // The patches (BF16 [grid_h * grid_w][3 patch^2], channel, row and column within the patch,
     // on the device) to the span's rows, BF16 [span_rows][text width] in `out` on the device.
+    // The patch projection finishes reading its input on stream before the final
+    // projection writes the rows. The caller may use the same buffer for both.
     void encode(const __nv_bfloat16* patches, int grid_w, int grid_h, __nv_bfloat16* out,
                 WorkspaceArena& workspace, cudaStream_t stream) const;
 

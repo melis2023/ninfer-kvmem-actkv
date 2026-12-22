@@ -82,7 +82,8 @@ qwen4_exp::NgramTableLayout stored_rows(const artifact::Reader& reader,
     out.row_bytes = row_bytes;
     out.rows      = d.rows;
     (void)reader.geometry(part.object);
-    for (const auto& segment : reader.segments(tensor.offset, table_bytes)) {
+    for (const auto& segment :
+         reader.row_segments(tensor.offset, table_bytes, out.row_bytes, out.page_bytes)) {
         const auto& record = directory.files.at(segment.file_index);
         const std::filesystem::path file =
             segment.file_index == 0 ? artifact : artifact.parent_path() / record.path.value();

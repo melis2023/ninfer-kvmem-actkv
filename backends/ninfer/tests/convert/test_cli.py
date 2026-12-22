@@ -125,6 +125,7 @@ def configure(model, recipe, sources):
     )
     assert result.returncode == 0, result.stderr
     with Artifact(output) as artifact:
+        assert artifact.version == 4
         assert set(artifact.directory.components) == {"text"}
         assert artifact.directory.metadata == {"name": "my-training-run"}
         assert len(artifact.directory.files) > 1

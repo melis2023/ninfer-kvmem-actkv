@@ -311,6 +311,7 @@ PROFILE_ARGS: dict[str, tuple[str, ...]] = {
         "--kv-capacity", 65536,
         "--max-concurrency", 1,
         "--vision",
+        "--media-live-mib", 256,
         "--no-prefix-reuse",
     ),
     "mixed-four": _args(

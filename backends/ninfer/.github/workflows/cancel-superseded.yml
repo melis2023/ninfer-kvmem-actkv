@@ -1,15 +1,10 @@
-# Cancels a pull request's runs that are still queued or in progress once it is merged or closed.
-# Its CI runs sit in their own concurrency group (refs/pull/N/merge), so master's run of the merge
-# does not cancel them, and they would otherwise build on to the end for nothing.
-#
-# pull_request_target runs in this repository with a token that can cancel runs, also for a pull
-# request from a fork; it checks out no code, so nothing from the pull request runs here.
-name: Cancel superseded runs
+# Only an unmerged close discards the PR's outstanding checks. The trigger is pull_request:
+# GitHub blocks pull_request_target in public repositories by default (enforced 2026-12-02). A
+# fork's close gets a read-only token, so its runs stay; the job then logs "could not cancel".
+name: Cancel abandoned PR checks
 
 on:
-  push:
-    branches: [master]
-  pull_request_target:
+  pull_request:
     types: [closed]
 
 permissions:
@@ -17,21 +12,8 @@ permissions:
   contents: read
 
 jobs:
-  master:
-    if: github.event_name == 'push'
-    name: Cancel older master builds and publishers
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3.11 .github/scripts/cancel-master-builds.py
   cancel:
-    if: github.event_name == 'pull_request_target'
+    if: github.event.pull_request.merged == false
     name: Cancel the pull request's runs
     runs-on: ubuntu-24.04
     steps:
@@ -39,7 +21,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          runs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" \
+          runs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$SHA&per_page=100" \
             --jq '.workflow_runs[] | select(.status != "completed") | "\(.id) \(.name)"')"
           while read -r id name; do
             [[ -n "$id" && "$id" != "$GITHUB_RUN_ID" ]] || continue

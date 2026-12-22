@@ -4,7 +4,6 @@
 //    added with and without a bias, each with the next projection's RMS-normed input;
 //  - rotate_qkv: the 2D RoPE of Q and K by the patch's row and column (wide and tall grids, angles
 //    past 70 radians), V with its bias only, allowing the error FP32 angles carry;
-//  - softmax_rows over key counts within and past one block's threads;
 //  - swiglu, gelu_bias (the erf GELU, its negative tail too);
 //  - unfold of grids that divide into cells and grids padded with zero rows and columns;
 //  - span: the learned start, newline and end rows around the aligner's rows plus their bias.
@@ -206,26 +205,6 @@ void rotate_qkv(int grid_w, int grid_h, std::mt19937& rng) {
                                         std::to_string(grid_h) + ": " + tally.str());
 }
 
-void softmax_rows(int rows, int keys, std::mt19937& rng) {
-    const auto s = normal(std::size_t(rows) * keys, 4.0f, rng);
-    Device<float> ds(s);
-    Device<bf16> p(s.size());
-    vk::softmax_rows(ds.p, rows, keys, p.p, nullptr);
-    const auto got = p.host();
-    Tally tally;
-    for (int r = 0; r < rows; ++r) {
-        const float* row = s.data() + std::size_t(r) * keys;
-        const double m   = *std::max_element(row, row + keys);
-        double sum       = 0.0;
-        for (int j = 0; j < keys; ++j) { sum += std::exp(row[j] - m); }
-        for (int j = 0; j < keys; ++j) {
-            tally.add(got[std::size_t(r) * keys + j], std::exp(row[j] - m) / sum);
-        }
-    }
-    report(tally.within(0.01, 1.0), "softmax_rows " + std::to_string(rows) + " x " +
-                                        std::to_string(keys) + ": " + tally.str());
-}
-
 void swiglu(int patches, std::mt19937& rng) {
     const auto gu = normal(std::size_t(patches) * 2 * kWidth, 2.0f, rng);
     Device<float> dg(gu);
@@ -338,8 +317,6 @@ int main() {
         residual(2, false, false, rng);
         rotate_qkv(74, 3, rng);
         rotate_qkv(3, 71, rng);
-        softmax_rows(4, 37, rng);
-        softmax_rows(3, 4096, rng);
         swiglu(7, rng);
         gelu_bias(4, rng);
         unfold(9, 6, 64, rng);

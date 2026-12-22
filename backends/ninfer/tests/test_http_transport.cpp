@@ -28,6 +28,49 @@ int check(bool condition, const char* message) {
     return 1;
 }
 
+int test_lora_header() {
+    using namespace ninfer::serve;
+    int failures = 0;
+    ninfer::product::SteeringFlags flags;
+    GenerationRequest request;
+    httplib::Response plain;
+    set_lora_header(plain, flags, request);
+    failures += check(!plain.has_header("X-NInfer-LoRA"), "an unloaded model advertised LoRA");
+
+    flags.lora_adapters = {{.path = "private/a.gguf"},
+                           {.path = u8"private/б.gguf", .scale = 0.5F},
+                           {.path = "private/c.gguf", .scale = 0.0F}};
+    const auto header   = [&] {
+        httplib::Response response;
+        set_lora_header(response, flags, request);
+        prepare_sse_response(response);
+        const auto value = response.get_header_value("X-NInfer-LoRA");
+        for (const unsigned char c : value) {
+            failures += check(c >= 32 && c < 127, "LoRA header contains a non-ASCII byte");
+        }
+        return RequestJson::parse(value);
+    };
+    const auto defaults = header();
+    failures +=
+        check(defaults.size() == 2 && defaults[0]["id"] == 0 && defaults[0]["name"] == "a.gguf" &&
+                  defaults[0]["scale"] == 1 && defaults[1]["name"] == "\u0431.gguf" &&
+                  defaults[1]["scale"] == 0.5 && defaults[1]["source"] == "default",
+              "the active LoRA list lost startup scales or exposed a directory");
+    request.lora.emplace();
+    failures += check(header() == RequestJson::array(), "an empty request list inherited defaults");
+    flags.lora_init_without_apply = true;
+    request.lora.reset();
+    failures += check(header() == RequestJson::array(), "inactive startup adapters were reported");
+    request.lora = std::vector<ninfer::LoraScale>{
+        {.id = 0, .scale = 1.0F}, {.id = 2, .scale = -0.25F}, {.id = 0, .scale = 0.0F}};
+    const auto selected = header();
+    failures +=
+        check(selected.size() == 1 && selected[0]["id"] == 2 && selected[0]["name"] == "c.gguf" &&
+                  selected[0]["scale"] == -0.25 && selected[0]["source"] == "request",
+              "the LoRA header did not report the effective request override");
+    return failures;
+}
+
 int test_sse_transport() {
     using namespace std::chrono_literals;
     int failures = 0;
@@ -414,8 +457,9 @@ int test_successor_binds_over_time_wait() {
 } // namespace
 
 int main() {
-    int failures = test_ngram_identity() + test_ngram_generation() + test_sse_transport() +
-                   test_sse_response_headers() + test_prompt_json_member_order();
+    int failures = test_lora_header() + test_ngram_identity() + test_ngram_generation() +
+                   test_sse_transport() + test_sse_response_headers() +
+                   test_prompt_json_member_order();
 #if defined(__linux__) || defined(_WIN32)
     failures += test_inherited_socket_liveness();
 #endif

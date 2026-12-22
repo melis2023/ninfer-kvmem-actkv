@@ -664,7 +664,10 @@ def validate_mtp(gguf: GGUFFile, experts: int, config: dict | None = None) -> No
         raise ValueError(f"{gguf.path}: tensor set mismatch (missing {missing}, extra {extra})")
     for name, (shape, kind) in expected.items():
         info = gguf.tensors[name]
-        if info.shape != shape or not _stored(info, kind):
+        # A vector may be stored as a one-row matrix, as in the text layers (Unsloth's UD-Q8_K_XL
+        # stores the MTP block's ffn_gate_inp_shexp so).
+        vector = kind == "direct" and len(shape) == 1 and info.shape == (1, *shape)
+        if (info.shape != shape and not vector) or not _stored(info, kind):
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
     if gguf.truncated():
         raise ValueError(f"{gguf.path}: the data section is truncated")
@@ -1074,20 +1077,21 @@ def _group_moe(recipe, m: str, experts: int, formats: dict[str, str]) -> None:
 
 
 def configure_ngram_gguf(model, recipe, table):
-    """Bind IQ4_NL or Q8_0 table rows and hash their unchanged stored bytes."""
+    """Bind BF16, IQ4_NL or Q8_0 table rows and hash their unchanged stored bytes."""
     if not isinstance(table, GGUFFile):
         raise ValueError("--source ngram must name the release's n-gram table shard (.gguf)")
     descriptor = model.components["ngram"]["config"]
     source = ngram_source(table, descriptor["rows"], descriptor.get("row_width", NGRAM_WIDTH))
-    descriptor["format"] = source.read_encoded(0, 1).format
-    if descriptor["format"] not in ("gguf_iq4_nl", "gguf_q8_0"):
-        raise ValueError("the n-gram GGUF table must contain IQ4_NL or Q8_0 rows")
+    direct = source.read_encoded is None
+    descriptor["format"] = "bf16" if direct else source.read_encoded(0, 1).format
+    if descriptor["format"] not in ("bf16", "gguf_iq4_nl", "gguf_q8_0"):
+        raise ValueError("the n-gram GGUF table must contain BF16, IQ4_NL or Q8_0 rows")
     size = table.info(NGRAM_TENSOR).nbytes
     print(f"hashing the n-gram table ({size / 1e9:.1f} GB)", flush=True)
     descriptor["table_sha256"] = table_digest(table)
     if "ngram/table" in model.parameters:
-        recipe.assign("ngram/table", format=descriptor["format"], method=import_encoded,
-                      source=source)
+        recipe.assign("ngram/table", format=descriptor["format"],
+                      method=cast_direct if direct else import_encoded, source=source)
 
 
 def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf16=False):
@@ -1297,7 +1301,15 @@ def check_hash_constants(gguf: GGUFFile, descriptor: dict) -> None:
 
 
 def ngram_source(gguf: GGUFFile, rows_count: int, row_width: int = NGRAM_WIDTH) -> LogicalSource:
+    """The table's rows: ggml blocks as encoded rows, or a BF16 table's words as values."""
+
     info = gguf.info(NGRAM_TENSOR)
+    if info.shape == (rows_count, row_width) and info.type_id == TYPE_BF16:
+        def read(begin: int, end: int) -> torch.Tensor:
+            words = gguf.tensor_bytes(NGRAM_TENSOR, 2 * begin, 2 * end)
+            return torch.from_numpy(words).view(torch.bfloat16)
+
+        return LogicalSource(info.shape, f"{gguf.path}:{NGRAM_TENSOR}", read)
     if info.shape != (rows_count, row_width) or info.type_id not in GGUF_FORMATS_BY_TYPE:
         raise ValueError(f"{gguf.path}: {NGRAM_TENSOR} is {info.type_name} {info.shape}")
     return block_source(gguf, NGRAM_TENSOR, (rows_count, row_width), rows())

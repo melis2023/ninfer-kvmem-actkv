@@ -215,6 +215,15 @@ struct ExpertResidencyStats {
     std::uint64_t admitted          = 0;
     std::uint64_t transferred_bytes = 0;
     std::uint32_t slots             = 0;
+    // Flash-Next GGUF. Buffered reads in miss service and in the cache/prompt
+    // ring are disjoint. Service time includes those misses' reads.
+    std::uint64_t miss_requests        = 0;
+    std::uint64_t miss_service_ns      = 0;
+    std::uint64_t miss_read_bytes      = 0;
+    std::uint64_t miss_read_ns         = 0;
+    std::uint64_t cache_read_bytes     = 0;
+    std::uint64_t cache_grown_bytes    = 0;
+    std::uint64_t cache_released_bytes = 0;
 };
 
 } // namespace ninfer

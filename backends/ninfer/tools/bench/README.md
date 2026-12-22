@@ -4,6 +4,12 @@ Maintainer orchestration for the public `ninfer_bench` throughput tool, serving 
 runners, and the external Serve TTFT client. Correctness is owned by the affected suites under
 [`tests/`](https://iamwavecut.github.io/ninfer-all/tests/).
 
+Use `compare_contexts.py` for the [single-GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
+From a checkout with the source revision, run `python3.11 tools/bench/compare_contexts.py`
+against a server on port 18431. Use `--url` for another address. Each JSON line records a request,
+including the server timings and hashes of the input IDs and output text. Exclude `rep=0` for both
+lengths. The client rejects duplicate 32-token spans and any prefix cache hit.
+
 ## Interleaved A/B between two builds
 
 `run_interleaved_ab.py` compares two executables by alternating them **inside** each repetition.

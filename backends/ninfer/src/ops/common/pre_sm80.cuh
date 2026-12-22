@@ -14,6 +14,12 @@
 #    define NINFER_PRE_SM80_DEVICE 1
 #endif
 
+// Pascal device code (sm_60, sm_61): no tensor cores, no __nanosleep or __match_any_sync, and a
+// 48 KiB per-block shared-memory limit.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+#    define NINFER_PASCAL_DEVICE 1
+#endif
+
 // Turing device code: the Turing forms of the sm_80 instructions (sm75_mma.cuh) replace them. A
 // build of several architectures selects them in its Turing image alone, so its other images keep
 // their own instructions (ops/common/device_tier.h).
@@ -38,14 +44,28 @@
 
 namespace ninfer::ops::pre_sm80 {
 
-// Four signed 8-bit products summed into c: dp4a exists from sm_61, which every supported pre-sm_80
-// image (Volta, Turing) is past.
-__device__ __forceinline__ int dp4a_s8(int a, int b, int c) { return __dp4a(a, b, c); }
-
 __device__ __forceinline__ unsigned lane_id() {
     unsigned lane;
     asm("mov.u32 %0, %%laneid;" : "=r"(lane));
     return lane;
+}
+
+// Signed 4x8-bit dot product accumulated into c: hardware __dp4a on sm_61 and newer, exact
+// software byte products on sm_60 (GP100 lacks dp4a).
+__device__ __forceinline__ int dp4a_s8(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    const int a0 = static_cast<signed char>(static_cast<unsigned>(a) & 0xffu);
+    const int a1 = static_cast<signed char>((static_cast<unsigned>(a) >> 8) & 0xffu);
+    const int a2 = static_cast<signed char>((static_cast<unsigned>(a) >> 16) & 0xffu);
+    const int a3 = static_cast<signed char>((static_cast<unsigned>(a) >> 24) & 0xffu);
+    const int b0 = static_cast<signed char>(static_cast<unsigned>(b) & 0xffu);
+    const int b1 = static_cast<signed char>((static_cast<unsigned>(b) >> 8) & 0xffu);
+    const int b2 = static_cast<signed char>((static_cast<unsigned>(b) >> 16) & 0xffu);
+    const int b3 = static_cast<signed char>((static_cast<unsigned>(b) >> 24) & 0xffu);
+    return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+#endif
 }
 
 __device__ __forceinline__ float2 bf16x2_bits_to_float2(unsigned bits) {

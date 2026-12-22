@@ -49,6 +49,13 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     return options;
 }
 
+// The Vision scenario observes when the tower runs, so no embedding outlives its request.
+ninfer::EngineOptions vision_engine_options(const char* artifact) {
+    ninfer::EngineOptions options  = engine_options(artifact);
+    options.vision_embedding_cache = false;
+    return options;
+}
+
 ninfer::EngineOptions host_restore_engine_options(const char* artifact) {
     ninfer::EngineOptions options;
     options.artifact_path                        = artifact;
@@ -327,8 +334,9 @@ std::optional<RegisteredFrontendGoldens> registered_frontend_goldens(
         return RegisteredFrontendGoldens{16, 18, ninfer::PrefixReusePath::PrivateTurnClosure};
     }
     // The host-restore scenario edits the replayed reply so that it diverges from the endpoint;
-    // Qwen3.8 then restores from the turn closure, as Qwen3.6 does.
-    if (model_name == "qwen3.8-27b") {
+    // Qwen3.8 then restores from the turn closure, as Qwen3.6 does. The -fp8 conversion carries
+    // the same tokenizer and chat template, so it shares the goldens.
+    if (model_name == "qwen3.8-27b" || model_name == "qwen3.8-27b-fp8") {
         return RegisteredFrontendGoldens{58, 18, ninfer::PrefixReusePath::PrivateTurnClosure};
     }
     return std::nullopt;
@@ -2047,6 +2055,26 @@ int exercise_slot_persistence(const char* artifact) {
         std::cerr << "restore accepted a corrupt snapshot\n";
         return 1;
     }
+    {
+        // One bit of the saved session is wrong.
+        const std::string damaged = (directory / "damaged.bin").string();
+        std::filesystem::copy_file(first_file, damaged);
+        std::fstream file(damaged, std::ios::binary | std::ios::in | std::ios::out);
+        const auto middle = static_cast<std::streamoff>(std::filesystem::file_size(damaged) / 2);
+        file.seekg(middle);
+        const char byte = static_cast<char>(file.get() ^ 1);
+        file.seekp(middle);
+        file.put(byte);
+        file.close();
+        bool damage_refused = false;
+        try {
+            (void)engine.restore_slot(0, damaged);
+        } catch (const std::invalid_argument&) { damage_refused = true; }
+        if (!damage_refused) {
+            std::cerr << "restore accepted a damaged snapshot\n";
+            return 1;
+        }
+    }
     const ninfer::SlotRestoreResult restored = engine.restore_slot(0, first_file);
     if (restored.session_digest != saved_digest || restored.tokens != saved_tokens) {
         std::cerr << "restore did not reproduce the saved session\n";
@@ -2067,6 +2095,59 @@ int exercise_slot_persistence(const char* artifact) {
     const std::uint32_t erased = engine.erase_slot(0, next.session_digest);
     if (!erase_refused || erased == 0 || engine.slot_states()[0].retained) {
         std::cerr << "erase did not honor its digest precondition or leave the slot vacant\n";
+        return 1;
+    }
+    std::filesystem::remove_all(directory);
+    return 0;
+}
+
+// A saved session returns into a pool that idle sessions and prefixes fill: the least recently used
+// give up their room, and one that a file holds is written back first.
+int exercise_slot_restore_pressure(const char* artifact) {
+    const std::filesystem::path directory =
+        std::filesystem::temp_directory_path() / "ninfer-slot-pressure-test";
+    std::filesystem::remove_all(directory);
+    std::filesystem::create_directories(directory);
+
+    ninfer::EngineOptions options;
+    options.artifact_path                        = artifact;
+    options.max_context                          = 512;
+    options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(512);
+    options.prefill_chunk                        = 256;
+    options.context_cache.device_state_slots     = 4;
+    options.context_cache.host_state_slots       = 4;
+    options.context_cache.host_kv_capacity_bytes = std::size_t{64} << 20U;
+    options.context_cache.max_private_continuations         = 4;
+    options.context_cache.max_shared_prefixes               = 2;
+    options.context_cache.max_long_anchors_per_continuation = 0;
+    ninfer::RequestOptions request;
+    request.execution.requested_output_tokens = 4;
+    request.execution.sampling.temperature    = 0.0F;
+    request.stop.include_model_defaults       = false;
+    const auto conversation                   = [](const std::string& word) {
+        std::string text = "Analyze:";
+        for (int index = 0; index < 380; ++index) { text += ' ' + word; }
+        return slot_conversation({text});
+    };
+
+    ninfer::Engine engine(std::move(options));
+    const auto first       = engine.generate(engine.prepare(conversation("alpha")), request);
+    const std::string file = (directory / "first.bin").string();
+    if (first.slot < 0) {
+        std::cerr << "slot pressure: the first session was not retained\n";
+        return 1;
+    }
+    const auto saved = engine.save_slot(static_cast<std::uint32_t>(first.slot), file);
+    for (const char* word : {"beta", "gamma", "delta"}) {
+        (void)engine.generate(engine.prepare(conversation(word)), request);
+    }
+    const auto before   = engine.runtime_stats();
+    const auto restored = engine.restore_slot(0, file);
+    const auto after    = engine.runtime_stats();
+    if (restored.session_digest != saved.session_digest || restored.tokens != saved.tokens ||
+        after.pressure_private_owners_evicted + after.pressure_shared_owners_evicted <=
+            before.pressure_private_owners_evicted + before.pressure_shared_owners_evicted) {
+        std::cerr << "slot pressure: the session did not return in place of idle ones\n";
         return 1;
     }
     std::filesystem::remove_all(directory);
@@ -3119,6 +3200,47 @@ int exercise_rewrite_branch(const char* artifact) {
     return 0;
 }
 
+// A second prefill of an image without prefix reuse takes the tower's rows from the prepared-media
+// cache and continues with the same tokens.
+int exercise_vision_embedding_cache(const char* artifact) {
+    ninfer::Engine engine(engine_options(artifact));
+    const auto generate = [&engine] {
+        ninfer::MessagePart image;
+        image.kind              = ninfer::MessagePartKind::Media;
+        image.media.kind        = ninfer::MediaKind::Image;
+        image.media.bytes       = gradient_ppm();
+        image.media.media_type  = "image/x-portable-pixmap";
+        image.media.source_name = "inline.ppm";
+        ninfer::ChatMessage message;
+        message.role = ninfer::ChatRole::User;
+        message.parts.push_back(std::move(image));
+        message.parts.push_back(ninfer::MessagePart{
+            .kind = ninfer::MessagePartKind::Text, .text = "What is visible?", .media = {}});
+        ninfer::PromptInput input;
+        input.messages.push_back(std::move(message));
+        input.options.enable_thinking = false;
+        ninfer::RequestOptions options;
+        options.execution.requested_output_tokens = 8;
+        options.execution.sampling.temperature    = 0.0F;
+        options.execution.allow_prefix_reuse      = false;
+        options.stop.include_model_defaults       = false;
+        return engine.generate(engine.prepare(std::move(input)), options);
+    };
+    const ninfer::GenerationResult encoded = generate();
+    const ninfer::GenerationResult cached  = generate();
+    if (!(encoded.timings.vision_seconds > 0.0) || cached.timings.vision_seconds != 0.0 ||
+        encoded.reused_prompt_tokens != 0 || cached.reused_prompt_tokens != 0 ||
+        encoded.generated_token_ids.size() != 8 ||
+        cached.generated_token_ids != encoded.generated_token_ids) {
+        std::cerr << "a repeated image did not take its rows from the embedding cache: vision="
+                  << encoded.timings.vision_seconds << ',' << cached.timings.vision_seconds
+                  << " reused=" << encoded.reused_prompt_tokens << ','
+                  << cached.reused_prompt_tokens << '\n';
+        return 1;
+    }
+    return 0;
+}
+
 int exercise_vision(ninfer::Engine& engine) {
     const auto image_bytes = gradient_ppm();
     auto image_part        = [](const std::vector<std::uint8_t>& bytes, std::string name) {
@@ -3853,8 +3975,11 @@ int exercise_artifact(const char* artifact) {
     }
     if (const int result = exercise_rewrite_branch(artifact); result != 0) { return result; }
     {
-        ninfer::Engine engine(engine_options(artifact));
+        ninfer::Engine engine(vision_engine_options(artifact));
         if (const int result = exercise_vision(engine); result != 0) { return result; }
+    }
+    if (const int result = exercise_vision_embedding_cache(artifact); result != 0) {
+        return result;
     }
     if (const int result = exercise_host_restore(artifact); result != 0) { return result; }
     if (const int result = exercise_disk_kv_shutdown_restore(artifact); result != 0) {
@@ -4739,8 +4864,10 @@ int run() {
     int result                      = 0;
     try {
         if (scenario == "vision") {
-            ninfer::Engine engine(engine_options(artifact));
+            ninfer::Engine engine(vision_engine_options(artifact));
             result = exercise_vision(engine);
+        } else if (scenario == "vision-embedding-cache") {
+            result = exercise_vision_embedding_cache(artifact);
         } else if (scenario == "all") {
             result = exercise_artifact(artifact);
         } else if (scenario == "host-restore") {
@@ -4820,6 +4947,8 @@ int run() {
             result = exercise_endpoint_adopts_unaliased_anchor(artifact);
         } else if (scenario == "slot-persistence") {
             result = exercise_slot_persistence(artifact);
+        } else if (scenario == "slot-restore-pressure") {
+            result = exercise_slot_restore_pressure(artifact);
         } else if (scenario == "worker-failure-recovery") {
             result = exercise_worker_failure_recovery(artifact);
         } else {

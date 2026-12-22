@@ -235,8 +235,13 @@ PinnedResultPool::Handle PinnedResultPool::acquire() {
 
 VisionWorkspacePlan plan_vision_window_workspace(const Parameters& parameters,
                                                  std::uint32_t max_merged_tokens) {
-    const VisionConfig& config = parameters.model.config().vision.value();
-    const VisionParameters& vision = parameters.vision.value();
+    return plan_vision_window_workspace(parameters.model.config().vision.value(),
+                                        parameters.vision.value(), max_merged_tokens);
+}
+
+VisionWorkspacePlan plan_vision_window_workspace(const VisionConfig& config,
+                                                 const VisionParameters& vision,
+                                                 std::uint32_t max_merged_tokens) {
     // A general region sized by the encode itself places the handoff right after the encode
     // scratch instead of after the Text workspace.
     const VisionWorkspacePlan compact =

@@ -38,6 +38,7 @@ add_library(ninfer_runtime_support STATIC
   ${CMAKE_CURRENT_BINARY_DIR}/engine/device_profiles_builtin.cpp
   engine/host_memory.cpp
   engine/kv_capacity.cpp
+  engine/prompt_scores.cpp
   engine/public_types.cpp
   prefix_cache/block_hash.cpp
   prefix_cache/prefix_index.cpp
@@ -53,9 +54,11 @@ add_library(ninfer_engine STATIC
   engine/action_engine.cpp
   engine/model_instance.cpp
   engine/qwen4_exp_core.cpp
-  engine/muse_glimmer_core.cpp
   engine/gemma4_core.cpp
   engine/flint_core.cpp
+  engine/sequence_core.cpp
+  engine/mistral5_core.cpp
+  engine/muse_glimmer_core.cpp
   engine/inkling2_core.cpp
   engine/deepseek_v41_core.cpp
   engine/hy4_flash_core.cpp

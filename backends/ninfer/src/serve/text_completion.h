@@ -35,6 +35,11 @@ struct TextCompletionResponseOptions {
     // OpenAI: stream_options.include_usage, and echo (the prompt text precedes the completion).
     bool include_usage = false;
     bool echo          = false;
+    // OpenAI: logprobs, the alternatives each token's record reports (0 to kMaximumTokenLogprobs),
+    // unset for no logprobs object; with echo the prompt's tokens come first. vLLM's
+    // return_tokens_as_token_ids names each token "token_id:<id>" instead of by its text.
+    std::optional<int> logprobs;
+    bool tokens_as_ids = false;
     // llama.cpp: the generated token ids in the response (return_tokens), and the response fields
     // to keep (response_fields; "a/b" names a nested one). Empty keeps every field.
     bool return_tokens = false;

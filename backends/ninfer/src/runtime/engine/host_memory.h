@@ -19,10 +19,11 @@ resolve_auto_host_cache(const ContextCacheOptions& requested, std::uint64_t avai
                         std::optional<std::uint64_t> total_bytes,
                         std::uint64_t extra_reserve_bytes);
 
-// resolve_auto_host_cache on this machine's memory now; the options unchanged without
-// host_cache_auto. Throws when the platform reports no available memory.
+// resolve_auto_host_cache on this machine's memory now, within what shared GPU memory can still
+// lock on the devices of `device` where the platform reports it (pinnable_host_memory_bytes); the
+// options unchanged without host_cache_auto. Throws when the platform reports no available memory.
 [[nodiscard]] ContextCacheOptions
 resolve_auto_host_cache_now(const ContextCacheOptions& requested,
-                            std::uint64_t extra_reserve_bytes);
+                            std::uint64_t extra_reserve_bytes, const DeviceContext& device);
 
 } // namespace ninfer::runtime

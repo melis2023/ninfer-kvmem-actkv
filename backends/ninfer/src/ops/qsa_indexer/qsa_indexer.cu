@@ -1,14 +1,15 @@
 // ninfer::ops - the block indexer of Qwen3.8-Flash-Next's sparse attention (contract in
 // include/ninfer/ops/qsa_indexer.h). Pooling runs one CTA per completed block. Selection scores the
-// blocks into workspace, a few tokens with CTAs of up to eight queries and a span of blocks, prompts
-// in tiles of tokens x blocks (grids sized by the capacity, so a graph replays them at any
-// position), then one
-// CTA per query runs a four-pass radix select of the 512th key and two ordered passes that keep
-// ties at the lower block index and write the blocks in increasing order
-// (ops/common/radix_select.cuh). Past 4,096 blocks, a few queries' selections run split: a CTA per
-// 4,096 blocks keeps its part's best 512, and the last CTA of the query selects among those.
+// blocks into workspace, a few tokens with CTAs of up to eight queries and a span of blocks,
+// prompts in tiles of tokens x blocks (grids sized by the capacity, so a graph replays them at any
+// position). Up to 6,144 blocks, one CTA per query then runs a radix select of the 512th key and
+// two ordered passes that keep ties at the lower block index and write the blocks in increasing
+// order (ops/common/radix_select.cuh). A longer row is cut into parts of 4,096 blocks: the query's
+// bound, a key that a sample of the row places below its 512th, lets each part keep the few keys of
+// at least the bound in one read of the row, and one CTA selects the query's 512 among those.
 #include "ninfer/ops/qsa_indexer.h"
 #include "ops/common/direct_weight.cuh"
+#include "ops/common/fp8_device.cuh"
 #include "ninfer/ops/rope.h"
 
 #include "core/device_launch.h"
@@ -20,6 +21,7 @@
 #include "ops/common/mma.cuh"
 #include "ops/common/pre_sm80.cuh"
 #include "ops/common/radix_select.cuh"
+#include "ops/common/rope_angle.cuh"
 
 #include <cuda/atomic>
 #include <cuda_bf16.h>
@@ -44,9 +46,73 @@ constexpr int kThreads     = 512;
 
 // Each physical KV page contains 16 independently scored blocks. Selection
 // and tie breaking always use the logical block number.
+__device__ __forceinline__ std::int64_t key_row(int block, const int* pages) {
+    return pages ? std::int64_t(pages[block / 16]) * 16 + block % 16 : block;
+}
 __device__ __forceinline__ std::int64_t key_offset(int block, const int* pages) {
-    const auto physical = pages ? std::int64_t(pages[block / 16]) * 16 + block % 16 : block;
-    return physical * kHeadDim;
+    return key_row(block, pages) * kHeadDim;
+}
+
+// Bytes of a row of INT8 pooled keys: 128 values, then their FP32 scale.
+constexpr int kInt8Row = kQsaPooledInt8Row;
+
+// The pooled keys' formats (qsa_indexer.h), a template choice of the kernels that read or write
+// them.
+constexpr int kKeysFp32 = 0;
+constexpr int kKeysBf16 = 1;
+constexpr int kKeysInt8 = 2;
+constexpr int kKeysFp8  = 3;
+
+// Four E4M3 codes, the low byte first, as FP32. sm_89 and newer convert pairs in one instruction.
+// Elsewhere cuda_fp8.h's conversion is a software routine, and a code's seven magnitude bits moved
+// into an FP16's exponent and mantissa give the same value times 2^-8: the exponent biases are 7 and
+// 15, and an E4M3 subnormal (exponent 0) lands on an FP16 subnormal. FP16 to FP32 and the product
+// with 2^8 are exact, so both paths read every finite code exactly.
+__device__ __forceinline__ float4 e4m3x4_to_float4(unsigned codes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const __half2_raw low  = __nv_cvt_fp8x2_to_halfraw2(
+        static_cast<__nv_fp8x2_storage_t>(codes & 0xffffu), __NV_E4M3);
+    const __half2_raw high = __nv_cvt_fp8x2_to_halfraw2(
+        static_cast<__nv_fp8x2_storage_t>(codes >> 16), __NV_E4M3);
+    const float2 a = __half22float2(__half2(low)), b = __half22float2(__half2(high));
+    return make_float4(a.x, a.y, b.x, b.y);
+#else
+    // Codes 0 and 1 at bits 8-15 and 24-31, then 2 and 3: each one's sign at an FP16's bit 15 and
+    // its magnitude at bits 7-13.
+    const unsigned spread[2] = {__byte_perm(codes, 0u, 0x1404u), __byte_perm(codes, 0u, 0x3424u)};
+    float2 pair[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const unsigned bits = (spread[i] & 0x80008000u) | ((spread[i] >> 1) & 0x3f803f80u);
+        pair[i]             = __half22float2(*reinterpret_cast<const __half2*>(&bits));
+    }
+    return make_float4(pair[0].x * 256.0f, pair[0].y * 256.0f, pair[1].x * 256.0f,
+                       pair[1].y * 256.0f);
+#endif
+}
+
+// Dims [4 quad, 4 quad + 4) of row `row` of the pooled keys: FP32, BF16 widened, INT8 read as
+// q * scale, or E4M3 widened.
+template <int Keys>
+__device__ __forceinline__ float4 key_quad(const void* keys, std::int64_t row, int quad) {
+    if constexpr (Keys == kKeysBf16) {
+        const uint2 bits = reinterpret_cast<const uint2*>(static_cast<const __nv_bfloat16*>(keys) +
+                                                          row * kHeadDim)[quad];
+        return make_float4(__uint_as_float(bits.x << 16), __uint_as_float(bits.x & 0xffff0000u),
+                           __uint_as_float(bits.y << 16), __uint_as_float(bits.y & 0xffff0000u));
+    } else if constexpr (Keys == kKeysFp8) {
+        return e4m3x4_to_float4(reinterpret_cast<const unsigned*>(
+            static_cast<const unsigned char*>(keys) + row * kHeadDim)[quad]);
+    } else if constexpr (Keys == kKeysInt8) {
+        const auto* base  = static_cast<const unsigned char*>(keys) + row * kInt8Row;
+        const char4 q     = reinterpret_cast<const char4*>(base)[quad];
+        const float scale = *reinterpret_cast<const float*>(base + kHeadDim);
+        return make_float4(static_cast<float>(q.x) * scale, static_cast<float>(q.y) * scale,
+                           static_cast<float>(q.z) * scale, static_cast<float>(q.w) * scale);
+    } else {
+        return reinterpret_cast<const float4*>(static_cast<const float*>(keys) +
+                                               row * kHeadDim)[quad];
+    }
 }
 
 // The scalar scoring CTA: eight warps of eight blocks a pass, for up to kScoreQueries queries.
@@ -68,14 +134,25 @@ constexpr int kTensorBlocks = 128;
 // eight dependent stages cost 9-25 us, which a context of 525-700 blocks does not repay.
 constexpr int kTileMinTokens   = 64;
 constexpr int kTensorMinTokens = 80;
-// A split selection's part: a CTA of each query keeps the best 512 of every 4,096 blocks, then the
-// query's last CTA selects 512 of those, where one CTA read every block four to six times.
-constexpr int kPartBlocks = 4096;
-// The keys a split selection's CTA holds in shared memory (32 KiB): a part's 4,096, or the
-// candidates of up to 16 parts (65,536 blocks); more candidates are read from global memory.
-constexpr int kSelectCache = 8192;
+// A split selection's part, and the blocks past which rows split: one CTA reads a whole row three
+// to five times, which below about 6,000 blocks costs less than the split's stages (RTX 4090, 1-8
+// queries).
+constexpr int kPartBlocks  = 4096;
+constexpr int kWholeBlocks = 3 * kPartBlocks / 2;
+// How many times a split selection's parts may fill the SMs in one launch (one_select_launch). On
+// an RTX 4090 (128 SMs), 3-8 queries over a capacity of 64 parts take 1-3 us less in one launch
+// than in three at most depths.
+constexpr int kOneLaunchWaves = 4;
+// The kept keys a query's parts share, with their blocks: its last CTA holds both in shared memory
+// (32 KiB). A row that keeps more (thousands of ties at the bound) is selected whole.
+constexpr int kRowEntries = 4096;
+constexpr int kMaxParts   = 1024; // of the 4,194,240 blocks a call takes at most
+// The stride of a row's sample: about 1,024 keys, or one in 96 of a longer row.
+constexpr int kSampleKeys   = 1024;
+constexpr int kSampleStride = 96;
+constexpr int kMostSamples  = 4096;
 // Each query's keys take four bytes a block, and queries are selected independently, so a call past
-// the caller's key budget runs span after span of a multiple of this many queries in it.
+// the caller's budget runs span after span of a multiple of this many queries in it.
 constexpr int kSelectSpan = 256;
 
 // A scalar scoring CTA's queries and passes of kPassBlocks blocks.
@@ -129,7 +206,7 @@ struct QsaRope {
 // cos and sin of pair `pair` at `position` under YaRN.
 __device__ __forceinline__ void yarn_sincos(const QsaRope& rope, int pair, int position,
                                             float* sine, float* cosine) {
-    sincosf(static_cast<float>(position) * rope.inverse_frequency[pair], sine, cosine);
+    rope_sincos(static_cast<float>(position), rope.inverse_frequency[pair], sine, cosine);
     *sine *= rope.attention_factor;
     *cosine *= rope.attention_factor;
 }
@@ -158,8 +235,7 @@ __device__ void norm_rope_row(float* values, DirectWeight weight, float eps, boo
         if constexpr (Yarn) {
             yarn_sincos(rope, lane128, position, &sine, &cosine);
         } else {
-            const float angle = static_cast<float>(position) * rope_frequency(lane128);
-            sincosf(angle, &sine, &cosine);
+            rope_sincos(static_cast<float>(position), rope_frequency(lane128), &sine, &cosine);
         }
         const float x1 = values[lane128], x2 = values[lane128 + kRotaryPairs];
         values[lane128]                = x1 * cosine - x2 * sine;
@@ -190,12 +266,14 @@ __device__ __forceinline__ void advance_tail(const __nv_bfloat16* projection, in
 // One 128-thread CTA per block completing in the call: mean of its four raw keys (from the tail
 // or the projection), norm, rope at the block's first position. The grid covers every block a call
 // of `tokens` can complete; a CTA past the call's completed blocks has nothing to do. With `next`
-// (a call of one CTA) the CTA then moves the tail over the call, as qsa_tail_kernel does.
-template <bool Yarn>
+// (a call of one CTA) the CTA then moves the tail over the call, as qsa_tail_kernel does. An INT8
+// store keeps the key quantized by its largest magnitude, a BF16 or E4M3 one rounded
+// (qsa_indexer.h).
+template <bool Yarn, int Keys>
 __global__ void __launch_bounds__(kHeadDim)
     qsa_pool_kernel(const __nv_bfloat16* projection, const int* first, int tokens,
                     DirectWeight key_norm, float eps, bool unit_offset, const float* tail,
-                    float* next, int capacity, float* pooled, const int* pages, const QsaRope rope) {
+                    float* next, int capacity, void* pooled, const int* pages, const QsaRope rope) {
     __shared__ float row[kHeadDim];
     __shared__ float reduce[4];
     pdl::arch_enter_glue();
@@ -222,7 +300,30 @@ __global__ void __launch_bounds__(kHeadDim)
     row[d] = sum * 0.25f;
     __syncthreads();
     norm_rope_row<Yarn>(row, key_norm, eps, unit_offset, block * kBlock, d, reduce, rope);
-    pooled[key_offset(block, pages) + d] = row[d];
+    const std::int64_t at = key_row(block, pages);
+    if constexpr (Keys == kKeysBf16) {
+        static_cast<__nv_bfloat16*>(pooled)[at * kHeadDim + d] = __float2bfloat16_rn(row[d]);
+    } else if constexpr (Keys == kKeysFp8) {
+        static_cast<__nv_fp8_storage_t*>(pooled)[at * kHeadDim + d] =
+            __nv_cvt_float_to_fp8(row[d], __NV_SATFINITE, __NV_E4M3);
+    } else if constexpr (Keys == kKeysInt8) {
+        // norm_rope_row's last barrier follows its last read of `reduce`.
+        float magnitude = fabsf(row[d]);
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            magnitude = fmaxf(magnitude, __shfl_xor_sync(0xffffffffu, magnitude, offset));
+        }
+        if ((d & 31) == 0) reduce[d >> 5] = magnitude;
+        __syncthreads();
+        const float largest = fmaxf(fmaxf(reduce[0], reduce[1]), fmaxf(reduce[2], reduce[3]));
+        const float inverse = largest > 0.0f ? 127.0f / largest : 0.0f;
+        const int q         = max(-127, min(127, __float2int_rn(row[d] * inverse)));
+        auto* base          = static_cast<unsigned char*>(pooled) + at * kInt8Row;
+        reinterpret_cast<signed char*>(base)[d] = static_cast<signed char>(q);
+        if (d == 0) { *reinterpret_cast<float*>(base + kHeadDim) = largest / 127.0f; }
+    } else {
+        static_cast<float*>(pooled)[at * kHeadDim + d] = row[d];
+    }
 }
 
 __global__ void qsa_tail_kernel(const __nv_bfloat16* projection, const int* first, int tokens,
@@ -286,10 +387,10 @@ __global__ void __launch_bounds__(kThreads)
 // TF32 on their tensor cores, which need three products for FP32 accuracy: at 512 tokens and 32768
 // blocks the wide tile took 0.28-0.35 of the time of the earlier 3xTF32 MMA route on the RTX 3090,
 // 4090, 5090 and 5060 Ti, and 0.33-0.42 of its FMA form on the 2080 Ti and V100.
-template <int Tok>
+template <int Tok, int Keys>
 __global__ void __launch_bounds__(kTileThreads, 2)
     qsa_tile_score_kernel(const float* __restrict__ queries, const int* __restrict__ first,
-                          const float* __restrict__ pooled, const int* pages,
+                          const void* __restrict__ pooled, const int* pages,
                           unsigned* __restrict__ keys_workspace, int tokens, int capacity) {
     constexpr int kTokensPerThread = Tok / 16;
     constexpr int kRows            = Tok * kHeads;
@@ -321,15 +422,13 @@ __global__ void __launch_bounds__(kTileThreads, 2)
                            queries + (static_cast<std::int64_t>(t0) * kHeads + row) * kHeadDim) +
                        part;
     }
-    const float4* key_src[kKeyLoads];
+    std::int64_t key_at[kKeyLoads];
     bool key_ok[kKeyLoads];
 #pragma unroll
     for (int l = 0; l < kKeyLoads; ++l) {
         const int row = line + kLines * l;
         key_ok[l]     = b0 + row < blocks;
-        key_src[l]    = reinterpret_cast<const float4*>(
-                         pooled + key_offset(key_ok[l] ? b0 + row : 0, pages)) +
-                     part;
+        key_at[l]     = key_row(key_ok[l] ? b0 + row : 0, pages);
     }
     float4 query_v[kQueryLoads], key_v[kKeyLoads];
     const auto load = [&](int stage) {
@@ -339,7 +438,8 @@ __global__ void __launch_bounds__(kTileThreads, 2)
         }
 #pragma unroll
         for (int l = 0; l < kKeyLoads; ++l) {
-            key_v[l] = key_ok[l] ? key_src[l][kParts * stage] : zero;
+            key_v[l] = key_ok[l] ? key_quad<Keys>(pooled, key_at[l], kParts * stage + part)
+                                 : zero;
         }
     };
     const auto put = [&](int buffer) {
@@ -597,21 +697,21 @@ __device__ __forceinline__ void fold_sums(float* v, int lane, int bit) {
 // every head, and the 32 sums of eight blocks and four heads in one transposed butterfly
 // (fold_sums) whose additions are those of 32 separate butterflies, so the keys are those of a
 // warp per block and query.
-template <bool Yarn>
+template <bool Yarn, int Keys>
 __global__ void __launch_bounds__(kScoreThreads)
     qsa_score_kernel(const __nv_bfloat16* projection, const int* first, DirectWeight query_norm,
-                     float eps, bool unit_offset, const float* pooled, const int* pages,
+                     float eps, bool unit_offset, const void* pooled, const int* pages,
                      unsigned* __restrict__ keys_workspace, int capacity, int tokens,
-                     int multiprocessors, const QsaRope rope, unsigned* __restrict__ done) {
+                     int multiprocessors, const QsaRope rope, unsigned* __restrict__ state) {
     __shared__ __align__(16) float query[kScoreQueries][kHeads * kHeadDim];
     pdl::arch_enter_glue();
     projection    = pdl::arch_coherent(projection);
     first         = pdl::arch_coherent(first);
     pooled        = pdl::arch_coherent(pooled);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    // A split selection's counts of finished parts, from zero (qsa_split_select_kernel).
-    if (done != nullptr && blockIdx.x == 0) {
-        for (int t = tid; t < tokens; t += kScoreThreads) done[t] = 0;
+    // A split selection's finished parts and kept keys, from zero (qsa_split_select_kernel).
+    if (state != nullptr && blockIdx.x == 0) {
+        for (int i = tid; i < 2 * tokens; i += kScoreThreads) state[i] = 0;
     }
     const int seen = min((*first + tokens) / kBlock, capacity);
     // No plan takes more CTAs than one query and one pass each.
@@ -657,8 +757,7 @@ __global__ void __launch_bounds__(kScoreThreads)
         if constexpr (Yarn) {
             yarn_sincos(rope, lane, position, &sine, &cosine);
         } else {
-            const float angle = static_cast<float>(position) * rope_frequency(lane);
-            sincosf(angle, &sine, &cosine);
+            rope_sincos(static_cast<float>(position), rope_frequency(lane), &sine, &cosine);
         }
         const float x1 = x[0], x2 = x[1];
         x[0] = x1 * cosine - x2 * sine;
@@ -674,10 +773,8 @@ __global__ void __launch_bounds__(kScoreThreads)
         float4 k[kWarpBlocks];
 #pragma unroll
         for (int j = 0; j < kWarpBlocks; ++j) {
-            k[j] = base + j < most
-                       ? reinterpret_cast<const float4*>(
-                             pooled + key_offset(base + j, pages))[lane]
-                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            k[j] = base + j < most ? key_quad<Keys>(pooled, key_row(base + j, pages), lane)
+                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
         for (int q = 0; q < queries; ++q) {
             const int blocks = min((position0 + q + 1) / kBlock, capacity);
@@ -754,98 +851,254 @@ __global__ void __launch_bounds__(kThreads)
                selected + static_cast<std::int64_t>(t) * kTopBlocks, counts + t, storage);
 }
 
-// CTA (x, y): part x of query y's visible blocks, [4096 x, 4096 x + 4096). Its best 512 (all of
-// a shorter last part) go to the query's candidates at 512 x in increasing block order, each with
-// its key; the last part to finish (`done`, zeroed by qsa_score_kernel) selects the query's 512
-// among them, ranked as one CTA ranks the whole row: a block of the 512 best is among its part's
-// 512 best, and the candidates run in block order, so ties keep the lower block. A part's keys,
-// and the candidates' keys while they fit, are read once into shared memory for the radix passes
-// (an RTX 3090 took 0.55-0.91 of the time that reading them from global memory each pass took,
-// 1 to 63 queries over 2 to 64 parts). A query of at most 4,096 blocks is selected whole by its
-// first CTA.
+// A split selection's rows. `state` holds two words a query: finished parts (or the query's bound)
+// and the kept keys its parts have taken places for; `table` the place and the number of each
+// part's kept keys; `entries` `per_row` keys and then their blocks.
+struct SplitRows {
+    unsigned* state;
+    int* table;
+    unsigned* entries;
+    int parts;   // of the capacity
+    int per_row; // kRowEntries, or every part's 512 where those are fewer
+
+    __device__ int* part(int t, int x) const {
+        return table + (static_cast<std::int64_t>(t) * parts + x) * 2;
+    }
+
+    __device__ unsigned* keys(int t) const {
+        return entries + static_cast<std::int64_t>(t) * 2 * per_row;
+    }
+};
+
+// The block of sample i: one of the i-th stride, at a phase that changes from stride to stride, so
+// a text that repeats with the stride is sampled at every phase.
+__device__ __forceinline__ int sample_block(int i, int stride) {
+    return i * stride + static_cast<int>((static_cast<unsigned>(i) * 2654435761u >> 16) %
+                                         static_cast<unsigned>(stride));
+}
+
+// A key that 512 of the row's `blocks` keys are expected to reach, and few more: the key at the
+// rank of the sample that its share of the 512 best passes by four deviations (a count's, at most a
+// Poisson's) and four more. 0, which every key reaches, where the sample holds no such rank.
+__device__ __forceinline__ unsigned row_bound(const unsigned* __restrict__ keys, int blocks,
+                                              unsigned* cache, RadixSelectStorage& storage) {
+    const int stride  = max(max(min((blocks + kSampleKeys - 1) / kSampleKeys, kSampleStride),
+                                (blocks + kMostSamples - 1) / kMostSamples),
+                            2);
+    const int samples = blocks / stride;
+    const float share = static_cast<float>(kTopBlocks) / static_cast<float>(stride);
+    const int rank    = static_cast<int>(share + 4.0f * sqrtf(share)) + 4;
+    if (rank >= samples) { return 0; }
+    for (int i = threadIdx.x; i < samples; i += kThreads) cache[i] = keys[sample_block(i, stride)];
+    __syncthreads();
+    const auto key_at = [cache](int i, bool& valid) {
+        valid = true;
+        return cache[i];
+    };
+    unsigned threshold = 0;
+    int keep_equal     = 0;
+    radix_select_threshold<kThreads>(key_at, samples, rank, storage, threshold, keep_equal);
+    __syncthreads();
+    return keep_equal > 0 ? threshold : threshold + 1u;
+}
+
+// Part x of query t: its keys of at least `bound`, its 512 best where more are, go to the query's
+// entries in increasing block order, at the place `table` records. A place past the entries is
+// recorded and not written, and the query's last CTA reads the whole row instead.
+__device__ __forceinline__ void keep_part(const unsigned* __restrict__ keys, int blocks, int t,
+                                          int x, unsigned bound, const SplitRows& rows,
+                                          unsigned* cache, RadixSelectStorage& storage) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int lo     = x * kPartBlocks;
+    const int length = min(blocks - lo, kPartBlocks);
+    for (int i = tid; i < length; i += kThreads) cache[i] = keys[lo + i];
+    if (tid == 0) { storage.remaining = 0; }
+    __syncthreads();
+    int reached = 0;
+    for (int base = warp * 32; base < length; base += kThreads) {
+        reached +=
+            __popc(__ballot_sync(0xffffffffu, base + lane < length && cache[base + lane] >= bound));
+    }
+    if (lane == 0 && reached > 0) { atomicAdd(&storage.remaining, reached); }
+    __syncthreads();
+    int kept = storage.remaining;
+    __syncthreads();
+    const auto key_at = [cache](int i, bool& valid) {
+        valid = true;
+        return cache[i];
+    };
+    unsigned threshold = bound == 0 ? 0u : bound - 1u;
+    int keep_equal     = bound == 0 ? length : 0;
+    if (kept > kTopBlocks) {
+        kept = kTopBlocks;
+        radix_select_threshold<kThreads>(key_at, length, kTopBlocks, storage, threshold,
+                                         keep_equal);
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const int at =
+            kept > 0
+                ? static_cast<int>(atomicAdd(&rows.state[2 * t + 1], static_cast<unsigned>(kept)))
+                : 0;
+        int* place        = rows.part(t, x);
+        place[0]          = at;
+        place[1]          = kept;
+        storage.remaining = at;
+    }
+    __syncthreads();
+    const int at = storage.remaining;
+    if (kept == 0 || at + kept > rows.per_row) { return; }
+    unsigned* const row_keys = rows.keys(t) + at;
+    unsigned* const row_ids  = row_keys + rows.per_row;
+    (void)radix_select_compact<kThreads>(key_at, length, threshold, keep_equal, storage,
+                                         [row_keys, row_ids, lo, cache](int i, int slot) {
+                                             row_keys[slot] = cache[i];
+                                             row_ids[slot]  = static_cast<unsigned>(lo + i);
+                                         });
+}
+
+// Query t's 512 best of its parts' entries, taken in block order, so that ties keep the lower block
+// as one CTA over the whole row keeps them. The entries hold every key of at least the bound (or a
+// part's 512 best, which hold all of the part's share): 512 of them or more hold the row's 512
+// best. Fewer, or more than fit, select over the whole row.
+__device__ __forceinline__ void select_entries(const unsigned* __restrict__ keys, int blocks, int t,
+                                               const SplitRows& rows, unsigned* cache, int* places,
+                                               RadixSelectStorage& storage, int* __restrict__ out,
+                                               int* __restrict__ count) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    constexpr int kWarps = kThreads / 32;
+    const int parts      = (blocks + kPartBlocks - 1) / kPartBlocks;
+    const int* table     = rows.part(t, 0);
+    for (int i = tid; i < 2 * parts; i += kThreads) places[i] = __ldcg(table + i);
+    __syncthreads();
+    int total = 0;
+    for (int x = 0; x < parts; ++x) total += places[2 * x + 1];
+    if (total < kTopBlocks || total > rows.per_row) {
+        __syncthreads();
+        select_row(keys, blocks, out, count, storage);
+        return;
+    }
+    const unsigned* row = rows.keys(t);
+    int start           = 0;
+    for (int x = 0; x < parts; ++x) {
+        const int kept = places[2 * x + 1];
+        if (x % kWarps == warp) {
+            const unsigned* from = row + places[2 * x];
+            for (int i = lane; i < kept; i += 32) {
+                cache[start + i]               = __ldcg(from + i);
+                cache[kRowEntries + start + i] = __ldcg(from + rows.per_row + i);
+            }
+        }
+        start += kept;
+    }
+    __syncthreads();
+    const auto key_at = [cache](int i, bool& valid) {
+        valid = true;
+        return cache[i];
+    };
+    unsigned threshold = 0;
+    int keep_equal     = total;
+    if (total > kTopBlocks) {
+        radix_select_threshold<kThreads>(key_at, total, kTopBlocks, storage, threshold, keep_equal);
+    }
+    const int taken = radix_select_compact<kThreads>(
+        key_at, total, threshold, keep_equal, storage,
+        [out, cache](int i, int slot) { out[slot] = static_cast<int>(cache[kRowEntries + i]); });
+    if (tid == 0) *count = taken;
+}
+
+// CTA (x, y): part x of query y, whose last part to finish (`state`, zeroed by qsa_score_kernel)
+// selects among the parts' entries. Every CTA takes the row's bound from the same sample, which
+// costs a few queries less than the launches of the three kernels below. A row of at most
+// kWholeBlocks blocks is selected whole by the query's first CTA.
 __global__ void __launch_bounds__(kThreads)
     qsa_split_select_kernel(const int* first, const unsigned* keys_workspace, int capacity,
-                            int* candidates, unsigned* candidate_keys, unsigned* __restrict__ done,
-                            int* __restrict__ selected, int* __restrict__ counts) {
+                            const SplitRows rows, int* __restrict__ selected,
+                            int* __restrict__ counts) {
     __shared__ RadixSelectStorage storage;
-    __shared__ unsigned cache[kSelectCache];
+    __shared__ unsigned cache[2 * kRowEntries];
+    __shared__ int places[2 * kMaxParts];
     __shared__ bool last;
     pdl::arch_enter_glue();
     first          = pdl::arch_coherent(first);
     keys_workspace = pdl::arch_coherent(keys_workspace);
     const int part = blockIdx.x, t = blockIdx.y, tid = threadIdx.x;
     const int blocks = min((*first + t + 1) / kBlock, capacity);
-    const int parts  = (blocks + kPartBlocks - 1) / kPartBlocks;
     const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
     int* out             = selected + static_cast<std::int64_t>(t) * kTopBlocks;
-    if (parts <= 1) {
+    if (blocks <= kWholeBlocks) {
         if (part == 0) select_row(keys, blocks, out, counts + t, storage);
         return;
     }
+    const int parts = (blocks + kPartBlocks - 1) / kPartBlocks;
     if (part >= parts) return;
-    const std::int64_t row_offset = static_cast<std::int64_t>(t) * gridDim.x * kTopBlocks;
-    int* row                      = candidates + row_offset;
-    unsigned* row_keys            = candidate_keys + row_offset;
-    int* mine                     = row + part * kTopBlocks;
-    unsigned* mine_keys           = row_keys + part * kTopBlocks;
-    const int lo                  = part * kPartBlocks;
-    const int length              = min(blocks - lo, kPartBlocks);
-    if (length <= kTopBlocks) {
-        for (int i = tid; i < length; i += kThreads) {
-            mine[i]      = lo + i;
-            mine_keys[i] = keys[lo + i];
-        }
-    } else {
-        for (int i = tid; i < length; i += kThreads) cache[i] = keys[lo + i];
-        __syncthreads();
-        const auto key_at = [](int i, bool& valid) {
-            valid = true;
-            return cache[i];
-        };
-        unsigned threshold = 0;
-        int keep_equal     = 0;
-        radix_select_threshold<kThreads>(key_at, length, kTopBlocks, storage, threshold,
-                                         keep_equal);
-        (void)radix_select_compact<kThreads>(key_at, length, threshold, keep_equal, storage,
-                                             [mine, mine_keys, lo](int i, int slot) {
-                                                 mine[slot]      = lo + i;
-                                                 mine_keys[slot] = cache[i];
-                                             });
-    }
-    // Every thread's candidates before thread 0's release; its acquire before every thread's reads.
+    const unsigned bound = row_bound(keys, blocks, cache, storage);
+    keep_part(keys, blocks, t, part, bound, rows, cache, storage);
+    // Every thread's entries before thread 0's release; its acquire before every thread's reads.
     __syncthreads();
     if (tid == 0) {
-        cuda::atomic_ref<unsigned int, cuda::thread_scope_device> finished(done[t]);
+        cuda::atomic_ref<unsigned int, cuda::thread_scope_device> finished(rows.state[2 * t]);
         last = finished.fetch_add(1u, cuda::memory_order_acq_rel) + 1u == unsigned(parts);
     }
     __syncthreads();
     if (!last) return;
-    // Every part but the last holds 512 candidates (4,096 > 512 blocks each).
-    const int total =
-        (parts - 1) * kTopBlocks + min(blocks - (parts - 1) * kPartBlocks, kTopBlocks);
-    const auto select = [&](auto key_at) {
-        unsigned threshold = 0;
-        int keep_equal     = 0;
-        radix_select_threshold<kThreads>(key_at, total, kTopBlocks, storage, threshold,
-                                         keep_equal);
-        const int taken = radix_select_compact<kThreads>(
-            key_at, total, threshold, keep_equal, storage,
-            [out, row](int i, int slot) { out[slot] = __ldcg(row + i); });
-        if (tid == 0) counts[t] = taken;
-    };
-    if (total <= kSelectCache) {
-        for (int i = tid; i < total; i += kThreads) cache[i] = __ldcg(row_keys + i);
-        __syncthreads();
-        select([](int i, bool& valid) {
-            valid = true;
-            return cache[i];
-        });
-    } else {
-        select([row_keys](int i, bool& valid) {
-            valid = true;
-            return __ldcg(row_keys + i);
-        });
+    select_entries(keys, blocks, t, rows, cache, places, storage, out, counts + t);
+}
+
+// The same selection for more queries, whose parts outnumber the SMs: each query's bound once, then
+// the parts, then a CTA per query among its entries. A short row waits for the last kernel.
+__global__ void __launch_bounds__(kThreads)
+    qsa_row_bound_kernel(const int* first, const unsigned* keys_workspace, int capacity,
+                         unsigned* __restrict__ state) {
+    __shared__ RadixSelectStorage storage;
+    __shared__ unsigned cache[kMostSamples];
+    pdl::arch_enter_glue();
+    first            = pdl::arch_coherent(first);
+    keys_workspace   = pdl::arch_coherent(keys_workspace);
+    const int t      = blockIdx.x;
+    const int blocks = min((*first + t + 1) / kBlock, capacity);
+    if (blocks <= kWholeBlocks) return;
+    const unsigned bound =
+        row_bound(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks, cache, storage);
+    if (threadIdx.x == 0) {
+        state[2 * t]     = bound;
+        state[2 * t + 1] = 0;
     }
+}
+
+__global__ void __launch_bounds__(kThreads)
+    qsa_part_kernel(const int* first, const unsigned* keys_workspace, int capacity,
+                    const SplitRows rows) {
+    __shared__ RadixSelectStorage storage;
+    __shared__ unsigned cache[kPartBlocks];
+    pdl::arch_enter_glue();
+    first          = pdl::arch_coherent(first);
+    keys_workspace = pdl::arch_coherent(keys_workspace);
+    const int part = blockIdx.x, t = blockIdx.y;
+    const int blocks = min((*first + t + 1) / kBlock, capacity);
+    if (blocks <= kWholeBlocks || part * kPartBlocks >= blocks) return;
+    keep_part(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks, t, part,
+              __ldcg(rows.state + 2 * t), rows, cache, storage);
+}
+
+__global__ void __launch_bounds__(kThreads)
+    qsa_entries_kernel(const int* first, const unsigned* keys_workspace, int capacity,
+                       const SplitRows rows, int* __restrict__ selected, int* __restrict__ counts) {
+    __shared__ RadixSelectStorage storage;
+    __shared__ unsigned cache[2 * kRowEntries];
+    __shared__ int places[2 * kMaxParts];
+    pdl::arch_enter_glue();
+    first                = pdl::arch_coherent(first);
+    keys_workspace       = pdl::arch_coherent(keys_workspace);
+    const int t          = blockIdx.x;
+    const int blocks     = min((*first + t + 1) / kBlock, capacity);
+    const unsigned* keys = keys_workspace + static_cast<std::int64_t>(t) * capacity;
+    int* out             = selected + static_cast<std::int64_t>(t) * kTopBlocks;
+    if (blocks <= kWholeBlocks) {
+        select_row(keys, blocks, out, counts + t, storage);
+        return;
+    }
+    select_entries(keys, blocks, t, rows, cache, places, storage, out, counts + t);
 }
 
 void require(bool condition, const char* message) {
@@ -874,9 +1127,22 @@ void require_norm(const Tensor* norm, const char* message) {
 }
 
 void require_pooled(const Tensor& pooled) {
-    require(pooled.dtype == DType::FP32 && pooled.is_contiguous() && pooled.data != nullptr &&
-                pooled.ne[0] == kHeadDim && pooled.ne[1] > 0 && pooled.ne[2] == 1,
-            "pooled must be contiguous FP32 [128, capacity]");
+    require((((pooled.dtype == DType::FP32 || pooled.dtype == DType::BF16 ||
+               pooled.dtype == DType::FP8_E4M3FN) &&
+              pooled.ne[0] == kHeadDim) ||
+             (pooled.dtype == DType::I8 && pooled.ne[0] == kInt8Row)) &&
+                pooled.is_contiguous() && pooled.data != nullptr && pooled.ne[1] > 0 &&
+                pooled.ne[2] == 1,
+            "pooled must be contiguous FP32, BF16 or FP8_E4M3FN [128, capacity] or I8 [132, capacity]");
+}
+
+int key_format(const Tensor& pooled) {
+    switch (pooled.dtype) {
+    case DType::BF16: return kKeysBf16;
+    case DType::I8: return kKeysInt8;
+    case DType::FP8_E4M3FN: return kKeysFp8;
+    default: return kKeysFp32;
+    }
 }
 
 // Scoring routes. The scalar kernel prepares its queries in every CTA and reads the keys once per
@@ -895,13 +1161,14 @@ bool tensor_scoring_here() {
 // and win once their CTAs fill the SMs; narrow tiles keep more CTAs at work below that. The A100's
 // tensor tile wins at half a wave of its CTAs. Measured on the cards of the score kernels' comments
 // at 1-2048 tokens and 700-114688 blocks, full and 525-block contexts.
-ScoreRoute score_route(std::int32_t tokens, std::int32_t capacity) {
+ScoreRoute score_route(std::int32_t tokens, std::int32_t capacity, bool fp32) {
     const std::int64_t multiprocessors = detail::current_device_multiprocessors(82);
     const auto tiles = [&](int tile_tokens, int tile_blocks) {
         return static_cast<std::int64_t>((tokens + tile_tokens - 1) / tile_tokens) *
                ((capacity + tile_blocks - 1) / tile_blocks);
     };
-    if (tensor_scoring_here()) {
+    // The tensor tile reads FP32 keys only; the other formats take the SIMT routes.
+    if (fp32 && tensor_scoring_here()) {
         if (tokens < kTensorMinTokens) { return ScoreRoute::Scalar; }
         return 2 * tiles(kTensorTokens, kTensorBlocks) >= multiprocessors ? ScoreRoute::Tensor
                                                                           : ScoreRoute::Narrow;
@@ -911,27 +1178,63 @@ ScoreRoute score_route(std::int32_t tokens, std::int32_t capacity) {
                                                               : ScoreRoute::Narrow;
 }
 
-// Whether `tokens` queries over `capacity` blocks select split: a few queries (the scalar route's,
-// on any device) whose rows may pass 4,096 blocks. The grid is sized by the capacity; a query that
-// sees fewer blocks runs in its first CTA.
-bool split_selection(std::int32_t tokens, std::int32_t capacity) {
-    return tokens < kTileMinTokens && capacity > kPartBlocks;
-}
+// Whether rows of up to `capacity` blocks select split. The grids are sized by the capacity; a
+// query that sees fewer blocks is selected whole.
+bool split_selection(std::int32_t capacity) { return capacity > kWholeBlocks; }
 
 int select_parts(std::int32_t capacity) { return (capacity + kPartBlocks - 1) / kPartBlocks; }
 
-// The queries whose keys over `capacity` blocks fit `key_bytes` (every query when 0).
-std::int64_t select_fit(std::int32_t capacity, std::size_t key_bytes) {
-    if (key_bytes == 0) { return std::numeric_limits<std::int32_t>::max(); }
-    return static_cast<std::int64_t>(key_bytes / (static_cast<std::size_t>(capacity) * 4));
+// Whether a split selection takes one launch (qsa_split_select_kernel) rather than three: while the
+// parts of every query fill the SMs at most kOneLaunchWaves times. A part past a query's blocks
+// returns at once, so a decode round's few queries take one launch at any capacity.
+bool one_select_launch(std::int32_t tokens, std::int32_t capacity) {
+    return static_cast<std::int64_t>(tokens) * select_parts(capacity) <=
+           std::int64_t(kOneLaunchWaves) * detail::current_device_multiprocessors(82);
 }
 
-// How many of a call's `tokens` queries one pass scores.
-std::int32_t select_span(std::int32_t tokens, std::int32_t capacity, std::size_t key_bytes) {
-    const std::int64_t fit = select_fit(capacity, key_bytes);
-    if (tokens <= fit) { return tokens; }
-    const std::int64_t span = std::max<std::int64_t>(kSelectSpan, fit / kSelectSpan * kSelectSpan);
-    return static_cast<std::int32_t>(std::min<std::int64_t>(tokens, span));
+// The workspace of one pass over `tokens` queries: their keys, a tiled route's prepared queries and
+// a split selection's rows.
+struct SelectWorkspace {
+    Tensor keys, queries, state, table, entries;
+};
+
+template <class Allocator>
+SelectWorkspace select_workspace(Allocator& workspace, std::int32_t tokens, std::int32_t capacity,
+                                 bool tiled) {
+    SelectWorkspace w;
+    w.keys = workspace.alloc(DType::I32, {capacity, tokens});
+    if (tiled && capacity > kTopBlocks) {
+        w.queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
+    }
+    if (split_selection(capacity)) {
+        const int parts = select_parts(capacity);
+        w.state         = workspace.alloc(DType::I32, {2, tokens});
+        w.table         = workspace.alloc(DType::I32, {2 * parts, tokens});
+        w.entries =
+            workspace.alloc(DType::I32, {2 * std::min(kRowEntries, parts * kTopBlocks), tokens});
+    }
+    return w;
+}
+
+std::size_t select_layout_bytes(std::int32_t tokens, std::int32_t capacity, bool spans) {
+    WorkspaceLayoutBuilder layout;
+    // A span's first position.
+    if (spans) { (void)layout.alloc(DType::I32, {1}); }
+    // kTensorMinTokens > kTileMinTokens: a device's tiled routes start here or above.
+    (void)select_workspace(layout, tokens, capacity, tokens >= kTileMinTokens);
+    return layout.peak_bytes(1);
+}
+
+// How many of a call's `tokens` queries one pass scores: every one within `bytes` of workspace (or
+// when 0), else the most multiple of kSelectSpan within it, and at least kSelectSpan.
+std::int32_t select_span(std::int32_t tokens, std::int32_t capacity, std::size_t bytes) {
+    if (bytes == 0 || select_layout_bytes(tokens, capacity, false) <= bytes) { return tokens; }
+    std::int32_t span = kSelectSpan;
+    while (span + kSelectSpan < tokens &&
+           select_layout_bytes(span + kSelectSpan, capacity, true) <= bytes) {
+        span += kSelectSpan;
+    }
+    return std::min(tokens, span);
 }
 
 // The position of a span's first query, for the kernels that read a call's first position.
@@ -964,12 +1267,22 @@ void launch_pool(const Tensor& projection, const int* first, const Tensor& key_n
                  Tensor& pooled, cudaStream_t stream, const int* pages) {
     const QsaRope rope        = make_rope(yarn);
     const std::int32_t tokens = projection.ne[1];
-    pdl::launch_arch(static_cast<unsigned>(tokens / kBlock + 1), kHeadDim, 0, stream,
-                     rope.scaled ? qsa_pool_kernel<true> : qsa_pool_kernel<false>,
+    // Chosen by conditionals, as launch_select_span chooses the scoring kernels.
+    const int format  = key_format(pooled);
+    const bool scaled = rope.scaled != 0;
+    auto* const pool_kernel =
+        format == kKeysBf16
+            ? (scaled ? qsa_pool_kernel<true, kKeysBf16> : qsa_pool_kernel<false, kKeysBf16>)
+        : format == kKeysInt8
+            ? (scaled ? qsa_pool_kernel<true, kKeysInt8> : qsa_pool_kernel<false, kKeysInt8>)
+        : format == kKeysFp8
+            ? (scaled ? qsa_pool_kernel<true, kKeysFp8> : qsa_pool_kernel<false, kKeysFp8>)
+            : (scaled ? qsa_pool_kernel<true, kKeysFp32> : qsa_pool_kernel<false, kKeysFp32>);
+    pdl::launch_arch(static_cast<unsigned>(tokens / kBlock + 1), kHeadDim, 0, stream, pool_kernel,
                      static_cast<const __nv_bfloat16*>(projection.data), first, tokens,
                      direct_weight(key_norm), eps, unit_offset,
-                     static_cast<const float*>(tail.data), next, pooled.ne[1],
-                     static_cast<float*>(pooled.data), pages, rope);
+                     static_cast<const float*>(tail.data), next, pooled.ne[1], pooled.data, pages,
+                     rope);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1033,41 +1346,128 @@ void qsa_indexer_advance(std::span<const QsaTailAdvance> indexers, const Tensor&
 }
 
 std::size_t qsa_indexer_select_workspace_bytes(std::int32_t tokens, std::int32_t capacity,
-                                               std::size_t key_bytes) {
+                                               std::size_t span_bytes) {
     require(tokens > 0 && capacity > 0, "tokens and capacity must be positive");
-    // The most queries a call of at most `tokens` scores at once: a call that fits, or the span of
-    // one that does not.
-    const std::int32_t longest = select_span(tokens, capacity, key_bytes);
-    const std::int32_t whole   = static_cast<std::int32_t>(
-        std::min<std::int64_t>(tokens, select_fit(capacity, key_bytes)));
-    const std::int32_t span = std::max(whole, longest);
-    const bool spans        = longest < tokens;
-    const auto layout_bytes = [capacity, spans](std::int32_t n) {
-        WorkspaceLayoutBuilder layout;
-        // A span's first position.
-        if (spans) { (void)layout.alloc(DType::I32, {1}); }
-        (void)layout.alloc(DType::I32, {capacity, n});
-        // The prepared queries of a tiled route, on any device (kTensorMinTokens > kTileMinTokens).
-        if (n >= kTileMinTokens && capacity > kTopBlocks) {
-            (void)layout.alloc(DType::FP32, {kHeads * kHeadDim, n});
-        }
-        // A split selection's candidates, their keys and finished parts.
-        if (split_selection(n, capacity)) {
-            (void)layout.alloc(DType::I32, {kTopBlocks * select_parts(capacity), n});
-            (void)layout.alloc(DType::I32, {kTopBlocks * select_parts(capacity), n});
-            (void)layout.alloc(DType::I32, {n});
-        }
-        return layout.peak_bytes(1);
-    };
-    // A split call or a last span of fewer queries may need more than `span`.
-    return std::max(layout_bytes(span), layout_bytes(std::min(span, kTileMinTokens - 1)));
+    const std::int32_t span = select_span(tokens, capacity, span_bytes);
+    return select_layout_bytes(span, capacity, span < tokens);
 }
+
+namespace {
+
+void launch_select_span(const Tensor& projection, const int* first,
+                        const QsaIndexerWeights& weights, float eps, const QsaRope& rope,
+                        const Tensor& pooled, std::int32_t capacity, WorkspaceArena& workspace,
+                        Tensor& selected, Tensor& counts, cudaStream_t stream, ScoreRoute route,
+                        const int* pages) {
+    const std::int32_t tokens = projection.ne[1];
+    auto scope = workspace.scope();
+    const SelectWorkspace w =
+        select_workspace(workspace, tokens, capacity, route != ScoreRoute::Scalar);
+    const auto* const keys = static_cast<const unsigned*>(w.keys.data);
+    const bool split       = split_selection(capacity);
+    // The kernels are chosen by conditionals: MSVC's host pass cannot deduce one pointer type
+    // from these template-ids.
+    const int format  = key_format(pooled);
+    const bool scaled = rope.scaled != 0;
+    // The scalar scoring zeroes the state of a selection in one launch.
+    const bool one_launch =
+        split && route == ScoreRoute::Scalar && one_select_launch(tokens, capacity);
+    if (capacity > kTopBlocks) {
+        if (route == ScoreRoute::Scalar) {
+            // Enough CTAs for the plan at any position: the full capacity's, or twice the SMs,
+            // which a plan short of its largest queries times passes stays under.
+            const int multiprocessors =
+                static_cast<int>(detail::current_device_multiprocessors(82));
+            const int ctas = std::max(
+                2 * multiprocessors,
+                scalar_ctas(tokens, capacity, scalar_plan(tokens, capacity, multiprocessors)));
+            auto* const score_kernel =
+                format == kKeysBf16   ? (scaled ? qsa_score_kernel<true, kKeysBf16>
+                                              : qsa_score_kernel<false, kKeysBf16>)
+                : format == kKeysInt8 ? (scaled ? qsa_score_kernel<true, kKeysInt8>
+                                              : qsa_score_kernel<false, kKeysInt8>)
+                : format == kKeysFp8
+                    ? (scaled ? qsa_score_kernel<true, kKeysFp8> : qsa_score_kernel<false, kKeysFp8>)
+                    : (scaled ? qsa_score_kernel<true, kKeysFp32>
+                            : qsa_score_kernel<false, kKeysFp32>);
+            pdl::launch_arch(static_cast<unsigned>(ctas), kScoreThreads, 0, stream, score_kernel,
+                             static_cast<const __nv_bfloat16*>(projection.data), first,
+                             direct_weight(*weights.query_norm), eps, weights.unit_offset,
+                             static_cast<const void*>(pooled.data), pages,
+                             static_cast<unsigned*>(w.keys.data), capacity, tokens, multiprocessors,
+                             rope,
+                             one_launch ? static_cast<unsigned*>(w.state.data)
+                                        : static_cast<unsigned*>(nullptr));
+        } else {
+            auto* const query_kernel =
+                rope.scaled ? qsa_query_kernel<true> : qsa_query_kernel<false>;
+            query_kernel<<<tokens, kThreads, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(projection.data), first,
+                direct_weight(*weights.query_norm), eps, weights.unit_offset,
+                static_cast<float*>(w.queries.data), rope);
+            CUDA_CHECK(cudaGetLastError());
+            const int tile_tokens = route == ScoreRoute::Narrow ? kNarrowTokens : kWideTokens;
+            const int tile_blocks = route == ScoreRoute::Tensor ? kTensorBlocks : kTileBlocks;
+            const dim3 grid(static_cast<unsigned>((tokens + tile_tokens - 1) / tile_tokens),
+                            static_cast<unsigned>((capacity + tile_blocks - 1) / tile_blocks));
+            if (route == ScoreRoute::Tensor) {
+                qsa_tensor_score_kernel<<<grid, kTileThreads, 0, stream>>>(
+                    static_cast<const float*>(w.queries.data), first,
+                    static_cast<const float*>(pooled.data), pages,
+                    static_cast<unsigned*>(w.keys.data), tokens, capacity);
+            } else {
+                const bool wide = route == ScoreRoute::Wide;
+                auto* const score_kernel =
+                    format == kKeysBf16   ? (wide ? qsa_tile_score_kernel<kWideTokens, kKeysBf16>
+                                                  : qsa_tile_score_kernel<kNarrowTokens, kKeysBf16>)
+                    : format == kKeysInt8 ? (wide ? qsa_tile_score_kernel<kWideTokens, kKeysInt8>
+                                                  : qsa_tile_score_kernel<kNarrowTokens, kKeysInt8>)
+                    : format == kKeysFp8 ? (wide ? qsa_tile_score_kernel<kWideTokens, kKeysFp8>
+                                                 : qsa_tile_score_kernel<kNarrowTokens, kKeysFp8>)
+                                         : (wide ? qsa_tile_score_kernel<kWideTokens, kKeysFp32>
+                                                 : qsa_tile_score_kernel<kNarrowTokens, kKeysFp32>);
+                score_kernel<<<grid, kTileThreads, 0, stream>>>(
+                    static_cast<const float*>(w.queries.data), first, pooled.data, pages,
+                    static_cast<unsigned*>(w.keys.data), tokens, capacity);
+            }
+        }
+        CUDA_CHECK(cudaGetLastError());
+    }
+    auto* const ids   = static_cast<int*>(selected.data);
+    auto* const sizes = static_cast<int*>(counts.data);
+    if (!split) {
+        pdl::launch_arch(static_cast<unsigned>(tokens), kThreads, 0, stream, qsa_select_kernel,
+                         first, keys, capacity, ids, sizes);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const int parts = select_parts(capacity);
+    const SplitRows rows{static_cast<unsigned*>(w.state.data), static_cast<int*>(w.table.data),
+                         static_cast<unsigned*>(w.entries.data), parts,
+                         std::min(kRowEntries, parts * kTopBlocks)};
+    const dim3 grid(static_cast<unsigned>(parts), static_cast<unsigned>(tokens));
+    if (one_launch) {
+        pdl::launch_arch(grid, kThreads, 0, stream, qsa_split_select_kernel, first, keys, capacity,
+                         rows, ids, sizes);
+    } else {
+        pdl::launch_arch(static_cast<unsigned>(tokens), kThreads, 0, stream, qsa_row_bound_kernel,
+                         first, keys, capacity, rows.state);
+        CUDA_CHECK(cudaGetLastError());
+        pdl::launch_arch(grid, kThreads, 0, stream, qsa_part_kernel, first, keys, capacity, rows);
+        CUDA_CHECK(cudaGetLastError());
+        pdl::launch_arch(static_cast<unsigned>(tokens), kThreads, 0, stream, qsa_entries_kernel,
+                         first, keys, capacity, rows, ids, sizes);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
 
 void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
                         const QsaIndexerWeights& weights, float eps, const RopeYarn& yarn,
                         const Tensor& pooled, WorkspaceArena& workspace, Tensor& selected,
-                        Tensor& counts, cudaStream_t stream, std::size_t key_bytes,
-                        const int* pages) {
+                        Tensor& counts, cudaStream_t stream, std::size_t span_bytes,
+                        const int* pages, std::int32_t blocks) {
     require_projection(projection);
     const int* first = require_position(first_position);
     require_norm(weights.query_norm, "query_norm must be BF16 or FP32 [128]");
@@ -1081,96 +1481,40 @@ void qsa_indexer_select(const Tensor& projection, const Tensor& first_position,
     require(counts.dtype == DType::I32 && counts.is_contiguous() && counts.data != nullptr &&
                 counts.ne[0] == tokens,
             "counts must be contiguous I32 [tokens]");
-    const std::int32_t capacity = pooled.ne[1];
     // The tiles' blocks run along the grid's y dimension, at most 65,535 tiles of 64.
-    require(capacity <= 65535 * kTileBlocks, "pooled capacity must be at most 4,194,240 blocks");
-    auto scope                  = workspace.scope();
-    const std::int32_t span     = select_span(tokens, capacity, key_bytes);
-    if (span < tokens) {
-        Tensor position = workspace.alloc(DType::I32, {1});
-        for (std::int32_t begin = 0; begin < tokens; begin += span) {
-            const std::int32_t count = std::min(span, tokens - begin);
-            qsa_span_position_kernel<<<1, 1, 0, stream>>>(first, begin,
-                                                          static_cast<int*>(position.data));
-            CUDA_CHECK(cudaGetLastError());
-            const Tensor span_projection(static_cast<__nv_bfloat16*>(projection.data) +
-                                             std::size_t(begin) * kProjection,
-                                         DType::BF16, {kProjection, count});
-            Tensor span_selected(static_cast<int*>(selected.data) + std::size_t(begin) * kTopBlocks,
-                                 DType::I32, {kTopBlocks, count});
-            Tensor span_counts(static_cast<int*>(counts.data) + begin, DType::I32, {count});
-            qsa_indexer_select(span_projection, position, weights, eps, yarn, pooled, workspace,
-                               span_selected, span_counts, stream, key_bytes, pages);
-        }
+    require(pooled.ne[1] <= 65535 * kTileBlocks,
+            "pooled capacity must be at most 4,194,240 blocks");
+    require(blocks >= 0 && blocks <= pooled.ne[1], "blocks must be within pooled's capacity");
+    // Neither the blocks in use nor a span's remainder may change how scores round.
+    const ScoreRoute route = pooled.ne[1] > kTopBlocks
+                                 ? score_route(tokens, pooled.ne[1], pooled.dtype == DType::FP32)
+                                 : ScoreRoute::Scalar;
+    const std::int32_t capacity = blocks > 0 ? blocks : pooled.ne[1];
+    const std::int32_t span     = select_span(tokens, capacity, span_bytes);
+    if (span == tokens) {
+        launch_select_span(projection, first, weights, eps, rope, pooled, capacity, workspace,
+                           selected, counts, stream, route, pages);
         return;
     }
-    Tensor keys                 = workspace.alloc(DType::I32, {capacity, tokens});
-    const bool split            = split_selection(tokens, capacity);
-    Tensor candidates, candidate_keys, done;
-    if (split) {
-        candidates = workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
-        candidate_keys =
-            workspace.alloc(DType::I32, {kTopBlocks * select_parts(capacity), tokens});
-        done = workspace.alloc(DType::I32, {tokens});
-    }
-    if (capacity > kTopBlocks) {
-        const ScoreRoute route = score_route(tokens, capacity);
-        if (route == ScoreRoute::Scalar) {
-            // Enough CTAs for the plan at any position: the full capacity's, or twice the SMs,
-            // which a plan short of its largest queries times passes stays under.
-            const int multiprocessors =
-                static_cast<int>(detail::current_device_multiprocessors(82));
-            const int ctas = std::max(
-                2 * multiprocessors,
-                scalar_ctas(tokens, capacity, scalar_plan(tokens, capacity, multiprocessors)));
-            auto* const score_kernel =
-                rope.scaled ? qsa_score_kernel<true> : qsa_score_kernel<false>;
-            pdl::launch_arch(
-                static_cast<unsigned>(ctas), kScoreThreads, 0, stream, score_kernel,
-                static_cast<const __nv_bfloat16*>(projection.data), first,
-                direct_weight(*weights.query_norm), eps, weights.unit_offset,
-                static_cast<const float*>(pooled.data), pages, static_cast<unsigned*>(keys.data), capacity,
-                tokens, multiprocessors, rope,
-                split ? static_cast<unsigned*>(done.data) : static_cast<unsigned*>(nullptr));
-        } else {
-            Tensor queries = workspace.alloc(DType::FP32, {kHeads * kHeadDim, tokens});
-            auto* const query_kernel =
-                rope.scaled ? qsa_query_kernel<true> : qsa_query_kernel<false>;
-            query_kernel<<<tokens, kThreads, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(projection.data), first,
-                direct_weight(*weights.query_norm), eps, weights.unit_offset,
-                static_cast<float*>(queries.data), rope);
+    auto scope = workspace.scope();
+    auto* position = static_cast<int*>(workspace.alloc(DType::I32, {1}).data);
+    for (std::int32_t begin = 0; begin < tokens;) {
+        const std::int32_t count = std::min(span, tokens - begin);
+        if (begin != 0) {
+            qsa_span_position_kernel<<<1, 1, 0, stream>>>(first, begin, position);
             CUDA_CHECK(cudaGetLastError());
-            const int tile_tokens = route == ScoreRoute::Narrow ? kNarrowTokens : kWideTokens;
-            const int tile_blocks = route == ScoreRoute::Tensor ? kTensorBlocks : kTileBlocks;
-            const dim3 grid(static_cast<unsigned>((tokens + tile_tokens - 1) / tile_tokens),
-                            static_cast<unsigned>((capacity + tile_blocks - 1) / tile_blocks));
-            auto* const score_kernel = route == ScoreRoute::Tensor ? qsa_tensor_score_kernel
-                                       : route == ScoreRoute::Wide
-                                           ? qsa_tile_score_kernel<kWideTokens>
-                                           : qsa_tile_score_kernel<kNarrowTokens>;
-            score_kernel<<<grid, kTileThreads, 0, stream>>>(
-                static_cast<const float*>(queries.data), first,
-                static_cast<const float*>(pooled.data), pages, static_cast<unsigned*>(keys.data), tokens,
-                capacity);
         }
-        CUDA_CHECK(cudaGetLastError());
+        const Tensor span_projection(static_cast<__nv_bfloat16*>(projection.data) +
+                                         std::size_t(begin) * kProjection,
+                                     DType::BF16, {kProjection, count});
+        Tensor span_selected(static_cast<int*>(selected.data) + std::size_t(begin) * kTopBlocks,
+                             DType::I32, {kTopBlocks, count});
+        Tensor span_counts(static_cast<int*>(counts.data) + begin, DType::I32, {count});
+        launch_select_span(span_projection, begin == 0 ? first : position, weights, eps, rope,
+                           pooled, capacity, workspace, span_selected, span_counts, stream, route,
+                           pages);
+        begin += count;
     }
-    if (split) {
-        const dim3 grid(static_cast<unsigned>(select_parts(capacity)),
-                        static_cast<unsigned>(tokens));
-        pdl::launch_arch(grid, kThreads, 0, stream, qsa_split_select_kernel, first,
-                         static_cast<const unsigned*>(keys.data), capacity,
-                         static_cast<int*>(candidates.data),
-                         static_cast<unsigned*>(candidate_keys.data),
-                         static_cast<unsigned*>(done.data),
-                         static_cast<int*>(selected.data), static_cast<int*>(counts.data));
-    } else {
-        pdl::launch_arch(static_cast<unsigned>(tokens), kThreads, 0, stream, qsa_select_kernel,
-                         first, static_cast<const unsigned*>(keys.data), capacity,
-                         static_cast<int*>(selected.data), static_cast<int*>(counts.data));
-    }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops

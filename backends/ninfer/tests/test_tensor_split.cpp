@@ -158,27 +158,35 @@ void fill_cases() {
 
 void delivery_cases() {
     using V = std::vector<double>;
-    // Rank 0 holds the model: its cache has 10 of the 100 expert bytes, the peer's 20. Equal buses
-    // copy the same 35 each: 45 and 55 bytes of experts.
-    check(near(ninfer::delivery_shares(V{10, 20}, V{1, 1}, 100, V{1, 1}), {0.45, 0.55}),
+    using ninfer::DeliveryBandwidth;
+    const auto bus = [](V speeds) {
+        return [speeds](DeliveryBandwidth kind) {
+            check(kind == DeliveryBandwidth::Bus, "an uncached split probed device memory");
+            return speeds;
+        };
+    };
+    check(near(ninfer::delivery_shares(V{10, 20}, 100, bus({1, 1})), {0.45, 0.55}),
           "more room takes more experts");
-    // No cache: the shares follow the buses.
-    check(near(ninfer::delivery_shares(V{0, 0}, V{1, 3}, 40, V{1, 1}), {0.25, 0.75}),
+    check(near(ninfer::delivery_shares(V{0, 0}, 40, bus({1, 3})), {0.25, 0.75}),
           "no room follows the bus");
-    // Room and a faster bus: time (100 - 30) / 3 per rank, shares (10 + t) and (20 + 2t) of 100.
-    check(near(ninfer::delivery_shares(V{10, 20}, V{1, 2}, 100, V{1, 1}),
+    check(near(ninfer::delivery_shares(V{10, 20}, 100, bus({1, 2})),
                {(10 + 70.0 / 3) / 100, (20 + 140.0 / 3) / 100}),
           "room and bus together");
-    // The caches hold every expert: speed within the room (fill_shares).
-    check(near(ninfer::delivery_shares(V{60, 60}, V{1, 1}, 100, V{1, 3}), {0.4, 0.6}),
+    const auto device = [](DeliveryBandwidth kind) {
+        check(kind == DeliveryBandwidth::Device, "a cached split probed the host bus");
+        return V{1, 3};
+    };
+    check(near(ninfer::delivery_shares(V{60, 60}, 100, device), {0.4, 0.6}),
           "everything cached follows speed within the room");
-    check_throws([] { (void)ninfer::delivery_shares(V{1, 1}, V{1, 1}, 0, V{1, 1}); },
+    check(near(ninfer::delivery_shares(V{60, 40}, 100, device), {0.6, 0.4}),
+          "an exact fit needs no host registration");
+    check_throws([&] { (void)ninfer::delivery_shares(V{1, 1}, 0, bus({1, 1})); },
                  "no expert bytes");
-    check_throws([] { (void)ninfer::delivery_shares(V{1, 1}, V{0, 1}, 10, V{1, 1}); },
+    check_throws([&] { (void)ninfer::delivery_shares(V{1, 1}, 10, bus({0, 1})); },
                  "a zero bus");
-    check_throws([] { (void)ninfer::delivery_shares(V{-1, 1}, V{1, 1}, 10, V{1, 1}); },
+    check_throws([&] { (void)ninfer::delivery_shares(V{-1, 1}, 10, bus({1, 1})); },
                  "a negative room");
-    check_throws([] { (void)ninfer::delivery_shares(V{1}, V{1, 1}, 10, V{1, 1}); },
+    check_throws([&] { (void)ninfer::delivery_shares(V{1}, 10, bus({1, 1})); },
                  "a room per rank");
 }
 

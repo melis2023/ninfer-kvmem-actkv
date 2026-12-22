@@ -254,6 +254,7 @@ void moe_product_case(int k) {
     args.active_count = active_count_device;
     args.column_group = 1;
     args.per_token = 1;
+    args.pairs = pairs;
     args.qs = qs_device;
     args.ds = ds_device;
     std::vector<float> scalar(pairs * rows), cooperative(pairs * rows);

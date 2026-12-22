@@ -203,6 +203,39 @@ int main() {
             startup_output.find("CUDA initialized") == std::string::npos,
         "normal startup pretty output is noisy or incomplete");
 
+    std::string burst_output;
+    {
+        StderrCapture capture;
+        {
+            ninfer::product::LoggingRuntime logging(
+                {.logger_name  = "ninfer-serve",
+                 .color        = ninfer::product::LogColorMode::Never,
+                 .presentation = ninfer::product::LogPresentation::Service});
+            ninfer::product::StartupLogRenderer startup(logging);
+            const auto observer = startup.observer();
+            ninfer::StartupEvent event{.phase         = ninfer::StartupPhase::WeightsMaterialize,
+                                       .status        = ninfer::StartupStatus::Begin,
+                                       .progress_unit = ninfer::StartupProgressUnit::Bytes,
+                                       .total         = 16ULL << 30};
+            observer.callback(event);
+            event.status     = ninfer::StartupStatus::Progress;
+            event.current    = 4ULL << 30;
+            event.elapsed_ns = 9'999'999'999;
+            observer.callback(event);
+            event.current    = 5ULL << 30;
+            event.elapsed_ns = 10'000'000'000;
+            observer.callback(event);
+            event.elapsed_ns = 20'000'000'000;
+            observer.callback(event);
+            logging.flush();
+        }
+        burst_output = capture.finish();
+    }
+    failures += check(line_count(burst_output) == 3 &&
+                          burst_output.find("512.0 MiB/s | ETA 22.0s") != std::string::npos &&
+                          burst_output.find("256.0 MiB/s | ETA 44.0s") != std::string::npos,
+                      "startup rate and ETA must include time waiting for reads");
+
     std::string tool_output;
     {
         StderrCapture capture;

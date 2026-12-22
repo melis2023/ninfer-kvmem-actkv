@@ -6,16 +6,21 @@ Select a drafter and control the number of proposed tokens.
 
 ## Speculative decoding
 
-Speculative decoding is disabled by default. Select MTP, the 35B-A3B DFlash or the Qwen3.8-27B
+The [default drafter](https://iamwavecut.github.io/ninfer-all/docs/options.html#--spec) depends on the model and concurrency.
+Use `--spec none` for a baseline without drafts. For the Qwen3.5 family, select MTP, the 35B-A3B DFlash or the Qwen3.8-27B
 DFlash2 backend with one to fifteen draft positions. Only one backend can be enabled per Engine.
 Drafts go through the artifact's optimized proposal head when it stores one: a vocabulary shortlist
-(131,072 rows of the 27B's 248,320) that is cheaper to project at every draft step, for the memory
-of that matrix (0.3 GiB with the 27B GSQ-RCO IQ3_S artifact). The converter takes the most frequent
-tokens of its ranking and 1,024 Russian ones that ranking holds too few of
-(`tools/freq_corpus/fixtures/ranking/proposal.include.ru.json`): the shortlist then holds 99.61% of
-the tokens of held-out Russian answers (98.42% without them) and 99.70% of English chat (99.72%).
-Artifacts converted before this change keep the shortlist without them. `--lm-head-draft` requires the
-proposal head and `--full-draft-head` keeps the full output head; both need a selected backend.
+(131,072 rows of the 27B's 248,320) that is cheaper to project at every draft step. Where those rows
+are the output head's own GGUF rows (any block type but PTQ1_0, as in the 27B GSQ-RCO IQ3_S and
+Qwen4-35B-A3B's GGUF conversions), the drafts read them from the output head and the copy stays in
+the file (0.3 GiB of the 27B's); otherwise the copy takes the memory of that matrix (Bonsai 2's
+PTQ1_0 rows, and on a Qwen3.5-core model `--lm-head-q4`, `--lm-head-q6` or `--tensor-parallel`). The
+converter takes the most frequent tokens of its ranking and 1,024 Russian ones that ranking holds
+too few of (`tools/freq_corpus/fixtures/ranking/proposal.include.ru.json`): the shortlist then holds
+99.61% of the tokens of held-out Russian answers (98.42% without them) and 99.70% of English chat
+(99.72%). Artifacts converted before this change keep the shortlist without them. `--lm-head-draft`
+requires the proposal head and `--full-draft-head` keeps the full output head; both need a selected
+backend.
 Both masked-draft backends may be combined with `--vision`:
 
 ```bash
@@ -70,8 +75,8 @@ and DSpine, whose drafters predict the official token ids, and drafts with MTP o
 published converted as
 [Qwen3.8-27B-DSpine-b16-NInfer-all](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-all),
 and `python -m tools.convert --model CHECKPOINT --recipe dspine_q8 --out drafter.ninfer` converts
-another DSpine checkpoint (`dspine_bf16` keeps every weight in BF16). Every family takes a DSpine
-drafter: Qwen3.5-core models and Qwen3.8-Flash-Next with up to 15 drafts a round (its block of 16
+another DSpine checkpoint (`dspine_bf16` keeps every weight in BF16). A DSpine drafter runs with
+Qwen3.5-core models and Qwen3.8-Flash-Next with up to 15 drafts a round (its block of 16
 less the anchor), Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 with up to 7. On Qwen3.5-core models
 `--lm-head-draft` takes the drafter's candidates from the artifact's proposal head, as DFlash2's.
 On Qwen3.5-core models a sampled request verifies DSpine's
@@ -154,22 +159,23 @@ start. Both layouts also use 64 KiB for the buckets and spare vector capacity.
 A continuing copy and a nearby match after an edit still take precedence. Otherwise the most recent exact match wins. An allocation failure falls
 back to the backward scan.
 
-The draft count is a trade on what the output looks like. Each round verifies K+1 columns and runs
-K draft-head steps whether or not the drafts survive, so a larger K pays only where the head keeps
-guessing right.
+With a fixed count of K drafts, each round verifies K+1 columns. A larger K helps when the
+drafter predicts enough of the continuation to cover that cost.
 
-- **MTP:** three is the default. It is best or within 2% on prose, and larger counts lose up to 38%
-  there. When the output mostly reproduces the input -- refactoring, renaming, applying an edit and
-  returning the whole file -- 11 to 15 is up to 1.85x faster than three, and for a coding assistant
-  that mostly writes new code seven is about 10% faster. `--lookup-ngram` adds nothing on top of
-  MTP there, because the head already copies.
-- **DFlash2:** seven is the checkpoint recommendation and the best mean on this card. The best K
-  still depends on the workload, so a deployment serving one kind of work should sweep its own.
-  The optimized proposal head is within noise of the full head for DFlash2 at every count, so
-  `--full-draft-head` can save its memory there.
+- On [Qwen4 GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings) with the recommended BF16 table,
+  six DFlash2 drafts led the three-task median at 512 tokens on both GeForce cards.
+  At 32,768 tokens six MTP drafts led instead.
+- **MTP** on the official Qwen3.8-27B weights favored three drafts for stories on the RTX 3090.
+  Seven drafts led for new code. Fifteen made a code edit 1.85 times as fast as three but cut
+  story throughput by 38% in the [content test](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#mtp-draft-count-by-content).
+- **DFlash2** with seven drafts led on short chat for the official weights on the RTX 3090,
+  4090 and 5090. At 131,072 tokens the [best count](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#best-draft-count)
+  fell to four on the RTX 3090 and 5090. On [IQ3_S with INT8 KV](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings),
+  compare MTP as well. MTP 3 led the RTX 4090 median at 32,768 tokens.
+  The optimized proposal head is within noise of the full head for DFlash2 in the count sweep,
+  so `--full-draft-head` can save its memory there.
 - **DFlash:** seven forms the measured block length eight; fifteen uses the maximum supported block
   length sixteen.
 
-The tables are in [performance](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#mtp-draft-count-by-content); the
-[reference measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html#draft-length) sweep one to fifteen drafts
+The [reference measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html#draft-length) sweep one to fifteen drafts
 of both MTP and DFlash2 on four cards.

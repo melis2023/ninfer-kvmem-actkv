@@ -4,6 +4,18 @@ Interpret startup memory, request timing and errors.
 
 [Return to HTTP serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)
 
+## Locate an asynchronous CUDA failure
+
+For one diagnostic run, set `NINFER_CUDA_STAGE_SYNC=1` before you start the process.
+Repeat the failing request. Save the last `[cuda-stage]` lines and the first CUDA error.
+Each line gives the worker's current GPU, the stage, the CUDA status and the source location.
+For example, `verify.target` ends target verification and `verify.sample` covers the work
+through sampling. A successful wait rules out unfinished work on that device up to that point.
+An error can come from any stream on that device. A stage can include a graph or several kernels.
+
+Use a fresh process after a device fault. Unset the variable before timing inference.
+The additional waits serialize work and can change the timing of a race.
+
 ## Structured request log
 
 `--request-log-jsonl FILE` enables the machine-readable measurement log. The server opens `FILE`
@@ -31,6 +43,26 @@ they do not infer request behavior from process-global counter deltas.
 
 `requested_reasoning_effort` and `preserve_thinking` record the explicit options, or `null` when
 unspecified. `enable_thinking` records whether the response starts in thinking mode.
+
+To diagnose a slow continuation, start a separate server with `NINFER_PREFIX_DEBUG=1`.
+Send two ordinary chat requests in sequence to the same loaded model. From the second completion
+on, stderr shows a `[prefix-debug]` line. The structured log stays unchanged. The comparison
+uses the previous prepared prompt followed by the generated IDs and the current prepared prompt.
+It excludes startup warmup and grouped decision reads. Concurrent requests compare in completion
+order, so isolate the conversation.
+
+- `previous_prompt`, `previous_generated` and `prompt` are token counts. `common` counts identical
+  leading IDs. `cached` counts tokens the Engine actually reused.
+- `mismatch=prompt` or `mismatch=generated` gives the first differing pair (`previous_id`,
+  `replay_id`) and its zero-based `offset` within that part of the previous turn.
+- `match=full` means the new prompt starts with the entire previous sequence.
+  `match=shorter_prompt` means the new prompt ended before any difference.
+  The live state can exclude the last sampled token. Matching IDs alone do not establish that
+  media, adapter scales or a checkpoint match.
+
+The trace retains the previous turn's IDs in host memory and copies the prompt of each active
+request. Token IDs can reveal private text. Remove the two IDs before sharing a trace and unset
+the variable after diagnosis.
 
 `request_done.materialization` is the context-cache decision committed for that request: predicted
 immediate, future-loss and total nanoseconds (`predicted_now_ns`, `predicted_future_loss_ns`,
@@ -197,7 +229,16 @@ reports the interval's routed (token, expert) pairs as `routes`, those served fr
 `hits`, the pairs the CPU computed as `cpu_routes`, the experts copied into device slots as
 `admitted`, the expert bytes copied to the devices as `transferred_bytes`, and the current number
 of device `slots`. For native Qwen and Gemma, `admitted` and `slots` include the slots of layer
-banks lent to the cache between prompts.
+banks lent to the cache between prompts. Flash-Next's disk stream counts distinct expert visits
+per layer call, while its host cache counts routed pairs. Compare hit fractions within a placement.
+
+For the Flash-Next family, `cache_grown_bytes` and `cache_released_bytes` count elastic mappings
+and unmaps. With staged GGUF host experts, `miss_requests` counts calls to the miss service.
+`miss_service_ns` sums host service time, including the buffered reads measured by `miss_read_ns`.
+`miss_read_bytes` counts those reads. `cache_read_bytes` counts separate buffered reads into the
+cache and prompt transfer ring. The OS page cache can serve either. These byte counts exclude
+direct I/O. Host service can overlap GPU computation. Other paths report zero for counters they
+do not collect.
 
 The JSONL `throughput.host_work` object is the aggregation authority: the Engine worker counts each
 wall-time segment once, independent of batch size. `elapsed_seconds` contains the same five

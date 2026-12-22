@@ -19,6 +19,16 @@
 
 namespace ninfer::ops {
 
+// Each biased byte represents 1024 + (code + 128) exactly in FP16. Subtract 1152
+// before multiplying by the stored FP16 scales. The product rounds once.
+template <int Pair>
+__device__ __forceinline__ unsigned kv_cache_int8_half_pair(unsigned biased, __half2 scales) {
+    const unsigned widened = __byte_perm(biased, 0x64646464u, Pair);
+    const __half2 codes = __hsub2(load_vec<__half2>(&widened), __float2half2_rn(1152.0f));
+    const __half2 values = __hmul2(codes, scales);
+    return load_vec<unsigned>(&values);
+}
+
 inline constexpr int kKVCacheInt8HeadDim = 256;
 inline constexpr int kKVCacheInt8Group   = 64;
 inline constexpr int kKVCacheInt8Groups  = kKVCacheInt8HeadDim / kKVCacheInt8Group;

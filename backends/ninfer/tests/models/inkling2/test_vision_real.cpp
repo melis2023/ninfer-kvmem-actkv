@@ -172,13 +172,21 @@ int main() {
         expect(tower.streamed() == (placement == ink::VisionPlacement::Pinned),
                std::string(name) + ": streamed only from pinned matrices");
         WorkspaceArena workspace(tower.workspace_bytes());
-        DeviceBuffer d_patches(host_patches.size() * 2), d_out(std::size_t(span_rows) * width * 2);
+        const std::size_t elements = std::size_t(span_rows) * width;
+        DeviceBuffer d_patches(std::max(host_patches.size(), elements) * 2), d_out(elements * 2);
         d_patches.copy_from_host(host_patches.data(), host_patches.size() * 2);
         tower.encode(static_cast<const __nv_bfloat16*>(d_patches.p), gw, gh,
                      static_cast<__nv_bfloat16*>(d_out.p), workspace, device.stream);
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         std::vector<__nv_bfloat16> raw(std::size_t(span_rows) * width);
         d_out.copy_to_host(raw.data(), raw.size() * 2);
+        auto* io = static_cast<__nv_bfloat16*>(d_patches.p);
+        tower.encode(io, gw, gh, io, workspace, device.stream);
+        CUDA_CHECK(cudaStreamSynchronize(device.stream));
+        std::vector<__nv_bfloat16> reused(raw.size());
+        d_patches.copy_to_host(reused.data(), reused.size() * 2);
+        expect(std::memcmp(raw.data(), reused.data(), raw.size() * 2) == 0,
+               "in-place vision encoding changed the rows");
         std::vector<float> values(raw.size());
         for (std::size_t i = 0; i < raw.size(); ++i) { values[i] = __bfloat162float(raw[i]); }
         std::ofstream(dir / (std::string(name) + ".bin"), std::ios::binary)

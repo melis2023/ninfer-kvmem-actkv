@@ -55,14 +55,16 @@ enum class VisionResidency : std::uint8_t {
     Auto,
 };
 
-// Qwen3.5 family: where the input token embedding lives. The table is only read as a gather of
-// one row per token, so it can stay in host RAM that the device reads in place.
+// Where the input token embedding lives (Qwen3.5, Flash-Next's family and Mistral 5 Nano). The
+// table is only read as a gather of one row per token, so it can stay in host RAM that the device
+// reads in place.
 enum class EmbeddingResidency : std::uint8_t {
     // In the primary device's weight arena.
     Device,
     // In page-locked host RAM mapped into the primary device's address space: the gather reads
     // each step's rows over the bus, and the table's device memory goes to the KV cache.
     Host,
+    // Mistral 5 Nano: Host beside host or disk experts. Qwen3.5 family:
     // Host where the freed device memory goes to a KV pool that takes all free memory (automatic
     // capacity with the hybrid prefix cache), no drafter reads the table and the table is the
     // gather's alone (untied, not transcoded), on a Linux driver with the host's pinning headroom

@@ -1,8 +1,9 @@
 #pragma once
 
-#include "ops/common/bf16_vector.cuh"
 #include "core/pdl.cuh"
 #include "core/pdl_arch.cuh"
+#include "ops/common/bf16_vector.cuh"
+#include "ops/common/grid_constant.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/linear_attention/gated_delta_net/common.cuh"
 #include "ops/linear_attention/gated_delta_net/launch.h"
@@ -888,7 +889,7 @@ constexpr int kFoldBlocks = 4;
 
 template <class Geometry, class StateT>
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
-    recurrent_fold_kernel(const __grid_constant__ FoldAccess<Geometry, StateT> access,
+    recurrent_fold_kernel(const NINFER_GRID_CONSTANT FoldAccess<Geometry, StateT> access,
                           std::int32_t active_rows, std::int32_t items) {
     for (std::int32_t item = blockIdx.x; item < items;
          item += static_cast<std::int32_t>(gridDim.x)) {

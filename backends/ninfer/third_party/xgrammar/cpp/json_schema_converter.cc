@@ -4338,6 +4338,7 @@ std::optional<JSONFormat> JSONFormatFromString(const std::string& format) {
       {"glm_xml", JSONFormat::kGlmXML},
       {"cohere_xml", JSONFormat::kCohereXML},
       {"kimi_k3_xml", JSONFormat::kKimiK3XML},
+      {"muse_atem_xml", JSONFormat::kMuseAtemXML},
   };
   auto it = kNameToFormat.find(format);
   if (it == kNameToFormat.end()) {
@@ -4391,7 +4392,8 @@ Grammar JSONSchemaToGrammar(
     case JSONFormat::kDeepSeekXML:
     case JSONFormat::kDeepSeekV41XML:
     case JSONFormat::kGlmXML:
-    case JSONFormat::kKimiK3XML: {
+    case JSONFormat::kKimiK3XML:
+    case JSONFormat::kMuseAtemXML: {
       XMLToolCallingConverter converter(
           indent,
           std::move(separators),
@@ -4496,7 +4498,8 @@ std::string JSONSchemaToEBNF(
     case JSONFormat::kDeepSeekXML:
     case JSONFormat::kDeepSeekV41XML:
     case JSONFormat::kGlmXML:
-    case JSONFormat::kKimiK3XML: {
+    case JSONFormat::kKimiK3XML:
+    case JSONFormat::kMuseAtemXML: {
       XMLToolCallingConverter converter(
           indent,
           separators,

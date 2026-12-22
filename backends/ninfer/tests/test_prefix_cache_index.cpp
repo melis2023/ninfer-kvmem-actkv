@@ -1203,6 +1203,44 @@ void test_slot_snapshot_keeps_tail() {
     index.check_invariants();
 }
 
+// A full-pool admission can reclaim the last pages from slot images. Its own pinned source
+// stays intact. A Host image alone cannot restore a tail if the Host stores no blocks.
+void test_admission_reclaims_slot_tails() {
+    for (bool host_blocks : {false, true}) {
+        RecordingBackend backend;
+        auto config        = small_config(32, 3);
+        config.host_blocks = host_blocks;
+        PrefixCacheIndex index(config, backend);
+        const auto chat = make_tokens(64 + 12, 91);
+        const auto path = insert_sequence(index, backend, chat);
+        const auto tap  = publish_tap(index, path[0]);
+        const auto sole = publish_at(index, backend, path, chat, 69, SnapshotKind::Endpoint);
+        const auto copy = publish_at(index, backend, path, chat, 76, SnapshotKind::Endpoint);
+        backup_snapshot(index, copy);
+        index.release_path(path);
+        require(index.device_evictable_blocks() == 1 && index.admission_reclaimable_blocks() == 3,
+                "admission counts one path block and both protected tails");
+        index.pin_snapshot(sole);
+        require(index.admission_reclaimable_blocks() == 1 && index.evict_device_blocks(1) == 0,
+                "only the other tail is available to admission");
+        index.pin_snapshot(copy);
+        require(index.admission_reclaimable_blocks() == 0 && !index.evict_slot_tail(),
+                "pinned sources and a slot without a tail cannot supply a page");
+        index.unpin_snapshot(copy);
+        require(index.evict_slot_tail() && backend.live.size() == 2 && index.valid(sole) &&
+                    index.valid(tap) && index.valid(copy) == host_blocks,
+                "the image survives exactly when its tail can be restored");
+        index.check_invariants();
+        index.pin_node(path[0]);
+        index.unpin_snapshot(sole);
+        require(index.admission_reclaimable_blocks() == 1 && index.evict_slot_tail() &&
+                    !index.valid(sole) && backend.live.size() == 1 && index.valid(tap),
+                "a Device-only image yields its page but a whole-block tap keeps its slot");
+        index.unpin_node(path[0]);
+        index.check_invariants();
+    }
+}
+
 // A lane's blocks serve the snapshots it published: their write-through displaces no retained
 // snapshot worth more than the most valuable of those.
 void test_write_through_claim() {
@@ -1782,6 +1820,7 @@ int main() {
         test_restore_plan();
         test_image_only_host_tier();
         test_slot_snapshot_keeps_tail();
+        test_admission_reclaims_slot_tails();
         test_write_through_claim();
         test_image_write_keeps_superseded_tap();
         test_random_stress();

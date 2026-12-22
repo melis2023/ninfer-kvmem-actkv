@@ -361,6 +361,22 @@ int main(int argc, char** argv) {
     if (!options.router() && ninfer::ActionEngine::accepts(options.artifact_path)) {
         return serve_actions(options, logger, startup_log, operational_log, stop_control);
     }
+    if (options.memory_plan) {
+        logger->info("build {} ({})", options.build_version, options.build_toolchain);
+        try {
+            const auto started = std::chrono::steady_clock::now();
+            const ninfer::serve::GenerationService service(
+                options, startup_log.observer(),
+                ninfer::product::engine_diagnostic_observer(logger), {});
+            operational_log.memory_plan(
+                service,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+            return 0;
+        } catch (const std::exception& exception) {
+            startup_log.report_error(exception.what(), "--max-concurrency or --max-context");
+            return 1;
+        }
+    }
     bool serving = false;
 
     try {

@@ -7,11 +7,12 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <string_view>
 #include <utility>
 
 namespace {
 
-enum class Failure { None, EventCreation, EventRecord };
+enum class Failure { None, EventCreation, EventRecord, Upload };
 
 struct Trace {
     Failure failure                = Failure::None;
@@ -97,6 +98,10 @@ cudaError_t CUDARTAPI __wrap_cudaEventRecord(cudaEvent_t event, cudaStream_t str
 cudaError_t CUDARTAPI __wrap_cudaMemcpyAsync(void* destination, const void* source,
                                              std::size_t bytes, cudaMemcpyKind kind,
                                              cudaStream_t stream) {
+    if (trace.failure == Failure::Upload && !trace.injected && kind == cudaMemcpyHostToDevice) {
+        trace.injected = true;
+        return cudaErrorMemoryAllocation;
+    }
     const auto status = __real_cudaMemcpyAsync(destination, source, bytes, kind, stream);
     if (active() && status == cudaSuccess) {
         trace.upload_pending = true;
@@ -119,7 +124,7 @@ void materialization_cuda_errors(DeviceContext& device) {
     using namespace artifact_fixture;
     Fixture fixture;
     fixture.write();
-    for (const auto failure : {Failure::EventCreation, Failure::EventRecord}) {
+    for (const auto failure : {Failure::EventCreation, Failure::EventRecord, Failure::Upload}) {
         Reader reader(fixture.entry);
         Binder binder(reader);
         (void)binder.parameter("matrix", {2, 130});
@@ -127,7 +132,16 @@ void materialization_cuda_errors(DeviceContext& device) {
         bool caught = false;
         try {
             (void)materialize(reader, std::move(binder).finish(), device);
-        } catch (const ArtifactError&) { caught = true; }
+        } catch (const ArtifactError& error) {
+            caught = true;
+            if (failure == Failure::Upload) {
+                const std::string_view message(error.what());
+                require(message.find("cudaErrorMemoryAllocation") != std::string_view::npos &&
+                            message.find("CUDA device ") != std::string_view::npos &&
+                            message.find("bytes free") != std::string_view::npos,
+                        "weight upload failure did not identify the GPU and its memory");
+            }
+        }
         const auto result = std::exchange(trace, {});
         require(result.injected && caught, "CUDA loading error did not propagate as an exception");
         require(result.host_allocations > 0 && result.device_allocations > 0 &&

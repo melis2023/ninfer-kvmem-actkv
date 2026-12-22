@@ -63,13 +63,16 @@ namespace ninfer::ops {
  * non-overlapping. The Op has no persistent state or internal allocation. Caller workspace is
  * transient and must not overlap any input or output.
  */
+// Optional FP32 edges [candidate, predecessor, step, batch] hold the conditional logits.
+// At step zero only predecessor zero (the anchor) is defined.
 void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
                              const Tensor& projected_hidden, const Tensor& anchors,
                              const Tensor& predecessor_codebook, const Tensor& successor_codebook,
                              const Tensor& base_positions, const SamplingConfig* configs,
                              Tensor& drafts, Tensor& proposal_q, WorkspaceArena& workspace,
                              cudaStream_t stream, Tensor* confidence = nullptr,
-                             float edge_softcap = 0.0F, bool coupled = false);
+                             float edge_softcap = 0.0F, bool coupled = false,
+                             const Tensor* edges = nullptr);
 
 /**
  * The same Op over codebooks stored as ggml Q4_0 rows (a GGUF drafter's, kept as stored): each
@@ -105,5 +108,17 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
  */
 void candidate_topk(const Tensor& logits, std::int32_t valid_rows, Tensor& candidate_ids,
                     Tensor& candidate_scores, WorkspaceArena& workspace, cudaStream_t stream);
+
+// A BF16 vocabulary shard [rows,U] contributes a list of 16 score/id pairs per column.
+// The first valid_rows rows carry global ids starting at first_id. A shard may contain only
+// padding. The opaque I64 [16,U] entries preserve the represented score and distinguish a
+// vacant slot from a real negative infinity. Workspace size is the same as for candidate_topk.
+void candidate_topk_shard(const Tensor& logits, std::int32_t first_id, std::int32_t valid_rows,
+                          Tensor& list, WorkspaceArena& workspace, cudaStream_t stream);
+
+// Merge one to eight disjoint shard lists in I64 [16,U,ranks] with candidate_topk's ordering,
+// NaN handling and output shapes.
+void candidate_topk_merge(const Tensor& lists, Tensor& candidate_ids, Tensor& candidate_scores,
+                          cudaStream_t stream);
 
 } // namespace ninfer::ops

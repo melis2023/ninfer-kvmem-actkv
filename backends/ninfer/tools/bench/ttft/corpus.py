@@ -195,16 +195,24 @@ class Corpus:
         if tools.get("count") != 32 or not 2048 <= tools.get("marked_frontier_tokens", 0) <= 6144:
             raise CorpusError("client tool fixture is not qualified")
 
+        # Prepared bytes of one merged Vision token: four 16x16 patches of two frames and three
+        # channels in 16-bit values.
+        prepared_bytes_per_vision_token = 4 * 1536 * 2
         for name in ("many-image-28-a", "many-image-28-b"):
             media = self.manifest["media"][name]
-            if media.get("media_items") != 28 or media.get("vision_tokens", 0) >= 32768:
-                raise CorpusError(f"{name} is outside the legal Vision envelope")
+            if media.get("media_items") != 28:
+                raise CorpusError(f"{name} does not hold 28 images")
             if media.get("expanded_prompt_tokens", 0) + 31 > 32768:
                 raise CorpusError(f"{name} does not fit max_context=32768")
+            if media.get("vision_tokens", 0) * prepared_bytes_per_vision_token > 512 << 20:
+                raise CorpusError(f"{name} prepares more than --media-live-mib 512")
             if media.get("encoded_media_bytes", 0) >= 256 * 1024 * 1024:
                 raise CorpusError(f"{name} exceeds the encoded media limit")
-        if self.manifest["media"]["many-image-33"].get("vision_tokens", 0) <= 32768:
-            raise CorpusError("33-image boundary fixture does not exceed the Vision limit")
+        over = self.manifest["media"]["many-image-33"]
+        if over.get("expanded_prompt_tokens", 1 << 30) + 31 > 65536:
+            raise CorpusError("33-image boundary fixture does not fit max_context=65536")
+        if over.get("vision_tokens", 0) * prepared_bytes_per_vision_token <= 256 << 20:
+            raise CorpusError("33-image boundary fixture does not pass --media-live-mib 256")
 
     @staticmethod
     def _read_json(path: Path) -> Any:

@@ -357,7 +357,7 @@ def _bias_vl(tmp_path, layers=3):
 
 
 def _convert(tmp_path, hf, first, table, components=("text", "engram"), drafter=None,
-             mmproj=None, bias_vl=None, resource_overrides=None):
+             mmproj=None, bias_vl=None, resource_overrides=None, edit=None):
     from tools.convert.pipeline import convert
     from tools.convert.recipe import Recipe
     from tools.convert.sources.safetensors import SafetensorsSource
@@ -373,9 +373,10 @@ def _convert(tmp_path, hf, first, table, components=("text", "engram"), drafter=
                       else deepseek_v41.GGUFShards(drafter))
         vision = GGUFFile(mmproj) if mmproj else None
         bias = SafetensorsSource(bias_vl) if bias_vl else None
+        edited = SafetensorsSource(edit) if edit else None
         model = deepseek_v41.build_model(base, gguf, components=components, dspark=dspark,
                                          vision=vision, bias_vl=bias,
-                                         resource_overrides=resource_overrides)
+                                         resource_overrides=resource_overrides, edit=edited)
         recipe = Recipe(model)
         sources = ({"base": base, "engram": engram} | ({"gguf": gguf} if gguf else {})
                    | ({"dspark": dspark} if dspark else {}))
@@ -386,6 +387,8 @@ def _convert(tmp_path, hf, first, table, components=("text", "engram"), drafter=
                 source.__exit__(None, None, None)
         if bias is not None:
             bias.close()
+        if edited is not None:
+            edited.close()
     return output
 
 
@@ -597,6 +600,108 @@ def test_the_drafter_keeps_its_blocks(tmp_path):
                               stored["markov_w1.weight"].reshape(-1))
         assert np.array_equal(np.frombuffer(stored_bytes("dspark/confidence"), dtype=np.float32),
                               stored["conf_proj.weight"].reshape(-1))
+
+
+EDIT_SHAPES = {"attn.wo_b": (HIDDEN, GROUPS * O_RANK), "ffn.shared_experts.w2": (HIDDEN, WIDTH)}
+
+
+def _e4m3(codes):
+    """FP8 E4M3FN codes (finite) decoded bit by bit: sign, 4 exponent bits of bias 7, 3 mantissa
+    bits; exponent 0 is subnormal."""
+
+    codes = codes.astype(np.int64)
+    exponent, mantissa = (codes >> 3) & 15, codes & 7
+    magnitude = np.where(exponent == 0, mantissa / 8.0 * 2.0 ** -6,
+                         (1 + mantissa / 8.0) * 2.0 ** (exponent - 7))
+    return np.where(codes >> 7, -magnitude, magnitude)
+
+
+def _edit(tmp_path, layers):
+    """An edit of the release (OpenUncensored's): each block's attention output and shared-expert
+    down projection as FP8 E4M3 codes with an E8M0 exponent per 32 x 32 block, as fetch_tensors
+    writes them; with the FP32 values they hold."""
+
+    from tools.convert.fetch_tensors import write_safetensors
+
+    generator = np.random.default_rng(53)
+    tensors, values = {}, {}
+    for i in layers:
+        for role, (n, k) in EDIT_SHAPES.items():
+            codes = generator.integers(0, 256, size=(n, k), dtype=np.uint8)
+            codes[(codes & 0x7F) == 0x7F] ^= 1  # NaN codes become the largest finite ones
+            exponents = generator.integers(112, 132, size=(n // 32, k // 32), dtype=np.uint8)
+            stem = f"layers.{i}.{role}"
+            tensors[stem + ".weight"] = ({"dtype": "F8_E4M3", "shape": [n, k]}, codes.tobytes())
+            tensors[stem + ".scale"] = ({"dtype": "F8_E8M0", "shape": [n // 32, k // 32]},
+                                        exponents.tobytes())
+            scales = 2.0 ** (np.repeat(np.repeat(exponents, 32, 0), 32, 1).astype(np.int64) - 127)
+            values[stem] = (_e4m3(codes) * scales).astype(np.float32)
+    path = tmp_path / "edit.safetensors"
+    write_safetensors(path, tensors, {})
+    return path, values
+
+
+def test_an_edit_replaces_the_matrices_it_names(tmp_path):
+    from tools.artifact.reader import Artifact
+    from tools.convert.gguf_blocks import dequantize_q8_0, quantize_q8_0
+
+    hf, first, table, stored = _release(tmp_path)
+    drafter, drafted = _drafter(tmp_path)
+    edit, values = _edit(tmp_path, layers=(0, 2))
+    output = _convert(tmp_path, hf, first, table, ("text", "engram", "dspark"), drafter,
+                      edit=edit)
+    with Artifact(output) as artifact:
+        bindings = artifact.directory.bindings
+
+        def stored_bytes(name):
+            return artifact.read_object(bindings[name]["object"])
+
+        for i in (0, 2):
+            for name, stem in ((f"text/layers/{i}/attention/output_b", f"layers.{i}.attn.wo_b"),
+                               (f"text/layers/{i}/moe/shared_down",
+                                f"layers.{i}.ffn.shared_experts.w2")):
+                # ggml's Q8_0 rows of the decoded values, within Q8_0's rounding of them.
+                blocks = quantize_q8_0(values[stem])
+                assert stored_bytes(name) == blocks.tobytes()
+                assert artifact.by_id[bindings[name]["object"]].format == "gguf_q8_0"
+                error = dequantize_q8_0(blocks) - values[stem]
+                assert np.linalg.norm(error) < 0.02 * np.linalg.norm(values[stem])
+        # The block without an edit and the drafter's blocks of the same GGUF names keep theirs.
+        assert stored_bytes("text/layers/1/attention/output_b") == \
+            stored["blk.1.attn_output_b.weight"].tobytes()
+        assert stored_bytes("text/layers/1/moe/shared_down") == \
+            stored["blk.1.ffn_down_shexp.weight"].tobytes()
+        assert stored_bytes("dspark/layers/0/attention/output_b") == \
+            drafted["blk.0.attn_output_b.weight"].tobytes()
+        assert stored_bytes("dspark/layers/0/moe/shared_down") == \
+            drafted["blk.0.ffn_down_shexp.weight"].tobytes()
+
+
+@pytest.mark.parametrize("entries, match", [
+    # A matrix the edit may not replace, a block the model lacks, a weight without its scale.
+    ({"layers.0.attn.wq_a.weight": ("F8_E4M3", [32, 32])}, "not the weight or scale"),
+    ({"layers.3.attn.wo_b.weight": ("F8_E4M3", [HIDDEN, GROUPS * O_RANK]),
+      "layers.3.attn.wo_b.scale": ("F8_E8M0", [HIDDEN // 32, GROUPS * O_RANK // 32])},
+     "not the weight or scale"),
+    ({"layers.0.attn.wo_b.weight": ("F8_E4M3", [HIDDEN, GROUPS * O_RANK])},
+     "needs its weight and its scale"),
+    # A weight of another shape, a scale per row instead of per block.
+    ({"layers.0.attn.wo_b.weight": ("F8_E4M3", [HIDDEN, 32]),
+      "layers.0.attn.wo_b.scale": ("F8_E8M0", [HIDDEN // 32, 1])}, "expected F8_E4M3"),
+    ({"layers.0.attn.wo_b.weight": ("F8_E4M3", [HIDDEN, GROUPS * O_RANK]),
+      "layers.0.attn.wo_b.scale": ("F8_E8M0", [HIDDEN, GROUPS * O_RANK // 32])},
+     "expected F8_E8M0"),
+])
+def test_an_edit_the_model_cannot_take_is_refused(tmp_path, entries, match):
+    from tools.convert.fetch_tensors import write_safetensors
+
+    hf, first, table, _ = _release(tmp_path)
+    edit = tmp_path / "edit.safetensors"
+    write_safetensors(edit, {name: ({"dtype": dtype, "shape": shape},
+                                    bytes(int(np.prod(shape))))
+                             for name, (dtype, shape) in entries.items()}, {})
+    with pytest.raises(ValueError, match=match):
+        _convert(tmp_path, hf, first, table, edit=edit)
 
 
 def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):

@@ -19,8 +19,8 @@ import numpy as np
 import torch
 
 from .gguf_blocks import dequantize_nvfp4, nvfp4_blocks
-from .sources.compressed_tensors import compressed_matrix_source
 from .sources.logical import EncodedRows, LogicalSource
+from .sources.nvfp4 import Nvfp4Matrix
 from .sources.safetensors import SafetensorsSource
 
 ROLES = ("gate", "up", "down")
@@ -49,11 +49,13 @@ def nvfp4_expert_source(store: SafetensorsSource, prefix: str,
     k = shape[1]
     if k % 64:
         raise ValueError(f"{prefix}: ggml NVFP4 rows need whole 64-value blocks")
-    words = compressed_matrix_source(store, prefix, shape, "nvfp4")
+    matrix = Nvfp4Matrix(store, prefix, shape)
+    if not matrix.multiply:
+        raise ValueError(f"{prefix}: expected ModelOpt NVFP4 with a matrix multiplier")
 
     def blocks(first: int, last: int) -> np.ndarray:
-        rows = words.read_encoded(first, last)
-        return nvfp4_blocks(rows.codes.numpy(), rows.scales.numpy())
+        codes, scales = matrix.words(first, last)
+        return nvfp4_blocks(codes.numpy(), scales.numpy())
 
     def encoded(first: int, last: int) -> EncodedRows:
         return EncodedRows("gguf_nvfp4", torch.from_numpy(blocks(first, last)),

@@ -9,6 +9,7 @@
 #include "ops/softmax_attention/dense/causal_cache/int8/small_t_launch.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace ninfer::ops::detail {
@@ -32,9 +33,11 @@ inline constexpr bool kSmallTI8KeyBlock64Built = kBuildStandardShapes;
 // "attn_i8_small/h24/rk8v4/w8". The axis is the launch's implementation window.
 std::string small_t_i8_route_key(std::int32_t q_heads, KvCacheStorage storage, std::int32_t width);
 
-// The CTAs per SM of a profile-routed tier at this window, or zero when the profile routes none.
-int small_t_i8_routed_ctas_per_sm(std::int32_t q_heads, KvCacheStorage storage, std::int32_t width,
-                                  std::int32_t window);
+// The tier the device profile routes a launch of `width` query columns to at `window` keys, when
+// the geometry has it.
+[[nodiscard]] std::optional<SmallTI8Tier>
+small_t_i8_routed_tier(std::int32_t group_size, std::int32_t model_q_heads, KvCacheStorage storage,
+                       std::int32_t width, std::int32_t window);
 
 // The tier a launch of `width` query columns over `storage` takes on the current device at
 // `window` keys: one 32-key tier per row-tile count for invariant reductions, else the device

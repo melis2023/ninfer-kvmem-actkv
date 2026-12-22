@@ -183,11 +183,13 @@ struct RequestRecord {
     }
 
     [[nodiscard]] bool is_decode_ready() const noexcept {
-        return model_state == EngineRequestState::DecodeReady && !storage_failure && !storage_cancelling;
+        return model_state == EngineRequestState::DecodeReady && !storage_failure &&
+               !storage_cancelling;
     }
 
     [[nodiscard]] bool is_control_ready() const noexcept {
-        return model_state == EngineRequestState::ControlReady && !storage_failure && !storage_cancelling;
+        return model_state == EngineRequestState::ControlReady && !storage_failure &&
+               !storage_cancelling;
     }
 
     [[nodiscard]] bool is_model_finished() const noexcept {
@@ -219,6 +221,8 @@ struct RequestRecord {
     std::vector<TokenId> generated;
     // The content tokens' logprob records in generation order, when the request asked for them.
     std::vector<TokenLogprob> content_logprobs;
+    // ExecutionOptions::prompt_logprobs: one record per prompt token.
+    std::vector<TokenLogprob> prompt_logprobs;
     // A branched read's records (Engine::submit_branches), one per branch.
     std::vector<BranchResult> branch_results;
     std::string content;
@@ -228,10 +232,6 @@ struct RequestRecord {
     std::atomic<bool> cancelled{false};
     EngineRequestState model_state        = EngineRequestState::Waiting;
     bool capture_pending                  = false;
-    // Engine-owned: settle at the next safe resource boundary without running
-    // another model unit or invalidating a peer's materialization transaction.
-    std::exception_ptr storage_failure;
-    bool storage_cancelling = false;
     // A Device KV lease that stayed short after retained-cache reclaim was reported once.
     bool lease_shortfall_reported         = false;
     EngineRequestState post_capture_state = EngineRequestState::Prefill;
@@ -299,6 +299,10 @@ struct RequestRecord {
     std::vector<StreamEvent> events;
     GenerationResult result;
     std::exception_ptr error;
+    // Engine-owned: settle at the next safe resource boundary without running
+    // another model unit or invalidating a peer's materialization transaction.
+    std::exception_ptr storage_failure;
+    bool storage_cancelling = false;
     bool response_done     = false;
     bool consumer_released = false;
     bool capacity_released = false;

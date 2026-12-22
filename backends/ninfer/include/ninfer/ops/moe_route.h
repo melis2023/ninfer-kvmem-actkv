@@ -23,17 +23,19 @@ namespace ninfer::ops {
  *   weights[j] = p[ids[j]] / sum_k p[ids[k]]
  *   shared = sigmoid(shared_gate . m)         shared_gate BF16 [H]
  *
- * The implemented geometries are H 2560 with K 10 (Qwen3.8-Flash-Next) and H 2048 with K 8
- * (Qwen4-35B-A3B); m's width and ids' rows select one. Outputs: `ids` I32 [K, tokens], `weights`
+ * H is 2560 (Flash-Next) or 2048 (Qwen4-35B-A3B), K is 1..16. A positive normalization_top
+ * replaces K in the denominator only (token-alpha). It excludes held-expert bias.
+ * Outputs: `ids` I32 [K, tokens], `weights`
  * FP32 [K, tokens], `shared` FP32 [tokens]. The oracle evaluates in FP64 from the represented
  * inputs; ids must match it up to experts whose FP64 logits tie the K-th within 1e-5, weights and
  * shared are compared as FP32. The logits pass through FP32 workspace.
  */
-[[nodiscard]] std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts);
+[[nodiscard]] std::size_t moe_route_workspace_bytes(std::int32_t tokens, std::int32_t experts,
+                                                    std::int32_t hidden);
 
 /**
  * `done`, when given, is a device counter that is zero before the call and that no other call
- * uses at the same time; the call leaves it at zero. With it, a call of up to eight tokens selects
+ * uses at the same time; the call leaves it at zero. With it, up to eight tokens at the trained K select
  * without a launch of its own. ids, weights and shared have the same bits either way.
  */
 /**
@@ -68,6 +70,7 @@ struct RouteLogitUpdate {
 void moe_route(const Tensor& m, const Tensor& router, const Tensor& shared_gate,
                WorkspaceArena& workspace, Tensor& ids, Tensor& weights, Tensor& shared,
                cudaStream_t stream, std::uint32_t* done = nullptr, const ExpertRouteBias& held = {},
-               const RouteLogitUpdate* update = nullptr, bool early = false);
+               const RouteLogitUpdate* update = nullptr, bool early = false,
+               std::int32_t normalization_top = 0);
 
 } // namespace ninfer::ops

@@ -22,6 +22,14 @@ namespace ninfer::ops {
  */
 void argmax(const Tensor& logits, Tensor& out, std::int32_t valid_rows, cudaStream_t stream);
 
+// A contiguous BF16 vocabulary shard [physical rows, columns] contributes one I64
+// comparison key per column. Its public rows begin at first_row. A shard can contain
+// padding only. The merge takes column-contiguous [columns, shards] keys and writes
+// the same token IDs as argmax on the concatenated public logits.
+void argmax_shard(const Tensor& logits, std::int32_t first_row, std::int32_t valid_rows,
+                  Tensor& keys, cudaStream_t stream);
+void argmax_merge_shards(const Tensor& keys, Tensor& tokens, cudaStream_t stream);
+
 // The two highest finite BF16 vocabulary logits per column, ordered by descending value then
 // ascending token id. Both outputs are contiguous I32 [T]; second excludes the token in first.
 // Requires 2 <= valid_rows <= physical_rows. Inputs and outputs must not overlap. No workspace.

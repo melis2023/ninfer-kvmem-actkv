@@ -71,10 +71,14 @@ struct VideoInfo {
 // Which source frames a video samples. Span: the count the target fps gives over the video's
 // duration, clamped to [min_frames, max_frames], spread from the first frame to the last (Qwen's
 // processor). Floor: min(max_frames, frames) frames at i * frames / count rounded down, whatever
-// the fps (transformers' default sampler, which Gemma 4's video processor uses).
+// the fps (transformers' default sampler, which Gemma 4's video processor uses). Groups: the count
+// frames * target fps / fps truncated, clamped to [min_frames, max_frames] and the frames, then
+// down to a whole number of min_frames groups, at torch.linspace(0, frames - 1, count) truncated;
+// every frame of a video of at most min_frames (vLLM's Muse Glimmer 1.5 sampler).
 enum class FrameSpacing {
     Span,
     Floor,
+    Groups,
 };
 
 // Exact display geometry without RGB conversion. Image probing decodes the first displayed frame
@@ -82,13 +86,18 @@ enum class FrameSpacing {
 // sequence so frame-count, truncation, pixel-budget, crop, and sampling semantics match
 // decode_video(), but it does not materialize RGB frames.
 ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& policy);
+// The planned sample count is available before RGB conversion and stays stable
+// if a container's duration estimate overstates the actual decoded frame count.
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
                         double target_fps, int min_frames, int max_frames,
-                        FrameSpacing spacing = FrameSpacing::Span);
+                        FrameSpacing spacing = FrameSpacing::Span, int* planned_samples = nullptr);
 
 Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy);
 Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
-                   int min_frames, int max_frames, FrameSpacing spacing = FrameSpacing::Span);
+                   int min_frames, int max_frames, FrameSpacing spacing = FrameSpacing::Span,
+                   const std::function<void(Image&)>& transform = {},
+                   int* planned_samples                         = nullptr);
+
 
 enum class LibraryLogSeverity {
     Error,

@@ -1,14 +1,16 @@
 """Verify a Linux release artifact and prepare its existing Docker build context."""
 import argparse
-from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
 import re
-import tarfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from release_archive import extract_archive
 
 
-VARIANTS = {"12.9": ["70", "75", "80", "86", "89"],
+VARIANTS = {"12.9": ["60", "61", "70", "75", "80", "86", "89"],
             "13.4": ["75", "80", "86", "89", "120a"]}
 
 
@@ -23,7 +25,7 @@ def extract(source, destination, revision, cuda):
     volumes = []
     for index, line in enumerate(lines, 1):
         match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
-        expected = f"{name}.tar.gz.{index:03d}"
+        expected = f"{name}.tar.zst.{index:03d}"
         if not match or match[2] != expected:
             raise ValueError("Invalid archive volume order or name")
         path = source / expected
@@ -34,27 +36,7 @@ def extract(source, destination, revision, cuda):
     if set(source.iterdir()) != {*volumes, source / f"SHA256SUMS-{name}.txt"}:
         raise ValueError("Unexpected files in the release artifact")
     destination.mkdir(parents=True, exist_ok=False)
-    with ExitStack() as stack:
-        streams = iter(stack.enter_context(p.open("rb")) for p in volumes)
-
-        class Volumes:
-            current = next(streams)
-
-            def read(self, size):
-                chunks = []
-                while size and self.current is not None:
-                    chunk = self.current.read(size)
-                    if chunk:
-                        chunks.append(chunk)
-                        size -= len(chunk)
-                    else:
-                        self.current = next(streams, None)
-                        if self.current is None:
-                            break
-                return b"".join(chunks)
-
-        with tarfile.open(fileobj=Volumes(), mode="r|gz") as archive:
-            archive.extractall(destination, filter="data")
+    extract_archive(volumes, destination)
     if list(destination.iterdir()) != [destination / name]:
         raise ValueError("Unexpected archive root")
     root = destination / name

@@ -10,9 +10,23 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace ninfer::runtime {
+
+// A saved session does not fit beside what the pools hold. The pages say how much Device KV is
+// missing; without any, a State image is. Idle retained owners can give both back, so the caller
+// releases some and tries again.
+class SessionCapacityShortfall final : public std::invalid_argument {
+public:
+    SessionCapacityShortfall(const std::string& what, std::uint32_t main, std::uint32_t backend)
+        : std::invalid_argument(what), main_pages(main), backend_pages(backend) {}
+
+    std::uint32_t main_pages;
+    std::uint32_t backend_pages;
+};
 
 // Exact features for the startup-selected static prefill cost model. They describe only the
 // suffix rebuilt after a selected prefix and remain separate from Scheduler service work.

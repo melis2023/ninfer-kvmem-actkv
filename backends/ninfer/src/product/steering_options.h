@@ -29,10 +29,14 @@ struct SteeringFlags {
     std::vector<ControlVectorSource> control_vectors;
     std::optional<ControlVectorLayers> control_vector_layers;
 
+    [[nodiscard]] float startup_lora_scale(std::size_t id) const {
+        return lora_init_without_apply ? 0.0F : lora_adapters[id].scale;
+    }
+
     void apply(EngineOptions& options) const {
         options.lora_adapters = lora_adapters;
-        if (lora_init_without_apply) {
-            for (LoraAdapterSource& adapter : options.lora_adapters) { adapter.scale = 0.0F; }
+        for (std::size_t id = 0; id < options.lora_adapters.size(); ++id) {
+            options.lora_adapters[id].scale = startup_lora_scale(id);
         }
         options.control_vectors       = control_vectors;
         options.control_vector_layers = control_vector_layers;
@@ -40,15 +44,16 @@ struct SteeringFlags {
 };
 
 inline constexpr std::string_view kSteeringHelp =
-    "  --lora FNAME[,FNAME...]       load llama.cpp LoRA adapters (GGUF) that remove a\n"
-    "                                residual direction, at scale 1; repeatable, at\n"
-    "                                most 8 (Qwen3.5-core models)\n"
+    "  --lora FNAME[,FNAME...]       load direction adapters (GGUF) that remove\n"
+    "                                residual directions, at scale 1; repeatable, at\n"
+    "                                most 8 (Qwen3.5-core, Mistral 5, Muse Glimmer,\n"
+    "                                Qwen4-35B-A3B, Inkling 2 Mini, DeepSeek V4.1 Flash)\n"
     "  --lora-scaled FNAME:SCALE[,...]\n"
     "                                load adapters at the given scales\n"
     "  --lora-init-without-apply     run every adapter at scale 0 unless a request\n"
     "                                names it\n"
     "  --control-vector FNAME[,...]  add llama.cpp control vectors (GGUF) to the\n"
-    "                                residual, at scale 1; repeatable\n"
+    "                                residual, at scale 1; repeatable (Qwen3.5-core)\n"
     "  --control-vector-scaled FNAME:SCALE[,...]\n"
     "                                add control vectors at the given scales\n"
     "  --control-vector-layer-range START END\n"

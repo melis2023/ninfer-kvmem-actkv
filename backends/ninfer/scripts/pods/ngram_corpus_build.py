@@ -22,7 +22,7 @@ COMMON = "PleIAs/common_corpus"
 COMMON_REV = "307910e4c5d040d6f318e6edf2a2b97849155771"
 CODE = "codeparrot/github-code-clean"
 CODE_REV = "c48d40f9e70f0196f8236901ee35807f7d6c44c0"
-BASE = "WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-v3"
+BASE = "WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-all"
 SEED = "ninfer-ngram-broad-20261008"
 
 

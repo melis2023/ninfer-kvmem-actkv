@@ -19,7 +19,6 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-
 class DeviceBuffer {
 public:
     DeviceBuffer() noexcept = default;

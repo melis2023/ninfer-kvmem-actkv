@@ -17,6 +17,9 @@ public:
     DecodeGraphDefinition& operator=(DecodeGraphDefinition&& other) noexcept;
 
     void capture(cudaStream_t stream, const std::function<void()>& body);
+    // Insert this captured work in an IF node of the stream's current capture.
+    void append_if(cudaStream_t stream,
+                   const std::function<void(cudaGraphConditionalHandle)>& set_condition) const;
     [[nodiscard]] bool ready() const noexcept;
     void reset() noexcept;
 

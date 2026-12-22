@@ -9,6 +9,7 @@
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <exception>
@@ -160,7 +161,10 @@ int check_negative_gate() {
         failures += run_negative_gate("NVFP4 SwiGLU negative gate T=256 int8 grouped", 256,
                                       ops::LinearPolicy::AllowNvfp4Int8, int8_workspace,
                                       &int8_bits);
-        WorkspaceArena a16_workspace(256);
+        // Volta's A16 route stages its activations in the workspace; the others need none.
+        WorkspaceArena a16_workspace(std::max<std::size_t>(
+            256, ops::linear_swiglu_workspace_capacity_bytes(
+                     weight.qtype, rows, k, ops::LinearPolicy::A16Only, 256, 256)));
         failures += run_negative_gate("NVFP4 SwiGLU negative gate T=256 int8 grouped A16 baseline",
                                       256, ops::LinearPolicy::A16Only, a16_workspace, &a16_bits);
         if (int8_bits.size() == a16_bits.size() && !int8_bits.empty()) {
@@ -233,7 +237,7 @@ int main() {
         // the execution guard in run_profile now catches.
         constexpr std::array<std::int32_t, 11> kInt8Cases{1,  4,   16,  64,  128, 129, 256,
                                                           257, 384, 512, 1024};
-        {
+        if (ops::detail::unified_linear_routes_here()) {
             const UnifiedInt8Route unified;
             failures += run_profile("LinearSwiGLU NVFP4_Int8Grouped",
                                     {QType::NVFP4, 34816, 5120, 17408, 1807U,

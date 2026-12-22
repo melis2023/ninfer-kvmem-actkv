@@ -31,8 +31,19 @@ inline constexpr std::uint32_t kCausalScoreMaximumTile = 1024;
     return logits == DType::FP32 ? kCausalScoreMaximumTile / 2 : kCausalScoreMaximumTile;
 }
 
+// Columns a scored prompt's step projects through the head at once (EngineOptions::prompt_logprobs).
+inline constexpr std::uint32_t kPromptScoreTile = 256;
+
+// Prompt chunks one step may run at once: one per pipeline stage (TextContext::set_prompt_proceed).
+// One without stages, and with experts outside the devices' memory, whose copies the host drives
+// layer by layer.
+[[nodiscard]] std::size_t prefill_overlap(const execution::Parameters& parameters) noexcept;
+
 struct DFlashPersistentLayout {
     std::optional<qwen3_5::PagedKVCacheLayout> full;
+    // `prefill_buffers` chunks' features and positions side by side, one for each chunk in flight
+    // (prefill_overlap).
+    std::int32_t prefill_buffers = 1;
     TensorLayout prefill_features;
     TensorLayout prefill_positions;
     TensorLayout pending_features;
@@ -125,6 +136,8 @@ struct WorkspacePlan {
     std::size_t dflash_context   = 0;
     std::size_t dflash_round     = 0;
     std::size_t causal_score     = 0;
+    // EngineOptions::prompt_logprobs: one tile of logits and the head's scratch.
+    std::size_t prompt_score     = 0;
     std::size_t general_capacity = 0;
     // Resident: folded into capacity after the general region. Overlay: the per-window encode
     // plan, borrowed per item, and nothing but the MTP bridge column lives in this workspace.
@@ -168,6 +181,8 @@ struct SequencePlanningInputs {
     // (kMeasuredDraftGraphClassBytes): 8.6 and 12.0.
     bool measured_graph_price = false;
     bool causal_scoring    = false;
+    // EngineOptions::prompt_logprobs: a generation request may score its prompt.
+    bool prompt_scoring    = false;
     bool structured_output = false;
     // EngineOptions::gumbel_sampling: a sampling row's MTP proposals draw from the drafter's
     // distribution at the keys of the columns they fill (runtime::draft_sampling).
@@ -219,6 +234,8 @@ struct SequencePlanImpl {
     std::optional<std::uint64_t> expert_cache_bytes;
     bool use_cuda_graph    = true;
     bool causal_scoring    = false;
+    // EngineOptions::prompt_logprobs: a generation request may score its prompt.
+    bool prompt_scoring    = false;
     bool structured_output = false;
     // EngineOptions::gumbel_sampling: a sampling row's MTP proposals draw from the drafter's
     // distribution at the keys of the columns they fill (runtime::draft_sampling).

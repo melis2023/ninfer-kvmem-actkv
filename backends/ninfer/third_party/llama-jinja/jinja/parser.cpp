@@ -420,8 +420,19 @@ private:
                 negate = true;
             }
             auto test_id = parse_primary_expression();
-            // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else if (is(token::string_literal) || is(token::numeric_literal) ||
+                       is(token::open_square_bracket) || is(token::open_curly_bracket) ||
+                       (is(token::identifier) && !is_identifier("else") && !is_identifier("or") &&
+                        !is_identifier("and") && !is_identifier("is"))) {
+                // A test's one argument without parentheses, as Jinja reads `x is sameas false`
+                // and `x is divisibleby 3`.
+                size_t arg_pos = current;
+                statements args;
+                args.push_back(parse_member_expression(parse_primary_expression()));
+                test_id = mk_stmt<call_expression>(arg_pos, std::move(test_id), std::move(args));
+            }
             operand =
                 mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }

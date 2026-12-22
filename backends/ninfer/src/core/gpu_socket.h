@@ -38,4 +38,20 @@ struct GpuSocket {
 // CPUs the process started with, and returns it. Linux only; elsewhere the OS places the threads.
 std::optional<GpuSocket> join_gpu_socket(std::span<const int> devices);
 
+// Keeps the calling thread on the CPUs of a device's socket for a scope, where gpu_socket names one
+// for the CPUs the thread may run on, so that the host memory allocated in it comes from that
+// socket's nodes. For buffers whose place matters where the devices of one Engine sit on different
+// sockets and join_gpu_socket leaves the threads alone.
+class GpuSocketScope {
+public:
+    explicit GpuSocketScope(int device);
+    ~GpuSocketScope();
+
+    GpuSocketScope(const GpuSocketScope&)            = delete;
+    GpuSocketScope& operator=(const GpuSocketScope&) = delete;
+
+private:
+    std::vector<int> previous_; // the CPUs to return to; empty where the thread did not move
+};
+
 } // namespace ninfer

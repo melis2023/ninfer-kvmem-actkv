@@ -338,4 +338,11 @@ void apply_structured_output_instruction(PromptInput& input,
     }
 }
 
+void apply_response_format(PromptInput& input, const StructuredOutputOptions& options) {
+    if (options.kind == StructuredOutputKind::JsonObject ||
+        options.kind == StructuredOutputKind::JsonSchema) {
+        input.options.response_format = {.kind = options.kind, .schema = options.schema};
+    }
+}
+
 } // namespace ninfer::product

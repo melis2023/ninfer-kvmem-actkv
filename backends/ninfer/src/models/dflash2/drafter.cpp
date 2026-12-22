@@ -269,7 +269,7 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
     Tensor scores = work.alloc(DType::FP32, {kCandidates, k, b});
     {
         auto head_scope   = work.scope();
-        Tensor logits     = work.alloc(target_.logits, {dim(target_.vocab), masks});
+        Tensor logits     = work.alloc(target_.logits, {dim(c.head_rows()), masks});
         target_.head(hidden, logits, work, stream);
         Tensor candidates = call.candidates;
         ops::candidate_topk(logits, target_.domain, candidates, scores, work, stream);
@@ -286,7 +286,8 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
                                  p_.predecessor_codebook, p_.successor_codebook, call.frontiers,
                                  call.configs, drafts, proposal_q, work, stream,
                                  confidence.data != nullptr ? &confidence : nullptr,
-                                 c.selector_softcap, call.coupled);
+                                 c.selector_softcap, call.coupled,
+                                 call.edges.data ? &call.edges : nullptr);
 }
 
 std::size_t Drafter::context_workspace_bytes(const Config& c, const Operands& p,
@@ -342,7 +343,7 @@ std::size_t Drafter::proposal_workspace_bytes(const Config& c, const Operands& p
     }
     const std::size_t tail =
         plane(h, cells, 2) + plane(h, masks, 2) + plane(kCandidates, masks, 4) +
-        std::max(plane(c.vocab_size, masks, dtype_size(logits)) +
+        std::max(plane(c.head_rows(), masks, dtype_size(logits)) +
                      std::max(head_bytes, ops::candidate_topk_workspace_capacity_bytes(dim(masks))),
                  plane(rank, masks, 2) +
                      std::max(linear_bytes(p.selector_projection, dim(masks)), selector));

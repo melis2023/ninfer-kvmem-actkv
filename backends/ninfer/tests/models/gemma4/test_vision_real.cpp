@@ -27,6 +27,7 @@
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 
+#include <algorithm>
 #include <cuda_bf16.h>
 #include <nlohmann/json.hpp>
 
@@ -174,13 +175,21 @@ int main() {
         expect(tower.streamed() == (placement == gemma4::VisionPlacement::Pinned),
                std::string(name) + ": streamed only from pinned blocks");
         WorkspaceArena workspace(tower.workspace_bytes());
-        DeviceBuffer d_patches(host_patches.size() * 2), d_out(std::size_t(tokens) * width * 2);
+        const std::size_t elements = std::size_t(tokens) * width;
+        DeviceBuffer d_patches(std::max(host_patches.size(), elements) * 2), d_out(elements * 2);
         d_patches.copy_from_host(host_patches.data(), host_patches.size() * 2);
         tower.encode(static_cast<const __nv_bfloat16*>(d_patches.p), 1, gw, gh,
                      static_cast<__nv_bfloat16*>(d_out.p), workspace, device.stream);
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
         std::vector<__nv_bfloat16> raw(std::size_t(tokens) * width);
         d_out.copy_to_host(raw.data(), raw.size() * 2);
+        auto* io = static_cast<__nv_bfloat16*>(d_patches.p);
+        tower.encode(io, 1, gw, gh, io, workspace, device.stream);
+        CUDA_CHECK(cudaStreamSynchronize(device.stream));
+        std::vector<__nv_bfloat16> reused(raw.size());
+        d_patches.copy_to_host(reused.data(), reused.size() * 2);
+        expect(std::memcmp(raw.data(), reused.data(), raw.size() * 2) == 0,
+               "in-place vision encoding changed the rows");
         std::vector<float> soft(raw.size());
         for (std::size_t i = 0; i < raw.size(); ++i) { soft[i] = __bfloat162float(raw[i]); }
         std::ofstream(dir / (std::string(name) + ".bin"), std::ios::binary)

@@ -496,18 +496,20 @@ def loop_config(adapter, config: dict, offset: int = 0) -> dict:
         raise ValueError("loop adapter core and coda layers lie outside the target's layers")
     if adapter.width != config["hc_count"] * config["hidden_size"]:
         raise ValueError("loop adapter stack width differs from the target's streams x hidden size")
-    for layer, modules in adapter.modules.items():
+    for layer in sorted(set(adapter.modules) | set(adapter.zero_modules)):
+        modules = adapter.modules.get(layer, ())
         kind = config["layer_types"][layer - offset]
         known = {module for _, module, _, _ in loop_modules(config, kind)}
-        if set(modules) - known:
-            raise ValueError(f"loop adapter: layer {layer} updates {sorted(set(modules) - known)}, "
+        stored = set(modules) | set(adapter.zero_modules.get(layer, ()))
+        if stored - known:
+            raise ValueError(f"loop adapter: layer {layer} updates {sorted(stored - known)}, "
                              f"which a {kind} layer lacks")
         if "mlp.gate" in modules:
             experts = adapter.lora(layer, "mlp.gate", "up").shape[0]
             if experts != config["num_experts"]:
                 raise ValueError(f"loop adapter: its router update covers {experts} experts, "
                                  f"the target {config['num_experts']}")
-    return {
+    loop = {
         "architectures": [LOOP_ARCHITECTURE],
         "core_layers": [begin, end],
         "coda_lora_layers": adapter.coda_lora_layers,
@@ -532,6 +534,11 @@ def loop_config(adapter, config: dict, offset: int = 0) -> dict:
         "loop_cd": {"omega": adapter.cd_omega, "reference": adapter.cd_reference,
                     "rms_match": adapter.cd_rms_match, "scope": adapter.cd_scope},
     }
+    if adapter.delta_scale != "raw":
+        # rms_match: the entry's and the mixers' low-rank deltas are scaled per stream to the RMS of
+        # the value they update and gated through tanh; an adapter without it names no scale.
+        loop["delta_scale"] = adapter.delta_scale
+    return loop
 
 
 def _loop(builder, adapter, config, offset):

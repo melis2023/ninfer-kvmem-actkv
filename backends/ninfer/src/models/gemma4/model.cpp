@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/gemma4/model.h"
 
 #include "artifact/binder.h"
@@ -137,6 +138,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw artifact::ArtifactError("the artifact's text component is not Gemma4ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory().component("text").config);
+    override_experts_per_token(config.top_k_experts, config.num_experts,
+                               options.experts_per_token);
     if (!options.dspine.empty()) {
         if (options.assistant) {
             throw std::invalid_argument("Gemma 4 drafts with one drafter: its assistant or a DSpine "
@@ -404,8 +407,14 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             b.parameter(n + "feature_projection", {h, std::uint64_t(fc.taps()) * h},
                         {n + "target_features"});
         if (fc.markov_rank != 0) {
-            ids.markov_embedding = bf16(n + "markov/embedding", {fc.vocab_size, fc.markov_rank});
-            ids.markov_output    = bf16(n + "markov/output", {fc.vocab_size, fc.markov_rank});
+            // The selector reads the rows of a round's anchors and of its 16 candidates a column:
+            // both tables stay in mapped host memory.
+            const auto table = [&](const std::string& name) {
+                return b.direct(n + "markov/" + name, {fc.vocab_size, fc.markov_rank},
+                                QType::BF16, artifact::Residency::Mapped);
+            };
+            ids.markov_embedding = table("embedding");
+            ids.markov_output    = table("output");
         }
         for (std::uint32_t i = 0; i < fc.num_hidden_layers; ++i) {
             const std::string p = n + "layers/" + std::to_string(i) + "/";
@@ -430,18 +439,20 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
     StoredExpertBanks stored_experts(
         reader, expert_references,
         {.experts = config.num_experts, .width = config.moe_intermediate_size, .input = h});
     if (options.experts == ExpertResidency::Host) {
-        order_pinned_experts(materialization, device, reader, "gemma4",
-                             stored_experts.pieces(), options.expert_pinning);
+        order_pinned_experts(materialization, device, reader, "gemma4", stored_experts.pieces(),
+                             options.expert_pinning);
     }
     auto backing =
         artifact::materialize(reader, std::move(materialization), device, observer, nullptr,
                               {.files_after_bytes    = options.expert_host_bytes,
+                               .locked_after_bytes   = options.expert_locked_bytes,
                                .device_shortage_hint = qwen3_5::loading::device_experts_hint(
                                    options.experts, config.moe)});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
@@ -460,7 +471,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
     }
     if (!options.dspine.empty()) {
-        model->dspine_ = dspine::load_model(options.dspine, device, observer);
+        model->dspine_ = dspine::load_model(options.dspine, device, observer, {}, reader.weights());
     }
     if (dflash_ids) {
         const auto tensor = [&](WeightId id, std::initializer_list<std::int32_t> extents) {

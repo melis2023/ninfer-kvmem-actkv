@@ -77,7 +77,7 @@ $Flavors = [ordered]@{
     }
     cuda12 = @{
         Label   = 'CUDA 12.9'
-        Hint    = 'Smaller. Volta/V100, or a driver that supports CUDA 12 but not CUDA 13.'
+        Hint    = 'Smaller. Pascal/Volta (GTX 10, P40/P100, V100), or a driver that supports CUDA 12 but not CUDA 13.'
         Pattern = '^ninfer-windows-x64-cuda12\.\d+-sm\d+a?(?:-\d+a?)*-[0-9a-f]{7,40}\.7z\.(?<part>\d{3})$'
     }
     cuda13 = @{

@@ -20,6 +20,8 @@ namespace ninfer::serve {
 [[nodiscard]] NgramSessionHints resolve_ngram_session(const httplib::Request& request,
                                                       const RequestJson& body,
                                                       const ServeOptions& options);
+void set_lora_header(httplib::Response& response, const product::SteeringFlags& steering,
+                     const GenerationRequest& request);
 void set_ngram_generation_header(httplib::Response& response, const NgramArchiveStats& stats);
 [[nodiscard]] std::string ngram_generation_comment(const NgramArchiveStats& stats);
 

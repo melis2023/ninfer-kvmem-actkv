@@ -1,4 +1,9 @@
 include_guard(GLOBAL)
+if(NINFER_CI_MEDIA)
+  include("${NINFER_CI_MEDIA}/tls.cmake")
+  set(NINFER_MBEDTLS_TARGET ninfer_mbedtls)
+  return()
+endif()
 include(${CMAKE_CURRENT_LIST_DIR}/MediaSources.cmake)
 
 # Every platform compiles Mbed TLS from its pinned release (cmake/MediaSources.cmake) and links it

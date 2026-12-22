@@ -30,6 +30,8 @@ struct ResolvedExecutionOptions {
     StructuredOutputOptions structured_output;
     // ExecutionOptions::bad_words as text::normalize_bad_words() returns them.
     std::vector<std::string> bad_words;
+    // ExecutionOptions::banned_scripts as text::normalize_banned_scripts() returns them.
+    std::vector<std::string> banned_scripts;
     std::shared_ptr<text::GrammarState> grammar;
     ResolvedSamplingParameters sampling;
     // Applied once the model closes its reasoning block.
@@ -44,6 +46,8 @@ struct ResolvedExecutionOptions {
     // With logprobs: the token ids whose exact log probabilities the first generated token's
     // record carries (ExecutionOptions::readout_tokens).
     std::vector<TokenId> readout_tokens;
+    // ExecutionOptions::prompt_logprobs.
+    bool prompt_logprobs = false;
     // ExecutionOptions::speculative_drafting.
     bool speculative_drafting = true;
     // The prompt's last tokens that the presence and frequency penalties count as generated: the

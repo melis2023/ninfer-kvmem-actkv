@@ -1,34 +1,21 @@
 @echo off
 setlocal enabledelayedexpansion
 
-rem Downloads one pinned model artifact, verifies it, and only then promotes it to its final name.
+rem Downloads one pinned artifact and the artifacts it needs, verifies each, and only then promotes
+rem it to its final name.
 rem
-rem   download-model.bat <model>
+rem   download-model.bat <key>     the artifact and what it needs (a model's n-gram table, an
+rem                                adapter's base model)
+rem   download-model.bat --list    every key
 rem
-rem   qwen38-27b       Qwen3.8-27B, 19.0 GiB. The default 27B for every benchmark in this repository
-rem                    and the one docs\config-calculator.html's "27b" rows are measured against. It
-rem                    is the official v3 artifact with the DFlash2 bundle, and it carries the MTP
-rem                    weights too, so one file serves both --spec mtp and --spec dflash2. Published
-rem                    measurements were taken against the v2 pin 18dfc887, whose weight bytes the v3
-rem                    container preserves.
-rem   qwen36-27b       Qwen3.6-27B groupwise-int, 16.3 GiB, target_key qwen3_6_27b. A different model
-rem                    family from qwen3_8_27b, which is why having the latter does not satisfy the
-rem                    former: four real-model tests -- ninfer_qwen3_6_27b_prefix_real_test,
-rem                    _score_real_test, _load_plan_test and the Qwen3.6 27B half of the engine suite
-rem                    -- skip without it.
-rem   qwen36-35b-a3b   Qwen3.6-35B-A3B, 21.2 GiB, the RTX 3090-compatible vision model. The official
-rem                    v3 artifact revision: its artifact-manifest.json lists the text, vision, mtp
-rem                    and dflash components, and the DFlash bundle (from
-rem                    z-lab/Qwen3.6-35B-A3B-DFlash) is what --spec dflash needs.
+rem The file model-catalog.txt lists the repositories, revisions, sizes, digests and dependencies.
+rem See https://iamwavecut.github.io/ninfer-all/docs/models.html
+rem The qwen38-27b file includes MTP and DFlash2. It also supplies the reference 27B weights
+rem for the calculator at https://iamwavecut.github.io/ninfer-all/docs/config-calculator.html
+rem Tests that require qwen36-27b need that exact artifact.
 rem
-rem To repin a model, edit its block below: take the size and sha256 from what HuggingFace reports for
-rem the new revision (X-Linked-Size and X-Linked-ETag on the resolve URL, or the revision's
-rem artifact-manifest.json), and for qwen36-35b-a3b check the manifest still lists a dflash component.
-rem Changing a pin makes the staging hazard below live rather than hypothetical.
-rem
-rem Run with no argument (for instance by double-clicking it) it shows a numbered menu of the three
-rem models instead; an unknown name still prints the usage and exits 2. download-model.sh has no
-rem menu and always requires the name.
+rem Run with no argument (for instance by double-clicking it) it lists the keys and asks for one; an
+rem unknown key prints the usage and exits 2.
 rem
 rem Environment: NINFER_MODEL_DIR (default: models\ at the repo root in a checkout, or beside this
 rem file in the release archive), NINFER_SKIP_SHA256=1 to accept a file on size alone.
@@ -37,144 +24,186 @@ rem Uses aria2c (16 parallel ranges) when it is on PATH, since single-stream cur
 rem artifacts has been observed to throttle to ~1 MB/s or stall outright; falls back to curl
 rem otherwise. Install it with `winget install aria2.aria2` or `choco install aria2` to opt in.
 
+set "ROOT=%~dp0"
+set "CATALOG=%ROOT%model-catalog.txt"
+if not exist "%CATALOG%" (
+  echo Missing "!CATALOG!"
+  exit /b 1
+)
 if "%~1"=="" goto :menu
-if /i "%~1"=="qwen38-27b" goto :model_qwen38_27b
-if /i "%~1"=="qwen36-27b" goto :model_qwen36_27b
-if /i "%~1"=="qwen36-35b-a3b" goto :model_qwen36_35b_a3b
 if /i "%~1"=="-h" goto :usage_help
 if /i "%~1"=="--help" goto :usage_help
-goto :usage_error
+if /i "%~1"=="--list" goto :list_only
+set "KEY=%~1"
+goto :start
 
 :menu
-echo Which model do you want to download?
+echo Which model do you want to download? Type its key; what it needs comes with it.
 echo.
-echo   1 = Qwen3.8-27B (recommended)       qwen38-27b
-echo   2 = Qwen3.6-35B-A3B                 qwen36-35b-a3b
-echo   3 = Qwen3.6-27B                     qwen36-27b
+call :list
 echo.
-choice /c 123 /n /m "Choose 1-3: "
-rem choice reports 255 when it cannot read a key (no console, closed stdin). Refuse rather than
-rem let that fall through and pick a model nobody chose.
-if errorlevel 255 exit /b 2
-if errorlevel 3 goto :model_qwen36_27b
-if errorlevel 2 goto :model_qwen36_35b_a3b
-if errorlevel 1 goto :model_qwen38_27b
-exit /b 2
+set "KEY="
+rem set /p leaves KEY empty when it cannot read a line (no console, closed stdin). Refuse rather
+rem than pick a model nobody chose.
+set /p "KEY=Key: "
+if not defined KEY exit /b 2
+goto :start
+
+:list_only
+call :list
+exit /b 0
 
 :usage_help
 call :usage
 exit /b 0
 
-:usage_error
-call :usage
-exit /b 2
-
 :usage
-echo usage: %~nx0 ^<model^>
+echo usage: %~nx0 ^<key^> ^| --list
 echo.
-echo   qwen38-27b (recommended)
-echo   qwen36-27b
-echo   qwen36-35b-a3b
+call :list
 exit /b 0
 
-:model_qwen38_27b
-set "ARTIFACT=qwen3_8_27b.ninfer"
-set "REPO=Qwen3.8-27B-NInfer"
-set "REVISION=1cbd84e7221e51186bd7f093a149912d2489625b"
-set "EXPECTED_SIZE=20437521664"
-set "EXPECTED_SHA256=81f924d440c27261d820c19a9f8d45794c5aee410f8a68bd358133fa8c0375da"
-set "LABEL=the Qwen3.8-27B model (19.0 GiB)"
-set "TESTS_VARIABLE=NINFER_QWEN3_8_27B_WEIGHTS"
-goto :model_selected
+rem One line a key: the key, its kind and its title.
+:list
+for /f "usebackq eol=# tokens=1,2,10 delims=|" %%a in ("%CATALOG%") do (
+  set "LIST_KEY=%%a                                    "
+  set "LIST_KIND=%%b        "
+  echo   !LIST_KEY:~0,36! !LIST_KIND:~0,8! %%c
+)
+exit /b 0
 
-:model_qwen36_27b
-set "ARTIFACT=qwen3_6_27b.ninfer"
-set "REPO=Qwen3.6-27B-NInfer"
-set "REVISION=3e3d9a3951c452c1ca80bd7a2860c7f3bfc5a829"
-set "EXPECTED_SIZE=17495538688"
-set "EXPECTED_SHA256=9b610a7d051e7c4dbf89adb604bd269d248b643c8f6c7ef75bdb871af92c6f6b"
-set "LABEL=the Qwen3.6-27B model (16.3 GiB)"
-set "TESTS_VARIABLE=NINFER_QWEN3_6_27B_WEIGHTS"
-goto :model_selected
+:start
+call :lookup "%KEY%"
+if not defined E_KIND (
+  echo Unknown key: !KEY!
+  echo.
+  call :usage
+  exit /b 2
+)
 
-:model_qwen36_35b_a3b
-set "ARTIFACT=qwen3_6_35b_a3b.ninfer"
-set "REPO=Qwen3.6-35B-A3B-NInfer"
-set "REVISION=ee4495803bc4f8015b8a7e22d4cf9b67de8e27c6"
-set "EXPECTED_SIZE=22790484480"
-set "EXPECTED_SHA256=3e33297645dc33557751be1a3c407a74ed7c00f34909b5d4e8cfdce91b3dbe84"
-set "LABEL=the RTX 3090-compatible Qwen3.6-35B-A3B vision model (21.2 GiB)"
-set "TESTS_VARIABLE=NINFER_QWEN3_6_35B_A3B_WEIGHTS"
-goto :model_selected
-
-:model_selected
 rem Two layouts share this script. In the release archive it sits at the archive root beside
 rem models\. In a checkout it sits in scripts\, one level under the repo root, and models\ (see
 rem .gitignore) is beside the repo root, not beside this script -- a directory named scripts with a
 rem CMakeLists.txt above it tells the two apart (a bare CMakeLists.txt probe would misfire on an
 rem archive unpacked beneath any source tree), matching run.bat's own default so a model
 rem downloaded here is found there.
-set "ROOT=%~dp0"
 for %%I in ("%ROOT%..") do set "REPO_ROOT=%%~fI"
 for %%I in ("%ROOT%.") do set "SCRIPT_DIRNAME=%%~nxI"
 set "MODEL_DIR=%ROOT%models"
 if /i "%SCRIPT_DIRNAME%"=="scripts" if exist "%REPO_ROOT%\CMakeLists.txt" set "MODEL_DIR=%REPO_ROOT%\models"
 if defined NINFER_MODEL_DIR set "MODEL_DIR=%NINFER_MODEL_DIR%"
-set "MODEL=%MODEL_DIR%\%ARTIFACT%"
 
-rem Staged under a revision-scoped name so that curl -C - can only ever resume the same artifact.
-rem curl -C - resumes by appending at the current file length, without checking what wrote those
-rem bytes, so a leftover partial from a different revision -- for instance the previous pin's, on any
-rem machine that ran an older script -- would be spliced onto the head of this one: a file of
-rem entirely plausible size that is corrupt throughout. A name that carries the revision means a
-rem resume can only ever continue the same artifact, and the checks below are what promote it to
-rem the final name.
-set "PART=%MODEL%.%REVISION%.part"
-
+rem The key first, then what it needs, each once: an adapter needs its base model, which needs its
+rem table.
+set "ORDER= "
+call :add "%KEY%" "%KEY%"
+if errorlevel 1 exit /b 1
 if not exist "%MODEL_DIR%" mkdir "%MODEL_DIR%"
+for %%K in (!ORDER!) do (
+  call :fetch "%%K"
+  if errorlevel 1 exit /b 1
+)
+exit /b 0
 
-if exist "%MODEL%" (
-  call :verify "%MODEL%"
+rem Sets E_KIND, E_REPO, E_REV, E_FILE, E_BYTES, E_SHA, E_NEEDS and E_TITLE from the catalog line
+rem of key %1, or leaves E_KIND undefined.
+:lookup
+set "E_KIND="
+for /f "usebackq eol=# tokens=1-10 delims=|" %%a in ("%CATALOG%") do (
+  if /i "%%a"=="%~1" (
+    set "E_KIND=%%b"
+    set "E_REPO=%%c"
+    set "E_REV=%%d"
+    set "E_FILE=%%e"
+    set "E_BYTES=%%f"
+    set "E_SHA=%%g"
+    set "E_NEEDS=%%h"
+    set "E_TITLE=%%j"
+  )
+)
+exit /b 0
+
+rem Appends key %1 and, after it, what it needs to ORDER, skipping keys already there. %2 is the key
+rem that needs it, for the error message.
+:add
+if not "!ORDER: %~1 =!"=="!ORDER!" exit /b 0
+call :lookup "%~1"
+if not defined E_KIND (
+  echo model-catalog.txt: %~2 needs %~1, which it does not list
+  exit /b 1
+)
+set "ORDER=!ORDER!%~1 "
+if "!E_NEEDS!"=="-" exit /b 0
+rem Expand before FOR splits its list. A delayed substitution would split at the comma.
+for %%N in (%E_NEEDS:,= %) do (
+  call :add "%%N" "%~1"
+  if errorlevel 1 exit /b 1
+)
+exit /b 0
+
+:fetch
+call :lookup "%~1"
+set "REVISION=!E_REV!"
+set "EXPECTED_SIZE=!E_BYTES!"
+set "EXPECTED_SHA256=!E_SHA!"
+set "MODEL=!MODEL_DIR!\!E_FILE!"
+rem Staged under a digest-scoped name so that curl -C - can only ever resume the same artifact.
+rem curl -C - resumes by appending at the current file length, without checking what wrote those
+rem bytes, so a leftover partial of another file under the same name -- for instance the one an older
+rem catalog listed, on any machine that ran an older script -- would be spliced onto the head of this
+rem one: a file of entirely plausible size that is corrupt throughout. A name that carries the
+rem catalog's sha256 means a resume can only ever continue the same artifact, and the checks below
+rem are what promote it to the final name.
+set "PART=!MODEL!.!EXPECTED_SHA256:~0,16!.part"
+set "PART_NAME=!E_FILE!.!EXPECTED_SHA256:~0,16!.part"
+
+if exist "!MODEL!" (
+  call :verify "!MODEL!"
   if "!VERIFY_OK!"=="1" (
-    echo Model already present: %MODEL%
+    echo Model already present: !MODEL!
     exit /b 0
   )
-  echo Existing %MODEL% did not verify against revision %REVISION%; fetching the pinned one.
+  echo Existing !MODEL! does not match the catalog's size and sha256; fetching the listed file.
   echo If it is the v2 file from an earlier release, you can upgrade it instead of downloading:
-  echo   python tools\upgrade_ninfer_v2_to_v3.py "%MODEL%" "%MODEL%.v3" ^&^& move /y "%MODEL%.v3" "%MODEL%"
+  echo   python tools\upgrade_ninfer_v2_to_v3.py "!MODEL!" "!MODEL!.v3" ^&^& move /y "!MODEL!.v3" "!MODEL!"
 )
 
-echo Downloading %LABEL%...
-set "URL=https://huggingface.co/neroued/%REPO%/resolve/%REVISION%/%ARTIFACT%"
-set "PART_NAME=%ARTIFACT%.%REVISION%.part"
+echo Downloading !E_TITLE!...
+set "URL=https://huggingface.co/!E_REPO!/resolve/!REVISION!/!E_FILE!"
 where /q aria2c
 if not errorlevel 1 (
   rem 16 parallel ranges over one file, not single-stream curl. On the Vast rental boxes this repo
   rem downloads at ~98 MB/s over aria2c against the same throttled-to-~1MB/s (and once outright
-  rem stalled at 11 of 21 GiB) single-stream curl -- see scripts\multi-gpu-testing\README.md. -c
+  rem stalled at 11 of 21 GiB) single-stream curl -- see https://iamwavecut.github.io/ninfer-all/scripts/multi-gpu-testing/. -c
   rem resumes into the same .part name curl would use, and HuggingFace serves ranges fine.
-  aria2c -x16 -s16 -c --file-allocation=none -d "%MODEL_DIR%" -o "%PART_NAME%" "%URL%"
+  aria2c -x16 -s16 -c --file-allocation=none -d "!MODEL_DIR!" -o "!PART_NAME!" "!URL!"
 ) else (
-  curl.exe -L -C - --fail --output "%PART%" "%URL%"
+  curl.exe -L -C - --fail --output "!PART!" "!URL!"
 )
 if errorlevel 1 (
   echo Download failed. Run this file again to resume.
   exit /b 1
 )
 
-call :verify "%PART%"
+call :verify "!PART!"
 if not "!VERIFY_OK!"=="1" (
-  echo Downloaded file at "%PART%" failed verification against revision %REVISION%. Delete it and run this file again.
+  echo Downloaded file at "!PART!" does not match the catalog ^(!EXPECTED_SIZE! bytes, sha256 !EXPECTED_SHA256!^).
+  echo Delete it and run this file again. If it fails again, !E_REPO! has published
+  echo a newer file: download the latest NInfer-all release, whose catalog lists it.
   exit /b 1
 )
 
-move /y "%PART%" "%MODEL%" >nul
+move /y "!PART!" "!MODEL!" >nul
 if errorlevel 1 (
-  echo Failed to move "%PART%" to "%MODEL%". Delete "%PART%" and run this file again.
+  echo Failed to move "!PART!" to "!MODEL!". Delete "!PART!" and run this file again.
   exit /b 1
 )
-echo Model ready: %MODEL%
-echo Point the tests at it with:  set %TESTS_VARIABLE%=%MODEL%
+echo Model ready: !MODEL!
+set "TESTS_VARIABLE="
+if /i "%~1"=="qwen38-27b" set "TESTS_VARIABLE=NINFER_QWEN3_8_27B_WEIGHTS"
+if /i "%~1"=="qwen36-27b" set "TESTS_VARIABLE=NINFER_QWEN3_6_27B_WEIGHTS"
+if /i "%~1"=="qwen36-35b-a3b" set "TESTS_VARIABLE=NINFER_QWEN3_6_35B_A3B_WEIGHTS"
+if defined TESTS_VARIABLE echo Point the tests at it with:  set !TESTS_VARIABLE!=!MODEL!
 exit /b 0
 
 rem Verifies %1 against EXPECTED_SIZE and, unless NINFER_SKIP_SHA256=1, EXPECTED_SHA256, setting

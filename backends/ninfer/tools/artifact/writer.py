@@ -1,16 +1,17 @@
-"""Bounded v3 object writes with one fixed directory and logical payload space."""
+"""Bounded v3 and v4 object writes with one fixed directory and logical payload space."""
 
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
-from copy import deepcopy
-from heapq import heappop, heappush
-from pathlib import Path
+import hashlib
 import os
 import re
 import shutil
 import sys
 import tempfile
+from bisect import bisect_left, bisect_right
+from copy import deepcopy
+from heapq import heappop, heappush
+from pathlib import Path
 from typing import Iterable, Sequence
 from uuid import uuid4
 
@@ -19,9 +20,10 @@ try:
 except ImportError:  # Windows: an open file cannot be deleted, which serves as its lock
     fcntl = None
 
+from . import v4
+from .file_io import IO_CHUNK_BYTES, Writeback, pread, pwrite
 from .framing import HEADER, MAGIC, PART_MAGIC, PAYLOAD_ALIGNMENT
 from .layouts import align_up
-from .file_io import IO_CHUNK_BYTES, Writeback, pwrite
 from .schema import (
     ArtifactError,
     ArtifactObject,
@@ -33,6 +35,7 @@ from .schema import (
     plan_objects,
 )
 
+DEFAULT_VERSION = 4
 ZERO_CHUNK_BYTES = 1024 * 1024
 # Windows file systems (NTFS, exFAT) fill the range between a file's written data and a later write
 # with zeros before that write. There each object's regions reach its file in ascending order.
@@ -97,8 +100,9 @@ def layout_directory(
     payload_bytes: int,
     *,
     max_file_bytes: int | None = None,
+    encode=encode_directory,
 ) -> tuple[Directory, bytes, int]:
-    """Resolve JSON reserve and file segments before any payload is generated.
+    """Resolve directory reserve and file segments before any payload is generated.
 
     An artifact is one file unless `max_file_bytes` caps the size of each file; the entry and its
     `.part-NNNN` files then each hold at most that many bytes, framing included."""
@@ -107,9 +111,11 @@ def layout_directory(
         integer(max_file_bytes, "maximum file bytes", positive=True)
     value = deepcopy(description)
     value["files"] = [{"path": None, "payload_bytes": payload_bytes}]
+    if encode is not encode_directory:
+        # Validate references before turning names into numeric indices.
+        parse_directory(value, entry_name=entry_name)
     reserve = (
-        align_up(HEADER.size + len(encode_directory(value)), PAYLOAD_ALIGNMENT)
-        - HEADER.size
+        align_up(HEADER.size + len(encode(value)), PAYLOAD_ALIGNMENT) - HEADER.size
     )
     while True:
         entry_start = integer(HEADER.size + reserve, "entry payload offset")
@@ -144,10 +150,12 @@ def layout_directory(
                 )
                 remaining -= count
         value["files"] = files
-        encoded = encode_directory(value)
+        encoded = encode(value)
         if len(encoded) <= reserve:
             directory = parse_directory(value, entry_name=entry_name)
-            return directory, encoded + b" " * (reserve - len(encoded)), entry_start
+            if encode is encode_directory:
+                encoded += b" " * (reserve - len(encoded))
+            return directory, encoded, entry_start
         reserve = align_up(HEADER.size + len(encoded), PAYLOAD_ALIGNMENT) - HEADER.size
 
 
@@ -187,9 +195,29 @@ class ArtifactWriter:
         metadata: dict | None = None,
         provenance: dict | None = None,
         max_file_bytes: int | None = None,
+        version: int = DEFAULT_VERSION,
+        storage: v4.Storage | None = None,
+        profile: list[list[int]] | None = None,
     ) -> None:
         self.path = Path(path)
         self.objects = plan_objects(specs)
+        self.storage = storage or v4.Storage()
+        if version not in (3, 4) or (
+            version == 3 and (profile or self.storage.extents)
+        ):
+            raise ArtifactError("extended storage and profiles require version 4")
+        self.version = version
+        self.profile = profile
+        self._hashes = (
+            {obj.id: hashlib.sha256() for obj in self.objects} if version == 4 else {}
+        )
+        self._hashed = {key: 0 for key in self._hashes}
+        if (
+            self.storage.extents
+            and self.storage.logical_bytes
+            != self.objects[-1].offset + self.objects[-1].bytes
+        ):
+            raise ArtifactError("storage does not cover the logical objects")
         self.by_id = {obj.id: obj for obj in self.objects}
         description = {
             "components": components,
@@ -202,9 +230,14 @@ class ArtifactWriter:
         self.directory, encoded, self.payload_offset = layout_directory(
             self.path.name,
             description,
-            self.objects[-1].offset + self.objects[-1].bytes,
+            self.storage.physical_bytes
+            or self.objects[-1].offset + self.objects[-1].bytes,
             max_file_bytes=max_file_bytes,
+            encode=(lambda data: v4.encode(data, self.storage, profile))
+            if version == 4
+            else encode_directory,
         )
+        self._directory_size = len(encoded)
         self.artifact_id = uuid4().bytes
         self._coverage = {obj.id: _Coverage() for obj in self.objects}
         # Per object: the length of its written prefix and the regions waiting past it.
@@ -254,7 +287,9 @@ class ArtifactWriter:
                 # Writes extend each file; finish() sets the final length. Extending it here
                 # would zero-fill the whole file on Windows before a single object is written.
                 header = HEADER.pack(
-                    MAGIC if index == 0 else PART_MAGIC,
+                    (v4.MAGIC if index == 0 else v4.PART_MAGIC)
+                    if version == 4
+                    else (MAGIC if index == 0 else PART_MAGIC),
                     len(encoded) if index == 0 else index,
                     self.artifact_id,
                 )
@@ -288,7 +323,9 @@ class ArtifactWriter:
             except FileNotFoundError:
                 continue  # another writer of this artifact removed it first
             if not removed:
-                raise ArtifactError(f"{path}: another conversion is writing {self.path.name}")
+                raise ArtifactError(
+                    f"{path}: another conversion is writing {self.path.name}"
+                )
             print(
                 f"removed {path} ({size:,} bytes), left by an interrupted conversion",
                 file=sys.stderr,
@@ -306,6 +343,18 @@ class ArtifactWriter:
             self._writeback.written(fd, count)
 
     def _write_range(self, offset: int, data: memoryview) -> None:
+        for physical, size, pages in self.storage.ranges(offset, len(data)):
+            if pages is None:
+                self._write_physical(physical, data[:size])
+            else:
+                packed = bytearray(size // pages.block * pages.stride)
+                for i in range(0, size, pages.block):
+                    at = i // pages.block * pages.stride
+                    packed[at : at + pages.block] = data[i : i + pages.block]
+                self._write_physical(physical, memoryview(packed))
+            data = data[size:]
+
+    def _write_physical(self, offset: int, data: memoryview) -> None:
         cursor = 0
         while cursor < len(data):
             index = bisect_right(self._prefixes, offset) - 1
@@ -339,6 +388,12 @@ class ArtifactWriter:
             return
         try:
             self._coverage[object_id].add(offset, end, object_id)
+            if object_id in self._hashes:
+                if offset == self._hashed[object_id]:
+                    self._hashes[object_id].update(view)
+                    self._hashed[object_id] = end
+                else:
+                    del self._hashes[object_id]
             if ASCENDING_WRITES:
                 self._write_ascending(obj, offset, view)
             else:
@@ -347,7 +402,9 @@ class ArtifactWriter:
             self._failed = True
             raise
 
-    def _write_ascending(self, obj: ArtifactObject, offset: int, view: memoryview) -> None:
+    def _write_ascending(
+        self, obj: ArtifactObject, offset: int, view: memoryview
+    ) -> None:
         """Write an object's regions in ascending order: a region past the object's written
         prefix waits in memory until the prefix reaches it.
 
@@ -386,6 +443,35 @@ class ArtifactWriter:
             self.write_region(object_id, offset, chunk)
             offset += len(chunk)
 
+    def _digest(self, obj):
+        if obj.id in self._hashes:
+            return self._hashes[obj.id].digest()
+        # Plane writers may submit out of order. Reread only those objects.
+        digest = hashlib.sha256()
+        for start, size, pages in self.storage.ranges(obj.offset, obj.bytes):
+            if pages:
+                size = size // pages.block * pages.stride
+            pieces = []
+            while size:
+                i = bisect_right(self._prefixes, start) - 1
+                n = min(size, self._prefixes[i + 1] - start, 8 << 20)
+                data = pread(
+                    self._fds[i], n, self._file_start(i) + start - self._prefixes[i]
+                )
+                if len(data) != n:
+                    raise ArtifactError(f"{obj.id}: short read during checksum")
+                if pages:
+                    pieces.append(data)
+                else:
+                    digest.update(data)
+                size -= n
+                start += n
+            if pages:
+                packed = b"".join(pieces)
+                for i in range(0, len(packed), pages.stride):
+                    digest.update(packed[i : i + pages.block])
+        return digest.digest()
+
     def finish(self) -> Directory:
         if self._finished:
             return self.directory
@@ -398,7 +484,9 @@ class ArtifactWriter:
                 if self._prefix.get(obj.id, (obj.bytes, []))[1]:
                     raise ArtifactError(f"{obj.id}: output regions were never written")
             for index, fd in enumerate(self._fds):
-                expected = self._file_start(index) + self.directory.files[index].payload_bytes
+                expected = (
+                    self._file_start(index) + self.directory.files[index].payload_bytes
+                )
                 # A part file may end inside the alignment padding before the next object,
                 # which no write reaches.
                 if os.fstat(fd).st_size < expected:
@@ -407,6 +495,14 @@ class ArtifactWriter:
                     raise ArtifactError(
                         f"file {index}: output length does not match directory"
                     )
+            if self.version == 4:
+                digests = b"".join(self._digest(obj) for obj in self.objects)
+                encoded = v4.encode(
+                    self.directory.to_json(), self.storage, self.profile, digests
+                )
+                if len(encoded) != self._directory_size:
+                    raise ArtifactError("directory length changed during write")
+                self._write_file(self._fds[0], HEADER.size, encoded)
             self._writeback.flush()
             # Publish while the temporary files are still held (_hold), then release them.
             for index in [*range(1, len(self._temporary)), 0]:

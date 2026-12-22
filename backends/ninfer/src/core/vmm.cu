@@ -20,20 +20,6 @@ void check(CUresult result, const char* expression) {
                              (name != nullptr ? name : "unknown CUresult"));
 }
 
-namespace {
-// Under WDDM the driver overcommits a cuMemCreate and only refuses the pages when they are made
-// accessible, with CUDA_ERROR_NOT_READY rather than CUDA_ERROR_OUT_OF_MEMORY. A mapping that
-// cannot be accessed is worth no more than one the device lacked the memory for, so it reads as
-// exhaustion to every caller that handles a refused allocation.
-void check_access(CUresult result, const char* expression) {
-    if (result == CUDA_ERROR_NOT_READY) {
-        throw DeviceMemoryExhausted(std::string(expression) +
-                                    " failed: CUDA_ERROR_NOT_READY (the device could not back the mapping)");
-    }
-    check(result, expression);
-}
-} // namespace
-
 void check_device_allocation(CUresult result, const char* expression) {
     if (result == CUDA_ERROR_OUT_OF_MEMORY) {
         throw DeviceMemoryExhausted(std::string(expression) + " failed: CUDA_ERROR_OUT_OF_MEMORY");
@@ -130,8 +116,7 @@ void set_access(CUdeviceptr va, std::size_t bytes, std::span<const int> devices)
         access[index].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     }
     const DeviceWaitScope waiting("a change of memory access");
-    check_access(cuMemSetAccess(va, bytes, access.data(), access.size()),
-                 "cuMemSetAccess(va, bytes, access.data(), access.size())");
+    NINFER_CU_CHECK(cuMemSetAccess(va, bytes, access.data(), access.size()));
 }
 
 CUresult unmap(CUdeviceptr va, std::size_t bytes) noexcept {

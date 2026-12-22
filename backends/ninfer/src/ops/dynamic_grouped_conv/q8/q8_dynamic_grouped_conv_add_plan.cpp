@@ -1,6 +1,7 @@
-#include "core/qtype.h"
 #include "core/weight.h"
+#include "core/qtype.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/device_tier.h"
 #include "ops/dynamic_grouped_conv/q8/q8_dynamic_grouped_conv_add_plan.h"
 #include "ops/dynamic_grouped_conv/q8/q8_dynamic_grouped_conv_add_kernels.h"
 #include <stdexcept>
@@ -19,13 +20,14 @@ Plan resolve_plan(int input_rows, int width, int batch) {
         throw std::invalid_argument("linear dynamic grouped conv add: invalid W/B profile");
     const int columns = width * batch;
     using S           = Q8DynamicConvAddSchedule;
-    const S schedule  = columns <= 88 ? S::TiledMma : S::MmaK128;
+    const S schedule  = columns <= (current_device_pascal() ? 80 : 88) ? S::TiledMma : S::MmaK128;
     return {schedule, static_cast<std::size_t>(5120) * columns * sizeof(std::uint16_t)};
 }
 } // namespace
 
 std::size_t q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-    QType projection_type, int input_rows, int min_width, int max_width, int min_batch, int max_batch) {
+    QType projection_type, int input_rows, int min_width, int max_width, int min_batch,
+    int max_batch) {
     if (min_width < 2 || max_width > 16 || min_width > max_width || min_batch < 1 ||
         max_batch > 8 || min_batch > max_batch)
         throw std::invalid_argument(
@@ -33,10 +35,12 @@ std::size_t q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     const auto projected = resolve_plan(input_rows, max_width, max_batch).workspace_bytes;
     // The fused Q8 route needs only the projected matrix. Other formats use Linear with
     // caller-owned staging. The BF16 plane is a multiple of the arena's 256-byte alignment.
-    return projected + (projection_type == QType::Q8_G32_FP16 ? 0 :
-        linear_workspace_capacity_bytes(projection_type, 5120, input_rows,
-                                        LinearPolicy::A16Only, min_width * min_batch,
-                                        max_width * max_batch));
+    return projected + (projection_type == QType::Q8_G32_FP16
+                            ? 0
+                            : linear_workspace_capacity_bytes(projection_type, 5120, input_rows,
+                                                              LinearPolicy::A16Only,
+                                                              min_width * min_batch,
+                                                              max_width * max_batch));
 }
 
 const char* q8_linear_dynamic_grouped_conv_add_route_name(int input_rows, int width, int batch) {
@@ -69,8 +73,7 @@ void materialized_linear_dynamic_grouped_conv_add_dispatch(
     const DeviceSpan storage  = workspace.alloc_bytes(plan.workspace_bytes);
     const std::int32_t tokens = x.ne[1] * x.ne[2];
     Tensor projected(storage.data, DType::BF16, {5120, tokens});
-    linear(x.view({x.ne[0], tokens}), projection_weight, projected, LinearPolicy::A16Only,
-           workspace, stream);
+    linear(x.view({x.ne[0], tokens}), projection_weight, projected, stream);
     dynamic_grouped_conv_finish_launch(projected, base_kernel, finish_delta, residual, x.ne[1],
                                        stream);
 }

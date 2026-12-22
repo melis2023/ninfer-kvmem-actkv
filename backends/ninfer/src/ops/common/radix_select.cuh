@@ -47,7 +47,17 @@ __device__ __forceinline__ void radix_select_threshold(KeyAt key_at, int n, int 
             if (i < n) key = key_at(i, valid);
             valid                = valid && (key & mask) == prefix;
             const unsigned digit = valid ? (key >> shift) & 0xffu : 0x100u;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             const unsigned peers = __match_any_sync(0xffffffffu, digit);
+#else
+            unsigned peers = 0xffffffffu;
+#pragma unroll
+            for (int bit = 0; bit < 9; ++bit) {
+                const bool one      = ((digit >> bit) & 1u) != 0;
+                const unsigned mask = __ballot_sync(0xffffffffu, one);
+                peers &= one ? mask : ~mask;
+            }
+#endif
             if (valid && lane == __ffs(static_cast<int>(peers)) - 1) {
                 atomicAdd(&s.histogram[digit], __popc(peers));
             }

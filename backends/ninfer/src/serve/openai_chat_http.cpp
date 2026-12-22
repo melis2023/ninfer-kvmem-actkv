@@ -97,6 +97,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         }
         lifecycle->done(outcome);
         try {
+            set_lora_header(res, service->options().steering, request.generation);
             set_ngram_generation_header(res, outcome.metrics.ngram_archive);
             set_owned_json_content(res, make_chat_completion_response(
                                        identity, outcome,
@@ -123,6 +124,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
                                                           options_.usage_chunk_choice,
                                                           request.generation.reported_top_logprobs());
 
+        set_lora_header(res, service->options().steering, request.generation);
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             "text/event-stream",

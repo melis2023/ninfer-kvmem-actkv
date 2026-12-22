@@ -59,3 +59,10 @@ which the model writes and NInfer's tool-call parser strips, so a raw string val
 argument. A whitespace-only wrapper prefix is not preceded by another whitespace run, which would
 otherwise reach a raw string's value. Strict tool arguments depend on it; coverage is in
 tests/test_tool_call_parser.cpp.
+
+Muse ATEM style supplement (cpp/json_schema_converter.h, .cc and _ext.cc, cpp/structural_tag.cc):
+the `muse_atem_xml` style frames each parameter as Muse Glimmer's chat template writes it,
+`<atem:parameter name="NAME">VALUE</atem:parameter>`, the whitespace between parameters admitting
+the template's newline, and escapes the names as the template's attributes (`&`, `"`, `'`, `<`,
+`>`). Strict Muse Glimmer tool arguments depend on it; coverage is in
+tests/models/muse_glimmer/test_muse_frontend.cpp.

@@ -18,6 +18,12 @@ struct Directory;
 
 namespace ninfer::models::qwen3_5 {
 
+// The official Qwen3.5/3.8 vocabulary's rows. A condensed one (a GGUF pruned to fewer tokens and
+// numbered anew) has fewer: its drafts come from MTP or context lookup, because the DFlash, DFlash2
+// and DSpine drafters predict the official ids (DFlash2's candidate codebooks and DSpine's sender
+// table have these rows, and their sparse acceptance takes the official 248077 tokens).
+inline constexpr std::uint32_t kOfficialVocabularyRows = 248320;
+
 enum class MixerKind { FullAttention, LinearAttention };
 enum class DraftAttentionKind { FullAttention, SlidingAttention };
 
@@ -207,7 +213,6 @@ struct DraftConfig {
     std::optional<std::uint32_t> sliding_window;
     std::vector<std::uint32_t> target_layer_ids;
     std::uint32_t mask_token_id = 0;
-    bool causal = false;
     std::optional<DFlash2Config> dflash2;
     // --spec dspine: the standalone drafter's config, which the fields above restate (every layer
     // sliding, the trained window); its weights are not the model artifact's.

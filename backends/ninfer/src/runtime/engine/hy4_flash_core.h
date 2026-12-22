@@ -96,6 +96,7 @@ public:
     [[nodiscard]] std::pair<std::uint32_t, std::string>
     restore_slot(std::uint32_t slot, std::span<const std::uint8_t> record);
     std::uint32_t erase_slot(std::uint32_t slot, const std::string& expected_digest);
+    void clear_context_cache();
     [[nodiscard]] std::vector<SlotState> slot_states() const;
 
     Submission submit(models::qwen3_5::PreparedPrompt prompt, PromptSummary prompt_summary,

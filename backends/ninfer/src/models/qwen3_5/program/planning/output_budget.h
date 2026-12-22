@@ -34,15 +34,7 @@ struct KVEntitlementShape {
 kv_page_entitlement(const KVEntitlementShape& shape, std::uint32_t prompt_tokens,
                     std::uint32_t output_tokens) noexcept {
     const std::uint32_t reserved = prompt_tokens + (output_tokens == 0 ? 0U : output_tokens - 1U);
-    // SoloSpec drafts and verifies a fixed 32-column block past its current frontier, so its
-    // Main lease reserves that block on top of the reserved output window.
-    const std::uint32_t extra =
-        shape.backend == SpeculativeBackend::SoloSpec ? shape.draft_window + 1U : 0U;
-    KVPageEntitlement out{.main_pages = kv_pages_for_tokens(
-                              static_cast<std::uint32_t>(
-                                  std::min<std::uint64_t>(shape.capacity,
-                                                          static_cast<std::uint64_t>(reserved) +
-                                                              extra)))};
+    KVPageEntitlement out{.main_pages = kv_pages_for_tokens(reserved)};
     if (shape.backend == SpeculativeBackend::Mtp) {
         out.backend_pages = kv_pages_for_tokens(static_cast<std::uint32_t>(std::min<std::uint64_t>(
             shape.capacity, static_cast<std::uint64_t>(reserved) + shape.draft_window - 1ULL)));

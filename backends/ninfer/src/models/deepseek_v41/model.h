@@ -152,10 +152,15 @@ enum class VisionPlacement : std::uint8_t {
 
 struct LoadOptions {
     std::filesystem::path artifact;
+    std::optional<std::uint32_t> experts_per_token;
     ExpertResidency experts = ExpertResidency::Device;
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib); unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    // Of the host experts not pinned, at most this many bytes held in locked host memory instead
+    // of read from the artifact's files (--expert-locked-mib); unset, as many as the host's
+    // available memory less 4 GiB holds.
+    std::optional<std::uint64_t> expert_locked_bytes;
     ExpertPinning expert_pinning; // which experts those bytes hold
     bool dspark             = false; // bind the artifact's DSpark drafter
     // The drafter's routed experts each block keeps on the device (kDSparkExpertRanking's first),

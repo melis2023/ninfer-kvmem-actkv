@@ -23,10 +23,10 @@ void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor&
                                       const Tensor& base_positions, const SamplingConfig* configs,
                                       Tensor& drafts, Tensor& proposal_q, float* confidence,
                                       float edge_softcap, bool coupled, WorkspaceArena& workspace,
-                                      cudaStream_t stream) {
-    const auto route = candidate_selector_path_route(candidate_ids.ne[1], candidate_ids.ne[2]);
+                                      cudaStream_t stream, const Tensor* edges) {
+    const auto route = edges ? SelectorRoute::Lattice : candidate_selector_path_route(candidate_ids.ne[1], candidate_ids.ne[2]);
     auto scope       = workspace.scope();
-    const auto scratch =
+    const auto scratch = edges ? SelectorWorkspace{*edges} :
         allocate_selector_workspace(workspace, route, candidate_ids.ne[1], candidate_ids.ne[2]);
     const Tensor* live[]{&candidate_ids,  &unary_scores, &projected_hidden, &anchors,
                          &base_positions, &drafts,       &proposal_q};
@@ -38,6 +38,11 @@ void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor&
             const auto tb = reinterpret_cast<std::uintptr_t>(tensor->data);
             if (begin < tb + tensor->bytes() && tb < end)
                 throw std::invalid_argument("selector workspace overlaps operand");
+        }
+        if (confidence) {
+            const auto ptr = reinterpret_cast<std::uintptr_t>(confidence);
+            if (begin < ptr + drafts.bytes() && ptr < end)
+                throw std::invalid_argument("selector edges overlap confidence");
         }
         for (const void* codebook : {codebooks.predecessor, codebooks.successor}) {
             const auto tb = reinterpret_cast<std::uintptr_t>(codebook);

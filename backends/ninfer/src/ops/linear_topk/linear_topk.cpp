@@ -2,6 +2,7 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear_topk.h"
 
+#include "ops/common/device_tier.h"
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear_topk/linear_topk_launch.h"
@@ -87,7 +88,12 @@ Plan plan_for(HeadProfile profile, int columns) {
     }
     if (columns <= 64) return {64, 64};
     if (columns <= 80) return {64, 80};
-    if (columns <= 96) return {64, 96, profile == HeadProfile::Fp8Full && columns > 88 ? 64 : 128};
+    if (columns <= 96) {
+        const bool narrow_k =
+            (profile == HeadProfile::Fp8Full && (columns > 88 || current_device_pascal())) ||
+            (profile == HeadProfile::Q8Full && current_device_pascal());
+        return {64, 96, narrow_k ? 64 : 128};
+    }
     if (columns <= 112) return {64, 112, 64};
     if (columns <= 120) return {64, 120, 64};
     return {64, 128, 64};

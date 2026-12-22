@@ -75,5 +75,6 @@ docker compose up -d --wait
 Compose waits for `GET /health` to succeed after model warmup.
 For Pascal and Volta, run `NINFER_CUDA_TAG=cuda12.9 docker compose up -d --wait`.
 Compose defaults to `cuda13.4`. The published images select the multiarch binary automatically.
-`docker build -t ninfer .` builds a separate Ubuntu image from source (`--build-arg ARCHS=86` for one architecture,
-`--build-arg 'ARCHS=75;86;120a'` for the multi-architecture build).
+Both published images include the Ada FP8 kernels. Enable FP8 activations on Ada with `--ada-fp8`.
+`docker build -t ninfer .` builds one executable for `75`, `80`, `86`, `89` and `120a` from source.
+Use `--build-arg ARCHS=89` for Ada alone or `--build-arg 'ARCHS=86 89'` for separate Ampere and Ada executables.

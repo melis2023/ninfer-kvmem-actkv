@@ -14,6 +14,7 @@ Check readiness, inspect slots, monitor usage or suspend a model.
 | `GET /stats` | the `/v1/load` snapshot plus the ingress peak and every Engine counter since startup (see [Stats](#stats)) |
 | `GET /slots` | per-cell occupancy of the private context cache (see [Slots](#slots)) |
 | `POST /slots/{id}?action=save\|restore\|erase` | save a retained session to a file, restore one, or evict one (see [Slots](#slots)) |
+| `POST /v1/cache/clear` | forget every earlier prompt (see [Clear the cache](#clear-the-cache)) |
 | `POST /shutdown` | the graceful stop with the Ctrl+Break semantics; registered only when `--admin-token` is set, on the main listener (see [Stop the server](https://iamwavecut.github.io/ninfer-all/docs/serving.html#stop-the-server)) |
 | `GET /props` | llama.cpp-shaped server properties: default sampling, context, lanes, modalities (see [Props](#props)) |
 | `GET /lora-adapters` | the loaded LoRA adapters with their ids and startup scales (see [LoRA adapters and control vectors](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors)) |
@@ -30,6 +31,8 @@ Check readiness, inspect slots, monitor usage or suspend a model.
 | `POST /v1/rerank`, `POST /rerank` (and `/reranking`) | documents ranked by relevance to a query, scored by the model (see [Rerank](https://iamwavecut.github.io/ninfer-all/docs/completion.html#rerank)) |
 | `POST /v1/systemone` | typed questions about a state answered by the model, TypeSafe's System One API (see [Typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions)) |
 | `POST /v1/decisions` | the same reads in OpenAI's Decisions API shape |
+| `POST /v1/decide` | AnyJev single and batch typed decisions with shared-prefix batching (see [AnyJev compatibility](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#anyjev-compatibility)) |
+| `GET /v1/stats` | AnyJev decision escalation counters (`decisions`, `escalated`, `cot_share`; `GET /stats` unchanged) |
 | `GET /models`, `POST /models/load\|unload\|sleep`, `GET /models/sse` | llama.cpp's router API: the catalog and its lifecycle (see [Several models](https://iamwavecut.github.io/ninfer-all/docs/routing.html#several-models-router)) |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
@@ -196,7 +199,8 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
   of `max_context` positions, so its `kv_capacity_tokens` is `max_context` times `max_concurrency`.
 - `requests.admitted` counts requests holding ingress capacity, from preparation until the response
   is released; a new generation request is rejected with `server_overloaded` (HTTP 429, or 529 on
-  Anthropic endpoints) when it would exceed `max_admitted_requests`. `running` counts occupied execution lanes (at most
+  Anthropic endpoints, with [`Retry-After`](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)) when it would exceed
+  `max_admitted_requests`. `running` counts occupied execution lanes (at most
   `max_concurrency`), of which `prefilling` are the lanes that own a staged prefill and
   `decode_ready` the lanes in the decode batch. `waiting` counts requests submitted to the Engine
   FIFO that have not been admitted to a lane, including those held back until their KV entitlement
@@ -204,7 +208,7 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
 - `occupancy` reports current Main KV pages (and tokens), Device and Host StateImage slots, and Host
   KV bytes in use. Main KV occupancy includes retained reusable prefixes, which the resource planner
   may evict under pressure, so a full pool does not by itself mean new requests will wait. Gemma 4,
-  Flint, DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next keep their device KV without pages
+  Flint, Muse Glimmer, DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next keep their device KV without pages
   (`kv_capacity_pages` 0): their `device_main_kv_tokens` is the sum of their sequences' cached
   lengths, a retained conversation's included, and their pages and StateImage slots stay 0.
 - `counters` are monotonic since startup; derive rates by differencing two polls.
@@ -241,9 +245,8 @@ allocation the model owns -- weights, KV cache and recurrent state, workspace, o
 Graphs, block tables and Host caches stay as they are. A resume maps fresh memory at the same
 addresses, uploads the weights and copies the retained state back, so conversations retained before
 the suspend reuse their prefixes afterwards exactly as before. It needs CUDA virtual memory
-management on every device and cannot be combined with `--wddm-evictable-budget`. Gemma 4,
-Flint, DeepSeek-V4.1, Inkling 2 and Qwen3.8-Flash-Next have no suspend and refuse the flag at
-startup.
+management on every device and cannot be combined with `--wddm-evictable-budget`. The other
+families have no suspend and refuse the flag at startup.
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/models/qwen3.8-27b/suspend -d '{}'
@@ -314,25 +317,41 @@ still holding that session, checked atomically with the operation. Restore repla
 slot held and makes the restored session an ordinary cache entry that any request with a matching
 prefix reuses, including from its checkpoints. A snapshot restores only on a server with the same
 model artifact, weight formats, KV dtype, speculative backend, draft tokens and draft head; DFlash
-servers do not support persistence. Files are written to a temporary name and renamed, and end
-with a checksum that restore verifies before it allocates anything. Slots belong to the
-checkpoint catalog: `--slot-save-path` selects it in place of the default hybrid prefix cache, and
-the slot options are refused with `--use-alt-prefix-caching` and `--no-prefix-reuse`. They are
-independent of the disk tier
-(`--disk-kv-path`), which spills evicted conversations on its own, keyed by prompt digest.
+servers do not support persistence.
 
-On Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next a slot is one of the
-Engine's `--max-concurrency` sequences, and its session what the sequence holds once no request runs
+A restore that finds the device's pages or state images held releases the least recently used
+retained sessions and prefixes until its own fits, as a new request would, also while other requests
+run; it is refused only when the running requests leave too little. Files are written to a temporary
+name and renamed, and end with their length and a checksum, which restore verifies before it
+allocates anything. Up to eight threads copy, hash and read a deep session's bytes. A save returns
+once the operating system has the file in its page cache, before the drive does.
+
+Slots belong to the checkpoint catalog: `--slot-save-path` selects it in place of the default hybrid
+prefix cache, and the slot options are refused with `--use-alt-prefix-caching` and
+`--no-prefix-reuse`. They are independent of the disk tier (`--disk-kv-path`), which spills evicted
+conversations on its own, keyed by prompt digest.
+
+On every family but the Qwen3.5-core models a slot is one of the Engine's `--max-concurrency`
+sequences, and its session what the sequence holds once no request runs
 on it.
 A save copies the session into the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) and
 writes its images to the file: its checkpoint (where a next turn that renders the last reply again
 resumes) and its end. A restore reads them back into the cache and the end into the sequence, so
 the next turn resumes as it would have on the live server. A file restores only on a server of the
 same artifact, KV format and drafter, and ends with a checksum that restore verifies first; the
-host cache (`--host-cache-mib`) must hold its images. These families refuse `--auto-save-evicted`
-at startup. Inkling 2 on an RTX 3090, a 4,073-token session: two images in 587 MiB, saved in 1.8 s
-and restored in 0.76 s; after a restart and a restore, the next turn reused the same 4,026 tokens
-as on the live server, with the same tokens and log probabilities.
+host cache (`--host-cache-mib`) must hold its images, and keeps them while the file is written.
+These families refuse `--auto-save-evicted` at startup.
+
+Saves and restores of a session of about 61,000 tokens on one RTX 3090, three of each in two server
+runs, the file in a page cache with room for it (EPYC 7543, PCIe 4.0 x8, CUDA 13.4):
+
+| Session | File | Save | Restore |
+|---|---|---|---|
+| Qwen3.8-27B, BF16 KV | 4.31 GiB | 1.1-1.7 s | 1.0-1.1 s |
+| Qwen4-35B-A3B UD-IQ4_XS, BF16 KV | 2.85 GiB | 0.5-1.1 s | 0.8-1.0 s |
+
+The next turn after a restore reuses the saved tokens and returns the same text as on the server
+that saved them.
 
 Errors: `409 slot_busy` while the slot or any context-cache transaction is in use (retry),
 `409 slot_session_mismatch` for a failed `if_digest`, `400 invalid_slot`, `invalid_action`,
@@ -340,15 +359,27 @@ Errors: `409 slot_busy` while the slot or any context-cache transaction is in us
 incompatible file or a slot with nothing to save. A failed restore leaves the slot empty.
 
 With `--auto-save-evicted`, a session last saved to or restored from a file is written back to that
-file, on a background thread, before an involuntary eviction destroys it. Continuing the
-conversation keeps the binding, so the file tracks its newest turn. An explicit erase never writes.
+file, on a background thread, before an involuntary eviction destroys it, whether a request or
+another session's restore takes its room. Continuing the conversation keeps the binding, so the file
+tracks its newest turn. An explicit erase never writes.
 A spill never replaces a file with a shallower copy of the session than the last save or restore
 recorded, and at most two spills wait for the writer. An explicit save, restore or erase of a file
 supersedes every spill of it still waiting (a restore first writes the waiting spills of the file it
-reads, so it reads the newest state). The operational log reports each spill, skip or failure. Snapshots are uncompressed. Besides its KV pages, a session stores one recurrent-state
-image per checkpoint it retains (endpoint, rewrite checkpoint, long anchors), about 150 MB each on
-the 27B, so even a short session is a few hundred MB: a 39-token Qwen3.8-27B session saved as
-295 MiB, with save and restore at about 0.3 s each on an RTX 3090.
+reads, so it reads the newest state). The operational log reports each spill, skip or failure.
+
+Snapshots are uncompressed. Besides its KV pages, a session stores one recurrent-state image per
+checkpoint it retains (endpoint, rewrite checkpoint, long anchors), about 150 MB each on the 27B, so
+even a short session is a few hundred MB: a 39-token Qwen3.8-27B session takes 295 MiB.
+
+### Clear the cache
+
+`POST /v1/cache/clear` makes the model forget every earlier prompt: retained sessions, checkpoints
+and cached prefixes on the GPUs, in host memory and in the disk tier (`--disk-kv-path`), prepared
+images, and the answers kept for repeated reads. The next request reads its whole prompt, as after a
+start. Saved session files, stored Responses and the weights stay, and so does the startup's reserved
+memory. The body is empty or `{}`, and `?model=` names one of several models. The answer is
+`{"model": ID, "cleared": true}`, or `409 cache_busy` while a request runs; requests that wait in
+the queue start afterwards.
 
 ### Metrics
 
@@ -405,7 +436,7 @@ they advance during a long request rather than at its completion, and their rati
 | `ninfer:context_transfer_bytes_total{object,direction}` | counter | context-cache bytes moved between Device and Host: `object` `state`, `main_kv` or `backend_kv`, `direction` `d2h` or `h2d` |
 | `ninfer:context_transfer_seconds_total` | counter | time admissions waited for context-cache transfers |
 | `ninfer:context_historical_fork_hits_total` | counter | admissions that forked a historical checkpoint instead of the latest endpoint |
-| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next) has only `device_kv_tokens` and `host_kv_bytes` |
+| `ninfer:context_occupancy{pool}` | gauge | `device_state_slots`, `host_state_slots`, `device_main_kv_pages`, `device_backend_kv_pages`, `device_kv_tokens`, `host_kv_bytes` in use; an Engine without KV pages (Gemma 4, Flint, Muse Glimmer, DeepSeek-V4.1, Inkling 2, Qwen3.8-Flash-Next) has only `device_kv_tokens` and `host_kv_bytes` |
 | `ninfer:gpu_utilization_percent{device}` | gauge | share of NVML's last sample period in which a kernel ran, 0-100 |
 | `ninfer:gpu_memory_utilization_percent{device}` | gauge | share of that period in which device memory was read or written, 0-100 |
 | `ninfer:gpu_memory_used_bytes{device}`, `ninfer:gpu_memory_total_bytes{device}` | gauge | device memory in use by all processes, and the device's total |

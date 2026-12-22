@@ -41,15 +41,16 @@ __global__ void epilogue_kernel(const float* __restrict__ plane, const __half* _
 }
 
 // Products of the weight rows [0, rows) with the FP16 activations x16 (`tokens` columns of width
-// k), converted from saturation.x with their column flags: dequantize(row0, count, dst) writes rows
-// [row0, row0 + count) as FP16 [count][k] into dst, and epilogue(row, token, value) consumes each
-// FP32 result. `scratch` holds slab_bytes(rows, k, tokens).
+// k), converted from saturation.x with their column flags: dequantize(row0, count, dst) returns
+// rows [row0, row0 + count) as FP16 [count][k], written into dst or already held in FP16 by the
+// caller, and epilogue(row, token, value) consumes each FP32 result. `scratch` holds
+// slab_bytes(rows, k, tokens).
 template <class Dequantize, class Epilogue>
 void product(const __half* x16, const Saturation& saturation, std::int32_t tokens,
              std::int32_t rows, std::int32_t k, Dequantize&& dequantize, const Epilogue& epilogue,
              void* scratch, cudaStream_t stream) {
     const std::int32_t slab = slab_rows(rows, k);
-    auto* weights           = static_cast<__half*>(scratch);
+    auto* slab_space        = static_cast<__half*>(scratch);
     auto* plane             = reinterpret_cast<float*>(
         static_cast<std::byte*>(scratch) +
         (static_cast<std::size_t>(slab) * static_cast<std::size_t>(k) * sizeof(__half) + 255) /
@@ -57,7 +58,7 @@ void product(const __half* x16, const Saturation& saturation, std::int32_t token
     constexpr int kThreads = 256;
     for (std::int32_t row0 = 0; row0 < rows; row0 += slab) {
         const std::int32_t count = std::min(slab, rows - row0);
-        dequantize(row0, count, weights);
+        const __half* weights    = dequantize(row0, count, slab_space);
         gemm(weights, count, k, x16, tokens, plane, count, stream);
         const dim3 grid(static_cast<unsigned>((count + kThreads - 1) / kThreads),
                         static_cast<unsigned>(std::min<std::int32_t>(tokens, 65535)));

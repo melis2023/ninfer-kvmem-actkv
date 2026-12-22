@@ -397,6 +397,7 @@ int main(int argc, char** argv) {
                 : ninfer::product::prompt_from_messages(cli.messages_path, cli.enable_thinking,
                                                         cli.enable_vision);
         input.options.reasoning_effort = cli.reasoning_effort;
+        ninfer::product::apply_response_format(input, cli.structured_output);
         ninfer::product::apply_structured_output_instruction(input, cli.structured_output);
 
         ninfer::RequestOptions request;
@@ -404,6 +405,7 @@ int main(int argc, char** argv) {
         request.execution.post_thinking_sampling  = cli.post_thinking_sampling;
         request.execution.structured_output       = cli.structured_output;
         request.execution.bad_words               = cli.bad_words;
+        request.execution.banned_scripts          = cli.banned_scripts;
         request.execution.requested_output_tokens = cli.max_new;
         request.execution.thinking.budget         = cli.thinking_budget;
         request.execution.thinking.answer_reserve = cli.thinking_answer_reserve;
@@ -439,11 +441,11 @@ int main(int argc, char** argv) {
         engine_options.loop_kv                  = cli.loop_kv;
         engine_options.loop_depth               = cli.loop_depth;
         engine_options.speculative              = cli.speculative;
-        engine_options.solospec_adapter         = cli.solospec_adapter;
         engine_options.gumbel_sampling          = cli.gumbel_sampling;
         engine_options.enable_vision            = cli.enable_vision;
         engine_options.vision_residency         = cli.vision_residency;
         engine_options.vision_max_merged_tokens = cli.vision_max_merged_tokens;
+        engine_options.vision_adaptive_video           = cli.vision_adaptive_video;
         engine_options.cuda_graph_mode          = cli.cuda_graph_mode;
         engine_options.gpu_clock_floor_mhz      = cli.gpu_clock_floor_mhz;
         engine_options.lm_head_q4               = cli.lm_head_q4;
@@ -459,34 +461,26 @@ int main(int argc, char** argv) {
         engine_options.rope_yarn_factor         = cli.rope_yarn_factor;
         engine_options.rope_scaling_factor           = cli.rope_scaling_factor;
         engine_options.rope_scaling_original_context = cli.rope_scaling_original_context;
-        // Banned words ride on the structured-output masks.
+        // Banned words and scripts ride on the structured-output masks.
         engine_options.structured_output =
             cli.structured_output.kind != ninfer::StructuredOutputKind::None ||
-            !cli.bad_words.empty();
+            !cli.bad_words.empty() || !cli.banned_scripts.empty();
         engine_options.wddm_evictable_budget    = cli.wddm_evictable_budget;
-        engine_options.cuda_memory_policy = cli.cuda_memory_policy;
-        engine_options.cuda_vram_reserve_bytes = cli.cuda_vram_reserve_bytes;
-        engine_options.cuda_memory_probe_step_bytes = cli.cuda_memory_probe_step_bytes;
         engine_options.mlp_a8_decode            = cli.mlp_a8_decode;
         engine_options.prefill_a8               = cli.prefill_a8;
         engine_options.fp8_fuse_rmsnorm         = cli.fp8_fuse_rmsnorm;
         engine_options.fp8_fuse_gated_norm      = cli.fp8_fuse_gated_norm;
         engine_options.ada_fp8                  = cli.ada_fp8;
-        engine_options.ada_fp8_fallback         = cli.ada_fp8_fallback;
         engine_options.nvfp4_w4a8_int           = cli.nvfp4_w4a8_int;
         engine_options.nvfp4_w4a16              = cli.nvfp4_w4a16;
         engine_options.prefill_cublas           = cli.prefill_cublas;
+        engine_options.fast_prefill             = cli.fast_prefill;
         engine_options.prefill_cublas_projections = cli.prefill_cublas_projections;
         // One CLI invocation owns exactly one request, so retained cross-request context has no
         // consumer and must not reserve an extra Device StateImage or run terminal capture.
         engine_options.context_cache.enabled                = false;
         engine_options.context_cache.host_state_slots       = 0;
         engine_options.context_cache.host_kv_capacity_bytes = 0;
-        if (cli.use_alt_prefix_caching) {
-            engine_options.context_cache.enabled = true;
-            engine_options.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
-            engine_options.context_cache.host_cache_budget_bytes = 0;
-        }
         engine_options.startup_observer                     = startup_log.observer();
         engine_options.diagnostic_observer = ninfer::product::engine_diagnostic_observer(logger);
 

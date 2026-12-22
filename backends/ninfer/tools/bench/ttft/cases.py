@@ -1282,7 +1282,7 @@ def _vision_disabled(context: CaseContext, corpus: Corpus) -> None:
     _expect_rejection(context, request, 400, "vision_disabled")
 
 
-def _vision_envelope_over(context: CaseContext, corpus: Corpus) -> None:
+def _media_live_over(context: CaseContext, corpus: Corpus) -> None:
     request = context.start(
         "request",
         chat_request(context.model, corpus.media_messages("many-image-33"), 32),
@@ -1408,7 +1408,7 @@ _DEFINITIONS = (
     _definition("media-during-text-decode", "openai_chat", "vision-concurrent", "media", ("holder-4096", "many-image-28-a"), "Heavy media arrival during text decode.", _media_during_text_decode),
     _definition("two-heavy-media-arrivals", "openai_chat", "vision-concurrent", "media", ("many-image-28-a", "many-image-28-b"), "Two byte-distinct legal high-media arrivals.", _two_heavy_media, symmetric_role_groups=(SymmetricRoleGroup("media", ("media-a", "media-b")),)),
     _definition("vision-disabled", "openai_chat", "text-cold-8k", "rejection", ("image-chart",), "Media on a text-only Serve is rejected.", _vision_disabled),
-    _definition("vision-envelope-over", "openai_chat", "vision-boundary", "rejection", ("many-image-33",), "Aggregate Vision envelope rejection.", _vision_envelope_over),
+    _definition("media-live-over", "openai_chat", "vision-boundary", "rejection", ("many-image-33",), "Prepared media past --media-live-mib rejection.", _media_live_over),
 )
 
 

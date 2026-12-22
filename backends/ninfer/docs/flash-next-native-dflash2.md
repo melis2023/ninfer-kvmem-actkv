@@ -49,7 +49,7 @@ python3.11 -m tools.convert --model /models/Flash-Next-config \
 The digest above identifies the 54,400,261,120-byte Q8PLE payload published in the
 [Q8PLE source recipe](https://huggingface.co/Shockem/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-IQ3_S-Q8PLE-Basalt).
 Its original FP8 source is
-[`nvidia/Qwen3.8-Flash-Next-NVFP4` at `fc694b54`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4/tree/fc694b54).
+[`nvidia/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) at `fc694b54`.
 Use the text GGUF of the required quantization and fine-tune, rather than regenerating learned
 expert grids from floating-point weights. `--model` supplies the matching tokenizer, template,
 generation configuration and, with Vision, image/video preprocessor configurations.
@@ -72,7 +72,7 @@ ninfer-serve /models/flash-next-q8ple-dflash2.ninfer \
   --spec dflash2 --draft-tokens 7 --vision
 ```
 
-Use [nazeshinjite's Q4_0 GGUF at `cbe1b23f`](https://huggingface.co/nazeshinjite/Qwen3.8-Flash-Next-DFlash2-GGUF/tree/cbe1b23f)
+Use [nazeshinjite's Q4_0 GGUF](https://huggingface.co/nazeshinjite/Qwen3.8-Flash-Next-DFlash2-GGUF) at `cbe1b23f`
 and [incoai's draft configuration](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2).
 `--spec dflash2` selects that drafter even when an artifact also contains MTP; MTP is not loaded.
 The example deliberately omits MTP from the target. A stock MTP GGUF is a different drafter from

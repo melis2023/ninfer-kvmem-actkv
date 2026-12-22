@@ -84,10 +84,12 @@ DFlashFeatureSink prefill_feature_sink_impl(PrefillContext& state,
         const auto& target = state.execution.parameters.model.config().text;
         const auto& config = *state.execution.parameters.model.config().draft;
         return DFlashFeatureSink{
-            .features        = &dflash_state(state).prefill_features,
-            .positions       = &dflash_state(state).prefill_positions,
-            .layers          = std::span<const std::uint32_t>(config.target_layer_ids),
-            .consume_prefill = std::move(consume_prefill),
+            .features         = &dflash_state(state).prefill_features.front(),
+            .positions        = &dflash_state(state).prefill_positions.front(),
+            .layers           = std::span<const std::uint32_t>(config.target_layer_ids),
+            .consume_prefill  = std::move(consume_prefill),
+            .feature_buffers  = dflash_state(state).prefill_features,
+            .position_buffers = dflash_state(state).prefill_positions,
         };
     }
 }
@@ -839,6 +841,7 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                          &state.text_cache);
         card.set_stage_runtime(state.execution.stages);
         card.set_expert_runtime(state.execution.experts);
+        card.set_weight_read_ahead(state.execution.weight_ahead);
         card.set_steering(state.execution.steering);
         card.set_rope_yarn(state.execution.rope_yarn);
         DFlashFeatureSink sink =

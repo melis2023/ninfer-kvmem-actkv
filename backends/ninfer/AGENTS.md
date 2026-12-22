@@ -25,6 +25,12 @@ update the affected contracts and implementation together instead of treating th
 as an immutable prohibition. Skills provide task-specific methods, not additional deliverables or
 approval requirements beyond the user's instructions and the actual execution environment.
 
+Apply the same scope when implementing a change, requesting a contribution and reviewing a PR.
+Identify every model architecture, variant and GPU architecture that uses the affected mechanism.
+Implement the change at its shared owner and cover equivalent paths in separate implementations.
+Select behavior by capability, geometry and measured resources. Do not special-case the reporting
+model, checkpoint or GPU. State any actual constraint and distinguish untested paths from exclusions.
+
 Every change follows the [engineering rules](CONTRIBUTING.md#engineering-rules): lossless by
 default, every model family, every platform, the best measured default, comparable measurements,
 documentation of the current state, and the test and tooling conventions. When a task cannot meet a
@@ -33,7 +39,7 @@ rule, its report names the rule and the reason.
 ## Product and architecture
 
 NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU performance, with an
-optional layer pipeline across several GPUs on Linux. It implements
+optional layer pipeline across several GPUs on Linux and Windows. It implements
 `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
 use the same architecture, binding and execution path.
 A dense artifact may carry a loop adapter (the `loop` component, `docs/looped-qwen.md`), or take one
@@ -70,12 +76,13 @@ CPU share), and several GPUs divide its GDN key heads, sparse-attention KV heads
 (`--tensor-parallel`).
 Qwen4-35B-A3B (`docs/qwen4-35b-a3b.md`) is the Flash-Next architecture at hidden 2048: 16 query
 heads over 2 KV heads, 32 GDN value heads and 256 routed experts of width 512, eight a token, with
-the family's placements, CPU share, MTP, Vision and tensor parallelism. Qwen released it on
+the family's placements, CPU share, MTP, Vision, loop adapter and tensor parallelism. Qwen released it on
 2026-12-03 (`Qwen4MoeForConditionalGeneration`); its published artifacts are conversions of
 Unsloth's GGUFs (`qwen3_8_flash_next_gguf`, the MTP block from the model's GGUF), and its
 safetensors convert with `qwen3_8_flash_next` or, for disk residency and tensor parallelism,
-`qwen3_8_flash_next_q8`.
-Native Qwen MoE, Gemma MoE, Flint, Hy4-Flash and Inkling 2 also support host/disk expert placements, with
+`qwen3_8_flash_next_q8`; a ModelOpt NVFP4 checkpoint of it converts with
+`qwen3_8_flash_next_nvfp4`, its routed experts kept as stored.
+Native Qwen MoE, Gemma MoE, Flint, Hy4-Flash, Inkling 2 and Mistral 5 Nano also support host/disk expert placements, with
 whole-layer device banks beside the optional persistent cache and the same CPU share of decode
 misses.
 Gemma 4 26B-A4B and the dense Gemma 4 31B (`Gemma4ForCausalLM`, the text component of
@@ -130,6 +137,43 @@ context lookup, takes LoopCD-Hidden on its last pass as an option (`--loop-cd-om
 images with the release's vision tower (the `vision` component; resident or streamed from pinned
 memory), and has no rotation scaling, video or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`).
+Mistral 5 Nano (`Mistral5ForCausalLM`, NemoChonk Nano 95B-A7B Preview; `src/models/mistral5`,
+`runtime/engine/mistral5_core`, `docs/mistral5.md`) is a seventh explicit family, converted from
+Mistral's release (`mistral5_mxfp4`) with its MXFP4 routed experts kept as stored, the matrices the
+release scales per 32 values as MXFP8 and other dense words in 12 bits: gated delta product mixers
+and eight NoPE sparse-attention layers with an indexer on three residual streams, 512 sigmoid-routed
+experts of width 768, ten a token. It shares the Qwen3.5 frontend in a Mistral dialect (Tekken v15,
+the release's template, `[THINK]` reasoning, v15 tool calls), runs one to 64 sequences in prompt
+chunks of 8192 tokens (spans of up to 65,536) with its
+attention rows in E4M3 (`fp8`, the default), BF16, six lossy formats or sealed pages, drafts with its
+MTP block (one to three drafts; without `--spec` two while one request runs, beside a context lookup
+of 8) or by context lookup, encodes images with the release's Pixtral tower (resident or streamed from
+pinned memory), and keeps its routed experts on the GPU, in pinned host memory or in the artifact's
+files with the CPU share of decode misses. No video, rotation scaling or pipeline stages; several GPUs
+divide its routed experts (`--tensor-parallel`, on the devices or from host or disk). Flash
+422B-A24B's geometry runs through the same code (`docs/mistral5.md#flash-422b-a24b`).
+Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`; `src/models/muse_glimmer`,
+`runtime/engine/muse_glimmer_core`, `docs/muse-glimmer.md`) is an eighth explicit family, Meta's
+dense model converted from Meta's NVFP4 checkpoint with its E2M1 codes, E4M3 scales and FP32
+multipliers kept as stored, or with its text model from a llama.cpp GGUF (ISTA-DASLab's GSQ-RCO
+IQ3_XXS) in the GGUF's own blocks: 52 blocks, three of each four over a 2048-token sliding window with
+rotary positions and the fourth over the whole context without them, gated attention and capped
+logits. It shares the Qwen3.5 frontend in a Muse dialect (messages that name their recipient,
+reasoning in `self` messages, ATEM tool calls, reasoning efforts), runs one to 64 sequences in
+prompt chunks of 2048 tokens with its full-attention blocks' KV in F16 or `int8`, `rk8v4` or
+`rk4v4` planes or sealed pages, the sliding rings F16, drafts with the release's DFlash2 drafter
+(the `dflash2` component) or by context lookup, encodes images and video with the release's vision
+tower (the `vision` component, resident or streamed from pinned memory), applies OpenUncensored's
+runtime ablation where the artifact carries it (the `ablation` component), and runs without rotation
+scaling on one GPU or with attention heads, KV and MLP rows split over several GPUs.
+Dexter-1 0.8B (`DexterPolicy`; `src/models/dexter`, `docs/dexter.md`) is Steelman Labs'
+vision-language-action model: one forward pass a step answers with cursor rows, and nothing is
+generated. It has an Engine route of its own (`ninfer::ActionEngine`, `include/ninfer/action.h`),
+which `ninfer-serve` offers through the release's WebSocket protocol and a synchronous
+`POST /v1/step`. Its towers' matrices are BF16 or INT8 with INT8 activations (an FP16 scale per 64
+weights, an FP32 one per 64 activations). A step reuses the image embeddings, keys, values and
+recurrent states of the part of its prefix that did not change, bit for bit. It runs on one GPU and
+takes no KV formats, drafting, text endpoints, pipeline stages or tensor parallelism.
 Flash-Next's dense and attention arithmetic runs on the GPU. Of a decode or verification call's
 routed experts that the device cache lacks, CPU threads may compute a share from the host copy
 while the GPU copies and runs the rest (hybrid execution, `--expert-dma-share`), including a share
@@ -144,13 +188,13 @@ This line builds for **`sm_86`** (the RTX 30 series; that build also runs the RT
 `sm_89`, `120a` (the RTX 50 series and RTX PRO 6000 Blackwell, CUDA 13.1 or newer except 13.2.0 and 13.2.1) and `sm_75`
 (Turing: the TITAN RTX and RTX 20 series, Turing forms of the sm_80 instructions and Turing shapes
 of the kernels past its 64 KiB of shared memory, `docs/maintainer/build-system.md`), with `sm_80`
-(A100 class: device profiles calibrated, not benchmarked) and `sm_70` (Tesla V100, CUDA 12.x only, its own small-T,
-attention and prompt routes over emulated Ampere warp primitives). The Docker pipeline packages
-the native Debian 13 archives as `cuda12.9` (`70;75;80;86;89`) and `cuda13.4`
+(A100 class), `sm_70` (Tesla V100, CUDA 12.x only, its own small-T,
+attention and prompt routes over emulated Ampere warp primitives) and `sm_60`/`sm_61` (Pascal: GTX 10 series, TITAN X/Xp, Quadro P-series, Tesla P40/P100; CUDA 12.x only, <=48 KiB FP32 SIMT small-T linear, causal attention and GGUF FlashAttention routes; `sm_61` measured on GTX 1080 Ti and 2x Tesla P40, `sm_60` compile-verified). The Docker pipeline packages
+the native Debian 13 archives as `cuda12.9` (`60;61;70;75;80;86;89`) and `cuda13.4`
 (`75;80;86;89;120a`), with all targets in each shared backend. Portable native packages also combine both CUDA backends
 behind Toolkit-independent launchers, selecting one backend per process. It was tuned on the **NVIDIA
 GeForce RTX 3090** (24 GB) first, and each card's kernel routes now come from its measured device
-profile, built in for every card the Profile column of `docs/gpus.md` marks, from the Tesla V100
+profile, built in for every card the Profile column of `docs/gpus.md` marks, from Pascal
 to Blackwell. Upstream (`Neroued/ninfer`) targets `sm_120a` on RTX
 5090 with native routes that this line's `120a` build does not compile by default; its schedules,
 route tables and published measurements are not authoritative here -- every route table this fork
@@ -163,7 +207,7 @@ Generation uses one resident model on one GPU, or split into pipeline stages ove
 (`--devices`; each stage owns whole layers with their KV and state, and the head,
 round state and sampling stay on the first device; design in
 `docs/maintainer/pipeline-stages.md`). It runs startup-fixed concurrency of one to 64
-requests (speculative rounds of at most eight), bounded FIFO ingress (whose one-token reads trade
+requests (up to eight for block drafters), bounded FIFO ingress (whose one-token reads trade
 places by remaining work), no active-request preemption, and one compact decode batch per round.
 Tensor parallelism (`--tensor-parallel`) divides the GDN heads, the attention's KV heads with their
 cache and the dense FFN rows or routed experts of a Qwen3.5-core model over the devices
@@ -183,7 +227,7 @@ local workflow. Do not derive requirements from a different deployment or trust 
 
 Keep these ownership boundaries visible when selecting a design:
 
-- v3 `.ninfer` is the only C++ product artifact; CLI, serving, and inference benchmarks use the public
+- The C++ product reads v3 and v4 `.ninfer` artifacts and preserves v3 compatibility; CLI, serving, and inference benchmarks use the public
   Engine. NInfer has no Python model-inference route or installed/exported C++ SDK.
 - Core owns physical primitives and raw transfers; artifact owns generic framing and
   materialization; Ops own closed mathematical and state-transition implementations.
@@ -217,8 +261,15 @@ Keep stable requirements in their existing active reference. Temporary plans are
 active work; remove them when completed or abandoned. Maintain one current authority rather than
 parallel `final`, `v2`, or `new-design` documents.
 
-Documentation rules, including README's What's New, are in
-[CONTRIBUTING.md](CONTRIBUTING.md#documentation-describes-the-current-state).
+Follow the [documentation rules](CONTRIBUTING.md#documentation-describes-the-current-state).
+Write all documentation, site labels and diagrams in English. Link readers to the published guides.
+Update [the catalog](docs/models.md) for new models and [navigation](site/.vitepress/navigation.mjs) for new pages.
+Keep full news in [CHANGELOG](./CHANGELOG) and ten dates in the README. Use **NInfer-all** on slides.
+Before each commit, run `python3.11 docs/assets/render.py` from the repository root, and with a
+change of sources `python3.11 scripts/check-include-boundaries.py` and
+`python3.11 scripts/check-test-entries.py`.
+Include the generated SVG changes with their inputs.
+For site or navigation changes, run the [VitePress build](CONTRIBUTING.md#documentation-describes-the-current-state).
 
 ## Verification and completion
 

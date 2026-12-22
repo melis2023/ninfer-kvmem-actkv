@@ -88,19 +88,19 @@ struct StreamCpuLayer {
 };
 
 // ExpertDelivery's CPU products for sparse_moe_stream. A call passes begin() its input x (BF16
-// [tokens][2048]) and its route weights (FP32 [tokens][8]); compute() writes one FP32 product row
+// [tokens][2048]) and its route weights (FP32 [tokens][K]); compute() writes one FP32 product row
 // of 2048 per CPU pair, in the order of the pairs, and sparse_moe_stream places each into its
 // pair's slot before the merge.
 class SparseMoeStreamCpu final : public ExpertCpuProducts {
 public:
     explicit SparseMoeStreamCpu(std::vector<StreamCpuLayer> layers,
-                                GgufCpuBackend backend = GgufCpuBackend::Automatic);
+                                GgufCpuBackend backend = GgufCpuBackend::Automatic, int top = 8);
 
     // Whether any layer of these formats has CPU products.
     [[nodiscard]] static bool computes(const StreamCpuLayer& layer) noexcept;
     // ExpertCpuOptions' sizes: the widest Small-T call's inputs and products.
-    [[nodiscard]] static std::size_t input_bytes() noexcept;
-    [[nodiscard]] static std::size_t product_bytes() noexcept;
+    [[nodiscard]] static std::size_t input_bytes(int top = 8) noexcept;
+    [[nodiscard]] static std::size_t product_bytes(int top = 8) noexcept;
     [[nodiscard]] const char* backend_name() const noexcept;
 
     [[nodiscard]] bool supports(std::size_t layer) const override;
@@ -118,6 +118,7 @@ private:
 
     std::vector<StreamCpuLayer> layers_;
     GgufCpuBackend backend_;
+    int top_;
     std::vector<Job> jobs_;
 };
 

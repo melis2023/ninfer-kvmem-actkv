@@ -531,6 +531,11 @@ void OperationalLog::slot_erased(std::uint32_t slot, std::uint32_t tokens) const
                       std::to_string(tokens) + " tokens"});
 }
 
+void OperationalLog::cache_cleared(std::string_view model) const {
+    write({.severity = OperationalSeverity::Info,
+           .message  = "context cache cleared | " + product::format_pretty_text(model)});
+}
+
 void OperationalLog::slot_auto_save(const ninfer::SlotAutoSaveEvent& event) const {
     std::ostringstream out;
     out << "slot auto-save | " << product::format_pretty_text(event.path) << " | "
@@ -592,6 +597,43 @@ void OperationalLog::http_failure(std::string_view endpoint, const RequestFailur
     write({.severity = failure_severity(failure.classification), .message = out.str()});
 }
 
+namespace {
+
+std::string device_memory_line(const ninfer::DeviceMemorySummary& stage) {
+    std::string line = "device " + std::to_string(stage.device) + " | weights " +
+                       product::format_pretty_bytes(stage.weights.capacity_bytes) + " | state " +
+                       product::format_pretty_bytes(stage.sequence.capacity_bytes) +
+                       " | workspace " +
+                       product::format_pretty_bytes(stage.workspace.capacity_bytes);
+    if (stage.expert_cache_bytes != 0) {
+        line += " | expert cache " + product::format_pretty_bytes(stage.expert_cache_bytes);
+    }
+    return line;
+}
+
+} // namespace
+
+void OperationalLog::memory_plan(const GenerationService& service, double seconds) const {
+    const ninfer::MemorySummary memory = service.memory_summary();
+    const ninfer::LoadSummary load     = service.load_summary();
+    logger_->info("memory plan | {} | {} | the weights were left zero, not read",
+                  product::format_pretty_text(load.model_name),
+                  product::format_pretty_duration(seconds));
+    // Several devices have their lines in engine_capacity.
+    if (memory.devices.empty()) {
+        logger_->info("{}", device_memory_line({.device             = memory.device,
+                                                .weights            = memory.weights,
+                                                .sequence           = memory.sequence,
+                                                .workspace          = memory.workspace,
+                                                .expert_cache_bytes = memory.expert_cache_bytes}));
+    }
+    if (load.pinned_weight_bytes != 0) {
+        logger_->info("host | {} of pinned weights",
+                      product::format_pretty_bytes(load.pinned_weight_bytes));
+    }
+    engine_capacity(service);
+}
+
 void OperationalLog::engine_capacity(const GenerationService& service) const {
     const ninfer::MemorySummary memory            = service.memory_summary();
     const ninfer::EngineOptions& engine           = service.engine_options();
@@ -606,14 +648,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                   product::format_pretty_bytes(memory.runtime_reservation_bytes),
                   product::format_pretty_bytes(memory.available_after_startup_bytes));
     for (const ninfer::DeviceMemorySummary& stage : memory.devices) {
-        logger_->info("device {} | weights {} | state {} | workspace {}{}", stage.device,
-                      product::format_pretty_bytes(stage.weights.capacity_bytes),
-                      product::format_pretty_bytes(stage.sequence.capacity_bytes),
-                      product::format_pretty_bytes(stage.workspace.capacity_bytes),
-                      stage.expert_cache_bytes == 0
-                          ? std::string()
-                          : " | expert cache " +
-                                product::format_pretty_bytes(stage.expert_cache_bytes));
+        logger_->info("{}", device_memory_line(stage));
     }
     if (engine.embedding_residency == ninfer::EmbeddingResidency::Host) {
         logger_->info("embedding | pinned host memory, read in place");
@@ -635,6 +670,8 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                            architecture == "DeepseekV41ForCausalLM" ||
                            architecture == "HYV4FlashForCausalLM" ||
                            architecture == "Inkling2ForCausalLM" ||
+                           architecture == "Mistral5ForCausalLM" ||
+                           architecture == "MuseGlimmerForCausalLM" ||
                            architecture == "Qwen4ExpForCausalLM" ||
                            architecture == "Qwen4ForCausalLM";
     if (cache.enabled && own_cache) {
@@ -649,14 +686,15 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                                                        : (std::uint64_t(64) << 30)) +
                       (cache.disk_kv_restore ? ", restores)" : ", write-only)");
         const auto& file = cache.hybrid.persistent_file;
-        logger_->info("context cache | host images {} | disk tier {} | prefix cache file {} | "
+        logger_->info("context cache | host images {}{} | disk tier {} | prefix cache file {} | "
                       "slots {}",
-                      product::format_pretty_bytes(memory.host_kv_capacity_bytes), disk,
+                      product::format_pretty_bytes(memory.host_kv_capacity_bytes),
+                      cache.host_cache_sharing.value_or(false) ? ", shared pages" : "", disk,
                       file.empty() ? std::string("off") : file.string(), engine.max_concurrency);
         if (memory.host_cache_refused_bytes != 0) {
-            logger_->warn("context cache | the host refused to pin {} of the host images' budget, "
+            logger_->warn("context cache | {} of the host images' budget could not be pinned, "
                           "which keeps {}: Windows and WSL2 charge page-locked memory, experts "
-                          "in host memory included, to the GPU's shared memory segment",
+                          "in host memory included, to every GPU's shared memory segment",
                           product::format_pretty_bytes(memory.host_cache_refused_bytes),
                           product::format_pretty_bytes(memory.host_kv_capacity_bytes));
         }

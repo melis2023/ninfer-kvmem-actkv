@@ -1,9 +1,10 @@
 // GGUF block matrices through the public linear, linear_add and linear_swiglu Ops and the embedding
 // gather, against an FP64 product of the exactly dequantized weights. The products quantize the
 // activation to q8_1 as llama.cpp does, so they are held to that arithmetic's error, not to A16's.
-// Q4_K and Q6_K run once with each vector load schedule a device profile can name.
+// Q4_K, Q6_K, PTQ1_0 and Q8_0 cover each vector schedule a device profile can name.
 
 #include "core/arena.h"
+#include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/graph_branch.h"
 #include "core/host_pages.h"
@@ -16,6 +17,7 @@
 #include "ninfer/ops/linear_swiglu.h"
 #include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/linear/gguf/projection_shapes.h"
 #include "ops/linear/gguf/gguf_linear.h"
 
 #include <cuda_bf16.h>
@@ -23,11 +25,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <iterator>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <span>
@@ -71,20 +76,21 @@ float half_value(const std::uint8_t* p) {
 }
 
 // An independent host decode of the formats simple enough to state here, each value d * (code -
-// offset): Q4_0 (low nibbles first, then high), Q5_0 (Q4_0 plus bit j of qh as bit 4 of value j)
-// and Q2_0 (two bits per value, low bits first); and MXFP4, the E2M1 value of each nibble (sign,
-// two exponent bits, one mantissa bit; low nibbles first) times 2^(e - 127); and NVFP4, the E2M1
-// value of each nibble (value j of sub-block s the low nibble of code byte 8 s + j, j < 8, else the
-// high nibble of code byte 8 s + j - 8) times its sub-block's UE4M3 scale; and PTQ1_0, d (bytes 26
-// and 27) times (digit - 1), value 16 t + i digit t of byte i (i < 16), 80 + 8 t + i digit t of byte
-// 16 + i, 120 + 2 t + h digit t of byte 24 + h, the digits of byte q in base 3 most significant
-// first as q / 256 approximates their fraction of 243: digit t = floor(3^(t+1) q / 256) mod 3.
-// Empty for every other type.
+// offset): Q8_0 (signed bytes), Q4_0 (low nibbles first, then high), Q5_0 (Q4_0 plus bit j of qh as
+// bit 4 of value j) and Q2_0 (two bits per value, low bits first); and MXFP4, the E2M1 value of
+// each nibble (sign, two exponent bits, one mantissa bit; low nibbles first) times 2^(e - 127); and
+// NVFP4, the E2M1 value of each nibble (value j of sub-block s the low nibble of code byte 8 s + j,
+// j < 8, else the high nibble of code byte 8 s + j - 8) times its sub-block's UE4M3 scale; and
+// PTQ1_0, d (bytes 26 and 27) times (digit - 1), value 16 t + i digit t of byte i (i < 16), 80 + 8
+// t + i digit t of byte 16 + i, 120 + 2 t + h digit t of byte 24 + h, the digits of byte q in base
+// 3 most significant first as q / 256 approximates their fraction of 243: digit t = floor(3^(t+1) q
+// / 256) mod 3. Empty for every other type.
 std::vector<float> host_decode(QType qtype, const std::vector<std::uint8_t>& bytes) {
     std::vector<float> out;
     const auto block = gguf_block_shape(qtype);
-    if (qtype != QType::GGUF_Q4_0 && qtype != QType::GGUF_Q5_0 && qtype != QType::GGUF_Q2_0 &&
-        qtype != QType::GGUF_MXFP4 && qtype != QType::GGUF_NVFP4 && qtype != QType::GGUF_PTQ1_0) {
+    if (qtype != QType::GGUF_Q8_0 && qtype != QType::GGUF_Q4_0 && qtype != QType::GGUF_Q5_0 &&
+        qtype != QType::GGUF_Q2_0 && qtype != QType::GGUF_MXFP4 && qtype != QType::GGUF_NVFP4 &&
+        qtype != QType::GGUF_PTQ1_0) {
         return out;
     }
     const auto e2m1 = [](int code) {
@@ -130,7 +136,9 @@ std::vector<float> host_decode(QType qtype, const std::vector<std::uint8_t>& byt
         const float d         = half_value(b);
         for (int j = 0; j < block.elements; ++j) {
             int code = 0;
-            if (qtype == QType::GGUF_Q2_0) {
+            if (qtype == QType::GGUF_Q8_0) {
+                code = static_cast<std::int8_t>(b[2 + j]);
+            } else if (qtype == QType::GGUF_Q2_0) {
                 code = ((b[2 + j / 4] >> (2 * (j % 4))) & 3) - 1;
             } else {
                 const std::uint8_t* qs = b + (qtype == QType::GGUF_Q5_0 ? 6 : 2);
@@ -293,12 +301,37 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
     Weight gathered        = gate;
     gathered.input_columns = static_cast<const std::int32_t*>(columns_device.p);
 
-    const auto product = [&](std::int32_t row0, std::int32_t t, bool permuted) {
+    // An output-row gather (Weight::output_rows): kRows of the 2 kRows stored rows in a scattered
+    // order, and the same rows stored apart. A generator of its own keeps the other draws as they
+    // were.
+    std::mt19937 map_rng(seed ^ 0x5eedu);
+    std::vector<std::int32_t> row_map(2 * kRows);
+    std::iota(row_map.begin(), row_map.end(), 0);
+    std::shuffle(row_map.begin(), row_map.end(), map_rng);
+    row_map.resize(kRows);
+    DeviceBuffer row_map_device(row_map.size() * sizeof(std::int32_t));
+    row_map_device.copy_from_host(row_map.data(), row_map.size() * sizeof(std::int32_t));
+    Weight indexed      = both;
+    indexed.n           = kRows;
+    indexed.output_rows = static_cast<const std::int32_t*>(row_map_device.p);
+    std::vector<std::uint8_t> apart_host(std::size_t(kRows) * row_bytes);
+    for (std::int32_t r = 0; r < kRows; ++r) {
+        std::memcpy(apart_host.data() + std::size_t(r) * row_bytes,
+                    host_blocks.data() + std::size_t(row_map[r]) * row_bytes, row_bytes);
+    }
+    DeviceBuffer apart_device(apart_host.size() + 4096);
+    apart_device.fill(0);
+    apart_device.copy_from_host(apart_host.data(), apart_host.size());
+    const Weight apart = gguf_weight(c.qtype, apart_device.p, kRows, kK);
+
+    const auto product = [&](std::int32_t row0, std::int32_t t, bool permuted,
+                             const std::vector<std::int32_t>* rows = nullptr) {
         std::vector<double> out(std::size_t(kRows) * t);
         for (std::int32_t col = 0; col < t; ++col) {
             for (std::int32_t r = 0; r < kRows; ++r) {
                 double acc = 0;
-                const float* w = exact.data() + std::size_t(row0 + r) * kK;
+                const std::int32_t row = rows != nullptr ? (*rows)[r] : row0 + r;
+                const float* w         = exact.data() + std::size_t(row) * kK;
                 const float* x = x_float.data() + std::size_t(col) * kK;
                 for (std::int32_t i = 0; i < kK; ++i) {
                     acc += double(w[i]) * x[permuted ? columns[i] : i];
@@ -344,6 +377,25 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
         const auto plain = product(0, t, false);
         failures += run_check("linear T=" + std::to_string(t), to_float(host), plain);
 
+        // Replay the public projection at the last one-warp width. Poison the output
+        // after capture so an empty graph cannot pass on the warm-up result.
+        if (c.qtype == QType::GGUF_Q8_0 && t == 8) {
+            cudaStream_t stream = nullptr;
+            check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+            DecodeGraphDefinition graph;
+            graph.capture(stream, [&] {
+                ops::linear(x, gate, out, ops::LinearPolicy::A16Only, workspace, stream);
+            });
+            DecodeGraphExecutable exec;
+            exec.instantiate(graph);
+            check(cudaMemsetAsync(out.data, 0xff, out_device.bytes, stream), "clear output");
+            exec.launch(stream);
+            check(cudaStreamSynchronize(stream), "graph replay");
+            check(cudaStreamDestroy(stream), "destroy stream");
+            out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
+            failures += run_check("linear graph T=8", to_float(host), plain);
+        }
+
         // An FP32 out is the same accumulation unrounded: rounding it gives the BF16 out exactly.
         DeviceBuffer wide_device(std::size_t(kRows) * t * sizeof(float));
         Tensor wide(wide_device.p, DType::FP32, {kRows, t});
@@ -367,6 +419,40 @@ int run_type(const TypeCase& c, std::uint32_t seed, std::int32_t k, std::int32_t
         out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
         failures += run_check("gathered T=" + std::to_string(t), to_float(host),
                               product(0, t, true));
+
+        // The output-row gather reads its rows on the vector kernels at every width, in calls of
+        // at most 64 columns: the products of those rows, and where the rows stored apart take
+        // the same kernels (one call's columns each computed as alone) their bits. PTQ1_0 refuses.
+        if (c.qtype == QType::GGUF_PTQ1_0) {
+            bool refused = false;
+            try {
+                ops::linear(x, indexed, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+            } catch (const std::invalid_argument&) { refused = true; }
+            if (!refused) {
+                std::cerr << "FAIL " << c.name << " took an output-row gather T=" << t << '\n';
+                ++failures;
+            }
+        } else {
+            ops::linear(x, indexed, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+            check(cudaDeviceSynchronize(), "indexed linear");
+            out_device.copy_to_host(host.data(), host.size() * sizeof(__nv_bfloat16));
+            failures += run_check("indexed T=" + std::to_string(t), to_float(host),
+                                  product(0, t, false, &row_map));
+            if (t <= ops::gguf::kWideVectorColumns) {
+                std::vector<__nv_bfloat16> stored(host.size());
+                {
+                    ops::detail::GgufColumnsAlone alone(true);
+                    ops::linear(x, apart, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+                }
+                check(cudaDeviceSynchronize(), "rows stored apart");
+                out_device.copy_to_host(stored.data(), stored.size() * sizeof(__nv_bfloat16));
+                if (std::memcmp(stored.data(), host.data(), host.size() * sizeof(host[0])) != 0) {
+                    std::cerr << "FAIL " << c.name << " indexed T=" << t
+                              << ": the gathered rows differ from the rows stored apart\n";
+                    ++failures;
+                }
+            }
+        }
 
         std::vector<__nv_bfloat16> residual(std::size_t(kRows) * t);
         for (auto& v : residual) { v = __float2bfloat16(normal(rng)); }
@@ -717,6 +803,43 @@ int run_linear_together(std::uint32_t seed) {
                 ++failures;
             }
         }
+        // The same bytes into the problems' rows of one output (LinearInto::row).
+        for (const DType dtype : {DType::BF16, DType::FP32}) {
+            const std::size_t element = dtype == DType::FP32 ? 4 : 2;
+            std::int32_t rows         = 1;
+            std::vector<ops::LinearInto> parts;
+            std::vector<std::size_t> members;
+            for (std::size_t i = 0; i < std::size(problems); ++i) {
+                if (own_out[i].dtype != dtype) { continue; }
+                parts.push_back({.weight = &weights[i], .row = rows});
+                members.push_back(i);
+                rows += problems[i].rows + 1;
+            }
+            DeviceBuffer joined(std::size_t(rows) * t * element);
+            check(cudaMemset(joined.p, 0xff, joined.bytes), "joined fill");
+            Tensor joined_out(joined.p, dtype, {rows, t});
+            for (auto& part : parts) { part.out = &joined_out; }
+            WorkspaceArena space(capacity + joined.bytes + 256);
+            ops::linear_together(x, parts, space, nullptr);
+            check(cudaDeviceSynchronize(), "linear_together parts");
+            std::vector<std::uint8_t> want(joined.bytes, 0xff), got(joined.bytes);
+            for (std::size_t i = 0; i < parts.size(); ++i) {
+                std::vector<std::uint8_t> bytes(own[members[i]].bytes);
+                own[members[i]].copy_to_host(bytes.data(), bytes.size());
+                const std::size_t column = std::size_t(problems[members[i]].rows) * element;
+                for (std::size_t j = 0; j < std::size_t(t); ++j) {
+                    std::copy_n(bytes.data() + column * j, column,
+                                want.data() + (j * rows + parts[i].row) * element);
+                }
+            }
+            joined.copy_to_host(got.data(), got.size());
+            if (want != got) {
+                std::cerr << "FAIL linear_together parts T=" << t
+                          << (dtype == DType::FP32 ? " fp32" : " bf16")
+                          << " differ from the problems' own linear calls\n";
+                ++failures;
+            }
+        }
     }
     return failures;
 }
@@ -862,6 +985,49 @@ int run_branched_project(std::uint32_t seed) {
     return failures;
 }
 
+// A single 127 in each column has unit q8 scale. The matrix product then exposes every
+// decoded trit and its scale exactly, including both halves of a 256-value weight step.
+int ptq1_matrix_digits() {
+    constexpr int rows = 256, k = 512;
+    constexpr auto type = QType::GGUF_PTQ1_0;
+    std::vector<std::uint8_t> bytes(rows * (k / 128) * 28);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < k / 128; ++b) {
+            auto* block = bytes.data() + (r * (k / 128) + b) * 28;
+            for (int i = 0; i < 26; ++i) {
+                block[i] = static_cast<std::uint8_t>(r + 37 * i + 71 * b);
+            }
+            const __half scale = __float2half(float(1 + b + 4 * (r % 31)) / 128.0f);
+            std::memcpy(block + 26, &scale, sizeof(scale));
+        }
+    }
+    const auto decoded = host_decode(type, bytes);
+    std::vector<__nv_bfloat16> input(k * k, __float2bfloat16(0.0f));
+    for (int i = 0; i < k; ++i) { input[i * k + i] = __float2bfloat16(127.0f); }
+    DeviceBuffer weights(bytes.size()), x(input.size() * sizeof(input[0]));
+    weights.copy_from_host(bytes.data(), bytes.size());
+    x.copy_from_host(input.data(), x.bytes);
+    std::vector<float> output(rows * k);
+    DeviceBuffer y(output.size() * sizeof(float));
+    const Weight w = gguf_weight(type, weights.p, rows, k);
+    Tensor in(x.p, DType::BF16, {k, k});
+    Tensor out(y.p, DType::FP32, {rows, k});
+    WorkspaceArena workspace(ops::linear_workspace_capacity_bytes(
+        type, rows, k, ops::LinearPolicy::A16Only, 1, k));
+    ops::linear(in, w, out, ops::LinearPolicy::A16Only, workspace, nullptr);
+    check(cudaDeviceSynchronize(), "PTQ1_0 matrix digits");
+    y.copy_to_host(output.data(), y.bytes);
+    for (int c = 0; c < k; ++c) {
+        for (int r = 0; r < rows; ++r) {
+            if (output[c * rows + r] != 127.0f * decoded[r * k + c]) {
+                std::cerr << "FAIL PTQ1_0 matrix digit at row " << r << " column " << c << '\n';
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 // Column j of a PTQ1_0 vector product is the same at every width one kernel takes: a column's
 // arithmetic does not depend on the other columns. K = 5120 and 17408 at 96 rows, every width from
 // the kernel's first (2 where the tensor cores take 2 to 20 columns and one column the lane kernel,
@@ -906,6 +1072,21 @@ int run_column_widths(const TypeCase& c, std::uint32_t seed) {
                 std::cerr << "FAIL " << c.name << " K=" << kK << " T=" << t
                           << " columns differ from the same columns at T=" << most << '\n';
                 ++failures;
+            }
+        }
+        int device = 0;
+        cudaDeviceProp properties{};
+        check(cudaGetDevice(&device), "PTQ1_0 device");
+        check(cudaGetDeviceProperties(&properties, device), "PTQ1_0 device properties");
+        if (properties.major == 8 && properties.minor == 6) {
+            for (int t = 1; t <= most; ++t) {
+                const auto reference = run(t);
+                const ops::DeviceRouteForce force("gguf_vector/ptq1_0", "staged");
+                const auto staged = run(t);
+                if (std::memcmp(reference.data(), staged.data(), staged.size() * sizeof(float))) {
+                    std::cerr << "FAIL PTQ1_0 staged K=" << kK << " T=" << t << '\n';
+                    ++failures;
+                }
             }
         }
     }
@@ -1024,6 +1205,161 @@ int run_mapped_table(const TypeCase& c, std::uint32_t seed, std::int32_t vocabul
     return failures;
 }
 
+int q8_vector_warps() {
+    namespace g        = ops::gguf;
+    constexpr auto key       = "gguf_vector/q8_0";
+    constexpr auto fused_key = "gguf_vector_fused/q8_0";
+    for (const int k : {32, 96, 288, 1056, 2304}) {
+        const int stride = (k / 32) * 34;
+        std::vector<std::uint8_t> bytes(2 * 255 * stride + 2);
+        for (std::size_t i = 0; i < bytes.size(); ++i) {
+            bytes[i] = i % 34 == 3 ? 0x34 : static_cast<std::uint8_t>(i * 73 + i / 37);
+        }
+        DeviceBuffer weights(bytes.size());
+        weights.copy_from_host(bytes.data(), bytes.size());
+        std::vector<__nv_bfloat16> x(k * 8);
+        for (int i = 0; i < k * 8; ++i) { x[i] = __float2bfloat16((i % 59 - 29) * 0.125f); }
+        DeviceBuffer input(x.size() * 2), act(g::vector_activation_bytes(k, 8));
+        input.copy_from_host(x.data(), x.size() * 2);
+        for (int t = 1; t <= 8; ++t) {
+            g::quantize_vector_activation(static_cast<const __nv_bfloat16*>(input.p), k, t, nullptr,
+                                          act.p, nullptr);
+            for (const int rows : {1, 3, 7, 17, 255}) {
+                const std::size_t size = rows * t * sizeof(float);
+                DeviceBuffer out(size);
+                std::vector<float> reference(rows * t), values(rows * t);
+                for (const char* name : {"", "w1", "aligned_w1"}) {
+                    const ops::DeviceRouteForce force(key, name);
+                    out.fill(*name ? 0xff : 0);
+                    g::vector_product(
+                        g::GgmlType::Q8_0, static_cast<const std::uint8_t*>(weights.p) + 2, stride,
+                        rows, k, act.p, t,
+                        {.f32 = static_cast<float*>(out.p), .column_stride = rows}, nullptr);
+                    out.copy_to_host(values.data(), size);
+                    if (!*name) { reference = values; }
+                    if (std::memcmp(values.data(), reference.data(), size) != 0) {
+                        std::cerr << "FAIL " << key << " " << name << " " << rows << "x" << k
+                                  << " T=" << t << '\n';
+                        return 1;
+                    }
+                }
+                const std::size_t fused_size = rows * t * sizeof(std::uint16_t);
+                DeviceBuffer fused_out(fused_size);
+                std::vector<std::uint16_t> fused_ref(rows * t), fused_val(rows * t);
+                for (const char* name : {"", "w1", "aligned_w1"}) {
+                    const ops::DeviceRouteForce force(fused_key, name);
+                    fused_out.fill(*name ? 0xff : 0);
+                    g::vector_swiglu(g::GgmlType::Q8_0,
+                                     static_cast<const std::uint8_t*>(weights.p) + 2, stride, rows,
+                                     k, act.p, t, static_cast<__nv_bfloat16*>(fused_out.p), rows,
+                                     nullptr);
+                    fused_out.copy_to_host(fused_val.data(), fused_size);
+                    if (!*name) { fused_ref = fused_val; }
+                    if (std::memcmp(fused_val.data(), fused_ref.data(), fused_size) != 0) {
+                        std::cerr << "FAIL " << fused_key << " " << name << " " << rows << "x" << k
+                                  << " T=" << t << '\n';
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// Exercise the actual Q8_0 row strides and K loops of the target and the drafter. Vary the
+// block scales and signed codes on both sides. Power-of-two scales keep these sums exact in
+// FP32; compute the independent references in FP64 for the seven distinct weight rows.
+int q8_projection_rows() {
+    namespace g            = ops::gguf;
+    constexpr int patterns = 7;
+    int failures           = 0;
+    std::vector<g::ProjectionShape> shapes(std::begin(g::kQ8Projections),
+                                           std::end(g::kQ8Projections));
+    // Include the remaining K loops of the format-wide calibration, outside the shape table.
+    shapes.push_back({1792, 5120, {}});
+    shapes.push_back({5120, 8192, {}});
+    for (const auto& shape : shapes) {
+        const int rows = shape.rows, k = shape.k, blocks = k / 32;
+        const std::int64_t row_bytes = std::int64_t(blocks) * 34;
+        std::vector<std::uint8_t> weights(row_bytes * rows);
+        const auto wcode  = [](int row, int i) { return ((i * 3 + i / 13 + row * 7) % 31) - 15; };
+        const auto wscale = [](int row, int block) {
+            return std::ldexp(1.0F, (row + block) % 4 - 2);
+        };
+        const auto xcode  = [](int col, int i) { return ((i * 5 + i / 7 + col * 3) % 23) - 11; };
+        const auto xscale = [](int col, int block) {
+            return std::ldexp(1.0F, (col + block) % 3 - 1);
+        };
+        for (int row = 0; row < rows; ++row) {
+            auto* dst = weights.data() + row_bytes * row;
+            if (row >= patterns) {
+                std::memcpy(dst, weights.data() + row_bytes * (row % patterns), row_bytes);
+                continue;
+            }
+            for (int b = 0; b < blocks; ++b) {
+                const __half scale = __float2half(wscale(row, b));
+                std::memcpy(dst + 34 * b, &scale, 2);
+                for (int i = 0; i < 32; ++i) {
+                    dst[34 * b + 2 + i] = std::uint8_t(wcode(row, 32 * b + i));
+                }
+            }
+        }
+        DeviceBuffer weight(weights.size());
+        weight.copy_from_host(weights.data(), weights.size());
+        for (int width = 1; width <= 8; ++width) {
+            std::vector<std::uint8_t> activation(g::vector_activation_bytes(k, width));
+            const auto offset = g::vector_activation_scales_offset(k, width);
+            std::vector<double> reference(width * patterns);
+            for (int col = 0; col < width; ++col) {
+                for (int b = 0; b < blocks; ++b) {
+                    const float scale = xscale(col, b);
+                    int sum           = 0;
+                    for (int i = 0; i < 32; ++i) {
+                        const int d = 32 * b + i, value = xcode(col, d);
+                        activation[col * k + d] = std::uint8_t(value);
+                        sum += value;
+                        for (int row = 0; row < patterns; ++row) {
+                            reference[col * patterns + row] +=
+                                double(wscale(row, b)) * wcode(row, d) * scale * value;
+                        }
+                    }
+                    const __half2 ds = __floats2half2_rn(scale, scale * sum);
+                    std::memcpy(activation.data() + offset + 4 * (col * blocks + b), &ds, 4);
+                }
+            }
+            DeviceBuffer input(activation.size()),
+                output(std::size_t(rows) * width * sizeof(float));
+            input.copy_from_host(activation.data(), activation.size());
+            const auto verify = [&](std::string_view key, const char* route) {
+                const ops::DeviceRouteForce force(std::string(key), route);
+                output.fill(0xff);
+                g::vector_product(g::GgmlType::Q8_0, weight.p, row_bytes, rows, k, input.p, width,
+                                  {.f32 = static_cast<float*>(output.p), .column_stride = rows},
+                                  nullptr);
+                std::vector<float> actual(rows * width);
+                output.copy_to_host(actual.data(), actual.size() * sizeof(float));
+                for (int i = 0; i < rows * width; ++i) {
+                    if (actual[i] != reference[(i / rows) * patterns + (i % rows) % patterns]) {
+                        std::cerr << "FAIL " << key << " " << route << " " << rows << "x" << k
+                                  << " T=" << width << " output " << i << '\n';
+                        ++failures;
+                        break;
+                    }
+                }
+            };
+            // Test the format and shape schedules separately. A shape override wins at dispatch.
+            for (const char* route : {"w1", "aligned_w1"}) { verify("gguf_vector/q8_0", route); }
+            if (!shape.key.empty() && (width == 3 || width == 8)) {
+                for (const char* route : {"static_k", "aligned_r2", "aligned_r4"}) {
+                    verify(shape.key, route);
+                }
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -1113,6 +1449,7 @@ int main() {
         // asynchronous tile loops.
         for (const std::string_view schedule : {"", "async"}) {
             ops::DeviceRouteForce force("gguf_matrix/ptq1_0", std::string(schedule));
+            failures += ptq1_matrix_digits();
             for (const auto& c : cases()) {
                 if (c.qtype != QType::GGUF_PTQ1_0) { continue; }
                 for (const std::int32_t k : {5120, 6144, 4096}) {
@@ -1123,6 +1460,23 @@ int main() {
                     failures += f;
                 }
             }
+        }
+        failures += q8_vector_warps();
+        failures += q8_projection_rows();
+        for (const auto& c : cases()) {
+            if (c.qtype != QType::GGUF_Q8_0) { continue; }
+            constexpr std::array<std::int32_t, 7> widths{1, 2, 3, 5, 7, 8, 9};
+            for (const char* route : {"w1", "aligned_w1"}) {
+                const ops::DeviceRouteForce force("gguf_vector/q8_0", route);
+                const ops::DeviceRouteForce force_fused("gguf_vector_fused/q8_0", route);
+                failures += run_type(c, seed, 2048, 256, widths);
+            }
+        }
+        for (const auto& c : cases()) {
+            if (c.qtype != QType::GGUF_Q5_K) { continue; }
+            ops::DeviceRouteForce force("gguf_projection/q5_k/12288x2048", "static_k");
+            const std::array<std::int32_t, 2> widths{3, 8};
+            failures += run_type(c, seed++, 2048, 12288, widths);
         }
         // PTQ1_0's vector kernels at rows that are no whole number of their row groups (32 rows, 16
         // of a fused product, two of the lane kernel's row sets) at K = 384, fewer blocks than the

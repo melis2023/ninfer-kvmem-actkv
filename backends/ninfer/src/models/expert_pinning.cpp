@@ -57,8 +57,10 @@ ExpertBlob stored_expert_blob(const artifact::Reader& reader,
         return blob;
     }
     const std::uint64_t offset = artifact::object_offset(reader.directory().object(run.object));
+    const std::byte* memory    = backing.locked_bytes(run.object, run.begin, run.bytes);
     for (const auto& segment : reader.segments(offset + run.begin, run.bytes)) {
-        blob.extents.push_back({segment.file_index, segment.file_offset, segment.bytes});
+        blob.extents.push_back({segment.file_index, segment.file_offset, segment.bytes, memory});
+        if (memory) { memory += segment.bytes; }
     }
     return blob;
 }

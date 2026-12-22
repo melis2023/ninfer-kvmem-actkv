@@ -22,6 +22,9 @@ struct FileRead {
     std::size_t file = 0;
     std::uint64_t offset = 0;
     std::span<std::uint8_t> destination;
+    // Where host memory already holds the bytes (a locked block, MaterializedArtifact::locked_bytes):
+    // they are copied from there instead of read from the file.
+    const std::uint8_t* source = nullptr;
 };
 
 class FileReadPool {

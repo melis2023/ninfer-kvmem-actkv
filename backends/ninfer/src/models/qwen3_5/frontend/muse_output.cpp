@@ -45,14 +45,6 @@ bool take_name(std::string_view text, std::size_t& at, std::string_view open, st
     return !out.empty();
 }
 
-// The contract's own spelling of the tool a call names; empty when it declares none.
-std::string declared_tool_name(std::string_view name, const ToolCallOutputContract& contract) {
-    for (const auto& tool : contract.tools) {
-        if (tool.name == name) { return tool.name; }
-    }
-    return {};
-}
-
 using Json = nlohmann::ordered_json;
 
 Json literal(std::string_view text) {

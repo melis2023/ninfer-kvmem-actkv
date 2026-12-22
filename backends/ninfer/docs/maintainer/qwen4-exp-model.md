@@ -5,7 +5,7 @@
   `de4b8e4d43b917e7706784d8bb445c9af86a3540`.
 - **Implementation:** `src/models/qwen4_exp/` and the Engine core `src/runtime/engine/qwen4_exp_core.*`;
   the FP64 reference forward of the text path is `tools/reference/qwen4_exp.py`. Commands, options and
-  measurements are in [the product guide](../qwen3-8-flash-next.md).
+  measurements are in [the product guide](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html).
 - **Authority order for the mathematics** (highest first):
   1. transformers `models/qwen4_exp` (PR #48337), the modular file and the generated modeling file -
      the only executable reference written by the model's owners' partners;
@@ -16,7 +16,7 @@
      transcription and its pitfalls list.
   Where they disagree this document says so and follows (1).
 - **Abbreviations:** `H` = 2560 hidden, `HC` = 4 streams, `R` = the residual stack `(HC, H)`, `LR` = 320, `E` = 512
-  experts, `K` = 10 routed per token, `I` = 640 expert width, `T` = tokens in a step (1 decode, ≤ 16 verify, chunk
+  experts, `K` = 10 routed per token, `I` = 640 expert width, `T` = tokens in a step (1 decode, ≤ 32 verify, chunk
   for prefill).
 
 ## Implementation status
@@ -32,13 +32,13 @@ runs the same text path, MTP block, Vision tower, context cache, pipeline stages
 parallelism with a SwiGLU MLP, no PLE and device weights only. No checkpoint is public, so its
 qualification is on a synthetic checkpoint of the 27B geometry: the FP64 reference over a 4-block
 slice, and the generation, Engine, perplexity and serving checks over the 64-layer model
-([checks](../qwen4-dense.md#checks-on-a-synthetic-checkpoint)). The FP64 reference matches
+([checks](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html#checks-on-a-synthetic-checkpoint)). The FP64 reference matches
 transformers' Qwen4 and Qwen4 MoE (pull request 51678) on tiny checkpoints that transformers writes
-([checks](../qwen4-dense.md#checks-against-transformers)).
+([checks](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html#checks-against-transformers)).
 
 Qwen4-35B-A3B runs the MoE text path at `H` = 2048, `LR` = 256, 16 query heads, 32 Gated DeltaNet
 value heads, `K` = 8 of 256 experts, `I` = 512 and a PLE embedding of 2048, 16 n-gram heads of 128
-([guide](../qwen4-35b-a3b.md)); `ngram_embed_rows` takes the row width from the embedding. The Ops
+([guide](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html)); `ngram_embed_rows` takes the row width from the embedding. The Ops
 that hold Flash-Next's widths as compile-time geometry (the router, the native and GGUF experts, the
 CPU expert, the hyper-connections, PLE injection, the sparse attention's groups, the GGUF
 experts' decode form) carry a second geometry selected by the hidden width; Edge0's latent experts
@@ -46,7 +46,7 @@ stay at 2560. Its Gated DeltaNet a and b projections have 32 rows, so their GGUF
 vector kernel or a BF16 dequantization instead of the 128-row matrix kernel. The Ops were qualified
 on a synthetic checkpoint of the geometry before the release; the release's GGUF conversions are
 checked against llama.cpp's perplexity on the same files
-([checks](../qwen4-35b-a3b.md#checks-on-the-release)).
+([checks](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#checks-on-the-release)).
 
 The qualification contract: every Op against an independent FP64 oracle; exact repetition with the
 execution configuration fixed; exact restore of a context image for the same computation history
@@ -64,13 +64,13 @@ Built and kept experimental, not published:
 - the HF-source Q4/Q5 recipe (`qwen3_8_flash_next`), whose full-model quality is unmeasured, and the
   FP8 n-gram table, rejected for its 80% larger rows.
 
-DFlash2 drafts from the optional `dflash2` component ([DFlash and DFlash2](dflash.md#qwen38-flash-next)).
+DFlash2 drafts from the optional `dflash2` component ([DFlash and DFlash2](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#qwen38-flash-next)).
 The MTP block drafts through the text component's indexed `proposal` (`proposal/head`, rows by
 hidden, on the head's rank, and `proposal/token_ids`) when the load takes it
 (`LoadOptions::proposal`): the block's mixed state projects into those rows, the arg-max (or the
 sampled draw over the rows expanded to the public vocabulary, -inf elsewhere) maps back to a public
 token id, and the draft's probability is taken over the rows
-([MTP](../qwen3-8-flash-next.md#mtp-speculative-decoding)).
+([MTP](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#mtp-speculative-decoding)).
 A loop adapter, the `loop` component or an overlay that `--loop-adapter` attaches, runs the core
 layers again ([§1.12](#112-loop-adapter-loop-looped-qwen38-flash-next)).
 Not supported: DFlash (PixelML's NVFP4 DFlash drafter is a research artifact for vLLM), n-gram copy
@@ -357,7 +357,56 @@ Consequences:
 - Prefill: every query row has its own selection (the per-row block-causal mask `4b+3 ≤ p` and its own tail).
 
 **1.6.3 KV and indexer cache per QSA layer:** K, V: 2 heads x 256 x 2 (K,V) = 1024 values/token (2 KiB in BF16,
-24 KiB/token over 12 layers); pooled indexer keys 128 FP32 per 4 tokens (128 B/token/layer, 1.5 KiB/token over 12).
+24 KiB/token over 12 layers); pooled indexer keys default to 128 FP32 values per 4 tokens (128 B/token/layer, 1.5 KiB/token over 12).
+
+**Snapshots in host memory:** where a device lacks the room for the sequences' snapshots and holds beside their
+state, the Engine calls `Executor::keep_snapshots_in_host()` before it sizes them (`ExecutorOptions::host_snapshots`).
+A snapshot's buffers (`SnapshotBuffer`) are then pinned host memory; every copy to and from them takes
+`cudaMemcpyDefault`, so the prompt cut, a read's branches, restore and image saves cross the bus (about 62 MiB a
+snapshot for A3B with MTP, a few milliseconds), and `snapshot_bytes()` leaves them out of the device budget.
+
+**Shared streaming pool (`ExecutorOptions::kv_resident_shared`):** where the sparse-attention KV streams, each layer's
+device pool of N positions' blocks is one that every sequence shares instead of one per sequence. The Engine builds the
+executor again with it, on one device with several sequences, where the executor built without it runs out of device
+memory (`DeviceMemoryExhausted`) or leaves too little for the sequences' snapshots. Each sequence keeps its own
+residency table (block to slot); the slots, their stamps, the clock and the counters are shared
+(`ops::kv_stream_shared_map`), and a slot names its owner and block (`owner * blocks + block`). A resolve that takes a
+slot holding another sequence's block clears that sequence's table entry, so a table never names a slot whose bytes are
+not its block's. The sequences' calls of a layer run in order on its rank's stream, so a sequence's attention has read
+its slots before the next sequence's resolve may take them; each call still claims at most
+`kv_stream_minimum_slots(width)` slots and never one stamped by itself. Resetting a sequence (a new request, a loaded
+image) clears its table and frees only the slots that name it. N must still cover one call's minimum; an idle sequence
+then holds no device pool, and a single busy sequence may keep up to N positions resident.
+
+**Shared context store (`ExecutorOptions::context_capacity` N):** the sequences' KV pages (`KvPages`, which also shares
+prefixes between sequences) come from one pool of `N / 64` pages plus a spare page instead of `max_context` positions
+for each sequence: each QSA layer (and the MTP layer) keeps the KV of those pages in device memory, or in pinned host
+memory for a streamed layer, and the pooled keys of the same pages on the device. A sequence holds no pages until
+`Executor::reserve_context` gives it those of its first positions; its unheld table entries name the spare page and its
+passes refuse positions past the pages it holds from the first. `release_context` gives its pages back; a page another
+sequence still reads stays that sequence's. A shared page that a rewind must write takes a free page; where none is
+left it is given up and the Engine reserves the gap again.
+
+The Engine reserves `min(max_context, prompt + output + drafts + 2)` positions when it begins a request, and after any
+restore during it. The oldest request waits in the queue while that exceeds the free pages and those that no running
+request reads (`Executor::attainable_pages`): the idle sequences give their pages back, least recently used first, their
+state going to the context cache before. With 0 nothing changes. The Engine sets N only where building the executor with
+every sequence's own `max_context` runs out of device or pinned host memory (`DeviceMemoryExhausted`,
+`HostMemoryExhausted`) or leaves too little for the snapshots, on one device, without an automatic concurrency and
+without drafts it chose itself, which it drops first. It then builds the executor again with N of one sequence's
+`max_context` fewer at a time, down to one.
+
+**Pooled-key formats (`--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3`):** FP32 by default (512 bytes a block). `bf16`
+stores each pooled key rounded to BF16 (256 bytes); `int8` stores 128 INT8 values and an FP32 scale (132 bytes,
+`ops::kQsaPooledInt8Row`), quantized symmetrically by the key's largest magnitude after the norm and rotation;
+`fp8_e4m3` stores each value rounded to E4M3 without a scale, saturated at ±448 (128 bytes). Every scoring route (the
+scalar kernel and the SIMT tiles; the A100 tensor tile reads FP32 keys only) widens the stored key to FP32 as it loads
+it, so scores and the selection follow the stored keys. sm_89 and newer widen E4M3 pairs in one instruction; older
+cards move a code's bits into an FP16 and scale it by 2^8, which gives the same values with a few integer operations a
+key, where the vendor's conversion is a software routine. A3B's keys at 524,288 positions take 704 MiB in FP32, 352 MiB
+in BF16, 181.5 MiB in INT8 and 176 MiB in E4M3, and a decode step's scoring reads that share of the bytes. Context images
+carry the rows as they are, so their profile name marks the format (`-indexer-bf16`, `-indexer-int8`,
+`-indexer-fp8_e4m3`).
 
 ### 1.7 MoE (every layer, and the MTP layer)
 
@@ -373,7 +422,7 @@ measured that a BF16-rounded activation flips top-10 selections (logit error 8.1
 
 ### 1.7a Edge0's latent MoE (`text_config.latent_moe`)
 
-Edge0-145B and Edge0-120B ([the guide](../edge0.md)) keep this skeleton, router, shared expert and
+Edge0-145B and Edge0-120B ([the guide](https://iamwavecut.github.io/ninfer-all/docs/edge0.html)) keep this skeleton, router, shared expert and
 MTP block, and replace each text layer's routed experts by latent ones: every expert belongs to one
 of `G` = 8 groups (`labels[e]`), reads its group's encoding of `m` in a latent width `L` (1792 for
 145B, 1280 for 120B), and writes into it; the group's decoder brings the sum back to `H`. The text
@@ -438,7 +487,7 @@ text model's. Everything else is section 1 unchanged, at the geometry the config
 (groups of 12 or 6); no PLE (transformers' `Qwen4TextDecoderLayer` deletes it). No dense checkpoint
 is public: the names of the MLP are transformers' Qwen4 ones (pull request 51678), the MTP layout is
 the Qwen3.5 dense layer's, and the 27B geometry (H 5120, LR 640, KV 4, I 14,336) comes from
-third-party code ([the product guide](../qwen4-dense.md)). The FP64 reference (`tools/reference/qwen4_exp.py`, `dense_mlp`) runs
+third-party code ([the product guide](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html)). The FP64 reference (`tools/reference/qwen4_exp.py`, `dense_mlp`) runs
 the same expression.
 
 The Ops take the geometry as template parameters: the hyper-connection kernels
@@ -502,7 +551,7 @@ code, `out_hidden_size` 2560.
 
 ### 1.12 Loop adapter (`loop`, Looped Qwen3.8-Flash-Next)
 
-The mathematics and the product are in [loop adapters](../looped-qwen.md#looped-qwen38-flash-next);
+The mathematics and the product are in [loop adapters](https://iamwavecut.github.io/ninfer-all/docs/looped-flash.html#looped-qwen38-flash-next);
 the FP64 reference is `tools/reference/qwen4_exp_loop.py`, the canonical config
 `LoopedQwen4ExpAdapter` (`tools/convert/loop_adapter.py`). `TextConfig::loop` lists the visits in
 run order; the stored layers stay the model's.
@@ -520,8 +569,17 @@ run order; the stored layers stay the model's.
   (`ops::moe_route` with a logit delta). A visit with shared-expert updates leaves the shared
   expert out of the routed call and adds its own run of it, gate and up with their updates in FP32,
   times the expert's sigmoid score (`ops::moe_experts_add_scaled`).
+- **Delta scale.** `delta_scale: rms_match` in the loop config
+  ([Looped Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html#looped-qwen4-35b-a3b); without the key the scale is
+  `raw`) makes the entry and the mixers add `tanh(g) d rms(v) / rms(d)` for each stream, `d` the
+  low-rank delta and `v` the anchor or the mixer's stack, where the raw form adds `g d`
+  (`ops::LoopDeltaScale`). The matched form takes two launches: the product `d` in the summation
+  order of the raw kernels, then one block for each column and stream, which sums both squares,
+  scales and adds. The entry keeps `d` in its output; a mixer keeps it in an FP32 workspace plane
+  of at most 256 columns and takes a wider call 256 columns at a time. A config with `lora_rank` 0
+  has no projection, router or shared-expert updates, and its visits run the base plans.
 - **Pass planes.** A call keeps its columns' anchor, previous exit and pass-0 exit (FP32 `[W, columns]`,
-  `W` = 10,240) and its mixers' products; spans keep them per token. LoopCD's weight is a device
+  `W` = 10,240, or 8,192 at hidden 2048) and its mixers' products; spans keep them per token. LoopCD's weight is a device
   value per sequence, zero for a request with thinking off (`Executor::set_loop_cd`); the sequence
   records the choice in its snapshots and images, and the Engine core reuses a context only with
   the same choice.
@@ -577,7 +635,7 @@ sweep (once per window) and the expert reads (grow with T).
 | item | size |
 |---|---|
 | QSA K+V | 24 KiB/token BF16; ~12.4 KiB int8 g64; 9.6 KiB rk8v4-class (K int8 + V int4) - 12 layers |
-| pooled indexer keys | 1.5 KiB/token (FP32, 12 layers) + 3 raw tail keys per layer |
+| pooled indexer keys | 1.5 KiB/token (default FP32, 12 layers) + 3 raw tail keys per layer |
 | MTP layer KV + indexer | +1/12 of the above if the MTP keeps full history (or a 32K window as Strata) |
 | GDN recurrent | 36 x 48 x 128 x 128 x 4 B = 108 MiB (FP32) |
 | GDN conv | 36 x 10240 x 3 x 4 B = 4.2 MiB |
@@ -603,7 +661,7 @@ store, since its values enter every layer's state.
 |---|---:|---:|---|
 | `gguf_iq4_nl` | 90 (five 32-value blocks of an FP16 scale and 16 bytes of IQ4_NL codes) | 28.8 GB | the GSQ-RCO releases' shard 2, imported byte for byte; the published table |
 | `fp8_e4m3fn_row_fp16` | 162 (160 E4M3FN codes and an FP16 scale) | 51.8 GB | written from the HF BF16 shards, or Edge0's `ple-fp8.gguf` byte for byte; Edge0's published table |
-| `bf16` | 320 | 102.4 GB | reference |
+| `bf16` | 320 (256 for Qwen4-35B-A3B's 128 values) | 102.4 GB (41.0 GB) | a BF16 table GGUF, imported byte for byte; Qwen4-35B-A3B's recommended table |
 
 A model either stores the rows itself or names a table artifact, a `.ninfer` with the `ngram` component alone that
 every quantization of the model shares (GSQ ships the same IQ4_NL table with every release, the Coder build's

@@ -6,6 +6,8 @@
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/inkling_output.h"
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "models/qwen3_5/frontend/mistral5_output.h"
+#include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
 #include "text/unicode.h"
 
@@ -57,6 +59,9 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
         // template's own rendering of an earlier call; the name is the only literal text.
         return {.head = std::string(kGemmaCallOpen) + std::string(kGemmaCallHead),
                 .tail = kGemmaArgumentsOpen};
+    case ToolCallSyntax::Mistral5:
+        // [TOOL_CALLS] and [ARGS] are control tokens; the call's JSON arguments follow [ARGS].
+        return {.head = std::string(kMistral5CallOpen), .tail = kMistral5Arguments};
     case ToolCallSyntax::Flint:
         // <tool_call> is a token of Flint's vocabulary; the arguments follow the name directly.
         return {.head = std::string(kFlintCallOpen), .tail = {}};
@@ -71,6 +76,10 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
         return {.head = std::string(kInklingHeader), .tail = kInklingCallOpen};
     case ToolCallSyntax::Hy4:
         return {.head = std::string(kHy4CallsOpen) + std::string(kHy4CallOpen), .tail = {}};
+    case ToolCallSyntax::Muse:
+        // The generation prompt's header gets the function as its recipient; the call's invoke
+        // tag names it again (render_as writes that part).
+        return {.head = " to=", .tail = {}};
     }
     throw std::invalid_argument("invalid tool call syntax");
 }
@@ -188,11 +197,11 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
     if (!context.is_object()) throw std::invalid_argument("chat_template_kwargs must be an object");
     for (const auto& item : context.items()) {
         const auto& key = item.key();
-        if (key == "messages" || key == "tools" || key == "add_generation_prompt" ||
-            key == "continue_final_message" || key == "bos_token" || key == "eos_token" ||
-            key == "pad_token" || key == "unk_token" || key == "sep_token" || key == "cls_token" ||
-            key == "mask_token" || key == "additional_special_tokens" ||
-            special_tokens.contains(key)) {
+        if (key == "messages" || key == "tools" || key == "response_format" ||
+            key == "add_generation_prompt" || key == "continue_final_message" ||
+            key == "bos_token" || key == "eos_token" || key == "pad_token" || key == "unk_token" ||
+            key == "sep_token" || key == "cls_token" || key == "mask_token" ||
+            key == "additional_special_tokens" || special_tokens.contains(key)) {
             throw std::invalid_argument("chat_template_kwargs cannot override " + key);
         }
     }
@@ -369,6 +378,10 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
             // Inkling's template has no thinking switch: its effort level 0 is the model's own.
             context["reasoning_effort"] = "none";
+        } else if (options.tool_call_syntax == ToolCallSyntax::Muse) {
+            // Muse Glimmer's template has no thinking switch either: the generation prompt closes
+            // an empty reasoning message, and the system prompt asks for the least reasoning.
+            context["reasoning_effort"] = "low";
         } else if (disable_effort_ == DisableEffort::Off) {
             context["reasoning_effort"] = "off";
         }
@@ -414,6 +427,19 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
                             messages.end(),
                             [](const ChatMessage& later) { return later.role == ChatRole::User; });
     };
+    // Older Mistral 5 artifacts embed a template that always prints reasoning_content.
+    // Filter before grouping adjacent replies and apply the same rule to the next-turn probe.
+    const bool drop_history = options.tool_call_syntax == ToolCallSyntax::Mistral5 &&
+                              !context.value("preserve_thinking", false);
+    std::size_t keep_from = 0;
+    if (drop_history) {
+        for (std::size_t i = messages.size(); i > 0; --i) {
+            if (messages[i - 1].role == ChatRole::User) {
+                keep_from = i;
+                break;
+            }
+        }
+    }
     std::vector<ContentSource> sources(messages.size());
     // The template messages that the first n input messages became.
     std::vector<std::size_t> context_ends(messages.size() + 1);
@@ -456,7 +482,7 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
                 }
             }
         }
-        if (!message.reasoning_content.empty()) {
+        if (i >= keep_from && !message.reasoning_content.empty()) {
             value["reasoning_content"] = message.reasoning_content;
             origin.reasoning_tag       = tag(pointer + "/reasoning_content");
         }
@@ -501,6 +527,11 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
             tool_tags.push_back(tag("/tools/" + std::to_string(i)));
         }
     }
+    // Like every other input string, the schema's strings stay text: a control token's spelling in
+    // them does not become that token.
+    if (!options.response_format_json.empty()) {
+        context["response_format"] = Json::parse(options.response_format_json);
+    }
     std::vector<std::string> control_variables;
     for (const auto& item : special_tokens_.items()) control_variables.push_back(item.key());
     text::TemplateRenderOptions execution{
@@ -529,6 +560,9 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     // start a thread renders here when it is needed.
     const auto next_turn_context = [&] {
         Json probe = context;
+        if (drop_history) {
+            for (auto& message : probe["messages"]) { message.erase("reasoning_content"); }
+        }
         probe["messages"].push_back({{"role", "user"}, {"content", ""}});
         probe["add_generation_prompt"] = false;
         return probe;
@@ -601,27 +635,19 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     const bool new_turn = !continuation && options.add_generation_prompt;
     if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
         result.model_opens_reasoning = true;
+    } else if (options.tool_call_syntax == ToolCallSyntax::Mistral5) {
+        // A forced call's prompt ends inside the call.
+        result.model_opens_reasoning = new_turn && options.forced_tool_name.empty() &&
+                                       !options.open_answer;
+    } else if (options.tool_call_syntax == ToolCallSyntax::Muse) {
+        // A forced call's prompt ends inside the call; thinking off closed an empty reasoning
+        // message.
+        result.model_opens_reasoning = new_turn && options.forced_tool_name.empty() &&
+                                       context.value("enable_thinking", true);
     } else if (options.tool_call_syntax == ToolCallSyntax::Flint) {
         result.model_opens_reasoning = new_turn && context.value("enable_thinking", true);
     } else if (options.tool_call_syntax == ToolCallSyntax::Gemma) {
         result.model_opens_reasoning = new_turn && context.value("enable_thinking", false);
-    }
-    if (!tool_tags.empty()) {
-        std::optional<text::ByteSpan> tools;
-        const auto include_tool = [&](text::ByteSpan bytes) {
-            if (!tools) {
-                tools = bytes;
-            } else {
-                tools->begin = std::min(tools->begin, bytes.begin);
-                tools->end   = std::max(tools->end, bytes.end);
-            }
-        };
-        for (const auto tag : tool_tags) {
-            if (const auto region = unique_output_region(output, tag); region) {
-                include_tool(*region);
-            }
-        }
-        result.tools_region = tools;
     }
     result.media_placeholders           = layout.media_placeholders;
     result.rewrite_execution_boundaries = layout.execution_boundaries;
@@ -685,38 +711,6 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         content_regions[i] = extent;
         if (extent) message_blocks[i] = containing_message(layout, *extent);
         if (message_blocks[i]) ++block_users[*message_blocks[i]];
-    }
-    for (std::size_t i = 0; i < messages.size(); ++i) {
-        if (real_user(messages[i])) {
-            result.first_user_region = content_regions[i];
-            break;
-        }
-    }
-    // Tool continuation: score history against the action that opened the tool call,
-    // not against the user's original question. Accept both the raw tool-result turn
-    // and the follow-up user turn immediately after it.
-    const bool tool_continuation =
-        (!messages.empty() && messages.back().role == ChatRole::Tool) ||
-        (messages.size() >= 2 && messages[messages.size() - 2].role == ChatRole::Tool);
-    if (tool_continuation) {
-        for (std::size_t i = messages.size(); i > 0; --i) {
-            const auto& message = messages[i - 1];
-            if (message.role == ChatRole::Assistant && !message.tool_calls.empty()) {
-                result.action_region = content_regions[i - 1];
-                break;
-            }
-        }
-    }
-    for (std::size_t i = messages.size(); i > 0; --i) {
-        if (real_user(messages[i - 1])) {
-            // Ordinary tool continuation is append + Pressure, even on a cold
-            // session. Transport roles, rather than cached Q availability, decide.
-            const bool tools = std::any_of(messages.begin() + i, messages.end(),
-                [](const auto& message) { return message.role == ChatRole::Tool ||
-                    (message.role == ChatRole::User && !real_user(message)); });
-            if (!tools) result.memory_query = content_regions[i - 1];
-            break;
-        }
     }
     for (std::size_t i = 0; i < messages.size(); ++i) {
         if (!message_blocks[i]) continue;
@@ -830,14 +824,23 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
                     result.cache_boundaries[i] =
                         source_boundary(output, origin.tag, origin.part_ends[part]);
                 else if (part < origin.part_tags.size()) {
-                    if (origin.part_tags[part]) {
-                        if (const auto region =
-                                unique_output_region(output, origin.part_tags[part]))
-                            result.cache_boundaries[i] = region->end;
-                    } else if (origin.part_media[part]) {
-                        result.cache_boundaries[i] =
-                            layout.media_placeholders[*origin.part_media[part]].bytes.end +
-                            std::string_view("<|vision_end|>").size();
+                    // The boundary follows the first `part + 1` parts wherever the template writes
+                    // them: Mistral 5 writes one image after only text before that text, as
+                    // mistral-common does. A media part ends where its placeholder's part ends.
+                    const auto part_end = [&](std::size_t p) -> std::optional<std::size_t> {
+                        if (origin.part_tags[p]) {
+                            if (const auto region = unique_output_region(output, origin.part_tags[p]))
+                                return region->end;
+                        } else if (origin.part_media[p]) {
+                            return layout.media_placeholders[*origin.part_media[p]].part_end;
+                        }
+                        return std::nullopt;
+                    };
+                    if (auto end = part_end(part)) {
+                        for (std::size_t p = 0; p < part; ++p) {
+                            if (const auto earlier = part_end(p)) end = std::max(*end, *earlier);
+                        }
+                        result.cache_boundaries[i] = end;
                     }
                 }
             }
@@ -852,15 +855,31 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         output.text.append(kFlintThinkOpen);
         output.text.append(kFlintThinkClose);
     }
-    if (options.open_answer && options.tool_call_syntax == ToolCallSyntax::Inkling) {
-        // Inkling's template has no generation prompt, and the model writes each block's header
-        // itself: a read of the answer's first token reads it after a text block's opener.
-        if (continuation || !options.add_generation_prompt || !options.forced_tool_name.empty()) {
+    if (options.tool_call_syntax == ToolCallSyntax::Muse && new_turn &&
+        options.forced_tool_name.empty() && context.value("enable_thinking", true) == false) {
+        // Muse Glimmer's model opens a reasoning message itself. Disabled thinking closes an empty
+        // one, and the model writes its next message's recipient after the header it opens.
+        output.text.append(" to=self");
+        output.text.append(kMuseMessage);
+        output.text.append(kMuseEom);
+        output.text.append(kMuseStart);
+        output.text.append(kMuseAssistant);
+    }
+    if (options.open_answer && (options.tool_call_syntax == ToolCallSyntax::Inkling ||
+                                options.tool_call_syntax == ToolCallSyntax::Mistral5)) {
+        if (!new_turn || !options.forced_tool_name.empty()) {
             throw std::invalid_argument("an opened answer requires a new assistant turn without "
                                         "a forced call");
         }
-        output.text.append(kInklingHeader);
-        output.text.append(kInklingText);
+        if (options.tool_call_syntax == ToolCallSyntax::Mistral5) {
+            // Low effort still lets the model open a thought. Read labels after its close.
+            output.text.append(kMistral5ThinkOpen);
+            output.text.append(kMistral5ThinkClose);
+        } else {
+            // Inkling writes its own block header. Supply the opener for the first text token.
+            output.text.append(kInklingHeader);
+            output.text.append(kInklingText);
+        }
     }
     if (!options.forced_tool_name.empty()) {
         // The syntax's call opens with the function name; everything the model produces after
@@ -872,6 +891,17 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         output.text.append(options.forced_tool_name);
         output.literal_spans.push_back(text::ByteSpan{name_begin, output.text.size()});
         output.text.append(opener.tail);
+        if (options.tool_call_syntax == ToolCallSyntax::Muse) {
+            // The call message's body opens its ATEM block and the invoke of the same function.
+            output.text.append(kMuseMessage);
+            output.text.append(kMuseCallsOpen);
+            const std::string head = MuseToolCallDecoder::forced_invoke_head(options.forced_tool_name);
+            const std::size_t head_begin = output.text.size();
+            output.text.append(head);
+            const std::size_t invoke_name = head_begin + 1 + kMuseInvokeOpen.size();
+            output.literal_spans.push_back(text::ByteSpan{
+                invoke_name, invoke_name + muse_escape_attribute(options.forced_tool_name).size()});
+        }
     }
     result.text          = std::move(output.text);
     result.literal_spans = std::move(output.literal_spans);

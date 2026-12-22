@@ -23,6 +23,7 @@
 #include "ops/linear_add/q8/q8_linear_add_plan.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -32,6 +33,8 @@
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
 
 namespace ninfer::ops {
+
+using detail::sm70::Product;
 namespace {
 
 void require_tensor(const Tensor& t, DType dtype, std::int32_t n0, std::int32_t columns,
@@ -216,8 +219,8 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
     };
     // Every width of a dense format takes an sm_70 route there, except the NVFP4 int8 family.
     if (policy == LinearPolicy::AllowNvfp4Int8) { return routes(min_tokens, max_tokens); }
-    return detail::sm70::capacity(qtype, output_rows, input_rows, min_tokens, max_tokens, policy,
-                                  routes);
+    return detail::sm70::capacity(Product::Add, qtype, output_rows, input_rows, min_tokens,
+                                  max_tokens, policy, routes);
 }
 
 void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, WorkspaceArena& ws,
@@ -241,7 +244,18 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
         return;
     }
 
-    if (policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(w, t)) {
+    // --prefill-cublas's route: about 1.9x the integer one at 4096 tokens on an RTX 3090. Below its
+    // width gate it loses, because the dequantise pass costs the same whatever the token count. It
+    // takes any token count, so unlike the integer route it is not gated on a 128-token tile: an
+    // unaligned final chunk is where it is furthest ahead. The device profile places the gate
+    // (cublas_prefill_gate.h).
+    const auto* cublas_family = detail::cublas_linear_add_family(w.k);
+    const bool int8_prompt    = allows_cublas_prefill(policy) && cublas_family != nullptr &&
+                                (w.qtype == QType::Q4_G64_FP16 || w.qtype == QType::Q5_G64_FP16) &&
+                                w.n == 5120 && detail::cublas_prefill_takes(*cublas_family, t) &&
+                                detail::w4_cublas_prefill_supported(w, t);
+    if (policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(w, t, Product::Add) &&
+        (!int8_prompt || detail::sm70::precedes_int8_prompts())) {
         auto scope            = ws.scope();
         const auto activation = detail::sm70::prepare_for(
             x, w.n, ws, stream, detail::sm70::integer_takes(w, t, policy));
@@ -287,11 +301,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
             throw std::invalid_argument(
                 "linear_add: Q4 requires 16-byte x/residual/code/scale alignment");
         }
-        // The same prefill routes as Q5 below, in the same order.
-        const auto* cublas_family = detail::cublas_linear_add_family(w.k);
-        if (allows_cublas_prefill(policy) && cublas_family != nullptr && w.n == 5120 &&
-            detail::cublas_prefill_takes(*cublas_family, t) &&
-            detail::w4_cublas_prefill_supported(w, t)) {
+        if (int8_prompt) {
             detail::w4_cublas_add_launch(x, w, residual_out, ws, stream);
             return;
         }
@@ -312,14 +322,7 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
             throw std::invalid_argument(
                 "linear_add: Q5 requires 16-byte x/residual/code/high/scale alignment");
         }
-        // About 1.9x the integer route at 4096 tokens; below the width gate it loses, because the
-        // dequantise pass costs the same whatever the token count. The shape was checked above and
-        // the route takes any token count, so unlike the integer route below it is not gated on a
-        // 128-token tile -- an unaligned final chunk is where it is furthest ahead. The device
-        // profile places the gate (cublas_prefill_gate.h).
-        if (allows_cublas_prefill(policy) &&
-            detail::cublas_prefill_takes(*detail::cublas_linear_add_family(w.k), t) &&
-            detail::w4_cublas_prefill_supported(w, t)) {
+        if (int8_prompt) {
             detail::w4_cublas_add_launch(x, w, residual_out, ws, stream);
             return;
         }
@@ -379,6 +382,46 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
     }
 
     throw std::invalid_argument("linear_add: unsupported weight format");
+}
+
+bool linear_add_fused_gated_rmsnorm_fp8_eligible(const Weight& weight, LinearPolicy policy,
+                                                 std::int32_t tokens) {
+    // The chain answer comes from the plan that owns the route, so a caller that skips its
+    // standalone gated_rmsnorm here cannot disagree with the route the projection then takes.
+    return detail::fp8_linear_add_fused_gated_eligible(policy, tokens) &&
+           weight.qtype == QType::FP8_E4M3FN_ROW_BF16 && weight.layout == QuantLayout::RowScale &&
+           weight.n == detail::Fp8N5120K6144::kOutputRows &&
+           weight.k == detail::Fp8N5120K6144::kInputRows;
+}
+
+void linear_add_fused_gated_rmsnorm_fp8(const Tensor& o, const Tensor& norm_weight,
+                                        const Tensor& z, float eps, const Weight& weight,
+                                        Tensor& residual, LinearPolicy policy,
+                                        WorkspaceArena& workspace, cudaStream_t stream) {
+    const std::int32_t tokens = o.ne[1];
+    if (!linear_add_fused_gated_rmsnorm_fp8_eligible(weight, policy, tokens)) {
+        throw std::invalid_argument("fused gated fp8 linear_add: unsupported route");
+    }
+    if (!(eps > 0.0F) || !std::isfinite(eps)) {
+        throw std::invalid_argument(
+            "fused gated fp8 linear_add: eps must be positive and finite");
+    }
+    require_tensor(o, DType::BF16, 6144, tokens, "o");
+    require_tensor(z, DType::BF16, 6144, tokens, "z");
+    require_tensor(residual, DType::BF16, 5120, tokens, "residual");
+    if (overlaps(o, residual)) {
+        throw std::invalid_argument("fused gated fp8 linear_add: o and residual must not overlap");
+    }
+    // The 6144 row holds 48 heads of 128; the gain is the head's 128 BF16 vector, read as scalar
+    // bf162 (artifact gain slices are 4-byte aligned, not 16).
+    if (norm_weight.dtype != DType::BF16 || norm_weight.ne[0] != 128 || norm_weight.ne[1] != 1 ||
+        norm_weight.ne[2] != 1 || norm_weight.ne[3] != 1 || !norm_weight.is_contiguous() ||
+        !aligned_to(norm_weight.data, 4)) {
+        throw std::invalid_argument("fused gated fp8 linear_add: invalid norm weight");
+    }
+    (void)detail::validate_fp8_weight(weight, "fused gated fp8 linear_add");
+    detail::fp8_linear_add_fused_gated_launch(o, norm_weight, z, eps, weight, residual, workspace,
+                                              stream);
 }
 
 } // namespace ninfer::ops

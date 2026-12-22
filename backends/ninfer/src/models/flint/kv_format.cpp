@@ -1,9 +1,6 @@
 #include "models/flint/kv_format.h"
 
-#include "models/kv_storage_name.h"
-
 #include <stdexcept>
-#include <string>
 
 namespace ninfer::models::flint {
 
@@ -21,16 +18,19 @@ KvFormat kv_format(KvCacheStorage storage) {
     case KvCacheStorage::SealedK4V2:
     case KvCacheStorage::SealedK2V2:
         return {storage, KvCoding::F16, KvCoding::F16};
-    case KvCacheStorage::Fp8E4M3Row256:
-    case KvCacheStorage::Nvfp4Group16:
+    case KvCacheStorage::Fp8E4M3Row256: return {storage, KvCoding::Fp8Row, KvCoding::Fp8Row};
+    case KvCacheStorage::Nvfp4Group16: return {storage, KvCoding::Nvfp4G16, KvCoding::Nvfp4G16};
     case KvCacheStorage::Fp8KeyNvfp4Value:
+        return {storage, KvCoding::Fp8Row, KvCoding::Nvfp4G16};
+    case KvCacheStorage::Mxfp8: return {storage, KvCoding::Mxfp8, KvCoding::Mxfp8};
     case KvCacheStorage::RotatedInt4KeyInt4ValueE8:
+        return {storage, KvCoding::Int4E8, KvCoding::Int4G32, true};
     case KvCacheStorage::RotatedE8RootKeyInt4Value:
+        return {storage, KvCoding::RootE8, KvCoding::Int4G32, true};
     case KvCacheStorage::Bf16Packed:
-    case KvCacheStorage::Mxfp8:
-        throw std::invalid_argument("Flint: --kv-dtype " + std::string(kv_storage_name(storage)) +
-                                    " is not built for this family (int8, rk8v4, rk4v4, sk4v4, "
-                                    "sk4v2, sk2v2, or the F16 cache: bf16, the default, or fp16)");
+        throw std::invalid_argument("Flint: --kv-dtype bf16p packs BF16 values, and its cache "
+                                    "holds F16 values, which the packing would not keep; use the "
+                                    "F16 cache (bf16, the default, or fp16) or a quantized format");
     }
     throw std::invalid_argument("Flint: unknown KV-cache storage");
 }

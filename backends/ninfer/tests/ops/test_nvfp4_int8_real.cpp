@@ -40,8 +40,17 @@ namespace {
 // The route the engine's device profile selects for these fused Ops at prefill widths; this
 // binary installs no profile, so force it for the duration of the run.
 struct UnifiedRoutes {
-    UnifiedRoutes() { ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Unified); }
-    ~UnifiedRoutes() { ops::detail::force_linear_route_table(std::nullopt); }
+    UnifiedRoutes() : forced_table(ops::detail::unified_linear_routes_here()) {
+        if (forced_table) {
+            ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Unified);
+        }
+    }
+    ~UnifiedRoutes() {
+        if (forced_table) {
+            ops::detail::force_linear_route_table(std::nullopt);
+        }
+    }
+    bool forced_table = false;
 };
 
 // Both operands integer-quantized: the A8 allowance the synthetic suites hold the route to.

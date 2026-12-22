@@ -53,7 +53,7 @@ struct SparseMoePrefillWorkspace {
     Tensor local_rank;
     Tensor shared_scale;
     // Scan is the final consumer of tile_counts. Both maps below alias its dead prefix for the
-    // remaining lifetime; 256 * ceil(T / 8) is at least 32 * T elements and they take 8 * T each.
+    // remaining lifetime; 256 * ceil(T / 8) is at least 32 * T elements and they take up to 16 * T each.
     Tensor tile_counts;
     Tensor packed_index;
     // The token each packed column was routed from, so the routed gate/up GEMM can stage its
@@ -95,9 +95,9 @@ struct SparseMoePrefillWorkspace {
 
 template <class Arena>
 SparseMoePrefillWorkspace
-allocate_sparse_moe_prefill_workspace(Arena& arena, std::int32_t capacity_tokens, bool nvfp4) {
+allocate_sparse_moe_prefill_workspace(Arena& arena, std::int32_t capacity_tokens, bool nvfp4, int top = 8) {
     SparseMoePrefillWorkspace out;
-    const std::int32_t assignments = 8 * capacity_tokens;
+    const std::int32_t assignments = top * capacity_tokens;
     const std::int32_t route_tiles =
         (capacity_tokens + kSparseMoeRouteTileTokens - 1) / kSparseMoeRouteTileTokens;
 
@@ -128,7 +128,8 @@ allocate_sparse_moe_prefill_workspace(Arena& arena, std::int32_t capacity_tokens
 
     out.grouped_io = arena.alloc(DType::BF16, {2048, assignments}, 256);
 
-    out.routed_storage = arena.alloc(DType::BF16, {512, assignments}, 256);
+    // The FP32 reduction needs eight BF16 intermediate rows even for narrower routes.
+    out.routed_storage = arena.alloc(DType::BF16, {512, (top < 8 ? 8 : top) * capacity_tokens}, 256);
     out.routed_sum     = Tensor(out.routed_storage.data, DType::FP32, {2048, capacity_tokens});
 
     if (nvfp4) {
@@ -150,7 +151,7 @@ allocate_sparse_moe_prefill_workspace(Arena& arena, std::int32_t capacity_tokens
         // 3744 bytes a token, and five alignment gaps of under 256 each, inside the 8192 a token
         // that `routed_storage` holds for a profile that has a routed SwiGLU plane. Asserted
         // rather than trusted: a wider staging plane has to move the union, not overrun it. The
-        // eight is `assignments / capacity_tokens`, which is kTopK.
+        // minimum storage covers K <= 8. Each further route costs 288 bytes in another 1024.
         static_assert(1024 + 128 + 8 * 256 + 8 * 32 + 256 + 32 + 5 * 255 <= 512 * 8 * 2,
                       "the NVFP4 staging planes must fit the routed SwiGLU plane they alias");
         static_cast<void>(cursor);
@@ -168,10 +169,10 @@ allocate_sparse_moe_prefill_workspace(Arena& arena, std::int32_t capacity_tokens
                                                                  QType routed_down) noexcept;
 [[nodiscard]] SparseMoeCandidate sparse_moe_prefill_tile_candidate(
     std::int32_t slice_tokens, QType gate, QType down, SparseMoeCandidate requested);
-[[nodiscard]] std::size_t sparse_moe_prefill_workspace_bytes(std::int32_t max_tokens, bool nvfp4);
+[[nodiscard]] std::size_t sparse_moe_prefill_workspace_bytes(std::int32_t max_tokens, bool nvfp4, int top = 8);
 [[nodiscard]] SparseMoePrefillPlan
 resolve_sparse_moe_prefill_plan(std::int32_t tokens, QType routed_gate_up, QType routed_down,
-                               SparseMoeCandidate candidate = SparseMoeCandidate::Automatic);
+                               SparseMoeCandidate candidate = SparseMoeCandidate::Automatic, int top = 8);
 
 void sparse_moe_prefill_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoePrefillPlan& plan,

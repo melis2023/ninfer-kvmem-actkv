@@ -93,6 +93,17 @@ int q6_head_routed_schedules(DType out) {
                       {248320, 5120, 223U, Comparison::SampledRows, false, kSmallT,
                        ActivationSigns::Centered, out});
     }
+    for (const char* schedule : {"gemv", "small_t"}) {
+        const ninfer::ops::DeviceRouteForce force("q6_head/248320x2048", schedule);
+        constexpr std::array widths{a16(1), a16(2), a16(3), a16(4),   a16(5),
+                                    a16(6), a16(7), a16(8), graph(2), graph(8)};
+        const auto all = std::span(widths);
+        failures +=
+            run_shape("Q6_A16 2048-wide head", ActivationCompute::A16, make_q6_g64_fp16_weight,
+                      {248320, 2048, 227U, Comparison::SampledRows, false,
+                       std::string_view(schedule) == "gemv" ? all.first(2) : all,
+                       ActivationSigns::Centered, out});
+    }
     return failures;
 }
 } // namespace

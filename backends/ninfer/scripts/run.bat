@@ -3,11 +3,22 @@ setlocal
 rem ---------------------------------------------------------------------------------------------
 rem Serve a model on one RTX 3090.
 rem
-rem   run.bat [model] [profile]     (double-click it and it asks for the model)
+rem   run.bat [model] [profile] [-- server options]     (double-click it and it asks for the model)
 rem
 rem   model             profiles
 rem   qwen38-27b        tuned (default), int8, c8   <- recommended
 rem   qwen36-35b-a3b    tuned (default)
+rem   any other model or adapter key of model-catalog.txt (download-model.bat --list): its launch
+rem   configuration from configs\, or the server's defaults where it has none; the profile names
+rem   another file of configs\, without .ini (run.bat bonsai2-27b bonsai2-27b-8gb)
+rem
+rem A catalog key starts `ninfer-serve <model> --config <its configuration>`, with the n-gram table
+rem the model needs (--ngram-table) and, for an adapter key, the adapter over its base model
+rem (--loop-adapter). Each configuration's header says what it was measured on. Environment overrides
+rem for these: NINFER_MODEL_DIR, NINFER_SERVER, NINFER_HOST, NINFER_PORT, NINFER_CHAT_TEMPLATE and the
+rem graft variables below; any further option goes after the key, past the profile slot:
+rem
+rem   run.bat qwen4-35b-a3b-ud-iq4_xs -- --max-context 131072
 rem
 rem `tuned` is the recommended profile: rk4v4 KV, speculation plus the draft head, the memory
 rem flags, vision in overlay residency, and the tuned context cache with automatic prefix grid.
@@ -15,9 +26,9 @@ rem `int8` and `c8` are the older reference profiles for the 27B -- one user at 
 rem (the quality default), and eight lanes at 8K -- with every serving flag fixed.
 rem
 rem Every measurement behind these defaults, the memory model, and the reasoning for each flag are
-rem in docs\maintainer\launcher-profiles.md. What follows is what you need to run it.
+rem in https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html. What follows is what you need to run it.
 rem
-rem QWEN3.8-27B, `tuned`: two flag sets, each measured (docs\maintainer\launcher-profiles.md),
+rem QWEN3.8-27B, `tuned`: two flag sets, each measured (https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html),
 rem chosen with NINFER_SPEC. The default is the fast one.
 rem
 rem   NINFER_SPEC=dflash2 (default): fastest at one stream, 172,032 tokens of context
@@ -37,7 +48,7 @@ rem
 rem   set NINFER_SPEC=mtp && run.bat qwen38-27b
 rem
 rem   MTP accepts NINFER_DRAFT_TOKENS up to 15. Three suits chat and prose; for coding work that
-rem   returns edited files, 11-15 decodes up to 1.85x faster (docs\performance.md has the table).
+rem   returns edited files, 11-15 decodes up to 1.85x faster (https://iamwavecut.github.io/ninfer-all/docs/performance.html has the table).
 rem
 rem rk4v4 KV (Lloyd-Max 4-bit keys) is 31%% smaller than rk8v4 at the same decode speed, for +0.10%%
 rem perplexity over it. Measured on a desktop RTX 3090 (2026-09-24), the DFlash2 set starts at up to
@@ -75,6 +86,25 @@ rem ----------------------------------------------------------------------------
 
 set "MODEL_KEY=%~1"
 set "PROFILE=%~2"
+rem Set only for a catalog key; cleared here so the caller's environment cannot supply them.
+set "CATALOG_KEY="
+set "CONFIG="
+set "TABLE="
+set "ADAPTER="
+if "%PROFILE%"=="--" set "PROFILE="
+set "PROFILE_GIVEN=%PROFILE%"
+set "CATALOG=%~dp0model-catalog.txt"
+rem Options after the key and profile go to the server as they are.
+set "EXTRA_ARGS="
+shift /1
+shift /1
+if "%~1"=="--" shift /1
+:collect_extra
+if "%~1"=="" goto :collect_done
+set EXTRA_ARGS=%EXTRA_ARGS% %1
+shift /1
+goto :collect_extra
+:collect_done
 rem Step-down eligibility, decided once on the first pass: only the defaults of the tuned profile
 rem may be second-guessed. A step-down pass sets the overrides itself and jumps back to :model_known.
 if not defined RUNG (
@@ -97,6 +127,41 @@ if /i "%MODEL_KEY%"=="qwen36-35b-a3b" (
   set "TITLE=Qwen3.6-35B-A3B"
   goto :model_known
 )
+rem A catalog key: the model's file, its table and, for an adapter, the adapter over its base model.
+rem Tables and drafters are not served by themselves. Flat gotos, no parenthesised blocks: a title
+rem may hold ")".
+call :catalog_lookup "%MODEL_KEY%"
+if not defined E_KIND goto :unknown_model
+if /i "%E_KIND%"=="model" goto :catalog_model
+if /i "%E_KIND%"=="adapter" goto :catalog_adapter_key
+echo %MODEL_KEY% is a %E_KIND%, not a model: download-model.bat fetches it with the models that need it. 1>&2
+exit /b 2
+:catalog_adapter_key
+set "ADAPTER=%E_FILE%"
+set "TITLE=%E_TITLE%"
+set "CONFIG=%E_CONFIG%"
+call :catalog_lookup "%E_NEEDS%"
+set "ARTIFACT=%E_FILE%"
+set "TABLE_KEY=%E_NEEDS%"
+goto :catalog_table_key
+:catalog_model
+set "ADAPTER="
+set "ARTIFACT=%E_FILE%"
+set "TITLE=%E_TITLE%"
+set "CONFIG=%E_CONFIG%"
+set "TABLE_KEY=%E_NEEDS%"
+:catalog_table_key
+set "TABLE="
+if "%TABLE_KEY%"=="-" goto :catalog_resolved
+call :catalog_lookup "%TABLE_KEY%"
+if /i "%E_KIND%"=="table" set "TABLE=%E_FILE%"
+:catalog_resolved
+if not "%PROFILE_GIVEN%"=="" set "CONFIG=%PROFILE_GIVEN%.ini"
+set "PROFILE=catalog"
+set "CATALOG_KEY=1"
+goto :model_known
+
+:unknown_model
 echo Unknown model: %MODEL_KEY% 1>&2
 call :usage 1>&2
 exit /b 2
@@ -107,13 +172,20 @@ rem no console to read from; that must not silently pick a model.
 echo Which model?
 echo   1  Qwen3.8-27B  (recommended)
 echo   2  Qwen3.6-35B-A3B
-choice /c 12 /n /m "Choose 1 or 2: "
+echo   3  another model: type its key (download-model.bat --list)
+choice /c 123 /n /m "Choose 1, 2 or 3: "
 if errorlevel 255 exit /b 2
+if errorlevel 3 goto :choose_key
 if errorlevel 2 (
   set "MODEL_KEY=qwen36-35b-a3b"
 ) else (
   set "MODEL_KEY=qwen38-27b"
 )
+goto :model_resolve
+:choose_key
+set "MODEL_KEY="
+set /p "MODEL_KEY=Key: "
+if "%MODEL_KEY%"=="" exit /b 2
 goto :model_resolve
 
 :help
@@ -131,10 +203,10 @@ for %%I in ("%~dp0..") do set "ROOT=%%~fI"
 for %%I in ("%~dp0.") do set "SCRIPT_DIRNAME=%%~nxI"
 set "MODEL_DIR=%~dp0models"
 if /i "%SCRIPT_DIRNAME%"=="scripts" if exist "%ROOT%\CMakeLists.txt" set "MODEL_DIR=%ROOT%\models"
-set "MODEL=%MODEL_DIR%\%ARTIFACT%"
 rem An explicit NINFER_MODEL_DIR is taken verbatim and never probed, as in run.sh, so a model
 rem downloaded there with download-model.bat is found here.
-if not "%NINFER_MODEL_DIR%"=="" set "MODEL=%NINFER_MODEL_DIR%\%ARTIFACT%"
+if not "%NINFER_MODEL_DIR%"=="" set "MODEL_DIR=%NINFER_MODEL_DIR%"
+set "MODEL=%MODEL_DIR%\%ARTIFACT%"
 set "HOST=127.0.0.1"
 set "PORT=8080"
 set "KV_DTYPE=rk4v4"
@@ -149,7 +221,7 @@ if not "%NINFER_SERVER%"=="" set "SERVER=%NINFER_SERVER%"
 rem PROMPT GRAFTS are optional and never shipped: nothing here needs one to start. Every NAME.bin
 rem with its NAME.json sidecar in grafts\<model>\ (beside models\, by the same layout rule, or
 rem NINFER_GRAFT_DIR) is loaded as --graft NAME=<file>, and a request selects it with
-rem "graft": "NAME" (docs\serving.md). No directory or an empty one serves without grafts.
+rem "graft": "NAME" (https://iamwavecut.github.io/ninfer-all/docs/adapters.html#prompt-grafts). No directory or an empty one serves without grafts.
 rem NINFER_GRAFTS=off skips them; NINFER_DEFAULT_GRAFT=NAME applies one to every request that
 rem names none. Same contract as run.sh.
 set "GRAFT_DIR=%~dp0grafts\%MODEL_KEY%"
@@ -167,6 +239,7 @@ if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b/tuned" goto :profile_27b_tuned
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen36-35b-a3b/tuned" goto :profile_35b_tuned
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b/int8" goto :profile_27b_int8
 if /i "%MODEL_KEY%/%PROFILE%"=="qwen38-27b/c8" goto :profile_27b_c8
+if defined CATALOG_KEY goto :profile_catalog
 echo Model %MODEL_KEY% has no profile %PROFILE% 1>&2
 call :usage 1>&2
 exit /b 2
@@ -226,6 +299,32 @@ set "LABEL=C%CONCURRENCY%  ^|  context %CONTEXT%  ^|  %KV_DTYPE% KV  ^|  %SPEC_L
 set "PREFILL_NOTE=Prefill: cuBLAS route, chunk %PREFILL_CHUNK%"
 if /i "%SPEC%"=="dflash2" set "HINT=Need the full 262K context or a second lane? Set NINFER_SPEC=mtp: slower decode."
 goto :profile_tuned_common
+
+:profile_catalog
+rem The launch configuration sets the serving shape; the model, table and adapter paths given here
+rem win over the ones it names, which are relative to the directory the server starts in. Same two
+rem layouts as models\: the checkout's configs\ first, then the one beside the launcher.
+set "LABEL=server defaults"
+if "%CONFIG%"=="-" goto :catalog_table
+set "CONFIG_PATH=%~dp0configs\%CONFIG%"
+if /i "%SCRIPT_DIRNAME%"=="scripts" if exist "%ROOT%\configs\%CONFIG%" set "CONFIG_PATH=%ROOT%\configs\%CONFIG%"
+if exist "%CONFIG_PATH%" goto :catalog_config_found
+if not "%PROFILE_GIVEN%"=="" echo Model %MODEL_KEY% has no profile %PROFILE_GIVEN%: configs\ has no %CONFIG%. 1>&2
+if not "%PROFILE_GIVEN%"=="" exit /b 2
+echo Missing launch configuration "%CONFIG_PATH%" 1>&2
+exit /b 1
+:catalog_config_found
+set PROFILE_ARGS=--config "%CONFIG_PATH%"
+set "LABEL=configs\%CONFIG%"
+:catalog_table
+if "%TABLE%"=="" goto :catalog_adapter
+set PROFILE_ARGS=%PROFILE_ARGS% --ngram-table "%MODEL_DIR%\%TABLE%"
+set "LABEL=%LABEL%  ^|  table %TABLE%"
+:catalog_adapter
+if "%ADAPTER%"=="" goto :launch
+set PROFILE_ARGS=%PROFILE_ARGS% --loop-adapter "%MODEL_DIR%\%ADAPTER%"
+set "LABEL=%LABEL%  ^|  adapter %ADAPTER%"
+goto :launch
 
 :profile_35b_tuned
 rem rk4v4 KV fits the full native context with two lanes beside a desktop (three measured to start,
@@ -354,6 +453,14 @@ if not exist "%MODEL%" (
   echo Download it first:  download-model.bat %MODEL_KEY%
   exit /b 1
 )
+if not "%TABLE%"=="" if not exist "%MODEL_DIR%\%TABLE%" goto :missing_needed
+if not "%ADAPTER%"=="" if not exist "%MODEL_DIR%\%ADAPTER%" goto :missing_needed
+goto :needed_present
+:missing_needed
+echo Missing the table or adapter of %MODEL_KEY% in "%MODEL_DIR%"
+echo Download it first:  download-model.bat %MODEL_KEY%
+exit /b 1
+:needed_present
 
 echo %TITLE%  ^|  %LABEL%
 if not "%PREFILL_NOTE%"=="" echo %PREFILL_NOTE%
@@ -371,7 +478,7 @@ rem rather than corrected because it is right on Linux, where the full 8 GiB of 
 rem and because it is harmless here: the clamp takes what is actually free after the KV cache is
 rem allocated, so it costs no context, and prefix reuse falls back to device pages when the pin is
 rem zero. Do not read "8192" as a description of this machine. See
-rem docs\maintainer\launcher-profiles.md.
+rem https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html.
 rem Not a parenthesised block: NINFER_CHAT_TEMPLATE (like NINFER_GRAFT_DIR) is an arbitrary local
 rem path and may contain ")" (e.g. "C:\templates\customer (v2)\chat.jinja"). Expanded inside a
 rem "( ... )" command group, that character can be taken as the group's own closing paren and
@@ -379,7 +486,7 @@ rem break the batch parse, quoting notwithstanding -- so this invocation runs un
 rem goto standing in for the ladder/non-ladder branch instead.
 if /i not "%PROFILE%"=="tuned" set "LADDER=0"
 if not "%LADDER%"=="0" goto :launch_ladder
-"%SERVER%" "%MODEL%" --host %HOST% --port %PORT% %PROFILE_ARGS% %GRAFT_ARGS% %CHAT_TEMPLATE_ARGS%
+"%SERVER%" "%MODEL%" --host %HOST% --port %PORT% %PROFILE_ARGS% %GRAFT_ARGS% %CHAT_TEMPLATE_ARGS% %EXTRA_ARGS%
 endlocal
 exit /b %ERRORLEVEL%
 
@@ -393,7 +500,7 @@ if "%RUNG%"=="0" (
   set "BASE_SLOTS=%HOST_STATE_SLOTS%"
 )
 set "SERVER_LOG=%TEMP%\ninfer-run-%RANDOM%%RANDOM%.log"
-"%SERVER%" "%MODEL%" --host %HOST% --port %PORT% %PROFILE_ARGS% %GRAFT_ARGS% %CHAT_TEMPLATE_ARGS% 2>&1 | powershell -NoProfile -Command "$input | ForEach-Object { $_; Add-Content -LiteralPath '%SERVER_LOG%' -Value $_ -Encoding Ascii }"
+"%SERVER%" "%MODEL%" --host %HOST% --port %PORT% %PROFILE_ARGS% %GRAFT_ARGS% %CHAT_TEMPLATE_ARGS% %EXTRA_ARGS% 2>&1 | powershell -NoProfile -Command "$input | ForEach-Object { $_; Add-Content -LiteralPath '%SERVER_LOG%' -Value $_ -Encoding Ascii }"
 findstr /c:"runtime reservation requires" /c:"failed to pin" "%SERVER_LOG%" >nul 2>&1
 if errorlevel 1 goto :server_done
 if %RUNG% GEQ 5 goto :server_done
@@ -425,9 +532,34 @@ del "%SERVER_LOG%" >nul 2>&1
 endlocal & exit /b %SERVER_STATUS%
 
 :usage
-echo usage: run.bat ^<model^> [profile]
+echo usage: run.bat ^<model^> [profile] [-- server options]
 echo   qwen38-27b       tuned (default), int8, c8   (recommended)
 echo   qwen36-35b-a3b   tuned (default)
+if not exist "%CATALOG%" exit /b 0
+echo and with its launch configuration:
+for /f "usebackq eol=# tokens=1,2,10 delims=|" %%a in ("%CATALOG%") do call :usage_line "%%a" "%%b" "%%c"
+exit /b 0
+
+:usage_line
+if /i "%~1"=="qwen38-27b" exit /b 0
+if /i "%~1"=="qwen36-35b-a3b" exit /b 0
+if /i not "%~2"=="model" if /i not "%~2"=="adapter" exit /b 0
+set "USAGE_KEY=%~1                                    "
+echo   %USAGE_KEY:~0,36% %~3
+exit /b 0
+
+rem Sets E_KIND, E_FILE, E_NEEDS, E_CONFIG and E_TITLE from the catalog line of key %1, or leaves
+rem E_KIND undefined.
+:catalog_lookup
+set "E_KIND="
+if not exist "%CATALOG%" exit /b 0
+for /f "usebackq eol=# tokens=1-10 delims=|" %%a in ("%CATALOG%") do if /i "%%a"=="%~1" (
+  set "E_KIND=%%b"
+  set "E_FILE=%%e"
+  set "E_NEEDS=%%h"
+  set "E_CONFIG=%%i"
+  set "E_TITLE=%%j"
+)
 exit /b 0
 
 :add_graft

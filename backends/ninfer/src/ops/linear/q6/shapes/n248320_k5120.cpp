@@ -25,13 +25,15 @@ Q6Launch select_q6_n248320_k5120(std::int32_t tokens) {
 // were not in that race; the profile entry, set by calibration on the GPU, decides each width.
 // ninfer-calibrate on a 3090 at 350 W, 2026-10-30: the small-T MMA 1279-1487 us at T=3..16 against
 // 2215-2510 us for the compiled routes; at T=29..32 the two did not separate.
-Q6Launch routed_q6_n248320_k5120(std::int32_t tokens) {
+Q6Launch routed_q6_head(std::int32_t k, std::int32_t tokens) {
+    if (k == 2048 && tokens > 8) { return nullptr; }
     enum class Head : std::uint8_t { Gemv, SmallT };
     static constexpr std::array<DeviceRouteCandidate<Head>, 2> kCandidates{{
         {"gemv", Head::Gemv, 2},
         {"small_t", Head::SmallT, 32},
     }};
-    const auto* routed = routed_candidate<Head>("q6_head/248320x5120", tokens, kCandidates);
+    const char* key    = k == 2048 ? "q6_head/248320x2048" : "q6_head/248320x5120";
+    const auto* routed = routed_candidate<Head>(key, tokens, kCandidates);
     if (routed == nullptr) { return nullptr; }
     if (routed->id == Head::Gemv) {
         return tokens == 1 ? launch_q6_a16_rowsplit_gemv_t1 : launch_q6_a16_rowsplit_gemv_t2;

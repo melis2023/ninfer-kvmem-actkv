@@ -1,5 +1,4 @@
 """Check cancellation, failure propagation, and source selection without a compiler."""
-import importlib.util
 import os
 from pathlib import Path
 import signal
@@ -8,13 +7,9 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / ".github/scripts/run-cached-build.py"
-SPEC = importlib.util.spec_from_file_location("cancel_master", ROOT / ".github/scripts/cancel-master-builds.py")
-CANCEL = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(CANCEL)
 
 
 class BuildLifecycleTest(unittest.TestCase):
@@ -218,50 +213,3 @@ class BuildLifecycleTest(unittest.TestCase):
                 if process.poll() is None:
                     process.kill()
                     process.communicate()
-
-    def test_master_selection_preserves_prs_other_workflows_and_new_runs(self):
-        trigger = dict(head_sha="b" * 40, created_at="2026-10-20T12:00:00Z")
-        run = dict(status="in_progress", head_branch="master", event="push",
-                   path=".github/workflows/ci.yml", head_sha="a" * 40,
-                   created_at="2026-10-20T11:00:00Z")
-        self.assertTrue(CANCEL.superseded(run, trigger))
-        self.assertTrue(CANCEL.superseded(run | dict(path=".github/workflows/native-release.yml"), trigger))
-        for changes in (dict(head_branch="build/windows-release"), dict(event="pull_request"),
-                        dict(status="completed"), dict(head_sha=trigger["head_sha"]),
-                        dict(path=".github/workflows/other.yml"),
-                        dict(created_at="2026-10-20T12:00:01Z")):
-            with self.subTest(changes=changes):
-                self.assertFalse(CANCEL.superseded(run | changes, trigger))
-
-    def test_refused_cancel_accepts_a_run_that_stops_on_its_own(self):
-        # GitHub refuses to cancel a run its concurrency group is already stopping; the run reads
-        # in_progress for a few more seconds (run 42542537066 on 2026-11-09).
-        run = dict(id=7, name="CI")
-        statuses = iter(["in_progress", "in_progress", "completed"])
-        sleeps = []
-        with patch("builtins.print"):
-            CANCEL.cancel(run, lambda path: {"status": next(statuses)},
-                          lambda run_id: "HTTP 409", sleep=sleeps.append)
-        self.assertEqual(sleeps, [5, 5])
-
-    def test_a_run_github_never_queued_is_left_without_polling(self):
-        run = dict(id=43096747885, name="CI")
-        with patch("builtins.print") as printed:
-            CANCEL.cancel(run, lambda path: self.fail("polled"),
-                          lambda run_id: "gh: Cannot cancel a workflow run that has not been queued yet. (HTTP 409)",
-                          sleep=lambda seconds: self.fail("slept"))
-        self.assertIn("Never queued", printed.call_args.args[0])
-
-    def test_refused_cancel_fails_when_the_run_keeps_going(self):
-        run = dict(id=7, name="CI")
-        sleeps = []
-        with self.assertRaisesRegex(RuntimeError, "Could not cancel CI \\(7\\): HTTP 403"):
-            CANCEL.cancel(run, lambda path: {"status": "in_progress"},
-                          lambda run_id: "HTTP 403", sleep=sleeps.append)
-        self.assertEqual(sum(sleeps), 60)
-
-    def test_accepted_cancel_does_not_poll(self):
-        run = dict(id=7, name="CI")
-        with patch("builtins.print"):
-            CANCEL.cancel(run, lambda path: self.fail("polled"), lambda run_id: "",
-                          sleep=lambda seconds: self.fail("slept"))

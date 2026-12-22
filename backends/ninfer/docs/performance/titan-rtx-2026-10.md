@@ -14,13 +14,13 @@ circle.
 
 | model | artifact | one TITAN RTX | two, as pipeline stages |
 |---|---|---|---|
-| Ternary Bonsai 2 27B | [official](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-v3) (8.9 GiB) | text, MTP, DFlash2, vision, video, all nine KV formats | |
-| Qwen3.8-27B | [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3) (14 GiB) | text, MTP, DFlash2, vision, video | text with MTP |
+| Ternary Bonsai 2 27B | [official](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-all) (8.9 GiB) | text, MTP, DFlash2, vision, video, all nine KV formats | |
+| Qwen3.8-27B | [GSQ-RCO IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all) (14 GiB) | text, MTP, DFlash2, vision, video | text with MTP |
 | Qwen3.8-27B | [official `groupwise-int`](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) (20 GiB) | text, chat history, MTP, vision on the GPU and on the CPU, video | |
-| Qwen3.8-27B | [MXFP8](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer-v3) (17 GiB) | text, MTP | |
+| Qwen3.8-27B | [MXFP8](https://huggingface.co/WaveCut/Qwen3.8-27B-MXFP8-CRACK-NInfer-all) (17 GiB) | text, MTP | |
 | Qwen3.6-35B-A3B | official (22 GiB) | | text, MTP, DFlash, vision |
-| Qwen3.8-Flash-Next | [GSQ-RCO Q2_0](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-v3) with its n-gram table | experts in pinned host memory or on disk | experts on the GPUs: text, MTP, vision |
-| Gemma 4 26B-A4B | [QAT Q4_0 with MTP](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-v3) (15 GiB) | text, chat history, MTP, vision on the GPU and on the CPU, video | |
+| Qwen3.8-Flash-Next | [GSQ-RCO Q2_0](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-all) with its n-gram table | experts in pinned host memory or on disk | experts on the GPUs: text, MTP, vision |
+| Gemma 4 26B-A4B | [QAT Q4_0 with MTP](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-all) (15 GiB) | text, chat history, MTP, vision on the GPU and on the CPU, video | |
 
 The 35B-A3B weights do not fit one 24 GB card beside the runtime.
 

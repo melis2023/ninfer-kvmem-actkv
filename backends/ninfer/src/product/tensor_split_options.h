@@ -65,8 +65,8 @@ inline constexpr std::string_view kExpertPlacementHelp =
     "                                device holds: a run of consecutive experts\n"
     "                                (default), or each layer's most routed on the\n"
     "                                first device, the next on the next, by\n"
-    "                                --expert-profile or the built-in profile; each\n"
-    "                                device holds as many either way\n";
+    "                                --expert-profile, embedded v4 counts or the family\n"
+    "                                profile. Each device holds as many either way\n";
 
 // "auto", "host", "peer-read" or "peer-write" (--tensor-parallel-transport).
 inline TensorParallelTransport parse_tensor_parallel_transport(std::string_view text) {

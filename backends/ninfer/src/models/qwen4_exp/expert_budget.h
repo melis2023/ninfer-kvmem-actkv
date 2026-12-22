@@ -14,11 +14,7 @@ struct ExpertMemoryRoom {
     std::uint64_t cuda_free;
     std::optional<LocalVideoMemory> local;
 
-    [[nodiscard]] std::uint64_t available() const {
-        if (!local) { return cuda_free; }
-        return std::min(cuda_free,
-                        local->budget_bytes - std::min(local->usage_bytes, local->budget_bytes));
-    }
+    [[nodiscard]] std::uint64_t available() const { return budgeted_free_bytes(cuda_free, local); }
 
     [[nodiscard]] std::uint64_t deficit(std::uint64_t keep) const {
         const auto debt = local && local->usage_bytes > local->budget_bytes

@@ -423,10 +423,12 @@ int run_profile(std::string_view label, const Profile& profile,
                     test::GuardedDeviceBuffer baseline(elements * sizeof(std::uint16_t));
                     Tensor baseline_destination(baseline.data(), DType::BF16,
                                                 {profile.output_rows, tokens});
-                    workspace.reset();
-                    workspace.reset_peak();
+                    WorkspaceArena baseline_workspace(std::max<std::size_t>(
+                        256, ops::linear_swiglu_workspace_capacity_bytes(
+                                 profile.qtype, profile.gate_up_rows, profile.input_rows,
+                                 ops::LinearPolicy::A16Only, tokens, tokens)));
                     ops::linear_swiglu(x, weight, baseline_destination, ops::LinearPolicy::A16Only,
-                                       workspace, nullptr);
+                                       baseline_workspace, nullptr);
                     test::cuda_check(cudaDeviceSynchronize(),
                                      "synchronize the A16 baseline of the int8 guard");
                     const auto baseline_actual = read_bf16_output(baseline, elements);

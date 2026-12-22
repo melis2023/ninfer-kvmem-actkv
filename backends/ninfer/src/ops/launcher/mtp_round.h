@@ -21,6 +21,9 @@ void mtp_prepare_follow_launch(const Tensor& licensed, const Tensor& count, std:
                                std::int32_t length, std::int32_t token_domain,
                                MtpFollowOutputs& out, cudaStream_t stream);
 
+void mtp_continue_if_launch(const Tensor& prefix, float log_floor,
+                            cudaGraphConditionalHandle handle, cudaStream_t stream);
+
 void take_columns_launch(std::span<const ColumnTake> planes, const Tensor& column,
                          cudaStream_t stream);
 

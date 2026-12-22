@@ -2,6 +2,7 @@
 set -euo pipefail
 
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+catalog="$root/model-catalog.txt"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 
@@ -35,6 +36,51 @@ if [[ -n "$crlf" ]]; then
   printf 'Linux bash rejects these outright inside a `case` block.\n' >&2
   exit 1
 fi
+# model-catalog.txt feeds both download scripts and both launchers. Each line has ten fields, none
+# empty (Windows' for /f merges empty fields), a unique key, a size and a sha256; it needs only keys
+# that exist (a model only tables, an adapter exactly one model), and its configuration is in
+# configs/. A WaveCut repository downloads main: its history is squashed, so a commit pinned there
+# stops resolving. The guide marks upstream artifacts without launcher keys as manual downloads.
+catalog_problems="$(grep -v -e '^#' -e '^[[:space:]]*$' -- "$catalog" | awk -F'|' '
+  NF != 10 { print $1 ": " NF " fields"; next }
+  {
+    for (i = 1; i <= 10; i++) if ($i == "") print $1 ": empty field " i
+    if (seen[$1]++) print $1 ": listed twice"
+    if ($2 !~ /^(model|table|adapter|drafter)$/) print $1 ": kind " $2
+    if ($3 ~ /^WaveCut\// && $4 != "main") print $1 ": revision " $4 " of a squashed WaveCut repository, not main"
+    if ($6 !~ /^[0-9]+$/) print $1 ": size " $6
+    if (length($7) != 64 || $7 ~ /[^0-9a-f]/) print $1 ": sha256 " $7
+    kind[$1] = $2; needs[$1] = $8; keys[++n] = $1
+  }
+  END {
+    for (k = 1; k <= n; k++) {
+      key = keys[k]; models = 0
+      if (needs[key] == "-") { if (kind[key] == "adapter") print key ": adapter without a model"; continue }
+      count = split(needs[key], need, ",")
+      for (j = 1; j <= count; j++) {
+        if (!(need[j] in kind)) { print key ": needs unknown " need[j]; continue }
+        if (kind[need[j]] == "model") models++
+        else if (kind[need[j]] != "table") print key ": needs " kind[need[j]] " " need[j]
+      }
+      if (kind[key] == "adapter" && models != 1) print key ": adapter needs " models " models"
+      if (kind[key] != "adapter" && models != 0) print key ": " kind[key] " needs a model"
+    }
+  }')"
+while IFS='|' read -r key _ _ _ _ _ _ _ config _; do
+  [[ "$config" == '-' || -f "$repo_root/configs/$config" ]] ||
+    catalog_problems+=$'\n'"$key: configs/$config is missing"
+done < <(grep -v -e '^#' -e '^[[:space:]]*$' -- "$catalog")
+while IFS= read -r repository; do
+  grep -qF -- "|$repository|" "$catalog" ||
+    catalog_problems+=$'\n'"The download guide links $repository, which model-catalog.txt lacks"
+done < <(grep -vF '| Manual download |' "$repo_root/docs/models.md" |
+  grep -o 'huggingface\.co/[A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*NInfer[A-Za-z0-9_.-]*' |
+  sed 's|^huggingface\.co/||' | sort -u)
+if [[ -n "${catalog_problems//$'\n'/}" ]]; then
+  printf 'model-catalog.txt:\n%s\n' "$catalog_problems" >&2
+  exit 1
+fi
+
 # Every Windows script needs a Bash sibling. There used to be an exemption list here; the
 # counterpart was written instead, so the list is gone rather than empty. An exemption list is where the next Windows-only script quietly goes.
 #
@@ -223,6 +269,39 @@ expect_exit 2 'unknown profile' clear_env "${serve_env[@]}" "$root/run.sh" qwen3
 expect_exit 2 'unknown NINFER_SPEC' clear_env "${serve_env[@]}" NINFER_SPEC=bogus "$root/run.sh" qwen38-27b
 expect_exit 0 '--help' clear_env "${serve_env[@]}" "$root/run.sh" --help
 
+# Every other model of model-catalog.txt starts with its launch configuration from configs/, the
+# n-gram table it needs and, for an adapter key, the adapter over its base model; options after
+# `--` go to the server as they are.
+a3b='Qwen4-35B-A3B-UD-IQ4_XS-ninfer-v3.ninfer'
+a3b_table='Qwen4-35B-A3B-ngram-table-BF16-ninfer-v3.ninfer'
+a3b_adapter='Looped-Qwen4-35B-A3B-adapter-ninfer-v3.ninfer'
+touch "$tmp/$a3b" "$tmp/$a3b_table" "$tmp/$a3b_adapter" \
+  "$tmp/gemma-4-31B-it-heretic-i1-IQ4_XS-DFlash-DSpark-ninfer-v3.ninfer"
+configs="$(cd -- "$root/../configs" && pwd)"
+recorded="$(record a3b -- qwen4-35b-a3b-ud-iq4_xs)"
+[[ "$(head -1 -- "$recorded")" == "$tmp/$a3b" ]] || {
+  printf 'run.sh (catalog model) served %s\n' "$(head -1 -- "$recorded")" >&2; exit 1; }
+expect_flags 'catalog model' "$recorded" "--config $configs/qwen4-35b-a3b.ini" \
+  "--ngram-table $tmp/$a3b_table"
+refuse_flag 'catalog model' "$recorded" '--loop-adapter'
+recorded="$(record a3b_adapter -- looped-qwen4-35b-a3b)"
+[[ "$(head -1 -- "$recorded")" == "$tmp/$a3b" ]] || {
+  printf 'run.sh (catalog adapter) served %s\n' "$(head -1 -- "$recorded")" >&2; exit 1; }
+expect_flags 'catalog adapter' "$recorded" "--ngram-table $tmp/$a3b_table" \
+  "--loop-adapter $tmp/$a3b_adapter"
+expect_flags 'catalog options' "$(record a3b_extra -- qwen4-35b-a3b-ud-iq4_xs -- --max-context 131072)" \
+  '--max-context 131072'
+refuse_flag 'catalog model without a configuration' "$(record heretic -- gemma4-31b-heretic)" '--config'
+touch "$tmp/Ternary-Bonsai-2-27B-ninfer-v3.ninfer"
+expect_flags 'catalog model with another configuration' "$(record bonsai_8gb -- bonsai2-27b bonsai2-27b-8gb)" \
+  "--config $configs/bonsai2-27b-8gb.ini"
+expect_exit 2 'catalog table' clear_env "${serve_env[@]}" "$root/run.sh" qwen4-35b-a3b-ngram-bf16
+expect_exit 2 'catalog drafter' clear_env "${serve_env[@]}" "$root/run.sh" qwen38-27b-dspine
+expect_exit 2 'catalog model with an unknown configuration' clear_env "${serve_env[@]}" "$root/run.sh" qwen4-35b-a3b-ud-iq4_xs tuned
+expect_exit 2 'tuned model with the catalog profile' clear_env "${serve_env[@]}" "$root/run.sh" qwen38-27b catalog
+touch "$tmp/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-ninfer-v3.ninfer"
+expect_exit 1 'catalog model without its table' clear_env "${serve_env[@]}" "$root/run.sh" flash-next-q2_0
+
 # Step-down ladder. A desktop holding VRAM can leave too little for the default context, and the
 # tuned profile is meant to start anyway: refused for lack of memory, it retries with a smaller
 # context, a 2048 chunk and fewer host state slots. The stub refuses (with the engine's own message)
@@ -335,6 +414,18 @@ for entry in 'qwen38-27b:qwen3_8_27b.ninfer' 'qwen36-35b-a3b:qwen3_6_35b_a3b.nin
   fi
 done
 
+# A catalog key in the archive finds the catalog and its configuration beside the launcher.
+cp -- "$catalog" "$archive/model-catalog.txt"
+mkdir -- "$archive/configs"
+cp -- "$root/../configs/gemma4-31b.ini" "$archive/configs/gemma4-31b.ini"
+: > "$archive/models/gemma-4-31B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer"
+args="$tmp/run.gemma.archive.args"
+( cd -- "$archive" && clear_env NINFER_TEST_ARGS="$args" ./run.sh gemma4-31b >/dev/null )
+if ! grep -Fx -- "$archive/configs/gemma4-31b.ini" "$args" >/dev/null; then
+  printf 'run.sh gemma4-31b did not use the configuration inside the archive: %s\n' "$(tr '\n' ' ' < "$args")" >&2
+  exit 1
+fi
+
 # The probe must select the candidate that holds the artifact, not the first models/ directory that
 # happens to exist. An archive unpacked below a directory with its own (empty) models/ would
 # otherwise stop at the parent and fail while its own artifact sat beside the launcher.
@@ -419,7 +510,10 @@ while (( $# )); do
 done
 output="$dir/$out"
 : > "$output"
-if [[ -n "${NINFER_TEST_FAKE_SIZE:-}" ]]; then
+# NINFER_TEST_FAKE_SIZE=catalog sizes each file by its catalog line, for a download of several.
+if [[ "${NINFER_TEST_FAKE_SIZE:-}" == 'catalog' ]]; then
+  truncate -s "$(grep -v '^#' -- "$NINFER_TEST_CATALOG" | awk -F'|' -v f="${out%.*.part}" '$5 == f { print $6; exit }')" "$output"
+elif [[ -n "${NINFER_TEST_FAKE_SIZE:-}" ]]; then
   truncate -s "$NINFER_TEST_FAKE_SIZE" "$output"
 fi
 ARIA2C
@@ -437,23 +531,15 @@ printf -v hash '%064d' 0
 printf '%s  %s\n' "$hash" "${*: -1}"
 HASH
 chmod +x "$tmp/bin/sha256sum"
-# One downloader serves every model and pins each one's revision, size and sha256 in a case block,
-# verifying size and sha256 before promoting. Every model is driven the same way: hand the fixture the
-# model's own expected_size and skip the hash, which proves the promotion path without needing a real
-# 19 GB payload.
+# One downloader serves every catalog key and reads each one's revision, size and sha256 from
+# model-catalog.txt, verifying size and sha256 before promoting. The three official models are
+# driven the same way: hand the fixture the model's own size and skip the hash, which proves the
+# promotion path without needing a real 19 GB payload.
 downloader="$root/download-model.sh"
 models=(qwen38-27b qwen36-27b qwen36-35b-a3b)
-artifact_of() {
-  case "$1" in
-    qwen38-27b) printf 'qwen3_8_27b.ninfer' ;;
-    qwen36-27b) printf 'qwen3_6_27b.ninfer' ;;
-    qwen36-35b-a3b) printf 'qwen3_6_35b_a3b.ninfer' ;;
-  esac
-}
-# The pin lives in download-model.sh's `  <model>)` block, so read it from there rather than repeating it.
-expected_size_of() {
-  sed -n "/^  $1)\$/,/^    ;;\$/ s/^ *expected_size=\\([0-9]\\+\\)\$/\\1/p" "$downloader"
-}
+catalog_field() { grep -v '^#' -- "$catalog" | awk -F'|' -v k="$1" -v n="$2" '$1 == k { print $n }'; }
+artifact_of() { catalog_field "$1" 5; }
+expected_size_of() { catalog_field "$1" 6; }
 for key in "${models[@]}"; do
   model="$(artifact_of "$key")"
   size="$(expected_size_of "$key")"
@@ -532,10 +618,11 @@ done
 # one that does not is refused, which is the property the staging and checksum work exists for and
 # the one a regression would silently remove. Without NINFER_TEST_FAKE_SIZE the fixture writes an
 # empty file, so every pinned model should be rejected, leave the real artifact path alone, and
-# keep the revision-scoped .part it was told to delete.
+# keep the digest-scoped .part it was told to delete.
 rm -f -- "$tmp/models"/*.ninfer
 for key in "${models[@]}"; do
   model="$(artifact_of "$key")"
+  digest="$(catalog_field "$key" 7)"
 
   if PATH="$tmp/bin:$PATH" NINFER_MODEL_DIR="$tmp/models" \
        "$downloader" "$key" >/dev/null 2>&1; then
@@ -546,8 +633,8 @@ for key in "${models[@]}"; do
     printf 'download-model.sh %s promoted an unverified payload to %s\n' "$key" "$model" >&2
     exit 1
   fi
-  if ! compgen -G "$tmp/models/$model."*".part" >/dev/null; then
-    printf 'download-model.sh %s did not stage its download under a revision-scoped name\n' "$key" >&2
+  if [[ ! -f "$tmp/models/$model.${digest:0:16}.part" ]]; then
+    printf 'download-model.sh %s did not stage its download under its sha256-scoped name\n' "$key" >&2
     exit 1
   fi
   rm -f -- "$tmp/models/$model."*".part"
@@ -574,5 +661,58 @@ for key in "${models[@]}"; do
   fi
   rm -f -- "$tmp/models/$model."*".part"
 done
+
+# A key downloads what it needs too, each once: an adapter its base model, and the model its table.
+rm -rf -- "$tmp/needs"
+PATH="$tmp/bin:$PATH" NINFER_MODEL_DIR="$tmp/needs" NINFER_SKIP_SHA256=1 NINFER_TEST_FAKE_SIZE=catalog \
+  NINFER_TEST_CATALOG="$catalog" "$downloader" looped-qwen4-35b-a3b >/dev/null
+for key in looped-qwen4-35b-a3b qwen4-35b-a3b-ud-iq4_xs qwen4-35b-a3b-ngram-bf16; do
+  if [[ "$(wc -c < "$tmp/needs/$(artifact_of "$key")" | tr -d '[:space:]')" != "$(expected_size_of "$key")" ]]; then
+    printf 'download-model.sh looped-qwen4-35b-a3b did not fetch %s\n' "$key" >&2
+    exit 1
+  fi
+done
+if [[ "$(PATH="$tmp/bin:$PATH" "$downloader" --list | wc -l | tr -d '[:space:]')" != \
+      "$(grep -c -v -e '^#' -e '^[[:space:]]*$' -- "$catalog")" ]]; then
+  printf 'download-model.sh --list does not list every catalog key\n' >&2
+  exit 1
+fi
+
+# setup-chat.sh offers what was measured on the card: the largest configuration of each model that
+# fits. A model given by name keeps the configuration measured on that card.
+chat="$tmp/chat"
+mkdir -- "$chat"
+cp -- "$root/setup-chat.sh" "$root/model-catalog.txt" "$root/chat-models.txt" "$chat/"
+printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" "${0##*/}" "$*" >> "%s/calls"\n' "$chat" > "$chat/download-model.sh"
+cp -- "$chat/download-model.sh" "$chat/chat.sh"
+chmod +x "$chat/download-model.sh" "$chat/chat.sh"
+setup_calls() { : > "$chat/calls"; "$chat/setup-chat.sh" "$@" >/dev/null; tr '\n' ';' < "$chat/calls"; }
+expect_eq 'setup for 24 GiB' "$(setup_calls --gpu-memory-gib 23.99 --yes)" \
+  'download-model.sh qwen38-27b;chat.sh qwen38-27b;'
+expect_eq 'setup for 8 GiB' "$(setup_calls --gpu-memory-gib 7.99 --yes)" \
+  'download-model.sh bonsai2-27b;chat.sh bonsai2-27b bonsai2-27b-8gb;'
+expect_eq 'setup with a model' "$(setup_calls inkling2-mini-ud-iq4_xs --gpu-memory-gib 8)" \
+  'download-model.sh inkling2-mini-ud-iq4_xs;chat.sh inkling2-mini-ud-iq4_xs inkling2-mini-host;'
+expect_eq 'setup without starting' "$(setup_calls --gpu-memory-gib 16 --yes --no-start)" \
+  'download-model.sh gemma4-26b-a4b;'
+expect_exit 2 'setup with an unknown model' "$chat/setup-chat.sh" nope --gpu-memory-gib 8
+expect_exit 1 'setup for a card too small' "$chat/setup-chat.sh" --gpu-memory-gib 4 --yes
+
+# chat.sh opens the page once /health answers and passes its arguments to run.sh.
+cp -- "$root/chat.sh" "$chat/chat.sh"
+mkdir -- "$chat/bin"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$chat/bin/curl"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$1" > "%s/opened"\n' "$chat" > "$chat/browser"
+cat > "$chat/run.sh" <<EOF
+#!/usr/bin/env bash
+printf '%s ' "\$@" > "$chat/run-args"
+for ((i = 0; i < 100; i++)); do [[ -s "$chat/opened" ]] && exit 0; sleep 0.1; done
+exit 1
+EOF
+chmod +x "$chat/bin/curl" "$chat/browser" "$chat/run.sh"
+PATH="$chat/bin:$PATH" NINFER_HOST=0.0.0.0 NINFER_PORT=9123 NINFER_BROWSER="$chat/browser" \
+  "$chat/chat.sh" gemma4-26b-a4b -- --max-context 4096 >/dev/null
+expect_eq 'chat address' "$(cat -- "$chat/opened")" 'http://127.0.0.1:9123/'
+expect_eq 'chat arguments' "$(cat -- "$chat/run-args")" 'gemma4-26b-a4b -- --max-context 4096 '
 
 printf '%s\n' 'Linux script checks passed.'

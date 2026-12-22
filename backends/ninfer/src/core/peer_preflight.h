@@ -16,6 +16,8 @@ namespace ninfer {
 //   - a GeForce card under a driver with the P2P gate removed whose BAR1 does not cover its memory
 //     (a VBIOS without resizable BAR): the driver falls back to mailbox mappings that point at
 //     arbitrary memory, so stores vanish, loads return garbage, and a probe can reset the host.
+//     That fallback is a PCIe mechanism: a pair joined directly by NVLink transfers outside the
+//     BAR1 aperture and is exempt from this rule.
 //
 // Absent facts (no sysfs, as on Windows, or no IOMMU group) are not refusals.
 struct PeerDeviceFacts {
@@ -39,8 +41,11 @@ struct PeerDeviceFacts {
                                                      std::uint64_t memory_bytes);
 
 // Why peer access between two cards must not be used, or empty when the pair may be probed. Only
-// a pair that passes is probed with real peer stores and loads.
+// a pair that passes is probed with real peer stores and loads. `nvlink_pair` is true when the two
+// cards are joined directly by an active NVLink (`core/nvlink.h`): the GeForce BAR1 rule is a
+// PCIe-only failure mode, so an NVLink-joined pair passes it. The IOMMU rule is not exempt.
 [[nodiscard]] std::string peer_preflight_refusal(const PeerDeviceFacts& from,
-                                                 const PeerDeviceFacts& to);
+                                                 const PeerDeviceFacts& to,
+                                                 bool nvlink_pair);
 
 } // namespace ninfer

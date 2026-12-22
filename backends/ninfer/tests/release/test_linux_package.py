@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'scripts'))
 SPEC = importlib.util.spec_from_file_location('linux_package', ROOT / 'scripts/package-linux-release.py')
 PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
@@ -55,6 +56,13 @@ class DeviceImagesTest(unittest.TestCase):
         self.assertEqual(self.seen, self.modules)
         self.assertIn('sm_75.cubin', images)
         self.assertIn('sm_120a.cubin', images)
+
+    def test_pruned_modules_hold_no_image(self):
+        self.section = fatbin(b'') + self.section + fatbin(b'')
+        self.binary.write_bytes(self.section)
+        self.listing = section_listing(0, len(self.section))
+        self.inspect()
+        self.assertEqual(self.seen, self.modules)
 
     def test_missing_or_duplicate_section_is_rejected(self):
         for listing in ('', self.listing * 2):
@@ -127,7 +135,9 @@ class LinuxPackageTest(unittest.TestCase):
         (self.build / 'CMakeCache.txt').write_text(
             f'CMAKE_CUDA_COMPILER:FILEPATH={self.cuda}/bin/nvcc\n'
             'CMAKE_CUDA_ARCHITECTURES:STRING=75;120a\nNINFER_SHARED_RUNTIME:BOOL=ON\n')
-        for name in ('LICENSE', 'docs/release-archive-linux.md', 'scripts/run.sh', 'scripts/download-model.sh'):
+        for name in ('LICENSE', 'docs/release-archive-linux.md', 'scripts/run.sh', 'scripts/download-model.sh',
+                     'scripts/chat.sh', 'scripts/setup-chat.sh', 'scripts/model-catalog.txt',
+                     'scripts/chat-models.txt'):
             (self.repo / name).write_text('fixture')
         (self.repo / 'configs').mkdir()
         (self.repo / 'configs/model.ini').write_text('model = models/model.ninfer\n')
@@ -136,6 +146,8 @@ class LinuxPackageTest(unittest.TestCase):
             '#define NINFER_BUILD_ID "aaaaaaaaa"\n#define NINFER_VERSION "2026-10-23.2"\n')
         shutil.copy2(ROOT / 'docker/entrypoint.sh', self.repo / 'docker/entrypoint.sh')
         shutil.copy2(ROOT / 'docker/release.Dockerfile', self.repo / 'docker/release.Dockerfile')
+        shutil.copy2(ROOT / 'scripts/nvidia-application-profile.json',
+                     self.repo / 'scripts/nvidia-application-profile.json')
         # The release archives cmake/NinferFFmpeg.cmake records for the linked media libraries.
         media = {}
         for library, version, licence in (('dav1d', '1.5.4', 'COPYING'), ('ffmpeg', '9.0.2', 'COPYING.LGPLv2.1')):
@@ -201,12 +213,12 @@ class LinuxPackageTest(unittest.TestCase):
     def test_archive_roundtrip_and_runtime_docker_context(self):
         PACKAGE.main()
         dist = self.repo / 'dist'
-        volume = next(dist.glob('*.tar.gz.001'))
+        volume = next(dist.glob('*.tar.zst.001'))
         self.assertNotIn('undefined', volume.name)
-        self.assertIn('-aaaaaaaaaaaa.tar.gz.001', volume.name)
+        self.assertIn('-aaaaaaaaaaaa.tar.zst.001', volume.name)
         manifest = next(dist.glob('SHA256SUMS-*.txt')).read_text()
         self.assertEqual(manifest, f'{hashlib.sha256(volume.read_bytes()).hexdigest()}  {volume.name}\n')
-        with tarfile.open(volume, 'r:gz') as archive:
+        with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(['zstd', '-dc', volume]))) as archive:
             names = archive.getnames()
             self.assertFalse(any('libcuda.so' in name for name in names))
             prefix = names[0]
@@ -214,6 +226,11 @@ class LinuxPackageTest(unittest.TestCase):
             self.assertTrue(archive.getmember(prefix + '/backends/cuda13/libninfer-runtime.so').isfile())
             self.assertIn(prefix + '/Dockerfile', names)
             self.assertIn(prefix + '/configs/model.ini', names)
+            # run.sh and download-model.sh read their models from the catalog, setup-chat.sh from both.
+            for name in ('chat.sh', 'setup-chat.sh', 'model-catalog.txt', 'chat-models.txt'):
+                self.assertIn(f'{prefix}/{name}', names)
+            # The runtime Dockerfile installs it as the driver's application profile.
+            self.assertIn(prefix + '/nvidia-application-profile.json', names)
             info = json.load(archive.extractfile(prefix + '/BUILD-INFO.json'))
             self.assertEqual(info['architectures'], ['75', '120a'])
             self.assertEqual(info['version'], '2026-10-23.2')

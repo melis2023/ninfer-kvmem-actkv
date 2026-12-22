@@ -61,16 +61,12 @@ struct CpuVisionWeights {
                                                std::span<const std::byte> bytes);
 
 namespace loading {
-// Check logical shapes, use auxiliaries and supported formats without keeping the decoded payload.
-void validate_cpu_vision(artifact::Binder& binder, const VisionConfig& config,
-                         std::int32_t output_hidden);
 
 // Reads and decodes the tower without any device or Host placement demand. A projection whose
 // Use carries a Hadamard rotation or an input gather is refused: the CPU encoder feeds every
 // projection its plain input.
 [[nodiscard]] std::shared_ptr<const CpuVisionWeights>
-load_cpu_vision(artifact::Binder& binder, const VisionConfig& config,
-                std::int32_t output_hidden);
+load_cpu_vision(artifact::Binder& binder, const VisionConfig& config, const TextConfig& target);
 
 } // namespace loading
 } // namespace ninfer::models::qwen3_5

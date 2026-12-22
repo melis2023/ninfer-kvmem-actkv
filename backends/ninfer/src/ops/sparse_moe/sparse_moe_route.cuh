@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/expert_route_bias.h"
+#include "ninfer/expert_limits.h"
 #include "ops/common/math.cuh"
 #include "ops/common/warp.cuh"
 
@@ -127,14 +128,15 @@ sparse_moe_merge_ranked_runs(SparseMoeRankedValue (&run)[kSparseMoeTopK]) {
     }
 }
 
-// One warp: the top 8 of the 256 router logits `scores` (larger first, lower id on ties) and
-// their softmax renormalized over the eight (alpha), the shared expert's sigmoid gate from
-// scores[256]. With `held` (the route bias, core/expert_route_bias.h), the top 8 by softmax
+// One warp: the top K of the 256 router logits `scores` (larger first, lower id on ties) and
+// their softmax renormalized over the selection (alpha), the shared expert's sigmoid gate from
+// scores[256]. With `held` (the route bias, core/expert_route_bias.h), the top K by softmax
 // probability plus held.bias for a held expert, weighted as without.
-__device__ __forceinline__ void sparse_moe_select_top8_warp(const float* scores, int* ids,
-                                                            float* alpha, float* shared_scale,
-                                                            float* selected_logits,
-                                                            const ExpertRouteBias& held = {}) {
+__device__ __forceinline__ void sparse_moe_select_warp(
+    const float* scores, int* ids, float* alpha, float* shared_scale, float* selected_logits,
+    const ExpertRouteBias& held, int routes, bool token_alpha = false) {
+    const int normalizer = token_alpha ? kSparseMoeTopK : routes;
+    const int choices = max(routes, normalizer);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     SparseMoeRankedValue local[kSparseMoeTopK];
 #pragma unroll
@@ -158,13 +160,35 @@ __device__ __forceinline__ void sparse_moe_select_top8_warp(const float* scores,
         }
     }
     sparse_moe_sort_eight_descending(local);
-    sparse_moe_merge_ranked_runs(local);
-
-    if (lane == 0) {
+    if (routes == kSparseMoeTopK) {
+        sparse_moe_merge_ranked_runs(local);
+        if (lane == 0) {
 #pragma unroll
-        for (int rank = 0; rank < kSparseMoeTopK; ++rank) {
-            ids[rank]             = local[rank].id;
-            selected_logits[rank] = held.enabled() ? scores[local[rank].id] : local[rank].value;
+            for (int rank = 0; rank < kSparseMoeTopK; ++rank) {
+                ids[rank]             = local[rank].id;
+                selected_logits[rank] = held.enabled() ? scores[local[rank].id] : local[rank].value;
+            }
+        }
+    } else {
+        // Merge 32 sorted lists of eight. Each rank consumes only the winning lane's head.
+        for (int rank = 0; rank < choices; ++rank) {
+            SparseMoeRankedValue best = local[0];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                const SparseMoeRankedValue other{
+                    __shfl_xor_sync(kFullWarpMask, best.value, offset),
+                    __shfl_xor_sync(kFullWarpMask, best.id, offset)};
+                if (sparse_moe_ranked_better(other, best)) { best = other; }
+            }
+            if (lane == rank) {
+                if (rank < routes) { ids[rank] = best.id; }
+                selected_logits[rank] = held.enabled() ? scores[best.id] : best.value;
+            }
+            if (local[0].id == best.id) {
+#pragma unroll
+                for (int i = 1; i < kSparseMoeTopK; ++i) { local[i - 1] = local[i]; }
+                local[kSparseMoeTopK - 1] = {-INFINITY, kSparseMoeExperts};
+            }
         }
     }
     __syncwarp();
@@ -173,14 +197,20 @@ __device__ __forceinline__ void sparse_moe_select_top8_warp(const float* scores,
     float top = selected_logits[0];
     if (held.enabled()) {
 #pragma unroll
-        for (int rank = 1; rank < kSparseMoeTopK; ++rank) { top = fmaxf(top, selected_logits[rank]); }
+        for (int rank = 1; rank < routes; ++rank) { top = fmaxf(top, selected_logits[rank]); }
     }
     float exponential = 0.0f;
-    if (lane < kSparseMoeTopK) { exponential = expf(selected_logits[lane] - top); }
-    float denominator = warp_reduce_sum(exponential);
+    if (lane < choices) { exponential = expf(selected_logits[lane] - top); }
+    float denominator = warp_reduce_sum(lane < normalizer ? exponential : 0.0f);
     denominator       = __shfl_sync(kFullWarpMask, denominator, 0);
-    if (lane < kSparseMoeTopK) { alpha[lane] = exponential / denominator; }
+    if (lane < routes) { alpha[lane] = exponential / denominator; }
     if (lane == 0) { *shared_scale = sigmoid(scores[kSparseMoeExperts]); }
+}
+
+__device__ __forceinline__ void sparse_moe_select_top8_warp(
+    const float* scores, int* ids, float* alpha, float* shared_scale, float* selected_logits,
+    const ExpertRouteBias& held = {}) {
+    sparse_moe_select_warp(scores, ids, alpha, shared_scale, selected_logits, held, kSparseMoeTopK);
 }
 
 } // namespace ninfer::ops::detail

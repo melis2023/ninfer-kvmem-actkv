@@ -8,7 +8,7 @@
 namespace ninfer::ops::gguf::detail {
 
 template <ggml_type type>
-std::size_t matrix_fixup_bytes_impl(int rows, int columns);
+std::size_t matrix_fixup_bytes_impl(int rows, int columns, int k);
 
 // prec GGML_PREC_Q4: NVFP4 activations on the FP4 tensor cores (gguf::moe_matrix_fp4).
 template <ggml_type type, ggml_prec prec = GGML_PREC_Q8>

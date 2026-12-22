@@ -65,16 +65,22 @@ constexpr std::int32_t kSwigluOut  = kGateUpRows / 2;
 struct UnifiedInt8Pin {
     UnifiedInt8Pin()
         : previous(ops::detail::force_nvfp4_int8_mainloop(
-              ops::detail::Nvfp4Int8Mainloop::Grouped)) {
-        ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Unified);
+              ops::detail::Nvfp4Int8Mainloop::Grouped)),
+          forced_table(ops::detail::unified_linear_routes_here()) {
+        if (forced_table) {
+            ops::detail::force_linear_route_table(ops::detail::LinearRouteTable::Unified);
+        }
     }
     ~UnifiedInt8Pin() {
-        ops::detail::force_linear_route_table(std::nullopt);
+        if (forced_table) {
+            ops::detail::force_linear_route_table(std::nullopt);
+        }
         ops::detail::force_nvfp4_int8_mainloop(previous);
     }
     UnifiedInt8Pin(const UnifiedInt8Pin&)            = delete;
     UnifiedInt8Pin& operator=(const UnifiedInt8Pin&) = delete;
     std::optional<ops::detail::Nvfp4Int8Mainloop> previous;
+    bool forced_table = false;
 };
 
 std::uint16_t bf16_of(float value) {
@@ -443,15 +449,18 @@ int run_band_lock_case() {
     }
     std::cout << "band lock T=1,2,4,8,16,128,1024  attn=" << attn_bits
               << " swiglu=" << swiglu_bits << '\n';
-    // Every width is on the unified route under this pin, so all seven must be eligible.
-    if (attn_bits != "1111111") {
-        std::cerr << "band lock: attn predicate answered " << attn_bits
-                  << ", expected 1111111 over T=1,2,4,8,16,128,1024\n";
+    // Every width is on the unified route under this pin, so all seven must be eligible on cards
+    // that select the unified table (and none on cards restricted to the legacy Linear table).
+    const std::string expected_bits =
+        ops::detail::unified_linear_routes_here() ? "1111111" : "0000000";
+    if (attn_bits != expected_bits) {
+        std::cerr << "band lock: attn predicate answered " << attn_bits << ", expected "
+                  << expected_bits << " over T=1,2,4,8,16,128,1024\n";
         ++failures;
     }
-    if (swiglu_bits != "1111111") {
-        std::cerr << "band lock: swiglu predicate answered " << swiglu_bits
-                  << ", expected 1111111 over T=1,2,4,8,16,128,1024\n";
+    if (swiglu_bits != expected_bits) {
+        std::cerr << "band lock: swiglu predicate answered " << swiglu_bits << ", expected "
+                  << expected_bits << " over T=1,2,4,8,16,128,1024\n";
         ++failures;
     }
     if (ops::detail::nvfp4_attn_input_int8_fused_norm_eligible(ops::LinearPolicy::A16Only, 1)) {

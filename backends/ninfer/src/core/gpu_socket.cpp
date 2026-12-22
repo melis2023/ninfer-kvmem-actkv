@@ -6,6 +6,7 @@
 #include <charconv>
 #include <fstream>
 #include <set>
+#include <utility>
 
 #ifdef __linux__
 #    include <cuda_runtime_api.h>
@@ -36,6 +37,43 @@ std::vector<int> read_cpu_list(const std::string& path) {
     }
     return cpus;
 }
+
+#ifdef __linux__
+// The CPUs the calling thread may run on; empty where the kernel does not tell.
+std::vector<int> thread_cpus() {
+    std::vector<int> cpus;
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (CPU_ISSET(cpu, &set)) { cpus.push_back(cpu); }
+        }
+    }
+    return cpus;
+}
+
+// Whether the calling thread now runs on these CPUs; a refusal leaves it where it was.
+bool move_thread(std::span<const int> cpus) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (const int cpu : cpus) {
+        if (cpu < CPU_SETSIZE) { CPU_SET(cpu, &set); }
+    }
+    return sched_setaffinity(0, sizeof(set), &set) == 0;
+}
+
+std::optional<GpuSocket> device_socket(std::span<const int> devices, std::span<const int> allowed) {
+    std::vector<std::string> bus_ids;
+    for (const int device : devices) {
+        char bus_id[32] = {};
+        // The device's own initialization reports what is wrong with it.
+        if (cudaDeviceGetPCIBusId(bus_id, sizeof bus_id, device) != cudaSuccess) {
+            return std::nullopt;
+        }
+        bus_ids.emplace_back(bus_id);
+    }
+    return gpu_socket("/sys", bus_ids, allowed);
+}
+#endif
 
 } // namespace
 
@@ -83,38 +121,29 @@ std::optional<GpuSocket> join_gpu_socket(std::span<const int> devices) {
 #ifdef __linux__
     // A later Engine of the process may drive a GPU of another socket: its choice is among the CPUs
     // the first one started from, not those it moved to.
-    static const std::vector<int> started = [] {
-        std::vector<int> cpus;
-        cpu_set_t set;
-        if (sched_getaffinity(0, sizeof(set), &set) == 0) {
-            for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
-                if (CPU_ISSET(cpu, &set)) { cpus.push_back(cpu); }
-            }
-        }
-        return cpus;
-    }();
-    std::vector<std::string> bus_ids;
-    for (const int device : devices) {
-        char bus_id[32] = {};
-        // The device's own initialization reports what is wrong with it.
-        if (cudaDeviceGetPCIBusId(bus_id, sizeof bus_id, device) != cudaSuccess) {
-            return std::nullopt;
-        }
-        bus_ids.emplace_back(bus_id);
-    }
-    std::optional<GpuSocket> socket = gpu_socket("/sys", bus_ids, started);
-    if (!socket) { return std::nullopt; }
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    for (const int cpu : socket->cpus) {
-        if (cpu < CPU_SETSIZE) { CPU_SET(cpu, &set); }
-    }
-    // A refusal leaves the thread where it was.
-    if (sched_setaffinity(0, sizeof(set), &set) != 0) { return std::nullopt; }
+    static const std::vector<int> started = thread_cpus();
+    std::optional<GpuSocket> socket       = device_socket(devices, started);
+    if (!socket || !move_thread(socket->cpus)) { return std::nullopt; }
     return socket;
 #else
     (void)devices;
     return std::nullopt;
+#endif
+}
+
+GpuSocketScope::GpuSocketScope(int device) {
+#ifdef __linux__
+    std::vector<int> cpus = thread_cpus();
+    const auto socket     = device_socket({&device, 1}, cpus);
+    if (socket && move_thread(socket->cpus)) { previous_ = std::move(cpus); }
+#else
+    (void)device;
+#endif
+}
+
+GpuSocketScope::~GpuSocketScope() {
+#ifdef __linux__
+    if (!previous_.empty()) { (void)move_thread(previous_); }
 #endif
 }
 

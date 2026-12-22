@@ -1,4 +1,5 @@
 #include "ops/sparse_moe/streamed_cpu.h"
+#include "ninfer/expert_limits.h"
 
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
@@ -207,7 +208,6 @@ namespace {
 
 constexpr int kHidden       = 2048;
 constexpr int kIntermediate = 512;
-constexpr int kTopK         = 8;
 constexpr int kMaxTokens    = kSparseMoeStreamSmallTMax; // the widest streamed Small-T call
 // Rows per task are a multiple of 16 (64 bytes of FP32 outputs).
 constexpr int kRowQuantum = 16;
@@ -241,19 +241,21 @@ StreamCpuPlane plane(QType format, const std::vector<const std::byte*>& blobs,
 
 } // namespace
 
-SparseMoeStreamCpu::SparseMoeStreamCpu(std::vector<StreamCpuLayer> layers, GgufCpuBackend backend)
-    : layers_(std::move(layers)), backend_(gguf_cpu_backend_selected(backend)) {}
+SparseMoeStreamCpu::SparseMoeStreamCpu(std::vector<StreamCpuLayer> layers, GgufCpuBackend backend, int top)
+    : layers_(std::move(layers)), backend_(gguf_cpu_backend_selected(backend)), top_(top) {
+    if (top < 1 || top > kMaxExpertsPerToken) { throw std::invalid_argument("invalid SparseMoe route count"); }
+}
 
 bool SparseMoeStreamCpu::computes(const StreamCpuLayer& layer) noexcept {
     return stream_cpu_supported(layer.gate_up, layer.down);
 }
 
-std::size_t SparseMoeStreamCpu::input_bytes() noexcept {
-    return std::size_t(kMaxTokens) * (kHidden * 2 + kTopK * 4);
+std::size_t SparseMoeStreamCpu::input_bytes(int top) noexcept {
+    return std::size_t(kMaxTokens) * (kHidden * 2 + top * 4);
 }
 
-std::size_t SparseMoeStreamCpu::product_bytes() noexcept {
-    return std::size_t(kMaxTokens) * kTopK * kHidden * 4;
+std::size_t SparseMoeStreamCpu::product_bytes(int top) noexcept {
+    return std::size_t(kMaxTokens) * top * kHidden * 4;
 }
 
 const char* SparseMoeStreamCpu::backend_name() const noexcept {
@@ -269,8 +271,8 @@ ExpertCpuProducts::Done SparseMoeStreamCpu::compute(const Work& work) {
     const auto started          = Clock::now();
     const StreamCpuLayer& layer = layers_.at(work.layer);
     const int pairs             = int(work.ids.size());
-    const int tokens            = pairs / kTopK;
-    if (pairs % kTopK != 0 || tokens < 1 || tokens > kMaxTokens) {
+    const int tokens            = pairs / top_;
+    if (pairs % top_ != 0 || tokens < 1 || tokens > kMaxTokens) {
         throw std::invalid_argument("streamed SparseMoe CPU: a call of 1 to 64 tokens");
     }
     const auto* x     = reinterpret_cast<const std::uint16_t*>(work.inputs);
@@ -329,7 +331,7 @@ ExpertCpuProducts::Done SparseMoeStreamCpu::compute(const Work& work) {
     run(work.pool, columns.size(), [&](std::size_t index) {
         const auto [i, j] = columns[index];
         Job& job          = jobs_[i];
-        job.input.load_bf16(j, x + std::size_t(job.pairs[std::size_t(j)] / kTopK) * kHidden);
+        job.input.load_bf16(j, x + std::size_t(job.pairs[std::size_t(j)] / top_) * kHidden);
     });
 
     // Gate and up rows (the [gate; up] plane's first and second 512).

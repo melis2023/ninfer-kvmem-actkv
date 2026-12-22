@@ -6,7 +6,7 @@
 //
 // usage: ninfer_benches ninfer_gguf_cpu_rows_bench [--formats IQ3_S,Q4_0,...] [--k 2560]
 //        [--tokens 1,2,4,8] [--threads 1,8] [--megabytes 1024] [--seconds 2]
-//        [--backend automatic|scalar|avx2|avx-vnni|avx512-vnni]
+//        [--backend automatic|scalar|avx|avx2|avx-vnni|avx512-vnni]
 #include "core/qtype.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
@@ -105,6 +105,7 @@ std::vector<std::uint8_t> random_rows(QType format, int k, std::size_t rows, std
 GgufCpuBackend parse_backend(const std::string& name) {
     if (name == "automatic") { return GgufCpuBackend::Automatic; }
     if (name == "scalar") { return GgufCpuBackend::Scalar; }
+    if (name == "avx") { return GgufCpuBackend::Avx; }
     if (name == "avx2") { return GgufCpuBackend::Avx2; }
     if (name == "avx-vnni") { return GgufCpuBackend::AvxVnni; }
     if (name == "avx512-vnni") { return GgufCpuBackend::Avx512Vnni; }

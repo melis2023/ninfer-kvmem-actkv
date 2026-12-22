@@ -63,6 +63,10 @@ struct HyperConnectionWeights {
                                                                 std::int32_t lowrank,
                                                                 std::int32_t tokens);
 
+// The cluster and narrow schedules accumulate in different orders. For independent
+// decode columns use the schedule of one token for the whole call (up to eight tokens).
+enum class HyperConnectionOrder { Profiled, Decode };
+
 // `inject_weights` must be null exactly when `weights.inject` is absent. Up to eight tokens the
 // products accumulate in FP32 over FP32 activations; wider calls multiply BF16 activations by BF16
 // weights (Q8_0 values rounded to BF16) on the tensor cores. In a 12-bit block the narrow products
@@ -70,7 +74,8 @@ struct HyperConnectionWeights {
 // block's largest value.
 void hyper_connection_read(const Tensor& stack, const HyperConnectionWeights& weights, float eps,
                            WorkspaceArena& workspace, Tensor& mixed, Tensor* inject_weights,
-                           cudaStream_t stream);
+                           cudaStream_t stream,
+                           HyperConnectionOrder order = HyperConnectionOrder::Profiled);
 
 void hyper_connection_write(Tensor& stack, const Tensor& y, const Tensor& inject_weights,
                             cudaStream_t stream);
@@ -82,7 +87,8 @@ void hyper_connection_write(Tensor& stack, const Tensor& y, const Tensor& inject
 void hyper_connection_write_read(Tensor& stack, const Tensor& y, const Tensor& previous_inject,
                                  const HyperConnectionWeights& weights, float eps,
                                  WorkspaceArena& workspace, Tensor& mixed, Tensor* inject_weights,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream,
+                                 HyperConnectionOrder order = HyperConnectionOrder::Profiled);
 
 // The stack's start (transformers repeats the embedding into every stream): stack[c, d] = x[d] for
 // each stream c, x BF16 [hidden, tokens] widened exactly to FP32.

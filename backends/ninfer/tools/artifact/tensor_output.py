@@ -14,7 +14,7 @@ from .codecs.fp8_row import encode_fp8_row_interleaved, encode_fp8_row_scaled
 from .codecs.nvfp4 import encode_nvfp4
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
-    CodedBf16Format,
+    RowBlockFormat,
     DirectFormat,
     Fp8RowFormat,
     GgufFormat,
@@ -159,7 +159,7 @@ class TensorOutput:
             self.write_bytes(
                 g.scale_plane_offset + row_begin * 2, block[local.scale_plane_offset :]
             )
-        elif isinstance(self.format, (GgufFormat, CodedBf16Format)):
+        elif isinstance(self.format, (GgufFormat, RowBlockFormat)):
             # The rows are the source's own block bytes; nothing is decoded or re-encoded.
             geometry = (gguf_blocks_geometry if isinstance(self.format, GgufFormat)
                         else row_blocks_geometry)

@@ -78,7 +78,10 @@ void apply_vision_overlay_placement(Bindings& bindings, const ModelWeights& weig
             bindings.evict(WeightId{index}, kEvictRankMtp);
         }
     }
-    if (weights.proposal) { bindings.evict(weights.proposal->head, kEvictRankProposalHead); }
+    // A proposal read from the head's rows goes with the head.
+    if (weights.proposal && !weights.proposal->head_rows) {
+        bindings.evict(weights.proposal->head, kEvictRankProposalHead);
+    }
     // A host embedding holds no device memory for a window to borrow.
     if (bindings.at(weights.text.token_embedding).reference.residency ==
         artifact::Residency::Device) {

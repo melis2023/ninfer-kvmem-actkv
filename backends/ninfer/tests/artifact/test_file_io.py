@@ -27,6 +27,28 @@ def test_pread_into_fills_the_buffer_or_refuses_a_short_file(tmp_path, monkeypat
         os.close(fd)
 
 
+@pytest.mark.parametrize("positional", [True, False])
+def test_pread_joins_the_parts_a_capped_system_call_returns(tmp_path, monkeypatch, positional):
+    # Linux returns at most 0x7ffff000 bytes a call; here every call returns at most 1000.
+    data = bytes(range(256)) * 100
+    path = tmp_path / "data"
+    path.write_bytes(data)
+    if positional:
+        real = os.pread
+        monkeypatch.setattr(file_io.os, "pread", lambda fd, n, at: real(fd, min(n, 1000), at))
+    else:
+        real = os.read
+        monkeypatch.delattr(file_io.os, "pread", raising=False)
+        monkeypatch.setattr(file_io.os, "read", lambda fd, n: real(fd, min(n, 1000)))
+    fd = file_io.open_read(path)
+    try:
+        assert file_io.pread(fd, 5000, 123) == data[123:5123]
+        assert file_io.pread(fd, 5000, len(data) - 2500) == data[-2500:]
+        assert file_io.pread(fd, 10, len(data)) == b""
+    finally:
+        os.close(fd)
+
+
 @pytest.mark.parametrize(
     "system, interval",
     [

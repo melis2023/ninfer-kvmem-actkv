@@ -23,7 +23,7 @@ enum class QuantLayout : std::uint16_t {
     // Rows of whole ggml blocks, as a GGUF stores them.
     GgufBlocks     = 5,
     RowInterleaved = 6,
-    // Rows of whole blocks of this project's own formats (BF16_C12_*).
+    // Rows of whole blocks of this project's own formats.
     RowBlocks = 7,
 };
 
@@ -77,6 +77,12 @@ struct Weight {
     // INT32 [K] input gather of a GGUF matrix whose stored columns are a permutation of its
     // input's: column c multiplies input element input_columns[c]. Null for every other matrix.
     const std::int32_t* input_columns = nullptr;
+
+    // INT32 [n] output-row gather of a GGUF matrix: output row r is stored row output_rows[r] of
+    // a matrix that may hold more rows than n (a draft head's rows read from the whole head). Only
+    // the GGUF vector kernels of the block types other than PTQ1_0 read it, in calls of at most
+    // gguf::kWideVectorColumns columns; every other route refuses it. Null for every other matrix.
+    const std::int32_t* output_rows = nullptr;
 };
 
 } // namespace ninfer

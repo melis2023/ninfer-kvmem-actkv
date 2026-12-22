@@ -318,6 +318,55 @@ int run_logprobs(std::int32_t physical_rows, std::int32_t valid_rows, std::int32
     return failures;
 }
 
+int run_sharded(std::int32_t rows, std::int32_t public_rows, std::int32_t ranks) {
+    constexpr int columns = 8;
+    auto input            = make_logits(rows, columns, public_rows);
+    // Exercise ties in different shards, both signs of zero, padding, a NaN at a
+    // shard boundary, a NaN in row zero, and infinities.
+    for (int c = 0; c < columns; ++c) {
+        auto* values = input.data() + std::size_t(c) * rows;
+        std::fill(values + public_rows, values + rows, 0x7f80);
+        if (c == 0) { values[0] = 0x7fc1; }
+        if (c == 1) { std::fill(values, values + public_rows, 0xff80); }
+        if (c == 2) {
+            for (int v = 0; v < public_rows; ++v) { values[v] = v % 2 ? 0x0000 : 0x8000; }
+        }
+        if (c == 3) { values[0] = values[public_rows - 1] = 0x7f80; }
+        if (c == 4 && rows / ranks < public_rows) { values[rows / ranks] = 0x7fc1; }
+        if (c == 5) { std::fill(values, values + public_rows, 0x7fc1); }
+    }
+    const auto expected = argmax_oracle(input, rows, columns, public_rows);
+    GuardedDeviceBuffer keys(std::size_t(columns) * ranks * 8);
+    GuardedDeviceBuffer output(columns * 4);
+    int failures = 0;
+    for (int r = 0; r < ranks; ++r) {
+        const int first = rows * r / ranks;
+        const int end   = rows * (r + 1) / ranks;
+        const int pitch = end - first;
+        std::vector<std::uint16_t> shard(std::size_t(pitch) * columns);
+        for (int c = 0; c < columns; ++c) {
+            std::copy_n(input.data() + std::size_t(c) * rows + first, pitch,
+                        shard.data() + std::size_t(c) * pitch);
+        }
+        GuardedDeviceBuffer plane(shard.size() * sizeof(std::uint16_t));
+        plane.copy_from_host(shard.data(), shard.size() * sizeof(std::uint16_t));
+        Tensor logits(plane.data(), DType::BF16, {pitch, columns});
+        Tensor partial(static_cast<std::int64_t*>(keys.data()) + r * columns, DType::I64,
+                       {columns});
+        ops::argmax_shard(logits, first, std::clamp(public_rows - first, 0, pitch), partial,
+                          nullptr);
+        cuda_synchronize();
+        failures += plane.verify_guards("argmax shard input");
+    }
+    Tensor candidates(keys.data(), DType::I64, {columns, ranks});
+    Tensor ids(output.data(), DType::I32, {columns});
+    ops::argmax_merge_shards(candidates, ids, nullptr);
+    cuda_synchronize();
+    failures += verify_exact("sharded vocabulary argmax",
+                             from_device<std::int32_t>(output.data(), columns), expected);
+    return failures + keys.verify_guards("argmax shard keys") + output.verify_guards("merged IDs");
+}
+
 } // namespace
 
 int main() {
@@ -327,6 +376,10 @@ int main() {
     }
 
     int failures = 0;
+    for (int ranks : {1, 2, 3, 8}) {
+        failures += run_sharded(97, 63, ranks);
+        failures += run_sharded(248320, 248077, ranks);
+    }
     failures += run_case(248320, 248077, 1);
     failures += run_case(248320, 248077, 2);
     failures += run_case(248320, 248077, 8);

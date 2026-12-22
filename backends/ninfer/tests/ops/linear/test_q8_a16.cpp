@@ -1,9 +1,17 @@
+#include "core/decode_graph.h"
+#include "core/device.h"
 #include "ops/linear/common/route_table.h"
 #include "ops/linear/linear_test_common.h"
+#include "ops/op_tester.h"
 
+#include <algorithm>
 #include <array>
 #include <exception>
+#include <initializer_list>
 #include <iostream>
+#include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -132,6 +140,205 @@ int q8_a16_wide_range_activation() {
     }
     return failures;
 }
+
+// The rows route (ops/linear/q8/q8_a16_rows.cuh) where the dispatcher takes it: K of 2048 and 4096
+// at one to eight columns, into BF16 and FP32. Every row of matrices whose rows fill no warp, no
+// block and several blocks with a remainder, sampled rows of Qwen4-35B-A3B's projections and of a
+// vocabulary head of its width, on both sides of the route's last width and in a captured graph;
+// then each column of a call against the call of that column alone, byte for byte.
+int q8_a16_rows() {
+    using ninfer::DType;
+    int failures = 0;
+    std::vector<Invocation> calls;
+    for (int t : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17}) calls.push_back({t});
+    for (int t : {1, 5, 8, 9}) {
+        calls.push_back({t, CallForm::Policy, ninfer::ops::LinearPolicy::A16Only, true});
+    }
+    std::uint32_t seed = 601U;
+    for (const DType out : {DType::BF16, DType::FP32}) {
+        for (const auto& [n, k] : std::vector<std::pair<int, int>>{
+                 {3, 2048}, {37, 2048}, {384, 4096}, {401, 4096}}) {
+            failures += run_shape("Q8_A16_rows", ActivationCompute::A16, make_q8_g32_fp16_weight,
+                                  {n, k, seed++, Comparison::Full, true, calls,
+                                   ActivationSigns::Centered, out});
+        }
+        for (const auto& [n, k] : std::vector<std::pair<int, int>>{
+                 {2048, 4096}, {8192, 2048}, {12288, 2048}}) {
+            failures += run_shape("Q8_A16_rows", ActivationCompute::A16, make_q8_g32_fp16_weight,
+                                  {n, k, seed++, Comparison::SampledRows, false, calls,
+                                   ActivationSigns::Biased, out});
+        }
+        for (const auto& [n, k] : std::vector<std::pair<int, int>>{
+                 {37, 2048}, {1024, 2048}, {2048, 4096}, {401, 4096}}) {
+            // Eight columns where the rows kernel takes them all, four where the tiles start at
+            // five.
+            for (const std::int32_t columns : {8, 4}) {
+                failures += run_columns_alone("Q8_A16_rows columns", make_q8_g32_fp16_weight, n, k,
+                                              seed++, columns, out);
+            }
+        }
+    }
+    // A DFlash2 drafter's context, joined features and MLP outputs at that width.
+    for (const auto& [n, k] : std::vector<std::pair<int, int>>{{2048, 6144}, {2048, 10240}}) {
+        failures += run_shape(
+            "Q8_A16_rows drafter", ActivationCompute::A16, make_q8_g32_fp16_weight,
+            {n, k, seed++, Comparison::SampledRows, true, calls, ActivationSigns::Biased});
+    }
+    failures += run_shape("Q8_A16_rows head", ActivationCompute::A16, make_q8_g32_fp16_weight,
+                          {248320, 2048, seed++, Comparison::SampledRows, false, calls,
+                           ActivationSigns::Centered, DType::FP32});
+    return failures;
+}
+
+// ops::linear_together over Q8 problems writes into every output the bytes of its own linear call,
+// where they share a launch and where they do not: matrices of several widths of one K, one of them
+// into FP32, at every width of the rows and tile routes and past them, eager and captured; and the
+// same bytes into its rows of one wider output (LinearInto::row), whose other rows stay.
+int q8_a16_together() {
+    using namespace ninfer;
+    using namespace ninfer::test;
+
+    struct Problem {
+        std::int32_t rows = 0;
+        bool fp32         = false;
+    };
+
+    struct Case {
+        std::int32_t k = 0;
+        std::vector<Problem> problems;
+    };
+
+    const std::vector<Case> cases = {
+        {2048, {{4096}, {512}, {512}, {4096}}},     // Qwen4-35B-A3B's query, key, value and gate
+        {2048, {{4096}, {512, true}, {512, true}}}, // with an FP32 key and value
+        {2048, {{512}, {512}, {512}, {512}, {512}, {512}, {512}, {512}, {512}, {512}}},
+        {4096, {{384}, {401}, {33}}}, // rows that fill no block
+    };
+    DeviceContext context;
+    int failures       = 0;
+    std::uint32_t seed = 701U;
+    for (const Case& c : cases) {
+        std::vector<quantized_weight::PackedWeight> hosts;
+        std::vector<DeviceBuffer> payloads;
+        std::vector<Weight> weights;
+        for (const Problem& problem : c.problems) {
+            hosts.push_back(make_q8_g32_fp16_weight(problem.rows, c.k, seed++));
+            payloads.push_back(to_device(hosts.back().payload));
+            weights.push_back(hosts.back().device_weight(payloads.back().p));
+        }
+        for (const std::int32_t tokens : {1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+            std::vector<float> values(std::size_t(c.k) * std::size_t(tokens));
+            fill_uniform(values, seed++, -2.0f, 2.0f);
+            std::vector<std::uint16_t> bits(values.size());
+            for (std::size_t i = 0; i < values.size(); ++i) { bits[i] = f32_to_bf16(values[i]); }
+            DeviceBuffer input = to_device(bits);
+            const Tensor x(input.p, DType::BF16, {c.k, tokens});
+            std::size_t capacity = 256;
+            for (const Problem& problem : c.problems) {
+                capacity = std::max(capacity, ops::linear_workspace_capacity_bytes(
+                                                  QType::Q8_G32_FP16, problem.rows, c.k,
+                                                  ops::LinearPolicy::A16Only, tokens, tokens));
+            }
+            DeviceArena scratch(capacity);
+            std::vector<std::unique_ptr<GuardedDeviceBuffer>> own, together;
+            std::vector<Tensor> own_out, together_out;
+            for (const Problem& problem : c.problems) {
+                const DType dtype = problem.fp32 ? DType::FP32 : DType::BF16;
+                const std::size_t bytes =
+                    std::size_t(problem.rows) * std::size_t(tokens) * dtype_size(dtype);
+                own.push_back(std::make_unique<GuardedDeviceBuffer>(bytes));
+                together.push_back(std::make_unique<GuardedDeviceBuffer>(bytes));
+                own.back()->fill(0xff);
+                own_out.emplace_back(own.back()->data(), dtype,
+                                     std::initializer_list<std::int32_t>{problem.rows, tokens});
+                together_out.emplace_back(
+                    together.back()->data(), dtype,
+                    std::initializer_list<std::int32_t>{problem.rows, tokens});
+            }
+            std::vector<ops::LinearInto> list;
+            for (std::size_t i = 0; i < c.problems.size(); ++i) {
+                ops::linear(x, weights[i], own_out[i], ops::LinearPolicy::A16Only, scratch,
+                            context.stream);
+                list.push_back({.weight = &weights[i],
+                                .out    = &together_out[i],
+                                .policy = ops::LinearPolicy::A16Only});
+            }
+            for (const bool replay : {false, true}) {
+                for (auto& buffer : together) { buffer->fill(0xff); }
+                if (replay) {
+                    DecodeGraphDefinition definition;
+                    DecodeGraphExecutable graph;
+                    definition.capture(context.stream, [&] {
+                        ops::linear_together(x, list, scratch, context.stream);
+                    });
+                    graph.instantiate(definition);
+                    graph.launch(context.stream);
+                    cuda_synchronize(context.stream);
+                } else {
+                    ops::linear_together(x, list, scratch, context.stream);
+                    cuda_synchronize(context.stream);
+                }
+                for (std::size_t i = 0; i < c.problems.size(); ++i) {
+                    const std::string what = "Q8 linear_together K=" + std::to_string(c.k) +
+                                             " T=" + std::to_string(tokens) +
+                                             (replay ? " graph" : " eager") +
+                                             " rows=" + std::to_string(c.problems[i].rows) +
+                                             (c.problems[i].fp32 ? " fp32" : "");
+                    failures += together[i]->verify_guards(what) + own[i]->verify_guards(what);
+                    if (from_device<std::uint8_t>(together[i]->data(), together[i]->bytes()) !=
+                        from_device<std::uint8_t>(own[i]->data(), own[i]->bytes())) {
+                        std::cerr << what << ": differs from its own linear call\n";
+                        ++failures;
+                    }
+                }
+            }
+            for (const DType dtype : {DType::BF16, DType::FP32}) {
+                // A row of gaps before each problem's rows and after the last.
+                std::int32_t rows = 1;
+                std::vector<ops::LinearInto> parts;
+                std::vector<std::size_t> problems;
+                for (std::size_t i = 0; i < c.problems.size(); ++i) {
+                    if (own_out[i].dtype != dtype) { continue; }
+                    parts.push_back({.weight = &weights[i],
+                                     .policy = ops::LinearPolicy::A16Only,
+                                     .row    = rows});
+                    problems.push_back(i);
+                    rows += c.problems[i].rows + 1;
+                }
+                if (parts.empty()) { continue; }
+                const std::size_t element = dtype_size(dtype);
+                GuardedDeviceBuffer joined(std::size_t(rows) * std::size_t(tokens) * element);
+                joined.fill(0xff);
+                Tensor joined_out(joined.data(), dtype, {rows, tokens});
+                for (auto& part : parts) { part.out = &joined_out; }
+                DeviceArena space(capacity + joined.bytes() + 256);
+                ops::linear_together(x, parts, space, context.stream);
+                cuda_synchronize(context.stream);
+                std::vector<std::uint8_t> want(joined.bytes(), 0xff);
+                for (std::size_t i = 0; i < parts.size(); ++i) {
+                    const auto bytes = from_device<std::uint8_t>(own[problems[i]]->data(),
+                                                                 own[problems[i]]->bytes());
+                    const std::size_t column = std::size_t(parts[i].weight->n) * element;
+                    for (std::int32_t t = 0; t < tokens; ++t) {
+                        std::copy_n(bytes.begin() + std::ptrdiff_t(column * t), column,
+                                    want.begin() + std::ptrdiff_t((std::size_t(t) * rows +
+                                                                   std::size_t(parts[i].row)) *
+                                                                  element));
+                    }
+                }
+                const std::string what = "Q8 linear_together parts K=" + std::to_string(c.k) +
+                                         " T=" + std::to_string(tokens) +
+                                         (dtype == DType::FP32 ? " fp32" : "");
+                failures += joined.verify_guards(what);
+                if (from_device<std::uint8_t>(joined.data(), joined.bytes()) != want) {
+                    std::cerr << what << ": differs from the problems' own linear calls\n";
+                    ++failures;
+                }
+            }
+        }
+    }
+    return failures;
+}
 } // namespace
 
 int main() {
@@ -148,8 +355,9 @@ int main() {
                 continue;
             }
             ninfer::ops::detail::force_linear_route_table(table);
-            const int table_failures =
-                q8_a16_conformance() + q8_a16_biased_activation() + q8_a16_wide_range_activation();
+            const int table_failures = q8_a16_conformance() + q8_a16_biased_activation() +
+                                       q8_a16_wide_range_activation() + q8_a16_rows() +
+                                       q8_a16_together();
             std::cout << (table_failures == 0 ? "OK" : "FAIL") << " Q8_A16 Linear ("
                       << (table == LinearRouteTable::Legacy ? "legacy" : "unified") << " routes)\n";
             failures += table_failures;

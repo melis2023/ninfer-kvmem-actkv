@@ -31,7 +31,7 @@ void order_pinned_experts(artifact::MaterializationPlan& plan, DeviceContext& de
                           const ExpertPinning& options);
 
 // One run of an expert as ExpertDelivery copies it: from the pinned block where that holds the run,
-// else from the artifact's files.
+// else from the artifact's files, or from the locked block where that holds it.
 ExpertBlob stored_expert_blob(const artifact::Reader& reader,
                               const artifact::MaterializedArtifact& backing,
                               const artifact::PinnedPiece& run, std::uint64_t zero_tail = 0);

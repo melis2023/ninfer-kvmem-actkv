@@ -53,7 +53,7 @@ static_assert(kActivationRowBytes == kTileYK * static_cast<int>(sizeof(int)),
 // addresses, and the writer and the reader have to agree on the padded number. Never more than the
 // two-plane envelope the grouped route reserves for the same token count (which rounds up the same
 // way), so a route switch cannot outgrow the workspace the plan already declared.
-constexpr std::size_t activation_bytes(std::int32_t tokens, std::int32_t k) {
+inline std::size_t activation_bytes(std::int32_t tokens, std::int32_t k) {
     return static_cast<std::size_t>(
                ninfer::ops::detail::unified::nvfp4_int8_padded_tokens(tokens)) *
            static_cast<std::size_t>(k) / 128 * static_cast<std::size_t>(kActivationRowBytes);

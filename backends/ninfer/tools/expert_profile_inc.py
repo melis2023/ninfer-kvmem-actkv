@@ -3,8 +3,8 @@
 --expert-profile-out.
 
 Each --profile FAMILY=PATH names a model family ("qwen3.8-flash-next", "gemma4", "qwen3.5-moe",
-"flint", "deepseek-v4.1", "edge0", "inkling2") and a recorded profile of one of its releases. The
-built-in profile keeps the counts and the layers' bank widths, not the artifact identity: it serves
+"flint", "deepseek-v4.1", "edge0", "inkling2", "mistral5") and a recorded profile of one of its
+releases. The built-in profile keeps the counts and the layers' bank widths, not the artifact identity: it serves
 every artifact of that family and geometry (models/expert_profile.h), so a family has one profile
 per geometry (DeepSeek-V4.1: the release's 384 experts a block and the Coder build's 192). The
 output holds only the profiles named, unless --keep reads the profiles it already holds: then a

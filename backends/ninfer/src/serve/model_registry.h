@@ -185,6 +185,8 @@ public:
     // (conversation_marks) picks the copy; a copy named by its own id is taken as it is.
     Lease acquire(std::string_view model, std::optional<bool> autoload = std::nullopt,
                   const std::vector<PrefixMark>& marks = {});
+    // Forgets which conversations the leased Engine read, after its context cache was cleared.
+    void forget_conversations(const Lease& lease);
     // Whether requests for `model` choose between copies, and so whether acquire needs marks.
     [[nodiscard]] bool has_copies(std::string_view model) const;
 

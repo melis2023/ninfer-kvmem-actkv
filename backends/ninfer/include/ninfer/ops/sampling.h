@@ -108,6 +108,21 @@ void sample(const Tensor& logits, Tensor& out, std::int32_t token_domain,
             const SamplingConfig* configs, const Tensor& logical_positions, std::int32_t purpose,
             WorkspaceArena& workspace, cudaStream_t stream, std::int32_t position_offset = 0);
 
+// A draft head split by vocabulary rows. Each rank retains the best kSamplingTopKCap raw BF16
+// scores with global token ids. keys is contiguous I64 [kSamplingTopKCap, columns], including
+// empty entries for padding. Equal scores use the sampler's global id tie-break.
+// Capacity for all supported widths up to columns.
+std::size_t draft_shard_workspace_bytes(std::int32_t physical_rows, std::int32_t columns);
+void draft_shard_candidates(const Tensor& logits, std::int32_t first_id, std::int32_t valid_rows,
+                            Tensor& keys, WorkspaceArena& workspace, cudaStream_t stream);
+
+// Draw from disjoint shards in I64 [kSamplingTopKCap, columns, ranks]. The unpenalized draft
+// configs have null mask and count pointers. The sampler uses the original global ids for the
+// draw, including Gumbel noise. It accepts one to eight ranks and one to sixteen columns.
+void sample_draft_shards(const Tensor& keys, std::int32_t domain, const SamplingConfig* configs,
+                         const Tensor& positions, std::int32_t purpose, Tensor& out,
+                         cudaStream_t stream);
+
 // Adds every id in the contiguous non-empty I32 token_ids vector to the contiguous I32
 // [token_domain] committed count array. IDs must be in [0,token_domain).
 void increment_token_counts(const Tensor& token_ids, Tensor& token_counts, cudaStream_t stream);

@@ -114,10 +114,10 @@ __device__ __forceinline__ void mma_m16n8k32_s8(int& c0, int& c1, int& c2, int& 
         const int b_n0_hi = static_cast<int>(__shfl_sync(0xffffffffu, b1, col0 | j));
         const int b_n1_lo = static_cast<int>(__shfl_sync(0xffffffffu, b0, (col0 + 4u) | j));
         const int b_n1_hi = static_cast<int>(__shfl_sync(0xffffffffu, b1, (col0 + 4u) | j));
-        c0                = __dp4a(a_g_hi, b_n0_hi, __dp4a(a_g_lo, b_n0_lo, c0));
-        c1                = __dp4a(a_g_hi, b_n1_hi, __dp4a(a_g_lo, b_n1_lo, c1));
-        c2                = __dp4a(a_g8_hi, b_n0_hi, __dp4a(a_g8_lo, b_n0_lo, c2));
-        c3                = __dp4a(a_g8_hi, b_n1_hi, __dp4a(a_g8_lo, b_n1_lo, c3));
+        c0 = pre_sm80::dp4a_s8(a_g_hi, b_n0_hi, pre_sm80::dp4a_s8(a_g_lo, b_n0_lo, c0));
+        c1 = pre_sm80::dp4a_s8(a_g_hi, b_n1_hi, pre_sm80::dp4a_s8(a_g_lo, b_n1_lo, c1));
+        c2 = pre_sm80::dp4a_s8(a_g8_hi, b_n0_hi, pre_sm80::dp4a_s8(a_g8_lo, b_n0_lo, c2));
+        c3 = pre_sm80::dp4a_s8(a_g8_hi, b_n1_hi, pre_sm80::dp4a_s8(a_g8_lo, b_n1_lo, c3));
     }
 }
 
@@ -134,10 +134,10 @@ __device__ __forceinline__ void mma_m16n8k16_s8(int& c0, int& c1, int& c2, int& 
         const int a_g8 = static_cast<int>(__shfl_sync(0xffffffffu, a1, quad | j));
         const int b_n0 = static_cast<int>(__shfl_sync(0xffffffffu, b0, col0 | j));
         const int b_n1 = static_cast<int>(__shfl_sync(0xffffffffu, b0, (col0 + 4u) | j));
-        c0             = __dp4a(a_g, b_n0, c0);
-        c1             = __dp4a(a_g, b_n1, c1);
-        c2             = __dp4a(a_g8, b_n0, c2);
-        c3             = __dp4a(a_g8, b_n1, c3);
+        c0 = pre_sm80::dp4a_s8(a_g, b_n0, c0);
+        c1 = pre_sm80::dp4a_s8(a_g, b_n1, c1);
+        c2 = pre_sm80::dp4a_s8(a_g8, b_n0, c2);
+        c3 = pre_sm80::dp4a_s8(a_g8, b_n1, c3);
     }
 }
 

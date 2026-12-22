@@ -78,10 +78,11 @@ DENSE = dict(enable_moe_block=False, num_experts=None, top_k_experts=None,
              moe_intermediate_size=None)
 
 
-def _release(tmp_path, value_q8=False, dense=False):
+def _release(tmp_path, value_q8=False, dense=False, up_q6=False):
     """A two-block Gemma 4 release: the HF text files and a GGUF in llama.cpp's naming. With
     `value_q8` the sliding block's V is Q8_0 beside Q4_0 Q and K, as a mixed-format quantization
-    stores it. With `dense` the blocks have the MLP alone, as the 31B's do."""
+    stores it. With `dense` the blocks have the MLP alone, as the 31B's do. With `up_q6` the
+    sliding block's MLP up projection is Q6_K beside its Q4_0 gate."""
     hf = tmp_path / "hf"
     hf.mkdir()
     (hf / "config.json").write_text(json.dumps(_hf_config(**(DENSE if dense else {}))))
@@ -129,7 +130,10 @@ def _release(tmp_path, value_q8=False, dense=False):
             vector(g + name + ".weight", (HIDDEN,))
         vector(g + "layer_output_scale.weight", (1,))
         block(g + "ffn_gate.weight", (WIDTH, HIDDEN), TYPE_Q4_0, _q4_0(generator, WIDTH, HIDDEN))
-        block(g + "ffn_up.weight", (WIDTH, HIDDEN), TYPE_Q4_0, _q4_0(generator, WIDTH, HIDDEN))
+        if not full and up_q6:
+            block(g + "ffn_up.weight", (WIDTH, HIDDEN), TYPE_Q6_K, _q6_k(generator, WIDTH, HIDDEN))
+        else:
+            block(g + "ffn_up.weight", (WIDTH, HIDDEN), TYPE_Q4_0, _q4_0(generator, WIDTH, HIDDEN))
         block(g + "ffn_down.weight", (HIDDEN, WIDTH), TYPE_Q4_0, _q4_0(generator, HIDDEN, WIDTH))
         if dense:
             continue
@@ -396,6 +400,26 @@ def test_a_mixed_format_block_keeps_each_projection_in_its_format(tmp_path):
         assert parent("key") == parent("query")
         assert artifact.read_object(bindings[a + "value"]["object"]) == \
             stored["blk.0.attn_v.weight"].tobytes()
+
+
+@pytest.mark.parametrize("dense", [False, True])
+def test_a_mixed_format_mlp_keeps_gate_and_up_in_their_formats(tmp_path, dense):
+    from tools.artifact.reader import Artifact
+
+    hf, path, stored = _release(tmp_path, dense=dense, up_q6=True)
+    output = _convert(tmp_path, hf, path)
+    with Artifact(output) as artifact:
+        bindings = artifact.directory.bindings
+        m = "text/layers/0/mlp/"
+        # The block whose up is Q6_K beside a Q4_0 gate keeps each its own object, byte for byte;
+        # the other block's gate and up, both Q4_0, still share one parent.
+        assert bindings[m + "gate"]["object"] != bindings[m + "up"]["object"]
+        for name, tensor in (("gate", "ffn_gate"), ("up", "ffn_up")):
+            assert artifact.read_object(bindings[m + name]["object"]) == \
+                stored[f"blk.0.{tensor}.weight"].tobytes()
+        f = "text/layers/1/mlp/"
+        parent = lambda name: [part["object"] for part in bindings[f + name]["parts"]]
+        assert parent("up") == parent("gate")
 
 
 def test_the_vision_tower_joins_as_the_vision_component(tmp_path):

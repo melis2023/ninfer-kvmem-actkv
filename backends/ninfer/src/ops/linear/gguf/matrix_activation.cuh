@@ -9,11 +9,11 @@
 // (quantize_moe_glu_activation) share it, so their bytes are the same. Free of the ggml headers,
 // which no NInfer translation unit may see.
 
+#include "../../common/fp8_device.cuh"
 #include "ggml_bridge.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cfloat>

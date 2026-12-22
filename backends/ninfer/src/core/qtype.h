@@ -74,7 +74,16 @@ enum class QType : std::uint16_t {
     // exponent bits are stored there (bits 9-15) with the value's index (bits 0-8).
     BF16_C12_G256 = 36,
     BF16_C12_G320 = 37,
+    // 128 low-nibble-first bytes followed by a binary16 scale and a fractional offset.
+    // The represented value is BF16((code + offset) * scale), with both operations in FP32.
+    FRACTIONAL_Q4_G256 = 38,
+    // Transpose each 4 x 4 array of code bytes for one K32 MMA fragment.
+    FRACTIONAL_Q4_G256_MMA = 39,
 };
+
+[[nodiscard]] constexpr bool is_fractional_q4(QType q) {
+    return q == QType::FRACTIONAL_Q4_G256 || q == QType::FRACTIONAL_Q4_G256_MMA;
+}
 
 [[nodiscard]] constexpr bool is_gguf(QType format) {
     return (format >= QType::GGUF_Q8_0 && format <= QType::GGUF_Q2_0) ||
@@ -118,13 +127,13 @@ struct GgufBlockShape {
     }
 }
 
-struct CodedBf16BlockShape {
+struct RowBlockShape {
     int elements = 0;
     int bytes    = 0;
 };
 
 // The blocks of BF16_C12_*; {0, 0} for every other format.
-[[nodiscard]] constexpr CodedBf16BlockShape coded_bf16_block_shape(QType format) {
+[[nodiscard]] constexpr RowBlockShape coded_bf16_block_shape(QType format) {
     switch (format) {
     case QType::BF16_C12_G256:
         return {256, 400};

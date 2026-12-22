@@ -161,6 +161,30 @@ __launch_bounds__(kSamplerBlock) __global__
     }
 }
 
+__launch_bounds__(kSamplerBlock) __global__
+    void draft_shard_tiles_kernel(const __nv_bfloat16* logits, std::int32_t first,
+                                  std::int32_t valid, std::int32_t rows,
+                                  SamplingWorkspace workspace) {
+    const int col = static_cast<int>(blockIdx.y);
+    const int tile = static_cast<int>(blockIdx.x);
+    const auto* column = logits + std::int64_t(col) * rows;
+    auto* out = workspace.partial_keys +
+                (std::int64_t(col) * workspace.partial_stride + tile) * kSamplerCandidateCap;
+    __shared__ SamplingPartialSort::TempStorage storage;
+    unsigned long long keys[kSamplerItemsPerThread];
+#pragma unroll
+    for (int item = 0; item < kSamplerItemsPerThread; ++item) {
+        const int row = tile * kSamplerPartialTileItems + item * blockDim.x + threadIdx.x;
+        keys[item] = row < valid ? sampling_sort_key(sampling_logit(column[row]), first + row) : 0ull;
+    }
+    SamplingPartialSort(storage).Sort(keys, SamplingKeyGreater{});
+#pragma unroll
+    for (int item = 0; item < kSamplerItemsPerThread; ++item) {
+        const int rank = threadIdx.x * kSamplerItemsPerThread + item;
+        if (rank < kSamplerCandidateCap) { out[rank] = keys[item]; }
+    }
+}
+
 __launch_bounds__(kSamplerGroupBlock) __global__ void sampling_group_finalize_sample_kernel(
     std::int32_t* out, const SamplingConfig* cfg_ptr, const std::int32_t* logical_positions,
     std::int32_t position_offset, std::int32_t purpose, std::int32_t token_domain,

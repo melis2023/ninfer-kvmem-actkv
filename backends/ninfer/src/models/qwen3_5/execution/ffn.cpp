@@ -113,7 +113,7 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
         for (const std::int32_t tokens : {first, last}) {
             bytes = std::max(bytes, ops::detail::sparse_moe_stream_workspace_bytes(
                                         tokens, streamed->weights.routed_gate_up.qtype,
-                                        streamed->weights.routed_down.qtype));
+                                        streamed->weights.routed_down.qtype, false, streamed->weights.top));
         }
         // Small-T grows with the column count up to the prefill frontier, and for a decode or
         // verification call of experts that can miss up to kSparseMoeStreamSmallTMax columns.
@@ -122,18 +122,20 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
             for (const bool small_t_wide : {false, true}) {
                 bytes = std::max(bytes, ops::detail::sparse_moe_stream_workspace_bytes(
                                             tokens, streamed->weights.routed_gate_up.qtype,
-                                            streamed->weights.routed_down.qtype, small_t_wide));
+                                            streamed->weights.routed_down.qtype, small_t_wide,
+                                            streamed->weights.top));
             }
         }
         return bytes;
     }
     if (const auto* moe = std::get_if<ops::SparseMoeWeights>(&parameters)) {
         return ops::sparse_moe_workspace_capacity_bytes(moe->routed_gate_up.qtype,
-                                                        moe->routed_down.qtype, first, last);
+                                                        moe->routed_down.qtype, first, last, moe->top);
     }
     if (const auto* share = std::get_if<MoeShareParameters>(&parameters)) {
         return ops::sparse_moe_share_workspace_capacity_bytes(
-            share->weights.routed_gate_up.qtype, share->weights.routed_down.qtype, first, last);
+            share->weights.routed_gate_up.qtype, share->weights.routed_down.qtype, first, last,
+            share->weights.top);
     }
     const auto& p    = std::get<DenseParameters>(parameters);
     const auto& gu   = p.gate_up.weight;
@@ -354,7 +356,11 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
     {
         auto call = workspace.scope();
         const auto policy = verify ? p.verify_gate_up_policy : p.gate_up.policy;
-        if (input_norm != nullptr) {
+        if (input_norm != nullptr &&
+            ops::linear_swiglu_fused_rmsnorm_fp8_eligible(gu, policy, columns)) {
+            ops::linear_swiglu_fused_rmsnorm_fp8(hidden, *input_norm->weight, input_norm->eps, gu,
+                                                 activation, policy, workspace, stream);
+        } else if (input_norm != nullptr) {
             ops::linear_swiglu_fused_rmsnorm_int8(hidden, *input_norm->weight, input_norm->eps, gu,
                                                   activation, policy, workspace, stream);
         } else {

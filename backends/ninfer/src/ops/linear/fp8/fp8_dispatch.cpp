@@ -3,6 +3,7 @@
 #include "ops/linear/fp8/fp8_shapes.h"
 #include "ops/linear/fp8/fp8_shapes_unified.h"
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/common/device_tier.h"
 #include <array>
 #include <stdexcept>
 
@@ -35,20 +36,30 @@ std::size_t fp8_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k, 
         throw std::invalid_argument("fp8 linear workspace: invalid token interval");
     if (!fp8_registered(n, k)) {
         if (!valid_linear_policy(policy)) throw std::invalid_argument("fp8 linear: unsupported policy");
-        return allows_a8(policy) && fp8_general_uses_a8(max_tokens)
+        return allows_a8(policy) && current_device_blackwell() && fp8_general_uses_a8(max_tokens)
                    ? fp8_a8_workspace_capacity_bytes(max_tokens, k)
                    : 0;
     }
     return capacity_by_table(
         min_tokens, max_tokens,
         [&](std::int32_t width) {
-            return linear_route_table(LinearRouteFamily::Fp8, width, fp8_wide_route_table(policy));
+            return linear_route_table(LinearRouteFamily::Fp8, width, fp8_wide_route_table(policy),
+                                      allows_a8(policy));
         },
         [&](LinearRouteTable table, std::int32_t first, std::int32_t last) -> std::size_t {
             const auto& shape = resolve_shape(n, k, policy, table);
-            if (!allows_a8(policy) || !shape.uses_a8(first, last)) { return 0; }
+            if (!allows_a8(policy) || shape.a8 == nullptr) { return 0; }
+            // A shape's A8 widths need not be contiguous: the sm_89 14336/16384 schedules run A8
+            // only at T=17 before T=32, a hole inside the A16 run. The span therefore reserves the
+            // widest A8 width it reaches (the capacity grows with the width), so the interval
+            // envelope still covers every point query inside it.
+            std::int32_t widest = 0;
+            for (std::int32_t width = last; width >= first; --width) {
+                if (shape.uses_a8(width, width)) { widest = width; break; }
+            }
+            if (widest == 0) { return 0; }
             return fp8_a8_workspace_capacity_bytes(
-                last, k, shape.partial_capacity_bytes ? shape.partial_capacity_bytes(last) : 0);
+                widest, k, shape.partial_capacity_bytes ? shape.partial_capacity_bytes(widest) : 0);
         });
 }
 
@@ -60,12 +71,13 @@ void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPoli
     if (out.dtype == DType::FP32 && registered) {
         const auto& shape = resolve_shape(
             weight.n, weight.k, policy,
-            linear_route_table(LinearRouteFamily::Fp8, x.ne[1], fp8_wide_route_table(policy)));
+            linear_route_table(LinearRouteFamily::Fp8, x.ne[1], fp8_wide_route_table(policy),
+                               allows_a8(policy)));
         if (shape.a16_fp32 != nullptr) return shape.a16_fp32(x, weight, out, stream);
     }
     if (out.dtype == DType::FP32 || !registered) {
         if (!valid_linear_policy(policy)) throw std::invalid_argument("fp8 linear: unsupported policy");
-        if (!registered && allows_a8(policy) && fp8_general_uses_a8(x.ne[1])) {
+        if (!registered && allows_a8(policy) && current_device_blackwell() && fp8_general_uses_a8(x.ne[1])) {
             if (workspace == nullptr)
                 throw std::invalid_argument("fp8 A8 linear requires caller workspace");
             return fp8_general_a8(x, weight, out, *workspace, stream);
@@ -75,7 +87,7 @@ void fp8_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPoli
     const auto& shape =
         resolve_shape(weight.n, weight.k, policy,
                       linear_route_table(LinearRouteFamily::Fp8, x.ne[1],
-                                         fp8_wide_route_table(policy)));
+                                         fp8_wide_route_table(policy), allows_a8(policy)));
     if (!allows_a8(policy) || !shape.uses_a8(x.ne[1], x.ne[1]))
         return shape.a16(x, weight, out, stream);
     if (workspace == nullptr)

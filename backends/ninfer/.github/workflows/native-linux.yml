@@ -3,6 +3,9 @@ name: Native Linux build
 on:
   workflow_call:
     inputs:
+      image:
+        type: string
+        default: debian:13-slim
       cuda:
         type: string
         required: true
@@ -25,6 +28,14 @@ on:
       count:
         type: number
         default: 8
+      shards:
+        description: Whether the package phase adds the snapshots of this run's object shards to the aggregate
+        type: boolean
+        default: true
+      upload_package:
+        description: Pass the verified archive to downstream jobs
+        type: boolean
+        default: true
       version:
         description: Release tag the binaries report; empty outside publication
         type: string
@@ -35,12 +46,13 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 jobs:
   linux:
     name: Linux Debian 13 CUDA ${{ inputs.cuda }} (${{ inputs.archs }})${{ inputs.phase == 'objects' && format(' objects {0}/{1}', inputs.shard, inputs.count) || '' }}
     runs-on: ${{ inputs.runner }}
-    container: ${{ inputs.runner == 'ubuntu-24.04' && fromJSON('{"image":"debian:13-slim","volumes":["/usr/share/dotnet:/host-tools/dotnet","/usr/local/lib/android:/host-tools/android","/opt/hostedtoolcache:/host-tools/toolcache","/opt/ghc:/host-tools/ghc"]}') || '' }}
+    container: ${{ inputs.runner == 'ubuntu-24.04' && fromJSON(format('{{"image":"{0}","volumes":["/usr/share/dotnet:/host-tools/dotnet","/usr/local/lib/android:/host-tools/android","/opt/hostedtoolcache:/host-tools/toolcache","/opt/ghc:/host-tools/ghc"]}}', inputs.image)) || '' }}
     timeout-minutes: 350
     # Each cache family has one writer, including temporary bootstrap runs: a shard writes its own,
     # the package or full build the aggregate. Shard 0 is a false value in an expression, so the
@@ -85,7 +97,10 @@ jobs:
             echo "Free disk without the preinstalled toolchains: $(( $(df -B1 --output=avail /__w | tail -1) >> 30 )) GiB"
           fi
       - name: Install checkout tools
-        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
+        run: |
+          if [[ -z "${NINFER_CI_MEDIA:-}" ]]; then
+            apt-get update -qq && apt-get install -y --no-install-recommends ca-certificates curl git > /dev/null
+          fi
       - name: Check the compiler-cache environment
         run: |
           . /etc/os-release
@@ -98,27 +113,43 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git -C "$GITHUB_WORKSPACE" rev-parse --verify HEAD
       - name: Install Debian build dependencies and official CUDA Toolkit
-        run: .github/scripts/install-linux-release-tools.sh
+        run: |
+          # Python 3.11 becomes available only after this step.
+          mkdir -p build-release
+          .github/scripts/install-linux-release-tools.sh > build-release/toolkit.log 2>&1 || {
+            tail -n 30 build-release/toolkit.log
+            exit 1
+          }
       - id: compiler-cache
         name: Install pinned object cache
-        run: python3.11 .github/scripts/install-compiler-cache.py
+        run: |
+          if [[ -n "${NINFER_CI_MEDIA:-}" ]]; then
+            ccache --version | sed -n '1p'
+          else
+            python3.11 .github/scripts/install-compiler-cache.py
+          fi
       - name: Install HF bucket client
-        run: python3.11 -m pip install --disable-pip-version-check huggingface_hub==1.17.0
+        run: python3.11 -m pip install -qq --disable-pip-version-check huggingface_hub==1.17.0
       - name: Restore completed objects from HF
         id: object-cache
         env:
           PHASE: ${{ inputs.phase }}
+          SHARDS: ${{ inputs.shards }}
           COUNT: ${{ inputs.count }}
         run: |
           # Every phase starts from the aggregate of the last finished build, and on master also from
           # the branch the head commit merged. A shard then adds its own snapshot and later saves
           # only what differs from the aggregate; the package job adds every shard's snapshot over
-          # the aggregate's copies, which a hit in another build may have made newer.
+          # the aggregate's copies, which a hit in another build may have made newer. Without object
+          # jobs the package job needs the aggregate and compiles any changed units itself.
           restore=(python3.11 .github/scripts/hf-build-cache.py restore --directory .cache/objects --merged-branch)
           if [[ "$PHASE" == objects ]]; then
+            restore+=(--warm-start)
             "${restore[@]}" --family "$HF_CACHE_AGGREGATE" --baseline build-cache-baseline.tsv
             echo "HF_CACHE_BASELINE=$PWD/build-cache-baseline.tsv" >> "$GITHUB_ENV"
             "${restore[@]}" --family "$HF_CACHE_FAMILY"
+          elif [[ "$PHASE" == package && "$SHARDS" == false ]]; then
+            "${restore[@]}" --family "$HF_CACHE_AGGREGATE" --required
           elif [[ "$PHASE" == package ]]; then
             "${restore[@]}" --family "$HF_CACHE_AGGREGATE" --baseline build-cache-baseline.tsv
             for (( shard = 0; shard < COUNT; shard++ )); do
@@ -130,9 +161,13 @@ jobs:
           fi
       - name: Verify object-cache reuse and CUDA invalidation
         timeout-minutes: 10
-        run: python3.11 .github/scripts/check-compiler-cache.py
+        run: >-
+          python3.11 .github/scripts/run-cached-build.py --checkpoint-family=
+          --log build-release/cache-probe.log -- python3.11 .github/scripts/check-compiler-cache.py
       - name: Configure release products
-        run: .github/scripts/configure-linux-build.sh OFF
+        run: >-
+          python3.11 .github/scripts/run-cached-build.py --checkpoint-family=
+          --log build-release/configure.log -- .github/scripts/configure-linux-build.sh ${{ inputs.phase == 'objects' && 'objects' || 'OFF' }}
       - name: Check compiler resource budget
         id: capacity
         run: python3.11 .github/scripts/check-build-capacity.py --jobs ${{ inputs.jobs }}
@@ -163,7 +198,9 @@ jobs:
         run: python3.11 .github/scripts/hf-build-cache.py save --directory .cache/objects --family "$HF_CACHE_FAMILY"
       - name: Package and verify Linux binaries
         if: inputs.phase != 'objects'
-        run: NINFER_BUILD_ROOT="$PWD/build-release" scripts/package-release.sh
+        run: >-
+          NINFER_BUILD_ROOT="$PWD/build-release" python3.11 .github/scripts/run-cached-build.py
+          --checkpoint-family= --log build-release/package.log -- scripts/package-release.sh
       - name: Preserve Linux archive in HF and verify its checksum
         if: inputs.phase != 'objects'
         timeout-minutes: 60
@@ -171,17 +208,57 @@ jobs:
       - uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
-        if: inputs.phase != 'objects'
+        if: inputs.upload_package && inputs.phase != 'objects'
         with:
           name: native-linux-cuda-${{ inputs.cuda }}
           path: |
-            dist/*.tar.gz.*
+            dist/*.tar.zst.*
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
           compression-level: 0
-          retention-days: 7
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish != 'true' && 7 || 1 }}
+      # Only master supplies public compiler entries. All private saves have finished.
+      - name: Identify the public CUDA cache
+        if: inputs.phase != 'objects' && github.ref == 'refs/heads/master'
+        id: public-key
+        continue-on-error: true
+        run: .github/scripts/linux-toolchain.sh cache-key >> "$GITHUB_OUTPUT"
+      - name: Check for an existing cache for fork builds
+        if: steps.public-key.outputs.key
+        id: public-cache
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/cache/restore@v6
+        with:
+          lookup-only: true
+          path: .cache/public-objects
+          key: ${{ steps.public-key.outputs.key }}
+          restore-keys: ${{ steps.public-key.outputs.key }}-
+      - name: Add master's CI objects for test targets
+        if: steps.public-key.outputs.key && !steps.public-cache.outputs.cache-matched-key
+        continue-on-error: true
+        timeout-minutes: 2
+        run: >-
+          python3.11 .github/scripts/hf-build-cache.py restore --directory .cache/objects
+          --family "ci-linux-cuda-$CUDA_VERSION-v1" --source-ref refs/heads/master --optional
+      - name: Select shareable compiler entries
+        id: stage-objects
+        if: steps.public-key.outputs.key && !steps.public-cache.outputs.cache-matched-key
+        continue-on-error: true
+        run: python3.11 .github/scripts/stage-compiler-cache.py
+      - name: Share master ccache results and manifests with fork builds
+        if: steps.stage-objects.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 3
+        uses: actions/cache/save@v6
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
+        with:
+          path: .cache/public-objects
+          # A cancelled upload can leave its key reserved.
+          key: ${{ steps.public-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Preserve build diagnostics
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs

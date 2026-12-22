@@ -12,6 +12,7 @@ on:
       - '.github/workflows/linux-cache-bootstrap.yml'
       - 'scripts/package-release.ps1'
       - 'scripts/package-linux-release.py'
+      - 'scripts/release_archive.py'
       - 'scripts/assemble-universal-release.py'
       - 'apps/launcher/**'
       - 'cmake/NinferRuntime.cmake'
@@ -32,8 +33,12 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - run: sudo apt-get update && sudo apt-get install -y patchelf ccache
-      - run: python -m unittest discover -s tests/release -v
+      - run: .github/scripts/install-ubuntu-packages.sh patchelf ccache zstd
+      - run: python -m unittest discover -b -q -s tests/release
+      # A release starts from a merge, which may precede its CI: stop it on the source rules that
+      # take a second to check.
+      - run: python scripts/check-include-boundaries.py
+      - run: python scripts/check-test-entries.py
   windows-lifecycle:
     runs-on: windows-2022
     timeout-minutes: 10
@@ -42,12 +47,16 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      - name: Parse Windows packager
+      - name: Parse the PowerShell scripts
         shell: pwsh
         run: |
-          $parseErrors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile("$pwd/scripts/package-release.ps1", [ref]$null, [ref]$parseErrors) | Out-Null
-          if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
-      - run: python -m unittest discover -s tests/release -p test_build_lifecycle.py -v
-      - run: python -m unittest discover -s tests/release -p test_windows_kernel_dll.py -v
-      - run: python -m unittest discover -s tests/release -p test_portable_runtime.py -v
+          foreach ($script in 'package-release.ps1', 'setup-chat.ps1', 'standalone-windows/install.ps1') {
+            $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile("$pwd/scripts/$script", [ref]$null, [ref]$parseErrors) | Out-Null
+            if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+          }
+      - run: python -m unittest discover -b -q -s tests/release -p test_build_lifecycle.py
+      - run: python -m unittest discover -b -q -s tests/release -p test_windows_kernel_dll.py
+      - run: python -m unittest discover -b -q -s tests/release -p test_windows_launcher.py
+      - run: python -m unittest discover -b -q -s tests/release -p test_windows_installer.py
+      - run: python -m unittest discover -b -q -s tests/release -p test_portable_runtime.py

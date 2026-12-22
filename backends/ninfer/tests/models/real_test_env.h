@@ -27,13 +27,13 @@ inline KvCacheStorage kv_from_env() {
     throw std::invalid_argument("NINFER_TEST_KV: unknown KV storage");
 }
 
-// `variable`: host or disk places the routed experts; the device by default.
+// `variable`: device, host or disk places the routed experts; the device by default.
 inline ExpertResidency experts_from_env(const char* variable) {
     const char* place = std::getenv(variable);
-    if (place == nullptr) { return ExpertResidency::Device; }
+    if (place == nullptr || std::string_view(place) == "device") { return ExpertResidency::Device; }
     if (std::string_view(place) == "host") { return ExpertResidency::Host; }
     if (std::string_view(place) == "disk") { return ExpertResidency::Disk; }
-    throw std::invalid_argument("the experts' place is host or disk");
+    throw std::invalid_argument("the experts' place is device, host or disk");
 }
 
 } // namespace ninfer::test

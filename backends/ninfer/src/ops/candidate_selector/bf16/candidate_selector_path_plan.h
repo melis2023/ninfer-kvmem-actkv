@@ -12,15 +12,12 @@ struct SelectorWorkspace {
     Tensor edges;
 };
 
-// A codebook row's format: BF16 values, ggml Q4_0 blocks (18 bytes a block), or Q8_0 (34).
-inline constexpr int kCodebookBf16 = 0, kCodebookQ4 = 1, kCodebookQ8 = 2;
-
-// The two codebooks' rows: BF16, or ggml Q4_0 / Q8_0 rows of 256 values in 8 blocks.
+// The two codebooks' rows: BF16, or (q4) ggml Q4_0 rows of 256 values in 8 blocks of 18 bytes.
 struct SelectorCodebooks {
     const void* predecessor = nullptr;
     const void* successor   = nullptr;
     std::size_t bytes       = 0; // each codebook's
-    int format              = kCodebookBf16;
+    bool q4                 = false;
 };
 
 SelectorRoute candidate_selector_path_route(int steps, int batch);
@@ -42,5 +39,5 @@ void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor&
                                       const Tensor& base_positions, const SamplingConfig* configs,
                                       Tensor& drafts, Tensor& proposal_q, float* confidence,
                                       float edge_softcap, bool coupled, WorkspaceArena& workspace,
-                                      cudaStream_t stream);
+                                      cudaStream_t stream, const Tensor* edges);
 } // namespace ninfer::ops::detail

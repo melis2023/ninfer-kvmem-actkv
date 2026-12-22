@@ -1,5 +1,6 @@
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "ops/common/device_tier.h"
 #include "ops/linear_swiglu/linear_swiglu_test_common.h"
 #include "ninfer/ops/linear_swiglu.h"
 #include "ops/linear/common/route_table.h"
@@ -26,8 +27,8 @@ struct UnifiedTable {
 
 int check_negative_gate() {
     using namespace ninfer;
-    // A card that cannot select the unified table (unified_linear_routes) has no such route.
-    if (!ops::detail::unified_linear_routes_here()) { return 0; }
+    // The unified table's A8 schedule is its TMA route, which only the 120a image has.
+    if (!ops::current_device_blackwell()) { return 0; }
     const UnifiedTable unified;
     namespace qw = test::quantized_weight;
     if (test::cuda_unavailable()) return 0;

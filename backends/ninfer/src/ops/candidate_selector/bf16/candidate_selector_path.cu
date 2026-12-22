@@ -17,12 +17,12 @@ struct DeviceArgs {
     const float* unary;
     const __nv_bfloat16* hidden;
     const std::int32_t* anchors;
-    // BF16 rows of kRank values, or ggml Q4_0 / Q8_0 rows of kRank / 32 blocks: a binary16 scale
-    // d and 16 bytes of codes (Q4_0, value j = d * (q_j - 8), q_j the low nibble of byte j (j < 16)
-    // or the high nibble of byte j - 16) or 32 int8 codes (Q8_0, value j = d * q_j).
+    // BF16 rows of kRank values, or (q4) ggml Q4_0 rows of kRank / 32 blocks: a binary16 scale d
+    // and 16 bytes of codes, value j = d * (q_j - 8), q_j the low nibble of byte j (j < 16) or the
+    // high nibble of byte j - 16.
     const void* predecessor;
     const void* successor;
-    int format; // kCodebookBf16, kCodebookQ4 or kCodebookQ8
+    bool q4;
     const std::int32_t* positions;
     const SamplingConfig* configs;
     std::int32_t* drafts;
@@ -40,7 +40,6 @@ __device__ __forceinline__ bool coupled_row(const DeviceArgs& a, int batch) {
 }
 
 constexpr int kQ4BlockBytes = 18, kQ4RowBytes = kRank / 32 * kQ4BlockBytes;
-constexpr int kQ8BlockBytes = 34, kQ8RowBytes = kRank / 32 * kQ8BlockBytes;
 
 // A Gumbel row's truncation of its candidates, the target's filters (SamplingConfig): top_k <= 0
 // keeps every candidate.
@@ -67,16 +66,15 @@ struct alignas(16) SelectorShared {
     Truncation cut;
 };
 
-// The probabilities written here are the same FP32 values consumed by the draw. A
-// positive-temperature row first truncates its candidates as the target truncates its own
+// The probabilities written here are the same FP32 values consumed by the draw. A Gumbel row
+// (`gumbel`, coupled_row()) first truncates its candidates as the target truncates its own
 // (sampling_normalize_support): the `cut.top_k` highest edges (the lower lane first on a tie), of
 // those the ones whose weight is at least `cut.min_p` of the largest, and of those the shortest
-// run in edge order whose weight reaches `cut.top_p` of the top-k candidates' weight. A Gumbel row
-// then takes the lane whose log probability plus the Gumbel noise of its token `token` at (seed,
-// position, kSamplePurposeDecode) is largest, as sampling_pick() scores the target's candidates;
-// the lower lane wins a tie. Any other positive-temperature row draws by inverse CDF from the
-// truncated distribution. Without the truncation a draw would often fall on a candidate the
-// target's filters exclude, which no verification keeps.
+// run in edge order whose weight reaches `cut.top_p` of the top-k candidates' weight. It then takes
+// the lane whose log probability plus the Gumbel noise of its token `token` at (seed, position,
+// kSamplePurposeDecode) is largest, as sampling_pick() scores the target's candidates; the lower
+// lane wins a tie. Without the truncation a draw would often fall on a candidate the target's
+// filters exclude, which no verification keeps.
 __device__ int draw_from(float edge, float maximum, float temperature, unsigned long long seed,
                          int position, bool gumbel, const Truncation& cut, int token, float* q) {
     const int lane = threadIdx.x & 31;
@@ -88,33 +86,28 @@ __device__ int draw_from(float edge, float maximum, float temperature, unsigned 
         return selected;
     }
     float weight = lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F;
-    // Every positive-temperature row truncates its candidates as the target truncates its own
-    // (sampling_normalize_support): the `cut.top_k` highest edges (the lower lane first on a tie),
-    // of those the ones whose weight is at least `cut.min_p` of the largest, and of those the
-    // shortest run in edge order whose weight reaches `cut.top_p` of the top-k candidates' weight.
-    // A Gumbel row couples its filtered candidates to the target's keyed noise afterwards; any
-    // other positive-temperature row draws by inverse CDF from the same truncated distribution.
-    // Without the truncation a draw would often fall on a candidate the target's filters exclude,
-    // which no verification keeps.
-    const float mine = lane < kCandidates ? edge : -CUDART_INF_F;
-    int rank         = 0;
-    float ahead      = 0.0F;
+    if (gumbel) {
+        // This lane's rank by edge and the weight of the lanes ranked ahead of it.
+        const float mine = lane < kCandidates ? edge : -CUDART_INF_F;
+        int rank         = 0;
+        float ahead      = 0.0F;
 #pragma unroll
-    for (int j = 0; j < kCandidates; ++j) {
-        const float other  = __shfl_sync(kFullWarpMask, mine, j);
-        const float before = __shfl_sync(kFullWarpMask, weight, j);
-        if (other > mine || (other == mine && j < lane)) {
-            ++rank;
-            ahead += before;
+        for (int j = 0; j < kCandidates; ++j) {
+            const float other  = __shfl_sync(kFullWarpMask, mine, j);
+            const float before = __shfl_sync(kFullWarpMask, weight, j);
+            if (other > mine || (other == mine && j < lane)) {
+                ++rank;
+                ahead += before;
+            }
         }
+        const int k      = cut.top_k <= 0 ? kCandidates : min(cut.top_k, kCandidates);
+        const bool top_k = lane < kCandidates && rank < k;
+        const float pool = warp_sum(top_k ? weight : 0.0F);
+        bool kept        = top_k;
+        if (cut.min_p > 0.0F && weight < cut.min_p) kept = false; // the largest weight is 1
+        if (cut.top_p < 1.0F && rank > 0 && !(ahead < cut.top_p * pool)) kept = false;
+        weight = kept ? weight : 0.0F;
     }
-    const int k         = cut.top_k <= 0 ? kCandidates : min(cut.top_k, kCandidates);
-    const bool in_top_k = lane < kCandidates && rank < k;
-    const float pool    = warp_sum(in_top_k ? weight : 0.0F);
-    bool kept           = in_top_k;
-    if (cut.min_p > 0.0F && weight < cut.min_p) kept = false; // the largest weight is 1
-    if (cut.top_p < 1.0F && rank > 0 && !(ahead < cut.top_p * pool)) kept = false;
-    weight = kept ? weight : 0.0F;
     const float probability = weight / warp_sum(weight);
     if (lane < kCandidates) q[lane] = probability;
     if (gumbel) {
@@ -142,8 +135,7 @@ __device__ int draw_from(float edge, float maximum, float temperature, unsigned 
 }
 
 // A warp's draw; with `confidence`, lane 0 also stores the drawn candidate's probability under
-// the draw's own proposal distribution (the truncated selector law at a positive temperature, the
-// greedy one-hot at zero).
+// the softmax of the edges at temperature 1.
 __device__ int draw_rank(float edge, float temperature, unsigned long long seed, int position,
                          bool gumbel, const Truncation& cut, int token, float* q,
                          float* confidence) {
@@ -152,8 +144,10 @@ __device__ int draw_rank(float edge, float temperature, unsigned long long seed,
     const int selected =
         draw_from(edge, maximum, temperature, seed, position, gumbel, cut, token, q);
     if (confidence != nullptr) {
-        __syncwarp(kFullWarpMask);
-        if (lane == 0) *confidence = q[selected];
+        const float weight = lane < kCandidates ? __expf(edge - maximum) : 0.0F;
+        const float total  = warp_sum(weight);
+        const float mine   = __shfl_sync(kFullWarpMask, weight, selected);
+        if (lane == 0) *confidence = mine / total;
     }
     return selected;
 }
@@ -167,28 +161,18 @@ __device__ __forceinline__ float q4_value(const unsigned char* row, int r) {
     return d * static_cast<float>(code - 8);
 }
 
-// Value r of a Q8_0 codebook row, exact in FP32.
-__device__ __forceinline__ float q8_value(const unsigned char* row, int r) {
-    const unsigned char* block = row + (r >> 5) * kQ8BlockBytes;
-    const float d              = __half2float(*reinterpret_cast<const __half*>(block));
-    const auto code = static_cast<signed char>(block[2 + (r & 31)]);
-    return d * static_cast<float>(code);
-}
-
 __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& shared) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     int token = lane == 0 ? a.ids[column * kCandidates + warp] : 0;
     token     = __shfl_sync(kFullWarpMask, token, 0);
-    if (a.format != kCodebookBf16) {
+    if (a.q4) {
         // Lane l decodes values [8 (l % 4), 8 (l % 4) + 8) of block l / 4 of its warp's candidate.
-        const bool q4   = a.format == kCodebookQ4;
         const auto* row = static_cast<const unsigned char*>(a.successor) +
-                          static_cast<std::int64_t>(token) * (q4 ? kQ4RowBytes : kQ8RowBytes);
+                          static_cast<std::int64_t>(token) * kQ4RowBytes;
         const int first = (lane >> 2) * 32 + (lane & 3) * 8;
 #pragma unroll
         for (int k = 0; k < 8; ++k)
-            shared.decoded[warp * kRank + first + k] =
-                q4 ? q4_value(row, first + k) : q8_value(row, first + k);
+            shared.decoded[warp * kRank + first + k] = q4_value(row, first + k);
     } else {
         cp_async<16, Cache::cg>(&shared.successors[warp * kRank + lane * 8],
                                 static_cast<const __nv_bfloat16*>(a.successor) +
@@ -200,18 +184,15 @@ __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& share
     if (tid < kRank) {
         const std::int64_t predecessor = shared.predecessor;
         const float value =
-            a.format == kCodebookQ4
-                ? q4_value(static_cast<const unsigned char*>(a.predecessor) +
-                               predecessor * kQ4RowBytes, tid)
-            : a.format == kCodebookQ8
-                ? q8_value(static_cast<const unsigned char*>(a.predecessor) +
-                               predecessor * kQ8RowBytes, tid)
-                : __bfloat162float(static_cast<const __nv_bfloat16*>(
-                      a.predecessor)[predecessor * kRank + tid]);
+            a.q4 ? q4_value(static_cast<const unsigned char*>(a.predecessor) +
+                                predecessor * kQ4RowBytes,
+                            tid)
+                 : __bfloat162float(static_cast<const __nv_bfloat16*>(
+                       a.predecessor)[predecessor * kRank + tid]);
         shared.product[tid] =
             value * __bfloat162float(a.hidden[static_cast<std::int64_t>(column) * kRank + tid]);
     }
-    if (a.format == kCodebookBf16) cp_wait<0>();
+    if (!a.q4) cp_wait<0>();
     __syncthreads();
     {
         const int c = warp;
@@ -219,9 +200,8 @@ __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& share
 #pragma unroll
         for (int r = lane; r < kRank; r += 32)
             sum = fmaf(shared.product[r],
-                       a.format != kCodebookBf16
-                           ? shared.decoded[c * kRank + r]
-                           : __bfloat162float(shared.successors[c * kRank + r]),
+                       a.q4 ? shared.decoded[c * kRank + r]
+                            : __bfloat162float(shared.successors[c * kRank + r]),
                        sum);
         sum = warp_reduce_sum(sum);
         if (lane == 0) {
@@ -324,7 +304,7 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                           static_cast<const std::int32_t*>(anchors.data),
                           codebooks.predecessor,
                           codebooks.successor,
-                          codebooks.format,
+                          codebooks.q4,
                           static_cast<const std::int32_t*>(base_positions.data),
                           configs,
                           static_cast<std::int32_t*>(drafts.data),

@@ -1,6 +1,7 @@
 #include "serve/request_validation.h"
 
 #include "text/bad_words.h"
+#include "text/banned_scripts.h"
 
 #include <algorithm>
 #include <cctype>
@@ -122,6 +123,31 @@ std::vector<std::string> parse_bad_words_field(const RequestJson& body) {
         return text::normalize_bad_words(words);
     } catch (const std::invalid_argument& e) {
         bad_request(e.what(), "bad_words", "invalid_bad_words");
+    }
+}
+
+std::optional<std::vector<std::string>> parse_banned_scripts_field(const RequestJson& body) {
+    if (!body.contains("banned_scripts") || body.at("banned_scripts").is_null()) {
+        return std::nullopt;
+    }
+    const RequestJson& field = body.at("banned_scripts");
+    if (!field.is_array()) {
+        bad_request("banned_scripts must be an array of strings", "banned_scripts",
+                    "invalid_banned_scripts");
+    }
+    std::vector<std::string> names;
+    names.reserve(field.size());
+    for (const RequestJson& value : field) {
+        if (!value.is_string()) {
+            bad_request("banned_scripts entries must be strings", "banned_scripts",
+                        "invalid_banned_scripts");
+        }
+        names.push_back(value.get<std::string>());
+    }
+    try {
+        return text::normalize_banned_scripts(names);
+    } catch (const std::invalid_argument& e) {
+        bad_request(e.what(), "banned_scripts", "invalid_banned_scripts");
     }
 }
 

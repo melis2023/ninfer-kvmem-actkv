@@ -17,6 +17,7 @@
 //    activation's own error. Skipped where moe_matrix_fp4 does not hold.
 
 #include "core/device_buffer.h"
+#include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_bf16.h>
@@ -431,6 +432,15 @@ int main() {
             // Edge0-145B's latent experts.
             failures += run("latent gate", 640, 1792, tokens, 1, Input::F32, rng);
             failures += run("latent down", 1792, 640, tokens, 1, Input::Bf16, rng);
+        }
+        {
+            // At 12 tokens the Edge0 gate's average of five pairs per expert fits a 16-column
+            // tile. A wider tile must still reproduce the independently decoded FP4 product.
+            const auto type = std::to_string(int(gguf::GgmlType::NVFP4));
+            const ops::DeviceRouteForce force("gguf_moe_tile_fp4/" + type + "/640x1792/" +
+                                                   std::to_string(kExperts),
+                                               "32");
+            failures += run("latent gate, profiled tile", 640, 1792, 12, 1, Input::F32, rng);
         }
         std::cout << (failures == 0 ? "PASS" : "FAIL") << '\n';
         return failures == 0 ? 0 : 1;

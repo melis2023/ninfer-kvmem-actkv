@@ -1,15 +1,16 @@
+#include "ninfer/expert_limits.h"
 #include "ninfer/ops/moe_experts.h"
 
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/qtype.h"
 #include "ops/common/blackwell_routes.h"
+#include "ops/common/fp8_device.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/linear/fp8/fp8_a16_codec.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_fp8.h>
 
 #include <cstdint>
 #include <stdexcept>
@@ -29,7 +30,7 @@ struct RouteGroups {
     int* pairs = nullptr;
     int2* tiles = nullptr;
     int capacity = 0;
-    int top      = 0; // routed experts a token (the shared expert is the extra slot)
+    int top = 0;
 };
 
 __global__ void count_routes(const int* ids, int count, int* counts) {
@@ -264,7 +265,7 @@ __device__ float dot(const Weight& w, int row, const Source* x, const signed cha
             const int words = packed_four<Format, K>(w, row, column, weight_scale);
             if constexpr (A8) {
                 const int input = *reinterpret_cast<const int*>(q + column);
-                sum = fmaf(float(__dp4a(words, input, 0)),
+                sum = fmaf(float(pre_sm80::dp4a_s8(words, input, 0)),
                            weight_scale * x_scales[column / 32], sum);
             } else {
 #pragma unroll
@@ -288,83 +289,19 @@ void validate(const NativeExpertTable& bank) {
 
 // Qwen3.8-Flash-Next: hidden 2560, experts 640 wide, ten a token.
 namespace flash_next {
-constexpr int kHidden = 2560, kWidth = 640, kTop = 10, kSlots = kTop + 1;
+constexpr int kHidden = 2560, kWidth = 640;
 #include "ops/moe_experts/moe_experts_native_geometry.cuh"
 } // namespace flash_next
 
 // Qwen4-35B-A3B: hidden 2048, experts 512 wide, eight a token.
 namespace moe_a3b {
-constexpr int kHidden = 2048, kWidth = 512, kTop = 8, kSlots = kTop + 1;
+constexpr int kHidden = 2048, kWidth = 512;
 #include "ops/moe_experts/moe_experts_native_geometry.cuh"
 } // namespace moe_a3b
 
 } // namespace
 
-namespace {
-std::size_t q8_scale_offset(std::int32_t rows, std::int32_t cols) {
-    const std::size_t base = std::size_t(rows) * std::size_t(cols);
-    return (base + 255) / 256 * 256;
-}
-
-// The int8 fallback's re-quantization: one thread per (row, group) widens the group's 32 E4M3 codes
-// (exactly, through the A16 codec's pair converter), scales them by the row's BF16 scale, and
-// re-quantizes symmetrically around zero with one FP16 scale for the group -- the RowSplit Q8
-// layout the native kernel's Q8 route reads (record = row*groups+group, lane within the record).
-__global__ void dequant_e4m3_row_to_q8_kernel(std::int32_t rows, std::int32_t groups,
-                                              const std::uint8_t* codes,
-                                              const __nv_bfloat16* row_scales,
-                                              std::uint8_t* out_codes, __half* out_scales) {
-    const int idx = int(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= rows * groups) { return; }
-    const int row = idx / groups, group = idx % groups;
-    const float row_scale = __bfloat162float(row_scales[row]);
-    const std::uint8_t* src = codes + std::int64_t(row) * (groups * 32) + group * 32;
-    float values[32];
-    float amax = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        detail::Fp8A16PairBits w;
-        // Widen the E4M3 code exactly (pair converter, low half) and apply the row scale.
-        w.bits = detail::fp8_e4m3x2_to_bf16x2_bits(static_cast<unsigned>(src[i]) |
-                                                   (static_cast<unsigned>(src[i]) << 8));
-        const float v = __bfloat162float(w.pair.x) * row_scale;
-        values[i] = v;
-        amax = fmaxf(amax, fabsf(v));
-    }
-    const __half scale = __float2half(amax > 0.0f ? amax / 127.0f : 1.0f);
-    const float sf = __half2float(scale);
-    out_scales[std::int64_t(row) * groups + group] = scale;
-    std::uint8_t* dst = out_codes + (std::int64_t(row) * groups + group) * 32;
-#pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        int q = __float2int_rn(values[i] / sf);
-        q = q > 127 ? 127 : (q < -127 ? -127 : q);
-        dst[i] = static_cast<std::uint8_t>(static_cast<signed char>(q));
-    }
-}
-} // namespace
-
-void dequant_e4m3_row_to_q8(const void* codes, const void* scales, std::int32_t rows,
-                            std::int32_t cols, void* out, cudaStream_t stream) {
-    require(rows > 0 && cols > 0 && cols % 32 == 0,
-            "dequant_e4m3_row_to_q8: rows and cols must be positive and cols a multiple of 32");
-    const int groups = cols / 32;
-    const std::size_t scale_off = q8_scale_offset(rows, cols);
-    auto* out_codes = static_cast<std::uint8_t*>(out);
-    auto* out_scales = reinterpret_cast<__half*>(static_cast<std::uint8_t*>(out) + scale_off);
-    const int total = rows * groups;
-    dequant_e4m3_row_to_q8_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-        rows, groups, static_cast<const std::uint8_t*>(codes),
-        static_cast<const __nv_bfloat16*>(scales), out_codes, out_scales);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-std::size_t q8_row_split_parent_bytes(std::int32_t rows, std::int32_t cols) {
-    const int groups = cols / 32;
-    return q8_scale_offset(rows, cols) + std::size_t(rows) * std::size_t(groups) * 2;
-}
-
-Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bool integer_a8) {
+Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bool use_a8) {
     const auto role = [&](int width, int hidden) {
         return (rows == width && columns == hidden) || (rows == hidden && columns == width);
     };
@@ -377,7 +314,7 @@ Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bo
     const Weight w = native_weight(input.weight, 0.0F, /*expert_bank=*/true);
     require(supported(w.qtype), "native experts require BF16, Q2/Q4/Q5/Q6/Q8 or FP8 E4M3 row");
     if (w.qtype == QType::BF16) {
-        require(w.layout == QuantLayout::Contiguous && !integer_a8,
+        require(w.layout == QuantLayout::Contiguous && !use_a8,
                 "BF16 expert requires contiguous A16 operands");
     } else if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
         // Row-scaled E4M3: one BF16 scale per output row; the binding may be a row-range slice of
@@ -391,16 +328,17 @@ Weight prepare_native_expert(const WeightInput& input, int rows, int columns, bo
                     ((w.qtype != QType::Q5_G64_FP16 && w.qtype != QType::Q6_G64_FP16) || w.qhigh),
                 "native expert requires complete row-split planes");
     }
-    require(!integer_a8 || input.policy != LinearPolicy::A16Only,
-            "integer A8 expert arithmetic exceeds the source activation permission");
-    require(w.qtype != QType::FP8_E4M3FN_ROW_BF16 || input.policy == LinearPolicy::AllowA8,
-            "FP8 E4M3 expert requires the AllowA8 activation policy");
+    require(!use_a8 || input.policy != LinearPolicy::A16Only,
+            "A8 expert arithmetic exceeds the source activation permission");
+    require(w.qtype != QType::FP8_E4M3FN_ROW_BF16 || !use_a8 ||
+                input.policy == LinearPolicy::AllowA8,
+            "FP8 A8 expert arithmetic requires the AllowA8 activation policy");
     return w;
 }
 
 // Flash-Next's geometry bounds the other's in every allocation.
-std::size_t moe_experts_native_workspace_bytes(int tokens) {
-    return flash_next::workspace_bytes(tokens);
+std::size_t moe_experts_native_workspace_bytes(int tokens, int top) {
+    return flash_next::workspace_bytes(tokens, top);
 }
 
 void moe_experts_native(const Tensor& m, const Tensor& ids, const Tensor& weights,

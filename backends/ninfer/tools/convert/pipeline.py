@@ -1,4 +1,4 @@
-"""Complete conversion from a configured logical model to a v3 file collection."""
+"""Complete conversion from a configured logical model to a NInfer file collection."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import torch
 
 from tools.artifact.schema import ResourceSpec
 from tools.artifact.tensor_output import TensorOutput
-from tools.artifact.writer import ArtifactWriter
+from tools.artifact.writer import DEFAULT_VERSION, ArtifactWriter
 
 from .model import Model
 from .recipe import Recipe, WeightJob
@@ -74,6 +74,7 @@ def convert(
     device: str = "cuda",
     rows_per_chunk: int = 512,
     max_file_bytes: int | None = None,
+    artifact_version: int = DEFAULT_VERSION,
     progress: Callable[[int, int, WeightJob], None] | None = None,
     check: Callable[[], None] | None = None,
 ) -> dict:
@@ -146,6 +147,7 @@ def convert(
         metadata=metadata,
         provenance=provenance,
         max_file_bytes=max_file_bytes,
+        version=artifact_version,
     ) as writer:
         for object_id, data in model.resources.items():
             writer.write_object(object_id, data)
@@ -167,6 +169,7 @@ def convert(
         if check is not None:
             check()
         report["quantization_error"] = _error_summary(report["methods"], costs)
+        report["artifact_version"] = writer.version
         report["artifact_id"] = writer.artifact_id.hex()
         report["files"] = [
             {

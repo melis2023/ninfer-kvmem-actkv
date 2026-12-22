@@ -1,9 +1,9 @@
-"""FP64 reference forward of Qwen3.8-Flash-Next with a recurrent-depth loop adapter.
+"""FP64 reference forward of Qwen3.8-Flash-Next or Qwen4-35B-A3B with a recurrent-depth loop adapter.
 
 An independent transcription of jasontitus/loopedqwen-next's looped forward
 (`LoopedQwen4Exp.forward_from_anchor` and loop_math.py's `FourStreamWorkspaceEntry`,
 `GroupedCrossPassMixer`, `HorizonLoRALinear`, `LoRARouterWrapper` and `apply_loop_cd_hidden`, at
-176ba96) over tools/reference/qwen4_exp.py's blocks, for golden values. Every value is FP64 over
+8288d80) over tools/reference/qwen4_exp.py's blocks, for golden values. Every value is FP64 over
 the checkpoint's BF16 weights and the adapter's FP32 tensors, read here from the author's files
 (alesha-pro's version 3 or loopedqwen-next's version 1), not from a converted artifact.
 
@@ -17,7 +17,10 @@ per stream, n_* RMS norms over H with their gains, s_hat = n_s(s_{p-1}) times th
 (mul_ref_rms) or n_s(s_{p-1}) scaled to the anchor's RMS (rms_match); the gates are base + pass
 row + remaining row. Before each mixer layer of the core the stack becomes
 x + dkappa x + gamma B (A n(m)), m the previous pass's core exit (core_exit) or the stack that
-entered this mixer layer in the previous pass (layer_tap). The core's projections then add
+entered this mixer layer in the previous pass (layer_tap). An adapter with `delta_rms_match`
+(Looped Qwen4-35B-A3B) scales each delta to the value it updates, per stream: the entry adds
+tanh(g_m) d rms(anchor) / rms(d), d its low-rank delta, and a mixer gives
+x + tanh(dkappa) x + tanh(gamma) d rms(x) / rms(d). The core's projections then add
 (alpha / r) B ((A x) (1 + pass + remaining)); pass row min(p - 1, slots - 1, trained - 2),
 remaining row min(T - 1 - p, ...). The router's update adds to its logits before the softmax.
 With T > 1 the coda's updates (ungated) apply to the layers [core_end, core_end + coda); LoopCD
@@ -82,6 +85,7 @@ class LoopAdapter:
         self.s_hat = lc.get("s_hat_mode", "mul_ref_rms" if v3 else "rms_match")
         self.cd_scope = lc.get("loop_cd_rms_mode", "global" if v3 else "per_stream")
         self.cd_rms_match = bool(lc.get("loop_cd_rms_match", True))
+        self.delta_match = bool(lc.get("delta_rms_match", False))
         self.max_passes = int(lc.get("max_passes", 8))
         trained = lc.get("max_trained_passes")
         if trained is None:
@@ -161,8 +165,12 @@ def entry(adapter: LoopAdapter, anchor, state, gates):
               + adapter.stack_vector(w + f"g_{g}_rem", streams)[gates[1]]
               for g in ("state", "mix"))
     flat = torch.cat([ns.flatten(1), na.flatten(1)], dim=1)
-    delta = ((flat @ adapter.tensor(w + "entry_a").T) @ adapter.tensor(w + "entry_b").T)
-    return anchor + torch.tanh(gs) * (s_hat - anchor) + gm * delta.view_as(anchor)
+    delta = ((flat @ adapter.tensor(w + "entry_a").T)
+             @ adapter.tensor(w + "entry_b").T).view_as(anchor)
+    if adapter.delta_match:
+        return (anchor + torch.tanh(gs) * (s_hat - anchor)
+                + torch.tanh(gm) * (delta * (rms(anchor) / rms(delta))))
+    return anchor + torch.tanh(gs) * (s_hat - anchor) + gm * delta
 
 
 def mixer(adapter: LoopAdapter, layer, x, source, gates):
@@ -177,6 +185,8 @@ def mixer(adapter: LoopAdapter, layer, x, source, gates):
     dk = (adapter.stack_vector(p + "delta_kappa", streams)
           + adapter.stack_vector(p + "dkappa_pass", streams)[gates[0]]
           + adapter.stack_vector(p + "dkappa_rem", streams)[gates[1]])
+    if adapter.delta_match:
+        return x + torch.tanh(dk) * x + torch.tanh(g) * (delta * (rms(x) / rms(delta)))
     return x + dk * x + g * delta
 
 

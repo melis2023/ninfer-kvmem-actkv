@@ -353,6 +353,29 @@ void numerical_failures(const char* artifact, const std::vector<TokenId>& source
             std::to_string(second.reused_prompt_tokens) + " after the fault=" +
             std::to_string(third.reused_prompt_tokens));
     }
+    // The short branch completes first. The next one exceeds the 2048-token prompt chunk
+    // and samples alone. Its failure must not publish the first answer with an invalid record.
+    RequestOptions read = fresh;
+    read.execution.requested_output_tokens = 1;
+    read.execution.sampling.presence_penalty  = 0.0F;
+    read.execution.sampling.frequency_penalty = 0.0F;
+    read.execution.logprobs                  = true;
+    read.execution.speculative_drafting    = false;
+    const auto branches = [&] {
+        auto short_prompt = prompt(source, 64);
+        auto long_prompt  = prompt(source, 2600);
+        std::vector<GenerationBranch> group;
+        group.push_back({engine.prepare_tokens(short_prompt), {}});
+        group.push_back({engine.prepare_tokens(long_prompt), {}});
+        return engine.submit_branches(std::move(group), read);
+    };
+    runtime::arm_prefill_numerical_faults(1, 1);
+    auto branched = branches();
+    const bool later_failed = numerical(branched, unused);
+    runtime::arm_prefill_numerical_faults(0);
+    if (!later_failed || engine.has_failed() || branches().wait().branches.size() != 2) {
+        throw std::runtime_error("a later branch failure leaked an answer or stopped the engine");
+    }
     std::cout << nlohmann::json{{"kind", "numerical-failure"}, {"decode_failed_row", decode_failed_row},
         {"other_row_tokens_equal", true}, {"prompt_failed", true},
         {"second_turn_reused", second.reused_prompt_tokens},

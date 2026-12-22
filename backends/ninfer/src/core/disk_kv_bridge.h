@@ -99,6 +99,9 @@ public:
     // Waits until every queued job has been applied.
     void wait_idle();
 
+    // Drops every stored page. Nothing may be queued meanwhile.
+    void clear();
+
     // Reads one page into `destination` (the family stride) on the calling thread.
     [[nodiscard]] bool restore_page(const DiskKVIdentity& id, DiskKVKind kind,
                                     std::span<std::byte> destination) const;

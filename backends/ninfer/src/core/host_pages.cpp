@@ -7,10 +7,17 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
 #include <exception>
+#include <fstream>
+#include <istream>
 #include <new>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -21,7 +28,9 @@
 #    endif
 #    include <windows.h>
 #else
+#    include <sched.h>
 #    include <sys/mman.h>
+#    include <sys/resource.h>
 #    include <unistd.h>
 #endif
 
@@ -83,6 +92,141 @@ void touch_pages(std::byte* data, std::size_t first, std::size_t last, Contents 
 
 } // namespace
 
+bool iommu_translates_dma(const std::filesystem::path& device) {
+    std::ifstream file(device / "iommu_group" / "type");
+    std::string type;
+    if (!(file >> type)) { return false; }
+    return type == "DMA" || type == "DMA-FQ";
+}
+
+bool dma_translated_devices() {
+#ifdef _WIN32
+    return false;
+#else
+    static const bool translated = [] {
+        int count = 0;
+        if (cudaGetDeviceCount(&count) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        for (int device = 0; device < count; ++device) {
+            char bus[64] = {};
+            unsigned domain = 0, number = 0, slot = 0, function = 0;
+            if (cudaDeviceGetPCIBusId(bus, sizeof(bus), device) != cudaSuccess) {
+                (void)cudaGetLastError();
+                continue;
+            }
+            if (std::sscanf(bus, "%x:%x:%x.%x", &domain, &number, &slot, &function) != 4) {
+                continue;
+            }
+            char name[32] = {};
+            std::snprintf(name, sizeof(name), "%04x:%02x:%02x.%x", domain, number, slot, function);
+            if (iommu_translates_dma(std::filesystem::path("/sys/bus/pci/devices") / name)) {
+                return true;
+            }
+        }
+        return false;
+    }();
+    return translated;
+#endif
+}
+
+std::map<int, std::uint64_t> free_huge_block_bytes(std::istream& buddyinfo,
+                                                   std::uint64_t page_bytes,
+                                                   std::uint64_t huge_bytes) {
+    std::map<int, std::uint64_t> nodes;
+    if (page_bytes == 0 || huge_bytes < page_bytes) { return nodes; }
+    std::string line;
+    while (std::getline(buddyinfo, line)) {
+        // "Node 0, zone   Normal  c0 c1 c2 ...": the count of order k holds blocks of 2^k pages.
+        int node = 0;
+        if (std::sscanf(line.c_str(), "Node %d,", &node) != 1) { continue; }
+        const auto zone = line.find("zone");
+        if (zone == std::string::npos) { continue; }
+        std::istringstream fields(line.substr(zone + 4));
+        std::string name;
+        if (!(fields >> name)) { continue; }
+        std::uint64_t block = page_bytes, count = 0, sum = 0;
+        while (fields >> count) {
+            if (block >= huge_bytes) { sum += count * block; }
+            block *= 2;
+        }
+        nodes[node] += sum;
+    }
+    return nodes;
+}
+
+#ifndef _WIN32
+namespace {
+
+// The size of a transparent huge page: 2 MiB where the kernel does not say.
+std::uint64_t huge_page_bytes() {
+    std::uint64_t huge = 0;
+    std::ifstream size("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size");
+    return size >> huge && huge != 0 ? huge : 2ULL << 20U;
+}
+
+// The NUMA nodes of the CPUs this process may run on; empty where sysfs does not say.
+std::vector<int> process_nodes() {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) { return {}; }
+    std::vector<int> nodes;
+    std::error_code error;
+    for (const auto& entry :
+         std::filesystem::directory_iterator("/sys/devices/system/node", error)) {
+        int node = 0;
+        if (std::sscanf(entry.path().filename().c_str(), "node%d", &node) != 1) { continue; }
+        std::ifstream file(entry.path() / "cpulist");
+        std::string list;
+        if (!std::getline(file, list)) { continue; }
+        // "0-63,128-191"
+        std::istringstream ranges(list);
+        std::string range;
+        bool found = false;
+        while (!found && std::getline(ranges, range, ',')) {
+            unsigned first = 0, last = 0;
+            const int fields = std::sscanf(range.c_str(), "%u-%u", &first, &last);
+            if (fields < 1) { continue; }
+            if (fields == 1) { last = first; }
+            for (unsigned cpu = first; cpu <= last && cpu < CPU_SETSIZE; ++cpu) {
+                if (CPU_ISSET(cpu, &allowed)) { found = true; break; }
+            }
+        }
+        if (found) { nodes.push_back(node); }
+    }
+    return nodes;
+}
+
+} // namespace
+#endif
+
+std::optional<std::uint64_t> free_huge_page_bytes() {
+#ifdef _WIN32
+    return std::nullopt;
+#else
+    std::ifstream enabled("/sys/kernel/mm/transparent_hugepage/enabled");
+    std::string modes;
+    if (!std::getline(enabled, modes) || modes.find("[never]") != std::string::npos) {
+        return std::nullopt;
+    }
+    std::ifstream buddyinfo("/proc/buddyinfo");
+    if (!buddyinfo) { return std::nullopt; }
+    const auto free = free_huge_block_bytes(buddyinfo, page_bytes(), huge_page_bytes());
+    if (free.empty()) { return std::nullopt; }
+    std::vector<int> nodes = process_nodes();
+    if (nodes.empty()) {
+        for (const auto& [node, bytes] : free) { nodes.push_back(node); }
+    }
+    std::uint64_t fewest = UINT64_MAX;
+    for (const int node : nodes) {
+        const auto found = free.find(node);
+        fewest           = std::min(fewest, found == free.end() ? 0 : found->second);
+    }
+    return fewest * nodes.size();
+#endif
+}
+
 HostPages::HostPages(std::size_t bytes) {
     if (bytes == 0) { throw std::invalid_argument("HostPages size must be nonzero"); }
     if (const auto available = available_host_memory_bytes(); available && bytes > *available) {
@@ -105,6 +249,17 @@ HostPages::HostPages(std::size_t bytes) {
     void* mapping =
         mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping == MAP_FAILED) { throw std::bad_alloc(); }
+    // Every page is touched before the block is pinned, so huge pages cost no extra memory. Where
+    // the IOMMU translates, they nearly double a copy's rate whatever compacting memory costs.
+    // Elsewhere the block asks for them only over what free huge blocks cover, a quarter of the
+    // blocks left to the kernel's other allocations meanwhile.
+    if (dma_translated_devices()) {
+        advise_huge_pages(mapping, bytes);
+    } else if (const auto free = free_huge_page_bytes(); free && *free != 0) {
+        const std::uint64_t huge    = huge_page_bytes();
+        const std::uint64_t covered = std::min<std::uint64_t>(bytes, *free / 4 * 3) / huge * huge;
+        if (covered != 0) { advise_huge_pages(mapping, static_cast<std::size_t>(covered)); }
+    }
 #endif
     data_          = static_cast<std::byte*>(mapping);
     bytes_         = bytes;
@@ -201,6 +356,31 @@ std::size_t HostPages::pin_prefix(std::span<const std::size_t> ends, std::size_t
     }
     bytes_ = pinned;
     return pinned;
+}
+
+bool HostPages::lock() noexcept {
+    if (data_ == nullptr || bytes_ == 0) { return false; }
+#ifdef _WIN32
+    // VirtualLock holds at most the working set's minimum, less a few pages.
+    const HANDLE process = GetCurrentProcess();
+    SIZE_T minimum = 0, maximum = 0;
+    if (!GetProcessWorkingSetSize(process, &minimum, &maximum)) { return false; }
+    constexpr SIZE_T kSlack = SIZE_T{64} << 20;
+    if (!SetProcessWorkingSetSize(process, minimum + bytes_ + kSlack, maximum + bytes_ + kSlack)) {
+        return false;
+    }
+    if (VirtualLock(data_, bytes_)) { return true; }
+    (void)SetProcessWorkingSetSize(process, minimum, maximum);
+    return false;
+#else
+    rlimit limit{};
+    if (getrlimit(RLIMIT_MEMLOCK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
+        limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = limit.rlim_max;
+        (void)setrlimit(RLIMIT_MEMLOCK, &limit);
+    }
+    return mlock(data_, bytes_) == 0;
+#endif
 }
 
 const HostPages::RegistrationRange& HostPages::range_at(std::size_t offset) const {

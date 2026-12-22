@@ -263,6 +263,78 @@ def qwen3_8_flash_next_q8(model, recipe, sources):
                           source=_q8_0_source(parameter, _flash_next_expert_values(parameter)),
                           activation_policy="AllowA8")
 
+def qwen3_8_flash_next_nvfp4(model, recipe, sources):
+    """A ModelOpt NVFP4 checkpoint of the family (Qwen4-35B-A3B's: NVFP4 routed experts, the MTP
+    block's experts per-block FP8, the rest BF16): every text routed expert's codes and block
+    scales verbatim as ggml NVFP4 banks, its three matrix multipliers (`weight_scale_2`) in the
+    layer's `moe/expert_scales`, so the stored weights are the checkpoint's. The shared experts
+    and the MTP block's experts are GGUF Q8_0 banks as qwen3_8_flash_next_q8 writes them, and the
+    rest of the model and the table as qwen3_8_flash_next. Select it by name: the converter then
+    declares the multipliers (`expert_output_scales`)."""
+    import re
+
+    from .qwen4_exp_nvfp4 import expert_prefix, expert_scales_source, nvfp4_expert_source
+
+    if "text" in model.components and not model.config.get("expert_output_scales", False):
+        raise ValueError("qwen3_8_flash_next_nvfp4 stores each routed expert's multipliers: "
+                         "select it with --recipe, which declares them")
+    qwen3_8_flash_next(model, recipe, sources)
+    store = sources["base"] if "text" in model.components else None
+    routed = re.compile(r"text/layers/(\d+)/moe/experts/(\d+)/(gate|up|down)")
+    banks = re.compile(r"(?:text/layers/\d+|mtp/layer)/moe/(?:experts/\d+|shared)/(?:gate|up|down)")
+    scales = re.compile(r"text/layers/(\d+)/moe/expert_scales")
+    for name, parameter in model.parameters.items():
+        if match := routed.fullmatch(name):
+            layer = model.source_layers[int(match[1])]
+            prefix = expert_prefix(store, layer, int(match[2]), match[3])
+            recipe.assign(name, format="gguf_nvfp4", method=import_encoded,
+                          source=nvfp4_expert_source(store, prefix, parameter.shape),
+                          activation_policy="AllowA8")
+        elif banks.fullmatch(name):
+            recipe.assign(name, format="gguf_q8_0", method=import_encoded,
+                          source=_q8_0_source(parameter, _flash_next_expert_values(parameter)),
+                          activation_policy="AllowA8")
+        elif match := scales.fullmatch(name):
+            layer = model.source_layers[int(match[1])]
+            recipe.assign(name, format="fp32", method=cast_direct,
+                          source=expert_scales_source(store, layer, parameter.shape[0]))
+
+
+def qwen3_8_flash_next_nvfp4_hc8(model, recipe, sources):
+    """qwen3_8_flash_next_nvfp4 with the hyper-connection matrices as Q8_0 rows (HC8, as the
+    model's GGUF conversions hold them) in place of the checkpoint's BF16: half the bytes a token
+    reads, at the cost of their rounding."""
+    qwen3_8_flash_next_nvfp4(model, recipe, sources)
+    for name, parameter in model.parameters.items():
+        if _hyper_connection_matrix(name, parameter):
+            recipe.assign(name, format="gguf_q8_0", method=import_encoded,
+                          source=_q8_0_source(parameter))
+
+
+def qwen3_8_flash_next_nvfp4_hc12(model, recipe, sources):
+    """qwen3_8_flash_next_nvfp4 with the hyper-connection matrices' BF16 words in 12 bits each, bit
+    for bit. One whose blocks have no such form keeps its BF16 words."""
+    from .coded_bf16 import coded_bf16_source, coded_format
+    from .methods import import_encoded
+
+    qwen3_8_flash_next_nvfp4(model, recipe, sources)
+    for name, parameter in model.parameters.items():
+        if not _hyper_connection_matrix(name, parameter):
+            continue
+        if source := coded_bf16_source(parameter.source):
+            recipe.assign(name, format=coded_format(parameter.shape[1]).name,
+                          method=import_encoded, source=source)
+
+
+def _hyper_connection_matrix(name, parameter):
+    """Whether `name` is a matrix of a hyper-connection or of the final mixer."""
+    if not name.startswith(("text/", "mtp/")) or not parameter.projection:
+        return False
+    role = name.rsplit("/", 2)
+    return role[-2] in ("attn_hc", "mlp_hc", "final_mixer") and role[-1] in ("down", "up",
+                                                                             "inject")
+
+
 def _q8_0_source(parameter, source=None):
     """A matrix (the parameter's source, or `source` with its values) as GGUF Q8_0 blocks, HC8's
     rounding (qwen4_exp_preserve.hc8_source): an FP16 scale absmax / 127 for each 32 values,
@@ -322,9 +394,7 @@ def qwen4_dense(model, recipe, sources):
         if not parameter.projection:
             continue
         mtp = name.startswith("mtp/")
-        role = name.rsplit("/", 2)
-        if role[-2] in ("attn_hc", "mlp_hc", "final_mixer") and role[-1] in ("down", "up",
-                                                                             "inject"):
+        if _hyper_connection_matrix(name, parameter):
             recipe.assign(name, format="gguf_q8_0", method=import_encoded,
                           source=_q8_0_source(parameter))
             continue
@@ -567,6 +637,9 @@ RECIPES = {
     "loop_adapter": loop_adapter,
     "qwen3_8_flash_next": qwen3_8_flash_next,
     "qwen3_8_flash_next_q8": qwen3_8_flash_next_q8,
+    "qwen3_8_flash_next_nvfp4": qwen3_8_flash_next_nvfp4,
+    "qwen3_8_flash_next_nvfp4_hc8": qwen3_8_flash_next_nvfp4_hc8,
+    "qwen3_8_flash_next_nvfp4_hc12": qwen3_8_flash_next_nvfp4_hc12,
     "qwen4_dense": qwen4_dense,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,

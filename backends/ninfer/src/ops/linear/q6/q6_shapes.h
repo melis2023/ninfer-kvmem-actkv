@@ -18,9 +18,8 @@ namespace ninfer::ops::detail {
 [[nodiscard]] Q6Launch select_q6_n248320_k5120_fp32(std::int32_t tokens);
 [[nodiscard]] Q6Launch select_q6_n248320_k5120_unified_fp32(std::int32_t tokens);
 
-// The vocabulary-head schedule the device profile's "q6_head/248320x5120" entry names for this
-// width ("gemv" through 2 tokens, "small_t" through 32), or null to keep the route tables.
-[[nodiscard]] Q6Launch routed_q6_n248320_k5120(std::int32_t tokens);
+// The measured vocabulary-head schedule at this K and token count.
+[[nodiscard]] Q6Launch routed_q6_head(std::int32_t k, std::int32_t tokens);
 [[nodiscard]] Q6Launch select_q6_n248320_k2048_unified(std::int32_t tokens);
 [[nodiscard]] Q6Launch select_q6_n1152_k1536_unified(std::int32_t tokens);
 

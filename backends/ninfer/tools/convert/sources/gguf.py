@@ -44,6 +44,11 @@ TYPE_I32 = 26
 TYPE_I64 = 27
 TYPE_PQ2_0 = 142
 TYPE_PTQ1_0 = 143
+# ggml block types that no recipe stores, but that a release may use for a tensor its recipe does
+# not take (DealignAI's Qwen4-35B-A3B Q4_K_M embeds its n-gram table as Q5_1). Their geometry
+# lets the reader size the tensor directory and check the file's length.
+TYPE_Q4_1 = 3
+TYPE_Q5_1 = 7
 
 # ggml block types stored unchanged in a `gguf_blocks_v1` object, keyed by GGUF type id.
 BLOCK_FORMATS = {
@@ -59,6 +64,8 @@ TYPE_NAMES = {
     TYPE_I64: "I64",
     TYPE_PQ2_0: "PQ2_0",
     TYPE_PTQ1_0: "PTQ1_0",
+    TYPE_Q4_1: "Q4_1",
+    TYPE_Q5_1: "Q5_1",
     **{
         type_id: fmt.name.removeprefix("gguf_").upper()
         for type_id, fmt in BLOCK_FORMATS.items()
@@ -76,6 +83,8 @@ BLOCK_GEOMETRY = {
     TYPE_I64: (1, 8),
     TYPE_PQ2_0: (128, 34),
     TYPE_PTQ1_0: (128, 28),
+    TYPE_Q4_1: (32, 20),
+    TYPE_Q5_1: (32, 24),
     **{
         type_id: (fmt.block_elements, fmt.block_bytes)
         for type_id, fmt in BLOCK_FORMATS.items()
@@ -221,8 +230,15 @@ class GGUFFile:
             (offset,) = cursor.unpack("Q")
             if name in tensors:
                 raise ValueError(f"{self.path}: duplicate tensor {name}")
-            # GGUF lists the fastest dimension first; NInfer shapes are row-major.
-            tensors[name] = TensorInfo(name, tuple(reversed(dims)), type_id, offset)
+            # GGUF lists the fastest dimension first; NInfer shapes are row-major. A writer may pad
+            # a matrix or vector to ggml's four dimensions (DealignAI's Qwen4 MTP GGUFs store
+            # hc_attn_up as 8192 x 256 x 1 x 1); llama.cpp ignores outer dimensions of 1, and so
+            # does this reader past two. A two-dimensional one-row matrix stays as stored.
+            shape = tuple(reversed(dims))
+            if len(shape) > 2:
+                outer = next((i for i, d in enumerate(shape[:-1]) if d != 1), len(shape) - 1)
+                shape = shape[outer:]
+            tensors[name] = TensorInfo(name, shape, type_id, offset)
         self.kv = kv
         self.tensors = tensors
         self.alignment = int(kv.get("general.alignment", DEFAULT_ALIGNMENT))

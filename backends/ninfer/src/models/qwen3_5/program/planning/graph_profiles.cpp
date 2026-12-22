@@ -1,7 +1,6 @@
 #include "models/qwen3_5/program/planning/graph_profiles.h"
 #include "core/sealed_kv.h"
 #include "models/load_options.h"
-#include "models/qwen3_5/program/round_buffers.h"
 #include "ninfer/ops/softmax_attention.h"
 #include <algorithm>
 #include <array>
@@ -200,52 +199,6 @@ std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
         const auto found = std::find(signatures.begin(), signatures.end(), signature);
         profile.topology_class = static_cast<std::uint32_t>(found - signatures.begin());
         if (found == signatures.end()) { signatures.push_back(std::move(signature)); }
-    }
-    return profiles;
-}
-
-std::vector<GraphExecutionProfile> solospec_graph_profiles(std::uint32_t capacity,
-                                                           ops::AttentionHeadGeometry attention,
-                                                           KvCacheStorage storage) {
-    constexpr std::uint32_t width = kSoloSpecWidth;
-    if (capacity <= width) { return {}; }
-    const std::uint32_t max_frontier = capacity - width;
-    std::vector<std::uint32_t> ends;
-    for (const std::uint32_t visible_end : {128U, 512U, 2048U, 4096U, 8198U, 16390U, 32768U,
-                                            65536U, 131072U, 196608U, 262144U}) {
-        if (visible_end >= width) {
-            ends.push_back(std::min(max_frontier, visible_end - width));
-        }
-    }
-    std::sort(ends.begin(), ends.end());
-    ends.erase(std::unique(ends.begin(), ends.end()), ends.end());
-    std::vector<GraphExecutionProfile> profiles = graph_profiles_through(max_frontier, ends);
-    const auto signature = [&](const ops::CausalAttentionExecutionEnvelope& envelope,
-                               std::uint32_t columns) {
-        const int family = ops::causal_softmax_attention_route_family(attention, storage, envelope,
-                                                                      1, static_cast<std::int32_t>(columns));
-        const int launches = ops::causal_softmax_attention_small_t_launches(
-            attention, storage, envelope, 1, static_cast<std::int32_t>(columns));
-        return family * 256 + launches;
-    };
-    std::vector<std::pair<int, int>> signatures;
-    for (GraphExecutionProfile& profile : profiles) {
-        const std::uint32_t visible =
-            static_cast<std::uint32_t>(std::min<std::uint64_t>(capacity,
-                                                               profile.max + std::uint64_t(width)));
-        const ops::CausalAttentionExecutionEnvelope verify_envelope{
-            .min_visible_keys = 1,
-            .max_visible_keys = visible,
-            .wide_verification = true};
-        auto draft_envelope              = verify_envelope;
-        draft_envelope.min_visible_keys  = visible;
-        draft_envelope.wide_verification = false;
-        draft_envelope.full_visible      = true;
-        const auto key = std::pair{signature(draft_envelope, width),
-                                   signature(verify_envelope, width)};
-        const auto found = std::find(signatures.begin(), signatures.end(), key);
-        profile.topology_class = static_cast<std::uint32_t>(found - signatures.begin());
-        if (found == signatures.end()) { signatures.push_back(key); }
     }
     return profiles;
 }

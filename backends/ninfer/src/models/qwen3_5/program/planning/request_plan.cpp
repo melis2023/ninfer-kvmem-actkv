@@ -365,6 +365,16 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
     base->grammar                        = options.grammar;
     base->logprobs                       = options.logprobs;
     base->readout_tokens                 = options.readout_tokens;
+    base->prompt_logprobs                = options.prompt_logprobs;
+    if (base->prompt_logprobs) {
+        if (!prompt_scores) {
+            throw std::invalid_argument("this Program scores no prompts");
+        }
+        if (prompt.has_media() || options.branches || options.allow_prefix_reuse) {
+            throw std::invalid_argument(
+                "a scored prompt is text without branches or prefix reuse");
+        }
+    }
     if (options.penalized_prompt_tokens > base->summary.prompt_tokens) {
         throw std::invalid_argument("penalized prompt tokens exceed the prompt");
     }
@@ -689,6 +699,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
     plan->sampling                    = base.sampling;
     plan->grammar                     = base.grammar;
     plan->logprobs                    = base.logprobs;
+    plan->prompt_logprobs             = base.prompt_logprobs;
     plan->readout_tokens              = base.readout_tokens;
     plan->penalized_prompt_tokens     = base.penalized_prompt_tokens;
     plan->branches                    = base.branches;

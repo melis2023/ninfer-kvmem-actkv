@@ -27,6 +27,11 @@
 // the staging, each round's products running while the next round's copies cross the bus; of
 // host experts with few pairs, the CPU computes a share meanwhile, up to kCpuMissTokens tokens
 // (stage_wide). Every missing expert with more pairs reaches device memory.
+//
+// The slots a missing expert may enter at once are a per-layer expert cache's (ExpertCache) or,
+// for disk-resident experts, the expert stream's shared pool (ExpertStream), whose victim may be
+// another layer's expert: its entries in that layer's tables are patched to none with the
+// admission's.
 
 #include "core/device.h"
 #include "core/expert_disk.h"
@@ -49,6 +54,8 @@
 #include <vector>
 
 namespace ninfer::models::qwen4_exp {
+
+class ExpertStream;
 
 struct MissLayer {
     std::size_t rank   = 0;
@@ -153,10 +160,11 @@ struct MissStats {
 
 class ExpertMisses {
 public:
-    // `cache` (may be null) holds the slots of the layers that admit; its layer indices are the
-    // misses' own.
+    // `cache` or `stream` (at most one; both may be null) holds the slots of the layers that
+    // admit; its layer indices are the misses' own.
     ExpertMisses(DeviceContext& device, std::vector<MissLayer> layers,
-                 std::vector<std::filesystem::path> files, MissOptions options, ExpertCache* cache);
+                 std::vector<std::filesystem::path> files, MissOptions options, ExpertCache* cache,
+                 ExpertStream* stream = nullptr);
     ~ExpertMisses();
     ExpertMisses(const ExpertMisses&)            = delete;
     ExpertMisses& operator=(const ExpertMisses&) = delete;
@@ -204,6 +212,10 @@ public:
     // GPU with its missing experts left out, so a pass checks this once it has completed, before
     // anything it computed is used.
     void raise_failure();
+    // Beside a disk stream: counts in the stream's shares the routes of the calls the device ran
+    // since the last count. The service counts them before each request's admissions and while
+    // it waits for one.
+    void count_routes();
     // The layer's cached blocks changed (the cache grew); the device copy the kernels read follows.
     void set_resident(std::size_t layer, const ExpertCache::Ranges& resident);
     // The route bias `bias` toward layer `layer`'s experts in its cached blocks (the gate table's

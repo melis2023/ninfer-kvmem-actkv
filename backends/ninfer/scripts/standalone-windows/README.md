@@ -30,7 +30,7 @@ If script execution is blocked, run it with
 | Flavor | Package | Use |
 |---|---|---|
 | `dual` | Dual CUDA 12.9 + 13.4 (largest) | default; picks the CUDA backend for the GPU and driver |
-| `cuda12` | CUDA 12.9 | Volta/V100, or a driver without CUDA 13 support |
+| `cuda12` | CUDA 12.9 | Pascal/Volta (GTX 10, P40/P100, V100), or a driver without CUDA 13 support |
 | `cuda13` | CUDA 13.4 | Blackwell/RTX 50, or a CUDA 13 driver on Turing to Ada |
 
 Parameters: `-InstallDir` (default: this script's folder), `-Flavor dual|cuda12|cuda13`,

@@ -47,6 +47,39 @@ struct ExpertPrefetch {
 void moe_expert_prefetch(const ExpertPrefetch& args, cudaStream_t stream);
 
 /**
+ * weight_read_ahead reads `count` spans of device weights (count <= kWeightReadAheadSpans) into
+ * the device's L2 cache, in their order, on `stream`: the weights a later kernel of the step
+ * streams, read while the kernels before it leave the memory's bandwidth unused, so that kernel
+ * reads them from L2. No value changes: the reads are discarded. Only whole 128-byte lines inside
+ * each span are read. The cache keeps what was read last: the caller passes the spans in the order
+ * their kernels read them and no more bytes than weight_read_ahead_budget.
+ *
+ * With `turn` (a device word the caller owns, one per chain of read-aheads): the kernel writes `id`
+ * there as it starts and stops as soon as the word holds the id of a later launch (ids advance by
+ * one a launch, modulo 64), so a read-ahead that runs late gives way to the next one.
+ */
+struct WeightSpan {
+    const void* data   = nullptr;
+    std::int64_t bytes = 0;
+};
+inline constexpr int kWeightReadAheadSpans = 32;
+
+void weight_read_ahead(const WeightSpan* spans, int count, cudaStream_t stream,
+                       unsigned* turn = nullptr, unsigned id = 0);
+
+/**
+ * The bytes one read-ahead launch may hold on `device`: its L2 cache; 0 on a device whose L2 cache
+ * is smaller than kWeightReadAheadMinCache. Qwen4-35B-A3B, one request without drafts: on an RTX
+ * 4090 (72 MiB) NVFP4 ran 212.9 tok/s with half the cache and 228.0 with all of it or with no
+ * limit (196.2 without the read-ahead), UD-IQ4_XS 234.9 and 239.9; an RTX 5090 (96 MiB) ran the
+ * same with half or all (377.6 and 377.7). On an RTX 3090 (6 MiB) the launches its cache admits
+ * changed nothing (NVFP4 157.9-158.3 tok/s with them and 157.5-158.2 without, GSQ-RCO IQ2_S
+ * 181.8-182.6 and 181.8-182.5). No card between 6 and 72 MiB has run it.
+ */
+inline constexpr std::int64_t kWeightReadAheadMinCache = std::int64_t{16} << 20;
+[[nodiscard]] std::int64_t weight_read_ahead_budget(int device);
+
+/**
  * How many experts of `expert_bytes` each a decode step may read ahead on this device: a quarter
  * of its L2 cache, at most 16; 0 when that is fewer than 2 experts (a card whose L2 holds too few
  * experts gains nothing and loses DRAM bandwidth to the reads). More evicts the bytes the step

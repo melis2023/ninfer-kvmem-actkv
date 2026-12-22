@@ -1,3 +1,4 @@
+#include "ninfer/expert_limits.h"
 #include "models/flint/kernels.h"
 
 #include "core/device_launch.h"
@@ -504,6 +505,7 @@ constexpr int kStoreWarps = 4; // warps per block, one (row, head) each
 template <KvCoding C>
 __launch_bounds__(kStoreWarps * 32) __global__ void kv_store_kernel(KvStoreArgs a) {
     ninfer::pdl::arch_enter_glue();
+    __shared__ float scratch[kStoreWarps][kD]; // Nvfp4G16's encoder: a warp's row
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int unit = blockIdx.x * kStoreWarps + warp;
     if (unit >= a.rows * a.heads) { return; }
@@ -522,7 +524,7 @@ __launch_bounds__(kStoreWarps * 32) __global__ void kv_store_kernel(KvStoreArgs 
     }
     ops::kv128::encode_row<C>(x, const_cast<std::uint8_t*>(row_codes(a.dst, sequence, head, slot)),
                               const_cast<std::uint8_t*>(row_scales(a.dst, sequence, head, slot)),
-                              lane);
+                              lane, scratch[warp]);
 }
 
 // Thread (slot, head, chunk): one 16-byte word of eight decoded values.
@@ -717,8 +719,8 @@ __global__ void route_topk_kernel(const float* __restrict__ logits, int experts,
                                   ExpertRouteBias held) {
     ninfer::pdl::arch_enter_glue();
     __shared__ float v[kTopkMaxExperts];
-    __shared__ float chosen[8];
-    __shared__ int chosen_id[8];
+    __shared__ float chosen[kMaxExpertsPerToken];
+    __shared__ int chosen_id[kMaxExpertsPerToken];
     const int t = blockIdx.x, e = threadIdx.x;
     const float logit = e < experts ? ops::route_order(logits[std::int64_t(t) * experts + e]) : 0.0f;
     if (e < experts) { v[e] = route_selection(logit, e, held); }
@@ -755,10 +757,10 @@ __device__ void select_routes(const float* logits, int tokens, int experts, int 
                               std::int32_t* __restrict__ active_count,
                               const ExpertRouteBias& held) {
     constexpr int kWarps = kTopkMaxExperts / 32;
-    __shared__ float cand[kRouteTokens][kWarps * 8];
-    __shared__ int cand_id[kRouteTokens][kWarps * 8];
-    __shared__ float chosen[kRouteTokens * 8];
-    __shared__ int chosen_id[kRouteTokens * 8];
+    __shared__ float cand[kRouteTokens][kWarps * kMaxExpertsPerToken];
+    __shared__ int cand_id[kRouteTokens][kWarps * kMaxExpertsPerToken];
+    __shared__ float chosen[kRouteTokens * kMaxExpertsPerToken];
+    __shared__ int chosen_id[kRouteTokens * kMaxExpertsPerToken];
     __shared__ int cursor[kTopkMaxExperts];
     __shared__ int warp_total[kWarps][2];
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
@@ -1082,6 +1084,29 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
         ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
                                  decode_attention_kernel<KvCoding::Lloyd4, KvCoding::Int4G32>,
                                  args);
+    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Fp8Row) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Fp8Row, KvCoding::Fp8Row>,
+                                 args);
+    } else if (kc == KvCoding::Nvfp4G16 && vc == KvCoding::Nvfp4G16) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Nvfp4G16, KvCoding::Nvfp4G16>,
+                                 args);
+    } else if (kc == KvCoding::Fp8Row && vc == KvCoding::Nvfp4G16) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Fp8Row, KvCoding::Nvfp4G16>,
+                                 args);
+    } else if (kc == KvCoding::Mxfp8 && vc == KvCoding::Mxfp8) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Mxfp8, KvCoding::Mxfp8>, args);
+    } else if (kc == KvCoding::Int4E8 && vc == KvCoding::Int4G32) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::Int4E8, KvCoding::Int4G32>,
+                                 args);
+    } else if (kc == KvCoding::RootE8 && vc == KvCoding::Int4G32) {
+        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
+                                 decode_attention_kernel<KvCoding::RootE8, KvCoding::Int4G32>,
+                                 args);
     } else {
         throw std::invalid_argument("flint decode attention: no kernel for these KV codings");
     }
@@ -1105,6 +1130,21 @@ void kv_store(const KvStoreArgs& args, cudaStream_t stream) {
     case KvCoding::Lloyd4:
         ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Lloyd4>, args);
         break;
+    case KvCoding::Mxfp8:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Mxfp8>, args);
+        break;
+    case KvCoding::Fp8Row:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Fp8Row>, args);
+        break;
+    case KvCoding::Nvfp4G16:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Nvfp4G16>, args);
+        break;
+    case KvCoding::Int4E8:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::Int4E8>, args);
+        break;
+    case KvCoding::RootE8:
+        ninfer::pdl::launch_arch(grid, block, 0, stream, kv_store_kernel<KvCoding::RootE8>, args);
+        break;
     default: throw std::invalid_argument("flint kv_store: not a Flint plane coding");
     }
     check_launch("kv_store");
@@ -1123,6 +1163,21 @@ void kv_load(const KvLoadArgs& args, cudaStream_t stream) {
         break;
     case KvCoding::Lloyd4:
         ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Lloyd4>, args);
+        break;
+    case KvCoding::Mxfp8:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Mxfp8>, args);
+        break;
+    case KvCoding::Fp8Row:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Fp8Row>, args);
+        break;
+    case KvCoding::Nvfp4G16:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Nvfp4G16>, args);
+        break;
+    case KvCoding::Int4E8:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Int4E8>, args);
+        break;
+    case KvCoding::RootE8:
+        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::RootE8>, args);
         break;
     default: throw std::invalid_argument("flint kv_load: not a Flint plane coding");
     }
@@ -1143,8 +1198,8 @@ void route_logits(const float* x, int hidden, int tokens, const float* router, i
 void route(const float* x, int hidden, int tokens, const float* router, int experts, int top_k,
            float* logits, std::int32_t* ids, float* weights, cudaStream_t stream,
            const ExpertRouteBias& held, bool decode) {
-    if (top_k > 8 || top_k > experts || experts > kTopkMaxExperts || hidden % 4 != 0) {
-        throw std::invalid_argument("flint route: at most 8 of 256 experts over whole float4s");
+    if (top_k > kMaxExpertsPerToken || top_k > experts || experts > kTopkMaxExperts || hidden % 4 != 0) {
+        throw std::invalid_argument("flint route: at most 16 of 256 experts over whole float4s");
     }
     if (tokens <= kRouteTokens || (decode && tokens <= kRouteDecodeTokens)) {
         const dim3 grid(unsigned(experts), unsigned(blocks_for(tokens, kRouteTokens)), 1);
@@ -1166,9 +1221,9 @@ void route_select(const float* x, int hidden, int tokens, const float* router, i
                   std::int32_t* sorted, std::int32_t* active, std::int32_t* active_count,
                   std::uint32_t* done, cudaStream_t stream, const ExpertRouteBias& held,
                   unsigned long long* clear) {
-    if (tokens > kRouteTokens || top_k > 8 || top_k > experts || experts > kTopkMaxExperts ||
+    if (tokens > kRouteTokens || top_k > kMaxExpertsPerToken || top_k > experts || experts > kTopkMaxExperts ||
         hidden % 4 != 0) {
-        throw std::invalid_argument("flint route_select: at most 8 tokens, 8 of 256 experts");
+        throw std::invalid_argument("flint route_select: at most 8 tokens, 16 of 256 experts");
     }
     ninfer::pdl::launch_arch(experts, kTopkMaxExperts, 0, stream, route_decode_kernel, x, hidden,
                              tokens, router, experts, top_k, logits, ids, weights, bounds, sorted,

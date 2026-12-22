@@ -17,6 +17,7 @@ int check(bool condition, const char* message) {
 using ninfer::runtime::ContextMachineCostModel;
 using ninfer::runtime::PrefillPacing;
 using ninfer::runtime::predicted_prefill_step_ns;
+using ninfer::runtime::prefill_run_quanta;
 using ninfer::runtime::prefill_step_quanta;
 
 constexpr std::uint64_t kQ32 = std::uint64_t{1} << 32;
@@ -36,6 +37,21 @@ ContextMachineCostModel costs() {
 int main() {
     int failures = 0;
     const ContextMachineCostModel model = costs();
+
+    // A step of overlapped chunks: a quantum for each whole chunk its tokens and the carry hold,
+    // and one for the rest where it ends its segment of the prompt.
+    std::uint32_t rest = 0;
+    failures += check(prefill_run_quanta(false, 3 * 2048, 2048, rest) == 3 && rest == 0,
+                      "whole chunks take a quantum each");
+    failures += check(prefill_run_quanta(false, 2048 + 700, 2048, rest) == 1 && rest == 700,
+                      "a run that stops inside a chunk carries the rest");
+    failures += check(prefill_run_quanta(false, 2 * 2048 - 700, 2048, rest) == 2 && rest == 0,
+                      "the carry completes the next run's chunk");
+    rest = 300;
+    failures += check(prefill_run_quanta(true, 2048, 2048, rest) == 2 && rest == 0,
+                      "the end of a segment takes a quantum for its rest");
+    failures += check(prefill_run_quanta(true, 2 * 2048, 2048, rest) == 2 && rest == 0,
+                      "a segment of whole chunks has no rest");
 
     failures += check(predicted_prefill_step_ns(model, 0, 0) == 0, "an empty step costs nothing");
     failures += check(predicted_prefill_step_ns(model, 0, 2048) ==

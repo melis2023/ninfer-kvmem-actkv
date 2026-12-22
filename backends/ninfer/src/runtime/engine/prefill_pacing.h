@@ -59,6 +59,18 @@ inline constexpr std::uint32_t kMaximumPrefillStallBudgetMs = 60'000;
     return held / chunk;
 }
 
+// The service quanta of a step that ran chunk after chunk (PrefillProgress::chunks above one): one
+// for each whole `chunk` its tokens and the carry hold, and one for the rest where the step ends
+// its segment of the prompt, as the projection counts it.
+[[nodiscard]] inline std::uint64_t prefill_run_quanta(bool ends_segment, std::uint32_t tokens,
+                                                      std::uint32_t chunk,
+                                                      std::uint32_t& carried) noexcept {
+    if (chunk == 0) { return 1; }
+    const std::uint64_t held = std::uint64_t{carried} + tokens;
+    carried                  = ends_segment ? 0 : static_cast<std::uint32_t>(held % chunk);
+    return held / chunk + (ends_segment && held % chunk != 0 ? 1U : 0U);
+}
+
 class PrefillPacing {
 public:
     PrefillPacing() = default;

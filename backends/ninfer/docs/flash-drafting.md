@@ -77,6 +77,8 @@ its own blocks, for the tokens that the repository's frequency ranking lists fir
 ([Speculative decoding](https://iamwavecut.github.io/ninfer-all/docs/drafting.html#speculative-decoding)). The MTP block's drafts then project through
 those rows instead of the whole head, and a draft's probability for `--draft-min-p` is taken over
 them; `--full-draft-head` keeps the whole head and `--lm-head-draft` requires the proposal head.
+Rows that are the output head's own GGUF rows are read from the output head (under tensor
+parallelism from its whole copy on the first device), and the proposal head's copy stays in the file.
 A DFlash2 drafter that `attach_dflash2.py` attached to such an artifact projects its drafts through
 the proposal head too, under tensor parallelism only with `--lm-head-draft`. Beside the proposal
 head's rows the drafts score the last 512 tokens of the running requests' texts that it does not

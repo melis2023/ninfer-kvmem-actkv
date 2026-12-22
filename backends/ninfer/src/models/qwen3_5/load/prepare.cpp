@@ -26,7 +26,9 @@ constexpr bool kNvfp4A4Built = true;
 #    else
 constexpr bool kNvfp4A4Built = false;
 #    endif
-#    if defined(NINFER_SM120_FP8)
+// The A8 unit is compiled when the build carries the 120a block-scaled code or the sm_89 plain
+// E4M3 m16n8k32 code (ops/common/mma.cuh gates the instruction by image).
+#    if defined(NINFER_SM120_FP8) || defined(NINFER_SM89_FP8)
 constexpr bool kFp8A8Built = true;
 #    else
 constexpr bool kFp8A8Built = false;
@@ -57,6 +59,15 @@ bool keeps_permission(const artifact::Binder& binder, const artifact::ParameterR
 
 namespace {
 
+// The sm_89 plain-E4M3 A8 code is the unit an sm_89 rank runs: the 120a unit is a 120a image and
+// does not run on sm_89. apply_rank_policies reads it on every build, so it sits outside the
+// SM8X_COMPAT guard the other build flags live under.
+#if defined(NINFER_SM89_FP8)
+constexpr bool kFp8A8Sm89Built = true;
+#else
+constexpr bool kFp8A8Sm89Built = false;
+#endif
+
 // Only the GGUF linears read their input through a gather (Weight::input_columns): every other
 // format stores its columns in the logical order and has no route that applies one.
 void require_gguf_gather(const artifact::Binder& binder, const std::string& name,
@@ -79,26 +90,63 @@ void require_gguf_gather(const artifact::Binder& binder, const std::string& name
 
 } // namespace
 
-void apply_rank_policies(Bindings& bindings, std::span<const ops::DeviceTier> rank_tiers) {
-    // A build without 120a narrowed these permissions when it bound the weights.
-    if constexpr (!ops::kBuildBlackwell) {
-        (void)bindings;
-        (void)rank_tiers;
-        return;
+void apply_rank_policies(Bindings& bindings, std::span<const ops::DeviceTier> rank_tiers,
+                         std::span<const int> rank_ccs, bool ada_fp8) {
+    // --ada-fp8 promises the sm_89 A8 routes, so a build without their unit or a pipeline with a
+    // rank that cannot run them refuses to load rather than run A16 under a flag it cannot honor.
+    if (ada_fp8 && rank_ccs.size() != rank_tiers.size()) {
+        throw std::invalid_argument("--ada-fp8 requires a compute capability for every rank");
+    }
+    if (ada_fp8) {
+        if (!kFp8A8Sm89Built) {
+            throw std::invalid_argument(
+                "--ada-fp8 requires a build that includes CUDA architecture 89");
+        }
+        for (std::size_t rank = 0; rank < rank_tiers.size(); ++rank) {
+            if (rank_tiers[rank] != ops::DeviceTier::Blackwell &&
+                rank_ccs[rank] != ops::kSm89ComputeCapability) {
+                throw std::invalid_argument(
+                    "--ada-fp8: pipeline rank " + std::to_string(rank) +
+                    " is not an sm_89 (RTX 40 series) card");
+            }
+        }
     }
     for (PendingWeight& weight : bindings.weights) {
         if (weight.rank >= rank_tiers.size()) {
             throw std::logic_error("rank policies: no device tier for pipeline rank " +
                                    std::to_string(weight.rank));
         }
+        // A Blackwell rank keeps every permission the build and the artifact gave it.
         if (rank_tiers[weight.rank] == ops::DeviceTier::Blackwell) { continue; }
+        // Elsewhere the FP8 A8 permission runs only with --ada-fp8 on an sm_89 rank, and the NVFP4
+        // A4 permission nowhere, as a 120a route.
+        const bool sm89_a8 =
+            ada_fp8 && rank_ccs[weight.rank] == ops::kSm89ComputeCapability;
         for (WeightUse& use : weight.uses) {
-            if (use.policy == ops::LinearPolicy::AllowA8 ||
-                use.policy == ops::LinearPolicy::AllowA4) {
+            if (use.policy == ops::LinearPolicy::AllowA4) {
+                use.policy = ops::LinearPolicy::A16Only;
+            } else if (use.policy == ops::LinearPolicy::AllowA8 && !sm89_a8) {
                 use.policy = ops::LinearPolicy::A16Only;
             }
         }
     }
+}
+
+void Bindings::finalize_tally() {
+    PolicyTally final;
+    final.stored_a8 = tally_.stored_a8;
+    final.stored_a4 = tally_.stored_a4;
+    for (const PendingWeight& weight : weights) {
+        for (const WeightUse& use : weight.uses) {
+            if (use.policy == ops::LinearPolicy::AllowA8) { ++final.fp8_a8_kept; }
+            else if (use.policy == ops::LinearPolicy::AllowA4) { ++final.nvfp4_a4_kept; }
+        }
+    }
+    // A use policy only ever drops (allowance to A16Only), never rises, so the demoted count is
+    // the gap between what the artifact stored and what the final policies kept.
+    final.fp8_a8_demoted   = final.stored_a8 - final.fp8_a8_kept;
+    final.nvfp4_a4_demoted = final.stored_a4 - final.nvfp4_a4_kept;
+    tally_                 = final;
 }
 
 WeightUseId Bindings::use(WeightId id, std::string_view input) const {
@@ -346,8 +394,10 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
                                             const ParameterPiece& piece) {
     if (parts.empty()) { throw std::invalid_argument("a joint piece needs parameters"); }
     const bool rows_cut = piece.cut == ParameterPiece::Cut::Rows;
-    if (piece.ranges.empty() || (rows_cut && piece.ranges.size() != 1)) {
-        throw std::invalid_argument("a joint piece cuts one row range or some column ranges");
+    if (piece.ranges.empty() ||
+        (rows_cut && piece.ranges.size() != 1 && piece.ranges.size() != parts.size())) {
+        throw std::invalid_argument("a joint piece cuts one row range, one per part, or some "
+                                    "column ranges");
     }
     const auto& bindings = binder.reader().directory().bindings;
     const auto columns   = parts.front().shape.back();
@@ -358,6 +408,10 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
         }
         width += end - begin;
     }
+    // A row cut's range of part i: the one range, or the part's own.
+    const auto part_rows = [&](std::size_t i) {
+        return piece.ranges.size() == 1 ? piece.ranges.front() : piece.ranges[i];
+    };
     // Each part's first stored row in the object and its rows.
     std::optional<artifact::ObjectHandle> object;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> spans;
@@ -385,7 +439,7 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
         }
         const std::uint64_t first = stored.begin / columns;
         const std::uint64_t rows  = (stored.end - stored.begin) / columns;
-        if (rows_cut && piece.ranges.front().second > rows) {
+        if (rows_cut && part_rows(spans.size()).second > rows) {
             throw std::invalid_argument(part.name + ": a joint row piece leaves the parameter");
         }
         if (!spans.empty() && first < spans.back().first + spans.back().second) {
@@ -406,9 +460,9 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
     }
     artifact::ObjectSelection selection;
     if (rows_cut) {
-        const auto [begin, end] = piece.ranges.front();
-        for (const auto& [first, rows] : spans) {
-            selection.rows.emplace_back(first + begin, first + end);
+        for (std::size_t i = 0; i < spans.size(); ++i) {
+            const auto [begin, end] = part_rows(i);
+            selection.rows.emplace_back(spans[i].first + begin, spans[i].first + end);
         }
         selection.columns = {{0, columns}};
     } else {
@@ -430,7 +484,8 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
     std::uint64_t row = 0; // the part's first row in the selected object
     for (std::size_t i = 0; i < parts.size(); ++i) {
         const JointPart& part     = parts[i];
-        const std::uint64_t rows  = rows_cut ? width : spans[i].second;
+        const std::uint64_t rows =
+            rows_cut ? part_rows(i).second - part_rows(i).first : spans[i].second;
         artifact::Binding binding;
         binding.elements = rows * piece_columns;
         binding.parts.push_back({handle, row * piece_columns, (row + rows) * piece_columns});
@@ -557,18 +612,25 @@ void Bindings::add_uses(PendingWeight& pending, const std::string& name,
             break;
         case artifact::ActivationPolicy::AllowA8:
             result.policy = ops::LinearPolicy::AllowA8;
+            ++tally_.stored_a8;
             break;
         case artifact::ActivationPolicy::AllowA4:
             result.policy = ops::LinearPolicy::AllowA4;
+            ++tally_.stored_a4;
             break;
         }
 #if defined(NINFER_SM8X_COMPAT)
-        // sm_86/sm_89 have no FP8 or FP4 tensor cores. A stored permission for A8/A4 activations
-        // is an upper bound, not a requirement, so FP8 and NVFP4 weights run their A16 routes,
-        // which dequantize the stored codes before the matmul. A 120a build on this path keeps the
-        // FP8 A8 and NVFP4 W4A4 units, and there such a weight keeps its permission.
-        if (!keeps_permission(binder, pending.reference, result.policy)) {
-            result.policy = ops::LinearPolicy::A16Only;
+        // sm_86 has no FP8 or FP4 tensor cores; early Ada (sm_89) has FP8 but no FP4. A stored
+        // permission for A8/A4 activations is an upper bound, not a requirement, so where the
+        // build lacks the unit FP8 and NVFP4 weights run their A16 routes, which dequantize the
+        // stored codes before the matmul. A 120a build on this path keeps the FP8 A8 and NVFP4
+        // W4A4 units, and an 89 build keeps the FP8 A8 unit; there such a weight keeps its
+        // permission. The stored-permission count feeds finalize_tally's final tally.
+        if (result.policy == ops::LinearPolicy::AllowA8 ||
+            result.policy == ops::LinearPolicy::AllowA4) {
+            if (!keeps_permission(binder, pending.reference, result.policy)) {
+                result.policy = ops::LinearPolicy::A16Only;
+            }
         }
 #endif
         for (const auto& [role, binding] : use.auxiliaries) {
@@ -744,24 +806,6 @@ void Bindings::evict(WeightId id, std::uint32_t rank) {
     }
 }
 
-WeightId Bindings::auxiliary_on_rank(WeightId id, std::size_t rank) {
-    if (rank == 0) { return id; }
-    const auto key = std::pair{id.index, rank};
-    if (const auto found = auxiliary_ranks_.find(key); found != auxiliary_ranks_.end()) {
-        return found->second;
-    }
-    auto copy = at(id);
-    copy.reference.name += "/rank/" + std::to_string(rank);
-    copy.reference.device_replica = rank;
-    for (const auto& part : copy.reference.binding.parts) {
-        binder.replicate_device(part.object, rank);
-    }
-    const WeightId placed{weights.size()};
-    weights.push_back(std::move(copy));
-    auxiliary_ranks_.emplace(key, placed);
-    return placed;
-}
-
 void Bindings::place(WeightId id, std::size_t rank) {
     // Rank 0 is recorded too, so an object shared between a rank-0 layer and a later stage's layer
     // is refused as a conflicting placement instead of silently living on one of them.
@@ -772,22 +816,6 @@ void Bindings::place(WeightId id, std::size_t rank) {
         }
     }
     weights.at(id.index).rank = rank;
-    // Input permutations and Hadamard signs may be shared by layers on different devices.
-    // Retarget each Use to a rank-local immutable copy, deduplicated within that rank. Keep
-    // indices across pushes: creating a copy can reallocate the pending-weight vector.
-    const auto count = parameter.uses.size();
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto signs = weights[id.index].uses[i].hadamard_signs;
-        const auto columns = weights[id.index].uses[i].input_columns;
-        if (signs) {
-            const auto placed = auxiliary_on_rank(*signs, rank);
-            weights[id.index].uses[i].hadamard_signs = placed;
-        }
-        if (columns) {
-            const auto placed = auxiliary_on_rank(*columns, rank);
-            weights[id.index].uses[i].input_columns = placed;
-        }
-    }
 }
 
 bool Bindings::transcode(WeightId id, QType target, std::string_view option) {

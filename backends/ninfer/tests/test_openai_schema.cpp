@@ -227,6 +227,19 @@ int test_structured_output() {
                       "JSON mode reaches Engine");
     failures += check(semantics(generation).enable_thinking == false,
                       "JSON mode disables thinking default");
+    const auto check_effort = [&](Json request) {
+        ServeOptions server;
+        server.default_reasoning_effort = RequestedReasoningEffort::High;
+        const auto implied = resolve_prompt_semantics(parse(request).generation, server);
+        failures += check(implied.enable_thinking == false && !implied.reasoning_effort,
+                          "structured default takes precedence over server effort");
+        request["reasoning_effort"] = "high";
+        const auto explicit_high = resolve_prompt_semantics(parse(request).generation, server);
+        failures += check(explicit_high.enable_thinking == true &&
+                              explicit_high.reasoning_effort == ninfer::ReasoningEffort::High,
+                          "structured request keeps explicit high effort");
+    };
+    check_effort(body);
     const auto json_prompt = prompt(generation);
     failures += check(json_prompt.messages.front().role == ninfer::ChatRole::System &&
                           json_prompt.messages.front().parts.back().text.find("raw JSON") !=
@@ -269,6 +282,7 @@ int test_structured_output() {
                                              {"required", Json::array({"x"})},
                                              {"additionalProperties", false}}}}}};
     generation = parse(body).generation;
+    check_effort(body);
     failures += check(prompt(generation)
                               .messages.front()
                               .parts.back()
@@ -1219,6 +1233,46 @@ int test_bad_words() {
     return failures;
 }
 
+// NInfer's banned_scripts: normalized into the Engine's options, the server's --banned-script for
+// a request that names none and none for an empty list, malformed fields refused on the field, and
+// refused on a server without grammar masks.
+int test_banned_scripts() {
+    int failures = 0;
+    Json body    = base_request();
+    ServeOptions server;
+    server.banned_scripts = {"Han"};
+    const auto with_server = [&](const GenerationRequest& request) {
+        return to_request_options(request, server, semantics(request), true);
+    };
+    failures += check(with_server(parse(body).generation).execution.banned_scripts ==
+                          std::vector<std::string>{"Han"},
+                      "a request without banned_scripts takes the server's");
+    body["banned_scripts"] = Json::array();
+    failures += check(with_server(parse(body).generation).execution.banned_scripts.empty(),
+                      "an empty banned_scripts bans none");
+    body["banned_scripts"]         = Json::array({"hira", "Katakana", "HIRAGANA"});
+    const GenerationRequest banned = parse(body).generation;
+    failures += check(banned.banned_scripts == std::vector<std::string>{"Hiragana", "Katakana"},
+                      "banned_scripts are normalized");
+    failures += check(with_server(banned).execution.banned_scripts == *banned.banned_scripts,
+                      "banned_scripts reach the Engine's options");
+    for (const Json& malformed : {Json("Han"), Json::array({"Han", 3}), Json::array({"Common"}),
+                                  Json::array({"Klingon"})}) {
+        body["banned_scripts"] = malformed;
+        const ApiError error   = api_error([&] { (void)parse(body); });
+        failures += check(error.param == "banned_scripts" && error.code == "invalid_banned_scripts",
+                          "malformed banned_scripts refused: " + malformed.dump());
+    }
+    body["banned_scripts"] = nullptr;
+    failures += check(!parse(body).generation.banned_scripts, "null banned_scripts is absent");
+    const ApiError unavailable =
+        api_error([&] { (void)drop_unavailable_constraints(banned, false, true); });
+    failures += check(unavailable.code == "banned_scripts_not_supported" &&
+                          unavailable.param == "banned_scripts",
+                      "banned_scripts ran unenforced on a server without grammar masks");
+    return failures;
+}
+
 int test_stops_and_ranges() {
     int failures                            = 0;
     Json body                               = base_request();
@@ -1846,6 +1900,7 @@ int main() {
     failures += test_reasoning_and_extensions();
     failures += test_stops_and_ranges();
     failures += test_bad_words();
+    failures += test_banned_scripts();
     failures += test_aggregate_response();
     failures += test_stream_response();
     failures += test_stream_reasoning_after_content();

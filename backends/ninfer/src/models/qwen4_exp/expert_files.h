@@ -28,16 +28,17 @@ class ExpertReader {
 public:
     ExpertReader(std::span<const std::filesystem::path> files, const std::filesystem::path& mirror);
 
-    // A piece of an item: at most kPiece bytes of one file.
+    // A piece of an item: at most kPiece bytes of one file, or of the locked block that holds it.
     struct Read {
         std::size_t file     = 0; // an artifact file, or past those a mirror's copy
         std::uint64_t offset = 0;
         std::byte* out       = nullptr;
         std::size_t bytes    = 0;
+        const std::byte* source = nullptr; // ExpertLocation::locked: copied from there
     };
 
-    // Appends the reads of an expert's projection into host memory at `out`, and runs one; any
-    // thread may run any read.
+    // Appends the reads of an expert's projection into host memory at `out` (copies from the
+    // locked block where that holds it), and runs one; any thread may run any read.
     void plan(const ExpertLocation& location, std::byte* out, std::vector<Read>& reads) const;
     void run(const Read& read) const;
 

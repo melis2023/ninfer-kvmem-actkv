@@ -23,6 +23,9 @@ struct RankContext;
 struct ExpertExtent {
     std::size_t file = 0;
     std::uint64_t offset = 0, bytes = 0;
+    // The extent's bytes in ordinary host memory (MaterializedArtifact::locked_bytes): staged copies
+    // and the CPU take them from there instead of reading the file. Null: read from the file.
+    const std::byte* memory = nullptr;
 };
 struct ExpertBlob {
     const void* pinned = nullptr;
@@ -99,7 +102,20 @@ struct ExpertDeliveryOptions {
     // keep_free_bytes free after physical allocation rounding.
     std::optional<std::uint64_t> cache_bytes;
     std::uint64_t keep_free_bytes = 512ULL << 20;
-    std::uint64_t staging_bytes = 128ULL << 20; // disk only, two pinned halves
+    // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
+    // weights, 9,216 MiB of attention caches for 393,216 positions".
+    std::string residents;
+    // Disk only: the two pinned halves that reads of the artifact's files fill while the other's
+    // copies run. Mistral 5 Nano with disk experts, the file in the page cache and no drafts
+    // reached the first token of 4,096 and 64,000 tokens in 1.87-1.88 and 9.23-9.25 s with 16 MiB
+    // against 2.03-2.05 and 9.39-9.40 s with 128 MiB on an RTX 4090 (i9-13900KF), and in 0.97-1.03
+    // and 6.28-6.35 s against 1.33-1.77 and 6.66-6.70 s on an RTX 5090 (Ryzen 9 9950X3D); 8 and 32
+    // MiB were slower on the RTX 4090, 4 and 2 MiB on the RTX 5090, decode the same; an RTX 3090 (EPYC
+    // 7B12) took 2.46-2.49 and 18.94-18.97 s against 2.89-3.06 and 19.13-19.44 s (2.34-2.37 and
+    // 18.73-18.78 s with 8 MiB).
+    std::uint64_t staging_bytes = 16ULL << 20;
+    // Disk only: the two halves of the direct path's device window (core/expert_direct.h).
+    std::uint64_t direct_bytes = 128ULL << 20;
     // Disk only: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
     // Whole-layer device windows that hold the experts the cache does not. Two let the next layer
@@ -129,6 +145,12 @@ struct ExpertDeliveryOptions {
     // graphs); without, only the host waits for them.
     bool device_waits = true;
 };
+// ExpertDeliveryOptions::residents from what the owner placed on the device: its share of the
+// weights and, where the owner sizes them before the delivery, its attention caches and workspace
+// (0 leaves one out).
+[[nodiscard]] std::string expert_residents(std::uint64_t weight_bytes, std::uint64_t cache_bytes = 0,
+                                           std::uint64_t workspace_bytes = 0);
+
 struct ExpertDeliveryStats {
     std::uint64_t requests = 0, routes = 0, hits = 0, misses = 0, evictions = 0;
     std::uint64_t pairs = 0, pair_hits = 0, admissions = 0;
@@ -226,7 +248,8 @@ struct ExpertDeliveryMemory {
 // its least routed expert the call does not route, and stays there for later calls. A round
 // candidate that a narrow call routes from a lent slot moves to its cache slot only at a later call,
 // so no miss of the call takes the slot its cached pairs read. A wide call treats the lent slots as
-// misses and takes back the bank it fills.
+// misses and takes back the bank it fills. A call that routes every expert without CPU
+// operands also takes back the second bank when a previous pass identified the next layer.
 class ExpertDelivery {
 public:
     ExpertDelivery(const RankContext& rank, std::vector<std::filesystem::path> files,

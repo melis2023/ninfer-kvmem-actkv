@@ -4,9 +4,9 @@ This reference describes the Qwen3.5 Dense and MoE mathematics implemented by NI
 Text, MTP, Vision and their state semantics. The Qwen3.6 and Qwen3.8 releases used by the official
 artifacts are instances of these architectures. Their release names do not choose another graph.
 
-[Engine architecture](engine-architecture.md) defines ownership and execution;
-[artifact container](artifact-container.md) defines stored objects and bindings;
-[weight conversion](../weight-conversion.md) explains source mapping and recipes.
+[Engine architecture](https://iamwavecut.github.io/ninfer-all/docs/maintainer/engine-architecture.html) defines ownership and execution;
+[artifact container](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html) defines stored objects and bindings;
+[weight conversion](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html) explains source mapping and recipes.
 
 ## Architecture and configuration
 
@@ -46,7 +46,7 @@ Text is required. Optional components target `text` and supply their private dat
 - MTP identifies `Qwen3_5MTP` or `Qwen3_5MoeMTP`. The single-layer predictor inherits Text's
   attention, RoPE and FFN geometry and shares its embedding/output semantics.
 - DFlash/DFlash2 supply private draft dimensions, attention pattern, conditioning taps and their
-  algorithm parameters. See [DFlash](dflash.md).
+  algorithm parameters. See [DFlash](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html).
 
 Only selected components are semantically bound and materialized. A model's weights and config
 remain immutable after loading; request capacity, concurrency, KV codecs and graph profiles are
@@ -78,7 +78,7 @@ this Dense geometry, while training results, representations and frontend semant
 
 Config parsing accepts structural variation. Actual execution remains bounded by implemented
 Ops: the current fused input projections have explicit Dense/MoE shapes, GDN uses the implemented
-128-dimensional recurrence, and the native sparse-MoE path uses 256 experts with top-8 routing.
+128-dimensional recurrence, and the native sparse-MoE path uses 256 experts with top-8 routing by default.
 The current multimodal RoPE entry requires the implemented interleaved axis mapping. These checks
 belong to the relevant consumers; parsing a config is not a promise to execute every size.
 
@@ -101,13 +101,26 @@ A simple split at the middle of the source matrix would change the model.
 The Dense groupwise attention recipe packs Q/K into Q4 and gate/V into Q5. A supported FP8 or NVFP4
 recipe can pack their union into one parent. The same four logical roles then become either the
 two-weight or one-weight native fused call. Dense gate/up and MoE expert banks follow their finite
-packing and execution rules. [Storage layouts](storage-layouts.md#9-logical-views-and-native-operands)
+packing and execution rules. [Storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#10-logical-views-and-native-operands)
 describes the difference between logical views and native operand restrictions.
 
 `tie_word_embeddings` records a training relationship; bindings choose whether physical data is
 shared. MTP and draft components reference Text's embedding/head rather than introduce private
 copies by default. Shared weights keep independent Uses and activation permissions. The stored
 NVFP4 weight divisor belongs to its parent; an activation divisor belongs to a mathematical input.
+
+### Ada FP8 prefill
+
+On an [sm_89 build with FP8 enabled](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#ada-fp8-89), `--ada-fp8` keeps the
+artifact's A8 activation permissions on Ada ranks. It applies to registered
+`FP8_E4M3FN_ROW_BF16` projections in the Qwen3.5 family. The projection uses A16 below its
+measured token widths. Unregistered tensor-parallel shapes use A16 on Ada. A Blackwell
+rank keeps its own schedules. This option changes activation rounding and can change output.
+See [quality and throughput](https://iamwavecut.github.io/ninfer-all/docs/performance/rtx-4090-fp8-a8-2026-11.html).
+
+Two separate options combine normalization and activation quantization on eligible projections.
+`--fp8-fuse-rmsnorm` covers the attention input and MLP gate/up projections.
+`--fp8-fuse-gated-norm` covers the GDN output projection. Both default to off.
 
 ## Text block mathematics
 
@@ -139,7 +152,7 @@ preserving the declared mathematical and observable precision boundaries.
 
 ### Residual edits
 
-LoRA adapters and control vectors ([serving](../serving.md#lora-adapters-and-control-vectors),
+LoRA adapters and control vectors ([serving](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-and-control-vectors),
 `frontend/steering.h`) edit the residual at its write sites: the token embedding, and each layer's
 mixer and FFN outputs. A direction adapter e with unit direction u_e turns a site's write o into
 `o - k_e * u_e * (u_e^T o)`, with `k_e` the request's scale times the adapter's factor at that site,
@@ -173,7 +186,7 @@ uses causal attention; decode appends one column and attends over the visible pr
 Paging and KV quantization are storage choices. Their contracts are
 [`kv_cache_append.h`](../../include/ninfer/ops/kv_cache_append.h),
 [`softmax_attention.h`](../../include/ninfer/ops/softmax_attention.h) and
-[paged KV cache](paged-kv-cache.md).
+[paged KV cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/paged-kv-cache.html).
 
 ### Gated DeltaNet
 
@@ -204,7 +217,7 @@ to its qualified route. Large prefill can use parallel state passing, while deco
 Ordinary decode updates the lane's current state. Speculative verification leaves persistent state
 unchanged and writes convolution and recurrent records. After output resolution, one Fold applies
 the committed prefix of that recorded physical block. The projection/convolution/record fusion
-remains in the model's finite execution choices. [ReplaySSM](replayssm-gdn.md) defines the record
+remains in the model's finite execution choices. [ReplaySSM](https://iamwavecut.github.io/ninfer-all/docs/maintainer/replayssm-gdn.html) defines the record
 and commit semantics, including their numerical boundary.
 
 ### Sparse MoE
@@ -226,6 +239,15 @@ The shared expert always executes and is outside top-k. Logical expert id e iden
 and the corresponding expert matrices. Physical bank ordering and fused dispatch preserve that
 relationship. Router loss coefficients and training-only outputs add no inference term.
 
+The [experimental `--experts-per-token` option](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing) sets K
+from 1 to 16 for the text layers and the MoE MTP block. At K=8 the router uses its fixed sorting
+network. For other values a warp merges 32 sorted lists, and single-token calls use the Small-T
+expert products. Grouped prefill sizes its assignments for K and keeps enough space for the
+FP32 reduction even when K is small. The selected weights sum to one unless
+`--expert-token-alpha` keeps the denominator of the trained eight routes. The shared gate stays
+independent. The same choice applies to resident experts, tensor-parallel shares and streamed
+experts, including the CPU share of misses.
+
 
 #### Routed expert residency
 
@@ -233,11 +255,12 @@ relationship. Router loss coefficients and training-only outputs add no inferenc
 routed banks in pinned memory. `disk` leaves them in the artifact and records file extents for
 each expert plane. Both offload modes use the common `core/expert_delivery` byte transport; disk
 reads may stripe over a drive mirror or land in device memory directly
-([disk expert reads](../expert-disk-reads.md)).
+([disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html)).
 Shared experts and router weights remain resident and keep the same gated SwiGLU mathematics.
 Dense Qwen models reject host/disk expert residency. Host planes the pinned block cannot hold
 (`Residency::PinnedOrFiles`: `--expert-host-mib`, the available memory, or on Windows and WSL2 the
-GPU's shared memory segment) keep file extents, as disk planes do.
+GPU's shared memory segment) keep file extents, as disk planes do. A routing profile
+(`--expert-profile`) chooses which experts the block holds (`models/expert_pinning.h`).
 
 A Qwen slot has aliases for gate/up codes, high bits, scales and NVFP4 divisors, followed by the
 same down planes. RowSplit Q4/Q5/Q6 use group-64 FP16 scales; Q8 uses group-32 scales. Q5/Q6 high
@@ -260,7 +283,7 @@ the whole layer crossing the bus.
 
 Calls below the codec's prefill frontier (compiled at 47 columns for Q4/Q5 and Q4/Q6, 20 for Q8 and
 13 for NVFP4; a device profile may move it, see [SparseMoe policy
-keys](../device-profiles.md#sparsemoe-policy-keys)) route, run the cached pairs and the shared
+keys](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#sparsemoe-policy-keys)) route, run the cached pairs and the shared
 expert while the rest arrive, then run the delivered pairs; both phases write per-rank FP32 products
 that one rank-order sum reduces, adds to the residual and rounds to BF16. This is the resident
 Small-T arithmetic; the Op test holds the streamed Q4/Q5, Q4/Q6 and Q8 outputs to the resident bits
@@ -279,7 +302,7 @@ re-encoded.
 
 The persistent cache (`--expert-cache-mib`, default: what is free after startup) holds the experts
 that decode and verification route most, by the expert tier every MoE family with host or disk
-experts shares (`core/expert_tier`; [the expert cache](../qwen3-8-flash-next.md#the-expert-cache)):
+experts shares (`core/expert_tier`; [the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)):
 a narrow call's miss takes a free slot, or the slot of the coldest expert the call does not route
 when its routes beat that expert's, and every four decode passes a round swaps the most routed
 missing experts in, copied behind the calls. A routing profile (`--expert-profile`, else the
@@ -299,7 +322,9 @@ only. Between prompts the layer banks serve as cache slots (`core/expert_deliver
 passes have run without a wide call, a narrow call's miss that the tier does not admit enters a free
 slot of a lent bank, else the slot of its least routed expert the call does not route, and stays
 there for later calls; a lent slot hits only in narrow calls, and the next wide call reads its
-entries as misses and takes back the bank it fills. A bank is lent only when its slots number at
+entries as misses and takes back the bank it fills. A call that routes every expert without
+CPU operands also takes back the other bank for prefetch when an earlier pass identified
+the next layer. A bank is lent only when its slots number at
 least half a layer's experts, so a narrow call always finds a slot it does not route. With automatic
 KV, the cache has priority: KV takes the minimum legal runtime (one request's
 full context) and the cache takes the remaining memory, because each cached expert saves bus traffic
@@ -394,6 +419,33 @@ to 416.3-416.6; on an RTX A5000 (four rows only) the group-wise artifact went fr
 tok/s in NVFP4 against 408.2 reading none, and 415.0, 416.0, 417.4, 418.4 and 414.8 in the
 group-wise artifact against 409.8.
 
+A decode or verification pass on one device that runs every layer also reads each layer's other
+weights into L2 ahead of the kernels that take them (`models/weight_read_ahead`,
+[weight read-ahead](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#weight-read-ahead)): at a layer's start two lanes beside
+the pass's stream read the mixer's output projection, then the router and shared expert of a MoE
+layer or the MLP of a dense one, then the next layer's input projections, as far as the L2 cache
+holds them. A Blackwell card launches in passes of up to four columns and an earlier card in passes
+of one or two; a card whose L2 cache is under 16 MiB, an RTX 3090 among them, launches none. A
+dense layer whose MLP is not ggml blocks launches none either: its kernels stream their rows the
+whole layer long, and Qwen3.8-27B in NVFP4 decoded at 90.8 tok/s without the lanes and 89.7 with
+them on an RTX 5090. The reads change no value. Greedy decode without drafts, the two turns of a
+chat, the same tokens in every pair (2026-12-07, each card at its default power limit):
+
+| Card | Model | Before | Now |
+|---|---|---:|---:|
+| RTX 5090 | Qwen3.6-35B-A3B, NVFP4 | 432.0 / 432.1 | 494.2 / 494.6 |
+|  | the same, `--expert-residency host` | 352.2 / 352.4 | 411.4 / 412.0 |
+|  | Qwen3.8-27B, GSQ-RCO IQ3_S | 111.7 / 111.6 | 118.7 / 119.5 |
+| RTX 4090 | Qwen3.6-35B-A3B, group-wise | 278.7 / 279.0 | 320.6 / 320.9 |
+|  | Qwen3.8-27B, GSQ-RCO IQ3_S | 70.5 / 70.5 | 71.5 / 71.4 |
+| RTX 3090 | Qwen3.6-35B-A3B, group-wise | 215.8 / 216.7 | 215.4 / 216.4 |
+
+1, 2, 4 and 8 requests without drafts ran 433.7, 671.3, 1,049.0 and 1,461.3 tok/s before and
+492.7, 761.6, 1,111.3 and 1,463.3 now on the RTX 5090 (NVFP4), and 278.2, 442.2, 669.5 and 939.6
+before and 319.5, 494.9, 670.5 and 942.8 now on the RTX 4090 (group-wise). One request gained in
+every KV format: on the RTX 5090 from 13.5% (`bf16p`, 401.1 to 455.4 tok/s) to 14.4% (`fp8`, 433.3
+to 495.7), on the RTX 4090 from 13.7% (`bf16p`, 266.0 to 302.5) to 15.6% (`rk4v4`, 278.3 to 321.7).
+
 The one-column GDN and attention output projections of Qwen3.6-35B-A3B (row-split Q8, 2048 rows
 by K = 4096, with the residual add) run the decode kernel, which issues all of a row's loads at
 once with the arithmetic of the SIMT slab kernel they took before, so the sums keep their bits.
@@ -475,7 +527,8 @@ The current native processor uses 16×16 spatial patches, pairs of frames, and 2
 It consumes bytes already acquired by the CLI or server, decodes images/video frames, resizes to
 merge-aligned dimensions, normalizes RGB and packs BF16 patch rows. Each row contains
 `3 * 2 * 16 * 16 = 1536` values in the defined channel/temporal/spatial order. Images repeat their
-frame to supply the temporal pair.
+frame to supply the temporal pair. Each merged image token covers a 32×32 cell. With
+`--vision-max-merged 64`, a 4096×32 image resizes to 2048×32, one row of 64 cells.
 
 The official Vision towers have depth 27, hidden width 1152, intermediate width 4304 and 16 heads
 of dimension 72. The learned position table is a 48×48 grid. Patch projection and interpolated
@@ -548,18 +601,73 @@ reuses the work of earlier requests:
   has two) costs time quadratic in the message count. The Jinja engine builds a loop's per-item
   scope only for a filter test, and its loop object only when the body names `loop`.
 
+#### Tokenization
+
+The process keeps the two most recently inserted vocabularies. A load reuses the parsed
+tables only if every byte of `tokenizer.json`, `tokenizer_config.json` and
+`generation_config.json` matches. Concurrent loads of an entry wait for one build.
+Eviction leaves loaded models with their tables. Each load owns its own prompt runs, so
+the vocabulary cache retains no request text.
+
+On a miss the shared loader reserves the token-to-ID index and reads the BPE vocabulary once.
+It checks for duplicate IDs with a temporary table of pointers to JSON keys.
+It then copies the spellings in ID order and records occupied IDs in a bitmap.
+Added tokens can fill gaps without becoming ordinary BPE entries.
+
+On an Apple M2 Max with Apple Clang 21 (`-O3`), median construction on a cache miss took
+465 ms for Gemma 4 26B-A4B IT, 297 ms for Qwen3.5-4B and 277 ms for Qwen4-35B-A3B.
+Each measurement used nine timed loads after one warm-up, including JSON parsing and
+excluding file reads. The fixtures used an empty added-token decoder and EOS ID 1.
+
+The frontend skips to the next possible added token when all markers start with the same byte.
+It checks the second byte before comparing candidates and keeps their match order and literal
+span exclusions. A one-byte marker can precede any byte.
+
+Byte-level BPE first looks up a whole word by its normalized bytes if the model sets
+`ignore_merges`. For words up to 16 bytes, a 128 KiB table supplies the initial ASCII pair
+ranks and results. Other pairs use the general merge table. Both tables supply candidates.
+The lowest rank wins, with ties going to the leftmost pair. Cached word boundaries store token
+counts relative to their run, so a different preceding message can reuse them directly.
+
+Gemma 4's SentencePiece encoder maps a space to U+2581 and looks up code points in pages of
+256 entries. A missing symbol falls back to the original bytes. At load time an 8 KiB bitmap
+records the last byte of each merge's left operand paired with the first byte of its right
+operand, using vocabulary spellings. Until a merge crosses a boundary, neither edge byte can
+change. An absent pair therefore proves that the two sides can merge independently. The encoder
+keeps all fallback bytes of a code point together and uses the edges of `<0xXX>` at its sides.
+These internal cuts never change the request's byte frontiers.
+
+Both encoders merge up to 16 initial symbols on the stack, updating only the adjacent pairs.
+Longer pieces use a ranked heap. For runs or uncached byte-level suffixes of at least 4,096
+bytes, each call can reuse pieces up to 16 bytes long within that run. Its 4,096 slots borrow
+the input bytes and hold up to four IDs and their relative byte ends each (128 KiB on a
+64-bit host). Hits require equal lengths and bytes. Repeating the most recent long run skips
+hashing when a direct comparison succeeds.
+
+The table gives median CPU milliseconds per new input on an Apple M2 Max with Apple Clang 21
+(`-O3`). It covers the user text from the 8K and 64K independent TTFT fixtures, the 32-tool
+JSON fixture and 93,649 bytes of C++ source. A distinct numeric prefix prevents whole-run
+reuse. Each case has 16 calls for larger inputs or 32 below 40,000 bytes, after two warm-ups.
+The timings exclude tokenizer construction, template rendering and inference.
+
+| Tokenizer | 8K prose | 64K prose | Tool JSON | C++ |
+|---|---:|---:|---:|---:|
+| Gemma 4 26B-A4B IT | 0.494 | 4.296 | 0.232 | 1.608 |
+| Qwen3.5-4B | 0.470 | 3.331 | 0.301 | 1.449 |
+| Qwen4-35B-A3B | 0.252 | 2.305 | 0.312 | 1.040 |
+
 ## State and numerical boundaries
 
 Each StateImage contains the Text GDN state and continuation hidden. Per GDN layer, recurrent
 state has one `[Dv,Dk]` matrix per value head, and convolution history has
 `(2 * key_width + value_width) * (kernel_width - 1)` values. Program sizes Device/Host StateImage
-capacity under the [context resource contract](resource-scheduling-and-context-cache.md#11-配置语义与有界性).
+capacity under the [context resource contract](https://iamwavecut.github.io/ninfer-all/docs/maintainer/resource-scheduling-and-context-cache.html#configuration-and-bounds).
 ReplaySSM records are separate pending-round scratch when speculation is enabled.
 
 Text GQA KV grows with visible context. Selected MTP owns separate KV; DFlash backends own the
 state described in their reference. Continuation hidden values and prefix checkpoints belong to
 Program. Workspace, storage capacities and graph buffers are derived from actual parameters and
-startup options by the planners described in [Engine architecture](engine-architecture.md).
+startup options by the planners described in [Engine architecture](https://iamwavecut.github.io/ninfer-all/docs/maintainer/engine-architecture.html).
 
 Speculation verifies the candidate sequence against processed target distributions, commits the
 accepted prefix and continuation state, then publishes output. Greedy acceptance compares a
@@ -585,4 +693,4 @@ batch of two byte for byte over every storage.
 Each floating-point Op is qualified against its independent mathematical oracle over represented
 public inputs. Packed weights are decoded with their stored scales. Exact transforms use exact
 oracles; private accumulation, staging and reduction order use the Op's numerical criteria.
-[Op development](op-development.md) owns that qualification contract.
+[Op development](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html) owns that qualification contract.

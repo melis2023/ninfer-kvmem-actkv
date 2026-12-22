@@ -6,6 +6,7 @@
 #include "core/weight_view.h"
 #include "ops/common/device_multiprocessors.h"
 #include "ops/common/math.cuh"
+#include "ops/common/pre_sm80.cuh"
 #include "ops/linear/sm70/sm70_dequantize.h"
 #include "ops/linear/sm70/sm70_epilogue.cuh"
 #include "ops/linear/sm70/sm70_gemm.h"
@@ -121,10 +122,10 @@ __device__ __forceinline__ int integer_dot(const unsigned (&b)[16],
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int4 v = words[j];
-        dot          = __dp4a(static_cast<int>(b[4 * j + 0]), v.x, dot);
-        dot          = __dp4a(static_cast<int>(b[4 * j + 1]), v.y, dot);
-        dot          = __dp4a(static_cast<int>(b[4 * j + 2]), v.z, dot);
-        dot          = __dp4a(static_cast<int>(b[4 * j + 3]), v.w, dot);
+        dot          = pre_sm80::dp4a_s8(static_cast<int>(b[4 * j + 0]), v.x, dot);
+        dot          = pre_sm80::dp4a_s8(static_cast<int>(b[4 * j + 1]), v.y, dot);
+        dot          = pre_sm80::dp4a_s8(static_cast<int>(b[4 * j + 2]), v.z, dot);
+        dot          = pre_sm80::dp4a_s8(static_cast<int>(b[4 * j + 3]), v.w, dot);
     }
     return dot - x.sums[c * x.groups + group];
 }
@@ -494,10 +495,14 @@ __launch_bounds__(kWarps * 32) __global__
                             const int4 v = chunk_s[(c * 4 + j) * tile_groups + xg];
 #pragma unroll
                             for (int r = 0; r < kWideRows; ++r) {
-                                dot[r][c] = __dp4a(static_cast<int>(b[r][0]), v.x, dot[r][c]);
-                                dot[r][c] = __dp4a(static_cast<int>(b[r][1]), v.y, dot[r][c]);
-                                dot[r][c] = __dp4a(static_cast<int>(b[r][2]), v.z, dot[r][c]);
-                                dot[r][c] = __dp4a(static_cast<int>(b[r][3]), v.w, dot[r][c]);
+                                dot[r][c] =
+                                    pre_sm80::dp4a_s8(static_cast<int>(b[r][0]), v.x, dot[r][c]);
+                                dot[r][c] =
+                                    pre_sm80::dp4a_s8(static_cast<int>(b[r][1]), v.y, dot[r][c]);
+                                dot[r][c] =
+                                    pre_sm80::dp4a_s8(static_cast<int>(b[r][2]), v.z, dot[r][c]);
+                                dot[r][c] =
+                                    pre_sm80::dp4a_s8(static_cast<int>(b[r][3]), v.w, dot[r][c]);
                             }
                         }
                     }
@@ -659,7 +664,7 @@ void integer_prepare(const Tensor& x, WorkspaceArena& workspace, cudaStream_t st
         x.ne[3] != 1 || tokens < 1 || tokens > kIntegerMaxTokens || k % kT2Group != 0) {
         throw std::invalid_argument("sm70 integer route: x must be a contiguous BF16 [K, T<=8]");
     }
-#if defined(NINFER_TIER_VOLTA)
+#if defined(NINFER_TIER_VOLTA) || defined(NINFER_TIER_PASCAL)
     const auto groups = static_cast<std::size_t>(k / kGroup) * tokens;
     auto* codes =
         static_cast<std::int8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(k) * tokens).data);
@@ -681,7 +686,7 @@ void integer_prepare(const Tensor& x, WorkspaceArena& workspace, cudaStream_t st
     (void)workspace;
     (void)stream;
     (void)x_out;
-    throw std::logic_error("sm70 integer route: this build does not target sm_70");
+    throw std::logic_error("sm70 integer route: this build does not target Pascal or Volta");
 #endif
 }
 
@@ -691,7 +696,7 @@ void integer_project(const Activation& x, const Weight& w,
     if (destinations.empty() || destinations.size() > kMaxDestinations) {
         throw std::invalid_argument("sm70 integer route: unsupported destinations");
     }
-#if defined(NINFER_TIER_VOLTA)
+#if defined(NINFER_TIER_VOLTA) || defined(NINFER_TIER_PASCAL)
     DestinationEpilogue epilogue;
     for (const Destination& d : destinations) { epilogue.set[epilogue.count++] = d; }
     epilogue.factor = row_factor(w);
@@ -709,7 +714,7 @@ void integer_project(const Activation& x, const Weight& w,
     });
 #else
     (void)stream;
-    throw std::logic_error("sm70 integer route: this build does not target sm_70");
+    throw std::logic_error("sm70 integer route: this build does not target Pascal or Volta");
 #endif
 }
 
@@ -724,7 +729,7 @@ void integer_swiglu(const Activation& x, const Weight& gate, const Weight* up, T
         (joined ? gate.n != 2 * rows : (gate.n != rows || up->n != rows))) {
         throw std::invalid_argument("sm70 integer swiglu: unsupported weights or output");
     }
-#if defined(NINFER_TIER_VOLTA)
+#if defined(NINFER_TIER_VOLTA) || defined(NINFER_TIER_PASCAL)
     const dim3 grid(static_cast<unsigned>((rows / 4 + kPanels - 1) / kPanels));
     with_cols(x.tokens, [&]<int Cols>() {
         if constexpr (Cols > kPanelMaxTokens) {
@@ -744,7 +749,7 @@ void integer_swiglu(const Activation& x, const Weight& gate, const Weight* up, T
     });
 #else
     (void)stream;
-    throw std::logic_error("sm70 integer swiglu: this build does not target sm_70");
+    throw std::logic_error("sm70 integer swiglu: this build does not target Pascal or Volta");
 #endif
 }
 

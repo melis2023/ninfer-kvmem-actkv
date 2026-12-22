@@ -357,6 +357,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         }
 
         try {
+            set_lora_header(res, service->options().steering, resolved.generation);
             set_ngram_generation_header(res, outcome.metrics.ngram_archive);
             set_owned_json_content(res, response->body.dump(), prepared.lifetime);
         } catch (const std::exception& exception) {
@@ -380,6 +381,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         stream->encoder         = std::make_unique<OpenAIResponsesEventStream>(
             id, created, std::move(request), runtime_values(stream->prepared));
 
+        set_lora_header(res, service->options().steering, resolved.generation);
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             "text/event-stream",

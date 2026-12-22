@@ -637,7 +637,7 @@ private:
         const TagForm* form = tag_form_at(text_, pos, kFunctionForms);
         if (form == nullptr) { return FallbackReason::MalformedStructure; }
         std::size_t tag_end = 0;
-        call.name           = tag_name(tag_header(text_, pos, *form, tag_end));
+        call.name = declared_tool_name(tag_name(tag_header(text_, pos, *form, tag_end)), contract_);
         if (tag_end == std::string_view::npos ||
             !valid_function_name(call.name, max_name_length_)) {
             return FallbackReason::InvalidToolName;
@@ -779,7 +779,8 @@ private:
 
 GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract& contract,
                                           ToolCallParseDiagnostics& diagnostics) {
-    const Contract::Tool* tool = find_tool_contract(contract, raw.name);
+    const std::string_view name = declared_tool_name(raw.name, contract);
+    const Contract::Tool* tool  = find_tool_contract(contract, name);
     if (tool != nullptr && !tool->unambiguous) { tool = nullptr; }
 
     std::string arguments = "{";
@@ -807,7 +808,7 @@ GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract
     }
     arguments.push_back('}');
 
-    return GeneratedToolCall{.name = std::string(raw.name), .arguments_json = std::move(arguments)};
+    return GeneratedToolCall{.name = std::string(name), .arguments_json = std::move(arguments)};
 }
 
 ParsedToolCallOutput fallback(const std::string& text, ToolCallParseDiagnostics diagnostics = {}) {
@@ -916,6 +917,17 @@ void recover_tool_calls(std::string_view region, std::size_t max_name_length,
 }
 
 } // namespace
+
+std::string_view declared_tool_name(std::string_view name, const ToolCallOutputContract& contract) {
+    if (find_tool_contract(contract, name) != nullptr) { return name; }
+    const std::size_t first = name.find('.');
+    if (first == std::string_view::npos) { return name; }
+    const Contract::Tool* head = find_tool_contract(contract, name.substr(0, first));
+    const Contract::Tool* tail = find_tool_contract(contract, name.substr(name.rfind('.') + 1));
+    if (head != nullptr && tail != nullptr && head != tail) { return name; }
+    const Contract::Tool* tool = tail != nullptr ? tail : head;
+    return tool != nullptr ? std::string_view(tool->name) : name;
+}
 
 GeneratedToolCall normalize_untyped_tool_call(
     std::string_view name, std::span<const std::pair<std::string_view, std::string_view>> arguments,

@@ -33,6 +33,7 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/moe_experts.h"
+#include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
@@ -69,13 +70,17 @@ void use_geometry(int hidden) {
 
 // Independent stored Q2_0 decoder: binary16 multiplier and four adjacent 2-bit codes per byte.
 // Do not use the production GPU decoder to construct this format's mathematical oracle.
-float exact_q2_0(const std::uint8_t* block, int element) {
+double exact_multiplier(const std::uint8_t* block) {
     const std::uint16_t scale = std::uint16_t(block[0]) | (std::uint16_t(block[1]) << 8U);
     const int exponent = (scale >> 10U) & 31, fraction = scale & 1023;
-    if (exponent == 31) { throw std::runtime_error("nonfinite Q2_0 scale in fixture"); }
+    if (exponent == 31) { throw std::runtime_error("nonfinite GGUF scale in fixture"); }
     const double magnitude = exponent ? std::ldexp(1024.0 + fraction, exponent - 25)
                                       : std::ldexp(double(fraction), -24);
-    const double multiplier = scale & 0x8000 ? -magnitude : magnitude;
+    return scale & 0x8000 ? -magnitude : magnitude;
+}
+
+float exact_q2_0(const std::uint8_t* block, int element) {
+    const double multiplier = exact_multiplier(block);
     const int code = (block[2 + element / 4] >> (2 * (element % 4))) & 3;
     return float(multiplier * (code - 1));
 }
@@ -92,6 +97,18 @@ float exact_nvfp4(const std::uint8_t* block, int element) {
     const unsigned byte     = block[4 + (element / 16) * 8 + element % 8];
     const unsigned code     = (element % 16 < 8 ? byte : byte >> 4) & 15U;
     return float(multiplier * values[code & 7U] * (code & 8U ? -1 : 1));
+}
+
+// The tensor-core form's bounds against the FP64 oracle of the routed experts: its only casts
+// are the middles' BF16 store (2^-9 relative at most) and FP32 sums.
+constexpr double kTensorCoreRms = 4e-3, kTensorCoreMax = 2e-2;
+
+bool bf16_tensor_cores() {
+    int device = 0, major = 0;
+    return cudaGetDevice(&device) == cudaSuccess &&
+           cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) ==
+               cudaSuccess &&
+           major >= 8;
 }
 
 void check(cudaError_t status, const char* what) {
@@ -193,7 +210,16 @@ struct Bank {
             matrices.back().copy_from_host(bytes.data(), bytes.size());
             host.push_back(bytes);
             exact.emplace_back(std::size_t(rows) * k);
-            if (q == QType::GGUF_Q2_0 || q == QType::GGUF_NVFP4) {
+            if (q == QType::GGUF_Q8_0) {
+                for (std::size_t i = 0; i < exact.back().size(); i += 32) {
+                    const auto* packed = bytes.data() + (i / 32) * 34;
+                    const double scale = exact_multiplier(packed);
+                    for (int j = 0; j < 32; ++j) {
+                        const int code = packed[j + 2];
+                        exact.back()[i + j] = float(scale * (code < 128 ? code : code - 256));
+                    }
+                }
+            } else if (q == QType::GGUF_Q2_0 || q == QType::GGUF_NVFP4) {
                 for (std::size_t element = 0; element < exact.back().size(); ++element) {
                     const auto* packed    = bytes.data() + (element / 64) * block.bytes;
                     exact.back()[element] = q == QType::GGUF_Q2_0
@@ -292,6 +318,8 @@ struct Case {
     std::vector<int> tokens;
     int expert_pool; // routes draw from experts [0, expert_pool)
     bool scaled = false;
+    // For the Q8_0 width comparison, route one slot to expert 0 then expert 1.
+    int first_routes = 0;
 };
 
 int run_case(const Case& c, std::uint32_t seed) {
@@ -324,7 +352,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                                         kWidth,
                                         true,
                                         static_cast<const float*>(d_scales.p),
-                                        kHidden};
+                                        kHidden, false, kTopK};
         std::normal_distribution<float> normal(0.0f, 1.0f);
         std::uniform_real_distribution<float> unit(0.05f, 1.0f);
         std::vector<__nv_bfloat16> m(std::size_t(kHidden) * tokens);
@@ -343,6 +371,16 @@ int run_case(const Case& c, std::uint32_t seed) {
             }
             for (int j = 0; j < kTopK; ++j) { weights[t * kTopK + j] /= total; }
             shared[t] = unit(rng);
+            if (c.first_routes > 0) {
+                // Exclude the shared expert, whose own width also changes its schedule.
+                shared[t] = 0;
+                ids[t * kTopK] = t < c.first_routes ? 0 : 1;
+                // The other slots stay distinct within a token and have at most eight
+                // pairs each, so a divided call also exercises the vector tail.
+                for (int j = 1; j < kTopK; ++j) {
+                    ids[t * kTopK + j] = 2 + (t / 8) * (kTopK - 1) + j - 1;
+                }
+            }
         }
         DeviceBuffer d_m(m.size() * 2), d_ids(ids.size() * 4), d_w(weights.size() * 4),
             d_s(shared.size() * 4), d_y(std::size_t(kHidden) * tokens * 4);
@@ -354,7 +392,7 @@ int run_case(const Case& c, std::uint32_t seed) {
             t_ids(d_ids.p, DType::I32, {kTopK, tokens}), t_w(d_w.p, DType::FP32, {kTopK, tokens}),
             t_s(d_s.p, DType::FP32, {tokens}), t_y(d_y.p, DType::FP32, {kHidden, tokens});
         WorkspaceArena workspace(
-            ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, tokens, c.scaled));
+            ops::moe_experts_gguf_workspace_bytes(kHidden, kExperts, tokens, c.scaled, kTopK));
         ops::moe_experts_gguf(t_m, t_ids, t_w, &t_s, banks, workspace, t_y, nullptr);
         check(cudaDeviceSynchronize(), "moe_experts_gguf");
         std::vector<float> got(std::size_t(kHidden) * tokens);
@@ -393,6 +431,7 @@ int run_case(const Case& c, std::uint32_t seed) {
         }
         // The FP64 oracle of every output, and a y's relative L2 and gross error against it.
         std::vector<double> oracle(std::size_t(kHidden) * tokens, 0.0);
+        std::vector<double> routed_oracle(oracle.size(), 0.0); // without the shared expert
         for (int t = 0; t < tokens; ++t) {
             std::vector<float> x(kHidden);
             for (int i = 0; i < kHidden; ++i) {
@@ -410,6 +449,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 }
                 for (int r = 0; r < kHidden; ++r) { want[r] += weights[t * kTopK + j] * o[r]; }
             }
+            std::copy(want, want + kHidden, routed_oracle.begin() + std::ptrdiff_t(t) * kHidden);
             const auto s = expert_output(sgate.rows_of(0), sup.rows_of(0), sdown.rows_of(0), x);
             for (int r = 0; r < kHidden; ++r) { want[r] += shared[t] * s[r]; }
         }
@@ -431,6 +471,71 @@ int run_case(const Case& c, std::uint32_t seed) {
                       << " rms=" << rms << " max=" << max << '\n';
             return ok ? 0 : 1;
         };
+        if (c.gate == QType::GGUF_NVFP4 && c.up == QType::GGUF_NVFP4 &&
+            c.down == QType::GGUF_NVFP4 && tokens <= 8 && bf16_tensor_cores()) {
+            // The tensor-core form: BF16 tensor-core products of the stored weights with the BF16
+            // inputs and middles, no q8_1 activation. The routed sum differs from the FP64 oracle
+            // by the BF16 middle store, the FP32 sums and the per-pair FP32 rounding only.
+            ops::GgufMoeWeights tc = banks;
+            tc.tensor_core         = true;
+            tc.gate.aligned16      = true;
+            tc.up.aligned16        = true;
+            tc.down.aligned16      = true;
+            const auto run_tc = [&](const Tensor* gate) {
+                ops::moe_experts_gguf(t_m, t_ids, t_w, gate, tc, workspace, t_y, nullptr);
+                check(cudaDeviceSynchronize(), "the tensor-core form");
+                std::vector<float> out(got.size());
+                d_y.copy_to_host(out.data(), out.size() * 4);
+                return out;
+            };
+            const std::vector<float> routed = run_tc(nullptr), repeat = run_tc(nullptr),
+                                     whole = run_tc(&t_s);
+            double num = 0, den = 0, worst = 0, scale = 0;
+            for (std::size_t i = 0; i < routed.size(); ++i) {
+                const double d = double(routed[i]) - routed_oracle[i];
+                num += d * d;
+                den += routed_oracle[i] * routed_oracle[i];
+                worst = std::max(worst, std::abs(d));
+                scale = std::max(scale, std::abs(routed_oracle[i]));
+            }
+            const double rms = std::sqrt(num / std::max(den, 1e-30)),
+                         max = worst / std::max(scale, 1e-30);
+            const bool same = std::memcmp(routed.data(), repeat.data(), routed.size() * 4) == 0;
+            const bool ok   = std::isfinite(rms) && rms < kTensorCoreRms && max < kTensorCoreMax && same;
+            std::cout << (ok ? "OK   " : "FAIL ") << c.name << " T=" << tokens
+                      << ", tensor cores, routed experts rms=" << rms << " max=" << max
+                      << (same ? "" : ", a repeat differs") << '\n';
+            failures += ok ? 0 : 1;
+            failures += against_oracle(whole, ", tensor cores,");
+            {
+                // Beside a caller's read-ahead the form reads its rows another way (the banks of
+                // hidden 2048): the same bytes, the shared expert on the side stream.
+                ops::GgufMoeSide side;
+                check(cudaStreamCreateWithFlags(&side.stream, cudaStreamNonBlocking), "side stream");
+                check(cudaEventCreateWithFlags(&side.fork, cudaEventDisableTiming), "fork event");
+                check(cudaEventCreateWithFlags(&side.join, cudaEventDisableTiming), "join event");
+                side.read_ahead = true;
+                {
+                    auto scope       = workspace.scope();
+                    const auto state = ops::moe_experts_gguf_decode_begin(t_m, t_ids, &t_s, tc,
+                                                                          workspace, nullptr, &side);
+                    ops::moe_experts_gguf_decode_finish(state, t_ids, nullptr, t_w, tc, nullptr,
+                                                        nullptr, nullptr, nullptr, t_y, nullptr);
+                }
+                check(cudaDeviceSynchronize(), "the tensor-core form beside a read-ahead");
+                std::vector<float> beside(got.size());
+                d_y.copy_to_host(beside.data(), beside.size() * 4);
+                const bool equal = std::memcmp(beside.data(), whole.data(), whole.size() * 4) == 0;
+                std::cout << (equal ? "OK   " : "FAIL ") << c.name << " T=" << tokens
+                          << ", tensor cores beside a read-ahead: "
+                          << (equal ? "the same bytes" : "differs") << '\n';
+                failures += equal ? 0 : 1;
+                check(cudaEventDestroy(side.fork), "fork event");
+                check(cudaEventDestroy(side.join), "join event");
+                check(cudaStreamDestroy(side.stream), "side stream");
+            }
+            d_y.copy_from_host(got.data(), got.size() * 4);
+        }
         {
             // Expert parallelism: parts over range tables, the shared expert in the first, or in
             // a later one, combine to the whole call's y bit for bit.
@@ -445,7 +550,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
                     ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
-                                                               c.scaled));
+                                                               c.scaled, kTopK));
                 for (std::size_t p = 0; p < n; ++p) {
                     const int begin = ends[p], end = ends[p + 1];
                     tables.push_back(gate.range_table(begin, end));
@@ -468,7 +573,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                                                          kWidth,
                                                          true,
                                                          static_cast<const float*>(d_scales.p),
-                                                         kHidden};
+                                                         kHidden, false, kTopK};
                     fixed.emplace_back(std::size_t(kHidden) * tokens * 8);
                     parts.push_back(Tensor(fixed.back().p, DType::I64, {kHidden, tokens}));
                     ops::moe_experts_gguf_part(t_m, t_ids, t_w, p == at ? &t_s : nullptr,
@@ -510,7 +615,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 std::vector<Tensor> parts;
                 WorkspaceArena part_workspace(
                     ops::moe_experts_gguf_part_workspace_bytes(kHidden, kExperts, tokens,
-                                                               c.scaled));
+                                                               c.scaled, kTopK));
                 const auto table_of = [&](const DeviceBuffer& run) {
                     DeviceBuffer table(sizeof(void*));
                     table.copy_from_host(&run.p, sizeof(void*));
@@ -571,7 +676,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                         width,
                         true,
                         static_cast<const float*>(d_scales.p),
-                        kHidden};
+                        kHidden, false, kTopK};
                     buffers.push_back(std::move(gate_run));
                     buffers.push_back(std::move(up_run));
                     buffers.push_back(std::move(down_run));
@@ -619,7 +724,7 @@ int run_case(const Case& c, std::uint32_t seed) {
             };
             {
                 auto scope       = workspace.scope();
-                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr);
+                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK);
                 ops::moe_experts_gguf_add(stage, t_m, t_ids, t_w, &t_s, banks, workspace, nullptr);
                 ops::moe_experts_gguf_finish(stage, t_y, nullptr);
             }
@@ -666,7 +771,7 @@ int run_case(const Case& c, std::uint32_t seed) {
             }
             {
                 auto scope       = workspace.scope();
-                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr);
+                const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK);
                 ops::moe_experts_gguf_add(stage, t_m, t_first, t_w, &t_s, banks, workspace, nullptr);
                 ops::moe_experts_gguf_add(stage, t_m, t_second, t_w, nullptr, banks, workspace,
                                           nullptr);
@@ -765,7 +870,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 const Tensor t_second(d_second.p, DType::I32, {kTopK, tokens});
                 {
                     auto scope       = workspace.scope();
-                    const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr);
+                    const auto stage = ops::moe_experts_gguf_begin(t_m, workspace, nullptr, kTopK);
                     ops::moe_experts_gguf_add(stage, t_m, t_first, t_w, &t_s, banks, workspace,
                                               nullptr);
                     ops::moe_experts_gguf_add(stage, t_m, t_second, t_w, nullptr, banks, workspace,
@@ -830,6 +935,34 @@ int run_case(const Case& c, std::uint32_t seed) {
             }
         }
         failures += against_oracle(got, "");
+        if (c.first_routes > 0) {
+            // Hold weights, BF16 rows, routes and probabilities fixed. The same full
+            // operator in chunks of eight can only take the vector schedule.
+            for (int first = 0; first < tokens; first += 8) {
+                const int n = std::min(8, tokens - first);
+                Tensor x(static_cast<__nv_bfloat16*>(d_m.p) + first * kHidden,
+                         DType::BF16, {kHidden, n});
+                Tensor indices(static_cast<std::int32_t*>(d_ids.p) + first * kTopK,
+                               DType::I32, {kTopK, n});
+                Tensor probs(static_cast<float*>(d_w.p) + first * kTopK, DType::FP32, {kTopK, n});
+                Tensor mix(static_cast<float*>(d_s.p) + first, DType::FP32, {n});
+                Tensor y(static_cast<float*>(d_y.p) + first * kHidden, DType::FP32, {kHidden, n});
+                ops::moe_experts_gguf(x, indices, probs, &mix, banks, workspace, y, nullptr);
+            }
+            check(cudaDeviceSynchronize(), "Q8_0 vector chunks");
+            std::vector<float> chunks(got.size());
+            d_y.copy_to_host(chunks.data(), chunks.size() * sizeof(float));
+            failures += against_oracle(chunks, ", vector chunks,");
+            std::size_t changed = 0;
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                changed += std::memcmp(&got[i], &chunks[i], sizeof(float)) != 0;
+            }
+            std::cout << c.name << " changed FP32 words " << changed << "/" << got.size() << '\n';
+            if (c.first_routes <= 8 && tokens - c.first_routes <= 8 && changed != 0) {
+                std::cerr << "A vector-only divided call must match vector chunks\n";
+                ++failures;
+            }
+        }
     }
     return failures;
 }
@@ -1130,6 +1263,12 @@ int main() {
         int failures       = 0;
         std::uint32_t seed = 4242;
         for (const auto& c : cases) { failures += run_case(c, seed++); }
+        {
+            Case prompt = cases.front();
+            prompt.tokens = {9, 33};
+            const ops::DeviceRouteForce force("gguf_moe_reduce/2560/10/unscaled", "vec4");
+            failures += run_case(prompt, seed++);
+        }
         failures += wide_call("iq3_xxs/iq4_nl", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, seed++);
         failures += wide_call("mxfp4", QType::GGUF_MXFP4, QType::GGUF_MXFP4, seed++);
         failures += add_scaled(2560, 1, seed++);
@@ -1140,6 +1279,14 @@ int main() {
         // rows also take K-quant blocks; the shared expert's down keeps 32-value blocks, which
         // the tensor-parallel runs of 128 values divide.
         use_geometry(2048);
+        for (const int first : {8, 9, 64}) {
+            const int second = first == 9 ? 8 : first;
+            const Q q = Q::GGUF_Q8_0;
+            const std::string name = "Q8_0 routes " + std::to_string(first) + "+" +
+                                     std::to_string(second);
+            failures += run_case({name.c_str(), q, q, q, q, q, q, 2, {first + second},
+                                  kExperts, false, first}, 812);
+        }
         const std::vector<Case> a3b = {
             {"a3b q4_k/q6_k",
              Q::GGUF_Q4_K,
@@ -1214,7 +1361,16 @@ int main() {
              30,
              true},
         };
-        for (const auto& c : a3b) { failures += run_case(c, seed++); }
+        {
+            ops::DeviceRouteForce prepared("gguf_shared_middle/q8_0/2048", "prepared");
+            for (const auto& c : a3b) { failures += run_case(c, seed++); }
+        }
+        {
+            Case prompt = a3b.back();
+            prompt.tokens = {9, 17};
+            const ops::DeviceRouteForce force("gguf_moe_reduce/2048/8/scaled", "vec2");
+            failures += run_case(prompt, seed++);
+        }
         failures +=
             wide_call("a3b iq3_xxs/iq4_nl", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, seed++);
         // A prompt span's chunks in one call, as device experts run them: chunks of 512, 512 and
@@ -1223,6 +1379,14 @@ int main() {
         for (const int tail : {ops::kGgufMoeSplitTokens + 1, 119}) {
             failures += wide_call("a3b q4_k/q6_k span", QType::GGUF_Q4_K, QType::GGUF_Q6_K, seed++,
                                   1224 + tail, 1224);
+        }
+        // Eight tokens at K=16 cross the 80-slot row kernel and the third NVFP4 ballot.
+        for (int top : {1, 16}) {
+            kTopK = top;
+            for (Case c : {a3b.front(), a3b.back()}) {
+                c.tokens = {1, 8, 9};
+                failures += run_case(c, seed++);
+            }
         }
         use_geometry(2560);
         failures += wide_call("iq3_xxs/iq4_nl span", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL,

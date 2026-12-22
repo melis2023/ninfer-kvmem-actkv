@@ -15,6 +15,7 @@
 
 #include "ggml_bridge_internal.cuh"
 #include "ggml_fattn.h"
+#include "ggml-cuda/fattn-common.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -59,7 +60,7 @@ __launch_bounds__(kThreads) __global__
                                 const half* __restrict__ mask, std::int64_t mask_row_halves,
                                 const float* __restrict__ sinks, const int* __restrict__ windows,
                                 float* __restrict__ out, float scale, int tokens, int query_heads,
-                                int kv_heads, int slots) {
+                                int kv_heads, int slots, ggml_cuda_fattn_kv_span span) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     constexpr int kBq          = TileRows * GroupHeads;
     constexpr int kRowsPerWarp = kBq / kWarps;
@@ -140,8 +141,9 @@ __launch_bounds__(kThreads) __global__
         for (int i = tid; i < kKeyBlock * (kSubD / 8); i += kThreads) {
             const int s      = i >> 4;
             const int v4     = i & 15;
-            const uint4 word = *reinterpret_cast<const uint4*>(
-                head_ptr + std::int64_t(s_base + s) * row_bytes + d_byte_off + v4 * 16);
+            const auto* src = head_ptr + std::int64_t(s_base + s) * row_bytes + d_byte_off + v4 * 16;
+            const uint4 word = span.contains(s_base + s) ? *reinterpret_cast<const uint4*>(src)
+                                                        : make_uint4(0, 0, 0, 0);
             kv_s[s][4 * v4 + 0] = word.x;
             kv_s[s][4 * v4 + 1] = word.y;
             kv_s[s][4 * v4 + 2] = word.z;
@@ -287,12 +289,14 @@ __launch_bounds__(kThreads) __global__
     (void)query_heads;
     (void)kv_heads;
     (void)slots;
+    (void)span;
     NO_DEVICE_CODE;
 #endif
 }
 
 template <int D>
-void launch_flash_attention(const FlashAttentionArgs& a, cudaStream_t stream) {
+void launch_flash_attention(const FlashAttentionArgs& a, ggml_cuda_fattn_kv_span span,
+                            cudaStream_t stream) {
     constexpr int kTileRows   = TileShape<D>::kTileRows;
     constexpr int kGroupHeads = TileShape<D>::kGroupHeads;
     if (a.query_heads % (a.kv_heads * kGroupHeads) != 0) {
@@ -304,7 +308,7 @@ void launch_flash_attention(const FlashAttentionArgs& a, cudaStream_t stream) {
     flash_attention_kernel<D, kTileRows, kGroupHeads><<<grid, kThreads, 0, stream>>>(
         a.q, a.q_token_stride, static_cast<const char*>(a.k), static_cast<const char*>(a.v),
         a.row_bytes, a.head_bytes, static_cast<const half*>(a.mask), a.mask_row_halves, a.sinks,
-        a.windows, a.out, a.scale, a.tokens, a.query_heads, a.kv_heads, a.slots);
+        a.windows, a.out, a.scale, a.tokens, a.query_heads, a.kv_heads, a.slots, span);
     detail::check(cudaGetLastError(), "pascal flash attention launch");
 }
 

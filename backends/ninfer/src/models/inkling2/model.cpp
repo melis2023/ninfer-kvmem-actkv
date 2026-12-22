@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/inkling2/model.h"
 
 #include "artifact/binder.h"
@@ -126,6 +127,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw artifact::ArtifactError("the artifact's text component is not Inkling2ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory().component("text").config);
+    override_experts_per_token(config.top_k_experts, config.num_experts,
+                               options.experts_per_token);
     if (int(options.dspark) + int(options.dflash2) + int(!options.dspine.empty()) > 1) {
         throw std::invalid_argument("Inkling 2 drafts with one drafter: its DSpark or DFlash2 "
                                     "drafter or a DSpine drafter");
@@ -355,7 +358,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         dw.context_norm    = vector("dspark/context_norm", {h});
         dw.final_norm      = vector("dspark/final_norm", {h});
         dw.mask_embedding  = vector("dspark/mask_embedding", {h});
-        dw.markov_embed    = b.direct("dspark/markov_embed", {vocab, rank}, QType::BF16);
+        // A step reads one row of the Markov embedding, its predecessor's: the embedding stays in
+        // mapped host memory. The output is read for all 16,384 candidates a step and stays on
+        // the device.
+        dw.markov_embed    = b.direct("dspark/markov_embed", {vocab, rank}, QType::BF16,
+                                      artifact::Residency::Mapped);
         dw.joint           = vector("dspark/joint", {3 * rank, 2 * rank + 2 * h});
         dw.joint_bias      = vector("dspark/joint_bias", {3 * rank});
         dw.markov_out      = b.direct("dspark/markov_out", {vocab, rank}, QType::BF16);
@@ -450,18 +457,20 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
     StoredExpertBanks stored_experts(
         reader, expert_references,
         {.experts = e, .width = w, .input = h, .native_rows = true});
     if (options.experts == ExpertResidency::Host) {
-        order_pinned_experts(materialization, device, reader, "inkling2",
-                             stored_experts.pieces(), options.expert_pinning);
+        order_pinned_experts(materialization, device, reader, "inkling2", stored_experts.pieces(),
+                             options.expert_pinning);
     }
     auto backing         = artifact::materialize(
         reader, std::move(materialization), device, observer, nullptr,
         {.files_after_bytes    = options.expert_host_bytes,
+         .locked_after_bytes   = options.expert_locked_bytes,
          .device_shortage_hint = qwen3_5::loading::device_experts_hint(options.experts, true)});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
@@ -525,7 +534,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
     }
     if (!options.dspine.empty()) {
-        model->dspine_ = dspine::load_model(options.dspine, device, observer);
+        model->dspine_ = dspine::load_model(options.dspine, device, observer, {}, reader.weights());
     }
     return model;
 }

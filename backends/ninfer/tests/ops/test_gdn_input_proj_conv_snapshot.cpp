@@ -5,7 +5,7 @@
 
 #include "ops/input_projection_test_common.h"
 #include "ops/linear/common/route_table.h"
-#include "ops/linear/sm70/sm70_gemm.h"
+#include "ops/linear/sm70/sm70_project.h"
 
 #include <cuda_runtime.h>
 
@@ -907,7 +907,10 @@ int run_nvfp4_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearP
                 parent.host, row, activation.data() + static_cast<std::size_t>(token) * kHidden,
                 kHidden);
         });
-    const bool a4 = policy == ops::LinearPolicy::AllowA4 && tokens >= 4;
+    // The FP16 projections keep the activations in FP16 under every policy.
+    const bool a4 =
+        policy == ops::LinearPolicy::AllowA4 && tokens >= 4 &&
+        !ops::detail::sm70::band(QType::NVFP4, ops::detail::sm70::Product::Gdn).contains(tokens);
     const ReductionCriterion& criterion =
         a4 ? kGdnInputProjConvSnapshotA4Tolerance : kGdnInputProjConvSnapshotA16Tolerance;
     const std::string suffix =
@@ -955,6 +958,10 @@ int run_nvfp4() {
 
     int failures = 0;
     failures += run_nvfp4_case(parent, 1, ops::LinearPolicy::A16Only, 2);
+    // A16 stops at 64 columns except where the FP16 projections take the format.
+    if (ops::detail::sm70::band(QType::NVFP4, ops::detail::sm70::Product::Gdn).contains(128)) {
+        failures += run_nvfp4_case(parent, 128, ops::LinearPolicy::A16Only, 3);
+    }
     for (const auto [tokens, initial_slot] : {std::pair{3, 4}, std::pair{4, 5},
                                               std::pair{17, 0}, std::pair{1024, 1025}}) {
         failures += run_case_allowing_arch_skip(
@@ -1203,6 +1210,7 @@ int run_fp8() {
 // honest, and the two data regimes (power-of-two divisor, then 0.1) make sure FP32 rounding
 // really happens in at least one of them.
 int run_nvfp4_snapshot_two_chain_bytes() {
+    if (!ops::detail::unified_linear_routes_here()) { return 0; }
     constexpr std::int32_t kHidden           = 5120;
     constexpr std::int32_t kValueRows        = 6144;
     constexpr std::int32_t kZRows            = 6144;
@@ -1339,12 +1347,13 @@ int main() {
                      "widest width\n";
         ++failures;
     }
-    // Q8 decode widths take fused kernels without workspace, except on sm_70, which materializes
-    // every width for its projection routes.
+    // Q8 decode widths take fused kernels without workspace, except on a card whose FP16 routes
+    // (ops/linear/sm70) take them, which materializes their planes.
     const std::size_t q8_decode_bytes =
-        ops::detail::sm70::enabled() ? ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-                                           2048, 2048, 4096, 1, 16, 16)
-                                     : 0;
+        ops::detail::sm70::band(QType::Q8_G32_FP16, ops::detail::sm70::Product::Gdn).contains(16)
+            ? ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 4096, 1, 16,
+                                                                         16)
+            : 0;
     if (ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 4096, 1, 1, 16) !=
             q8_decode_bytes ||
         ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 4096, 1, 1, 17) !=
@@ -1355,15 +1364,34 @@ int main() {
     }
     const std::size_t nvfp4_a4_4 = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
         QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 4, 4);
-    if (ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 16) != 0 ||
-        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 3) != 0 ||
-        nvfp4_a4_4 == 0 ||
-        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-            QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 4) != nvfp4_a4_4) {
+    // A card whose FP16 routes take NVFP4 materializes the planes of the widths they take.
+    if (ops::detail::sm70::band(QType::NVFP4, ops::detail::sm70::Product::Gdn).first <= 0 &&
+        (ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+             QType::NVFP4, 16384, 5120, ops::LinearPolicy::A16Only, 1, 1, 16) != 0 ||
+         ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+             QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 3) != 0 ||
+         nvfp4_a4_4 == 0 ||
+         ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+             QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, 1, 4) != nvfp4_a4_4)) {
         std::cerr << "NVFP4 snapshot interval did not preserve its A16/A4 route boundary\n";
         ++failures;
+    }
+    // An interval reserves the widest need among its widths, also across the FP16 routes' bounds.
+    const auto nvfp4_bytes = [](std::int32_t first, std::int32_t last) {
+        return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+            QType::NVFP4, 16384, 5120, ops::LinearPolicy::AllowA4, 1, first, last);
+    };
+    for (const auto [first, last] :
+         {std::pair{1, 40}, std::pair{30, 70}, std::pair{33, 64}, std::pair{1, 128}}) {
+        std::size_t widest = 0;
+        for (std::int32_t width = first; width <= last; ++width) {
+            widest = std::max(widest, nvfp4_bytes(width, width));
+        }
+        if (nvfp4_bytes(first, last) < widest) {
+            std::cerr << "NVFP4 snapshot interval " << first << "-" << last
+                      << " reserves less than one of its widths\n";
+            ++failures;
+        }
     }
     const auto fp8_snapshot_capacity = [](ops::LinearPolicy policy, std::int32_t batch,
                                           std::int32_t min_width, std::int32_t max_width) {

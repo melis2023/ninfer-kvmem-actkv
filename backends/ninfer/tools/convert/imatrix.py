@@ -24,7 +24,6 @@ import torch
 from safetensors.torch import load_file, save_file
 
 from .sources.gguf import GGUFFile
-from .sources.gguf_source import reorder_linear_attention_v_heads
 
 # GGUF tensor whose input activation each NInfer text-layer role reads.
 _GGUF_TENSOR = {
@@ -46,6 +45,9 @@ _GGUF_TENSOR = {
 
 def from_gguf(path: Path, config: dict) -> dict[str, torch.Tensor]:
     """Map a llama.cpp imatrix onto ``text/layers/N/<role>`` importance vectors."""
+
+    # gguf_source needs the gguf package, which only GGUF sources and imatrix files require.
+    from .sources.gguf_source import reorder_linear_attention_v_heads
 
     text = config.get("text_config", config)
     key_heads = int(text["linear_num_key_heads"])

@@ -55,6 +55,13 @@ struct VecArgs {
     // Set by the launch: the launch is a programmatic dependent (core/pdl_arch.cuh), whose blocks
     // read their first rows' weight into L2 before they wait.
     bool prefetch = false;
+    // Set by a launch of more than 8 columns (vec_rows' wide form, ggml_bridge_vec.cuh): the
+    // product's columns.
+    int columns = 0;
+    // INT32 [rows] (Weight::output_rows): output row r reads stored row row_map[r]. One unfused
+    // product a launch, on the gathering kernels (ggml_bridge_vec.cuh launch_gathered); PTQ1_0's
+    // refuse it.
+    const std::int32_t* row_map = nullptr;
 };
 
 // The vector kernel's MoE form (ggml_bridge_vec.cuh moe_kernel).
@@ -70,6 +77,7 @@ struct MoeVecArgs {
     const std::int32_t* active_count;
     int column_group;
     int per_token;
+    int pairs;             // the call's routed pairs
     const std::int8_t* qs; // [columns][k]
     const half2* ds;       // [columns][k / 32]
     __nv_bfloat16* out_bf16;

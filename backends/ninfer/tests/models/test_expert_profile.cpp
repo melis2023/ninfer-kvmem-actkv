@@ -24,6 +24,18 @@ int main() {
         if (read_expert_profile(path, artifact, widths) != expected) {
             throw std::runtime_error("expert profile did not preserve exact counts");
         }
+        const ExpertRouteCounts packaged{{1, 5, 2}, {7, 9}};
+        if (expert_profile(path, artifact, "", widths, packaged) != expected ||
+            expert_profile({}, artifact, "", widths, packaged) != packaged ||
+            placement_profile({}, artifact, "", std::array<std::size_t, 1>{3}, packaged) !=
+                ExpertRouteCounts{packaged[0]}) {
+            throw std::runtime_error("incorrect expert profile precedence or layer selection");
+        }
+        bool refused = false;
+        try {
+            (void)expert_profile({}, artifact, "", widths, {{1, 2}, {7, 9}});
+        } catch (const std::invalid_argument&) { refused = true; }
+        if (!refused) { throw std::runtime_error("accepted wrong packaged bank geometry"); }
         const auto rejects = [&](auto id, auto geometry) {
             try { (void)read_expert_profile(path, id, geometry); }
             catch (const std::exception&) { return; }

@@ -10,7 +10,7 @@ from huggingface_hub import CommitOperationAdd, HfApi, hf_hub_download
 
 ROOT = Path('/workspace/ninfer-work')
 JOB = Path(os.environ['NINFER_JOB_DIR'])
-REPO = 'WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-v3'
+REPO = 'WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all'
 REV = '6d7c2a69e8c5fd7813c864c6f6fa4be6f0e17cc3'
 NAME = 'Qwen3.8-Flash-Next-ngram-table-IQ4_NL-ninfer-v3.ninfer'
 PROFILE_NAME = 'broad-v1.hot'

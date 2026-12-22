@@ -57,11 +57,14 @@ public:
     void http_failure(std::string_view endpoint, const RequestFailure& failure,
                       std::string_view request_id = {}) const;
     void engine_capacity(const GenerationService& service) const;
+    // --memory-plan: what the start took, device by device and on the host, then its capacity.
+    void memory_plan(const GenerationService& service, double seconds) const;
     void slot_saved(std::uint32_t slot, std::string_view filename,
                     const ninfer::SlotSaveResult& result) const;
     void slot_restored(std::uint32_t slot, std::string_view filename,
                        const ninfer::SlotRestoreResult& result) const;
     void slot_erased(std::uint32_t slot, std::uint32_t tokens) const;
+    void cache_cleared(std::string_view model) const;
     void slot_auto_save(const ninfer::SlotAutoSaveEvent& event) const;
     void warmup_started() const;
     void warmup_complete(double seconds) const;

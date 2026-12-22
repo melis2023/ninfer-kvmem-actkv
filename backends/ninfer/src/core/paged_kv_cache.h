@@ -241,6 +241,12 @@ public:
     [[nodiscard]] KVPlaneByteRange plane_page_range(std::size_t plane, std::int32_t first_page,
                                                     std::uint32_t count) const;
 
+    // A single leased page. Resolve its current generation before exposing the plane.
+    [[nodiscard]] KVPlaneByteRange plane_page_range(std::size_t plane,
+                                                    DeviceKVPageHandle page) const {
+        return plane_page_range(plane, physical_index(page), 1);
+    }
+
     // The bytes of a leased page in one page-major plane, on the rank that holds the plane.
     [[nodiscard]] void* plane_page(std::size_t plane, DeviceKVPageHandle page) const;
 

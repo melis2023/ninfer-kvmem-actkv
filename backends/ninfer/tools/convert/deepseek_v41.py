@@ -50,6 +50,13 @@ width per block: the GGUF's `blk.N.exp_probs_b_vl.bias` in llama.cpp's layout; f
 GGUF the release's `layers.N.ffn.gate.bias_vl` (`--source bias_vl=FILE`, a safetensors file that
 tools/convert/fetch_tensors.py reads out of the release by byte range).
 
+An edit of the release's weights (`--source edit=FILE`, a safetensors file of release-named
+tensors that fetch_tensors reads out of the edited checkpoint) replaces the GGUF's matrices it
+names: a block's attention output (`layers.N.attn.wo_b`, the GGUF's `attn_output_b`) and
+shared-expert down projection (`layers.N.ffn.shared_experts.w2`, `ffn_down_shexp`), each an FP8
+E4M3 weight with an E8M0 scale for each 32 x 32 block, become ggml Q8_0 rows of the decoded
+values (quantize_row_q8_0_ref); every other matrix keeps the GGUF's blocks.
+
     python -m tools.convert --model HF_DIR --recipe deepseek_v41_gguf \\
         --source gguf=DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-00001-of-00006.gguf \\
         --source engram=DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf \\
@@ -76,7 +83,7 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import block_source
+from .gguf_blocks import block_source, dequantize_q8_0, quantize_q8_0
 from .methods import cast_direct, import_encoded
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
@@ -693,6 +700,68 @@ def _matrix(gguf: GGUFShards, tensor: str, shape: tuple[int, int]) -> LogicalSou
     return block_source(gguf.file(tensor), tensor, shape, rows())
 
 
+# The release's matrices an edit (`--source edit`) may replace, with the GGUF's names.
+EDIT_TENSORS = {"attn.wo_b": "attn_output_b", "ffn.shared_experts.w2": "ffn_down_shexp"}
+EDIT_NAME = re.compile(r"layers\.(\d+)\.(.+)\.(weight|scale)")
+
+
+def edited_tensors(edit: SafetensorsSource, layers: int) -> dict[str, str]:
+    """The GGUF matrices an edit replaces, each with the release name of its weight and scale."""
+
+    edits = {}
+    for name in edit.weight_map:
+        match = EDIT_NAME.fullmatch(name)
+        if match is None or match[2] not in EDIT_TENSORS or int(match[1]) >= layers:
+            raise ValueError(f"{edit.path}: {name} is not the weight or scale of a block's "
+                             + " or ".join(EDIT_TENSORS))
+        stem = f"layers.{int(match[1])}.{match[2]}"
+        if not (edit.has(stem + ".weight") and edit.has(stem + ".scale")):
+            raise ValueError(f"{edit.path}: {stem} needs its weight and its scale")
+        edits[f"blk.{int(match[1])}.{EDIT_TENSORS[match[2]]}.weight"] = stem
+    if not edits:
+        raise ValueError(f"{edit.path}: the edit holds no tensors")
+    return edits
+
+
+def edit_source(edit: SafetensorsSource, stem: str, shape: tuple[int, int]) -> LogicalSource:
+    """An edited release matrix: its FP8 E4M3 codes times the E8M0 scale of their 32 x 32 block
+    (exact in FP32), as ggml Q8_0 rows (quantize_row_q8_0_ref)."""
+
+    n, k = shape
+    weight, scale = edit.describe(stem + ".weight"), edit.describe(stem + ".scale")
+    if weight.dtype != "F8_E4M3" or weight.shape != shape:
+        raise ValueError(f"{stem}.weight: expected F8_E4M3{list(shape)}, "
+                         f"found {weight.dtype}{list(weight.shape)}")
+    if n % 32 or k % 32 or scale.dtype != "F8_E8M0" or scale.shape != (n // 32, k // 32):
+        raise ValueError(f"{stem}.scale: expected F8_E8M0[{n // 32}, {k // 32}] scales of "
+                         f"32 x 32 blocks, found {scale.dtype}{list(scale.shape)}")
+    blocks = k // 32
+    empty = torch.empty(0, dtype=torch.float16)
+
+    def decoded(first: int, last: int) -> np.ndarray:
+        codes = edit.read_flat(stem + ".weight", first * k, last * k)
+        if bool(((codes.view(torch.uint8) & 0x7F) == 0x7F).any()):
+            raise ValueError(f"{stem}.weight: FP8 codes must be finite")
+        top, bottom = first // 32, -(-last // 32)
+        exponents = edit.read_flat(stem + ".scale", top * blocks, bottom * blocks).numpy()
+        if (exponents == 255).any():
+            raise ValueError(f"{stem}.scale: E8M0 scales must be finite")
+        scales = np.ldexp(np.float32(1), exponents.astype(np.int32) - 127).reshape(-1, blocks)
+        row_scales = np.repeat(scales[np.arange(first, last) // 32 - top], 32, axis=1)
+        return codes.float().numpy().reshape(last - first, k) * row_scales
+
+    def encoded(first: int, last: int) -> EncodedRows:
+        return EncodedRows("gguf_q8_0", torch.from_numpy(quantize_q8_0(decoded(first, last))),
+                           empty)
+
+    def values(begin: int, end: int) -> torch.Tensor:
+        first, last = begin // k, -(-end // k)
+        flat = dequantize_q8_0(encoded(first, last).codes.numpy()).reshape(-1)
+        return torch.from_numpy(flat[begin - first * k:end - first * k].copy())
+
+    return LogicalSource(shape, f"{edit.path}:{stem}[FP8 as Q8_0]", values, encoded)
+
+
 def _stacked(parts: list[LogicalSource], label: str) -> LogicalSource:
     """The rows of `parts` one after the other."""
 
@@ -829,12 +898,13 @@ def gguf_image_router_bias(gguf: GGUFShards, layers: int, experts: int) -> Logic
 
 def build_model(base, gguf: GGUFShards | None, *, components=("text", "engram"),
                 dspark: GGUFShards | None = None, vision: GGUFFile | None = None,
-                bias_vl=None, resource_overrides=None):
+                bias_vl=None, resource_overrides=None, edit: SafetensorsSource | None = None):
     """DeepSeek-V4.1-Flash's text component, every parameter's source the GGUF, the `engram`
     component that describes (and with `engram` selected, stores) its Engram table, with `dspark`
     selected the DSpark drafter from its own GGUF, and with `vision` the vision tower from the
     mmproj and the image positions' routing bias from the GGUF (llama.cpp's layout) or the
-    release's bias_vl tensors (the earlier layout)."""
+    release's bias_vl tensors (the earlier layout). `edit` replaces the text matrices it names
+    (edited_tensors) with Q8_0 rows of its FP8 values."""
 
     from .model import Model, Parameter
 
@@ -866,6 +936,8 @@ def build_model(base, gguf: GGUFShards | None, *, components=("text", "engram"),
     if "text" not in selected:
         if resource_overrides:
             raise ValueError("resource overrides have no selected frontend consumer")
+        if edit is not None:
+            raise ValueError("an edit replaces matrices of the text component")
         model = Model(records)
         _engram_table(model)
         if profile is not None:
@@ -873,6 +945,7 @@ def build_model(base, gguf: GGUFShards | None, *, components=("text", "engram"),
         return model
     if gguf is None:
         raise ValueError("DeepSeek-V4.1 converts its text component from --source gguf=SHARD1")
+    edits = edited_tensors(edit, int(config["num_hidden_layers"])) if edit is not None else {}
     config = with_gguf_expert_count(config, gguf)
     validate(gguf, config)
     constants = engram_constants(gguf, config)
@@ -897,6 +970,8 @@ def build_model(base, gguf: GGUFShards | None, *, components=("text", "engram"),
     model = Model(records, resources=payloads, token_count=count, special_token_ids=special)
 
     def matrix(name, tensor, shape, inputs=(), source=None, file=gguf):
+        if source is None and file is gguf and tensor in edits:
+            source = edit_source(edit, edits[tensor], shape)
         model.add(Parameter(name, shape, source or _matrix(file, tensor, shape),
                             inputs=tuple(inputs)))
 

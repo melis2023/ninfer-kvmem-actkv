@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -48,22 +49,23 @@ struct SparseMoeSmallTWorkspace {
 };
 
 template <class Arena>
-SparseMoeSmallTWorkspace allocate_sparse_moe_small_t_workspace(Arena& arena, std::int32_t tokens) {
+SparseMoeSmallTWorkspace allocate_sparse_moe_small_t_workspace(Arena& arena, std::int32_t tokens,
+                                                  int top = 8) {
     SparseMoeSmallTWorkspace out;
-    const std::int32_t assignments = 8 * tokens;
+    const std::int32_t assignments = top * tokens;
     out.token_ids                  = arena.alloc(DType::I32, {assignments}, 16);
     out.token_alpha                = arena.alloc(DType::FP32, {assignments}, 16);
     out.shared_scale               = arena.alloc(DType::FP32, {tokens}, 16);
     // S1 uses [T,257,4] partial router scores. After S2, each token reuses
-    // its [9,512] region for eight routed and one shared SwiGLU activations.
-    out.scratch = arena.alloc(DType::FP32, {512, 9 * tokens}, 256);
+    // its scratch for the routed and shared SwiGLU activations.
+    out.scratch = arena.alloc(DType::FP32, {512, std::max(3, top + 1) * tokens}, 256);
     return out;
 }
 
 [[nodiscard]] bool sparse_moe_uses_small_t(std::int32_t tokens) noexcept;
-[[nodiscard]] std::size_t sparse_moe_small_t_workspace_bytes(std::int32_t tokens);
+[[nodiscard]] std::size_t sparse_moe_small_t_workspace_bytes(std::int32_t tokens, int top = 8);
 [[nodiscard]] SparseMoeSmallTPlan
-resolve_sparse_moe_small_t_plan(std::int32_t tokens, QType routed_gate_up, QType routed_down);
+resolve_sparse_moe_small_t_plan(std::int32_t tokens, QType routed_gate_up, QType routed_down, int top = 8);
 
 void sparse_moe_small_t_launch(const Tensor& x, const SparseMoeWeights& weights,
                                Tensor& destination, const SparseMoeSmallTPlan& plan,

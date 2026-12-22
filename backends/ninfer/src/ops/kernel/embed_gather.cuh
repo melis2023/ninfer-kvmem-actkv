@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/fp8_device.cuh"
 #include "ops/common/math.h"
 #include "core/pdl.cuh"
 
@@ -8,7 +9,6 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_fp8.h>
 
 #include <cstdint>
 

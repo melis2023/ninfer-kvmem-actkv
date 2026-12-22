@@ -41,13 +41,26 @@ inline void arm_decode_numerical_faults(std::uint32_t count) noexcept {
     armed_decode_numerical_faults.store(count, std::memory_order_relaxed);
 }
 
-inline void arm_prefill_numerical_faults(std::uint32_t count) noexcept {
+// Skip successful samples to reach a later branch of a read without failing the first.
+inline std::atomic<std::uint32_t> prefill_samples_to_skip{0};
+
+inline void arm_prefill_numerical_faults(std::uint32_t count, std::uint32_t skip = 0) noexcept {
+    prefill_samples_to_skip.store(skip, std::memory_order_relaxed);
     armed_prefill_numerical_faults.store(count, std::memory_order_relaxed);
 }
 
 // Worker-only: true once per armed fault.
 [[nodiscard]] inline bool consume_armed_numerical_fault(std::atomic<std::uint32_t>& armed_faults) noexcept {
     std::uint32_t armed = armed_faults.load(std::memory_order_relaxed);
+    if (armed != 0 && &armed_faults == &armed_prefill_numerical_faults) {
+        auto skip = prefill_samples_to_skip.load(std::memory_order_relaxed);
+        while (skip != 0) {
+            if (prefill_samples_to_skip.compare_exchange_weak(skip, skip - 1U,
+                                                             std::memory_order_relaxed)) {
+                return false;
+            }
+        }
+    }
     while (armed != 0 &&
            !armed_faults.compare_exchange_weak(armed, armed - 1U, std::memory_order_relaxed)) {}
     return armed != 0;

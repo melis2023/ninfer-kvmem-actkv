@@ -5,7 +5,11 @@
 // strided plane, repeated and out-of-range ids and spans that are not whole 16-byte words leaves
 // every byte of the experts and the guarded buffers around them unchanged, and refuses a stride
 // shorter than its span. moe_prefetch_budget is 0 for experts larger than the device's L2 cache
-// and never above 16.
+// and never above 16. weight_read_ahead over spans that begin and end inside 128-byte lines, spans
+// shorter than a line, null and empty spans and the most spans a launch takes leaves every byte of
+// the weights and of the guarded buffers around them unchanged, writes its id into the turn word,
+// and refuses more spans than a launch takes; its budget is within the L2 cache, and 0 exactly
+// when the cache is smaller than kWeightReadAheadMinCache.
 #include "core/device_launch.h"
 #include "ninfer/ops/moe_expert_prefetch.h"
 #include "ops/op_tester.h"
@@ -13,6 +17,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -188,6 +193,66 @@ int budget() {
     return failures;
 }
 
+int read_ahead() {
+    std::vector<std::uint8_t> bytes(std::size_t(3) << 20);
+    for (std::size_t i = 0; i < bytes.size(); ++i) { bytes[i] = std::uint8_t(i * 131u + 7u); }
+    GuardedDeviceBuffer weights(bytes.size()), turn(4);
+    weights.copy_from_host(bytes.data(), bytes.size());
+    turn.fill(0);
+    const auto* base = static_cast<const unsigned char*>(weights.data());
+    std::array<ops::WeightSpan, ops::kWeightReadAheadSpans + 1> spans{};
+    int count      = 0;
+    spans[count++] = {base + 3, 1000};                             // inside its first and last lines
+    spans[count++] = {base + 4096, 127};                           // shorter than a line
+    spans[count++] = {nullptr, 4096};                              // absent
+    spans[count++] = {base + 8193, 255};                           // one whole line at most
+    spans[count++] = {base + 65536, 0};                            // empty
+    spans[count++] = {base + 100001, std::int64_t(bytes.size()) - 100001}; // to the last byte
+    spans[count++] = {base, std::int64_t(bytes.size())};           // everything
+    while (count < ops::kWeightReadAheadSpans) {
+        spans[std::size_t(count)] = {base + std::size_t(count) * 7919, 4096 + count};
+        ++count;
+    }
+    int failures = 0;
+    ops::weight_read_ahead(spans.data(), 0, nullptr);
+    ops::weight_read_ahead(spans.data(), 3, nullptr);
+    ops::weight_read_ahead(spans.data(), count, nullptr);
+    cuda_synchronize();
+    for (const unsigned id : {70u, 7u, 63u}) {
+        ops::weight_read_ahead(spans.data(), count, nullptr, static_cast<unsigned*>(turn.data()), id);
+        cuda_synchronize();
+        const auto word = from_device<std::uint32_t>(turn.data(), 1);
+        if (word[0] != (id & 63u)) {
+            std::cerr << "weight_read_ahead: the turn word holds " << word[0] << " after launch "
+                      << id << "\n";
+            ++failures;
+        }
+    }
+    if (from_device<std::uint8_t>(weights.data(), bytes.size()) != bytes) {
+        std::cerr << "weight_read_ahead: the weights changed\n";
+        ++failures;
+    }
+    failures += weights.verify_guards("weight_read_ahead weights");
+    failures += turn.verify_guards("weight_read_ahead turn");
+    for (const bool null_spans : {true, false}) {
+        try {
+            ops::weight_read_ahead(null_spans ? nullptr : spans.data(),
+                                   null_spans ? 1 : ops::kWeightReadAheadSpans + 1, nullptr);
+            std::cerr << "weight_read_ahead: accepted invalid spans\n";
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    }
+    int device = 0, l2 = 0;
+    cuda_check(cudaGetDevice(&device), "cudaGetDevice");
+    cuda_check(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device), "L2 size");
+    const std::int64_t budget = ops::weight_read_ahead_budget(device);
+    if (budget < 0 || budget > l2 || (budget == 0) != (l2 < ops::kWeightReadAheadMinCache)) {
+        std::cerr << "weight_read_ahead_budget: " << budget << " of an L2 cache of " << l2 << "\n";
+        ++failures;
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -204,6 +269,7 @@ int main() {
     failures += guess(5, 129, 3, false, false, 7105u);
     failures += prefetch();
     failures += budget();
+    failures += read_ahead();
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " moe_expert_prefetch\n";
     return failures == 0 ? 0 : 1;
 }

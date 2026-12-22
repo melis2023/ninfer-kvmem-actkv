@@ -1,4 +1,5 @@
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "models/qwen3_5/frontend/digest.h"
 
 #include "core/host_worker_pool.h"
 
@@ -26,7 +27,8 @@ struct KeyHash {
         for (std::uint8_t byte : key.digest) {
             value ^= static_cast<std::size_t>(byte) + 0x9e3779b9U + (value << 6U) + (value >> 2U);
         }
-        return value ^ static_cast<std::size_t>(key.modality);
+        return (value ^ static_cast<std::size_t>(key.modality)) +
+               static_cast<std::size_t>(key.stage) * 0x9e3779b9U;
     }
 };
 
@@ -88,37 +90,47 @@ struct MediaCacheFlight {
     bool done         = false;
 };
 
+// Requests preparing media hold the most patch bytes each may reference at once, together at most
+// the live-byte capacity, so that every one of them can finish however the others fill the account.
+// They take their bytes in arrival order: a request that needs more waits at the head, not behind
+// a stream of smaller ones.
 struct MediaPreparationGate {
-    explicit MediaPreparationGate(std::size_t maximum_) : maximum(maximum_) {}
+    explicit MediaPreparationGate(std::size_t capacity_) : capacity(capacity_) {}
 
     std::mutex mutex;
     std::condition_variable changed;
-    const std::size_t maximum;
-    std::size_t active = 0;
+    const std::size_t capacity;
+    std::size_t held = 0;
+    std::list<std::uint64_t> waiting;
+    std::uint64_t next_ticket = 0;
 };
 
-MediaPreparationPermit::MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate) noexcept
-    : gate_(std::move(gate)) {}
+MediaPreparationPermit::MediaPreparationPermit(std::shared_ptr<MediaPreparationGate> gate,
+                                               std::size_t bytes) noexcept
+    : gate_(std::move(gate)), bytes_(bytes) {}
 
 void MediaPreparationPermit::release() noexcept {
     if (!gate_) { return; }
     {
         std::lock_guard lock(gate_->mutex);
-        if (gate_->active == 0) { std::terminate(); }
-        --gate_->active;
+        if (gate_->held < bytes_) { std::terminate(); }
+        gate_->held -= bytes_;
     }
-    gate_->changed.notify_one();
+    gate_->changed.notify_all();
     gate_.reset();
+    bytes_ = 0;
 }
 
 MediaPreparationPermit::~MediaPreparationPermit() { release(); }
 
-MediaPreparationPermit::MediaPreparationPermit(MediaPreparationPermit&&) noexcept = default;
+MediaPreparationPermit::MediaPreparationPermit(MediaPreparationPermit&& other) noexcept
+    : gate_(std::move(other.gate_)), bytes_(std::exchange(other.bytes_, 0)) {}
 
 MediaPreparationPermit& MediaPreparationPermit::operator=(MediaPreparationPermit&& other) noexcept {
     if (this == &other) { return *this; }
     release();
-    gate_ = std::move(other.gate_);
+    gate_  = std::move(other.gate_);
+    bytes_ = std::exchange(other.bytes_, 0);
     return *this;
 }
 
@@ -169,16 +181,15 @@ struct MediaPreprocessCache::Impl {
         std::uint64_t singleflight_waits = 0;
         std::uint64_t evictions          = 0;
         std::uint64_t oversize_bypasses  = 0;
+        std::uint64_t embedding_hits     = 0;
+        std::uint64_t embedding_misses   = 0;
     };
 
     Impl(std::size_t capacity_bytes, std::size_t live_capacity_bytes,
-         std::uint32_t requested_threads, std::size_t maximum_request_bytes)
+         std::uint32_t requested_threads)
         : threads(resolve_threads(requested_threads)),
           state(std::make_shared<State>(capacity_bytes, live_capacity_bytes)),
-          request_gate(std::make_shared<MediaPreparationGate>(
-              maximum_request_bytes == 0
-                  ? 1
-                  : std::max<std::size_t>(1, live_capacity_bytes / maximum_request_bytes))),
+          request_gate(std::make_shared<MediaPreparationGate>(live_capacity_bytes)),
           workers(std::make_shared<HostWorkerPool>(threads,
                                                    std::max<std::size_t>(64, threads * 8ULL))) {
         if (live_capacity_bytes == 0) {
@@ -186,10 +197,6 @@ struct MediaPreprocessCache::Impl {
         }
         if (threads == 0 || threads > 64) {
             throw std::invalid_argument("media preprocessing threads must be in [1,64]");
-        }
-        if (maximum_request_bytes > live_capacity_bytes) {
-            throw std::invalid_argument(
-                "maximum request media payload exceeds media live-byte capacity");
         }
     }
 
@@ -220,6 +227,26 @@ struct MediaPreprocessCache::Impl {
             state->account->changed.wait_for(lock, std::chrono::milliseconds(10));
         }
 
+        return make_reserved_payload(elements, bytes);
+    }
+
+    [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+    try_allocate_payload(std::size_t elements) {
+        if (!elements ||
+            elements > std::numeric_limits<std::size_t>::max() / sizeof(std::uint16_t)) {
+            return {};
+        }
+        const auto bytes = elements * sizeof(std::uint16_t);
+        // No waiting here: the caller may itself own all the live patch bytes.
+        // Leave the retained cache and the admission gate intact.
+        if (!state->account->try_reserve(bytes)) { return {}; }
+        try {
+            return make_reserved_payload(elements, bytes);
+        } catch (const std::bad_alloc&) { return {}; }
+    }
+
+    [[nodiscard]] std::shared_ptr<qwen3_5::PreparedMediaPayload>
+    make_reserved_payload(std::size_t elements, std::size_t bytes) {
         qwen3_5::PreparedMediaPayload* payload = nullptr;
         try {
             payload                 = new qwen3_5::PreparedMediaPayload();
@@ -246,10 +273,8 @@ struct MediaPreprocessCache::Impl {
 
 MediaPreprocessCache::MediaPreprocessCache(std::size_t capacity_bytes,
                                            std::size_t live_capacity_bytes,
-                                           std::uint32_t preprocess_threads,
-                                           std::size_t maximum_request_bytes)
-    : impl_(std::make_unique<Impl>(capacity_bytes, live_capacity_bytes, preprocess_threads,
-                                   maximum_request_bytes)) {}
+                                           std::uint32_t preprocess_threads)
+    : impl_(std::make_unique<Impl>(capacity_bytes, live_capacity_bytes, preprocess_threads)) {}
 
 MediaPreprocessCache::~MediaPreprocessCache() = default;
 
@@ -258,16 +283,40 @@ MediaPreprocessCache::allocate_payload(std::size_t elements, const PreparationCo
     return impl_->allocate_payload(elements, control);
 }
 
-MediaPreparationPermit
-MediaPreprocessCache::acquire_request(const PreparationControl& control) const {
+std::shared_ptr<qwen3_5::PreparedMediaPayload>
+MediaPreprocessCache::try_allocate_payload(std::size_t elements) {
+    return impl_->try_allocate_payload(elements);
+}
+
+MediaPreparationPermit MediaPreprocessCache::acquire_request(const PreparationControl& control,
+                                                             std::size_t bytes) const {
+    check_preparation_control(control);
+    // A prompt without media prepares no patches: it does not wait behind requests that do.
+    if (bytes == 0) { return MediaPreparationPermit(impl_->request_gate, 0); }
+    MediaPreparationGate& gate = *impl_->request_gate;
+    bytes                      = std::min(bytes, gate.capacity);
+    std::unique_lock lock(gate.mutex);
+    const auto turn = gate.waiting.insert(gate.waiting.end(), gate.next_ticket++);
     for (;;) {
-        check_preparation_control(control);
-        std::unique_lock lock(impl_->request_gate->mutex);
-        if (impl_->request_gate->active < impl_->request_gate->maximum) {
-            ++impl_->request_gate->active;
-            return MediaPreparationPermit(impl_->request_gate);
+        if (gate.waiting.begin() == turn && gate.held + bytes <= gate.capacity) {
+            gate.waiting.erase(turn);
+            gate.held += bytes;
+            lock.unlock();
+            gate.changed.notify_all();
+            return MediaPreparationPermit(impl_->request_gate, bytes);
         }
-        impl_->request_gate->changed.wait_for(lock, std::chrono::milliseconds(10));
+        gate.changed.wait_for(lock, std::chrono::milliseconds(10));
+        lock.unlock();
+        try {
+            check_preparation_control(control);
+        } catch (...) {
+            lock.lock();
+            gate.waiting.erase(turn);
+            lock.unlock();
+            gate.changed.notify_all();
+            throw;
+        }
+        lock.lock();
     }
 }
 
@@ -275,6 +324,9 @@ PendingMedia MediaPreprocessCache::begin_prepare(const MediaCacheKey& key,
                                                  const PreparationControl& control,
                                                  Builder builder) {
     check_preparation_control(control);
+    if (key.stage != MediaCacheStage::Patches) {
+        throw std::invalid_argument("media preparation requires a patch cache key");
+    }
     PendingMedia pending;
     {
         std::lock_guard lock(impl_->state->mutex);
@@ -402,6 +454,122 @@ PreparedMedia MediaPreprocessCache::await(const PendingMedia& pending,
     return pending.flight->result;
 }
 
+std::shared_ptr<const qwen3_5::PreparedMediaPayload>
+MediaPreprocessCache::find_vision_embedding(const MediaCacheKey& key, std::size_t elements) {
+    if (key.stage != MediaCacheStage::VisionEmbedding || !elements) { return {}; }
+    auto& state = *impl_->state;
+    std::lock_guard lock(state.mutex);
+    const auto found = state.ready.find(key);
+    if (found == state.ready.end() || !found->second.media.payload ||
+        found->second.media.payload->patch_elements != elements) {
+        ++state.embedding_misses;
+        return {};
+    }
+    state.lru.splice(state.lru.begin(), state.lru, found->second.lru);
+    ++state.embedding_hits;
+    return found->second.media.payload;
+}
+
+std::shared_ptr<const qwen3_5::PreparedMediaPayload>
+MediaPreprocessCache::capture_vision_embedding(const MediaCacheKey& key, std::size_t elements,
+                                               const Writer& write) {
+    auto& state = *impl_->state;
+    if (key.stage != MediaCacheStage::VisionEmbedding || !elements ||
+        elements > state.capacity_bytes / sizeof(std::uint16_t)) {
+        return {};
+    }
+    const std::shared_ptr<qwen3_5::PreparedMediaPayload> payload =
+        impl_->try_allocate_payload(elements);
+    if (!payload) { return {}; }
+    // Do not wait for the device with the cache locked. Publish only after a
+    // successful copy. Another request may have finished the same key meanwhile.
+    write(payload->mutable_span());
+    const auto bytes = payload->span().size_bytes();
+    std::lock_guard lock(state.mutex);
+    if (auto found = state.ready.find(key); found != state.ready.end()) {
+        state.lru.splice(state.lru.begin(), state.lru, found->second.lru);
+        return payload;
+    }
+    try {
+        // The same LRU and the same retained budget cover patches and outputs.
+        while (state.retained_bytes > state.capacity_bytes - bytes) {
+            if (!state.evict_one_locked()) { return payload; }
+        }
+        state.lru.push_front(key);
+        try {
+            state.ready.emplace(key, Impl::Ready{PreparedMedia{.item = {}, .payload = payload},
+                                                 bytes, state.lru.begin()});
+        } catch (...) {
+            state.lru.pop_front();
+            throw;
+        }
+        state.retained_bytes += bytes;
+    } catch (const std::bad_alloc&) {}
+    return payload;
+}
+
+namespace {
+
+// Stable, domain-separated serialization: no native struct layout, pointers,
+// machine endianness or process state. Shape is part of the identity.
+MediaCacheKey embedding_media_key(const runtime::VisionEmbeddingKey& key) {
+    constexpr std::string_view domain = "ninfer.vision.embedding.bf16.v1";
+    std::array<std::uint8_t, domain.size() + 32 + 32 + 1 + 8 + 8> bytes{};
+    auto out = std::copy(domain.begin(), domain.end(), bytes.begin());
+    out      = std::copy(key.encoder.begin(), key.encoder.end(), out);
+    out      = std::copy(key.input.begin(), key.input.end(), out);
+    *out++   = static_cast<std::uint8_t>(key.modality);
+    for (auto number : {key.rows, key.width}) {
+        for (unsigned shift = 0; shift < 64; shift += 8) {
+            *out++ = static_cast<std::uint8_t>(number >> shift);
+        }
+    }
+    return MediaCacheKey{
+        .digest   = sha256(bytes),
+        .modality = key.modality == runtime::VisionEmbeddingModality::Image ? Modality::Image
+                                                                            : Modality::Video,
+        .stage    = MediaCacheStage::VisionEmbedding,
+    };
+}
+
+} // namespace
+
+namespace {
+
+runtime::VisionEmbeddingLease
+lease_of(std::shared_ptr<const qwen3_5::PreparedMediaPayload> payload) noexcept {
+    if (!payload) { return {}; }
+    const auto values = payload->span();
+    return {std::shared_ptr<const std::uint16_t>(std::move(payload), values.data()), values.size()};
+}
+
+} // namespace
+
+runtime::VisionEmbeddingLease
+MediaPreprocessCache::lookup(const runtime::VisionEmbeddingKey& key) noexcept {
+    const auto elements = key.elements();
+    if (!elements) { return {}; }
+    try {
+        return lease_of(find_vision_embedding(embedding_media_key(key), elements));
+    } catch (...) { return {}; }
+}
+
+runtime::VisionEmbeddingLease MediaPreprocessCache::capture(const runtime::VisionEmbeddingKey& key,
+                                                            const Writer& write) {
+    const auto elements = key.elements();
+    if (!elements) { return {}; }
+    MediaCacheKey media;
+    try {
+        media = embedding_media_key(key);
+    } catch (const std::bad_alloc&) { return {}; }
+    return lease_of(capture_vision_embedding(media, elements, write));
+}
+
+void MediaPreprocessCache::clear() noexcept {
+    const std::lock_guard lock(impl_->state->mutex);
+    while (impl_->state->evict_one_locked()) {}
+}
+
 MediaCacheStats MediaPreprocessCache::stats() const {
     MediaCacheStats out;
     {
@@ -416,6 +584,8 @@ MediaCacheStats MediaPreprocessCache::stats() const {
         out.singleflight_waits  = impl_->state->singleflight_waits;
         out.evictions           = impl_->state->evictions;
         out.oversize_bypasses   = impl_->state->oversize_bypasses;
+        out.embedding_hits      = impl_->state->embedding_hits;
+        out.embedding_misses    = impl_->state->embedding_misses;
     }
     out.live_bytes                         = impl_->state->account->current();
     const HostWorkerPool::Snapshot workers = impl_->workers->snapshot();

@@ -34,9 +34,6 @@ void rotate_qkv(const float* qkv, const float* q_bias, const float* k_bias, cons
                 int rows, int grid_w, int hidden, int head_dim, const float* inv_freq,
                 __nv_bfloat16* out, cudaStream_t stream);
 
-// p[r][j] = bf16(softmax_j(s[r][j])) over `rows` rows of `keys` FP32 scores.
-void softmax_rows(const float* s, int rows, int keys, __nv_bfloat16* p, cudaStream_t stream);
-
 // h[r] += (y[r] + bias) * scale: a block's output projection or MLP back into the residual.
 void residual(float* h, const float* y, const float* bias, const float* scale, int rows,
               int hidden, cudaStream_t stream);

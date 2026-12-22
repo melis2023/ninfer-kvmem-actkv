@@ -68,8 +68,7 @@ position of `--config` on the command line. A later layer overrides an earlier o
   `--cache-tap-ladder`, `--cache-tap-min-gap`) together with an option that selects the checkpoint
   catalog (`--use-original-prefix-caching`, `--no-prefix-reuse`, `--devices` with several devices,
   `--graft`). `--prefix-cache-file` beside such an option is refused at startup, except by the
-  families that save their own context caches to it (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and
-  Qwen3.8-Flash-Next).
+  families that save their own context caches to it (every family but the Qwen3.5-core models).
 
 Every switch of every program also takes a `--no-` form, so the command line can turn off a switch
 that a file turns on. `ninfer-serve` records the merged options, with the API key and admin

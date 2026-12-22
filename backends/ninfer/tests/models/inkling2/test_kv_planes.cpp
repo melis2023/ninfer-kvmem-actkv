@@ -1,6 +1,8 @@
 // Inkling 2's quantized KV planes (kv_format.h, kv_planes.h) against independent oracles, for
 // int8 (int8 G64 keys and values), rk8v4 (int8 G64 keys, packed int4 G32 values), rk4v4 (Lloyd-Max
-// 4-bit keys) and mxfp8 (E4M3 codes over a UE8M0 scale per 32):
+// 4-bit keys), mxfp8 (E4M3 codes over a UE8M0 scale per 32), fp8 (E4M3 over an FP16 scale a row),
+// nvfp4 (E2M1 over an E4M3 scale per 16), k8v4 (those keys over NVFP4 values), rk4v4-e8 (E8-lattice
+// INT4 keys) and rk2v4-e8 (E8 root-code keys), the E8 keys over int4 G32 values:
 //  - kv_store: the stored codes, decoded on the host with their stored scales, stay near the F16
 //    rows stored (a coding's own error bound); MXFP8's codes and scales equal the release's rule
 //    (vLLM's mxfp8_quantize) applied on the host, bit for bit;
@@ -9,6 +11,7 @@
 //    chunk, branches and a chunk with a far field against an FP64 attention over the host-decoded
 //    rows, the slots being the rows' physical positions.
 
+#include "../../ops/kv_cache_e8_root_host.h"
 #include "../../ops/kv_cache_lloyd4_oracle.h"
 #include "core/device_buffer.h"
 #include "models/inkling2/kernels.h"
@@ -187,6 +190,23 @@ std::vector<double> decode_plane_row(mi::KvCoding coding, const std::uint8_t* co
         case mi::KvCoding::Mxfp8:
             x[d] = e4m3(codes[d]) * std::ldexp(1.0, int(scales[d / 32]) - 127);
             break;
+        case mi::KvCoding::Fp8Row: x[d] = e4m3(codes[d]) * half_at(scales, 0); break;
+        case mi::KvCoding::Nvfp4G16: {
+            static constexpr double kE2m1[8] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+            const int n = d % 2 ? codes[d / 2] >> 4 : codes[d / 2] & 15;
+            x[d] = ((n & 8) != 0 ? -1 : 1) * kE2m1[n & 7] * e4m3(scales[d / 16]);
+            break;
+        }
+        case mi::KvCoding::Int4E8: {
+            const int n = d % 2 ? codes[d / 2] >> 4 : codes[d / 2] & 15;
+            x[d]        = double((n ^ 8) - 8) * half_at(scales, d / 64);
+            break;
+        }
+        case mi::KvCoding::RootE8: {
+            const test::e8_root::Code code{codes[2 * (d / 8)], codes[2 * (d / 8) + 1]};
+            x[d] = double(test::e8_root::decode(code)[d % 8]) * half_at(scales, d / 64);
+            break;
+        }
         default: break;
         }
     }
@@ -512,7 +532,12 @@ int main() {
              {std::tuple{"int8", C::Int8G64, C::Int8G64, 8.0e-3, 8.0e-3, 2.5e-2},
               std::tuple{"rk8v4", C::Int8G64, C::Int4G32, 8.0e-3, 1.1e-1, 2.5e-2},
               std::tuple{"rk4v4", C::Lloyd4, C::Int4G32, 1.2e-1, 1.1e-1, 8.0e-2},
-              std::tuple{"mxfp8", C::Mxfp8, C::Mxfp8, 4.0e-2, 4.0e-2, 2.5e-2}}) {
+              std::tuple{"mxfp8", C::Mxfp8, C::Mxfp8, 4.0e-2, 4.0e-2, 2.5e-2},
+              std::tuple{"fp8", C::Fp8Row, C::Fp8Row, 6.0e-2, 6.0e-2, 4.0e-2},
+              std::tuple{"nvfp4", C::Nvfp4G16, C::Nvfp4G16, 1.5e-1, 1.5e-1, 1.0e-1},
+              std::tuple{"k8v4", C::Fp8Row, C::Nvfp4G16, 6.0e-2, 1.5e-1, 8.0e-2},
+              std::tuple{"rk4v4-e8", C::Int4E8, C::Int4G32, 2.0e-1, 1.1e-1, 1.2e-1},
+              std::tuple{"rk2v4-e8", C::RootE8, C::Int4G32, 5.7e-1, 1.1e-1, 3.0e-1}}) {
             case_run(name, key, value, decode_rows, 1, key_bound, value_bound, attention_bound, rng);
             case_run(name, key, value, decode_rows, 9, key_bound, value_bound, attention_bound, rng);
             case_run(name, key, value, verify, 4, key_bound, value_bound, attention_bound, rng);

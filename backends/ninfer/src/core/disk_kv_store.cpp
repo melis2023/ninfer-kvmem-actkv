@@ -558,6 +558,12 @@ std::vector<DiskKVIdentity> DiskKVStore::live_identities() const {
     return out;
 }
 
+void DiskKVStore::clear() {
+    std::lock_guard lock(mutex_);
+    while (evict_one_lru_locked()) {}
+    persist_index_locked();
+}
+
 void DiskKVStore::flush_index() {
     std::lock_guard lock(mutex_);
     persist_index_locked();

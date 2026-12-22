@@ -7,6 +7,8 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <optional>
+#include <vector>
 
 namespace ninfer::models::dspine {
 class Drafter;
@@ -17,8 +19,9 @@ namespace ninfer::models::qwen3_5::detail {
 struct DFlashPersistentState {
     CyclicKVCache& local;
     std::optional<qwen3_5::PagedKVCache> full;
-    Tensor prefill_features;
-    Tensor prefill_positions;
+    // One buffer for each prompt chunk in flight (prefill_overlap).
+    std::vector<Tensor> prefill_features;
+    std::vector<Tensor> prefill_positions;
     Tensor pending_features;
     // --spec dspine: the head-write table (dspine::Drafter); empty otherwise.
     Tensor dspine_head_write;

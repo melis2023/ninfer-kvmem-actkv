@@ -49,7 +49,8 @@ void launch_q8_a16_rows_together(const Tensor& x, std::span<const Q8RowsProduct>
             const int i             = products.count++;
             products.codes[i]       = operands.codes;
             products.scales[i]      = operands.scales;
-            products.out[i]         = static_cast<__nv_bfloat16*>(product.out->data);
+            products.out[i]         = static_cast<__nv_bfloat16*>(product.out->data) + product.row;
+            products.stride[i]      = product.out->ne[0];
             products.rows[i]        = operands.rows;
             products.first_block[i] = blocks;
             blocks += div_up(operands.rows, Schedule::kBlockRows);
@@ -79,7 +80,9 @@ void launch_q8_a16_tiles(const Tensor& x, std::span<const Q8RowsProduct> list,
             const int i             = products.count++;
             products.codes[i]       = operands.codes;
             products.scales[i]      = operands.scales;
-            products.out[i]         = product.out->data;
+            products.out[i]         = static_cast<std::byte*>(product.out->data) +
+                                      std::size_t(product.row) * dtype_size(type);
+            products.stride[i]      = product.out->ne[0];
             products.rows[i]        = operands.rows;
             products.first_block[i] = blocks;
             blocks += div_up(operands.rows, kQ8TileRows);

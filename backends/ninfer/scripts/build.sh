@@ -51,7 +51,7 @@ done
 # to be kept consistent by hand.
 if (( package )); then benchmarks=1; fi
 
-case "$arch" in 70|75|80|86|89|120a) ;; *) printf 'CUDA arch must be 70, 75, 80, 86, 89 or 120a, got %s\n' "$arch" >&2; exit 2 ;; esac
+case "$arch" in 60|61|70|75|80|86|89|120a) ;; *) printf 'CUDA arch must be 60, 61, 70, 75, 80, 86, 89 or 120a, got %s\n' "$arch" >&2; exit 2 ;; esac
 
 # --- locate the toolchain ---------------------------------------------------------------------
 
@@ -75,7 +75,7 @@ export PATH="$(dirname -- "$CUDACXX"):$PATH"
 # meson, nasm and make build the FFmpeg and dav1d that the runtime links.
 for tool in cmake ninja meson nasm make; do
   command -v "$tool" >/dev/null \
-    || { printf 'Missing %s. apt install cmake ninja-build meson nasm make zlib1g-dev\n' "$tool" >&2; exit 1; }
+    || { printf 'Missing %s. apt install cmake ninja-build meson nasm make zlib1g-dev libzstd-dev\n' "$tool" >&2; exit 1; }
 done
 
 printf 'toolchain: %s (%s)\n' "$CUDACXX" "$("$CUDACXX" --version | tail -1)"

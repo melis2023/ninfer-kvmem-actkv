@@ -111,6 +111,10 @@ the tests and memory are in [the guide's measurements](https://iamwavecut.github
 
 ## Inkling 2 Mini
 
+With [INT8 KV and three DSpark drafts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini), all eight cards decoded faster
+at both prompt lengths. The first token arrived within 1% of the time without drafts.
+The following F16 results use a separate Engine workload.
+
 Thinking Machines' looped Inkling 2 Mini from Unsloth's [UD-IQ4_XS
 GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ4_XS-NInfer-all), F16 KV, one sequence, at
 their default power limits, November 21, 2026: seventeen cards with the experts on the GPU and eight

@@ -20,7 +20,6 @@ namespace {
 
 constexpr int kHidden           = 2048;
 constexpr int kRouterRows       = 257;
-constexpr int kTopK             = 8;
 constexpr int kRouterPartitions = 4;
 constexpr int kRouterWarps      = 4;
 
@@ -83,9 +82,9 @@ __global__ void sparse_moe_small_t_s2_kernel(const float* __restrict__ partial_s
                                              int* __restrict__ token_ids,
                                              float* __restrict__ token_alpha,
                                              float* __restrict__ shared_scale,
-                                             ExpertRouteBias held) {
+                                             ExpertRouteBias held, int top, bool normalize_trained) {
     __shared__ float scores[kRouterRows];
-    __shared__ float selected_logits[kTopK];
+    __shared__ float selected_logits[kMaxExpertsPerToken];
     const int tid   = static_cast<int>(threadIdx.x);
     const int token = static_cast<int>(blockIdx.x);
     if (tid == 0) { pdl::trigger_dependents(); }
@@ -103,8 +102,9 @@ __global__ void sparse_moe_small_t_s2_kernel(const float* __restrict__ partial_s
     __syncthreads();
 
     if (tid < 32) {
-        sparse_moe_select_top8_warp(scores, token_ids + token * kTopK, token_alpha + token * kTopK,
-                                    shared_scale + token, selected_logits, held);
+        sparse_moe_select_warp(scores, token_ids + token * top, token_alpha + token * top,
+                               shared_scale + token, selected_logits, held, top,
+                               normalize_trained);
     }
 }
 
@@ -118,10 +118,12 @@ void launch_s1(const __nv_bfloat16* x, const __nv_bfloat16* router, float* parti
 }
 
 void launch_s2(const float* partial_scores, int* token_ids, float* token_alpha, float* shared_scale,
-               std::int32_t tokens, cudaStream_t stream, const ExpertRouteBias& held = {}) {
+               std::int32_t tokens, cudaStream_t stream, int top, bool normalize_trained,
+               const ExpertRouteBias& held = {}) {
     CUDA_CHECK(pdl::launch_dependent(
         {dim3(static_cast<unsigned int>(tokens)), dim3(kS2Threads), 0, stream},
-        sparse_moe_small_t_s2_kernel, partial_scores, token_ids, token_alpha, shared_scale, held));
+        sparse_moe_small_t_s2_kernel, partial_scores, token_ids, token_alpha, shared_scale, held, top,
+        normalize_trained));
 }
 
 void launch_s3_tiled(const Tensor& x, const SparseMoeWeights& weights,
@@ -294,11 +296,11 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 
 void sparse_moe_stream_route(const Tensor& x, const Weight& router,
                               const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream,
-                              const ExpertRouteBias& held) {
+                              const ExpertRouteBias& held, int top, bool normalize_trained) {
     if (x.ne[1] < 1 || x.ne[1] > kSparseMoeStreamSmallTMax) {
         throw std::invalid_argument("streamed SparseMoe routes one to 64 columns per call");
     }
-    if (x.ne[1] == 1) {
+    if (x.ne[1] == 1 && top == 8) {
         sparse_moe_stream_decode_route(x, router, workspace, stream, held);
         return;
     }
@@ -319,7 +321,8 @@ void sparse_moe_stream_route(const Tensor& x, const Weight& router,
     launch_s2(static_cast<const float*>(workspace.scratch.data),
               static_cast<int*>(workspace.token_ids.data),
               static_cast<float*>(workspace.token_alpha.data),
-              static_cast<float*>(workspace.shared_scale.data), x.ne[1], stream, held);
+              static_cast<float*>(workspace.shared_scale.data), x.ne[1], stream, top,
+              normalize_trained, held);
 }
 
 void sparse_moe_small_t_launch(const Tensor& x, const SparseMoeWeights& weights,
@@ -334,7 +337,8 @@ void sparse_moe_small_t_launch(const Tensor& x, const SparseMoeWeights& weights,
     launch_s2(static_cast<const float*>(workspace.scratch.data),
               static_cast<int*>(workspace.token_ids.data),
               static_cast<float*>(workspace.token_alpha.data),
-              static_cast<float*>(workspace.shared_scale.data), plan.tokens, stream);
+              static_cast<float*>(workspace.shared_scale.data), plan.tokens, stream, weights.top,
+              weights.token_alpha);
     launch_s3_tiled(x, weights, plan, workspace, stream, share);
     launch_s4_tiled(weights, destination, plan, workspace, stream, share);
 }

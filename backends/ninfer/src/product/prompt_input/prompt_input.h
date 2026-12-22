@@ -21,4 +21,8 @@ namespace ninfer::product {
 void apply_structured_output_instruction(PromptInput& input,
                                          const StructuredOutputOptions& options);
 
+// Give the chat template a requested JSON object or JSON Schema format, which Mistral 5 writes into
+// its model settings as mistral-common does. The other formats have no template form.
+void apply_response_format(PromptInput& input, const StructuredOutputOptions& options);
+
 } // namespace ninfer::product

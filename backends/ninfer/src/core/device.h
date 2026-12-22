@@ -19,7 +19,6 @@
 
 namespace ninfer {
 
-
 // The most ranks one context holds. Layer pipelines and tensor groups are both bounded well below
 // this; the limit exists so a mistyped device list fails at construction.
 inline constexpr std::size_t kMaxRanks = 8;

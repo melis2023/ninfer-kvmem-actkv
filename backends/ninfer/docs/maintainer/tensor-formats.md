@@ -26,6 +26,7 @@ Coded BF16 formats hold the same BF16 words in 12 bits each, in blocks along K (
 |---|---:|---:|
 | `bf16_c12_g256` | 256 | 12.5 |
 | `bf16_c12_g320` | 320 | 12.4 |
+| `fractional_q4_g256`, `fractional_q4_g256_mma` | 256 | 4.125 |
 
 Grouped quantized-weight formats preserve signed codes plus one scale per logical group:
 
@@ -390,9 +391,13 @@ code word `c[n,k]` and scale byte `s[n, floor(k / 32)]`:
 w_hat[n,k] = exact_e4m3fn_to_binary32(c[n,k]) * 2^(s[n, floor(k / 32)] - 127)
 ```
 
-The product is exact. Converters write `mxfp8` only where a BF16 source's every value is such a
-product (Inkling 2's BF16 expert banks), so the weights equal the source's bit for bit; there is no
-grouped quantization into it. The supported layout is `row_split_k128_v1` with one-byte scales.
+The product is exact. Converters write `mxfp8` where a BF16 source's every value is such a product
+(Inkling 2's BF16 expert banks), so the weights equal the source's bit for bit, and where the
+source declares the format and stores its scales: Mistral 5 Nano's BF16 matrices with a
+power-of-two `qscale_weight` for each 32 values, which Mistral's inference quantizes at load. Each
+code is then the E4M3FN value nearest to the weight divided by its scale, after a clamp to ±448,
+ties to the even code, as that inference computes it. The supported layout is `row_split_k128_v1`
+with one-byte scales.
 
 ### 3.6 GGUF block formats
 
@@ -427,6 +432,15 @@ matrices 4% need an exception and none more than six; one matrix of Qwen3.8-Flas
 with ten. [Storage layouts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1)
 gives the bytes; [`coded_bf16.py`](../../tools/convert/coded_bf16.py) writes and reads them, and the
 consumer is the hyper-connection Op.
+
+### 3.8 Fractional Q4
+
+`fractional_q4_g256` and `fractional_q4_g256_mma` represent 256 BF16 weights per group and differ
+only in the order of a group's code bytes. For each unsigned 4-bit code `q`,
+add the group's FP16 offset in FP32, multiply the sum by the FP16 scale in FP32, then round
+once to BF16, nearest with ties to even. The offset can be fractional. Preserve the two finite
+FP16 words and every code on import. The placement is
+[`row_blocks_v1`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#7-row_blocks_v1).
 
 ## 4. Grouped signed-integer tensor model
 

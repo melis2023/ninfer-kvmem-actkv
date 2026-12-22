@@ -78,6 +78,11 @@ void mtp_prepare_follow(const Tensor& licensed, const Tensor& count, std::int32_
                         std::int32_t length, std::int32_t token_domain, MtpFollowOutputs& out,
                         cudaStream_t stream);
 
+// A CUDA Graph IF for an MTP proposal. Its body runs when every element of the contiguous
+// FP32 prefix (1..15 log probabilities) is finite and greater than log_floor.
+void mtp_continue_if(const Tensor& prefix, float log_floor, cudaGraphConditionalHandle handle,
+                     cudaStream_t stream);
+
 /**
  * Op: take_columns
  *

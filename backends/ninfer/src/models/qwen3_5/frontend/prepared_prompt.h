@@ -24,11 +24,8 @@ struct ToolCallOutputContract;
 
 inline constexpr std::size_t kPreparedVisionPatchFeatures = 3ULL * 2ULL * 16ULL * 16ULL;
 inline constexpr std::uint64_t kRawPatchesPerVisionToken  = 4;
-// Aggregate prompt capacity and one-item execution capacity are intentionally distinct. Multiple
-// media items are retained by one prepared prompt but pass through the Vision tower sequentially.
-inline constexpr std::uint64_t kMaximumPromptVisionTokens = 32'768;
-inline constexpr std::uint64_t kMaximumPromptVisionRawPatches =
-    kMaximumPromptVisionTokens * kRawPatchesPerVisionToken;
+// One item's execution capacity. A prompt's items pass through the Vision tower one at a time, so
+// their sum is bounded only by the context and the media live-byte capacity.
 inline constexpr std::uint64_t kMaximumVisionItemTokens = 16'384;
 inline constexpr std::uint64_t kMaximumVisionItemRawPatches =
     kMaximumVisionItemTokens * kRawPatchesPerVisionToken;
@@ -37,14 +34,16 @@ struct PreparedMediaPayload {
     // Exact row-major BF16 input consumed by the Vision patch projection.
     std::unique_ptr<std::uint16_t[]> patches;
     std::size_t patch_elements = 0;
-    // This payload's first value in the shared media backing an embedding cache keys on.
-    std::uint64_t backing_offset = 0;
+    // A read-only native execution slice owns its cache allocation through this reference.
+    std::shared_ptr<const PreparedMediaPayload> backing;
+    std::size_t backing_offset = 0;
 
     [[nodiscard]] std::span<std::uint16_t> mutable_span() noexcept {
         return {patches.get(), patch_elements};
     }
 
     [[nodiscard]] std::span<const std::uint16_t> span() const noexcept {
+        if (backing) { return backing->span().subspan(backing_offset, patch_elements); }
         return {patches.get(), patch_elements};
     }
 };

@@ -282,12 +282,6 @@ void parse_openai_controls(const Json& body, TextCompletionRequest& output) {
                     "only best_of=1 is supported",
                     "best_of", "best_of_not_supported");
     }
-    if (const std::optional<int> logprobs = optional_int(body, "logprobs");
-        logprobs && *logprobs != 0) {
-        bad_request("logprobs requires per-token log probabilities in the response, which NInfer "
-                    "does not provide",
-                    "logprobs", "logprobs_not_supported");
-    }
     if (present(body, "suffix")) {
         if (!body.at("suffix").is_string()) { bad_request("suffix must be a string", "suffix"); }
         if (!body.at("suffix").get_ref<const std::string&>().empty()) {
@@ -297,6 +291,27 @@ void parse_openai_controls(const Json& body, TextCompletionRequest& output) {
         }
     }
     output.response.echo = optional_bool(body, "echo", false);
+    // OpenAI's logprobs: every generated token's log probability with that many alternatives, and
+    // with echo every prompt token's as well, the prompt scored teacher-forced. A stream carries
+    // no logprobs object: it accepts 0, which asks for no alternatives, and refuses more.
+    if (const std::optional<int> logprobs = optional_int(body, "logprobs")) {
+        const int most = static_cast<int>(ninfer::kMaximumTokenLogprobs);
+        if (*logprobs < 0 || *logprobs > most) {
+            bad_request("logprobs must be in [0," + std::to_string(most) + "]", "logprobs");
+        }
+        if (output.response.stream && *logprobs != 0) {
+            bad_request("logprobs are returned by a completion that is not streamed",
+                        "logprobs", "logprobs_stream_not_supported");
+        }
+    }
+    if (const std::optional<int> logprobs = optional_int(body, "logprobs");
+        logprobs && !output.response.stream) {
+        output.response.logprobs          = *logprobs;
+        output.generation.logprobs        = true;
+        output.generation.top_logprobs    = *logprobs;
+        output.generation.prompt_logprobs = output.response.echo;
+    }
+    output.response.tokens_as_ids = optional_bool(body, "return_tokens_as_token_ids", false);
     if (present(body, "stream_options")) {
         const Json& options = body.at("stream_options");
         if (!options.is_object()) {
@@ -398,11 +413,67 @@ OutJson openai_base(const TextCompletionContext& context) {
                    {"model", context.model}};
 }
 
-OutJson openai_choice(std::string text, OutJson finish_reason) {
+OutJson openai_choice(std::string text, OutJson finish_reason, OutJson logprobs = nullptr) {
     return OutJson{{"text", std::move(text)},
                    {"index", 0},
-                   {"logprobs", nullptr},
+                   {"logprobs", std::move(logprobs)},
                    {"finish_reason", std::move(finish_reason)}};
+}
+
+// The characters of UTF-8 text: its bytes that are not continuation bytes.
+std::size_t characters(std::string_view bytes) {
+    return static_cast<std::size_t>(std::count_if(bytes.begin(), bytes.end(), [](char byte) {
+        return (static_cast<unsigned char>(byte) & 0xC0U) != 0x80U;
+    }));
+}
+
+// OpenAI's legacy logprobs object: with echo the prompt's tokens, the first with a null logprob
+// and null alternatives (no position predicts it), then the generated tokens. Each token has its
+// text (or vLLM's "token_id:<id>"), its logprob, its `logprobs` most likely alternatives and
+// itself, as OpenAI reports up to logprobs + 1, and its offset in the returned text in
+// characters. Two alternatives with the same text keep the more likely one's logprob.
+OutJson legacy_logprobs(const TextCompletionContext& context, const GenerationOutcome& outcome) {
+    const auto top =
+        std::min<std::size_t>(static_cast<std::size_t>(context.response.logprobs.value_or(0)),
+                              ninfer::kMaximumTokenLogprobs);
+    const bool ids = context.response.tokens_as_ids;
+    const auto name = [ids](ninfer::TokenId id, std::string_view bytes) {
+        return ids ? "token_id:" + std::to_string(id) : openai_token_text(bytes);
+    };
+    OutJson tokens = OutJson::array(), values = OutJson::array(), tops = OutJson::array(),
+            offsets = OutJson::array();
+    std::size_t offset = 0;
+    const auto add     = [&](const ninfer::TokenLogprob& record, bool predicted) {
+        tokens.push_back(name(record.id, record.bytes));
+        offsets.push_back(offset);
+        offset += characters(record.bytes);
+        if (!predicted) {
+            values.push_back(nullptr);
+            tops.push_back(nullptr);
+            return;
+        }
+        values.push_back(record.logprob);
+        OutJson alternatives = OutJson::object();
+        for (std::size_t k = 0; k < top && record.top_ids[k] >= 0; ++k) {
+            alternatives.emplace(name(record.top_ids[k], record.top_bytes[k]),
+                                 record.top_values[k]);
+        }
+        if (record.logprob != ninfer::kLogprobSentinel) {
+            alternatives.emplace(name(record.id, record.bytes), record.logprob);
+        }
+        tops.push_back(std::move(alternatives));
+    };
+    if (context.response.echo) {
+        for (std::size_t index = 0; index < outcome.prompt_logprobs.size(); ++index) {
+            add(outcome.prompt_logprobs[index], index != 0);
+        }
+        offset = characters(context.prompt_text);
+    }
+    for (const ninfer::TokenLogprob& record : outcome.content_logprobs) { add(record, true); }
+    return OutJson{{"tokens", std::move(tokens)},
+                   {"token_logprobs", std::move(values)},
+                   {"top_logprobs", std::move(tops)},
+                   {"text_offset", std::move(offsets)}};
 }
 
 void add_slot_identity(OutJson& payload, const GenerationOutcome& outcome) {
@@ -426,7 +497,8 @@ TextCompletionRequest parse_text_completion_request(const Json& body, const Requ
     parse_sampling(body, output.generation);
     require_neutral_controls(body);
     parse_stop(body, output.generation);
-    output.generation.bad_words = parse_bad_words_field(body);
+    output.generation.bad_words      = parse_bad_words_field(body);
+    output.generation.banned_scripts = parse_banned_scripts_field(body);
     parse_output_limit(body, limits, dialect, output);
     parse_structured_output_fields(body, dialect, output.generation);
     output.generation.lora            = parse_lora_field(body);
@@ -467,7 +539,9 @@ std::string make_text_completion_response(const TextCompletionContext& context,
     OutJson payload    = openai_base(context);
     payload["choices"] = OutJson::array(
         {openai_choice(context.response.echo ? context.prompt_text + outcome.text : outcome.text,
-                       openai_finish_reason(outcome.finish_reason))});
+                       openai_finish_reason(outcome.finish_reason),
+                       context.response.logprobs ? legacy_logprobs(context, outcome)
+                                                 : OutJson(nullptr))});
     payload["usage"]   = openai_usage_json(outcome);
     payload["timings"] = completion_timings_json(outcome);
     add_slot_identity(payload, outcome);

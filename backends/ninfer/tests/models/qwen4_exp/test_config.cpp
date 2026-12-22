@@ -2,17 +2,20 @@
 // checkpoint (tests/fixtures/qwen4_exp/text_config.json, which tests/convert/test_qwen4_exp.py
 // holds to tools/convert/qwen4_exp.py), for Qwen4-35B-A3B (that config at its geometry), for a
 // Qwen4 MoE without PLE and for dense Qwen4 (tests/fixtures/qwen4, at the 27B's inferred
-// geometry), apply_loop on the loop config the converter writes for
+// geometry), apply_loop on the loop configs the converter writes for
 // sliderforthewin/Looped-Qwen3.8-Flash-Next's ckpt_final
-// (tests/fixtures/qwen4_exp/loop_config.json), parse_mtp_config on the MTP blocks',
-// parse_dflash2_config on Qwen4-35B-A3B's drafter, and their refusals.
+// (tests/fixtures/qwen4_exp/loop_config.json) and sliderforthewin/Looped-Qwen4-35B-A3B's ckpt_best
+// (loop_config_a3b.json), parse_mtp_config on the MTP blocks', parse_dflash2_config on
+// Qwen4-35B-A3B's drafter, and their refusals.
 #include "models/qwen4_exp/config.h"
 
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using namespace ninfer::models::qwen4_exp;
 using ninfer::artifact::Json;
@@ -57,8 +60,8 @@ void check_loop() {
     const LoopConfig& loop = *text.loop;
     require(loop.core_begin == 16 && loop.core_end == 32 && loop.coda_end == 40, "core and coda");
     require(loop.passes == 2 && loop.cd_omega == 0 && !loop.cd_reference_first &&
-                !loop.entry_rms_match && loop.mixer_layers.size() == 16,
-            "the adapter's run: two passes, no LoopCD, reference-RMS entry, 16 mixers");
+                !loop.entry_rms_match && !loop.delta_rms_match && loop.mixer_layers.size() == 16,
+            "the adapter's run: two passes, no LoopCD, reference-RMS entry, raw deltas, 16 mixers");
     require(text.visits() == 64 && loop.visits.size() == 64, "48 layers and 16 core visits again");
     for (std::uint32_t v = 0; v < 32; ++v) {
         require(loop.visits[v].layer == v && loop.visits[v].pass == 0, "pass 0 runs layers 0-31");
@@ -127,6 +130,11 @@ void check_loop() {
         "another adapter architecture");
     expect_loop_refusal([](Json& l, ninfer::LoopDepthOptions&) { l["unknown"] = 1; },
                         "an unknown loop field");
+    expect_loop_refusal([](Json& l, ninfer::LoopDepthOptions&) { l["delta_scale"] = "tanh"; },
+                        "an unknown delta scale");
+    Json raw           = adapter;
+    raw["delta_scale"] = "raw";
+    require(!looped(raw).loop->delta_rms_match, "a named raw delta scale");
     // Edge0's latent experts take none.
     Json latent          = fixture();
     latent["latent_moe"] = {{"width", 1792}, {"groups", 8}, {"expert_scales", true},
@@ -294,9 +302,50 @@ void check_drafter(const TextConfig& text) {
     }
 }
 
+// Looped Qwen4-35B-A3B's adapter over the model's 40 layers: three passes over layers 12-27 with
+// four mixers, matched deltas, LoopCD per stream against the first pass (off by default), and no
+// low-rank updates (the release's are zero and the converter stores none).
+void check_a3b_loop() {
+    Json text                 = a3b_fixture();
+    text["num_hidden_layers"] = 40;
+    text["layer_types"].erase(text["layer_types"].begin() + 40, text["layer_types"].end());
+    const Json adapter = fixture("qwen4_exp", "loop_config_a3b.json");
+    const auto run     = [&](const ninfer::LoopDepthOptions& options) {
+        TextConfig config = parse_text_config(text);
+        apply_loop(config, adapter, options);
+        return config;
+    };
+    const TextConfig config = run({});
+    const LoopConfig& loop  = *config.loop;
+    require(loop.core_begin == 12 && loop.core_end == 28 && loop.coda_end == 36 &&
+                loop.passes == 3 && config.visits() == 40 + 2 * 16,
+            "the A3B adapter's core, coda and three passes");
+    require(loop.delta_rms_match && loop.entry_rms_match && loop.cd_per_stream &&
+                loop.cd_reference_first && loop.cd_rms_match && loop.cd_omega == 0,
+            "matched deltas, an RMS-matched entry, LoopCD per stream against the first pass, off");
+    require(loop.mixer_layers == std::vector<std::uint32_t>{15, 19, 23, 27} &&
+                loop.mixer_rank == 128 && loop.entry_rank == 128,
+            "four mixers of rank 128");
+    require(loop.lora_rank == 0 && loop.coda_lora_rank == 0 && loop.router_rank == 0 &&
+                loop.coda_router_rank == 0,
+            "no low-rank updates");
+    // Trained for three passes: the gate rows clamp at row 1.
+    require(loop.pass_slot(1) == 0 && loop.pass_slot(2) == 1 && loop.remaining_slot(1) == 1 &&
+                loop.remaining_slot(2) == 0,
+            "three passes' gate rows");
+    ninfer::LoopDepthOptions options;
+    options.passes   = 2;
+    options.cd_omega = 0.15F;
+    const TextConfig two = run(options);
+    require(two.visits() == 40 + 16 && two.loop->cd_omega == 0.15F &&
+                two.loop->remaining_slot(1) == 0,
+            "two passes with --loop-cd-omega");
+}
+
 int a3b() {
     const TextConfig config = parse_text_config(a3b_fixture());
     check_drafter(config);
+    check_a3b_loop();
     require(config.hidden_size == 2048 && config.num_experts == 256 &&
                 config.num_experts_per_tok == 8 && config.ngram_heads() == 16 &&
                 config.ngram_width() == 128 && config.max_position_embeddings == 1048576,

@@ -266,6 +266,48 @@ def test_the_adapter_joins_a_model_and_an_overlay_artifact(tmp_path):
         assert torch.equal(value[begin:end], gains["workspace_entry.norm_a.weight"].reshape(-1))
 
 
+def test_matched_deltas_and_zero_updates(tmp_path):
+    """Looped Qwen4-35B-A3B's forms: `delta_rms_match`, a core router's rank beside a coda without
+    one, and low-rank updates whose lora_b is zero everywhere (its v1.0 trained none of them)."""
+    def zeroed(layout, keep=()):
+        return {name: value if not name.endswith("lora_b") or any(k in name for k in keep)
+                else torch.zeros_like(value) for name, value in _tensors(layout).items()}
+
+    # Every update zero: the entry and the mixers alone, the same from both layouts.
+    v1, v1_values = _overlay(tmp_path, V1, zeroed(V1),
+                             _metadata(V1, delta_rms_match=True, coda_gate_lora_rank=0))
+    v3, v3_values = _overlay(tmp_path, V3, zeroed(V3),
+                             _metadata(V3, delta_rms_match=True, coda_router_lora_rank=0))
+    config = v1.components["loop"]["config"]
+    assert config == v3.components["loop"]["config"]
+    assert config["delta_scale"] == "rms_match"
+    assert [config[key] for key in ("lora_rank", "coda_lora_rank", "router_rank",
+                                    "coda_router_rank")] == [0, 0, 0, 0]
+    assert (config["coda_lora_layers"], config["entry_rank"], config["mixer_rank"]) == (1, 4, 4)
+    assert set(v1_values) == set(v3_values) and len(v1_values) == 10 + 2 * 9
+    assert not any("_lora/" in name for name in v1_values)
+    for name in v1_values:
+        assert torch.equal(v1_values[name], v3_values[name]), name
+    # One update with values: it alone is stored, its region's rank with it.
+    kept = "core_steps.1.layer.mlp.gate."
+    partial, values = _overlay(tmp_path, V3, zeroed(V3, keep=(kept,)), _metadata(V3))
+    config = partial.components["loop"]["config"]
+    assert "delta_scale" not in config
+    assert (config["router_rank"], config["lora_rank"], config["coda_router_rank"]) == (4, 0, 0)
+    assert {name for name in values if "_lora/" in name} == {
+        "loop/layers/2/moe/router_lora/" + part
+        for part in ("down", "up", "pass_gate", "remaining_gate")}
+    with SafetensorsSource(tmp_path / f"adapter-{V3}.safetensors") as store:
+        adapter = read_adapter(_metadata(V3), store)
+        assert adapter.modules == {2: ("mlp.gate",)}
+        assert {layer: len(found) for layer, found in adapter.zero_modules.items()} == {
+            1: 9, 2: 8, 3: 8}
+        assert len(adapter.dropped) == (9 + 8) * 4 + 8 * 2
+        assert kept + "lora_b" not in adapter.dropped
+    _refused(tmp_path, V1, "delta_rms_match must be a boolean",
+             metadata=_metadata(V1, delta_rms_match="yes"))
+
+
 def _refused(tmp_path, layout, message, *, tensors=None, metadata=None):
     with pytest.raises(ValueError, match=message):
         _overlay(tmp_path, layout, tensors, metadata, name="refused")
@@ -283,7 +325,7 @@ def test_adapters_the_engine_cannot_run_or_name_are_refused(tmp_path):
              tensors=_tensors(V3, router_experts=5))
     _refused(tmp_path, V3, "multiple of four",
              tensors={**_tensors(V3), "coda.0.mlp.gate.lora_a": torch.zeros(6, H),
-                      "coda.0.mlp.gate.lora_b": torch.zeros(3, 6)},
+                      "coda.0.mlp.gate.lora_b": torch.ones(3, 6)},
              metadata=_metadata(V3, coda_router_lora_rank=None))
     _refused(tmp_path, V3, "per_pass_conditioning",
              metadata=_metadata(V3, per_pass_conditioning=False))

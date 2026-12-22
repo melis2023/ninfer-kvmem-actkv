@@ -1,6 +1,5 @@
 #include "serve/translate.h"
 #include "serve/request_json.h"
-#include "serve/reasoning_text.h"
 #include "product/prompt_input/prompt_input.h"
 
 #include <nlohmann/json.hpp>
@@ -12,7 +11,6 @@
 #include <random>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -122,76 +120,6 @@ std::vector<const ToolDefinition*> effective_tools(const GenerationRequest& requ
 // The members follow the order the Qwen templates were trained on, name, description and
 // parameters; `strict` is the server's enforcement flag for the output contract, and the frontend
 // leaves it out of the rendered prompt.
-// Agent harnesses often echo an assistant reasoning part by putting
-// "<think>...</think>" into the visible message text. Qwen chat templates wrap
-// reasoning themselves, so an echoed block becomes a second, sometimes
-// unclosed, <think> and the conversation never reaches a clean finish.
-// Normalize it here, centrally for every protocol route, before rendering.
-std::string trim_space(std::string_view value) {
-    constexpr std::string_view spaces = " \t\r\n";
-    const auto first = value.find_first_not_of(spaces);
-    if (first == std::string_view::npos) return {};
-    const auto last = value.find_last_not_of(spaces);
-    return std::string(value.substr(first, last - first + 1));
-}
-
-std::string take_think_block(std::string & text) {
-    const size_t open = find_think_tag(text, 0, false);
-    if (open == std::string::npos) return {};
-    const size_t gt = text.find('>', open);
-    const size_t body = gt == std::string::npos ? text.size() : gt + 1;
-    const size_t close = find_think_tag(text, body, true);
-    if (close == std::string::npos) {
-        text.erase(open, body - open); // stray opener: drop it, keep the answer
-        const auto answer = text.find_first_not_of(" \t\r\n");
-        if (answer == std::string::npos) {
-            text.clear();
-        } else {
-            text.erase(0, answer);
-        }
-        return {};
-    }
-    const size_t close_gt = text.find('>', close);
-    const size_t after = close_gt == std::string::npos ? text.size() : close_gt + 1;
-    std::string reasoning = trim_space(std::string_view(text).substr(body, close - body));
-    text.erase(open, after - open);
-    const auto answer = text.find_first_not_of(" \t\r\n");
-    if (answer == std::string::npos) {
-        text.clear();
-    } else {
-        text.erase(0, answer);
-    }
-    return reasoning;
-}
-
-void normalize_assistant_thinking(ninfer::ChatMessage & message) {
-    if (message.role != ChatRole::Assistant) return;
-    ninfer::MessagePart * first_text = nullptr;
-    for (auto & part : message.parts) {
-        if (part.kind == ninfer::MessagePartKind::Text) { first_text = &part; break; }
-    }
-    std::string extracted = first_text ? take_think_block(first_text->text) : std::string();
-    if (!extracted.empty() && message.reasoning_content.empty()) {
-        message.reasoning_content = std::move(extracted);
-    }
-    // A previous turn may have been served before the reasoning/answer split
-    // was repaired: its "answer" is still sitting after </think> in reasoning.
-    std::string answer = first_text ? std::move(first_text->text) : std::string();
-    split_leaked_thinking(message.reasoning_content, answer);
-    if (first_text) {
-        first_text->text = std::move(answer);
-    } else if (!answer.empty()) {
-        ninfer::MessagePart part;
-        part.kind = ninfer::MessagePartKind::Text;
-        part.text = std::move(answer);
-        message.parts.push_back(std::move(part));
-    }
-    strip_think_tags(message.reasoning_content);
-    for (auto & part : message.parts) {
-        if (part.kind == ninfer::MessagePartKind::Text) strip_think_tags(part.text);
-    }
-}
-
 std::string render_tool_definition(const ToolDefinition& tool) {
     using Json  = RequestJson;
     Json schema = Json::parse(tool.input_schema_json);
@@ -436,7 +364,6 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
                 }
             }
         }
-        normalize_assistant_thinking(message);
         input.messages.push_back(std::move(message));
         if (turn.cache_boundary_after) {
             if (input.messages.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -485,6 +412,7 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
         };
         input.context_cache.markers.insert(input.context_cache.markers.begin(), automatic);
     }
+    product::apply_response_format(input, request.structured_output);
     if (semantics.structured_output_instruction) {
         product::apply_structured_output_instruction(input, request.structured_output);
     }
@@ -555,8 +483,10 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
         }
     }
     options.execution.bad_words      = request.bad_words;
+    options.execution.banned_scripts = request.banned_scripts.value_or(server.banned_scripts);
     options.execution.logprobs       = request.logprobs;
     options.execution.readout_tokens = request.readout_tokens;
+    options.execution.prompt_logprobs = request.prompt_logprobs;
     options.execution.speculative_drafting = request.speculative_drafting;
     options.output.raw                     = request.raw_output;
     options.output.preserve_special_tokens =

@@ -39,6 +39,9 @@ int main(int argc, char** argv) {
 #include <cassert>
 using namespace ninfer::launcher;
 int main() {
+  assert(select(0, 13040, {60}, true, true) == 12);
+  assert(select(0, 13040, {61}, true, true) == 12);
+  assert(select(0, 13040, {61, 86}, true, true) == 12);
   assert(select(0, 13040, {70}, true, true) == 12);
   assert(select(0, 13000, {75, 86, 89}, true, true) == 13);
   assert(select(0, 12090, {86}, true, true) == 12);
@@ -46,14 +49,14 @@ int main() {
   assert(select(12, 13040, {89}, true, true) == 12);
   assert(select(0, 13040, {89}, true, false) == 12);
   int failures = 0;
-  for (auto devices : {std::vector<int>{70,120}, std::vector<int>{90}, std::vector<int>{}}) {
+  for (auto devices : {std::vector<int>{61,120}, std::vector<int>{70,120}, std::vector<int>{90}, std::vector<int>{}}) {
     try { select(0, 13040, devices, true, true); } catch (...) { ++failures; }
   }
   try { select(13, 12090, {86}, true, true); } catch (...) { ++failures; }
   try { select(12, 13040, {120}, true, true); } catch (...) { ++failures; }
   try { select(0, 11080, {86}, true, true); } catch (...) { ++failures; }
   try { select(0, 13040, {86}, false, false); } catch (...) { ++failures; }
-  assert(failures == 7);
+  assert(failures == 8);
 }
 ''')
         (cls.root / 'driver.cpp').write_text('''
@@ -117,7 +120,7 @@ set_target_properties(driver PROPERTIES PREFIX "" SUFFIX "" OUTPUT_NAME "libcuda
         cls.run_command(['cmake', '--build', str(cls.build), '--config', 'Release', '-j'])
         cls.folder = cls.build / 'portable'
         shutil.copytree(cls.folder / 'backends/cuda13', cls.folder / 'backends/cuda12')
-        (cls.folder / 'backends/cuda12/architectures.txt').write_text('70 75 80 86 89\n')
+        (cls.folder / 'backends/cuda12/architectures.txt').write_text('60 61 70 75 80 86 89\n')
         cls.exe = cls.folder / ('fixture.exe' if os.name == 'nt' else 'fixture')
         cls.env = dict(os.environ)
         cls.env['DYLD_LIBRARY_PATH' if sys.platform == 'darwin' else 'LD_LIBRARY_PATH'] = str(cls.build)
@@ -173,6 +176,7 @@ set_target_properties(driver PROPERTIES PREFIX "" SUFFIX "" OUTPUT_NAME "libcuda
     @unittest.skipIf(os.name == 'nt', 'Production Windows loads the driver only from System32')
     def test_real_driver_probe_dispatch_and_exit_code(self):
         for driver, sm, selected in [('13040', '86', 13), ('12090', '86', 12),
+                                     ('13040', '60', 12), ('13040', '61', 12),
                                      ('13040', '70', 12), ('13040', '120', 13)]:
             result = self.launch('model.ninfer', '--device', '0', FIXTURE_DRIVER=driver, FIXTURE_SM0=sm)
             self.assertEqual(result.returncode, 37, result.stderr)
@@ -181,6 +185,13 @@ set_target_properties(driver PROPERTIES PREFIX "" SUFFIX "" OUTPUT_NAME "libcuda
 
     @unittest.skipIf(os.name == 'nt', 'Production Windows loads the driver only from System32')
     def test_incompatible_mixed_gpus_and_forced_backend_fail_before_entry(self):
+        result = self.launch('model', '--devices', '0,1', FIXTURE_SM0='61', FIXTURE_SM1='86')
+        self.assertEqual(result.returncode, 37, result.stderr)
+        self.assertIn('CUDA 12 backend', result.stderr)
+        result = self.launch('model', '--devices', '0,1', FIXTURE_SM0='61', FIXTURE_SM1='120')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('No packaged CUDA backend', result.stderr)
+        self.assertEqual(result.stdout, '')
         result = self.launch('model', '--devices', '0,1', FIXTURE_SM0='70', FIXTURE_SM1='120')
         self.assertEqual(result.returncode, 1)
         self.assertIn('No packaged CUDA backend', result.stderr)

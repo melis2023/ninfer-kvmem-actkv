@@ -9,7 +9,7 @@ from huggingface_hub import HfApi, hf_hub_download
 from huggingface_hub.errors import RepositoryNotFoundError
 
 OLD_TABLE = "WaveCut/Qwen3.8-Flash-Next-IQ4-table-NInfer-exp-20261008"
-PUBLIC_TABLE = "WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-v3"
+PUBLIC_TABLE = "WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all"
 PUBLIC_FILE = "Qwen3.8-Flash-Next-ngram-table-IQ4_NL-ninfer-v3.ninfer"
 TARGETS = {
     "WaveCut/Qwen3.8-Flash-Next-native-Q2-MTP-FP8-table-NInfer-exp-20261008": "FP8 table rejected",

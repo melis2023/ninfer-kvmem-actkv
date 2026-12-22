@@ -15,6 +15,7 @@ Python tools are independent of CMake; there is no `NINFER_BUILD_TOOLS` option.
 |---|---|
 | Convert weights with an official or custom recipe | [`convert/`](convert/); [user guide](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html) |
 | Convert a Basalt Flash-Next pack and serving JSON | [`convert/basalt.py`](convert/basalt.py), [`convert/basalt_config.py`](convert/basalt_config.py); [guide](https://iamwavecut.github.io/ninfer-all/docs/basalt-conversion.html) |
+| Repack or verify v3 and v4 artifacts | [Package tool](artifact/pack.py), [expert order](artifact/order.py) and [PLE import](artifact/import_table.py) |
 | Inspect artifact metadata and objects | [`artifact/inspect.py`](artifact/inspect.py) |
 | Count the bytes one decoded token reads (roofline denominator) | [`decode_byte_accounting.py`](decode_byte_accounting.py) |
 | Measure the card's sustained memory bandwidth | [`hbm_bandwidth_probe.cu`](hbm_bandwidth_probe.cu) |

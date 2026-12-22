@@ -60,7 +60,7 @@ ISTA-DASLab's GSQ-RCO GGUFs convert with the same command: `--source gguf=` name
 `Qwen4-35B-A3B-GSQ-RCO-<ID>-00001-of-00002.gguf`, `--source ngram=` the repository's
 `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` or `ngram/Qwen4-35B-A3B-ngram-BF16.gguf`, the table the model
 then names, and `--source vision=` Unsloth's `mmproj-BF16.gguf` or the repository's
-`mmproj-Qwen4-35B-A3B-BF16.gguf`. The Q2_K_XL, Q3_K_XXS, Q3_K_XL and Q4_K_S builds were not converted,
+`mmproj-Qwen4-35B-A3B-BF16.gguf`. The Q2_K_XL, Q3_K_XXS and Q3_K_XL builds were not converted,
 and IQ3_XXS only as [IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-iq3_xxs-uncensored).
 
 A fine-tune without PLE converts the same way and needs no table: gr0010's
@@ -124,8 +124,9 @@ needed.
 ### From a ModelOpt NVFP4 checkpoint
 
 `qwen3_8_flash_next_nvfp4` reads a checkpoint that NVIDIA ModelOpt quantized to NVFP4, in the
-layout of [satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated),
-the checkpoint it was checked on: each routed expert matrix as packed E2M1 codes (`weight`), an
+layout of [nvidia/Qwen4-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4) and
+[satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated](https://huggingface.co/satellitedown/Qwen4-35B-A3B-NVFP4-Abliterated),
+the two checkpoints it was checked on: each routed expert matrix as packed E2M1 codes (`weight`), an
 E4M3 scale for each 16 values (`weight_scale`) and one FP32 multiplier (`weight_scale_2`), the MTP
 block's experts as per-block FP8, the n-gram table as FP8 codes with one scale, and the rest BF16.
 The recipe keeps the routed experts as stored:
@@ -136,6 +137,12 @@ The recipe keeps the routed experts as stored:
 | Shared experts and the MTP block's experts | GGUF Q8_0 banks, as `qwen3_8_flash_next_q8` writes them |
 | The rest of the model | as `qwen3_8_flash_next`: attention, Gated DeltaNet and embedding Q8, the head Q6, routers, norms and hyper-connection matrices BF16 |
 | n-gram table | a stock table GGUF's rows byte for byte, or the checkpoint's FP8 table: its values (code times scale) as Q8_0 rows, 136 bytes a row, by ggml's reference rounding |
+
+The converter accepts ordinary E4M3 block scales and ModelOpt CSF32 scales in the same
+checkpoint. For CSF32, it reconstructs the scale bytes from the row bases, packed deltas
+and exceptions during conversion. Both inputs produce standard ggml NVFP4 banks. The engine
+reads the same bank layout in both cases. The converter copies each FP32 matrix multiplier
+directly to `moe/expert_scales`.
 
 The checkpoint's `input_scale` values, the calibrated multipliers of NVFP4 activations, are not
 stored: the expert kernels take BF16 activations or choose their scales from each call's values

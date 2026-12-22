@@ -137,7 +137,7 @@ The ranges are two runs.
   resident.
 - **CUDA graphs** add 27% to the short-answer decode on the two RTX 5090s (107.0 tok/s eager), 23
   to 26% on the PRO 6000, 11% on the two RTX 3090 Ti, and 1% and 10% on the two RTX 4090s in their
-  two runs (91.5-91.7 tok/s eager); disk experts decode eagerly.
+  two runs (91.5-91.7 tok/s eager); disk experts decoded eagerly in these builds.
 
 Every GSQ-RCO release (Q2_0, IQ2_XS, IQ3_XXS, IQ3_S and the Coder IQ1_M) answers the generate
 test's prompts with disk and host experts, with and without CUDA graphs; with disk experts the

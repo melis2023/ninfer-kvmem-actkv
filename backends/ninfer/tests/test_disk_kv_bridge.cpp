@@ -136,6 +136,22 @@ int main() {
                   "a dropped page is gone");
             const auto stats = bridge.stats();
             check(stats.restores == 2, "restore statistics count");
+            check(bridge.contains(id(5, 128), DiskKVKind::MainKV), "a page is there to clear");
+            bridge.clear();
+            check(!bridge.contains(id(5, 128), DiskKVKind::MainKV) &&
+                      !bridge.contains(id(9, 100), DiskKVKind::StateImage) &&
+                      bridge.live_state_frontiers().empty(),
+                  "a cleared bridge holds no page of any family");
+            check(bridge.spill_page_sync(id(5, 128), DiskKVKind::MainKV, tail_page) &&
+                      bridge.restore_page(id(5, 128), DiskKVKind::MainKV, out) && out == tail_page,
+                  "a cleared bridge takes pages again");
+            bridge.clear();
+        }
+        {
+            DiskKVBridge bridge(options(root));
+            check(!bridge.contains(id(5, 128), DiskKVKind::MainKV) &&
+                      !bridge.contains(id(9, 100), DiskKVKind::StateImage),
+                  "cleared pages stay gone after a restart");
         }
         if (!ninfer::DirectStorageReader::available_in_build()) {
             DiskKVBridge::Options direct = options(root);

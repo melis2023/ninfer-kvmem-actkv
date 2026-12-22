@@ -50,7 +50,7 @@ def archive(api, manifest, revision, run_id, ref):
     files = [(manifest, manifest.name), (metadata, "BUILD-INFO.json")]
     for line in manifest.read_text().splitlines():
         expected, filename = line.split("  ", 1)
-        if not re.fullmatch(re.escape(name) + r"\.tar\.gz\.[0-9]{3}", filename):
+        if not re.fullmatch(re.escape(name) + r"\.tar\.zst\.[0-9]{3}", filename):
             raise ValueError("Unexpected Linux archive volume")
         path = manifest.parent / filename
         if digest(path) != expected:
@@ -105,7 +105,9 @@ def main():
     workflow = os.environ.get("GITHUB_WORKFLOW_REF", "").split("@", 1)
     allowed = ("iamwavecut/ninfer-all/.github/workflows/native-release.yml",
                "iamwavecut/ninfer-all/.github/workflows/linux-cache-bootstrap.yml")
-    if (len(workflow) != 2 or workflow[0] not in allowed or not workflow[1].startswith("refs/heads/")
+    master_push = (workflow == ["iamwavecut/ninfer-all/.github/workflows/master.yml", "refs/heads/master"]
+                   and os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") == "refs/heads/master")
+    if (len(workflow) != 2 or (workflow[0] not in allowed and not master_push) or not workflow[1].startswith("refs/heads/")
             or os.environ.get("GITHUB_JOB") not in ("linux", "universal-linux")):
         raise ValueError("Only a native Linux artifact job may archive release volumes")
     api = hf_client.open_api()

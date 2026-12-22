@@ -76,19 +76,19 @@ __global__ void __launch_bounds__(kBlock)
                             std::int32_t valid_rows, Candidate* __restrict__ partials) {
     __shared__ Candidate lists[kWarps][kTop];
     const int column = static_cast<int>(blockIdx.y);
-    const int chunk  = (valid_rows + kSplit - 1) / kSplit;
-    const int begin  = static_cast<int>(blockIdx.x) * chunk;
-    const int end    = min(begin + chunk, valid_rows);
+    const unsigned chunk = (static_cast<unsigned>(valid_rows) + kSplit - 1) / kSplit;
+    const unsigned begin = blockIdx.x * chunk;
+    const unsigned end   = min(begin + chunk, static_cast<unsigned>(valid_rows));
     const int warp   = static_cast<int>(threadIdx.x) >> 5;
     const int lane   = static_cast<int>(threadIdx.x) & 31;
     const T* source  = logits + std::int64_t(column) * rows;
     Candidate top = empty(), worst = empty();
-    for (int base = begin + warp * 32 * kLoads; base < end; base += kBlock * kLoads) {
+    for (unsigned base = begin + warp * 32 * kLoads; base < end; base += kBlock * kLoads) {
         Candidate c[kLoads];
 #pragma unroll
         for (int j = 0; j < kLoads; ++j) {
-            const int v = base + 32 * j + lane;
-            c[j]        = v < end ? Candidate{logit(source, v), v} : nothing();
+            const auto v = base + 32 * j + lane;
+            c[j]         = v < end ? Candidate{logit(source, v), static_cast<int>(v)} : nothing();
         }
 #pragma unroll
         for (int j = 0; j < kLoads; ++j) { offer(top, worst, c[j], lane); }
@@ -105,20 +105,50 @@ __global__ void __launch_bounds__(kBlock)
     }
 }
 
-// Column blockIdx.x's partials into its candidates, one warp. A slot no finite or infinite logit
-// filled (a column of NaN) names token 0, so a consumer never reads past the vocabulary.
-__global__ void __launch_bounds__(32)
-    candidate_topk_combine(const Candidate* __restrict__ partials, std::int32_t* __restrict__ ids,
-                           float* __restrict__ scores) {
-    const int column = static_cast<int>(blockIdx.x);
-    const int lane   = static_cast<int>(threadIdx.x);
+// Each pair of 16-entry lists occupies a complete warp load.
+__device__ __forceinline__ Candidate column_topk(const Candidate* partials, int column, int lane) {
     const Candidate* own = partials + std::int64_t(column) * kSplit * kTop;
     Candidate top = empty(), worst = empty();
 #pragma unroll 1
     for (int p = 0; p < kSplit; p += 2) { offer(top, worst, own[p * kTop + lane], lane); }
+    return top;
+}
+
+__global__ void __launch_bounds__(32)
+    candidate_topk_combine(const Candidate* __restrict__ partials, std::int32_t* __restrict__ ids,
+                           float* __restrict__ scores) {
+    const int column = static_cast<int>(blockIdx.x), lane = static_cast<int>(threadIdx.x);
+    const Candidate top = column_topk(partials, column, lane);
     if (lane < kTop) {
         ids[std::int64_t(column) * kTop + lane]    = top.id == INT_MAX ? 0 : top.id;
         scores[std::int64_t(column) * kTop + lane] = top.value;
+    }
+}
+
+static_assert(sizeof(Candidate) == sizeof(std::int64_t));
+
+__global__ void __launch_bounds__(32)
+    pack_shard(const Candidate* partials, int first_id, Candidate* out) {
+    const int column = static_cast<int>(blockIdx.x), lane = static_cast<int>(threadIdx.x);
+    Candidate top = column_topk(partials, column, lane);
+    if (lane < kTop) {
+        if (top.id != INT_MAX) { top.id += first_id; }
+        out[std::int64_t(column) * kTop + lane] = top;
+    }
+}
+
+__global__ void __launch_bounds__(32)
+    merge_shards(const Candidate* lists, int columns, int ranks, int* ids, float* scores) {
+    const int column = static_cast<int>(blockIdx.x), lane = static_cast<int>(threadIdx.x);
+    Candidate top = empty(), worst = empty();
+    for (int rank = 0; rank < ranks; ++rank) {
+        const auto offset = (std::int64_t(rank) * columns + column) * kTop;
+        offer(top, worst, lane < kTop ? lists[offset + lane] : nothing(), lane);
+    }
+    if (lane < kTop) {
+        const auto i = std::int64_t(column) * kTop + lane;
+        ids[i]       = top.id == INT_MAX ? 0 : top.id;
+        scores[i]    = top.value;
     }
 }
 
@@ -167,6 +197,43 @@ void candidate_topk(const Tensor& logits, std::int32_t valid_rows, Tensor& candi
     candidate_topk_combine<<<static_cast<unsigned>(columns), 32, 0, stream>>>(
         partials, static_cast<std::int32_t*>(candidate_ids.data),
         static_cast<float*>(candidate_scores.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void candidate_topk_shard(const Tensor& logits, std::int32_t first_id, std::int32_t valid_rows,
+                          Tensor& list, WorkspaceArena& workspace, cudaStream_t stream) {
+    const int columns = logits.ne[1];
+    require(logits.data && logits.is_contiguous() && logits.dtype == DType::BF16 &&
+                logits.ne[0] > 0 && columns > 0 && columns <= 65535 && logits.ne[2] == 1 &&
+                logits.ne[3] == 1 && valid_rows >= 0 && valid_rows <= logits.ne[0] &&
+                first_id >= 0 && first_id <= INT_MAX - valid_rows,
+            "invalid BF16 shard, global interval or column count");
+    require(list.data && list.is_contiguous() && list.dtype == DType::I64 && list.ne[0] == kTop &&
+                list.ne[1] == columns && list.ne[2] == 1 && list.ne[3] == 1,
+            "shard list must be I64 [16,U]");
+    auto scope     = workspace.scope();
+    Tensor tmp     = workspace.alloc(DType::I64, {kTop, kSplit, columns});
+    auto* partials = static_cast<Candidate*>(tmp.data);
+    candidate_topk_partials<<<dim3(kSplit, columns), kBlock, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(logits.data), logits.ne[0], valid_rows, partials);
+    CUDA_CHECK(cudaGetLastError());
+    pack_shard<<<columns, 32, 0, stream>>>(partials, first_id, static_cast<Candidate*>(list.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void candidate_topk_merge(const Tensor& lists, Tensor& ids, Tensor& scores, cudaStream_t stream) {
+    const int columns = lists.ne[1], ranks = lists.ne[2];
+    require(lists.data && lists.is_contiguous() && lists.dtype == DType::I64 &&
+                lists.ne[0] == kTop && columns > 0 && ranks > 0 && ranks <= 8 && lists.ne[3] == 1,
+            "shard lists must be contiguous I64 [16,U,ranks]");
+    const auto output = [&](const Tensor& t, DType type) {
+        return t.data && t.is_contiguous() && t.dtype == type && t.ne[0] == kTop &&
+               t.numel() == std::int64_t(kTop) * columns;
+    };
+    require(output(ids, DType::I32) && output(scores, DType::FP32), "invalid merged ids or scores");
+    merge_shards<<<columns, 32, 0, stream>>>(static_cast<const Candidate*>(lists.data), columns,
+                                             ranks, static_cast<int*>(ids.data),
+                                             static_cast<float*>(scores.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

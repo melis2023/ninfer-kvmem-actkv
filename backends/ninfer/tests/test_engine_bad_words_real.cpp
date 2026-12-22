@@ -37,7 +37,7 @@
 //                                 NINFER_BAD_WORDS_DRAFTS tokens a round (2 by default)
 //   NINFER_BAD_WORDS_DRAFT_MODEL  the DSpine drafter artifact (with dspine)
 //   NINFER_BAD_WORDS_EXPERTS      host | disk: where the routed experts stay
-//   NINFER_BAD_WORDS_KV           int8 | rk8v4: the KV cache format
+//   NINFER_BAD_WORDS_KV           int8 | rk8v4 | sk4v4 | sk4v2 | sk2v2: the KV cache format
 //   NINFER_BAD_WORDS_DEVICES      device indices, comma separated
 //   NINFER_BAD_WORDS_CONCURRENCY  requests at once for the batched part, 8 by default
 //   NINFER_BAD_WORDS_TOKENS       each reply's output limit, 256 by default
@@ -102,6 +102,12 @@ ninfer::EngineOptions engine_options(const char* artifact, std::uint32_t concurr
         options.kv_cache = ninfer::KvCacheStorage::Int8Group64;
     } else if (kv == "rk8v4") {
         options.kv_cache = ninfer::KvCacheStorage::RotatedInt8KeyInt4ValueGroup64;
+    } else if (kv == "sk4v4") {
+        options.kv_cache = ninfer::KvCacheStorage::SealedK4V4;
+    } else if (kv == "sk4v2") {
+        options.kv_cache = ninfer::KvCacheStorage::SealedK4V2;
+    } else if (kv == "sk2v2") {
+        options.kv_cache = ninfer::KvCacheStorage::SealedK2V2;
     }
     if (const auto experts = variable("NINFER_BAD_WORDS_EXPERTS"); !experts.empty()) {
         options.expert_residency =
@@ -274,7 +280,9 @@ int run() {
     check(!holds(banned, {word}) && banned_text.bytes.find(word) == std::string::npos,
           "the banned reply holds its banned string");
     const std::size_t agree = common_prefix(plain.generated_token_ids, banned.generated_token_ids);
-    check(agree == first, "the banned reply goes back to the token where the string began");
+    // A rewind goes back no further than the token where the string began; when the redrawn
+    // reply begins the string again, a later rewind may keep that token and redraw one after it.
+    check(agree >= first, "the banned reply changes a token before the one where the string began");
     check(agree < banned.generated_token_ids.size(),
           "the banned reply draws a token where the string began");
     const std::size_t parted = agree < banned_text.starts.size() ? banned_text.starts[agree] : 0;
@@ -313,16 +321,18 @@ int run() {
                                    agree + 1U)
                   << " of " << after << " tokens\n";
     }
-    std::cout << std::fixed << std::setprecision(2) << "one rewind: plain reply "
+    std::cout << std::fixed << std::setprecision(2) << "rewound reply: plain reply "
               << plain.generated_token_ids.size() << " tokens in " << plain.timings.total_seconds
               << " s, banned reply " << banned.generated_token_ids.size() << " tokens in "
               << banned.timings.total_seconds << " s\n";
-    // The result's rewind statistics: one rewind, the tokens it dropped from the string's first
-    // token, and the delay it added; the plain reply made none.
+    // The result's rewind statistics: a rewind for each time the string began (the redrawn reply
+    // may begin it again), the tokens they dropped from its first token, and the delay they
+    // added; the plain reply made none.
     check(plain.bad_words.rewinds == 0 && plain.bad_words.dropped_tokens == 0 &&
               plain.bad_words.rewind_seconds == 0.0,
           "the plain reply reports banned-word rewinds");
-    check(banned.bad_words.rewinds == 1 && banned.bad_words.dropped_tokens >= 1 &&
+    check(banned.bad_words.rewinds >= 1 &&
+              banned.bad_words.dropped_tokens >= banned.bad_words.rewinds &&
               banned.bad_words.rewind_seconds > 0.0 &&
               banned.bad_words.rewind_seconds < banned.timings.total_seconds,
           "the banned reply's rewind statistics");

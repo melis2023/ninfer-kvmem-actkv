@@ -12,9 +12,11 @@
 #include "core/device_launch.h"
 #include "core/paged_kv_storage.h"
 #include "ninfer/ops/kv_cache_append.h"
+#include "ninfer/ops/kv_stream.h"
 #include "ninfer/ops/rmsnorm_rope.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/sparse_attention.h"
+#include "ops/common/device_route.h"
 #include "ops/kv_bf16p_host.h"
 #include "ops/kv_cache_e8_root_host.h"
 #include "ops/kv_cache_lloyd4_oracle.h"
@@ -206,7 +208,8 @@ void decode_row(KvCacheStorage storage, const HostPlane& k, const HostPlane& v,
 // `group` query heads per KV head: 12 for Qwen3.8-Flash-Next's two KV heads, 8 for
 // Qwen4-35B-A3B's two, 6 for dense Qwen4's four. Fewer `kv_heads` than the layer's are a tensor-parallel share with their query heads.
 int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t seed,
-        int kv_heads = kKvHeads, int group = kQHeads / kKvHeads) {
+        int kv_heads = kKvHeads, int group = kQHeads / kKvHeads, bool streamed = false,
+        bool packed = false) {
     const int q_heads = group * kv_heads;
     // Native half and bf16p also go through append, but neither rotates keys.
     const bool append_cache = storage != KvCacheStorage::BFloat16;
@@ -393,6 +396,42 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
             for (int d = 0; d < kDim; ++d) expected[(static_cast<std::size_t>(t) * q_heads + h) * kDim + d] = output[d];
         }
     }
+    std::vector<std::unique_ptr<GuardedDeviceBuffer>> pool;
+    if (streamed) {
+        // Reorder the same represented rows into a fragmented four-position pool.
+        constexpr int page_size = ops::kKvStreamPageTokens;
+        const int slots = (length + page_size - 1) / page_size;
+        std::vector<std::int32_t> slot_table(slots);
+        std::iota(slot_table.rbegin(), slot_table.rend(), 0);
+        const auto reblock = [&](Tensor& plane) {
+            if (plane.data == nullptr) { return; }
+            const auto row_bytes = std::size_t(plane.ne[0]) * dtype_size(plane.dtype);
+            const auto original = from_device<std::uint8_t>(plane.data, plane.numel() *
+                                                                       dtype_size(plane.dtype));
+            std::vector<std::uint8_t> bytes(std::size_t(slots) * kv_heads * page_size * row_bytes);
+            for (int p = 0; p < length; ++p) {
+                for (int h = 0; h < kv_heads; ++h) {
+                    const auto src = (std::size_t(table[p / kPage]) * kv_heads + h) * kPage +
+                                     p % kPage;
+                    const auto dst = (std::size_t(slot_table[p / page_size]) * kv_heads + h) *
+                                         page_size + p % page_size;
+                    std::memcpy(bytes.data() + dst * row_bytes, original.data() + src * row_bytes,
+                                row_bytes);
+                }
+            }
+            pool.push_back(std::make_unique<GuardedDeviceBuffer>(bytes.size()));
+            pool.back()->copy_from_host(bytes.data(), bytes.size());
+            plane = Tensor(pool.back()->data(), plane.dtype, {plane.ne[0], page_size, kv_heads,
+                                                               slots});
+        };
+        reblock(cache.k_pages);
+        reblock(cache.v_pages);
+        reblock(cache.k_scale_pages);
+        reblock(cache.v_scale_pages);
+        pool.push_back(std::make_unique<GuardedDeviceBuffer>(slot_table.size() * sizeof(int)));
+        pool.back()->copy_from_host(slot_table.data(), pool.back()->bytes());
+        cache.block_table = Tensor(pool.back()->data(), DType::I32, {slots});
+    }
     GuardedDeviceBuffer d_selected(selected.size() * 4), d_counts(counts.size() * 4);
     const auto qb = encode(q);
     d_q.copy_from_host(qb.data(), d_q.bytes());
@@ -404,14 +443,67 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
     Tensor t_counts(d_counts.data(), DType::I32, {tokens});
     const Tensor t_first(d_first.data(), DType::I32, {1});
     WorkspaceArena workspace(ops::sparse_softmax_attention_workspace_bytes(tokens));
-    ops::sparse_softmax_attention(t_q, t_first, t_selected, t_counts, cache, scale, workspace, t_out, nullptr);
-    cuda_synchronize();
+    const auto attend = [&] {
+        ops::sparse_softmax_attention(t_q, t_first, t_selected, t_counts, cache, scale, workspace,
+                                      t_out, nullptr);
+        cuda_synchronize();
+    };
+    std::vector<std::uint16_t> scalar;
+    if (packed) {
+        const std::string key = std::string("sparse_attention/") + storage_name(storage) +
+            (streamed ? "/4/" : "/64/") + std::to_string(kv_heads) + "x" + std::to_string(group) +
+            (tokens <= 8 ? "/split" : "/simt");
+        {
+            const ops::DeviceRouteForce force(key, "scalar");
+            attend();
+            scalar = from_device<std::uint16_t>(d_out.data(), q.size());
+        }
+        const ops::DeviceRouteForce force(key, "packed");
+        attend();
+    } else {
+        attend();
+    }
     const std::string label = std::string("sparse attention ") + storage_name(storage) +
                               " p=" + std::to_string(first_position) + " T=" + std::to_string(tokens) +
                               " kv_heads=" + std::to_string(kv_heads) +
-                              " group=" + std::to_string(group);
+                              " group=" + std::to_string(group) +
+                              (streamed ? " streamed" : "") + (packed ? " packed" : "");
     int failures = verify_reduction(label, from_device_bf16(d_out.data(), q.size()), expected,
                                     {4.0e-3, 1.0e-4, 2.0 * 3.90625e-3});
+    if (packed) {
+        failures += verify_exact(label.c_str(), from_device<std::uint16_t>(d_out.data(), q.size()),
+                                 scalar);
+    }
+    if (storage == KvCacheStorage::Int8Group64 && tokens >= 2 && tokens <= 8 &&
+        kv_heads == 2 && group == 8 && !streamed) {
+        std::vector<std::int32_t> pos(tokens);
+        std::iota(pos.begin(), pos.end(), first_position);
+        DeviceBuffer positions = to_device(pos);
+        Tensor at(positions.p, DType::I32, {tokens});
+        ops::SparseDecodeRows rows{};
+        std::vector<std::uint8_t> zeros(d_v->bytes(), 0);
+        DeviceBuffer empty = to_device(zeros);
+        // The nonzero rows require their shuffled table. Odd rows have zero values
+        // and use the identity fallback, as a call without per-sequence mappings would.
+        auto fallback = table;
+        std::iota(fallback.begin(), fallback.end(), 0);
+        DeviceBuffer identity = to_device(fallback);
+        auto reference = expected;
+        for (int j = 0; j < tokens; ++j) {
+            rows.rows[j] = {cache.k_pages.data, j % 2 ? empty.p : cache.v_pages.data,
+                            cache.k_scale_pages.data, cache.v_scale_pages.data,
+                            j % 2 ? nullptr : static_cast<const std::int32_t*>(d_table.data())};
+            if (j % 2) {
+                std::fill_n(reference.begin() + j * kDim * q_heads, kDim * q_heads, 0.0);
+            }
+        }
+        ops::sparse_decode_rows(t_q, at, t_selected, t_counts, rows,
+                                Tensor(identity.p, DType::I32, {pages}), scale, workspace, t_out, nullptr);
+        cuda_synchronize();
+        failures += verify_reduction(label + " rows", from_device_bf16(d_out.data(), q.size()),
+                                     reference, {4.0e-3, 1.0e-4, 2.0 * 3.90625e-3});
+        attend();
+    }
     if (tokens <= 8) {
         // The merge with an output gate writes the bytes of sigmoid_mul after the call above.
         std::vector<float> gate(q.size());
@@ -431,6 +523,7 @@ int run(KvCacheStorage storage, int first_position, int tokens, std::uint32_t se
                                  from_device<std::uint16_t>(d_out.data(), q.size()));
         failures += d_gate.verify_guards(label.c_str()) + d_gated.verify_guards(label.c_str());
     }
+    for (const auto& memory : pool) { failures += memory->verify_guards(label.c_str()); }
     for (auto* memory : {d_k.get(), d_v.get(), d_ks.get(), d_vs.get(), &d_q, &d_out, &d_selected,
                          &d_counts, &d_table, &d_first}) {
         failures += memory->verify_guards(label.c_str());
@@ -532,6 +625,9 @@ int main() {
         return 77;
     }
     int failures = 0;
+    for (int n : {2, 4, 7, 8}) {
+        failures += run(KvCacheStorage::Int8Group64, 59, n, 9362u + n, 2, 8);
+    }
     for (const KvCacheStorage storage :
          {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
           KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, KvCacheStorage::Nvfp4Group16,
@@ -585,6 +681,16 @@ int main() {
             failures += run(storage, 6001, 8, 9120u + kv_heads, kv_heads, 6);
             failures += run(storage, 2047, 9, 9160u + kv_heads, kv_heads, 4);
             failures += run(storage, 6001, 8, 9170u + kv_heads, kv_heads, 4);
+        }
+    }
+    for (const auto storage : {KvCacheStorage::Int8Group64,
+                               KvCacheStorage::RotatedInt8KeyInt4ValueGroup64}) {
+        for (const int group : {4, 6, 8, 12}) {
+            for (const bool streamed : {false, true}) {
+                for (const int tokens : {8, 9}) {
+                    failures += run(storage, 137, tokens, 9500u + group, 1, group, streamed, true);
+                }
+            }
         }
     }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " sparse_softmax_attention\n";

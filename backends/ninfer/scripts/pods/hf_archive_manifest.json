@@ -29,7 +29,7 @@
       "qualification": "The converter preserved source layers 1, 2 and 3, with local indices 0, 1 and 2 and PLE at local layer 0. All 4,691 selected bindings, physical weight bytes, activation uses, frontend resources and the table descriptor matched the qualified full native-Q2 artifact. The public Engine passed 32/700-token inputs, 16 generated tokens and exact fixed-mode repeats on RTX A6000 with CUDA 13.1. It read n-gram rows from the standalone IQ4 table and refused a missing companion.",
       "limitations": "Debug-only three-layer slice, not a complete model or a production candidate. Shortened-stack output is not the full model's intermediate forward result. Full-model quality cannot be inferred from this artifact. The n-gram table is external.",
       "ngram_companion": {
-        "repo": "WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-v3",
+        "repo": "WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all",
         "file": "Qwen3.8-Flash-Next-ngram-table-IQ4_NL-ninfer-v3.ninfer"
       }
     }

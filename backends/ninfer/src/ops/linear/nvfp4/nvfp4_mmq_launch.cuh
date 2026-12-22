@@ -69,13 +69,15 @@ template <int J, class Output>
 inline void launch_j(const std::uint8_t* weight_codes, const std::uint8_t* weight_scales,
                      const std::int8_t* x_tile, float alpha_half, Output output, std::int32_t k,
                      std::int32_t tokens, std::int32_t rows, cudaStream_t stream) {
-    static const bool smem_opted_in = [] {
-        cudaFuncSetAttribute(reinterpret_cast<const void*>(&nvfp4_mmq_kernel<J, Output>),
-                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             static_cast<int>(smem_bytes(J)));
-        return true;
-    }();
-    (void)smem_opted_in;
+    if constexpr (smem_bytes(J) > 48 * 1024) {
+        static const bool smem_opted_in = [] {
+            cudaFuncSetAttribute(reinterpret_cast<const void*>(&nvfp4_mmq_kernel<J, Output>),
+                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem_bytes(J)));
+            return true;
+        }();
+        (void)smem_opted_in;
+    }
     // The grid and the plane layout run over the padded width; the kernel stores only the tokens
     // the caller asked for. Passing one number for both is what would make a narrow forced run
     // either write out of range or silently drop columns.

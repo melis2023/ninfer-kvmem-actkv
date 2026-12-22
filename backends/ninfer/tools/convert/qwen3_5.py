@@ -214,9 +214,10 @@ def loop_config(adapter: Adapter, target: dict) -> dict:
         raise ValueError("loop adapter width differs from the target's hidden size")
     if (adapter.entry_scale != "rms_match" or adapter.mixer_source != "core_exit"
             or adapter.mixer_layers != tuple(range(begin, end))
-            or adapter.router_rank or adapter.coda_router_rank):
+            or adapter.router_rank or adapter.coda_router_rank or adapter.delta_scale != "raw"):
         raise ValueError("Qwen3.5 runs a loop adapter with an RMS-matched entry and a mixer on "
-                         "every core layer over the previous pass's core exit, without a router")
+                         "every core layer over the previous pass's core exit, without a router "
+                         "or matched deltas")
     if adapter.coda_lora_layers and adapter.coda_lora_rank != adapter.lora_rank:
         raise ValueError("loop adapter coda LoRA rank differs from the core's")
     if adapter.trained_passes > adapter.max_passes:

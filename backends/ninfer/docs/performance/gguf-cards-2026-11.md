@@ -10,7 +10,7 @@ compiled tile loop. Both give the same mean NLL on every card. The setup is at t
 
 ## Gemma 4 26B-A4B
 
-[QAT Q4_0 release](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-v3), tok/s;
+[QAT Q4_0 release](https://huggingface.co/WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-all), tok/s;
 prompts with the compiled loop → with the built-in profile; decode of 256 tokens without drafts:
 
 | Card | Power limit | Prompt 3,655 | Prompt 364 | Decode |
@@ -29,7 +29,7 @@ and Flint.
 
 ## Flint
 
-[UD-Q4_K_XL release](https://huggingface.co/WaveCut/Flint-UD-Q4_K_XL-NInfer-v3), tok/s; experts in
+[UD-Q4_K_XL release](https://huggingface.co/WaveCut/Flint-UD-Q4_K_XL-NInfer-all), tok/s; experts in
 pinned host memory on cards under 40 GB:
 
 | Card | Prompt 3,502 | Decode |
@@ -47,7 +47,7 @@ these runs, and the RTX 5060 Ti's slot is PCIe 3.0.
 
 ## Gemma 4 31B
 
-[QAT Q4_0 release](https://huggingface.co/WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-v3), the dense
+[QAT Q4_0 release](https://huggingface.co/WaveCut/gemma-4-31B-it-QAT-Q4_0-MTP-NInfer-all), the dense
 model, tok/s:
 
 | Card | Prompt 3,655 | Prompt 364 | Decode |

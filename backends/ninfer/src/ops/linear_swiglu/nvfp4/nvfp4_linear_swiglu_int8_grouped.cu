@@ -58,7 +58,7 @@ constexpr WorkspaceParts workspace_parts(std::int32_t addressed_tokens) {
 // are the launch's own two predicates in the launch's own order, so the query and the launch cannot
 // disagree about which planes a width takes -- that is the whole point of asking them here.
 inline bool needs_gate_plane(std::int32_t tokens, Nvfp4Int8Mainloop table) {
-    return mmq::select(kCols, tokens, table) || mmvq::select(tokens);
+    return mmq::select(kCols, tokens, table) || narrow::row_form(tokens, table);
 }
 
 // The width to size the gate plane at, or 0 when no width of [first, last] takes one. This is not
@@ -69,7 +69,7 @@ inline bool needs_gate_plane(std::int32_t tokens, Nvfp4Int8Mainloop table) {
 // inside the interval -- reserving the interval's top there would reintroduce the loose bound these
 // two helpers exist to remove (69,632 B a token against the 5,760 B the grouped launch takes). The
 // walk stops at the first width that needs no plane, so it runs at most the row-form band's length
-// and states no bound of its own: mmvq::applies is the one place the band is written down.
+// and states no bound of its own: narrow::row_form is the one place the band is written down.
 inline std::int32_t gate_plane_tokens(std::int32_t first, std::int32_t last,
                                       Nvfp4Int8Mainloop table) {
     if (needs_gate_plane(last, table)) { return last; }
@@ -118,7 +118,7 @@ std::size_t nvfp4_linear_swiglu_int8_workspace_capacity_bytes(std::int32_t min_t
     }
     // An interval reserves for the widest width in it that the route can reach, rounded up to whole
     // tiles by workspace_parts where the table pads. Both the narrow and the padded sizing grow
-    // monotonically with the width and meet at eight, so the widest point of the interval is also
+    // monotonically with the width and meet at the top of the narrow band, so the widest point of the interval is also
     // its largest reservation; rounding the interval DOWN here would under-reserve a padded launch.
     if (!nvfp4_int8_route_interval_admits(min_tokens, max_tokens)) { return 0; }
     const WorkspaceParts parts = workspace_parts(narrow::addressed_tokens(max_tokens, table));
@@ -205,9 +205,9 @@ void nvfp4_linear_swiglu_int8_grouped_launch(const Tensor& x, const Weight& weig
     // (four FP32 scales then 128 s8 codes per token per 128-column window) for the MMQ mainloop,
     // two separated planes for the grouped one. Both cost K + K/8 bytes per token.
     const bool mmq_route  = mmq::select(kCols, tokens, table);
-    // Below the crossover the MMVQ-shaped mainloop reads these same two planes, so it needs no
-    // second quantisation pass and none of the interleaved form's routing.
-    const bool mmvq_route = mmvq::select(tokens);
+    // In the row-form band the narrow kernel (or the legacy MMVQ-shaped port) reads these same
+    // two planes, so it needs no second quantisation pass and none of the interleaved form's routing.
+    const bool mmvq_route = narrow::row_form(tokens, table);
     DeviceSpan codes;
     DeviceSpan scales;
     if (mmq_route) {
@@ -258,7 +258,7 @@ void nvfp4_linear_swiglu_int8_fused_norm_launch(const Tensor& residual, const Te
 
     auto scope = workspace.scope();
     const bool mmq_route  = mmq::select(kCols, tokens, table);
-    const bool mmvq_route = mmvq::select(tokens);
+    const bool mmvq_route = narrow::row_form(tokens, table);
     if (mmq_route) {
         throw std::invalid_argument(
             "nvfp4 linear_swiglu int8 fused: the interleaved MMQ plane is the own chain's");

@@ -72,6 +72,27 @@ player, the PyTorch server's times on an RTX 4090 give 5.7 steps a second and 10
 to the first row that answers it; every time in the NInfer rows above gives the 7.5 steps a second
 the model was trained at, and 33 ms.
 
+### INT8 on the RTX 3060
+
+The built-in RTX 3060 profile groups blocks that read the same weight tile. This lets several
+token tiles reuse those weights in L2. The schedule applies to INT8 weight matrices larger than
+2 MiB and passes of 320 to 3,712 rows after padding to a multiple of 64. Shorter passes keep the
+usual block order, including the step with the cursor at rest below.
+
+These times cover one executor step with decoded frames. They exclude JPEG decoding and transport.
+Each cell gives the median and p95 in milliseconds for Dexter-1 0.8B INT8.
+
+| Screen and cursor | Tokens computed | Usual block order | RTX 3060 profile with grouped blocks |
+|---|---:|---:|---:|
+| New screen | 1,098 | 70.132 (70.368) | 65.173 (65.503) |
+| Same screen, cursor moved | 618 | 38.343 (38.501) | 35.723 (35.916) |
+| Same screen, cursor at rest | 170 | 9.600 (9.646) | 9.617 (9.656) |
+
+RTX 3060 12 GB at 170 W, Ubuntu 24.04, driver 580.178.04, CUDA 12.8, 1,280 × 800 frames.
+Both runs used the same device profile apart from the block order. Each case had three rounds
+of 12 warm-up and 48 timed steps, with the run order rotated each round. The median fell by
+7.1% and 6.8% in the first two cases. At rest it rose by 0.17%.
+
 ## Endpoints
 
 | Route | |

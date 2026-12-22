@@ -3,6 +3,7 @@
 #include "models/qwen3_5/model.h"
 #include "ninfer/kv_cache_storage.h"
 #include "ninfer/startup.h"
+#include "ninfer/types_fwd.h"
 #include "ops/common/device_tier.h"
 
 #include <cstdint>
@@ -41,20 +42,26 @@ private:
     std::unique_ptr<Impl> impl_;
     explicit LoadPlan(std::unique_ptr<Impl> impl);
     friend LoadPlan plan_load(const artifact::Reader&, LoadOptions, std::filesystem::path,
-                              std::vector<ops::DeviceTier>);
+                              std::vector<ops::DeviceTier>, std::vector<int>);
     friend std::unique_ptr<Model> materialize_model(LoadPlan&&, DeviceContext&,
                                                     const StartupObserver*,
+                                                    const DiagnosticObserver*,
                                                     const artifact::MaterializeOptions&);
 };
 
 // `rank_tiers` holds the code tier of each pipeline rank's device (ops/common/device_tier.h), which
-// decides the stored layout of the projection weights that rank reads; empty takes the current
-// device's tier for every rank.
+// decides the stored layout of the projection weights that rank reads, and `rank_ccs` the card's
+// compute capability (10 * major + minor) that decides the rank's FP8 A8 permission; empty takes
+// the current device's values for every rank.
 [[nodiscard]] LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options = {},
                                  std::filesystem::path artifact_path     = {},
-                                 std::vector<ops::DeviceTier> rank_tiers = {});
+                                 std::vector<ops::DeviceTier> rank_tiers = {},
+                                 std::vector<int> rank_ccs               = {});
 // The code tier of each rank's device, in rank order.
 [[nodiscard]] std::vector<ops::DeviceTier> rank_tiers(const DeviceContext& device);
+// The compute capability of each rank's device as 10 * major + minor (89 for an RTX 4090), 0 when
+// a device cannot be queried, in rank order.
+[[nodiscard]] std::vector<int> rank_compute_capabilities(const DeviceContext& device);
 // Whether `--embedding-residency auto` may keep this artifact's token table in host memory: the
 // gather alone reads the table (the output head shares no stored object with it), nothing needs a
 // device copy (--embedding-q4/q6, a Vision overlay window), the driver is not WDDM (Windows and
@@ -62,6 +69,9 @@ private:
 // artifact::kPinnedHeadroomBytes, beside every routed expert where they are off the device (host
 // experts pin the same RAM and disk experts read through its page cache).
 [[nodiscard]] bool host_embedding_suits(const artifact::Reader& reader, const LoadOptions& options);
+// Whether the stored object behind matrix parameter `name` holds a GGUF's blocks: such a block's
+// projections are matrices of their own, each in its own format.
+[[nodiscard]] bool stored_as_gguf(const artifact::Reader& reader, const std::string& name);
 // How many layers each of `free_bytes.size()` pipeline stages should own so that the most KV cache
 // fits on every device at once, given the bytes free on each. Sized from the artifact's stored
 // layers; the head stage (rank 0) also carries the embedding, head and round buffers, and as
@@ -119,13 +129,16 @@ struct StageSizing {
 refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                    const StageSizing& sizing, std::span<const std::int64_t> spare,
                    std::span<const double> speed, const std::filesystem::path& artifact_path,
-                   const std::vector<ops::DeviceTier>& rank_tiers);
+                   const std::vector<ops::DeviceTier>& rank_tiers,
+                   const std::vector<int>& rank_ccs = {});
 // `materialize` makes the weight arenas suspendable when asked (see Model::release_device_weights).
 [[nodiscard]] std::unique_ptr<Model>
 materialize_model(LoadPlan&& plan, DeviceContext& device, const StartupObserver* observer = nullptr,
+                  const DiagnosticObserver* diagnostics = nullptr,
                   const artifact::MaterializeOptions& materialize = {});
 [[nodiscard]] std::unique_ptr<Model> load_model(const std::filesystem::path& path,
                                                 LoadOptions options, DeviceContext& device,
-                                                const StartupObserver* observer = nullptr);
+                                                const StartupObserver* observer = nullptr,
+                                                const DiagnosticObserver* diagnostics = nullptr);
 
 } // namespace ninfer::models::qwen3_5

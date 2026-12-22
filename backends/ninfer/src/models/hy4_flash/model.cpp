@@ -1,3 +1,4 @@
+#include "models/expert_routing.h"
 #include "models/hy4_flash/model.h"
 
 #include "artifact/binder.h"
@@ -118,6 +119,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw artifact::ArtifactError("the artifact's text component is not HYV4FlashForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory().component("text").config);
+    override_experts_per_token(config.top_k_experts, config.num_experts,
+                               options.experts_per_token);
     std::optional<EngramTableSource> engram_src;
     std::vector<std::int32_t> tok_map;
     if (config.engram.enabled() && options.load_engram) {
@@ -313,6 +316,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.metadata_json   = reader.directory().metadata.dump();
     info.provenance_json = reader.directory().provenance.dump();
     info.artifact_id     = reader.artifact_id();
+    info.expert_counts   = reader.directory().expert_counts;
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
     StoredExpertBanks stored_experts(
@@ -321,12 +325,13 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
          .width   = config.moe_intermediate,
          .input   = config.expert_latent_size});
     if (options.experts == ExpertResidency::Host) {
-        order_pinned_experts(materialization, device, reader, "hy4-flash",
-                             stored_experts.pieces(), options.expert_pinning);
+        order_pinned_experts(materialization, device, reader, "hy4-flash", stored_experts.pieces(),
+                             options.expert_pinning);
     }
     auto backing         = artifact::materialize(
         reader, std::move(materialization), device, observer, nullptr,
         {.files_after_bytes    = options.expert_host_bytes,
+         .locked_after_bytes   = options.expert_locked_bytes,
          .device_shortage_hint = qwen3_5::loading::device_experts_hint(options.experts, true)});
     auto bound = qwen3_5::loading::resolve_weights(std::move(pending), backing);
 

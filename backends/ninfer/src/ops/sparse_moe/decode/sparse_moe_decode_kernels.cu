@@ -483,18 +483,20 @@ __global__ void sparse_moe_d3_nine_warp_kernel(
 }
 
 template <class RoutedCodec, int PathsPerBlock, bool Adaptive, int Intermediate,
-          class SharedCodec = Q8Codec>
+          class SharedCodec = Q8Codec, bool Variable = false>
 __global__ void sparse_moe_d3_path_tiled_kernel(
     const __nv_bfloat16* __restrict__ x, const int* __restrict__ token_ids,
     const std::uint8_t* __restrict__ routed_codes, const std::uint8_t* __restrict__ routed_high,
     const std::uint8_t* __restrict__ routed_scales, const std::uint8_t* __restrict__ shared_codes,
     const std::uint8_t* __restrict__ shared_scales, float* __restrict__ token_activations,
     int tokens, const int* __restrict__ adaptive_route_jobs, Nvfp4RowDivisors routed_divisors,
-    Nvfp4RowDivisors shared_divisors, SparseMoeShareArgs share) {
+    Nvfp4RowDivisors shared_divisors, SparseMoeShareArgs share, int routes) {
     // Three path CTAs per token/output row expose enough blocks for the 170-SM target and keep the
     // heavier shared Q8 path from holding eight completed routed warps resident.
     static_assert(PathsPerBlock > 0 && (kTopK + 1) % PathsPerBlock == 0);
-    constexpr int kPathBlocks = (kTopK + 1) / PathsPerBlock;
+    static_assert(!Variable || PathsPerBlock == 1);
+    const int top = Variable ? routes : kTopK;
+    const int kPathBlocks = (top + 1) / PathsPerBlock;
     __shared__ __align__(16) __nv_bfloat16 x_shared[kHidden];
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -521,11 +523,11 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
         __syncthreads();
 
         constexpr int kRouterPartitions = 4;
-        const int activation_begin      = (token * (kTopK + 1) + path) * intermediate;
+        const int activation_begin      = (token * (top + 1) + path) * intermediate;
         // Routed paths need S2's ids. A shared path is independent only when its output lies
         // beyond the partial-score prefix that S2 may still read from the lifetime-unioned scratch.
         const bool must_wait_for_s2 =
-            path < kTopK || activation_begin < tokens * kRouterRows * kRouterPartitions;
+            path < top || activation_begin < tokens * kRouterRows * kRouterPartitions;
         if constexpr (!Adaptive) {
             if (must_wait_for_s2) { pdl::wait_for_dependencies(); }
         }
@@ -534,8 +536,8 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
         // A path of an expert this device does not hold, or the shared one where it is another
         // device's, is left unwritten: D4 does not read it.
         bool held = share.shared;
-        if (path < kTopK) {
-            const int expert = token_ids[token * kTopK + path] - share.begin;
+        if (path < top) {
+            const int expert = token_ids[token * top + path] - share.begin;
             held             = expert >= 0 && expert < share.count;
             if (held) {
                 const int row_base = expert * (2 * intermediate);
@@ -549,7 +551,7 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
                                                shared_divisors);
         }
         if (held && lane == 0) {
-            token_activations[(static_cast<std::int64_t>(token) * (kTopK + 1) + path) *
+            token_activations[(static_cast<std::int64_t>(token) * (top + 1) + path) *
                                   intermediate +
                               j] = ops::portable_silu(gate) * up;
         }
@@ -717,8 +719,9 @@ __global__ void sparse_moe_d4_nine_warp_kernel(
     }
 }
 
-template <class RoutedCodec, int Rows, bool Adaptive, int Intermediate, class SharedCodec = Q8Codec>
-__global__ void sparse_moe_d4_token_kernel(
+template <class RoutedCodec, int Rows, bool Adaptive, int Intermediate, class SharedCodec = Q8Codec, bool Variable = false>
+__global__ __launch_bounds__((Variable ? kMaxExpertsPerToken + 1 : 9) * 32)
+void sparse_moe_d4_token_kernel(
     const int* __restrict__ token_ids, const float* __restrict__ token_alpha,
     const float* __restrict__ shared_scale, const float* __restrict__ token_activations,
     const std::uint8_t* __restrict__ routed_codes, const std::uint8_t* __restrict__ routed_high,
@@ -728,7 +731,8 @@ __global__ void sparse_moe_d4_token_kernel(
     Nvfp4RowDivisors shared_divisors, SparseMoeShareArgs share) {
     // Token is a grid dimension rather than an in-CTA serial loop. Rows lets one routed-weight
     // stream serve adjacent outputs while retaining the deterministic rank-order FP32 epilogue.
-    __shared__ float paths[kTopK + 1][Rows];
+    __shared__ float paths[Variable ? kMaxExpertsPerToken + 1 : 9][Rows];
+    const int top = Variable ? (int(blockDim.x) / 32 - 1) : 8;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     if constexpr (Adaptive) {
@@ -745,9 +749,9 @@ __global__ void sparse_moe_d4_token_kernel(
         const int row_block = work - token * kRowBlocks;
         const int row_base  = row_block * Rows;
         const float* act =
-            token_activations + static_cast<std::int64_t>(token) * (kTopK + 1) * Intermediate;
-        if (warp < kTopK) {
-            const int expert = token_ids[token * kTopK + warp] - share.begin;
+            token_activations + static_cast<std::int64_t>(token) * (top + 1) * Intermediate;
+        if (warp < top) {
+            const int expert = token_ids[token * top + warp] - share.begin;
             if (expert >= 0 && expert < share.count) {
                 float dot[Rows];
                 dot_fp32_rows<RoutedCodec, Rows, Intermediate>(
@@ -757,7 +761,7 @@ __global__ void sparse_moe_d4_token_kernel(
                 if (lane == 0) {
 #pragma unroll
                     for (int row = 0; row < Rows; ++row) {
-                        paths[warp][row] = token_alpha[token * kTopK + warp] * dot[row];
+                        paths[warp][row] = token_alpha[token * top + warp] * dot[row];
                     }
                 }
             } else if (lane == 0) {
@@ -767,18 +771,18 @@ __global__ void sparse_moe_d4_token_kernel(
         } else if (!share.shared) {
             if (lane == 0) {
 #pragma unroll
-                for (int row = 0; row < Rows; ++row) { paths[kTopK][row] = 0.0f; }
+                for (int row = 0; row < Rows; ++row) { paths[top][row] = 0.0f; }
             }
         } else {
             float dot[Rows];
             dot_fp32_rows<SharedCodec, Rows, Intermediate>(
                 shared_codes, nullptr, shared_scales, row_base,
-                act + static_cast<std::int64_t>(kTopK) * Intermediate, 0,
+                act + static_cast<std::int64_t>(top) * Intermediate, 0,
                 Intermediate / SharedCodec::kGroupK, dot, shared_divisors);
             if (lane == 0) {
 #pragma unroll
                 for (int row = 0; row < Rows; ++row) {
-                    paths[kTopK][row] = shared_scale[token] * dot[row];
+                    paths[top][row] = shared_scale[token] * dot[row];
                 }
             }
         }
@@ -788,12 +792,12 @@ __global__ void sparse_moe_d4_token_kernel(
             if (share.partial != nullptr) {
                 float value = 0.0f;
 #pragma unroll
-                for (int path = 0; path < kTopK + 1; ++path) { value += paths[path][lane]; }
+                for (int path = 0; path < top + 1; ++path) { value += paths[path][lane]; }
                 share.partial[index] = value;
             } else {
                 float value = __bfloat162float(destination[index]);
 #pragma unroll
-                for (int path = 0; path < kTopK + 1; ++path) { value += paths[path][lane]; }
+                for (int path = 0; path < top + 1; ++path) { value += paths[path][lane]; }
                 destination[index] = __float2bfloat16_rn(value);
             }
         }
@@ -823,10 +827,10 @@ template<class RoutedCodec, class SharedCodec>
 __global__ void sparse_moe_stream_d3_kernel(
     const __nv_bfloat16* x, const int* ids, const void* const* tables,
     const std::uint8_t* shared_codes, const std::uint8_t* shared_scales,
-    Nvfp4RowDivisors shared_divisors, float* activations, bool shared) {
+    Nvfp4RowDivisors shared_divisors, float* activations, bool shared, int top) {
     __shared__ __align__(16) __nv_bfloat16 input[kHidden];
-    const int token = static_cast<int>(blockIdx.y) / 3;
-    const int path = (static_cast<int>(blockIdx.y) % 3) * 3 + (threadIdx.x >> 5);
+    const int token = blockIdx.z;
+    const int path = int(blockIdx.y) * 3 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
     const int j = blockIdx.x;
     for (int v = threadIdx.x; v < kHidden / 8; v += blockDim.x) {
@@ -834,67 +838,67 @@ __global__ void sparse_moe_stream_d3_kernel(
     }
     __syncthreads();
     float gate = 0, up = 0;
-    if (path < kTopK) {
-        const int expert = ids[token * kTopK + path];
+    if (path < top) {
+        const int expert = ids[token * top + path];
         if (expert < 0) { return; }
         const auto plane = stream_plane(tables, expert, 0);
         dot_two_rows<RoutedCodec, kHidden>(plane.codes, plane.high, plane.scales,
                                            j, kIntermediate + j, input, 0, kHidden,
                                            gate, up, plane.divisors);
     } else {
-        if (!shared) { return; }
+        if (!shared || path > top) { return; }
         dot_two_rows<SharedCodec, kHidden>(shared_codes, nullptr, shared_scales,
                                            j, kIntermediate + j, input, 0, kHidden,
                                            gate, up, shared_divisors);
     }
     if (lane == 0) {
-        activations[(token * (kTopK + 1) + path) * kIntermediate + j] = ops::portable_silu(gate) * up;
+        activations[(token * (top + 1) + path) * kIntermediate + j] = ops::portable_silu(gate) * up;
     }
 }
 
 template<class RoutedCodec, class SharedCodec>
-__global__ void sparse_moe_stream_d4_kernel(
+__global__ __launch_bounds__((kMaxExpertsPerToken + 1) * 32) void sparse_moe_stream_d4_kernel(
     const int* ids, const void* const* tables, const float* alpha, const float* shared_scale,
     const float* activations, const std::uint8_t* shared_codes,
     const std::uint8_t* shared_scales, Nvfp4RowDivisors shared_divisors,
-    float* products, bool shared) {
+    float* products, bool shared, int top) {
     const int token = blockIdx.y;
     const int path = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 2;
-    const auto* act = activations + (token * (kTopK + 1) + path) * kIntermediate;
+    const auto* act = activations + (token * (top + 1) + path) * kIntermediate;
     float dot[2];
     float coefficient;
-    if (path < kTopK) {
-        const int expert = ids[token * kTopK + path];
+    if (path < top) {
+        const int expert = ids[token * top + path];
         if (expert < 0) { return; }
         const auto plane = stream_plane(tables, expert, 1);
         dot_fp32_rows<RoutedCodec, 2>(plane.codes, plane.high, plane.scales, row, act,
                                       0, kIntermediate / RoutedCodec::kGroupK, dot,
                                       plane.divisors);
-        coefficient = alpha[token * kTopK + path];
+        coefficient = alpha[token * top + path];
     } else {
-        if (!shared) { return; }
+        if (!shared || path > top) { return; }
         dot_fp32_rows<SharedCodec, 2>(shared_codes, nullptr, shared_scales, row, act, 0,
                                       kIntermediate / SharedCodec::kGroupK, dot, shared_divisors);
         coefficient = shared_scale[token];
     }
     if (lane == 0) {
-        const auto offset = (token * (kTopK + 1) + path) * kHidden + row;
+        const auto offset = (token * (top + 1) + path) * kHidden + row;
         products[offset] = coefficient * dot[0];
         products[offset + 1] = coefficient * dot[1];
     }
 }
 
 __global__ void sparse_moe_stream_merge_kernel(const float* products,
-                                               __nv_bfloat16* destination) {
+                                               __nv_bfloat16* destination, int top) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     const int token = blockIdx.y;
     if (row >= kHidden) { return; }
     float value = __bfloat162float(destination[token * kHidden + row]);
 #pragma unroll
-    for (int path = 0; path < kTopK + 1; ++path) {
-        value += products[(token * (kTopK + 1) + path) * kHidden + row];
+    for (int path = 0; path < top + 1; ++path) {
+        value += products[(token * (top + 1) + path) * kHidden + row];
     }
     destination[token * kHidden + row] = __float2bfloat16_rn(value);
 }
@@ -903,7 +907,7 @@ __global__ void sparse_moe_stream_merge_kernel(const float* products,
 // nor missing is the CPU's, and its row is the count of CPU pairs before it.
 __global__ void sparse_moe_stream_place_kernel(const int* ids, const int* cached, const int* missing,
                                                const int* cpu, const float* rows, int pairs,
-                                               float* products) {
+                                               float* products, int top) {
     if (*cpu == 0) { return; }
     const int pair = static_cast<int>(blockIdx.y);
     const auto computed = [&](int p) { return ids[p] >= 0 && cached[p] < 0 && missing[p] < 0; };
@@ -911,8 +915,8 @@ __global__ void sparse_moe_stream_place_kernel(const int* ids, const int* cached
     int row = 0;
     for (int p = 0; p < pair; ++p) { row += computed(p) ? 1 : 0; }
     const int column = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-    const int token = pair / kTopK, path = pair % kTopK;
-    products[(token * (kTopK + 1) + path) * kHidden + column] =
+    const int token = pair / top, path = pair % top;
+    products[(token * (top + 1) + path) * kHidden + column] =
         rows[static_cast<std::int64_t>(row) * kHidden + column];
 }
 
@@ -922,20 +926,20 @@ void launch_stream_experts(const Tensor& x, const SparseMoeWeights& weights,
                             const float* shared_scale, float* activations, float* products,
                             bool shared, cudaStream_t stream) {
     sparse_moe_stream_d3_kernel<Gate, Shared>
-        <<<dim3(kIntermediate, x.ne[1] * 3), 96, 0, stream>>>(
+        <<<dim3(kIntermediate, (weights.top + 3) / 3, x.ne[1]), 96, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data), ids, tables,
             static_cast<const std::uint8_t*>(weights.shared_gate_up.qdata),
             static_cast<const std::uint8_t*>(weights.shared_gate_up.scales),
             {static_cast<const float*>(weights.shared_gate_up.weight_divisors),
-             weights.shared_gate_up.weight_divisor_rows}, activations, shared);
+             weights.shared_gate_up.weight_divisor_rows}, activations, shared, weights.top);
     CUDA_CHECK(cudaGetLastError());
     sparse_moe_stream_d4_kernel<Down, Shared>
-        <<<dim3(kHidden / 2, x.ne[1]), 288, 0, stream>>>(
+        <<<dim3(kHidden / 2, x.ne[1]), (weights.top + 1) * 32, 0, stream>>>(
             ids, tables, alpha, shared_scale, activations,
             static_cast<const std::uint8_t*>(weights.shared_down.qdata),
             static_cast<const std::uint8_t*>(weights.shared_down.scales),
             {static_cast<const float*>(weights.shared_down.weight_divisors),
-             weights.shared_down.weight_divisor_rows}, products, shared);
+             weights.shared_down.weight_divisor_rows}, products, shared, weights.top);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1082,11 +1086,11 @@ void launch_d4_dependent(const SparseMoeWeights& weights, Tensor& destination,
     }
 }
 
-template <class Codec, int PathsPerBlock, bool Adaptive, class SharedCodec = Q8Codec>
+template <class Codec, int PathsPerBlock, bool Adaptive, class SharedCodec = Q8Codec, bool Variable = false>
 void launch_d3_small_t_paths(const Tensor& x, const SparseMoeWeights& weights, const int* token_ids,
                              float* token_activations, std::int32_t tokens, cudaStream_t stream,
                              const int* adaptive_route_jobs, const SparseMoeShareArgs& share) {
-    constexpr int kPathBlocks = (kTopK + 1) / PathsPerBlock;
+    const int kPathBlocks = ((Variable ? weights.top : kTopK) + 1) / PathsPerBlock;
     const auto* input         = static_cast<const __nv_bfloat16*>(x.data);
     const auto* routed_codes  = static_cast<const std::uint8_t*>(weights.routed_gate_up.qdata);
     const auto* routed_high   = static_cast<const std::uint8_t*>(weights.routed_gate_up.qhigh);
@@ -1102,16 +1106,16 @@ void launch_d3_small_t_paths(const Tensor& x, const SparseMoeWeights& weights, c
                 <<<kAdaptiveD3Blocks, PathsPerBlock * 32, 0, stream>>>(
                     input, token_ids, routed_codes, routed_high, routed_scales, shared_codes,
                     shared_scales, token_activations, tokens, adaptive_route_jobs,
-                    routed_divisors, shared_divisors, share);
+                    routed_divisors, shared_divisors, share, weights.top);
             CUDA_CHECK(cudaGetLastError());
         } else {
             CUDA_CHECK(pdl::launch_dependent(
                 {dim3(intermediate, tokens * kPathBlocks), dim3(PathsPerBlock * 32), 0, stream},
                 sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, false, intermediate,
-                                                SharedCodec>,
+                                                SharedCodec, Variable>,
                 input, token_ids, routed_codes, routed_high, routed_scales, shared_codes,
                 shared_scales, token_activations, tokens, nullptr, routed_divisors,
-                shared_divisors, share));
+                shared_divisors, share, weights.top));
         }
     });
 }
@@ -1121,6 +1125,13 @@ void launch_d3_small_t_codec(const Tensor& x, const SparseMoeWeights& weights, c
                              float* token_activations, std::int32_t tokens,
                              SparseMoeSmallTD3Schedule schedule, cudaStream_t stream,
                              const int* adaptive_route_jobs, const SparseMoeShareArgs& share) {
+    if constexpr (!Adaptive) {
+        if (weights.top != kTopK) {
+            // One warp per block covers every K without a partial path block.
+            return launch_d3_small_t_paths<Codec, 1, false, SharedCodec, true>(
+                x, weights, token_ids, token_activations, tokens, stream, nullptr, share);
+        }
+    }
     switch (schedule) {
     case SparseMoeSmallTD3Schedule::Paths1:
         launch_d3_small_t_paths<Codec, 1, Adaptive, SharedCodec>(
@@ -1138,7 +1149,7 @@ void launch_d3_small_t_codec(const Tensor& x, const SparseMoeWeights& weights, c
     throw std::logic_error("sparse_moe: unknown small-T D3 schedule");
 }
 
-template <class Codec, int Rows, bool Adaptive, class SharedCodec = Q8Codec>
+template <class Codec, int Rows, bool Adaptive, class SharedCodec = Q8Codec, bool Variable = false>
 void launch_d4_small_t_rows(const SparseMoeWeights& weights, Tensor& destination,
                             const int* token_ids, const float* token_alpha,
                             const float* shared_scale, const float* token_activations,
@@ -1147,8 +1158,8 @@ void launch_d4_small_t_rows(const SparseMoeWeights& weights, Tensor& destination
     const dim3 grid = Adaptive ? dim3(kAdaptiveD4Blocks) : dim3(kHidden / Rows, tokens);
     with_intermediate(share, [&](auto width) {
         constexpr int intermediate = decltype(width)::value;
-        sparse_moe_d4_token_kernel<Codec, Rows, Adaptive, intermediate, SharedCodec>
-            <<<grid, 9 * 32, 0, stream>>>(
+        sparse_moe_d4_token_kernel<Codec, Rows, Adaptive, intermediate, SharedCodec, Variable>
+            <<<grid, (weights.top + 1) * 32, 0, stream>>>(
                 token_ids, token_alpha, shared_scale, token_activations,
                 static_cast<const std::uint8_t*>(weights.routed_down.qdata),
                 static_cast<const std::uint8_t*>(weights.routed_down.qhigh),
@@ -1168,6 +1179,13 @@ void launch_d4_small_t_codec(const SparseMoeWeights& weights, Tensor& destinatio
                              std::int32_t tokens, SparseMoeSmallTD4Schedule schedule,
                              cudaStream_t stream, const int* adaptive_route_jobs,
                              const SparseMoeShareArgs& share) {
+    if constexpr (!Adaptive) {
+        if (weights.top != kTopK) {
+            return launch_d4_small_t_rows<Codec, 2, false, SharedCodec, true>(
+                weights, destination, token_ids, token_alpha, shared_scale, token_activations,
+                tokens, stream, nullptr, share);
+        }
+    }
     switch (schedule) {
     case SparseMoeSmallTD4Schedule::Rows1:
         launch_d4_small_t_rows<Codec, 1, Adaptive, SharedCodec>(
@@ -1229,16 +1247,16 @@ void sparse_moe_stream_experts(const Tensor& x, const SparseMoeWeights& weights,
 
 void sparse_moe_stream_place(const std::int32_t* ids, const std::int32_t* cached,
                              const std::int32_t* missing, const std::int32_t* cpu,
-                             const void* rows, std::int32_t pairs, float* products,
+                             const void* rows, std::int32_t pairs, int top, float* products,
                              cudaStream_t stream) {
     sparse_moe_stream_place_kernel<<<dim3(kHidden / 256, pairs), 256, 0, stream>>>(
-        ids, cached, missing, cpu, static_cast<const float*>(rows), pairs, products);
+        ids, cached, missing, cpu, static_cast<const float*>(rows), pairs, products, top);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void sparse_moe_stream_merge(const float* products, Tensor& destination, cudaStream_t stream) {
+void sparse_moe_stream_merge(const float* products, int top, Tensor& destination, cudaStream_t stream) {
     sparse_moe_stream_merge_kernel<<<dim3(kHidden / 256, destination.ne[1]), 256, 0, stream>>>(
-        products, static_cast<__nv_bfloat16*>(destination.data));
+        products, static_cast<__nv_bfloat16*>(destination.data), top);
     CUDA_CHECK(cudaGetLastError());
 }
 

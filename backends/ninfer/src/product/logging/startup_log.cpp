@@ -27,8 +27,6 @@
 namespace ninfer::product {
 namespace {
 
-using Clock = std::chrono::steady_clock;
-
 constexpr std::size_t kStartupPhaseCount =
     static_cast<std::size_t>(StartupPhase::EngineFinalize) + 1;
 constexpr auto kInteractiveRefresh = std::chrono::milliseconds(200);
@@ -109,30 +107,6 @@ std::string progress_bar(double ratio, std::size_t width) {
     return bar;
 }
 
-struct PhaseProgress {
-    Clock::time_point last_persistent;
-    Clock::time_point last_interactive;
-    Clock::time_point sample_time;
-    std::uint64_t sample_bytes       = 0;
-    double smoothed_bytes_per_second = 0.0;
-};
-
-void update_rate(PhaseProgress& state, std::uint64_t current, Clock::time_point now) {
-    const double seconds = std::chrono::duration<double>(now - state.sample_time).count();
-    if (current >= state.sample_bytes && seconds > 0.0) {
-        const double instantaneous = static_cast<double>(current - state.sample_bytes) / seconds;
-        if (instantaneous > 0.0) {
-            constexpr double alpha = 0.25;
-            state.smoothed_bytes_per_second =
-                state.smoothed_bytes_per_second > 0.0
-                    ? alpha * instantaneous + (1.0 - alpha) * state.smoothed_bytes_per_second
-                    : instantaneous;
-        }
-    }
-    state.sample_time  = now;
-    state.sample_bytes = current;
-}
-
 std::string begin_line(const PhasePresentation& phase, const StartupEvent& event) {
     std::string line = phase.active;
     if (event.progress_unit == StartupProgressUnit::Bytes && event.total != 0) {
@@ -142,7 +116,7 @@ std::string begin_line(const PhasePresentation& phase, const StartupEvent& event
 }
 
 std::string progress_line_candidate(const PhasePresentation& phase, const StartupEvent& event,
-                                    const PhaseProgress& state, double ratio, std::size_t bar_width,
+                                    double ratio, std::size_t bar_width,
                                     bool include_bytes, bool include_rate, bool include_eta) {
     std::ostringstream out;
     out << "  " << phase.active << ' ';
@@ -152,21 +126,20 @@ std::string progress_line_candidate(const PhasePresentation& phase, const Startu
         out << " | " << format_pretty_bytes(event.current) << '/'
             << format_pretty_bytes(event.total);
     }
-    if (include_rate && state.smoothed_bytes_per_second > 0.0) {
-        out << " | "
-            << format_pretty_bytes(static_cast<std::uint64_t>(state.smoothed_bytes_per_second))
-            << "/s";
+    // Transfers complete in bursts. Include the waits between them, as the final rate does.
+    if (include_rate && event.current != 0 && event.elapsed_ns != 0) {
+        const double seconds = static_cast<double>(event.elapsed_ns) * 1.0e-9;
+        const double rate    = static_cast<double>(event.current) / seconds;
+        out << " | " << format_pretty_bytes(static_cast<std::uint64_t>(rate)) << "/s";
         if (include_eta && event.current < event.total) {
-            const double eta =
-                static_cast<double>(event.total - event.current) / state.smoothed_bytes_per_second;
-            out << " | ETA " << format_pretty_duration(eta);
+            out << " | ETA "
+                << format_pretty_duration(static_cast<double>(event.total - event.current) / rate);
         }
     }
     return out.str();
 }
 
-std::string interactive_progress_line(const PhasePresentation& phase, const StartupEvent& event,
-                                      const PhaseProgress& state) {
+std::string interactive_progress_line(const PhasePresentation& phase, const StartupEvent& event) {
     const double ratio =
         event.total == 0
             ? 0.0
@@ -174,10 +147,10 @@ std::string interactive_progress_line(const PhasePresentation& phase, const Star
                          1.0);
     const std::size_t columns   = terminal_columns();
     const std::array candidates = {
-        progress_line_candidate(phase, event, state, ratio, 20, true, true, true),
-        progress_line_candidate(phase, event, state, ratio, 16, true, true, false),
-        progress_line_candidate(phase, event, state, ratio, 12, true, false, false),
-        progress_line_candidate(phase, event, state, ratio, 0, true, false, false),
+        progress_line_candidate(phase, event, ratio, 20, true, true, true),
+        progress_line_candidate(phase, event, ratio, 16, true, true, false),
+        progress_line_candidate(phase, event, ratio, 12, true, false, false),
+        progress_line_candidate(phase, event, ratio, 0, true, false, false),
     };
     for (const std::string& candidate : candidates) {
         if (candidate.size() < columns) { return candidate; }
@@ -218,12 +191,8 @@ struct StartupLogRenderer::Impl {
         const std::size_t index              = static_cast<std::size_t>(event.phase);
         switch (event.status) {
         case StartupStatus::Begin: {
-            const Clock::time_point now = Clock::now();
-            phases[index]               = PhaseProgress{
-                              .last_persistent  = now,
-                              .last_interactive = now - kInteractiveRefresh,
-                              .sample_time      = now,
-            };
+            next_refresh[index] = progress->enabled() ? std::chrono::nanoseconds::zero()
+                                                      : kPersistentRefresh;
             if (event.phase == StartupPhase::EngineStartup) {
                 logger->info("starting engine");
             } else if (presentation.visibility == PhaseVisibility::Debug) {
@@ -238,24 +207,20 @@ struct StartupLogRenderer::Impl {
             return;
         }
         case StartupStatus::Progress: {
-            const Clock::time_point now = Clock::now();
-            PhaseProgress& state        = phases[index];
-            update_rate(state, event.current, now);
-            if (progress->enabled()) {
-                if (now - state.last_interactive < kInteractiveRefresh) { return; }
-                state.last_interactive = now;
-                if (event.progress_unit == StartupProgressUnit::Bytes && event.total != 0) {
-                    progress->update(interactive_progress_line(presentation, event, state));
-                }
+            const auto elapsed = std::chrono::nanoseconds(event.elapsed_ns);
+            if (elapsed < next_refresh[index] || event.progress_unit != StartupProgressUnit::Bytes ||
+                event.total == 0) {
                 return;
             }
-            if (now - state.last_persistent < kPersistentRefresh) { return; }
-            state.last_persistent = now;
-            if (event.progress_unit == StartupProgressUnit::Bytes && event.total != 0) {
-                logger->info("{}", progress_line_candidate(presentation, event, state,
-                                                           static_cast<double>(event.current) /
-                                                               static_cast<double>(event.total),
-                                                           0, true, true, true));
+            if (progress->enabled()) {
+                next_refresh[index] = elapsed + kInteractiveRefresh;
+                progress->update(interactive_progress_line(presentation, event));
+            } else {
+                next_refresh[index] = elapsed + kPersistentRefresh;
+                const double ratio =
+                    static_cast<double>(event.current) / static_cast<double>(event.total);
+                logger->info("{}", progress_line_candidate(presentation, event, ratio, 0, true,
+                                                           true, true));
             }
             return;
         }
@@ -286,7 +251,7 @@ struct StartupLogRenderer::Impl {
 
     std::shared_ptr<spdlog::logger> logger;
     std::shared_ptr<TerminalProgress> progress;
-    std::array<PhaseProgress, kStartupPhaseCount> phases;
+    std::array<std::chrono::nanoseconds, kStartupPhaseCount> next_refresh{};
     std::uint64_t engine_elapsed_ns = 0;
     bool failure_logged             = false;
     std::optional<StartupPhase> failed_phase;

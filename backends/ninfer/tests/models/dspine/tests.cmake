@@ -9,3 +9,8 @@ add_test(NAME ninfer_dspine_runtime_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/runtime_check.py"
     $<TARGET_FILE:ninfer_tests>)
 set_tests_properties(ninfer_dspine_runtime_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_proposal_tree_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_proposal_tree.cpp"
+  LIBRARIES ninfer_model_runtime)
+ninfer_test_includes(ninfer_proposal_tree_test)

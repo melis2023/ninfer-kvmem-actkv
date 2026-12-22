@@ -80,7 +80,7 @@ __device__ __forceinline__ void store_output(__nv_bfloat16* out, float value) {
 __device__ __forceinline__ void store_output(float* out, float value) { *out = value; }
 
 // Out is BF16, or FP32 for the vocabulary head's unrounded logits.
-template <int Tiles, typename Out>
+template <int Tiles, typename Out, int FixedK = 0>
 __global__ void __launch_bounds__(kWarps * 32)
     q6_small_t_mma_kernel(const __nv_bfloat16* __restrict__ x,
                           const std::uint8_t* __restrict__ codes,
@@ -96,7 +96,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     const int row0           = static_cast<int>(blockIdx.x) * kRows;
     const std::int64_t row_a = row0 + gid;
     const std::int64_t row_b = row0 + gid + 8;
-    const int groups         = k / kGroupK;
+    const int groups         = FixedK ? FixedK / kGroupK : k / kGroupK;
 
     float acc[Tiles][4];
 #pragma unroll
@@ -110,7 +110,9 @@ __global__ void __launch_bounds__(kWarps * 32)
     if (group < groups) {
         next = load_group(codes, high_bits, scales, row_a, row_b, padded_groups, group, t);
     }
-#pragma unroll 1
+    // A warp owns four groups of the 2048-wide head. Constant offsets let its loads overlap.
+    constexpr int kUnroll = FixedK ? FixedK / (kGroupK * kWarps) : 1;
+#pragma unroll kUnroll
     for (; group < groups; group += kWarps) {
         const GroupLoad cur = next;
         if (group + kWarps < groups) {
@@ -198,7 +200,7 @@ __global__ void __launch_bounds__(kWarps * 32)
     }
 }
 
-template <int Tiles>
+template <int Tiles, int FixedK = 0>
 void launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     const std::int32_t n      = out.ne[0];
     const std::int32_t k      = x.ne[0];
@@ -208,7 +210,7 @@ void launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) 
         throw std::invalid_argument("q6 small-T mma: unsupported token count, N or K");
     }
     const auto run = [&]<typename Out>() {
-        q6_small_t_mma_kernel<Tiles, Out><<<n / kRows, kWarps * 32, 0, stream>>>(
+        q6_small_t_mma_kernel<Tiles, Out, FixedK><<<n / kRows, kWarps * 32, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data), static_cast<const std::uint8_t*>(w.qdata),
             static_cast<const std::uint8_t*>(w.qhigh), static_cast<const std::uint8_t*>(w.scales),
             static_cast<Out*>(out.data), n, k, static_cast<int>(w.padded_shape[1] / kGroupK),
@@ -225,7 +227,11 @@ void launch(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) 
 } // namespace
 
 void launch_q6_a16_small_t_c8(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
-    launch<1>(x, w, out, stream);
+    if (x.ne[0] == 2048) {
+        launch<1, 2048>(x, w, out, stream);
+    } else {
+        launch<1>(x, w, out, stream);
+    }
 }
 
 void launch_q6_a16_small_t_c16(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {

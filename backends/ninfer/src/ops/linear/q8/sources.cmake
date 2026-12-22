@@ -2,6 +2,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/q8_general.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8_mma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8_simt.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/q8_rows.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8_sliced_k_mma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8_a16_gemv.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/unified/n1024_k2048.cpp"

@@ -1699,9 +1699,11 @@ public:
   using FormDataReader =
       std::function<bool(FormDataHeader header, ContentReceiver receiver)>;
 
-  ContentReader(Reader reader, FormDataReader multipart_reader)
+  ContentReader(Reader reader, FormDataReader multipart_reader,
+                Reader raw_reader = {})
       : reader_(std::move(reader)),
-        formdata_reader_(std::move(multipart_reader)) {}
+        formdata_reader_(std::move(multipart_reader)),
+        raw_reader_(std::move(raw_reader)) {}
 
   bool operator()(FormDataHeader header, ContentReceiver receiver) const {
     return formdata_reader_(std::move(header), std::move(receiver));
@@ -1711,8 +1713,16 @@ public:
     return reader_(std::move(receiver));
   }
 
+  // Read the framed body without decoding Content-Encoding or parsing forms.
+  bool read_raw(ContentReceiver receiver) const {
+    return raw_reader_ && raw_reader_(std::move(receiver));
+  }
+
   Reader reader_;
   FormDataReader formdata_reader_;
+
+private:
+  Reader raw_reader_;
 };
 
 using Range = std::pair<ssize_t, ssize_t>;
@@ -2541,15 +2551,11 @@ private:
                                    Response &res, const std::string &boundary,
                                    const std::string &content_type);
   bool read_content(Stream &strm, Request &req, Response &res);
-  bool read_content_with_content_receiver(Stream &strm, Request &req,
-                                          Response &res,
-                                          ContentReceiver receiver,
-                                          FormDataHeader multipart_header,
-                                          ContentReceiver multipart_receiver);
   bool read_content_core(Stream &strm, Request &req, Response &res,
                          ContentReceiver receiver,
                          FormDataHeader multipart_header,
-                         ContentReceiver multipart_receiver) const;
+                         ContentReceiver multipart_receiver,
+                         bool raw = false) const;
 
   virtual bool process_and_close_socket(socket_t sock);
 
@@ -14512,21 +14518,15 @@ inline bool Server::read_content(Stream &strm, Request &req, Response &res) {
   return false;
 }
 
-inline bool Server::read_content_with_content_receiver(
-    Stream &strm, Request &req, Response &res, ContentReceiver receiver,
-    FormDataHeader multipart_header, ContentReceiver multipart_receiver) {
-  return read_content_core(strm, req, res, std::move(receiver),
-                           std::move(multipart_header),
-                           std::move(multipart_receiver));
-}
-
 inline bool Server::read_content_core(
     Stream &strm, Request &req, Response &res, ContentReceiver receiver,
-    FormDataHeader multipart_header, ContentReceiver multipart_receiver) const {
+    FormDataHeader multipart_header, ContentReceiver multipart_receiver,
+    bool raw) const {
   detail::FormDataParser multipart_form_data_parser;
   ContentReceiverWithProgress out;
+  const bool multipart = !raw && req.is_multipart_form_data();
 
-  if (req.is_multipart_form_data()) {
+  if (multipart) {
     const auto &content_type = req.get_header_value("Content-Type");
     std::string boundary;
     if (!detail::parse_multipart_boundary(content_type, boundary)) {
@@ -14566,13 +14566,13 @@ inline bool Server::read_content_core(
   req.body_read_started_ = true;
 
   if (!detail::read_content(strm, req, payload_max_length_, res.status, nullptr,
-                            out, true)) {
+                            out, !raw)) {
     return false;
   }
 
   req.body_consumed_ = true;
 
-  if (req.is_multipart_form_data()) {
+  if (multipart) {
     if (!multipart_form_data_parser.is_valid()) {
       res.status = StatusCode::BadRequest_400;
       output_error_log(Error::MultipartParsing, &req);
@@ -14935,30 +14935,29 @@ inline bool Server::routing(Request &req, Response &res, Stream &strm,
       // The user handler runs after the lambda returns, so we must restore the
       // 413 status if the handler overwrites it.
       bool content_reader_payload_too_large = false;
+      const auto read = [&](ContentReceiver receiver, FormDataHeader header,
+                            ContentReceiver multipart_receiver, bool raw) {
+        const auto result = read_content_core(strm, req, res, std::move(receiver),
+                                              std::move(header),
+                                              std::move(multipart_receiver), raw);
+        if (!result) {
+          output_error_log(Error::Read, &req);
+          if (res.status == StatusCode::PayloadTooLarge_413) {
+            content_reader_payload_too_large = true;
+          }
+        }
+        return result;
+      };
 
       ContentReader reader(
           [&](ContentReceiver receiver) {
-            auto result = read_content_with_content_receiver(
-                strm, req, res, std::move(receiver), nullptr, nullptr);
-            if (!result) {
-              output_error_log(Error::Read, &req);
-              if (res.status == StatusCode::PayloadTooLarge_413) {
-                content_reader_payload_too_large = true;
-              }
-            }
-            return result;
+            return read(std::move(receiver), nullptr, nullptr, false);
           },
           [&](FormDataHeader header, ContentReceiver receiver) {
-            auto result = read_content_with_content_receiver(
-                strm, req, res, nullptr, std::move(header),
-                std::move(receiver));
-            if (!result) {
-              output_error_log(Error::Read, &req);
-              if (res.status == StatusCode::PayloadTooLarge_413) {
-                content_reader_payload_too_large = true;
-              }
-            }
-            return result;
+            return read(nullptr, std::move(header), std::move(receiver), false);
+          },
+          [&](ContentReceiver receiver) {
+            return read(std::move(receiver), nullptr, nullptr, true);
           });
 
       bool dispatched = false;

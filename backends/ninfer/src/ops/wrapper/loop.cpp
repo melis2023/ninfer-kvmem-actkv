@@ -326,8 +326,8 @@ std::size_t loop_stack_entry_workspace_bytes(std::int32_t streams, std::int32_t 
 void loop_stack_entry(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
                       const Tensor& state_norm, const Tensor& anchor_norm, const Tensor& down,
                       const Tensor& up, const LoopGateRow& state_gate, const LoopGateRow& mix_gate,
-                      LoopEntryScale scale, Tensor& out, WorkspaceArena& workspace,
-                      cudaStream_t stream) {
+                      LoopEntryScale scale, LoopDeltaScale delta, Tensor& out,
+                      WorkspaceArena& workspace, cudaStream_t stream) {
     const char* op = "loop_stack_entry";
     require(stack(anchor, streams), op,
             "anchor must be a 16-byte aligned FP32 [W, T] stack of whole streams of 4k values");
@@ -352,7 +352,7 @@ void loop_stack_entry(const Tensor& anchor, const Tensor& previous, std::int32_t
         workspace.alloc_bytes(std::size_t(3) * streams * columns * 4).data);
     auto* u = static_cast<float*>(workspace.alloc_bytes(std::size_t(rank) * columns * 4).data);
     detail::loop_stack_entry_launch(anchor, previous, streams, state_norm, anchor_norm, down, up,
-                                    state_gate, mix_gate, scale, out, stats, u, stream);
+                                    state_gate, mix_gate, scale, delta, out, stats, u, stream);
 }
 
 std::size_t loop_stream_entry_workspace_bytes(std::int32_t streams, std::int32_t rank,
@@ -418,13 +418,26 @@ void loop_stack_mix_project(const Tensor& previous, std::int32_t streams,
     detail::loop_stack_mix_project_launch(previous, streams, mixers, u, stats, stream);
 }
 
-void loop_stack_mix_apply(Tensor& x, const Tensor& u, std::int32_t rank_offset, const Tensor& up,
-                          const LoopGateRow& kappa, const LoopGateRow& gamma,
-                          cudaStream_t stream) {
+std::size_t loop_stack_mix_apply_workspace_bytes(std::int32_t width, std::int32_t first,
+                                                 std::int32_t last, LoopDeltaScale delta) {
+    require_interval(first, last, "loop_stack_mix_apply");
+    require(width > 0, "loop_stack_mix_apply", "the stack's width must be positive");
+    if (delta == LoopDeltaScale::Raw) { return 0; }
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(static_cast<std::size_t>(width) *
+                             std::min<std::int32_t>(last, detail::kLoopMatchColumns) * sizeof(float));
+    return layout.peak_bytes(256);
+}
+
+void loop_stack_mix_apply(Tensor& x, std::int32_t streams, const Tensor& u,
+                          std::int32_t rank_offset, const Tensor& up, const LoopGateRow& kappa,
+                          const LoopGateRow& gamma, LoopDeltaScale delta,
+                          WorkspaceArena& workspace, cudaStream_t stream) {
     const char* op = "loop_stack_mix_apply";
     require(matrix(x, DType::FP32) && x.ne[0] > 0 && x.ne[1] > 0, op,
             "x must be a contiguous FP32 [W, T] tensor");
     const std::int32_t width = x.ne[0];
+    require(streams > 0 && width % streams == 0, op, "the streams must divide W");
     require(matrix(up, DType::FP32) && lane_rank(up.ne[0]) && up.ne[1] == width, op,
             "up must be a contiguous FP32 [R, W] tensor, R a multiple of four up to 128");
     require(matrix(u, DType::FP32) && rank_offset >= 0 && rank_offset + up.ne[0] <= u.ne[0] &&
@@ -432,7 +445,19 @@ void loop_stack_mix_apply(Tensor& x, const Tensor& u, std::int32_t rank_offset, 
             op, "u must be a contiguous FP32 [>= offset + R, T] tensor");
     require_gate(kappa, width, op);
     require_gate(gamma, width, op);
-    detail::loop_stack_mix_apply_launch(x, u, rank_offset, up, kappa, gamma, stream);
+    if (delta == LoopDeltaScale::Raw) {
+        detail::loop_stack_mix_apply_launch(x, streams, u, rank_offset, up, kappa, gamma, nullptr,
+                                            stream);
+        return;
+    }
+    auto scope = workspace.scope();
+    auto* scratch = static_cast<float*>(
+        workspace
+            .alloc_bytes(static_cast<std::size_t>(width) *
+                         std::min<std::int32_t>(x.ne[1], detail::kLoopMatchColumns) * sizeof(float))
+            .data);
+    detail::loop_stack_mix_apply_launch(x, streams, u, rank_offset, up, kappa, gamma, scratch,
+                                        stream);
 }
 
 void loop_stack_cd_hidden(Tensor& m, const Tensor& reference, std::int32_t groups,

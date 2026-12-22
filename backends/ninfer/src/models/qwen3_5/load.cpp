@@ -13,6 +13,7 @@
 #include "core/tensor_split.h"
 #include "models/qwen3_5/load/bindings.h"
 #include "models/qwen3_5/load/vision_cpu.h"
+#include "runtime/engine/diagnostics.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +32,7 @@ struct LoadPlan::Impl {
     std::filesystem::path artifact_path;
     ModelWeights weights;
     std::vector<loading::PendingWeight> pending;
+    loading::Bindings::PolicyTally activation_tally;
     artifact::MaterializationPlan materialization;
     FrontendResources resources;
     InstanceInfo info;
@@ -89,8 +91,18 @@ std::vector<ops::DeviceTier> rank_tiers(const DeviceContext& device) {
     return tiers;
 }
 
+std::vector<int> rank_compute_capabilities(const DeviceContext& device) {
+    std::vector<int> ccs;
+    ccs.reserve(device.size());
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        ccs.push_back(ops::device_compute_capability(device.rank(rank).device));
+    }
+    return ccs;
+}
+
 LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
-                   std::filesystem::path artifact_path, std::vector<ops::DeviceTier> rank_tiers) {
+                   std::filesystem::path artifact_path, std::vector<ops::DeviceTier> rank_tiers,
+                   std::vector<int> rank_ccs) {
     auto out     = std::make_unique<LoadPlan::Impl>();
     out->options = options;
     out->artifact_path = std::move(artifact_path);
@@ -129,8 +141,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         throw std::invalid_argument("--vision-residency cpu requires a Vision artifact");
     }
     if (options.cpu_vision()) {
-        out->cpu_vision = loading::load_cpu_vision(
-            binder, *out->config.vision, static_cast<std::int32_t>(text.hidden_size));
+        out->cpu_vision = loading::load_cpu_vision(binder, *out->config.vision, text);
     } else if (out->config.vision) {
         out->weights.vision = loading::bind_vision(
             bindings, *out->config.vision, text.hidden_size,
@@ -156,8 +167,9 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         if (!proposal) {
             throw artifact::ArtifactError("selected proposal head is absent from artifact");
         }
-        out->weights.proposal = loading::bind_proposal(bindings, *proposal, text, options,
-                                                       out->resources.public_token_count);
+        out->weights.proposal = loading::bind_proposal(
+            bindings, *proposal, text, options, out->resources.public_token_count,
+            out->weights.text.output_head, models::ProposalRowCheck::Every);
         if (out->config.draft && out->config.draft->dflash2) {
             const auto domain =
                 proposal->indexed ? proposal->rows : out->resources.public_token_count;
@@ -171,7 +183,11 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     }
     loading::apply_storage_trades(bindings, out->config, out->weights, options);
     if (rank_tiers.empty()) { rank_tiers.assign(options.ranks, ops::current_device_tier()); }
-    loading::apply_rank_policies(bindings, rank_tiers);
+    if (rank_ccs.empty()) {
+        rank_ccs.assign(options.ranks, ops::current_device_compute_capability());
+    }
+    loading::apply_rank_policies(bindings, rank_tiers, rank_ccs, options.ada_fp8);
+    bindings.finalize_tally();
     loading::apply_device_layouts(bindings, out->weights, rank_tiers);
     if (options.overlay_vision()) {
         loading::apply_vision_overlay_placement(bindings, out->weights, mtp_parameters,
@@ -183,9 +199,16 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     for (const WeightId share : head_shares.shares) {
         head_shares.uses.push_back(bindings.use(share, "text/final_hidden"));
     }
+    // Drafts that read the text head's rows (a proposal head stored as a copy of them) read it
+    // through the head's own use: the head declares no drafter input beside a proposal head.
+    const bool head_rows = out->weights.proposal && out->weights.proposal->head_rows;
+    const auto draft_input = [&](std::string_view component) {
+        return head_rows ? std::string("text/final_hidden")
+                         : std::string(component) + "/final_hidden";
+    };
     if (out->weights.mtp) {
         out->weights.mtp->output_head_use =
-            bindings.use(out->weights.mtp->output_head, "mtp/final_hidden");
+            bindings.use(out->weights.mtp->output_head, draft_input("mtp"));
         // Drafts without a proposal head project the output head's shares through MTP's input.
         if (!out->weights.proposal && !head_shares.shares.empty()) {
             auto& drafts = out->weights.mtp->output_head_shares;
@@ -197,18 +220,19 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
         }
     }
     if (out->weights.draft) {
-        out->weights.draft->output_head_use =
-            bindings.use(out->weights.draft->output_head,
-                         std::string(options.speculative_component()) + "/final_hidden");
+        out->weights.draft->output_head_use = bindings.use(
+            out->weights.draft->output_head, draft_input(options.speculative_component()));
     }
-    out->pending         = std::move(bindings.weights);
-    out->materialization = std::move(binder).finish(
+    out->activation_tally = bindings.policy_tally();
+    out->pending          = std::move(bindings.weights);
+    out->materialization  = std::move(binder).finish(
         options.overlay_vision() ? EvictableWeightPool::kChunkBytes : 1);
     out->info.name       = reader.directory().metadata.value(
         "name", std::string(architecture_name(text.architecture)));
     out->info.metadata_json   = reader.directory().metadata.dump();
     out->info.provenance_json = reader.directory().provenance.dump();
     out->info.artifact_id     = reader.artifact_id();
+    out->info.expert_counts   = reader.directory().expert_counts;
     return LoadPlan(std::move(out));
 }
 
@@ -299,10 +323,11 @@ std::uint64_t head_stage_bytes(const artifact::Reader& reader, loading::Bindings
     if (options.proposal_enabled() && proposal) {
         // Sized only: plan_load checks the head's rows against the tokenizer's public tokens.
         const std::size_t first = bindings.weights.size();
-        const ProposalWeights bound = loading::bind_proposal(
-            bindings, *proposal, text, options, std::numeric_limits<std::uint32_t>::max());
+        const ProposalWeights bound =
+            loading::bind_proposal(bindings, *proposal, text, options,
+                                   std::numeric_limits<std::uint32_t>::max(), weights.output_head);
         if (proposal_head != nullptr) {
-            *proposal_head = parameter_bytes(reader, bindings, bound.head);
+            *proposal_head = bound.head_rows ? 0 : parameter_bytes(reader, bindings, bound.head);
         }
         out += bound_since(first);
     }
@@ -553,8 +578,9 @@ struct RankBytes {
 
 RankBytes rank_bytes(const artifact::Reader& reader, const LoadOptions& options,
                      const StageSizing& sizing, const std::filesystem::path& artifact_path,
-                     const std::vector<ops::DeviceTier>& rank_tiers) {
-    const LoadPlan plan = plan_load(reader, options, artifact_path, rank_tiers);
+                     const std::vector<ops::DeviceTier>& rank_tiers,
+                     const std::vector<int>& rank_ccs) {
+    const LoadPlan plan = plan_load(reader, options, artifact_path, rank_tiers, rank_ccs);
     const auto& text    = plan.config().text;
     RankBytes out;
     out.shares = plan.weights().text.tensor_shares;
@@ -576,6 +602,13 @@ RankBytes rank_bytes(const artifact::Reader& reader, const LoadOptions& options,
 }
 
 } // namespace
+
+bool stored_as_gguf(const artifact::Reader& reader, const std::string& name) {
+    const auto& bindings = reader.directory().bindings;
+    const auto found     = bindings.find(name);
+    return found != bindings.end() && !found->second.parts.empty() &&
+           is_gguf(reader.geometry(found->second.parts.front().object).format);
+}
 
 bool host_embedding_suits(const artifact::Reader& reader, const LoadOptions& options) {
     if (options.embedding_q4 || options.embedding_q6 || options.overlay_vision() ||
@@ -641,7 +674,8 @@ std::optional<std::vector<double>>
 refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                    const StageSizing& sizing, std::span<const std::int64_t> spare,
                    std::span<const double> speed, const std::filesystem::path& artifact_path,
-                   const std::vector<ops::DeviceTier>& rank_tiers) {
+                   const std::vector<ops::DeviceTier>& rank_tiers,
+                   const std::vector<int>& rank_ccs) {
     const std::size_t ranks = options.tensor_split.size();
     if (ranks < 2 || spare.size() != ranks || speed.size() != ranks) {
         throw std::invalid_argument(
@@ -669,7 +703,7 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
     // asked for, and each candidate must then fit every rank.
     const bool fits = rooms >= 1.0;
     const auto place = [&](const LoadOptions& at) {
-        return rank_bytes(reader, at, sizing, artifact_path, rank_tiers);
+        return rank_bytes(reader, at, sizing, artifact_path, rank_tiers, rank_ccs);
     };
     const RankBytes loaded = place(options);
     RankBytes placed;
@@ -825,6 +859,7 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
 
 std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                          const StartupObserver* observer,
+                                         const DiagnosticObserver* diagnostics,
                                          const artifact::MaterializeOptions& materialize) {
     if (!plan.impl_) { throw artifact::ArtifactError("load plan was already consumed"); }
     auto data = std::move(plan.impl_);
@@ -849,13 +884,14 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                     });
     }
     const auto& reader = *data->materialization.source;
+    const artifact::WeightValues weight_values = reader.weights();
     artifact::MaterializeOptions settled = materialize;
     settled.device_shortage_hint         = loading::device_experts_hint(
         data->options.expert_residency, std::holds_alternative<MoeConfig>(data->config.text.ffn));
     if (data->options.expert_residency == ExpertResidency::Host) {
         const auto pieces = loading::host_expert_pieces(reader, data->pending, data->weights);
-            order_pinned_experts(data->materialization, device, reader,
-                                 "qwen3.5-moe", pieces, data->options.expert_pinning);
+        order_pinned_experts(data->materialization, device, reader, "qwen3.5-moe", pieces,
+                             data->options.expert_pinning);
     }
     auto backing = artifact::materialize(reader,
                                          std::move(data->materialization), device, observer,
@@ -863,6 +899,20 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
     auto experts = loading::expert_sources(reader, data->pending, data->weights, backing,
                                             data->options, data->artifact_path);
     auto bound   = loading::resolve_weights(std::move(data->pending), backing);
+#if defined(NINFER_SM8X_COMPAT)
+    if (diagnostics && data->activation_tally.any()) {
+        // One line per load: the activation policy the stored weights actually run with, after
+        // the build's unit check and the rank-level --ada-fp8 decision. "demoted to A16 0" on an
+        // 89 build is the FP8 A8 route live; without --ada-fp8 (or in a build without the unit)
+        // an Ada rank demotes each stored A8 permission to A16.
+        runtime::publish_diagnostic(
+            *diagnostics, DiagnosticLevel::Info,
+            "activation policy: FP8-E4M3 A8 kept %zu use(s), demoted to A16 %zu; "
+            "NVFP4 A4 kept %zu, demoted %zu",
+            data->activation_tally.fp8_a8_kept, data->activation_tally.fp8_a8_demoted,
+            data->activation_tally.nvfp4_a4_kept, data->activation_tally.nvfp4_a4_demoted);
+    }
+#endif
     std::optional<VisionOverlayLayout> vision_overlay;
     if (data->options.overlay_vision()) {
         vision_overlay =
@@ -880,19 +930,18 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         // On the head's device, where the drafts' embedding, head and round state are.
         model->dspine_ = dspine::load_model(
             draft_path, device, observer,
-            artifact::MaterializeOptions{.suspendable = materialize.suspendable});
-    }
-    if (!model->options_.solospec.empty()) {
-        model->load_solospec(model->options_.solospec, device);
+            artifact::MaterializeOptions{.suspendable = materialize.suspendable}, weight_values);
     }
     return model;
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& path, LoadOptions options,
-                                  DeviceContext& device, const StartupObserver* observer) {
+                                  DeviceContext& device, const StartupObserver* observer,
+                                  const DiagnosticObserver* diagnostics) {
     artifact::Reader reader(path);
-    return materialize_model(plan_load(reader, options, path, rank_tiers(device)), device,
-                             observer);
+    return materialize_model(plan_load(reader, options, path, rank_tiers(device),
+                                       rank_compute_capabilities(device)),
+                             device, observer, diagnostics);
 }
 
 } // namespace ninfer::models::qwen3_5

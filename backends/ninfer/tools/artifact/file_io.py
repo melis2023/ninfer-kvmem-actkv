@@ -29,19 +29,27 @@ def open_read(path: str | os.PathLike[str]) -> int:
 
 
 def pread(fd: int, count: int, offset: int) -> bytes:
-    if hasattr(os, "pread"):
-        return os.pread(fd, count, offset)
-    with _SEEK_LOCK:
-        os.lseek(fd, offset, os.SEEK_SET)
-        chunks = []
-        remaining = count
-        while remaining:
-            chunk = os.read(fd, remaining)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        return b"".join(chunks)
+    """Read `count` bytes at `offset`, fewer only where the file ends first.
+
+    One call may return less: Linux moves at most 0x7ffff000 bytes a call, so a 2.95 GB tensor
+    (Flash's output matrix) arrives in two parts.
+    """
+
+    chunks = []
+    remaining = count
+    while remaining:
+        if hasattr(os, "pread"):
+            chunk = os.pread(fd, remaining, offset)
+        else:
+            with _SEEK_LOCK:
+                os.lseek(fd, offset, os.SEEK_SET)
+                chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+        offset += len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
 
 def pread_into(fd: int, buffer, offset: int) -> None:

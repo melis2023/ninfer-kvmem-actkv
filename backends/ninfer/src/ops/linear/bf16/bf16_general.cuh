@@ -115,26 +115,53 @@ __device__ __forceinline__ void unpack_bf16x8(const uint4& v, float (&out)[8]) {
     }
 }
 
-// One warp's output row of the GEMV form: lane `lane` of the warp that owns `row`.
-template <int T, class Out>
+// Vectors of a row a lane keeps in flight: eight in the sm_89 and later images, one in the others.
+// Qwen4-35B-A3B GSQ-RCO IQ2_S, one request: an RTX 4090 decoded 274.6 tok/s with eight and 273.5
+// with one, an RTX 3090 182.5 and 183.4. No sm_80, Turing or Volta card has run eight.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+constexpr std::int32_t kGemvFlight = 8;
+#else
+constexpr std::int32_t kGemvFlight = 1;
+#endif
+
+// One warp's output row of the GEMV form: lane `lane` of the warp that owns `row`. A lane takes
+// its vectors kGemvFlight at a time, the row's and then each token's all loaded before the first
+// product. Each token sums the vectors in row order. Lane zero passes the sums to the output store.
+template <int T, class Store>
 __device__ __forceinline__ void bf16_general_gemv_row(const __nv_bfloat16* __restrict__ x,
-                                                      const __nv_bfloat16* __restrict__ weight,
-                                                      Out* __restrict__ out, std::int32_t N,
-                                                      std::int32_t K, std::int32_t row,
-                                                      std::int32_t lane) {
+                                                       const __nv_bfloat16* __restrict__ weight,
+                                                       std::int32_t K, std::int32_t row,
+                                                       std::int32_t lane, Store store) {
     const auto* w = reinterpret_cast<const uint4*>(weight + static_cast<std::int64_t>(row) * K);
     const std::int32_t vectors = K / 8;
     float acc[T]               = {};
-    for (std::int32_t v = lane; v < vectors; v += 32) {
-        float wf[8];
-        unpack_bf16x8(__ldg(w + v), wf);
+#pragma unroll 1
+    for (std::int32_t first = lane; first < vectors; first += 32 * kGemvFlight) {
+        uint4 wv[kGemvFlight];
+#pragma unroll
+        for (int i = 0; i < kGemvFlight; ++i) {
+            wv[i] = first + 32 * i < vectors ? __ldg(w + first + 32 * i) : uint4{};
+        }
+        float wf[kGemvFlight][8];
+#pragma unroll
+        for (int i = 0; i < kGemvFlight; ++i) { unpack_bf16x8(wv[i], wf[i]); }
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-            float xf[8];
-            unpack_bf16x8(
-                *reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K + 8 * v), xf);
+            const auto* xt =
+                reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * K) + first;
+            uint4 xv[kGemvFlight];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) { acc[t] = fmaf(wf[i], xf[i], acc[t]); }
+            for (int i = 0; i < kGemvFlight; ++i) {
+                xv[i] = first + 32 * i < vectors ? xt[32 * i] : uint4{};
+            }
+#pragma unroll
+            for (int i = 0; i < kGemvFlight; ++i) {
+                if (first + 32 * i >= vectors) { break; }
+                float xf[8];
+                unpack_bf16x8(xv[i], xf);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) { acc[t] = fmaf(wf[i][e], xf[e], acc[t]); }
+            }
         }
     }
 #pragma unroll
@@ -144,11 +171,15 @@ __device__ __forceinline__ void bf16_general_gemv_row(const __nv_bfloat16* __res
             acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], offset);
         }
     }
-    if (lane == 0) {
+    if (lane == 0) { store(acc); }
+}
+
+template <int T, class Out>
+__device__ __forceinline__ void store_gemv_row(Out* out, std::int32_t stride, std::int32_t row,
+                                               const float (&acc)[T]) {
 #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            store_result(out + static_cast<std::int64_t>(t) * N + row, acc[t]);
-        }
+    for (int t = 0; t < T; ++t) {
+        store_result(out + static_cast<std::int64_t>(t) * stride + row, acc[t]);
     }
 }
 
@@ -161,39 +192,39 @@ __global__ void __launch_bounds__(kGemvWarps * 32)
                               static_cast<std::int32_t>(threadIdx.x >> 5);
     const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
     if (row >= N) { return; }
-    bf16_general_gemv_row<T, Out>(x, weight, out, N, K, row, lane);
+    bf16_general_gemv_row<T>(x, weight, K, row, lane, [&](const float (&acc)[T]) {
+        store_gemv_row(out, N, row, acc);
+    });
 }
 
-// Up to kGemvTogether GEMV-form products of one x in one launch: product i takes the blocks from
-// first_block[i], kGemvWarps rows each, and every row runs bf16_general_gemv_row as its own launch
-// runs it.
+// Product i starts at first_block[i]. Each block computes up to kGemvWarps rows with
+// the same FP32 reduction as a standalone launch.
 constexpr std::int32_t kGemvTogether = 4;
 
-template <class Out>
 struct GemvProducts {
     const __nv_bfloat16* weight[kGemvTogether];
-    Out* out[kGemvTogether];
+    void* out[kGemvTogether];
+    bool fp32[kGemvTogether];
     std::int32_t n[kGemvTogether];
+    std::int32_t out_stride[kGemvTogether];
     std::int32_t first_block[kGemvTogether];
     std::int32_t count;
 };
 
-template <int T, class Out>
+template <int T>
 __global__ void __launch_bounds__(kGemvWarps * 32)
     bf16_general_gemv_together_kernel(const __nv_bfloat16* __restrict__ x,
-                                      const GemvProducts<Out> products, std::int32_t K) {
+                                      const GemvProducts products, std::int32_t K) {
     // The block's product, its fields read at compile-time indices: an index known only at run
     // time made the kernel copy `products` to a 104-byte stack frame on every architecture.
     const auto block            = static_cast<std::int32_t>(blockIdx.x);
     const __nv_bfloat16* weight = products.weight[0];
-    Out* out                    = products.out[0];
     std::int32_t n              = products.n[0];
     std::int32_t first_block    = products.first_block[0];
 #pragma unroll
     for (int i = 1; i < kGemvTogether; ++i) {
         if (i < products.count && block >= products.first_block[i]) {
             weight      = products.weight[i];
-            out         = products.out[i];
             n           = products.n[i];
             first_block = products.first_block[i];
         }
@@ -202,7 +233,25 @@ __global__ void __launch_bounds__(kGemvWarps * 32)
                              static_cast<std::int32_t>(threadIdx.x >> 5);
     const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
     if (row >= n) { return; }
-    bf16_general_gemv_row<T, Out>(x, weight, out, n, K, row, lane);
+    bf16_general_gemv_row<T>(x, weight, K, row, lane, [&](const float (&acc)[T]) {
+        // Select the destination after the reduction to shorten its register lifetime.
+        void* out               = products.out[0];
+        bool fp32               = products.fp32[0];
+        std::int32_t out_stride = products.out_stride[0];
+#pragma unroll
+        for (int i = 1; i < kGemvTogether; ++i) {
+            if (i < products.count && block >= products.first_block[i]) {
+                out        = products.out[i];
+                fp32       = products.fp32[i];
+                out_stride = products.out_stride[i];
+            }
+        }
+        if (fp32) {
+            store_gemv_row(static_cast<float*>(out), out_stride, row, acc);
+        } else {
+            store_gemv_row(static_cast<__nv_bfloat16*>(out), out_stride, row, acc);
+        }
+    });
 }
 
 } // namespace ninfer::ops::detail

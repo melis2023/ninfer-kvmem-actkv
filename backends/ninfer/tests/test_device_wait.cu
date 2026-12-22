@@ -1,13 +1,14 @@
 // A device that never finishes work ends the process: a wait on a thread with a watch, a wait on a
 // thread without one, and, with no thread waiting at all, the probe the device's DeviceContext
-// starts. A long wait the device's host service keeps answering, host work on a watched thread, a
-// stopped process and NINFER_DEVICE_STALL_SECONDS=0 do not end it. The device is held by kernels
-// that spin until a host-mapped flag is set, so its work does not finish, with no CUDA error, until
-// the test lets it go -- the state of the 2026-11-07 AI Farm incident. Each case runs in a child
-// process (the stall ends its process), started before the parent touches CUDA.
+// starts. A long wait the device's host service keeps answering, host work on a watched thread, an
+// idle device, a stopped process and NINFER_DEVICE_STALL_SECONDS=0 do not end it. The device is
+// held by kernels that spin until a host-mapped flag is set, so its work does not finish, with no
+// CUDA error, until the test lets it go -- the state of the 2026-11-07 AI Farm incident. Each case
+// runs in a child process (the stall ends its process), started before the parent touches CUDA.
 
 #include "core/cuda_host_handshake.h"
 #include "core/device.h"
+#include "core/device_poll.cuh"
 #include "core/device_wait.h"
 #include "cuda_availability.h"
 
@@ -48,7 +49,7 @@ void set_limit(const char* seconds) {
 
 __global__ void spin_until_set(const unsigned int* flag) {
     cuda::atomic_ref<const unsigned int, cuda::thread_scope_system> released(*flag);
-    while (released.load(cuda::memory_order_acquire) == 0) { __nanosleep(1000); }
+    while (released.load(cuda::memory_order_acquire) == 0) { ninfer::core::device_poll_pause(1000); }
 }
 
 // The device's stream held by spin_until_set until release(): one block, or as many as every
@@ -138,6 +139,19 @@ int probe_stall() {
     std::this_thread::sleep_for(milliseconds(10000));
     std::fprintf(stderr, "the probe let a held device pass\n");
     return 3;
+}
+
+// Past the window of its last use (the one-second limit here) the device is not probed, so a held
+// one ends nothing until a request for it arrives.
+int idle_device(bool request) {
+    set_limit("1");
+    ninfer::DeviceContext device(0);
+    std::this_thread::sleep_for(milliseconds(2000));
+    HeldDevice held(device, HeldDevice::Extent::every_block_slot);
+    if (request) { ninfer::note_device_use(device.device); }
+    std::this_thread::sleep_for(milliseconds(4000));
+    held.release();
+    return 0;
 }
 
 // The wait lasts three limits while a host service answers the device every 100 ms, then the
@@ -314,6 +328,23 @@ int main() {
     }
     int failures = check(probe.exited && probe.status == 0, "the device query failed", probe);
 
+    const Outcome traced = run_child([] {
+        setenv("NINFER_CUDA_STAGE_SYNC", "1", 1);
+        CUDA_CHECK(cudaSetDevice(0));
+        NINFER_CUDA_STAGE("verify.target");
+        return 0;
+    });
+    failures += check(traced.exited && traced.status == 0 &&
+                          says(traced, "[cuda-stage] device=0 stage=verify.target status=cudaSuccess"),
+                      "the stage wait must identify the device and the completed stage", traced);
+    const Outcome quiet = run_child([] {
+        unsetenv("NINFER_CUDA_STAGE_SYNC");
+        NINFER_CUDA_STAGE("decode");
+        return 0;
+    });
+    failures += check(quiet.exited && quiet.status == 0 && !says(quiet, "[cuda-stage]"),
+                      "ordinary inference must not trace CUDA stages", quiet);
+
     const Outcome stalled = run_child(stall);
     failures += check(stalled.signal == SIGABRT, "a stalled wait did not end the process", stalled);
     failures += check(says(stalled, "ninfer: the test worker (thread ") &&
@@ -347,6 +378,13 @@ int main() {
     failures += check(says(probed, "ninfer: CUDA device 0 has not finished a probe"),
                       "the probe message does not name the device", probed);
     failures += check(probed.seconds < 9.0, "the probe took too long to end the process", probed);
+
+    const Outcome resting = run_child([] { return idle_device(false); });
+    failures += check(resting.exited && resting.status == 0, "an idle device was probed", resting);
+    const Outcome requested = run_child([] { return idle_device(true); });
+    failures += check(requested.signal == SIGABRT &&
+                          says(requested, "ninfer: CUDA device 0 has not finished a probe"),
+                      "a request for an idle device did not start its probes", requested);
 
     const Outcome served = run_child(answered);
     failures += check(served.exited && served.status == 0,

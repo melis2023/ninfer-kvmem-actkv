@@ -357,6 +357,9 @@ void linear_topk_q8_m64_launch(const Tensor& hidden, const Weight& head, std::in
         unified::linear_topk_q8_m64_launch(hidden, head, valid_rows, workspace, stream);
         return;
     }
+    if (workspace.tile_columns == 96 && workspace.block_k == 64) {
+        return launch_tile<96, 64, 64>(hidden, head, valid_rows, workspace, stream);
+    }
     switch (workspace.tile_columns) {
     case 32:
         return launch_tile<32, 128, 128>(hidden, head, valid_rows, workspace, stream);

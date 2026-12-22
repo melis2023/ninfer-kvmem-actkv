@@ -8,7 +8,6 @@
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/load/bindings.h"
-#include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_tier.h"
 
 #include <array>
@@ -22,15 +21,8 @@ namespace {
 
 using qwen3_5::loading::Bindings;
 using qwen3_5::loading::ParameterPiece;
+using qwen3_5::stored_as_gguf;
 using Range = std::pair<std::uint64_t, std::uint64_t>;
-
-// Whether `name`'s stored blocks are ggml's (the local fork has no qwen3_5::stored_as_gguf).
-bool stored_as_gguf(const artifact::Reader& reader, const std::string& name) {
-    const auto& bindings = reader.directory().bindings;
-    const auto found     = bindings.find(name);
-    if (found == bindings.end() || found->second.parts.empty()) { return false; }
-    return is_gguf(reader.geometry(found->second.parts.front().object).format);
-}
 
 ParameterPiece rows_of(std::vector<Range> ranges) {
     return {ParameterPiece::Cut::Rows, std::move(ranges)};
@@ -466,9 +458,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     std::vector<int> ccs;
     for (std::size_t r = 0; r < ranks; ++r) {
         tiers.push_back(ops::device_tier(device.rank(r).device));
-        ccs.push_back(ops::detail::current_device_compute_capability(device.rank(r).device));
+        ccs.push_back(ops::device_compute_capability(device.rank(r).device));
     }
-    qwen3_5::loading::apply_rank_policies(b, tiers);
+    qwen3_5::loading::apply_rank_policies(b, tiers, ccs, false);
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
     auto backing         = artifact::materialize(reader, std::move(materialization), device,

@@ -2,12 +2,13 @@
 
 // Inkling 2's KV-cache storage (--kv-dtype). A cache row is one KV head of one position, its
 // 128 values in one block: codes and scales in two planes of a visit (executor.cpp). The codings
-// are the engine's 128-wide row codings (ops/kv_cache/row128.h): Int8G64, Int4G32, Lloyd4 and
-// MXFP8.
+// are the engine's 128-wide row codings (ops/kv_cache/row128.h).
 //
 // Only the eight full-attention visits store planes (int8: Int8G64 keys and values; rk8v4:
 // Int8G64 keys and Int4G32 values; rk4v4: Lloyd4 keys and Int4G32 values; mxfp8: Mxfp8 keys and
-// values); the windowed visits' rings, the convolution histories and the DSpark drafter's caches
+// values; fp8: Fp8Row keys and values; nvfp4: Nvfp4G16 keys and values; k8v4: Fp8Row keys and
+// Nvfp4G16 values; rk4v4-e8 and rk2v4-e8: Int4E8 or RootE8 keys and Int4G32 values; bf16p is
+// refused, its packing keeping BF16 values where the cache holds F16); the windowed visits' rings, the convolution histories and the DSpark drafter's caches
 // stay F16 whatever the flag says. Rounding the rings' rows to MXFP8 as well raised WikiText's
 // mean NLL (+0.029% against +0.024% over 67,977 tokens, +0.091% against +0.015% over 9,718) and
 // saves no memory, since a ring's size does not grow with the context. The rows are stored

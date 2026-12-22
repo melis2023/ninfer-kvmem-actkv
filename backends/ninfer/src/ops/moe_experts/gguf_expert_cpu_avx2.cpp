@@ -72,10 +72,10 @@ void geglu_avx2(const float* gate, const float* up, std::size_t count, std::uint
     for (; i < count; ++i) { out[i] = float_to_bf16(ops::gelu_tanh(gate[i]) * up[i]); }
 }
 
-// DeepSeek-V4.1's clamped middle (clamped_swiglu_scalar) eight values at a time: BF16 rounding to
-// nearest even by the word's carry, min and max of finite values, silu.h's SiLU.
+// The clamped middle (clamped_swiglu_scalar) eight values at a time: BF16 rounding of the inputs to
+// nearest even by the word's carry where `bf16_inputs`, min and max of finite values, silu.h's SiLU.
 void clamped_swiglu_avx2(const float* gate, const float* up, std::size_t count, float scale,
-                         float limit, std::uint16_t* out) {
+                         float limit, bool bf16_inputs, std::uint16_t* out) {
     const __m256 one = _mm256_set1_ps(1.0F), s = _mm256_set1_ps(scale);
     const __m256 high = _mm256_set1_ps(limit), low = _mm256_set1_ps(-limit);
     const auto bf16r = [](__m256 v) {
@@ -84,16 +84,17 @@ void clamped_swiglu_avx2(const float* gate, const float* up, std::size_t count, 
         const __m256i up16 = _mm256_add_epi32(_mm256_add_epi32(bits, _mm256_set1_epi32(0x7FFF)), odd);
         return _mm256_castsi256_ps(_mm256_and_si256(up16, _mm256_set1_epi32(static_cast<int>(0xFFFF0000U))));
     };
+    const auto in = [&](__m256 v) { return bf16_inputs ? bf16r(v) : v; };
     std::size_t i = 0;
     alignas(32) float products[8];
     for (; i + 8 <= count; i += 8) {
-        const __m256 g    = _mm256_min_ps(bf16r(_mm256_mul_ps(_mm256_loadu_ps(gate + i), s)), high);
-        const __m256 u    = _mm256_min_ps(_mm256_max_ps(bf16r(_mm256_mul_ps(_mm256_loadu_ps(up + i), s)), low), high);
+        const __m256 g    = _mm256_min_ps(in(_mm256_mul_ps(_mm256_loadu_ps(gate + i), s)), high);
+        const __m256 u    = _mm256_min_ps(_mm256_max_ps(in(_mm256_mul_ps(_mm256_loadu_ps(up + i), s)), low), high);
         const __m256 silu = _mm256_div_ps(g, _mm256_add_ps(one, exp_ps(negated(g))));
         _mm256_store_ps(products, _mm256_mul_ps(silu, u));
         for (int j = 0; j < 8; ++j) { out[i + j] = float_to_bf16(products[j]); }
     }
-    clamped_swiglu_scalar(gate + i, up + i, count - i, scale, limit, out + i);
+    clamped_swiglu_scalar(gate + i, up + i, count - i, scale, limit, bf16_inputs, out + i);
 }
 
 } // namespace ninfer::ops::gguf_cpu_detail

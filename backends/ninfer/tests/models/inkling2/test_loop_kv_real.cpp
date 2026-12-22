@@ -11,13 +11,15 @@
 // for the far field, a decode step, a verification of four rows kept up to its second, and a
 // decode step after it. Then the shared mode's images: they hold four of the eight full-attention
 // visits' rows a position (LastAll also 20 of the 40 rings), and a sequence loaded from one decodes
-// as the sequence it came from.
+// as the sequence it came from. For each quantized or sealed format, compare paged and dense
+// per-pass logits on the same calls, including a partial page, a rejected suffix and image restore.
 
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "models/inkling2/executor.h"
 #include "models/inkling2/kv_format.h"
 #include "models/inkling2/model.h"
+#include "models/sealed_sequences.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -86,10 +88,11 @@ bool shared(const ink::TextConfig& c, LoopKvCache mode, std::uint32_t layer, std
 }
 
 // A per-pass executor's image at `position`: each visit's caches in visit order (a full visit's
-// rows below the position, a windowed visit's two rings), then the convolution histories.
+// rows below the position and a sealed one's edge store, a windowed visit's two rings), then the
+// convolution histories.
 struct Layout {
     std::vector<std::size_t> offset, bytes;
-    std::size_t ring = 0, full_position = 0;
+    std::size_t ring = 0, full_position = 0, edges = 0;
 };
 
 Layout layout(const ink::Model& model, KvCacheStorage storage, const ink::Executor& executor,
@@ -104,19 +107,30 @@ Layout layout(const ink::Model& model, KvCacheStorage storage, const ink::Execut
     Layout out;
     out.full_position = f.quantized() ? heads * (plane(f.key.coding) + plane(f.value.coding))
                                       : 2 * heads * d * sizeof(__half);
+    if (f.sealed()) {
+        const ops::AttentionHeadGeometry geometry{.head_dim = std::int32_t(d),
+                                                  .query_heads =
+                                                      std::int32_t(c.num_attention_heads),
+                                                  .kv_heads = std::int32_t(heads)};
+        out.full_position = models::SealedSequences::position_bytes(storage, geometry, false) +
+                            models::SealedSequences::position_bytes(storage, geometry, true);
+        out.edges = models::SealedSequences::edge_bytes(geometry);
+    }
     const std::size_t history = schedule.size() * std::size_t(ink::Executor::kHistory) *
                                 (2 * heads * d + 2 * std::size_t(c.hidden_size)) * 4;
     std::size_t windowed = 0;
     for (const auto& [layer, pass] : schedule) { windowed += c.full_attention[layer] ? 0 : 1; }
-    out.ring = (executor.image_bytes(0) - history) / windowed;
+    const std::size_t fixed = history + (schedule.size() - windowed) * out.edges;
+    out.ring                = (executor.image_bytes(0) - fixed) / windowed;
     std::size_t at = 0;
     for (const auto& [layer, pass] : schedule) {
         out.offset.push_back(at);
-        out.bytes.push_back(c.full_attention[layer] ? position * out.full_position : out.ring);
+        out.bytes.push_back(c.full_attention[layer] ? position * out.full_position + out.edges
+                                                    : out.ring);
         at += out.bytes.back();
     }
     if (at + history != executor.image_bytes(position) ||
-        windowed * out.ring + history != executor.image_bytes(0)) {
+        windowed * out.ring + fixed != executor.image_bytes(0)) {
         throw std::runtime_error("the per-pass image is not laid out as the test reads it");
     }
     return out;
@@ -162,6 +176,8 @@ ink::ExecutorOptions executor_options(KvCacheStorage storage, LoopKvCache mode) 
 
 void compare_calls(const ink::Model& model, DeviceContext& device, KvCacheStorage storage,
                    const char* format, LoopKvCache mode) {
+    // With no shared loop visits the second executor uses a shared page pool.
+    const bool paged = mode == LoopKvCache::PerPass;
     const std::vector<std::int32_t> first = tokens(1500, 1), second = tokens(700, 2),
                                     more = tokens(8, 3);
     // The calls: each returns its logits.
@@ -204,19 +220,28 @@ void compare_calls(const ink::Model& model, DeviceContext& device, KvCacheStorag
         reference.warm_up();
         reference.reset(0);
         for (std::size_t i = 0; i < calls.size(); ++i) {
-            if (i > 0) { transplant(model, storage, reference, 0, mode); }
+            if (!paged && i > 0) { transplant(model, storage, reference, 0, mode); }
             expected.push_back(calls[i].second(reference));
         }
     }
-    ink::Executor shared_store(model, device, executor_options(storage, mode));
+    auto options = executor_options(storage, mode);
+    if (paged) { options.paged_kv_budget_bytes = 80ULL << 20; }
+    ink::Executor shared_store(model, device, options);
     shared_store.warm_up();
     shared_store.reset(0);
+    if (paged) {
+        shared_store.reset(1);
+        expect(shared_store.reserve_pages(0, 4096), "one full lane fits");
+        shared_store.trim_pages(0, 1500);
+        expect(shared_store.held_pages(0) == 24, "trim retains the partial last page");
+        expect(shared_store.reserve_pages(1, 1500), "the second lane can take returned pages");
+        expect(shared_store.reserve_pages(0, 2210), "grow a lane across a gap in its page IDs");
+    }
     for (std::size_t i = 0; i < calls.size(); ++i) {
         const auto got = calls[i].second(shared_store);
-        expect(got == expected[i], std::string(format) + ", " + mode_name(mode) + ": " +
-                                       calls[i].first +
-                                       " reads the last pass's past as the per-pass reference "
-                                       "does, bit for bit");
+        expect(got == expected[i], std::string(format) + ", " +
+                                     (paged ? "paged" : mode_name(mode)) + ": " +
+                                     calls[i].first + " matches the reference bit for bit");
     }
     // A sequence loaded from the shared mode's image decodes as the sequence it came from.
     const std::uint32_t at    = shared_store.position(0);
@@ -306,9 +331,14 @@ int main() {
         {KvCacheStorage::Int8Group64, "int8"},
         {KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, "rk8v4"},
         {KvCacheStorage::RotatedLloyd4KeyInt4Value, "rk4v4"},
+        {KvCacheStorage::SealedK4V4, "sk4v4"},
+        {KvCacheStorage::SealedK2V2, "sk2v2"},
     };
     for (const auto& [storage, name] : formats) {
         compare_calls(*model, device, storage, name, LoopKvCache::LastFull);
+        if (const ink::KvFormat f = ink::kv_format(storage); f.quantized() || f.sealed()) {
+            compare_calls(*model, device, storage, name, LoopKvCache::PerPass);
+        }
     }
     compare_calls(*model, device, KvCacheStorage::Mxfp8, "mxfp8", LoopKvCache::LastAll);
 

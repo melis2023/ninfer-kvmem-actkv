@@ -22,6 +22,7 @@
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/small_t_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/small_t_policy.h"
 #include "ops/softmax_attention/dense/causal_cache/small_t_reduce_launch.h"
+#include "ops/softmax_attention/dense/causal_cache/sm60/small_t_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/sm70/small_t_shape.h"
 
 #include <cstdint>
@@ -132,6 +133,9 @@ std::int32_t causal_small_t_launch_capacity(CausalAttentionExecutionEnvelope env
 // tier when it routes one.
 template <typename Geometry>
 int i8_partial_ctas_per_sm(std::int32_t tokens, std::int32_t window, KvCacheStorage storage) {
+#if defined(NINFER_TIER_PASCAL)
+    if (current_device_pascal()) { return tokens == 1 ? 2 : 1; }
+#endif
 #if defined(NINFER_TIER_VOLTA)
     if (current_device_volta()) {
         // Volta's kernel (int8/small_t_sm70.cuh) holds its own count, from its registers and shared
@@ -147,10 +151,9 @@ int i8_partial_ctas_per_sm(std::int32_t tokens, std::int32_t window, KvCacheStor
         return ctas;
     }
 #endif
-    if (const int routed =
-            small_t_i8_routed_ctas_per_sm(Geometry::ModelQHeads, storage, tokens, window);
-        routed > 0) {
-        return routed;
+    if (const auto routed = small_t_i8_routed_tier(Geometry::GroupSize, Geometry::ModelQHeads,
+                                                   storage, tokens, window)) {
+        return small_t_i8_tier_shape(*routed).ctas_per_sm;
     }
     if (tokens >= 6) { return window > 8198 ? 2 : 1; }
     if (tokens == 5) { return window > (Geometry::GroupSize == 6 ? 1029 : 4096) ? 2 : 1; }
@@ -277,6 +280,16 @@ void causal_attention_small_t_launch_for(const Tensor& q, CacheInput input, cons
         }
     }
     if (!i8_family || kCausalPackedInput<CacheInput>) {
+#if defined(NINFER_TIER_PASCAL)
+        if (current_device_pascal()) {
+            if constexpr (kCausalPackedInput<CacheInput>) {
+                throw std::invalid_argument(
+                    "causal_softmax_attention: --kv-dtype bf16p needs sm_75 or newer");
+            } else {
+                launch_small_t_bf16_sm60<Geometry, CacheInput>(partial, input);
+            }
+        } else
+#endif
 #if defined(NINFER_TIER_VOLTA)
         if (current_device_volta()) {
             if constexpr (kCausalPackedInput<CacheInput>) {
@@ -424,8 +437,7 @@ void causal_attention_small_t_load_modules(std::int32_t q_heads, std::int32_t kv
         std::int32_t widest_tile = 0;
         for (std::int32_t width = 4; width <= std::min(max_width, 2 * kWidest); ++width) {
             widest_tile = std::max(widest_tile, causal_attention_parallel_tile_width(
-                                                    Geometry::ModelQHeads, width, 1, storage,
-                                                    false));
+                                                    Geometry::ModelQHeads, width, 1, storage));
         }
         small_t_i8_load_modules<Geometry, CausalCachedInput>(widest_tile);
     });
@@ -433,8 +445,8 @@ void causal_attention_small_t_load_modules(std::int32_t q_heads, std::int32_t kv
 
 std::int32_t causal_attention_parallel_tile_width(std::int32_t q_heads, std::int32_t width,
                                                   std::int32_t batch_size,
-                                                  KvCacheStorage storage, bool full_visible) {
-    if (full_visible || batch_size != 1 || !kv_cache_is_int8_family(storage)) { return 0; }
+                                                  KvCacheStorage storage) {
+    if (batch_size != 1 || !kv_cache_is_int8_family(storage)) { return 0; }
     static const int forced = [] {
         const char* value = std::getenv("NINFER_ATTN_PARALLEL_TILES");
         return value == nullptr ? -1 : (value[0] == '1' ? 1 : 0);

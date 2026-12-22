@@ -15,7 +15,9 @@
 //    positions, nothing for the rows that complete no group.
 //  - index_scores of decode rows and of a chunk's rows in fours, with and without candidate blocks;
 //    select_topk and select_candidates with ties (both zeros among them), -inf and NaN scores,
-//    fewer selectable positions or blocks than chosen, and rows over several 1024-value chunks;
+//    fewer selectable positions or blocks than chosen, and rows over several 1024-value chunks,
+//    in one CTA a row and split into parts (rows of several lengths under one grid, parts with
+//    few or no selectable values), the split counters back at zero;
 //    select_candidates' block maxima in rows of the blocks a row sees, under masks of a
 //    1,000,000-position context, and its refusal of a shorter scratch row.
 //    candidate_lists against each group's union of masks; index_scores and select_topk over listed
@@ -371,6 +373,132 @@ void gemm(int m, int n, int depth, std::mt19937& rng) {
     }
     report(worst <= 1e-5, "gemm_f32 " + std::to_string(m) + "x" + std::to_string(depth) + ", " +
                               std::to_string(n) + " rows: worst " + num(worst));
+}
+
+void swiglu_vector_q8() {
+    std::mt19937 rng(4118);
+    for (const int width : {32, 288, kWidth}) {
+        constexpr int pairs = 2 * kTopK;
+        const int stride    = 2 * width + 4;
+        std::vector<float> input(stride * pairs);
+        std::uniform_real_distribution<float> draw(-12.0f, 12.0f);
+        for (float& v : input) { v = draw(rng); }
+        DeviceBuffer x = upload(input), scale = upload(std::vector<float>{1.0f, 4.0f});
+        const auto bytes = gguf::vector_activation_bytes(width, pairs);
+        DeviceBuffer mid(width * pairs * sizeof(bf16)), ref(bytes), fused(bytes);
+        for (bool scaled : {false, true}) {
+            const float* sc = scaled ? as<float>(scale) : nullptr;
+            k::clamped_swiglu(as<float>(x), stride, pairs, width, 7.0f, sc, kTopK, as<bf16>(mid),
+                              width, nullptr);
+            gguf::quantize_vector_activation(as<bf16>(mid), width, pairs, nullptr, ref.p, nullptr);
+            k::clamped_swiglu_vector(as<float>(x), stride, pairs, width, 7.0f, sc, kTopK, fused.p,
+                                     nullptr);
+            sync("clamped_swiglu_vector");
+            report(download<std::uint8_t>(ref, bytes) == download<std::uint8_t>(fused, bytes),
+                   "SwiGLU q8_1 width=" + std::to_string(width) +
+                       (scaled ? " scaled" : " unscaled"));
+        }
+    }
+}
+
+// Independent FP64 SwiGLU followed by the specified BF16 and planar Q8_1 boundaries.
+// The inputs are binary fractions away from SiLU rounding ties. One zero block tests d=0.
+void swiglu_vector_oracle(int tokens, int top) {
+    const int pairs = tokens * top;
+    const int stride = 2 * kWidth + 4;
+    std::vector<float> x(pairs * stride), scales(tokens);
+    for (int t = 0; t < tokens; ++t) { scales[t] = std::ldexp(1.0f, t % 3); }
+    const int values = pairs * kWidth;
+    std::vector<std::uint8_t> expected(values + values / 32 * 4);
+    for (int row = 0; row < pairs; ++row) {
+        float* input = x.data() + row * stride;
+        const float scale = scales[row / top];
+        for (int i = 0; i < kWidth; i += 32) {
+            float block[32];
+            float maximum = 0.0f;
+            const int offset = row * kWidth + i;
+            for (int lane = 0; lane < 32; ++lane) {
+                const int j = i + lane;
+                input[j] = float((row + j) % 17 - 8);
+                input[kWidth + j] = offset == 0 ? 0.0f :
+                    std::ldexp(float((3 * row + j) % 19 - 9), -(lane % 15));
+                const double g = std::min<double>(bf(input[j] * scale), 7.0);
+                const double u = std::clamp<double>(bf(input[kWidth + j] * scale), -7.0, 7.0);
+                block[lane] = bf(g / (1.0 + std::exp(-g)) * u);
+                maximum = std::max(maximum, std::abs(block[lane]));
+            }
+            const float d = maximum / 127.0f;
+            for (int lane = 0; lane < 32; ++lane) {
+                const int q = maximum == 0 ? 0 : int(std::round(block[lane] / d));
+                expected[offset + lane] = static_cast<std::uint8_t>(q);
+            }
+            // The unquantized sum uses the warp's halving tree in FP32.
+            for (int step = 16; step; step /= 2) {
+                for (int j = 0; j < step; ++j) { block[j] += block[j + step]; }
+            }
+            const __half ds[] = {__float2half(d), __float2half(block[0])};
+            std::memcpy(expected.data() + values + offset / 32 * 4, ds, sizeof(ds));
+        }
+    }
+    DeviceBuffer input = upload(x), scale = upload(scales), packed(expected.size());
+    k::clamped_swiglu_vector(as<float>(input), stride, pairs, kWidth, 7.0f, as<float>(scale),
+                             top, packed.p, nullptr);
+    sync("SwiGLU Q8_1 oracle");
+    report(download<std::uint8_t>(packed, expected.size()) == expected,
+           "SwiGLU Q8_1 oracle T=" + std::to_string(tokens) + " K=" + std::to_string(top));
+}
+
+void local_vector_routes() {
+    constexpr int begin = 7;
+    for (int experts : {1, 127, kExperts, 512}) {
+        for (int pairs : {1, 6, 48, 64}) {
+            std::vector<std::int32_t> ids(pairs);
+            for (int i = 0; i < pairs; ++i) {
+                ids[i] = i % 5 == 0   ? begin - 1
+                         : i % 5 == 1 ? begin + experts
+                         : i % 5 == 2 ? begin + experts - 1
+                                      : begin + (i * 17) % experts;
+            }
+            auto input = upload(ids);
+            DeviceBuffer local(pairs * sizeof(std::int32_t));
+            std::vector<std::int32_t> expected(pairs, -1);
+            for (int i = 0; i < pairs; ++i) {
+                if (ids[i] >= begin && ids[i] < begin + experts) { expected[i] = ids[i] - begin; }
+            }
+            DeviceBuffer space(gguf::moe_routing_bytes(experts, pairs));
+            const auto r =
+                gguf::moe_local_sort_vector(as<std::int32_t>(input), pairs, begin, begin + experts,
+                                            as<std::int32_t>(local), space.p, nullptr);
+            sync("moe_local_sort_vector");
+            const auto read = [](const std::int32_t* src, int count) {
+                std::vector<std::int32_t> out(count);
+                if (count) {
+                    check(cudaMemcpy(out.data(), src, count * sizeof(*src), cudaMemcpyDeviceToHost),
+                          "read routing");
+                }
+                return out;
+            };
+            std::vector<std::int32_t> active, sorted, bounds{0};
+            for (int e = 0; e < experts; ++e) {
+                for (int i = 0; i < pairs; ++i) {
+                    if (ids[i] == begin + e) { sorted.push_back(i); }
+                }
+                if (int(sorted.size()) != bounds.back()) { active.push_back(e); }
+                bounds.push_back(int(sorted.size()));
+            }
+            // Atomic scatter does not define the order within one expert.
+            auto got = read(r.sorted, bounds.back());
+            for (int e : active) {
+                std::sort(got.begin() + bounds[e], got.begin() + bounds[e + 1]);
+            }
+            report(download<std::int32_t>(local, pairs) == expected &&
+                       read(r.bounds, experts + 1) == bounds &&
+                       read(r.active_count, 1)[0] == int(active.size()) &&
+                       read(r.active, int(active.size())) == active && got == sorted,
+                   "local vector routes experts=" + std::to_string(experts) +
+                       " pairs=" + std::to_string(pairs));
+        }
+    }
 }
 
 void hyper_connections(int tokens, int iterations, std::mt19937& rng) {
@@ -1183,8 +1311,32 @@ std::vector<float> score_row(int n, int pattern, std::mt19937& rng) {
     return v;
 }
 
+// A split selection's choices and counters for t rows of `parts` parts of `count` (none for one
+// part); the counters start at zero and must end there.
+struct SplitScratch {
+    DeviceBuffer chosen, done;
+    k::SelectSplit split;
+    SplitScratch(int t, int parts, int count)
+        : chosen(std::size_t(t) * std::max(parts, 1) * count * 4), done(std::size_t(t) * 4) {
+        chosen.fill(0x7F);
+        done.fill(0);
+        split = {.parts  = parts,
+                 .chosen = parts > 1 ? as<std::int32_t>(chosen) : nullptr,
+                 .done   = parts > 1 ? as<unsigned>(done) : nullptr};
+    }
+    // Counters left nonzero after the call.
+    std::size_t stray(int t) {
+        const auto left = download<std::uint32_t>(done, std::size_t(t));
+        return std::size_t(std::count_if(left.begin(), left.end(), [](std::uint32_t v) { return v != 0; }));
+    }
+};
+
+std::string split_name(int parts) {
+    return parts > 1 ? ", " + std::to_string(parts) + " parts" : std::string();
+}
+
 void select_topk(const std::vector<int>& positions, int ratio, int count, int pattern,
-                 std::mt19937& rng) {
+                 std::mt19937& rng, int parts = 1) {
     const int t = int(positions.size());
     std::vector<int> n(static_cast<std::size_t>(t));
     for (int r = 0; r < t; ++r) { n[std::size_t(r)] = (positions[std::size_t(r)] + 1) / ratio; }
@@ -1197,11 +1349,12 @@ void select_topk(const std::vector<int>& positions, int ratio, int count, int pa
     }
     DeviceBuffer ds = upload(scores), dp = upload(ints(positions)), out(std::size_t(t) * count * 4);
     out.fill(0x7F);
-    k::select_topk(as<float>(ds), width, t, as<std::int32_t>(dp), ratio, count,
-                   as<std::int32_t>(out), nullptr);
+    SplitScratch scratch(t, parts, count);
+    k::select_topk(as<float>(ds), width, t, as<std::int32_t>(dp), ratio, count, k::ListedRows{},
+                   as<std::int32_t>(out), nullptr, scratch.split);
     sync("select_topk");
     const auto got    = download<std::int32_t>(out, std::size_t(t) * count);
-    std::size_t wrong = 0;
+    std::size_t wrong = scratch.stray(t);
     for (int r = 0; r < t; ++r) {
         const float* row = scores.data() + std::size_t(r) * width;
         std::vector<int> order;
@@ -1219,14 +1372,15 @@ void select_topk(const std::vector<int>& positions, int ratio, int count, int pa
     std::string sizes;
     for (const int v : n) { sizes += (sizes.empty() ? "" : ",") + std::to_string(v); }
     report(wrong == 0, "select_topk " + std::to_string(count) + " of " + sizes + " (pattern " +
-                           std::to_string(pattern) + "): " + std::to_string(wrong) + " wrong");
+                           std::to_string(pattern) + split_name(parts) + "): " +
+                           std::to_string(wrong) + " wrong");
 }
 
 // `context` > 0 sizes the masks for a context of that many positions, far past the rows' own (a
 // chunk's rows early in a long context); the block maxima then still take one row of the blocks
 // the rows see, followed by a guard the kernel must not write.
 void select_candidates(const std::vector<int>& positions, int ratio, int keep, int pattern,
-                       std::mt19937& rng, int context = 0) {
+                       std::mt19937& rng, int context = 0, int parts = 1) {
     constexpr int block = 8;
     const int t         = int(positions.size());
     std::vector<int> n(static_cast<std::size_t>(t));
@@ -1256,12 +1410,14 @@ void select_candidates(const std::vector<int>& positions, int ratio, int keep, i
                  scratch((std::size_t(t) * stride + kGuard) * 4);
     mask.fill(0xFF);
     scratch.fill(0x5A);
+    SplitScratch split(t, parts, keep);
     k::select_candidates(as<float>(ds), width, t, as<std::int32_t>(dp), ratio, block, keep,
-                         as<std::uint32_t>(mask), words, as<float>(scratch), stride, nullptr);
+                         as<std::uint32_t>(mask), words, as<float>(scratch), stride, nullptr,
+                         split.split);
     sync("select_candidates");
     const auto got    = download<std::uint32_t>(mask, std::size_t(t) * words);
     const auto tail   = download<std::uint32_t>(scratch, std::size_t(t) * stride + kGuard);
-    std::size_t wrong = 0;
+    std::size_t wrong = split.stray(t);
     for (std::size_t i = std::size_t(t) * stride; i < tail.size(); ++i) {
         wrong += tail[i] != 0x5A5A5A5AU ? 1 : 0;
     }
@@ -1293,7 +1449,7 @@ void select_candidates(const std::vector<int>& positions, int ratio, int keep, i
                            " (pattern " + std::to_string(pattern) +
                            (context > 0 ? ", masks of " + std::to_string(context) + " positions"
                                         : std::string()) +
-                           "): " + std::to_string(wrong) + " wrong words");
+                           split_name(parts) + "): " + std::to_string(wrong) + " wrong words");
 }
 
 // A scratch stride below the blocks of a row's width is refused before any launch.
@@ -1311,7 +1467,8 @@ void select_candidates_stride() {
 // (bit for bit, -inf where a row does not keep a listed block) and select_topk over the listed rows
 // against select_topk over the whole rows (the same positions).
 void listed_index(const std::string& name, const std::vector<int>& positions,
-                  const std::vector<int>& sequences, int group, int keep, std::mt19937& rng) {
+                  const std::vector<int>& sequences, int group, int keep, std::mt19937& rng,
+                  int parts = 1) {
     constexpr int block = 8;
     const int t         = int(positions.size());
     const bool chunk    = sequences.empty();
@@ -1413,17 +1570,18 @@ void listed_index(const std::string& name, const std::vector<int>& positions,
     }
     k::select_topk(as<float>(whole), width, t, as<std::int32_t>(dp), 1, 512,
                    as<std::int32_t>(top_whole), nullptr);
+    SplitScratch split(t, parts, 512);
     k::select_topk(as<float>(listed), capacity * block, t, as<std::int32_t>(dp), 1, 512,
                    k::ListedRows{.list     = as<std::int32_t>(dlist),
                                  .counts   = as<std::int32_t>(dcounts),
                                  .capacity = capacity,
                                  .group    = group,
                                  .block    = block},
-                   as<std::int32_t>(top_listed), nullptr);
+                   as<std::int32_t>(top_listed), nullptr, split.split);
     sync("select_topk listed");
     const auto want_top = download<std::int32_t>(top_whole, std::size_t(t) * 512);
     const auto got_top  = download<std::int32_t>(top_listed, std::size_t(t) * 512);
-    std::size_t wrong_top = 0;
+    std::size_t wrong_top = split.stray(t);
     for (std::size_t i = 0; i < want_top.size(); ++i) { wrong_top += got_top[i] != want_top[i] ? 1 : 0; }
     report(wrong_lists == 0 && differ == 0 && compared > 0 && wrong_top == 0,
            "listed index " + name + ": " + std::to_string(wrong_lists) + " wrong list entries, " +
@@ -1731,7 +1889,7 @@ void attention_output(bool token_major, std::mt19937& rng) {
 // The router of `tokens` rows; with `ties`, no bias and row t's logits equal in the experts e with
 // e % 7 == t % 7 and below them elsewhere: that group's lowest ids, across warps.
 // With `images`, every third row is an image's, which selects by the image routing bias.
-void route(int tokens, bool ties, std::mt19937& rng, bool images = false) {
+void route(int tokens, bool ties, std::mt19937& rng, bool images = false, int top = kTopK) {
     std::normal_distribution<float> normal(0.0f, 2.0f);
     std::uniform_real_distribution<float> uniform(-0.1f, 0.1f);
     std::vector<float> logits(std::size_t(tokens) * kExperts), bias(kExperts), image_bias(kExperts);
@@ -1749,14 +1907,14 @@ void route(int tokens, bool ties, std::mt19937& rng, bool images = false) {
     }
     const float scale = 1.5f;
     DeviceBuffer dl = upload(logits), db = upload(bias), di = upload(image_bias),
-                 dm = upload(image), ids(std::size_t(tokens) * kTopK * 4),
-                 weights(std::size_t(tokens) * kTopK * 4);
-    k::route(as<float>(dl), as<float>(db), tokens, kExperts, kTopK, scale, as<std::int32_t>(ids),
+                 dm = upload(image), ids(std::size_t(tokens) * top * 4),
+                 weights(std::size_t(tokens) * top * 4);
+    k::route(as<float>(dl), as<float>(db), tokens, kExperts, top, scale, as<std::int32_t>(ids),
              as<float>(weights), nullptr, images ? as<float>(di) : nullptr,
              images ? as<std::uint8_t>(dm) : nullptr);
     sync("route");
-    const auto got_ids = download<std::int32_t>(ids, std::size_t(tokens) * kTopK);
-    const auto got_w   = download<float>(weights, std::size_t(tokens) * kTopK);
+    const auto got_ids = download<std::int32_t>(ids, std::size_t(tokens) * top);
+    const auto got_w   = download<float>(weights, std::size_t(tokens) * top);
     std::size_t wrong = 0, close = 0;
     double worst = 0.0;
     for (int t = 0; t < tokens; ++t) {
@@ -1774,16 +1932,16 @@ void route(int tokens, bool ties, std::mt19937& rng, bool images = false) {
         // Choices within FP32's reach of each other may fall either way: those rows' ids are not
         // judged, unless they are the exact ties of equal inputs.
         bool ambiguous = false;
-        for (int i = 0; !ties && i < kTopK; ++i) {
+        for (int i = 0; !ties && i < top; ++i) {
             ambiguous = ambiguous || sel[std::size_t(order[std::size_t(i)])] -
                                              sel[std::size_t(order[std::size_t(i) + 1])] <
                                          1e-5;
         }
         close += ambiguous ? 1 : 0;
         double sum = 0.0;
-        for (int i = 0; i < kTopK; ++i) { sum += s[std::size_t(order[std::size_t(i)])]; }
-        for (int i = 0; i < kTopK; ++i) {
-            const std::size_t at = std::size_t(t) * kTopK + i;
+        for (int i = 0; i < top; ++i) { sum += s[std::size_t(order[std::size_t(i)])]; }
+        for (int i = 0; i < top; ++i) {
+            const std::size_t at = std::size_t(t) * top + i;
             if (!ambiguous) { wrong += got_ids[at] != order[std::size_t(i)] ? 1 : 0; }
             const double want = s[std::size_t(order[std::size_t(i)])] / (sum + 1e-20) * scale;
             if (!ambiguous) { worse(worst, std::fabs(got_w[at] - want) / want); }
@@ -2467,7 +2625,7 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
         gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, kExperts, d_routing.p, nullptr);
 
     const std::size_t sums = std::size_t(tokens) * kHidden;
-    DeviceBuffer d_gu(std::size_t(pairs) * 2 * kWidth * 4), d_middle(std::size_t(pairs) * kWidth * 2),
+    DeviceBuffer d_gu(std::size_t(pairs) * 2 * kWidth * 4),
         d_act(gguf::vector_activation_bytes(kWidth, pairs)), d_fixed(sums * 8);
     const int chunk = tokens <= 1 ? 1 : tokens <= 2 ? 2 : tokens <= 4 ? 4 : 8;
     const auto gpu  = [&](const gguf::MoeRouting& part) {
@@ -2481,10 +2639,8 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
         const int max_active = std::min(pairs, kExperts);
         gguf::moe_vector_product(ops::detail::gguf_type(gate_up_type), gu_table, part, max_active,
                                  kTopK, kTopK, d_xq.p, tokens, rows, chunk, nullptr);
-        k::clamped_swiglu(as<float>(d_gu), 2 * kWidth, pairs, kWidth, limit, as<float>(d_scale),
-                          kTopK, as<bf16>(d_middle), kWidth, nullptr);
-        gguf::quantize_vector_activation(as<bf16>(d_middle), kWidth, pairs, nullptr, d_act.p,
-                                         nullptr);
+        k::clamped_swiglu_vector(as<float>(d_gu), 2 * kWidth, pairs, kWidth, limit,
+                                 as<float>(d_scale), kTopK, d_act.p, nullptr);
         gguf::moe_vector_product(ops::detail::gguf_type(down_type), down_table, part, max_active, 1,
                                  kTopK, d_act.p, pairs, out, chunk, nullptr);
     };
@@ -2590,6 +2746,13 @@ int main() {
             gemm(24, 2, 5200, own);
         }
 
+        swiglu_vector_q8();
+        swiglu_vector_oracle(1, 1);
+        swiglu_vector_oracle(8, kTopK);
+        swiglu_vector_oracle(4, 16);
+        swiglu_vector_oracle(9, 8);
+        swiglu_vector_oracle(64, 16);
+        local_vector_routes();
         hyper_connections(3, 20, rng);
         hyper_connections(1, 1, rng);
         hyper_connections(9, 3, rng);
@@ -2642,6 +2805,20 @@ int main() {
         listed_index("decode rows", {40000, 16500, 70001}, {0, 1, 2}, 1, 2048, rng);
         listed_index("a chunk's rows in fours", range(30000, 14), {}, 4, 2048, rng);
         listed_index("a small keep", range(9000, 9), {}, 4, 64, rng);
+        // Split selections: rows of several lengths under one grid (parts past a row's own
+        // unused), parts of a few or no selectable values, more parts than a row has values for.
+        select_topk({0, 98, 1023, 8999, 70000, 199999}, 1, 512, 0, rng, 19);
+        select_topk({1999, 6001, 300000}, 2, 512, 1, rng, 17);
+        select_topk({3000, 90000}, 1, 512, 2, rng, 13);
+        select_topk({9000, 120000}, 1, 512, 3, rng, 15);
+        select_topk({49999}, 1, 1024, 1, rng, 6);
+        select_topk({262143}, 1, 512, 0, rng, 22);
+        select_candidates({99, 39999, 16391, 199999}, 1, 2048, 0, rng, 0, 3);
+        select_candidates({0, 1, 20001, 400001}, 2, 300, 1, rng, 0, 8);
+        select_candidates({29999, 99999}, 1, 2048, 2, rng, 0, 2);
+        select_candidates({0, 2047, 4095, 8191, 999999}, 1, 2048, 0, rng, 1000000, 7);
+        listed_index("decode rows, split", {40000, 16500, 70001}, {0, 1, 2}, 1, 2048, rng, 5);
+        listed_index("a small keep, split", range(9000, 9), {}, 4, 64, rng, 3);
 
         sparse_attention({"window only", {0, 50, 3000}, {0, 1, 2}, 0, kRing, 0, 2, 1}, rng);
         sparse_attention({"window only", {0, 50, 3000}, {0, 1, 2}, 0, kRing, 0, 2, 8}, rng);
@@ -2685,6 +2862,7 @@ int main() {
         route(1, true, rng);
         route(9, true, rng);
         route(9, false, rng, true);
+        route(9, false, rng, true, 16);
         route_nan(rng);
         swiglu(5, true, rng);
         swiglu(3, false, rng);

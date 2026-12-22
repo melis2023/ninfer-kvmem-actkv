@@ -126,7 +126,8 @@ def classify(paths):
         host = product or ci_source or path == 'scripts/check-host-compile.py'
         result['host'] |= host
         result['msvc_full'] |= host and not (path.startswith('tests/') and path.endswith(('.cpp', '.cu')))
-        result['includes'] |= path.startswith(('src/', 'include/')) or path == 'scripts/check-include-boundaries.py'
+        result['includes'] |= path.startswith(('src/', 'include/')) or ci_source or path in (
+            'scripts/check-include-boundaries.py', 'scripts/check-test-entries.py')
         result['calculator'] |= path.startswith('docs/config-calculator')
         result['linux_scripts'] |= path in LAUNCH_INPUTS or path.endswith('.sh') or path == '.gitattributes'
         result['linux_runtime'] |= path in LAUNCH_INPUTS or path in ('scripts/run.sh', 'scripts/download-model.sh', 'scripts/check-linux-scripts.sh', '.gitattributes')

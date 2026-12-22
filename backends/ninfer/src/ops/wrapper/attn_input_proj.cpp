@@ -36,6 +36,8 @@
 #include <string>
 
 namespace ninfer::ops {
+
+using detail::sm70::Product;
 namespace {
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
@@ -156,7 +158,8 @@ void sm70_split(const Tensor& x, const Weight& first, std::initializer_list<Tens
 // its plane straight from the BF16 activations. False where the width needs a workspace.
 bool sm70_direct_split(const Tensor& x, const Weight& weight, std::initializer_list<Tensor*> planes,
                        cudaStream_t stream) {
-    if (!detail::sm70::direct_tokens(x.ne[1]) || !detail::sm70::covers(weight, x.ne[1])) {
+    if (!detail::sm70::direct_tokens(x.ne[1]) ||
+        !detail::sm70::covers(weight, x.ne[1], Product::Attention)) {
         return false;
     }
     std::vector<detail::sm70::Destination> destinations;
@@ -176,8 +179,8 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& q, Te
     policy = without_integer(policy);
     // The parent's rows are [query; key; gate; value].
     if (policy != LinearPolicy::AllowNvfp4Int8 && workspace != nullptr &&
-        detail::sm70::covers(weight, x.ne[1]) && weight.n == 2 * q.ne[0] + 2 * k.ne[0] &&
-        gate.ne[0] == q.ne[0] && v.ne[0] == k.ne[0]) {
+        detail::sm70::covers(weight, x.ne[1], Product::Attention) &&
+        weight.n == 2 * q.ne[0] + 2 * k.ne[0] && gate.ne[0] == q.ne[0] && v.ne[0] == k.ne[0]) {
         sm70_split(x, weight, {&q, &k, &gate, &v}, nullptr, {}, policy, *workspace, stream);
         return;
     }
@@ -316,8 +319,8 @@ std::size_t attn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::in
     };
     // The NVFP4 int8 family keeps its own workspace on every tier.
     if (policy == LinearPolicy::AllowNvfp4Int8) { return routes(min_tokens, max_tokens); }
-    return detail::sm70::capacity(parent_qtype, parent_rows, input_rows, min_tokens, max_tokens,
-                                  without_integer(policy), routes);
+    return detail::sm70::capacity(Product::Attention, parent_qtype, parent_rows, input_rows,
+                                  min_tokens, max_tokens, without_integer(policy), routes);
 }
 
 namespace {
@@ -360,8 +363,8 @@ bool t2_pair_project(const Tensor& x, const Weight& query_key_weight,
     require_matrix(v, kKvRows, cols, "v");
     require_rowsplit(query_key_weight, QType::T2_G128_FP16, kQRows + kKvRows, "query/key weight");
     require_rowsplit(gate_value_weight, QType::T2_G128_FP16, kQRows + kKvRows, "gate/value weight");
-    if (workspace != nullptr && detail::sm70::covers(query_key_weight, cols) &&
-        detail::sm70::covers(gate_value_weight, cols)) {
+    if (workspace != nullptr && detail::sm70::covers(query_key_weight, cols, Product::Attention) &&
+        detail::sm70::covers(gate_value_weight, cols, Product::Attention)) {
         sm70_split(x, query_key_weight, {&q, &k}, &gate_value_weight, {&gate, &v}, policy,
                    *workspace, stream);
         return true;
@@ -401,10 +404,14 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
         return;
     }
     require_split_profile(x, query_key_weight, gate_value_weight, q, gate, k, v);
-    if (detail::sm70::covers(query_key_weight, x.ne[1]) &&
-        detail::sm70::covers(gate_value_weight, x.ne[1])) {
+    const bool fp16         = detail::sm70::covers(query_key_weight, x.ne[1], Product::Attention) &&
+                              detail::sm70::covers(gate_value_weight, x.ne[1], Product::Attention);
+    const auto project_fp16 = [&] {
         sm70_split(x, query_key_weight, {&q, &k}, &gate_value_weight, {&gate, &v}, policy,
                    workspace, stream);
+    };
+    if (fp16 && detail::sm70::precedes_int8_prompts()) {
+        project_fp16();
         return;
     }
     // Both parents split into a query/gate half and a key/value half, and both read the same
@@ -424,6 +431,10 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
             detail::w4_cublas_projection_launch(x, parents, 2, workspace, stream);
             return;
         }
+    }
+    if (fp16) {
+        project_fp16();
+        return;
     }
     if (allows_a8_int(policy) &&
         detail::q4_q5_attn_input_a8_supported(query_key_weight, gate_value_weight, x.ne[1])) {
@@ -492,8 +503,14 @@ attn_input_proj_split_workspace_capacity_bytes(QType query_key_qtype, std::int32
         !detail::sm70::covered_format(gate_value_qtype, input_rows)) {
         return routes(min_tokens, max_tokens);
     }
-    return detail::sm70::capacity(query_key_qtype, std::max(query_key_rows, gate_value_rows),
-                                  input_rows, min_tokens, max_tokens, policy, routes);
+    // The parent whose band begins later decides for the pair.
+    const QType format = detail::sm70::band(gate_value_qtype, Product::Attention).first >
+                                 detail::sm70::band(query_key_qtype, Product::Attention).first
+                             ? gate_value_qtype
+                             : query_key_qtype;
+    return detail::sm70::capacity(Product::Attention, format,
+                                  std::max(query_key_rows, gate_value_rows), input_rows, min_tokens,
+                                  max_tokens, policy, routes);
 }
 
 void attn_input_proj(const Tensor& x, const Weight& query_key_weight,
@@ -597,6 +614,43 @@ void attn_input_proj_fused_rmsnorm_int8(const Tensor& residual, const Tensor& no
     detail::unified::nvfp4_attn_input_int8_fused_norm_launch(
         residual, norm_weight, eps, projection_weight, q, gate, k, v, workspace,
         detail::Nvfp4Int8Mainloop::Grouped, stream);
+}
+
+bool attn_input_proj_fused_rmsnorm_fp8_eligible(const Weight& weight, LinearPolicy policy,
+                                                std::int32_t tokens) {
+    // The chain answer comes from the plan that owns the route, so a caller that skips its
+    // standalone rmsnorm here cannot disagree with the route the projection then takes.
+    return detail::fp8_attn_input_fused_norm_eligible(policy, tokens) &&
+           weight.qtype == QType::FP8_E4M3FN_ROW_BF16 && weight.layout == QuantLayout::RowScale &&
+           weight.n == 14336 && weight.k == 5120;
+}
+
+void attn_input_proj_fused_rmsnorm_fp8(const Tensor& residual, const Tensor& norm_weight,
+                                       float eps, const Weight& projection_weight, Tensor& q,
+                                       Tensor& gate, Tensor& k, Tensor& v, LinearPolicy policy,
+                                       WorkspaceArena& workspace, cudaStream_t stream) {
+    const std::int32_t tokens = residual.ne[1];
+    if (!attn_input_proj_fused_rmsnorm_fp8_eligible(projection_weight, policy, tokens)) {
+        throw std::invalid_argument("fused fp8 attn_input_proj: unsupported route");
+    }
+    if (!(eps > 0.0F) || !std::isfinite(eps)) {
+        throw std::invalid_argument(
+            "fused fp8 attn_input_proj: eps must be positive and finite");
+    }
+    require_matrix(residual, 5120, tokens, "residual");
+    // The gain is read as a scalar bf162; artifact gain slices are 4-byte aligned, not 16.
+    if (norm_weight.dtype != DType::BF16 || norm_weight.ne[0] != 5120 || norm_weight.ne[1] != 1 ||
+        norm_weight.ne[2] != 1 || norm_weight.ne[3] != 1 || !norm_weight.is_contiguous() ||
+        !aligned_to(norm_weight.data, 4)) {
+        throw std::invalid_argument("fused fp8 attn_input_proj: invalid norm weight");
+    }
+    require_matrix(q, 6144, tokens, "q");
+    require_matrix(gate, 6144, tokens, "gate");
+    require_matrix(k, 1024, tokens, "k");
+    require_matrix(v, 1024, tokens, "v");
+    (void)detail::validate_fp8_weight(projection_weight, "fused fp8 attn_input_proj");
+    detail::fp8_attn_input_fused_norm_launch(residual, norm_weight, eps, projection_weight, q,
+                                             gate, k, v, workspace, stream);
 }
 
 void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight, Tensor& q,

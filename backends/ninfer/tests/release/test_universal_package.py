@@ -2,11 +2,15 @@
 import importlib.util
 import json
 from pathlib import Path
+import sys
+import io
+import subprocess
 import tarfile
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'scripts'))
 SPEC = importlib.util.spec_from_file_location('universal', ROOT / 'scripts/assemble-universal-release.py')
 PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
@@ -58,11 +62,22 @@ class UniversalPackageTest(unittest.TestCase):
         info = json.loads((self.destination / 'BUILD-INFO.json').read_text())
         self.assertEqual(set(info['backends']), {'12.9', '13.4'})
         PACKAGE.archive(self.destination, 'linux-x64')
-        archive = self.destination.with_name(self.destination.name + '.tar.gz.001')
-        with tarfile.open(archive) as tar:
+        archive = self.destination.with_name(self.destination.name + '.tar.zst.001')
+        with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(['zstd', '-dc', archive]))) as tar:
             self.assertTrue(tar.getmember(self.destination.name + '/backends/cuda12/libninfer-runtime.so').isfile())
         manifest = self.destination.with_name(f'SHA256SUMS-{self.destination.name}.txt')
         self.assertEqual(manifest.read_text(), f'{PACKAGE.digest(archive)}  {archive.name}\n')
+
+    def test_split_stream_checks_the_zstd_trailer_after_tar_eof(self):
+        from release_archive import extract_archive, write_archive
+        root = self.roots['12.9']
+        volumes = write_archive(root, volume_bytes=83)
+        self.assertGreater(len(volumes), 1)
+        extract_archive(volumes, self.root / 'valid')
+        self.assertEqual((self.root / 'valid' / root.name / 'ninfer').read_text(), 'launcher 12.9')
+        volumes[-1].write_bytes(volumes[-1].read_bytes()[:-1])
+        with self.assertRaises((RuntimeError, tarfile.TarError)):
+            extract_archive(volumes, self.root / 'truncated')
 
     def test_different_revision_is_rejected_before_assembly(self):
         path = self.roots['12.9'] / 'BUILD-INFO.json'

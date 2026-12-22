@@ -4,10 +4,12 @@
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
 #include "core/qtype.h"
+#include "core/weight_view.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ops/op_tester.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -17,6 +19,7 @@
 #include <iostream>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -143,6 +146,80 @@ struct Bank {
     const std::vector<double>& of(int e) const { return exact[e % distinct]; }
 };
 
+// The row-scaled E4M3 expert bank (fp8_e4m3fn_row_bf16): one E4M3 code per weight and one BF16
+// scale per output row, the layout the dense FP8 projection path stores. The oracle decodes the
+// stored codes against the stored scales independently of the device codec (literal contract
+// offsets), as Bank does for the integer formats.
+struct E4m3Bank {
+    int rows, k, distinct;
+    std::vector<DeviceBuffer> payloads;
+    DeviceBuffer operands;
+    std::vector<std::vector<double>> exact;
+
+    E4m3Bank(int n, int columns, int count, int entries, unsigned seed)
+        : rows(n), k(columns), distinct(count), operands(entries * sizeof(Weight)) {
+        const std::size_t code_bytes = std::size_t(n) * k;
+        const std::size_t scale_offset = (code_bytes + 255) / 256 * 256;
+        const std::size_t bytes = scale_offset + std::size_t(n) * 2;
+        std::mt19937 random(seed);
+        std::vector<Weight> prepared;
+        for (int e = 0; e < count; ++e) {
+            std::vector<unsigned char> raw(bytes, 0);
+            exact.emplace_back(std::size_t(n) * k);
+            // A per-row BF16 scale around the values' magnitude, so the E4M3 codes land in their
+            // useful range (a scale near zero would collapse every code to zero).
+            for (int r = 0; r < n; ++r) {
+                const float scale = 0.05f + float(random() % 200) * 0.001f;
+                const unsigned short word = ninfer::test::f32_to_bf16(scale);
+                const std::size_t si = scale_offset + std::size_t(r) * 2;
+                raw[si] = word & 255; raw[si + 1] = word >> 8;
+                const std::uint32_t fp32 = std::uint32_t(word) << 16;
+                float stored_scale; std::memcpy(&stored_scale, &fp32, sizeof(stored_scale));
+                const float inverse = 1.0f / stored_scale;
+                for (int c = 0; c < k; ++c) {
+                    const float value = (int(random() % 2001) - 1000) * 0.0005f;
+                    const __nv_fp8_e4m3 code(value * inverse);
+                    const std::uint8_t byte = code.__x;
+                    raw[std::size_t(r) * k + c] = byte;
+                    // Decode the stored code against the stored scale, independently of the kernel.
+                    __nv_fp8_e4m3 decoded; decoded.__x = byte;
+                    exact.back()[std::size_t(r) * k + c] =
+                        double(float(decoded)) * double(stored_scale);
+                }
+            }
+            payloads.emplace_back(bytes);
+            payloads.back().copy_from_host(raw.data(), raw.size());
+            WeightParent parent{
+                weight_geometry(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale,
+                                std::array<std::uint64_t, 2>{unsigned(n), unsigned(k)}),
+                static_cast<const std::byte*>(payloads.back().p)};
+            const WeightView view{{unsigned(n), unsigned(k)}, {{&parent, 0, std::uint64_t(n) * k}}};
+            const ops::WeightInput input{view, ops::LinearPolicy::AllowA8};
+            const auto a8 = ops::prepare_native_expert(input, n, k, true);
+            const ops::WeightInput exact_input{view, ops::LinearPolicy::A16Only};
+            const auto a16 = ops::prepare_native_expert(exact_input, n, k, false);
+            require(a16.qdata == a8.qdata && a16.scales == a8.scales &&
+                        a16.qtype == QType::FP8_E4M3FN_ROW_BF16,
+                    "FP8 activation policies must share the stored planes");
+            prepared.push_back(a16);
+            bool refused = false;
+            try {
+                (void)ops::prepare_native_expert(exact_input, n, k, true);
+            } catch (const std::invalid_argument&) { refused = true; }
+            require(refused, "A16-only expert admitted the FP8 E4M3 tensor-core route");
+        }
+        std::vector<Weight> table(entries);
+        for (int e = 0; e < entries; ++e) { table[e] = prepared[e % count]; }
+        operands.copy_from_host(table.data(), operands.bytes);
+    }
+
+    ops::NativeExpertTable view(bool e4m3_a16 = false) const {
+        return {QType::FP8_E4M3FN_ROW_BF16, static_cast<const Weight*>(operands.p), false,
+                e4m3_a16};
+    }
+    const std::vector<double>& of(int e) const { return exact[e % distinct]; }
+};
+
 std::vector<double> expert(const Bank& gate, const Bank& up, const Bank& down, int e,
                            const std::vector<float>& x) {
     std::vector<double> middle(I), output(H);
@@ -194,7 +271,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                 for (int slot = 0; slot < TOP; ++slot) {
                     const int e = t == 0 && slot == 0 ? E - 1 : (t * 13 + slot * 51) % E;
                     ids[t * TOP + slot] = e;
-                    weights[t * TOP + slot] = float(slot + 1) / 55;
+                    weights[t * TOP + slot] = float(slot + 1) / float(TOP * (TOP + 1) / 2);
                     for (int c = 0; c < H; ++c) {
                         expected[std::size_t(t) * H + c] += weights[t * TOP + slot] * routed[t % 3][e % DISTINCT][c];
                     }
@@ -208,7 +285,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
             Tensor tx(dx.p, DType::BF16, {H, tokens}), ti(di.p, DType::I32, {TOP, tokens}),
                 tw(dw.p, DType::FP32, {TOP, tokens}), ts(ds.p, DType::FP32, {tokens}),
                 ty(dy.p, DType::FP32, {H, tokens});
-            WorkspaceArena workspace(ops::moe_experts_native_workspace_bytes(tokens));
+            WorkspaceArena workspace(ops::moe_experts_native_workspace_bytes(tokens, TOP));
             const auto execute = [&] { ops::moe_experts_native(tx, ti, tw, &ts, banks, nullptr, workspace, ty, nullptr); };
             if (tokens == 1) {
                 const auto refused = [&](const ops::NativeMoeWeights& invalid) {
@@ -325,6 +402,192 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
         }
     }
 }
+
+std::vector<double> expert(const E4m3Bank& gate, const E4m3Bank& up, const E4m3Bank& down, int e,
+                           const std::vector<float>& x) {
+    std::vector<double> middle(I), output(H);
+    for (int r = 0; r < I; ++r) {
+        double g = 0, u = 0;
+        for (int c = 0; c < H; ++c) {
+            g += gate.of(e)[std::size_t(r) * H + c] * x[c];
+            u += up.of(e)[std::size_t(r) * H + c] * x[c];
+        }
+        middle[r] = g / (1 + std::exp(-g)) * u;
+    }
+    for (int r = 0; r < H; ++r) {
+        for (int c = 0; c < I; ++c) { output[r] += down.of(e)[std::size_t(r) * I + c] * middle[c]; }
+    }
+    return output;
+}
+
+// The FP8 E4M3 tensor-core route against the complete FP64 oracle, at the geometry the caller set
+// (Qwen4-35B-A3B: 2048 / 512 / top-8). The kernel quantizes the activation to E4M3 (amax/448, one
+// FP32 scale per 32-value group) and the weights stay row-scaled E4M3, so the oracle decodes the
+// stored E4M3 codes against their stored scales and evaluates the SwiGLU and the weighted merge in
+// FP64. Tokens below kMmaTokens (16) take the scalar path, which dequantizes the weights; the bound
+// is the same E4M3 activation bound as the integer A8 path. The scalar route runs on every card.
+// Wider calls need an E4M3 MMA image and must fail before launch if it is absent.
+void run_e4m3() {
+    E4m3Bank gate(I, H, DISTINCT, E, 21), up(I, H, DISTINCT, E, 35), down(H, I, DISTINCT, E, 49),
+             sg(I, H, 1, 1, 63), su(I, H, 1, 1, 77), sd(H, I, 1, 1, 91);
+    std::array<std::vector<float>, 3> input;
+    std::array<std::vector<std::vector<double>>, 3> routed;
+    std::array<std::vector<double>, 3> shared_output;
+    for (int variant = 0; variant < 3; ++variant) {
+        input[variant].resize(H);
+        for (int c = 0; c < H; ++c) {
+            input[variant][c] = variant == 2 ? 0 : std::sin(float(c * 13 + variant * 7)) * 1.3f;
+        }
+        ninfer::test::round_to_bf16(input[variant]);
+        for (int e = 0; e < DISTINCT; ++e) {
+            routed[variant].push_back(expert(gate, up, down, e, input[variant]));
+        }
+        shared_output[variant] = expert(sg, su, sd, 0, input[variant]);
+    }
+    const ops::NativeMoeWeights banks{gate.view(), up.view(), down.view(),
+        sg.view(), su.view(), sd.view(), E};
+    for (int tokens : {1, 8, 15, 16, 17, 32, 33, 65, 129}) {
+        std::vector<__nv_bfloat16> x(std::size_t(H) * tokens);
+        std::vector<int> ids(TOP * tokens);
+        std::vector<float> weights(ids.size()), shared(tokens);
+        std::vector<double> expected(std::size_t(H) * tokens);
+        for (int t = 0; t < tokens; ++t) {
+            for (int c = 0; c < H; ++c) {
+                x[std::size_t(t) * H + c] = __float2bfloat16(input[t % 3][c]);
+            }
+            shared[t] = t == 0 ? 0 : 0.1f + (t % 7) * 0.1f;
+            for (int slot = 0; slot < TOP; ++slot) {
+                const int e = t == 0 && slot == 0 ? E - 1 : (t * 13 + slot * 51) % E;
+                ids[t * TOP + slot] = e;
+                weights[t * TOP + slot] = float(slot + 1) / 55;
+                for (int c = 0; c < H; ++c) {
+                    expected[std::size_t(t) * H + c] +=
+                        weights[t * TOP + slot] * routed[t % 3][e % DISTINCT][c];
+                }
+            }
+            for (int c = 0; c < H; ++c) {
+                expected[std::size_t(t) * H + c] += shared[t] * shared_output[t % 3][c];
+            }
+        }
+        DeviceBuffer dx(x.size() * 2), di(ids.size() * 4), dw(weights.size() * 4),
+            ds(shared.size() * 4), dy(expected.size() * 4);
+        dx.copy_from_host(x.data(), dx.bytes); di.copy_from_host(ids.data(), di.bytes);
+        dw.copy_from_host(weights.data(), dw.bytes); ds.copy_from_host(shared.data(), ds.bytes);
+        Tensor tx(dx.p, DType::BF16, {H, tokens}), ti(di.p, DType::I32, {TOP, tokens}),
+            tw(dw.p, DType::FP32, {TOP, tokens}), ts(ds.p, DType::FP32, {tokens}),
+            ty(dy.p, DType::FP32, {H, tokens});
+        WorkspaceArena workspace(ops::moe_experts_native_workspace_bytes(tokens, TOP));
+        if (tokens >= 16 && !ninfer::test::a8_execution_available()) {
+            bool refused = false;
+            try {
+                ops::moe_experts_native(tx, ti, tw, &ts, banks, nullptr, workspace, ty, nullptr);
+            } catch (const std::runtime_error& error) {
+                refused = ninfer::test::unsupported_arch_refusal(error);
+            }
+            require(refused, "wide E4M3 call requires a compatible MMA image");
+            check(cudaDeviceSynchronize());
+            continue;
+        }
+        ops::moe_experts_native(tx, ti, tw, &ts, banks, nullptr, workspace, ty, nullptr);
+        check(cudaDeviceSynchronize());
+        std::vector<float> actual(expected.size());
+        dy.copy_to_host(actual.data(), dy.bytes);
+        double error = 0, norm = 0, largest = 0, peak = 0;
+        for (std::size_t j = 0; j < actual.size(); ++j) {
+            require(std::isfinite(actual[j]), "E4M3 native expert output is not finite");
+            const double delta = actual[j] - expected[j];
+            error += delta * delta; norm += expected[j] * expected[j];
+            largest = std::max(largest, std::abs(delta));
+            peak    = std::max(peak, std::abs(expected[j]));
+        }
+        const double relative = std::sqrt(error / std::max(norm, 1e-30));
+        const double gross = largest / std::max(peak, 1e-15);
+        std::cout << "native-e4m3 H=" << H << " T=" << tokens << " relative_l2=" << relative
+                  << " max_over_peak=" << gross << '\n';
+        require(relative < 0.04 && gross < 0.16,
+                "E4M3 native experts exceed their complete FP64 oracle bound");
+    }
+}
+
+// The a16 fallback's route: the same row-scaled E4M3 banks viewed with e4m3_a16, which takes the
+// tensor-core call through grouped_a16 -- the codes widen exactly to BF16 in the fragment load (the
+// codec the scalar small-T and dense A16 routes use) and the row's BF16 scale folds into the FP32
+// accumulator, the integer formats' grouped_a16 structure. The weights are therefore lossless
+// against the same FP64 oracle, and the bound matches the integer A16 routes': the activation is
+// the BF16 input and the only roundings are the FP32 accumulation and the per-group scale fold.
+// Runs on every target -- the BF16 MMA has a software path below sm_75, unlike the E4M3 MMA above.
+void run_e4m3_a16() {
+    E4m3Bank gate(I, H, DISTINCT, E, 21), up(I, H, DISTINCT, E, 35), down(H, I, DISTINCT, E, 49),
+             sg(I, H, 1, 1, 63), su(I, H, 1, 1, 77), sd(H, I, 1, 1, 91);
+    std::array<std::vector<float>, 3> input;
+    std::array<std::vector<std::vector<double>>, 3> routed;
+    std::array<std::vector<double>, 3> shared_output;
+    for (int variant = 0; variant < 3; ++variant) {
+        input[variant].resize(H);
+        for (int c = 0; c < H; ++c) {
+            input[variant][c] = variant == 2 ? 0 : std::sin(float(c * 13 + variant * 7)) * 1.3f;
+        }
+        ninfer::test::round_to_bf16(input[variant]);
+        for (int e = 0; e < DISTINCT; ++e) {
+            routed[variant].push_back(expert(gate, up, down, e, input[variant]));
+        }
+        shared_output[variant] = expert(sg, su, sd, 0, input[variant]);
+    }
+    const ops::NativeMoeWeights banks{gate.view(true), up.view(true), down.view(true),
+        sg.view(true), su.view(true), sd.view(true), E};
+    for (int tokens : {1, 8, 15, 16, 17, 32, 33, 65, 129}) {
+        std::vector<__nv_bfloat16> x(std::size_t(H) * tokens);
+        std::vector<int> ids(TOP * tokens);
+        std::vector<float> weights(ids.size()), shared(tokens);
+        std::vector<double> expected(std::size_t(H) * tokens);
+        for (int t = 0; t < tokens; ++t) {
+            for (int c = 0; c < H; ++c) {
+                x[std::size_t(t) * H + c] = __float2bfloat16(input[t % 3][c]);
+            }
+            shared[t] = t == 0 ? 0 : 0.1f + (t % 7) * 0.1f;
+            for (int slot = 0; slot < TOP; ++slot) {
+                const int e = t == 0 && slot == 0 ? E - 1 : (t * 13 + slot * 51) % E;
+                ids[t * TOP + slot] = e;
+                weights[t * TOP + slot] = float(slot + 1) / 55;
+                for (int c = 0; c < H; ++c) {
+                    expected[std::size_t(t) * H + c] +=
+                        weights[t * TOP + slot] * routed[t % 3][e % DISTINCT][c];
+                }
+            }
+            for (int c = 0; c < H; ++c) {
+                expected[std::size_t(t) * H + c] += shared[t] * shared_output[t % 3][c];
+            }
+        }
+        DeviceBuffer dx(x.size() * 2), di(ids.size() * 4), dw(weights.size() * 4),
+            ds(shared.size() * 4), dy(expected.size() * 4);
+        dx.copy_from_host(x.data(), dx.bytes); di.copy_from_host(ids.data(), di.bytes);
+        dw.copy_from_host(weights.data(), dw.bytes); ds.copy_from_host(shared.data(), ds.bytes);
+        Tensor tx(dx.p, DType::BF16, {H, tokens}), ti(di.p, DType::I32, {TOP, tokens}),
+            tw(dw.p, DType::FP32, {TOP, tokens}), ts(ds.p, DType::FP32, {tokens}),
+            ty(dy.p, DType::FP32, {H, tokens});
+        WorkspaceArena workspace(ops::moe_experts_native_workspace_bytes(tokens, TOP));
+        ops::moe_experts_native(tx, ti, tw, &ts, banks, nullptr, workspace, ty, nullptr);
+        check(cudaDeviceSynchronize());
+        std::vector<float> actual(expected.size());
+        dy.copy_to_host(actual.data(), dy.bytes);
+        double error = 0, norm = 0, largest = 0, peak = 0;
+        for (std::size_t j2 = 0; j2 < actual.size(); ++j2) {
+            require(std::isfinite(actual[j2]), "E4M3 a16-fallback expert output is not finite");
+            const double delta = actual[j2] - expected[j2];
+            error += delta * delta; norm += expected[j2] * expected[j2];
+            largest = std::max(largest, std::abs(delta));
+            peak    = std::max(peak, std::abs(expected[j2]));
+        }
+        const double relative = std::sqrt(error / std::max(norm, 1e-30));
+        const double gross = largest / std::max(peak, 1e-15);
+        std::cout << "native-e4m3-a16 H=" << H << " T=" << tokens << " relative_l2=" << relative
+                  << " max_over_peak=" << gross << '\n';
+        require(
+            relative < 0.001 && gross < 0.004,
+            "E4M3 a16-fallback experts exceed the integer A16 routes' complete FP64 oracle bound");
+    }
+}
+
 } // namespace
 
 int main() try {
@@ -352,6 +615,10 @@ int main() try {
     run(QType::Q6_G64_FP16, QType::Q6_G64_FP16, true);
     run(QType::BF16, QType::BF16, false);
     run(QType::BF16, QType::BF16, false, true);
+    run_e4m3();
+    run_e4m3_a16();
+    use_geometry(2048, 512, 16, 256);
+    run(QType::Q4_G64_FP16, QType::Q5_G64_FP16, true);
     std::cout << "NATIVE_EXPERTS_PASS\n";
     return 0;
 } catch (const std::exception& error) {

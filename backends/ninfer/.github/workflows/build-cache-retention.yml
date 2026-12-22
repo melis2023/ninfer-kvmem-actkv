@@ -7,6 +7,10 @@ name: Build cache retention
 on:
   push:
     branches: [master]
+  # Either the merge or completion of CI can happen first.
+  workflow_run:
+    workflows: [CI, Master changes, Native release, Documentation]
+    types: [completed]
   delete:
   schedule:
     - cron: '17 3 * * *'
@@ -20,12 +24,87 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: build-cache-retention
-  cancel-in-progress: false
-
 jobs:
+  cleanup:
+    name: Remove intermediate Actions artifacts
+    # The source workflow has stopped, including any Docker jobs and cancellation handlers.
+    if: >-
+      github.event_name == 'workflow_run' && github.event.workflow_run.name != 'CI' &&
+      github.event.workflow_run.head_branch == 'master' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+      (github.event.workflow_run.conclusion == 'success' || github.event.workflow_run.conclusion == 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - run: python3.11 .github/scripts/cleanup-artifacts.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  promote:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.name == 'CI' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    concurrency:
+      group: promote-ci-cache
+      cancel-in-progress: false
+    steps:
+      # Run only trusted master code, even when a branch finishes after the merge.
+      - uses: actions/checkout@v7
+        with:
+          ref: master
+      - id: merged
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ github.event.workflow_run.head_sha || github.sha }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          # A squash or rebase can leave the original head outside master's history.
+          if [[ -n "$PR" ]]; then
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq '[.]'
+          else
+            gh api "repos/$GITHUB_REPOSITORY/commits/$REVISION/pulls"
+          fi |
+            jq -r --arg repo "$GITHUB_REPOSITORY" --arg sha "$REVISION" '
+              .[] | select(.merged_at and .base.ref == "master" and .base.repo.full_name == $repo
+                and .head.repo.full_name == $repo and (.head.sha == $sha or .merge_commit_sha == $sha))
+              | "branch=\(.head.ref)\nhead=\(.head.sha)"' >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v7
+        if: steps.merged.outputs.head
+        with:
+          python-version: '3.11'
+      - if: steps.merged.outputs.head
+        run: python3.11 -m pip install --disable-pip-version-check huggingface_hub==1.17.0
+      - if: steps.merged.outputs.head
+        env:
+          HF_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
+          BRANCH: ${{ steps.merged.outputs.branch }}
+          HEAD_SHA: ${{ steps.merged.outputs.head }}
+        run: python3.11 .github/scripts/hf-build-cache.py promote-ci --branch "$BRANCH" --head "$HEAD_SHA"
+
   prune:
+    if: github.event_name != 'workflow_run'
+    concurrency:
+      group: build-cache-retention
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

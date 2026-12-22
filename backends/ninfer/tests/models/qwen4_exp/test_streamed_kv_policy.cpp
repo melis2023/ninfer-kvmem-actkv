@@ -37,6 +37,22 @@ int main() {
     check(streamed_slots(std::numeric_limits<std::uint32_t>::max(), 65536, 3) == 0,
           "large numeric value does not overflow");
     check(streamed_slots(0, 65536, 3) == 0, "all");
+    // Passes of more than eight columns that keep a decode step's bits resolve eight queries a
+    // call whatever the verification width: a plain run of a control span's tokens beside MTP
+    // with 3 drafts, or with no drafter, at --kv-resident 12288 or 16384.
+    check(streamed_width(4, true) == 8, "exact wide passes beside a narrow verification");
+    check(streamed_width(0, true) == 8, "exact wide passes without a drafter");
+    check(streamed_width(32, true) == 8, "exact wide verification");
+    check(streamed_width(4, false) == 4, "verification width");
+    check(streamed_width(0, false) == 1, "decode");
+    check(streamed_slots(12288, 131072, streamed_width(4, true)) ==
+              std::uint32_t(ops::kv_stream_minimum_slots(8)),
+          "a 12288-position pool holds eight queries' blocks");
+    check(streamed_slots(16384, 131072, streamed_width(4, true)) ==
+              std::uint32_t(ops::kv_stream_minimum_slots(8)),
+          "a 16384-position pool holds eight queries' blocks");
+    check(streamed_slots(4096, 16384, streamed_width(4, true)) == 0,
+          "a pool that would hold the context leaves it resident");
     TextConfig c;
     c.hidden_size = 2048; c.num_attention_heads = 16; c.num_key_value_heads = 2;
     c.head_dim = 256; c.indexer_compress_ratio = 4; c.indexer_budget = 2048;

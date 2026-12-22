@@ -84,10 +84,9 @@ DFlash2Drafter::DFlash2Drafter(DFlash2Operands operands, const DFlash2Config& co
     require(config_.dflash2.has_value() && config_.sliding_window.has_value(),
             "the drafter needs its DFlash2 fields and a sliding window");
     const QType codebooks = p_.predecessor_codebook.qtype;
-    require((codebooks == QType::GGUF_Q4_0 || codebooks == QType::GGUF_Q8_0 ||
-             codebooks == QType::BF16) &&
+    require((codebooks == QType::GGUF_Q4_0 || codebooks == QType::BF16) &&
                 p_.successor_codebook.qtype == codebooks,
-            "the selector's codebooks must both be GGUF Q4_0/Q8_0 rows or both BF16");
+            "the selector's codebooks must both be GGUF Q4_0 rows or both BF16");
     if (codebooks == QType::BF16) {
         for (const Weight* codebook : {&p_.predecessor_codebook, &p_.successor_codebook}) {
             require(codebook->layout == QuantLayout::Contiguous && codebook->qdata != nullptr &&

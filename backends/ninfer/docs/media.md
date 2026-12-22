@@ -107,15 +107,45 @@ counts; it does not promise identical model output to checkpoint geometry.
 
 ### Vision embedding cache
 
-With `--vision --vision-embedding-cache`, Qwen4 and Flash-Next can reuse projected BF16 image
-and video embeddings in RAM. The prompt prefix and the placement of the media can change.
-The encoder instance, prepared patches, geometry and encoder position controls must match.
-This option works with resident and overlay Vision. It is off by default.
+The server keeps the tower's BF16 output for each image and each video unit in RAM and reuses it in
+later requests, whatever text surrounds the media and wherever they stand in the prompt. Every
+family with a Vision tower does this, with the tower resident, streamed or on CPU threads. It is on
+with `--vision`; `--no-vision-embedding-cache` turns it off.
 
-A miss runs the usual encoder. The server copies the output into the [prepared media cache](#prepared-media-cache)
-only if it fits both byte limits. The copy counts against the live limit until the last reference
-is released. Setting `--media-cache-mib 0` disables reuse. Entries expire when evicted or when
-the engine exits.
+An entry belongs to the loaded tower and is keyed by the media's SHA-256 with its preprocessing,
+its grid and the rows it covers. A miss runs the usual encoder and copies the output into the
+[prepared media cache](#prepared-media-cache), if it fits both byte limits; the copy counts against
+the live limit until the last reference is released. `--media-cache-mib 0` disables reuse. Entries
+end when they are evicted or the engine exits.
+
+Vision seconds of a request on one RTX 3090, where a 1,280x960 image comes first, returns under
+another prompt, returns beside a new 640x480 one, and returns with two more seen before. Outputs
+and log probabilities were the same with the cache off and on:
+
+| model, tower | first image | same image, new prompt | one known, one new | three known |
+|---|---:|---:|---:|---:|
+| Qwen3.8-27B, resident | 0.160 | 0.159 → 0.000 | 0.194 → 0.036 | 0.283 → 0.000 |
+| Qwen3.8-27B, overlay | 0.227 | 0.204 → 0.000 | 0.303 → 0.152 | 0.443 → 0.000 |
+| Qwen4-35B-A3B, resident | 0.139 | 0.138 → 0.001 | 0.168 → 0.030 | 0.247 → 0.001 |
+| Qwen4-35B-A3B, overlay | 0.151 | 0.147 → 0.001 | 0.224 → 0.071 | 0.307 → 0.001 |
+| Qwen3.6-35B-A3B, resident | 0.171 | 0.155 → 0.000 | 0.192 → 0.034 | 0.280 → 0.000 |
+| Gemma 4 26B, resident | 0.081 | 0.073 → 0.000 | 0.147 → 0.073 | 0.218 → 0.000 |
+| Inkling 2 Mini, resident | 0.129 | 0.062 → 0.000 | 0.078 → 0.016 | 0.099 → 0.000 |
+| DeepSeek-V4.1 Coder, resident | 0.266 | 0.205 → 0.000 | 0.244 → 0.037 | 0.304 → 0.000 |
+| Mistral 5 Nano, resident | 0.505 | 0.494 → 0.001 | 0.604 → 0.109 | 0.760 → 0.004 |
+| Mistral 5 Nano, overlay | 0.518 | 0.499 → 0.001 | 0.629 → 0.131 | 0.789 → 0.004 |
+| Muse Glimmer 1.5 30B, resident | 0.680 | 0.610 → 0.002 | 0.758 → 0.152 | 1.001 → 0.005 |
+
+DeepSeek-V4.1 (the 1017 Coder, IQ2_XXS) ran with host experts and without its Engram table.
+Mistral 5 Nano ran with host experts; its tower encodes the 1,280x960 image to 1,610 tokens. Its
+replies, 24 tokens of reasoning, were the same with the cache off and on; its responses carried
+no log probabilities. Muse Glimmer's tower encodes the 1,280x960 image to 1,530 tokens in 50
+blocks of width 1,536. With `--vision-residency overlay`, its block matrices occupy
+2,206 MiB of pinned memory and an 88 MiB device window. On an RTX 5090, encoding a 486-row
+image took 82.1 ms with the overlay and 82.5 ms with the resident tower.
+
+On CPU threads an image costs seconds, and a repeated one nothing: 4.46 s against 0.00 s for
+Qwen3.6-35B-A3B's 256-token one.
 
 ### Prepared media cache
 

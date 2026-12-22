@@ -4,6 +4,7 @@
 #include "runtime/contract/timing.h"
 #include <array>
 #include <compare>
+#include <functional>
 #include <span>
 #include <stdexcept>
 
@@ -101,11 +102,17 @@ struct BatchedGeneratedRound {
     ExecutionTiming timing;
 };
 
+// Asked before each further chunk of a step that overlaps pipeline stages, with the tokens of the
+// step's chunks that every stage has finished: whether the step takes another chunk.
+using PrefillProceed = std::function<bool(std::uint32_t completed_tokens)>;
+
 struct PrefillStepResult {
     BeginSummary summary;
     GeneratedRound round;
     std::uint32_t processed_prompt_tokens = 0;
-    bool complete                         = false;
+    // The prompt chunks the step ran: more than one where they overlap pipeline stages.
+    std::uint32_t chunks = 0;
+    bool complete        = false;
     ExecutionTiming timing;
 };
 

@@ -1,9 +1,6 @@
 #include "models/inkling2/kv_format.h"
 
-#include "models/kv_storage_name.h"
-
 #include <stdexcept>
-#include <string>
 
 namespace ninfer::models::inkling2 {
 
@@ -27,16 +24,25 @@ KvFormat kv_format(KvCacheStorage storage) {
     case KvCacheStorage::SealedK4V2:
     case KvCacheStorage::SealedK2V2:
         return {storage, f16, f16};
+    // fp8: E4M3 keys and values over one FP16 scale a row.
     case KvCacheStorage::Fp8E4M3Row256:
+        return {storage, {KvCoding::Fp8Row}, {KvCoding::Fp8Row}};
+    // nvfp4: E2M1 keys and values over an E4M3 scale per 16.
     case KvCacheStorage::Nvfp4Group16:
+        return {storage, {KvCoding::Nvfp4G16}, {KvCoding::Nvfp4G16}};
+    // k8v4: those E4M3 keys over NVFP4 values.
     case KvCacheStorage::Fp8KeyNvfp4Value:
+        return {storage, {KvCoding::Fp8Row}, {KvCoding::Nvfp4G16}};
+    // rk4v4-e8 and rk2v4-e8: E8-lattice INT4 or E8 root-code keys over int4 G32 values, the keys
+    // unrotated as every Inkling 2 plane (kv_format.h).
     case KvCacheStorage::RotatedInt4KeyInt4ValueE8:
+        return {storage, {KvCoding::Int4E8}, {KvCoding::Int4G32}};
     case KvCacheStorage::RotatedE8RootKeyInt4Value:
+        return {storage, {KvCoding::RootE8}, {KvCoding::Int4G32}};
     case KvCacheStorage::Bf16Packed:
-        throw std::invalid_argument(
-            "Inkling 2: --kv-dtype " + std::string(kv_storage_name(storage)) +
-            " is not built for this family (mxfp8, the default, int8, rk8v4, rk4v4, sk4v4, sk4v2 "
-            "or sk2v2, or the F16 cache: bf16 or fp16)");
+        throw std::invalid_argument("Inkling 2: --kv-dtype bf16p packs BF16 values, and its cache "
+                                    "holds F16 values, which the packing would not keep; use the "
+                                    "F16 cache (bf16 or fp16) or a quantized format");
     }
     throw std::invalid_argument("Inkling 2: unknown KV-cache storage");
 }

@@ -2,7 +2,6 @@
 
 #include "core/weight_view.h"
 #include "ninfer/ops/linear_policy.h"
-#include "ninfer/ops/lora.h"
 #include "ninfer/ops/sparse_moe.h"
 
 #include <optional>
@@ -30,9 +29,6 @@ struct SingleProjectionWeight {
     Weight weight;
     LinearPolicy policy = LinearPolicy::A16Only;
     Tensor hadamard_signs{};
-    // A SoloSpec draft adapter's factors of this projection, applied to the
-    // unrotated input after the product; null outside a draft pass.
-    const LoraMatrices* lora = nullptr;
 };
 
 struct PairedProjectionWeights {

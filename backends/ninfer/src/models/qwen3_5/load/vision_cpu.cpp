@@ -269,8 +269,7 @@ std::vector<float> decode_tensor(const WeightGeometry& geometry, std::span<const
 namespace loading {
 
 std::shared_ptr<const CpuVisionWeights>
-load_cpu_vision_impl(artifact::Binder& binder, const VisionConfig& config,
-                     std::int32_t output_hidden, bool materialize) {
+load_cpu_vision(artifact::Binder& binder, const VisionConfig& config, const TextConfig& target) {
     const artifact::Reader& reader = binder.reader();
     std::unordered_map<std::size_t, std::vector<float>> decoded;
     const auto tensor = [&](const std::string& name, artifact::Shape shape) {
@@ -319,7 +318,7 @@ load_cpu_vision_impl(artifact::Binder& binder, const VisionConfig& config,
     weights->intermediate   = static_cast<std::int32_t>(intermediate);
     weights->patch_width    = static_cast<std::int32_t>(config.patch_width());
     weights->merge_unit     = static_cast<std::int32_t>(merger / h);
-    weights->output_hidden  = output_hidden;
+    weights->output_hidden  = static_cast<std::int32_t>(target.hidden_size);
     weights->position_rows  = static_cast<std::int32_t>(config.num_position_embeddings);
 
     weights->patch_embedding =
@@ -355,24 +354,10 @@ load_cpu_vision_impl(artifact::Binder& binder, const VisionConfig& config,
     weights->merger_fc1 = projection("vision/merger/fc1", {merger, merger}, "vision/merger/input");
     weights->merger_fc1_bias = tensor("vision/merger/fc1_bias", {merger});
     weights->merger_fc2 =
-        projection("vision/merger/fc2", {static_cast<std::size_t>(output_hidden), merger},
-                   "vision/merger/activation");
-    weights->merger_fc2_bias =
-        tensor("vision/merger/fc2_bias", {static_cast<std::size_t>(output_hidden)});
-    if (!materialize) return {};
+        projection("vision/merger/fc2", {target.hidden_size, merger}, "vision/merger/activation");
+    weights->merger_fc2_bias = tensor("vision/merger/fc2_bias", {target.hidden_size});
     weights->validate();
     return weights;
-}
-
-void validate_cpu_vision(artifact::Binder& binder, const VisionConfig& config,
-                         std::int32_t output_hidden) {
-    (void)load_cpu_vision_impl(binder, config, output_hidden, false);
-}
-
-std::shared_ptr<const CpuVisionWeights>
-load_cpu_vision(artifact::Binder& binder, const VisionConfig& config,
-                std::int32_t output_hidden) {
-    return load_cpu_vision_impl(binder, config, output_hidden, true);
 }
 
 } // namespace loading

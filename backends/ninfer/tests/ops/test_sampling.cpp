@@ -7,8 +7,11 @@
 // values.  The test never reproduces the device RNG algorithm or uses another
 // production path as a golden.
 #include "core/device_buffer.h"
+#include "core/decode_graph.h"
+#include "core/device.h"
 #include "ninfer/ops/sampling.h"
 #include "ops/op_tester.h"
+#include "ninfer/request.h"
 
 #include <algorithm>
 #include <cmath>
@@ -912,6 +915,133 @@ int non_finite_contract() {
     return failures;
 }
 
+// Uneven vocabulary partitions include a singleton, partial tiles and a padding-only rank.
+int sharded_draft_contract(int domain, const std::vector<int>& bounds) {
+    constexpr int columns = 6;
+    const int rows        = bounds.back();
+    const int ranks       = static_cast<int>(bounds.size()) - 1;
+    std::vector<std::uint16_t> logits(std::size_t(rows) * columns);
+    std::vector<ops::SamplingConfig> cfg(columns);
+    std::vector<std::vector<int>> support(columns);
+    for (int c = 0; c < columns; ++c) {
+        cfg[c].temperature      = c == 0 ? 0.0F : 1.25F;
+        cfg[c].top_k            = c == 1 ? 1 : c == 2 ? 20 : 64;
+        cfg[c].draw             = c % 2 ? ops::kSampleDrawGumbel : ops::kSampleDrawInverseCdf;
+        cfg[c].min_p            = c == 3 ? 0.35F : 0.0F;
+        cfg[c].top_p            = c == 4 ? 0.8F : 1.0F;
+        cfg[c].seed             = 31 + 7 * c;
+        cfg[c].non_finite_token = -17;
+        std::vector<float> col(domain);
+        for (int t = 0; t < rows; ++t) {
+            // Column zero ties at the maximum in several shards. Padding would win every column.
+            const float v = t >= domain ? 256.0F
+                            : c == 0    ? (t == 1 || t == domain - 1 ? 1.0F : -1.0F)
+                                        : float((std::uint32_t(t) * 157U + c * 71U) % 521U) / 64;
+            const auto bits =
+                c == columns - 1 && t < domain ? std::uint16_t(0x7fc0) : f32_to_bf16(v);
+            logits[std::size_t(c) * rows + t] = bits;
+            if (t < domain) { col[t] = bf16_to_f32(bits); }
+        }
+        if (c == 0) {
+            support[c] = {1};
+        } else if (c == columns - 1) {
+            support[c] = {-17};
+        } else {
+            support[c] = distribution_oracle(col, domain, cfg[c]).tokens;
+        }
+    }
+    DeviceContext context;
+    DeviceBuffer full = to_device(logits), configs = to_device(cfg);
+    std::vector<int> pos(columns, 0);
+    DeviceBuffer positions = to_device(pos);
+    DeviceBuffer reference(columns * sizeof(int)), drawn(columns * sizeof(int));
+    GuardedDeviceBuffer keys(std::size_t(kSamplingTopKCap) * columns * ranks *
+                             sizeof(std::int64_t));
+    Tensor dense(full.p, DType::BF16, {rows, columns}),
+        ordinary(reference.p, DType::I32, {columns});
+    Tensor packed(keys.data(), DType::I64, {kSamplingTopKCap, columns, ranks});
+    Tensor picks(drawn.p, DType::I32, {columns}), steps(positions.p, DType::I32, {columns});
+    std::vector<DeviceBuffer> parts;
+    auto capacity = ops::sampling_workspace_capacity_bytes(domain, columns, columns);
+    for (int r = 0; r < ranks; ++r) {
+        const int n = bounds[r + 1] - bounds[r];
+        capacity    = std::max(capacity, ops::draft_shard_workspace_bytes(n, columns));
+        std::vector<std::uint16_t> slice(std::size_t(columns) * n);
+        for (int c = 0; c < columns; ++c) {
+            std::copy_n(logits.data() + std::size_t(c) * rows + bounds[r], n,
+                        slice.data() + std::size_t(c) * n);
+        }
+        parts.push_back(to_device(slice));
+    }
+    DeviceArena arena(std::max<std::size_t>(capacity, 256));
+    const auto* samplers = static_cast<const ops::SamplingConfig*>(configs.p);
+    const auto run       = [&] {
+        for (int r = 0; r < ranks; ++r) {
+            const int n = bounds[r + 1] - bounds[r];
+            Tensor part(parts[r].p, DType::BF16, {n, columns});
+            Tensor dst(static_cast<std::int64_t*>(packed.data) +
+                           std::size_t(r) * columns * kSamplingTopKCap,
+                       DType::I64, {kSamplingTopKCap, columns});
+            ops::draft_shard_candidates(part, bounds[r], std::clamp(domain - bounds[r], 0, n), dst,
+                                        arena, context.stream);
+        }
+        ops::sample_draft_shards(packed, domain, samplers, steps, ops::kSamplePurposeDecode, picks,
+                                 context.stream);
+    };
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable graph;
+    definition.capture(context.stream, run);
+    graph.instantiate(definition);
+    int failures = 0;
+    for (int i = 0; i < 12; ++i) {
+        for (int c = 0; c < columns; ++c) { pos[c] = i * 19 + 3 * c; }
+        positions.copy_from_host(pos.data(), positions.bytes);
+        if (i % 2) {
+            graph.launch(context.stream);
+        } else {
+            run();
+        }
+        ops::sample(dense, ordinary, domain, samplers, steps, ops::kSamplePurposeDecode, arena,
+                    context.stream);
+        cuda_synchronize(context.stream);
+        auto actual = from_device<int>(drawn, columns);
+        if (actual != from_device<int>(reference, columns)) {
+            std::cerr << "Sharded draw differs from full logits at position " << pos.front()
+                      << '\n';
+            ++failures;
+        }
+        for (int c = 0; c < columns; ++c) {
+            if (std::find(support[c].begin(), support[c].end(), actual[c]) == support[c].end()) {
+                std::cerr << "Sharded draw outside the FP64 support in column " << c << '\n';
+                ++failures;
+            }
+        }
+    }
+    const auto reject = [&](auto call) {
+        try {
+            call();
+        } catch (const std::invalid_argument&) { return; }
+        std::cerr << "Sharded draft sampling accepted an invalid tensor or interval\n";
+        ++failures;
+    };
+    Tensor first_keys(packed.data, DType::I64, {kSamplingTopKCap, columns});
+    reject(
+        [&] { ops::draft_shard_candidates(dense, -1, domain, first_keys, arena, context.stream); });
+    reject([&] {
+        ops::draft_shard_candidates(dense, std::numeric_limits<int>::max(), 1, first_keys, arena,
+                                    context.stream);
+    });
+    reject([&] {
+        ops::draft_shard_candidates(dense, 0, rows + 1, first_keys, arena, context.stream);
+    });
+    reject([&] {
+        Tensor wrong(positions.p, DType::I32, {columns - 1});
+        ops::sample_draft_shards(packed, domain, samplers, wrong, ops::kSamplePurposeDecode, picks,
+                                 context.stream);
+    });
+    return failures + keys.verify_guards("sharded draft candidates");
+}
+
 int run_contracts() {
     int failures = 0;
     failures += non_finite_contract();
@@ -960,6 +1090,8 @@ int main() {
         failures += dtype_failures;
     }
     failures += increment_counts_contract();
+    failures += sharded_draft_contract(519, {0, 1, 23, 519, 777});
+    failures += sharded_draft_contract(248320, {0, 1, 71, 513, 4041, 113549, 201728, 248320, 248576});
 
     std::cout << (failures == 0 ? "OK" : "FAIL") << " sample public contract\n";
     return failures == 0 ? 0 : 1;

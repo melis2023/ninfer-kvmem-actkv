@@ -1,4 +1,5 @@
 #include "runtime/engine/admission_policy.h"
+#include "runtime/engine/prefill_policy.h"
 #include "runtime/engine/scheduler.h"
 
 #include <algorithm>
@@ -79,6 +80,23 @@ int main() {
     };
 
     int failures = 0;
+    using ninfer::runtime::PrefillPriority;
+    using ninfer::runtime::kPrefillMaxSkip;
+    using ninfer::runtime::prefill_delay;
+    const auto long_wait = PrefillPriority::prompt(4096, 0, 3, kPrefillMaxSkip);
+    const auto short_job = PrefillPriority::prompt(8193, 8192, 4);
+    failures += check(PrefillPriority::prompt(4096, 100, 5, 0, true) < long_wait &&
+                          long_wait < short_job &&
+                          short_job < PrefillPriority::prompt(4096, 0, 1, kPrefillMaxSkip - 1),
+                      "media, aged and shortest-remaining prefill order changed");
+    failures += check(long_wait < PrefillPriority::prompt(2, 1, 4, kPrefillMaxSkip) &&
+                          PrefillPriority::prompt(2, 1, 5, kPrefillMaxSkip + 1) < long_wait &&
+                          PrefillPriority::prompt(10, 9, 3) < short_job,
+                      "prefill age or admission tie break changed");
+    failures += check(prefill_delay(16, 1024, 0) == 1 && prefill_delay(16, 1024, 65) == 2 &&
+                          prefill_delay(16, 1024, 2048) == 32 &&
+                          prefill_delay(65536, 65536, 65536) == 65536,
+                      "prefill pacing lost minimum, rounding, span length or wide multiplication");
     const std::array<ActiveAdmissionSnapshot, 2> incumbents{
         ActiveAdmissionSnapshot{.request_id = 1},
         ActiveAdmissionSnapshot{.request_id = 2},
@@ -182,6 +200,22 @@ int main() {
                           scheduler.choose_execution(true, false, 0, 0) == ExecutionAction::Decode,
                       "admission and GPU-unit fairness gates changed");
     scheduler.set_prefill_lane(0);
+    {
+        std::array<Scheduler::RequestPtr, 7> lanes{};
+        lanes[0] = std::make_shared<SchedulerRequest>();
+        failures += check(!Scheduler::yield_prefill_for_admission(false, true, false, lanes),
+                          "an empty queue interrupted a lone prompt with six free lanes");
+        failures += check(Scheduler::yield_prefill_for_admission(true, true, false, lanes),
+                          "a queued request missed the next free lane");
+        failures += check(!Scheduler::yield_prefill_for_admission(true, false, false, lanes) &&
+                              !Scheduler::yield_prefill_for_admission(true, true, true, lanes) &&
+                              !Scheduler::yield_prefill_for_admission(
+                                  true, true, false, std::span(lanes).first(1)),
+                          "a blocked admission interrupted overlapped prefill");
+    }
+    failures += check(scheduler.should_attempt_admission(true, true, true, true, false),
+                      "a staged prefill blocked admission by default");
+    scheduler.allow_concurrent_prefill(false);
     failures += check(!scheduler.should_attempt_admission(true, true, true, true, false) &&
                           scheduler.should_attempt_admission(true, true, true, true, false, true) &&
                           !scheduler.should_attempt_admission(true, true, true, false, false, true),

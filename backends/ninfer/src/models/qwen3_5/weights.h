@@ -267,9 +267,13 @@ struct DraftWeights {
 };
 
 struct ProposalWeights {
+    // With `head_rows` the text head itself: the stored proposal is its rows that `token_ids`
+    // names, byte for byte (models::proposal_reads_head), which the drafts read through an
+    // output-row gather while the stored copy stays in the file.
     WeightId head;
     std::optional<WeightId> token_ids;
     std::uint32_t rows = 0;
+    bool head_rows     = false;
     std::vector<std::int32_t> global_token_ids;
     // Tensor parallelism: every rank's rows of the head, each read through its one use. Empty
     // otherwise.

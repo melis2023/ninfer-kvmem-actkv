@@ -1,3 +1,4 @@
+#include "ops/common/device_tier.h"
 #include "ops/linear_attention/gated_delta_net/chunked/launch.h"
 #include "ops/linear_attention/gated_delta_net/chunked/state_passing.cuh"
 
@@ -12,9 +13,12 @@ cudaError_t launch_fixed(const state_passing_config& cfg, head_map qk_map, int N
     constexpr int smem_bytes =
         kernel::smem_layout<NStrip>::SMEM_FLOATS * static_cast<int>(sizeof(float));
 
-    cudaError_t err = cudaFuncSetAttribute(kernel::state_passing_kernel<NStrip>,
-                                           cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
-    if (err != cudaSuccess) { return err; }
+    if constexpr (smem_bytes > 48 * 1024) {
+        cudaError_t err = cudaFuncSetAttribute(
+            kernel::state_passing_kernel<NStrip>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            smem_bytes);
+        if (err != cudaSuccess) { return err; }
+    }
 
     const dim3 grid(static_cast<unsigned>(static_cast<std::int64_t>(cfg.H_v) * D::D_STRIPS), 1, 1);
     const dim3 block(D::THREADS, 1, 1);
@@ -39,7 +43,9 @@ cudaError_t launch_state_passing(const state_passing_config& cfg) {
 
     const auto qk_map     = head_map::of((int)cfg.H_qk, (int)cfg.H_v);
     const std::int64_t NT = cfg.L / BT;
-    if (cfg.H_v >= 48) {
+    // NStrip=32 uses 56 KiB of shared memory, past Pascal's 48 KiB per-block limit; NStrip=16 uses
+    // 44.5 KiB and stays inside 48 KiB for every head count.
+    if (cfg.H_v >= 48 || current_device_pascal()) {
         NINFER_GATED_DELTA_NET_PROPAGATE(v.check_grid(
             static_cast<std::int64_t>(cfg.H_v) * kernel::kernel_dims<16>::D_STRIPS, 1));
         return launch_fixed<16>(cfg, qk_map, static_cast<int>(NT));

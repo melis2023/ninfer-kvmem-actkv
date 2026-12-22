@@ -765,8 +765,6 @@ void ProgramImpl::publish_checkpoint_drop(SequenceState& sequence,
         sequence.mtp_drafts_pending = false;
     } else if (is_masked_draft_backend(speculative_backend)) {
         sequence.dflash_context_frontier = retained->main_frontier;
-        sequence.dflash_context_floor    = 0;
-        clamp_masked_draft_floor(sequence);
     }
     if (host_kv_extents) { (void)host_kv_extents->release_unreferenced(); }
     refresh_state_views(sequence);

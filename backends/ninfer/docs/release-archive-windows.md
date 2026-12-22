@@ -1,8 +1,10 @@
-# NInfer for Windows — release archive
+# Windows package for NInfer-all
+
+[Download a release](https://github.com/iamwavecut/ninfer-all/releases/latest) · [Supported GPUs](https://iamwavecut.github.io/ninfer-all/docs/gpus.html) · [Troubleshooting](https://iamwavecut.github.io/ninfer-all/docs/troubleshooting.html)
 
 This is the README that ships **inside** the Windows release archive, with command executables at its root and CUDA libraries in backend subdirectories. If you are reading it in a checkout instead, the launchers and downloaders it names live
 under `scripts/`, and
-[docs/build-windows.md](https://github.com/iamwavecut/ninfer-all/blob/master/docs/build-windows.md)
+[Windows build guide](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html)
 is the fuller guide. Links here are absolute on purpose: the archive ships no `docs/` directory.
 
 Check `BUILD-INFO.json` for the version (the release tag), exact source commit, CUDA version and
@@ -17,7 +19,7 @@ checks the downloaded volumes. The inner `SHA256SUMS.txt` checks the extracted f
 - Windows 11 x64
 - an NVIDIA GPU covered by the device images in `BUILD-INFO.json`, with a driver compatible with
   the package's CUDA version
-  - CUDA 12.9 CI package: Volta, Turing, Ampere (including A100), Ada
+  - CUDA 12.9 CI package: Pascal, Volta, Turing, Ampere (including A100), Ada
   - CUDA 13.4 CI package: Turing, Ampere (including A100), Ada, consumer Blackwell
   - local packages carry the architectures selected by their builder
 - Microsoft Visual C++ 2022 runtime
@@ -37,7 +39,7 @@ Model artifacts are **not** included — they are 17–21 GB each. The downloade
 
 ## Backend selection
 
-The universal package selects CUDA 12 for Volta and CUDA 13 for consumer Blackwell. On overlapping
+The universal package selects CUDA 12 for Pascal and Volta, and CUDA 13 for consumer Blackwell. On overlapping
 architectures it prefers CUDA 13 when the driver supports it, otherwise CUDA 12. Use
 `--cuda-backend auto|12|13` to override the choice. The minimum Driver API family is 12.0 or 13.0,
 respectively. Admission does not establish GPU correctness on every driver release.
@@ -47,7 +49,19 @@ DLL for its selected CUDA family. It does not load both families into one proces
 
 ## Quick start
 
-From the directory you unpacked, two commands (or double-click either file and pick a model):
+`setup-chat.ps1` does everything: it reads the GPU's memory, offers the models measured on a card of
+that size or smaller, downloads the chosen one (resumable, checked against its SHA-256), adds the
+Start menu shortcut "NInfer chat" and opens the model's chat page in the browser. Run it again to
+change the model:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup-chat.ps1
+powershell -ExecutionPolicy Bypass -File .\setup-chat.ps1 -Model gemma4-26b-a4b -Yes   # no questions
+```
+
+`chat.bat` takes the arguments of `run.bat` below and opens the page once the model is loaded.
+
+By hand it is two commands (or double-click either file and pick a model):
 
 ```powershell
 .\download-model.bat qwen38-27b        # ~19 GB, resumable, verifies size and SHA256; the DFlash2 bundle, it also carries the MTP weights
@@ -76,6 +90,16 @@ For the Qwen3.6-35B-A3B MoE instead, which serves more lanes:
 .\run.bat qwen36-35b-a3b               # two lanes sharing 262,144 tokens, MTP3 + draft head, vision
 ```
 
+Use the same steps for other [catalog entries](https://iamwavecut.github.io/ninfer-all/docs/models.html). `.\download-model.bat --list` prints the keys, a key
+brings what it needs (a model its n-gram table, an adapter its base model), and `run.bat` serves the
+model with its file in `configs\`. A second argument names another file there, for example
+`run.bat bonsai2-27b bonsai2-27b-8gb`; options after `--` go to the server:
+
+```powershell
+.\download-model.bat qwen4-35b-a3b-ud-iq4_xs
+.\run.bat qwen4-35b-a3b-ud-iq4_xs -- --max-context 131072
+```
+
 The endpoint is OpenAI-compatible, so anything that speaks `/v1/chat/completions` works. Leave the
 API key blank.
 
@@ -91,8 +115,12 @@ API key blank.
 | `help/*.txt` | command help without loading CUDA |
 | `ninfer-calibrate.exe`, `ninfer-perplexity.exe`, `ninfer-ngram-profile.exe` | calibration, scoring and n-gram tools |
 | `download-model.bat` | pinned, resumable artifact downloads with verification |
-| `run.bat` | serving profiles: `run.bat <model> [profile]`, or double-click it to pick a model |
-| `configs\*.ini` | [launch configuration files](cli.md#launch-configuration-files) of the [launch recipes](recipes.md): `ninfer-serve.exe --config configs\<file>.ini` |
+| `run.bat` | serving profiles: `run.bat <model> [profile]`, any other model with its launch configuration, or double-click it to pick a model |
+| `setup-chat.ps1` | picks a model for the GPU, downloads it, adds a Start menu shortcut and opens its chat |
+| `chat.bat` | `run.bat` that also opens the chat page in the browser |
+| `chat-models.txt` | what `setup-chat.ps1` offers for each GPU memory size |
+| `model-catalog.txt` | the keys of both scripts: each model, n-gram table and adapter with its repository and revision (`main` for WaveCut repositories), size, SHA-256 and launch configuration |
+| `configs\*.ini` | [launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files) of the [launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html): `ninfer-serve.exe --config configs\<file>.ini` |
 | `backends/cuda*/*.dll` | the FFmpeg runtime dependencies, and NVIDIA's cuBLAS for the selected CUDA version |
 | `backends/cuda*/NVIDIA-CUDA-EULA.txt` | the licence under which the two cuBLAS DLLs are redistributed |
 | `SHA256SUMS.txt` | checksums for the package files, including subdirectories |
@@ -111,7 +139,7 @@ profiles read more:
 | `run.bat qwen38-27b` | `NINFER_CONTEXT`, `NINFER_CONCURRENCY`, `NINFER_KV_DTYPE`, `NINFER_SPEC` (`dflash2`, `mtp`, `none`), `NINFER_DRAFT_TOKENS`, `NINFER_PREFILL_CHUNK`, `NINFER_VISION`, `NINFER_VISION_RESIDENCY`, `NINFER_HOST_STATE_SLOTS`, `NINFER_FALLBACK` (`off` turns the automatic step-down off) |
 | `run.bat qwen36-35b-a3b` | the same, except `NINFER_SPEC` is `mtp` or `none` |
 | `run.bat qwen38-27b int8`, `run.bat qwen38-27b c8` | nothing further; every serving flag is fixed |
-| `download-model.bat <model>` | `NINFER_MODEL_DIR` |
+| `download-model.bat <key>` | `NINFER_MODEL_DIR` |
 
 > `NINFER_HOST=0.0.0.0` exposes the server to your network **unauthenticated**. The launchers bind
 > `127.0.0.1` for that reason. If you set it, put something in front of it.
@@ -143,10 +171,9 @@ rungs are listed in the `run.bat` header, measured on this card — for
 Drop vision last: in overlay residency it costs almost nothing resident.
 
 To size a profile before running it, open
-[docs/config-calculator.html](https://github.com/iamwavecut/ninfer-all/blob/master/docs/config-calculator.html)
-from the repository — one self-contained file, no network needed, every constant in it measured on
-an RTX 3090. It is not in this archive.
+[RTX 3090 calculator](https://iamwavecut.github.io/ninfer-all/docs/config-calculator.html)
+in a browser. Save a copy for offline use. The measurements apply to the RTX 3090.
 
 ## Full documentation
 
-<https://github.com/iamwavecut/ninfer-all>
+[NInfer-all guides](https://iamwavecut.github.io/ninfer-all/docs/) · [Source repository](https://github.com/iamwavecut/ninfer-all)

@@ -485,6 +485,156 @@ int split_gating_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim,
     return failures;
 }
 
+// The slot form: one launch for B one-token sequences. Column b of every destination and of the
+// gates and slot slots[b] hold the bytes of the split call on column b alone with that slot as both
+// states (which the cases above qualify against the oracle); every other slot keeps its bytes.
+// heads = 0 runs without the gates.
+int split_slots_case(std::int32_t C, std::int32_t q_dim, std::int32_t k_dim, std::int32_t value_dim,
+                     std::int32_t B, std::int32_t heads, bool a_is_log, std::uint32_t seed) {
+    const std::int32_t slot_count                = 2 * B + 1;
+    const LogicalInput input                     = make_input(C, B, seed, false);
+    const std::vector<std::uint16_t> x_bits      = bf16_bits(input.x);
+    const std::vector<std::uint16_t> weight_bits = bf16_bits(input.weight);
+    const std::size_t slot_elements              = static_cast<std::size_t>(C) * 3U;
+    std::vector<std::uint16_t> state_bits(slot_elements * static_cast<std::size_t>(slot_count));
+    for (std::int32_t slot = 0; slot < slot_count; ++slot) {
+        const std::vector<std::uint16_t> one =
+            bf16_bits(make_state(C, seed + 10U + static_cast<std::uint32_t>(slot)));
+        std::copy(one.begin(), one.end(),
+                  state_bits.begin() + static_cast<std::size_t>(slot) * slot_elements);
+    }
+    // Distinct slots, descending, every other one: the slots between them stay as they are.
+    std::vector<std::int32_t> slots(static_cast<std::size_t>(B));
+    for (std::int32_t b = 0; b < B; ++b) { slots[static_cast<std::size_t>(b)] = slot_count - 2 - 2 * b; }
+
+    const bool gated    = heads > 0;
+    const std::size_t n = static_cast<std::size_t>(std::max(heads, 1)) * static_cast<std::size_t>(B);
+    std::vector<float> a(n), b(n), a_log(static_cast<std::size_t>(std::max(heads, 1))),
+        dt_bias(static_cast<std::size_t>(std::max(heads, 1)));
+    for (std::size_t i = 0; i < n; ++i) {
+        a[i] = std::sin(0.37F * float(i) + float(seed)) * 6.0F;
+        b[i] = std::cos(0.53F * float(i) + float(seed)) * 5.0F;
+    }
+    for (std::size_t h = 0; h < a_log.size(); ++h) {
+        a_log[h]   = a_is_log ? 0.1F * float(h % 7) - 0.3F : -0.05F * float(h + 1);
+        dt_bias[h] = 0.25F * float(h % 5) - 0.5F;
+    }
+    const std::vector<std::uint16_t> a_bits = bf16_bits(a), b_bits = bf16_bits(b);
+    const std::size_t width = static_cast<std::size_t>(B) * sizeof(std::uint16_t);
+
+    GuardedDeviceBuffer x(x_bits.size() * 2), weight(weight_bits.size() * 2);
+    GuardedDeviceBuffer s1(state_bits.size() * 2), s2(state_bits.size() * 2);
+    GuardedDeviceBuffer q1(q_dim * width), k1(k_dim * width), v1(value_dim * width);
+    GuardedDeviceBuffer q2(q_dim * width), k2(k_dim * width), v2(value_dim * width);
+    GuardedDeviceBuffer da(n * 2), db(n * 2), dlog(a_log.size() * 4), dbias(dt_bias.size() * 4);
+    GuardedDeviceBuffer g1(n * 4), beta1(n * 4), g2(n * 4), beta2(n * 4);
+    GuardedDeviceBuffer dslots(slots.size() * sizeof(std::int32_t));
+    x.copy_from_host(x_bits.data(), x.bytes());
+    weight.copy_from_host(weight_bits.data(), weight.bytes());
+    s1.copy_from_host(state_bits.data(), s1.bytes());
+    s2.copy_from_host(state_bits.data(), s2.bytes());
+    da.copy_from_host(a_bits.data(), da.bytes());
+    db.copy_from_host(b_bits.data(), db.bytes());
+    dlog.copy_from_host(a_log.data(), dlog.bytes());
+    dbias.copy_from_host(dt_bias.data(), dbias.bytes());
+    dslots.copy_from_host(slots.data(), dslots.bytes());
+    for (GuardedDeviceBuffer* out : {&q1, &k1, &v1, &q2, &k2, &v2, &g1, &beta1, &g2, &beta2}) {
+        out->fill(kOutputPoison);
+    }
+
+    const auto bytes = [](GuardedDeviceBuffer& buffer) { return static_cast<std::byte*>(buffer.data()); };
+    const Tensor tx(x.data(), DType::BF16, {C, B}), tw(weight.data(), DType::BF16, {C, 4});
+    const Tensor tlog(dlog.data(), DType::FP32, {std::max(heads, 1)}),
+        tbias(dbias.data(), DType::FP32, {std::max(heads, 1)});
+    const Tensor tslots(dslots.data(), DType::I32, {B});
+    {
+        Tensor states(s1.data(), DType::BF16, {C, 3, slot_count});
+        Tensor tq(q1.data(), DType::BF16, {q_dim, B}), tk(k1.data(), DType::BF16, {k_dim, B});
+        Tensor tv(v1.data(), DType::BF16, {value_dim, B});
+        const Tensor ta(da.data(), DType::BF16, {std::max(heads, 1), B}),
+            tb(db.data(), DType::BF16, {std::max(heads, 1), B});
+        Tensor tg(g1.data(), DType::FP32, {std::max(heads, 1), B}),
+            tbeta(beta1.data(), DType::FP32, {std::max(heads, 1), B});
+        const ops::GdnGatingOperands gating{.a        = &ta,
+                                            .b        = &tb,
+                                            .A_log    = &tlog,
+                                            .dt_bias  = &tbias,
+                                            .g        = &tg,
+                                            .beta     = &tbeta,
+                                            .a_is_log = a_is_log};
+        ops::causal_conv1d_silu_split_slots(tx, tw, states, tslots, tq, tk, tv, nullptr,
+                                            gated ? &gating : nullptr);
+    }
+    for (std::int32_t column = 0; column < B; ++column) {
+        const std::size_t c = static_cast<std::size_t>(column);
+        const Tensor one(bytes(x) + c * std::size_t(C) * 2, DType::BF16, {C, 1});
+        Tensor state(bytes(s2) + std::size_t(slots[c]) * slot_elements * 2, DType::BF16, {C, 3});
+        Tensor tq(bytes(q2) + c * std::size_t(q_dim) * 2, DType::BF16, {q_dim, 1});
+        Tensor tk(bytes(k2) + c * std::size_t(k_dim) * 2, DType::BF16, {k_dim, 1});
+        Tensor tv(bytes(v2) + c * std::size_t(value_dim) * 2, DType::BF16, {value_dim, 1});
+        const std::size_t first = c * static_cast<std::size_t>(std::max(heads, 1));
+        const Tensor ta(bytes(da) + first * 2, DType::BF16, {std::max(heads, 1), 1}),
+            tb(bytes(db) + first * 2, DType::BF16, {std::max(heads, 1), 1});
+        Tensor tg(bytes(g2) + first * 4, DType::FP32, {std::max(heads, 1), 1}),
+            tbeta(bytes(beta2) + first * 4, DType::FP32, {std::max(heads, 1), 1});
+        const ops::GdnGatingOperands gating{.a        = &ta,
+                                            .b        = &tb,
+                                            .A_log    = &tlog,
+                                            .dt_bias  = &tbias,
+                                            .g        = &tg,
+                                            .beta     = &tbeta,
+                                            .a_is_log = a_is_log};
+        ops::causal_conv1d_silu_split(one, tw, state, state, tq, tk, tv, nullptr,
+                                      gated ? &gating : nullptr);
+    }
+    cuda_synchronize();
+
+    const std::string tag = "causal_conv1d_silu_split_slots C=" + std::to_string(C) +
+                            " B=" + std::to_string(B) + " H=" + std::to_string(heads);
+    const auto same       = [&](const std::string& what, GuardedDeviceBuffer& got,
+                                GuardedDeviceBuffer& want) {
+        const auto g = from_device<std::uint8_t>(got.data(), got.bytes());
+        const auto w = from_device<std::uint8_t>(want.data(), want.bytes());
+        return verify_exact((tag + " " + what).c_str(), g, w) +
+               verify_buffer_guards(tag + " " + what, got);
+    };
+    int failures = 0;
+    failures += same("q", q1, q2) + same("k", k1, k2) + same("v", v1, v2) + same("state", s1, s2);
+    if (gated) { failures += same("g", g1, g2) + same("beta", beta1, beta2); }
+    failures += verify_buffer_guards(tag + " x", x) + verify_buffer_guards(tag + " slots", dslots);
+    return failures;
+}
+
+// The slot form refuses what its contract excludes.
+int split_slots_rejection_case() {
+    constexpr std::int32_t C = 2560, q_dim = 640, k_dim = 640, value_dim = 1280, B = 4, slots = 9;
+    GuardedDeviceBuffer x(std::size_t(C) * 65 * 2), weight(std::size_t(C) * 4 * 4);
+    GuardedDeviceBuffer state(std::size_t(C) * 3 * slots * 2), index(65 * 4);
+    GuardedDeviceBuffer q(std::size_t(q_dim) * 65 * 2), k(std::size_t(k_dim) * 65 * 2),
+        v(std::size_t(value_dim) * 65 * 2);
+    for (GuardedDeviceBuffer* buffer : {&x, &weight, &state, &index, &q, &k, &v}) { buffer->fill(0); }
+    int failures     = 0;
+    const auto refuse = [&](const char* what, std::int32_t columns, DType weight_type,
+                            DType slot_type, std::int32_t state_rows) {
+        const Tensor tx(x.data(), DType::BF16, {C, columns}), tw(weight.data(), weight_type, {C, 4});
+        Tensor states(state.data(), DType::BF16, {C, state_rows, slots});
+        const Tensor ts(index.data(), slot_type, {columns});
+        Tensor tq(q.data(), DType::BF16, {q_dim, columns}), tk(k.data(), DType::BF16, {k_dim, columns});
+        Tensor tv(v.data(), DType::BF16, {value_dim, columns});
+        try {
+            ops::causal_conv1d_silu_split_slots(tx, tw, states, ts, tq, tk, tv, nullptr);
+            cuda_synchronize();
+            std::cout << "FAIL causal_conv1d_silu_split_slots accepted " << what << "\n";
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    };
+    refuse("65 sequences", 65, DType::BF16, DType::I32, 3);
+    refuse("an FP32 weight", B, DType::FP32, DType::I32, 3);
+    refuse("FP32 slots", B, DType::BF16, DType::FP32, 3);
+    refuse("states of two rows", B, DType::BF16, DType::I32, 2);
+    return failures;
+}
+
 int ordinary_case(std::int32_t C, std::int32_t T, StateCall call, std::uint32_t seed,
                   bool fp32_weight = false) {
     const LogicalInput input       = make_input(C, T, seed, fp32_weight);
@@ -912,6 +1062,18 @@ int main() {
         failures += split_gating_case(2560, 640, 640, 1280, T, 10, false,
                                       9700U + static_cast<std::uint32_t>(T));
     }
+
+    // The slot form: whole A3B and 27B layers and a tensor-parallel share, with and without the
+    // gates, from one sequence to the 64 a launch takes.
+    for (const std::int32_t B : {1, 2, 3, 8, 9, 21, 48, 64}) {
+        const auto s = static_cast<std::uint32_t>(B);
+        failures += split_slots_case(kQwen35Channels, 2048, 2048, 4096, B, 32, true, 12000U + s);
+        failures += split_slots_case(kQwen35Channels, 2048, 2048, 4096, B, 0, true, 12100U + s);
+        failures += split_slots_case(kQwen27Channels, 2048, 2048, 6144, B, 48, true, 12200U + s);
+        failures += split_slots_case(2560, 640, 640, 1280, B, 10, false, 12300U + s);
+        failures += split_slots_case(1920, 384, 384, 1152, B, 0, false, 12400U + s);
+    }
+    failures += split_slots_rejection_case();
 
     // Argument rejection, on both sides of the route bound.
     failures += split_rejection_case(16);

@@ -30,6 +30,8 @@
 #include <stdexcept>
 
 namespace ninfer::ops {
+
+using detail::sm70::Product;
 namespace {
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
@@ -152,8 +154,13 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
     };
     // Every width of a dense format takes an sm_70 route there, except the NVFP4 int8 family.
     if (policy == LinearPolicy::AllowNvfp4Int8) { return routes(min_tokens, max_tokens); }
-    return detail::sm70::capacity(qtype, gate_up_rows, input_rows, min_tokens, max_tokens,
-                                  sm70_policy(policy), routes);
+    const std::size_t bytes =
+        detail::sm70::capacity(Product::SwiGLU, qtype, gate_up_rows, input_rows, min_tokens,
+                               max_tokens, sm70_policy(policy), routes);
+    // The INT8 prompt route keeps its widths inside the band.
+    return allows_cublas_prefill(policy) && !detail::sm70::precedes_int8_prompts()
+               ? std::max(bytes, routes(min_tokens, max_tokens))
+               : bytes;
 }
 
 std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
@@ -214,7 +221,16 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         throw std::invalid_argument("linear_swiglu: unsupported weight");
     }
 
-    if (policy != LinearPolicy::AllowNvfp4Int8 && detail::sm70::covers(gate_up_weight, t)) {
+    // --prefill-cublas's route comes first where it is admitted and wide enough to pay: on an
+    // RTX 3090 about 2x the integer mainloop at 4096 tokens, 1.83x at 1024, and a loss at narrow
+    // widths, hence the width gate the device profile places.
+    const bool int8_prompt = allows_cublas_prefill(policy) && q4_weight &&
+                             gate_up_weight.n == 34816 && gate_up_weight.k == 5120 &&
+                             detail::cublas_prefill_takes(detail::kCublasGateUp, t) &&
+                             detail::w4_cublas_prefill_supported(gate_up_weight, t);
+    if (policy != LinearPolicy::AllowNvfp4Int8 &&
+        detail::sm70::covers(gate_up_weight, t, Product::SwiGLU) &&
+        (!int8_prompt || detail::sm70::precedes_int8_prompts())) {
         auto scope            = ws.scope();
         const auto activation = detail::sm70::prepare_for(
             x, gate_up_weight.n, ws, stream,
@@ -252,13 +268,7 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         throw std::invalid_argument("linear_swiglu: required code/scale alignment is missing");
     }
 
-    // The cuBLAS route first, where it is admitted and wide enough to pay: about 2x the integer
-    // mainloop at 4096 tokens, 1.83x at 1024, and a loss at narrow widths -- hence the width gate
-    // the device profile places rather than an unconditional preference. Everything narrower falls
-    // through to the routes below.
-    if (allows_cublas_prefill(policy) && q4_weight && gate_up_weight.n == 34816 &&
-        gate_up_weight.k == 5120 && detail::cublas_prefill_takes(detail::kCublasGateUp, t) &&
-        detail::w4_cublas_prefill_supported(gate_up_weight, t)) {
+    if (int8_prompt) {
         detail::w4_cublas_swiglu_launch(x, gate_up_weight, out, ws, stream);
         return;
     }
@@ -320,7 +330,7 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
         throw std::invalid_argument("linear_swiglu: invalid two-parent shapes");
     }
     // One column through Q4 parents: both rows of a pair in one pass, as the one-parent GEMV.
-    if (x.ne[1] == 1 && !detail::sm70::covers(gate_weight, 1) &&
+    if (x.ne[1] == 1 && !detail::sm70::covers(gate_weight, 1, Product::SwiGLU) &&
         detail::q4_linear_swiglu_two_parent_gemv_supported(gate_weight, up_weight) &&
         x.is_contiguous() && out.is_contiguous() && aligned_to(x.data, 16)) {
         detail::q4_linear_swiglu_two_parent_gemv_launch(x, gate_weight, up_weight, out, stream);
@@ -332,8 +342,8 @@ void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_
     // Ternary rows on the integer route: x quantised once for both parents, which share one launch
     // inside the small-T band.
     if (gate_weight.qtype == QType::T2_G128_FP16 && up_weight.qtype == QType::T2_G128_FP16 &&
-        !detail::sm70::covers(gate_weight, x.ne[1]) && detail::t2_a8_admits(policy) &&
-        detail::t2_a8_supported(gate_weight, x.ne[1]) &&
+        !detail::sm70::covers(gate_weight, x.ne[1], Product::Linear) &&
+        detail::t2_a8_admits(policy) && detail::t2_a8_supported(gate_weight, x.ne[1]) &&
         detail::t2_a8_supported(up_weight, x.ne[1]) && x.is_contiguous()) {
         detail::t2_a8_linear_pair(x, gate_weight, up_weight, gate, up, ws, stream);
         silu_mul(gate, up, out, stream);
@@ -407,6 +417,45 @@ void linear_swiglu_fused_rmsnorm_int8(const Tensor& residual, const Tensor& norm
     detail::unified::nvfp4_linear_swiglu_int8_fused_norm_launch(
         residual, norm_weight, eps, gate_up_weight, out, workspace,
         detail::Nvfp4Int8Mainloop::Grouped, stream);
+}
+
+bool linear_swiglu_fused_rmsnorm_fp8_eligible(const Weight& gate_up_weight, LinearPolicy policy,
+                                              std::int32_t tokens) {
+    // The chain answer comes from the plan that owns the route, so a caller that skips its
+    // standalone rmsnorm here cannot disagree with the route the projection then takes.
+    return detail::fp8_linear_swiglu_fused_norm_eligible(policy, tokens) &&
+           gate_up_weight.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+           gate_up_weight.layout == QuantLayout::RowScale && gate_up_weight.n == 34816 &&
+           gate_up_weight.k == 5120;
+}
+
+void linear_swiglu_fused_rmsnorm_fp8(const Tensor& residual, const Tensor& norm_weight, float eps,
+                                     const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
+                                     WorkspaceArena& workspace, cudaStream_t stream) {
+    const std::int32_t tokens = residual.ne[1];
+    if (!linear_swiglu_fused_rmsnorm_fp8_eligible(gate_up_weight, policy, tokens)) {
+        throw std::invalid_argument("fused fp8 linear_swiglu: unsupported route");
+    }
+    if (!(eps > 0.0F) || !std::isfinite(eps)) {
+        throw std::invalid_argument("fused fp8 linear_swiglu: eps must be positive and finite");
+    }
+    if (residual.dtype != DType::BF16 || residual.ne[0] != 5120 || residual.ne[2] != 1 ||
+        residual.ne[3] != 1 || !residual.is_contiguous() || !aligned_to(residual.data, 16)) {
+        throw std::invalid_argument("fused fp8 linear_swiglu: invalid residual");
+    }
+    // The gain is read as a scalar bf162; artifact gain slices are 4-byte aligned, not 16.
+    if (norm_weight.dtype != DType::BF16 || norm_weight.ne[0] != 5120 || norm_weight.ne[1] != 1 ||
+        norm_weight.ne[2] != 1 || norm_weight.ne[3] != 1 || !norm_weight.is_contiguous() ||
+        !aligned_to(norm_weight.data, 4)) {
+        throw std::invalid_argument("fused fp8 linear_swiglu: invalid norm weight");
+    }
+    if (out.dtype != DType::BF16 || out.ne[0] != gate_up_weight.n / 2 || out.ne[1] != tokens ||
+        out.ne[2] != 1 || out.ne[3] != 1 || !out.is_contiguous() || !aligned_to(out.data, 16)) {
+        throw std::invalid_argument("fused fp8 linear_swiglu: invalid output");
+    }
+    (void)detail::validate_fp8_weight(gate_up_weight, "fused fp8 linear_swiglu");
+    detail::fp8_linear_swiglu_fused_norm_launch(residual, norm_weight, eps, gate_up_weight, out,
+                                                workspace, stream);
 }
 
 } // namespace ninfer::ops

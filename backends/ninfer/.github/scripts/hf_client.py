@@ -17,9 +17,35 @@ PERMANENT = (FileNotFoundError, NotADirectoryError, IsADirectoryError, Permissio
              TypeError, KeyError, AttributeError)
 
 
-def transient(error):
+def http_status(error):
     status = getattr(getattr(error, 'response', None), 'status_code', None)
-    if isinstance(status, int):
+    return int(status) if isinstance(status, int) else None
+
+
+def error_label(error):
+    # Transport exception text and headers can contain signed URLs.
+    status = http_status(error)
+    name = type(error).__name__
+    return f'{name}, HTTP {status}' if status is not None else name
+
+
+def unavailable(error):
+    """Only explicit service and transport errors may start a native build cold."""
+    if http_status(error) is not None:
+        return transient(error)
+    if isinstance(error, (ConnectionError, TimeoutError)):
+        return True
+    # The Hub loads httpx. The cache tools also run without the Hub in host tests.
+    try:
+        from httpx import TransportError
+    except ImportError:
+        return False
+    return isinstance(error, TransportError)
+
+
+def transient(error):
+    status = http_status(error)
+    if status is not None:
         return status in RETRY_STATUSES or status >= 500
     if 'NotFound' in type(error).__name__:
         return False
@@ -47,8 +73,7 @@ class RetryingApi:
                     if attempt == self._retries or not transient(error):
                         raise
                     delay = self._delays[min(attempt, len(self._delays) - 1)]
-                    # The exception text can hold signed URLs; its type is enough here.
-                    print(f'::warning::HF {name} failed ({type(error).__name__}); retry {attempt + 1} of '
+                    print(f'::warning::HF {name} failed ({error_label(error)}); retry {attempt + 1} of '
                           f'{self._retries} in {delay} s', flush=True)
                     (self._sleep or time.sleep)(delay)
         return call

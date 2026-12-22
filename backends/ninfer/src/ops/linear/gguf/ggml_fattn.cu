@@ -4,8 +4,8 @@
 
 #include "ggml_fattn.h"
 #include "ggml_bridge_internal.cuh"
-
 #include "ggml-cuda/fattn-mma-f16.cuh"
+#include "ggml_fattn_pascal.cuh"
 // This archive's include path holds only the bridge and ggml (sources.cmake); the tier header
 // includes nothing of NInfer's.
 #include "../../common/device_tier.h"
@@ -99,21 +99,27 @@ struct Shape;
 template <DeviceTier Tier>
 struct Shape<128, Tier> {
     static constexpr int ncols2 = 8;
-    static constexpr int ncols1 = fitting_ncols1<128, ncols2, Tier>(8);
+    static constexpr int ncols1 = Tier == DeviceTier::Pascal
+                                      ? pascal::TileShape<128>::kTileRows
+                                      : fitting_ncols1<128, ncols2, Tier>(8);
     static_assert(ncols1 > 0, "no flash-attention tile of this tier fits Flint's width 128");
 };
 
 template <DeviceTier Tier>
 struct Shape<256, Tier> {
     static constexpr int ncols2 = 2;
-    static constexpr int ncols1 = fitting_ncols1<256, ncols2, Tier>(32);
+    static constexpr int ncols1 = Tier == DeviceTier::Pascal
+                                      ? pascal::TileShape<256>::kTileRows
+                                      : fitting_ncols1<256, ncols2, Tier>(32);
     static_assert(ncols1 > 0, "no flash-attention tile of this tier fits Gemma 4's width 256");
 };
 
 template <DeviceTier Tier>
 struct Shape<512, Tier> {
     static constexpr int ncols2 = 8;
-    static constexpr int ncols1 = fitting_ncols1<512, ncols2, Tier>(8);
+    static constexpr int ncols1 = Tier == DeviceTier::Pascal
+                                      ? pascal::TileShape<512>::kTileRows
+                                      : fitting_ncols1<512, ncols2, Tier>(8);
     static_assert(ncols1 > 0, "no flash-attention tile of this tier fits Gemma 4's width 512");
 };
 
@@ -201,20 +207,38 @@ Grid grid_for(const Launch& launch, int tokens, int kv_heads, int z_gqa, int slo
 
 template <int D, DeviceTier Tier>
 std::size_t workspace_for(int query_heads, int kv_heads, int max_tokens) {
-    constexpr int ncols = Shape<D, Tier>::ncols1 * Shape<D, Tier>::ncols2;
     (void)query_heads;
     (void)kv_heads;
     (void)max_tokens;
-    // Stream-k never launches more than a wave of blocks; each keeps its partial rows and their
-    // (max, sum) pairs.
-    const Launch& launch     = launch_for<D, Tier>();
-    const std::size_t blocks = std::size_t(launch.blocks_per_sm) * device_facts().sm_count;
-    return blocks * ncols * (2 + D / 2) * sizeof(float2) + 256;
+    if constexpr (Tier == DeviceTier::Pascal) {
+        return 0;
+    } else {
+        constexpr int ncols = Shape<D, Tier>::ncols1 * Shape<D, Tier>::ncols2;
+        // Stream-k never launches more than a wave of blocks; each keeps its partial rows and their
+        // (max, sum) pairs.
+        const Launch& launch     = launch_for<D, Tier>();
+        const std::size_t blocks = std::size_t(launch.blocks_per_sm) * device_facts().sm_count;
+        return blocks * ncols * (2 + D / 2) * sizeof(float2) + 256;
+    }
 }
 
 template <int D, DeviceTier Tier>
 void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_bytes,
          cudaStream_t stream) {
+    const int history = a.window ? std::min(a.first_position, a.window - 1) : a.first_position;
+    if (history > a.slots - a.tokens) {
+        throw std::invalid_argument("gguf flash attention: KV span exceeds the cache");
+    }
+    const unsigned first = (a.first_position - history) % a.slots;
+    const unsigned count = history + a.tokens;
+    const ggml_cuda_fattn_kv_span span{first, count, first + count > unsigned(a.slots)
+                                                        ? first + count - a.slots : 0U};
+    if constexpr (Tier == DeviceTier::Pascal) {
+        (void)workspace;
+        (void)workspace_bytes;
+        pascal::launch_flash_attention<D>(a, span, stream);
+        return;
+    } else {
     constexpr int ncols1 = Shape<D, Tier>::ncols1;
     constexpr int ncols2 = Shape<D, Tier>::ncols2;
     constexpr int ncols  = ncols1 * ncols2;
@@ -248,7 +272,7 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
         static_cast<std::int32_t>(a.head_bytes), a.head_bytes * a.kv_heads,
         static_cast<std::int32_t>(a.row_bytes), static_cast<std::int32_t>(a.head_bytes),
         a.head_bytes * a.kv_heads, a.tokens, 1, 1, nb31, nb31 * a.tokens,
-        std::int64_t(nb31) * a.tokens);
+        std::int64_t(nb31) * a.tokens, span);
     check(cudaGetLastError(), "flash attention launch");
     if (!g.fixup) { return; }
     const int gqa = a.query_heads / a.kv_heads;
@@ -272,6 +296,7 @@ void run(const FlashAttentionArgs& a, void* workspace, std::size_t workspace_byt
                 a.out, meta, a.tokens, a.query_heads, gqa, total, fd0, fd1, fd2, fd3);
     }
     check(cudaGetLastError(), "flash attention fixup launch");
+    }
 }
 
 
@@ -315,16 +340,25 @@ __global__ void mask_windows_kernel(const half* __restrict__ mask, std::int64_t 
 }
 
 template <int D, DeviceTier Tier>
+int key_block_for() {
+    if constexpr (Tier == DeviceTier::Pascal) {
+        return pascal::kKeyBlock;
+    } else {
+        return launch_for<D, Tier>().nbatch_fa;
+    }
+}
+
+template <int D, DeviceTier Tier>
 void windows_for(const void* mask, std::int64_t row_halves, int tokens, int slots, int* windows,
                  cudaStream_t stream) {
-    const Launch& launch = launch_for<D, Tier>();
-    const int rows       = Shape<D, Tier>::ncols1;
-    const int blocks     = slots / launch.nbatch_fa;
-    if (slots % launch.nbatch_fa != 0 || launch.nbatch_fa % 8 != 0 || blocks > 48 * 1024) {
+    const int batch  = key_block_for<D, Tier>();
+    const int rows   = Shape<D, Tier>::ncols1;
+    const int blocks = slots / batch;
+    if (slots % batch != 0 || batch % 8 != 0 || blocks > 48 * 1024) {
         throw std::invalid_argument("gguf flash attention windows: unsupported slot count");
     }
     mask_windows_kernel<<<(tokens + rows - 1) / rows, 256, std::size_t(blocks), stream>>>(
-        static_cast<const half*>(mask), row_halves, tokens, rows, launch.nbatch_fa, blocks,
+        static_cast<const half*>(mask), row_halves, tokens, rows, batch, blocks,
         reinterpret_cast<int2*>(windows));
     check(cudaGetLastError(), "flash attention windows launch");
 }
@@ -367,11 +401,11 @@ int flash_attention_tile_rows(int head_dim) {
 int flash_attention_key_block(int head_dim) {
     switch (head_dim) {
     case 128:
-        return with_current_tier([]<DeviceTier Tier>() { return launch_for<128, Tier>().nbatch_fa; });
+        return with_current_tier([]<DeviceTier Tier>() { return key_block_for<128, Tier>(); });
     case 256:
-        return with_current_tier([]<DeviceTier Tier>() { return launch_for<256, Tier>().nbatch_fa; });
+        return with_current_tier([]<DeviceTier Tier>() { return key_block_for<256, Tier>(); });
     case 512:
-        return with_current_tier([]<DeviceTier Tier>() { return launch_for<512, Tier>().nbatch_fa; });
+        return with_current_tier([]<DeviceTier Tier>() { return key_block_for<512, Tier>(); });
     default:
         break;
     }
@@ -411,6 +445,7 @@ void flash_attention(const FlashAttentionArgs& args, void* workspace, std::size_
                      cudaStream_t stream) {
     if (args.q == nullptr || args.k == nullptr || args.v == nullptr || args.mask == nullptr ||
         args.out == nullptr || args.tokens <= 0 || args.kv_heads <= 0 || args.slots <= 0 ||
+        args.first_position < 0 || args.window < 0 ||
         args.slots % FATTN_KQ_STRIDE != 0 || args.mask_row_halves < args.slots ||
         args.row_bytes % 16 != 0 || args.head_bytes % 16 != 0 ||
         (args.q_token_stride * sizeof(float)) % 16 != 0 || args.mask_row_halves % 8 != 0) {

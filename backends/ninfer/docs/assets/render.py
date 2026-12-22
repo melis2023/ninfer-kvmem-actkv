@@ -1,4 +1,4 @@
-"""Render the README diagrams with Python 3.11 and the standard library."""
+"""Render the documentation diagrams with Python 3.11 and the standard library."""
 import argparse
 from configparser import ConfigParser
 from dataclasses import dataclass
@@ -289,12 +289,109 @@ def downloads(artifacts):
                  312 + len(sizes) * 66)
 
 
+def geforce_peaks():
+    """Plot the two maxima in the GeForce table. Each can use a different draft setting."""
+    report = (OUT.parent / 'gpu-comparison.md').read_text(encoding='utf-8')
+    table = report.split('## GeForce peaks\n')[1].split('</details>')[0]
+    rows = {}
+    for line in table.splitlines():
+        if line.startswith('| Qwen'):
+            model, gpu, length, median, setting, peak, _, fastest = (
+                cell.strip() for cell in line.strip('|').split('|'))
+            rows[model, gpu, length] = float(median), setting, float(peak), fastest
+    models = list(dict.fromkeys(key[0] for key in rows))
+    if len(models) != 3 or len(rows) != 12:
+        raise ValueError('Expected three Qwen artifacts on two cards at both prompt lengths')
+    scale = 254 / max(peak for _, _, peak, _ in rows.values())
+    body, description = [], []
+    for column, length in enumerate(('512', '32,768')):
+        x = MARGIN + 616 * column
+        body += [text(x, 183, length + ' prompt tokens', 26, INK, True),
+                 text(x + 472, 183, 'Median', 21, BLUE, True, 'end'),
+                 text(x + 565, 183, 'Peak', 21, TEAL, True, 'end')]
+        for index, model in enumerate(models):
+            top = 202 + 202 * index
+            body += [rect(x, top, 568, 2, RULE), text(x, top + 36, model, 24, INK, True)]
+            for j, gpu in enumerate(('RTX 4090', 'RTX 5090')):
+                median, setting, peak, fastest = rows[model, gpu, length]
+                y = top + 70 + 64 * j
+                body += [text(x, y + 7, gpu, 21),
+                         rect(x + 122, y - 10, peak * scale, 20, TEAL, 3),
+                         rect(x + 122, y - 10, median * scale, 20, BLUE, 3),
+                         text(x + 472, y + 8, f'{median:.1f}', 24, BLUE, True, 'end'),
+                         text(x + 565, y + 8, f'{peak:.1f}', 24, TEAL, True, 'end'),
+                         text(x, y + 36, setting, 18, BLUE),
+                         text(x + 565, y + 36, fastest, 18, TEAL, False, 'end')]
+                description.append(f'{model}, {length} tokens, {gpu}: median {median} with {setting}, '
+                                   f'peak {peak} with {fastest}.')
+    return slide('Qwen on GeForce', 'Drafter ON · One request · INT8 KV · Best three-task median and single-answer peak in tokens/s',
+                 ' '.join(description), body,
+                 '* IQ4_NL in RAM. We tested BF16 on disk. Prefer BF16 in RAM if it fits. Settings show draft count / floor.',
+                 895)
+
+
+def gpu_comparison():
+    """Use the two plain decode tables in each model section as the sole data source."""
+    def rates(table):
+        rows = [line.split('|') for line in table.splitlines() if line.startswith(('| RTX ', '| Tesla '))]
+        if not rows or '| GPU | Decode (tok/s) |' not in table:
+            raise ValueError('Expected a GPU table with decode rates in the second column')
+        return {row[1].strip(): float(row[2]) for row in rows}
+
+    report = (OUT.parent / 'gpu-comparison.md').read_text(encoding='utf-8')
+    sections = re.split(r'^## (.+)$', report, flags=re.MULTILINE)
+    body = [rect(48, 150, 25, 16, BLUE, 3), text(84, 166, '512 prompt tokens', 23, BLUE, True),
+            rect(358, 150, 25, 16, TEAL, 3), text(394, 166, '32,768 prompt tokens', 23, TEAL, True),
+            text(RIGHT, 166, 'Each panel starts at zero and has its own scale.', 22, MUTED, False, 'end')]
+    description = []
+    panels = 0
+    for model, section in zip(sections[1::2], sections[2::2]):
+        marker = '<summary>GPU weights without drafts</summary>'
+        if marker not in section:
+            continue
+        data = section
+        if model == 'Qwen4-35B-A3B':
+            data = section.split('### IQ4_NL in RAM\n')[1].split('### BF16 on disk\n')[0]
+        tables = data.split(marker)[1].split('</details>')[0]
+        short, long = tables.split('**32,768 prompt tokens**')
+        short_rates, long_rates = rates(short), rates(long)
+        if short_rates.keys() != long_rates.keys():
+            raise ValueError(f'Check the two GPU lists for {model}')
+        x = MARGIN + (panels % 2) * 616
+        top = 207 + (panels // 2) * 571
+        panels += 1
+        scale = 312 / max(*short_rates.values(), *long_rates.values())
+        artifact = re.search(r'^\[([^]]+)\]\(https://huggingface.co/', section, re.MULTILINE)
+        if not artifact:
+            raise ValueError(f'Missing weight format for {model}')
+        quant = artifact[1]
+        body += [rect(x, top, 568, 2, RULE), text(x, top + 39, model, 27, INK, True),
+                 text(x + 568, top + 39, quant, 22, MUTED, True, 'end')]
+        for i, card in enumerate(short_rates):
+            y = top + 60 + i * 62
+            body.append(text(x, y + 29, card, 21, INK, card == 'RTX 3090'))
+            for offset, rate, color in [(0, short_rates[card], BLUE), (23, long_rates[card], TEAL)]:
+                width = rate * scale
+                body += [rect(x + 179, y + offset, width, 16, color, 3),
+                         text(x + 189 + width, y + offset + 16, f'{rate:.1f}', 20, color, True)]
+            description.append(f'{model}, {card}: {short_rates[card]} and {long_rates[card]} tokens/s.')
+    if panels != 4:
+        raise ValueError('The comparison slide needs four model panels.')
+    return slide('Decode speed after short and long prompts',
+                 'Drafter OFF · Median tokens/s · One request · GPU weights · INT8 KV · Qwen4 IQ4_NL in RAM*',
+                 ' '.join(description), body,
+                 '* For quality, use BF16 in RAM if it fits or on disk. RTX PRO 6000 Server Edition. See tables for host experts.',
+                 1438)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='Report outdated diagrams without writing files.')
     args = parser.parse_args()
     artifacts = catalog()
     diagrams = {
+        'geforce-peaks.svg': geforce_peaks(),
+        'gpu-comparison.svg': gpu_comparison(),
         'cuda-architectures.svg': compatibility(),
         'gpu-memory.svg': memory(artifacts),
         'model-downloads.svg': downloads(artifacts),

@@ -41,13 +41,16 @@ public:
     [[nodiscard]] bool streamed() const noexcept { return streamed_; }
     // Device bytes the tower owns: the window and, streamed, its resident copies.
     [[nodiscard]] std::size_t owned_bytes() const noexcept { return owned_bytes_; }
+
     // Scratch one encode() of up to max_patches patches takes from its workspace, the patches
-    // and the soft tokens included.
+    // and soft tokens included in one buffer.
     [[nodiscard]] std::size_t workspace_bytes() const;
 
     // `units` units of grid_w x grid_h patches: their patches (BF16 [patches][patch features] on
     // the device) to their soft tokens' text embeddings, BF16 [tokens][projection_dim] in `out`,
     // unit after unit, each row by row of its pooled grid.
+    // The patch projection finishes reading its input on stream before the final
+    // projection writes the rows. The caller may use the same buffer for both.
     void encode(const __nv_bfloat16* patches, int units, int grid_w, int grid_h,
                 __nv_bfloat16* out, WorkspaceArena& workspace, cudaStream_t stream) const;
 

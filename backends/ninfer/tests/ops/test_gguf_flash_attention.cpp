@@ -60,11 +60,24 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
         const int back = ((p - s) % slots + slots) % slots; // positions back from p to slot s
         return back < window && back <= p;
     };
+    // Staging is shared across layers and requests. Leave non-finite data in every
+    // slot that no query sees, including padding inside a live key block.
+    std::vector<bool> live(slots);
     std::vector<__half> mask(std::size_t(tokens) * slots);
     for (int t = 0; t < tokens; ++t) {
         for (int s = 0; s < slots; ++s) {
+            if (sees(t, s)) { live[s] = true; }
             mask[std::size_t(t) * slots + s] =
                 __float2half(sees(t, s) ? 0.0f : -std::numeric_limits<float>::infinity());
+        }
+    }
+    const __half poison = __float2half(std::numeric_limits<float>::quiet_NaN());
+    for (int h = 0; h < kv_heads; ++h) {
+        for (int s = 0; s < slots; ++s) {
+            if (live[s]) { continue; }
+            const auto offset = (std::size_t(h) * slots + s) * head_dim;
+            std::fill_n(k.data() + offset, head_dim, poison);
+            std::fill_n(v.data() + offset, head_dim, poison);
         }
     }
     const float scale = 1.0f / std::sqrt(float(head_dim)) * 2.0f;
@@ -120,6 +133,8 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
     args.row_bytes       = std::int64_t(head_dim) * 2;
     args.head_bytes      = std::int64_t(slots) * head_dim * 2;
     args.slots           = slots;
+    args.first_position  = base;
+    args.window          = window;
     args.mask            = d_mask.p;
     args.mask_row_halves = slots;
     args.out             = static_cast<float*>(d_out.p);

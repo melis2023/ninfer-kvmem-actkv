@@ -1,6 +1,5 @@
-#include "models/gemma4/kernels.h"
-
 #include "ninfer/expert_limits.h"
+#include "models/gemma4/kernels.h"
 
 #include "core/device_launch.h"
 #include "core/pdl_arch.cuh"

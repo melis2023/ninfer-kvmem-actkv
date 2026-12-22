@@ -73,6 +73,12 @@ ninfer_add_op_bench(ninfer_q8_pair_schedule_bench
 ninfer_add_op_bench(ninfer_bf16_linear_add_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/bf16_linear_add_bench.cu")
 ninfer_add_op_bench(ninfer_nvfp4_linear_add_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/nvfp4_linear_add_bench.cu")
 ninfer_add_op_bench(ninfer_fp8_linear_add_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/fp8_linear_add_bench.cu")
+# This benchmark instantiates the plain Ada MMA kernels directly.
+if(NINFER_ARCH_ADA)
+  ninfer_add_op_bench(ninfer_fp8_a8_schedule_bench
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/fp8_a8_schedule_bench.cu")
+  set_target_properties(ninfer_fp8_a8_schedule_bench PROPERTIES CUDA_ARCHITECTURES 89-real)
+endif()
 ninfer_add_op_bench(ninfer_causal_softmax_attention_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/causal_softmax_attention_bench.cu")
 ninfer_add_op_bench(ninfer_context_softmax_attention_bench

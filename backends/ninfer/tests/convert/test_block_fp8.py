@@ -186,3 +186,24 @@ if __name__ == "__main__":
     import sys
 
     qualify_real_source(Path(sys.argv[1]))
+
+
+def test_modelopt_per_block_fp8_modules_decode_the_same_way(tmp_path) -> None:
+    """A ModelOpt checkpoint declares the module, not a model-wide block size."""
+    generator = torch.Generator().manual_seed(11)
+    words = torch.randint(0, 256, (130, 257), dtype=torch.uint8, generator=generator)
+    words[(words & 0x7F) == 0x7F] = 0
+    scales = torch.rand((2, 3), dtype=torch.float32, generator=generator) + 0.25
+    name = "mtp.layers.0.mlp.experts.1.down_proj.weight"
+    layers = {"mtp.layers.0.mlp.experts": {"quant_algo": "FP8_PB_WO", "group_size": 128}}
+    (tmp_path / "config.json").write_text(json.dumps(
+        {"quantization_config": {"quant_method": "modelopt", "quantized_layers": layers}}))
+    save_file({name: words.view(torch.float8_e4m3fn),
+               name.removesuffix(".weight") + ".weight_scale_inv": scales,
+               "other.weight": words.clone().view(torch.float8_e4m3fn),
+               "other.weight_scale_inv": scales.clone()}, tmp_path / "model.safetensors")
+    with SafetensorsSource(tmp_path) as store:
+        values = matrix_source(store, name, (130, 257)).values()
+        assert torch.equal(values.reshape(130, 257).double(), _oracle(words, scales))
+        with pytest.raises(ValueError, match="128x128 weight contract"):
+            matrix_source(store, "other.weight", (130, 257)).values()

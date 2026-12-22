@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,7 +18,11 @@
 // NINFER_LOGPROBS_ARTIFACT names the artifact, NINFER_LOGPROBS_NGRAM_TABLE a Qwen3.8-Flash-Next
 // table artifact, NINFER_LOGPROBS_SPECULATIVE=mtp|dflash2|dspine verifies the tokens in
 // speculative rounds (NINFER_LOGPROBS_DRAFT_MODEL names the DSpine drafter), and
-// NINFER_LOGPROBS_CONTEXT_CACHE=hybrid admits every request through the hybrid prefix cache.
+// NINFER_LOGPROBS_CONTEXT_CACHE=hybrid admits every request through the hybrid prefix cache, and
+// NINFER_LOGPROBS_EXPERTS=host|disk keeps the routed experts there. NINFER_LOGPROBS_REASONING
+// adds that many tokens to every request, for a model that may reason before it answers even
+// without thinking (Mistral 5 Nano); the records cover the answer only. An Engine that scores
+// prompts also reads its greedy reply back teacher-forced (ExecutionOptions::prompt_logprobs).
 namespace {
 
 int g_failures = 0;
@@ -36,6 +42,9 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     options.max_concurrency      = 3;
     options.max_pending_requests = 3;
     options.structured_output    = true;
+    // NINFER_LOGPROBS_PROMPT=0 starts the Engine without prompt scoring, which then refuses it.
+    const char* scoring    = std::getenv("NINFER_LOGPROBS_PROMPT");
+    options.prompt_logprobs = scoring == nullptr || std::string_view(scoring) != "0";
     if (const char* devices = std::getenv("NINFER_LOGPROBS_DEVICES"); devices && *devices) {
         const std::string list(devices);
         for (std::size_t begin = 0; begin < list.size();) {
@@ -44,6 +53,10 @@ ninfer::EngineOptions engine_options(const char* artifact) {
             if (end == std::string::npos) { break; }
             begin = end + 1;
         }
+    }
+    if (const char* experts = std::getenv("NINFER_LOGPROBS_EXPERTS"); experts && *experts) {
+        options.expert_residency = std::string_view(experts) == "disk" ? ninfer::ExpertResidency::Disk
+                                                                       : ninfer::ExpertResidency::Host;
     }
     if (const char* table = std::getenv("NINFER_LOGPROBS_NGRAM_TABLE"); table && *table) {
         options.ngram_table.path = table;
@@ -80,7 +93,11 @@ ninfer::PromptInput prompt(std::string text) {
 
 ninfer::RequestOptions request(bool logprobs, std::uint32_t tokens) {
     ninfer::RequestOptions options;
-    options.execution.requested_output_tokens = tokens;
+    static const std::uint32_t reasoning = [] {
+        const char* value = std::getenv("NINFER_LOGPROBS_REASONING");
+        return value != nullptr && *value != '\0' ? static_cast<std::uint32_t>(std::stoul(value)) : 0U;
+    }();
+    options.execution.requested_output_tokens = tokens + reasoning;
     options.execution.sampling.temperature    = 0.0F;
     options.execution.allow_prefix_reuse      = false;
     options.execution.logprobs                = logprobs;
@@ -139,6 +156,119 @@ public:
     bool ordered = true;
 };
 
+bool same_records(const std::vector<ninfer::TokenLogprob>& a,
+                  const std::vector<ninfer::TokenLogprob>& b) {
+    if (a.size() != b.size()) { return false; }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const bool both_nan = std::isnan(a[i].logprob) && std::isnan(b[i].logprob);
+        if (a[i].id != b[i].id || (!both_nan && a[i].logprob != b[i].logprob) ||
+            a[i].top_ids != b[i].top_ids || a[i].top_values != b[i].top_values) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A scored prompt has a record per token, the first without a log probability or alternatives.
+// At the reply's positions the scoring pass's most likely token is the one the decode drew
+// wherever it leads its runner-up clearly, and the reply's log probabilities stay near the
+// decode's: the prompt route computes those positions in steps of up to 256 tokens, the decode
+// one at a time. Scoring leaves nothing behind and reads the same records beside a request that
+// decodes. An Engine that does not score prompts refuses the request.
+void check_prompt_scoring(ninfer::Engine& engine, const std::string& question,
+                          const ninfer::GenerationResult& greedy) {
+    const ninfer::PreparedPrompt asked = engine.prepare(prompt(question));
+    std::vector<ninfer::TokenId> ids(asked.token_ids().begin(), asked.token_ids().end());
+    const std::size_t prompt_n = ids.size();
+    ids.insert(ids.end(), greedy.generated_token_ids.begin(), greedy.generated_token_ids.end());
+    ninfer::RequestOptions scoring            = request(false, 0);
+    scoring.execution.requested_output_tokens = 0;
+    scoring.execution.prompt_logprobs         = true;
+    if (!engine.scores_prompts()) {
+        bool refused = false;
+        try {
+            (void)engine.generate(engine.prepare_tokens(ids, false), scoring);
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "an Engine that does not score prompts refuses prompt_logprobs");
+        return;
+    }
+
+    const ninfer::GenerationResult scored =
+        engine.generate(engine.prepare_tokens(ids, false), scoring);
+    const std::vector<ninfer::TokenLogprob>& records = scored.prompt_logprobs;
+    check(records.size() == ids.size() && scored.generated_token_ids.empty() &&
+              scored.finish_reason == ninfer::FinishReason::OutputLimit,
+          "a scored prompt has a record per token and generates nothing");
+    if (records.size() != ids.size()) { return; }
+    check(std::isnan(records.front().logprob) && records.front().top_ids[0] < 0,
+          "the first prompt token has no log probability");
+    bool named = true;
+    for (std::size_t i = 0; i < ids.size(); ++i) { named = named && records[i].id == ids[i]; }
+    check(named, "the records name the prompt's tokens");
+
+    // The content records follow a reasoning block when the reply has one.
+    const std::vector<ninfer::TokenLogprob>& decoded = greedy.content_logprobs;
+    const std::size_t generated                      = greedy.generated_token_ids.size();
+    std::size_t offset                               = 0;
+    for (; offset + decoded.size() <= generated; ++offset) {
+        bool aligned = true;
+        for (std::size_t i = 0; aligned && i < decoded.size(); ++i) {
+            aligned = greedy.generated_token_ids[offset + i] == decoded[i].id;
+        }
+        if (aligned) { break; }
+    }
+    check(offset + decoded.size() <= generated, "the content records follow the reply's tokens");
+    if (offset + decoded.size() > generated) { return; }
+    const std::vector<ninfer::TokenLogprob> answer(records.begin() + std::ptrdiff_t(prompt_n),
+                                                   records.end());
+    const std::vector<ninfer::TokenLogprob> content(
+        answer.begin() + std::ptrdiff_t(offset),
+        answer.begin() + std::ptrdiff_t(offset + decoded.size()));
+    check_records(content, false, "scored reply");
+    std::size_t same_top = 0, clear = 0, clear_same = 0;
+    double total = 0.0, most = 0.0;
+    for (std::size_t i = 0; i < generated; ++i) {
+        const ninfer::TokenLogprob& record = answer[i];
+        const bool top                     = record.top_ids[0] == record.id;
+        same_top += top ? 1U : 0U;
+        if (record.top_ids[1] < 0 || record.top_values[0] - record.top_values[1] > 1.0F) {
+            ++clear;
+            clear_same += top ? 1U : 0U;
+        }
+        if (i >= offset && i < offset + decoded.size()) {
+            const double gap = std::abs(double(record.logprob) - decoded[i - offset].logprob);
+            total += gap;
+            most = std::max(most, gap);
+        }
+    }
+    const double mean = decoded.empty() ? 0.0 : total / double(decoded.size());
+    std::cout << "scored: " << prompt_n << " prompt tokens and " << generated << " reply tokens, "
+              << same_top << " with the decode's token on top (" << clear_same << " of " << clear
+              << " clear), |logprob - decode's| mean " << mean << " max " << most << '\n';
+    check(clear_same == clear, "a clear leader of the scoring pass is the decoded token");
+    check(mean < 0.1, "the reply's scored log probabilities stay near the decode's");
+
+    // Beside a request that decodes: the same records, and the other request's own tokens.
+    auto again  = engine.submit(engine.prepare_tokens(ids, false), scoring);
+    auto beside = engine.submit(engine.prepare(prompt(question)), request(false, 96));
+    const ninfer::GenerationResult again_result  = again.wait();
+    const ninfer::GenerationResult beside_result = beside.wait();
+    check(same_records(again_result.prompt_logprobs, records),
+          "a scored prompt beside a decoding request reads the same records");
+    check(beside_result.generated_token_ids == greedy.generated_token_ids &&
+              beside_result.prompt_logprobs.empty(),
+          "a request beside a scored prompt decodes as alone");
+
+    // One token to generate: the prompt's records, then the token its last position predicts.
+    ninfer::RequestOptions next            = scoring;
+    next.execution.requested_output_tokens = 1;
+    std::vector<ninfer::TokenId> alone(ids.begin(), ids.begin() + std::ptrdiff_t(prompt_n));
+    const ninfer::GenerationResult first =
+        engine.generate(engine.prepare_tokens(std::move(alone), false), next);
+    check(first.prompt_logprobs.size() == prompt_n && first.generated_token_ids.size() == 1,
+          "a scored prompt with one output token generates it after the prompt's records");
+}
+
 int run() {
     const char* artifact = std::getenv("NINFER_LOGPROBS_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') { return 77; }
@@ -173,6 +303,10 @@ int run() {
     check(plain.content_logprobs.empty(), "a request without logprobs gathers none");
     check(plain.generated_token_ids == greedy.generated_token_ids,
           "gathering logprobs does not change the generated tokens");
+
+    // Prompt scoring (ExecutionOptions::prompt_logprobs): the greedy reply read back after its
+    // prompt, teacher-forced, and the prompt alone with one token to generate.
+    check_prompt_scoring(engine, question, greedy);
 
     // Sampling with penalties: the drawn token is always among the reported alternatives.
     ninfer::RequestOptions sampled             = request(true, 96);

@@ -107,7 +107,7 @@ window.
 
 ### Best draft count
 
-The same sweep as for Bonsai 2; 262,144-token window on the RTX 5090, 139,264 on the 24 GB cards:
+This sweep uses the official weights and the Bonsai 2 method, with a 262,144-token window on the RTX 5090 and 139,264 on the 24 GB cards. For IQ3_S, see the [separate results](#qwen38-27b-gsq-rco-iq3_s).
 
 | Card | No drafter: short chat / 32,768 / 131,072 | Drafter | Short chat | 32,768 | 131,072 |
 |---|---|---|---|---|---|
@@ -350,20 +350,26 @@ CUDA 13.1; decode tok/s, prompt time in seconds, acceptance in brackets:
 | Qwen3.8, `rk8v4`, DFlash2 7, short chat | 237 | 238.5 | 233.5 |
 | Qwen3.8, `rk8v4`, MTP 3, eight requests at once | 739.3 | 749.5 | 709.9 |
 
-One request decodes no faster on the PRO 6000 than on the RTX 5090: that decode is bound by memory
-bandwidth, 1.79 TB/s of GDDR7 on both. Its 188 SMs against 170 show where compute decides: it
-prefills the 261K prompt 2% faster and runs eight requests at once 6 to 7% faster.
+The single-request ranking in October varied by KV format and draft acceptance. Both cards
+have 1.79 TB/s of memory bandwidth. The PRO 6000 led on the 261K prompt and at eight requests.
+The [December tests](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts) use the Server Edition, INT8 KV and one request.
 
 ## Qwen3.8-27B GSQ-RCO IQ3_S
+
+[Compare IQ3_S with INT8 KV at each GPU’s default power limit](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-27b) at 512 and 32,768 prompt tokens.
+In the [GeForce sweep](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings), the fastest setting for an individual
+Python answer was DFlash2 7 in all four cases. It led the three-task median only on the RTX 5090
+at 512 tokens.
 
 The [3.5-bit GGUF release](https://huggingface.co/WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all),
 10.9 GiB of weights.
 
 ### Server
 
-`rk8v4`, one request; IQ3_S / the official artifact on the same card in the same sitting (RTX 3090
-at 420 W and RTX 4090 with a 176,128-token window, RTX 5090 at 450 W with 262,144); the Tesla V100
-runs IQ3_S alone with a 65,536-token window (16,384 for DFlash2):
+The earlier test used `rk8v4` and one request. Each pair shows IQ3_S / the official artifact on the same card in the same sitting (RTX 3090
+at 420 W and RTX 4090 at 450 W with a 176,128-token window, RTX 5090 at 450 W with 262,144).
+The official DFlash2 run on the RTX 4090 used 167,936 tokens.
+The Tesla V100 ran IQ3_S alone with a 65,536-token window (16,384 for DFlash2).
 
 | Measure | RTX 5090 | RTX 4090 | RTX 3090 | Tesla V100 |
 |---|---:|---:|---:|---:|
@@ -382,6 +388,69 @@ from 1.2K to 104K prompt tokens against llama.cpp, RTX 4090s serving long Qwen C
 sessions with DFlash2 and MTP, and Qwen3.8-27B NVFP4 with tensor parallelism over two and four
 RTX 5060 Ti.
 
+### Drafter choice
+
+Without `--spec`, one request on one Ampere or newer card drafts with DFlash2 5 beside the copy
+proposals `--spec dflash2` gives, on Volta with DFlash2 7 ([rates](#drafts-on-volta)). Turing, and a GGUF such as IQ3_S on Volta
+([above](#server)), draft with MTP 3 ([engine rates](#engine-and-cli-rates-1)). One RTX 3090 at its stock 350 W,
+`ninfer-serve`, a 16,384-token window, 512 tokens each of code, prose, arithmetic and a file edit
+with thinking off, December 18, 2026; tok/s, greedy and at the model's sampling (seed 7):
+
+| `--spec` | greedy: code / prose / math / edit | sampled: code / prose / math / edit |
+|---|---|---|
+| `none` | 59.8 / 59.8 / 59.8 / 59.6 | 60.2 / 60.2 / 60.1 / 60.0 |
+| `mtp --draft-tokens 3` | 128.3 / 103.0 / 138.8 / 162.2 | 124.4 / 104.5 / 139.0 / 160.7 |
+| `mtp --draft-tokens 4` | 130.5 / 101.1 / 144.7 / 176.1 | 124.0 / 95.6 / 146.8 / 172.3 |
+| `dflash2 --draft-tokens 4` | 136.8 / 104.4 / 159.1 / 141.0 | 141.5 / 107.1 / 159.7 / 135.5 |
+| `dflash2 --draft-tokens 5` | 139.0 / 134.8 / 165.7 / 171.4 | 137.8 / 101.8 / 158.9 / 128.9 |
+| `dflash2 --draft-tokens 6` | 133.1 / 123.5 / 169.8 / 140.2 | 143.5 / 93.9 / 167.9 / 126.5 |
+| `dflash2 --draft-tokens 7` | 122.4 / 79.7 / 161.7 / 125.6 | 123.6 / 79.4 / 181.1 / 162.6 |
+| `dflash2 --draft-tokens 7 --ngram-draft-tokens 0` | 122.6 / 79.9 / 170.6 / 145.3 | 123.6 / 79.4 / 170.5 / 114.9 |
+| `dflash2 --draft-tokens 4 --adaptive-mtp` | 135.6 / 103.6 / 158.1 / 168.0 | 140.3 / 99.5 / 157.2 / 137.1 |
+| `dflash2 --draft-tokens 7 --adaptive-mtp` | 121.8 / 103.4 / 158.4 / 140.3 | 136.7 / 100.9 / 179.4 / 160.5 |
+
+Repeated runs gave every greedy row and every fixed-width sampled row within 0.5%.
+A sampled text changes with the drafts a round keeps, so its rows compare different texts: summed
+over the four prompts, the seeds 7, 11 and 23 gave 530.0, 543.3 and 515.5 tok/s with five drafts,
+541.9, 569.2 and 562.7 with `--draft-tokens 6 --adaptive-mtp` (greedy 585.1 against 609.5) and
+521.7, 534.8 and 509.4 with `--draft-tokens 5 --adaptive-mtp` (greedy 599.7). An adaptive round's
+width follows its timing, so its sampled text also changes from run to run: the seed 7 summed
+577.5, 511.7 and 505.8 in three runs of `--draft-tokens 7 --adaptive-mtp` (513.7 and 521.3 with
+the seeds 11 and 23).
+
+On Turing DFlash2 wins on code and reasoning and loses on prose, 2% less in the geometric mean. One Quadro RTX 6000 at its stock
+260 W with the
+[HauhauCS DFlash2 artifact](https://huggingface.co/WaveCut/Qwen3.8-27B-Uncensored-HauhauCS-Aggressive-DFlash2-NInfer-all),
+CUDA 13.4, the CLI at an 8,192-token window with greedy decoding and thinking off, 256 tokens a reply
+(64 after a 4,115-token document), December 22, 2026; decode tok/s, both rows with the same text
+except for the code:
+
+| `--spec` | code | reasoning | story | document |
+|---|---:|---:|---:|---:|
+| `mtp --draft-tokens 3` | 59.3 | 65.8 | 39.4 | 41.5 |
+| `dflash2 --draft-tokens 5` | 67.4 | 76.6 | 30.8 | 37.0 |
+
+#### Drafts on Volta
+
+One Tesla V100-SXM2 32 GB at its stock 300 W, the same artifact, texts and settings, CUDA 12.9,
+December 22, 2026; decode tok/s of one run (second runs of three texts were within 1%):
+
+| `--spec` | code | reasoning | story | document | arithmetic | list |
+|---|---:|---:|---:|---:|---:|---:|
+| `none` | 16.2 | 16.3 | 16.3 | — | — | — |
+| `mtp --draft-tokens 3` | 43.8 | 51.8 | 29.8 | 30.1 | 43.0 | 35.1 |
+| `dflash2 --draft-tokens 5` | 51.4 | 69.6 | 26.4 | 27.5 | 55.9 | 41.2 |
+| `dflash2 --draft-tokens 6` | 56.5 | 74.7 | 29.0 | 26.8 | 58.4 | 40.1 |
+| `dflash2 --draft-tokens 7` | 62.0 | 86.4 | 29.2 | 28.1 | 60.7 | 39.8 |
+
+Seven drafts are 23% faster than MTP 3 in the geometric mean and 2 to 7% slower on the story and the
+document. A round of the story takes 82 ms with seven drafts, 80 with four and 75 with MTP 3. The replies to reasoning, the document and the list are the same text in every row.
+
+DFlash2's 2.5 GiB of weights leave the KV less memory: on the RTX 3090 the artifact kept 124,928
+tokens of BF16 KV beside DFlash2, 149,120 beside the MTP block and 178,368 without drafts. A
+`--max-context` window that does not fit beside DFlash2 loads with MTP 3, and one that does not
+fit beside the block loads without drafts.
+
 ### Engine and CLI rates
 
 Prompt and decode in tok/s:
@@ -396,6 +465,13 @@ Prompt and decode in tok/s:
 
 With MTP 3 the engine decodes 79.1 tok/s on the RTX 3090 and 41.6 on the TITAN RTX (both 0.29,
 1.87); with DFlash2 3 the TITAN RTX decodes 32.5 (0.18, 1.52).
+
+A Quadro RTX 6000 at 260 W reads a 4,115-token document through the CLI at 861 tok/s from Q4 and Q5
+weights (1,180 with `--prefill-cublas`) and at 812 from the
+[NVFP4 artifact](https://huggingface.co/neroued/Qwen3.8-27B-nvfp4-NInfer), and decodes 29.5 and 18.4
+tok/s without drafts. A Tesla V100 at 300 W reads it at 917 to 925 tok/s from the NVFP4 artifact and
+decodes 13.4 tok/s without drafts and 40.4 (code), 24.3 (a story) and 27.3 (the document) with MTP 3
+(December 22, 2026).
 
 ### Quality
 
@@ -438,6 +514,27 @@ two cards, the RTX PRO 6000 and AIME 2025 are in [the guide's measurements](http
 - **NVFP4 on an RTX 5090**: the
   [NVFP4 artifact](https://huggingface.co/WaveCut/Qwen3.6-35B-A3B-NVFP4-NInfer-all) starts in 17 s
   and leaves 7.4 GiB of the card free.
+
+### MTP on one RTX 3090
+
+Without `--spec`, one request on one Volta or newer card drafts with MTP 3. One RTX 3090 at its
+stock 350 W, the official
+[`groupwise-int` artifact](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) (with MTP and DFlash), `ninfer-serve`, a
+16,384-token window, 512 tokens each of code, prose, arithmetic and a file edit with thinking off,
+December 18, 2026; tok/s, greedy and at the model's sampling (seed 7):
+
+| experts | `--spec` | greedy: code / prose / math / edit | sampled: code / prose / math / edit |
+|---|---|---|---|
+| device | `none` | 220.3 / 219.5 / 219.5 / 219.1 | 219.5 / 219.0 / 218.6 / 219.3 |
+| | `mtp --draft-tokens 2` | 368.0 / 386.8 / 390.6 / 453.6 | 355.8 / 408.8 / 384.9 / 452.2 |
+| | `mtp --draft-tokens 3` | 377.2 / 363.3 / 398.0 / 473.6 | 380.7 / 378.8 / 413.5 / 452.5 |
+| | `dflash --draft-tokens 7` | 327.4 / 265.4 / 443.4 / 439.3 | 342.2 / 281.1 / 404.5 / 439.7 |
+| host | `none` | 192.7 / 192.5 / 192.6 / 192.5 | 192.0 / 191.7 / 191.6 / 191.9 |
+| | `mtp --draft-tokens 3` | 265.4 / 313.0 / 345.5 / 418.1 | 266.9 / 327.2 / 358.6 / 399.1 |
+| disk, file in the page cache | `none` | 190.7 / 190.1 / 190.4 / 190.4 | 192.0 / 191.5 / 191.2 / 191.4 |
+| | `mtp --draft-tokens 3` | 184.2 / 294.1 / 334.6 / 401.7 | 182.2 / 305.2 / 346.0 / 386.4 |
+
+With disk experts the first prompt, code, decoded 3-5% slower with drafts than without them.
 
 ### Host experts on one RTX 4090
 

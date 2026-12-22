@@ -354,6 +354,26 @@ def dequantize_q4_0(blocks: np.ndarray) -> np.ndarray:
     return (codes * d).reshape(rows, -1)
 
 
+def quantize_q4_0(values: np.ndarray) -> np.ndarray:
+    """ggml quantize_row_q4_0_ref over rows of whole blocks, in FP32: per 32 values the value m of
+    the largest magnitude (the first such), d = m / -8 stored as binary16, and codes
+    min(15, floor(x / d + 8.5)) from the FP32 d; value j's code is the low nibble of byte j for
+    j < 16 and the high nibble of byte j - 16 after. Returns [rows, row bytes]."""
+
+    rows = values.shape[0]
+    blocks = np.ascontiguousarray(values, dtype=np.float32).reshape(rows, -1, 32)
+    first = np.abs(blocks).argmax(axis=-1)
+    m = np.take_along_axis(blocks, first[..., None], axis=-1)[..., 0]
+    d = m / np.float32(-8.0)
+    inverse = np.divide(np.float32(1.0), d, out=np.zeros_like(d), where=d != 0)
+    scaled = blocks * inverse[..., None] + np.float32(8.5)
+    codes = np.minimum(np.floor(scaled), np.float32(15.0)).astype(np.uint8)
+    out = np.empty((rows, blocks.shape[1], 18), dtype=np.uint8)
+    out[..., :2] = d.astype("<f2")[..., None].view(np.uint8)
+    out[..., 2:] = codes[..., :16] | (codes[..., 16:] << 4)
+    return out.reshape(rows, -1)
+
+
 # ggml's E2M1 code values, doubled (kvalues_mxfp4), and UE4M3 scale bytes halved to match.
 _NVFP4_VALUES = np.array([0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12],
                          dtype=np.float32)
@@ -383,6 +403,29 @@ def dequantize_nvfp4(blocks: np.ndarray) -> np.ndarray:
     q = b[..., 4:].reshape(rows, b.shape[1], 4, 8)
     codes = np.concatenate([q & 15, q >> 4], axis=-1)
     return (_NVFP4_VALUES[codes] * scale).reshape(rows, -1)
+
+
+def nvfp4_blocks(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """ggml NVFP4 rows of pair-packed rows: `codes` uint8 ``[rows, k / 2]`` holds value 2 i in the
+    low nibble of byte i and value 2 i + 1 in the high one (compressed-tensors' and ModelOpt's
+    order), `scales` uint8 ``[rows, k / 16]`` an E4M3 byte for each 16 values. The bytes move and
+    keep their meaning: a ggml block halves its scale and doubles its code values
+    (dequantize_nvfp4), so every weight is the source's code times its scale."""
+
+    rows = codes.shape[0] if codes.ndim == 2 else -1
+    if (codes.dtype != np.uint8 or scales.dtype != np.uint8 or rows < 0
+            or codes.shape[1] % 32 or scales.shape != (rows, codes.shape[1] // 8)):
+        raise ValueError("NVFP4 rows need uint8 codes [rows, k / 2] and scales [rows, k / 16] "
+                         "with k a multiple of 64")
+    # ggml reads bits 0-6 of a scale byte and takes 0x7F as zero; E4M3 has NaN there.
+    if ((scales & 0x80) != 0).any() or (scales == 0x7F).any():
+        raise ValueError("NVFP4 block scales must be nonnegative finite E4M3 bytes")
+    pairs = codes.reshape(rows, -1, 8)
+    values = np.stack((pairs & 15, pairs >> 4), axis=-1).reshape(rows, -1, 16)
+    out = np.empty((rows, codes.shape[1] // 32, 36), dtype=np.uint8)
+    out[..., :4] = scales.reshape(rows, -1, 4)
+    out[..., 4:] = (values[..., :8] | (values[..., 8:] << 4)).reshape(rows, -1, 32)
+    return out.reshape(rows, -1)
 
 
 def dequantize_mxfp4(blocks: np.ndarray) -> np.ndarray:

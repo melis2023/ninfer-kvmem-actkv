@@ -22,8 +22,8 @@ FP16 and BF16 both use two bytes per value. With 12 attention layers, two KV hea
 per head, main K/V is 24,576 bytes per token: 6 GiB for one full 262,144-position context, before
 MTP and other state. Streaming changes where those bytes reside. FP16 keeps three more fraction
 bits but has a smaller exponent range: values can underflow or overflow where BF16 would remain
-finite. The option is a precision choice, rather than a compression or speed guarantee. Gemma 4
-and Flint keep their F16 caches under this name too; Qwen3.5-core models and DeepSeek-V4.1 refuse
+finite. The option is a precision choice, rather than a compression or speed guarantee. Gemma 4,
+Flint, Inkling 2 and Muse Glimmer keep their F16 caches under this name too; Qwen3.5-core models and DeepSeek-V4.1 refuse
 it.
 
 FP16 against BF16 on Flash-Next Q2_0 with host experts and the IQ4_NL table, on an RTX 3090
@@ -50,6 +50,24 @@ attention over 1K to 256K synthetic keys, FP16 storage leaves a 2.4 to 3.1 times
 error than BF16 at every length; in the model the differences go both ways, with no trend in
 length, so BF16 stays the default.
 
+## Pooled index keys
+
+For Qwen4 and Flash-Next, `ninfer-serve` and `ninfer-perplexity` accept
+`--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3`. The indexer stores one key per four
+positions. It scores those keys in FP32 to select the blocks for sparse attention.
+This setting is independent of `--kv-dtype`. A smaller format can change the selection
+and the generated output. Use the same format when comparing perplexity runs.
+
+| Format | Storage per key | Qwen4-35B-A3B at 524,288 positions per sequence |
+|---|---:|---:|
+| `fp32` (default) | 512 bytes | 704 MiB |
+| `bf16` | 256 bytes | 352 MiB |
+| `int8` with one FP32 scale | 132 bytes | 181.5 MiB |
+| `fp8_e4m3` without scaling | 128 bytes | 176 MiB |
+
+These figures cover the pooled keys of the ten main sparse-attention layers and the MTP
+layer. The keys stay on the GPU even when KV streams from host memory.
+
 ## Streamed sparse-attention KV
 
 Each query of a sparse-attention layer reads 512 blocks of four positions that the indexer selects
@@ -58,8 +76,10 @@ and its own incomplete block, so most of a long context's KV sits unread at each
 with device experts on one GPU, where every position's KV would leave less than 320 MiB beside the
 sequences' snapshots once the rest is allocated, as many as leave that room beside a layer's staging
 copy and the prompt span, at least 32,768, or 16,384 under the memory conditions below) a sequence keeps each of the 12 layers' whole KV in pinned host memory, addressed by the
-GPU, and the device holds a pool of N / 4 blocks per layer (at least 513 for each token of a
-verification window). Before each decode or verification call's attention, a kernel looks up every
+GPU, and the device holds a pool of N / 4 blocks per layer (at least 513 for each query one call
+reads it with: each token of a verification window, and eight on one GPU with GGUF experts on the
+device and no loop adapter, where passes of more than eight tokens, a run of a control span's tokens
+included, keep a decode step's bits by reading it eight queries a call). Before each decode or verification call's attention, a kernel looks up every
 block the queries read, claims the missing ones, gives each a pool slot by a CLOCK sweep (a slot the
 call uses is never taken), copies them across the bus from the host copy and re-points the table;
 the blocks the call wrote are copied again when it reads them, so no slot holds bytes older than the
@@ -229,8 +249,8 @@ Qwen3.5 family uses. A position costs 24 KiB in `bf16` (the default), 18.4 KiB i
 `bf16p`, 12.4 KiB in `int8`, 12.1 KiB
 in `fp8`, 9.6 KiB in `rk8v4`, 9.4 KiB in `k8v4`, 6.8 KiB in `nvfp4`, 6.6 KiB in `rk4v4` and
 `rk4v4-e8`, 5.1 KiB in `rk2v4-e8`, and 6.5, 5.0 and 3.5 KiB in the [sealed](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv)
-`sk4v4`, `sk4v2` and `sk2v2`; the indexer's pooled keys stay FP32 beside it, another
-1.5 KiB a position in every format. The sparse attention decodes each row it reads, keys in the
+`sk4v4`, `sk4v2` and `sk2v2`. The [pooled index keys](#pooled-index-keys) add 1.5 KiB
+a position in the default FP32 format over the twelve main sparse-attention layers. The sparse attention decodes each row it reads, keys in the
 rotated basis the cache stores them in. What the quantized formats cost in quality has not been
 measured on this model yet.
 
@@ -243,7 +263,8 @@ as `snapshots N MiB`; a `--max-concurrency` whose snapshots and holds a device l
 stops at startup and says about how many sequences fit. Qwen4-35B-A3B's take 62 MiB each: on an
 RTX 3090, GSQ-RCO IQ3_S at 64 sequences of 2,048 positions would need 7,897 MiB of them beside
 871 MiB free and stops with `about 33 sequences fit`; 33 start and decode a burst of 33 requests
-together, and 34 stop. Requests are admitted
+together, and 34 stop. `ninfer-serve --kv-page-budget N` instead gives the sequences one shared
+context store of the pages N MiB hold ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)). Requests are admitted
 in arrival order. Prompts prefill a step at a time, each step from the prompt with the fewest tokens
 left, so a short or cached request is not held behind a long prompt for its whole prefill (a prompt
 passed over eight times goes next, and a prompt with media, once begun, finishes first). A step is
@@ -386,9 +407,8 @@ there, so a prompt's media are bounded by the context, not by that limit. The MT
 requests draft: the cell before a media token takes that token's merged embedding, and the cells
 rotate at the target's positions, on the three axes over media.
 
-With `ninfer-serve --vision --vision-embedding-cache`, repeated media can reuse the tower's
-[projected BF16 embeddings](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache) even after a different text prefix.
-The resident and overlay paths share the prepared-media RAM limits. The option defaults to off.
+Repeated media reuse the tower's
+[output from RAM](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache) even after a different text prefix.
 
 The optional `--vision-adaptive-video` mode uses resource-bounded video geometry and native temporal
 execution items; see [media preprocessing](https://iamwavecut.github.io/ninfer-all/docs/media.html#media-urls). Checkpoint geometry remains the default.
@@ -408,6 +428,17 @@ against 21 ms resident, three images over two rounds 184 ms against 128 ms. On t
 IQ1_M with host experts kept 17,403 MiB of experts on the device against 15,785 MiB with the tower
 resident. The request log's `overlay=` field counts the items and the bytes they uploaded. `cpu` is
 refused.
+
+### Parallel video items
+
+With a streamed tower, `--vision-adaptive-video`, tensor parallelism, one sequence, device experts
+and `--no-vision-embedding-cache`, GPUs of one model encode consecutive complete items of a video
+at the same time. Each GPU needs a free window in its existing workspace. Items must have the same
+geometry and contiguous input slices. No item is split, so each keeps the bits of the serial
+encoder, and the text model receives them in order.
+
+Temporary BF16 outputs use up to 64 MiB from the live media budget. A shorter group or serial
+execution takes over if memory is short.
 
 ### Concurrent prefix reuse
 

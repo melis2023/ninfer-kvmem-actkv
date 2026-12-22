@@ -81,6 +81,8 @@ std::string responses_identifier(std::string_view prefix) {
 
 using Json = nlohmann::json;
 
+std::string openai_token_text(std::string_view bytes) { return lossy_utf8(bytes); }
+
 Json openai_token_logprobs_json(std::span<const ninfer::TokenLogprob> records, int top_logprobs,
                                 bool bytes) {
     const auto entry = [bytes](std::string_view token, float logprob) {
@@ -135,19 +137,6 @@ bool parse_openai_prompt_cache_breakpoint(const RequestJson& value, std::string_
                     "invalid_cache_breakpoint");
     }
     return true;
-}
-
-void validate_openai_image_detail(const RequestJson& image, std::string_view field,
-                                  std::string_view param) {
-    if (!image.contains("detail") || image.at("detail").is_null()) { return; }
-    if (!image.at("detail").is_string()) {
-        bad_request(std::string(field) + " must be a string", std::string(param));
-    }
-    const std::string& detail = image.at("detail").get_ref<const std::string&>();
-    if (detail != "auto" && detail != "low" && detail != "high" && detail != "original") {
-        bad_request(std::string(field) + " must be 'auto', 'low', 'high', or 'original'",
-                    std::string(param), "invalid_value");
-    }
 }
 
 OpenAIPromptCachePolicy parse_openai_prompt_cache_policy(const RequestJson& body) {
@@ -380,6 +369,8 @@ Json make_api_index(const std::string& model_id) {
               endpoint("POST", "/v1/rerank", "documents ranked by relevance to a query"),
               endpoint("POST", "/v1/systemone", "typed decisions about a state (System One)"),
               endpoint("POST", "/v1/decisions", "typed decisions about an input (OpenAI)"),
+              endpoint("POST", "/v1/decide", "AnyJev single and batch typed decisions"),
+              endpoint("GET", "/v1/stats", "AnyJev decision escalation counters"),
               endpoint("GET", "/models", "llama.cpp router: every configured model and its state"),
               endpoint("POST", "/models/load|unload|sleep", "llama.cpp router model lifecycle"),
               endpoint("GET", "/models/sse", "llama.cpp router model state events"),

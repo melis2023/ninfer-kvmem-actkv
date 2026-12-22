@@ -4,11 +4,11 @@
 //
 // The NVFP4 W4A8 family has three mainloops: the grouped s8-tensor-core ladder
 // (nvfp4_int8_grouped_mma.cuh), the ggml-shaped MMQ mainloop (nvfp4_mmq_mma.cuh), and a row-form
-// kernel that answers T <= 8 whichever wide mainloop the call would otherwise take -- llama.cpp's own
-// crossover, so decode and verify widths have one implementation rather than three. The row form is
-// on the table too, not on a name of its own: the legacy chain runs the MMVQ-shaped kernel
-// (nvfp4_mmvq_mma.cuh) and the unified chain runs its own narrow kernel
-// (nvfp4_int8_narrow_mma.cuh) at the call's exact width.
+// kernel that answers the decode and verify widths whichever wide mainloop the call would otherwise
+// take, so those widths have one implementation rather than three. The row form is on the table too,
+// not on a name of its own: the legacy chain runs the MMVQ-shaped kernel (nvfp4_mmvq_mma.cuh) up to
+// llama.cpp's crossover of eight columns, and the unified chain runs its own narrow kernel
+// (nvfp4_int8_narrow_mma.cuh) at the call's exact width up to sixteen.
 //
 // The wide mainloop is a property of the ROUTE TABLE, not of a second switch: a call the own
 // (legacy) table serves runs MMQ, a call the unified table serves runs the grouped mainloop. That
@@ -28,8 +28,8 @@
 namespace ninfer::ops::detail {
 
 enum class Nvfp4Int8Mainloop : std::int8_t {
-    Grouped, ///< The int8-grouped ladder above the crossover; T <= 8 goes to the row-form kernel.
-    Mmq,     ///< The ggml-shaped MMQ mainloop above the crossover; same narrow-band exception.
+    Grouped, ///< The int8-grouped ladder above sixteen columns; T <= 16 runs the narrow kernel.
+    Mmq,     ///< The ggml-shaped MMQ mainloop above eight columns; T <= 8 runs MMVQ.
 };
 
 inline const char* to_string(Nvfp4Int8Mainloop mainloop) {

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -15,7 +16,7 @@ namespace ninfer::models {
 // What decides which host experts are pinned when the host cannot pin every one
 // (models::order_pinned_experts).
 struct ExpertPinning {
-    // --expert-profile; empty: the family's built-in routing profile.
+    // An empty --expert-profile path selects embedded counts, then the family profile.
     std::filesystem::path profile;
     // --expert-cache-mib, the device memory asked for the expert cache; unset: automatic.
     std::optional<std::uint64_t> cache_bytes;
@@ -29,8 +30,6 @@ struct LoadOptions {
     SpeculativeBackend speculative = SpeculativeBackend::None;
     // --spec dspine: the standalone drafter artifact, loaded beside the model's own.
     std::filesystem::path draft_model;
-    // --solospec-adapter DIR: the SoloSpec draft adapter's directory; empty for none.
-    std::filesystem::path solospec;
     ProposalHead proposal_head     = ProposalHead::Full;
     // Device-memory trades that store a stored Q8 vocabulary matrix (or the MoE MTP layer's routed
     // experts) at a narrower group-64 width while the weights load; the artifact is unchanged.
@@ -63,7 +62,7 @@ struct LoadOptions {
     // EngineOptions::nvfp4_w4a16.
     bool nvfp4_w4a16 = false;
     // See EngineOptions::prefill_cublas: hands wide prefill GEMMs to cuBLAS, a further quality
-    // trade on top of prefill_a8 and therefore off unless asked for.
+    // trade on top of prefill_a8 and therefore off unless asked for (or EngineOptions::fast_prefill).
     bool prefill_cublas = false;
     // See EngineOptions::prefill_cublas_projections.
     bool prefill_cublas_projections = true;
@@ -78,9 +77,6 @@ struct LoadOptions {
     // embedding, proposal head and MTP layer in an evictable device tail that one encode window
     // may borrow. Resident whenever Vision is disabled.
     VisionResidency vision_residency = VisionResidency::Resident;
-    // CPU residency: seconds an unused set of decoded tower weights stays in Host memory; zero
-    // keeps them until the model unloads.
-    std::uint32_t cpu_vision_idle_seconds = 300;
     // How many devices the instance spans (`--devices`). One is the single-GPU route; more split
     // the layers into that many stages, each owning its layers' weights, KV cache and recurrent
     // state. The embedding, head and round state stay on the first device.
@@ -156,10 +152,10 @@ struct LoadOptions {
             return "dflash2";
         case SpeculativeBackend::DSpark:
             return "dspark";
+        case SpeculativeBackend::DMtp:
+            return "dmtp";
         case SpeculativeBackend::DSpine:
             return "dspine";
-        case SpeculativeBackend::SoloSpec:
-            return {};
         }
         return {};
     }
@@ -198,7 +194,6 @@ struct LoadOptions {
             .vision         = options.enable_vision,
             .speculative    = options.speculative.backend,
             .draft_model    = options.speculative.draft_model,
-            .solospec       = options.solospec_adapter,
             .proposal_head  = planned_proposal_head(options.speculative.proposal_head),
             .lm_head_q4     = options.lm_head_q4,
             .lm_head_q6     = options.lm_head_q6,
@@ -213,14 +208,16 @@ struct LoadOptions {
             .mlp_a8_decode  = options.mlp_a8_decode,
             .prefill_a8     = options.prefill_a8,
             .nvfp4_w4a8_int = options.nvfp4_w4a8_int,
+            .fp8_fuse_rmsnorm = options.fp8_fuse_rmsnorm,
+            .fp8_fuse_gated_norm = options.fp8_fuse_gated_norm,
+            .ada_fp8        = options.ada_fp8,
             .nvfp4_w4a16    = options.nvfp4_w4a16,
-            .prefill_cublas = options.prefill_cublas,
+            .prefill_cublas = options.prefill_cublas || options.fast_prefill,
             .prefill_cublas_projections = options.prefill_cublas_projections,
             .gdn_state_fp16 = options.gdn_state_fp16,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
             .vision_residency         = options.enable_vision ? options.vision_residency
                                                               : VisionResidency::Resident,
-            .cpu_vision_idle_seconds = options.cpu_vision_idle_seconds,
             .ranks = std::max<std::size_t>(options.devices.size(), 1),
             .stage_layers = options.stage_layers,
             .tensor_parallel = options.tensor_parallel,

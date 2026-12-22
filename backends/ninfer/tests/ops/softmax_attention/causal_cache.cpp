@@ -5038,46 +5038,62 @@ int run_softmax_attention_prompt_split_tests() {
     return failures ? 1 : 0;
 }
 
-// The pipelined INT8 small-T tier ("8x2x32p", int8/small_t_pipelined.cuh) forced at every small-T
-// width of both geometries, against the FP64 oracle. Empty, page-crossing and deep caches over
-// fragmented pages cover splits that hold the appended positions and splits that issue their first
-// tile before the append; an envelope past the populated keys replays through a CUDA Graph; a zero
-// query and masked batched columns cover the remaining entry points. main sets
+// Every INT8-family small-T tier of both geometries (int8/small_t_tier.h), forced at each of its
+// widths, against the FP64 oracle: the pipelined tier over INT8 caches, the tiled ones over rk8v4.
+// A single row and a batch with masked columns over fragmented pages cover each tier's batch forms.
+// For the pipelined tier, empty, page-crossing and deep caches cover splits that hold the appended
+// positions and splits that issue their first tile before the append; an envelope past the populated
+// keys replays through a CUDA Graph; a zero query covers the remaining entry point. main sets
 // NINFER_SMALLT_PV_F16 from the ctest entry, so the FP32 and FP16 PV forms run separately.
-int run_softmax_attention_small_t_pipelined_tests() {
+int run_softmax_attention_small_t_tier_tests() {
     if (cuda_unavailable()) return 77;
+    using ops::detail::SmallTI8Tier;
     int failures = 0;
     for (const Geometry& geometry : kGeometries) {
         const std::int32_t widths = 48 / geometry.query_group();
         for (std::int32_t width = 1; width <= widths; ++width) {
-            const ops::DeviceRouteForce force(
-                ops::detail::small_t_i8_route_key(geometry.q_heads, KvCacheStorage::Int8Group64,
-                                                  width),
-                "8x2x32p");
+            const int rows = ops::detail::small_t_i8_row_tiles(geometry.query_group(), width);
             const std::uint32_t seed = 940u + 16u * static_cast<std::uint32_t>(geometry.q_heads) +
                                        static_cast<std::uint32_t>(width);
-            for (const std::int32_t depth : {0, 61, 1000, 6000, 20000}) {
-                const std::int32_t total = depth + width;
-                failures += run_a1_case(geometry, kPlanInt8,
-                                        {width, depth, static_cast<std::uint32_t>(total),
-                                         seed + static_cast<std::uint32_t>(depth)},
-                                        MappingPattern::Fragmented);
-            }
-            failures += run_a3_case(geometry, kPlanInt8, {width, 300, 4096, seed, false, true},
-                                    MappingPattern::Offset);
-            failures += run_a1_case(geometry, kPlanInt8, {width, 127, 160, seed + 1u, true},
-                                    MappingPattern::Identity);
             const std::int32_t masked = std::max<std::int32_t>(1, width / 2);
-            failures += run_batch_case(geometry, kPlanInt8,
-                                       {width,
-                                        {61, 2047, 0},
-                                        {width, masked, 0},
-                                        {2, 0, 1},
-                                        MappingPattern::Fragmented,
-                                        seed + 2u});
+            for (int index = 0; index <= ops::detail::kSmallTI8TiledTiers; ++index) {
+                const auto tier = static_cast<SmallTI8Tier>(index);
+                if (!ops::detail::small_t_i8_tier_built(geometry.query_group(), rows, tier)) {
+                    continue;
+                }
+                const bool pipelined  = tier == SmallTI8Tier::Pipelined;
+                const CachePlan& plan = pipelined ? kPlanInt8 : kPlanRk8v4;
+                const ops::DeviceRouteForce force(
+                    ops::detail::small_t_i8_route_key(
+                        geometry.q_heads,
+                        pipelined ? KvCacheStorage::Int8Group64
+                                  : KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
+                        width),
+                    std::string(ops::detail::small_t_i8_tier_name(tier)));
+                failures += run_batch_case(geometry, plan,
+                                           {width,
+                                            {61, 2047, 0},
+                                            {width, masked, 0},
+                                            {2, 0, 1},
+                                            MappingPattern::Fragmented,
+                                            seed + 2u});
+                for (const std::int32_t depth : {1000, 0, 61, 6000, 20000}) {
+                    const std::int32_t total = depth + width;
+                    failures += run_a1_case(geometry, plan,
+                                            {width, depth, static_cast<std::uint32_t>(total),
+                                             seed + static_cast<std::uint32_t>(depth)},
+                                            MappingPattern::Fragmented);
+                    if (!pipelined) { break; }
+                }
+                if (!pipelined) { continue; }
+                failures += run_a3_case(geometry, plan, {width, 300, 4096, seed, false, true},
+                                        MappingPattern::Offset);
+                failures += run_a1_case(geometry, plan, {width, 127, 160, seed + 1u, true},
+                                        MappingPattern::Identity);
+            }
         }
     }
-    std::cout << (failures ? "FAIL" : "PASS") << " pipelined INT8 small-T causal attention\n";
+    std::cout << (failures ? "FAIL" : "PASS") << " INT8-family small-T tiers\n";
     return failures ? 1 : 0;
 }
 
@@ -5094,7 +5110,7 @@ int run_softmax_attention_fp8_prompt_tests() {
     // flag is checked before the variable.
     const bool environment_quiet = std::getenv("NINFER_PROMPT_FAST") == nullptr;
     int failures = 0;
-    if (environment_quiet && !ops::current_device_volta()) {
+    if (environment_quiet && !ops::current_device_pre_turing()) {
         const ops::DeviceRouteForce on("attn_prompt_fast", "on");
         // The profile never selects the FP8 fast kernel, even forced on...
         failures += ops::detail::causal_attention_prompt_fast_kernel(
@@ -5107,7 +5123,7 @@ int run_softmax_attention_fp8_prompt_tests() {
                        ? 0
                        : 1;
     }
-    if (!ops::current_device_volta()) {
+    if (!ops::current_device_pre_turing()) {
         // The flag selects the FP8 fast kernel.
         failures += ops::detail::causal_attention_prompt_fast_kernel(
                         KvCacheStorage::Fp8E4M3Row256, true)
@@ -5162,13 +5178,6 @@ int run_softmax_attention_dflash2_tests() {
     failures += run_case_allowing_arch_skip("causal_softmax_attention DFlash2 verification",
                                             [] { return run_dflash2_cases(); });
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " causal_softmax_attention DFlash2\n";
-    return failures == 0 ? 0 : 1;
-}
-
-int run_softmax_attention_rk8v4_tests() {
-    if (cuda_unavailable()) return 77;
-    const int failures = run_rk8v4_cases();
-    std::cout << (failures == 0 ? "PASS" : "FAIL") << " causal_softmax_attention rk8v4\n";
     return failures == 0 ? 0 : 1;
 }
 

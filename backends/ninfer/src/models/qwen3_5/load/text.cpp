@@ -859,7 +859,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
     std::vector<std::string> head_inputs{"text/final_hidden"};
     // A standalone DSpine drafter reads the head through the target's own use of it.
     if (options.speculative != SpeculativeBackend::None && !options.proposal_enabled() &&
-        !options.dspine() && !options.speculative_component().empty()) {
+        !options.dspine()) {
         head_inputs.push_back(std::string(options.speculative_component()) + "/final_hidden");
     }
     if (options.tensor_parallel && !options.lm_head_q4 && !options.lm_head_q6) {
@@ -937,7 +937,8 @@ std::vector<WeightId> loop_layer_weights(const LoopWeights& weights, const LoopC
 
 ProposalWeights bind_proposal(Bindings& b, const artifact::Proposal& proposal,
                               const TextConfig& target, const LoadOptions& options,
-                              std::uint32_t public_tokens) {
+                              std::uint32_t public_tokens, std::optional<WeightId> head,
+                              models::ProposalRowCheck check) {
     const auto rows = proposal.indexed ? proposal.rows : target.vocab_size;
     if (rows > std::numeric_limits<std::uint32_t>::max() ||
         (proposal.indexed && rows > public_tokens)) {
@@ -960,11 +961,17 @@ ProposalWeights bind_proposal(Bindings& b, const artifact::Proposal& proposal,
             }
         }
     }
-    if (options.tensor_parallel) {
-        out.head_shares =
-            bind_head_shares(b, "proposal/head", rows, target.hidden_size, inputs, options);
+    if (head && proposal.indexed && !options.tensor_parallel && !options.lm_head_q4 &&
+        !options.lm_head_q6 && models::proposal_reads_head(b.binder.reader(), inputs.front(), check)) {
+        out.head      = *head;
+        out.head_rows = true;
+    } else {
+        if (options.tensor_parallel) {
+            out.head_shares =
+                bind_head_shares(b, "proposal/head", rows, target.hidden_size, inputs, options);
+        }
+        out.head = b.parameter("proposal/head", {rows, target.hidden_size}, inputs);
     }
-    out.head = b.parameter("proposal/head", {rows, target.hidden_size}, inputs);
     if (proposal.indexed) {
         out.token_ids = b.direct("proposal/token_ids", {rows}, QType::INT32);
         out.global_token_ids =

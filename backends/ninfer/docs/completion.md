@@ -53,11 +53,21 @@ resolved to), `has_new_line`, `truncated` (always false: NInfer never shifts the
 ids, which the chunks do not carry, come in that last object's `tokens`. There is no `[DONE]`.
 
 `/v1/completions` adds OpenAI's `echo` (the prompt text precedes the completion, and opens the
-stream) and `stream_options.include_usage`, accepts `n`, `best_of` and `logprobs` only at 1, 1 and
-0, and refuses a non-empty `suffix` (fill-in-the-middle, `suffix_not_supported`). Its response is a
+stream) and `stream_options.include_usage`, accepts `n` and `best_of` only at 1, and refuses a
+non-empty `suffix` (fill-in-the-middle, `suffix_not_supported`). Its response is a
 `text_completion` object with `choices[0].text` and `finish_reason` (`stop` or `length`), `usage`,
 and llama.cpp's `timings`; a stream ends with the finish chunk, the usage chunk when asked for, and
 `[DONE]`.
+
+`logprobs` (0 to 20) adds OpenAI's legacy `choices[0].logprobs`: each generated token's text,
+log probability, that many most likely alternatives with the token itself, and its offset in the
+returned text; vLLM's `return_tokens_as_token_ids` names each token `token_id:<id>`. A stream
+accepts only `logprobs: 0` and returns no logprobs object. With `echo`, on a server started with
+`--prompt-logprobs`, the prompt's tokens come first, scored teacher-forced: the first has `null`
+for its log probability and alternatives, and `max_tokens: 0` returns the prompt's records alone.
+Such a prompt runs whole in steps of 256 tokens and neither resumes from nor enters the context
+cache; every model family scores prompts. Without the option a server refuses `echo` with
+`logprobs` (`prompt_logprobs_not_supported`).
 
 The context cache retains a raw request's state at its end, so a prompt that continues an earlier
 prompt and its completion (a client resending the conversation with the next turn) resumes from

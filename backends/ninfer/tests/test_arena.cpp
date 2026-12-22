@@ -1,6 +1,7 @@
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
+#include "core/host_pages.h"
 #include "core/pinned_memory.h"
 #include "cuda_availability.h"
 
@@ -9,8 +10,12 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <map>
 #include <new>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -46,6 +51,36 @@ int expect_ptr(void* actual, void* expected, const char* label) {
 
 } // namespace
 
+#if defined(NINFER_TEST_LINK_WRAP)
+namespace {
+struct PinTrace {
+    bool refuse_registration = false;
+    bool refuse_allocation   = false;
+    int registrations        = 0;
+    int allocations          = 0;
+};
+
+PinTrace pins;
+} // namespace
+
+extern "C" {
+cudaError_t CUDARTAPI __real_cudaHostRegister(void*, std::size_t, unsigned int);
+cudaError_t CUDARTAPI __real_cudaHostAlloc(void**, std::size_t, unsigned int);
+
+cudaError_t CUDARTAPI __wrap_cudaHostRegister(void* ptr, std::size_t bytes, unsigned int flags) {
+    ++pins.registrations;
+    if (pins.refuse_registration) { return cudaErrorMemoryAllocation; }
+    return __real_cudaHostRegister(ptr, bytes, flags);
+}
+
+cudaError_t CUDARTAPI __wrap_cudaHostAlloc(void** ptr, std::size_t bytes, unsigned int flags) {
+    ++pins.allocations;
+    if (pins.refuse_allocation) { return cudaErrorMemoryAllocation; }
+    return __real_cudaHostAlloc(ptr, bytes, flags);
+}
+}
+#endif
+
 int main() {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
@@ -63,6 +98,67 @@ int main() {
     }
 
     int failures = 0;
+    // An IOMMU group's type decides whether pinned blocks ask for huge pages: DMA and DMA-FQ
+    // translate each page a device reads, identity passes DMA through, and no group means no IOMMU.
+    {
+        const std::filesystem::path root =
+            std::filesystem::temp_directory_path() / "ninfer_arena_test_iommu";
+        std::filesystem::remove_all(root);
+        const auto device = [&](const char* name, const char* type) {
+            const std::filesystem::path path = root / name;
+            std::filesystem::create_directories(path / "iommu_group");
+            if (type != nullptr) { std::ofstream(path / "iommu_group" / "type") << type; }
+            return path;
+        };
+        const struct {
+            const char* name;
+            const char* type;
+            bool translates;
+        } cases[] = {{"fq", "DMA-FQ\n", true},
+                     {"dma", "DMA\n", true},
+                     {"identity", "identity\n", false},
+                     {"blocked", "blocked\n", false},
+                     {"empty", "", false},
+                     {"none", nullptr, false}};
+        for (const auto& entry : cases) {
+            if (ninfer::iommu_translates_dma(device(entry.name, entry.type)) != entry.translates) {
+                std::cerr << "iommu group type " << entry.name << " read wrong\n";
+                ++failures;
+            }
+        }
+        if (ninfer::iommu_translates_dma(root / "missing")) {
+            std::cerr << "a device without a sysfs entry reads as translated\n";
+            ++failures;
+        }
+        std::filesystem::remove_all(root);
+    }
+    // Behind an identity IOMMU a pinned block asks for huge pages only over the free huge blocks:
+    // per NUMA node, every zone's blocks of at least the huge size.
+    {
+        std::istringstream text("Node 0, zone      DMA      1      1      1      1      1      1      "
+                                "1      1      1      1      2\n"
+                                "Node 0, zone   Normal    100      0      0      0      0      0      "
+                                "0      0      0      3      5\n"
+                                "Node 1, zone   Normal      7      7      7      7      7      7      "
+                                "7      7      7      0      0\n");
+        const auto nodes = ninfer::free_huge_block_bytes(text, 4096, 2ULL << 20U);
+        const std::map<int, std::uint64_t> expected{{0, 36ULL << 20U}, {1, 0}};
+        if (nodes != expected) {
+            std::cerr << "free huge blocks per node read wrong\n";
+            ++failures;
+        }
+        std::istringstream wide("Node 0, zone   Normal  0 0 0 0 0 0 0 0 0 3 5\n");
+        if (ninfer::free_huge_block_bytes(wide, 4096, 4ULL << 20U) !=
+            std::map<int, std::uint64_t>{{0, 20ULL << 20U}}) {
+            std::cerr << "free blocks smaller than the huge size counted\n";
+            ++failures;
+        }
+        std::istringstream other("no zones here\n");
+        if (!ninfer::free_huge_block_bytes(other, 4096, 2ULL << 20U).empty()) {
+            std::cerr << "a text without zone lines reads as free blocks\n";
+            ++failures;
+        }
+    }
     CUDA_CHECK(cudaSetDevice(0));
 
     ninfer::DeviceBuffer empty;
@@ -192,5 +288,86 @@ int main() {
     failures += expect_size(pinned.size(), 128, "pinned.size");
     std::memset(pinned.data(), 0x5a, pinned.size());
 
+#if defined(NINFER_TEST_LINK_WRAP)
+    bool can_register = true;
+    for (int rank = 0; rank < count; ++rank) {
+        int usable = 0;
+        CUDA_CHECK(
+            cudaDeviceGetAttribute(&usable, cudaDevAttrCanUseHostPointerForRegisteredMem, rank));
+        can_register = can_register && usable;
+    }
+#endif
+    {
+        // A large buffer pins through HostPages where every device reads registered memory at its
+        // host address, and through cudaHostAlloc elsewhere; either way it counts as pinned and a
+        // device reads it at its host address.
+        constexpr std::size_t kLarge = 64ULL << 20U;
+#if defined(NINFER_TEST_LINK_WRAP)
+        pins = {};
+#endif
+        ninfer::PinnedHostBuffer large(kLarge);
+        failures += expect_size(large.size(), kLarge, "large pinned size");
+#if defined(NINFER_TEST_LINK_WRAP)
+        failures += expect_size(pins.registrations, can_register ? 1 : 0, "registration attempts");
+        std::cout << "64 MiB pin: registrations=" << pins.registrations
+                  << " allocations=" << pins.allocations << '\n';
+#endif
+        // Every rank must be able to use the original pointer, even for the final page.
+        auto* const tail = static_cast<unsigned char*>(large.data()) + kLarge - 4096;
+        std::memset(tail, 0x3c, 4096);
+        for (int rank = 0; rank < count; ++rank) {
+            CUDA_CHECK(cudaSetDevice(rank));
+            cudaPointerAttributes attributes{};
+            CUDA_CHECK(cudaPointerGetAttributes(&attributes, large.data()));
+            if (attributes.type != cudaMemoryTypeHost || attributes.devicePointer != large.data()) {
+                return fail("large pinned buffer is not device-readable at its host address");
+            }
+            ninfer::DeviceBuffer device(4096);
+            CUDA_CHECK(cudaMemcpy(device.p, tail, 4096, cudaMemcpyDeviceToDevice));
+            std::array<unsigned char, 4096> back{};
+            CUDA_CHECK(cudaMemcpy(back.data(), device.p, back.size(), cudaMemcpyDeviceToHost));
+            if (std::memcmp(back.data(), tail, back.size()) != 0) {
+                return fail("a device copy from the large pinned buffer read other bytes");
+            }
+        }
+        CUDA_CHECK(cudaSetDevice(0));
+        void* const address = large.data();
+        ninfer::PinnedHostBuffer moved(std::move(large));
+        failures += expect_ptr(moved.data(), address, "moved large pinned data");
+        failures += expect_ptr(large.data(), nullptr, "moved-from large pinned data");
+        ninfer::PinnedHostBuffer target(kLarge);
+        target = std::move(moved);
+        failures += expect_ptr(target.data(), address, "move-assigned large pinned data");
+        // Move assignment between a small buffer and a large one releases each kind of block.
+        ninfer::PinnedHostBuffer small(128);
+        small = std::move(target);
+        failures +=
+            expect_ptr(small.data(), address, "large buffer move-assigned over a small one");
+        ninfer::PinnedHostBuffer other_small(128);
+        void* const other_address = other_small.data();
+        small                     = std::move(other_small);
+        failures +=
+            expect_ptr(small.data(), other_address, "small buffer move-assigned over a large one");
+    }
+
+#if defined(NINFER_TEST_LINK_WRAP)
+    // Refusing a registration must leave a usable portable allocation. Refusing both
+    // must preserve the exception that lets the caller retry with a smaller pool.
+    constexpr std::size_t bytes = (64ULL << 20U) + 1;
+    pins                        = {.refuse_registration = true};
+    {
+        ninfer::PinnedHostBuffer retry(bytes);
+        failures += expect_size(pins.registrations, can_register ? 1 : 0, "registration refused");
+        failures += expect_size(pins.allocations, 1, "portable allocation after refusal");
+        cudaPointerAttributes attributes{};
+        CUDA_CHECK(cudaPointerGetAttributes(&attributes, retry.data()));
+        failures += expect_ptr(attributes.devicePointer, retry.data(), "retry device address");
+    }
+    pins = {.refuse_registration = true, .refuse_allocation = true};
+    failures += expect_throws<ninfer::HostMemoryExhausted>(
+        [&] { ninfer::PinnedHostBuffer refused(bytes); }, "both pin methods refused");
+    CUDA_CHECK(cudaGetLastError());
+    pins = {};
+#endif
     return failures == 0 ? 0 : fail("arena test failed");
 }

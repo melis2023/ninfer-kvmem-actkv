@@ -50,11 +50,4 @@ mtp_graph_profiles(std::uint32_t capacity, std::uint32_t draft_window,
                                                                        std::uint32_t draft_window,
                                                                        std::uint32_t batch_size);
 
-// SoloSpec full-width rounds (32 verification columns): the target verification and the
-// full-visible draft block both see frontier + 32 keys. Profiles cover compact frontiers
-// 0 .. capacity - 32; a round past that frontier (tail budget/context) runs eagerly.
-[[nodiscard]] std::vector<GraphExecutionProfile>
-solospec_graph_profiles(std::uint32_t capacity, ops::AttentionHeadGeometry attention,
-                        KvCacheStorage storage);
-
 } // namespace ninfer::models::qwen3_5::detail

@@ -1,10 +1,11 @@
 #pragma once
 
-// Small-T products on sm_70 (Tesla V100): every dense weight format (sm70_dequantize.h) times up
-// to the wide route's gate of columns, on the tensor cores and without the emulated Ampere warp
-// primitives (sm70_small.cuh). Decode and verification projections of the integer, BF16, FP8 and
-// NVFP4 formats take it. Up to kSmallDirectTokens columns the kernel reads the BF16 activations
-// and converts them as it loads them, without workspace; wider calls convert them to FP16 once.
+// Small-T products on Volta and, at the widths of sm70::band, Turing: every dense weight format
+// (sm70_dequantize.h) times up to the wide route's gate of columns, on the tensor cores and
+// without the emulated Ampere warp primitives (sm70_small.cuh). Decode and verification
+// projections of the integer, BF16, FP8 and NVFP4 formats take it. Up to kSmallDirectTokens
+// columns the kernel reads the BF16 activations and converts them as it loads them, without
+// workspace; wider calls convert them to FP16 once.
 
 #include "core/arena.h"
 #include "core/tensor.h"

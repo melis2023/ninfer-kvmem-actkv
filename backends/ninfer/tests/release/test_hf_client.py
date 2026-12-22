@@ -1,5 +1,6 @@
-"""Check the HF client's per-call retries and its progress-bar throttle without network access."""
+"""Check the HF client's per-call retries and quiet transfers without network access."""
 import io
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -89,42 +90,19 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(self.flaky.calls, 2)
 
 
-class ProgressLogTests(unittest.TestCase):
-    def setUp(self):
-        self.now = 0.0
-        self.out = io.StringIO()
-        self.log = hf_client.ProgressLog(self.out, interval=30, clock=lambda: self.now)
+class TransferOutputTest(unittest.TestCase):
+    def test_batch_client_suppresses_bars_before_the_hub_loads(self):
+        class Hub:
+            @property
+            def HfApi(self):
+                self.disabled = os.environ.get('HF_HUB_DISABLE_PROGRESS_BARS')
+                return lambda: Flaky([])
 
-    def bar(self, name, percent):
-        # tqdm without a terminal: carriage return, bar, cursor movement for the other rows.
-        return f'\r  {name}: {percent:3d}%|##        | 1.0MB / 2.0GB\x1b[A\n\n'
-
-    def test_bars_show_at_most_once_per_interval_and_their_last_state_at_close(self):
-        for second in range(0, 95):
-            self.now = float(second)
-            self.log.write(self.bar('...tar.gz.001', second))
-            self.log.write(self.bar('...tar.gz.002', second // 2))
-        self.log.close()
-        lines = self.out.getvalue().splitlines()
-        self.assertEqual([line.split(':')[1].split('%')[0].strip() for line in lines],
-                         ['0', '30', '14', '60', '29', '90', '44', '94', '47'])
-        self.assertTrue(all(line.strip() for line in lines))
-
-    def test_changing_descriptions_are_one_bar(self):
-        self.log.write('\rProcessing Files (0 / 6)      :   0%|          | 2.1MB / 6.2GB\n')
-        self.now = 10
-        self.log.write('\rProcessing Files (3 / 6)      :  50%|#####     | 3.1GB / 6.2GB\n')
-        self.log.close()
-        self.assertEqual(self.out.getvalue().splitlines(),
-                         ['Processing Files (0 / 6)      :   0%|          | 2.1MB / 6.2GB',
-                          'Processing Files (3 / 6)      :  50%|#####     | 3.1GB / 6.2GB'])
-
-    def test_other_text_passes_at_once(self):
-        self.log.write('::warning::HF download_bucket_files failed (RemoteProtocolError)\n')
-        self.log.write('partial')
-        self.assertEqual(self.out.getvalue(), '::warning::HF download_bucket_files failed (RemoteProtocolError)\n')
-        self.log.close()
-        self.assertTrue(self.out.getvalue().endswith('partial\n'))
+        hub = Hub()
+        with patch.dict(os.environ, HF_HUB_DISABLE_PROGRESS_BARS='0'), \
+                patch.dict(sys.modules, huggingface_hub=hub), patch('sys.stderr', io.StringIO()):
+            hf_client.open_api()
+            self.assertEqual(hub.disabled, '1')
 
 
 if __name__ == '__main__':

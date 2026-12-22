@@ -6,9 +6,12 @@
 // does at startup and prints what it measured, the bands it chose and the time of each size on
 // them.
 //
-// Each measurement captures `--exchanges` back-to-back exchanges of every rank's partial on every
-// rank's stream into one graph, forked from rank 0's stream and joined back as a pass is, replays
-// it `--replays` times and divides the time on rank 0's stream by the exchanges replayed. Partials
+// Each measurement captures `--exchanges` exchanges of every rank's partial on every rank's stream
+// into one graph, forked from rank 0's stream and joined back as a pass is, each after a kernel that
+// keeps every rank's stream busy for `--compute-us` (by default the time the startup measurement
+// takes, TensorParallelExchange::kMeasureComputeNs; 0 times them back to back), replays it
+// `--replays` times and divides the time on rank 0's stream, less those kernels, by the exchanges
+// replayed. Partials
 // hold ones and replicas zeros: the time does not depend on the values, which
 // tests/test_tensor_parallel qualifies. A route a size cannot take (words past 32 KiB, scatter
 // flags past 1 MiB or by peer access, either between ranks on one card, a whole PeerWrite reduce
@@ -21,7 +24,7 @@
 //
 // Run: ninfer-tp-exchange-bench --devices 0,1,2,3 [--hidden 5120] [--sum add|bf16|fp32]
 //          [--partials fp32|bf16|int8] [--columns 1,2,4,8,13,16,32,64,128,256,512,1024,2048]
-//          [--exchanges 16] [--replays 10]
+//          [--exchanges 16] [--replays 10] [--compute-us 20]
 #include "core/device.h"
 #include "core/tensor_parallel.h"
 
@@ -65,7 +68,17 @@ struct Options {
     std::vector<long long> columns{1, 2, 4, 8, 13, 16, 32, 64, 128, 256, 512, 1024, 2048};
     int exchanges = 16;
     int replays   = 10;
+    long long compute_ns =
+        static_cast<long long>(ninfer::TensorParallelExchange::kMeasureComputeNs);
 };
+
+// The computation of a partial before an exchange: one thread that keeps its stream busy.
+__global__ void busy_kernel(unsigned long long nanoseconds) {
+    unsigned long long begun = 0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(begun));
+    unsigned long long now = begun;
+    while (now - begun < nanoseconds) { asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now)); }
+}
 
 // Bytes of one output value.
 std::size_t output_bytes(ninfer::TensorParallelSum sum) {
@@ -149,6 +162,12 @@ double time_exchanges(ninfer::TensorParallelExchange& exchange, const ninfer::De
     }
     for (int e = 0; e < options.exchanges; ++e) {
         const auto slot = static_cast<std::size_t>(e) % ninfer::TensorParallelExchange::kSlots;
+        for (std::size_t r = 0; options.compute_ns > 0 && r < n; ++r) {
+            ninfer::RankBinding rank_bind(ctx, r);
+            busy_kernel<<<1, 1, 0, ctx.rank(r).stream>>>(
+                static_cast<unsigned long long>(options.compute_ns));
+            ck(cudaGetLastError(), "computation launch");
+        }
         for (std::size_t r = 0; r < n; ++r) {
             exchange.publish(r, slot, bytes, buffers.replica[r], ctx.rank(r).stream, options.sum,
                              {}, options.partials);
@@ -172,7 +191,8 @@ double time_exchanges(ninfer::TensorParallelExchange& exchange, const ninfer::De
         ctx, options.replays, [&] { ck(cudaGraphLaunch(executable, origin), "graph launch"); });
     (void)cudaGraphExecDestroy(executable);
     (void)cudaGraphDestroy(graph);
-    return ms * 1000.0 / (static_cast<double>(options.replays) * options.exchanges);
+    return ms * 1000.0 / (static_cast<double>(options.replays) * options.exchanges) -
+           static_cast<double>(options.compute_ns) / 1000.0;
 }
 
 // Ones in every partial, so an 8-bit rounding divides as it does real values.
@@ -316,6 +336,8 @@ int main(int argc, char** argv) {
             options.columns = parse_list(argv[++i]);
         } else if (arg == "--exchanges" && has_value) {
             options.exchanges = std::max(2, std::stoi(argv[++i]) / 2 * 2);
+        } else if (arg == "--compute-us" && has_value) {
+            options.compute_ns = std::max(0LL, std::stoll(argv[++i])) * 1000;
         } else if (arg == "--replays" && has_value) {
             options.replays = std::max(1, std::stoi(argv[++i]));
         } else if (arg == "--sum" && has_value && std::string(argv[i + 1]) == "add") {
@@ -340,7 +362,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr,
                          "usage: %s --devices 0,1[,...] [--hidden N] [--sum add|bf16|fp32] "
                          "[--partials fp32|bf16|int8] [--columns 1,2,...] [--exchanges N] "
-                         "[--replays N]\n",
+                         "[--replays N] [--compute-us N]\n",
                          argv[0]);
             return 2;
         }

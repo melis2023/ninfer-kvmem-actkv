@@ -10,7 +10,7 @@ struct Backend {
     int minimum_driver_api;
     std::vector<int> architectures;
 };
-inline const Backend cuda12{12, 12000, {70, 75, 80, 86, 89}};
+inline const Backend cuda12{12, 12000, {60, 61, 70, 75, 80, 86, 89}};
 inline const Backend cuda13{13, 13000, {75, 80, 86, 89, 120}};
 
 inline bool supports(const Backend& backend, int driver, const std::vector<int>& devices) {
@@ -29,7 +29,7 @@ inline int select(int requested, int driver, const std::vector<int>& devices,
             return backend.major;
     }
     throw std::runtime_error("No packaged CUDA backend supports the driver and all selected GPUs. "
-                             "CUDA 12 supports sm_70/75/80/86/89; CUDA 13 supports sm_75/80/86/89/120a. "
+                             "CUDA 12 supports sm_60/61/70/75/80/86/89; CUDA 13 supports sm_75/80/86/89/120a. "
                              "Check --device/--devices, --cuda-backend and the NVIDIA driver.");
 }
 }  // namespace ninfer::launcher

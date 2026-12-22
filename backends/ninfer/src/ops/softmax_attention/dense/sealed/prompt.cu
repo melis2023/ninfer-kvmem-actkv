@@ -530,12 +530,15 @@ __global__ void __launch_bounds__(kReduceWarps * 32)
 }
 
 // Calls body<Stages>() for the device: two decoded pages where a block may hold them, one on
-// Turing. A build without Pascal never decodes a single page at a time.
+// Turing, none on Pascal.
 template <class Body>
 void with_stages(Body&& body) {
     const DeviceTier tier = current_device_tier();
     if constexpr (kBuildTuring) {
         if (tier == DeviceTier::Turing) { return body.template operator()<1>(); }
+    }
+    if constexpr (kBuildPascal) {
+        if (tier == DeviceTier::Pascal) { return body.template operator()<0>(); }
     }
     body.template operator()<2>();
 }

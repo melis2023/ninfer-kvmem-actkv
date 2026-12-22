@@ -2,6 +2,7 @@
 #include "ops/launcher/loop.h"
 
 #include "core/device_launch.h" // CUDA_CHECK
+#include "ops/common/device_tier.h"
 #include "ops/kernel/loop.cuh"
 
 #include <algorithm>
@@ -66,6 +67,12 @@ void project(Input input, const LowRankDowns& downs, std::int32_t inputs, std::i
                         blocks(columns, kLowRankRowColumns));
         lowrank_project_rows_kernel<Input>
             <<<grid, kLowRankThreads, 0, stream>>>(input, downs, inputs, columns, u);
+    } else if (current_device_pascal()) {
+        const dim3 grid(blocks(columns, kLowRankWideColumns),
+                        static_cast<unsigned int>(downs.tile[downs.count]));
+        lowrank_project_wide_kernel<Input, kLowRankWideWarpsSm60>
+            <<<grid, kLowRankWideWarpsSm60 * kWarpSize, kLowRankWideSharedBytesSm60, stream>>>(
+                input, downs, inputs, columns, u);
     } else {
         allow_wide_shared(lowrank_project_wide_kernel<Input>);
         const dim3 grid(blocks(columns, kLowRankWideColumns),
@@ -109,6 +116,25 @@ dim3 wide_grid(std::int32_t outputs, std::int32_t columns) {
 // Output rows one expansion block covers at this width.
 int expansion_rows(std::int32_t rank, std::int32_t columns) {
     return wide(columns) ? kWideExpandRows : kLowRankThreads / lanes(rank);
+}
+
+// The delta up^T u of rank rows [offset, offset + R) of `columns` columns of u (u_rows rows a
+// column) into out [width, columns], in the wide kernels' order when `wide_order`.
+void stack_delta(const float* u, std::int32_t u_rows, std::int32_t offset, const Tensor& up,
+                 std::int32_t width, std::int32_t columns, bool wide_order, float* out,
+                 cudaStream_t stream) {
+    const std::int32_t rank = up.ne[0];
+    if (wide_order) {
+        loop_stack_delta_wide_kernel<<<wide_grid(width, columns), kLowRankThreads, 0, stream>>>(
+            u, u_rows, offset, f32(up), width, rank, columns, out);
+    } else {
+        with_lanes(rank, [&]<int Lanes>() {
+            loop_stack_delta_kernel<Lanes>
+                <<<lane_grid(width, rank, columns), kLowRankThreads, 0, stream>>>(
+                    u, u_rows, offset, f32(up), width, rank, columns, out);
+        });
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace
@@ -361,8 +387,9 @@ void loop_cd_hidden_launch(Tensor& m, const Tensor& reference, const LoopLaneOme
 void loop_stack_entry_launch(const Tensor& anchor, const Tensor& previous, std::int32_t streams,
                              const Tensor& state_norm, const Tensor& anchor_norm,
                              const Tensor& down, const Tensor& up, const LoopGateRow& state_gate,
-                             const LoopGateRow& mix_gate, LoopEntryScale scale, Tensor& out,
-                             float* stats, float* u, cudaStream_t stream) {
+                             const LoopGateRow& mix_gate, LoopEntryScale scale,
+                             LoopDeltaScale delta, Tensor& out, float* stats, float* u,
+                             cudaStream_t stream) {
     const std::int32_t width   = anchor.ne[0];
     const std::int32_t hidden  = width / streams;
     const std::int32_t columns = anchor.ne[1];
@@ -377,6 +404,16 @@ void loop_stack_entry_launch(const Tensor& anchor, const Tensor& previous, std::
                              streams,       3 * streams};
     project(input, single_down(down), 2 * width, columns, u, stream);
     auto* const o = static_cast<float*>(out.data);
+    if (delta == LoopDeltaScale::RmsMatch) {
+        // out holds the delta as computed until each column's streams have its RMS.
+        stack_delta(u, rank, 0, up, width, columns, wide(columns), o, stream);
+        const dim3 grid(static_cast<unsigned int>(columns), static_cast<unsigned int>(streams));
+        loop_stack_entry_match_kernel<<<grid, kLoopColumnThreads, 0, stream>>>(
+            f32(anchor), f32(previous), f32(state_norm), stats, pointers(state_gate),
+            pointers(mix_gate), hidden, streams, o);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (wide(columns)) {
         loop_stack_entry_finalize_wide_kernel<<<wide_grid(width, columns), kLowRankThreads, 0,
                                                 stream>>>(
@@ -462,13 +499,28 @@ void loop_stack_mix_project_launch(const Tensor& previous, std::int32_t streams,
     }
 }
 
-void loop_stack_mix_apply_launch(Tensor& x, const Tensor& u, std::int32_t rank_offset,
-                                 const Tensor& up, const LoopGateRow& kappa,
-                                 const LoopGateRow& gamma, cudaStream_t stream) {
+void loop_stack_mix_apply_launch(Tensor& x, std::int32_t streams, const Tensor& u,
+                                 std::int32_t rank_offset, const Tensor& up,
+                                 const LoopGateRow& kappa, const LoopGateRow& gamma, float* delta,
+                                 cudaStream_t stream) {
     const std::int32_t width   = x.ne[0];
     const std::int32_t columns = x.ne[1];
     const std::int32_t rank    = up.ne[0];
     auto* const data           = static_cast<float*>(x.data);
+    if (delta != nullptr) {
+        // kLoopMatchColumns columns a turn, every turn in the order of the whole call's width.
+        for (std::int32_t t0 = 0; t0 < columns; t0 += kLoopMatchColumns) {
+            const std::int32_t count = std::min(kLoopMatchColumns, columns - t0);
+            stack_delta(f32(u) + static_cast<std::size_t>(t0) * u.ne[0], u.ne[0], rank_offset, up,
+                        width, count, wide(columns), delta, stream);
+            const dim3 grid(static_cast<unsigned int>(count), static_cast<unsigned int>(streams));
+            loop_stack_mix_match_kernel<<<grid, kLoopColumnThreads, 0, stream>>>(
+                data + static_cast<std::size_t>(t0) * width, delta, pointers(kappa),
+                pointers(gamma), width / streams, streams);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        return;
+    }
     if (wide(columns)) {
         loop_stack_mix_finalize_wide_kernel<<<wide_grid(width, columns), kLowRankThreads, 0,
                                               stream>>>(data, f32(u), u.ne[0], rank_offset,

@@ -46,7 +46,9 @@ recurrent states:
 - Qwen3.5-core models keep it in the state image (`SealedEdgeStateSpec`), written at the destination
   slot;
 - Qwen3.8-Flash-Next, Qwen4 and Edge0 keep it in `LayerState::edges`, a fifth recurrent region;
-- Flint and Inkling 2 keep it with `models::SealedSequences`.
+- Flint and Inkling 2 keep it with `models::SealedSequences`;
+- Mistral 5 keeps it beside each sequence's recurrent state (`Sequence::edges`), with a copy for its
+  checkpoint and, with banned words, one taken where the hold began.
 
 A call of at most 64 columns writes the edge store alone. A wider call also stores its rows in a
 window of its own (`sealed_kv_window_bytes`), which its queries read and from which it seals.
@@ -108,6 +110,12 @@ the narrow call are consecutive positions of one sequence or single steps of two
 (`sparse_decode_rows`): a decode round of eight sequences takes one such call a layer instead of
 eight.
 
+Mistral 5's index selects single positions, up to 2,048 a query. Its kernels turn each query's
+positions into runs of four rows, each with a 4-bit mask of the selected rows (`SparseCall::masks`),
+and the sparse attention scores the rows outside the mask as -inf. The query's own position is one of
+the selected ones (`own = false`), and the 16 or 32 query heads of the one KV head run in CTAs of 16
+(`head_groups`). The index keys stay E4M3 rows beside the pages.
+
 The scores and the weighted sums are integer tensor-core products of INT8 codes. Queries are rounded
 to INT8 with one scale a row, as for the `int8` format. The decoded key code is the sum of the block
 mean and the residual in the row's scale. The attention weights enter the value product in one byte,
@@ -124,7 +132,11 @@ emulated fragments.
 - `--tensor-attention positions` and `--graft`.
 - Gemma 4. A full-attention block of it stores its values alone and derives each key by position
   from them. A sealed cache has to store the keys too: `sk4v4` would take 5,560 bytes a token on the
-  26B and `sk2v2` 3,000, against 2,880 for `rk4v4`.
+  26B and `sk2v2` 3,000, against 2,880 for `rk4v4`. Sealing the values alone at two bits would be
+  smaller, but an emulation of it on the 26B (Google's QAT, eight windows of 8,192 code tokens)
+  scored a perplexity of 23.56 against 21.02 in F16 and 20.40 with `rk4v4`. On the 150 look-ups of
+  [Sealed KV](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) it answered 104
+  against 106 and 108.
 - DeepSeek-V4.1-Flash and Hy4-Flash, which keep the caches of their releases.
 
 MTP blocks and drafters beside a sealed cache keep `rk4v4` rows (`unsealed_kv_storage`): their
@@ -134,5 +146,6 @@ provisional rows are rewritten every round.
 
 `ninfer_kv_sealed_test` seals pages with the device kernel and compares every byte with an
 independent host encoder, and compares dense and sparse attention with an FP64 evaluation over the
-decoded rows, across page boundaries, taps, gates, relative bias and batches. The real-artifact
+decoded rows, across page boundaries, taps, gates, relative bias and batches, and Mistral 5's
+selected positions with their masks at 16 and 32 query heads. The real-artifact
 tests of each family take `NINFER_TEST_KV`.

@@ -55,15 +55,35 @@ struct VisionEmbeddingLease {
     }
 };
 
-// Capture writes the final charged allocation synchronously. A refusal skips
-// the copy. A transfer failure propagates and leaves no entry behind.
+// Capture writes the final charged allocation synchronously and returns it, retained or not. A
+// refusal (no room in the live budget) skips the copy and returns an empty lease. A transfer
+// failure propagates and leaves no entry behind.
 class VisionEmbeddingCache {
 public:
     using Writer = std::function<void(std::span<std::uint16_t>)>;
 
     virtual ~VisionEmbeddingCache() = default;
     [[nodiscard]] virtual VisionEmbeddingLease lookup(const VisionEmbeddingKey& key) noexcept = 0;
-    [[nodiscard]] virtual bool capture(const VisionEmbeddingKey& key, const Writer& write)    = 0;
+    virtual VisionEmbeddingLease capture(const VisionEmbeddingKey& key, const Writer& write)  = 0;
 };
+
+// The embeddings of an encoder that writes host memory, `elements` values: the cached ones, or
+// those `encode` writes, into the cache's own allocation where it has room. `encoded` says which.
+[[nodiscard]] inline VisionEmbeddingLease
+cached_embeddings(VisionEmbeddingCache* cache, const VisionEmbeddingKey& key, std::size_t elements,
+                  const VisionEmbeddingCache::Writer& encode, bool& encoded) {
+    const bool keyed = cache != nullptr && key.elements() == elements;
+    encoded          = false;
+    if (keyed) {
+        if (VisionEmbeddingLease hit = cache->lookup(key)) { return hit; }
+    }
+    encoded = true;
+    if (keyed) {
+        if (VisionEmbeddingLease kept = cache->capture(key, encode)) { return kept; }
+    }
+    auto own = std::make_shared<std::uint16_t[]>(elements);
+    encode({own.get(), elements});
+    return {std::shared_ptr<const std::uint16_t>(own, own.get()), elements};
+}
 
 } // namespace ninfer::runtime

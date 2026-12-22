@@ -9,7 +9,7 @@ Starts ninfer-serve on the model, then:
      probabilities of the same prompt with the read's cache boundaries (greedy, no penalties,
      thinking off), and sixteen questions
      read as branches of one request against each read alone;
-  3. features: a 30-option choice (two-digit labels), Runoff, a conversation, schema_first,
+  3. features: a 30-option choice (two-character labels), Runoff, a conversation, schema_first,
      recheck_margin, margins, and the 200-question limit;
   4. latency: /v1/systemone with 1, 4 and 16 questions on a ~200-token and a ~10K-token state,
      a cold pass (the state prefilled), warm passes of new questions (the state cached) and exact

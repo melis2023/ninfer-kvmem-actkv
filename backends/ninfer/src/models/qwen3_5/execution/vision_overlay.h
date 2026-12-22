@@ -180,7 +180,11 @@ private:
 };
 
 // Encode workspace of one window for `max_merged_tokens`: the encode scratch followed directly by
-// the item handoff, both inside the borrowed extent.
+// the item handoff, both inside the borrowed extent. The tower's own config and operands, for a
+// family whose Program streams the Qwen3.5 tower without the Qwen3.5 Parameters (qwen4_exp).
+[[nodiscard]] VisionWorkspacePlan plan_vision_window_workspace(const VisionConfig& config,
+                                                               const VisionParameters& vision,
+                                                               std::uint32_t max_merged_tokens);
 [[nodiscard]] VisionWorkspacePlan plan_vision_window_workspace(const Parameters& parameters,
                                                                std::uint32_t max_merged_tokens);
 // Device bytes one window borrows: the streamed weight staging plus the window workspace.

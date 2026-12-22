@@ -26,7 +26,10 @@ Fp8LinearSwiGluRoute resolve_route(LinearPolicy policy, std::int32_t tokens) {
     if (!allows_a8(policy)) {
         throw std::invalid_argument("fp8 linear_swiglu admits only A16 or A8");
     }
-    return tokens == 1 || tokens >= 3 ? Fp8LinearSwiGluRoute::A8 : Fp8LinearSwiGluRoute::A16;
+    // P2 decode decision (T-curve suite 20261106-054406): at T=1 and T=2 the A8 MMA route ties
+    // the A16 small-t/gemv route within +-2 us, so T=1/2 keep the A16 route -- exact E4M3-to-BF16
+    // widening with no activation quantization, and one fewer quantize launch per layer.
+    return tokens >= 3 ? Fp8LinearSwiGluRoute::A8 : Fp8LinearSwiGluRoute::A16;
 }
 
 void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
@@ -50,6 +53,17 @@ void launch_a16(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t
 
 } // namespace
 
+bool fp8_linear_swiglu_fused_norm_eligible(LinearPolicy policy, std::int32_t tokens) {
+    if (tokens <= 0 || !allows_a8(policy) || allows_a8_int(policy)) { return false; }
+    // The unified chain's A8 schedule is its TMA route, which the fused entry does not serve;
+    // its own chain's A8 gate is resolve_route's.
+    if (fused_route_table("unified/fp8_linear_swiglu", tokens, fp8_wide_route_table(policy),
+                          allows_a8(policy)) == LinearRouteTable::Unified) {
+        return false;
+    }
+    return tokens >= 3;
+}
+
 static std::size_t fp8_linear_swiglu_workspace_capacity_bytes_own(LinearPolicy policy,
                                                                   std::int32_t min_tokens,
                                                                   std::int32_t max_tokens) {
@@ -58,7 +72,7 @@ static std::size_t fp8_linear_swiglu_workspace_capacity_bytes_own(LinearPolicy p
     }
     (void)resolve_route(policy, min_tokens);
     (void)resolve_route(policy, max_tokens);
-    const bool interval_uses_a8 = allows_a8(policy) && (min_tokens == 1 || max_tokens >= 3);
+    const bool interval_uses_a8 = allows_a8(policy) && max_tokens >= 3;
     return interval_uses_a8
                ? fp8_a8_workspace_capacity_bytes(max_tokens, Fp8N34816K5120::kInputRows)
                : 0;
@@ -69,7 +83,8 @@ std::size_t fp8_linear_swiglu_workspace_capacity_bytes(LinearPolicy policy, std:
     return capacity_by_table(
         min_tokens, max_tokens,
         [&](std::int32_t width) {
-            return fused_route_table("unified/fp8_linear_swiglu", width, fp8_wide_route_table(policy));
+            return fused_route_table("unified/fp8_linear_swiglu", width,
+                                     fp8_wide_route_table(policy), allows_a8(policy));
         },
         [&](LinearRouteTable table, std::int32_t first, std::int32_t last) {
             return table == LinearRouteTable::Unified
@@ -82,8 +97,8 @@ std::size_t fp8_linear_swiglu_workspace_capacity_bytes(LinearPolicy policy, std:
 void fp8_linear_swiglu_dispatch(const Tensor& x, const Weight& weight, Tensor& out,
                                 LinearPolicy policy, WorkspaceArena& workspace,
                                 cudaStream_t stream) {
-    if (fused_route_table("unified/fp8_linear_swiglu", x.ne[1], fp8_wide_route_table(policy)) ==
-        LinearRouteTable::Unified) {
+    if (fused_route_table("unified/fp8_linear_swiglu", x.ne[1], fp8_wide_route_table(policy),
+                          allows_a8(policy)) == LinearRouteTable::Unified) {
         unified::fp8_linear_swiglu_dispatch(x, weight, out, unified_policy(policy), workspace,
                                             stream);
         return;

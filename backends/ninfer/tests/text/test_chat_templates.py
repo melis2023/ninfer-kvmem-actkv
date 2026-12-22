@@ -11,11 +11,7 @@ import unittest
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 ROOT = Path(__file__).resolve().parents[2]
-# The renderer is the test binary ctest names on the command line; a bare run falls back to the
-# in-tree build directory.
-RENDERER = (
-    Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build" / "tests" / "ninfer_jinja_test"
-)
+RENDERER = ROOT / "build" / "tests" / "ninfer_jinja_test"
 SOURCES = {
     version: (ROOT / "tools" / "chat_templates" / f"{version}.jinja").read_text(encoding="utf-8")
     for version in ("qwen3_6", "qwen3_8")

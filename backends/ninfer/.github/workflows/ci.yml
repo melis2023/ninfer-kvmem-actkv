@@ -14,6 +14,9 @@
 #     and the GGUF kernel units reach neither the bridge's entry points nor the other family's
 #     launches.
 #
+#   * scripts/check-test-entries.py -- every test and benchmark program's main() returns: a bundle
+#     renames main, and its implicit `return 0` goes with the name.
+#
 #   * scripts/check-linux-scripts.sh -- the guard over the shell scripts shipped in the Linux
 #     release archive. Running it *here* rather than only on the Windows box is the point: two
 #     launchers once shipped with CRLF that made them unparseable on Linux, and every tool on the
@@ -21,9 +24,10 @@
 #     saw it.
 #
 #   * scripts/check-host-compile.py on Windows -- the host code of every translation unit of the
-#     sm_70, sm_75, sm_80, sm_86, sm_89 and sm_120a configurations compiled by MSVC and by nvcc's
+#     sm_60, sm_61, sm_70, sm_75, sm_80, sm_86, sm_89 and sm_120a configurations compiled by MSVC and by nvcc's
 #     MSVC front end, without device code. CI builds no Windows binary, and MSVC broke the Windows
-#     build three times (issues #44 and #62) on code that GCC accepts.
+#     build three times (issues #44 and #62) on code that GCC accepts. A change confined to
+#     test translation units checks all tests on both Toolkits.
 #
 #   * tests/host/test_host_kv_clamp.cpp -- pins the pinned-host-KV-cache clamp arithmetic
 #     (src/core/host_kv_clamp.h) used by the Windows startup path in program_impl.h.
@@ -37,10 +41,10 @@
 #     for its producer, then CI's own snapshot of the objects the release does not build (tests,
 #     benchmarks, tools) and of what the branch changed. Every run of this repository's branches
 #     saves that snapshot for its branch (a pull request's for its head branch) every ten minutes
-#     and when it stops, also when a newer push or the merge cancels it; master's run of a merge
-#     reads the merged branch's snapshot.
+#     and when it stops. Forks read master's public ccache entries from Actions.
+#     A merged PR's in-flight checks finish.
 #
-# CUDA/MSVC jobs compare compiled inputs with the PR base or published image revision.
+# CUDA/MSVC jobs use the PR diff or the changed files of a direct push.
 # Other jobs have individual path scopes; Docker cache checks require a Docker definition change.
 # Empty/Markdown-only PRs run only the change detector. Manual dispatch forces all scopes.
 # A stack of pull requests builds CUDA, MSVC and Docker on its top pull request only, which holds
@@ -49,16 +53,26 @@ name: CI
 
 on:
   workflow_dispatch:
+    inputs:
+      diagnostics:
+        description: Upload detailed build logs for seven days
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      scopes:
+        description: Checks selected for direct changes on master
+        type: string
+        required: true
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
-    # ci/** runs the whole workflow on a branch without a pull request; only master publishes.
-    branches: [master, 'ci/**']
+    # An explicit CI branch can run checks without opening a PR.
+    branches: ['ci/**']
 
-# A newer push to a branch or pull request cancels the run still going for the older one; a merged
-# or closed pull request's runs are cancelled by cancel-superseded.yml.
+# Direct master pushes can cover disjoint checks. Each keeps its own run.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref == 'refs/heads/master' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 # Draft PRs allocate no runners. Ready-for-review starts CI; converting back cancels the old run.
@@ -71,10 +85,13 @@ jobs:
     permissions:
       contents: read
       actions: read
+      packages: read
     outputs:
+      images: ${{ steps.images.outputs.images }}
       changed: ${{ steps.compare.outputs.changed }}
       calculator: ${{ steps.compare.outputs.calculator }}
       host: ${{ steps.compare.outputs.host }}
+      msvc_full: ${{ steps.compare.outputs.msvc_full == 'true' || github.event.pull_request.stack.size > 1 }}
       includes: ${{ steps.compare.outputs.includes }}
       linux_scripts: ${{ steps.compare.outputs.linux_scripts }}
       linux_runtime: ${{ steps.compare.outputs.linux_runtime }}
@@ -92,7 +109,21 @@ jobs:
         with:
           python-version: '3.11'
       - id: compare
-        run: .github/scripts/build-inputs.sh >> "$GITHUB_OUTPUT"
+        env:
+          DIRECT_SCOPES: ${{ inputs.scopes }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ -n "$DIRECT_SCOPES" ]]; then
+            jq -r 'to_entries[] | "\(.key)=\(.value)"' <<< "$DIRECT_SCOPES" >> "$GITHUB_OUTPUT"
+          else
+            .github/scripts/build-inputs.sh >> "$GITHUB_OUTPUT"
+          fi
+      - id: images
+        if: steps.compare.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: .github/scripts/linux-toolchain.sh resolve >> "$GITHUB_OUTPUT"
       # A pull request below the top of a stack (github.event.pull_request.stack) skips the builds.
       - id: stack
         env:
@@ -104,23 +135,18 @@ jobs:
           else
             echo top=true >> "$GITHUB_OUTPUT"
           fi
-      # While the repository variable NINFER_LINUX_RUNNER names a temporary runner, the CUDA builds
-      # run there; a pull request from a fork stays on a hosted runner.
+      # The CUDA builds run on the temporary runner while one is online
+      # (.github/scripts/choose-linux-runner.py); a pull request from a fork stays on a hosted runner.
       - id: runner
         env:
           CONFIGURED: ${{ vars.NINFER_LINUX_RUNNER }}
           FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-        run: |
-          if [[ "$CONFIGURED" == ninfer-native-debian13 && "$FORK" != true ]]; then
-            echo label=ninfer-native-debian13 >> "$GITHUB_OUTPUT"
-          else
-            echo label=ubuntu-24.04 >> "$GITHUB_OUTPUT"
-          fi
+          RUNNER_TOKEN: ${{ secrets.NINFER_RUNNER_TOKEN }}
+        run: python .github/scripts/choose-linux-runner.py --hosted-label ubuntu-24.04
 
   release-tools:
     needs: build-inputs
-    # Master runs these checks in Native release; PRs and ci/** branches need them here.
-    if: (github.ref != 'refs/heads/master' || github.event_name == 'workflow_dispatch') && needs.build-inputs.outputs.release_tools == 'true'
+    if: needs.build-inputs.outputs.release_tools == 'true'
     uses: ./.github/workflows/build-workflow-checks.yml
 
   calculator:
@@ -162,7 +188,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Install libc++
-        run: sudo apt-get update && sudo apt-get install -y clang libc++-dev libc++abi-dev
+        run: .github/scripts/install-ubuntu-packages.sh clang libc++-dev libc++abi-dev
       - name: Compile text sources and test copy-on-write state
         run: |
           clang++ -std=c++20 -stdlib=libc++ -fsyntax-only -DUTF8PROC_STATIC \
@@ -177,11 +203,11 @@ jobs:
           ./checkpoint_recovery_impact_test
 
   windows-msvc:
-    name: Host code under MSVC (${{ matrix.build.label }}, part ${{ matrix.shard }}/3)
+    name: Host code under MSVC (${{ matrix.build.label }}, part ${{ matrix.shard }})
     needs: build-inputs
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
-      needs.build-inputs.outputs.changed == 'true' && needs.build-inputs.outputs.stack_top == 'true'
+      needs.build-inputs.outputs.host == 'true' && needs.build-inputs.outputs.stack_top == 'true'
     # Visual Studio 2022 (MSVC 14.44): CUDA 12.9 refuses Visual Studio 2026's MSVC 14.5x.
     runs-on: windows-2022
     timeout-minutes: 60
@@ -190,10 +216,11 @@ jobs:
       matrix:
         # A configuration's check takes 13-18 minutes on one 4-core runner; three runners take a
         # third each.
-        shard: [1, 2, 3]
+        # If only test translation units changed, check every test on one runner per Toolkit.
+        shard: ${{ fromJSON(needs.build-inputs.outputs.msvc_full == 'true' && '["1/3","2/3","3/3"]' || '["1/1"]') }}
         build:
-          - label: sm_70;75;80;86;89
-            archs: '70;75;80;86;89'
+          - label: sm_60;61;70;75;80;86;89
+            archs: '60;61;70;75;80;86;89'
             cuda: 12.9.2
             installer: cuda_12.9.2_windows_x86_64_network.exe
             packages: nvcc cudart cublas_dev nvtx thrust cuda_profiler_api
@@ -222,11 +249,12 @@ jobs:
           }
           "CUDA_PATH=$cuda" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "$cuda\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-      # Headers and import libraries are all a host-only compile reads: FFmpeg 9 from BtbN's latest
-      # builds (whichever 9.x they carry; the minor moves and its asset name with it), laid out as
-      # the vcpkg triplet tree cmake/FindFFMPEG.cmake reads, zlib for the native PNG decoder from the
-      # runner's vcpkg, and Mbed TLS from its pinned release archive.
-      - name: FFmpeg, zlib and Mbed TLS headers
+      # Headers and import libraries are all a host-only compile reads: FFmpeg 9 from BtbN's newest
+      # dated build (whichever 9.x it carries; BtbN deletes the rolling `latest` release while it
+      # publishes the next one), laid out as the vcpkg triplet tree cmake/FindFFMPEG.cmake reads,
+      # zlib for the native PNG decoder from the runner's vcpkg, and Mbed TLS from its pinned
+      # release archive.
+      - name: FFmpeg, HTTP codecs and Mbed TLS headers
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -234,18 +262,18 @@ jobs:
           $deps = Join-Path $env:RUNNER_TEMP 'deps'
           $tree = Join-Path $deps 'installed\x64-windows'
           New-Item -ItemType Directory -Force -Path $tree | Out-Null
-          $asset = gh release view latest --repo BtbN/FFmpeg-Builds --json assets --jq '[.assets[].name | select(test("^ffmpeg-n9\\.[0-9]+-latest-win64-lgpl-shared-9\\.[0-9]+\\.zip$"))] | sort | last'
-          if ($LASTEXITCODE -ne 0 -or -not $asset) { throw 'no FFmpeg 9 build in BtbN latest release' }
-          gh release download latest --repo BtbN/FFmpeg-Builds --pattern $asset --output "$deps\ffmpeg.zip"
-          if ($LASTEXITCODE -ne 0) { throw "could not download $asset" }
+          $release, $asset = gh api 'repos/BtbN/FFmpeg-Builds/releases?per_page=10' --jq '[.[] | {tag_name, name: ([.assets[].name | select(test("^ffmpeg-n9\\.[0-9]+(-[0-9]+-g[0-9a-f]+)?-win64-lgpl-shared-9\\.[0-9]+\\.zip$"))] | sort | last)} | select(.name)][0] // empty | .tag_name, .name'
+          if ($LASTEXITCODE -ne 0 -or -not $asset) { throw 'no FFmpeg 9 build in the newest BtbN releases' }
+          gh release download $release --repo BtbN/FFmpeg-Builds --pattern $asset --output "$deps\ffmpeg.zip"
+          if ($LASTEXITCODE -ne 0) { throw "could not download $asset of $release" }
           Expand-Archive -Path "$deps\ffmpeg.zip" -DestinationPath $deps
           $ffmpeg = Get-ChildItem -Path $deps -Directory -Filter 'ffmpeg-*' | Select-Object -First 1
           Copy-Item -Recurse -Path "$($ffmpeg.FullName)\include", "$($ffmpeg.FullName)\lib" -Destination $tree
           foreach ($lib in 'avformat', 'avcodec', 'avutil', 'swscale') {
             if (-not (Test-Path -LiteralPath "$tree\lib\$lib.lib")) { New-Item -ItemType File -Path "$tree\lib\$lib.lib" | Out-Null }
           }
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --classic zlib:x64-windows
-          if ($LASTEXITCODE -ne 0) { throw 'vcpkg could not install zlib' }
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --classic zlib:x64-windows zstd:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg could not install the HTTP codecs' }
           $zlib = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
           Copy-Item -Path "$zlib\include\zlib.h", "$zlib\include\zconf.h" -Destination "$tree\include"
           # Nothing links: the library only has to exist where src/media/CMakeLists.txt names it.
@@ -266,7 +294,7 @@ jobs:
               "$($Matches[1])=$($Matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             }
           }
-          python -m pip install --quiet ninja
+          python -m pip install -qq --disable-pip-version-check ninja
       # The benchmarks too: the Windows release archive ships ninfer_bench.exe.
       - name: Configure ${{ matrix.build.label }}
         shell: pwsh
@@ -281,14 +309,16 @@ jobs:
               -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_EXPORT_COMPILE_COMMANDS=ON `
               -DCMAKE_CXX_USE_RESPONSE_FILE_FOR_INCLUDES=OFF -DCMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES=OFF `
               -DBUILD_TESTING=ON -DNINFER_BUILD_APPS=ON -DNINFER_BUILD_BENCHMARKS=ON `
-              "-DCMAKE_PREFIX_PATH=$env:VCPKG_ROOT\installed\x64-windows"
+              "-DCMAKE_PREFIX_PATH=$env:VCPKG_ROOT\installed\x64-windows;$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
             if ($LASTEXITCODE -ne 0) { throw "configure for sm_$arch failed ($LASTEXITCODE)" }
           }
       - name: Run scripts/check-host-compile.py
         shell: pwsh
         run: |
           $builds = @('${{ matrix.build.archs }}'.Split(' ') | ForEach-Object { "build-$($_ -replace ';', '_')" })
-          python -u scripts/check-host-compile.py $builds --shard ${{ matrix.shard }}/3 --jobs 4
+          $options = @()
+          if ('${{ matrix.shard }}' -eq '1/1') { $options = @('--filter', '(^|[/\\])tests[/\\]') }
+          python -u scripts/check-host-compile.py $builds --shard ${{ matrix.shard }} --jobs 4 @options
 
   linux-scripts:
     needs: build-inputs
@@ -325,6 +355,8 @@ jobs:
       - uses: actions/checkout@v7
       - name: Run scripts/check-include-boundaries.py
         run: python3 scripts/check-include-boundaries.py
+      - name: Run scripts/check-test-entries.py
+        run: python3 scripts/check-test-entries.py
 
   python:
     needs: build-inputs
@@ -342,8 +374,8 @@ jobs:
           cache-dependency-path: .github/workflows/ci.yml
       - name: Install CPU PyTorch and the test dependencies
         run: |
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install numpy safetensors pytest jinja2 gguf tokenizers transformers
+          python -m pip install -qq --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install -qq --disable-pip-version-check numpy safetensors pytest jinja2 gguf tokenizers transformers
       - name: Run artifact, conversion, reference and pod tooling tests
         run: python -m pytest -q tests/artifact tests/convert tests/reference tests/pods
 
@@ -383,15 +415,16 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
       needs.build-inputs.outputs.changed == 'true' && needs.build-inputs.outputs.stack_top == 'true'
+    permissions:
+      contents: read
+      packages: read
     runs-on: ${{ needs.build-inputs.outputs.linux_runner }}
     # A temporary runner provides Debian 13 itself; on a hosted runner the job runs in a container.
     container: >-
-      ${{ needs.build-inputs.outputs.linux_runner == 'ubuntu-24.04' && fromJSON('{"image": "debian:13-slim",
+      ${{ needs.build-inputs.outputs.linux_runner == 'ubuntu-24.04' && fromJSON(format('{{"image": "{0}",
       "volumes": ["/usr/share/dotnet:/host-tools/dotnet", "/usr/local/lib/android:/host-tools/android",
-      "/opt/hostedtoolcache:/host-tools/toolcache", "/opt/ghc:/host-tools/ghc"]}') || '' }}
+      "/opt/hostedtoolcache:/host-tools/toolcache", "/opt/ghc:/host-tools/ghc"]}}', fromJSON(needs.build-inputs.outputs.images)[matrix.cuda] || 'debian:13-slim')) || '' }}
     timeout-minutes: 350
-    permissions:
-      contents: read
     defaults:
       run:
         shell: bash
@@ -409,6 +442,7 @@ jobs:
       ARCHS: ${{ matrix.archs }}
       CUDA_VERSION: ${{ matrix.cuda }}
       CI_CACHE_FAMILY: ci-linux-cuda-${{ matrix.cuda }}-v1
+      FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
       # A pull request saves for its head branch; a fork's receives no bucket credential.
       CI_CACHE_SAVES: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
       HF_CACHE_TARGET_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.head_ref) || github.ref }}
@@ -417,7 +451,7 @@ jobs:
       matrix:
         include:
           - cuda: '12.9.2'
-            archs: '70;75;80;86;89'
+            archs: '60;61;70;75;80;86;89'
           - cuda: '13.4.3'
             archs: '75;80;86;89;120a'
     steps:
@@ -437,24 +471,40 @@ jobs:
             echo "Free disk without the preinstalled toolchains: $(( $(df -B1 --output=avail /__w | tail -1) >> 30 )) GiB"
           fi
       - name: Install checkout tools
-        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
+        run: |
+          if [[ -z "${NINFER_CI_MEDIA:-}" ]]; then
+            apt-get update -qq && apt-get install -y --no-install-recommends ca-certificates curl git > /dev/null
+          fi
       - uses: actions/checkout@v7
-      # Checkout trusts the mounted tree only under its own HOME. The restore below reads the head
-      # commit to find the branch a master merge brought in; without it master's CI after a merge
-      # read only master's older snapshot (12 November: 403 release CUDA units recompiled in 2 h 20 min).
+      # Checkout trusts the mounted tree only under its own HOME.
       - name: Trust the mounted checkout for subsequent Git commands
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git -C "$GITHUB_WORKSPACE" log -1 --format=%s
       - name: Install Debian build dependencies and official CUDA Toolkit
-        run: .github/scripts/install-linux-release-tools.sh
+        run: |
+          # Python 3.11 becomes available only after this step.
+          mkdir -p build-release
+          .github/scripts/install-linux-release-tools.sh > build-release/toolkit.log 2>&1 || {
+            tail -n 30 build-release/toolkit.log
+            exit 1
+          }
       - id: compiler-cache
         name: Install pinned object cache
-        run: python3.11 .github/scripts/install-compiler-cache.py
+        run: |
+          if [[ -n "${NINFER_CI_MEDIA:-}" ]]; then
+            ccache --version | sed -n '1p'
+          else
+            python3.11 .github/scripts/install-compiler-cache.py
+          fi
       - name: Install cache client and CTest Python dependency
-        run: python3.11 -m pip install --disable-pip-version-check huggingface_hub==1.17.0 jinja2
+        run: |
+          packages=(jinja2)
+          if [[ "$FORK" != true ]]; then packages+=(huggingface_hub==1.17.0); fi
+          python3.11 -m pip install -qq --disable-pip-version-check "${packages[@]}"
       - name: Read available native and CI snapshots (optional)
         id: object-cache
+        if: env.FORK != 'true'
         timeout-minutes: 10
         continue-on-error: true
         env:
@@ -472,13 +522,46 @@ jobs:
           [[ -z "$ALSO_REF" ]] || restore+=(--also-ref "$ALSO_REF")
           # The CI snapshot holds only what differs from the native one recorded here. A branch
           # without a snapshot of its own, or whose run saved nothing, reads master's.
-          "${restore[@]}" --merged-branch --family native-linux-cuda-${{ matrix.cuda }}-shared-v1 --baseline build-cache-baseline.tsv
+          "${restore[@]}" --merged-branch --family native-linux-cuda-${{ matrix.cuda }}-shared-v1 --newer-shards 8 --baseline build-cache-baseline.tsv
+          if [[ -s build-cache-baseline.tsv ]]; then echo native=true >> "$GITHUB_OUTPUT"; fi
           "${restore[@]}" --merged-branch --family "$CI_CACHE_FAMILY"
+      - name: Identify the public CUDA cache
+        if: steps.object-cache.outputs.native != 'true'
+        id: public-key
+        continue-on-error: true
+        run: .github/scripts/linux-toolchain.sh cache-key >> "$GITHUB_OUTPUT"
+      - name: Restore master compiler entries when the private native cache is unavailable
+        if: steps.public-key.outputs.key
+        id: public-cache
+        uses: actions/cache/restore@v6
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          path: .cache/public-objects
+          key: ${{ steps.public-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.public-key.outputs.key }}-
+            ninfer-linux-v1-${{ matrix.cuda }}-
+      - name: Add public entries without replacing any restored branch objects
+        if: steps.public-cache.outputs.cache-matched-key
+        continue-on-error: true
+        run: |
+          mkdir -p .cache/objects
+          cp -aln .cache/public-objects/. .cache/objects/
+      - name: Report a cold CUDA build
+        if: steps.object-cache.outputs.native != 'true' && !steps.public-cache.outputs.cache-matched-key
+        run: echo "::warning::No shared objects for CUDA $CUDA_VERSION. This build can take several hours."
       - name: Verify object-cache reuse and CUDA invalidation
         timeout-minutes: 10
-        run: python3.11 .github/scripts/check-compiler-cache.py
+        run: >-
+          python3.11 .github/scripts/run-cached-build.py --checkpoint-family=
+          --log build-release/cache-probe.log -- python3.11 .github/scripts/check-compiler-cache.py
       - name: Configure release products and tests
-        run: .github/scripts/configure-linux-build.sh ON
+        run: >-
+          python3.11 .github/scripts/run-cached-build.py --checkpoint-family=
+          --log build-release/configure.log -- .github/scripts/configure-linux-build.sh ON
       - name: Check compiler resource budget
         id: capacity
         run: python3.11 .github/scripts/check-build-capacity.py --jobs ${{ needs.build-inputs.outputs.linux_runner == 'ubuntu-24.04' && 4 || 32 }}
@@ -487,36 +570,40 @@ jobs:
         timeout-minutes: 305
         env:
           # Periodic checkpoints of the CI family; the supervisor keeps the credential from the build.
-          HF_TOKEN: ${{ env.CI_CACHE_SAVES == 'true' && steps.object-cache.outcome == 'success' && secrets.HF_BUILD_CACHE_TOKEN || '' }}
+          HF_TOKEN: ${{ env.CI_CACHE_SAVES == 'true' && steps.object-cache.outcome == 'success' && !steps.public-cache.outputs.cache-matched-key && secrets.HF_BUILD_CACHE_TOKEN || '' }}
           HF_CACHE_BASELINE: build-cache-baseline.tsv
         run: python3.11 .github/scripts/run-cached-build.py --timeout-seconds 18000 --deadline-env BUILD_DEADLINE --log build-release/build.log --cache-stats build-release/cache-progress.jsonl --checkpoint-family "$CI_CACHE_FAMILY" -- cmake --build build-release -j ${{ steps.capacity.outputs.jobs }}
       - name: Run CTest
+        id: tests
         timeout-minutes: 15
         run: |
           # The stub lets binaries load without a driver; GPU tests skip with exit 77.
           mkdir -p /tmp/stub
           ln -sfn "$CUDA_PATH/lib64/stubs/libcuda.so" /tmp/stub/libcuda.so.1
-          LD_LIBRARY_PATH=/tmp/stub ctest --test-dir build-release --output-on-failure -j
+          LD_LIBRARY_PATH=/tmp/stub python3.11 .github/scripts/run-cached-build.py --checkpoint-family= \
+            --log build-release/ctest.log -- ctest --test-dir build-release --output-on-failure -j
+          grep 'tests passed,' build-release/ctest.log || true
       - name: Record local cache counters
         if: always() && steps.compiler-cache.outcome == 'success'
         # A finished build keeps only the entries it used; an unfinished one keeps the restored rest.
         run: >-
           python3.11 .github/scripts/finish-compiler-cache.py --stats build-release/cache-stats.json
           ${{ steps.build.outcome == 'success' && '--evict-unused-since "$JOB_START"' || '' }}
-      # A cancelled or timed-out build saves what it compiled, so the next run of the branch, or
-      # master's run of its merge, resumes; the native snapshot's own entries stay out of this family.
+      # A cancelled run saves its CI objects for the branch's next run.
       - name: Save CI objects for this branch (also after cancellation)
         if: >-
           always() && env.CI_CACHE_SAVES == 'true' &&
-          steps.build.outcome != 'skipped' && steps.object-cache.outcome == 'success'
+          steps.build.outcome != 'skipped' && steps.object-cache.outcome == 'success' &&
+          !steps.public-cache.outputs.cache-matched-key
         timeout-minutes: ${{ job.status == 'cancelled' && 3 || 20 }}
         env:
           HF_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
         run: >-
           python3.11 .github/scripts/hf-build-cache.py save --directory .cache/objects
           --family "$CI_CACHE_FAMILY" --exclude-baseline build-cache-baseline.tsv
+          --completed-head "${{ steps.tests.outcome == 'success' && github.event.pull_request.head.sha || '' }}"
       - name: Preserve build diagnostics
-        if: always()
+        if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs

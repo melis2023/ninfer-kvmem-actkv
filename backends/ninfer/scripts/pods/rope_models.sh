@@ -12,12 +12,12 @@ fetch() { # repo file directory
 }
 wanted=" ${*:-qwen38-27b gemma4 flash-next} "
 case "$wanted" in *" qwen38-27b "*)
-    fetch WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-v3 Qwen3.8-27B-GSQ-RCO-IQ3_S-ninfer-v3.ninfer qwen38-27b ;;
+    fetch WaveCut/Qwen3.8-27B-GSQ-RCO-IQ3_S-NInfer-all Qwen3.8-27B-GSQ-RCO-IQ3_S-ninfer-v3.ninfer qwen38-27b ;;
 esac
 case "$wanted" in *" gemma4 "*)
-    fetch WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-v3 gemma-4-26B-A4B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer gemma4 ;;
+    fetch WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-all gemma-4-26B-A4B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer gemma4 ;;
 esac
 case "$wanted" in *" flash-next "*)
-    fetch WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-v3 Qwen3.8-Flash-Next-ngram-table-IQ4_NL-ninfer-v3.ninfer flash-next
-    fetch WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-NInfer-v3 Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-ninfer-v3.ninfer flash-next ;;
+    fetch WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all Qwen3.8-Flash-Next-ngram-table-IQ4_NL-ninfer-v3.ninfer flash-next
+    fetch WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-NInfer-all Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-ninfer-v3.ninfer flash-next ;;
 esac

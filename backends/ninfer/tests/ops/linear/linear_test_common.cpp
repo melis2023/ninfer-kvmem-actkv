@@ -521,6 +521,71 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
     return failures;
 }
 
+int run_columns_alone(std::string_view label, WeightGenerator generator, std::int32_t n,
+                      std::int32_t k, std::uint32_t seed, std::int32_t columns, DType out) {
+    const quantized_weight::PackedWeight host_weight = generator(n, k, seed);
+    DeviceBuffer device_weight(host_weight.payload.size());
+    device_weight.copy_from_host(host_weight.payload.data(), device_weight.bytes);
+    const Weight weight    = host_weight.device_weight(device_weight.p);
+    const std::string head = std::string(label) + " [" + std::to_string(n) + "," +
+                             std::to_string(k) + "]" + (out == DType::FP32 ? " FP32" : "");
+    if (!ops::linear_columns_alone(weight, columns)) {
+        std::cout << "SKIP " << head << ": no call of " << columns
+                  << " columns alone on this device\n";
+        return 0;
+    }
+    const std::vector<std::uint16_t> activation_bits = make_activation(
+        k, columns, seed + 1U, ActivationCompute::A16, ActivationSigns::Centered);
+    DeviceBuffer device_activation(activation_bits.size() * sizeof(std::uint16_t));
+    device_activation.copy_from_host(activation_bits.data(), device_activation.bytes);
+    const std::size_t element      = out == DType::FP32 ? sizeof(float) : sizeof(std::uint16_t);
+    const std::size_t column_bytes = static_cast<std::size_t>(n) * element;
+    DeviceArena workspace(std::max<std::size_t>(
+        256, ops::linear_workspace_capacity_bytes(weight.qtype, n, k, ops::LinearPolicy::A16Only, 1,
+                                                  columns)));
+    int failures = 0;
+    std::vector<std::uint8_t> alone(column_bytes * static_cast<std::size_t>(columns));
+    {
+        GuardedOutput single(checked_elements(n, 1, "one column"), element);
+        for (std::int32_t column = 0; column < columns; ++column) {
+            const Tensor input(static_cast<std::byte*>(device_activation.p) +
+                                   static_cast<std::size_t>(column) * static_cast<std::size_t>(k) *
+                                       sizeof(std::uint16_t),
+                               DType::BF16, {k, 1});
+            Tensor destination(single.data(), out, {n, 1});
+            single.poison();
+            ops::linear(input, weight, destination, ops::LinearPolicy::A16Only, workspace, nullptr);
+            cuda_check(cudaDeviceSynchronize(), "synchronize a one-column linear");
+            failures += single.verify_guards(head);
+            cuda_check(cudaMemcpy(alone.data() + static_cast<std::size_t>(column) * column_bytes,
+                                  single.data(), column_bytes, cudaMemcpyDeviceToHost),
+                       "read a one-column linear");
+        }
+    }
+    for (std::int32_t t = 2; t <= columns; ++t) {
+        GuardedOutput wide(checked_elements(n, t, "columns"), element);
+        const Tensor input(device_activation.p, DType::BF16, {k, t});
+        Tensor destination(wide.data(), out, {n, t});
+        ops::linear(input, weight, destination, ops::LinearPolicy::A16Only, workspace, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "synchronize a linear of several columns");
+        failures += wide.verify_guards(head);
+        std::vector<std::uint8_t> got(column_bytes * static_cast<std::size_t>(t));
+        cuda_check(cudaMemcpy(got.data(), wide.data(), got.size(), cudaMemcpyDeviceToHost),
+                   "read a linear of several columns");
+        for (std::int32_t column = 0; column < t; ++column) {
+            const auto* first = got.data() + static_cast<std::size_t>(column) * column_bytes;
+            if (!std::equal(first, first + column_bytes,
+                            alone.data() + static_cast<std::size_t>(column) * column_bytes)) {
+                std::cerr << head << " T=" << t << ": column " << column
+                          << " differs from the call of that column alone\n";
+                ++failures;
+                break;
+            }
+        }
+    }
+    return failures;
+}
+
 int verify_workspace_envelopes(QType qtype, std::int32_t n, std::int32_t k) {
     int failures = 0;
     for (auto policy :

@@ -1,4 +1,5 @@
 #include "serve/http_server.h"
+#include "serve/request_capacity.h"
 
 #include <nlohmann/json.hpp>
 
@@ -25,7 +26,8 @@ int main() {
 
     const ninfer::serve::ApiError media_budget = ninfer::serve::request_error_to_api_error(
         ninfer::RequestError(ninfer::RequestErrorKind::MediaBudgetExceeded,
-                             "vision tokens exceed processor budget"));
+                             "the prompt's prepared media reach 2100 MiB, past the media "
+                             "live-byte capacity (--media-live-mib 2048)"));
     failures += check(media_budget.status == 400 && media_budget.code == "media_budget_exceeded",
                       "media resource rejection did not map to HTTP 400");
     const ninfer::serve::ApiError invalid_media = ninfer::serve::request_error_to_api_error(
@@ -130,6 +132,49 @@ int main() {
                           authored_response.get_header_value_count("x-request-id") == 1 &&
                           authored_response.get_header_value("x-request-id") == "req_existing",
                       "application-authored 413 or its request ID was overwritten");
+
+    ninfer::serve::ApiError overloaded;
+    overloaded.status              = 429;
+    overloaded.code                = "server_overloaded";
+    overloaded.retry_after_seconds = 7;
+    httplib::Response overloaded_openai;
+    ninfer::serve::write_openai_error(overloaded_openai, overloaded);
+    httplib::Response overloaded_anthropic;
+    ninfer::serve::write_anthropic_error(overloaded_anthropic, overloaded, "req_1");
+    overloaded.retry_after_seconds = 0;
+    httplib::Response without_retry;
+    ninfer::serve::write_openai_error(without_retry, overloaded);
+    failures += check(overloaded_openai.status == 429 &&
+                          overloaded_openai.get_header_value("Retry-After") == "7" &&
+                          overloaded_anthropic.status == 529 &&
+                          overloaded_anthropic.get_header_value("Retry-After") == "7" &&
+                          !without_retry.has_header("Retry-After"),
+                      "an overload answer does not say when to retry");
+
+    // Four places held for a mean of 30 seconds free one every 7.5 seconds.
+    ninfer::serve::RequestCapacity capacity(4);
+    bool acquired = true;
+    for (int place = 0; place < 4; ++place) { acquired = capacity.acquire() && acquired; }
+    failures += check(acquired && !capacity.acquire() && capacity.active() == 4 &&
+                          capacity.retry_after_seconds() == 1,
+                      "a full server without finished requests miscounts its places");
+    capacity.release(30);
+    failures += check(capacity.active() == 3 && capacity.peak() == 4 &&
+                          capacity.retry_after_seconds() == 8 && capacity.acquire(),
+                      "the retry delay does not follow the requests' time in the server");
+    for (int request = 0; request < 64; ++request) {
+        capacity.release(4000);
+        (void)capacity.acquire();
+    }
+    failures += check(capacity.retry_after_seconds() ==
+                          ninfer::serve::RequestCapacity::kLongestRetrySeconds,
+                      "the retry delay passes what clients follow");
+    for (int request = 0; request < 64; ++request) {
+        capacity.release(0.2);
+        (void)capacity.acquire();
+    }
+    failures += check(capacity.retry_after_seconds() == 1,
+                      "the retry delay keeps the time of old requests");
 
     httplib::Response other_response;
     other_response.status = 400;

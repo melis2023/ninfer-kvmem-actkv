@@ -8,7 +8,10 @@
 // parts (each over the pairs moe_keep_experts keeps and tables that hold only its experts, runs of
 // consecutive experts or scattered sets) add up to the whole call's 2^-32 fixed-point sum bit for
 // bit; a matrix call's whole sum is
-// moe_weighted_rows of its rows, held against the same sum taken on the host.
+// moe_weighted_rows of its rows, held against the same sum taken on the host. The decode kernels
+// over a grouped call (moe_grouped_up, moe_grouped_down), whole and in two stages of its experts,
+// give the vector kernels' middles, activations and sums bit for bit, at Gemma 4's widths and at
+// Flint's (2048 and 512, a SiLU gate).
 
 #include "core/device.h"
 #include "core/device_buffer.h"
@@ -444,6 +447,112 @@ int run(int tokens, const Bank& gate_up, const Bank& down, std::mt19937& rng,
     return failures;
 }
 
+// The grouped decode kernels against the vector kernels run() holds to its oracle.
+int run_grouped(int hidden, int width, gguf::GateActivation activation, int tokens,
+                std::mt19937& rng) {
+    constexpr auto kType = gguf::GgmlType::Q4_0;
+    const Bank gate_up(2 * width, hidden, rng), down(hidden, width, rng);
+    const int pairs = tokens * kTopK, chunk = tokens <= 1 ? 1 : tokens <= 2 ? 2 : tokens <= 4 ? 4 : 8;
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::uniform_real_distribution<float> unit(0.05f, 1.0f);
+    std::vector<__nv_bfloat16> x(std::size_t(tokens) * hidden);
+    for (auto& v : x) { v = __float2bfloat16(normal(rng)); }
+    std::vector<std::int32_t> ids;
+    std::vector<float> weights;
+    std::vector<int> pool(kExperts);
+    std::iota(pool.begin(), pool.end(), 0);
+    for (int t = 0; t < tokens; ++t) {
+        std::shuffle(pool.begin(), pool.end(), rng);
+        ids.insert(ids.end(), pool.begin(), pool.begin() + kTopK);
+        for (int j = 0; j < kTopK; ++j) { weights.push_back(unit(rng)); }
+    }
+    DeviceBuffer d_x(x.size() * 2), d_ids(ids.size() * 4), d_w(weights.size() * 4);
+    d_x.copy_from_host(x.data(), x.size() * 2);
+    d_ids.copy_from_host(ids.data(), ids.size() * 4);
+    d_w.copy_from_host(weights.data(), weights.size() * 4);
+    DeviceBuffer space(gguf::moe_routing_bytes(kExperts, pairs));
+    const gguf::MoeRouting routing = gguf::moe_sort_routes(static_cast<const std::int32_t*>(d_ids.p),
+                                                           pairs, kExperts, space.p, nullptr);
+    const DeviceBuffer gate_t = gate_up.table(0), up_t = gate_up.table(width), down_t = down.table(0);
+    const gguf::MoeTable t_gate{static_cast<const void* const*>(gate_t.p), gate_up.row_bytes, width,
+                                hidden};
+    const gguf::MoeTable t_up{static_cast<const void* const*>(up_t.p), gate_up.row_bytes, width, hidden};
+    const gguf::MoeTable t_down{static_cast<const void* const*>(down_t.p), down.row_bytes, hidden, width};
+    DeviceBuffer act(gguf::vector_activation_bytes(hidden, tokens));
+    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_x.p), hidden, tokens,
+                                     nullptr, act.p, nullptr);
+    const std::size_t middle_bytes = std::size_t(pairs) * width * 2, sums = std::size_t(tokens) * hidden;
+    const std::size_t act2_bytes = gguf::vector_activation_bytes(width, pairs);
+    const auto host = [](const DeviceBuffer& b, std::size_t bytes) {
+        check(cudaDeviceSynchronize(), "grouped experts");
+        std::vector<std::uint8_t> out(bytes);
+        b.copy_to_host(out.data(), bytes);
+        return out;
+    };
+    DeviceBuffer middle(middle_bytes), act2(act2_bytes), fixed(sums * 8);
+    const int max_active = std::min(pairs, kExperts);
+    check(cudaMemset(act2.p, 0, act2_bytes), "zero the activation");
+    check(cudaMemset(fixed.p, 0, sums * 8), "zero the sum");
+    gguf::moe_vector_swiglu(kType, t_gate, t_up, routing, max_active, kTopK, act.p, tokens,
+                            static_cast<__nv_bfloat16*>(middle.p), chunk, nullptr, activation);
+    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(middle.p), width, pairs,
+                                     nullptr, act2.p, nullptr);
+    gguf::MoeOutput out;
+    out.weighted = static_cast<unsigned long long*>(fixed.p);
+    out.weights  = static_cast<const float*>(d_w.p);
+    gguf::moe_vector_product(kType, t_down, routing, max_active, 1, kTopK, act2.p, pairs, out, chunk,
+                             nullptr);
+    const auto want_middle = host(middle, middle_bytes), want_act = host(act2, act2_bytes),
+               want_sum = host(fixed, sums * 8);
+    // The call's experts in two stages, each a count and its list.
+    check(cudaDeviceSynchronize(), "routing");
+    std::int32_t active = 0;
+    std::vector<std::int32_t> list(kExperts);
+    check(cudaMemcpy(&active, routing.active_count, 4, cudaMemcpyDeviceToHost), "active count");
+    check(cudaMemcpy(list.data(), routing.active, list.size() * 4, cudaMemcpyDeviceToHost), "active");
+    std::vector<std::int32_t> sets(2 * (kExperts + 1), 0);
+    for (int i = 0; i < active; ++i) {
+        std::int32_t* set = sets.data() + (i % 3 == 0 ? 0 : kExperts + 1);
+        set[++set[0]]     = list[std::size_t(i)];
+    }
+    DeviceBuffer d_sets(sets.size() * 4), state(gguf::moe_grouped_state_bytes(kTopK, width));
+    d_sets.copy_from_host(sets.data(), sets.size() * 4);
+    state.fill(0);
+    int failures = 0;
+    if (!gguf::moe_grouped_supported(kType, kType, hidden, width, tokens, kTopK, activation)) { ++failures; }
+    for (const bool staged : {false, true}) {
+        for (const bool quantize : {true, false}) {
+            check(cudaMemset(middle.p, 0, middle_bytes), "zero the middles");
+            check(cudaMemset(act2.p, 0, act2_bytes), "zero the activation");
+            check(cudaMemset(fixed.p, 0, sums * 8), "zero the sum");
+            for (int s = 0; s < (staged ? 2 : 1); ++s) {
+                gguf::MoeRouting part = routing;
+                if (staged) {
+                    part.active_count = static_cast<const std::int32_t*>(d_sets.p) + s * (kExperts + 1);
+                    part.active       = part.active_count + 1;
+                }
+                const gguf::MoeGroupedCall call{
+                    kType, kType, t_gate, t_up, t_down, part, tokens, kTopK, act.p,
+                    static_cast<__nv_bfloat16*>(middle.p), act2.p, state.p,
+                    static_cast<const float*>(d_w.p), static_cast<unsigned long long*>(fixed.p)};
+                gguf::moe_grouped_up(call, quantize, nullptr);
+                if (!quantize) {
+                    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(middle.p),
+                                                     width, pairs, nullptr, act2.p, nullptr);
+                }
+                gguf::moe_grouped_down(call, nullptr);
+            }
+            const bool same = host(middle, middle_bytes) == want_middle &&
+                              host(act2, act2_bytes) == want_act && host(fixed, sums * 8) == want_sum;
+            std::cout << (same ? "OK   " : "FAIL ") << "grouped " << hidden << "x" << width
+                      << " T=" << tokens << (staged ? " two stages" : " one stage")
+                      << (quantize ? "" : ", activation apart") << '\n';
+            failures += same ? 0 : 1;
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -458,6 +567,10 @@ int main() {
         const Bank down(kHidden, kWidth, rng);
         int failures = 0;
         for (const int tokens : {1, 3, 8, 9, 26, 130}) { failures += run(tokens, gate_up, down, rng); }
+        for (const int tokens : {2, 3, 4, 8}) {
+            failures += run_grouped(kHidden, kWidth, gguf::GateActivation::GeluTanh, tokens, rng);
+            failures += run_grouped(2048, 512, gguf::GateActivation::Silu, tokens, rng);
+        }
         DeviceContext device(0);
         RankContext rank = device.rank(0);
         rank.stream = nullptr; // the oracle harness deliberately uses the legacy stream

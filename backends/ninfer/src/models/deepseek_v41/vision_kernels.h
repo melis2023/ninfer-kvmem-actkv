@@ -23,9 +23,6 @@ void residual(float* h, const float* x, const float* bias, bool replace, int pat
 void rotate_qkv(const float* qkv, const float* bias, int patches, int grid_w, int hidden,
                 int head_dim, const float* inv_freq, __nv_bfloat16* out, cudaStream_t stream);
 
-// p[r][j] = bf16(softmax_j(s[r][j])) over `rows` rows of `keys` FP32 scores.
-void softmax_rows(const float* s, int rows, int keys, __nv_bfloat16* p, cudaStream_t stream);
-
 // mid[p][i] = bf16(silu(gu[p][i]) * gu[p][width + i]) (gate, then up).
 void swiglu(const float* gu, int patches, int width, __nv_bfloat16* mid, cudaStream_t stream);
 

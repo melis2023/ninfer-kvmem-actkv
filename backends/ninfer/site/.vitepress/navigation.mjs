@@ -64,10 +64,12 @@ export const sidebar = [
     ['Qwen3.8-Flash-Next', 'qwen3-8-flash-next'],
     ['DeepSeek-V4.1-Flash', 'deepseek-v41'],
     ['Edge0', 'edge0'],
+    ['Mistral 5 Nano', 'mistral5'],
     ['Flint', 'flint'],
     ['Gemma 4', 'gemma4'],
     ['Hy4-Flash', 'hy4-flash'],
     ['Inkling 2 Mini', 'inkling2'],
+    ['Muse Glimmer 1.5', 'muse-glimmer'],
     ['Dexter-1', 'dexter'],
     ['Qwen loop adapters', 'looped-qwen'],
     ['Looped Flash-Next', 'looped-flash'],
@@ -97,6 +99,7 @@ export const sidebar = [
     ['Basalt packs', 'basalt-conversion']
   ]),
   group('Performance', [
+    ['GPU comparison', 'gpu-comparison'],
     ['How to compare results', 'performance'],
     ['Ternary Bonsai', 'performance-bonsai'],
     ['Qwen3.6 and Qwen3.8', 'performance-qwen'],

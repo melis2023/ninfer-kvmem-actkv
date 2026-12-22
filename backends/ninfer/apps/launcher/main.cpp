@@ -279,8 +279,8 @@ ninfer::launcher::Backend configuration(const fs::path& root, int major, bool pr
     backend.architectures.clear();
     std::string arch;
     while (file >> arch) {
-        if (arch != "70" && arch != "75" && arch != "80" && arch != "86" &&
-            arch != "89" && arch != "120a") throw std::runtime_error("Invalid backend architecture: " + arch);
+        if (arch != "60" && arch != "61" && arch != "70" && arch != "75" && arch != "80" &&
+            arch != "86" && arch != "89" && arch != "120a") throw std::runtime_error("Invalid backend architecture: " + arch);
         backend.architectures.push_back(arch == "120a" ? 120 : number(arch));
     }
     if (backend.architectures.empty()) throw std::runtime_error("Empty backend architecture set");

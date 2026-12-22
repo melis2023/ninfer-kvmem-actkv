@@ -10,7 +10,6 @@ import sys
 import tarfile
 import tempfile
 import time
-import threading
 
 import hf_client
 
@@ -81,16 +80,20 @@ def entries(directory):
         yield path, relative.as_posix()
 
 
-def write_baseline(directory, output):
-    """Record each cache file's size, so that a later save can leave out the unchanged ones."""
-    lines = []
+def baseline_sizes(directory):
+    """Record the size of each cache file that still exists."""
+    sizes = {}
     for path, name in entries(directory):
         try:
             if path.is_file():
-                lines.append(f'{path.stat().st_size}\t{name}')
+                sizes[name] = path.stat().st_size
         except FileNotFoundError:
             continue
-    output.write_text(''.join(line + '\n' for line in lines))
+    return sizes
+
+
+def write_baseline(directory, output):
+    output.write_text(''.join(f'{size}\t{name}\n' for name, size in baseline_sizes(directory).items()))
 
 
 def read_baseline(path):
@@ -162,6 +165,10 @@ def current(api, base, work):
         return None
     local = work / MANIFEST
     api.download_bucket_files(BUCKET, files=[(path, local)], raise_on_missing_files=True)
+    return read_manifest(local, base)
+
+
+def read_manifest(local, base):
     item = json.loads(local.read_text())
     if item['schema'] != 2 or not re.fullmatch(r'[0-9a-f]{64}', item['sha256']) or \
             item['archive'] != f"{base}/{item['sha256']}.tar":
@@ -169,14 +176,19 @@ def current(api, base, work):
     return item
 
 
-def save(api, directory, family, ref, verify=False, baseline=None):
+def report_snapshot(state, item):
+    print(json.dumps({'state': state, 'family': item['family'], 'run_id': item['run_id'],
+                      'files': item['files'], 'bytes': item['bytes']}), flush=True)
+
+
+def save(api, directory, family, ref, verify=False, baseline=None, completed_head=None, source_run=None):
     if not directory.is_dir():
         raise ValueError('Cache directory is missing')
     base = prefix(family, ref)
     with writer_lock(directory), tempfile.TemporaryDirectory(dir=directory.parent) as temporary:
         work = Path(temporary)
         previous = current(api, base, work)
-        run_id = os.environ.get('GITHUB_RUN_ID', 'local')
+        run_id = source_run or os.environ.get('GITHUB_RUN_ID', 'local')
         if previous and run_id.isdecimal() and str(previous.get('run_id', '')).isdecimal() and \
                 int(previous['run_id']) > int(run_id):
             print('A newer native run already saved this family; skipping stale writer.', flush=True)
@@ -192,7 +204,10 @@ def save(api, directory, family, ref, verify=False, baseline=None):
                 'archive': f'{base}/{sha256}.tar', 'sha256': sha256,
                 'bytes': archive.stat().st_size, 'files': count,
                 'created_ns': time.time_ns(), 'run_id': run_id}
-        print(json.dumps({'state': 'uploading', 'family': family, 'bytes': item['bytes'], 'files': count}), flush=True)
+        if completed_head:
+            if not re.fullmatch('[a-f0-9]{40}', completed_head):
+                raise ValueError('Invalid CI source revision')
+            item['completed_head'] = completed_head
         # Archives are named by content: an unchanged cache only republishes its manifest.
         stored = list(api.get_bucket_paths_info(BUCKET, [item['archive']]))
         if not stored or stored[0].size != item['bytes']:
@@ -210,17 +225,41 @@ def save(api, directory, family, ref, verify=False, baseline=None):
         metadata = work / MANIFEST
         metadata.write_text(json.dumps(item) + '\n')
         api.batch_bucket_files(BUCKET, add=[(metadata, f'{base}/{MANIFEST}')])
-        print(json.dumps({'state': 'saved', **item}), flush=True)
+        report_snapshot('saved', item)
         # The family keeps only its current pair. Readers of the replaced archive follow the new manifest.
         try:
             stale = [entry.path for entry in api.list_bucket_tree(BUCKET, prefix=base + '/', recursive=True)
                      if entry.type == 'file' and entry.path not in (item['archive'], f'{base}/{MANIFEST}')]
             if stale:
                 api.batch_bucket_files(BUCKET, delete=stale)
-            print(json.dumps({'state': 'replaced', 'files': len(stale)}), flush=True)
         except Exception as error:
             print(f'::warning::The replaced cache archive remains ({type(error).__name__}); the next save removes it.', flush=True)
         return True
+
+
+def promote_ci(api, family, ref, head):
+    """Copy the finished CI delta of a merged revision. Never promote a periodic checkpoint."""
+    if not re.fullmatch(r'ci-linux-cuda-[0-9.]+-v1', family) or ref == MASTER:
+        raise ValueError('Only a branch CI snapshot can be promoted')
+    with tempfile.TemporaryDirectory() as temporary:
+        work = Path(temporary)
+        source = current(api, prefix(family, ref), work)
+        if not source or source.get('completed_head') != head or not source['files']:
+            print(f'No completed snapshot for {family} at {head}')
+            return False
+        previous = current(api, prefix(family, MASTER), work)
+        if previous and int(previous['run_id']) >= int(source['run_id']):
+            return False
+        # Read this exact archive. A later branch build may already have replaced it.
+        archive = work / 'source.tar'
+        api.download_bucket_files(BUCKET, files=[(source['archive'], archive)], raise_on_missing_files=True)
+        if archive.stat().st_size != source['bytes'] or digest(archive) != source['sha256']:
+            raise ValueError('CI snapshot checksum differs')
+        directory = work / 'objects'
+        directory.mkdir()
+        unpack(archive, directory)
+        return save(api, directory, family, MASTER, verify=True, completed_head=head,
+                    source_run=source['run_id'])
 
 
 def fetch(api, base, item, directory, work, over=None):
@@ -234,17 +273,49 @@ def fetch(api, base, item, directory, work, over=None):
             unpack(archive, directory, over)
         except Exception as error:
             print(json.dumps({'state': 'checkpoint-rejected', 'error': type(error).__name__}), flush=True)
+            # A transfer that exhausted its retries is different from an archive
+            # that disappeared during replacement or failed validation.
+            if hf_client.unavailable(error):
+                raise
             newer = current(api, base, work)
             if newer is None or newer['archive'] == item['archive']:
                 return False
             item = newer
             continue
-        print(json.dumps({'state': 'restored', **item}), flush=True)
+        report_snapshot('restored', item)
         return True
     return False
 
 
-def restore(api, directory, family, ref, required=False, fallback_families=(), extra_refs=(), over=None):
+def add_newer_shards(api, directory, family, ref, aggregate, count, work):
+    """Use checkpoints published after the aggregate, including those from cancelled releases."""
+    paths = {f'{prefix(f"{family}-shard-{index}", ref)}/{MANIFEST}': work / f'shard-{index}.json'
+             for index in range(count)}
+    try:
+        # Most runs find no new shards. Check all manifests in two bucket requests.
+        files = [(entry.path, paths[entry.path]) for entry in api.get_bucket_paths_info(BUCKET, list(paths))]
+        if not files:
+            return
+        api.download_bucket_files(BUCKET, files=files, raise_on_missing_files=True)
+    except Exception as error:
+        print(f'::warning::Cannot read shard manifests ({type(error).__name__}). Keeping aggregate.')
+        return
+    over = None
+    for remote, local in files:
+        base = remote.rsplit('/', 1)[0]
+        try:
+            item = read_manifest(local, base)
+            if not item['files'] or int(item['run_id']) <= int(aggregate['run_id']):
+                continue
+            if over is None:
+                over = baseline_sizes(directory)
+            fetch(api, base, item, directory, work, over)
+        except Exception as error:
+            print(f'::warning::Skipping unavailable object shard ({type(error).__name__}).')
+
+
+def restore(api, directory, family, ref, required=False, fallback_families=(), extra_refs=(), over=None,
+            newer_shards=0):
     """Unpack the family's snapshot of the branch, or else of master, then those of extra_refs.
 
     An extra ref is a branch whose objects this build can reuse, such as the one master merged.
@@ -261,6 +332,8 @@ def restore(api, directory, family, ref, required=False, fallback_families=(), e
             had_snapshots = True
             if fetch(api, base, item, directory, work, over):
                 restored = True
+                if newer_shards:
+                    add_newer_shards(api, directory, family, source_ref, item, newer_shards, work)
                 break
         if had_snapshots and not restored:
             raise ValueError('No verified cache checkpoint exists')
@@ -376,19 +449,22 @@ def require_cache_writer(family, ref):
     for the branch it builds: master, a ci/ branch, or a pull request's head branch. A pull request
     from a fork receives no bucket credential."""
     workflow = os.environ.get('GITHUB_WORKFLOW_REF', '').split('@')[0]
-    if workflow == 'iamwavecut/ninfer-all/.github/workflows/ci.yml':
+    job = os.environ.get('GITHUB_JOB')
+    master_push = (os.environ.get('GITHUB_WORKFLOW_REF') ==
+                   'iamwavecut/ninfer-all/.github/workflows/master.yml@refs/heads/master'
+                   and os.environ.get('GITHUB_EVENT_NAME') == 'push' and os.environ.get('GITHUB_REF') == MASTER)
+    if workflow == 'iamwavecut/ninfer-all/.github/workflows/ci.yml' or (master_push and job == 'cuda'):
         if (ref != ci_target_ref() or os.environ.get('GITHUB_JOB') != 'cuda' or
                 not family.startswith('ci-linux-cuda-') or
                 not os.environ.get('GITHUB_RUN_ID', '').isdecimal()):
             raise ValueError("CI may save only its own family for the branch it builds")
         return
     bootstrap = workflow == 'iamwavecut/ninfer-all/.github/workflows/linux-cache-bootstrap.yml'
-    if ((workflow != 'iamwavecut/ninfer-all/.github/workflows/native-release.yml' and not bootstrap) or
+    if ((workflow != 'iamwavecut/ninfer-all/.github/workflows/native-release.yml' and not master_push and not bootstrap) or
             os.environ.get('GITHUB_EVENT_NAME') not in ('push', 'workflow_dispatch') or
             not ref.startswith('refs/heads/') or ref != os.environ.get('GITHUB_REF') or
             not os.environ.get('GITHUB_RUN_ID', '').isdecimal()):
         raise ValueError('Only a native artifact build may save shared caches')
-    job = os.environ.get('GITHUB_JOB')
     if bootstrap and (job != 'linux' or not family.startswith('native-linux-cuda-') or
                       not family.endswith('-shared-v1')):
         raise ValueError('Bootstrap may write only the shared Linux artifact cache')
@@ -412,6 +488,10 @@ def main():
     for command in (writer, reader):
         command.add_argument('--directory', type=Path, required=True)
         command.add_argument('--family', required=True)
+    promote = actions.add_parser('promote-ci')
+    promote.add_argument('--branch', required=True)
+    promote.add_argument('--head', required=True)
+    writer.add_argument('--completed-head')
     writer.add_argument('--verify-upload', action='store_true')
     writer.add_argument('--target-ref', default=os.environ.get('HF_CACHE_TARGET_REF') or None,
                         help="Branch whose snapshot to write; defaults to the run's own ref")
@@ -423,6 +503,8 @@ def main():
                         help='Also unpack this branch\'s snapshot of the family when it has one')
     reader.add_argument('--merged-branch', action='store_true',
                         help='On master, also unpack the snapshot of the branch the head commit merged')
+    reader.add_argument('--newer-shards', type=int, default=0, metavar='COUNT',
+                        help='Also read newer object checkpoints of the selected native aggregate')
     reader.add_argument('--baseline', type=Path,
                         help='Afterwards record the cache files, for a save with --exclude-baseline')
     reader.add_argument('--over-baseline', type=Path,
@@ -430,6 +512,8 @@ def main():
                              'however new (shard snapshots over the aggregate)')
     need = reader.add_mutually_exclusive_group()
     need.add_argument('--optional', action='store_true', help='Continue without an unavailable reader cache')
+    need.add_argument('--warm-start', action='store_true',
+                      help='Compile missing objects locally if the remote cache is temporarily unavailable')
     need.add_argument('--required', action='store_true')
     cleaner = actions.add_parser('prune', help='Delete caches and backups that no current build reads')
     cleaner.add_argument('--live-refs', type=Path, required=True,
@@ -437,7 +521,11 @@ def main():
     cleaner.add_argument('--dry-run', action='store_true')
     args = parser.parse_args()
     optional = args.action == 'restore' and args.optional
-    if args.action == 'prune':
+    if args.action == 'promote-ci':
+        require_retention_job()
+        if os.environ.get('GITHUB_JOB') != 'promote' or not re.fullmatch('[0-9a-f]{40}', args.head):
+            raise ValueError('Invalid CI promotion')
+    elif args.action == 'prune':
         require_retention_job()
         live_refs = [line.strip() for line in args.live_refs.read_text().splitlines() if line.strip()]
         if any(not ref.startswith('refs/heads/') for ref in live_refs):
@@ -463,37 +551,31 @@ def main():
             raise ValueError('Build cache bucket must be private')
         if args.action == 'save':
             baseline = read_baseline(args.exclude_baseline) if args.exclude_baseline else None
-            save(api, args.directory, args.family, ref, args.verify_upload, baseline)
+            save(api, args.directory, args.family, ref, args.verify_upload, baseline, args.completed_head)
+        elif args.action == 'promote-ci':
+            for cuda in ('12.9.2', '13.4.3'):
+                promote_ci(api, f'ci-linux-cuda-{cuda}-v1', f'refs/heads/{args.branch}', args.head)
         elif args.action == 'restore':
             over = read_baseline(args.over_baseline) if args.over_baseline else None
-            restore(api, args.directory, args.family, ref, args.required, args.fallback_family, extra_refs, over)
+            restore(api, args.directory, args.family, ref, args.required, args.fallback_family,
+                    extra_refs, over, args.newer_shards)
         else:
             prune(api, live_refs, args.dry_run)
     except Exception as error:
-        if not optional:
+        if not optional and not (args.action == 'restore' and args.warm_start and hf_client.unavailable(error)):
             raise
-        # CI can compile without the cache. Do not print transport errors with signed URLs.
-        print(f'::warning::Native cache unavailable ({type(error).__name__}); continuing with local compilation.', flush=True)
+        print(f'::warning::Native cache unavailable ({hf_client.error_label(error)}). '
+              'Compiling missing objects locally.', flush=True)
     finally:
         if args.action == 'restore' and args.baseline:
             args.directory.mkdir(parents=True, exist_ok=True)
             write_baseline(args.directory, args.baseline)
 
 
-def heartbeat(done):
-    while not done.wait(60):
-        print('HF cache transfer or verification is still running.', flush=True)
-
-
 if __name__ == '__main__':
-    hf_client.throttle_progress()
-    done = threading.Event()
-    threading.Thread(target=heartbeat, args=(done,), daemon=True).start()
     try:
         main()
     except Exception as error:
         # Transport exceptions can contain signed URLs. Keep them out of public CI logs.
-        print(f'::error::HF cache operation failed ({type(error).__name__})', flush=True)
+        print(f'::error::HF cache operation failed ({hf_client.error_label(error)})', flush=True)
         sys.exit(1)
-    finally:
-        done.set()

@@ -17,6 +17,21 @@ over each sampled token to keep its KV current. Drafting resumes when the batch 
 A request joins that batch only after its staged prefill finishes; when it completes or is
 cancelled, the next boundary rebuilds the batch without an empty row.
 
+The default is one request at a time (`--max-concurrency 1`), the fastest setting for a single client.
+More lanes take prompt steps and a workspace sized for several requests, and bring nothing to a burst
+of requests that do not share a prefix. Qwen4-35B-A3B UD-IQ4_XS with MTP on an RTX 5090 D (575 W, CUDA
+13.4, the table in RAM), prompt and decode tok/s of one client and the seconds until every request of
+a burst (9,189 prompt tokens each) has its answer:
+
+| `--max-concurrency` | Prompt, 7,859 / 23,474 tokens | Decode, three prompts | Burst of 1 | 2 | 4 | 8 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 17,620 / 18,020 | 455, 693, 579 | 0.64 | 0.69 | 1.39 | 2.68 |
+| 2 | 16,476 / 16,350 | 451, 639, 490 | 0.76 | 0.76 | 1.49 | 2.80 |
+| 4 | 16,703 / 16,405 | 448, 638, 559 | 0.71 | 0.79 | 1.45 | 2.69 |
+| 8 | 16,701 / 16,416 | 432, 641, 554 | 0.74 | 0.74 | 1.40 | 2.75 |
+
+Raise it when short answers must not wait behind a long one, or when many clients decode at once.
+
 On Qwen3.5-core models (including Qwen3.6 and Qwen3.8-27B), concurrent prefill is on by default.
 Waiting requests can enter free lanes while other prompts prefill. This can change the order of
 first tokens and when requests leave the queue. Use `--no-concurrent-prefill` to delay admission
@@ -26,7 +41,9 @@ Flash-Next have a separate scheduler that fills free slots regardless of this sw
 Whenever admission is open, every waiting request a free lane can take is admitted at
 once. Each prefill unit advances one chunk of the staged lane with the shortest remaining prompt,
 so a short or prefix-cached request is not held behind a long prompt for its whole prefill; a lane
-passed over eight times runs next, so a long prompt is not starved. On a Qwen3.5-core model, when
+passed over eight times runs next, so a long prompt is not starved. Over
+[pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html#overlapped-prompt-chunks)
+a unit may run several chunks at once, one on each device. On a Qwen3.5-core model, when
 that chunk is the last of a text prompt, the last chunks of other staged lanes ride along in the
 same pass, up to `--prefill-chunk` tokens together: one pass over the model instead of one per
 request; a request under a grammar samples its row with its own first mask. A last chunk
@@ -38,7 +55,7 @@ these passes as `shared_prefill_passes`. Requests that arrive together share the
 the others arrive. A branched read, the decision and rerank endpoints' reads of one request, runs
 its state's last chunk and its branches as blocks of these passes, up to 64 blocks a pass.
 
-Gemma 4, Flint, Inkling 2 and DeepSeek-V4.1 share prompt passes too. The prompt step of the
+Gemma 4, Flint, Inkling 2, DeepSeek-V4.1, Mistral 5 Nano and Muse Glimmer share prompt passes too. The prompt step of the
 request with the shortest remaining prompt takes the next steps of other text prompts that are
 prefilling, shortest remaining first, while they fit `--prefill-chunk` tokens together; a step that
 does not end its prompt may take the room that is left, 64 tokens at least. Every layer's products,
@@ -47,8 +64,9 @@ norms, routers and experts take the rows of all the prompts in one call, so the 
 tokens of a burst of short prompts come after one pass instead of one pass and its decode rounds
 each. Each prompt keeps its own keys, values, windows, recurrent states and Engram history. A row's
 arithmetic follows the width of its pass, as in a decode step of several requests, so a prompt in a
-shared pass and the same prompt alone may round differently. A prompt runs alone when it has media
-or branches, when the model drafts with a DSpine drafter (on Inkling 2 also a DFlash2 drafter), for
+shared pass and the same prompt alone may round differently. A drafter's taps of each prompt's
+rows go into that request's own state, so drafting does not keep a prompt out of a shared pass. A
+prompt runs alone when it has media or branches, for
 a prompt span of host or disk experts (a step of several chunks run block by block), on
 DeepSeek-V4.1 for a step in which its prefill tail skips rows of blocks 21 to 39 (the early
 chunks of a long prompt), and when a prompt it could start from the stored prefix of a prompt in
@@ -63,17 +81,19 @@ a blocked head nothing moves. Gemma 4 and Flash-Next admit in arrival order.
 `--max-pending-requests` bounds the requests waiting behind the active set. The total generation
 request lifetime capacity is `max_concurrency + max_pending_requests`, including requests still in
 CPU/media preparation and completed model results whose response has not yet been released. A full
-capacity returns HTTP 429 with code `server_overloaded`. Token-count requests (Anthropic
-`count_tokens`, Responses `input_tokens`) run the same preparation without generating; a separate
-capacity of the same size bounds how many run at once, and beyond it they are rejected as
-overloaded, as generation requests are. The absolute
+capacity returns HTTP 429 with code `server_overloaded`, and a `Retry-After` header with the seconds
+in which the server expects to finish a request: the mean time that recent requests held their
+places, over the number of places, from 1 to 60. OpenAI's and Anthropic's client libraries wait that
+long before they retry. Token-count requests (Anthropic `count_tokens`, Responses `input_tokens`)
+run the same preparation without generating; a separate capacity of the same size bounds how many
+run at once, and beyond it they are rejected as overloaded, as generation requests are. The absolute
 `--pending-timeout-ms` deadline starts before preparation, covers media acquisition and Engine FIFO
 waiting, and returns HTTP 503 with code `request_queue_timeout` if admission does not occur in time.
-There is no admission ETA or unbounded overflow queue. Because there is no preemption, a queued
-request waits out the generations ahead of it, so the deadline has to be scaled to the longest
-response the deployment allows rather than to a connection timeout: at C1 on an RTX 3090 a single
-6,500-token response occupies the engine for about 106 seconds. The 600,000 ms default admits a
-queued caller behind roughly ten such responses; lower it only to fail fast on purpose.
+There is no unbounded overflow queue. Because there is no preemption, a queued request waits out the
+generations ahead of it, so the deadline has to be scaled to the longest response the deployment
+allows rather than to a connection timeout: at C1 on an RTX 3090 a single 6,500-token response
+occupies the engine for about 106 seconds. The 600,000 ms default admits a queued caller behind
+roughly ten such responses; lower it only to fail fast on purpose.
 
 With `--no-concurrent-prefill` one request owns the staged prefill at a time (or several whose last
 chunks share a pass), and before each prefill chunk the executor runs
@@ -163,6 +183,12 @@ the remaining output (4096 tokens, or `--prefill-chunk` when larger) and extends
 decode-round boundary, so a client that asks for far more output than it generates does not hold
 the prefix cache out of the pool. When the pool cannot extend the window, idle retained cache
 owners are released least recently used first; if that is not enough, a request is parked.
+
+The families with an Engine core of their own reserve one `--max-context` cache per sequence unless
+`ninfer-serve --kv-page-budget N` puts the caches in one pool. There, admission grants a request
+its prompt, effective output and one speculative round's drafts before it starts, idle sequences
+give their pages back least recently used first, and a request that still does not fit waits in
+arrival order ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 
 ### No waiting requests
 

@@ -56,9 +56,9 @@ namespace ninfer::ops {
 // into the arena after PV. Otherwise they are issued as cp.async after the tile barrier, where
 // their DRAM latency overlaps PV alone.
 template <typename Geometry, int TokenTile, int WarpsPerCta, int MinBlocksPerSm, int KeyBlock,
-          bool DynamicArena, bool MultiBatch, bool Masked, typename CacheInput,
-          bool PackedValues = false, KvKeyCoding Keys = KvKeyCoding::Int8, bool PvF16 = false,
-          int QkSplit = 1, bool EarlyFetch = false>
+          bool DynamicArena, typename CacheInput, bool PackedValues = false,
+          KvKeyCoding Keys = KvKeyCoding::Int8, bool PvF16 = false, int QkSplit = 1,
+          bool EarlyFetch = false>
 __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
     void causal_attention_small_t_i8_tiled_kernel(
         const __nv_bfloat16* q, CacheInput input, const std::int32_t* pos, std::int8_t* cache_k_i8,
@@ -147,19 +147,20 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
     const int kv_heads    = static_cast<int>(gridDim.x);
     const int q_heads     = kv_heads * Geometry::GroupSize;
     const int split       = static_cast<int>(blockIdx.y);
-    const int batch       = MultiBatch ? static_cast<int>(blockIdx.z) : 0;
+    const int batch       = static_cast<int>(blockIdx.z);
     const int split_count = static_cast<int>(gridDim.y);
     const int tid         = static_cast<int>(threadIdx.x);
     const int warp        = tid >> 5;
     const int lane        = tid & 31;
 
+    // One kernel serves every batch and mask form: they differ in this prologue alone, and a
+    // kernel per form multiplied the family's code by four.
     int valid_tokens = TokenTile;
-    if constexpr (Masked) {
+    if (valid_columns != nullptr) {
         const int remaining = valid_columns[batch] - column_begin;
         valid_tokens        = remaining <= 0 ? 0 : (remaining < TokenTile ? remaining : TokenTile);
     }
-    std::int64_t column_base = column_begin;
-    if constexpr (MultiBatch) { column_base += static_cast<std::int64_t>(batch) * full_width; }
+    const std::int64_t column_base = column_begin + static_cast<std::int64_t>(batch) * full_width;
     q += static_cast<std::int64_t>(kCausalHeadDim) * q_heads * column_base;
     pos += column_base;
     if constexpr (CacheInput::writes_cache) {
@@ -169,12 +170,11 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
     const int table_row = table_rows == nullptr ? 0 : table_rows[batch];
     const std::int32_t* block_table =
         block_tables + static_cast<std::int64_t>(table_row) * table_stride;
-    if constexpr (MultiBatch) {
-        partial_acc +=
-            static_cast<std::int64_t>(batch) * kCausalHeadDim * q_heads * TokenTile * split_count;
-        partial_m += static_cast<std::int64_t>(batch) * q_heads * TokenTile * split_count;
-        partial_l += static_cast<std::int64_t>(batch) * q_heads * TokenTile * split_count;
-    }
+    const std::int64_t partial_rows =
+        static_cast<std::int64_t>(batch) * q_heads * TokenTile * split_count;
+    partial_acc += partial_rows * kCausalHeadDim;
+    partial_m += partial_rows;
+    partial_l += partial_rows;
 
     auto write_neutral = [&]() {
         for (int row = tid; row < RowCount; row += Threads) {

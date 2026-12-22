@@ -45,6 +45,8 @@ ninfer::EngineOptions dflash_vision_engine_options(const char* artifact) {
     options.prefill_chunk   = 1024;
     options.max_concurrency = 2;
     options.enable_vision   = true;
+    // The scenario observes when the tower runs, so no embedding outlives its request.
+    options.vision_embedding_cache = false;
     return options;
 }
 

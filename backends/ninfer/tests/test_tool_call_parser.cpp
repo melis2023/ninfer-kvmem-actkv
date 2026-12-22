@@ -769,6 +769,19 @@ int test_recovery_of_strict_failures() {
                               ninfer::ToolCallParseFallbackReason::UndeclaredTool,
                       "an undeclared tool name was not handed to the client");
 
+    // A namespaced form of the declared name is that tool, its arguments read by its schema.
+    for (const std::string name : {"configure.configure", "functions.configure", "configure.exec",
+                                   "a.b.configure"}) {
+        const auto named =
+            fi::parse_qwen_tool_call_output(tool_call(name, {{"value", "x"}}), 64, contract);
+        failures += check(named.tool_calls.size() == 1 &&
+                              named.tool_calls.front().name == "configure" &&
+                              named.tool_calls.front().arguments_json == "{\"value\":\"x\"}" &&
+                              named.diagnostics.fallback_reason ==
+                                  ninfer::ToolCallParseFallbackReason::None,
+                          "a namespaced tool name was not resolved to the declared tool");
+    }
+
     const std::string invalid_name = tool_call("bad.name", {{"value", "x"}});
     failures += check_reported(invalid_name, kLegacyContract,
                                ninfer::ToolCallParseFallbackReason::InvalidToolName, "",
@@ -777,6 +790,28 @@ int test_recovery_of_strict_failures() {
     const std::string prose = "Qwen wraps calls in <tool_call> tags.";
     failures += check_rejected(prose, contract, ninfer::ToolCallParseFallbackReason::MalformedStructure,
                                "prose that names the tag was turned into a call");
+    return failures;
+}
+
+int test_declared_tool_name() {
+    const auto contract = contract_from_definitions(
+        {tool_definition("bash", Json::object()), tool_definition("read", Json::object()),
+         tool_definition("web.search", Json::object())});
+    int failures = 0;
+    for (const auto& [name, expected] :
+         {std::pair<std::string_view, std::string_view>{"bash", "bash"},
+          {"bash.bash", "bash"},
+          {"functions.read", "read"},
+          {"bash.exec", "bash"},
+          {"web.search", "web.search"},
+          {"bash.read", "bash.read"},       // two declared tools fit
+          {"search.query", "search.query"}, // none does
+          {"bashful", "bashful"},
+          {"", ""},
+          {".", "."}}) {
+        failures += check(fi::declared_tool_name(name, *contract) == expected,
+                          "a tool name was resolved to the wrong tool");
+    }
     return failures;
 }
 
@@ -1867,6 +1902,7 @@ int main() {
     failures += test_schema_mismatches_remain_structured();
     failures += test_unsupported_schema_uses_legacy_policy();
     failures += test_recovery_of_strict_failures();
+    failures += test_declared_tool_name();
     failures += test_queue_failures_are_recovered();
     failures += test_name_limits_and_non_strict_omissions();
     failures += test_conflicting_duplicate_tool_contracts_use_legacy_normalization();

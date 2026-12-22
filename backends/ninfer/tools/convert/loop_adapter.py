@@ -20,9 +20,17 @@ one canonical role, which a family (qwen3_5.py, qwen4_exp.py) names as a logical
 The metadata beside the tensors (the `.json` of the same name) gives the passes, gate slots, LoopCD
 and the forms the version-3 and version-1 adapters choose: the entry's state scale (`rms_match`, the
 27B's, or `mul_ref_rms`: the normed state times the anchor's RMS), the mixers' source (the previous
-pass's core exit, or the input of the mixer's layer in the previous pass) and LoopCD's RMS scope
-(the whole stack at once, or each stream). Absent fields take the defaults of the authors' loaders
-(loopedqwen-next `LoopNextConfig.from_dict` and `infer_loop_config_from_ckpt`, at 176ba96).
+pass's core exit, or the input of the mixer's layer in the previous pass), LoopCD's RMS scope (the
+whole stack at once, or each stream) and the delta scale (`delta_rms_match`, Looped
+Qwen4-35B-A3B's: the entry's and the mixers' low-rank deltas matched per stream to the RMS of the
+value they update, their gates through tanh). Absent fields take the defaults of the authors'
+loaders (loopedqwen-next `LoopNextConfig.from_dict` and `infer_loop_config_from_ckpt`, at 8288d80).
+
+A low-rank update whose `lora_b` is zero everywhere adds exactly nothing (loopedqwen-next
+initialises `lora_b` to zero, and an adapter trained with its updates frozen keeps it there). Its
+engines run the base projection for such an update and its exports strip it; the reader of the
+version-3 and version-1 layouts leaves it out as well (`Adapter.dropped`), so the engine binds no
+update for it.
 
 DeepSeek-V4.1's adapters (Jason Titus's Looped DeepSeek-V4.1-Flash) come as kforge's sushi export,
 `sushi-dsv41-loop-v1` (`read_stream_adapter`): a directory of `loop.json`, `entry.safetensors`
@@ -129,8 +137,13 @@ class Adapter:
     cd_reference: str  # "previous" or "first"
     cd_rms_match: bool
     cd_scope: str  # "stack" (global) or "stream" (per_stream)
+    delta_scale: str  # "raw", or "rms_match" (delta_rms_match)
     modules: dict
     bridges: tuple[str, ...]
+    # The updates left out because their lora_b is zero everywhere: each layer's modules, and
+    # their stored tensors.
+    zero_modules: dict
+    dropped: tuple[str, ...]
 
     @property
     def coda_end(self) -> int:
@@ -231,6 +244,26 @@ def _modules(names: set, layout: str, core: tuple[int, int]) -> dict:
     return {layer: tuple(sorted(found)) for layer, found in sorted(modules.items())}
 
 
+def _live_modules(store, layout: str, core: tuple[int, int], modules: dict):
+    """`modules` without the updates whose `lora_b` is zero everywhere, those updates by layer,
+    and their stored tensors."""
+    live, zero, dropped = {}, {}, []
+    for layer, found in modules.items():
+        for module in found:
+            up = _lora_name(layout, core, layer, module, "lora_b")
+            if not store.has(up):
+                raise ValueError(f"loop adapter ({layout}): {up} is missing")
+            values = store.read_flat(up, 0, prod(store.describe(up).shape))
+            if bool(torch.any(values != 0)):
+                live.setdefault(layer, []).append(module)
+                continue
+            zero.setdefault(layer, []).append(module)
+            dropped.extend(name for stored in LORA_FIELDS.values()
+                           if store.has(name := _lora_name(layout, core, layer, module, stored)))
+    return ({layer: tuple(found) for layer, found in live.items()},
+            {layer: tuple(found) for layer, found in zero.items()}, tuple(sorted(dropped)))
+
+
 def _check_ranks(adapter: Adapter) -> Adapter:
     for name in ("lora_rank", "coda_lora_rank", "router_rank", "coda_router_rank", "mixer_rank",
                  "entry_rank"):
@@ -282,6 +315,8 @@ def _read_v2(metadata, lc, store, names) -> Adapter:
         raise ValueError("loop adapter T_max must lie in [2, max_passes]")
     width = (store.describe("workspace_entry.norm_s.weight").shape[-1]
              if store.has("workspace_entry.norm_s.weight") else 0)
+    if lc.get("delta_rms_match", False) is not False:
+        raise ValueError("loop adapter metadata: a version-2 adapter has no delta_rms_match")
     return Adapter(
         layout=V2, store=store, width=width, core=(begin, end), coda_lora_layers=coda,
         lora_rank=rank, coda_lora_rank=rank, router_rank=0, coda_router_rank=0,
@@ -290,8 +325,8 @@ def _read_v2(metadata, lc, store, names) -> Adapter:
         mixer_layers=tuple(range(begin, end)), mixer_source="core_exit",
         entry_scale="rms_match", gate_slots=max_passes - 1, trained_passes=trained,
         max_passes=max_passes, passes=3, cd_omega=0.15, cd_reference="previous",
-        cd_rms_match=True, cd_scope="stack", modules=_modules(names, V2, (begin, end)),
-        bridges=())
+        cd_rms_match=True, cd_scope="stack", delta_scale="raw",
+        modules=_modules(names, V2, (begin, end)), bridges=(), zero_modules={}, dropped=())
 
 
 def _read_next(metadata, lc, store, names, layout) -> Adapter:
@@ -315,7 +350,12 @@ def _read_next(metadata, lc, store, names, layout) -> Adapter:
     if not begin < end:
         raise ValueError("loop adapter: core_end must exceed core_start")
     core = (begin, end)
-    modules = _modules(names, layout, core)
+    stored_modules = _modules(names, layout, core)
+    if any(layer < begin for layer in stored_modules):
+        raise ValueError("loop adapter: an update lies before the core")
+    # The coda the adapter declares or stores, zero updates included.
+    coda = max((layer + 1 - end for layer in stored_modules if layer >= end), default=0)
+    modules, zero_modules, dropped = _live_modules(store, layout, core, stored_modules)
 
     def rank_of(name):
         return store.describe(name).shape[0] if store.has(name) else 0
@@ -328,9 +368,6 @@ def _read_next(metadata, lc, store, names, layout) -> Adapter:
             raise ValueError("loop adapter: the updates of one region have several ranks")
         return found.pop() if found else 0
 
-    if any(layer < begin for layer in modules):
-        raise ValueError("loop adapter: an update lies before the core")
-    coda = max((layer + 1 - end for layer in modules if layer >= end), default=0)
     coda = max([coda] + [i + 1 for i in _indices(names, r"coda\.(\d+)\.")])
     declared = lc.get("coda_lora_layers")
     if declared is not None:
@@ -378,6 +415,9 @@ def _read_next(metadata, lc, store, names, layout) -> Adapter:
     rms_match = lc.get("loop_cd_rms_match", True)
     if type(rms_match) is not bool:
         raise ValueError("loop adapter metadata: loop_cd_rms_match must be a boolean")
+    delta_match = lc.get("delta_rms_match", False)
+    if type(delta_match) is not bool:
+        raise ValueError("loop adapter metadata: delta_rms_match must be a boolean")
     omega = _real(lc.get("loop_cd_omega", 0.0 if v3 else 0.15), "loop.loop_cd_omega")
 
     max_passes = _int(lc.get("max_passes", 8), "loop.max_passes", minimum=2)
@@ -404,13 +444,16 @@ def _read_next(metadata, lc, store, names, layout) -> Adapter:
         entry_scale="reference_rms" if scale == "mul_ref_rms" else scale, gate_slots=slots,
         trained_passes=trained, max_passes=max_passes, passes=passes, cd_omega=omega,
         cd_reference="previous" if reference == "prev" else "first", cd_rms_match=rms_match,
-        cd_scope="stack" if scope == "global" else "stream", modules=modules,
-        bridges=tuple(sorted(n for n in names if _BRIDGE.fullmatch(n))) if layout == V3 else ())
+        cd_scope="stack" if scope == "global" else "stream",
+        delta_scale="rms_match" if delta_match else "raw", modules=modules,
+        bridges=tuple(sorted(n for n in names if _BRIDGE.fullmatch(n))) if layout == V3 else (),
+        zero_modules=zero_modules, dropped=dropped)
 
 
 class Writer:
     """Adds an adapter's tensors as FP32 parameters named loop/<name> through a family's builder
-    and checks at the end that every stored tensor became one (version-3 bridges excepted)."""
+    and checks at the end that every stored tensor became one (version-3 bridges and the zero
+    updates the reader left out excepted)."""
 
     def __init__(self, builder, adapter: Adapter, *, layer_offset: int = 0):
         self.builder = builder
@@ -441,7 +484,8 @@ class Writer:
             (), "fp32", residency="loop"))
 
     def finish(self):
-        unused = sorted(set(self.adapter.store.weight_map) - self.used - set(self.adapter.bridges))
+        unused = sorted(set(self.adapter.store.weight_map) - self.used
+                        - set(self.adapter.bridges) - set(self.adapter.dropped))
         if unused:
             raise ValueError(f"loop adapter tensors without a parameter: {unused[:4]}")
 

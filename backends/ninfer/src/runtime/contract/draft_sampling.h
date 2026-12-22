@@ -39,33 +39,4 @@ namespace ninfer::runtime {
     return draft_sampling(target);
 }
 
-// A drafting row's sampler for probabilistic acceptance: keeps the target's temperature so a
-// masked drafter's selector samples from its candidate distribution instead of the argmax. The
-// verifier may then accept the draft with min(1, p/q) rather than requiring the target's own draw.
-[[nodiscard]] inline ops::SamplingConfig draft_sampling_probabilistic(
-    const ops::SamplingConfig& target) noexcept {
-    ops::SamplingConfig config;
-    config.non_finite_token = 0;
-    if (target.temperature <= 0.0F) { return config; }
-    config.temperature = target.temperature;
-    config.top_k       = target.top_k;
-    config.top_p       = target.top_p;
-    config.min_p       = target.min_p;
-    config.seed        = target.seed;
-    config.draw        = target.draw;
-    return config;
-}
-
-[[nodiscard]] inline ops::SamplingConfig draft_sampling_probabilistic(
-    const ResolvedSamplingParameters& sampling) noexcept {
-    ops::SamplingConfig target;
-    target.temperature = sampling.temperature;
-    target.top_k       = sampling.top_k;
-    target.top_p       = sampling.top_p;
-    target.min_p       = sampling.min_p;
-    target.seed        = sampling.seed;
-    target.draw        = sampling.gumbel ? ops::kSampleDrawGumbel : ops::kSampleDrawInverseCdf;
-    return draft_sampling_probabilistic(target);
-}
-
 } // namespace ninfer::runtime

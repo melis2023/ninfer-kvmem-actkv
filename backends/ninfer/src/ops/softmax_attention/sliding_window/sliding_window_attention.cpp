@@ -151,13 +151,6 @@ void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tens
     require_shape(positions, tokens, batch, 1, 1, op, "positions");
     require_shape(valid_columns, batch, 1, 1, 1, op, "valid columns");
     require_shape(lanes, batch, 1, 1, 1, op, "lanes");
-    if (min_positions.data != nullptr) {
-        if (min_positions.dtype != DType::I32) {
-            throw std::invalid_argument("sliding_window_attention: min positions must be I32");
-        }
-        require_shape(min_positions, batch, 1, 1, 1, op, "min positions");
-        require_contiguous_nonnull(min_positions, op, "min positions");
-    }
     require_shape(out, kHeadDim, geometry.query_heads, tokens, batch, op, "out");
     require_contiguous_nonnull(q, op, "q");
     require_contiguous_nonnull(query_k, op, "query k");

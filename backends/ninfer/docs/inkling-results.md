@@ -1,6 +1,7 @@
 # Inkling 2 results
 
-Compare measured rates, quality and numerical checks.
+[Compare UD-IQ4_XS with and without DSpark](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini) on fixed prompts.
+Use the tests below for comparisons with llama.cpp, quality and numerical checks.
 
 [Return to Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html)
 
@@ -577,6 +578,9 @@ checkpoint's NVFP4 experts, and layers 20-23 hold its MXFP8 experts as Q8_0. On 
 - **Not measured.** No task benchmark.
 
 ### Across cards
+
+For server latency use the [three-task comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini). It measures 128 decode
+steps after the first token. The CLI rates below cover a single essay.
 
 The release packages of master on cards rented from RunPod and Vast.ai, November 21, 2026:
 `e64a7089`, and `b0b49ba6` (the same Linux code with an MSVC fix) on the RTX 3090, the A100 80GB

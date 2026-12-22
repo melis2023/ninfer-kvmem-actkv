@@ -192,10 +192,14 @@ struct TensorShare {
 
 // The proposal head (the text component's `proposal`, --lm-head-draft): `rows` rows of the head,
 // those of the public tokens `token_ids` lists (the most frequent), which the MTP block's or the
-// DFlash2 drafter's drafts project through in place of the whole head.
+// DFlash2 drafter's drafts project through in place of the whole head. With `head_rows` the
+// stored proposal is the head's own rows byte for byte (models::proposal_reads_head): `head` is
+// then the text head itself, read through `token_ids` as an output-row gather, and the stored copy
+// is not loaded.
 struct ProposalWeights {
     WeightId head, token_ids;
     std::uint32_t rows = 0;
+    bool head_rows     = false;
 };
 
 // The MTP block (vLLM Qwen4ExpMultiTokenPredictor): the two input norms and projections, one
@@ -240,6 +244,10 @@ struct LoadOptions {
     // Host experts: at most this many bytes pinned, the rest read from the artifact's files
     // (--expert-host-mib), chosen by `expert_pinning`; unset, as many as the host can pin.
     std::optional<std::uint64_t> expert_host_bytes;
+    // Of the host experts not pinned, at most this many bytes held in locked host memory instead
+    // of read from the artifact's files (--expert-locked-mib); unset, as many as the host's
+    // available memory less 4 GiB holds.
+    std::optional<std::uint64_t> expert_locked_bytes;
     ExpertPinning expert_pinning;
     // Use the shared stream slots when a GPU-only host placement spills to files.
     bool stream_partial = false;
@@ -260,6 +268,10 @@ struct LoadOptions {
     // (its text component's indexed `proposal`) instead of the whole head; requires `mtp` or
     // `dflash2`.
     bool proposal = false;
+    // The proposal head is the text head's own rows (models::proposal_reads_head): the drafts read
+    // them from the head through an output-row gather, and the stored copy stays in the file.
+    // Requires `proposal`.
+    bool proposal_head_rows = false;
     // Loads the DFlash2 drafter the artifact carries (its `dflash2` component) onto the device of
     // the head, which it reads, as it reads the token embedding.
     bool dflash2 = false;
@@ -437,6 +449,11 @@ private:
 // streamed Vision tower).
 [[nodiscard]] std::uint64_t weight_bytes(const artifact::Reader& reader,
                                          const LoadOptions& options);
+
+// The stored bytes of the routed experts a load of `options` binds: the text layers' and, with the
+// MTP block, its own.
+[[nodiscard]] std::uint64_t routed_expert_bytes(const artifact::Reader& reader,
+                                                const LoadOptions& options);
 
 // A tensor split for ranks with `free_bytes` of device memory and `speed`: in proportion to speed,
 // except that a rank takes no more of the text layers' routed experts than it has room for once

@@ -38,6 +38,7 @@
 #include "core/device_launch.h"
 #include "core/device_wait.h"
 
+#include "core/device_poll.cuh"
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -62,7 +63,7 @@ __global__ void hold(unsigned long long nanoseconds) {
     unsigned long long start = 0, now = 0;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
     do {
-        __nanosleep(10000);
+        ninfer::core::device_poll_pause(10000);
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
     } while (now - start < nanoseconds);
 }

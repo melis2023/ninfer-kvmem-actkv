@@ -220,28 +220,42 @@ __global__ void fp8_row_kernel(const std::uint8_t* __restrict__ codes, std::int3
 
 // NVFP4 (block_scale_k16_m128x4_v1): E2M1 codes row-major, E4M3FN group scales in 128-row by
 // four-group tiles of 512 bytes. Each value is code times group scale (at most 6 * 448); the
-// source's FP32 divisor is the row's RowFactor.
+// source's FP32 divisor is the row's RowFactor. A thread widens one word of eight codes, which share
+// one scale: each code pair (low nibble first) to FP16 e2m1 * 2^-14 by moving its fields (FP16
+// subnormals put the zero-exponent codes on the same factor), raised by 2^14, times the scale (its
+// seven low bits in FP16's exponent and mantissa fields are scale * 2^-8, raised by 2^8). Every
+// factor and product is exact in FP16 for unsigned scales 0x00..0x7e, so the values are the vendor
+// conversions' without their outlined calls.
 __global__ void nvfp4_kernel(const std::uint8_t* __restrict__ codes,
                              const std::uint8_t* __restrict__ scales, std::int32_t row0,
                              std::int32_t k, __half* __restrict__ out) {
-    const std::int32_t pair = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
-    if (pair * 2 >= k) { return; }
+    const std::int32_t word = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (word * 8 >= k) { return; }
     const std::int32_t row = row0 + static_cast<std::int32_t>(blockIdx.y);
-    const std::int32_t c   = pair * 2;
-    const int group        = c / 16;
+    const int group        = word / 2;
     const int row_inner    = row & 127;
     const std::int64_t scale_at =
         (static_cast<std::int64_t>(row >> 7) * (k / 64) + group / 4) * 512 + (row_inner & 31) * 16 +
         (row_inner >> 5) * 4 + (group & 3);
-    __nv_fp8_e4m3 scale_word;
-    scale_word.__x = scales[scale_at];
-    const float s  = float(scale_word);
-    __nv_fp4x2_e2m1 value;
-    value.__x            = codes[static_cast<std::int64_t>(row) * (k / 2) + pair];
-    const float2 decoded = static_cast<float2>(value);
-    __half* dst          = out + static_cast<std::int64_t>(blockIdx.y) * k + c;
-    dst[0]               = to_half(decoded.x * s);
-    dst[1]               = to_half(decoded.y * s);
+    const unsigned byte  = scales[scale_at] & 0x7fu;
+    const unsigned lanes = (byte << 7) | (byte << 23);
+    const __half2 scale  = __hmul2(*reinterpret_cast<const __half2*>(&lanes),
+                                   __half2half2(__ushort_as_half(0x5c00u))); // * 2^8
+    const unsigned w     = __ldg(reinterpret_cast<const unsigned*>(
+        codes + static_cast<std::int64_t>(row) * (k / 2)) + word);
+    unsigned values[4];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const unsigned v    = (w >> (8 * p)) & 0xffu;
+        const unsigned both = v | (v << 12);
+        const unsigned bits = ((both << 9) & 0x0e000e00u) | ((both << 12) & 0x80008000u);
+        const __half2 code  = __hmul2(*reinterpret_cast<const __half2*>(&bits),
+                                      __half2half2(__ushort_as_half(0x7400u))); // * 2^14
+        const __half2 value = __hmul2(code, scale);
+        values[p]           = *reinterpret_cast<const unsigned*>(&value);
+    }
+    *reinterpret_cast<uint4*>(out + static_cast<std::int64_t>(blockIdx.y) * k + word * 8) =
+        make_uint4(values[0], values[1], values[2], values[3]);
 }
 
 template <RowSplitCode Code>
@@ -356,7 +370,7 @@ void dequantize_rows(const Weight& w, std::int32_t row0, std::int32_t rows, __ha
         return;
     }
     case QType::NVFP4: {
-        const dim3 grid(static_cast<unsigned>((w.k / 2 + 255) / 256), static_cast<unsigned>(rows));
+        const dim3 grid(static_cast<unsigned>((w.k / 8 + 255) / 256), static_cast<unsigned>(rows));
         nvfp4_kernel<<<grid, 256, 0, stream>>>(static_cast<const std::uint8_t*>(w.qdata),
                                                static_cast<const std::uint8_t*>(w.scales), row0,
                                                w.k, out);

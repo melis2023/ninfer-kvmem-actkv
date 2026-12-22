@@ -8,7 +8,7 @@
 
 #include <cuda_fp16.h>
 
-#include "ops/common/memory.cuh"
+#include "ops/kv_cache/int8_g64_codec.cuh"
 
 namespace ninfer::ops {
 
@@ -18,16 +18,10 @@ namespace ninfer::ops {
 // once by its key's represented group scale (`scales` holds the FP16 scales of keys k and k + 1).
 __device__ __forceinline__ void causal_i8_value_pair_fragments(unsigned codes, unsigned scales,
                                                                unsigned& even, unsigned& odd) {
-    // code ^ 0x80 is code + 128; 0x6400 | byte is the FP16 value 1024 + byte.
     const unsigned biased = codes ^ 0x80808080u;
-    unsigned e            = __byte_perm(biased, 0x64646464u, 0x4240);
-    unsigned o            = __byte_perm(biased, 0x64646464u, 0x4341);
-    const __half2 offset  = __float2half2_rn(1152.0f);
-    const __half2 s2      = load_vec<__half2>(&scales);
-    const __half2 ve      = __hmul2(__hsub2(load_vec<__half2>(&e), offset), s2);
-    const __half2 vo      = __hmul2(__hsub2(load_vec<__half2>(&o), offset), s2);
-    even                  = load_vec<unsigned>(&ve);
-    odd                   = load_vec<unsigned>(&vo);
+    const __half2 scale = load_vec<__half2>(&scales);
+    even = kv_cache_int8_half_pair<0x4240>(biased, scale);
+    odd  = kv_cache_int8_half_pair<0x4341>(biased, scale);
 }
 
 // One ldmatrix.trans b16 lane of a packed int4 [key][d/2] tile holds dimensions 4c..4c+3 of keys k

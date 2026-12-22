@@ -1,18 +1,18 @@
 # Build system
 
 NInfer builds from its source tree with CMake 3.28+ and C++/CUDA 20.
-`CMAKE_CUDA_ARCHITECTURES` lists one or more of `70`, `75`, `80`, `86` (the default), `89` and
+`CMAKE_CUDA_ARCHITECTURES` lists one or more of `60`, `61`, `70`, `75`, `80`, `86` (the default), `89` and
 `120a` ([several architectures](#builds-of-several-architectures)); configure refuses anything
-else. CUDA 12.8 or newer builds `75` and the `sm_8x` targets, a build with `70` needs CUDA 12.x
-([Tesla V100](../build-linux.md#tesla-v100-sm_70)), and a build with `120a` needs CUDA 13.1 or
-newer except 13.2.0 and 13.2.1, so `70` and `120a` cannot share a build.
+else. CUDA 12.8 or newer builds `75` and the `sm_8x` targets, a build with `60`, `61` or `70` needs CUDA 12.x
+([Pascal](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#pascal-sm_60-sm_61), [Tesla V100](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#tesla-v100-sm_70)), and a build with `120a` needs CUDA 13.1 or
+newer except 13.2.0 and 13.2.1, so Pascal/Volta and `120a` cannot share a build.
 
 ## Code tiers
 
-Each architecture of a build belongs to a code tier (`ops/common/device_tier.h`): Volta (`70`),
+Each architecture of a build belongs to a code tier (`ops/common/device_tier.h`): Pascal (`60`, `61`), Volta (`70`),
 Turing (`75`), Ampere (`80`, `86`, `89`) and Blackwell (`120a`). CMake defines `NINFER_TIER_*` for
 each tier the build carries. Device code selects its instructions by `__CUDA_ARCH__`
-(`NINFER_SM70_DEVICE`, `NINFER_SM75_DEVICE`, `NINFER_PRE_SM80_DEVICE`,
+(`NINFER_PASCAL_DEVICE`, `NINFER_SM70_DEVICE`, `NINFER_SM75_DEVICE`, `NINFER_PRE_SM80_DEVICE`,
 `NINFER_PRE_BLACKWELL_DEVICE`). Host code that sizes a launch, picks a kernel variant or picks a
 route asks for the tier of the device it launches on (`device_tier`, `current_device_tier`): a probe
 kernel's `cudaFuncGetAttributes` reports which image CUDA loaded on the device, once per device.
@@ -86,18 +86,74 @@ are the same on every tier:
   Turing image, as the INT8-family kernels do on every architecture: BF16-cache causal attention,
   the packed attention of the vision towers, and the context and sliding-window attention of the
   drafters (`pack_attention_p`).
+- The wide hyper-connection reads and the routers' prompt calls multiply BF16 matrices and
+  activations as their FP16 values, as on Volta (`sm70::bf16_product`): a value below 2^-14 changes
+  by at most 2^-25, and what saturation takes from an activation of 2^16 or more is added in FP32.
 - An FP16-accumulated product (`mma_f16_f16acc`) rounds its partial sum to FP16 once more per
   16-value step, because it runs as two 8-value steps.
 
 A Turing card selects the legacy Linear route table only (`unified_linear_routes`). Most unified
 schedules need more than 64 KiB; a build for Turing alone refuses `NINFER_LINEAR_ROUTES=unified`.
+
+Dense products take the FP16 projections of `ops/linear/sm70`, which Volta runs at every width, where
+they are faster than the Op's own Turing kernels. The first column count depends on the format and
+the Op, because a fused kernel reads its codes faster than a plain product (`sm70::band`):
+
+| Format | Linear | LinearAdd | LinearSwiGLU | Attention inputs | GDN inputs |
+|---|---:|---:|---:|---:|---:|
+| NVFP4 | 1 | 6 | 9 | 3 | 4 to 32, then 65 |
+| Q4 G64 | 9 | 9 | 65 | 9 | 9 |
+| Q5 G64 | 9 | 9 | 9 | 9 | 9 |
+| Q6 G64 | 2 | 2 | 2 | 2 | 2 |
+| FP8 | 5 | 10 | 9 | 4 | 5 |
+| Q8 G32 | 17 | 33 | 48 | 64 | 33 |
+| BF16 | 17 | 8 | 17 | 23 | 17 |
+
+T2 keeps its own kernels. Up to 64 columns the products run on FP16 `mma` instructions; wider calls
+convert the weights to FP16 slabs for cuBLAS. Calls past eight columns hold workspace, and an
+activation of 2^16 or more adds what FP16 saturation took in FP32. The widths come from a Quadro RTX 6000 at 260 W, the median
+of seven calls a width at the dense 27B model's shapes, the MoE's Q8 ones and narrower matrices for
+Linear. The fused Q4 `gate_up` (34,816x5,120) takes 234 µs at four columns on its own kernel and 753
+here, and 8,928 against 2,200 at 128; NVFP4 `down` (5,120x17,408) takes 142 against 159 at four
+columns and 3,797 against 1,140 at 128. Some widths inside the bands lose: NVFP4 Linear of 5,120x17,408
+at two columns (148 µs against 117), NVFP4 LinearAdd at 17 (375 against 344), and Q4 Linear at 17 to
+24 (up to 38% on 4,096x5,120).
+
+These projections also take the prompt calls that `--prefill-a8` gives the integer kernels on newer
+cards. Three runs of Qwen3.8-27B in Q4 and Q5 read 4,115 tokens at 883, 866 and 864 tok/s with them
+and at 873, 855 and 841 with the integer kernels, with the same reply, and the activations stay in
+FP16. `--prefill-cublas` keeps its INT8 route on Turing: 1,210 tok/s on the same prompt.
+
 The Q8 G32 K-split contraction (`ops/linear/q8/q8_ksplit_mma.cuh`) forms its codes as FP16 pairs and
 runs FP16 MMA on tiles whose live activations are FP16 values, with the operands and order of the
 BF16 route, so the outputs are the same bits. It loads the next K group into registers during the
 current group's MMAs. A device profile can run any 8-column K-split tile on four K warps at four
 CTAs an SM (`q8_ksplit/<rows>x<k>` -> `kw4`, `ops/linear/q8/q8_ksplit_config.h`); the TITAN RTX
 profile does so where `ninfer-calibrate` measured it faster
-([TITAN RTX measurements](../performance/titan-rtx-2026-10.md)).
+([TITAN RTX measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html)).
+
+### Pascal tier (`60`, `61`)
+
+A Pascal card has no tensor cores and a fixed 48 KiB per-block shared-memory limit (no >48 KiB
+dynamic shared-memory opt-in). It shares the pre-Turing route helpers (`ops/linear/sm70`, chosen by
+`sm70::enabled()` -> `current_device_pre_turing()`), the emulated warp primitives
+(`ops/common/sm70_emulation.cuh`, with `sm_60` software `dp4a` and `sm_61` native `dp4a`), and the
+cuBLAS wide projection path from `cublas_min_tokens()` (65) onward, while replacing Volta's WMMA
+and >48 KiB kernels with dedicated <=48 KiB FP32 SIMT units compiled into Pascal-only object
+libraries (`ninfer_ops_sm60`, `ninfer_causal_cache_sm60`, `ninfer_small_t_i8_sm60`):
+
+- Narrow native dense projections (`ops/linear/sm60/sm60_small.cu`) for all 9 weight formats,
+  `project` and fused `swiglu`, in both `RowSplit` and `RowSplitPanel` layouts with zero workspace.
+- Causal-cache prompt and split-KV small-T attention (`ops/softmax_attention/dense/causal_cache/sm60/`)
+  across all 9 supported KV formats (`bf16`, `int8`, `rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8`,
+  `fp8`, `nvfp4`, `k8v4`; rejects `bf16p`), including `Partial=true` for `--tensor-attention positions`.
+  The sealed formats' kernels
+  ([Sealed KV cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/sealed-kv.html)) are one
+  source for every target.
+- GGUF FlashAttention (`ops/linear/gguf/ggml_fattn_pascal.cuh`) across all KV formats and head widths
+  (`64..512`), while `sm_61` GGUF dense/MoE products stay on NInfer's `dp4a` MMQ/MMVQ routes.
+- Out-of-place `<=16 MiB` chunked scratch fallback in `src/artifact/permute_row_split.cu` when a
+  panel row exceeds 48 KiB SMEM (such as `Q8_G32_FP16` at `K=17408`).
 
 ### Volta tier (`70`)
 
@@ -105,44 +161,81 @@ A Volta card runs its own projection routes (`ops/linear/sm70`, chosen by `sm70:
 decode attention (`small_t_sm70_*.cuh`, in units compiled for `70-real` alone), its single-row
 prompt attention (`sm70/prompt.cu`) and its
 GGUF MoE matrix product (`ggml_bridge_sm70.cuh`, chosen in `moe_matrix_product` by the device's
-tier); those kernels' `mma.m8n8k4` bodies exist in the Volta image only. Its projection weights take the
+tier); those kernels' `mma.m8n8k4` bodies exist in the Volta image only, except the small-T
+projection's, which the Turing image has too. Its projection weights take the
 panel layout on the ranks whose device runs Volta's code (`apply_device_layouts`). Its route
 catalog holds the GDN prefill switches alone.
+
+### Ada FP8 (`89`)
+
+Both release matrices include `89`. CMake uses the requested architectures to enable
+the plain E4M3 `m16n8k32` instruction on Ada. The FP8 A8 projection kernels compile for
+`89` and, when present, `120a`. The native expert kernels also serve older GPUs with
+A16 activations, so they keep the full set of images, including a separate `89` image
+when the build shares common code with `86`.
+
+On Ada, the loader keeps stored A8 permissions only with `--ada-fp8`. The flag requires
+a build that lists `89`. Qwen3.5 rejects a rank that runs neither Ada nor Blackwell.
+Qwen4Exp uses A16 on that rank. Blackwell keeps its native routes with either setting.
+The unified shapes' A8 TMA schedules
+stay `120a`-only (`cp.async.bulk.tensor`, block-scaled MMA); a card without the `120a` image
+routes FP8 A8 through the legacy table's plain schedules at every width for the registered
+shapes (`ops/linear/common/route_table.h`). NVFP4 has no `sm_89` path and stays `120a`-only. The
+runtime-shape A8 route (a tensor-parallel rank's share of a projection, `fp8_general_a8`) is the
+unified TMA route alone, so Ada uses A16 for those shapes.
 
 ### Blackwell tier (`120a`)
 
 A card that runs the `120a` code also takes the FP8 A8 and NVFP4 W4A4 routes and the fast NVFP4
-prompt kernel (`NINFER_SM120_FP8`, `NINFER_SM120_NVFP4`: the build carries them). A stored A8 or
-A4 permission is kept only for a weight on such a rank (`apply_rank_policies`); elsewhere the
-weight runs its A16 route. The warp-specialized TMA kernels are compiled for `120a` alone
-(`ninfer_nvfp4_non_rdc`); the other Blackwell-only instructions compile as traps in the other
-images of the build (`NINFER_PRE_BLACKWELL_DEVICE`), which no launch reaches.
+prompt kernel (`NINFER_SM120_FP8`, `NINFER_SM120_NVFP4`: the build carries them). Only Blackwell ranks keep A4 permissions. They also keep stored A8 permissions
+regardless of `--ada-fp8`. The FP8 A8 MMA here is the block-scaled `kind::f8f6f4` form, against
+the plain E4M3 `m16n8k32` form the `sm_89` image runs ([Ada FP8](#ada-fp8-89)). The
+warp-specialized TMA kernels are compiled for `120a` alone (`ninfer_nvfp4_non_rdc`); the other
+Blackwell-only instructions compile as traps in the other images of the build
+(`NINFER_PRE_BLACKWELL_DEVICE`), which no launch reaches.
 
 ### Builds of several architectures
 
 A build may list several architectures, for a layer pipeline across cards of different tiers in
-one process (`--devices`): for example `70;75;80;86;89` with CUDA 12.8 or `75;80;86;89;120a` with
+one process (`--devices`): for example `60;61;70;75;80;86;89` with CUDA 12.8 or `75;80;86;89;120a` with
 CUDA 13.1. CUDA loads on each card the image of the newest listed architecture that the card runs,
 and the host follows that image's tier for every launch, so each card runs the kernels, routes,
 route catalog and built-in profile of its own single-architecture build. The route catalog and its
 digest are per tier (`calibration_route_catalog`), so a calibrated profile entry applies to the
 same card in any build that runs it on the same tier. `DeviceContext` admits ranks of different
-compute capabilities when each runs the build's code (`docs/maintainer/pipeline-stages.md`).
+compute capabilities when each runs the build's code ([pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html)).
 Compile time and binary size grow with the number of architectures.
 
-Objects carry machine code for every listed architecture and PTX for one: 89, or the newest listed
-architecture below it. The driver compiles that PTX at load time for a card outside the list, such
+Most objects carry machine code for each listed architecture. A card of `sm_89`
+runs `sm_86` code, and the compiler emits the same instructions for both except where a kernel
+converts FP8 values: one instruction on `sm_89`, a software routine on `sm_86` that makes an FP8
+kernel up to eight times as long. A build that lists both 86 and 89 therefore compiles `sm_89` code
+for FP8 tensor-core instructions and units that convert FP8 values, including FP8 weights, NVFP4
+scales and the KV formats with FP8 or NVFP4 planes (`ninfer_cuda_fp8_units` in `cmake/NinferTargets.cmake`, called by the targets'
+CMake files). `src/ops/common/fp8_device.cuh`, through which device code takes the vendor's FP8
+conversions, stops the compilation of any other unit of such a build. In release 2026-12-06.7,
+96 % of the kernels had identical `sm_86` and `sm_89` code, and an RTX 4090 that ran the `sm_86`
+images of every unit, the FP8 ones included, decoded Ternary Bonsai 2 27B within 0.4 % and
+Qwen4-35B-A3B within 0.5 % of its `sm_89` images. `sm_80` code does not replace `sm_86` code the
+same way: on an RTX 3090 it decoded 0.6-0.9 % slower and started answers 1.5-4.6 % later.
+
+With `NINFER_CUDA_PTX=ON`, the default, the objects also carry PTX for one architecture, the newest
+generated one below `120a`. The driver compiles it at load time for a card outside the list, such
 as a Hopper or data-center Blackwell card. `compute_120a` PTX would run only where the `sm_120a`
-code already runs, and older PTX only on cards that the newer PTX serves too. CMake therefore
-compiles `CMAKE_CUDA_ARCHITECTURES` as `<arch>-real` entries beside the one PTX architecture;
-`NINFER_ARCHITECTURES` keeps the listed names for `--version`, the refusal of an unsupported
-device and the portable launchers' `architectures.txt`.
+code already runs, and older PTX only on cards that the newer PTX serves too. The release packages
+are built with `NINFER_CUDA_PTX=OFF`: their launchers admit only the cards that `architectures.txt`
+lists, and PTX was a quarter of their device code.
+
+`CMAKE_CUDA_ARCHITECTURES` holds the generated set, `<arch>-real` entries beside the one PTX
+architecture; `NINFER_ARCHITECTURES` keeps the listed names for `--version`, the refusal of an
+unsupported device and the portable launchers' `architectures.txt`.
 
 In a build of several architectures, a route family whose kernels only one tier launches compiles
 for that tier alone, without PTX (`ninfer_ops_route_family` in `src/ops/CMakeLists.txt`): the FP8
-A8 and NVFP4 W4A4/A4 units and the fast NVFP4 prompt kernel for `120a`, and the Volta projections
-(`src/ops/linear/sm70/`) for `70`, or for the first listed architecture in a build without 70,
-where they link and never run. Their entry points refuse, or their route predicates decline, every
+A8 and NVFP4 W4A4/A4 units and the fast NVFP4 prompt kernel for `120a`, and the FP16 projections
+(`src/ops/linear/sm70/`) for the listed ones of `60`, `61`, `70` and `75` (the small-T kernels for
+`70` and `75`), or for the first listed architecture in a build without them, where they link and
+never run. Their entry points refuse, or their route predicates decline, every
 other card before a kernel launch, and the tier definitions stay those of the whole build, so every
 gate decides as in a single-architecture build. CUDA 13 gives every translation unit its own host
 stub of a template kernel (`-static-global-template-stub`). CUDA 12 merges the stubs of identical
@@ -150,26 +243,24 @@ instantiations, and the runtime may then look a kernel up in the module that has
 architectures, so under CUDA 12 (the Volta family) a kernel template that such a unit instantiates
 must not be launched on another tier's card from any other unit.
 
-`NINFER_CUDA_PRUNE_PTX=ON` runs NVIDIA `nvprune` on CUDA static archives before host linking.
-It retains all configured SASS targets and host code, and removes PTX. Object-cache entries remain
-unmodified. Windows release builds enable it to reduce image size; local and Linux builds default
-to OFF and keep the one PTX architecture described above. A pruned build needs a GPU compatible with one of its SASS images, with no PTX fallback
-for other targets.
+In multi-tier builds with PTX off and CUDA 12.9 or later, the unified-only Q4, Q5, Q8 and
+BF16 Linear and fused projection units omit images for Pascal and Turing. Both routers select
+legacy schedules on those cards, even when a caller forces the unified table. The other tiers
+keep their images. CUDA 12.9 sets `--static-global-template-stub=true` on these units to keep
+their template launches local. NVFP4 retains its images because its INT8 policy can reach
+unified launches from legacy schedules.
 
-Windows releases also enable `NINFER_WINDOWS_KERNEL_DLL` (local default OFF). The GGML kernels
+Windows releases enable `NINFER_WINDOWS_KERNEL_DLL` (local default OFF). The GGML kernels
 and the INT8-family small-T attention units use a shared library, `ninfer_kernels`, with the same
 architecture set, while the other components remain static. The Windows loader refuses a PE image
-whose `SizeOfImage` exceeds `0x77000000` (1904 MiB), below the linker's 2 GiB; the attention
-units hold more than half of the device code, so the split keeps both the runtime DLL and the
-kernel DLL within that limit. The DLL composition lives at the end of `src/ops/CMakeLists.txt`.
+whose `SizeOfImage` exceeds `0x77000000` (1904 MiB), below the linker's 2 GiB; the split keeps
+both the runtime DLL and the kernel DLL within that limit. The DLL composition lives at the end of `src/ops/CMakeLists.txt`.
 The GGML bridge exposes functions and plain values; it imports no mutable globals or virtual
-tables. CMake exports those functions and stages the DLL beside consumers. The GGML objects are
-not passed to `nvprune`, which accepts static archives and relocatable objects, so they retain
-PTX. Their compilation uses an object library with the static build's target name and flags; the
-DLL target links those objects. DLL export definitions therefore do not affect the CUDA
-compilation target.
-The attention units form the static archive `ninfer_small_t_i8`, pruned like the other archives
-and linked whole into the DLL (`ninfer_export_archive_instantiations` in
+tables. CMake exports those functions and stages the DLL beside consumers. Their compilation uses
+an object library with the static build's target name and flags; the DLL target links those
+objects. DLL export definitions therefore do not affect the CUDA compilation target.
+The attention units form the static archive `ninfer_small_t_i8`, linked whole into the DLL
+(`ninfer_export_archive_instantiations` in
 `cmake/NinferTargets.cmake`). `dumpbin` lists the archive's public symbols, and a
 module-definition file names only the explicit instantiations of `launch_small_t_i8_tiled`,
 `launch_small_t_i8_pipelined` and `launch_small_t_i8_sm70`, one per unit; CMake merges it into the
@@ -190,9 +281,9 @@ The compile PDB is fixed to `CMakeFiles/ninfer_ggml_quants.dir/ninfer_ggml_quant
 CMake otherwise changes `/Fd`
 from the static library's named PDB to a directory for object libraries, changing the cache key.
 
-Product commands and prerequisites are in the README's [Quick start](../../README.md#quick-start) and
-[Building](../../README.md#building) sections; test and measurement workflows live in
-[tests](../../tests/README.md) and [benchmarks](../../bench/README.md).
+Product commands and prerequisites are in the README's [Quick start](https://iamwavecut.github.io/ninfer-all/#quick-start) and
+[Building](https://iamwavecut.github.io/ninfer-all/#building) sections; test and measurement workflows live in
+[tests](https://iamwavecut.github.io/ninfer-all/tests/) and [benchmarks](https://iamwavecut.github.io/ninfer-all/bench/).
 
 ## Configuration
 
@@ -206,22 +297,23 @@ The default configuration is Release. Ninja links and archives share the single-
 | `NINFER_BUILD_APPS` | ON | CLI, HTTP server, perplexity evaluator and `ninfer-calibrate` |
 | `BUILD_TESTING` | OFF | C++ tests and registered Python interoperability tests |
 | `NINFER_BUILD_BENCHMARKS` | OFF | Op, model, Engine and context-cost benchmarks |
-| `NINFER_STATIC_CUDA_LIBS` | OFF | Statically link CUDA runtime and cuBLAS |
+| `NINFER_STATIC_CUDA_LIBS` | OFF | Statically link CUDA runtime and cuBLAS; with `NINFER_CUDA_PTX=OFF` on Linux, cuBLAS without the code that the listed architectures do not run (`cmake/cublas_cards.py`, `nvprune`) |
 
 The opt-in kernel, build and platform options (`NINFER_SM120_NATIVE`, `NINFER_PDL`,
 `NINFER_MULTICALL`, the SFU and Windows options, and the rest) are listed in the
-[Linux build guide](../build-linux.md#build-options).
+[Linux build guide](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#build-options).
 
 Apps or tests enable the internal product support components: media acquisition, prompt input,
 logging and serving. This is one derived condition, not a separate user option. FFmpeg belongs
 to model media decoding and remains required when apps are disabled. Mbed TLS and spdlog are
-needed only for product support. A Python 3 interpreter is found when tests are configured. The larger Python
-pytest suites and conversion/evaluation scripts run separately from CMake and CTest.
+needed only for product support. A Python 3 interpreter is found when tests are configured or the
+build reduces cuBLAS. The larger Python pytest suites and conversion/evaluation scripts run
+separately from CMake and CTest.
 
 Python 3.11 describes the maintained environment, not a configuration version gate. The CUDA
 version gates refuse the releases that miscompile a target's kernels: a `120a` build refuses CUDA
 12.8 and 12.9 and CUDA 13.2.0 and 13.2.1, a build with `70` refuses CUDA 13
-([CUDA toolkits](../build-linux.md#cuda-toolkits) has the measurements). The generated
+([CUDA toolkits](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#cuda-toolkits) has the measurements). The generated
 `ninfer_build_id.h` records the compiler release and the architectures as `NINFER_TOOLCHAIN`, which
 `--version` and the startup log print.
 Windows builds find vcpkg's FFmpeg without imposing library version floors; Linux builds compile
@@ -296,7 +388,7 @@ project includes and the two CUDA archive policies.
 Component declaration order is not the execution dependency graph: CMake resolves named target
 links during generation. Model runtime can refer to the runtime support target declared later;
 support links core, while Engine links model runtime. The ownership and dependency contracts are
-defined by [Engine architecture](engine-architecture.md) and [Op development](op-development.md).
+defined by [Engine architecture](https://iamwavecut.github.io/ninfer-all/docs/maintainer/engine-architecture.html) and [Op development](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html).
 
 ## Explicit source ownership
 
@@ -364,7 +456,7 @@ read carries no device code.
 contains the warp-specialized Linear, LinearSwiGLU and causal-attention NVFP4 sources that depend
 on `setmaxnreg` register transfer, which RDC would discard. Their owning family manifests register
 these sources into that target; host launchers connect them to the normal Ops. No CUDA target
-records source lines unless `NINFER_CUDA_LINEINFO=ON` ([build options](../build-linux.md#build-options)).
+records source lines unless `NINFER_CUDA_LINEINFO=ON` ([build options](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#build-options)).
 The tables change no machine code: the CUDA 13.4 Linux package of November 22, 2026 had the same
 109,406 kernel code sections with and without them. With them its runtime library took 2,566 MiB
 instead of 939 MiB, the sm_86 images 5,858 MiB expanded instead of 1,615 MiB, and on an RTX 3090

@@ -521,20 +521,33 @@ void context_kv_materialize_launch(
                                                      device_layers, envelope, key_scratch, stream);
             break;
         case Route::Mma96:
-            launch_mma<TuringShapes, 64, 96, 128, 6>(context, positions, counts, state_slots,
-                                                     device_layers, envelope, key_scratch, stream);
+            if (current_device_pascal()) {
+                launch_mma<TuringShapes, 64, 96, 64, 6>(context, positions, counts, state_slots,
+                                                        device_layers, envelope, key_scratch,
+                                                        stream);
+            } else {
+                launch_mma<TuringShapes, 64, 96, 128, 6>(context, positions, counts, state_slots,
+                                                         device_layers, envelope, key_scratch,
+                                                         stream);
+            }
             break;
         case Route::Fused64: {
-            // The 128-row tile stages 65 KiB with a 128-deep K block, past Turing's 64 KiB per
-            // block; a 64-deep block (32.5 KiB) keeps the tile, its quantization groups and fused
-            // epilogue.
-            constexpr int kBlockK = sizeof(MaterializeStorage<128, 64, 128>) <=
-                                            shape_max_shared_bytes_per_block(TuringShapes)
-                                        ? 128
-                                        : 64;
-            launch_mma<TuringShapes, 128, 64, kBlockK, 2>(context, positions, counts, state_slots,
-                                                          device_layers, envelope, key_scratch,
-                                                          stream);
+            // The 128-row tile stages 65 KiB with a 128-deep K block, past Turing's 64 KiB and
+            // Pascal's 48 KiB per block; a 64-deep block (32.5 KiB) keeps the tile, its
+            // quantization groups and fused epilogue.
+            if (current_device_pascal()) {
+                launch_mma<TuringShapes, 128, 64, 64, 2>(context, positions, counts, state_slots,
+                                                         device_layers, envelope, key_scratch,
+                                                         stream);
+            } else {
+                constexpr int kBlockK = sizeof(MaterializeStorage<128, 64, 128>) <=
+                                                shape_max_shared_bytes_per_block(TuringShapes)
+                                            ? 128
+                                            : 64;
+                launch_mma<TuringShapes, 128, 64, kBlockK, 2>(context, positions, counts,
+                                                              state_slots, device_layers, envelope,
+                                                              key_scratch, stream);
+            }
             return false;
         }
         case Route::Mma64:

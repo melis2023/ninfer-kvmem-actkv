@@ -352,15 +352,12 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
             .base                  = prefill_base,
             .cursor                = prefill_base,
             .disk_restore_frontier = request_plan.disk_restore_frontier,
-            .memory_restore_frontier = request_plan.memory_restore_frontier,
-            .memory_restore_generation = request_plan.memory_restore_generation,
             .prompt_tokens      = prompt_tokens,
             .initial_mtp_extent = initial_mtp_extent,
             .drafter_frontier   = drafter_frontier,
             .elapsed_seconds    = 0.0,
             .prepare_mtp        = request_plan.prepare_mtp,
             .reuse              = request_plan.reuse,
-            .reported_reuse_path = request_plan.summary.prefix_reuse_path,
             .mtp_bridge         = request_plan.mtp_bridge,
         };
         request.prefill.emplace(std::move(prefill));
@@ -375,6 +372,7 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
                     DeviceSpan{static_cast<std::byte*>(workspace_storage.base()) +
                                    workspace_plan.vision_bridge_offset,
                                workspace_plan.vision_bridge_bytes});
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
                 // The first item starts encoding on CPU threads while other lanes decode.
                 request.prefill->vision->submit_next_item();
             } else if (vision_broker) {
@@ -385,12 +383,14 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
                     DeviceSpan{static_cast<std::byte*>(workspace_storage.base()) +
                                    workspace_plan.vision_bridge_offset,
                                workspace_plan.vision_bridge_bytes});
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
             } else {
                 request.prefill->vision = std::make_unique<execution::VisionPrefillSession>(
                     device, parameters,
                     DeviceSpan{workspace_storage.base(), workspace_storage.capacity()},
                     *workspace_plan.vision, request.prefill->prompt, *request.prefill->vision_plan,
                     vision_handoff_peak_bytes);
+                request.prefill->vision->reuse_embeddings(vision_embeddings);
             }
         }
         request.prefill->elapsed_seconds =
@@ -2286,10 +2286,6 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
 
     // This is the unique physical publication point. ResourceManager still owns the logical
     // catalog capabilities and adopts them only after validating this terminal result.
-    if (!prepare_memory_materialization(transaction)) {
-        out.status = runtime::ContextTransactionStatus::InProgress;
-        return out;
-    }
     try {
         out.published.emplace(start_request(transaction));
         materialization_ledger_.clear();
@@ -2395,11 +2391,6 @@ bool ProgramImpl::vision_pending(SequenceHandle sequence) const noexcept {
 }
 
 bool ProgramImpl::wait_context_transfer() noexcept {
-    if (memory_io && memory_io->pending_jobs()) {
-        const auto epoch = memory_io->completion_epoch();
-        memory_io->wait_for_completion(epoch, std::chrono::milliseconds(1));
-        return true;
-    }
     bool submitted = false;
     if (const auto* transaction = std::get_if<MaterializationTransaction>(&context_transaction_)) {
         submitted = transaction->transfer_submitted;

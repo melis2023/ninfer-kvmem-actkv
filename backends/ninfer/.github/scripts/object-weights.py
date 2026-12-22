@@ -23,6 +23,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("logs", type=Path, nargs="+")
     parser.add_argument("--minimum", type=int, default=120)
+    parser.add_argument("--host-output", type=Path,
+                        help="Also write measured Linux host compile seconds by source path")
     args = parser.parse_args()
     weights = {}
     for root in args.logs:
@@ -38,6 +40,15 @@ def main():
                 key = object_key(parts[3])
                 seconds = round((int(parts[1]) - int(parts[0])) / 1000)
                 platform[key] = max(platform.get(key, 0), seconds)
+    if args.host_output:
+        host = {}
+        for key, seconds in weights.get("linux", {}).items():
+            source = re.sub(r"CMakeFiles/[^/]+[.]dir/", "", key)
+            if source.endswith((".cpp", ".cc", ".c")) and seconds > 1 and Path(source).is_file():
+                host[source] = max(host.get(source, 0), seconds)
+        if not host:
+            raise ValueError("No measured Linux host units")
+        args.host_output.write_text(json.dumps(host, sort_keys=True, indent=1) + "\n")
     kept = {platform: dict(sorted((key, seconds) for key, seconds in times.items()
                                   if seconds >= args.minimum))
             for platform, times in sorted(weights.items())}

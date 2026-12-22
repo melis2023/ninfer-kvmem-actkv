@@ -3,6 +3,7 @@
 #include "core/device_buffer.h"
 #include "core/weight_view.h"
 #include "models/deepseek_v41/vision_kernels.h"
+#include "ninfer/ops/softmax_attention.h"
 
 #include <algorithm>
 #include <cmath>
@@ -15,8 +16,6 @@ namespace {
 namespace vk = vision_kernels;
 
 constexpr std::size_t kAlign = 256;
-// The attention's scores and probabilities of a slice of query rows, all heads at once.
-constexpr std::size_t kAttentionBytes = std::size_t(128) << 20;
 
 std::size_t round_up(std::size_t value) { return (value + kAlign - 1) / kAlign * kAlign; }
 
@@ -35,22 +34,29 @@ void check_blas(cublasStatus_t status, const char* what) {
     }
 }
 
-// Query rows per attention slice of an image of n patches.
-int attention_rows(std::size_t n, std::size_t heads) {
-    return int(std::clamp<std::size_t>(kAttentionBytes / (heads * n * 6), 1, n));
+// Every row attends all n rows (the image's patches) in the dense flash Op: the rotated Q, K and V of a row
+// lie side by side in its 3 * hidden values, read in place, 16 heads of 64.
+void attention(__nv_bfloat16* rotated, int n, int h, __nv_bfloat16* attended, cudaStream_t stream) {
+    constexpr int d = 64, heads = 16;
+    const auto part = [&](int i) {
+        Tensor t(rotated + std::size_t(i) * h, DType::BF16, {d, heads, n});
+        t.nb[2] = std::int64_t(3) * h * std::int64_t(sizeof(__nv_bfloat16));
+        return t;
+    };
+    Tensor out(attended, DType::BF16, {d, heads, n});
+    ops::packed_softmax_attention(part(0), part(1), part(2), {d, heads, heads}, 0.125f, n, out,
+                                  stream);
 }
 
 // The scratch of one encode, as encode() allocates it: the residual and a block's input, then the
 // largest of its phases (each in its own scope).
 std::size_t scratch_bytes(const VisionConfig& c, std::size_t n) {
-    const std::size_t h = c.hidden_size, w = c.intermediate_size, heads = c.num_attention_heads;
+    const std::size_t h = c.hidden_size, w = c.intermediate_size;
     const std::size_t big = c.projection_dim;
     const std::size_t cells = std::min<std::size_t>(n, c.max_image_tokens);
-    const std::size_t rows  = std::size_t(attention_rows(n, heads));
     const std::size_t embed     = round_up(n * h * 4);
     const std::size_t attention = round_up(n * 3 * h * 4) + round_up(n * 3 * h * 2) +
-                                  round_up(n * h * 2) + round_up(heads * rows * n * 4) +
-                                  round_up(heads * rows * n * 2);
+                                  round_up(n * h * 2);
     const std::size_t mlp     = round_up(n * 2 * w * 4) + round_up(n * w * 2);
     const std::size_t aligner = round_up(cells * c.merged_features() * 2) + round_up(cells * big * 4) +
                                 round_up(cells * big * 2);
@@ -67,6 +73,9 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches)
         throw std::invalid_argument("deepseek_v41 vision: the model holds no vision tower");
     }
     if (max_patches == 0) { throw std::invalid_argument("deepseek_v41 vision: no patch capacity"); }
+    if (config_.num_attention_heads != 16 || config_.head_dim() != 64) {
+        throw std::invalid_argument("deepseek_v41 vision: the tower runs 16 heads of 64");
+    }
     const VisionWeights& w = *model.vision();
     const int h = int(config_.hidden_size), big = int(config_.projection_dim);
     const auto matrix = [&](WeightId id, int n, int k) {
@@ -201,7 +210,7 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_w, int grid_h, _
         throw std::invalid_argument("deepseek_v41 vision: invalid image grid");
     }
     const int h = int(config_.hidden_size), width = int(config_.intermediate_size);
-    const int heads = int(config_.num_attention_heads), d = int(config_.head_dim());
+    const int d = int(config_.head_dim());
     const int big = int(config_.projection_dim), r = int(config_.downsample_ratio);
     const float eps = config_.rms_norm_eps;
     const int rows = int(aligner_rows(grid_h)), columns = int(aligner_columns(grid_w));
@@ -225,9 +234,6 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_w, int grid_h, _
         vk::residual(residual, projected, patch_bias_, true, n, h, layers_.front().attention_norm,
                      eps, x, stream);
     }
-    const int slice    = attention_rows(std::size_t(n), std::size_t(heads));
-    const float scale  = 1.0f / std::sqrt(float(d));
-    const float one = 1.0f, zero = 0.0f;
     if (streamed_) { upload(0, 0); }
     for (std::size_t li = 0; li < layers_.size(); ++li) {
         const int slot = int(li % 2);
@@ -245,27 +251,7 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_w, int grid_h, _
             vk::rotate_qkv(qkv, layer.qkv_bias, n, grid_w, h, d,
                            static_cast<const float*>(inv_freq_.p), rotated, stream);
             __nv_bfloat16* attended = bf16(std::size_t(n) * h);
-            float* scores           = f32(std::size_t(heads) * slice * n);
-            __nv_bfloat16* p        = bf16(std::size_t(heads) * slice * n);
-            check_blas(cublasSetStream(blas_, stream), "cublasSetStream");
-            for (int first = 0; first < n; first += slice) {
-                const int m = std::min(slice, n - first);
-                // scores[head][i][j] = scale q_i . k_j over the head's D values.
-                check_blas(cublasGemmStridedBatchedEx(
-                               blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, m, d, &scale, rotated + h,
-                               CUDA_R_16BF, 3 * h, d, rotated + std::size_t(first) * 3 * h,
-                               CUDA_R_16BF, 3 * h, d, &zero, scores, CUDA_R_32F, n,
-                               std::int64_t(m) * n, heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                           "cublasGemmStridedBatchedEx (scores)");
-                vk::softmax_rows(scores, heads * m, n, p, stream);
-                // attended[first + i][head * D + c] = sum_j p[head][i][j] v_j[c].
-                check_blas(cublasGemmStridedBatchedEx(
-                               blas_, CUBLAS_OP_N, CUBLAS_OP_N, d, m, n, &one, rotated + 2 * h,
-                               CUDA_R_16BF, 3 * h, d, p, CUDA_R_16BF, n, std::int64_t(m) * n,
-                               &zero, attended + std::size_t(first) * h, CUDA_R_16BF, h, d, heads,
-                               CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                           "cublasGemmStridedBatchedEx (values)");
-            }
+            attention(rotated, n, h, attended, stream);
             gemm(attended, n, layer.output, qkv, h, stream);
             vk::residual(residual, qkv, layer.output_bias, false, n, h, layer.mlp_norm, eps, x,
                          stream);

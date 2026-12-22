@@ -2,6 +2,7 @@
 #include "models/qwen3_5/execution/vision.h"
 
 #include "core/device.h"
+#include "core/device_wait.h"
 #include "core/layout.h"
 #include "core/nvtx.h"
 #include "models/qwen3_5/program/vision_control.h"
@@ -18,11 +19,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace ninfer::models::qwen3_5::execution {
 namespace {
@@ -582,16 +585,23 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
     const qwen3_5::VisionItemControl& control = plan_.control->items[active->control_index];
     if (overlay_ != nullptr || cpu_ != nullptr) {
         if (!active_item_ || *active_item_ != active->prepared_item_index) {
-            if (submitted_item_ && *submitted_item_ == active->prepared_item_index) {
-                // Submitted ahead of this unit: the encode already ran beside other lanes.
-                host_result_ =
-                    overlay_ != nullptr ? overlay_->complete_item() : cpu_->complete_item();
-                submitted_item_.reset();
+            const bool submitted =
+                submitted_item_ && *submitted_item_ == active->prepared_item_index;
+            active_lease_ =
+                submitted ? std::exchange(submitted_lease_, {}) : kept_embeddings(*active);
+            if (active_lease_) {
+                host_result_ = std::as_bytes(active_lease_.span());
             } else {
                 const auto& payload = prompt_.media_payloads[active->prepared_item_index];
-                host_result_ = overlay_ != nullptr ? overlay_->encode_item(payload->span(), control)
-                                                   : cpu_->encode_item(payload, control);
+                // An item submitted ahead of this unit already ran beside other lanes.
+                host_result_ =
+                    submitted
+                        ? (overlay_ != nullptr ? overlay_->complete_item() : cpu_->complete_item())
+                    : overlay_ != nullptr ? overlay_->encode_item(payload->span(), control)
+                                          : cpu_->encode_item(payload, control);
+                keep_embeddings(*active, host_result_);
             }
+            if (submitted) { submitted_item_.reset(); }
             active_use_end_ = active->end;
             // The following item encodes on CPU threads while this one's chunks prefill.
             if (cpu_ != nullptr) { submit_cpu_item(next_use_ + 1U); }
@@ -603,18 +613,40 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
     Tensor output = VisionContext::bind_output(workspace_, workspace_plan_, control.merged_count);
 
     if (!active_item_ || *active_item_ != active->prepared_item_index) {
-        const auto& payload = prompt_.media_payloads[active->prepared_item_index];
-        timers_.emplace_back(device_);
-        timers_.back().start();
-        context_->encode(VisionItemView{payload->span(), &control}, output, workspace_,
-                         workspace_plan_);
-        timers_.back().record_stop();
+        if (const runtime::VisionEmbeddingLease kept = kept_embeddings(*active)) {
+            CUDA_CHECK(cudaMemcpyAsync(output.data, kept.data.get(), output.bytes(),
+                                       cudaMemcpyHostToDevice, device_.stream));
+        } else {
+            const auto& payload = prompt_.media_payloads[active->prepared_item_index];
+            timers_.emplace_back(device_);
+            timers_.back().start();
+            context_->encode(VisionItemView{payload->span(), &control}, output, workspace_,
+                             workspace_plan_);
+            timers_.back().record_stop();
+            if (embeddings_.cache != nullptr) {
+                embeddings_.cache->capture(
+                    embedding_key(*active), [&](std::span<std::uint16_t> host) {
+                        CUDA_CHECK(cudaMemcpyAsync(host.data(), output.data, host.size_bytes(),
+                                                   cudaMemcpyDeviceToHost, device_.stream));
+                        CUDA_CHECK(ninfer::wait_for_stream(device_.stream));
+                    });
+            }
+        }
         active_item_          = active->prepared_item_index;
         active_handoff_bytes_ = output.bytes();
         handoff_peak_bytes_   = std::max(handoff_peak_bytes_, active_handoff_bytes_);
         encoded_payloads_pending_release_.push_back(active->prepared_item_index);
     }
     return VisionChunk{static_cast<std::int32_t>(end - begin), &control, output, {}};
+}
+
+bool VisionPrefillSession::touches_item(std::uint32_t begin,
+                                        std::uint32_t nominal_length) const noexcept {
+    const std::uint64_t end = static_cast<std::uint64_t>(begin) + nominal_length;
+    for (std::size_t use = next_use_; use < plan_.uses.size(); ++use) {
+        if (plan_.uses[use].end > begin) { return plan_.uses[use].begin < end; }
+    }
+    return false;
 }
 
 Tensor VisionPrefillSession::bridge_column(const VisionChunk& chunk, std::int32_t column) {
@@ -642,11 +674,16 @@ void VisionPrefillSession::submit_next_item() {
     }
     // One pinned result slot per session: an item may be submitted only while no other item's
     // embeddings are still being consumed by the prefill.
-    if (overlay_ == nullptr || overlay_->pending() || active_item_ ||
+    if (overlay_ == nullptr || overlay_->pending() || active_item_ || submitted_item_ ||
         next_use_ >= plan_.uses.size()) {
         return;
     }
     const VisionUseSpan& use = plan_.uses[next_use_];
+    submitted_lease_         = kept_embeddings(use);
+    if (submitted_lease_) {
+        submitted_item_ = use.prepared_item_index;
+        return;
+    }
     const auto& payload      = prompt_.media_payloads[use.prepared_item_index];
     if (!payload) { return; }
     if (overlay_->submit_item(payload->span(), plan_.control->items[use.control_index])) {
@@ -655,12 +692,38 @@ void VisionPrefillSession::submit_next_item() {
 }
 
 void VisionPrefillSession::submit_cpu_item(std::size_t use_index) {
-    if (cpu_->pending() || use_index >= plan_.uses.size()) { return; }
+    if (cpu_->pending() || submitted_item_ || use_index >= plan_.uses.size()) { return; }
     const VisionUseSpan& use = plan_.uses[use_index];
     const auto& payload      = prompt_.media_payloads[use.prepared_item_index];
     if (!payload || (active_item_ && *active_item_ == use.prepared_item_index)) { return; }
-    cpu_->submit_item(payload, plan_.control->items[use.control_index]);
+    submitted_lease_ = kept_embeddings(use);
+    if (!submitted_lease_) { cpu_->submit_item(payload, plan_.control->items[use.control_index]); }
     submitted_item_ = use.prepared_item_index;
+}
+
+runtime::VisionEmbeddingKey VisionPrefillSession::embedding_key(const VisionUseSpan& use) const {
+    const auto& payload = prompt_.media_payloads[use.prepared_item_index];
+    if (!payload) { return {}; }
+    return embeddings_.key(prompt_.vision_items[use.prepared_item_index], *payload, 0,
+                           plan_.control->items[use.control_index].merged_count,
+                           static_cast<std::uint64_t>(workspace_plan_.output_hidden));
+}
+
+runtime::VisionEmbeddingLease
+VisionPrefillSession::kept_embeddings(const VisionUseSpan& use) const {
+    return embeddings_.cache != nullptr ? embeddings_.cache->lookup(embedding_key(use))
+                                        : runtime::VisionEmbeddingLease{};
+}
+
+void VisionPrefillSession::keep_embeddings(const VisionUseSpan& use,
+                                           std::span<const std::byte> encoded) {
+    if (embeddings_.cache == nullptr) { return; }
+    embeddings_.cache->capture(embedding_key(use), [&](std::span<std::uint16_t> host) {
+        if (encoded.size() < host.size_bytes()) {
+            throw std::logic_error("a Vision item's embeddings are shorter than its tokens");
+        }
+        std::memcpy(host.data(), encoded.data(), host.size_bytes());
+    });
 }
 
 bool VisionPrefillSession::vision_pending() const {
@@ -674,28 +737,6 @@ bool VisionPrefillSession::vision_pending() const {
 
 VisionOverlayWindowStats VisionPrefillSession::overlay_stats() const noexcept {
     return overlay_ != nullptr ? overlay_->stats() : VisionOverlayWindowStats{};
-}
-
-void VisionPrefillSession::rewind(std::uint32_t begin) {
-    if (overlay_ || begin >= prompt_.token_ids.size()) {
-        throw std::logic_error("Vision replay requires resident or CPU Vision and a valid prefill frontier");
-    }
-    // A prefetched CPU result belongs to the old forward cursor. Join its worker
-    // before discarding that association and re-encoding retained query payloads.
-    if (cpu_ && submitted_item_) {
-        (void)cpu_->complete_item();
-        submitted_item_.reset();
-    }
-    next_use_ = 0;
-    while (next_use_ < plan_.uses.size() && plan_.uses[next_use_].end <= begin) ++next_use_;
-    for (auto use = next_use_; use < plan_.uses.size(); ++use) {
-        if (!prompt_.media_payloads.at(plan_.uses[use].prepared_item_index))
-            throw std::logic_error("Vision query replay lost an unconsumed media payload");
-    }
-    retire_handoff();
-    prepared_end_ = begin;
-    active_use_end_ = 0;
-    encoded_payloads_pending_release_.clear();
 }
 
 void VisionPrefillSession::release_encoded_media_payloads() noexcept {

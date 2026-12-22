@@ -70,6 +70,29 @@ void argmax_launch(const Tensor& logits, Tensor& out, std::int32_t valid_rows,
     argmax_typed_launch<__nv_bfloat16>(logits, out, valid_rows, stream);
 }
 
+void argmax_shard_launch(const Tensor& logits, std::int32_t first_row, std::int32_t valid_rows,
+                         Tensor& keys, cudaStream_t stream) {
+    auto* out = static_cast<unsigned long long*>(keys.data);
+    CUDA_CHECK(cudaMemsetAsync(out, 0, keys.bytes(), stream));
+    if (valid_rows == 0) { return; }
+    const auto tiles = (static_cast<std::int64_t>(valid_rows) + 511) / 512;
+    for_each_token_slice(logits.ne[1], 1, [&](int offset, int count) {
+        const auto* rows = static_cast<const unsigned short*>(logits.data) +
+                           static_cast<std::int64_t>(offset) * logits.ne[0];
+        argmax_shard_kernel<<<dim3(tiles, count), 128, 0, stream>>>(rows, logits.ne[0], valid_rows,
+                                                                    first_row, out + offset);
+        CUDA_CHECK(cudaGetLastError());
+    });
+}
+
+void argmax_merge_shards_launch(const Tensor& keys, Tensor& tokens, cudaStream_t stream) {
+    const auto blocks = (static_cast<std::int64_t>(keys.ne[0]) + 127) / 128;
+    argmax_merge_shards_kernel<<<blocks, 128, 0, stream>>>(
+        static_cast<const unsigned long long*>(keys.data), keys.ne[0], keys.ne[1],
+        static_cast<int*>(tokens.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void argmax_second_launch(const Tensor& logits, const Tensor& first, Tensor& second,
                           std::int32_t valid_rows, cudaStream_t stream) {
     for_each_token_slice(logits.ne[1], 1, [&](int offset, int count) {

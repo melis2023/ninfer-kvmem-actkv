@@ -2,8 +2,9 @@
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "core/device.h"
+#include "core/device_readback.h"
 #include "core/host_kv_arena.h"
-#include "core/snapshot_checksum.h"
+#include "core/snapshot_file.h"
 #include "models/load_options.h"
 
 #include <cuda_runtime_api.h>
@@ -45,10 +46,13 @@ namespace {
 constexpr char kSessionSnapshotMagic[8]         = {'N', 'I', 'N', 'F', 'S', 'E', 'S', '1'};
 // Version 3 binds the RoPE scaling profile and the text KV planes' sizes in the configuration
 // block; version 4 stores the word-wise prefix shortlist digests; version 5 the LoRA adapter key
-// the session ran under.
-constexpr std::uint32_t kSessionSnapshotVersion = 5;
+// the session ran under; version 6 leaves the checksum to the slot file (core/snapshot_file.h).
+constexpr std::uint32_t kSessionSnapshotVersion = 6;
 constexpr std::size_t kMaximumModelBindingBytes = 4096;
 constexpr std::uint32_t kMaximumSnapshotAnchors = 64;
+// The device copies of a save move through page-locked pieces of this size, or of one KV page
+// where that is larger.
+constexpr std::size_t kSnapshotPieceBytes = std::size_t{16} << 20U;
 
 class SnapshotWriter {
 public:
@@ -63,14 +67,6 @@ public:
     void pod(T value) {
         static_assert(std::is_trivially_copyable_v<T>);
         bytes(&value, sizeof(T));
-    }
-
-    // Sizes a payload region the caller fills once the whole image is sized, so no asynchronous
-    // copy ever records a destination the vector later reallocates away.
-    std::size_t reserve_payload(std::size_t count) {
-        const std::size_t offset = out_.size();
-        out_.resize(out_.size() + count);
-        return offset;
     }
 
 private:
@@ -564,7 +560,8 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
     SessionSnapshot snapshot;
     snapshot.tokens         = session.tokens;
     snapshot.session_digest = ledger_prefix_digest(ledger);
-    SnapshotWriter writer(snapshot.bytes);
+    std::vector<std::uint8_t> metadata;
+    SnapshotWriter writer(metadata);
     writer.bytes(kSessionSnapshotMagic, sizeof(kSessionSnapshotMagic));
     writer.pod(kSessionSnapshotVersion);
     writer.pod<std::uint32_t>(static_cast<std::uint32_t>(model_binding.size()));
@@ -598,35 +595,42 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
     writer.pod<std::int32_t>(rewrite_image);
     for (const std::int32_t index : anchor_images) { writer.pod<std::int32_t>(index); }
 
-    const std::size_t state_offset =
-        writer.reserve_payload(state_layout.image_bytes * unique_states.size());
-    const std::size_t text_kv_offset =
-        writer.reserve_payload(config.text_page_stride * session.text_pages);
+    const std::size_t text_kv_offset = state_layout.image_bytes * unique_states.size();
     const std::size_t backend_kv_offset =
-        writer.reserve_payload(config.backend_page_stride * session.backend_pages);
-    const std::size_t checksum_offset = writer.reserve_payload(sizeof(std::uint64_t));
+        text_kv_offset + static_cast<std::size_t>(config.text_page_stride) * session.text_pages;
+    const HostBytes payload(backend_kv_offset +
+                            static_cast<std::size_t>(config.backend_page_stride) *
+                                session.backend_pages);
+    auto* const base = reinterpret_cast<std::byte*>(payload.data());
 
     // The catalogued images and pages are immutable and no transaction is open, but the unit that
     // last wrote them may still be in flight on the compute streams, which also order these
     // copies behind it.
     const RankStreams streams = compute_streams;
-    std::uint8_t* const base  = snapshot.bytes.data();
+    DeviceReadback readback(device, streams,
+                            std::max({kSnapshotPieceBytes, text_layout.page_stride,
+                                      backend_layout ? backend_layout->page_stride : 0}),
+                            payload.size());
     for (std::size_t index = 0; index < unique_states.size(); ++index) {
-        const StateImageHandle image  = unique_states[index];
-        std::uint8_t* const image_out = base + state_offset + index * state_layout.image_bytes;
+        const StateImageHandle image = unique_states[index];
+        std::byte* const image_out   = base + index * state_layout.image_bytes;
         if (state_store->residency(image) == StateReplicaResidency::HostOnly) {
             const std::optional<qwen3_5::HostStateImageConstView> view =
                 state_store->host_view(image);
             if (!view || view->data == nullptr) {
                 throw std::logic_error("retained session StateImage has no published Host replica");
             }
-            std::memcpy(image_out, view->data, state_layout.image_bytes);
-        } else {
-            state_images->copy_to_host(
-                state_store->physical_slot(image),
-                qwen3_5::HostStateImageView{reinterpret_cast<std::byte*>(image_out),
-                                            &state_layout},
-                streams);
+            readback.copy(image_out, view->data, state_layout.image_bytes);
+            continue;
+        }
+        for (std::size_t begin = 0; begin < state_layout.image_bytes;) {
+            const std::size_t count =
+                std::min(readback.piece_bytes(), state_layout.image_bytes - begin);
+            readback.read(image_out + begin, count, [&](std::byte* staging) {
+                state_images->copy_to_host_range(state_store->physical_slot(image), begin, count,
+                                                 staging, streams);
+            });
+            begin += count;
         }
     }
 
@@ -638,16 +642,17 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
                                         const HostKVPageLayout& layout,
                                         std::size_t payload_offset) {
         const DeviceKVPagePool& pool = pages.physical_pool();
+        const std::size_t run_pages  = readback.piece_bytes() / layout.page_stride;
+        const auto page_out          = [&](std::uint32_t page) {
+            return base + payload_offset + static_cast<std::size_t>(page) * layout.page_stride;
+        };
         std::vector<DeviceKVPageHandle> run;
-        run.reserve(page_count);
+        run.reserve(run_pages);
         std::uint32_t run_begin = 0;
         const auto flush_run    = [&] {
-            if (run.empty()) { return; }
-            pool.copy_to_host(std::span<const DeviceKVPageHandle>(run.data(), run.size()),
-                              reinterpret_cast<std::byte*>(
-                                  base + payload_offset +
-                                  static_cast<std::size_t>(run_begin) * layout.page_stride),
-                              layout, streams);
+            readback.read(
+                page_out(run_begin), run.size() * layout.page_stride,
+                [&](std::byte* staging) { pool.copy_to_host(run, staging, layout, streams); });
             run.clear();
         };
         for (std::uint32_t page = 0; page < page_count; ++page) {
@@ -655,6 +660,7 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
             if (pages.device_resident(logical)) {
                 if (run.empty()) { run_begin = page; }
                 run.push_back(pages.physical(logical));
+                if (run.size() == run_pages) { flush_run(); }
                 continue;
             }
             flush_run();
@@ -668,10 +674,10 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
                 replica.page_offset >= view.page_count()) {
                 throw std::logic_error("retained session Host replica layout is inconsistent");
             }
-            std::memcpy(base + payload_offset + static_cast<std::size_t>(page) * layout.page_stride,
-                        view.data() +
-                            static_cast<std::size_t>(replica.page_offset) * layout.page_stride,
-                        layout.page_stride);
+            readback.copy(page_out(page),
+                          view.data() +
+                              static_cast<std::size_t>(replica.page_offset) * layout.page_stride,
+                          layout.page_stride);
         }
         flush_run();
     };
@@ -681,10 +687,9 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
         copy_address_pages(*backend_kv_addresses, *backend_kv_pages, *sequence.kv->backend,
                            session.backend_pages, *backend_layout, backend_kv_offset);
     }
-    synchronize_streams(streams);
-    const std::uint64_t checksum =
-        snapshot_checksum(std::span<const std::uint8_t>(snapshot.bytes.data(), checksum_offset));
-    std::memcpy(snapshot.bytes.data() + checksum_offset, &checksum, sizeof(checksum));
+    readback.finish();
+    snapshot.bytes.append(std::move(metadata));
+    snapshot.bytes.append(payload.share(0), payload.size());
     return snapshot;
 }
 
@@ -704,21 +709,11 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
             "session restore is not available with the hybrid prefix cache");
     }
 
-    if (snapshot.size() < sizeof(kSessionSnapshotMagic) + sizeof(std::uint64_t)) {
-        throw std::invalid_argument("session snapshot is truncated");
-    }
-    const std::span<const std::uint8_t> body = snapshot.first(snapshot.size() - sizeof(std::uint64_t));
-    std::uint64_t stored_checksum            = 0;
-    std::memcpy(&stored_checksum, snapshot.data() + body.size(), sizeof(stored_checksum));
-    SnapshotReader reader(body);
+    SnapshotReader reader(snapshot);
     char magic[sizeof(kSessionSnapshotMagic)] = {};
     reader.bytes(magic, sizeof(magic));
     if (std::memcmp(magic, kSessionSnapshotMagic, sizeof(magic)) != 0) {
         throw std::invalid_argument("file is not a session snapshot");
-    }
-    // Verified before anything is allocated or uploaded.
-    if (snapshot_checksum(body) != stored_checksum) {
-        throw std::invalid_argument("session snapshot is corrupt: checksum mismatch");
     }
     if (reader.pod<std::uint32_t>() != kSessionSnapshotVersion) {
         throw std::invalid_argument("session snapshot version is unsupported");
@@ -908,11 +903,16 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
     }
 
     DeviceKVPagePool& text_device_pool = text_kv_pages->physical_pool();
-    if (text_device_pool.available_pages() < session.text_pages ||
-        (backend_layout &&
-         backend_kv_pages->physical_pool().available_pages() < session.backend_pages)) {
-        throw std::invalid_argument(
-            "session snapshot does not fit the free KV capacity; evict other sessions first");
+    const auto missing_pages           = [](DeviceKVPagePool& pool, std::uint32_t wanted) {
+        return wanted - std::min(wanted, pool.available_pages());
+    };
+    const std::uint32_t missing_text = missing_pages(text_device_pool, session.text_pages);
+    const std::uint32_t missing_backend =
+        backend_layout ? missing_pages(backend_kv_pages->physical_pool(), session.backend_pages)
+                       : 0U;
+    if (missing_text != 0 || missing_backend != 0) {
+        throw runtime::SessionCapacityShortfall("session snapshot does not fit the KV capacity",
+                                                missing_text, missing_backend);
     }
 
     // Page uploads go through a temporarily activated address space, which needs an execution
@@ -967,9 +967,8 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
         };
         state = stage_image(image_payloads[static_cast<std::size_t>(endpoint_image)]);
         if (!state) {
-            throw std::invalid_argument(
-                "session snapshot does not fit the free state capacity; evict other sessions "
-                "first");
+            throw runtime::SessionCapacityShortfall(
+                "session snapshot does not fit the state capacity", 0, 0);
         }
 
         const std::uint32_t anchor_capacity =
@@ -1055,7 +1054,6 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
         sequence.text_kv_valid           = session.text_kv_valid;
         sequence.mtp_kv_valid            = session.mtp_kv_valid;
         sequence.dflash_context_frontier = 0;
-        sequence.dflash_context_floor    = 0;
         sequence.rope_delta              = session.rope_delta;
         sequence.mtp_draft_count         = 0;
         sequence.mtp_drafts_pending      = false;

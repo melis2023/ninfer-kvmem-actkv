@@ -48,7 +48,7 @@ def _small(path: Path) -> dict:
         }
     ]
     with ArtifactWriter(
-        path, specs, components=components, bindings=bindings, uses=uses
+        path, specs, components=components, bindings=bindings, uses=uses, version=3
     ) as writer:
         writer.write_object("w", struct.pack("<4H", 0, 0x8000, 0x3F80, 0x7FC1))
         writer.write_object("scale", struct.pack("<f", 2.0))
@@ -97,6 +97,7 @@ def test_shards_use_recorded_names_and_open_only_when_needed(tmp_path):
         components={"text": {"config": {}, "resources": {"data": "data"}}},
         bindings={},
         max_file_bytes=12288,
+        version=3,
     ) as writer:
         writer.write_object(
             "data", (payload[:5000], payload[5000:9000], payload[9000:])

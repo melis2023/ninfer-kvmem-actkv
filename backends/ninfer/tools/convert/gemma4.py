@@ -615,7 +615,8 @@ def build_model(base, gguf: GGUFFile, *, mtp: GGUFFile | None = None,
 def gemma4_gguf(model, recipe, sources):
     """Every matrix keeps its GGUF blocks; vectors are FP32. Q, K and V of a layer share one parent
     when the GGUF stores them in one format (a mixed-format quantization such as Q4_K_M keeps V
-    apart), and the dense FFN's gate and up rows share one. A DFlash or DSpark drafter's
+    apart), and an MLP's gate and up rows share one when their formats match (a mixed-format
+    quantization may store up in a wider format than gate). A DFlash or DSpark drafter's
     projections become Q8_G32 rows (grouped absmax, FP16 scales); its norms and Markov tables stay
     BF16 as stored."""
 
@@ -657,9 +658,8 @@ def gemma4_gguf(model, recipe, sources):
             recipe.group([a + "query", a + "key", a + "value"])
         mlps += [f"vision/layers/{i}/mlp/" for i in range(layers)]
     for p in mlps:
-        if formats[p + "gate"] != formats[p + "up"]:
-            raise ValueError(f"{p}: gate and up are stored in different formats")
-        recipe.group([p + "gate", p + "up"])
+        if formats[p + "gate"] == formats[p + "up"]:
+            recipe.group([p + "gate", p + "up"])
 
 
 RECIPES = {"gemma4_gguf": gemma4_gguf}

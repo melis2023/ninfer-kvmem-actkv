@@ -202,17 +202,18 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
 
     const std::uint64_t columns = stage_boundary_columns(plan);
     const std::size_t hidden = static_cast<std::size_t>(parameters.model.config().text.hidden_size);
+    // A pass may start while the passes before it still hold their slots, one for each stage.
+    const std::size_t slots = std::max<std::size_t>(2, prefill_overlap(parameters));
     // Tests run the staged boundary protocol between ranks on one card.
     const bool force_staged  = [] {
         const char* value = std::getenv("NINFER_FORCE_STAGED_LINKS");
         return value != nullptr && value[0] != '\0' && value[0] != '0';
     }();
     const StageLinkOptions residual{.slot_bytes   = columns * hidden * sizeof(std::uint16_t),
-                                    .slots        = 2,
+                                    .slots        = slots,
                                     .force_staged = force_staged};
-    const StageLinkOptions control{.slot_bytes   = stage_control_bytes(columns),
-                                   .slots        = 2,
-                                   .force_staged = force_staged};
+    const StageLinkOptions control{
+        .slot_bytes = stage_control_bytes(columns), .slots = slots, .force_staged = force_staged};
     for (std::size_t stage = 1; stage < stages; ++stage) {
         runtime->control.emplace_back(device, 0, stage, control);
     }
@@ -248,6 +249,11 @@ make_stage_runtime(DeviceContext& device, const execution::Parameters& parameter
         runtime->forward.emplace_back(device, stage, stage + 1, residual);
     }
     runtime->back.emplace(device, stages - 1, 0, residual);
+    if (prefill_overlap(parameters) > 1) {
+        for (std::size_t chunk = 0; chunk <= stages; ++chunk) {
+            runtime->chunk_done.emplace_back(device.rank(stages - 1));
+        }
+    }
     // A masked drafter reads target features from layers that may sit on later stages; such a stage
     // sends each tapped layer's output to rank 0 as soon as the layer has run, on a stream of its
     // own, so the transfer overlaps the stage's later layers.
@@ -392,6 +398,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         workspace_plan.vision.has_value() != vision_enabled ||
         causal_scoring != plan.persistent.score_hidden.has_value() ||
         causal_scoring != (workspace_plan.causal_score != 0) ||
+        plan.prompt_scoring != (workspace_plan.prompt_score != 0) ||
         workspace_plan.vision_resident == plan.features.host_staged_vision() ||
         (workspace_plan.vision && workspace_plan.vision_resident &&
          workspace_plan.vision->general_capacity_bytes != workspace_plan.general_capacity)) {
@@ -407,6 +414,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         }
         vision_broker.emplace(device, *pool);
         vision_results.emplace(max_concurrency, workspace_plan.vision->handoff_capacity_bytes);
+    }
+    if (plan.prompt_scoring) {
+        prompt_scores.emplace(kPromptScoreTile,
+                              execution::dimension(parameters.model.resources().public_token_count));
     }
     const DeviceSpan backing = persistent.alloc_bytes(plan.persistent.bytes, 256);
     // Every rank's persistent memory, in rank order: rank 0's is `backing`.
@@ -572,6 +583,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     if (device.size() == 1) {
         read_ahead = execution::ExpertReadAhead::plan(parameters, device.device);
+        if (!parameters.text.split_execution()) {
+            weight_ahead = std::make_unique<WeightReadAhead>();
+            if (!weight_ahead->active()) { weight_ahead.reset(); }
+        }
     }
     if (parameters.text.split_execution()) {
         stage_runtime = make_stage_runtime(device, parameters, *state_images, plan);
@@ -1242,7 +1257,7 @@ std::vector<float> ProgramImpl::causal_score(PreparedPromptData&& prompt,
                 {device, parameters, work, state_images->linear(0), nullptr, io, prefill_hidden,
                  prefill_chunk, proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
                  mtp_attention_window,
-                 experts.get(), steering.get(), nullptr,
+                 experts.get(), steering.get(), nullptr, nullptr,
                  memory_statistics ? &*memory_statistics : nullptr},
                 decoder->text_kv.execution_view(text_kv_addresses->execution_row(*address)),
                 {},
@@ -1371,8 +1386,7 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
                                        std::max(work.peak_used(), workspace_logical_peak_bytes)};
     if (workspace_plan.vision) {
         out.vision_workspace = VisionWorkspaceMemorySummary{
-            .aggregate_prompt_tokens = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(capacity, kMaximumPromptVisionTokens)),
+            .aggregate_prompt_tokens = static_cast<std::uint32_t>(capacity),
             .max_item_tokens        = workspace_plan.vision->max_merged_tokens,
             .general_capacity_bytes = workspace_plan.vision->general_capacity_bytes,
             .encode_peak_bytes      = workspace_plan.vision->encode_peak_bytes,

@@ -52,9 +52,9 @@ void nvfp4_gdn_input_int8_launch(const Tensor& x, const Weight& weight, Tensor& 
     // The interleaved plane the MMQ mainloop reads and the two separated planes the grouped
     // mainloop reads cost the same bytes per token; only the quantiser that fills them differs.
     const bool mmq_route  = mmq::select(kCols, tokens, table);
-    // Below the crossover the MMVQ-shaped mainloop reads these same two planes, so it needs no
-    // second quantisation pass and none of the interleaved form's routing.
-    const bool mmvq_route = mmvq::select(tokens);
+    // In the row-form band the narrow kernel (or the legacy MMVQ-shaped port) reads these same
+    // two planes, so it needs no second quantisation pass and none of the interleaved form's routing.
+    const bool mmvq_route = narrow::row_form(tokens, table);
     DeviceSpan codes;
     DeviceSpan scales;
     if (mmq_route) {

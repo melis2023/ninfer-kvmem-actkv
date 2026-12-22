@@ -636,12 +636,14 @@ struct RowTile {
     // Adds a page. `tiles` is how many key tiles hold a visible row, the same on every lane;
     // last[r] is the last row of the page row set r sees, 63 or more for all, -1 for none. `meta`
     // holds the page's scales and, for a sealed one, its means (PageMeta). `bias` (NoBias or a
-    // RelativeBias) adds to the scores of page `number` for rows at `position`.
+    // RelativeBias) adds to the scores of page `number` for rows at `position`. Bit t of `visible`
+    // clear hides row t from every row set.
     template <class Page, class Query, class Meta, class Relative>
     __device__ __forceinline__ void visit(const Page& page, const Query& query, const Meta& meta,
                                           int tiles, const int (&last)[Sets], int lane,
                                           const Relative& bias, int number,
-                                          const int (&position)[Sets]) {
+                                          const int (&position)[Sets],
+                                          std::uint64_t visible = ~std::uint64_t{0}) {
         constexpr bool Means = Meta::Means;
         const int lid        = lane & 3;
         unsigned key_scale[8], value_scale[8];
@@ -649,7 +651,7 @@ struct RowTile {
         float block_score[kBlocks][Sets] = {};
         if constexpr (Means) { meta.block_scores(query, lane, query_sum, block_score); }
 
-        bool whole = true;
+        bool whole = visible == ~std::uint64_t{0};
 #pragma unroll
         for (int r = 0; r < Sets; ++r) { whole = whole && last[r] >= kPageRows - 1; }
 
@@ -684,7 +686,10 @@ struct RowTile {
                     const float dot =
                         static_cast<float>(c[2 * r + e] - kOperandBias * query_sum[r]);
                     float s = query_scale[r] * __fmaf_rn(scale[e], dot, block_score[tile >> 1][r]);
-                    if (!whole && column_row(tile, 2 * lid + e) > last[r]) { s = -CUDART_INF_F; }
+                    const int row = column_row(tile, 2 * lid + e);
+                    if (!whole && (row > last[r] || ((visible >> row) & 1U) == 0)) {
+                        s = -CUDART_INF_F;
+                    }
                     score[tile][e][r] = s;
                     top[r]            = fmaxf(top[r], s);
                 }

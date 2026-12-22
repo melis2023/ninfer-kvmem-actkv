@@ -12,18 +12,18 @@ bool sparse_moe_uses_small_t(std::int32_t tokens) noexcept {
     return tokens >= kSparseMoeSmallTMin && tokens <= kSparseMoeSmallTMax;
 }
 
-std::size_t sparse_moe_small_t_workspace_bytes(std::int32_t tokens) {
-    if (!sparse_moe_uses_small_t(tokens)) {
-        throw std::invalid_argument("sparse_moe small-T: tokens must be in [2,46]");
+std::size_t sparse_moe_small_t_workspace_bytes(std::int32_t tokens, int top) {
+    if (!sparse_moe_uses_small_t(tokens) && !(tokens == 1 && top != 8)) {
+        throw std::invalid_argument("sparse_moe small-T: unsupported token count");
     }
     WorkspaceLayoutBuilder layout;
-    (void)allocate_sparse_moe_small_t_workspace(layout, tokens);
+    (void)allocate_sparse_moe_small_t_workspace(layout, tokens, top);
     return layout.peak_bytes(1);
 }
 
 SparseMoeSmallTPlan resolve_sparse_moe_small_t_plan(std::int32_t tokens, QType routed_gate_up,
-                                                    QType routed_down) {
-    if (!sparse_moe_uses_small_t(tokens)) {
+                                                    QType routed_down, int top) {
+    if (!sparse_moe_uses_small_t(tokens) && !(tokens == 1 && top != 8)) {
         throw std::invalid_argument("sparse_moe small-T: unsupported token count");
     }
     const bool main_profile =
@@ -36,7 +36,7 @@ SparseMoeSmallTPlan resolve_sparse_moe_small_t_plan(std::int32_t tokens, QType r
         throw std::invalid_argument("sparse_moe small-T: unsupported routed codec profile");
     }
 
-    SparseMoeSmallTPlan plan{tokens, sparse_moe_small_t_workspace_bytes(tokens)};
+    SparseMoeSmallTPlan plan{tokens, sparse_moe_small_t_workspace_bytes(tokens, top)};
     if (nvfp4_profile) {
         // Swept over the whole [2,46] window against all nine pairs, cold, with the prefill
         // frontier held open; the figures below are that sweep's, and the frontier comment in

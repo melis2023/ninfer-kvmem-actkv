@@ -2,15 +2,21 @@
 // the GPU's decode arithmetic bit for bit and which test_gguf_expert_cpu holds against FP64 from
 // independently decoded blocks. The routed experts' one-column form (moe_vector_product at chunk 1,
 // a decode step's): FP32 rows, gated BF16 rows and the weighted 2^-32 fixed-point sums. The dense
-// form (vector_product, vector_swiglu) at one, three and eight columns: FP32 rows and fused BF16
-// middles. Every value must equal the CPU's to the bit, for every format with a CPU product. K
+// form (vector_product, vector_swiglu) at one, three and eight columns and in its wide form at 9, 20
+// and 64: FP32 rows and fused BF16 middles; gguf_project within GgufColumnsAlone at 9, 32 and 64
+// columns, which takes the wide form. Every value must equal the CPU's to the bit, for every format with a CPU product. K
 // covers whole lane passes (K/32 a multiple of 32) and K whose last pass leaves lanes idle, whose
 // last slices the kernels spread over the lanes in one to three rounds (K 640, 704, 1152, 1280,
 // 1792, 2304, 2560, 2816); the row counts end in part of a warp's rows.
+// Gate and up of two formats (a mixed-format GGUF's Gemma 4 MLP): gate's FP32 rows, then up's rows
+// times their GELU, equal the CPU's rows and GeGLU and, in one format, the fused middles.
 
+#include "core/arena.h"
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/qtype.h"
+#include "core/tensor.h"
+#include "core/weight.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
@@ -269,6 +275,170 @@ void dense_case(const char* name, QType format, int rows, int k, int columns, st
     require(wrong_y == 0 && wrong_m == 0, "a dense vector product differs from the CPU's rows");
 }
 
+// gguf_project of `columns` columns within ops::detail::GgufColumnsAlone, which past eight columns
+// takes the vector kernel's wide form in place of the matrix kernel: every FP32 row must equal the
+// CPU's row of its column, as a call of that column alone gives it.
+void alone_case(const char* name, QType format, int rows, int k, int columns, std::mt19937& rng) {
+    const auto block             = gguf_block_shape(format);
+    const std::int64_t row_bytes = std::int64_t(k / block.elements) * block.bytes;
+    const auto host              = random_blocks(format, rows, k, rng);
+    DeviceBuffer d_weight(host.size() + 256);
+    check(cudaMemset(d_weight.p, 0, host.size() + 256), "zero the weight");
+    d_weight.copy_from_host(host.data(), host.size());
+    Weight w;
+    w.qtype   = format;
+    w.layout  = QuantLayout::GgufBlocks;
+    w.qdata   = d_weight.p;
+    w.payload = d_weight.p;
+    w.n = w.shape[0] = w.padded_shape[0] = rows;
+    w.k = w.shape[1] = w.padded_shape[1] = k;
+    w.ndim       = 2;
+    w.group_size = static_cast<std::uint32_t>(block.elements);
+    w.group      = block.elements;
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> x(std::size_t(k) * columns);
+    for (auto& v : x) { v = __float2bfloat16(2.0f * normal(rng)); }
+    DeviceBuffer d_x(x.size() * 2), d_xq(gguf::vector_activation_bytes(k, columns));
+    d_x.copy_from_host(x.data(), x.size() * 2);
+    const std::size_t plane = std::size_t(rows) * columns;
+    DeviceBuffer d_y(plane * 4);
+    const Tensor input(d_x.p, DType::BF16, {k, columns});
+    Tensor out(d_y.p, DType::FP32, {rows, columns});
+    const ops::detail::GgufProduct product{.weight   = &w,
+                                           .out      = &out,
+                                           .f32      = static_cast<float*>(d_y.p),
+                                           .f32_rows = rows};
+    const ops::detail::GgufShape shape{format, rows, k};
+    WorkspaceArena workspace(ops::detail::gguf_project_workspace_bytes(std::span(&shape, 1), 1,
+                                                                       columns) +
+                             (1U << 20));
+    {
+        const ops::detail::GgufColumnsAlone alone(true);
+        ops::detail::gguf_project(input, std::span(&product, 1), workspace, nullptr);
+    }
+    // The CPU's rows read the activation the kernel quantized, which is the same for every width.
+    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_x.p), k, columns, nullptr,
+                                     d_xq.p, nullptr);
+    check(cudaDeviceSynchronize(), "the projection within GgufColumnsAlone");
+    std::vector<float> got(plane);
+    d_y.copy_to_host(got.data(), plane * 4);
+    std::vector<std::uint8_t> q(gguf::vector_activation_bytes(k, columns));
+    d_xq.copy_to_host(q.data(), q.size());
+    ops::GgufCpuActivation in(columns, k);
+    std::vector<int> order(static_cast<std::size_t>(columns));
+    for (int c = 0; c < columns; ++c) { order[std::size_t(c)] = c; }
+    in.load_q8_1(format, reinterpret_cast<const std::int8_t*>(q.data()),
+                 reinterpret_cast<const std::uint16_t*>(
+                     q.data() + gguf::vector_activation_scales_offset(k, columns)),
+                 order);
+    std::vector<float> want(plane);
+    ops::gguf_cpu_rows({format, host.data(), row_bytes, rows, k}, in, 0, rows, want.data(),
+                       std::size_t(rows), ops::GgufCpuBackend::Scalar);
+    std::size_t wrong = 0;
+    for (std::size_t i = 0; i < plane; ++i) { wrong += bits(got[i]) != bits(want[i]) ? 1 : 0; }
+    std::cout << "  alone " << name << " rows " << rows << " k " << k << " columns " << columns
+              << ": " << wrong << " FP32 values differ\n";
+    require(wrong == 0, "a projection within GgufColumnsAlone differs from the CPU's rows");
+}
+
+// A GeGLU's middles from a gate and an up matrix stored apart, each in its own format:
+// gguf_vector_project of gate into an FP32 plane, then of up with the GateProduct epilogue (the
+// Gemma 4 MLP of a mixed-format GGUF), against the CPU's rows of each format and its GeGLU. In one
+// format the fused kernel's middles of the [gate; up] parent are the same bits.
+void apart_case(const char* gate_name, QType gate_format, const char* up_name, QType up_format,
+                int rows, int k, int columns, std::mt19937& rng) {
+    const QType formats[2] = {gate_format, up_format};
+    std::vector<std::uint8_t> host[2];
+    std::int64_t row_bytes[2];
+    DeviceBuffer device[2];
+    Weight weights[2];
+    for (int i = 0; i < 2; ++i) {
+        const auto block = gguf_block_shape(formats[i]);
+        row_bytes[i]     = std::int64_t(k / block.elements) * block.bytes;
+        host[i]          = random_blocks(formats[i], rows, k, rng);
+        device[i]        = DeviceBuffer(host[i].size() + 256);
+        check(cudaMemset(device[i].p, 0, host[i].size() + 256), "zero the weight");
+        device[i].copy_from_host(host[i].data(), host[i].size());
+        Weight& w = weights[i];
+        w.qtype   = formats[i];
+        w.layout  = QuantLayout::GgufBlocks;
+        w.qdata   = device[i].p;
+        w.payload = device[i].p;
+        w.n = w.shape[0] = w.padded_shape[0] = rows;
+        w.k = w.shape[1] = w.padded_shape[1] = k;
+        w.ndim       = 2;
+        w.group_size = static_cast<std::uint32_t>(block.elements);
+        w.group      = block.elements;
+    }
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<__nv_bfloat16> x(std::size_t(k) * columns);
+    for (auto& v : x) { v = __float2bfloat16(2.0f * normal(rng)); }
+    DeviceBuffer d_x(x.size() * 2), d_xq(gguf::vector_activation_bytes(k, columns));
+    d_x.copy_from_host(x.data(), x.size() * 2);
+    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_x.p), k, columns, nullptr,
+                                     d_xq.p, nullptr);
+    const std::size_t plane = std::size_t(rows) * columns;
+    DeviceBuffer d_gate(plane * 4), d_m(plane * 2);
+    ops::detail::GgufVectorProduct parts[2];
+    parts[0].weight                 = &weights[0];
+    parts[0].activation             = d_xq.p;
+    parts[0].out.f32                = static_cast<float*>(d_gate.p);
+    parts[0].out.column_stride      = rows;
+    parts[1].weight                 = &weights[1];
+    parts[1].activation             = d_xq.p;
+    parts[1].out.bf16               = static_cast<__nv_bfloat16*>(d_m.p);
+    parts[1].out.column_stride      = rows;
+    parts[1].out.epilogue           = gguf::Epilogue::GateProduct;
+    parts[1].out.gate               = static_cast<const float*>(d_gate.p);
+    parts[1].out.gate_column_stride = rows;
+    parts[1].out.activation         = gguf::GateActivation::GeluTanh;
+    ops::detail::gguf_vector_project(parts, columns, nullptr);
+    check(cudaDeviceSynchronize(), "gate and up apart");
+    std::vector<std::uint16_t> got(plane);
+    d_m.copy_to_host(got.data(), plane * 2);
+
+    std::vector<std::uint8_t> q(gguf::vector_activation_bytes(k, columns));
+    d_xq.copy_to_host(q.data(), q.size());
+    std::vector<int> order(static_cast<std::size_t>(columns));
+    for (int c = 0; c < columns; ++c) { order[std::size_t(c)] = c; }
+    std::vector<float> sums[2];
+    for (int i = 0; i < 2; ++i) {
+        ops::GgufCpuActivation in(columns, k);
+        in.load_q8_1(formats[i], reinterpret_cast<const std::int8_t*>(q.data()),
+                     reinterpret_cast<const std::uint16_t*>(
+                         q.data() + gguf::vector_activation_scales_offset(k, columns)),
+                     order);
+        sums[i].resize(plane);
+        ops::gguf_cpu_rows({formats[i], host[i].data(), row_bytes[i], rows, k}, in, 0, rows,
+                           sums[i].data(), std::size_t(rows), ops::GgufCpuBackend::Scalar);
+    }
+    std::vector<std::uint16_t> want(plane);
+    ops::gguf_cpu_geglu_bf16(sums[0].data(), sums[1].data(), plane, want.data(),
+                             ops::GgufCpuBackend::Scalar);
+    std::size_t wrong = 0, wrong_fused = 0;
+    for (std::size_t i = 0; i < plane; ++i) { wrong += got[i] != want[i] ? 1 : 0; }
+    if (gate_format == up_format) {
+        std::vector<std::uint8_t> parent = host[0];
+        parent.insert(parent.end(), host[1].begin(), host[1].end());
+        DeviceBuffer d_parent(parent.size() + 256), d_fused(plane * 2);
+        check(cudaMemset(d_parent.p, 0, parent.size() + 256), "zero the parent");
+        d_parent.copy_from_host(parent.data(), parent.size());
+        gguf::vector_swiglu(ops::detail::gguf_type(gate_format), d_parent.p, row_bytes[0], rows, k,
+                            d_xq.p, columns, static_cast<__nv_bfloat16*>(d_fused.p), rows, nullptr,
+                            gguf::GateActivation::GeluTanh);
+        check(cudaDeviceSynchronize(), "the fused GeGLU");
+        std::vector<std::uint16_t> fused(plane);
+        d_fused.copy_to_host(fused.data(), plane * 2);
+        for (std::size_t i = 0; i < plane; ++i) { wrong_fused += got[i] != fused[i] ? 1 : 0; }
+    }
+    std::cout << "  apart " << gate_name << " gate, " << up_name << " up, rows " << rows << " k "
+              << k << " columns " << columns << ": " << wrong << " GeGLU BF16 values differ";
+    if (gate_format == up_format) { std::cout << ", " << wrong_fused << " from the fused kernel"; }
+    std::cout << '\n';
+    require(wrong == 0, "gate and up apart differ from the CPU's GeGLU of their rows");
+    require(wrong_fused == 0, "gate and up apart differ from their parent's fused GeGLU");
+}
+
 } // namespace
 
 int main() {
@@ -298,7 +468,36 @@ int main() {
             for (const int k : ks) {
                 if (k % gguf_block_shape(format).elements != 0) { continue; }
                 run_case(name, format, 70, k, rng);
-                for (const int columns : {1, 3, 8}) { dense_case(name, format, 70, k, columns, rng); }
+                // Past eight columns the vector kernel's wide form, eight a pass.
+                for (const int columns : {1, 3, 8, 9, 20, 64}) {
+                    dense_case(name, format, 70, k, columns, rng);
+                }
+            }
+            const int k = 2048 % gguf_block_shape(format).elements == 0 ? 2048 : 2304;
+            for (const int columns : {9, 32, 64}) { alone_case(name, format, 70, k, columns, rng); }
+        }
+        // Gemma 4's hidden sizes (26B 2816, 31B 5376) and what a Q4_K_M or Q4_0 release mixes.
+        const struct {
+            const char* gate_name;
+            QType gate;
+            const char* up_name;
+            QType up;
+        } apart[] = {{"Q4_K", QType::GGUF_Q4_K, "Q6_K", QType::GGUF_Q6_K},
+                     {"Q6_K", QType::GGUF_Q6_K, "Q4_K", QType::GGUF_Q4_K},
+                     {"Q4_0", QType::GGUF_Q4_0, "Q8_0", QType::GGUF_Q8_0},
+                     {"Q4_K", QType::GGUF_Q4_K, "Q4_K", QType::GGUF_Q4_K},
+                     {"Q6_K", QType::GGUF_Q6_K, "Q6_K", QType::GGUF_Q6_K},
+                     {"Q4_0", QType::GGUF_Q4_0, "Q4_0", QType::GGUF_Q4_0}};
+        // Rows that end in part of a warp's, and the two MLPs' own [width, hidden].
+        const struct {
+            int rows, k;
+        } shapes[] = {{70, 2816}, {70, 5376}, {2112, 2816}, {21504, 5376}};
+        for (const auto& c : apart) {
+            for (const auto& shape : shapes) {
+                for (const int columns : {1, 3, 8}) {
+                    apart_case(c.gate_name, c.gate, c.up_name, c.up, shape.rows, shape.k, columns,
+                               rng);
+                }
             }
         }
         std::cout << "gguf_vector_rows: OK\n";

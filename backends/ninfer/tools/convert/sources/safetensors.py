@@ -25,7 +25,10 @@ _DTYPES = {
     "I8": (torch.int8, 1),
     "U8": (torch.uint8, 1),
     "U16": (torch.uint16, 2),
+    "U32": (torch.uint32, 4),
     "F8_E4M3": (torch.float8_e4m3fn, 1),
+    # E8M0 block scales as their biased exponent bytes e (the scale is 2**(e - 127)).
+    "F8_E8M0": (torch.uint8, 1),
 }
 
 

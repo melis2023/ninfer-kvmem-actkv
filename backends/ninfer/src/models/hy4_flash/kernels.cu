@@ -3,6 +3,7 @@
 #include "core/device_launch.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/rope_angle.cuh"
+#include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <cublas_v2.h>
@@ -935,7 +936,9 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
     const float* p = x + std::int64_t(r) * x_stride;
     const float g  = fminf(p[i] * sc, limit);
     const float u  = fminf(fmaxf(p[width + i] * sc, -limit), limit);
-    out[std::int64_t(r) * out_stride + i] = __float2bfloat16(silu_f(g) * u);
+    // silu.h's SiLU, which the CPU's share of the decode misses computes bit for bit
+    // (gguf_cpu_clamped_swiglu_bf16 without BF16 inputs).
+    out[std::int64_t(r) * out_stride + i] = __float2bfloat16(ops::portable_silu(g) * u);
 }
 
 __global__ void moe_combine_replace_kernel(float* __restrict__ y, int tokens, int width,
@@ -1291,7 +1294,7 @@ struct ClampedMiddle {
         const auto one   = [this, sc](float a, float b) {
             const float g = fminf(a * sc, limit);
             const float u = fminf(fmaxf(b * sc, -limit), limit);
-            return __bfloat162float(__float2bfloat16(silu_f(g) * u));
+            return __bfloat162float(__float2bfloat16(ops::portable_silu(g) * u));
         };
         return make_float4(one(g4.x, u4.x), one(g4.y, u4.y), one(g4.z, u4.z), one(g4.w, u4.w));
     }

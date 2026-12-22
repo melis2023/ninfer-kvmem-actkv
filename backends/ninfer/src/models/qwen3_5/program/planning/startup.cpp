@@ -269,7 +269,6 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                               .kv_heads = dimension(config.attention->num_key_value_heads),
                               .attention_head_dim = dimension(config.attention->head_dim),
                               .kv_storage         = plan.kv_storage,
-                              .mtp_kv_storage     = plan.mtp_kv_storage,
                               .enable_mtp         = plan.features.mtp(),
                               .kv_table_rows      = static_cast<std::int32_t>(plan.max_concurrency),
                               .text_physical_page_groups = physical_pages,
@@ -407,13 +406,15 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                     .storage     = plan.draft_kv_storage,
                 };
             }
+            dflash.prefill_buffers  = static_cast<std::int32_t>(prefill_overlap(parameters));
             dflash.prefill_features = add_tensor(
                 builder, DType::BF16,
                 {dimension(config.hidden_size * std::uint64_t(draft->target_layer_ids.size())),
-                 effective_prefill_chunk},
+                 effective_prefill_chunk * dflash.prefill_buffers},
                 "DFlash prefill target features");
-            dflash.prefill_positions = add_tensor(builder, DType::I32, {effective_prefill_chunk},
-                                                  "DFlash prefill target positions");
+            dflash.prefill_positions =
+                add_tensor(builder, DType::I32, {effective_prefill_chunk * dflash.prefill_buffers},
+                           "DFlash prefill target positions");
             dflash.pending_features  = add_tensor(
                 builder, DType::BF16,
                 {dimension(config.hidden_size * std::uint64_t(draft->target_layer_ids.size())),
@@ -1204,6 +1205,14 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
         linear_scratch(causal_score, parameters.text.output_head, 1, tile);
         out.causal_score = finish(causal_score);
     }
+    if (plan.prompt_scoring) {
+        // A scored prompt's step projects its rows' final hidden through the head a tile at a time.
+        WorkspaceLayoutBuilder prompt_score;
+        const auto tile = static_cast<std::int32_t>(kPromptScoreTile);
+        matrix(prompt_score, logits_dtype, dimension(config.vocab_size), tile);
+        linear_scratch(prompt_score, parameters.text.output_head, 1, tile);
+        out.prompt_score = finish(prompt_score);
+    }
 
     if (!plan.causal_scoring) {
         for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
@@ -1320,7 +1329,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
 
     if (plan.speculative_backend == SpeculativeBackend::SoloSpec) {
         const ops::CausalAttentionExecutionEnvelope draft_envelope{
-            .min_visible_keys = 1, .max_visible_keys = plan.capacity, .full_visible = true};
+            .min_visible_keys = 1, .max_visible_keys = plan.capacity};
         const auto draft_drafts = static_cast<std::int32_t>(kSoloSpecDrafts);
         const auto draft_width  = static_cast<std::int32_t>(kSoloSpecWidth);
         WorkspaceLayoutBuilder draft;
@@ -1650,7 +1659,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& source_plan) {
 
     out.general_capacity =
         std::max({out.text_prefill, out.ordinary_round, out.mtp_prefill, out.mtp_round,
-                  out.dflash_context, out.dflash_round, out.causal_score});
+                  out.dflash_context, out.dflash_round, out.causal_score, out.prompt_score});
     if (parameters.text.split_execution()) {
         // Around its layers a stage holds the residual it received and its copy of the control
         // block (rank 0 holds the packed block instead, which is smaller), alive for the whole pass
@@ -1867,6 +1876,8 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         }
         break;
     }
+    case SpeculativeBackend::DMtp:
+        throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
     case SpeculativeBackend::DSpark:
         throw std::invalid_argument("--spec dspark drafts for DeepSeek-V4.1 only");
     case SpeculativeBackend::SoloSpec:
@@ -1905,12 +1916,14 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         const int capability       = context.compute_capability();
         if (capability == 70 || capability == 80 || capability == 86 || capability == 89 ||
             capability == 120 ||
+            ((capability == 60 || capability == 61) &&
+             ops::device_tier(context.device) == ops::DeviceTier::Pascal) ||
             (capability == 75 && ops::device_tier(context.device) == ops::DeviceTier::Turing)) {
             continue;
         }
         std::string message =
-            "Qwen3.5 family runtime requires compute capability 7.0, 7.5, 8.0, 8.6, 8.9 or 12.0 "
-            "(7.5 needs a build with 75 among CMAKE_CUDA_ARCHITECTURES)";
+            "Qwen3.5 family runtime requires compute capability 6.0, 6.1, 7.0, 7.5, 8.0, 8.6, 8.9 "
+            "or 12.0 (6.0/6.1 need 60/61 and 7.5 needs 75 among CMAKE_CUDA_ARCHITECTURES)";
         if (device.model_parallel()) {
             message += "; CUDA device " + std::to_string(context.device) + " has " +
                        std::to_string(capability / 10) + "." + std::to_string(capability % 10);
@@ -1972,6 +1985,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->expert_cache_bytes  = inputs.expert_cache_bytes;
     impl->use_cuda_graph      = inputs.use_cuda_graph;
     impl->causal_scoring      = inputs.causal_scoring;
+    impl->prompt_scoring      = inputs.prompt_scoring;
     impl->structured_output   = inputs.structured_output;
     impl->gumbel_sampling     = inputs.gumbel_sampling;
     impl->device              = inputs.device;
@@ -2093,24 +2107,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                 "MTP exact-b graph allowance");
             }
         } else if (impl->speculative_backend == SpeculativeBackend::SoloSpec) {
-            // Full-width SoloSpec rounds run two target passes (the LoRA draft block and the
-            // target verification) per frontier over the device KV window.
-            if (impl->parameters->model.litetree() != nullptr && graph_capacity > kSoloSpecWidth) {
-                const auto profiles = solospec_graph_profiles(
-                    graph_capacity, attention_geometry, impl->kv_storage);
-                impl->graph_allowance_bytes = checked_mul(
-                    graph_topology_allowance(
-                        profiles,
-                        [&](GraphExecutionProfile profile) -> std::size_t {
-                            if (inputs.measured_graph_price) { return measured_draft_class; }
-                            const std::uint64_t final_visible = std::min<std::uint64_t>(
-                                graph_capacity,
-                                static_cast<std::uint64_t>(profile.max) + kSoloSpecWidth);
-                            return (final_visible <= 4096 ? 64ULL : 96ULL) * kMiB;
-                        },
-                        "SoloSpec graph allowance"),
-                    graph_rows(impl->max_concurrency), "SoloSpec exact-b graph allowance");
-            }
+            // SoloSpec graph allowance: its litetree and width-based profiles are not ported yet.
         } else {
             // Each DFlash family's profiles are captured at the family's own window for every
             // batch size, on the one frame viewed at that width.
@@ -2185,6 +2182,14 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
 }
 
 } // namespace
+
+std::size_t prefill_overlap(const execution::Parameters& parameters) noexcept {
+    const auto& text = parameters.text;
+    return text.split_execution() && !text.tensor_parallel() &&
+                   parameters.model.expert_sources().layers.empty()
+               ? text.rank_count
+               : 1U;
+}
 
 std::size_t divided_head_link_bytes(const SequencePlanImpl& plan) {
     const auto& parameters = *plan.parameters;
@@ -2377,6 +2382,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .cuda_graph_allowance_bytes = options.cuda_graph_allowance_bytes,
         .measured_graph_price       = measured_graph_price(device),
         .causal_scoring             = options.purpose == EnginePurpose::CausalScoring,
+        .prompt_scoring =
+            options.purpose == EnginePurpose::Generation && options.prompt_logprobs,
         .structured_output          = options.structured_output,
         .gumbel_sampling            = options.gumbel_sampling,
         .device                     = options.device,
@@ -2391,7 +2398,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     if (options.speculative.backend == SpeculativeBackend::SoloSpec) {
         const std::uint32_t graph_capacity =
             inputs.kvmem_window_tokens ? inputs.kvmem_window_tokens : inputs.capacity;
-        if (parameters.model.litetree() == nullptr || graph_capacity <= kSoloSpecWidth) {
+        if (graph_capacity <= kSoloSpecWidth) {
             inputs.use_cuda_graph = false;
         }
     }

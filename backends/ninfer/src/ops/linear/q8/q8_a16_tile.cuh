@@ -72,6 +72,7 @@ __global__ __launch_bounds__(kQ8TileSlices * 32) void q8_a16_tile_kernel(
     const std::uint8_t* codes  = products.codes[0];
     const std::uint8_t* scales = products.scales[0];
     void* out                  = products.out[0];
+    int stride                 = products.stride[0];
     int rows                   = products.rows[0];
     int first_block            = products.first_block[0];
 #pragma unroll
@@ -80,6 +81,7 @@ __global__ __launch_bounds__(kQ8TileSlices * 32) void q8_a16_tile_kernel(
             codes       = products.codes[i];
             scales      = products.scales[i];
             out         = products.out[i];
+            stride      = products.stride[i];
             rows        = products.rows[i];
             first_block = products.first_block[i];
         }
@@ -207,7 +209,7 @@ __global__ __launch_bounds__(kQ8TileSlices * 32) void q8_a16_tile_kernel(
         const int r      = row[i >> 1];
         const int column = piece * 2 + (i & 1);
         if (r < rows && column < tokens) {
-            const std::int64_t at = static_cast<std::int64_t>(column) * rows + r;
+            const std::int64_t at = static_cast<std::int64_t>(column) * stride + r;
             if constexpr (Fp32) {
                 static_cast<float*>(out)[at] = acc[i];
             } else {

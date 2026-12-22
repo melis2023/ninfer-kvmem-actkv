@@ -37,7 +37,7 @@ struct Target {
     // Token rows as the drafter's first layer receives them: ids I32 [N] into BF16 [H, N].
     std::function<void(const Tensor& ids, Tensor& rows, cudaStream_t)> embed;
     // The target's output head without a final soft cap (the drafter needs logits linear in the
-    // hidden): BF16 [H, U] into logits [vocab, U] of the type above.
+    // hidden): BF16 [H, U] into logits [vocab, U] of the type above, with any DFlash2 head padding.
     std::function<void(const Tensor& hidden, Tensor& logits, WorkspaceArena&, cudaStream_t)> head;
     // Optional: the head and its 16 best candidates of each column in one pass, without dense
     // logits: BF16 [H, U] into ids I32 [16, U] and their logits FP32 [16, U], in descending
@@ -78,6 +78,7 @@ struct ProposalCall {
     // A positive-temperature row whose config draws by Gumbel takes the selector's coupled draw
     // (candidate_selector_path's `coupled`) where the drafter selects through it.
     bool coupled = false;
+    Tensor edges{};
 };
 
 class Drafter {

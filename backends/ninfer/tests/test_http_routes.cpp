@@ -80,6 +80,15 @@ int main() {
                    const std::string id = req.matches.size() > 1 ? req.matches[1].str() : "";
                    res.set_content(id, "text/plain");
                });
+    server.Get("/stats", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content("server_stats", "text/plain");
+    });
+    server.Get(api_route_pattern("/stats"), [](const httplib::Request&, httplib::Response& res) {
+        res.set_content("decide_stats", "text/plain");
+    });
+    server.Post(api_route_pattern("/decide"), [](const httplib::Request&, httplib::Response& res) {
+        res.set_content("decide", "text/plain");
+    });
     const int port = server.bind_to_any_port("127.0.0.1");
     failures += check(port > 0, "test server could not bind a loopback port");
     if (port > 0) {
@@ -93,6 +102,18 @@ int main() {
         failures += check(post_status("/v1/messages") == 200 &&
                               post_status("/v1/v1/messages") == 200,
                           "the messages route must answer under /v1 and /v1/v1");
+        failures += check(post_status("/v1/decide") == 200 && post_status("/v1/v1/decide") == 200 &&
+                              post_status("/decide") == 404,
+                          "the decide route must answer under /v1 and /v1/v1 only");
+        const httplib::Result raw_stats = client.Get("/stats");
+        const httplib::Result v1_stats  = client.Get("/v1/stats");
+        const httplib::Result v1v1_stats = client.Get("/v1/v1/stats");
+        failures += check(raw_stats && raw_stats->status == 200 &&
+                              raw_stats->body == "server_stats" && v1_stats &&
+                              v1_stats->status == 200 && v1_stats->body == "decide_stats" &&
+                              v1v1_stats && v1v1_stats->status == 200 &&
+                              v1v1_stats->body == "decide_stats",
+                          "GET /v1/stats must route cleanly without shadowing GET /stats");
         failures += check(post_status("/messages") == 404 &&
                               post_status("/v1/v1/v1/messages") == 404 &&
                               post_status("/v2/v1/messages") == 404,

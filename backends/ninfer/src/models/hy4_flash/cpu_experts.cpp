@@ -135,9 +135,10 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         const auto [i, j]    = columns[index];
         Job& job             = jobs_[i];
         const std::size_t at = std::size_t(j) * width_;
+        // Hy4-Flash's middle keeps g and u in FP32 (kernels::clamped_swiglu).
         ops::gguf_cpu_clamped_swiglu_bf16(job.gate.data() + at, job.up.data() + at,
                                           std::size_t(width_), scales[job.tokens[std::size_t(j)]],
-                                          limit_, job.middle_bf16.data() + at, backend_);
+                                          limit_, false, job.middle_bf16.data() + at, backend_);
         job.middle.quantize_bf16(j, job.middle_bf16.data() + at, 0, job.middle.groups());
     });
     const RowPart down{latent_, cost};

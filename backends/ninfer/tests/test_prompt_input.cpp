@@ -107,6 +107,22 @@ int main() {
         std::cerr << "structured instruction moved caller instruction boundary\n";
         return 1;
     }
+    auto formatted = prompt;
+    ninfer::product::apply_response_format(
+        formatted, {.kind = ninfer::StructuredOutputKind::Regex, .grammar = "a+"});
+    const bool regex_kept_out =
+        formatted.options.response_format.kind == ninfer::StructuredOutputKind::None;
+    ninfer::product::apply_response_format(formatted,
+                                           {.kind   = ninfer::StructuredOutputKind::JsonSchema,
+                                            .schema = R"({"type":"object"})",
+                                            .strict = true});
+    if (!regex_kept_out ||
+        formatted.options.response_format.kind != ninfer::StructuredOutputKind::JsonSchema ||
+        formatted.options.response_format.schema != R"({"type":"object"})" ||
+        formatted.messages.size() != prompt.messages.size()) {
+        std::cerr << "response format did not reach the template options alone\n";
+        return 1;
+    }
     std::cout << "ok\n";
     return 0;
 }

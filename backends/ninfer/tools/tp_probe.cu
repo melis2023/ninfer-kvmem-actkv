@@ -61,12 +61,22 @@ constexpr int kEagerOps   = 400;
 
 __device__ __forceinline__ std::uint32_t ld_acquire_sys(const std::uint32_t* p) {
     std::uint32_t v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    __threadfence_system();
+#else
     asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+#endif
     return v;
 }
 
 __device__ __forceinline__ void st_release_sys(std::uint32_t* p, std::uint32_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    __threadfence_system();
+    asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#else
     asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+#endif
 }
 
 __device__ __forceinline__ unsigned long long globaltimer() {

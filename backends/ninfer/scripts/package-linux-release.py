@@ -11,6 +11,8 @@ import subprocess
 import tarfile
 import tempfile
 
+from release_archive import write_archive
+
 
 def output(*args, **kwargs):
     return subprocess.check_output(args, text=True, **kwargs).strip()
@@ -42,7 +44,7 @@ def device_images(binary, cuobjdump):
     if size == 0 or offset + size > binary.stat().st_size:
         raise RuntimeError(f'Invalid .nv_fatbin section bounds in {binary}')
     images = []
-    count = largest = 0
+    count = largest = empty = 0
     with binary.open('rb') as source, tempfile.TemporaryDirectory(prefix='ninfer-fatbin-') as temporary:
         source.seek(offset)
         end = offset + size
@@ -53,8 +55,12 @@ def device_images(binary, cuobjdump):
                 raise RuntimeError(f'Truncated CUDA fatbinary header at {position} in {binary}')
             # NVIDIA fatbinary v1 framing, also emitted by Clang's CUDA driver.
             magic, version, header_size, payload_size = struct.unpack('<IHHQ', source.read(16))
-            if magic != 0xBA55ED50 or version != 1 or header_size != 16 or payload_size == 0:
+            if magic != 0xBA55ED50 or version != 1 or header_size != 16:
                 raise RuntimeError(f'Invalid CUDA fatbinary header at {position} in {binary}')
+            if payload_size == 0:
+                # nvprune leaves the header of a cuBLAS module for other architectures only.
+                empty += 1
+                continue
             length = header_size + payload_size
             if position + length > end:
                 raise RuntimeError(f'Truncated CUDA fatbinary payload at {position} in {binary}')
@@ -76,7 +82,8 @@ def device_images(binary, cuobjdump):
             padding = min((-length) % 8, end - source.tell())
             if source.read(padding) != bytes(padding):
                 raise RuntimeError(f'Invalid CUDA fatbinary padding in {binary}')
-    print(f'Checked {count} CUDA modules; largest {largest} bytes; total {size} bytes', flush=True)
+    print(f'Checked {count} CUDA modules and {empty} pruned ones; largest {largest} bytes; total {size} bytes',
+          flush=True)
     return '\n'.join(images)
 
 
@@ -122,7 +129,7 @@ def main():
         if match:
             cache[match[1]] = match[2]
     arches = cache['CMAKE_CUDA_ARCHITECTURES'].split(';')
-    if not arches or any(a not in ('70', '75', '80', '86', '89', '120a') for a in arches):
+    if not arches or any(a not in ('60', '61', '70', '75', '80', '86', '89', '120a') for a in arches):
         raise RuntimeError(f'Unsupported architectures: {arches}')
     nvcc = Path(cache['CMAKE_CUDA_COMPILER']).resolve()
     cuda_root = nvcc.parent.parent
@@ -162,8 +169,6 @@ def main():
     package = dist / name
     manifest = dist / f'SHA256SUMS-{name}.txt'
     manifest.unlink(missing_ok=True)
-    for old in dist.glob(f'{name}.tar.gz.[0-9]*'):
-        old.unlink()
     if package.exists():
         shutil.rmtree(package)
     package.mkdir(parents=True)
@@ -232,6 +237,10 @@ def main():
         (repo / 'LICENSE', 'LICENSE'),
         (repo / 'docs/release-archive-linux.md', 'README.md'),
         (repo / 'scripts/run.sh', 'run.sh'), (repo / 'scripts/download-model.sh', 'download-model.sh'),
+        (repo / 'scripts/chat.sh', 'chat.sh'), (repo / 'scripts/setup-chat.sh', 'setup-chat.sh'),
+        (repo / 'scripts/model-catalog.txt', 'model-catalog.txt'),
+        (repo / 'scripts/chat-models.txt', 'chat-models.txt'),
+        (repo / 'scripts/nvidia-application-profile.json', 'nvidia-application-profile.json'),
     ):
         shutil.copy2(source, package / destination)
     # Launch configurations for the published models (docs/recipes.md).
@@ -246,6 +255,7 @@ def main():
     patches = patch_note.read_text() if patch_note.exists() else ''
     info = dict(toolchain_patches=patches, source_revision=revision, modified_sources=modified, version=version,
                 cuda=cuda, cuda_compiler=compiler_version, architectures=arches,
+                cuda_ptx=cache.get('NINFER_CUDA_PTX') != 'OFF',
                 layout='shared-runtime-v1', commands=commands, platform='linux-x64', os_release=distro, glibc=output('getconf', 'GNU_LIBC_VERSION'),
                 runtime_packages=sorted(packages),
                 media_libraries={library: {key: source[key] for key in ('version', 'sha256', 'archive', 'options')}
@@ -257,41 +267,7 @@ def main():
     hashes = {p.resolve(): digest(p) for p in files if not p.is_symlink()}
     (package / 'SHA256SUMS.txt').write_text(
         ''.join(f'{hashes[p.resolve()]}  {p.relative_to(package)}\n' for p in files))
-    # Split while writing; do not keep a second full archive on disk.
-    archive = subprocess.Popen(['tar', '-C', str(dist), '-czf', '-', name], stdout=subprocess.PIPE)
-    volumes = []
-    try:
-        index = 1
-        chunk = archive.stdout.read(1024 * 1024)
-        while chunk:
-            volume = dist / f'{name}.tar.gz.{index:03d}'
-            with volume.open('wb') as stream:
-                size = 0
-                while chunk and size < 1900 * 1024**2:
-                    stream.write(chunk)
-                    size += len(chunk)
-                    chunk = archive.stdout.read(1024 * 1024)
-            volumes.append(volume)
-            index += 1
-        if archive.wait() != 0:
-            raise RuntimeError('tar archive creation failed')
-    finally:
-        archive.stdout.close()
-        if archive.poll() is None:
-            archive.terminate()
-            archive.wait()
-    check = subprocess.Popen(['tar', '-tzf', '-'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
-    try:
-        for volume in volumes:
-            with volume.open('rb') as stream:
-                shutil.copyfileobj(stream, check.stdin)
-        check.stdin.close()
-        if check.wait() != 0:
-            raise RuntimeError('tar archive verification failed')
-    finally:
-        if check.poll() is None:
-            check.terminate()
-            check.wait()
+    volumes = write_archive(package)
     manifest.write_text(''.join(f'{digest(p)}  {p.name}\n' for p in volumes))
     print(f'Verified {len(volumes)} archive volumes: {name}', flush=True)
 

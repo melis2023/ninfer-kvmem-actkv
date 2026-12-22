@@ -63,16 +63,14 @@ struct Options {
     bool enable_vision  = false;
     VisionResidency vision_residency               = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
-    bool vision_adaptive_video             = false;
-    // --solospec-adapter DIR: a SoloSpec draft adapter's directory; empty for none.
-    std::filesystem::path solospec_adapter;
+    bool vision_adaptive_video                     = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4     = false;
     bool lm_head_q6     = false;
     bool embedding_q4   = false;
     bool embedding_q6   = false;
-    ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Device;
+    ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Auto;
     bool mtp_experts_q4 = false;
     bool gdn_state_fp16 = false;
     bool rope_yarn      = false;
@@ -80,10 +78,6 @@ struct Options {
     float rope_scaling_factor                   = 1.0F;
     std::uint32_t rope_scaling_original_context = 0;
     bool wddm_evictable_budget = false;
-    CudaMemoryPolicy cuda_memory_policy = CudaMemoryPolicy::DriverDefault;
-    std::size_t cuda_vram_reserve_bytes = 64ULL << 20;
-    std::size_t cuda_memory_probe_step_bytes = 128ULL << 20;
-    bool use_alt_prefix_caching = false;
     bool mlp_a8_decode  = false;
     bool prefill_a8     = true;
     bool nvfp4_w4a8_int = false;
@@ -91,8 +85,8 @@ struct Options {
     bool fp8_fuse_rmsnorm = false;
     bool fp8_fuse_gated_norm = false;
     bool ada_fp8        = false;
-    ninfer::AdaFp8Fallback ada_fp8_fallback = ninfer::AdaFp8Fallback::A16;
     bool prefill_cublas = false;
+    bool fast_prefill   = false;
     bool prefill_cublas_projections = true;
 
     bool raw_output      = false;
@@ -112,6 +106,9 @@ struct Options {
     std::vector<StopString> stop_strings;
     // --bad-word: text the reply never contains (ExecutionOptions::bad_words).
     std::vector<std::string> bad_words;
+    // --banned-script: scripts whose letters the reply never contains
+    // (ExecutionOptions::banned_scripts), normalized.
+    std::vector<std::string> banned_scripts;
 
     // Omitted fields are resolved from the loaded model and rendered prompt mode by Engine.
     SamplingOverrides sampling;

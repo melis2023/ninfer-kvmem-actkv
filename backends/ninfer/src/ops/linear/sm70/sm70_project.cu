@@ -8,9 +8,11 @@
 #include "ops/linear/sm70/sm70_epilogue.cuh"
 #include "ops/linear/sm70/sm70_gemm.cuh"
 #include "ops/linear/sm70/sm70_integer.h"
+#include "ops/linear/sm60/sm60_small.h"
 #include "ops/linear/sm70/sm70_small.h"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace ninfer::ops::detail::sm70 {
@@ -96,6 +98,7 @@ void project(const Activation& x, const Weight& w, std::span<const Destination> 
     }
     const auto dequantize = [&](std::int32_t row0, std::int32_t count, __half* dst) {
         dequantize_rows(w, row0, count, dst, stream);
+        return static_cast<const __half*>(dst);
     };
     by_pass(x, stream,
             [&](const __half* x16, const Saturation& saturation, std::int32_t first,
@@ -160,8 +163,58 @@ bool covered_format(QType format, std::int32_t k) {
     return dequantizable_format(format) && k % chunk == 0;
 }
 
-bool covers(const Weight& w, std::int32_t tokens) {
-    return enabled() && tokens >= 1 && covered_format(w.qtype, w.k) && dequantizable(w);
+Band band(QType format, Product product) {
+    constexpr std::int32_t kEvery = std::numeric_limits<std::int32_t>::max();
+    if (enabled()) { return {1, kEvery}; }
+    if (!current_device_turing()) { return {}; }
+    // Quadro RTX 6000 at 260 W, median of seven calls a width of each Op's own route against these,
+    // at the dense 27B model's shapes, the 35B MoE's Q8 ones and, for Linear, narrower matrices
+    // (docs/maintainer/build-system.md, "Turing tier").
+    const auto from = [&](std::int32_t linear, std::int32_t add, std::int32_t swiglu,
+                          std::int32_t attention, std::int32_t gdn) -> Band {
+        switch (product) {
+        case Product::Linear:
+            return {linear, kEvery};
+        case Product::Add:
+            return {add, kEvery};
+        case Product::SwiGLU:
+            return {swiglu, kEvery};
+        case Product::Attention:
+            return {attention, kEvery};
+        case Product::Gdn:
+            return {gdn, kEvery};
+        }
+        return {};
+    };
+    switch (format) {
+    case QType::NVFP4: {
+        Band out = from(1, 6, 9, 3, 4);
+        if (product == Product::Gdn) {
+            out.gap_first = 33;
+            out.gap_last  = 64;
+        }
+        return out;
+    }
+    case QType::Q4_G64_FP16:
+        return from(9, 9, 65, 9, 9);
+    case QType::Q5_G64_FP16:
+        return from(9, 9, 9, 9, 9);
+    case QType::Q6_G64_FP16:
+        return from(2, 2, 2, 2, 2);
+    case QType::FP8_E4M3FN_ROW_BF16:
+        return from(5, 10, 9, 4, 5);
+    case QType::Q8_G32_FP16:
+        return from(17, 33, 48, 64, 33);
+    case QType::BF16:
+        return from(17, 8, 17, 23, 17);
+    default:
+        return {};
+    }
+}
+
+bool covers(const Weight& w, std::int32_t tokens, Product product) {
+    return band(w.qtype, product).contains(tokens) && covered_format(w.qtype, w.k) &&
+           dequantizable(w);
 }
 
 std::size_t covered_bytes(QType format, std::int32_t max_rows, std::int32_t k,
@@ -186,7 +239,7 @@ Activation prepare_for(const Tensor& x, std::int32_t max_rows, WorkspaceArena& w
 }
 
 bool direct_tokens(std::int32_t tokens) {
-    return small_takes(tokens) && tokens <= kSmallDirectTokens;
+    return small_takes(tokens) && (current_device_pascal() || tokens <= kSmallDirectTokens);
 }
 
 Activation prepare_direct(const Tensor& x) {
@@ -203,6 +256,8 @@ void project_for(const Activation& x, const Weight& w, std::span<const Destinati
         integer_project(x, w, destinations, stream);
     } else if (takes(x.tokens)) {
         project(x, w, destinations, stream);
+    } else if (current_device_pascal()) {
+        sm60::small_project(x, w, destinations, stream);
     } else {
         small_project(x, w, destinations, stream);
     }
@@ -214,6 +269,8 @@ void swiglu_for(const Activation& x, const Weight& gate, const Weight* up, Tenso
         integer_swiglu(x, gate, up, out, stream);
     } else if (takes(x.tokens)) {
         swiglu(x, gate, up, out, stream);
+    } else if (current_device_pascal()) {
+        sm60::small_swiglu(x, gate, up, out, stream);
     } else {
         small_swiglu(x, gate, up, out, stream);
     }

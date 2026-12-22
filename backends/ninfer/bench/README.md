@@ -44,8 +44,7 @@ Python interpreter; a benchmark-only configuration does not require one.
 ## DeepSeek V4.1 exchange
 
 With benchmarks enabled, build `cmake --build build --target ninfer_v41_exchange_bench`.
-Expose exactly two or four idle GPUs with host-staged links to rank zero. The benchmark
-refuses peer links rather than overriding topology detection. No model file is needed.
+Expose exactly two or four idle GPUs, with or without peer access. No model file is needed.
 
 ```bash
 build/bench/ninfer_v41_exchange_bench 32
@@ -61,6 +60,10 @@ synthetic peer work and fixed-point reduction and check every sum against an ind
 integer reference. Timings include generation and verification, not model inference.
 
 ## Product benchmark
+
+For a running server, use [compare_contexts.py](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
+It uses the model tokenizer on fixed documentation and code excerpts at two prompt lengths.
+The Engine benchmark below uses a corpus of token IDs.
 
 The benchmark slices exact token counts from `bench/fixtures/bench_corpus.ids`, calls
 `Engine::prepare_tokens()`, then calls `Engine::generate()` once for each repetition. It does not

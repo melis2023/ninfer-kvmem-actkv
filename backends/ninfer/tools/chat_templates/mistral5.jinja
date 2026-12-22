@@ -1,0 +1,219 @@
+{#- Mistral 5 (Tekken v15), as mistral-common's InstructTokenizerV15 encodes a chat: the tools and
+    the model settings (a JSON response format's schema and the reasoning effort) before the first
+    user turn, system messages where they stand, consecutive user or assistant messages merged, an
+    assistant's reasoning as a [THINK] block and its calls as [TOOL_CALLS]name[ARGS]arguments, each
+    tool result in its own [TOOL_RESULTS] block, in the order of the calls it answers. -#}
+{{- '<s>' -}}
+{%- set ns = namespace(tools='', settings='', schema=none, effort='high') -%}
+{%- if tools is defined and tools -%}
+    {%- set declared = namespace(entries=[]) -%}
+    {%- for tool in tools -%}
+        {%- set function = tool['function'] -%}
+        {%- set description = function['description'] if 'description' in function and function['description'] is not none else '' -%}
+        {%- set parameters = function['parameters'] if 'parameters' in function and function['parameters'] is not none else {} -%}
+        {%- set declared.entries = declared.entries + [{'type': tool['type'] if 'type' in tool else 'function', 'function': {'name': function['name'], 'description': description, 'parameters': parameters}}] -%}
+    {%- endfor -%}
+    {%- set ns.tools = declared.entries | tojson -%}
+{%- endif -%}
+{%- if response_format is defined and response_format is not none -%}
+    {%- set format_type = response_format['type'] if 'type' in response_format else 'text' -%}
+    {%- if format_type == 'json_schema' -%}
+        {%- set ns.schema = response_format['json_schema']['schema'] -%}
+    {%- elif format_type == 'json_object' -%}
+        {%- set ns.schema = {'anyOf': [{'type': 'object'}, {'type': 'array'}]} -%}
+    {%- elif format_type != 'text' -%}
+        {{- raise_exception('Mistral 5 takes a text, JSON object or JSON Schema response format') -}}
+    {%- endif -%}
+{%- endif -%}
+{%- if (enable_thinking is defined and not enable_thinking) or (reasoning_effort is defined and reasoning_effort == 'low') -%}
+    {%- set ns.effort = 'low' -%}
+{%- elif reasoning_effort is defined and reasoning_effort == 'max' -%}
+    {%- set ns.effort = 'max' -%}
+{%- elif reasoning_effort is defined and reasoning_effort != 'high' -%}
+    {{- raise_exception('Mistral 5 supports low, high and max reasoning effort') -}}
+{%- endif -%}
+{%- set ns.settings = '[MODEL_SETTINGS]{' ~ ('"json_schema": ' ~ (ns.schema | tojson) ~ ', ' if ns.schema is not none else '') ~ '"reasoning_effort": "' ~ ns.effort ~ '"}[/MODEL_SETTINGS]' -%}
+
+{#- Group the messages: a run of user or of assistant messages becomes one message, its texts
+    joined by a blank line; an assistant's reasoning leads its part as a thinking block. A run of
+    tool results whose ids each answer one call of the assistant before them follows the calls'
+    order. -#}
+{%- set history = namespace(last_user=-1) -%}
+{%- if not (preserve_thinking is defined and preserve_thinking) -%}
+    {%- for message in messages -%}
+        {%- if message['role'] == 'user' -%}
+            {%- set history.last_user = loop.index0 -%}
+        {%- endif -%}
+    {%- endfor -%}
+{%- endif -%}
+{%- set agg = namespace(out=[], role=none, group=[], calls=[]) -%}
+{%- for message in messages + [{'role': ''}] -%}
+    {%- set role = 'system' if message['role'] == 'developer' else message['role'] -%}
+    {%- if agg.group and (role != agg.role or role not in ['user', 'assistant', 'tool']) -%}
+        {%- if agg.role == 'tool' -%}
+            {%- set results = namespace(ordered=[], ok=true) -%}
+            {%- for result in agg.group -%}
+                {%- set found = namespace(calls=0, results=0) -%}
+                {%- if result['tool_call_id'] is defined and result['tool_call_id'] -%}
+                    {%- for call in agg.calls -%}
+                        {%- if call['id'] is defined and call['id'] == result['tool_call_id'] -%}
+                            {%- set found.calls = found.calls + 1 -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                    {%- for other in agg.group -%}
+                        {%- if other['tool_call_id'] is defined and other['tool_call_id'] == result['tool_call_id'] -%}
+                            {%- set found.results = found.results + 1 -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- endif -%}
+                {%- if found.calls != 1 or found.results != 1 -%}
+                    {%- set results.ok = false -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- if results.ok -%}
+                {%- for call in agg.calls -%}
+                    {%- for result in agg.group -%}
+                        {%- if call['id'] is defined and result['tool_call_id'] == call['id'] -%}
+                            {%- set results.ordered = results.ordered + [result] -%}
+                        {%- endif -%}
+                    {%- endfor -%}
+                {%- endfor -%}
+                {%- set agg.out = agg.out + results.ordered -%}
+            {%- else -%}
+                {%- set agg.out = agg.out + agg.group -%}
+            {%- endif -%}
+            {%- set agg.calls = [] -%}
+        {%- elif agg.group | length == 1 -%}
+            {%- set agg.out = agg.out + agg.group -%}
+            {%- set first = agg.group[0] -%}
+            {%- set agg.calls = first['tool_calls'] if agg.role == 'assistant' and first['tool_calls'] is defined and first['tool_calls'] else [] -%}
+        {%- else -%}
+            {%- set merged = namespace(blocks=[], texts=[], calls=[]) -%}
+            {%- for item in agg.group -%}
+                {%- set own = namespace(parts=[], texts=[]) -%}
+                {%- if item['reasoning_content'] is defined and item['reasoning_content'] -%}
+                    {%- set own.parts = [{'type': 'thinking', 'thinking': item['reasoning_content']}] -%}
+                {%- endif -%}
+                {%- if item['content'] is string -%}
+                    {%- set own.parts = own.parts + [{'type': 'text', 'text': item['content']}] -%}
+                {%- elif item['content'] -%}
+                    {%- set own.parts = own.parts + item['content'] -%}
+                {%- endif -%}
+                {%- for part in own.parts -%}
+                    {%- if part['type'] == 'text' -%}
+                        {%- if part['text'] -%}
+                            {%- set own.texts = own.texts + [part['text']] -%}
+                        {%- endif -%}
+                    {%- else -%}
+                        {%- if own.texts -%}
+                            {%- set merged.texts = merged.texts + [own.texts | join('')] -%}
+                            {%- set own.texts = [] -%}
+                        {%- endif -%}
+                        {%- if merged.texts -%}
+                            {%- set merged.blocks = merged.blocks + [{'type': 'text', 'text': merged.texts | join('\n\n')}] -%}
+                            {%- set merged.texts = [] -%}
+                        {%- endif -%}
+                        {%- set merged.blocks = merged.blocks + [part] -%}
+                    {%- endif -%}
+                {%- endfor -%}
+                {%- if own.texts -%}
+                    {%- set merged.texts = merged.texts + [own.texts | join('')] -%}
+                {%- endif -%}
+                {%- if item['tool_calls'] is defined and item['tool_calls'] -%}
+                    {%- set merged.calls = merged.calls + item['tool_calls'] -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- if merged.texts -%}
+                {%- set merged.blocks = merged.blocks + [{'type': 'text', 'text': merged.texts | join('\n\n')}] -%}
+            {%- endif -%}
+            {%- set agg.out = agg.out + [{'role': agg.role, 'content': merged.blocks, 'tool_calls': merged.calls}] -%}
+            {%- set agg.calls = merged.calls if agg.role == 'assistant' else [] -%}
+        {%- endif -%}
+        {%- set agg.group = [] -%}
+    {%- endif -%}
+    {%- if role -%}
+        {%- if role == 'assistant' and loop.index0 < history.last_user and message['reasoning_content'] is defined -%}
+            {%- set message = {'role': role, 'content': message['content'], 'tool_calls': message['tool_calls'] if message['tool_calls'] is defined else []} -%}
+        {%- endif -%}
+        {%- set agg.group = agg.group + [message] -%}
+        {%- set agg.role = role -%}
+    {%- endif -%}
+{%- endfor -%}
+
+{#- A message's content: text, [IMG] for an image and [THINK] blocks. One image after only text
+    goes first, as mistral-common writes it. -#}
+{%- macro render_content(content, images) -%}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content -%}
+        {%- set order = namespace(blocks=content, image=none, texts=[], valid=true) -%}
+        {%- if images -%}
+            {%- for block in content -%}
+                {%- if block['type'] == 'text' -%}
+                    {%- if block['text'] -%}
+                        {%- if order.image is not none -%}
+                            {%- set order.valid = false -%}
+                        {%- else -%}
+                            {%- set order.texts = order.texts + [block] -%}
+                        {%- endif -%}
+                    {%- endif -%}
+                {%- elif block['type'] == 'image' and order.image is none -%}
+                    {%- set order.image = block -%}
+                {%- else -%}
+                    {%- set order.valid = false -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- if order.valid and order.image is not none and order.texts -%}
+                {%- set order.blocks = [order.image] + order.texts -%}
+            {%- endif -%}
+        {%- endif -%}
+        {%- for block in order.blocks -%}
+            {%- if block['type'] == 'text' -%}
+                {{- block['text'] -}}
+            {%- elif block['type'] == 'thinking' -%}
+                {{- '[THINK]' -}}{{- block['thinking'] -}}{{- '[/THINK]' -}}
+            {%- elif block['type'] == 'image' and images -%}
+                {{- '[IMG]' -}}
+            {%- else -%}
+                {{- raise_exception('Mistral 5 accepts text and images') -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+
+{%- set state = namespace(first_user=true) -%}
+{%- for message in agg.out -%}
+    {%- if message['role'] == 'system' -%}
+        {{- '[SYSTEM_PROMPT]' -}}{{- render_content(message['content'], false) -}}{{- '[/SYSTEM_PROMPT]' -}}
+    {%- elif message['role'] == 'user' -%}
+        {%- if state.first_user -%}
+            {%- if ns.tools -%}
+                {{- '[AVAILABLE_TOOLS]' -}}{{- ns.tools -}}{{- '[/AVAILABLE_TOOLS]' -}}
+            {%- endif -%}
+            {{- ns.settings -}}
+            {%- set state.first_user = false -%}
+        {%- endif -%}
+        {{- '[INST]' -}}{{- render_content(message['content'], true) -}}{{- '[/INST]' -}}
+    {%- elif message['role'] == 'assistant' -%}
+        {%- if message['reasoning_content'] is defined and message['reasoning_content'] -%}
+            {{- '[THINK]' -}}{{- message['reasoning_content'] -}}{{- '[/THINK]' -}}
+        {%- endif -%}
+        {{- render_content(message['content'], false) -}}
+        {%- if message['tool_calls'] is defined and message['tool_calls'] -%}
+            {%- for call in message['tool_calls'] -%}
+                {%- set arguments = call['function']['arguments'] -%}
+                {{- '[TOOL_CALLS]' -}}{{- call['function']['name'] -}}{{- '[ARGS]' -}}
+                {%- if arguments is string -%}
+                    {{- arguments if arguments else '{}' -}}
+                {%- else -%}
+                    {{- arguments | tojson -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- '</s>' -}}
+    {%- elif message['role'] == 'tool' -%}
+        {{- '[TOOL_RESULTS]' -}}{{- render_content(message['content'], true) -}}{{- '[/TOOL_RESULTS]' -}}
+    {%- else -%}
+        {{- raise_exception('Unsupported Mistral 5 message role') -}}
+    {%- endif -%}
+{%- endfor -%}

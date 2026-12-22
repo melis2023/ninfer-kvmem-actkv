@@ -4,7 +4,7 @@ set -Eeuo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq cmake ninja-build build-essential pkg-config \
-    meson nasm zlib1g-dev
+    meson nasm zlib1g-dev libzstd-dev
 cmake --version
 nvcc --version
 df -h /workspace /dev/shm

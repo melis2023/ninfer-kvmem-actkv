@@ -324,6 +324,13 @@ std::optional<std::uint32_t> parse_index(std::string_view text) {
     return value;
 }
 
+void require_adapter_count(std::size_t count) {
+    if (count > kMaximumLoraAdapters) {
+        throw std::invalid_argument("at most " + std::to_string(kMaximumLoraAdapters) +
+                                    " LoRA adapters can be loaded");
+    }
+}
+
 // Which site an adapter tensor (its name without .lora_a / .lora_b) writes, and the width its
 // lora_a reads: the vocabulary for the embedding.
 struct AdapterSite {
@@ -339,31 +346,28 @@ AdapterSite adapter_site(std::string_view base, const TextConfig& text, const St
     error.require(base.starts_with("blk."), "tensor '" + name +
                                                 "' is not a site this engine applies: only "
                                                 "token_embd, attn_output, ssm_out and ffn_down");
-    const std::string_view rest = base.substr(4);
-    const std::size_t dot       = rest.find('.');
-    const auto layer =
-        dot == std::string_view::npos ? std::nullopt : parse_index(rest.substr(0, dot));
-    error.require(layer.has_value() && *layer < text.num_hidden_layers,
+    const auto site = lora_site_name(base);
+    error.require(site.has_value() && site->layer < text.num_hidden_layers,
                   "tensor '" + name + "' names no layer of the model");
-    const std::string_view kind = rest.substr(dot + 1);
-    const bool full = text.layer_types.at(*layer) == MixerKind::FullAttention;
+    const auto [layer, kind] = *site;
+    const bool full = text.layer_types.at(layer) == MixerKind::FullAttention;
     if (kind == "attn_output.weight") {
         error.require(full && text.attention.has_value(),
                       "tensor '" + name + "' writes a full-attention output, but layer " +
-                          std::to_string(*layer) + " is a Gated DeltaNet layer");
-        return {mixer_steering_site(*layer), text.attention->query_width()};
+                          std::to_string(layer) + " is a Gated DeltaNet layer");
+        return {mixer_steering_site(layer), text.attention->query_width()};
     }
     if (kind == "ssm_out.weight") {
         error.require(!full && text.gdn.has_value(),
                       "tensor '" + name + "' writes a Gated DeltaNet output, but layer " +
-                          std::to_string(*layer) + " is a full-attention layer");
-        return {mixer_steering_site(*layer), text.gdn->value_width()};
+                          std::to_string(layer) + " is a full-attention layer");
+        return {mixer_steering_site(layer), text.gdn->value_width()};
     }
     if (kind == "ffn_down.weight") {
         const auto* dense = std::get_if<DenseConfig>(&text.ffn);
         error.require(dense != nullptr,
                       "tensor '" + name + "' is a dense FFN, but the model's FFN layers are MoE");
-        return {ffn_steering_site(*layer), dense->intermediate_size};
+        return {ffn_steering_site(layer), dense->intermediate_size};
     }
     error.fail("tensor '" + name +
                "' is a LoRA site this engine does not apply: it runs adapters that remove one "
@@ -475,13 +479,103 @@ DirectionAdapter load_adapter(const LoraAdapterSource& source, const TextConfig&
 
 } // namespace
 
+LoraFile read_lora_file(const std::filesystem::path& path, bool allow_directions) {
+    const SteeringError error("LoRA adapter", path);
+    const GgufFile file = read_gguf(path, error);
+    const bool direction =
+        allow_directions && text_value(file, "adapter.type") == "ninfer.direction";
+    error.require(text_value(file, "general.type") == "adapter" &&
+                      (direction || text_value(file, "adapter.type") == "lora"),
+                  "is not a LoRA adapter (general.type adapter, adapter.type lora)");
+    error.require(!file.types.contains("adapter.alora.invocation_tokens"),
+                  "is an activated LoRA, which this engine does not run");
+    LoraFile out;
+    out.direction = direction;
+    error.require(!direction || !file.types.contains("adapter.lora.alpha"),
+                  "a direction file uses explicit strengths");
+    out.architecture = text_value(file, "general.architecture");
+    if (const auto found = file.numbers.find("adapter.lora.alpha"); found != file.numbers.end()) {
+        error.require(file.types.at("adapter.lora.alpha") == kGgufF32,
+                      "adapter.lora.alpha is not an F32 value");
+        out.alpha = static_cast<float>(found->second);
+        error.require(finite(out.alpha), "adapter.lora.alpha is not finite");
+    }
+    std::map<std::string, std::pair<const GgufTensor*, const GgufTensor*>, std::less<>> pairs;
+    for (const GgufTensor& tensor : file.tensors) {
+        const std::string_view name = tensor.name;
+        if (direction) {
+            error.require(tensor.type == kGgmlF32, "direction tensors must be F32");
+            if (name.ends_with(".basis") && tensor.dims == 2) {
+                pairs[std::string(name.substr(0, name.size() - 6))].second = &tensor;
+            } else if (name.ends_with(".strength") && tensor.dims == 1) {
+                pairs[std::string(name.substr(0, name.size() - 9))].first = &tensor;
+            } else {
+                error.fail("invalid direction tensor '" + tensor.name + "'");
+            }
+        } else if (name.ends_with(".lora_a")) {
+            pairs[std::string(name.substr(0, name.size() - 7))].first = &tensor;
+        } else if (name.ends_with(".lora_b")) {
+            pairs[std::string(name.substr(0, name.size() - 7))].second = &tensor;
+        } else {
+            error.fail("tensor '" + tensor.name + "' is neither a lora_a nor a lora_b");
+        }
+    }
+    error.require(!pairs.empty(), "holds no LoRA tensors");
+    for (const auto& [base, pair] : pairs) {
+        error.require(pair.first != nullptr && pair.second != nullptr,
+                      "'" + base + "' lacks its lora_a or its lora_b");
+        LoraTensors& site = out.sites[base];
+        if (direction) {
+            error.require(pair.first->ne[0] == pair.second->ne[0] && pair.first->ne[0] <= 4,
+                          "expected one strength per direction and rank 1 to 4");
+            site.strengths = tensor_values(file, *pair.first);
+            for (float strength : site.strengths) {
+                error.require(finite(strength) && strength > 0, "invalid projection strength");
+            }
+        }
+        site.a            = pair.first->ne;
+        site.b            = pair.second->ne;
+        site.b_values     = tensor_values(file, *pair.second);
+        for (const float value : site.b_values) {
+            error.require(finite(value), "'" + base + "' lora_b holds a value that is not finite");
+        }
+    }
+    out.digest = frontend::sha256(std::span<const std::uint8_t>(file.bytes));
+    return out;
+}
+
+std::vector<LoraFile> read_lora_files(const std::vector<LoraAdapterSource>& sources,
+                                      bool allow_directions, Steering& steering) {
+    require_adapter_count(sources.size());
+    std::vector<LoraFile> files;
+    files.reserve(sources.size());
+    for (const LoraAdapterSource& source : sources) {
+        SteeringError("LoRA adapter", source.path)
+            .require(finite(source.scale), "its scale is not finite");
+        const LoraFile& file = files.emplace_back(read_lora_file(source.path, allow_directions));
+        DirectionAdapter adapter;
+        adapter.path          = source.path;
+        adapter.default_scale = source.scale;
+        adapter.digest        = file.digest;
+        steering.adapters.push_back(std::move(adapter));
+    }
+    return files;
+}
+
+std::optional<LoraSiteName> lora_site_name(std::string_view key) {
+    if (!key.starts_with("blk.")) { return std::nullopt; }
+    const std::string_view rest = key.substr(4);
+    const std::size_t dot       = rest.find('.');
+    if (dot == std::string_view::npos || (dot > 1 && rest.front() == '0')) { return std::nullopt; }
+    const auto layer = parse_index(rest.substr(0, dot));
+    if (!layer) { return std::nullopt; }
+    return LoraSiteName{*layer, rest.substr(dot + 1)};
+}
+
 Steering load_steering(const std::vector<LoraAdapterSource>& adapters,
                        const std::vector<ControlVectorSource>& vectors,
                        const std::optional<ControlVectorLayers>& layers, const TextConfig& text) {
-    if (adapters.size() > kMaximumLoraAdapters) {
-        throw std::invalid_argument("at most " + std::to_string(kMaximumLoraAdapters) +
-                                    " LoRA adapters can be loaded");
-    }
+    require_adapter_count(adapters.size());
     if (layers && (layers->first == 0 || layers->first > layers->last)) {
         throw std::invalid_argument("the control vector layer range must be 1 <= first <= last");
     }

@@ -79,7 +79,7 @@ int main() {
     try {
         (void)ninfer::runtime::resolve_kv_capacity(ninfer::KvCapacityPolicy::automatic(50), curve,
                                                    1049);
-    } catch (const std::invalid_argument&) { insufficient_rejected = true; }
+    } catch (const ninfer::DeviceMemoryExhausted&) { insufficient_rejected = true; }
     failures += check(insufficient_rejected,
                       "automatic KV capacity accepted less than the minimum reservation");
 
@@ -117,7 +117,7 @@ int main() {
     const auto names_device = [&](auto&& call, const char* device) {
         try {
             call();
-        } catch (const std::invalid_argument& error) {
+        } catch (const std::exception& error) {
             return std::string(error.what()).find(device) != std::string::npos;
         }
         return false;
@@ -145,6 +145,28 @@ int main() {
                           },
                           "every device"),
                       "missing free memory for a device was accepted");
+    // A reservation the device's memory does not hold is a DeviceMemoryExhausted, which an Engine
+    // that chose drafts without --spec answers by loading again without them; a malformed plan is
+    // not.
+    const auto short_of_memory = [](auto&& call) {
+        try {
+            call();
+        } catch (const ninfer::DeviceMemoryExhausted&) {
+            return true;
+        } catch (const std::invalid_argument&) {}
+        return false;
+    };
+    failures += check(short_of_memory([&] {
+                          (void)ninfer::runtime::resolve_kv_capacity(
+                              ninfer::KvCapacityPolicy::explicit_capacity(64 * 19), split, 100000,
+                              split_available);
+                      }),
+                      "an explicit capacity too large for a device was not short of memory");
+    failures += check(!short_of_memory([&] {
+                          (void)ninfer::runtime::resolve_kv_capacity(
+                              ninfer::KvCapacityPolicy::automatic(50), split, 2000);
+                      }),
+                      "free memory missing for a device was taken for a shortage of memory");
 
     // What each device keeps beyond the reservation for the KV asked for. Automatic capacity at 4
     // pages: device 0 needs 1000 + 2 * 100 + 50 of 2000, device 1 needs 500 + 2 * 300 + 50 of 1000.
@@ -207,7 +229,7 @@ int main() {
     const auto failure_text = [](auto&& call) {
         try {
             call();
-        } catch (const std::invalid_argument& error) { return std::string(error.what()); }
+        } catch (const std::exception& error) { return std::string(error.what()); }
         return std::string();
     };
     const auto contains = [](const std::string& text, const char* part) {

@@ -94,12 +94,15 @@ std::vector<std::uint16_t> make_activation(std::int32_t rows, std::int32_t token
 // cannot say, since an exact A16 fallback would pass every bound in this file.
 int expect_route(const std::string& label, const WorkspaceArena& workspace,
                  std::size_t weight_bytes, std::int32_t tokens, bool expected) {
-    if (ops::current_device_volta()) {
-        // A Volta card takes its own route at every width (ops/linear/sm70): FP16 weight slabs
-        // into cuBLAS above the small-T widths, never the int8 materialisation. Only accuracy
-        // applies there.
+    if (ops::current_device_pre_turing()) {
+        // Pre-Turing cards (Pascal and Volta) take their own routes at every width
+        // (ops/linear/sm60, ops/linear/sm70): FP16 weight slabs into cuBLAS above the small-T
+        // widths, never the int8 materialisation. Only accuracy applies there.
         return 0;
     }
+    // Turing declines to the FP16 projections, whose slabs may be as large; finish() tells the two
+    // routes apart there.
+    if (ops::current_device_turing()) { return 0; }
     const bool engaged = workspace.peak_used() >= weight_bytes;
     if (engaged == expected) { return 0; }
     std::cerr << label << ": cuBLAS route " << (engaged ? "ran" : "did not run") << " at T=" << tokens
@@ -163,12 +166,18 @@ struct Samples {
     std::vector<double> reference;
 };
 
-int finish(const std::string& label, const Samples& samples) {
+int finish(const std::string& label, const Samples& samples, bool expected) {
     const ReductionStats stats = compute_reduction_stats(
         samples.actual.data(), samples.reference.data(),
         static_cast<std::int64_t>(samples.actual.size()));
     std::cout << "  " << label << " relative_l2=" << stats.relative_l2 << " (allowance "
               << kAllowance << ", " << samples.actual.size() << " samples)\n";
+    // The FP16 projections stay below 0.002 on this fixture and the INT8 activations above 0.01.
+    if (ops::current_device_turing() && (stats.relative_l2 > 0.005) != expected) {
+        std::cerr << label << ": expected the INT8 route to " << (expected ? "run" : "decline")
+                  << '\n';
+        return 1;
+    }
     return verify_reduction(label, samples.actual, samples.reference, kCriterion);
 }
 
@@ -225,7 +234,7 @@ int run_gate_up(std::int32_t tokens, bool expected) {
             s.actual.push_back(got[static_cast<std::size_t>(token) * kOut + row]);
         }
     }
-    return failures + finish(label, s);
+    return failures + finish(label, s, expected);
 }
 
 // kCols selects the registered profile: 17408 is mlp/down, 6144 the attention o_proj and GDN
@@ -283,7 +292,7 @@ int run_down(std::int32_t tokens, std::int32_t kCols, bool expected) {
     }
     failures +=
         expect_route(label, workspace, static_cast<std::size_t>(kRows) * kCols, tokens, expected);
-    return failures + finish(label, s);
+    return failures + finish(label, s, expected);
 }
 
 // Two parents over one activation, scattered into three destinations: qk -> qkv[0,4096), value_z
@@ -352,7 +361,7 @@ int run_gdn_input(std::int32_t tokens, bool expected) {
             s.actual.push_back(got_z[static_cast<std::size_t>(token) * kZRows + row]);
         }
     }
-    return failures + finish(label, s);
+    return failures + finish(label, s, expected);
 }
 
 // Two parents over one activation, each split into a wide half and a 1024-row half, four
@@ -421,13 +430,13 @@ int run_attn_input(std::int32_t tokens, bool expected) {
             s.actual.push_back(got_v[static_cast<std::size_t>(token) * kKvRows + row]);
         }
     }
-    return failures + finish(label, s);
+    return failures + finish(label, s, expected);
 }
 
 // A profile that sends every Op's widths the integer route cannot take to the route up to 300 and
 // keeps the multiples of its tile off it up to 640, with a band that asks for the route at 128.
 int run_profile_gates() {
-    if (ops::current_device_volta()) { return 0; }
+    if (ops::current_device_pre_turing()) { return 0; }
     auto profile = std::make_shared<ops::DeviceRouteProfile>();
     for (const char* family : {"w4_cublas/q4_linear_swiglu", "w4_cublas/linear_add/5120x17408",
                                "w4_cublas/linear_add/5120x6144", "w4_cublas/q4_q5_gdn_input",

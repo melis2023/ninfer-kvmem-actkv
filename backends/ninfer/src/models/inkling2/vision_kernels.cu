@@ -25,25 +25,17 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-__device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) { v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, o)); }
-    return v;
-}
-
-// Over the block (blockDim.x a multiple of 32, at most 1024); every thread gets the result.
-template <bool Max>
-__device__ float block_reduce(float v) {
+// The sum over the block (blockDim.x a multiple of 32, at most 1024); every thread gets it.
+__device__ float block_sum(float v) {
     __shared__ float partial[32];
     __shared__ float total;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    v = Max ? warp_max(v) : warp_sum(v);
+    v = warp_sum(v);
     __syncthreads();
     if (lane == 0) { partial[warp] = v; }
     __syncthreads();
     if (warp == 0) {
-        float s = lane < int(blockDim.x >> 5) ? partial[lane] : (Max ? -INFINITY : 0.0f);
-        s       = Max ? warp_max(s) : warp_sum(s);
+        const float s = warp_sum(lane < int(blockDim.x >> 5) ? partial[lane] : 0.0f);
         if (lane == 0) { total = s; }
     }
     __syncthreads();
@@ -104,9 +96,9 @@ __global__ void layer_norm_kernel(const float* x, const float* __restrict__ w,
     const int i = threadIdx.x * 4;
     const bool valid = i < hidden;
     float4 v = valid ? *reinterpret_cast<const float4*>(x + row + i) : make_float4(0, 0, 0, 0);
-    const float mean = block_reduce<false>(v.x + v.y + v.z + v.w) / float(hidden);
+    const float mean = block_sum(v.x + v.y + v.z + v.w) / float(hidden);
     const float4 d = make_float4(v.x - mean, v.y - mean, v.z - mean, v.w - mean);
-    const float var = block_reduce<false>(valid ? d.x * d.x + d.y * d.y + d.z * d.z + d.w * d.w : 0.0f) /
+    const float var = block_sum(valid ? d.x * d.x + d.y * d.y + d.z * d.z + d.w * d.w : 0.0f) /
                       float(hidden);
     if (!valid) { return; }
     const float inv = 1.0f / sqrtf(var + eps);
@@ -151,22 +143,6 @@ __global__ void rotate_qkv_kernel(const float* __restrict__ qkv, const float* __
         sincosf(angle, &s, &c);
         o[0] = __float2bfloat16_rn(x1 * c - x2 * s);
         o[1] = __float2bfloat16_rn(x1 * s + x2 * c);
-    }
-}
-
-// Block r.
-__global__ void softmax_rows_kernel(const float* __restrict__ s, int keys,
-                                    __nv_bfloat16* __restrict__ p) {
-    const float* row   = s + std::int64_t(blockIdx.x) * keys;
-    __nv_bfloat16* out = p + std::int64_t(blockIdx.x) * keys;
-    float m = -INFINITY;
-    for (int j = threadIdx.x; j < keys; j += blockDim.x) { m = fmaxf(m, row[j]); }
-    m = block_reduce<true>(m);
-    float sum = 0.0f;
-    for (int j = threadIdx.x; j < keys; j += blockDim.x) { sum += expf(row[j] - m); }
-    const float inv = 1.0f / block_reduce<false>(sum);
-    for (int j = threadIdx.x; j < keys; j += blockDim.x) {
-        out[j] = __float2bfloat16_rn(expf(row[j] - m) * inv);
     }
 }
 
@@ -238,12 +214,6 @@ void rotate_qkv(const float* qkv, const float* q_bias, const float* k_bias, cons
     rotate_qkv_kernel<<<rows, 512, 0, stream>>>(qkv, q_bias, k_bias, v_bias, grid_w, hidden,
                                                 head_dim, inv_freq, out);
     check_launch("rotate_qkv");
-}
-
-void softmax_rows(const float* s, int rows, int keys, __nv_bfloat16* p, cudaStream_t stream) {
-    if (rows <= 0 || keys <= 0) { return; }
-    softmax_rows_kernel<<<rows, 256, 0, stream>>>(s, keys, p);
-    check_launch("softmax_rows");
 }
 
 void residual(float* h, const float* y, const float* bias, const float* scale, int rows,

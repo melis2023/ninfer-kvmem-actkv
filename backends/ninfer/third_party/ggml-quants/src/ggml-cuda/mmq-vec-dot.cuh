@@ -249,7 +249,10 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
                 const int k0 = k00 + k01;
 
-                dA[n][l][k01/QI8_0] = x_df[i*sram_stride + k0/QI8_0];
+                // NInfer: all four PTQ1_0 slices use one scale. Keep (dot * dA) * dB
+                // per slice. Moving dA outside their sum changes FP32 rounding.
+                const int scale = type == GGML_TYPE_PTQ1_0 ? k00/MMQ_TILE_NE_K : k0/QI8_0;
+                dA[n][l][k01/QI8_0] = x_df[i*sram_stride + scale];
             }
         }
     }

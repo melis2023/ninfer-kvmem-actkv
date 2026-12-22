@@ -31,14 +31,18 @@ inline constexpr int kLowRankThreads = 256;
 inline constexpr int kLowRankRowColumns     = 8;
 inline constexpr int kLowRankNarrowColumns  = 64;
 // A wide product's columns a block, warps a block (each summing its own share of the inputs) and
-// inputs a warp stages at a time; the staging takes dynamic shared memory past the static 48 KiB.
-inline constexpr int kLowRankWideColumns = 32;
-inline constexpr int kLowRankWideWarps   = 16;
-inline constexpr int kLowRankChunk       = 16;
+// inputs a warp stages at a time; sixteen warps take 56 KiB of dynamic shared memory (past the
+// static 48 KiB), while Pascal's eight-warp specialization takes 28 KiB.
+inline constexpr int kLowRankWideColumns    = 32;
+inline constexpr int kLowRankWideWarps      = 16;
+inline constexpr int kLowRankWideWarpsSm60  = 8;
+inline constexpr int kLowRankChunk          = 16;
 inline constexpr int kLowRankWideWarpFloats =
     kLowRankChunk * ((kLowRankRows + 4) + (kLowRankWideColumns + 4));
 inline constexpr int kLowRankWideSharedBytes =
     kLowRankWideWarps * kLowRankWideWarpFloats * static_cast<int>(sizeof(float));
+inline constexpr int kLowRankWideSharedBytesSm60 =
+    kLowRankWideWarpsSm60 * kLowRankWideWarpFloats * static_cast<int>(sizeof(float));
 // A wide expansion's output rows and columns a block: a thread a row over eight columns.
 inline constexpr int kWideExpandRows    = 64;
 inline constexpr int kWideExpandColumns = 32;
@@ -163,11 +167,10 @@ struct LowRankDowns {
 // w + 16, w + 32, ... in its registers (input k ascending in a chunk, one FMA a product), staging
 // each chunk in its own shared memory while it reads the next; the block adds the sixteen warps'
 // partial tiles in warp order. A column's values do not depend on the other columns.
-template <class Input>
-__launch_bounds__(kLowRankWideWarps * kWarpSize) __global__
+template <class Input, int Warps = kLowRankWideWarps>
+__launch_bounds__(Warps * kWarpSize) __global__
     void lowrank_project_wide_kernel(Input input, LowRankDowns downs, std::int32_t inputs,
                                      std::int32_t columns, float* __restrict__ out) {
-    constexpr int Warps         = kLowRankWideWarps;
     constexpr int Threads       = Warps * kWarpSize;
     constexpr int Chunk         = kLowRankChunk;
     constexpr int APitch        = kLowRankRows + 4;        // [k][r], rows of 16-byte multiples
@@ -1244,6 +1247,120 @@ __launch_bounds__(kLowRankThreads) __global__ void loop_stack_mix_finalize_wide_
         const std::size_t index = static_cast<std::size_t>(t) * width + i;
         const float value       = x[index];
         x[index]                = value + dk * value + g * delta[c];
+    }
+}
+
+// ---- Matched deltas (LoopDeltaScale::RmsMatch) -------------------------------------------------
+// The entry and a mixer first write their delta up^T u as computed (loop_stack_delta_kernel, in the
+// narrow or the wide order of the finalize kernels); a block per column and stream then scales the
+// stream's delta to the RMS of the value it updates and adds it through tanh of its gate.
+
+// delta[i, t] = sum over r of up[i, r] * u[offset + r, t] for a stack of `width` rows.
+template <int Lanes>
+__launch_bounds__(kLowRankThreads) __global__ void loop_stack_delta_kernel(
+    const float* __restrict__ u, std::int32_t u_rows, std::int32_t offset,
+    const float* __restrict__ up, std::int32_t width, std::int32_t rank, std::int32_t columns,
+    float* __restrict__ out) {
+    __shared__ float u_tile[kLoopMaximumRank][kLoopExpandColumns];
+    const int t0 = static_cast<int>(blockIdx.y) * kLoopExpandColumns;
+    loop_u_tile(u, u_rows, offset, rank, columns, t0, u_tile);
+    __syncthreads();
+    constexpr int Rows = kLowRankThreads / Lanes;
+    const int lane     = static_cast<int>(threadIdx.x) % Lanes;
+    const int i = static_cast<int>(blockIdx.x) * Rows + static_cast<int>(threadIdx.x) / Lanes;
+    float delta[kLoopExpandColumns];
+    loop_lane_delta<Lanes>(up, rank, i, i < width, lane, u_tile, delta);
+    if (i >= width || lane != 0) { return; }
+#pragma unroll
+    for (int c = 0; c < kLoopExpandColumns; ++c) {
+        const int t = t0 + c;
+        if (t >= columns) { continue; }
+        out[static_cast<std::size_t>(t) * width + i] = delta[c];
+    }
+}
+
+__launch_bounds__(kLowRankThreads) __global__ void loop_stack_delta_wide_kernel(
+    const float* __restrict__ u, std::int32_t u_rows, std::int32_t offset,
+    const float* __restrict__ up, std::int32_t width, std::int32_t rank, std::int32_t columns,
+    float* __restrict__ out) {
+    __shared__ __align__(16) float tile[kLoopMaximumRank * kWideExpandPitch];
+    const int t0 = static_cast<int>(blockIdx.y) * kWideExpandColumns;
+    wide_gated_tile(u, u_rows, offset, nullptr, nullptr, 1.0F, rank, columns, t0, tile);
+    __syncthreads();
+    const int i  = static_cast<int>(blockIdx.x) * kWideExpandRows + wide_row();
+    const int c0 = wide_column();
+    float delta[8];
+    wide_delta(up, rank, i, i < width, c0, tile, delta);
+    if (i >= width) { return; }
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const int t = t0 + c0 + c;
+        if (t >= columns) { continue; }
+        out[static_cast<std::size_t>(t) * width + i] = delta[c];
+    }
+}
+
+// The entry's epilogue for stream blockIdx.y of column blockIdx.x: `out` holds the delta as
+// computed and takes a + tanh(gs) (s_hat - a) + tanh(gm) delta rms(a) / rms(delta).
+__launch_bounds__(kLoopColumnThreads) __global__ void loop_stack_entry_match_kernel(
+    const float* __restrict__ anchor, const float* __restrict__ previous,
+    const float* __restrict__ state_norm, const float* __restrict__ stats,
+    LoopGatePointers state_gate, LoopGatePointers mix_gate, std::int32_t hidden,
+    std::int32_t streams, float* __restrict__ out) {
+    __shared__ float partial[kLoopColumnThreads / kWarpSize][2];
+    const auto stream        = static_cast<std::int32_t>(blockIdx.y);
+    const std::size_t t      = blockIdx.x;
+    const std::size_t column = t * hidden * streams;
+    const std::int32_t first = stream * hidden;
+    const float* factors     = stats + t * 3 * streams;
+    float sums[2]            = {0.0F, 0.0F};
+    for (int i = first + static_cast<int>(threadIdx.x); i < first + hidden;
+         i += kLoopColumnThreads) {
+        const float a = anchor[column + i];
+        const float d = out[column + i];
+        sums[0] += a * a;
+        sums[1] += d * d;
+    }
+    loop_block_sums<2>(sums, partial);
+    const float n     = static_cast<float>(hidden);
+    const float scale = sqrtf(sums[0] / n + kLoopStackEps) / sqrtf(sums[1] / n + kLoopStackEps);
+    for (int i = first + static_cast<int>(threadIdx.x); i < first + hidden;
+         i += kLoopColumnThreads) {
+        const std::size_t index = column + i;
+        const float gs =
+            tanhf(loop_gate_value(state_gate.base, state_gate.pass, state_gate.remaining, i));
+        const float gm = tanhf(loop_gate_value(mix_gate.base, mix_gate.pass, mix_gate.remaining, i));
+        out[index] = loop_stack_entry_value(anchor, previous, factors, index, stream, streams,
+                                            state_norm[i], gs, gm, out[index] * scale);
+    }
+}
+
+// A mixer's update of stream blockIdx.y of column blockIdx.x from its delta as computed:
+// x <- x + tanh(kappa) x + tanh(gamma) delta rms(x) / rms(delta).
+__launch_bounds__(kLoopColumnThreads) __global__ void loop_stack_mix_match_kernel(
+    float* __restrict__ x, const float* __restrict__ delta, LoopGatePointers kappa,
+    LoopGatePointers gamma, std::int32_t hidden, std::int32_t streams) {
+    __shared__ float partial[kLoopColumnThreads / kWarpSize][2];
+    const std::size_t column = static_cast<std::size_t>(blockIdx.x) * hidden * streams;
+    const std::int32_t first = static_cast<std::int32_t>(blockIdx.y) * hidden;
+    float sums[2]            = {0.0F, 0.0F};
+    for (int i = first + static_cast<int>(threadIdx.x); i < first + hidden;
+         i += kLoopColumnThreads) {
+        const float v = x[column + i];
+        const float d = delta[column + i];
+        sums[0] += v * v;
+        sums[1] += d * d;
+    }
+    loop_block_sums<2>(sums, partial);
+    const float n     = static_cast<float>(hidden);
+    const float scale = sqrtf(sums[0] / n + kLoopStackEps) / sqrtf(sums[1] / n + kLoopStackEps);
+    for (int i = first + static_cast<int>(threadIdx.x); i < first + hidden;
+         i += kLoopColumnThreads) {
+        const std::size_t index = column + i;
+        const float dk = tanhf(loop_gate_value(kappa.base, kappa.pass, kappa.remaining, i));
+        const float g  = tanhf(loop_gate_value(gamma.base, gamma.pass, gamma.remaining, i));
+        const float v  = x[index];
+        x[index]       = v + dk * v + g * (delta[index] * scale);
     }
 }
 

@@ -19,6 +19,7 @@
 #include "ops/linear_swiglu/q4/q4_linear_swiglu_plan.h"
 
 #include "core/qtype.h"
+#include "ops/common/device_tier.h"
 #include "ops/op_check.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
@@ -528,6 +529,13 @@ int run_admission() {
 int main() {
     try {
         int failures = run_admission();
+        // Pre-Turing GPUs route these Ops through sm70/sm60 rather than the Turing+ A8 MMA kernels,
+        // whose shared-memory staging exceeds Pascal's 48 KiB per-block limit.
+        if (ops::current_device_pre_turing()) {
+            std::cout << (failures == 0 ? "OK" : "FAIL")
+                      << " integer-activation prefill admission (pre-Turing skips A8 MMA kernels)\n";
+            return failures == 0 ? 0 : 1;
+        }
         for (const std::int32_t tokens : {128, 256, 512}) {
             failures += run_gate_up(tokens);
             for (const QType format : {QType::Q4_G64_FP16, QType::Q5_G64_FP16}) {

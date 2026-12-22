@@ -149,6 +149,12 @@ int run_topk(int rows, int valid, int columns, bool fp32, std::uint32_t seed, bo
         column[(u * 31 + 17) % valid] = std::numeric_limits<float>::quiet_NaN();
         column[(u * 61 + 5) % valid]  = -std::numeric_limits<float>::infinity();
         if (valid < rows) { column[valid] = top + 100.0F; }
+        if (nan_column && u == 0) {
+            std::fill_n(column, valid, -std::numeric_limits<float>::infinity());
+            column[0]         = -0.0F;
+            column[1]         = +0.0F;
+            column[valid / 2] = std::numeric_limits<float>::infinity();
+        }
         if (nan_column && u == columns - 1) {
             for (int v = 0; v < rows; ++v) { column[v] = std::numeric_limits<float>::quiet_NaN(); }
         }
@@ -192,6 +198,43 @@ int run_topk(int rows, int valid, int columns, bool fp32, std::uint32_t seed, bo
     failures += verify_exact((label + " scores").c_str(),
                              from_device<float>(scores.data(), expected_scores.size()),
                              expected_scores);
+    if (!fp32) {
+        // Split a represented column at irregular boundaries, including a padding-only shard.
+        std::set<int> bounds{0, 7, valid / 2 + 1, valid, rows};
+        const int shards = static_cast<int>(bounds.size()) - 1;
+        GuardedDeviceBuffer packed(std::size_t(shards) * columns * 16 * sizeof(std::int64_t));
+        Tensor lists(packed.data(), DType::I64, {16, columns, shards});
+        int first = 0, shard = 0;
+        for (const int end : bounds) {
+            if (end == first) { continue; }
+            const int width = end - first;
+            DeviceBuffer part(std::size_t(width) * columns * 2);
+            cuda_check(cudaMemcpy2D(part.p, std::size_t(width) * 2,
+                                    static_cast<std::uint16_t*>(dl.p) + first,
+                                    std::size_t(rows) * 2, std::size_t(width) * 2, columns,
+                                    cudaMemcpyDeviceToDevice),
+                       "copy candidate shard");
+            Tensor input(part.p, DType::BF16, {width, columns});
+            Tensor list(static_cast<std::int64_t*>(packed.data()) +
+                            std::int64_t(shard) * columns * 16,
+                        DType::I64, {16, columns});
+            ops::candidate_topk_shard(input, first, std::clamp(valid - first, 0, width), list,
+                                      workspace, nullptr);
+            first = end;
+            ++shard;
+        }
+        ops::candidate_topk_merge(lists, ti, ts, nullptr);
+        cuda_synchronize();
+        failures +=
+            verify_exact((label + " merged ids").c_str(),
+                         from_device<std::int32_t>(ids.data(), expected_ids.size()), expected_ids);
+        const auto actual = from_device<float>(scores.data(), expected_scores.size());
+        if (std::memcmp(actual.data(), expected_scores.data(), actual.size() * sizeof(float))) {
+            std::cerr << label << " merged scores differ from the represented logits\n";
+            ++failures;
+        }
+        failures += packed.verify_guards(label + " shard lists");
+    }
     failures += ids.verify_guards(label + " ids") + scores.verify_guards(label + " scores") +
                 scratch.verify_guards(label + " workspace");
     return failures;
@@ -390,6 +433,8 @@ int main() {
         failures += run_topk(248320, 248077, 7, true, 501U, false);
         failures += run_topk(248320, 248077, 56, false, 502U, true);
         failures += run_topk(16, 16, 3, true, 503U, true);
+        // Muse Glimmer reads the padded FP32 head directly. The first pad outranks every token.
+        failures += run_topk(202112, 202048, 15, true, 504U, false);
         for (const int steps : {3, 7}) {
             for (const int batch : {1, 2, 8}) {
                 failures += run_selector_q4(steps, batch, 700U + steps * 10 + batch);

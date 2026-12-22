@@ -3,11 +3,12 @@
 // The architecture tier of the code a CUDA device runs in this binary.
 //
 // A build carries device code for one architecture or for several (CMAKE_CUDA_ARCHITECTURES
-// "70;75;80;86;89" with CUDA 12, "75;80;86;89;120a" with CUDA 13). On each device CUDA loads the
-// image of the newest of them that runs there. Device code selects its instructions from
-// __CUDA_ARCH__ (NINFER_SM70_DEVICE, NINFER_SM75_DEVICE, NINFER_PRE_SM80_DEVICE); host code that
-// sizes a launch, picks a kernel variant or a route by architecture asks for the device's tier, so
-// host and device agree on every card of a pipeline whatever their mix.
+// "60;61;70;75;80;86;89" with CUDA 12, "75;80;86;89;120a" with CUDA 13). On each device CUDA loads
+// the image of the newest of them that runs there. Device code selects its instructions from
+// __CUDA_ARCH__ (NINFER_PASCAL_DEVICE, NINFER_SM70_DEVICE, NINFER_SM75_DEVICE,
+// NINFER_PRE_SM80_DEVICE); host code that sizes a launch, picks a kernel variant or a route by
+// architecture asks for the device's tier, so host and device agree on every card of a pipeline
+// whatever their mix.
 
 #include <cstdint>
 
@@ -21,6 +22,10 @@
 namespace ninfer::ops {
 
 enum class DeviceTier : std::uint8_t {
+    // sm_60 and sm_61: no tensor cores and a 48 KiB per-block shared-memory limit; the Ampere warp
+    // primitives emulated in SIMT (sm70_emulation.cuh) plus Pascal's own SIMT attention and
+    // projection routes.
+    Pascal,
     // sm_70: the Ampere warp primitives emulated (sm70_emulation.cuh) and its own projection,
     // decode-attention and single-row prompt routes.
     Volta,
@@ -34,6 +39,11 @@ enum class DeviceTier : std::uint8_t {
 };
 
 // The tiers this binary carries code for (set by CMake from CMAKE_CUDA_ARCHITECTURES).
+#if defined(NINFER_TIER_PASCAL)
+inline constexpr bool kBuildPascal = true;
+#else
+inline constexpr bool kBuildPascal = false;
+#endif
 #if defined(NINFER_TIER_VOLTA)
 inline constexpr bool kBuildVolta = true;
 #else
@@ -55,14 +65,19 @@ inline constexpr bool kBuildBlackwell = true;
 inline constexpr bool kBuildBlackwell = false;
 #endif
 inline constexpr int kBuildTiers =
-    int(kBuildVolta) + int(kBuildTuring) + int(kBuildAmpere) + int(kBuildBlackwell);
+    int(kBuildPascal) + int(kBuildVolta) + int(kBuildTuring) + int(kBuildAmpere) +
+    int(kBuildBlackwell);
 static_assert(kBuildTiers >= 1, "CMake defines the tier of every architecture it builds");
-// Whether the binary carries a tier past Volta: the kernels Volta replaces with its own exist only
-// then.
+// Whether the binary carries a pre-Turing tier (Pascal or Volta).
+inline constexpr bool kBuildPreTuring = kBuildPascal || kBuildVolta;
+// Whether the binary carries a tier past Volta: the kernels Pascal and Volta replace with their own
+// exist only then.
 inline constexpr bool kBuildPostVolta = kBuildTuring || kBuildAmpere || kBuildBlackwell;
 
 [[nodiscard]] constexpr bool tier_built(DeviceTier tier) {
     switch (tier) {
+    case DeviceTier::Pascal:
+        return kBuildPascal;
     case DeviceTier::Volta:
         return kBuildVolta;
     case DeviceTier::Turing:
@@ -80,10 +95,30 @@ inline constexpr bool kBuildPostVolta = kBuildTuring || kBuildAmpere || kBuildBl
 [[nodiscard]] DeviceTier device_tier(int device);
 // The tier of the calling thread's current device.
 [[nodiscard]] DeviceTier current_device_tier();
+// The compute capability of `device` as 10 * major + minor (89 for an RTX 4090), 0 when the
+// device cannot be queried: the tier lumps sm_80/86/89 together, and the per-rank load policies
+// distinguish the sm_89 card that gained the FP8 tensor cores.
+[[nodiscard]] int device_compute_capability(int device);
+// The compute capability of the calling thread's current device; 0 when it cannot be queried.
+[[nodiscard]] int current_device_compute_capability();
+// sm_89 as 10 * major + minor: the RTX 40 series (Ada) family, the Ampere tier's only cards with
+// the plain E4M3 FP8 tensor cores the sm_89 A8 routes run on.
+inline constexpr int kSm89ComputeCapability = 89;
+
+[[nodiscard]] inline bool current_device_pascal() {
+    if constexpr (!kBuildPascal) { return false; }
+    return current_device_tier() == DeviceTier::Pascal;
+}
 
 [[nodiscard]] inline bool current_device_volta() {
     if constexpr (!kBuildVolta) { return false; }
     return current_device_tier() == DeviceTier::Volta;
+}
+
+[[nodiscard]] inline bool current_device_pre_turing() {
+    if constexpr (!kBuildPreTuring) { return false; }
+    const DeviceTier tier = current_device_tier();
+    return tier == DeviceTier::Pascal || tier == DeviceTier::Volta;
 }
 
 [[nodiscard]] inline bool current_device_turing() {
@@ -97,6 +132,9 @@ inline constexpr bool kBuildPostVolta = kBuildTuring || kBuildAmpere || kBuildBl
     return current_device_tier() == DeviceTier::Blackwell;
 }
 
+// Whether this build has a usable FP8 A8 image for the current card.
+[[nodiscard]] bool current_device_fp8_mma();
+
 // Kernel shapes come in two sets. Turing's are sized for its 64 KiB of shared memory per block;
 // every other tier runs the standard set, sized for 99 KiB (sm_86, sm_89 and sm_120 allow that;
 // sm_80 allows more, but its kernels are the sm_86 ones; a Volta card allows 96 KiB and runs the
@@ -108,8 +146,9 @@ inline constexpr bool kBuildPostVolta = kBuildTuring || kBuildAmpere || kBuildBl
     return tier == DeviceTier::Turing;
 }
 
-inline constexpr bool kBuildTuringShapes   = kBuildTuring;
-inline constexpr bool kBuildStandardShapes = kBuildVolta || kBuildAmpere || kBuildBlackwell;
+inline constexpr bool kBuildTuringShapes = kBuildTuring;
+inline constexpr bool kBuildStandardShapes =
+    kBuildPascal || kBuildVolta || kBuildAmpere || kBuildBlackwell;
 
 // Shared memory one block of a shape set may opt into.
 [[nodiscard]] NINFER_TIER_HD constexpr int shape_max_shared_bytes_per_block(bool turing_shapes) {
@@ -151,6 +190,9 @@ decltype(auto) with_shape_set(F&& f) {
 template <class F>
 decltype(auto) with_current_tier(F&& f) {
     switch (current_device_tier()) {
+    case DeviceTier::Pascal:
+        if constexpr (kBuildPascal) { return f.template operator()<DeviceTier::Pascal>(); }
+        break;
     case DeviceTier::Volta:
         if constexpr (kBuildVolta) { return f.template operator()<DeviceTier::Volta>(); }
         break;

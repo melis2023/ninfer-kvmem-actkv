@@ -154,6 +154,41 @@ def test_the_table_artifact_stores_the_rows_and_their_digest(
         assert hashlib.sha256(artifact.read_object(stored)).hexdigest() == expected
 
 
+def test_a_bf16_table_keeps_every_word_whatever_the_chunk(tmp_path):
+    # Every 16-bit word, NaN payloads, infinities, subnormals and -0 included, at row counts per
+    # chunk that do and do not divide the table.
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+
+    class Base:
+        config = _tiny_table_config()
+        root = tmp_path
+
+    rows = 424
+    words = np.random.default_rng(9).permutation(
+        np.resize(np.arange(1 << 16, dtype="<u2"), rows * 160)).tobytes()
+    shard = tmp_path / "bf16.gguf"
+    write_gguf(shard, {"general.architecture": "qwen4exp"},
+               [(qwen4_exp_gguf.NGRAM_TENSOR, (rows, 160), TYPE_BF16, words)])
+    expected = hashlib.sha256(words).hexdigest()
+    for chunk in (7, 106, 65536):
+        with GGUFFile(shard) as table:
+            model = qwen4_exp.build_model(Base(), components=("ngram",))
+            recipe = Recipe(model)
+            qwen4_exp_gguf.qwen3_8_flash_next_gguf(model, recipe, {"ngram": table})
+            output = tmp_path / f"table-{chunk}.ninfer"
+            convert(model, recipe, output, device="cpu", rows_per_chunk=chunk)
+        with Artifact(output) as artifact:
+            descriptor = artifact.directory.components["ngram"]["config"]
+            assert descriptor["format"] == "bf16" and descriptor["table_sha256"] == expected
+            stored = artifact.directory.bindings["ngram/table"]["object"]
+            assert artifact.read_object(stored) == words
+    # Another row count is refused.
+    with GGUFFile(shard) as table, pytest.raises(ValueError, match="BF16"):
+        qwen4_exp_gguf.ngram_source(table, rows + 8, 160)
+
+
 def test_an_expert_pruned_release_takes_its_own_expert_count(tmp_path):
     # The Coder release keeps 256 of the 512 experts per layer, and one router row for each.
     path = tmp_path / "pruned.gguf"
@@ -317,9 +352,10 @@ def _a3b_like_config():
     }
 
 
-def _a3b_like_gguf(path, config, fused: bool):
+def _a3b_like_gguf(path, config, fused: bool, row_vectors: bool = False):
     """The model's two layers and its MTP block (block 2) in one GGUF, as Unsloth's Qwen4 releases
-    store them; `fused` writes llama.cpp's concatenated matrices from the same values."""
+    store them; `fused` writes llama.cpp's concatenated matrices from the same values, and
+    `row_vectors` the shared-expert gate vectors as one-row matrices (as UD-Q8_K_XL stores them)."""
 
     kv = {
         "general.architecture": "qwen4exp", "qwen4exp.block_count": 3,
@@ -356,6 +392,10 @@ def _a3b_like_gguf(path, config, fused: bool):
                 if a in values:
                     values[f"blk.{block}.{merged}.weight"] = np.concatenate(
                         [values.pop(a), values.pop(b)])
+    if row_vectors:
+        for name in values:
+            if name.endswith("ffn_gate_inp_shexp.weight"):
+                values[name] = values[name].reshape(1, -1)
     tensors = []
     for name, array in values.items():
         if name.endswith("ssm_a") or expected.get(name, (None, "matrix"))[1] == "direct":
@@ -373,6 +413,26 @@ def _logical_values(found):
         out[name] = (source.read_encoded(0, source.shape[0]).codes if encoded
                      else source.values(0, numel))
     return out
+
+
+def test_shared_gate_vectors_stored_as_one_row_matrices(tmp_path):
+    # Unsloth's UD-Q8_K_XL stores ffn_gate_inp_shexp as a (1, hidden) matrix, the MTP block's too:
+    # both validators accept it, and every parameter reads as from the GGUF that stores vectors.
+    config = _a3b_like_config()
+    found = {}
+    for rows in (False, True):
+        path = tmp_path / f"rows-{rows}.gguf"
+        _a3b_like_gguf(path, config, False, row_vectors=rows)
+        with GGUFFile(path) as gguf:
+            assert gguf.tensors["blk.2.ffn_gate_inp_shexp.weight"].shape == ((1, 32) if rows else (32,))
+            qwen4_exp_gguf.validate(gguf, config)
+            qwen4_exp_gguf.validate_mtp(gguf, 4, config)
+            found[rows] = _logical_values(
+                qwen4_exp_gguf.text_sources(gguf, config)
+                | qwen4_exp_gguf.mtp_sources(gguf, 4, config=config))
+    assert set(found[True]) == set(found[False])
+    for name, expected in found[False].items():
+        assert torch.equal(found[True][name], expected), name
 
 
 def test_llama_cpp_concatenated_matrices_read_as_their_parts(tmp_path):

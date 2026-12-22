@@ -710,7 +710,7 @@ __launch_bounds__(kStoreWarps * 32) __global__ void kv_store_kernel(KvStoreArgs 
     }
     ops::kv128::encode_row<C>(x, const_cast<std::uint8_t*>(row_codes(a.dst, sequence, head, slot)),
                               const_cast<std::uint8_t*>(row_scales(a.dst, sequence, head, slot)),
-                              lane);
+                              lane, scratch[warp]);
 }
 
 template <KvCoding C>

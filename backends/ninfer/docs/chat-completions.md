@@ -153,6 +153,10 @@ does not parse is recovered: complete calls before the failure are kept, a call 
 is returned as a call to the reserved `malformed_tool_call` tool, whose arguments tell the model
 what went wrong so that it retries, and text after it is dropped.
 
+A call names a declared tool in every family's markup. A namespaced form of one (`functions.bash`,
+`bash.bash` or `bash.exec` for `bash`) is returned under the declared name when exactly one tool
+fits; any other undeclared name reaches the client as the model wrote it.
+
 A model sometimes writes its tool calls inside its thinking and ends the turn with its stop token
 without closing the thinking, so no call reaches the answer. Such calls are still returned: when,
 from a marker (found by the same rules as in the answer) to the end of that thinking, there is
@@ -167,10 +171,13 @@ Instead, a call the model opens while its thinking is open (`<tool_call>`, DeepS
 block) ends the thinking there: the call is constrained like any other, and only further calls or
 the end of the turn can follow it. A `response_format` beside tools does the same, also for
 Hy4-Flash's calls block.
-Gemma 4's, Flint's, DeepSeek-V4.1's and Inkling 2's tool calls are read by their own decoders and are not
-recovered from their reasoning. Instead, when the request declares tools, a call that Gemma 4, Flint
-or Inkling 2 opens while its reasoning is still open ends the reasoning there, as the close marker
-would, and is read as a call: Gemma 4 can open `<|tool_call>` without writing `<channel|>` first.
+Gemma 4's, Flint's, DeepSeek-V4.1's, Inkling 2's, Mistral 5 Nano's and Muse Glimmer's tool calls
+are read by their own decoders and are not recovered from their reasoning. Muse Glimmer writes each
+call as a message of its own (`to=NAME`), so its reasoning messages hold none. Instead, when the request declares tools, a
+call that Gemma 4, Flint, Inkling 2 or Mistral 5 Nano opens while its reasoning is still open ends
+the reasoning there, as the close marker would, and is read as a call: Gemma 4 can open
+`<|tool_call>` without writing `<channel|>` first, and Mistral 5 Nano `[TOOL_CALLS]` without
+`[/THINK]`.
 Each of these models opens a call with one token. DeepSeek-V4.1 opens a calls block with several
 tokens of text, so a block inside its reasoning stays reasoning.
 
@@ -211,9 +218,9 @@ because requests can explicitly enable thinking. A request overrides this defaul
 integer: `thinking_budget` on Chat Completions and Responses (a NInfer extension, accepted at top
 level), or `thinking:{"type":"enabled","budget_tokens":N}` on Anthropic Messages (a value of at
 least 1024, per that protocol). A request that does not think receives no cap, whatever it sends.
-The models of Inkling 2, Flint and Gemma 4 open their reasoning themselves: an Inkling 2 chat
-request always takes the cap, a Flint one unless it turns thinking off, and a Gemma 4 one when it
-turns thinking on.
+The models of Inkling 2, Flint, Muse Glimmer and Gemma 4 open their reasoning themselves: an
+Inkling 2 chat request always takes the cap, a Flint or Muse Glimmer one unless it turns thinking
+off, and a Gemma 4 one when it turns thinking on.
 
 Add `--default-thinking-budget 512` to the startup command to cap model-origin thinking at 512
 tokens for every thinking-enabled request.
@@ -272,7 +279,10 @@ block with the guidance and `<|end_message|>`, and the rest of the response can 
 block (`<|content_thinking|>` is masked). Flint counts the tokens of the `<think>` block it opens
 and Gemma 4 those of its thought channel (not the channel's name); a reached budget closes the
 block with the guidance and `</think>` (Gemma 4: `<channel|>`), and the rest of the response can
-open no other (`<think>` or `<|channel>` is masked).
+open no other (`<think>` or `<|channel>` is masked). Muse Glimmer counts the tokens of its `to=self`
+messages (not their headers); a reached budget ends the open one with the guidance and `<|eom|>`,
+then writes the next message's `<|start|>assistant`, and the rest of the response can open no
+reasoning message (the `=self` recipient is masked).
 
 `--reasoning-loop off|stop|conclude` (default `off`) guards thinking-enabled requests against a
 model that keeps rewriting the same passages in its thinking, which token penalties do not catch
@@ -304,11 +314,12 @@ because every pass varies a little.
   guidance plus `</think>`), so the model answers from the thinking it has; no prompt is read again.
   When the remaining output budget cannot hold the span and one more token, or the request's
   thinking budget could not be enforced (early close unavailable, above), it stops instead.
-- **Gemma 4, Flint and Inkling 2.** The guard reads the thought channel (Flint: the `<think>`
-  block; Inkling 2: its `<|content_thinking|>` blocks, counted across the blocks of one response)
-  the model opens and counts its tokens, and `conclude` closes it as a reached budget does: Inkling
-  2 with the guidance and `<|end_message|>`, Flint with the guidance and `</think>`, Gemma 4 with
-  the guidance and `<channel|>`. DeepSeek-V4.1 concludes as Qwen does, with the same guidance and
+- **Gemma 4, Flint, Inkling 2 and Muse Glimmer.** The guard reads the thought channel (Flint: the
+  `<think>` block; Inkling 2: its `<|content_thinking|>` blocks, counted across the blocks of one
+  response; Muse Glimmer: its `to=self` messages) the model opens and counts its tokens, and
+  `conclude` closes it as a reached budget does: Inkling 2 with the guidance and `<|end_message|>`,
+  Flint with the guidance and `</think>`, Gemma 4 with the guidance and `<channel|>`, Muse Glimmer
+  with the guidance, `<|eom|>` and the next message's header. DeepSeek-V4.1 concludes as Qwen does, with the same guidance and
   its own `</think>` token.
 - It applies to constrained requests too (tool constraints, `response_format`): the control span
   goes through the same grammar-checked path as a thinking budget, so a constrained request can
@@ -327,8 +338,8 @@ reply goes on to its answer in the same response. The id is the reply's response
 these replies, streaming or not, carries it from its first byte. The reply closes its thinking at
 the end of its next decode round with the control span a reached thinking budget commits (above),
 so no prompt is read again; a reply still queued or reading its prompt accepts the call and closes
-at its first round. Gemma 4, Flint and Inkling 2 close the reasoning block they opened, as their
-budget does, and can open no other in that response.
+at its first round. Gemma 4, Flint, Inkling 2 and Muse Glimmer close the reasoning block (Muse
+Glimmer: message) they opened, as their budget does, and can open no other in that response.
 
 | Response | Meaning |
 |---|---|
@@ -359,7 +370,9 @@ record the effort the client asked for.
 
 `--default-reasoning-effort` sets the effort for requests that name none. It yields to everything
 the request decides: a request effort replaces it, and a request that disables thinking, forces a
-tool call or prefills the assistant turn is served as if it were unset. `none` turns thinking off
+tool call or prefills the assistant turn is served as if it were unset. A structured response
+without a request-level thinking mode, effort or budget also skips the server default.
+On Mistral 5 this selects low effort, and the response grammar starts at the answer. `none` turns thinking off
 by default; any other value conflicts with `--no-thinking` and fails startup. Request logs record
 only the effort a request named itself: one the server default filled in is logged as `null`, and
 `server_start` records the default as `default_reasoning_effort`.

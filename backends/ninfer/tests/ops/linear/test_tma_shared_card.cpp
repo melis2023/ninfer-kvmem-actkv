@@ -16,6 +16,7 @@
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/device_tier.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -149,14 +150,15 @@ int main() {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
-#ifdef NINFER_TMA_STAGED_DESCRIPTORS
-    // The descriptors are staged through one device buffer per device, which is ordered by the
-    // device's single compute stream: two streams on one card would overwrite each other's
-    // descriptors before either kernel reads them. This harness needs the by-value descriptors of
-    // a build without staging; ninfer_nvfp4_tma_staging_race_test covers the staged path.
-    std::cout << "SKIP: descriptors are staged per device, one stream per device\n";
+#if defined(NINFER_SM8X_COMPAT) && !(defined(NINFER_SM120_FP8) && defined(NINFER_SM120_NVFP4))
+    std::cout << "SKIP: this build has no FP8/NVFP4 TMA routes\n";
     return 77;
 #endif
+    // A build of several architectures refuses the TMA routes on a card without the 120a code.
+    if (ninfer::ops::kBuildTiers > 1 && !ninfer::ops::current_device_blackwell()) {
+        std::cout << "SKIP: the FP8/NVFP4 TMA routes run on sm_120a GPUs only\n";
+        return 77;
+    }
     try {
         const QType fp8 = QType::FP8_E4M3FN_ROW_BF16;
         int failures    = 0;

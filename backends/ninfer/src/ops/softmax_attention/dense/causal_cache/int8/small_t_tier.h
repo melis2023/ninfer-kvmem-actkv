@@ -15,7 +15,6 @@ namespace ninfer::ops::detail {
 // shape "<warps>x<CTAs per SM>x<key block>" with "d" for the dynamic arena, "q" for split QK (which
 // takes the dynamic arena) and "e" for EarlyFetch.
 #define NINFER_SMALL_T_I8_TILED_TIERS(X)                                                           \
-    X(W2C4K32, "2x4x32", 2, 4, 32, false, 1, false)                                                \
     X(W4C2K32, "4x2x32", 4, 2, 32, false, 1, false)                                                \
     X(W8C2K32, "8x2x32", 8, 2, 32, false, 1, false)                                                \
     X(W16C1K32, "16x1x32", 16, 1, 32, false, 1, false)                                             \
@@ -91,20 +90,35 @@ struct SmallTI8TierShape {
     return (width * group_size + 15) / 16;
 }
 
-// Whether the tiled kernel has `tier` for a launch of `row_tiles` Q tiles: the shapes whose warps
-// divide among the row tiles and that were measured there. Each one compiles for every query width
-// of that row-tile count; the pipelined kernel compiles for every width.
-[[nodiscard]] constexpr bool small_t_i8_tier_built(int row_tiles, SmallTI8Tier tier) {
+// Whether a launch of `row_tiles` Q tiles has `tier` in the geometry with `group_size` query heads
+// per KV head: shapes whose warps divide among the row tiles. Each one compiles for every query
+// width of that row-tile count. Six query heads per KV head have the shapes the device profiles
+// choose from; eight, which no profile measures, have those of the compiled rule
+// (small_t_i8_select_tier) and no pipelined kernel.
+[[nodiscard]] constexpr bool small_t_i8_tier_built(int group_size, int row_tiles,
+                                                   SmallTI8Tier tier) {
     using enum SmallTI8Tier;
+    if (group_size != 6) {
+        switch (row_tiles) {
+        case 1:
+            return tier == W8C2K32;
+        case 2:
+            return tier == W8C2K32 || tier == W16C1K32;
+        case 3:
+            return tier == W6C2K32 || tier == W12C1K32 || tier == W12C1K64D || tier == W24C1K32;
+        default:
+            return false;
+        }
+    }
     switch (row_tiles) {
     case 1:
-        return tier == W2C4K32 || tier == W4C2K32 || tier == W8C2K32 || tier == W16C1K32 ||
-               tier == W2C2K32Q || tier == W4C2K32Q || tier == W4C2K32E || tier == W8C2K32E ||
-               tier == W16C1K32E || tier == W4C2K32QE || tier == Pipelined;
+        return tier == W4C2K32 || tier == W8C2K32 || tier == W16C1K32 || tier == W2C2K32Q ||
+               tier == W4C2K32Q || tier == W4C2K32E || tier == W8C2K32E || tier == W16C1K32E ||
+               tier == W4C2K32QE || tier == Pipelined;
     case 2:
         return tier == W4C2K32 || tier == W8C2K32 || tier == W16C1K32 || tier == W32C1K32 ||
-               tier == W4C2K32Q || tier == W8C2K32Q || tier == W4C2K32E || tier == W8C2K32E ||
-               tier == W16C1K32E || tier == W4C2K32QE || tier == W8C2K32QE || tier == Pipelined;
+               tier == W4C2K32Q || tier == W8C2K32Q || tier == W4C2K32E || tier == W16C1K32E ||
+               tier == W4C2K32QE || tier == W8C2K32QE || tier == Pipelined;
     case 3:
         return tier == W6C2K32 || tier == W12C1K32 || tier == W12C1K64D || tier == W24C1K32 ||
                tier == W6C2K32Q || tier == W12C1K32Q || tier == W6C2K32E || tier == W12C1K32E ||

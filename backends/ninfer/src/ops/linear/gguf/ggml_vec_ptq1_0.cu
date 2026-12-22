@@ -30,6 +30,9 @@ void vec_launch<GGML_TYPE_PTQ1_0>(const VecJobs& args, int columns, bool fused,
             job.rows <= 0 || job.k != args.job[0].k || job.row_bytes != args.job[0].row_bytes) {
             throw std::invalid_argument("gguf vector product: unsupported PTQ1_0 geometry");
         }
+        if (job.row_map != nullptr) {
+            throw std::invalid_argument("gguf vector product: PTQ1_0 takes no row map");
+        }
     }
     if (!ptq1_lane_takes(columns) && columns <= ptq1::tc::kMaxColumns && ptq1::tc::takes()) {
         return ptq1::tc::launch_columns(args, columns, fused, stream);

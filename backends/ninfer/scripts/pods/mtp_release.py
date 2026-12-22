@@ -23,9 +23,9 @@ DONOR = "WaveCut/Qwen3.8-Flash-Next-GGUF-Q2_0-MTP-NInfer-exp-20261008"
 BUCKET = "WaveCut/ninfer-cache"
 BUCKET_PREFIX = "flash-next-mtp-20261008"
 BASES = {
-    "q2": "WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-v3",
-    "iq3": "WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-NInfer-v3",
-    "coder": "WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-v3",
+    "q2": "WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-all",
+    "iq3": "WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-NInfer-all",
+    "coder": "WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-all",
 }
 CHUNK = 8 << 20
 

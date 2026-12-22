@@ -4,6 +4,7 @@
 
 #include "serve/generation_service.h"
 #include "serve/systemone.h"
+#include "serve/decision_rotations.h"
 #include "serve/translate.h"
 
 #include <nlohmann/json.hpp>
@@ -154,9 +155,9 @@ void systemone_parsing() {
            "a choice needs two options");
     expect(systemone_refusal(
                R"({"state": "s", "questions": {"q": {"type": "score", "instructions": "i",
-                   "criteria": ["a"]}}})")
+                   "criteria": []}}})")
                    .param == "questions.q.criteria",
-           "a score needs two levels");
+           "a System One score needs at least one level");
     expect(systemone_refusal(
                R"({"state": "s", "questions": {"q": {"type": "predicate", "instructions": "i"}}})")
                    .param == "questions.q.type",
@@ -180,6 +181,10 @@ void systemone_parsing() {
 }
 
 void decisions_parsing() {
+    expect(decisions_refusal(
+               R"({"input":"s","questions":[{"type":"score","instructions":"i",
+                   "levels":[{"label":"only"}]}]})").param == "questions[0].levels",
+           "an OpenAI score still needs two levels");
     const DecisionRequest request = parse_decisions_request(RequestJson::parse(kOpenAI));
     expect(request.dialect == DecisionDialect::OpenAI && request.model == "m",
            "OpenAI dialect and model");
@@ -268,6 +273,62 @@ void prompts() {
                close_to(digits.probabilities[5], 0.2 * 0.1 * 0.1) &&
                close_to(digits.label_mass, 1.0),
            "a wide label's probability is the product along its digits");
+    {
+        DecisionRequest mixed;
+        mixed.layout = DecisionLayout::SchemaFirst;
+        mixed.questions.resize(3);
+        mixed.questions[0].options.resize(2);
+        mixed.questions[1].options.resize(255);
+        mixed.questions[2].type = DecisionType::Box;
+        mixed.questions[2].options.resize(101);
+        const auto chars = [](const std::string& code) {
+            return std::vector<ninfer::TokenId>(code.begin(), code.end());
+        };
+        resolve_decision_labels(mixed, chars);
+        expect(decision_labels(mixed.questions[1]).texts.back() == "254",
+               "separate digit tokens keep decimal labels");
+        resolve_decision_labels(mixed, [&](const std::string& code) {
+            // An interior label merges even though the last label tokenizes cleanly.
+            return code == "023" ? std::vector<ninfer::TokenId>{999} : chars(code);
+        });
+        const auto& choice = mixed.questions[1];
+        const auto codes = decision_labels(choice);
+        expect(codes.texts.front() == "A0" && codes.texts.back() == "Z4" &&
+                   decision_labels(mixed.questions[0]).texts.back() == "B" &&
+                   decision_labels(mixed.questions[2]).texts.back() == "K0",
+               "wide choices and fine grids switch alphabets independently of small choices");
+        const auto tree = decision_read_nodes(codes, [](const std::string& piece) {
+            return static_cast<ninfer::TokenId>(piece.front());
+        });
+        expect(tree.size() == 27 && tree[26].next.size() == 5,
+               "255 codes fit in one root and 26 children");
+        std::vector<ninfer::TokenLogprob> probs(tree.size());
+        std::vector<const ninfer::TokenLogprob*> paths;
+        for (std::size_t i = 0; i < tree.size(); ++i) {
+            probs[i].top_ids.fill(-1);
+            probs[i].top_ids[0] = tree[i].readout.front();
+            probs[i].readout.assign(tree[i].readout.size(), float(-std::log(double(tree[i].readout.size()))));
+            paths.push_back(&probs[i]);
+        }
+        const auto result = read_decision(paths, tree, codes);
+        expect(result.exact && close_to(result.label_mass, 1.0) &&
+                   close_to(result.probabilities.front(), 1.0 / 260) &&
+                   close_to(result.probabilities.back(), 1.0 / 130),
+               "the partial final group uses five conditional probabilities");
+        const auto read = make_decision_read(mixed, choice, tree.front().readout);
+        expect(user_text(read).find("A0 to Z4") != std::string::npos &&
+                   user_text(read).find("K0") != std::string::npos,
+               "the schema and answer request use the selected alphabet");
+        DecisionRequest invalid;
+        invalid.questions.push_back(wide_choice);
+        bool refused = false;
+        try {
+            resolve_decision_labels(invalid, [](const std::string& code) {
+                return std::vector<ninfer::TokenId>(code.size(), 7);
+            });
+        } catch (const ApiException& error) { refused = error.error().status == 400; }
+        expect(refused, "aliased labels cannot identify distinct answers");
+    }
     expect(urgent.texts == std::vector<std::string>({"yes", "Yes", "no", "No"}) &&
                urgent.option == std::vector<std::size_t>({0, 0, 1, 1}),
            "a noul reads yes and no in both cases");
@@ -357,6 +418,140 @@ void prompts() {
            "many options are spanned");
 }
 
+void rotations() {
+    RequestJson body = RequestJson::parse(kSystemOne);
+    body["debias"] = "l0";
+    body["canonical_order"] = true;
+    body["max_permutations"] = 1;
+    const auto request = parse_systemone_request(body);
+    expect(request.rotations && request.rotations->canonical && request.rotations->limit == 1,
+           "one canonical listing");
+    auto openai = RequestJson::parse(kOpenAI);
+    openai["debias"] = "l0";
+    expect(parse_decisions_request(openai).rotations.has_value(), "OpenAI choice rotation");
+    body["runoff"] = true;
+    expect(systemone_refusal(body.dump().c_str()).param == "debias", "mutually exclusive modes");
+    body.erase("runoff");
+    body["adaptive_wave"] = 0;
+    expect(systemone_refusal(body.dump().c_str()).param == "adaptive_wave", "reject a zero wave");
+
+    body.erase("adaptive_wave");
+    body["prior"] = "batch";
+    expect(systemone_refusal(body.dump().c_str()).param == "prior", "reject a singleton prior");
+    body["questions"]["another"] = body.at("questions").at("team");
+    expect(parse_systemone_request(body).rotations->strength() == 0.75, "batch default strength");
+    body["questions"]["another"]["criteria"]["billing"] = "a different class";
+    expect(systemone_refusal(body.dump().c_str()).param == "prior", "check descriptions too");
+    openai["prior"] = "content_free";
+    expect(parse_decisions_request(openai).rotations->strength() == 1, "probe default strength");
+    body["prior_strength"] = 1.01;
+    expect(systemone_refusal(body.dump().c_str()).param == "prior_strength", "reject bad strength");
+
+    std::array<DecisionAnswer, 3> sample;
+    sample[0].probabilities = {0.9, 0.1};
+    sample[1].probabilities = {0.6, 0.4};
+    sample[2].probabilities = {1, 0};
+    sample[0].shifts_used = 2;
+    sample[1].shifts_used = 1;
+    calibrate_choice_batch(sample, 1);
+    // Mean 3:1. The posterior odds become 9/3 and 1.5/3 respectively.
+    expect(close_to(sample[0].probabilities[0], 0.75) && close_to(sample[0].margin, 0.5) &&
+               close_to(sample[1].probabilities[0], 1.0 / 3) &&
+               close_to(sample[1].margin, 1.0 / 3) && sample[2].probabilities[0] == 1,
+           "correct from the original mean once per question, excluding non-choices");
+    const auto control = sample[0].probabilities;
+    correct_choice_prior(sample[0], sample[2].probabilities, 0);
+    expect(sample[0].probabilities == control, "strength zero preserves all bits");
+    const std::array<double, 2> biased{0.9, 0.1};
+    correct_choice_prior(sample[0], biased, 0.5);
+    expect(close_to(sample[0].probabilities[0], 0.5), "square root of 9:1 cancels 3:1");
+    correct_choice_prior(sample[0], sample[2].probabilities, 1);
+    expect(std::isfinite(sample[0].margin) && sample[0].probabilities[1] == 1,
+           "a zero probe probability stays finite");
+
+    DecisionQuestion ties;
+    ties.options = {{.value = "z", .text = "same", .description = "b"},
+                    {.value = "a", .text = "same", .description = "a"}};
+    const std::array<double, 2> equal{0.5, 0.5};
+    expect(decision_winner(ties, equal, true) == 1 &&
+               decision_winner(ties, equal, false) == 0,
+           "a canonical tie follows the displayed description and returns the original index");
+
+    // Option strengths 1:2:4 under a 10:1:1 position bias. Each option sees that bias once.
+    ChoiceRotations full(3, {});
+    for (std::size_t shift = 0; shift < 3; ++shift) {
+        expect(full.next() == shift, "full cyclic order");
+        DecisionAnswer read;
+        double total = 0;
+        for (std::size_t pos = 0; pos < 3; ++pos) {
+            const double value = double(1 << ((pos + shift) % 3)) * (pos ? 1 : 10);
+            read.probabilities.push_back(value);
+            total += value;
+        }
+        for (auto& p : read.probabilities) { p /= total; }
+        expect(full.record(read) == (shift == 2), "stop after a full cycle");
+    }
+    const auto answer = full.answer();
+    expect(close_to(answer.probabilities[2], 4.0 / 7) && close_to(answer.margin, 2.0 / 7) &&
+               answer.shifts_used == 3, "full L0 cancels the position effect");
+
+    RotationOptions o;
+    o.adaptive = true;
+    o.limit = 5;
+    o.margin = 4;
+    ChoiceRotations easy(4, o), hard(255, o);
+    std::vector<bool> used(255);
+    for (int step = 0; step < 5; ++step) {
+        if (step < 2) {
+            DecisionAnswer read;
+            read.probabilities.assign(4, 0.001);
+            read.probabilities[(4 - easy.next()) % 4] = 0.997;
+            expect(easy.record(read) == (step == 1), "only the easy question stops at two");
+        }
+        DecisionAnswer read;
+        read.probabilities.assign(255, 1.0 / 255);
+        expect(!used[hard.next()], "distinct shifts on wide choices");
+        used[hard.next()] = true;
+        expect(hard.record(read) == (step == 4), "hard cap inside a wave");
+    }
+    expect(hard.answer().shifts_used == 5 && easy.answer().shifts_used == 2,
+           "independent rotation counts");
+}
+
+void singleton_score() {
+    const auto request   = parse_systemone_request(RequestJson::parse(
+        R"({"state":"s","runoff":true,"recheck_margin":1,"reasoning_margin":1,
+            "questions":{"q":{"type":"score","instructions":"i","criteria":["only"]}}})"));
+    const auto& question = request.questions.at(0);
+    const auto labels    = decision_labels(question);
+    expect(labels.texts == std::vector<std::string>{"0"}, "one score level has label zero");
+    const auto nodes =
+        decision_read_nodes(labels, [](const std::string& label) { return label == "0" ? 7 : -1; });
+    expect(nodes.size() == 1 && nodes.front().readout == std::vector<ninfer::TokenId>{7},
+           "one score level needs one native label read");
+    const auto prompt = make_decision_read(request, question, nodes.front().readout);
+    expect(user_text(prompt).find("Reply with a single number (0)") != std::string::npos,
+           "the score prompt names the only valid answer");
+    for (const bool exact : {true, false}) {
+        const auto record = exact ? read({std::log(0.25)}, {{9, 0.75}, {7, 0.25}})
+                                  : read({}, {{9, 0.75}, {7, 0.25}});
+        const std::array<const ninfer::TokenLogprob*, 1> records{&record};
+        const std::array answers{read_decision(records, nodes, labels)};
+        const auto body        = Json::parse(make_decision_response(request, answers, 10, 1));
+        const auto& result     = body.at("answers").at("q");
+        const auto& diagnostic = body.at("diagnostics").at("q");
+        expect(result.at("score") == 0 && result.at("margin") == 1 &&
+                   result.at("probabilities") == Json{{"0", 1}} &&
+                   result.at("legend") == Json{{"0", "only"}},
+               "a one-level score has no runner-up and never needs a tie-break");
+        expect(close_to(result.at("confidence").get<double>(), 0.25) &&
+                   close_to(diagnostic.at("label_mass").get<double>(), 0.25) &&
+                   diagnostic.at("argmax_is_label") == false &&
+                   diagnostic.at("readout") == (exact ? "exact" : "top_k"),
+               "one-level confidence and diagnostics still reflect the model's label mass");
+    }
+}
+
 void reading() {
     const DecisionLabels three{.texts = {"A", "B", "C"}, .option = {0, 1, 2}};
     const std::vector<ninfer::TokenId> labels{7, 8, 9};
@@ -366,8 +561,12 @@ void reading() {
                       three, labels);
     expect(exact.exact && close_to(exact.label_mass, 0.9) &&
                close_to(exact.probabilities[0], 0.6 / 0.9) &&
-               close_to(exact.probabilities[2], 0.1 / 0.9) && exact.argmax_is_label,
+               close_to(exact.probabilities[2], 0.1 / 0.9) && close_to(exact.margin, 0.4 / 0.9) &&
+               exact.argmax_is_label,
            "softmax over the exact label log probabilities, their total as the label mass");
+    const auto tie = read_decision(read({std::log(0.4), std::log(0.2), std::log(0.4)}, {{7, 0.4}}),
+                                   three, labels);
+    expect(tie.margin == 0.0, "equal top probabilities still have zero margin");
     const DecisionAnswer other = read_decision(
         read({std::log(0.3), std::log(0.1), std::log(0.1)}, {{5, 0.5}, {7, 0.3}}), three, labels);
     expect(!other.argmax_is_label && close_to(other.label_mass, 0.5),
@@ -817,6 +1016,8 @@ int main() {
         prompts();
         media();
         boxes();
+        singleton_score();
+        rotations();
         reading();
         responses();
         reasoning();

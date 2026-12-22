@@ -121,12 +121,15 @@ model:
   target's own draw, as context-lookup drafts are kept.
 - **One request.** The drafter drafts while one request decodes; with more, each round decodes one
   token per request.
-- **Memory.** Unsloth's drafter's weights take 7.4 GiB of device memory, almost all of it its 384
-  MXFP4 experts, and the STQ drafter's 3.58 GiB, or 2.0 GiB with the 64 experts a block it keeps on
-  the card by default ([the drafter's experts](#the-drafters-experts)); the rings take 0.39 MiB per sequence (twice that
-  with prefix checkpoints) and the tapped streams 7.5 MiB. The expert cache gives up that memory:
-  on an RTX 4090 with host experts it keeps 73 experts with Unsloth's drafter and 618 with the STQ
-  drafter instead of 1,137, and with Unsloth's drafter prompt spans shorten to 8,192 tokens.
+- **Memory.** Unsloth's drafter's weights take 7.3 GiB of device memory, almost all of it its 384
+  MXFP4 experts, and the STQ drafter's 3.52 GiB, or 1.94 GiB with the 64 experts a block it keeps
+  on the card by default ([the drafter's experts](#the-drafters-experts)); its Markov embedding
+  (63 MiB), of which a step reads one row, stays in pinned host memory. The rings take 0.39 MiB per
+  sequence (twice that with prefix checkpoints) and the tapped streams 7.5 MiB. The expert cache
+  gives up that memory: on an RTX 4090 with host experts it keeps 73 experts with Unsloth's drafter
+  and 618 with the STQ drafter instead of 1,137, and with Unsloth's drafter prompt spans shorten to
+  8,192 tokens. The Markov embedding in host memory leaves the cache 8 more slots: 913 instead of
+  905 on an RTX 3090 with disk experts and the STQ drafter.
 
 On October 26, 2026, two rented hosts ran Unsloth's drafter on the prompts of the
 [Strata comparison](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#against-strata-on-one-host) (one request, greedy, thinking off, host experts):
@@ -164,6 +167,27 @@ that comparison's RTX 4090 host, with and without [the CPU share](https://iamwav
   drafter and 116.0 GiB without it.
 
 One run per row; no spread is measured.
+
+Without `--spec` the drafter drafts while one request decodes (`--max-concurrency 1`) on a Volta
+or newer card, with device experts or with host experts that the CPU shares; with host experts a
+round keeps its drafts up to the first scored below 0.7 (`--draft-confidence 0.7`). Disk experts,
+`--expert-dma-share 1` and `--lookup-ngram` decode without it. On December 18, 2026 one RTX 3090
+at its stock 350 W served the 1017 Coder GSQ-RCO IQ2_XXS artifact without its Engram table
+(`--no-ngram-table`), one request, 512 tokens each of four prompts with thinking off, greedy and at
+the release's sampling (seed 7); tok/s:
+
+| experts | drafts | greedy: code / prose / math / edit | sampled: code / prose / math / edit |
+|---|---|---|---|
+| host | none | 36.2 / 36.1 / 44.6 / 35.9 | 34.8 / 37.1 / 39.0 / 35.6 |
+| | `--spec dspark` | 42.3 / 38.0 / 51.8 / 47.9 | 32.2 / 35.6 / 43.4 / 43.7 |
+| | `--spec dspark --draft-tokens 3` | 42.1 / 39.1 / 54.2 / 46.4 | 31.4 / 35.1 / 42.4 / 42.6 |
+| | `--spec dspark --draft-confidence 0.7` | 42.7 / 37.3 / 53.2 / 47.3 | 34.1 / 35.4 / 47.5 / 46.3 |
+| | `--lookup-ngram 8` | 35.6 / 43.3 / 52.8 / 41.8 | 34.7 / 37.1 / 40.0 / 41.5 |
+| disk | none | 17.0 / 19.8 / 29.9 / 20.5 | 19.6 / 22.1 / 24.5 / 20.8 |
+| | `--spec dspark` | 18.5 / 16.7 / 24.5 / 19.6 | 15.1 / 17.5 / 19.6 / 18.4 |
+
+The confidence 0.7 was not measured on a card whose cache holds most experts, nor with device
+experts, which keep the drafter's 0.5.
 
 A [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained for this model can draft instead:
 `--spec dspine --draft-model PATH --draft-tokens N` (1 to 7) loads it beside a model without

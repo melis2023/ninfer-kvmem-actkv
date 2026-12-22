@@ -11,7 +11,8 @@
 #include "core/qtype.h"
 #include "guarded_main.h"
 #include "models/qwen3_5/execution/ffn.h"
-#include "ops/common/device_tier.h"
+#include "ninfer/ops/linear_swiglu.h"
+#include "ops/linear/sm70/sm70_project.h"
 
 #include <cstdint>
 #include <iostream>
@@ -62,6 +63,28 @@ DenseParameters parameters(bool prefill_a8, bool a8_decode) {
     return out;
 }
 
+// Whether the FP16 projections take the gate/up or the down matrix at this width on the current
+// card: their workspace then covers the integer route's scratch, and both phases reserve the same.
+[[maybe_unused]] bool fp16_projections(std::int32_t width) {
+    namespace sm70 = ninfer::ops::detail::sm70;
+    return sm70::band(QType::Q4_G64_FP16, sm70::Product::SwiGLU).contains(width) ||
+           sm70::band(QType::Q5_G64_FP16, sm70::Product::Add).contains(width);
+}
+
+// Whether the gate/up matrix's own query at this width gives the decode route `more` bytes over the
+// prefill policy, or the FP16 projections take the width: the FFN's sums above cannot tell where
+// the down matrix's FP16 workspace covers it.
+[[maybe_unused]] bool gate_up_admits_decode(const DenseParameters& p, std::int32_t width,
+                                            std::size_t more) {
+    namespace sm70 = ninfer::ops::detail::sm70;
+    if (sm70::band(QType::Q4_G64_FP16, sm70::Product::SwiGLU).contains(width)) { return true; }
+    const auto bytes = [&](LinearPolicy policy) {
+        return ninfer::ops::linear_swiglu_workspace_capacity_bytes(
+            p.gate_up.weight.qtype, p.gate_up.weight.n, p.gate_up.weight.k, policy, width, width);
+    };
+    return bytes(p.verify_gate_up_policy) >= bytes(p.gate_up.policy) + more;
+}
+
 void run_planning() {
     const DenseParameters on  = parameters(true, true);
     const DenseParameters off = parameters(true, false);
@@ -76,14 +99,14 @@ void run_planning() {
                                      std::to_string(prefill) + ")");
 #if defined(NINFER_SM8X_COMPAT)
         // The route stages one s8 code per (token, hidden) plus an FP16 scale per 64-k group, over
-        // the padded tile width. Anything less than that and the arena can throw mid-round. (A
-        // Volta card has no integer Q4 route: these widths take its own small-T route, which
-        // stages nothing.)
+        // the padded tile width. Anything less than that and the arena can throw mid-round.
         const std::size_t codes = static_cast<std::size_t>(width) * 5120;
-        check(ninfer::ops::current_device_volta() || verify >= prefill + codes,
+        check(fp16_projections(width) || verify >= prefill + codes,
               "verify planning must cover the integer scratch at T=" + std::to_string(width) +
                   " (needs at least " + std::to_string(codes) + " more than prefill's " +
                   std::to_string(prefill) + ", got " + std::to_string(verify) + ")");
+        check(gate_up_admits_decode(on, width, codes),
+              "the gate/up query must cover the integer scratch at T=" + std::to_string(width));
 #endif
         check(ffn_workspace_bytes(off, width, width, false, true) == prefill,
               "without the flag, verify planning must match prefill at T=" +
@@ -128,8 +151,12 @@ void run_combined_flags() {
                                   "--no-prefill-a8 --mlp-a8-decode at T=" +
                                       std::to_string(width));
 #if defined(NINFER_SM8X_COMPAT)
-        check(ninfer::ops::current_device_volta() || verify > prefill,
+        check(fp16_projections(width) || verify > prefill,
               "verify planning must admit the decode route under --no-prefill-a8 "
+              "--mlp-a8-decode at T=" +
+                  std::to_string(width));
+        check(gate_up_admits_decode(decode_only, width, 1),
+              "the gate/up query must admit the decode route under --no-prefill-a8 "
               "--mlp-a8-decode at T=" +
                   std::to_string(width));
 #endif

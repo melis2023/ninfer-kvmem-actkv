@@ -19,4 +19,8 @@ void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPol
 [[nodiscard]] bool bf16_dispatch_vector(const Tensor& x, const Weight& weight, const Tensor& out,
                                         LinearPolicy policy);
 
+// Whether bf16_dispatch runs every width 1..columns of `weight` in that form, into a BF16 or an
+// FP32 out, given a 16-byte-aligned input: a column then has the bytes of a call of its own.
+[[nodiscard]] bool bf16_dispatch_vector_columns(const Weight& weight, std::int32_t columns);
+
 } // namespace ninfer::ops::detail

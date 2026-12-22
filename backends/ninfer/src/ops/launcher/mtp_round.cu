@@ -89,4 +89,11 @@ void take_columns_launch(std::span<const ColumnTake> planes, const Tensor& colum
     CUDA_CHECK(cudaGetLastError());
 }
 
+void mtp_continue_if_launch(const Tensor& prefix, float log_floor,
+                            cudaGraphConditionalHandle handle, cudaStream_t stream) {
+    continue_draft_kernel<<<1, 1, 0, stream>>>(static_cast<const float*>(prefix.data), prefix.ne[0],
+                                               log_floor, handle);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::detail

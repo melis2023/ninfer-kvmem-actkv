@@ -301,7 +301,7 @@ void qkv(bool rotate, int ring, const std::vector<int>& positions, std::mt19937&
 // The oracle's top six of one token: the logits by FP64 product, larger first, lower id on ties,
 // with their sigmoid scores renormalized.
 std::map<int, double> top_experts(const std::vector<float>& x, const std::vector<float>& router,
-                                  int t) {
+                                  int t, int top) {
     std::vector<std::pair<double, int>> l(kExperts);
     for (int e = 0; e < kExperts; ++e) {
         double s = 0;
@@ -315,7 +315,7 @@ std::map<int, double> top_experts(const std::vector<float>& x, const std::vector
     });
     double sum = 0;
     std::map<int, double> want;
-    for (int j = 0; j < kTopK; ++j) {
+    for (int j = 0; j < top; ++j) {
         want[l[j].second] = 1.0 / (1.0 + std::exp(-l[j].first));
         sum += want[l[j].second];
     }
@@ -323,7 +323,7 @@ std::map<int, double> top_experts(const std::vector<float>& x, const std::vector
     return want;
 }
 
-void route(int tokens, bool select, std::mt19937& rng, bool ties = false) {
+void route(int tokens, bool select, std::mt19937& rng, bool ties = false, int top = kTopK) {
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<float> x(std::size_t(tokens) * kHidden), router(std::size_t(kExperts) * kHidden);
     for (auto& v : x) { v = normal(rng); }
@@ -333,7 +333,7 @@ void route(int tokens, bool select, std::mt19937& rng, bool ties = false) {
         std::copy_n(router.begin() + std::ptrdiff_t(e % 7) * kHidden, kHidden,
                     router.begin() + std::ptrdiff_t(e) * kHidden);
     }
-    const int pairs = tokens * kTopK;
+    const int pairs = tokens * top;
     DeviceBuffer dx(x.size() * 4), dr(router.size() * 4),
         logits(std::size_t(tokens) * kExperts * 4), ids(pairs * 4), weights(pairs * 4),
         routing((kExperts + 1 + pairs + kExperts + 1) * 4), done(4),
@@ -347,7 +347,7 @@ void route(int tokens, bool select, std::mt19937& rng, bool ties = false) {
         // Twice: the block count must be zero again after a launch.
         for (int launch = 0; launch < 2; ++launch) {
             k::route_select(static_cast<const float*>(dx.p), kHidden, tokens,
-                            static_cast<const float*>(dr.p), kExperts, kTopK,
+                            static_cast<const float*>(dr.p), kExperts, top,
                             static_cast<float*>(logits.p), static_cast<std::int32_t*>(ids.p),
                             static_cast<float*>(weights.p), base, base + kExperts + 1,
                             base + kExperts + 1 + pairs, base + kExperts + 1 + pairs + kExperts,
@@ -356,7 +356,7 @@ void route(int tokens, bool select, std::mt19937& rng, bool ties = false) {
         }
     } else {
         k::route(static_cast<const float*>(dx.p), kHidden, tokens, static_cast<const float*>(dr.p),
-                 kExperts, kTopK, static_cast<float*>(logits.p), static_cast<std::int32_t*>(ids.p),
+                 kExperts, top, static_cast<float*>(logits.p), static_cast<std::int32_t*>(ids.p),
                  static_cast<float*>(weights.p), nullptr);
     }
     check(cudaDeviceSynchronize(), "route");
@@ -368,12 +368,12 @@ void route(int tokens, bool select, std::mt19937& rng, bool ties = false) {
     bool ok = true;
     for (int t = 0; t < tokens; ++t) {
         // Near ties may order differently in FP32: compare as sets with their weights.
-        std::map<int, double> want = top_experts(x, router, t);
+        std::map<int, double> want = top_experts(x, router, t, top);
         double sum                 = 0.0;
-        for (int j = 0; j < kTopK; ++j) {
-            const int e = got_ids[t * kTopK + j];
-            sum += got_w[t * kTopK + j];
-            if (!want.contains(e) || std::abs(want[e] - got_w[t * kTopK + j]) > 1e-5) { ok = false; }
+        for (int j = 0; j < top; ++j) {
+            const int e = got_ids[t * top + j];
+            sum += got_w[t * top + j];
+            if (!want.contains(e) || std::abs(want[e] - got_w[t * top + j]) > 1e-5) { ok = false; }
         }
         ok = ok && std::abs(sum - 1.0) < 1e-5;
     }
@@ -381,7 +381,7 @@ void route(int tokens, bool select, std::mt19937& rng, bool ties = false) {
         // A decode step routes its rows as a verification pass of the same rows does.
         DeviceBuffer logits_r(logits.bytes), ids_r(ids.bytes), weights_r(weights.bytes);
         k::route(static_cast<const float*>(dx.p), kHidden, tokens, static_cast<const float*>(dr.p),
-                 kExperts, kTopK, static_cast<float*>(logits_r.p),
+                 kExperts, top, static_cast<float*>(logits_r.p),
                  static_cast<std::int32_t*>(ids_r.p), static_cast<float*>(weights_r.p), nullptr);
         check(cudaDeviceSynchronize(), "route");
         std::vector<std::byte> a(logits.bytes), b(logits.bytes);
@@ -1040,6 +1040,7 @@ int main() {
         for (const int tokens : {1, 3, 8}) { route(tokens, true, rng); }
         for (const int tokens : {1, 8}) { route(tokens, true, rng, true); }
         for (const int tokens : {1, 8, 9, 100}) { route(tokens, false, rng); }
+        route(8, true, rng, true, 16);
         for (const int tokens : {9, 16, 37, 64}) { route_decode_rows(tokens, rng); }
         route_nan(false, rng);
         route_nan(true, rng);

@@ -56,6 +56,19 @@ void causal_conv1d_silu_split(const Tensor& x, const Tensor& weight, const Tenso
                               cudaStream_t stream, const GdnGatingOperands* gating = nullptr);
 
 /**
+ * Slot form of the split-output call for B independent sequences of one token each, B = 1..64:
+ * column b of `x` (BF16 [C,B]) is sequence b's token, `conv_states` is contiguous BF16
+ * [C,3,Slots], and `slots` is contiguous device I32 [B] of distinct slots. Column b of every
+ * destination, the gates' column b (a, b, g and beta are [heads,B]; the gates are BF16 a and b and
+ * FP32 g and beta) and slot slots[b] receive the values of causal_conv1d_silu_split called with
+ * column b alone and that slot as both states. The weight is BF16. `conv_states` is the only
+ * persistent state mutated; no operand written overlaps another operand.
+ */
+void causal_conv1d_silu_split_slots(const Tensor& x, const Tensor& weight, Tensor& conv_states,
+                                    const Tensor& slots, Tensor& out0, Tensor& out1, Tensor& out2,
+                                    cudaStream_t stream, const GdnGatingOperands* gating = nullptr);
+
+/**
  * Snapshot form for B independent sequences. `x` and `out` are contiguous BF16 [C,W,B],
  * `conv_states` is contiguous BF16 [C,3,Slots], and `initial_state_slots` and
  * `snapshot_base_slots` are contiguous I32 [B]. `valid_columns` is either contiguous I32 [B],

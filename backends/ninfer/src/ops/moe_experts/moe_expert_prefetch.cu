@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <mutex>
 #include <stdexcept>
 
@@ -112,6 +113,66 @@ __global__ void __launch_bounds__(kReadThreads)
     if (acc == 0x9E3779B9u) { *sink = acc; }
 }
 
+constexpr int kAheadThreads = 128;
+// A block for this many multiprocessors. Qwen4-35B-A3B, one request: on an RTX 5090 42 blocks of
+// its 170 multiprocessors were the fastest grid or within 2.3% of it (NVFP4 and UD-IQ4_XS, with and
+// without drafts); on an RTX 4090 32 blocks of 128 gained 12-18% where 64 lost 17-26%.
+constexpr int kAheadGridShare = 4;
+
+struct AheadSpans {
+    const unsigned char* data[kWeightReadAheadSpans];
+    std::int64_t lines[kWeightReadAheadSpans];
+};
+
+// One read that brings a 128-byte line into L2: the sm_90+ images ask for the bytes around the
+// word (measured on an RTX 5090: a read every 128 bytes leaves the whole span in L2, a plain read
+// only its 32-byte sector); the others read a word of every sector.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+constexpr int kAheadReads = 1;
+__device__ __forceinline__ unsigned ahead_read(const unsigned char* line, int) {
+    unsigned v;
+    asm volatile("ld.global.cg.L2::256B.u32 %0, [%1];" : "=r"(v) : "l"(line));
+    return v;
+}
+#else
+constexpr int kAheadReads = 4;
+__device__ __forceinline__ unsigned ahead_read(const unsigned char* line, int sector) {
+    return __ldcg(reinterpret_cast<const unsigned*>(line + 32 * sector));
+}
+#endif
+
+// The grid reads every span's lines in order, one line a thread at a time. One in flight leaves
+// the memory's request queue to the kernels that run beside it: four slowed a streaming read
+// beside it 2.8 times on an RTX 5090, one 1.4 times, at the same read-ahead rate.
+__global__ void __launch_bounds__(kAheadThreads)
+    read_ahead_kernel(AheadSpans s, int count, unsigned* turn, unsigned id,
+                      unsigned* __restrict__ sink) {
+    const std::int64_t step = std::int64_t(gridDim.x) * blockDim.x;
+    const std::int64_t self = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (turn != nullptr && self == 0) { *turn = id; }
+    unsigned acc  = 0;
+    unsigned poll = 0;
+    bool yield    = false;
+    for (int i = 0; i < count && !yield; ++i) {
+        const std::int64_t lines = s.lines[i];
+        for (std::int64_t w = self; w < lines; w += step) {
+            if (turn != nullptr && (poll++ & 3u) == 0u) {
+                // A later launch of the chain has started: its ids are 1..31 ahead modulo 64.
+                unsigned seen;
+                asm volatile("ld.global.cg.u32 %0, [%1];" : "=r"(seen) : "l"(turn));
+                if (((seen - id) & 63u) - 1u < 31u) {
+                    yield = true;
+                    break;
+                }
+            }
+#pragma unroll
+            for (int r = 0; r < kAheadReads; ++r) { acc ^= ahead_read(s.data[i] + w * 128, r); }
+        }
+    }
+    // A data-dependent store the compiler cannot prove dead keeps the loads.
+    if (acc == 0x9E3779B9u) { *sink = acc; }
+}
+
 struct DeviceFacts {
     int multiprocessors = 0;
     int l2_bytes        = 0;
@@ -181,6 +242,38 @@ void moe_expert_prefetch(const ExpertPrefetch& args, cudaStream_t stream) {
     read_kernel<<<f.multiprocessors, kReadThreads, 0, stream>>>(s, args.projections, args.experts,
                                                                 args.ids, args.count, f.sink);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void weight_read_ahead(const WeightSpan* spans, int count, cudaStream_t stream, unsigned* turn,
+                       unsigned id) {
+    if (count <= 0) { return; }
+    if (count > kWeightReadAheadSpans || spans == nullptr) {
+        throw std::invalid_argument("weight_read_ahead: invalid spans");
+    }
+    AheadSpans s{};
+    int n = 0;
+    for (int i = 0; i < count; ++i) {
+        if (spans[i].data == nullptr || spans[i].bytes < 128) { continue; }
+        const auto begin = reinterpret_cast<std::uintptr_t>(spans[i].data);
+        const auto first = (begin + 127) & ~std::uintptr_t(127);
+        const auto last  = (begin + std::uintptr_t(spans[i].bytes)) & ~std::uintptr_t(127);
+        if (last <= first) { continue; }
+        s.data[n]  = reinterpret_cast<const unsigned char*>(first);
+        s.lines[n] = std::int64_t(last - first) / 128;
+        ++n;
+    }
+    if (n == 0) { return; }
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    const DeviceFacts& f = facts(device);
+    const int blocks = std::max(1, (f.multiprocessors + kAheadGridShare - 1) / kAheadGridShare);
+    read_ahead_kernel<<<blocks, kAheadThreads, 0, stream>>>(s, n, turn, id & 63u, f.sink);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+std::int64_t weight_read_ahead_budget(int device) {
+    const std::int64_t l2 = facts(device).l2_bytes;
+    return l2 < kWeightReadAheadMinCache ? 0 : l2;
 }
 
 int moe_prefetch_budget(int device, std::size_t expert_bytes) {

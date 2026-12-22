@@ -4,7 +4,7 @@
 #include "models/qwen3_5/load.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/program/program.h"
-#include "ops/common/device_tier.h"
+#include "ops/linear/sm70/sm70_project.h"
 #include <cstdlib>
 
 #include "models/qwen3_5/frontend/prepared_prompt.h"
@@ -23,12 +23,15 @@ int run() {
     if (!artifact || !*artifact) { return 77; }
     static_assert(ninfer::models::qwen3_5::kMaximumVisionItemTokens == 16384);
     // The current Vision route fits below 827 MiB, including arena alignment and empty-scratch
-    // backing; a Volta card's wide projections stage FP16 activations and FP32 product planes
-    // (ops/linear/sm70) for 8,192 patches at a time and take 988 MiB for the 16K-token item. The
-    // context growth check below protects the single-item lifetime bound.
+    // backing; the wide projections of cards up to Turing stage FP16 activations and FP32 product
+    // planes (ops/linear/sm70) for 8,192 patches at a time and take 988 MiB for the 16K-token
+    // item. The context growth check below protects the single-item lifetime bound.
     const auto workspace_ceiling = [] {
-        return ninfer::ops::current_device_volta() ? std::size_t{990} << 20
-                                                   : std::size_t{827} << 20;
+        return ninfer::ops::detail::sm70::band(ninfer::QType::BF16,
+                                               ninfer::ops::detail::sm70::Product::Linear)
+                           .first > 0
+                   ? std::size_t{990} << 20
+                   : std::size_t{827} << 20;
     };
     try {
         int devices       = 0;
@@ -39,11 +42,11 @@ int run() {
         }
         CUDA_CHECK(status);
         ninfer::DeviceContext device;
-        ninfer::models::LoadOptions selected;
-        selected.vision        = true;
-        selected.speculative   = ninfer::SpeculativeBackend::Mtp;
-        selected.proposal_head = ninfer::ProposalHead::Optimized;
-        auto model             = qwen::load_model(artifact, selected, device);
+        ninfer::EngineOptions with_vision;
+        with_vision.enable_vision             = true;
+        with_vision.speculative.backend       = ninfer::SpeculativeBackend::Mtp;
+        with_vision.speculative.proposal_head = ninfer::ProposalHead::Optimized;
+        auto model = qwen::load_model(artifact, ninfer::models::load_options(with_vision), device);
         const qwen::execution::Parameters parameters(*model);
         const auto capacity = [&](std::uint32_t max_context) {
             ninfer::EngineOptions options;

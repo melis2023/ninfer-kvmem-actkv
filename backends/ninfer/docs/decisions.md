@@ -9,13 +9,11 @@ Classify inputs and read probabilities for each available answer.
 `POST /v1/systemone` answers typed questions about a `state` in the shape of TypeSafe's System One
 API, as llama.cpp, vLLM and Ollama serve it, and `POST /v1/decisions` takes the same reads in the
 shape of OpenAI's Decisions API. The served chat model is the decision model: each question becomes
-one prompt -- a fixed system turn asking for one label, then the state, the question and its
-options under one-token labels (`A`.. for a choice, `yes`/`no` for a noul, `0`.. for a score),
-thinking off (on Flint an empty reasoning block, [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#what-runs); on Inkling 2 an
-opened text block, [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#what-runs)) -- and its answer is read from the first
-reply token's exact log probabilities of
-those labels (a noul's `yes` and `Yes`, `no` and `No` added up), without sampling past it. No
-startup option is needed; every model family reads the labels exactly.
+one prompt with a shared system instruction, the state, the question and its labeled options.
+The server reads exact token log probabilities along each label without sampling an answer.
+For yes or no it adds the probabilities of both capitalizations. It reads after an empty
+`[THINK][/THINK]` block on Mistral 5, after empty reasoning on Flint and at the start of
+the answer text on Inkling 2. Every family supports these reads without a startup option.
 
 The System One route (including its `/v1/v1/systemone` alias) accepts plain JSON or a single
 `Content-Encoding` of `gzip`, `x-gzip`, `zstd` or `deflate`. Both the encoded and decoded body
@@ -39,9 +37,13 @@ request order) and optionally `instructions` (context placed ahead of the state)
 `chat_template_kwargs` (accepted for compatibility; thinking stays off). A `choice` lists 2 to 255
 options as `{name: description or null}`, a `score` 1 to 10 level descriptions lowest first, and a
 `noul` takes no criteria or `{"true": ..., "false": ...}` descriptions. A choice of up to 26 options
-is labeled `A`..`Z`; a wider one `00`..`99`, or `000`.. past 100 options, and each label is read a
-digit at a time: one read for the first digit, one for the next digit after each first digit, its
-probability the product along the label. Unknown fields, `joint` reads and a thinking request are
+uses `A` through `Z`. Wider choices use two decimal digits up to 100 options and three digits
+above that. If the tokenizer groups digits, the server tries a letter and a digit, from `A0`
+through `Z4` for 255 options. It checks every code before it renders the prompt. Each code
+must have a distinct token path with one token per character. Each prefix needs one read.
+For example, 40 letter-digit options need five reads, one for the first letter and one for the
+digits after each of `A`, `B`, `C` and `D`. The probability of a code is the product along its path.
+Unknown fields, `joint` reads and a thinking request are
 refused with 400; `audio` and `videos` fields and audio data with 501.
 
 Images and video need a model with a vision tower started with `--vision` (otherwise 501).
@@ -54,7 +56,7 @@ only with [`--media-urls`](https://iamwavecut.github.io/ninfer-all/docs/media.ht
 reads. Every read places the media, `files` first, then `images`, then the state's own, ahead of
 the state, inside the part that the state's cache boundary closes; `state` may be left out of a
 request about its media alone. `input_image.file_id` is refused with 400. A label of several
-digits keeps the prepared images, their positions and their cache identity as its digits are
+characters keeps the prepared images, their positions and their cache identity as its tokens are
 appended. Each question's request holds its own copy of the acquired bytes; these copies,
 including Runoff's extra requests, are bounded together at 512 MiB.
 
@@ -76,9 +78,9 @@ A box needs an image in `files`, `images`, the state's image parts or `conversat
 of the whole image, measured downward and rightward from its top-left corner. Each edge is scored
 on a grid covering 0 to 1. The optional `criteria.step` defaults to `0.01` and must divide that
 interval evenly into 2 to 255 values. Like a choice's options, a grid of up to 26 values (a step of
-0.04 or more) is labeled `A`..`Z` and a finer one with digits; Flint, DeepSeek-V4.1 and Inkling 2,
-whose tokenizers group digits, refuse digit labels with 400, so they read a box with a step of 0.04 or
-more. `criteria.aggregate` is `mode` (default), `mean` or `median`;
+0.04 or more) uses letters. Finer grids use the same decimal or letter-digit codes as wide
+choices. The default step gives 101 values, from `000` through `100` or `A0` through `K0`.
+`criteria.aggregate` is `mode` (default), `mean` or `median`;
 the mean is snapped to the nearest grid point, ties to the lower point. Crossed edge pairs are
 sorted. Each entry in `edges` reports `modal`, `mean`, `median`, the modal `probability`, and
 `moved` when sorting changed that edge. Box confidence is the least concentrated edge's confidence:
@@ -89,7 +91,7 @@ The normalized box shape follows [TypeSafe's Box primitive](https://docs.typesaf
 the grid controls and the edge details are NInfer's extensions.
 This route uses the `images` contract above, rather than TypeSafe's hosted asset-upload protocol.
 One box expands into four coordinate questions, which count toward the 200-question read limit.
-Multi-digit grids require a read per trie node, so cost is not simply proportional to grid size.
+Wide grids require a read per trie node, so cost is not simply proportional to grid size.
 Boxes use the existing vision preparation and context cache; no second model is loaded.
 Their coordinates and confidence come from the served chat model, not a calibrated detector.
 For an absent target a box still returns coordinates; pair it with a noul and apply the caller's
@@ -108,6 +110,43 @@ Five settings change how the questions are asked, in both endpoints:
 - `layout`: `state_first` (the default) or `schema_first`, which puts the questions with their
   options ahead of the state, so the state comes last before the reply. A conversation keeps
   `state_first`.
+- `debias: "l0"` (also `"cyclic_shift"`) rotates each unordered `choice` in `state_first`.
+  It leaves other question types alone. Use either L0 or Runoff. The default is neither.
+  For K options, L0 reads K cyclic listings, matches each probability to the original option
+  and normalizes their geometric means (floor `1e-300` before taking logs). The first listing
+  counts as one shift. Each listing needs all the reads for its label tree. With 30 choices
+  and four reads per listing, a full cycle costs 120 reads. See `diagnostics.shifts_used`
+  for the listing count on each question. Label mass is the mean across listings.
+  - `canonical_order: true` sorts by option text, description and value before the first read
+    and resolves ties in that order. The response keeps the original indices and values.
+    The default uses the supplied order.
+  - `max_permutations` (1 to 255) caps the number of listings at the smaller of this limit and K.
+    Set it to 1 for a single read of the same ordering.
+  - `adaptive_shifts: true` visits widely separated positions first. After each `adaptive_wave`
+    listings (default 2), starting at `adaptive_min_shifts` (default 2), a question stops if
+    the leading two options differ by at least `adaptive_margin` in mean natural log probability
+    (default 8.5). Both counts accept 1 to 255. The margin must be finite and nonnegative.
+    This can save reads but a partial cycle can retain position bias. By default L0 reads
+    every listing up to the cap.
+  - A recheck applies to the first listing. The combined answer determines whether to reason.
+    Reasoning uses the base ordering once.
+  - `prior` defaults to `"none"`. To counter a preference for a particular choice, set
+    `"content_free"` or `"batch"`. The server divides each probability by the corresponding
+    prior raised to `prior_strength` (0 to 1), then normalizes. Both operands have a floor
+    of `1e-300`. Strength 0 skips the correction and any probes. Diagnostics report
+    `prior_method` and `prior_strength`. Label mass still describes the original model reads.
+    - `"content_free"` (strength 1) uses the arithmetic mean of three reads of the same
+      listing with state `"N/A"`, `""` and `"[MASK]"`. These reads keep the instructions
+      and question, omit media and conversation, and run before the shift's stopping test.
+      This adds three label trees per listing, including the first one. When the model
+      supports branched reads, these text probes can reuse memoized results even when
+      the question includes images or video.
+    - `"batch"` (strength 0.75) takes the arithmetic mean of the uncorrected L0 distributions
+      after rotation stops and before reasoning. Each choice question contributes once,
+      including the question being corrected. The group must contain at least two choice
+      questions with identical typed options and descriptions in the same order after
+      any canonical sort. Other question types contribute nothing. A skewed batch can
+      suppress a genuinely common answer. No statistics persist across requests.
 - `runoff: true` answers each `choice` by Runoff, whose answer does not depend on the options'
   order: every option is first judged alone as a yes-or-no read, the options are kept by
   decreasing odds of yes until they hold 99% of the normalized odds and number at least three,
@@ -129,6 +168,18 @@ Five settings change how the questions are asked, in both endpoints:
   the answer as it was. Each such question costs a generation and a read; a lane's worth
   (`--max-concurrency`) of the generations run at once.
 
+Start the server with `--decision-max-cot-share 0.25 --decision-cot-window 4` to allow at most
+one reasoning pass in each four consecutive questions. The limit is off by default. It applies
+across `/v1/systemone`, `/v1/decisions` and `/v1/decide`, including concurrent clients and all
+models. After the first pass and any recheck, the server processes questions in execution order
+(within each AnyJev group in input order). Confident answers also advance the window. The server
+rounds the allowed count up, using the number of questions seen while the window fills. A window
+of zero counts all questions since startup.
+
+The server reserves slots before generation. A question without a slot keeps its first-pass
+answer. A cancelled or incomplete generation still consumes its reservation. The AnyJev counters
+measure completed answers with reasoning, so their share can differ from the admission limit.
+
 The response holds `answers` by question id: a `choice` with the most likely option, its
 `probabilities` by option (summing to 1) and `confidence`; a `noul` with `noul` (the probability of
 yes) and the same `probabilities` and `confidence`; a `score` with `score` (the expected level index,
@@ -143,13 +194,12 @@ the model put on the labels at all. `diagnostics.<id>.argmax_is_label` says whet
 likely token was one of the labels, and `readout` whether the labels were read exactly (`exact`) or
 from the top alternatives (`top_k`, where a label outside them counts as likely as the least likely
 alternative, its upper bound). `usage.input_tokens` sums the prompts of every read and
-reasoning, and `output_tokens` counts one token per label read (including subsequent digits and
+reasoning, and `output_tokens` counts one token per label read (including subsequent characters and
 optional rechecks) and every token a reasoning generated.
 The probabilities are those of a general chat model
 under this prompt, not calibrated to any data. The Qwen3.5 family reads them from FP32 logits; the
 other families' head logits are BF16, so two options such a model scores within one BF16 step (about
-0.1 nat at these magnitudes) share one probability. A label the tokenizer does not hold as one token
-is refused with 400.
+0.1 nat at these magnitudes) share one probability. The server returns HTTP 400 if the tokenizer cannot represent the labels for a question.
 
 `POST /v1/decisions` takes OpenAI's request -- `input` as a string or user messages with string
 content or `input_text` parts, `questions` as an array of `{type, name, instructions}` with
@@ -163,15 +213,67 @@ order with each answer's `label_mass`, `argmax_is_label` and `readout`, as Syste
 by id. `safety_identifier` is accepted and ignored; streaming, tools and refusal scoring are not
 implemented.
 
+### AnyJev compatibility
+
+`POST /v1/decide` (including its `/v1/v1/decide` alias, with the same `gzip`, `x-gzip`, `zstd` and
+`deflate` transport as `/v1/systemone`) exposes an AnyJev-compatible wire adapter backed by the same
+decision executor across every model family. It accepts a single decision object or a batch
+`{"items": [...]}` (up to 200 items, with optional top-level shared defaults) and returns either one
+decision object or `{"decisions": [...]}` in input order.
+
+```bash
+curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
+  "state": "Customer: my package has not arrived.",
+  "question": "What does the customer want?",
+  "options": ["track_order", "refund"]}'
+```
+
+- **Supported modes:**
+  - `kind`: `"choice"` (2 to 255 distinct options, using the same single-letter, decimal, or
+    letter-digit codes as `/v1/systemone`), `"yes_no"` / `"noul"` (answers `"Yes"` or `"No"`, summing
+    both capitalizations), and `"score"` (`first_level` `1` by default for 2 to 9 levels numbered
+    `1..K`, or `0` for 2 to 10 levels numbered `0..K-1`, reporting expected `score`).
+  - `level`: `"raw"` (default, single forward read), `"tacit"` (enables `adaptive: true`)
+    or `"L0"` (enables cyclic shifts). An explicit `"raw"` item clears inherited reasoning,
+    runoff, rotations and their prior. The server then applies the item's own `adaptive`
+    and `debias` settings. A `"tacit"` item keeps inherited rotations.
+  - `adaptive` (boolean) and `tau` (non-negative log-odds threshold, default `0.5`): when `adaptive`
+    is true and the Pass-1 log-odds margin `ln(p1 / p2)` falls below `tau`, that item escalates to
+    thinking within its own `reasoning_budget` (or alias `cot_max_tokens`, `1..65536`, default
+    `1024`) and returns `route: "cot"`, `reasoning_tokens`, and `first_pass` if
+    the model reaches its answer. Otherwise the server keeps the first read and reports
+    `route: "one_forward"`. Only completed second reads count toward `escalated`.
+  - `debias` accepts `"none"` (default), `"runoff"`, `"l0"` or `"cyclic_shift"`. L0 accepts the
+    rotation settings above. Set `debias: "none"` to clear inherited rotations. The `adaptive`
+    setting controls reasoning separately from `adaptive_shifts`.
+  - Optional fields include `recheck_margin`, `model`,
+    `instructions`, and `images` (image/video data URLs or HTTP(S) URLs with `--media-urls`).
+  - Each item inherits the batch defaults independently. For example, `"images": []` removes
+    inherited images from that item while keeping its state and instructions.
+  - Batch items sharing identical `(model, state, instructions, media, debias, rotation settings, recheck_margin)` run
+    their Pass-1 reads in shared-prefix passes while preserving each item's own
+    `reasoning_budget`, `adaptive`, and `tau`. Mixed-model batches execute one model lease at a time
+    so they never hold two leases concurrently on a single-slot server.
+  - With `prior: "batch"`, the states may differ within a group. Each question keeps its own
+    state for reads and reasoning. Model, instructions, media, rotation settings and recheck
+    margin must still match. Each group needs two compatible choices or more (HTTP 400 otherwise).
+  - `GET /v1/stats` returns cumulative AnyJev decision counters (`decisions`, `escalated`,
+    `cot_share`), leaving the existing server-metrics `GET /stats` route untouched.
+- **Not yet supported (returns HTTP 400 with an explicit message):**
+  - `combine` (L0 always uses the geometric mean).
+  - Request overrides `max_cot_share` and `cot_window` (use the server settings above), and `thinking_mode`.
+  - `audio` and `videos` fields return HTTP 501 (matching `/v1/systemone`).
+
 Every read of a request starts with the same system turn, context and state, and its prompt carries
 explicit cache boundaries after the system turn and after the state, so the first read about a new
 state resumes after the system turn. The reads of a request run as one branched read on one lane
 (`Engine::submit_branches`): the state runs once, or resumes from the context cache, and each
 question runs as a branch that sees only the state and itself, in shared passes that hold no
 other request's tokens. On a Qwen3.5-core model the branches run as blocks of shared prefill
-passes, up to 64 blocks and `--prefill-chunk` tokens a pass. On Gemma 4, Flint and Inkling 2 a
-pass holds up to 256 branches and 2048 tokens, each branch continuing the state in cache slots of
-its own; on Flint and Inkling 2 the state's last chunk runs in the first of these passes, ahead of
+passes, up to 64 blocks and `--prefill-chunk` tokens a pass. On Gemma 4, Flint, Inkling 2 and Muse
+Glimmer a pass holds up to 256 branches and 2048 tokens, each branch continuing the state in cache
+slots of its own; on Flint, Inkling 2 and Muse Glimmer the state's last chunk runs in the first of
+these passes, ahead of
 the branches, when the first branch fits beside it, so a question about a new short state costs one pass. On
 DeepSeek-V4.1 the branches run one after another, each from a copy of the state, the state's last
 chunk first. On
@@ -186,7 +288,7 @@ alone from a device snapshot of the state, and so does every branch on a Flash-N
 sparse-attention KV streams from host memory (`--kv-resident`). A request with media runs no
 branched read, since a branch's prompt is its tokens alone: its reads go the way described next,
 each preparing the same owned media through the frontend's bounded media cache while later reads
-resume past them, and past the state, from the context cache. Continued digit reads keep the
+resume past them, and past the state, from the context cache. Continued label reads keep the
 image's geometry and mRoPE positions. A Runoff choice adds a second
 branched read for its listings, and `recheck_margin` one read per near tie. A Qwen3.5-core model split over several devices runs no branched reads, and on a
 Qwen3.5-core model a branch holds at most `--prefill-chunk` tokens; there, when a question with
@@ -198,7 +300,8 @@ keeps the drafter's state for generation requests, and over no question; Flash-N
 block over a read's prompt at all, and its cache images of such prompts serve only requests that
 do not draft. The reads are disposable: a read supersedes nothing it resumed from, keeps no cache
 tap or image past the state, the checkpoint catalog evicts the reads' own continuations first, and
-they start no session lineage under `--derive-session-keys`. Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Flash-Next keep an image
+they start no session lineage under `--derive-session-keys`. Gemma 4, Flint, Mistral 5 Nano, Muse
+Glimmer, DeepSeek-V4.1, Inkling 2 and Flash-Next keep an image
 of the state at its boundary in their host store when copying it back costs less than computing it
 again, and requests submitted as one group are admitted together, so the first to reach the
 boundary stores the state and the others resume from it.

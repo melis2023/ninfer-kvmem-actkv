@@ -10,6 +10,34 @@
 
 namespace ninfer {
 
+// Physical device memory in granules (vmm::granularity) created up front, which growable regions
+// map behind their reservations (GrowableRegion::Options::pool): a budget that several regions
+// share, so a region that maps from it never asks the device for memory, and a map fails only when
+// every granule is in use.
+class GranulePool {
+public:
+    GranulePool(std::size_t granules, int device);
+    ~GranulePool();
+
+    GranulePool(const GranulePool&)            = delete;
+    GranulePool& operator=(const GranulePool&) = delete;
+
+    [[nodiscard]] int device() const noexcept { return device_; }
+    [[nodiscard]] std::size_t granule() const noexcept { return granule_; }
+    [[nodiscard]] std::size_t total() const noexcept { return total_; }
+    [[nodiscard]] std::size_t available() const noexcept { return free_.size(); }
+
+    // A granule, or zero when every one is in use.
+    [[nodiscard]] CUmemGenericAllocationHandle take() noexcept;
+    void give(CUmemGenericAllocationHandle handle) noexcept;
+
+private:
+    int device_          = 0;
+    std::size_t granule_ = 0;
+    std::size_t total_   = 0;
+    std::vector<CUmemGenericAllocationHandle> free_;
+};
+
 // Device memory at addresses fixed for the region's lifetime whose physical backing follows what
 // its owner uses: whole granules map and unmap anywhere inside the reservation when the owner asks,
 // so a cache sized for a whole context costs only the granules its positions have reached, and an
@@ -21,6 +49,9 @@ public:
     struct Options {
         int device = 0;
         std::vector<int> peers; // further devices granted direct access
+        // Where the granules come from: the device, or a pool on the same device that outlives
+        // the region, whose granules return to it when unmapped.
+        GranulePool* pool = nullptr;
     };
 
     GrowableRegion() noexcept = default;
@@ -49,8 +80,8 @@ public:
     // Bytes of the granules [offset, offset + bytes) touches that are not mapped.
     [[nodiscard]] std::size_t unmapped_bytes(std::size_t offset, std::size_t bytes) const noexcept;
 
-    // Model suspend: every granule goes back to the device, then the same granules map again.
-    // restore_backing throws (leaving nothing mapped) when the device cannot supply them.
+    // Model suspend: every granule goes back to the device (or its pool), then the same granules
+    // map again. restore_backing throws (leaving nothing mapped) when they cannot be supplied.
     void release_backing();
     void restore_backing();
 

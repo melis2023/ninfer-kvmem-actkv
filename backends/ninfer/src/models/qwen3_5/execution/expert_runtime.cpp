@@ -47,22 +47,24 @@ NativeExpertRuntime::NativeExpertRuntime(const Model& model, DeviceContext& devi
     for (std::size_t rank = 0; rank < layers.size(); ++rank) {
         if (layers[rank].empty()) { continue; }
         ExpertDeliveryOptions options;
-        options.pair_capacity = ops::detail::kSparseMoeStreamPairs;
         options.top_k = std::get<MoeConfig>(model.config().text.ffn).num_experts_per_tok;
+        options.pair_capacity = options.top_k * ops::detail::kSparseMoePrefillSliceMax;
         options.suspendable = model.weights_suspendable();
         if (cache_bytes) { options.cache_bytes = *cache_bytes / device.size(); }
         options.keep_free_bytes = expert_add(keep_free_by_rank[rank], 512ULL << 20);
         options.elastic = elastic_;
         options.disk            = disk;
         options.device_waits    = device_waits;
+        options.residents       = expert_residents(model.storage_stats().device_bytes(rank));
         const bool computes = std::any_of(cpu_layers[rank].begin(), cpu_layers[rank].end(),
                                           ops::detail::SparseMoeStreamCpu::computes);
         // One device only: every stage's delivery would start its own CPU pool.
         if (computes && dma_share < 1 && device.size() == 1) {
-            cpu_[rank] = std::make_unique<ops::detail::SparseMoeStreamCpu>(std::move(cpu_layers[rank]));
+            cpu_[rank] = std::make_unique<ops::detail::SparseMoeStreamCpu>(
+                std::move(cpu_layers[rank]), ops::GgufCpuBackend::Automatic, int(options.top_k));
             options.cpu.products      = cpu_[rank].get();
-            options.cpu.input_bytes   = ops::detail::SparseMoeStreamCpu::input_bytes();
-            options.cpu.product_bytes = ops::detail::SparseMoeStreamCpu::product_bytes();
+            options.cpu.input_bytes   = ops::detail::SparseMoeStreamCpu::input_bytes(options.top_k);
+            options.cpu.product_bytes = ops::detail::SparseMoeStreamCpu::product_bytes(options.top_k);
             options.cpu.share         = 1.0 - double(dma_share);
             options.cpu.balance       = !cpu.dma_share;
             options.cpu.threads       = cpu.threads;

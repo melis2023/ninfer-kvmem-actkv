@@ -3,7 +3,6 @@
 #include "core/cyclic_kv_cache.h"
 #include "core/paged_kv_view.h"
 #include "core/tensor.h"
-#include "ninfer/kv_cache_storage.h"
 
 #include <cuda_runtime.h>
 

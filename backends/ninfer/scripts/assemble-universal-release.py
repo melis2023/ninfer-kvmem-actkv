@@ -7,9 +7,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-import tarfile
 
-VARIANTS = {'12.9': ['70', '75', '80', '86', '89'],
+from release_archive import extract_archive, write_archive
+
+VARIANTS = {'12.9': ['60', '61', '70', '75', '80', '86', '89'],
             '13.4': ['75', '80', '86', '89', '120a']}
 COMMANDS = ['ninfer', 'ninfer-serve', 'ninfer_bench', 'ninfer-calibrate',
             'ninfer-perplexity', 'ninfer-ngram-profile']
@@ -20,36 +21,9 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-class Volumes:
-    def __init__(self, paths):
-        self.paths = iter(paths)
-        self.stream = None
-
-    def read(self, size):
-        parts = []
-        while size:
-            if self.stream is None:
-                path = next(self.paths, None)
-                if path is None:
-                    break
-                self.stream = path.open('rb')
-            chunk = self.stream.read(size)
-            if chunk:
-                parts.append(chunk)
-                size -= len(chunk)
-            else:
-                self.stream.close()
-                self.stream = None
-        return b''.join(parts)
-
-    def close(self):
-        if self.stream is not None:
-            self.stream.close()
-
-
 def extract(source, destination, platform, cuda, revision):
     name = f"ninfer-{platform}-cuda{cuda}-sm{'-'.join(VARIANTS[cuda])}-{revision[:12]}"
-    suffix = '7z' if platform == 'windows-x64' else 'tar.gz'
+    suffix = '7z' if platform == 'windows-x64' else 'tar.zst'
     manifest = source / f'SHA256SUMS-{name}.txt'
     volumes = []
     for index, line in enumerate(manifest.read_text().splitlines(), 1):
@@ -67,12 +41,7 @@ def extract(source, destination, platform, cuda, revision):
     if suffix == '7z':
         subprocess.run(['7z', 'x', str(volumes[0]), f'-o{destination}', '-y'], check=True)
     else:
-        stream = Volumes(volumes)
-        try:
-            with tarfile.open(fileobj=stream, mode='r|gz') as archive:
-                archive.extractall(destination, filter='data')
-        finally:
-            stream.close()
+        extract_archive(volumes, destination)
     if list(destination.iterdir()) != [destination / name]:
         raise ValueError('Unexpected archive root')
     root = destination / name
@@ -148,49 +117,14 @@ def assemble(roots, destination, platform, revision):
 
 
 def archive(root, platform):
-    suffix = '7z' if platform == 'windows-x64' else 'tar.gz'
+    suffix = '7z' if platform == 'windows-x64' else 'tar.zst'
     prefix = root.parent / f'{root.name}.{suffix}'
     if suffix == '7z':
         subprocess.run(['7z', 'a', '-t7z', '-mx=3', '-bsp1', '-v1900m', str(prefix), str(root)], check=True)
         subprocess.run(['7z', 't', '-bsp1', f'{prefix}.001'], check=True)
+        volumes = sorted(root.parent.glob(f'{prefix.name}.[0-9]*'))
     else:
-        process = subprocess.Popen(['tar', '-C', str(root.parent), '-czf', '-', root.name], stdout=subprocess.PIPE)
-        try:
-            index = 1
-            remaining = 0
-            stream = None
-            try:
-                while chunk := process.stdout.read(1024 * 1024):
-                    if not remaining:
-                        if stream:
-                            stream.close()
-                        stream = Path(f'{prefix}.{index:03d}').open('wb')
-                        index += 1
-                        remaining = 1900 * 1024**2
-                    stream.write(chunk)
-                    remaining -= len(chunk)
-            finally:
-                if stream:
-                    stream.close()
-            if process.wait():
-                raise RuntimeError('Archive creation failed')
-        finally:
-            process.stdout.close()
-            if process.poll() is None:
-                process.terminate()
-                process.wait()
-    volumes = sorted(root.parent.glob(f'{prefix.name}.[0-9]*'))
-    if suffix == 'tar.gz':
-        stream = Volumes(volumes)
-        try:
-            with tarfile.open(fileobj=stream, mode='r|gz') as tar:
-                for member in tar:
-                    if member.isfile():
-                        with tar.extractfile(member) as file:
-                            while file.read(1024 * 1024):
-                                pass
-        finally:
-            stream.close()
+        volumes = write_archive(root)
     if not volumes or any(not 0 < p.stat().st_size < 2 * 1024**3 for p in volumes):
         raise ValueError('Invalid archive volumes')
     (root.parent / f'SHA256SUMS-{root.name}.txt').write_text(''.join(

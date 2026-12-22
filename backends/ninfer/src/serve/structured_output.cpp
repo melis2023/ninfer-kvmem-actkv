@@ -211,6 +211,12 @@ std::optional<GenerationRequest> drop_unavailable_constraints(const GenerationRe
             .param   = "bad_words",
             .code    = "bad_words_not_supported"});
     }
+    if (request.banned_scripts && !request.banned_scripts->empty()) {
+        throw ApiException(ApiError{
+            .message = "banned_scripts require the server to start with --structured-output",
+            .param   = "banned_scripts",
+            .code    = "banned_scripts_not_supported"});
+    }
     std::optional<GenerationRequest> dropped;
     if (request.structured_output.kind != StructuredOutputKind::None) {
         if (!unconstrained_response_format) {

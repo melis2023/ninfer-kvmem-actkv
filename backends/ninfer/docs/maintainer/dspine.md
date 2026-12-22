@@ -10,12 +10,13 @@ predecessor's features through its depth. A serial refinement of the last write 
 head's candidates into drafts.
 
 NInfer runs a DSpine drafter as its own artifact beside the model: `--spec dspine --draft-model
-PATH` (`draft-model` in a launch file). Every family takes one: the Qwen3.5 core (dense and MoE
-releases), Qwen3.8-Flash-Next with its Edge0 form, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2. A
+PATH` (`draft-model` in a launch file). The Qwen3.5 core (dense and MoE releases), Qwen3.8-Flash-Next
+with its Edge0 form, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 take one; Hy4-Flash and Mistral 5
+Nano refuse it. A
 drafter is trained for one target, and startup refuses a drafter whose hidden width, vocabulary or
 target layer count differs from the model's (Inkling 2's vocabulary: the head's 201,024 stored
 rows, of which it scores 200,058; the drafter reads zero logits in the others). Tencent publishes one drafter, for Qwen3.8-27B
-([converted](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-v3)). The other families'
+([converted](https://huggingface.co/WaveCut/Qwen3.8-27B-DSpine-b16-NInfer-all)). The other families'
 paths have run only in synthetic tests, against drafters of their geometry with random weights.
 
 This reference owns the drafter's mathematics, artifact and state. [DFlash and DFlash2](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html)

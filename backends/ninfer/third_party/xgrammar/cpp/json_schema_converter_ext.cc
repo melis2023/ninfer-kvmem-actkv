@@ -432,6 +432,10 @@ const std::unordered_map<JSONFormat, XMLToolCallingConverter::XMLWrapper>
           "",
           // The key suffix (type attribute and <|sep|>) is generated in XMLKeySuffix.
           "<|close|>argument<|sep|>"}},
+        // NInfer: Muse Glimmer's chat template writes <atem:parameter name="k">value</atem:parameter>
+        // and a newline, which the whitespace between parameters admits; a raw string ends at the
+        // close tag, where its tool-call parser ends it.
+        {JSONFormat::kMuseAtemXML, {"<atem:parameter name=\"", "\">", "", "</atem:parameter>"}},
 };
 
 XMLToolCallingConverter::XMLToolCallingConverter(
@@ -689,10 +693,12 @@ int32_t XMLToolCallingConverter::GenerateEnum(const EnumSpec& spec, const std::s
 }
 
 std::string XMLToolCallingConverter::EscapeAttrValue(const std::string& value) const {
-  if (json_format_ != JSONFormat::kKimiK3XML) {
+  if (json_format_ != JSONFormat::kKimiK3XML && json_format_ != JSONFormat::kMuseAtemXML) {
     return value;
   }
-  // Kimi-K3's renderer escapes attribute values with & -> &amp; and " -> &quot;.
+  // Kimi-K3's renderer escapes attribute values with & -> &amp; and " -> &quot;; Muse Glimmer's
+  // also ' -> &#39;, < -> &lt; and > -> &gt;.
+  const bool muse = json_format_ == JSONFormat::kMuseAtemXML;
   std::string escaped;
   escaped.reserve(value.size());
   for (char c : value) {
@@ -700,6 +706,12 @@ std::string XMLToolCallingConverter::EscapeAttrValue(const std::string& value) c
       escaped += "&amp;";
     } else if (c == '"') {
       escaped += "&quot;";
+    } else if (muse && c == '\'') {
+      escaped += "&#39;";
+    } else if (muse && c == '<') {
+      escaped += "&lt;";
+    } else if (muse && c == '>') {
+      escaped += "&gt;";
     } else {
       escaped += c;
     }

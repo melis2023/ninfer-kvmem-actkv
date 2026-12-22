@@ -241,7 +241,7 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches, bool nvf
                                    &fc1.weight_divisors}) {
                 relocate(*p, *parents[i][m], at(m));
             }
-            if (fc1.input_columns != nullptr) {
+            if (fc1.input_columns != nullptr || fc1.output_rows != nullptr) {
                 throw std::logic_error("muse_glimmer vision: fc1 carries a gather");
             }
             ++m;

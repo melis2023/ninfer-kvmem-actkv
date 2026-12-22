@@ -146,10 +146,10 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
                                      const SlidingWindowAttentionPlan& plan, Tensor& partial_acc,
                                      Tensor& partial_m, Tensor& partial_l, Tensor& out,
                                      cudaStream_t stream, const Tensor& min_positions) {
-    const bool direct = plan.route == SlidingWindowAttentionRoute::Direct;
     const std::int32_t* min_positions_data =
         min_positions.data != nullptr ? static_cast<const std::int32_t*>(min_positions.data)
                                       : nullptr;
+    const bool direct = plan.route == SlidingWindowAttentionRoute::Direct;
     if ((plan.window != 2048 && plan.window != 4096 && plan.window != 8192) ||
         context.capacity != static_cast<std::uint32_t>(plan.window) ||
         plan.key_block != 32 || plan.reduce_warps != (plan.window == 2048 ? 4 : 1) ||
@@ -221,7 +221,8 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
                 static_cast<const float*>(partial_m.data),
                 static_cast<const float*>(partial_l.data),
                 static_cast<const std::int32_t*>(positions.data),
-                static_cast<const std::int32_t*>(valid_columns.data), min_positions_data,
+                static_cast<const std::int32_t*>(valid_columns.data),
+                min_positions_data,
                 plan.window - 1,
                 plan.max_context, plan.split_capacity, static_cast<__nv_bfloat16*>(out.data)));
         };

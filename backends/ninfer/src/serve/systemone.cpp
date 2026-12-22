@@ -12,6 +12,10 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
+#include <numeric>
+#include <tuple>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -194,17 +198,21 @@ DecisionType parse_type(const Json& question, const std::string& param, Decision
                 field);
 }
 
-void require_option_count(std::size_t count, DecisionType type, const std::string& field) {
+void require_option_count(std::size_t count, DecisionType type, DecisionDialect dialect,
+                          const std::string& field) {
     if (type == DecisionType::Choice &&
         (count < 2 || count > kMaximumDecisionOptions)) {
         bad_request(field + " must list 2 to " + std::to_string(kMaximumDecisionOptions) +
                         " options",
                     field);
     }
-    if (type == DecisionType::Score && (count < 2 || count > kMaximumDecisionLevels)) {
-        bad_request(field + " must list 2 to " + std::to_string(kMaximumDecisionLevels) +
-                        " levels",
-                    field);
+    if (type == DecisionType::Score) {
+        const std::size_t minimum = dialect == DecisionDialect::SystemOne ? 1 : 2;
+        if (count < minimum || count > kMaximumDecisionLevels) {
+            bad_request(field + " must list " + std::to_string(minimum) + " to " +
+                            std::to_string(kMaximumDecisionLevels) + " levels",
+                        field);
+        }
     }
 }
 
@@ -222,7 +230,7 @@ std::vector<DecisionOption> parse_criteria(const Json& question, DecisionType ty
             bad_request(field + " must map each option to its description or null", field);
         }
         const Json& criteria = question.at("criteria");
-        require_option_count(criteria.size(), type, field);
+        require_option_count(criteria.size(), type, DecisionDialect::SystemOne, field);
         for (const auto& [name, description] : criteria.items()) {
             if (name.empty()) { bad_request(field + " has an empty option name", field); }
             options.push_back({.value       = Json(name),
@@ -236,7 +244,7 @@ std::vector<DecisionOption> parse_criteria(const Json& question, DecisionType ty
             bad_request(field + " must be an array of level descriptions, lowest first", field);
         }
         const Json& criteria = question.at("criteria");
-        require_option_count(criteria.size(), type, field);
+        require_option_count(criteria.size(), type, DecisionDialect::SystemOne, field);
         for (const Json& level : criteria) {
             if (!level.is_string() || level.get_ref<const std::string&>().empty()) {
                 bad_request(field + " levels must be non-empty strings", field);
@@ -295,7 +303,7 @@ std::vector<DecisionOption> parse_openai_options(const Json& question, DecisionT
         bad_request(field + " must be an array", field);
     }
     const Json& entries = question.at(choice ? "choices" : "levels");
-    require_option_count(entries.size(), type, field);
+    require_option_count(entries.size(), type, DecisionDialect::OpenAI, field);
     for (const Json& entry : entries) {
         const std::string scope = field + "[" + std::to_string(options.size()) + "]";
         if (!entry.is_object()) { bad_request(scope + " must be an object", scope); }
@@ -525,7 +533,167 @@ double finite_probability(double value) {
     return std::isfinite(value) && value > 0.0 ? value : 0.0;
 }
 
+// A missing runner-up contributes zero, so a one-level score has margin one.
+double probability_margin(std::span<const double> probabilities) {
+    double first = 0.0, second = 0.0;
+    for (const double value : probabilities) {
+        if (value > first) {
+            second = first;
+            first  = value;
+        } else if (value > second) {
+            second = value;
+        }
+    }
+    return first - second;
+}
+
 } // namespace
+
+void parse_decision_mode(const RequestJson& body, const std::string& scope, bool& runoff,
+                         std::optional<RotationOptions>& rotations, bool level_l0) {
+    if (level_l0 || present(body, "debias")) {
+        const auto mode = present(body, "debias") ? body.at("debias") : Json("l0");
+        const bool l0 = mode == "l0" || mode == "L0" || mode == "cyclic_shift";
+        if (!l0 && mode != "none" && mode != "runoff") {
+            bad_request("debias must be none, runoff or l0", scope + "debias");
+        }
+        if ((level_l0 && !l0) || (present(body, "runoff") && runoff != (mode == "runoff"))) {
+            bad_request("conflicting decision modes", scope + "debias");
+        }
+        runoff = mode == "runoff";
+        if (!l0) { rotations.reset(); }
+        else if (!rotations) { rotations.emplace(); }
+    }
+    for (const char* key : {"canonical_order", "max_permutations", "adaptive_shifts",
+                            "adaptive_wave", "adaptive_min_shifts", "adaptive_margin", "prior", "prior_strength"}) {
+        if (present(body, key) && !rotations) {
+            bad_request(std::string(key) + " requires L0", scope + key);
+        }
+    }
+    if (!rotations) { return; }
+    auto& o = *rotations;
+    if (present(body, "prior")) {
+        const auto& value = body.at("prior");
+        if (value == "none") { o.prior = ChoicePrior::None; }
+        else if (value == "content_free") { o.prior = ChoicePrior::ContentFree; }
+        else if (value == "batch") { o.prior = ChoicePrior::Batch; }
+        else { bad_request("prior must be none, content_free or batch", scope + "prior"); }
+        if (o.prior == ChoicePrior::None) { o.prior_strength.reset(); }
+    }
+    if (present(body, "prior_strength")) {
+        const auto& value = body.at("prior_strength");
+        if (o.prior == ChoicePrior::None || !value.is_number() ||
+            !std::isfinite(value.get<double>()) || value < 0 || value > 1) {
+            bad_request("prior_strength requires a prior and a value from 0 to 1",
+                        scope + "prior_strength");
+        }
+        o.prior_strength = value.get<double>();
+    }
+    const auto flag = [&](const char* key, bool& target) {
+        if (!present(body, key)) { return; }
+        if (!body.at(key).is_boolean()) { bad_request("expected a boolean", scope + key); }
+        target = body.at(key).get<bool>();
+    };
+    const auto count = [&](const char* key, std::size_t& target) {
+        if (!present(body, key)) { return; }
+        const auto& value = body.at(key);
+        if (!value.is_number_integer() || value < 1 || value > kMaximumDecisionOptions) {
+            bad_request("expected an integer from 1 to 255", scope + key);
+        }
+        target = value.get<std::size_t>();
+    };
+    flag("canonical_order", o.canonical);
+    flag("adaptive_shifts", o.adaptive);
+    count("max_permutations", o.limit);
+    count("adaptive_wave", o.wave);
+    count("adaptive_min_shifts", o.minimum);
+    if (present(body, "adaptive_margin")) {
+        const auto& value = body.at("adaptive_margin");
+        if (!value.is_number() || !std::isfinite(value.get<double>()) || value < 0) {
+            bad_request("adaptive_margin must be finite and nonnegative", scope + "adaptive_margin");
+        }
+        o.margin = value.get<double>();
+    }
+}
+
+std::vector<std::size_t> canonical_choices(const DecisionQuestion& question) {
+    std::vector<std::size_t> order(question.options.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](auto i, auto j) {
+        const auto& a = question.options[i];
+        const auto& b = question.options[j];
+        return std::tie(a.text, a.description, a.value) < std::tie(b.text, b.description, b.value);
+    });
+    return order;
+}
+
+std::size_t decision_winner(const DecisionQuestion& question,
+                            std::span<const double> probabilities, bool canonical) {
+    if (probabilities.empty()) { throw std::logic_error("missing decision probabilities"); }
+    const auto best = std::max_element(probabilities.begin(), probabilities.end());
+    if (canonical && question.type == DecisionType::Choice &&
+        std::count(probabilities.begin(), probabilities.end(), *best) > 1) {
+        for (const auto i : canonical_choices(question)) {
+            if (probabilities[i] == *best) { return i; }
+        }
+    }
+    return static_cast<std::size_t>(best - probabilities.begin());
+}
+
+void validate_choice_prior(const DecisionRequest& request) {
+    if (!request.rotations || request.rotations->prior != ChoicePrior::Batch) { return; }
+    std::vector<DecisionOption> reference;
+    std::size_t count = 0;
+    for (const auto& q : request.questions) {
+        if (q.type != DecisionType::Choice) { continue; }
+        std::vector<DecisionOption> options;
+        if (request.rotations->canonical) {
+            for (auto i : canonical_choices(q)) { options.push_back(q.options[i]); }
+        } else {
+            options = q.options;
+        }
+        if (++count == 1) { reference = std::move(options); }
+        else if (options != reference) {
+            bad_request("batch prior requires matching choices in the same order", "prior");
+        }
+    }
+    if (count < 2) { bad_request("batch prior requires two or more choices per group", "prior"); }
+}
+
+void correct_choice_prior(DecisionAnswer& answer, std::span<const double> prior, double strength) {
+    if (strength == 0) { return; }
+    auto& p = answer.probabilities;
+    if (prior.size() != p.size() || p.empty()) { throw std::logic_error("wrong prior width"); }
+    for (std::size_t i = 0; i < p.size(); ++i) {
+        p[i] = std::log(std::max(p[i], 1e-300)) - strength * std::log(std::max(prior[i], 1e-300));
+    }
+    const double peak = *std::max_element(p.begin(), p.end());
+    double total = 0;
+    for (double& value : p) {
+        value = std::exp(value - peak);
+        total += value;
+    }
+    for (double& value : p) { value /= total; }
+    answer.margin = probability_margin(p);
+}
+
+void calibrate_choice_batch(std::span<DecisionAnswer> answers, double strength) {
+    if (strength == 0) { return; }
+    std::vector<double> mean;
+    std::size_t count = 0;
+    for (const auto& answer : answers) {
+        if (!answer.shifts_used) { continue; }
+        const auto& p = answer.probabilities;
+        if (count++ == 0) { mean.resize(p.size()); }
+        if (p.size() != mean.size()) { throw std::logic_error("inconsistent batch prior"); }
+        for (std::size_t i = 0; i < p.size(); ++i) { mean[i] += p[i]; }
+    }
+    if (count < 2) { throw std::logic_error("missing batch prior observations"); }
+    for (auto& value : mean) { value /= static_cast<double>(count); }
+    for (auto& answer : answers) {
+        if (answer.shifts_used) { correct_choice_prior(answer, mean, strength); }
+    }
+}
 
 DecisionRequest parse_systemone_request(const Json& body) {
     if (!body.is_object()) { bad_request("request body must be a JSON object"); }
@@ -533,7 +701,10 @@ DecisionRequest parse_systemone_request(const Json& body) {
     refuse_unknown_fields(body,
                           {"model", "state", "files", "images", "questions", "instructions",
                            "chat_template_kwargs", "joint", "recheck_margin", "conversation",
-                           "layout", "runoff", "reasoning_margin", "reasoning_budget"},
+                           "layout", "runoff", "debias", "canonical_order", "max_permutations",
+                           "adaptive_shifts", "adaptive_wave", "adaptive_min_shifts", "adaptive_margin",
+                           "prior", "prior_strength",
+                           "reasoning_margin", "reasoning_budget"},
                           "");
     if (present(body, "joint")) {
         if (!body.at("joint").is_boolean()) {
@@ -564,6 +735,10 @@ DecisionRequest parse_systemone_request(const Json& body) {
     out.reasoning_budget = parse_reasoning_budget(body);
     out.layout           = parse_layout(body, out.conversation.has_value());
     out.runoff           = parse_runoff(body);
+    parse_decision_mode(body, "", out.runoff, out.rotations);
+    if (out.rotations && out.layout == DecisionLayout::SchemaFirst) {
+        bad_request("rotating choices requires state_first", "layout");
+    }
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
         bad_request("runoff reads each option alone, after the state: use state_first", "layout");
     }
@@ -648,6 +823,7 @@ DecisionRequest parse_systemone_request(const Json& body) {
         out.questions.push_back(std::move(parsed));
     }
     require_question_count(out.questions.size(), "questions (four reads per box)");
+    validate_choice_prior(out);
     if (!out.conversation) { validate_decision_media(out); }
     return out;
 }
@@ -675,7 +851,10 @@ DecisionRequest parse_decisions_request(const Json& body) {
     refuse_media(body, {"images", "files", "audio", "videos"});
     refuse_unknown_fields(body,
                           {"model", "input", "questions", "safety_identifier", "recheck_margin",
-                           "conversation", "layout", "runoff", "reasoning_margin",
+                           "conversation", "layout", "runoff", "debias", "canonical_order", "max_permutations",
+                           "adaptive_shifts", "adaptive_wave", "adaptive_min_shifts", "adaptive_margin",
+                           "prior", "prior_strength",
+                           "reasoning_margin",
                            "reasoning_budget"},
                           "");
     DecisionRequest out;
@@ -692,6 +871,10 @@ DecisionRequest parse_decisions_request(const Json& body) {
     out.reasoning_budget = parse_reasoning_budget(body);
     out.layout           = parse_layout(body, out.conversation.has_value());
     out.runoff           = parse_runoff(body);
+    parse_decision_mode(body, "", out.runoff, out.rotations);
+    if (out.rotations && out.layout == DecisionLayout::SchemaFirst) {
+        bad_request("rotating choices requires state_first", "layout");
+    }
     if (out.runoff && out.layout == DecisionLayout::SchemaFirst) {
         bad_request("runoff reads each option alone, after the state: use state_first", "layout");
     }
@@ -722,6 +905,7 @@ DecisionRequest parse_decisions_request(const Json& body) {
         parsed.options      = parse_openai_options(question, parsed.type, param);
         out.questions.push_back(std::move(parsed));
     }
+    validate_choice_prior(out);
     return out;
 }
 
@@ -740,6 +924,14 @@ DecisionLabels decision_labels(const DecisionQuestion& question) {
             }
             break;
         }
+        if (question.letter_digit) {
+            static_assert(kMaximumDecisionOptions <= 26 * 10);
+            labels.width = 2;
+            for (std::size_t k = 0; k < question.options.size(); ++k) {
+                add(std::string{char('A' + k / 10), char('0' + k % 10)}, k);
+            }
+            break;
+        }
         // 00..99 or 000..254: every label as wide as the last, so no label is another's prefix.
         labels.width = std::to_string(question.options.size() - 1).size();
         for (std::size_t k = 0; k < question.options.size(); ++k) {
@@ -748,7 +940,9 @@ DecisionLabels decision_labels(const DecisionQuestion& question) {
         }
         break;
     case DecisionType::Score:
-        for (std::size_t k = 0; k < question.options.size(); ++k) { add(std::to_string(k), k); }
+        for (std::size_t k = 0; k < question.options.size(); ++k) {
+            add(std::to_string(k + static_cast<std::size_t>(question.first_level)), k);
+        }
         break;
     case DecisionType::Noul:
         // Both cases: a model that answers "Yes" is answering yes.
@@ -759,6 +953,48 @@ DecisionLabels decision_labels(const DecisionQuestion& question) {
         break;
     }
     return labels;
+}
+
+void resolve_decision_labels(
+    DecisionRequest& request,
+    const std::function<std::vector<ninfer::TokenId>(const std::string&)>& tokenize) {
+    // All four edges of a box use the same grid. Check each character and code only once
+    // per request, including batches of questions with overlapping ranges.
+    std::map<std::string, std::vector<ninfer::TokenId>> cache;
+    const auto ids = [&](const std::string& text) -> const auto& {
+        auto [it, fresh] = cache.try_emplace(text);
+        if (fresh) { it->second = tokenize(text); }
+        return it->second;
+    };
+    const auto valid = [&](const DecisionLabels& labels) {
+        std::set<std::vector<ninfer::TokenId>> seen;
+        for (const auto& text : labels.texts) {
+            const auto& path = ids(text);
+            if (path.size() != labels.width || !seen.insert(path).second) { return false; }
+            for (std::size_t i = 0; i < path.size(); ++i) {
+                const auto& piece = ids(std::string(1, text[i]));
+                if (piece.size() != 1 || piece.front() != path[i]) { return false; }
+            }
+        }
+        return true;
+    };
+    std::map<std::size_t, bool> styles;
+    request.has_letter_digit = false;
+    for (auto& question : request.questions) {
+        if (question.options.size() <= kMaximumLetterOptions) { continue; }
+        question.letter_digit = false;
+        auto [it, fresh] = styles.try_emplace(question.options.size(), false);
+        if (fresh && !valid(decision_labels(question))) {
+            question.letter_digit = true;
+            if (!valid(decision_labels(question))) {
+                bad_request("the tokenizer cannot represent distinct fixed-width option labels",
+                            "questions");
+            }
+            it->second = true;
+        }
+        question.letter_digit = it->second;
+        request.has_letter_digit |= question.letter_digit;
+    }
 }
 
 // A question's options, after its instructions.
@@ -797,6 +1033,9 @@ std::string question_reply(const DecisionQuestion& question) {
     switch (question.type) {
     case DecisionType::Box:
     case DecisionType::Choice:
+        if (question.letter_digit) {
+            return "Reply with the option's code (" + label_span(labels) + ") and nothing else.";
+        }
         return labels.front().size() == 1
                    ? "Reply with a single letter (" + label_span(labels) + ") and nothing else."
                    : "Reply with the option's number (" + label_span(labels) +
@@ -817,10 +1056,15 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
     // after them lets the later reads resume from the first one's state instead of prefilling it
     // again. The parts render as one user turn, byte for byte.
     std::string shared;
-    if (conversation != nullptr) { shared += std::string(kSystem) + "\n\n"; }
+    const char* system_text = request.has_letter_digit
+                                  ? "Answer with one label only. Use the exact option code, yes or "
+                                    "no, or the level number. Do not add any other words."
+                                  : kSystem;
+    if (conversation != nullptr) { shared += std::string(system_text) + "\n\n"; }
     if (!request.instructions.empty()) { shared += request.instructions + "\n\n"; }
-    if (!request.state.empty() || (conversation == nullptr && request.media.empty())) {
-        shared += "State:\n" + request.state + "\n\n";
+    const auto& state = question.item_state ? *question.item_state : request.state;
+    if (!state.empty() || (conversation == nullptr && request.media.empty())) {
+        shared += "State:\n" + state + "\n\n";
     }
     // Schema first: every question with its options ahead of the state, a part of its own that
     // requests asking the same questions share, and after the state only which one to answer.
@@ -854,7 +1098,7 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
         // Every read of every request starts with this turn; a boundary after it lets a request's
         // first read resume there. The planner drops a structural boundary this close to the
         // prompt start, an explicit one it keeps.
-        ChatTurn system             = text_turn(ChatRole::System, kSystem);
+        ChatTurn system             = text_turn(ChatRole::System, system_text);
         system.cache_boundary_after = CacheBoundary{};
         out.messages.push_back(std::move(system));
     }
@@ -883,7 +1127,7 @@ GenerationRequest make_decision_read(const DecisionRequest& request,
     out.raw_output  = true;
     out.open_answer = true;
     // One token drafts nothing, and --spec's drafter would only run over the prompt. The reads of
-    // a wide label's next digits resume from this read's endpoint, which a Qwen3.5-core Engine
+    // a wide label's next characters resume from this read's endpoint, which a Qwen3.5-core Engine
     // with --spec publishes only for a drafting request: such a read is prepared for drafting, and
     // GenerationService::stage_read keeps the drafter only where the endpoint needs it.
     out.speculative_drafting = decision_labels(question).width > 1;
@@ -903,9 +1147,10 @@ GenerationRequest make_decision_reasoning(const DecisionRequest& request,
             out.chat_template_kwargs_json = kwargs.dump();
         }
     }
+    const auto budget     = question.reasoning_budget.value_or(request.reasoning_budget);
     out.enable_thinking   = true;
-    out.thinking_budget   = request.reasoning_budget;
-    out.max_tokens        = static_cast<int>(request.reasoning_budget + kDecisionReasoningSlack);
+    out.thinking_budget   = budget;
+    out.max_tokens        = static_cast<int>(budget + kDecisionReasoningSlack);
     out.top_logprobs      = 0;
     out.readout_tokens.clear();
     // The model writes its reasoning, and on Inkling 2 the answer block's header, itself.
@@ -1057,9 +1302,7 @@ DecisionAnswer read_decision(std::span<const ninfer::TokenLogprob* const> record
     const DecisionReadNode& root = nodes.front();
     answer.argmax_is_label       = std::find(root.readout.begin(), root.readout.end(),
                                              records.front()->top_ids[0]) != root.readout.end();
-    std::vector<double> ranked   = answer.probabilities;
-    std::partial_sort(ranked.begin(), ranked.begin() + 2, ranked.end(), std::greater<>());
-    answer.margin = ranked[0] - ranked[1];
+    answer.margin = probability_margin(answer.probabilities);
     return answer;
 }
 
@@ -1107,9 +1350,7 @@ DecisionAnswer read_decision(const ninfer::TokenLogprob& first, const DecisionLa
     }
     answer.argmax_is_label =
         std::find(label_tokens.begin(), label_tokens.end(), first.top_ids[0]) != label_tokens.end();
-    std::vector<double> ranked = answer.probabilities;
-    std::partial_sort(ranked.begin(), ranked.begin() + 2, ranked.end(), std::greater<>());
-    answer.margin = ranked[0] - ranked[1];
+    answer.margin = probability_margin(answer.probabilities);
     return answer;
 }
 
@@ -1131,6 +1372,7 @@ GenerationRequest make_runoff_pointwise(const DecisionRequest& request,
     DecisionRequest single = request;
     single.layout          = DecisionLayout::StateFirst;
     single.questions       = {judged};
+    single.has_letter_digit = false;
     return make_decision_read(single, single.questions.front(), std::move(label_tokens),
                               conversation);
 }
@@ -1231,15 +1473,13 @@ DecisionAnswer runoff_choose(const DecisionQuestion& question, const RunoffCandi
         answer.probabilities[candidates.ranking[k]] = set_mass * mean[k] / total;
     }
     (void)question;
-    std::vector<double> ranked = answer.probabilities;
-    std::partial_sort(ranked.begin(), ranked.begin() + 2, ranked.end(), std::greater<>());
-    answer.margin = ranked[0] - ranked[1];
+    answer.margin = probability_margin(answer.probabilities);
     return answer;
 }
 
 std::string make_decision_response(const DecisionRequest& request,
-                                   std::span<const DecisionAnswer> answers, int input_tokens,
-                                   int output_tokens) {
+                                   std::span<const DecisionAnswer> answers, std::uint64_t input_tokens,
+                                   std::uint64_t output_tokens) {
     if (answers.size() != request.questions.size()) {
         throw std::logic_error("decision answers do not match the questions");
     }
@@ -1254,10 +1494,15 @@ std::string make_decision_response(const DecisionRequest& request,
     OutJson diagnostics = system_one ? OutJson::object() : OutJson::array();
     // A read's label mass, argmax and readout; after reasoning, also the tokens before the answer
     // and the answer read without reasoning (its probabilities in the question's option order).
-    const auto read_detail = [](const DecisionAnswer& read) {
+    const auto read_detail = [&request](const DecisionAnswer& read) {
         OutJson detail = {{"label_mass", read.label_mass},
                           {"argmax_is_label", read.argmax_is_label},
                           {"readout", read.exact ? "exact" : "top_k"}};
+        if (read.shifts_used && request.rotations) {
+            detail["shifts_used"] = read.shifts_used;
+            detail["prior_method"] = request.rotations->method();
+            detail["prior_strength"] = request.rotations->strength();
+        }
         if (read.reasoned) {
             detail["reasoning"] = {{"tokens", read.reasoning_tokens},
                                    {"one_pass_probabilities", read.one_pass_probabilities},
@@ -1349,9 +1594,8 @@ std::string make_decision_response(const DecisionRequest& request,
             answer.probabilities.empty()) {
             throw std::logic_error("decision probabilities do not match the options");
         }
-        const auto best                  = static_cast<std::size_t>(
-            std::max_element(answer.probabilities.begin(), answer.probabilities.end()) -
-            answer.probabilities.begin());
+        const auto best = decision_winner(question, answer.probabilities,
+                                          request.rotations && request.rotations->canonical);
         const double confidence = answer.probabilities[best] * answer.label_mass;
         OutJson entry;
         OutJson diagnostic = read_detail(answer);

@@ -104,6 +104,7 @@ int main() {
     options.prefill_chunk = 2048;
     options.sequences     = 2;
     options.draft_tokens  = kSteps;
+    options.draft_min_p   = 1.0F;
     options.sampled_drafts = true;
     options.kv_cache      = kv_storage(std::getenv("NINFER_GEMMA4_KV"));
     const bool quantized  = options.kv_cache != KvCacheStorage::BFloat16;
@@ -124,6 +125,25 @@ int main() {
         executor.draft({&s0, 1}, {&anchor, 1}, again, kSteps);
         expect(again == drafts, "a replayed draft chain gives the same drafts");
     }
+    // At probability one the first draft is always the last. Check the eager and captured
+    // chains. The first proposed token must still be the original assistant's token.
+    std::uint32_t extent = 0;
+    for (int pass = 0; pass < 3; ++pass) {
+        std::vector<std::int32_t> cut(kSteps, -1);
+        executor.draft({&s0, 1}, {&anchor, 1}, cut, kSteps, {}, {}, {&extent, 1});
+        expect(extent == 1 && cut[0] == drafts[0] && cut[1] == 0 && cut[2] == 0,
+               "confidence bounds the greedy chain");
+    }
+    // A batch scores whole chains before cutting each row. Its extents index sequences.
+    executor.forward(1, prompt, 1);
+    const std::uint32_t sequences[] = {s0, s1};
+    const std::int32_t anchors[] = {anchor, anchor};
+    std::uint32_t extents[2]{};
+    std::vector<std::int32_t> cut(2 * kSteps);
+    executor.draft(sequences, anchors, cut, kSteps, {}, {}, extents);
+    expect(extents[0] == 1 && extents[1] == 1 && cut[0] == drafts[0] && cut[kSteps] == drafts[0],
+           "the batched assistant keeps each first token");
+    executor.reset(1);
     std::cout << nlohmann::json({{"anchor", anchor}, {"drafts", drafts}}).dump() << '\n';
     // Sampled chains (the Engine's drafting under --gumbel-sampling): a row at temperature 0
     // drafts the argmax chain, and a sampled chain depends only on its keys: its eager run,
@@ -148,6 +168,13 @@ int main() {
                 executor.draft({&s0, 1}, {&anchor, 1}, again, kSteps, {&sampled, 1},
                                {&length, 1});
                 expect(again == chain, "a replayed sampled chain gives the same drafts");
+            }
+            for (int pass = 0; pass < 3; ++pass) {
+                std::vector<std::int32_t> cut(kSteps, -1);
+                executor.draft({&s0, 1}, {&anchor, 1}, cut, kSteps, {&sampled, 1}, {&length, 1},
+                               {&extent, 1});
+                expect(extent == 1 && cut[0] == chain[0] && cut[1] == 0 && cut[2] == 0,
+                       "confidence bounds the sampled chain and preserves its first draw");
             }
             for (const std::int32_t token : chain) {
                 expect(token >= 0 && token < domain, "a sampled draft is a public token");

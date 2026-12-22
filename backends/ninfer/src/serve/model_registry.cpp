@@ -145,6 +145,11 @@ std::size_t ModelRegistry::copy_locked(std::size_t index,
     return index;
 }
 
+void ModelRegistry::forget_conversations(const Lease& lease) {
+    const std::lock_guard lock(mutex_);
+    models_[lease.index_].homes.clear();
+}
+
 bool ModelRegistry::has_copies(std::string_view model) const {
     std::lock_guard lock(mutex_);
     const auto index = find_locked(model);

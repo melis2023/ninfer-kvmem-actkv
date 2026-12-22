@@ -52,8 +52,9 @@ public:
 
 private:
     void publish(StartupStatus status, std::uint64_t current, std::uint64_t total) const noexcept {
+        if (!observer_->callback) { return; }
         const std::uint64_t elapsed_ns =
-            status == StartupStatus::Begin || status == StartupStatus::Progress
+            status == StartupStatus::Begin
                 ? 0
                 : static_cast<std::uint64_t>(
                       std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started_)

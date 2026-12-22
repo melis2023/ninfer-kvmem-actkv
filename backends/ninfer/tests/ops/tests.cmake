@@ -117,14 +117,14 @@ add_test(NAME ninfer_softmax_attention_int8_prompt_test
   COMMAND ninfer_tests ninfer_softmax_attention_test --int8-prompt-only)
 add_test(NAME ninfer_softmax_attention_prompt_split_test
   COMMAND ninfer_tests ninfer_softmax_attention_test --prompt-splits-only)
-# The pipelined small-T tier in both PV forms; the switch is read once per process.
-add_test(NAME ninfer_softmax_attention_small_t_pipelined_test
-  COMMAND ninfer_tests ninfer_softmax_attention_test --small-t-pipelined-only)
-add_test(NAME ninfer_softmax_attention_small_t_pipelined_pv_f16_test
-  COMMAND ninfer_tests ninfer_softmax_attention_test --small-t-pipelined-only)
-set_tests_properties(ninfer_softmax_attention_small_t_pipelined_test
+# Every INT8-family small-T tier in both PV forms; the switch is read once per process.
+add_test(NAME ninfer_softmax_attention_small_t_tiers_test
+  COMMAND ninfer_tests ninfer_softmax_attention_test --small-t-tiers-only)
+add_test(NAME ninfer_softmax_attention_small_t_tiers_pv_f16_test
+  COMMAND ninfer_tests ninfer_softmax_attention_test --small-t-tiers-only)
+set_tests_properties(ninfer_softmax_attention_small_t_tiers_test
   PROPERTIES ENVIRONMENT NINFER_SMALLT_PV_F16=0)
-set_tests_properties(ninfer_softmax_attention_small_t_pipelined_pv_f16_test
+set_tests_properties(ninfer_softmax_attention_small_t_tiers_pv_f16_test
   PROPERTIES ENVIRONMENT NINFER_SMALLT_PV_F16=1)
 add_test(NAME ninfer_softmax_attention_fp8_prompt_test
   COMMAND ninfer_tests ninfer_softmax_attention_test --fp8-prompt-only)
@@ -140,8 +140,8 @@ set_tests_properties(
   ninfer_softmax_attention_dflash2_test
   ninfer_softmax_attention_int8_prompt_test
   ninfer_softmax_attention_prompt_split_test
-  ninfer_softmax_attention_small_t_pipelined_test
-  ninfer_softmax_attention_small_t_pipelined_pv_f16_test
+  ninfer_softmax_attention_small_t_tiers_test
+  ninfer_softmax_attention_small_t_tiers_pv_f16_test
   ninfer_softmax_attention_fp8_prompt_test
   ninfer_softmax_attention_pack_gqa_test
   ninfer_softmax_attention_position_split_test
@@ -163,18 +163,6 @@ ninfer_add_op_test(ninfer_kv_bf16p_test
 
 ninfer_add_op_test(ninfer_kv_sealed_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kv_sealed.cpp"
-  LIBRARIES ninfer_ops)
-
-ninfer_add_op_test(ninfer_lora_test STANDALONE
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora.cpp"
-  LIBRARIES ninfer_ops)
-
-ninfer_add_op_test(ninfer_solospec_attention_test STANDALONE
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_solospec_attention.cpp"
-  LIBRARIES ninfer_ops)
-
-ninfer_add_op_test(ninfer_litetree_test STANDALONE
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_litetree.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_kv_plane_types_test
@@ -204,6 +192,10 @@ ninfer_add_op_test(ninfer_prepare_masked_block_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prepare_masked_block.cpp"
   LIBRARIES ninfer_ops)
 
+ninfer_add_op_test(ninfer_dmtp_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dmtp.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_dspine_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine.cpp"
   LIBRARIES ninfer_ops)
@@ -211,6 +203,9 @@ ninfer_add_op_test(ninfer_dspine_test
 ninfer_add_op_test(ninfer_sparse_moe_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_moe.cpp"
   LIBRARIES ninfer_ops)
+add_test(NAME ninfer_sparse_moe_variable_test
+  COMMAND ninfer_tests ninfer_sparse_moe_test --variable)
+set_tests_properties(ninfer_sparse_moe_variable_test PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME ninfer_sparse_moe_streaming_test
   COMMAND ninfer_tests ninfer_sparse_moe_test --streaming)
 set_tests_properties(ninfer_sparse_moe_streaming_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -243,6 +238,8 @@ ninfer_add_op_test(ninfer_fixed_point_test
 ninfer_add_op_test(ninfer_mma_fragments_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mma_fragments.cu"
   LIBRARIES ninfer_ops)
+# The fragment test issues the same Ada-only MMA as the expert kernel.
+ninfer_cuda_fp8_units(ninfer_mma_fragments_test "/test_mma_fragments[.]cu$")
 
 ninfer_add_op_test(ninfer_mtp_pack_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mtp_pack.cpp"
@@ -264,6 +261,13 @@ ninfer_add_op_test(ninfer_attn_input_proj_fused_rmsnorm_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attn_input_proj_fused_rmsnorm.cpp"
   LIBRARIES ninfer_ops)
 set_tests_properties(ninfer_attn_input_proj_fused_rmsnorm_test PROPERTIES SKIP_RETURN_CODE 77)
+
+# The FP8 A8 route with the producer RMSNorm folded into the quantizer, byte-exact against the
+# standalone norm + A8 route and the separate quantizer's planes.
+ninfer_add_op_test(ninfer_attn_input_proj_fused_rmsnorm_fp8_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_attn_input_proj_fused_rmsnorm_fp8.cpp"
+  LIBRARIES ninfer_ops)
+set_tests_properties(ninfer_attn_input_proj_fused_rmsnorm_fp8_test PROPERTIES SKIP_RETURN_CODE 77)
 
 ninfer_add_op_test(ninfer_gdn_input_proj_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_input_proj.cpp"
@@ -389,11 +393,12 @@ add_test(NAME ninfer_gdn_replay_fold_wide_test
 set_tests_properties(ninfer_gdn_replay_fold_wide_test
   PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600 RUN_SERIAL TRUE)
 
-# A Turing card has no selectable unified table (src/ops/linear/common/route_table.h), so a build
-# for Turing alone runs the route-table variants on the legacy table only; in a build of several
-# architectures a Turing card runs its legacy table under either variant.
+# Pascal and Turing cards have no selectable unified table (src/ops/linear/common/route_table.h),
+# so a build for those tiers alone runs the route-table variants on the legacy table only; in a
+# build of several architectures they run their legacy table under either variant.
 set(ninfer_linear_route_tables legacy unified)
-if(NINFER_ARCH_TURING AND NOT (NINFER_ARCH_VOLTA OR NINFER_ARCH_AMPERE OR NINFER_ARCH_BLACKWELL))
+if((NINFER_ARCH_PASCAL OR NINFER_ARCH_TURING) AND
+   NOT (NINFER_ARCH_VOLTA OR NINFER_ARCH_AMPERE OR NINFER_ARCH_BLACKWELL))
   set(ninfer_linear_route_tables legacy)
 endif()
 

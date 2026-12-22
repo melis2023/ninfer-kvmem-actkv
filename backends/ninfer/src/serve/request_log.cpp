@@ -1,6 +1,4 @@
 #include "serve/request_log.h"
-#include "serve/cuda_residency_json.h"
-#include "product/cuda_memory_options.h"
 #include "product/logging/pretty_format.h"
 #include "product/reasoning_loop_options.h"
 #include "product/speculative_options.h"
@@ -342,6 +340,8 @@ const char* vision_residency_name(ninfer::VisionResidency residency) {
         return "overlay";
     case ninfer::VisionResidency::Cpu:
         return "cpu";
+    case ninfer::VisionResidency::Auto:
+        return "auto";
     }
     return "unknown";
 }
@@ -660,10 +660,12 @@ std::string format_request_done(const RequestLogContext& context,
             << "us/round";
     }
     out << " speculative=" << speculative_str(metrics);
-    if (outcome.thinking.requested_budget) {
-        out << " thinking_budget=" << *outcome.thinking.requested_budget;
+    if (outcome.thinking.requested_budget || outcome.thinking.effective_budget) {
+        if (outcome.thinking.requested_budget) {
+            out << " thinking_budget=" << *outcome.thinking.requested_budget;
+        }
         if (outcome.thinking.effective_budget &&
-            *outcome.thinking.effective_budget != *outcome.thinking.requested_budget) {
+            outcome.thinking.effective_budget != outcome.thinking.requested_budget) {
             out << " effective_thinking_budget=" << *outcome.thinking.effective_budget;
         }
         out << " model_thinking=" << outcome.thinking.model_thinking_tokens
@@ -770,6 +772,7 @@ std::string format_server_start_json(
         {"lenient_image_detail", options.lenient_image_detail},
         {"max_request_bytes", options.max_request_bytes},
         {"media_cache_bytes", options.media_cache_bytes},
+        {"vision_embedding_cache", options.vision_embedding_cache},
         {"media_url_max_bytes", options.media_url_max_bytes},
         {"media_live_bytes", options.media_live_bytes},
         {"media_preprocess_threads", options.media_preprocess_threads},
@@ -841,36 +844,34 @@ std::string format_server_start_json(
         {"concurrent_prefill", engine_options.concurrent_prefill},
         {"recover_invariant_failures", engine_options.recover_invariant_failures},
         {"wddm_evictable_budget", engine_options.wddm_evictable_budget},
-        {"cuda_memory_policy", product::format_cuda_memory_policy(
-             engine_options.cuda_memory_policy, engine_options.cuda_vram_reserve_bytes,
-             engine_options.cuda_memory_probe_step_bytes)},
-        {"cuda_vram_reserve_bytes", engine_options.cuda_memory_policy == CudaMemoryPolicy::StrictVram
-                                       ? engine_options.cuda_vram_reserve_bytes : 0},
-        {"cuda_memory_probe_step_bytes", engine_options.cuda_memory_policy == CudaMemoryPolicy::StrictVram
-                                            ? engine_options.cuda_memory_probe_step_bytes : 0},
         {"model_suspend", engine_options.suspend.enabled},
-        {"suspend_snapshot",
-         engine_options.suspend.snapshot_memory == SuspendSnapshotMemory::Pinned ? "pinned"
-                                                                                  : "pageable"},
+        {"suspend_snapshot", engine_options.suspend.snapshot_memory == SuspendSnapshotMemory::Pinned
+                                 ? "pinned"
+                                 : "pageable"},
         {"suspend_weights",
          engine_options.suspend.weights == SuspendWeightSource::Host ? "host" : "artifact"},
         {"auto_resume", engine_options.suspend.auto_resume},
         {"mlp_a8_decode", engine_options.mlp_a8_decode},
         {"prefill_a8", engine_options.prefill_a8},
+        {"fp8_fuse_rmsnorm", engine_options.fp8_fuse_rmsnorm},
+        {"fp8_fuse_gated_norm", engine_options.fp8_fuse_gated_norm},
+        {"ada_fp8", engine_options.ada_fp8},
         {"nvfp4_w4a8_int", engine_options.nvfp4_w4a8_int},
         {"nvfp4_w4a16", engine_options.nvfp4_w4a16},
+        {"fast_prefill", engine_options.fast_prefill},
         {"prefix_reuse", options.allow_prefix_reuse},
         {"speculative_backend",
          product::speculative_backend_name(engine_options.speculative.backend)},
         {"speculative_draft_window", engine_options.speculative.draft_tokens},
         {"mtp_policy",
          engine_options.speculative.mtp_policy == MtpDraftPolicy::Adaptive ? "adaptive" : "fixed"},
-        {"mtp_attention_window",
-         engine_options.speculative.mtp_attention_window
-             ? Json(*engine_options.speculative.mtp_attention_window)
-             : Json("auto")},
+        {"mtp_attention_window", engine_options.speculative.mtp_attention_window
+                                     ? Json(*engine_options.speculative.mtp_attention_window)
+                                     : Json("auto")},
         {"lookup_ngram", engine_options.speculative.lookup_ngram},
         {"lookup_draft_window", engine_options.speculative.lookup_draft_tokens},
+        {"draft_probes", engine_options.speculative.draft_probes},
+        {"draft_min_joint_p", engine_options.speculative.draft_min_joint_p.value_or(0.0F)},
         {"ngram_draft_window", engine_options.speculative.ngram_draft_tokens},
         {"ngram_min_match", engine_options.speculative.ngram_min_match},
         {"ngram_archive_bytes", engine_options.speculative.ngram_archive_bytes},
@@ -933,7 +934,6 @@ std::string format_server_start_json(
              {"greedy", options.greedy}};
     record["memory"] =
         Json{{"weights", arena_json(memory.weights)},
-             {"cuda_residency", cuda_residency_json(memory.cuda_residency)},
              {"sequence", arena_json(memory.sequence)},
              {"workspace", arena_json(memory.workspace)},
              {"vision_workspace", vision_workspace_json(memory.vision_workspace)},
@@ -1325,6 +1325,19 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
             {"admitted", monotonic_delta(experts_then.admitted, experts_now.admitted)},
             {"transferred_bytes",
              monotonic_delta(experts_then.transferred_bytes, experts_now.transferred_bytes)},
+            {"miss_requests",
+             monotonic_delta(experts_then.miss_requests, experts_now.miss_requests)},
+            {"miss_service_ns",
+             monotonic_delta(experts_then.miss_service_ns, experts_now.miss_service_ns)},
+            {"miss_read_bytes",
+             monotonic_delta(experts_then.miss_read_bytes, experts_now.miss_read_bytes)},
+            {"miss_read_ns", monotonic_delta(experts_then.miss_read_ns, experts_now.miss_read_ns)},
+            {"cache_read_bytes",
+             monotonic_delta(experts_then.cache_read_bytes, experts_now.cache_read_bytes)},
+            {"cache_grown_bytes",
+             monotonic_delta(experts_then.cache_grown_bytes, experts_now.cache_grown_bytes)},
+            {"cache_released_bytes",
+             monotonic_delta(experts_then.cache_released_bytes, experts_now.cache_released_bytes)},
             {"slots", experts_now.slots}};
     }
     record["engine_recoveries"] =

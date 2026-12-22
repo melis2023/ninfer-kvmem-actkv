@@ -63,6 +63,22 @@ struct GgufShape {
                                                        std::int32_t min_tokens,
                                                        std::int32_t max_tokens);
 
+// Within a scope on the calling thread, a gguf_project or gguf_swiglu of more than
+// gguf::vector_columns and at most gguf::kWideVectorColumns columns takes the vector kernel's wide
+// form, which gives every column the bits of a call of that column alone (a decode step), in place of
+// the matrix kernel: an exact verification of many drafts. Every block type but PTQ1_0.
+class GgufColumnsAlone {
+public:
+    explicit GgufColumnsAlone(bool on);
+    ~GgufColumnsAlone();
+    GgufColumnsAlone(const GgufColumnsAlone&)            = delete;
+    GgufColumnsAlone& operator=(const GgufColumnsAlone&) = delete;
+
+private:
+    bool previous_;
+};
+[[nodiscard]] bool gguf_columns_alone();
+
 // Runs every product against one BF16 activation x [K,T], quantizing x once per activation layout
 // (and once more per distinct input gather). A caller that already holds x's vector activation
 // (gguf::quantize_vector_activation of x without a gather, transposed where

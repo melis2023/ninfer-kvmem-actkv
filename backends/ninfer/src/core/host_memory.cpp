@@ -337,6 +337,16 @@ std::optional<std::uint64_t> pinnable_host_memory_bytes(const void* luid) noexce
 #endif
 }
 
+std::optional<std::uint64_t> pinnable_host_memory_bytes(const DeviceContext& device) noexcept {
+    std::optional<std::uint64_t> out;
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        if (const auto room = pinnable_host_memory_bytes(device.rank(rank).props.luid)) {
+            out = out ? std::min(*out, *room) : *room;
+        }
+    }
+    return out;
+}
+
 std::optional<LocalVideoMemory> local_video_memory_bytes(const void* luid) noexcept {
 #if defined(_WIN32)
     if (const auto sample = dxgi_segment_usage(luid, DXGI_MEMORY_SEGMENT_GROUP_LOCAL)) {
@@ -372,16 +382,6 @@ std::optional<std::uint64_t> total_host_memory_bytes() noexcept {
         return std::nullopt;
 #endif
     } catch (...) { return std::nullopt; }
-}
-
-std::optional<std::uint64_t> pinnable_host_memory_bytes(const DeviceContext& device) noexcept {
-    std::optional<std::uint64_t> out;
-    for (std::size_t rank = 0; rank < device.size(); ++rank) {
-        if (const auto room = pinnable_host_memory_bytes(device.rank(rank).props.luid)) {
-            out = out ? std::min(*out, *room) : *room;
-        }
-    }
-    return out;
 }
 
 } // namespace ninfer

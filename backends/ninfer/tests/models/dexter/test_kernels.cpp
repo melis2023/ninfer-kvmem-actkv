@@ -18,6 +18,7 @@
 #include "models/dexter/pixels.h"
 #include "models/dexter/pictures.h"
 #include "models/dexter/vectors.h"
+#include "ops/common/device_route.h"
 
 #include <algorithm>
 #include <cmath>
@@ -492,9 +493,10 @@ void test_product(
     }
 }
 
-void test_vision_products() {
+void test_vision_products(bool banded) {
     const std::vector<int> counts = {130, 3668};
     for (const bool int8 : {false, true}) {
+        if (banded && !int8) { continue; }
         // The rotation of q and k: rows d and d + 32 of a head of 64 turn by angle d.
         const auto biases = normal(3 * g::kVisionDim, 0.5F);
         const auto angles = uniform(std::size_t(k::tiled(counts.back())) * 32, -3.0F, 3.0F);
@@ -543,6 +545,7 @@ void test_vision_products() {
             });
     }
 
+    if (banded) { return; }
     // The merger and the patch embedding have BF16 matrices in both artifacts.
     const auto biases = normal(g::kMerged, 0.5F);
     const Device<float> bias(biases);
@@ -562,7 +565,7 @@ void test_vision_products() {
 }
 
 // Products that add to an FP32 stream, with the fused norm of the INT8 ones.
-void test_residual_products() {
+void test_residual_products(bool banded) {
     struct Case {
         const char* name;
         int outputs, inputs;
@@ -588,6 +591,7 @@ void test_residual_products() {
         {"patch embedding", g::kVisionDim, g::kPatchValues, true, false, false, {130, 3668}});
     cases.push_back({"merger output", g::kHidden, g::kMerged, true, false, false, {65, 917}});
     for (const auto& c : cases) {
+        if (banded && !c.int8) { continue; }
         const TestMatrix matrix(c.outputs, c.inputs, c.int8, 0.03F);
         const auto biases = normal(std::size_t(c.outputs), 0.5F), norms = uniform(1024, 0.5F, 2.0F);
         const Device<float> bias(biases), norm(norms);
@@ -651,8 +655,9 @@ void test_residual_products() {
     }
 }
 
-void test_text_products() {
+void test_text_products(bool banded) {
     for (const bool int8 : {false, true}) {
+        if (banded && !int8) { continue; }
         test_product(
             "MLP input", int8, g::kHidden, 2 * g::kWidth, g::kWidth, {130, 1114}, false, false,
             [&](const TestRows& x, const TestMatrix& m, const TestRows& out, int count) {
@@ -674,7 +679,10 @@ void test_text_products() {
         const TestMatrix matrix(k::kGdnWidth, g::kHidden, int8, 0.03F);
         const auto a_log = uniform(g::kGdnHeads, -1.0F, 2.0F), dt = normal(g::kGdnHeads, 1.0F);
         const Device<float> on_log(a_log), on_dt(dt);
-        for (const int count : {130, 1114}) {
+        // Cross the short-pass cutoff and leave one tile in the final 16-tile band.
+        const std::vector<int> counts = banded ? std::vector<int>{256, 257, 1025, 1114}
+                                               : std::vector<int>{130, 1114};
+        for (const int count : counts) {
             TestRows x(count, g::kHidden, int8, int8 ? count - 41 : -1);
             const TestRows mixed(count, k::kGdnWidth, false);
             const std::size_t heads = std::size_t(k::tiled(count)) * g::kGdnHeads;
@@ -1412,9 +1420,12 @@ int main() {
         test_jpeg();
         test_resize();
         test_patches();
-        test_vision_products();
-        test_residual_products();
-        test_text_products();
+        for (const bool banded : {false, true}) {
+            const ninfer::ops::DeviceRouteForce route("dexter_int8_product", banded ? "banded" : "");
+            test_vision_products(banded);
+            test_residual_products(banded);
+            test_text_products(banded);
+        }
         test_vision_attention();
         test_causal_attention();
         test_heads_of_attention();

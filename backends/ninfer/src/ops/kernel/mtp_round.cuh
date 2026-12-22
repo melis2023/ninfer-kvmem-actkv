@@ -104,4 +104,17 @@ __global__ void take_columns_kernel(const TakeColumnsAccess a, const std::int32_
     a.to[plane][at]   = from[static_cast<std::int64_t>(*pdl::arch_coherent(column)) * words + at];
 }
 
+__global__ void continue_draft_kernel(const float* logprobs, std::int32_t count, float floor,
+                                      cudaGraphConditionalHandle handle) {
+    // After the first low confidence, later cells can still hold a previous round's values.
+    for (std::int32_t i = 0; i < count; ++i) {
+        const float p = logprobs[i];
+        if (!isfinite(p) || p <= floor) {
+            cudaGraphSetConditional(handle, 0);
+            return;
+        }
+    }
+    cudaGraphSetConditional(handle, 1);
+}
+
 } // namespace ninfer::ops

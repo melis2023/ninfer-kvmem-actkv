@@ -15,6 +15,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -80,17 +81,75 @@ void swiglu(const Activation& x, const Weight& gate, const Weight* up, Tensor& o
 // The wide route above and the small-T one (sm70_small.h) together take every width of a dense
 // format on sm_70; the *_for functions pick the one a call's width takes.
 
+// The Ops whose own Turing kernels these routes compete with; a fused kernel of one Op reads its
+// codes faster than another's, so each has its own widths.
+enum class Product {
+    Linear,
+    Add,
+    SwiGLU,
+    Attention,
+    Gdn,
+};
+
+// The column counts of a format's products that these routes take on the current device: [first,
+// last] without [gap_first, gap_last] (none where gap_last is 0). Pascal and Volta take every one.
+// Turing takes the widths where FP16 products beat the Op's own routes, as measured: emulated BF16
+// tensor products, and the integer prompt routes of Q4 and Q5.
+struct Band {
+    std::int32_t first     = 0;
+    std::int32_t last      = 0;
+    std::int32_t gap_first = 0;
+    std::int32_t gap_last  = 0;
+
+    [[nodiscard]] bool contains(std::int32_t tokens) const {
+        return first > 0 && tokens >= first && tokens <= last &&
+               (tokens < gap_first || tokens > gap_last);
+    }
+};
+
+[[nodiscard]] Band band(QType format, Product product);
+
+// The larger of taken(lo, hi) over the widths of [min_tokens, max_tokens] in the band and
+// others(lo, hi) over the widths outside it.
+template <class Taken, class Others>
+[[nodiscard]] std::size_t over_band(const Band& band, std::int32_t min_tokens,
+                                    std::int32_t max_tokens, Taken&& taken, Others&& others) {
+    if (band.first <= 0) { return others(min_tokens, max_tokens); }
+    std::size_t bytes = 0;
+    const auto part   = [&](std::int32_t lo, std::int32_t hi, auto&& of) {
+        lo = std::max(lo, min_tokens);
+        hi = std::min(hi, max_tokens);
+        if (lo <= hi) { bytes = std::max<std::size_t>(bytes, of(lo, hi)); }
+    };
+    part(1, band.first - 1, others);
+    if (band.gap_last > 0 && band.gap_first <= band.gap_last) {
+        part(band.first, band.gap_first - 1, taken);
+        part(band.gap_first, band.gap_last, others);
+        part(band.gap_last + 1, band.last, taken);
+    } else {
+        part(band.first, band.last, taken);
+    }
+    if (band.last < max_tokens) { part(band.last + 1, max_tokens, others); }
+    return bytes;
+}
+
 // Whether a dense weight of this format and input width has both routes (whole chunks of the
 // small-T route: 128 values for T2, 64 for the other formats).
 [[nodiscard]] bool covered_format(QType format, std::int32_t k);
-[[nodiscard]] bool covers(const Weight& w, std::int32_t tokens);
+[[nodiscard]] bool covers(const Weight& w, std::int32_t tokens, Product product);
 
-// Workspace over [min_tokens, max_tokens] for parents of up to `max_rows` rows when the format is
-// covered, the integer route's (sm70_integer.h) included where `policy` admits it; otherwise
-// routes(min_tokens, max_tokens), the Op's own routes.
+// Whether these routes also take the prompt widths that --prefill-cublas gives the INT8 cuBLAS
+// route (w4_cublas_prefill.h): on Pascal and Volta. On Turing the INT8 route is faster there and
+// keeps them.
+[[nodiscard]] inline bool precedes_int8_prompts() { return enabled(); }
+
+// Workspace over [min_tokens, max_tokens] for parents of up to `max_rows` rows: these routes' over
+// the widths of the format's band, the integer route's (sm70_integer.h) included where `policy`
+// admits it, and routes(lo, hi), the Op's own routes, over the widths outside it and over those
+// where the policy's INT8 prompt route comes first.
 template <class Routes>
-[[nodiscard]] std::size_t capacity(QType format, std::int32_t max_rows, std::int32_t k,
-                                   std::int32_t min_tokens, std::int32_t max_tokens,
+[[nodiscard]] std::size_t capacity(Product product, QType format, std::int32_t max_rows,
+                                   std::int32_t k, std::int32_t min_tokens, std::int32_t max_tokens,
                                    LinearPolicy policy, Routes&& routes);
 
 // The activations of a call; `integer` (sm70::integer_takes for the call's weights) adds the
@@ -112,10 +171,19 @@ void swiglu_for(const Activation& x, const Weight& gate, const Weight* up, Tenso
                                         LinearPolicy policy);
 
 template <class Routes>
-std::size_t capacity(QType format, std::int32_t max_rows, std::int32_t k, std::int32_t min_tokens,
-                     std::int32_t max_tokens, LinearPolicy policy, Routes&& routes) {
-    if (!enabled() || !covered_format(format, k)) { return routes(min_tokens, max_tokens); }
-    return covered_bytes(format, max_rows, k, min_tokens, max_tokens, policy);
+std::size_t capacity(Product product, QType format, std::int32_t max_rows, std::int32_t k,
+                     std::int32_t min_tokens, std::int32_t max_tokens, LinearPolicy policy,
+                     Routes&& routes) {
+    if (!covered_format(format, k)) { return routes(min_tokens, max_tokens); }
+    const std::size_t bytes = over_band(
+        band(format, product), min_tokens, max_tokens,
+        [&](std::int32_t lo, std::int32_t hi) {
+            return covered_bytes(format, max_rows, k, lo, hi, policy);
+        },
+        routes);
+    return allows_cublas_prefill(policy) && !precedes_int8_prompts()
+               ? std::max<std::size_t>(bytes, routes(min_tokens, max_tokens))
+               : bytes;
 }
 
 } // namespace ninfer::ops::detail::sm70

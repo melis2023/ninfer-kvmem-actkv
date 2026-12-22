@@ -78,11 +78,14 @@ FP32 partial:
 share of host or disk experts' misses) on random stored blocks in a working set far larger than the
 caches, read in row order by one thread or by several that split the rows. It reports rows a
 second, stored bytes a second and nanoseconds a row for each format, token count and thread count;
-`test_gguf_expert_cpu` checks the products:
+`test_gguf_expert_cpu` checks the products. Use `--backend avx` to measure the AVX and SSE4.1
+route on an x86 CPU that also supports newer instructions. Use identical shapes, thread counts
+and working sets for the scalar comparison.
 
 ```bash
 ./build/bench/ninfer_benches ninfer_gguf_cpu_rows_bench --formats IQ3_S,IQ1_M,Q2_0 --tokens 1,2,8 --threads 1,16
 ./build/bench/ninfer_benches ninfer_gguf_cpu_rows_bench --formats IQ4_NL,Q2_0 --k 640 --backend scalar
+./build/bench/ninfer_benches ninfer_gguf_cpu_rows_bench --formats IQ4_NL,Q2_0 --k 640 --backend avx
 ```
 
 `ninfer_gguf_linear_bench` times dense GGUF products through the public Linear and LinearSwiGLU Ops

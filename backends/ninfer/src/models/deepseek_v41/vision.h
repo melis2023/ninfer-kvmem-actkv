@@ -6,7 +6,8 @@
 // softmax attention with scale 1/sqrt(D) over the image's patches, the output projection with
 // bias) and its SiLU-gated MLP; the final RMS norm leads into the aligner, which projects each
 // downsample_ratio x downsample_ratio cell of the grid (zero past its edge) through the erf GELU
-// into the text model's width. Matrices multiply BF16 inputs into FP32 results (cuBLAS).
+// into the text model's width. Matrices multiply BF16 inputs into FP32 results (cuBLAS); the
+// attention runs in the dense flash Op (16 heads of 64, no score matrix).
 //
 // The span: the learned start row, each aligner row of the grid row by row with the learned
 // newline row after each grid row, the learned end row, rounded to BF16 as the release keeps them.
@@ -51,6 +52,8 @@ public:
 
     // The patches (BF16 [grid_h * grid_w][patch features] on the device) to the span's rows, BF16
     // [span_tokens(aligner rows, aligner columns)][projection_dim] in `out` on the device.
+    // The patch projection finishes reading its input on stream before the final
+    // projection writes the rows. The caller may use the same buffer for both.
     void encode(const __nv_bfloat16* patches, int grid_w, int grid_h, __nv_bfloat16* out,
                 WorkspaceArena& workspace, cudaStream_t stream) const;
 

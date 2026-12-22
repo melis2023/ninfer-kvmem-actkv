@@ -82,9 +82,11 @@ int run_fp8_a16() {
         try {
             const std::size_t capacity = ops::linear_workspace_capacity_bytes(
                 QType::FP8_E4M3FN_ROW_BF16, 248320, 5120, policy, 1, 2048);
-            // sm_70's wide route is the one A16 route that holds workspace (ops/linear/sm70).
+            // The FP16 routes are the only A16 routes that hold workspace (ops/linear/sm70).
             const std::size_t expected =
-                ops::detail::sm70::takes(2048)
+                ops::detail::sm70::band(QType::FP8_E4M3FN_ROW_BF16,
+                                        ops::detail::sm70::Product::Linear)
+                        .contains(2048)
                     ? ops::detail::sm70::workspace_bytes(248320, 5120, 2048)
                     : 0;
             if (capacity != expected) {

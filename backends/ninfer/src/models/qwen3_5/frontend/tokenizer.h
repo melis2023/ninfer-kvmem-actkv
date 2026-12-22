@@ -13,7 +13,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace ninfer::models::qwen3_5::frontend {
@@ -62,10 +61,10 @@ struct BpeMergeEntry {
 
 // Merge table of the BPE encoder, open addressed with linear probing.
 //
-// Every adjacent symbol pair of every word is looked up here, and the lookup dominates
-// Tokenizer::encode, so the table is stored flat: one power-of-two array of 16-byte entries
-// instead of a bucket array plus one heap node per rule. A hit reads a single cache line
-// rather than following a pointer chase, and the whole structure is smaller than the
+// Pairs outside the initial ASCII index use the general merge table. It stores
+// one power-of-two array of 16-byte entries instead of a bucket array plus one heap node
+// per rule. A hit reads a single cache line rather than following a pointer chase.
+// The whole structure is smaller than the
 // equivalent std::unordered_map even at a load factor below one half.
 //
 // The invariant that makes an empty slot recognisable is result < 0. Token ids come from
@@ -78,6 +77,7 @@ public:
         std::size_t capacity = 1;
         while (capacity < rule_count * 2U) { capacity <<= 1U; }
         slots_.assign(capacity, BpeMergeEntry{});
+        ascii_pairs_.clear();
         mask_ = capacity - 1U;
     }
 
@@ -103,6 +103,15 @@ public:
         }
     }
 
+    // First-round pairs of ASCII bytes are dense enough to index directly.
+    // Entries describe candidates only. Their rank still competes with all
+    // other pairs, including those created by earlier merges.
+    void index_ascii(const std::array<int, 256>& byte_ids);
+
+    [[nodiscard]] const BpeMergeRule& ascii_pair(unsigned char left, unsigned char right) const {
+        return ascii_pairs_[left * 128 + right];
+    }
+
 private:
     // splitmix64 finalizer. A key is two token ids packed into one word, so its low bits
     // alone would cluster badly across a power-of-two slot count.
@@ -113,6 +122,7 @@ private:
         return key ^ (key >> 31U);
     }
 
+    std::vector<BpeMergeRule> ascii_pairs_;
     // One empty slot by default, so find() on a default-constructed table terminates.
     std::vector<BpeMergeEntry> slots_ = std::vector<BpeMergeEntry>(1);
     std::uint64_t mask_               = 0;
@@ -131,11 +141,12 @@ struct BoundaryEncodedText {
 };
 
 class OrdinaryRunCache;
+struct TokenizerVocabulary;
 
 // The pre-tokenizer of a byte-level tokenizer: Qwen's one split, Flint's or DeepSeek's three
 // (digits in groups of up to three, CJK runs, then o200k's words or DeepSeek's), or o200k_base's
 // one (Inkling 2: its words, digits in groups of up to three).
-enum class ByteLevelSplit : std::uint8_t { Qwen, Flint, DeepSeek, O200k };
+enum class ByteLevelSplit : std::uint8_t { Qwen, Flint, DeepSeek, O200k, Tekken };
 
 class Tokenizer {
 public:
@@ -152,11 +163,9 @@ public:
     [[nodiscard]] std::string_view decode_token_bytes(int id,
                                                       bool skip_special_tokens = false) const;
 
-    [[nodiscard]] const std::vector<int>& default_stop_token_ids() const noexcept {
-        return default_stop_token_ids_;
-    }
+    [[nodiscard]] const std::vector<int>& default_stop_token_ids() const noexcept;
 
-    [[nodiscard]] std::size_t vocab_size() const noexcept { return decoded_token_bytes_.size(); }
+    [[nodiscard]] std::size_t vocab_size() const noexcept;
 
     [[nodiscard]] bool is_special_token(int id) const noexcept;
     [[nodiscard]] bool is_valid_token(int id) const noexcept;
@@ -165,30 +174,12 @@ public:
     // SentencePiece-style BPE (Gemma 4): spaces become U+2581, the whole text between added tokens
     // is one BPE word over code points, and a code point outside the vocabulary falls back to its
     // <0xXX> byte tokens. False for the byte-level Qwen tokenizer.
-    [[nodiscard]] bool sentencepiece() const noexcept { return sentencepiece_; }
+    [[nodiscard]] bool sentencepiece() const noexcept;
 
 private:
-    void load_sentencepiece(const nlohmann::json& root, const nlohmann::json& config,
-                            const nlohmann::json& model, TokenizerResources resources);
-
-    bool sentencepiece_ = false;
-    // Byte-level: whether ordinary text is NFC-normalized first, and how it splits into words.
-    bool nfc_              = true;
-    ByteLevelSplit split_ = ByteLevelSplit::Qwen;
-    // model.ignore_merges: a word the vocabulary holds whole is that token, before any merge.
-    bool whole_words_ = false;
-    std::vector<std::string> decoded_token_bytes_;
-    std::vector<bool> valid_token_ids_;
-    std::vector<bool> special_token_ids_;
-    std::unordered_map<std::string, int> vocab_token_to_id_;
-    BpeMergeTable bpe_merge_rules_;
-    std::array<int, 256> byte_token_ids_{};
-    std::vector<AddedToken> added_tokens_;
-    std::array<std::vector<std::size_t>, 256> added_token_candidates_;
-    std::vector<int> default_stop_token_ids_;
-    // Recently encoded runs of text between added tokens: a run equal to one of them takes its
-    // tokens, and a byte-level run that starts with a long one's text encodes only from where the
-    // two can differ. Copies of the tokenizer share it.
+    std::shared_ptr<const TokenizerVocabulary> vocabulary_;
+    // Keep prompt text local to this tokenizer and its copies. The vocabulary cache
+    // outlives model unload and must never retain these runs.
     std::shared_ptr<OrdinaryRunCache> run_cache_;
 };
 

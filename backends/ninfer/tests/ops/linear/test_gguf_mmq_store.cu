@@ -114,7 +114,7 @@ int rows_for_fixup(const TypeCase& c, int columns, bool wanted) {
     const int sm_count = gguf::multiprocessor_count();
     const int max_rows = 128 * sm_count * 4;
     for (int rows = 128; rows <= max_rows; rows += 128) {
-        const bool has_fixup = gguf::matrix_fixup_bytes(c.type, rows, columns) != 0;
+        const bool has_fixup = gguf::matrix_fixup_bytes(c.type, rows, columns, 512) != 0;
         if (has_fixup == wanted) {
             return rows;
         }
@@ -143,11 +143,11 @@ void check_rejected_geometry(const TypeCase& c) {
         throw std::runtime_error("GGUF MMQ accepted unsupported geometry");
     };
     for (const int value : {0, -128}) {
-        reject([&] { (void)gguf::matrix_fixup_bytes(c.type, value, 16); }, "nonpositive geometry");
-        reject([&] { (void)gguf::matrix_fixup_bytes(c.type, 128, value); }, "nonpositive geometry");
+        reject([&] { (void)gguf::matrix_fixup_bytes(c.type, value, 16, 512); }, "nonpositive geometry");
+        reject([&] { (void)gguf::matrix_fixup_bytes(c.type, 128, value, 512); }, "nonpositive geometry");
     }
-    reject([&] { (void)gguf::matrix_fixup_bytes(c.type, INT_MAX, INT_MAX); }, "index range exceeded");
-    (void)gguf::matrix_fixup_bytes(c.type, 128, INT_MAX);
+    reject([&] { (void)gguf::matrix_fixup_bytes(c.type, INT_MAX, INT_MAX, 512); }, "index range exceeded");
+    (void)gguf::matrix_fixup_bytes(c.type, 128, INT_MAX, 512);
     const auto block = gguf::block_shape(c.type);
     const int k = INT_MAX - 255;
     const std::int64_t row_bytes = std::int64_t(k / block.elements) * block.bytes;
@@ -200,7 +200,7 @@ void run_direct_case(const TypeCase& c, int k, int columns, int rows, int paddin
     if (rows % 128 != 0 || k % block.elements != 0) {
         throw std::runtime_error(std::string(c.name) + " has invalid test geometry");
     }
-    const std::size_t fixup_bytes = gguf::matrix_fixup_bytes(c.type, rows, columns);
+    const std::size_t fixup_bytes = gguf::matrix_fixup_bytes(c.type, rows, columns, k);
     if ((fixup_bytes != 0) != require_fixup) {
         throw std::runtime_error(std::string(c.name) + " did not select the requested fixup geometry");
     }
@@ -297,7 +297,7 @@ void run_public_gather_case(const TypeCase& c, bool accumulate) {
 
     DeviceBuffer native_plane(std::size_t(rows) * columns * sizeof(float));
     DeviceBuffer fixup(std::max<std::size_t>(
-        gguf::matrix_fixup_bytes(c.type, rows, columns), 1));
+        gguf::matrix_fixup_bytes(c.type, rows, columns, k), 1));
     DeviceBuffer native_output(initial.size() * sizeof(__nv_bfloat16));
     DeviceBuffer public_output(initial.size() * sizeof(__nv_bfloat16));
     native_output.copy_from_host(initial.data(), native_output.bytes);
@@ -410,7 +410,7 @@ RouteRun run_route(const char* schedule, const TypeCase& c, const AsyncCase& a, 
                    const std::vector<__nv_bfloat16>& initial, bool tail) {
     const ninfer::ops::DeviceRouteForce force(a.dense_key, schedule);
     RouteRun run;
-    run.fixup_bytes = gguf::matrix_fixup_bytes(c.type, rows, columns);
+    run.fixup_bytes = gguf::matrix_fixup_bytes(c.type, rows, columns, k);
     const std::int64_t row_bytes = row_bytes_of(c, k);
     run.async = a.dense(rows, columns, row_bytes);
     const std::size_t plane_bytes = std::size_t(rows) * columns * sizeof(float);
@@ -654,19 +654,26 @@ int main() {
                       << (split_rows != 0) << '\n';
         }
 
+        const auto& q8 = kCases[0];
+        for (const char* tile : {"16", "32", "64", "128"}) {
+            const std::string key = "gguf_matrix_tile/" + std::to_string(int(q8.type)) + "/2048x512";
+            const ops::DeviceRouteForce force(key, tile);
+            const bool fixup = gguf::matrix_fixup_bytes(q8.type, 2048, 33, 512) != 0;
+            run_direct_case(q8, 512, 33, 2048, 7, false, fixup);
+        }
         const TypeCase& q4 = kCases[3];
         const TypeCase& q6 = kCases[5];
-        const bool q6_t16_fixup = gguf::matrix_fixup_bytes(q6.type, 5120, 16) != 0;
+        const bool q6_t16_fixup = gguf::matrix_fixup_bytes(q6.type, 5120, 16, 17408) != 0;
         for (const bool accumulate : {false, true}) {
             run_direct_case(q6, 17408, 16, 5120, 7, accumulate, q6_t16_fixup);
         }
         for (const TypeCase* c : {&q4, &q6}) {
-            if (gguf::matrix_fixup_bytes(c->type, 128, 9) == 0) {
+            if (gguf::matrix_fixup_bytes(c->type, 128, 9, 5120) == 0) {
                 throw std::runtime_error(std::string(c->name) + " has no multi-contributor fixup geometry");
             }
             for (const int columns : {9, 17, 65, 128, 129, 512, 1024}) {
                 const int rows = 128;
-                const bool fixup = gguf::matrix_fixup_bytes(c->type, rows, columns) != 0;
+                const bool fixup = gguf::matrix_fixup_bytes(c->type, rows, columns, 5120) != 0;
                 if (columns == 9 && !fixup) {
                     throw std::runtime_error(std::string(c->name) + " lost the stream-K fixup route");
                 }
@@ -712,7 +719,7 @@ int main() {
                     q4k ? std::vector<int>{9, 16, 17, 32, 33, 48, 64, 65, 128, 129, 256, 1280, 4096}
                         : std::vector<int>{9, 24, 48, 64, 65, 129, 1280};
                 for (const int columns : widths) {
-                    const bool fixup = gguf::matrix_fixup_bytes(c.type, rows, columns) != 0;
+                    const bool fixup = gguf::matrix_fixup_bytes(c.type, rows, columns, k) != 0;
                     fixup_seen |= fixup;
                     plain_seen |= !fixup;
                     compare_routes(c, a, host_weight, rows, k, columns,

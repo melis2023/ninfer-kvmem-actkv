@@ -3,9 +3,9 @@
 // Typed decisions: POST /v1/systemone (TypeSafe's System One API, as llama.cpp, vLLM and Ollama
 // serve it) and POST /v1/decisions (OpenAI's Decisions API), answered by the served chat model
 // through a label readout. Each question is one prompt -- a fixed system turn asking for one
-// label, then the state, the question and its options under one-token labels (A.. for a choice,
-// yes/no for a noul, 0.. for a score), thinking off -- and the answer is read from the first reply
-// token's exact log probabilities of those labels (a noul's yes and no in both cases): softmax
+// label, then the state, the question and its options under labels (A.. or a fixed-width code,
+// yes/no for a noul, 0.. for a score), thinking off -- and the read combines the conditional
+// log probabilities along each label (a noul's yes and no in both cases): softmax
 // over the options gives the probabilities, their total over the vocabulary is the label mass,
 // and the winner's probability over the whole vocabulary is the confidence.
 
@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -25,7 +26,7 @@ namespace ninfer::serve {
 struct GenerationOutcome;
 
 // OpenAI's bounds on questions and choices; vLLM's on levels. A choice of up to 26 options is
-// labelled with letters, a wider one with fixed-width numbers read a digit at a time.
+// labelled with letters, a wider one with fixed-width labels read a character at a time.
 inline constexpr std::size_t kMaximumDecisionQuestions = 200;
 inline constexpr std::size_t kMaximumDecisionOptions   = 255;
 inline constexpr std::size_t kMaximumLetterOptions     = 26;
@@ -57,6 +58,7 @@ struct DecisionOption {
     // The value as the prompt shows it.
     std::string text;
     std::optional<std::string> description;
+    bool operator==(const DecisionOption&) const = default;
 };
 
 struct DecisionQuestion {
@@ -71,7 +73,46 @@ struct DecisionQuestion {
     // A box expands into top, bottom, left, right reads, then folds into one public answer.
     std::size_t box_edge  = 0;
     std::string aggregate = "mode";
+    // Resolved from the served tokenizer before any prompt (including schema-first).
+    bool letter_digit = false;
+    // Lowest displayed numeric label for DecisionType::Score (0 by default: 0..K-1; 1 for 1..K).
+    int first_level = 0;
+    // A question can override its batch's default without splitting the shared prompt.
+    std::optional<std::uint32_t> reasoning_budget;
+    // AnyJev batch calibration can group different states under the same options.
+    std::shared_ptr<const std::string> item_state{};
 };
+
+// Cyclic listings apply only to unordered choices. The two margins have different units:
+// stopping uses log odds, while the subsequent reasoning gate uses a probability difference.
+enum class ChoicePrior { None, ContentFree, Batch };
+
+struct RotationOptions {
+    bool canonical = false;
+    bool adaptive = false;
+    std::size_t limit = kMaximumDecisionOptions;
+    std::size_t wave = 2;
+    std::size_t minimum = 2;
+    double margin = 8.5;
+
+    ChoicePrior prior = ChoicePrior::None;
+    std::optional<double> prior_strength{};
+
+    [[nodiscard]] double strength() const {
+        return prior_strength.value_or(prior == ChoicePrior::Batch ? 0.75 :
+                                       prior == ChoicePrior::ContentFree ? 1.0 : 0.0);
+    }
+    [[nodiscard]] const char* method() const {
+        if (prior == ChoicePrior::Batch) { return "batch"; }
+        if (prior == ChoicePrior::ContentFree) { return "content_free"; }
+        return "none";
+    }
+
+    bool operator==(const RotationOptions&) const = default;
+};
+
+void parse_decision_mode(const RequestJson& body, const std::string& scope, bool& runoff,
+                         std::optional<RotationOptions>& rotations, bool level_l0 = false);
 
 struct DecisionRequest {
     DecisionDialect dialect = DecisionDialect::SystemOne;
@@ -91,10 +132,12 @@ struct DecisionRequest {
     // every question, which then costs only its own tokens. `state` is optional with it.
     std::optional<RequestJson> conversation;
     DecisionLayout layout = DecisionLayout::StateFirst;
+    bool has_letter_digit = false; // shared system instruction for the resolved questions
     // Choice questions answered by Runoff (arXiv 2610.18233), whose answer does not depend on the
     // options' order: each option is first judged alone (a yes or no read), the few most likely
     // are kept, and those are compared in listings where each takes every position.
     bool runoff = false;
+    std::optional<RotationOptions> rotations;
     // An answer whose margin lies below this is read again alone, outside any shared pass, so
     // near ties do not depend on what else ran with them; 0 reads every answer once.
     double recheck_margin = 0.0;
@@ -115,19 +158,24 @@ void validate_decision_media(const DecisionRequest& request,
 
 struct DecisionLabels {
     // The label texts the read looks up: A..Z for a choice of up to 26 options and 00.. or 000..
-    // for a wider one, yes, Yes, no and No for a noul, 0..9 for a score.
+    // or A0..Z4 for a wider one, yes, Yes, no and No for a noul, 0..9 for a score.
     std::vector<std::string> texts;
     // The option each label answers for, aligned with texts.
     std::vector<std::size_t> option;
-    // Characters per label, each one token: 1, or a wider choice's digits.
+    // Characters per label, each one token: 1, or a wider choice's characters.
     std::size_t width = 1;
 };
+
+// Resolve all wide questions before rendering the first shared question list.
+void resolve_decision_labels(
+    DecisionRequest& request,
+    const std::function<std::vector<ninfer::TokenId>(const std::string&)>& tokenize);
 
 [[nodiscard]] DecisionLabels decision_labels(const DecisionQuestion& question);
 
 // One read of a question: the label characters already given after its prompt, as tokens, and
 // the tokens that may come next, each with the character it adds. A question of one-token labels
-// is one read; wider labels are read as the nodes of their trie, a digit per read.
+// is one read; wider labels are read as the nodes of their trie, one character per read.
 struct DecisionReadNode {
     std::string prefix;
     std::vector<ninfer::TokenId> continuation;
@@ -142,7 +190,7 @@ decision_read_nodes(const DecisionLabels& labels,
 
 // The request that reads `question`: the system turn, then one user turn with the state, the
 // question and its options under the labels, thinking off, one output token (prepared for the
-// speculative drafter only for labels of several digits, whose later reads resume from this one's
+// speculative drafter only for labels of several characters, whose later reads resume from this one's
 // endpoint), with the labels' token ids (aligned with decision_labels(question).texts) read out
 // exactly. Explicit cache boundaries follow the system turn and the user turn's part
 // that holds the context and the state, which the request's media precede; the last part holds
@@ -174,7 +222,19 @@ struct DecisionAnswer {
     std::uint32_t reasoning_tokens = 0;
     std::vector<double> one_pass_probabilities;
     double one_pass_margin = 0.0;
+    std::size_t shifts_used = 0;
 };
+
+// Only choices with the same option identities can contribute to one batch prior.
+void validate_choice_prior(const DecisionRequest& request);
+void correct_choice_prior(DecisionAnswer& answer, std::span<const double> prior, double strength);
+void calibrate_choice_batch(std::span<DecisionAnswer> answers, double strength);
+
+// Order of original indices for a canonical listing. Equal display text is disambiguated
+// by its description and typed wire value, then by original index.
+[[nodiscard]] std::vector<std::size_t> canonical_choices(const DecisionQuestion& question);
+[[nodiscard]] std::size_t decision_winner(const DecisionQuestion& question,
+                                           std::span<const double> probabilities, bool canonical);
 
 // The answer of one read from its first token's record, `label_tokens` aligned with
 // `labels.texts`, or std::runtime_error when the read produced no answer token.
@@ -254,6 +314,6 @@ struct RunoffCandidates {
 // `output_tokens` summed over the reads.
 [[nodiscard]] std::string make_decision_response(const DecisionRequest& request,
                                                  std::span<const DecisionAnswer> answers,
-                                                 int input_tokens, int output_tokens);
+                                                 std::uint64_t input_tokens, std::uint64_t output_tokens);
 
 } // namespace ninfer::serve

@@ -1,5 +1,4 @@
 #pragma once
-#include "models/qwen3_5/execution/memory_statistics.h"
 #include "models/qwen3_5/program/internal.h"
 
 
@@ -17,6 +16,7 @@
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/round_buffers.h"
+#include "models/qwen3_5/execution/memory_statistics.h"
 #include "models/qwen3_5/execution/rotation.h"
 #include "models/qwen3_5/execution/stage_runtime.h"
 #include "models/qwen3_5/execution/steering.h"
@@ -31,6 +31,10 @@
 #include <span>
 #include <vector>
 
+namespace ninfer::models {
+class WeightReadAhead;
+}
+
 namespace ninfer::models::qwen3_5::execution {
 
 class NativeExpertRuntime;
@@ -41,9 +45,6 @@ using Phase = qwen3_5::TextPhase;
 enum class GdnStateAction : std::uint8_t {
     UpdateInPlace,
     RecordForReplay,
-    // A speculative draft pass: read the source slot and write the advanced state to a
-    // scratch destination slot, keeping the committed state for the target verification.
-    Snapshot,
 };
 
 struct NullTap {
@@ -65,8 +66,15 @@ struct PrefillChunkResult {
     bool finalized                 = false;
     // The chunk wrote the states of the in-pass taps (TextContext::set_gdn_taps).
     bool tapped = false;
+    // The chunks the call ran, and the last one's tokens, whose hidden states prefill_hidden holds.
+    std::uint32_t chunks            = 0;
+    std::uint32_t last_chunk_tokens = 0;
     runtime::ExecutionTiming timing;
 };
+
+// Asked before each further chunk of a prompt call that overlaps pipeline stages, with the tokens
+// of the call's chunks every stage has finished: whether the call takes another chunk.
+using PromptProceed = std::function<bool(std::uint32_t completed_tokens)>;
 
 struct DFlashFeatureSink {
     static constexpr bool enabled = true;
@@ -81,6 +89,10 @@ struct DFlashFeatureSink {
     std::int32_t batch_size           = 0;
     std::span<const std::uint32_t> layers;
     PrefillConsumer consume_prefill;
+    // One pair of prefill buffers for each chunk that may be in flight across pipeline stages;
+    // `features` and `positions` are the current chunk's.
+    std::span<Tensor> feature_buffers;
+    std::span<Tensor> position_buffers;
     std::uint32_t captured_mask = 0;
     std::int32_t active_tokens  = 0;
 
@@ -88,6 +100,7 @@ struct DFlashFeatureSink {
     void capture_layer(int layer, const Tensor& value, cudaStream_t stream);
     void capture_positions(const Tensor& source, cudaStream_t stream);
     void consume_prefill_chunk(std::int32_t tokens, bool rewrite_checkpoint);
+    void use_prefill_buffers(std::size_t chunk);
 };
 
 class VisionPrefillSession;
@@ -151,6 +164,13 @@ public:
     // Present on one device whose MoE layers keep resident experts: a one-column pass reads each
     // MoE layer's guessed experts into L2 beside its mixer (ExpertReadAhead).
     void set_read_ahead(ExpertReadAhead* read_ahead) noexcept { read_ahead_ = read_ahead; }
+    // Present on one device that runs every layer: a decode or verification pass of up to the
+    // lanes' columns() columns, four at most, reads each layer's weights into L2 at the layer's
+    // start (BlockParameters::read_ahead).
+    void set_weight_read_ahead(WeightReadAhead* lanes) noexcept { weight_ahead_ = lanes; }
+
+    void set_memory_statistics(const MemoryStatistics* value) noexcept { statistics_ = value; }
+    void set_cache_position_shift(std::uint32_t shift) noexcept { cache_position_shift_ = shift; }
 
     TextContext(const TextContext&)            = delete;
     TextContext& operator=(const TextContext&) = delete;
@@ -164,9 +184,7 @@ public:
         proposal_head_shares_ = shares;
     }
 
-    void set_memory_statistics(const MemoryStatistics* value) noexcept { statistics_ = value; }
     void set_sampling(const ops::SamplingConfig* config) noexcept { sampling_config_ = config; }
-    void set_cache_position_shift(std::uint32_t shift) noexcept { cache_position_shift_ = shift; }
 
     // Proposals drawn from the drafter's own distribution instead of its argmax: `configs` holds a
     // device SamplingConfig per proposal column (runtime::draft_sampling; a greedy row keeps the
@@ -225,6 +243,10 @@ public:
     // byte stays as the whole layer writes it. A caller that reads prefill_hidden after such a
     // chunk (causal scoring, forced tokens) leaves it off.
     void set_last_layer_kv_only(bool allowed) noexcept { last_layer_kv_only_allowed_ = allowed; }
+
+    // Lets the next prefill call run chunk after chunk across pipeline stages, overlapping them,
+    // while `proceed` allows it. Without stages, or for an empty function, a call runs one chunk.
+    void set_prompt_proceed(PromptProceed proceed) { prompt_proceed_ = std::move(proceed); }
 
     // Exact prefix-cache taps inside the next chunk, in frontier order, without splitting the
     // pass: each Gated DeltaNet layer runs its convolution and recurrence up to each frontier into
@@ -289,30 +311,6 @@ public:
                                const Tensor& linear_state_destination_slots,
                                ops::CausalAttentionExecutionEnvelope envelope, Tensor& hidden,
                                Tensor& logits);
-    // The SoloSpec draft block: `ids` I32 [width, topk] and `weights` FP32 [width, topk] carry
-    // one row's top-k draft tokens per slot; `cache_positions` I32 [width] are the real sequential
-    // compact positions frontier..frontier+width-1 and `rope_positions` I32 [width] their RoPE
-    // positions. The blended embeddings run the target's layers with the adapter enabled,
-    // full-visible attention over prefix plus block (every query at `attention_position`, the
-    // block's last compact position), and GDN state advanced from `state_source_slot` into the
-    // scratch `state_draft_slot`. Writes the final-norm hidden [hidden, width] and the draft
-    // head's logits [vocab, width]; the committed KV/GDN state is unchanged.
-    void solospec_draft_batch(const Tensor& ids, const Tensor& weights,
-                              Tensor& cache_positions, const Tensor& rope_positions,
-                              const Tensor& kv_table_rows, std::int32_t kv_row,
-                              const Tensor& base_frontier,
-                              const ops::CausalAttentionExecutionEnvelope& envelope,
-                              std::int32_t state_source_slot, std::int32_t state_draft_slot,
-                              Tensor& hidden, Tensor& logits);
-    // The same draft block with the target's own token embeddings: slot 0 is the pending token
-    // and every later slot is the mask token (the LiteTree draft block).
-    void solospec_draft_tokens(const Tensor& root, std::int32_t mask_token,
-                               Tensor& cache_positions, const Tensor& rope_positions,
-                               const Tensor& kv_table_rows, std::int32_t kv_row,
-                               const Tensor& base_frontier,
-                               const ops::CausalAttentionExecutionEnvelope& envelope,
-                               std::int32_t state_source_slot, std::int32_t state_draft_slot,
-                               Tensor& hidden, Tensor& logits);
     void target_verify_batch(const Tensor& ids, const Tensor& cache_positions,
                              const Tensor& rope_positions, const Tensor& valid_columns,
                              const Tensor& kv_table_rows, const Tensor& linear_state_source_slots,
@@ -366,14 +364,6 @@ private:
                   const ops::SparseMoeHints& hints);
     // The main model's token embedding of `ids` into x, with the adapters' edit of it.
     void embed_input(const Tensor& ids, Tensor& x, cudaStream_t stream);
-    // The SoloSpec draft layers over an embedding matrix x [hidden, width] already in the
-    // workspace; writes final-norm hidden and the head's logits.
-    void solospec_draft_run(Tensor& x, std::int32_t width, const Tensor& base_frontier,
-                            Tensor& cache_positions, const Tensor& rope_positions,
-                            const Tensor& kv_table_rows, std::int32_t kv_row,
-                            const ops::CausalAttentionExecutionEnvelope& envelope,
-                            std::int32_t state_source_slot, std::int32_t state_draft_slot,
-                            Tensor& hidden, Tensor& logits);
     // One steering step over x on the rank the context is bound to: `site` names the adapters'
     // factors (frontend/steering.h); `layer` adds that layer's control vector to a Write, -1 none.
     void steer(ops::SteerResidualStep step, std::uint32_t site, std::int32_t layer, Tensor& x);
@@ -435,6 +425,12 @@ private:
     // sees all of its layers on rank 0; a later stage's tapped outputs cross after the residual.
     template <class Tap>
     void run_staged(Tensor& x, Phase phase, Tap& tap);
+    // Its two halves: every stage's work, up to the last stage's send, and what rank 0 receives.
+    // `returns` is false when nobody reads the residual. The links' slot joins them.
+    template <class Tap>
+    [[nodiscard]] std::uint32_t issue_stages(Tensor& x, Phase phase, Tap& tap, bool returns);
+    template <class Tap>
+    void collect_stages(Tensor& x, Tap& tap, std::uint32_t slot, bool returns);
     // The whole layer stack with every rank running its share of each layer; the residual ends on
     // rank 0 as on one device.
     template <class Tap>
@@ -451,13 +447,6 @@ private:
     void project_residual(const Tensor& input, const LinearParameters& p, Tensor& x,
                           InputBasis basis, bool wide_verification,
                           const void* vector_input = nullptr);
-    // The SoloSpec draft pass: while set, an adapted projection adds its adapter product and
-    // every attention row reads the whole prompt plus the draft block, as the reference
-    // rollout's all-visible mask does. Off for ordinary decoding, whose output must stay the
-    // target's.
-    void set_solospec_draft(bool on) noexcept { solospec_draft_ = on; }
-    [[nodiscard]] bool solospec_draft() const noexcept { return solospec_draft_; }
-
     // The Linear Attention state pool holding GDN layer `layer`, and its index within that pool.
     struct GdnStateRef {
         LinearAttentionStatePool* pool;
@@ -558,6 +547,9 @@ private:
     const Parameters& parameters_;
     NativeExpertRuntime* experts_ = nullptr;
     ExpertReadAhead* read_ahead_  = nullptr;
+    WeightReadAhead* weight_ahead_ = nullptr;
+    const MemoryStatistics* statistics_ = nullptr;
+    std::uint32_t cache_position_shift_ = 0;
     const TextConfig& config_;
     WorkspaceArena& work_;
     qwen3_5::PagedKVCacheView kv_;
@@ -568,17 +560,14 @@ private:
     qwen3_5::RoundState& io_;
     Tensor& prefill_hidden_;
     std::uint32_t prefill_chunk_;
-    const MemoryStatistics* statistics_ = nullptr;
     bool fast_prefill_kernel_ = false;
     std::uint32_t text_kv_base_;
-    std::uint32_t cache_position_shift_ = 0;
     const Tensor* active_cache_positions_                                          = nullptr;
     const Tensor* active_rope_positions_                                           = nullptr;
     const Tensor* active_kv_table_rows_                                            = nullptr;
     const Tensor* active_linear_state_source_slots_                                = nullptr;
     const Tensor* active_linear_state_destination_slots_                           = nullptr;
     const Tensor* active_valid_columns_                                            = nullptr;
-    const Tensor* active_memory_prefill_origin_                                    = nullptr;
     const Tensor* active_backend_kv_table_rows_                                    = nullptr;
     const ops::CausalAttentionExecutionEnvelope* active_causal_attention_envelope_ = nullptr;
     std::int32_t active_sequence_batch_                                            = 0;
@@ -621,13 +610,11 @@ private:
     std::int32_t proposal_key_offset_           = 0;
     std::int32_t readout_count_                 = 0;
     std::function<void()> first_token_hook_;
+    PromptProceed prompt_proceed_;
     ops::RopeYarn rope_yarn_;
     MtpAttentionWindow mtp_attention_window_;
     const MtpParameters* mtp_                   = nullptr;
     StageRuntime* stage_runtime_                = nullptr;
-    bool solospec_draft_                        = false;
-    std::int32_t solospec_kv_row_               = 0;
-    const Tensor* solospec_attention_positions_ = nullptr;
     const SteeringView* steering_               = nullptr;
     // The MTP stem's hidden is the head's own previous output, not the target's (a draft chain).
     bool mtp_draft_hidden_                      = false;

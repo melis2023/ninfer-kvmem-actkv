@@ -363,7 +363,7 @@ ParsedMessage parse_message_item(const Json& item, std::size_t index,
     return parsed;
 }
 
-std::string parse_reasoning_item(const Json& item, Json& canonical) {
+std::string parse_reasoning_item(const Json& item, Json& canonical, bool lenient) {
     const bool has_encrypted =
         item.contains("encrypted_content") && !item.at("encrypted_content").is_null();
     if (has_encrypted && !item.at("encrypted_content").is_string()) {
@@ -391,7 +391,9 @@ std::string parse_reasoning_item(const Json& item, Json& canonical) {
         text += part.at("text").get<std::string>();
         content.push_back(Json{{"type", "reasoning_text"}, {"text", part.at("text")}});
     }
-    if (text.empty() &&
+    // A client may replay only the display summary or opaque encrypted_content. In lenient
+    // mode those fields stay on the canonical Item. Only reasoning_text enters the prompt.
+    if (!lenient && text.empty() &&
         (has_encrypted || (item.contains("summary") && !item.at("summary").is_null() &&
                            !item.at("summary").empty()))) {
         bad_request("reasoning Items require raw reasoning_text; summary or encrypted content "
@@ -583,6 +585,7 @@ struct AssistantInputRun {
     explicit AssistantInputRun(bool lenient) : lenient_(lenient) { reset(); }
 
     void append_reasoning(std::string reasoning, std::size_t index) {
+        if (lenient_ && reasoning.empty()) { return; }
         switch (phase) {
         case AssistantInputPhase::Empty:
             turn.reasoning_content = std::move(reasoning);
@@ -694,7 +697,8 @@ void parse_input(const Json& input, OpenAIResponsesPromptRequest& out,
                 out.input_turns.push_back(std::move(message.turn));
             }
         } else if (type == "reasoning") {
-            assistant.append_reasoning(parse_reasoning_item(item, canonical), index);
+            assistant.append_reasoning(
+                parse_reasoning_item(item, canonical, lenient_assistant_history), index);
         } else if (type == "function_call") {
             assistant.append_call(parse_function_call_item(item, canonical, identities));
         } else if (type == "function_call_output") {
@@ -1250,6 +1254,7 @@ void validate_common_top_level(const Json& body, bool create) {
     static const std::unordered_set<std::string> create_fields = {"access_programs",
                                                                   "background",
                                                                   "bad_words",
+                                                                  "banned_scripts",
                                                                   "chat_template_kwargs",
                                                                   "client_metadata",
                                                                   "context_management",
@@ -1343,6 +1348,7 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
     out.stream                  = optional_bool(body, "stream", false);
     out.prompt.generation.thinking_budget = parse_thinking_budget_field(body);
     out.prompt.generation.bad_words       = parse_bad_words_field(body);
+    out.prompt.generation.banned_scripts  = parse_banned_scripts_field(body);
     validate_metadata(body, out.metadata);
 
     // Codex attaches per-request tracing information here. It is an opaque client hint and has no

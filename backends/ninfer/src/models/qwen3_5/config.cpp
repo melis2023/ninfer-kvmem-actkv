@@ -1,4 +1,5 @@
 #include "models/qwen3_5/config.h"
+#include "models/expert_routing.h"
 
 #include "artifact/schema.h"
 #include "models/qwen3_5/draft_config.h"
@@ -16,12 +17,6 @@ namespace {
 using artifact::ArtifactError;
 using artifact::Json;
 using artifact::require_members;
-
-// The official Qwen3.5/3.8 vocabulary's rows. A condensed one (a GGUF pruned to fewer tokens and
-// numbered anew) has fewer: its drafts come from MTP or context lookup, because the DFlash, DFlash2
-// and DSpine drafters predict the official ids (DFlash2's candidate codebooks and DSpine's sender
-// table have these rows, and their sparse acceptance takes the official 248077 tokens).
-constexpr std::uint32_t kOfficialVocabularyRows = 248320;
 
 std::uint32_t integer(const Json& value, std::string_view label, bool positive = true) {
     const auto n = artifact::require_u64(value, label, positive);
@@ -336,7 +331,7 @@ DraftConfig draft(const Json& value, const DraftTarget& target, bool dflash2) {
                      "num_key_value_heads", "head_dim", "num_hidden_layers",
                      "max_position_embeddings", "rms_norm_eps", "rope_parameters", "layer_types",
                      "dflash_config"},
-                    {"sliding_window", "is_causal"}, "draft config");
+                    {"sliding_window"}, "draft config");
     if (architecture(value) != (dflash2 ? "DFlash2DraftModel" : "DFlashDraftModel") ||
         value.at("model_type") != "qwen3") {
         throw ArtifactError("draft architecture/model_type mismatch");
@@ -368,21 +363,14 @@ DraftConfig draft(const Json& value, const DraftTarget& target, bool dflash2) {
     if (sliding || value.contains("sliding_window")) {
         out.sliding_window = dimension(value, "sliding_window");
     }
-    out.causal = value.value("is_causal", false);
     const auto& config = value.at("dflash_config");
     if (dflash2) {
         require_members(config,
                         {"target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size",
                          "selector_rank", "selector_top_k"},
-                        {"causal", "target_feature", "block_size", "draft_block_causal",
-                         "selected_prefix_code_bridge", "selected_prefix_last_write_refine",
-                         "code_bridge_second_pass"},
-                        "DFlash2 config");
+                        {"causal", "target_feature"}, "DFlash2 config");
     } else {
-        require_members(config, {"target_layer_ids", "mask_token_id"},
-                        {"block_size", "draft_block_causal", "selected_prefix_code_bridge",
-                         "selected_prefix_last_write_refine", "code_bridge_second_pass"},
-                        "DFlash config");
+        require_members(config, {"target_layer_ids", "mask_token_id"}, {}, "DFlash config");
     }
     const auto& taps = config.at("target_layer_ids");
     if (!taps.is_array() || taps.empty()) {
@@ -533,7 +521,6 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             throw ArtifactError("CausalScoring loads the Text backbone only");
         }
         if (options.speculative != SpeculativeBackend::None &&
-            options.speculative != SpeculativeBackend::SoloSpec &&
             options.speculative_component().empty()) {
             throw ArtifactError("unknown speculative backend");
         }
@@ -544,6 +531,15 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
         Config out;
         out.mtp  = options.speculative == SpeculativeBackend::Mtp;
         out.text = text(directory.component("text").config, out.mtp);
+        if (auto* moe = std::get_if<MoeConfig>(&out.text.ffn)) {
+            if (options.expert_token_alpha && moe->num_experts_per_tok != 8) {
+                throw ArtifactError("--expert-token-alpha requires eight trained routes on Qwen3.5 MoE");
+            }
+            override_experts_per_token(moe->num_experts_per_tok, moe->num_experts,
+                                       options.experts_per_token);
+        } else if (options.experts_per_token) {
+            throw ArtifactError("--experts-per-token requires a model with routed experts");
+        }
         if (directory.components.contains("loop")) {
             apply_loop(out.text, companion(directory, "loop").config, options.loop_depth);
         } else if (!options.loop_depth.defaulted()) {

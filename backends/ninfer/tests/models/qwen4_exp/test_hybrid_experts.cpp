@@ -190,7 +190,11 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
         for (int t = 0; t < tokens; ++t) {
             std::copy(input[t % 2].begin(), input[t % 2].end(), x.begin() + std::size_t(t) * H);
             for (int k = 0; k < TOP; ++k) {
-                ids[t * TOP + k] = (t + k + 3) % E;
+                // Shift away from the profiled experts after the one-token graph. Replaying
+                // only the initial hot set would never exercise a mapped cache admission.
+                ids[t * TOP + k] = direct && adaptive && tokens > 1
+                    ? (10 + t % 2 + k) % E
+                    : (t + k + 3) % E;
                 weights[t * TOP + k] = float(k + 1) / 55;
                 for (int h = 0; h < H; ++h) {
                     expected[std::size_t(t) * H + h] += weights[t * TOP + k] *
@@ -296,6 +300,10 @@ int main() {
             run(device, {2, 5, 4}, false, true, 4, 0.5F, false, mapped, 2);
             run(device, {5, 4, 5}, true, false, 0, 1, false, mapped);
             run(device, {4, 4, 4}, true, true, 4, 0, true, mapped);
+            if (mapped) {
+                // Both the misses and the admission use registered planes during graph replay.
+                run(device, {4, 4, 4}, true, true, 4, 0.5F, true, true);
+            }
         }
         H = 2048, I = 512, TOP = 8;
         const bool mapped = serialized_copy_queue();

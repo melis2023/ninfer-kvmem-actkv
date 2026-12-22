@@ -1,7 +1,7 @@
 #include "artifact/binder.h"
 #include "artifact/fixture.h"
-#include "artifact/permute_row_split.h"
 #include "artifact/selection.h"
+#include "artifact/transcode.h"
 #include "artifact/views.h"
 #include "core/device.h"
 #include "core/device_buffer.h"
@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstddef>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -83,6 +84,42 @@ void materialization(DeviceContext& device) {
     require(code[0] == std::byte{0x52}, "native row pointer addressed a different row");
 }
 
+// WeightValues::Zero: the same arenas and pinned block as a stored load, without the weights'
+// bytes. Host objects and resources keep theirs.
+void zero_weights(DeviceContext& device) {
+    Fixture fixture;
+    fixture.write(true);
+    const auto load = [&](WeightValues weights) {
+        Reader reader(fixture.entry, {}, weights);
+        Binder binder(reader);
+        (void)binder.parameter("matrix", {2, 130});
+        binder.require_pinned(reader.find("divisors"), false);
+        (void)binder.resource("text", "tokenizer.json");
+        return materialize(reader, std::move(binder).finish(), device);
+    };
+    Reader reader(fixture.entry);
+    const auto matrix   = reader.find("q5");
+    const auto divisors = reader.find("divisors");
+    const auto stored   = load(WeightValues::Stored);
+    const auto zero     = load(WeightValues::Zero);
+    require(zero.stats().device_capacity_bytes == stored.stats().device_capacity_bytes &&
+                zero.stats().device_object_count == stored.stats().device_object_count &&
+                zero.stats().pinned_bytes == stored.stats().pinned_bytes &&
+                zero.stats().retained_host_bytes == stored.stats().retained_host_bytes,
+            "zero weights took other memory than stored ones");
+    require(zero.stats().h2d_bytes == 0 && stored.stats().h2d_bytes != 0,
+            "zero weights were uploaded");
+    std::vector<std::byte> actual(528, std::byte{1});
+    CUDA_CHECK(cudaMemcpy(actual.data(), zero.device_parent(matrix).data, actual.size(),
+                          cudaMemcpyDeviceToHost));
+    require(
+        std::all_of(actual.begin(), actual.end(), [](std::byte b) { return b == std::byte{0}; }),
+        "a zero device weight holds other bytes");
+    const std::byte* pinned = zero.pinned_parent(divisors).data;
+    require(std::all_of(pinned, pinned + 8, [](std::byte b) { return b == std::byte{0}; }),
+            "a zero pinned weight holds other bytes");
+}
+
 // Residency::PinnedOrFiles: objects that may stay in the artifact's files follow the required
 // ones, the block ends where MaterializeOptions::files_after_bytes does, and an object it does not
 // hold has no pinned parent and an empty view. HostPages pins a prefix in parts and gives the rest
@@ -110,6 +147,7 @@ void pinned_or_files(DeviceContext& device) {
         require(backing.pinned(reader.find("q5")) && !backing.pinned(divisors) &&
                     backing.stats().files_bytes == 8 && backing.stats().files_object_count == 1 &&
                     backing.stats().pinned_bytes == 528 &&
+                    backing.stats().pinned_or_files_bytes == 0 &&
                     backing.stats().pinned_block_end == PinnedBlockEnd::Cap,
                 "a zero budget pinned an object that may stay in the files");
         const auto view = bind_view(row, backing);
@@ -133,6 +171,7 @@ void pinned_or_files(DeviceContext& device) {
                                 {.files_after_bytes = 528});
         require(held.pinned(reader.find("q5")) && !held.pinned(divisors) &&
                     held.stats().files_bytes == 8 && held.stats().pinned_object_count == 1 &&
+                    held.stats().pinned_or_files_bytes == 528 &&
                     held.stats().pinned_block_end == PinnedBlockEnd::Cap,
                 "the budget did not end the block after the objects it holds");
         const auto view = bind_view(row, held);
@@ -150,6 +189,7 @@ void pinned_or_files(DeviceContext& device) {
         auto all = materialize(reader, MaterializationPlan(plan), device);
         require(all.pinned(reader.find("q5")) && all.pinned(divisors) &&
                     all.stats().files_bytes == 0 && all.stats().files_object_count == 0 &&
+                    all.stats().pinned_or_files_bytes == 536 &&
                     all.stats().pinned_block_end == PinnedBlockEnd::Complete,
                 "without a budget the host left objects it could pin in the files");
     }
@@ -187,6 +227,7 @@ void pinned_or_files(DeviceContext& device) {
                 "a pinned piece's device alias reads other bytes");
         require(!some.pinned(q5) && !some.pinned(divisors) && bind_view(row, some).parts.empty() &&
                     some.stats().files_bytes == 528 + 8 - 264 &&
+                    some.stats().pinned_or_files_bytes == 264 &&
                     some.stats().pinned_block_end == PinnedBlockEnd::Cap,
                 "an object held in pieces counts as pinned whole");
         auto more = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
@@ -210,6 +251,54 @@ void pinned_or_files(DeviceContext& device) {
                                   {.files_after_bytes = 0});
             },
             "a piece past its object's end was accepted");
+    }
+    {
+        // The pieces the pinned block leaves go to the locked block, in the same order, while they
+        // fit MaterializeOptions::locked_after_bytes and the available memory: ordinary host
+        // memory that holds their stored bytes. Without pieces it holds whole objects.
+        Reader reader(fixture.entry);
+        Binder binder(reader);
+        (void)binder.parameter("row", {1, 130}, Residency::PinnedOrFiles);
+        const auto divisors = reader.find("divisors");
+        const auto q5       = reader.find("q5");
+        binder.require_pinned(divisors, true);
+        auto plan          = std::move(binder).finish();
+        const auto stored  = [&](ObjectHandle object, std::size_t begin) {
+            return fixture.payload.begin() +
+                   std::ptrdiff_t(reader.directory().tensor(object).offset + begin);
+        };
+        plan.pinned_pieces = {{q5, 128, 256}, {divisors, 0, 8}, {q5, 384, 144}, {q5, 0, 128}};
+        // A piece costs its bytes and an alignment's 64 of the budget.
+        auto one = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                               {.files_after_bytes = 300, .locked_after_bytes = 144 + 64});
+        const auto* tail = one.locked_bytes(q5, 384, 144);
+        require(tail && !one.locked_bytes(q5, 0, 128) && !one.locked_bytes(q5, 128, 256) &&
+                    one.pinned_bytes(q5, 128, 256) && !one.pinned_bytes(q5, 384, 144),
+                "the locked block did not take the next piece the pinned block left");
+        require(std::equal(tail, tail + 144, stored(q5, 384)) && !page_locked(tail) &&
+                    one.locked_bytes(q5, 400, 128) == tail + 16 && !one.locked_bytes(q5, 400, 129),
+                "a locked piece does not hold its stored bytes in ordinary memory");
+        require(one.stats().locked_bytes == 144 && one.stats().files_bytes == 528 + 8 - 264,
+                "the locked bytes are not counted among those the pinned block left");
+        auto both = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                {.files_after_bytes = 300});
+        const auto* head = both.locked_bytes(q5, 0, 128);
+        require(head && std::equal(head, head + 128, stored(q5, 0)) &&
+                    both.locked_bytes(q5, 384, 144) && both.stats().locked_bytes == 272,
+                "the available memory did not hold every piece the pinned block left");
+        auto none = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                {.files_after_bytes = 300, .locked_after_bytes = 0});
+        require(!none.locked_bytes(q5, 0, 128) && !none.locked_bytes(q5, 384, 144) &&
+                    none.stats().locked_bytes == 0,
+                "a zero locked budget held pieces");
+        plan.pinned_pieces.clear();
+        auto whole = materialize(reader, MaterializationPlan(plan), device, nullptr, nullptr,
+                                 {.files_after_bytes = 0});
+        const auto* object = whole.locked_bytes(q5, 0, 528);
+        require(object && std::equal(object, object + 528, stored(q5, 0)) &&
+                    whole.locked_bytes(divisors, 0, 8) && !whole.pinned(q5) &&
+                    whole.stats().locked_bytes == 536 && whole.stats().files_bytes == 536,
+                "the locked block did not hold the whole objects the pinned block left");
     }
     {
         constexpr std::size_t kPart = 64 << 10;
@@ -490,6 +579,13 @@ void selected_upload(DeviceContext& device) {
             std::vector<std::byte> got(want.size());
             CUDA_CHECK(cudaMemcpy(got.data(), backing.device_parent(pieces[i]).data, got.size(),
                                   cudaMemcpyDeviceToHost));
+            if (got != want) {
+                const auto mismatch = std::mismatch(got.begin(), got.end(), want.begin());
+                std::cerr << "selection " << count << '/' << i << " mismatch byte "
+                          << (mismatch.first - got.begin()) << " got="
+                          << std::to_integer<unsigned>(*mismatch.first) << " expected="
+                          << std::to_integer<unsigned>(*mismatch.second) << '\n';
+            }
             require(got == want, "a selected piece differs from its selected bytes");
         }
     }
@@ -576,8 +672,27 @@ void selected_panel(DeviceContext& device) {
     Reader reader(fixture.entry);
     // Two loads: the piece as stored, then with the panel layout.
     const ObjectSelection rows{.rows = {{0, 4}}, .columns = {{0, 65}}};
-    std::vector<std::byte> want;
-    std::vector<std::byte> got;
+    const auto source = reader.read_object(reader.find("q5"));
+    const auto geometry = selected_geometry(reader.geometry(reader.find("q5")), rows);
+    std::vector<std::byte> want(geometry.bytes);
+    for (const auto& run : selected_runs(reader.geometry(reader.find("q5")), rows)) {
+        std::memcpy(want.data() + run.destination, source.data() + run.source, run.bytes);
+    }
+    auto panel_want = want;
+    const auto groups = geometry.padded_columns / geometry.group_size;
+    const auto permute_plane = [&](std::uint64_t offset, std::uint64_t row_bytes) {
+        const auto record = row_bytes / groups;
+        for (std::uint64_t row = 0; row < 4; ++row) {
+            for (std::uint64_t group = 0; group < groups; ++group) {
+                for (std::uint64_t byte = 0; byte < record; ++byte) {
+                    panel_want[offset + (group * 4 + row) * record + byte] =
+                        want[offset + row * row_bytes + group * record + byte];
+                }
+            }
+        }
+    };
+    permute_plane(0, geometry.code_bytes_per_row);
+    permute_plane(geometry.high_offset, geometry.high_bytes_per_row);
     for (const bool panel : {false, true}) {
         Binder binder(reader);
         const ObjectHandle piece = binder.select_device(reader.find("q5"), rows, 0);
@@ -587,20 +702,56 @@ void selected_panel(DeviceContext& device) {
         require(parent.geometry.layout ==
                     (panel ? QuantLayout::RowSplitPanel : QuantLayout::RowSplit),
                 "a selected piece's layout ignored its panel request");
-        std::vector<std::byte>& bytes = panel ? got : want;
-        bytes.resize(parent.geometry.bytes);
-        if (!panel) {
-            void* scratch = nullptr;
-            CUDA_CHECK(cudaMalloc(&scratch, bytes.size()));
-            CUDA_CHECK(cudaMemcpy(scratch, parent.data, bytes.size(), cudaMemcpyDeviceToDevice));
-            permute_row_split_to_panel(parent.geometry, static_cast<std::byte*>(scratch), nullptr);
-            CUDA_CHECK(cudaMemcpy(bytes.data(), scratch, bytes.size(), cudaMemcpyDeviceToHost));
-            CUDA_CHECK(cudaFree(scratch));
-        } else {
-            CUDA_CHECK(cudaMemcpy(bytes.data(), parent.data, bytes.size(), cudaMemcpyDeviceToHost));
+        std::vector<std::byte> got(parent.geometry.bytes);
+        CUDA_CHECK(cudaMemcpy(got.data(), parent.data, got.size(), cudaMemcpyDeviceToHost));
+        const auto& expected = panel ? panel_want : want;
+        if (got != expected) {
+            const auto mismatch = std::mismatch(got.begin(), got.end(), expected.begin());
+            std::cerr << "selected panel=" << panel << " mismatch byte "
+                      << (mismatch.first - got.begin())
+                      << " got=" << std::to_integer<unsigned>(*mismatch.first)
+                      << " expected=" << std::to_integer<unsigned>(*mismatch.second) << '\n';
         }
+        require(got == expected, "a selected piece differs from its independently permuted bytes");
     }
-    require(got == want, "a selected piece in the panel layout is not its permuted bytes");
+}
+
+// A transcode-only rank has no file-upload ranges. Its reserved tail still belongs to the
+// completed upload transaction and must be zero when materialize returns.
+void transcode_tail(DeviceContext& device) {
+    Fixture fixture;
+    const std::uint64_t shape[] = {2, 128};
+    const auto source_geometry = weight_geometry(QType::Q8_G32_FP16, QuantLayout::RowSplit, shape);
+    fixture.root["objects"][1]["shape"] = {2, 128};
+    fixture.root["objects"][1]["format"] = "q8_g32_fp16";
+    fixture.root["objects"][1]["bytes"] = source_geometry.bytes;
+    fixture.root["bindings"] = {{"matrix", {{"object", "q5"}}}};
+    fixture.root["uses"] = Json::array();
+    std::vector<std::byte> source(source_geometry.bytes);
+    for (std::size_t i = 0; i < source_geometry.code_bytes; ++i) {
+        source[i] = std::byte(static_cast<unsigned char>(static_cast<int>(i % 31) - 15));
+    }
+    for (std::size_t at = source_geometry.scale_offset; at < source.size(); at += 2) {
+        source[at] = std::byte{0};
+        source[at + 1] = std::byte{0x38}; // FP16 0.5.
+    }
+    std::copy(source.begin(), source.end(), fixture.payload.begin() + 256);
+    fixture.write(true);
+    Reader reader(fixture.entry);
+    Binder binder(reader);
+    const auto object = reader.find("q5");
+    binder.require_device(object);
+    binder.transcode_device(object, QType::Q4_G64_FP16);
+    binder.device_tail(object, 64);
+    auto backing = materialize(reader, std::move(binder).finish(), device);
+    const auto& parent = backing.device_parent(object);
+    // This is an upload/order check: the transcode's mathematical oracle lives in the Op test.
+    std::vector<std::byte> expected(parent.geometry.bytes + 64);
+    transcode_row_split(QType::Q4_G64_FP16, shape, source,
+                        std::span<std::byte>(expected).first(parent.geometry.bytes));
+    std::vector<std::byte> actual(expected.size());
+    CUDA_CHECK(cudaMemcpy(actual.data(), parent.data, actual.size(), cudaMemcpyDeviceToHost));
+    require(actual == expected, "a transcode-only upload lost its encoded bytes or zero tail");
 }
 
 void file_roundtrip(DeviceContext& device, const std::filesystem::path& path, bool writer_fixture) {
@@ -801,21 +952,53 @@ int main(int argc, char** argv) {
         }
         CUDA_CHECK(result);
         DeviceContext device;
+        if (argc == 4 && std::string_view(argv[1]) == "--overlay-fixture") {
+            const std::filesystem::path overlay(argv[3]);
+            Reader reader(argv[2], {&overlay, 1});
+            const auto& d     = reader.directory();
+            const auto matrix = reader.read_object(d.bindings.at("text/w").parts.front().object);
+            require(matrix.size() == 33800, "wrong base size");
+            for (std::size_t i = 0; i < matrix.size(); ++i) {
+                require(matrix[i] == std::byte((i * 37 + 11) % 251), "incorrect mapped base bytes");
+            }
+            const auto layer = reader.read_object(d.bindings.at("loop/w").parts.front().object);
+            const auto hot   = reader.read_object(d.component("text").resources.at("hot_profile"));
+            require(layer.size() == 4 && std::memcmp(layer.data(), "loop", 4) == 0 &&
+                        hot.size() == 8 && std::memcmp(hot.data(), "NFNGHOT1", 8) == 0 &&
+                        d.uses.at({"text/w", "a"}).activation_policy == ActivationPolicy::AllowA8,
+                    "overlay changed the base or lost the profile");
+            if (!d.extents.empty()) {
+                require(d.expert_counts.size() == 1 &&
+                            d.expert_counts[0] == std::vector<std::uint64_t>{3, 8},
+                        "incorrect binary expert counts");
+            }
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--selected-stress") {
+            for (int round = 0; round < 256; ++round) {
+                selected_upload(device);
+                selected_panel(device);
+            }
+            std::cout << "selected materialization stress passed\n";
+            return 0;
+        }
         if (argc == 3 && (std::string_view(argv[1]) == "--artifact" ||
                           std::string_view(argv[1]) == "--writer-fixture")) {
             file_roundtrip(device, argv[2], std::string_view(argv[1]) == "--writer-fixture");
             return 0;
         }
         if (argc != 1) {
-            throw std::invalid_argument("expected [--artifact|--writer-fixture PATH]");
+            throw std::invalid_argument("expected [--artifact PATH|--writer-fixture PATH|--selected-stress]");
         }
         materialization(device);
         failure_and_host_only(device);
         overlay_placement(device);
         pinned_or_files(device);
+        zero_weights(device);
         selected_upload(device);
         selected_nvfp4(device);
         selected_panel(device);
+        transcode_tail(device);
         pipeline_rank_placement();
 #if defined(NINFER_TEST_LINK_WRAP)
         ninfer::test::materialization_cuda_errors(device);

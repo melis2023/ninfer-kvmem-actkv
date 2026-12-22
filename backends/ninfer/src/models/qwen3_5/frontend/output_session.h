@@ -26,6 +26,9 @@ struct FlintMarkers;
 struct DeepSeekMarkers;
 struct InklingMarkers;
 struct Hy4Markers;
+struct Mistral5Markers;
+struct MuseMarkers;
+enum class MuseBlock : std::uint8_t;
 } // namespace frontend
 class Frontend;
 
@@ -86,8 +89,6 @@ public:
     // Tokens of the thinking-control suffix which may still be forced through the output budget.
     // Zero once this session can no longer apply one.
     [[nodiscard]] std::uint32_t control_suffix_tokens() const noexcept;
-    // A nonempty prefix of pending_control_tokens(); bounded chunks allow the
-    // engine to yield while preparing the next native KV window.
     [[nodiscard]] runtime::OutputDecision preview_control(std::span<const TokenId> tokens,
                                                           std::uint32_t total_budget_remaining);
     [[nodiscard]] runtime::OutputDecision preview_terminal(FinishReason reason);
@@ -145,7 +146,12 @@ private:
                   std::shared_ptr<const text::BadWordsFilter> bad_words     = {},
                   std::optional<TokenId> compact_close                      = {},
                   std::shared_ptr<const frontend::Hy4Markers> hy4           = {},
-                  std::string_view reasoning_call                           = {});
+                  std::string_view reasoning_call                           = {},
+                  std::shared_ptr<const frontend::Mistral5Markers> mistral5 = {},
+                  std::shared_ptr<const frontend::MuseMarkers> muse         = {},
+                  // The Muse message the generation prompt leaves open: its header (a new
+                  // turn), a call's body (a forced call) or a content body (a continuation).
+                  std::optional<frontend::MuseBlock> muse_start             = {});
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<BadWords> bad_words_;
 

@@ -5,7 +5,6 @@
 // stores the normalized stack in FP32 or the gate logits: the mix recomputes the stack's values
 // from the stack and its scales.
 
-#include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_tier.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ops/common/direct_weight.cuh"

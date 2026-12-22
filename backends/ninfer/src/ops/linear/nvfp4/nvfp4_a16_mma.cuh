@@ -122,7 +122,20 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
             const unsigned codes =
                 *reinterpret_cast<const unsigned*>(code_shared + row * (BK / 2) + col / 2);
             unsigned widened[4];
-            nvfp4_scaled_quad_bf16(codes, scale_shared[row * (BK / 16) + col / 16], widened);
+#if defined(NINFER_SM75_DEVICE)
+            nvfp4_scaled_quad_f16(codes, scale_shared[row * (BK / 16) + col / 16], widened);
+#else
+            const auto scale = scale_shared[row * (BK / 16) + col / 16];
+            if constexpr (Schedule::kPackedPairs) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    widened[i] = nvfp4_scaled_pair_bf16<true>(
+                        static_cast<std::uint8_t>(codes >> (8 * i)), scale);
+                }
+            } else {
+                nvfp4_scaled_quad_bf16(codes, scale, widened);
+            }
+#endif
             store_vec(weight_shared + row * BK + nvfp4_a16_shared_col_64(row, col),
                       uint4{widened[0], widened[1], widened[2], widened[3]});
         }
@@ -182,6 +195,35 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
             } else if (k_step != 0) {
                 load_fragments(0, k_step);
             }
+#if defined(NINFER_SM75_DEVICE)
+            // Turing: the widened weights are FP16 already (every NVFP4 value is), so each
+            // activation fragment is checked and converted once for all MT row tiles instead of
+            // mma_bf16 converting and checking all six operands per tile. Outputs whose column
+            // holds a value FP16 cannot represent take the FP32 tile product, as in mma_bf16.
+#pragma unroll
+            for (int mma_token = 0; mma_token < NT; ++mma_token) {
+                const unsigned b0   = b_fragments[slot][mma_token][0];
+                const unsigned b1   = b_fragments[slot][mma_token][1];
+                const unsigned cols = __ballot_sync(
+                    0xffffffffu, sm75::bf16x2_exact_in_fp16(b0) && sm75::bf16x2_exact_in_fp16(b1));
+                const unsigned h0 = sm75::bf16x2_to_half2(b0);
+                const unsigned h1 = sm75::bf16x2_to_half2(b1);
+#pragma unroll
+                for (int mma_row = 0; mma_row < MT; ++mma_row) {
+                    float(&c)[4]      = accumulators[mma_row][mma_token];
+                    const float4 prior = make_float4(c[0], c[1], c[2], c[3]);
+                    const unsigned(&a)[4] = a_fragments[slot][mma_row];
+                    sm75::mma_f16(c[0], c[1], c[2], c[3], a[0], a[1], a[2], a[3], h0, h1);
+                    if (cols != 0xffffffffu) {
+                        sm75::take_inexact_outputs(
+                            c[0], c[1], c[2], c[3],
+                            sm75::mma_k16_fp32<pre_sm80::F16Operands, pre_sm80::Bf16Operands>(
+                                prior, a[0], a[1], a[2], a[3], b0, b1),
+                            0xffffffffu, 0xffffffffu, cols);
+                    }
+                }
+            }
+#else
 #pragma unroll
             for (int mma_row = 0; mma_row < MT; ++mma_row) {
 #pragma unroll
@@ -194,6 +236,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
                         b_fragments[slot][mma_token][0], b_fragments[slot][mma_token][1]);
                 }
             }
+#endif
         }
 
         if constexpr (Schedule::kActivationStages == 1) {

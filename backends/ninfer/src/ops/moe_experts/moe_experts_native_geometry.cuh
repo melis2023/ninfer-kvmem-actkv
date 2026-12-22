@@ -1,21 +1,23 @@
 // The geometry-dependent part of moe_experts_native.cu, included once per implemented geometry
-// inside a namespace that defines kHidden, kWidth, kTop and kSlots (kTop + 1: the shared expert's
+// inside a namespace that defines kHidden and kWidth. There are top + 1 slots (the shared expert's
 // slot after the routed ones). Everything else comes from the including file's anonymous
 // namespace.
 
-int tile_capacity(int tokens) { return (tokens * kTop + kMmaColumns - 1) / kMmaColumns + kMaxExperts; }
+int tile_capacity(int tokens, int top) { return (tokens * top + kMmaColumns - 1) / kMmaColumns + kMaxExperts; }
 __global__ void scatter_routes(const int* ids, int count, RouteGroups groups) {
+    const int top = groups.top;
     const int i = int(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     const int e = ids[i];
     if (e < 0) { return; }
     const int at = groups.offsets[e] + atomicAdd(groups.cursors + e, 1);
-    groups.pairs[at] = (i / kTop) * kSlots + i % kTop;
+    groups.pairs[at] = i + i / top; // leave a shared slot after each token
 }
 
 template <QType Format, bool Shared, bool Middle, bool Fused>
 __global__ void grouped_mma(const signed char* q, const float* scales, const Weight* first,
                             const Weight* second, RouteGroups groups, int tokens, float* output) {
+    const int top = groups.top;
     constexpr int K = Middle ? kHidden : kWidth;
     constexpr int N = Middle ? kWidth : kHidden;
     constexpr int row_tiles = N / 64;
@@ -30,7 +32,7 @@ __global__ void grouped_mma(const signed char* q, const float* scales, const Wei
     if (threadIdx.x < kMmaColumns) {
         const int at = selected.y + threadIdx.x;
         if constexpr (Shared) {
-            pairs[threadIdx.x] = at < tokens ? at * kSlots + kTop : -1;
+            pairs[threadIdx.x] = at < tokens ? at * (top + 1) + top : -1;
         } else {
             pairs[threadIdx.x] = at < groups.offsets[selected.x] + groups.counts[selected.x]
                 ? groups.pairs[at] : -1;
@@ -60,9 +62,9 @@ __global__ void grouped_mma(const signed char* q, const float* scales, const Wei
             if (pairs[nt * 8] < 0) { continue; }
             const int load_pair = pairs[nt * 8 + gid];
             const int pair0 = pairs[nt * 8 + quarter * 2], pair1 = pairs[nt * 8 + quarter * 2 + 1];
-            const int load_input = Middle ? load_pair / kSlots : load_pair;
-            const int input0 = Middle ? pair0 / kSlots : pair0;
-            const int input1 = Middle ? pair1 / kSlots : pair1;
+            const int load_input = Middle ? load_pair / (top + 1) : load_pair;
+            const int input0 = Middle ? pair0 / (top + 1) : pair0;
+            const int input1 = Middle ? pair1 / (top + 1) : pair1;
             unsigned x0 = 0, x1 = 0;
             if (load_pair >= 0) {
                 const auto* x = reinterpret_cast<const unsigned*>(q + std::int64_t(load_input) * K + column);
@@ -115,6 +117,7 @@ void launch_grouped(const signed char* q, const float* scales, const Weight* fir
 template <QType Format, bool Shared, bool Middle, bool Fused>
 __global__ void grouped_a16(const void* input, const Weight* first, const Weight* second,
                             RouteGroups groups, int tokens, float* output) {
+    const int top = groups.top;
     constexpr int K = Middle ? kHidden : kWidth;
     constexpr int N = Middle ? kWidth : kHidden;
     constexpr int row_tiles = N / 64;
@@ -129,7 +132,7 @@ __global__ void grouped_a16(const void* input, const Weight* first, const Weight
     if (threadIdx.x < kMmaColumns) {
         const int at = selected.y + threadIdx.x;
         if constexpr (Shared) {
-            pairs[threadIdx.x] = at < tokens ? at * kSlots + kTop : -1;
+            pairs[threadIdx.x] = at < tokens ? at * (top + 1) + top : -1;
         } else {
             pairs[threadIdx.x] = at < groups.offsets[selected.x] + groups.counts[selected.x]
                 ? groups.pairs[at] : -1;
@@ -162,7 +165,7 @@ __global__ void grouped_a16(const void* input, const Weight* first, const Weight
                 const int pair = pairs[nt * 8 + gid];
                 unsigned x0 = 0, x1 = 0, l0 = 0, l1 = 0;
                 if (pair >= 0) {
-                    const int source = Middle ? pair / kSlots : pair;
+                    const int source = Middle ? pair / (top + 1) : pair;
                     const auto at = std::int64_t(source) * K + column;
                     activation_pair<Middle>(input, at, x0, l0);
                     activation_pair<Middle>(input, at + 8, x1, l1);
@@ -344,16 +347,16 @@ void launch_grouped_e4m3(const unsigned char* q, const float* scales, const Weig
 }
 
 template <QType Format, bool A8, bool Shared>
-__global__ void middle_kernel(const __nv_bfloat16* m, const int* ids, const Weight* gate,
+__global__ void middle_kernel(int top, const __nv_bfloat16* m, const int* ids, const Weight* gate,
                              const Weight* up, const signed char* q, const float* scales,
                              float* middle) {
     const int row = int(blockIdx.x) * kWarps + int(threadIdx.x) / 32;
-    const int slot = Shared ? kTop : int(blockIdx.y), token = int(blockIdx.z);
-    const int expert = Shared ? 0 : ids[token * kTop + slot];
+    const int slot = Shared ? top : int(blockIdx.y), token = int(blockIdx.z);
+    const int expert = Shared ? 0 : ids[token * top + slot];
     const auto* x = m + std::int64_t(token) * kHidden;
     if (expert < 0) {
         if ((threadIdx.x & 31) == 0) {
-            middle[(std::int64_t(token) * kSlots + slot) * kWidth + row] = 0;
+            middle[(std::int64_t(token) * (top + 1) + slot) * kWidth + row] = 0;
         }
         return;
     }
@@ -362,18 +365,18 @@ __global__ void middle_kernel(const __nv_bfloat16* m, const int* ids, const Weig
     const float g = dot<Format, kHidden, A8>(gate[expert], row, x, codes, xs, threadIdx.x & 31);
     const float u = dot<Format, kHidden, A8>(up[expert], row, x, codes, xs, threadIdx.x & 31);
     if ((threadIdx.x & 31) == 0) {
-        middle[(std::int64_t(token) * kSlots + slot) * kWidth + row] =
+        middle[(std::int64_t(token) * (top + 1) + slot) * kWidth + row] =
             g / (1.0f + expf(-g)) * u;
     }
 }
 
 template <QType Format, bool A8, bool Shared>
-__global__ void down_kernel(const int* ids, const Weight* down, const float* middle,
+__global__ void down_kernel(int top, const int* ids, const Weight* down, const float* middle,
                            const signed char* q, const float* scales, float* products) {
     const int row = int(blockIdx.x) * kWarps + int(threadIdx.x) / 32;
-    const int slot = Shared ? kTop : int(blockIdx.y), token = int(blockIdx.z);
-    const int expert = Shared ? 0 : ids[token * kTop + slot];
-    const std::int64_t pair = std::int64_t(token) * kSlots + slot;
+    const int slot = Shared ? top : int(blockIdx.y), token = int(blockIdx.z);
+    const int expert = Shared ? 0 : ids[token * top + slot];
+    const std::int64_t pair = std::int64_t(token) * (top + 1) + slot;
     if (expert < 0) {
         if ((threadIdx.x & 31) == 0) { products[pair * kHidden + row] = 0; }
         return;
@@ -385,14 +388,14 @@ __global__ void down_kernel(const int* ids, const Weight* down, const float* mid
 }
 
 template <QType Format, bool A8, bool Shared>
-__global__ void projection_kernel(const __nv_bfloat16* m, const int* ids, const Weight* bank,
+__global__ void projection_kernel(int top, const __nv_bfloat16* m, const int* ids, const Weight* bank,
                                  const signed char* q, const float* scales, float* output) {
     const int row = int(blockIdx.x) * kWarps + int(threadIdx.x) / 32;
-    const int slot = Shared ? kTop : int(blockIdx.y), token = int(blockIdx.z);
-    const int expert = Shared ? 0 : ids[token * kTop + slot];
+    const int slot = Shared ? top : int(blockIdx.y), token = int(blockIdx.z);
+    const int expert = Shared ? 0 : ids[token * top + slot];
     if (expert < 0) {
         if ((threadIdx.x & 31) == 0) {
-            output[(std::int64_t(token) * kSlots + slot) * kWidth + row] = 0;
+            output[(std::int64_t(token) * (top + 1) + slot) * kWidth + row] = 0;
         }
         return;
     }
@@ -400,17 +403,17 @@ __global__ void projection_kernel(const __nv_bfloat16* m, const int* ids, const 
         m + std::int64_t(token) * kHidden, q ? q + std::int64_t(token) * kHidden : nullptr,
         scales ? scales + std::int64_t(token) * (kHidden / 32) : nullptr, threadIdx.x & 31);
     if ((threadIdx.x & 31) == 0) {
-        output[(std::int64_t(token) * kSlots + slot) * kWidth + row] = sum;
+        output[(std::int64_t(token) * (top + 1) + slot) * kWidth + row] = sum;
     }
 }
 
 template <bool Shared>
-__global__ void activate_middle(float* gate, const float* up, int tokens) {
+__global__ void activate_middle(int top, float* gate, const float* up, int tokens) {
     const int i = int(blockIdx.x) * blockDim.x + threadIdx.x;
-    constexpr int slots = Shared ? 1 : kTop;
+    const int slots = Shared ? 1 : top;
     if (i >= tokens * slots * kWidth) { return; }
-    const int token = i / (slots * kWidth), slot = Shared ? kTop : i / kWidth % kTop;
-    const std::int64_t at = (std::int64_t(token) * kSlots + slot) * kWidth + i % kWidth;
+    const int token = i / (slots * kWidth), slot = Shared ? top : i / kWidth % top;
+    const std::int64_t at = (std::int64_t(token) * (top + 1) + slot) * kWidth + i % kWidth;
     const float g = gate[at];
     gate[at] = g / (1.0f + expf(-g)) * up[at];
 }
@@ -419,6 +422,7 @@ template <QType Format, bool Shared>
 void launch_projection(const Tensor& m, const Tensor& ids, const NativeExpertTable& bank,
                        const signed char* q, const float* scales, float* output,
                        RouteGroups groups, cudaStream_t stream) {
+    const int top = ids.ne[0];
     if (!bank.integer_a8 && m.ne[1] >= kMmaTokens) {
         return launch_grouped_a16<Format, Shared, true, false>(
             m.data, bank.experts, nullptr, groups, m.ne[1], output, stream);
@@ -429,13 +433,13 @@ void launch_projection(const Tensor& m, const Tensor& ids, const NativeExpertTab
                 q, scales, bank.experts, nullptr, groups, m.ne[1], output, stream);
         }
     }
-    const dim3 grid(kWidth / kWarps, Shared ? 1 : kTop, m.ne[1]);
+    const dim3 grid(kWidth / kWarps, Shared ? 1 : top, m.ne[1]);
     if (bank.integer_a8) {
-        projection_kernel<Format, true, Shared><<<grid, kWarps * 32, 0, stream>>>(
+        projection_kernel<Format, true, Shared><<<grid, kWarps * 32, 0, stream>>>(top,
             static_cast<const __nv_bfloat16*>(m.data), static_cast<const int*>(ids.data),
             bank.experts, q, scales, output);
     } else {
-        projection_kernel<Format, false, Shared><<<grid, kWarps * 32, 0, stream>>>(
+        projection_kernel<Format, false, Shared><<<grid, kWarps * 32, 0, stream>>>(top,
             static_cast<const __nv_bfloat16*>(m.data), static_cast<const int*>(ids.data),
             bank.experts, nullptr, nullptr, output);
     }
@@ -460,18 +464,18 @@ void dispatch_projection(const Tensor& m, const Tensor& ids, const NativeExpertT
 #undef PROJECTION_CASE
 }
 
-__global__ void merge_kernel(const float* products, const float* weights, const float* shared,
+__global__ void merge_kernel(int top, const float* products, const float* weights, const float* shared,
                             const unsigned char* parts, std::int64_t count, float* y) {
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     const std::int64_t token = i / kHidden, row = i % kHidden;
     float sum = 0;
 #pragma unroll
-    for (int slot = 0; slot < kSlots; ++slot) {
-        if (slot < kTop && parts && !parts[token * kTop + slot]) { continue; }
-        if (slot == kTop && shared == nullptr) { continue; }
-        const float scale = slot == kTop ? shared[token] : weights[token * kTop + slot];
-        sum = fmaf(scale, products[(token * kSlots + slot) * kHidden + row], sum);
+    for (int slot = 0; slot < (top + 1); ++slot) {
+        if (slot < top && parts && !parts[token * top + slot]) { continue; }
+        if (slot == top && shared == nullptr) { continue; }
+        const float scale = slot == top ? shared[token] : weights[token * top + slot];
+        sum = fmaf(scale, products[(token * (top + 1) + slot) * kHidden + row], sum);
     }
     y[i] = sum;
 }
@@ -525,22 +529,22 @@ void launch_bank(const Tensor& m, const Tensor& ids, const NativeExpertTable& ga
             }
         }
     }
-    const dim3 grid(middle_pass ? kWidth / kWarps : kHidden / kWarps, Shared ? 1 : kTop, m.ne[1]);
+    const dim3 grid(middle_pass ? kWidth / kWarps : kHidden / kWarps, Shared ? 1 : top, m.ne[1]);
     if (middle_pass) {
         if (gate.integer_a8) {
-            middle_kernel<Format, true, Shared><<<grid, kWarps * 32, 0, stream>>>(
+            middle_kernel<Format, true, Shared><<<grid, kWarps * 32, 0, stream>>>(top,
                 static_cast<const __nv_bfloat16*>(m.data), static_cast<const int*>(ids.data),
                 gate.experts, up.experts, input_q, input_scales, middle);
         } else {
-            middle_kernel<Format, false, Shared><<<grid, kWarps * 32, 0, stream>>>(
+            middle_kernel<Format, false, Shared><<<grid, kWarps * 32, 0, stream>>>(top,
                 static_cast<const __nv_bfloat16*>(m.data), static_cast<const int*>(ids.data),
                 gate.experts, up.experts, nullptr, nullptr, middle);
         }
     } else if (down.integer_a8) {
-        down_kernel<Format, true, Shared><<<grid, kWarps * 32, 0, stream>>>(
+        down_kernel<Format, true, Shared><<<grid, kWarps * 32, 0, stream>>>(top,
             static_cast<const int*>(ids.data), down.experts, middle, middle_q, middle_scales, products);
     } else {
-        down_kernel<Format, false, Shared><<<grid, kWarps * 32, 0, stream>>>(
+        down_kernel<Format, false, Shared><<<grid, kWarps * 32, 0, stream>>>(top,
             static_cast<const int*>(ids.data), down.experts, middle, nullptr, nullptr, products);
     }
     CUDA_CHECK(cudaGetLastError());
@@ -553,7 +557,6 @@ void dispatch(const Tensor& m, const Tensor& ids, const NativeExpertTable& gate,
               signed char* middle_q, float* middle_scales, RouteGroups groups,
               cudaStream_t stream, bool middle_pass) {
     const int top = ids.ne[0];
-    groups.top    = top;
     if (middle_pass && (gate.format != up.format || gate.integer_a8 != up.integer_a8)) {
         // The split-projection path dequantizes its weights on the scalar dot, which reads the
         // row-split integer layouts; an FP8 E4M3 bank is not one. Mixed-format gate/up is a
@@ -566,8 +569,8 @@ void dispatch(const Tensor& m, const Tensor& ids, const NativeExpertTable& gate,
         dispatch_projection<Shared>(m, ids, gate, input_q, input_scales, middle, groups, stream);
         // Down products are not live until both middle passes finish. Reuse their storage.
         dispatch_projection<Shared>(m, ids, up, input_q, input_scales, products, groups, stream);
-        const int count = m.ne[1] * (Shared ? 1 : kTop) * kWidth;
-        activate_middle<Shared><<<(count + 255) / 256, 256, 0, stream>>>(middle, products, m.ne[1]);
+        const int count = m.ne[1] * (Shared ? 1 : top) * kWidth;
+        activate_middle<Shared><<<(count + 255) / 256, 256, 0, stream>>>(top, middle, products, m.ne[1]);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -589,20 +592,21 @@ void dispatch(const Tensor& m, const Tensor& ids, const NativeExpertTable& gate,
 }
 
 
-std::size_t workspace_bytes(int tokens) {
+std::size_t workspace_bytes(int tokens, int top) {
+    require(top >= 1 && top <= kMaxExpertsPerToken, "invalid route count");
     require(tokens > 0 && tokens <= 65535, "tokens must be in [1,65535]");
     WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::I32, {kTop, tokens}); // optional CPU/GPU route selection
-    (void)layout.alloc(DType::FP32, {kWidth, kSlots, tokens});
-    (void)layout.alloc(DType::FP32, {kHidden, kSlots, tokens});
+    (void)layout.alloc(DType::I32, {top, tokens}); // optional CPU/GPU route selection
+    (void)layout.alloc(DType::FP32, {kWidth, (top + 1), tokens});
+    (void)layout.alloc(DType::FP32, {kHidden, (top + 1), tokens});
     (void)layout.alloc(DType::I8, {kHidden, tokens});
     (void)layout.alloc(DType::FP32, {kHidden / 32, tokens});
-    (void)layout.alloc(DType::I8, {kWidth, kSlots, tokens});
-    (void)layout.alloc(DType::FP32, {kWidth / 32, kSlots, tokens});
+    (void)layout.alloc(DType::I8, {kWidth, (top + 1), tokens});
+    (void)layout.alloc(DType::FP32, {kWidth / 32, (top + 1), tokens});
     if (tokens >= kMmaTokens) {
         (void)layout.alloc(DType::I32, {kMaxExperts * 3 + 1});
-        (void)layout.alloc(DType::I32, {tokens * kTop});
-        (void)layout.alloc(DType::I32, {tile_capacity(tokens) * 2});
+        (void)layout.alloc(DType::I32, {tokens * top});
+        (void)layout.alloc(DType::I32, {tile_capacity(tokens, top) * 2});
     }
     return layout.peak_bytes(1);
 }
@@ -610,17 +614,18 @@ std::size_t workspace_bytes(int tokens) {
 void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor* shared,
          const NativeMoeWeights& banks, const Tensor* parts, WorkspaceArena& workspace, Tensor& y,
          cudaStream_t stream) {
+    const int top = ids.ne[0];
     const int tokens = m.ne[1];
-    const int top    = ids.ne[0];
     require(tokens > 0 && tokens <= 65535 && shaped(m, DType::BF16, kHidden, tokens),
             "m must be BF16 [hidden,tokens], tokens in [1,65535]");
-    require(shaped(ids, DType::I32, kTop, tokens) && shaped(weights, DType::FP32, kTop, tokens),
+    require(top >= 1 && top <= kMaxExpertsPerToken, "invalid route count");
+    require(shaped(ids, DType::I32, top, tokens) && shaped(weights, DType::FP32, top, tokens),
             "route ids and weights must be contiguous I32/FP32 [top-k,tokens]");
-    require(!parts || shaped(*parts, DType::U8, kTop, tokens), "parts must be U8 [top-k,tokens]");
+    require(!parts || shaped(*parts, DType::U8, top, tokens), "parts must be U8 [top-k,tokens]");
     require((shared == nullptr || shaped(*shared, DType::FP32, tokens, 1)) &&
                 shaped(y, DType::FP32, kHidden, tokens),
             "shared/output must be FP32 [tokens]/[hidden,tokens]");
-    require(banks.experts >= kTop && banks.experts <= 512, "expert count must be in [top-k,512]");
+    require(banks.experts >= top && banks.experts <= 512, "expert count must be in [top-k,512]");
     for (const auto* bank : {&banks.gate, &banks.up, &banks.down}) { validate(*bank); }
     if (shared != nullptr) {
         for (const auto* bank : {&banks.shared_gate, &banks.shared_up, &banks.shared_down}) {
@@ -649,18 +654,18 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
     auto scope = workspace.scope();
     Tensor selected = ids;
     if (parts) {
-        selected = workspace.alloc(DType::I32, {kTop, tokens});
-        select_parts<<<(tokens * kTop + 255) / 256, 256, 0, stream>>>(
+        selected = workspace.alloc(DType::I32, {top, tokens});
+        select_parts<<<(tokens * top + 255) / 256, 256, 0, stream>>>(
             static_cast<const int*>(ids.data), static_cast<const unsigned char*>(parts->data),
-            tokens * kTop, static_cast<int*>(selected.data));
+            tokens * top, static_cast<int*>(selected.data));
         CUDA_CHECK(cudaGetLastError());
     }
-    Tensor middle = workspace.alloc(DType::FP32, {kWidth, kSlots, tokens});
-    Tensor products = workspace.alloc(DType::FP32, {kHidden, kSlots, tokens});
+    Tensor middle = workspace.alloc(DType::FP32, {kWidth, (top + 1), tokens});
+    Tensor products = workspace.alloc(DType::FP32, {kHidden, (top + 1), tokens});
     Tensor iq = workspace.alloc(DType::I8, {kHidden, tokens});
     Tensor is = workspace.alloc(DType::FP32, {kHidden / 32, tokens});
-    Tensor mq = workspace.alloc(DType::I8, {kWidth, kSlots, tokens});
-    Tensor ms = workspace.alloc(DType::FP32, {kWidth / 32, kSlots, tokens});
+    Tensor mq = workspace.alloc(DType::I8, {kWidth, (top + 1), tokens});
+    Tensor ms = workspace.alloc(DType::FP32, {kWidth / 32, (top + 1), tokens});
     auto* middle_p = static_cast<float*>(middle.data);
     auto* products_p = static_cast<float*>(products.data);
     auto* input_q = static_cast<signed char*>(iq.data);
@@ -670,24 +675,23 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
     if (parts && tokens >= kMmaTokens) {
         // Grouped kernels visit only included pairs; quantization also visits the excluded
         // middle rows. Initialize those rows without dereferencing any excluded weight.
-        CUDA_CHECK(cudaMemsetAsync(middle_p, 0, std::size_t(kWidth) * kSlots * tokens * sizeof(float), stream));
-        CUDA_CHECK(cudaMemsetAsync(products_p, 0, std::size_t(kHidden) * kSlots * tokens * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(middle_p, 0, std::size_t(kWidth) * (top + 1) * tokens * sizeof(float), stream));
+        CUDA_CHECK(cudaMemsetAsync(products_p, 0, std::size_t(kHidden) * (top + 1) * tokens * sizeof(float), stream));
     }
     RouteGroups groups;
     if (tokens >= kMmaTokens) {
         Tensor metadata = workspace.alloc(DType::I32, {kMaxExperts * 3 + 1});
-        Tensor pairs = workspace.alloc(DType::I32, {tokens * kTop});
-        Tensor tiles = workspace.alloc(DType::I32, {tile_capacity(tokens) * 2});
+        Tensor pairs = workspace.alloc(DType::I32, {tokens * top});
+        Tensor tiles = workspace.alloc(DType::I32, {tile_capacity(tokens, top) * 2});
         auto* data = static_cast<int*>(metadata.data);
         groups = {data, data + kMaxExperts, data + 2 * kMaxExperts, data + 3 * kMaxExperts,
-                  static_cast<int*>(pairs.data), static_cast<int2*>(tiles.data), tile_capacity(tokens),
-                  top};
+                  static_cast<int*>(pairs.data), static_cast<int2*>(tiles.data), tile_capacity(tokens, top), top};
         CUDA_CHECK(cudaMemsetAsync(groups.counts, 0, kMaxExperts * sizeof(int), stream));
-        count_routes<<<(tokens * kTop + 255) / 256, 256, 0, stream>>>(
-            static_cast<const int*>(selected.data), tokens * kTop, groups.counts);
+        count_routes<<<(tokens * top + 255) / 256, 256, 0, stream>>>(
+            static_cast<const int*>(selected.data), tokens * top, groups.counts);
         plan_groups<<<1, kMaxExperts, 0, stream>>>(groups, banks.experts);
-        scatter_routes<<<(tokens * kTop + 255) / 256, 256, 0, stream>>>(
-            static_cast<const int*>(selected.data), tokens * kTop, groups);
+        scatter_routes<<<(tokens * top + 255) / 256, 256, 0, stream>>>(
+            static_cast<const int*>(selected.data), tokens * top, groups);
         CUDA_CHECK(cudaGetLastError());
     }
     const bool input_a8 = input_e4m3 || banks.gate.integer_a8 || banks.up.integer_a8 ||
@@ -736,7 +740,7 @@ void run(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor
                        false);
     }
     const std::int64_t count = std::int64_t(kHidden) * tokens;
-    merge_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(products_p,
+    merge_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(top, products_p,
         static_cast<const float*>(weights.data),
         shared != nullptr ? static_cast<const float*>(shared->data) : nullptr,
         parts ? static_cast<const unsigned char*>(parts->data) : nullptr, count,

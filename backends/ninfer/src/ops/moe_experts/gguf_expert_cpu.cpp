@@ -3,6 +3,7 @@
 #include "core/qtype.h"
 #include "ops/common/silu.h"
 #include "ops/moe_experts/gguf_cpu_tables.h"
+#include "ops/moe_experts/gguf_expert_cpu_slice_rows.h"
 
 #include <algorithm>
 #include <bit>
@@ -384,62 +385,15 @@ float butterfly(float* lanes) noexcept {
 
 void rows_scalar(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
                  float* y, std::size_t y_stride) {
-    const int tokens = x.tokens();
-    const int slices = w.k / 32;
-    const bool q2    = w.format == QType::GGUF_Q2_0;
-    const bool two   = w.format == QType::GGUF_IQ2_S || w.format == QType::GGUF_IQ2_XS ||
-                     w.format == QType::GGUF_IQ1_M;
-    const bool delta = w.format == QType::GGUF_IQ1_S;
-    const bool six   = w.format == QType::GGUF_Q6_K || w.format == QType::GGUF_Q3_K ||
-                     w.format == QType::GGUF_NVFP4;
-    const bool min   = w.format == QType::GGUF_Q4_K || w.format == QType::GGUF_Q5_K;
-    const bool mins  = w.format == QType::GGUF_Q2_K;
-    std::vector<float> lanes(std::size_t(tokens) * 32);
-    GgufCpuSlice slice;
-    for (int row = row_begin; row < row_end; ++row) {
-        const std::uint8_t* r = w.data + std::size_t(row) * w.row_bytes;
-        std::fill(lanes.begin(), lanes.end(), 0.0F);
-        for (int s = 0; s < slices; ++s) {
-            decode_slice(w.format, r, s, slice);
-            for (int t = 0; t < tokens; ++t) {
-                // Q2_0 activations sit in the vector decoders' lane order.
-                const std::int8_t* a = x.codes(t) + (q2 ? (s / 2) * 64 : 32 * s);
-                std::int32_t dot[2]  = {0, 0};
-                for (int j = 0; j < 32; ++j) {
-                    dot[j / 16] += slice.weights[j] * a[q2 ? q2_lane_position(32 * (s % 2) + j) : j];
-                }
-                const float scale = x.scales(t)[s];
-                float product     = 0;
-                if (two) {
-                    product = scale * std::fma(slice.factor[0], float(dot[0]), slice.factor[1] * float(dot[1]));
-                } else if (delta) {
-                    product = slice.factor[0] * std::fma(scale, float(dot[0] + dot[1]),
-                                                         slice.factor[1] * x.value_sums(t)[s]);
-                } else if (six) {
-                    const float low  = slice.factor[0] * float(dot[0]);
-                    const float high = slice.factor[1] * float(dot[1]);
-                    product          = scale * (low + high);
-                } else if (mins) {
-                    const std::int32_t first = x.first_sums(t)[s], second = x.sums(t)[s] - first;
-                    float v = slice.factor[1] * float(dot[1]);
-                    v       = std::fma(slice.factor[0], float(dot[0]), v);
-                    v       = std::fma(-slice.factor[2], float(first), v);
-                    v       = std::fma(-slice.factor[3], float(second), v);
-                    product = scale * v;
-                } else {
-                    product = slice.factor[0] * scale * float(dot[0] + dot[1]);
-                    if (min) {
-                        const float offset = slice.factor[1] * x.value_sums(t)[s];
-                        product            = product - offset;
-                    }
-                }
-                lanes[std::size_t(t) * 32 + s % 32] += product;
-            }
-        }
-        for (int t = 0; t < tokens; ++t) {
-            y[std::size_t(t) * y_stride + row] = butterfly(lanes.data() + std::size_t(t) * 32);
-        }
-    }
+    slice_rows(w, x, row_begin, row_end, y, y_stride,
+               [](const std::int8_t* weights, const std::int8_t* a, bool q2, int s) {
+                   std::array<std::int32_t, 2> dot{};
+                   for (int j = 0; j < 32; ++j) {
+                       const int k = q2 ? q2_lane_position(32 * (s % 2) + j) : j;
+                       dot[j / 16] += weights[j] * a[k];
+                   }
+                   return dot;
+               });
 }
 
 void swiglu_scalar(const float* gate, const float* up, std::size_t count, std::uint16_t* out) {
@@ -451,11 +405,13 @@ void geglu_scalar(const float* gate, const float* up, std::size_t count, std::ui
 }
 
 void clamped_swiglu_scalar(const float* gate, const float* up, std::size_t count, float scale,
-                           float limit, std::uint16_t* out) {
-    const auto bf16r = [](float v) { return std::bit_cast<float>(std::uint32_t(float_to_bf16(v)) << 16); };
+                           float limit, bool bf16_inputs, std::uint16_t* out) {
+    const auto in = [bf16_inputs](float v) {
+        return bf16_inputs ? std::bit_cast<float>(std::uint32_t(float_to_bf16(v)) << 16) : v;
+    };
     for (std::size_t i = 0; i < count; ++i) {
-        const float g = std::min(bf16r(gate[i] * scale), limit);
-        const float u = std::min(std::max(bf16r(up[i] * scale), -limit), limit);
+        const float g = std::min(in(gate[i] * scale), limit);
+        const float u = std::min(std::max(in(up[i] * scale), -limit), limit);
         out[i]        = float_to_bf16(portable_silu(g) * u);
     }
 }
@@ -487,6 +443,17 @@ CpuFeatures cpu_features() noexcept {
 
 constexpr bool all_bits(unsigned value, unsigned mask) noexcept { return (value & mask) == mask; }
 #endif
+
+bool cpu_has_avx() noexcept {
+#if defined(NINFER_CPU_EXPERT_X86) && (defined(__GNUC__) || defined(__clang__))
+    return __builtin_cpu_supports("avx") && __builtin_cpu_supports("sse4.1");
+#elif defined(NINFER_CPU_EXPERT_X86) && defined(_MSC_VER)
+    const CpuFeatures cpu = cpu_features();
+    return (cpu.xcr0 & 0x6U) == 0x6U && all_bits(cpu.leaf1_ecx, (1U << 19) | (1U << 28));
+#else
+    return false;
+#endif
+}
 
 bool cpu_has_avx2() noexcept {
 #if defined(NINFER_CPU_EXPERT_X86) && (defined(__GNUC__) || defined(__clang__))
@@ -560,6 +527,7 @@ GgufCpuBackend automatic_backend() noexcept {
     if (cpu_has_avx_vnni()) { return GgufCpuBackend::AvxVnni; }
     if (cpu_has_avx512_vnni()) { return GgufCpuBackend::Avx512Vnni; }
     if (cpu_has_avx2()) { return GgufCpuBackend::Avx2; }
+    if (cpu_has_avx()) { return GgufCpuBackend::Avx; }
     return GgufCpuBackend::Scalar;
 }
 
@@ -594,6 +562,7 @@ bool gguf_cpu_backend_available(GgufCpuBackend backend) noexcept {
     switch (backend) {
     case GgufCpuBackend::Automatic:
     case GgufCpuBackend::Scalar: return true;
+    case GgufCpuBackend::Avx: return cpu_has_avx();
     case GgufCpuBackend::Avx2: return cpu_has_avx2();
     case GgufCpuBackend::AvxVnni: return cpu_has_avx_vnni();
     case GgufCpuBackend::Avx512Vnni: return cpu_has_avx512_vnni();
@@ -603,6 +572,7 @@ bool gguf_cpu_backend_available(GgufCpuBackend backend) noexcept {
 
 const char* gguf_cpu_backend_name(GgufCpuBackend backend) noexcept {
     switch (gguf_cpu_backend_selected(backend)) {
+    case GgufCpuBackend::Avx: return "avx";
     case GgufCpuBackend::Avx2: return "avx2";
     case GgufCpuBackend::AvxVnni: return "avx-vnni";
     case GgufCpuBackend::Avx512Vnni: return "avx512-vnni";
@@ -779,6 +749,7 @@ void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_b
     }
 #if defined(NINFER_CPU_EXPERT_X86)
     switch (gguf_cpu_rows_backend(w.format, backend)) {
+    case GgufCpuBackend::Avx: return gguf_cpu_detail::rows_avx(w, x, row_begin, row_end, y, y_stride);
     case GgufCpuBackend::Avx2: return gguf_cpu_detail::rows_avx2(w, x, row_begin, row_end, y, y_stride);
 #    if defined(NINFER_GGUF_CPU_AVX_VNNI_BUILT)
     case GgufCpuBackend::AvxVnni:
@@ -813,14 +784,14 @@ void gguf_cpu_geglu_bf16(const float* gate, const float* up, std::size_t count, 
 }
 
 void gguf_cpu_clamped_swiglu_bf16(const float* gate, const float* up, std::size_t count, float scale,
-                                  float limit, std::uint16_t* out,
+                                  float limit, bool bf16_inputs, std::uint16_t* out,
                                   [[maybe_unused]] GgufCpuBackend backend) {
 #if defined(NINFER_CPU_EXPERT_X86)
     if (gguf_cpu_backend_avx2(backend)) {
-        return gguf_cpu_detail::clamped_swiglu_avx2(gate, up, count, scale, limit, out);
+        return gguf_cpu_detail::clamped_swiglu_avx2(gate, up, count, scale, limit, bf16_inputs, out);
     }
 #endif
-    gguf_cpu_detail::clamped_swiglu_scalar(gate, up, count, scale, limit, out);
+    gguf_cpu_detail::clamped_swiglu_scalar(gate, up, count, scale, limit, bf16_inputs, out);
 }
 
 } // namespace ninfer::ops

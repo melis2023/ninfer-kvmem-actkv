@@ -12,12 +12,12 @@ fetch() { # repo file
 }
 wanted=" ${*:-bonsai gemma4 flash-next} "
 case "$wanted" in *" bonsai "*)
-    fetch WaveCut/Ternary-Bonsai-2-27B-NInfer-v3 Ternary-Bonsai-2-27B-ninfer-v3.ninfer ;;
+    fetch WaveCut/Ternary-Bonsai-2-27B-NInfer-all Ternary-Bonsai-2-27B-ninfer-v3.ninfer ;;
 esac
 case "$wanted" in *" gemma4 "*)
-    fetch WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-v3 gemma-4-26B-A4B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer ;;
+    fetch WaveCut/gemma-4-26B-A4B-it-QAT-Q4_0-MTP-NInfer-all gemma-4-26B-A4B-it-QAT-Q4_0-MTP-ninfer-v3.ninfer ;;
 esac
 case "$wanted" in *" flash-next "*)
-    fetch WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-v3 Qwen3.8-Flash-Next-ngram-table-IQ4_NL-ninfer-v3.ninfer
-    fetch WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-v3 Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-ninfer-v3.ninfer ;;
+    fetch WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all Qwen3.8-Flash-Next-ngram-table-IQ4_NL-ninfer-v3.ninfer
+    fetch WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-all Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-ninfer-v3.ninfer ;;
 esac

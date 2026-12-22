@@ -37,6 +37,7 @@ struct FrontendOptions {
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing instead of being rejected. Zero leaves the artifact's pixel ceilings.
     std::uint32_t vision_max_merged_tokens = 16384;
+    bool vision_adaptive_video             = false;
     // End-of-thinking message injected when a request hits its thinking budget. Empty
     // preserves the built-in canonical control suffix; a message lacking the canonical
     // </think> close serialization gets it appended at startup.
@@ -69,6 +70,7 @@ struct FrontendOptions {
 
 struct FrontendResources;
 struct PreparedPromptData;
+struct PreparedMediaPayload;
 class Frontend;
 class FrontendTestAccess;
 class PreparedPromptAccess;
@@ -150,15 +152,19 @@ public:
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
-    // The cache of encoded media an Engine reads and fills; null when this frontend keeps none
-    // (the local media cache holds preprocessed payloads only).
+    void clear_media_cache() const noexcept;
+    // Borrowed from the model frontend; the executor does not own it.
     [[nodiscard]] runtime::VisionEmbeddingCache* vision_embedding_cache() const noexcept;
+    // Request-owned temporary BF16 output; no eviction or blocking on the media budget.
+    [[nodiscard]] std::shared_ptr<PreparedMediaPayload>
+    try_allocate_vision_output(std::size_t elements) const;
     [[nodiscard]] OutputSession
     make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,
                         const OutputOptions& output               = {},
                         const ThinkingControlOptions& thinking    = {},
                         const StructuredOutputOptions& structured = {},
-                        std::span<const std::string> bad_words    = {}) const;
+                        std::span<const std::string> bad_words    = {},
+                        std::span<const std::string> banned_scripts = {}) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
     // Publishes the resolved long-anchor count. Startup builds the frontend before the sequence

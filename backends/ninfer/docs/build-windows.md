@@ -1,17 +1,20 @@
-# Build NInfer on Windows
+# Build NInfer-all on Windows
+
+For a ready-to-run build, [install the Windows package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-windows.html).
+Check the [GPU targets](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#architectures) before selecting a toolchain.
 
 Native Windows builds run the same engine as Linux: one model per server with concurrent
 requests, the context cache, speculative decoding, Vision, and the OpenAI, Anthropic and llama.cpp
 APIs, and pipeline stages over several GPUs (`--devices`), which exchange their boundary rows
-through pinned host memory under WDDM ([pipeline stages](maintainer/pipeline-stages.md)). The
-README inside a release archive is [`release-archive-windows.md`](release-archive-windows.md);
+through pinned host memory under WDDM ([pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html)). The
+README inside a release archive is [`release-archive-windows.md`](https://iamwavecut.github.io/ninfer-all/docs/release-archive-windows.html);
 this guide is for a checkout.
 
 **Status.** The last full native build and test run was in October 2026: every target of a `75`
 build and of an `86` build with Visual Studio 2022 (MSVC 14.44) and CUDA 12.8, the test suite on a
 TITAN RTX (TCC, and WDDM for the virtual-memory tests) and an RTX 3060 (WDDM), run by a contributor.
 This repository has no Windows test host. CI compiles the host code of every translation unit with
-MSVC 14.44 for `70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a` (CUDA 13.4) on each change
+MSVC 14.44 for `60;61;70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a` (CUDA 13.4) on each change
 to the build inputs (`scripts/check-host-compile.py`), but that host check builds no device code.
 The separate `Native release` workflow compiles
 and links the release products for two CUDA versions, checks their device images and tests `--help`
@@ -26,17 +29,17 @@ GPU execution still requires a compatible driver and device.
 
 Users run `120a` builds from `scripts\build-native.bat` with Visual Studio 2026 Build Tools and
 CUDA 13.4 on an RTX 5070 Ti, and `89` builds with CUDA 13.4 on RTX 4090s
-([field reports](performance/field-reports.md)).
+([field reports](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html)).
 
 ## Requirements
 
 - Windows 11 x64 and a recent NVIDIA driver;
 - Visual Studio 2022 with MSVC 19.44 (toolset 14.44, Visual Studio 17.14) and CUDA 12.8 or newer
-  for `75`, `86` and `89`, or Visual Studio 2026 with CUDA 13.1 or newer for `120a` except 13.2.0 and 13.2.1
-  ([CUDA toolkits](build-linux.md#cuda-toolkits));
+  for `75`, `80`, `86` and `89` (and CUDA 12.8 or 12.9 for `60`, `61` and `70`), or Visual Studio 2026 with CUDA 13.1 or newer for `120a` except 13.2.0 and 13.2.1
+  ([CUDA toolkits](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#cuda-toolkits));
 - CMake, Ninja and [vcpkg](https://github.com/microsoft/vcpkg), which provides FFmpeg through
   `vcpkg.json`; the build compiles Mbed TLS, the TLS library of
-  [HTTPS media URLs](serving.md#trusted-certificates), from the release archive that
+  [HTTPS media URLs](https://iamwavecut.github.io/ninfer-all/docs/media.html#trusted-certificates), from the release archive that
   `scripts\build-native.bat configure` and `scripts\build.ps1` fetch into
   `third_party\media-sources`;
 - the Microsoft Visual C++ runtime to run the executables, and a `.ninfer` artifact.
@@ -54,6 +57,10 @@ imports the compiler together with `INCLUDE` and `LIB`; adding only the compiler
 `PATH` leaves the standard headers missing).
 
 ## Build
+
+Both release variants include `89` for the Ada FP8 kernels. For a local RTX 40 series
+build, use `-Arch 89`. FP8 activations on Ada require
+[`--ada-fp8`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--ada-fp8) at run time.
 
 `scripts\build.ps1` imports the VS 2022 BuildTools environment itself, forces CUDA 12.8 and the
 Ninja generator, and builds into `build-ninja`:
@@ -95,23 +102,37 @@ repository root: `nvcc` writes `.exp` and `.lib` files next to the output.
 Windows builds differ from Linux builds in three places: they decode PNG images natively (a
 prebuilt FFmpeg tree may have no PNG decoder), they pass the NVFP4 TMA descriptors through device
 memory, since MSVC cannot pass them by value, and WDDM charges pinned host memory against the
-card's memory. Host experts pin only what the GPU's shared memory segment can still lock (DXGI's
-budget, about half the RAM) less 4 GiB, and the automatic host tier of the context cache only what
-is left of it; experts past that are read from the artifact's files. `--expert-host-mib N` replaces
-that budget: the block pins up to `N` MiB until the host refuses a part, and a later startup pin
-may then fail. Under WSL2 host experts read the same budget through `/dev/dxg`; it does not depend
-on the memory WSL2 is given, and without it they pin until the host refuses a part, then give up
-to 4 GiB of it back. The host images of Inkling 2, Flint and DeepSeek-V4.1 pin their budget
-(`--host-cache-mib`, 8 GiB by default) at startup in parts of 1 GiB: a part the host refuses gives
-the part before it back, the images keep the rest, and the startup log warns how much the host
-refused. Every Windows build offers `--wddm-evictable-budget`, which sizes the KV cache against
-the card's memory less the weights and a 512 MiB desktop floor instead of what is free at startup,
-and commits the device arenas at startup. Another process that later takes memory makes WDDM page
-some of this process's memory out, which slows generation until it comes back. WDDM may queue a
-device's copies behind one another whatever their streams. The exchange of Flash-Next native host
-experts, which put a host-to-device copy behind a device-side wait for the host, hung under WSL2
-with queued copies; it uses mapped host memory and a copy kernel on Windows and under WSL2
-([native host banks](qwen3-8-flash-next.md#the-expert-cache)). GGUF host experts with staged
+card's memory, on every card the process uses. The loader fills each GPU's weight arena before it
+registers the mapped and pinned blocks. This includes the zero fill for `--memory-plan`.
+
+For host experts the loader keeps 4 GiB free in the shared GPU memory segment with the least room
+(DXGI's budget, about half the RAM, less current usage). It plans excess experts in `VirtualLock`ed
+host memory while available RAM less 4 GiB holds them (`--expert-locked-mib`). WDDM does not charge
+those pages to shared GPU memory. The loader checks the shared budget again before registration.
+If the budget fell, only whole parts that still fit are pinned beside the required weights. The
+additional overflow stays in the artifact's files and can increase disk reads. The automatic host
+tier of the context cache uses the remaining budget. `--expert-host-mib N` replaces the automatic
+pin limit for experts.
+The block pins up to `N` MiB until the host refuses a part, and a later startup pin may then fail.
+Under WSL2 host experts read the same budget through `/dev/dxg`; it does not depend on the memory
+WSL2 is given, and without it they pin until the host refuses a part, then give up to 4 GiB of it
+back. The host images of the families with a context cache of their own (Gemma 4,
+Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) pin their budget
+(`--host-cache-mib`, 8 GiB by default) only while shared GPU memory keeps 1 GiB for later pins.
+On Windows and WSL2, Qwen3.8-Flash-Next's family pins pages when it stores or restores images.
+The other families pin at startup in parts of 1 GiB. A pin the host refuses gives back at least 1 GiB of
+the pages no image holds; the budget shrinks to the pages that stayed pinned, and the startup log
+warns how much of it could not be pinned. Windows also charges pinned memory to the commit limit
+(the RAM plus the pagefile), so a small or system-managed pagefile can refuse a pin while RAM is
+free; the error then names the commit limit, and a larger fixed pagefile raises it. Every Windows
+build offers `--wddm-evictable-budget`,
+which sizes the KV cache against the card's memory less the weights and a 512 MiB desktop floor
+instead of what is free at startup, and commits the device arenas at startup. Another process that
+later takes memory makes WDDM page some of this process's memory out, which slows generation until
+it comes back. WDDM may queue a device's copies behind one another whatever their streams. The
+exchange of Flash-Next native host experts, which put a host-to-device copy behind a device-side
+wait for the host, hung under WSL2 with queued copies; it uses mapped host memory and a copy kernel on Windows and under WSL2
+([native host banks](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)). GGUF host experts with staged
 misses, whose service copies the missing experts while a replayed layer waits for them on the
 device, hung while the warm-up prepared the CUDA Graphs on Windows, and so did a copy kernel the
 service launched beside that wait on some drivers (591.59 on an RTX 3060). On Windows and under
@@ -153,12 +174,12 @@ now run on 16 blocks there. This repository has no Windows or WSL2 host:
 `ninfer_qwen4_exp_expert_misses_test` and `ninfer_expert_delivery_test` run both forms on Linux and
 only the kernel under WDDM, where a contributor ran the second on an RTX 4090 D, and Edge0-145B
 with host experts served there with CUDA Graphs. Inkling 2 ran under Windows 11 in a
-[field report](performance/field-reports.md#rtx-3070-ti-windows-11) with eager passes, before its
+[field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-3070-ti-windows-11) with eager passes, before its
 delivery copied with the kernel. With the kernel's copies, Windows 11 users reported Inkling 2
 with host experts serving with CUDA Graphs on two RTX 5060 Ti, and the stall watch ending the
 first graph replays of Inkling 2 (`ninfer_bench`, host experts, an RTX 5070) and the CUDA Graphs'
 warm-up of DeepSeek-V4.1-Flash (disk experts, DSpark, an RTX 5070 Ti) (#444, #357), which is why
-those placements decode eagerly there by default. The [stall message](cli.md#device-stall-watch)
+those placements decode eagerly there by default. The [stall message](https://iamwavecut.github.io/ninfer-all/docs/memory.html#device-stall-watch)
 names the step of each delivery's request and how it copies, and the Engine-ready log the driver
 model and Windows' hardware-accelerated GPU scheduling.
 A process started
@@ -169,23 +190,33 @@ priority to normal before it reads the artifact and logs that it did, or warns w
 EcoQoS (`SetProcessInformation(ProcessPowerThrottling)` for execution speed and timer resolution),
 opens artifact files with `FILE_FLAG_OVERLAPPED` using a per-thread reusable event so concurrent
 reads never serialize on the kernel file-object lock or allocate an event per call, and warns when
-DXGI (or WSL2 `/dev/dxg`) reports dedicated VRAM usage above the WDDM local budget (spilling into
-shared system memory over PCIe). The Windows-only
+DXGI (or WSL2 `/dev/dxg`) reports dedicated VRAM usage above the WDDM local budget.
+The [Flash-Next expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)
+uses this budget when it grows, and the other families' host and disk experts size their layer
+banks and automatic expert caches (and grow an elastic cache) in no more of it than the budget
+less the process's use leaves, on each GPU of expert parallelism. An overrun puts allocations at
+risk of eviction.
+Set process affinity before startup. The CPU expert pool selects an allowed logical CPU
+per physical core in the caller's processor group, with faster cores first.
+
+The Windows-only
 build option, untested:
 
 | option | effect |
 |---|---|
 | `NINFER_DIRECTSTORAGE=ON` | fetches the DirectStorage 1.3 runtime and offers `--disk-kv-directstorage` for disk-tier restores |
 
-The other build options are in the [Linux guide](build-linux.md#build-options).
+The other build options are in the [Linux guide](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#build-options).
 
 ## Run
 
 `scripts\download-model.bat qwen38-27b` fetches the pinned official Qwen3.8-27B artifact and checks
-its size and SHA-256 (`qwen36-27b` and `qwen36-35b-a3b` work the same way), and
-`scripts\run.bat qwen38-27b` serves it with the measured profile; the profiles and their overrides
-are in [launcher profiles](maintainer/launcher-profiles.md). Any other artifact starts with
-`ninfer-serve.exe` and the flags the [launch recipes](recipes.md) give for it, on the command line
+its size and SHA-256, and `scripts\run.bat qwen38-27b` serves it with the measured profile; the
+profiles and their overrides are in [launcher profiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html). Every key
+of `scripts\model-catalog.txt` (`download-model.bat --list`) downloads the same way with what it
+needs, and `run.bat` serves any of its models with its file in `configs\`, options after `--`
+going to the server. Any other artifact starts with
+`ninfer-serve.exe` and the flags the [launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) give for it, on the command line
 or from their file in `configs\`, for example:
 
 ```powershell
@@ -197,7 +228,7 @@ or from their file in `configs\`, for example:
 
 `--kv-capacity auto` sizes the KV pool from the memory left after startup but keeps 1 GiB free;
 on a 24 GB card that serves a desktop, an explicit capacity is easier to predict. The
-[HTTP serving guide](serving.md) and `ninfer-serve.exe --help` cover every option.
+[HTTP serving guide](https://iamwavecut.github.io/ninfer-all/docs/serving.html) and `ninfer-serve.exe --help` cover every option.
 
 ## Release archive
 
@@ -205,26 +236,24 @@ The `Native release` workflow builds two single-CUDA x64 packages with VS 2022 a
 
 | Toolkit | Device images available to each executable |
 |---|---|
-| CUDA 12.9.2 | `70;75;80;86;89` (Volta through Ada) |
+| CUDA 12.9.2 | `60;61;70;75;80;86;89` (Pascal through Ada) |
 | CUDA 13.4.3 | `75;80;86;89;120a` (Turing through consumer Blackwell) |
 
-Each Toolkit compiles its release objects in eight jobs. Every CUDA object retains the complete
-architecture set above. Jobs checkpoint separate HF cache families; a final job restores them,
+Each Toolkit uses up to eight object jobs, depending on the affected sources. The backend
+supports the full architecture set above. Individual kernels need images only for the cards
+that can launch them. Jobs checkpoint separate HF cache families. A final job restores them,
 links the executables and verifies the package. At most eight object jobs run together across
 both Toolkits. Each runner uses two compiler processes with two nvcc optimization threads each,
 to limit the memory pressure observed on the four-CPU Windows runners. This does not establish
 a bound on compilation time for the largest individual source files.
 
-Windows release builds set `NINFER_CUDA_PRUNE_PTX=ON`. NVIDIA's `nvprune` removes PTX from
-the CUDA static archives before linking, retaining machine code for every listed GPU architecture.
-This reduces the image size without recompiling cached objects. These packages do not provide
-PTX fallback for GPUs that cannot run any of their machine-code images. Local builds retain PTX
-by default; enabling this option requires the Toolkit's `nvprune` component.
+Release builds set `NINFER_CUDA_PTX=OFF`: their objects hold machine code only, and the packages
+run on the cards their launchers list. Local builds embed PTX by default
+([build system](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#builds-of-several-architectures)).
 
 The workflow also sets `NINFER_WINDOWS_KERNEL_DLL=ON`: the GGML kernels and the INT8-family
 small-T attention units reside in `ninfer_kernels.dll` inside the selected backend directory.
-The DLL carries the same architecture set. Its GGML objects retain their PTX; the attention units
-come from a pruned archive like the other CUDA archives. The split keeps every PE image within
+The DLL carries the same architecture set. The split keeps every PE image within
 what Windows loads: the loader refuses an image whose `SizeOfImage` exceeds `0x77000000`
 (1904 MiB) with error 193, although the linker accepts up to 2 GiB. In the CUDA 12.9 runtime DLL
 of revision `7a89828a3`, the attention units held 1068 of the 1841 MiB of device code. The DLL
@@ -233,13 +262,13 @@ instantiations, and is staged for apps, the product benchmark and tests. Local b
 the static libraries. The packager checks device images in the kernel DLL and the shared runtime
 DLL.
 
-Every push to `master` cancels the running build, which saves the objects it completed for the
-next run. Feature branches build
+A push to `master` that starts a release cancels the previous release build. That build saves its
+completed objects for the next run. Feature branches build
 only through a manual run, which builds the packages without publication by default. Select
 `publish` on `master` to publish. Both final Windows and both final Linux jobs must pass before
-publication. The workflow creates an source-identified `YYYY-MM-DD.N` release,
-then marks it **latest** after checking every uploaded asset. It leaves an older latest release
-available if compilation, packaging or upload fails. See [release process](maintainer/release-process.md).
+publication. The workflow creates a `YYYY-MM-DD.N` release for the source revision,
+then marks it **latest** after checking every uploaded asset. Earlier releases remain available
+with their original assets. See [release process](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html).
 
 For a local build, `scripts\package-release.ps1` (or `.\scripts\build.ps1 -Package`) derives the
 Toolkit and device images from `CMakeCache.txt`. It requires `cuobjdump` in that Toolkit and `7z`
@@ -259,6 +288,6 @@ validation. The packager reads each device module's `SizeOfImage` and rejects on
 
 The universal name is `ninfer-windows-x64-cuda12.9-13.4-<commit12>`. Each small EXE chooses one backend
 from `backends/cuda12/` and `backends/cuda13/`. Use `--cuda-backend auto|12|13` to override selection.
-`--help` and `--version` need no driver. See the [release process](maintainer/release-process.md)
+`--help` and `--version` need no driver. See the [release process](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html)
 for selection, cache and verification details. A successful startup check does not establish GPU
 correctness or throughput.

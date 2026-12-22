@@ -111,7 +111,7 @@ void require_full_positions(qwen::detail::ProgramImpl& program, std::int32_t row
 
 void run(const char* artifact, SpeculativeBackend backend) {
     DeviceContext device;
-    models::LoadOptions selected;
+    auto selected          = models::load_options(EngineOptions{});
     selected.speculative   = backend;
     selected.proposal_head = ProposalHead::Full;
     auto model             = qwen::load_model(artifact, selected, device);

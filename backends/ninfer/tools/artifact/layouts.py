@@ -15,9 +15,9 @@ from typing import Sequence
 
 
 from .formats import (
-    CODED_BF16_FORMATS,
+    ROW_BLOCK_FORMATS,
     GGUF_FORMATS,
-    CodedBf16Format,
+    RowBlockFormat,
     DirectFormat,
     Fp8RowFormat,
     GgufFormat,
@@ -121,7 +121,7 @@ ROW_INTERLEAVED_V1 = Layout(
     "row_interleaved_v1", 256, frozenset(("fp8_e4m3fn_row_fp16",))
 )
 GGUF_BLOCKS_V1 = Layout("gguf_blocks_v1", 256, frozenset(GGUF_FORMATS))
-ROW_BLOCKS_V1 = Layout("row_blocks_v1", 256, frozenset(CODED_BF16_FORMATS))
+ROW_BLOCKS_V1 = Layout("row_blocks_v1", 256, frozenset(ROW_BLOCK_FORMATS))
 
 LAYOUTS = MappingProxyType(
     {
@@ -311,16 +311,16 @@ def gguf_blocks_geometry(
 
 
 def row_blocks_geometry(
-    format: str | CodedBf16Format, shape: Sequence[int]
+    format: str | RowBlockFormat, shape: Sequence[int]
 ) -> RowBlocksGeometry:
     spec = _format(format)
-    if not isinstance(spec, CodedBf16Format):
-        raise ValueError("row_blocks_v1 requires a 12-bit BF16 format")
+    if not isinstance(spec, RowBlockFormat):
+        raise ValueError("row_blocks_v1 requires a row block format")
     return _row_blocks_geometry("row_blocks_v1", spec, shape)
 
 
 def _row_blocks_geometry(
-    layout: str, spec: GgufFormat | CodedBf16Format, shape: Sequence[int]
+    layout: str, spec: GgufFormat | RowBlockFormat, shape: Sequence[int]
 ) -> RowBlocksGeometry:
     n, k = _shape(shape, rank=2)
     if k % spec.block_elements:

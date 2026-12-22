@@ -33,70 +33,76 @@ set(NINFER_FFMPEG_OPTIONS
   --enable-decoder=h264,hevc,libdav1d,vp8,vp9,mpeg4,mjpeg,png,webp,gif,bmp,ppm,pgm,pbm
   --enable-parser=h264,hevc,av1,vp8,vp9,mpeg4video,mjpeg,png,webp,gif,bmp,pnm)
 
-find_package(PkgConfig REQUIRED)
 find_package(ZLIB REQUIRED)
-find_program(NINFER_MESON meson REQUIRED)
-find_program(NINFER_NINJA NAMES ninja ninja-build REQUIRED)
-find_program(NINFER_MAKE NAMES gmake make REQUIRED)
-set(_ninfer_meson_nasm "")
-set(_ninfer_ffmpeg_nasm "")
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-  # The decoders' x86 SIMD routines are NASM sources.
-  find_program(NINFER_NASM nasm REQUIRED)
-  set(_ninfer_meson_nasm "nasm = '${NINFER_NASM}'\n")
-  set(_ninfer_ffmpeg_nasm "--x86asmexe=${NINFER_NASM}")
-endif()
-
-# Both builds compile through the project's C compiler and its launcher, so a compiler cache
-# serves them as it serves the rest of the build.
-set(_ninfer_media_cc ${CMAKE_C_COMPILER_LAUNCHER} ${CMAKE_C_COMPILER})
-list(JOIN _ninfer_media_cc " " _ninfer_ffmpeg_cc)
-list(TRANSFORM _ninfer_media_cc PREPEND "'")
-list(TRANSFORM _ninfer_media_cc APPEND "'")
-list(JOIN _ninfer_media_cc ", " _ninfer_meson_cc)
-# The inner builds run beside the outer one; a bound keeps a quota-limited host from running a
-# compiler per reported core.
-cmake_host_system_information(RESULT _ninfer_media_jobs QUERY NUMBER_OF_LOGICAL_CORES)
-if(_ninfer_media_jobs GREATER 16)
-  set(_ninfer_media_jobs 16)
-endif()
-
 set(_ninfer_media "${CMAKE_BINARY_DIR}/third_party/media")
-set(_ninfer_media_prefix "${_ninfer_media}/install")
-file(WRITE "${_ninfer_media}/dav1d-native.ini"
-  "[binaries]\nc = [${_ninfer_meson_cc}]\n${_ninfer_meson_nasm}")
-
-ExternalProject_Add(ninfer_dav1d_build
-  URL "${NINFER_MEDIA_SOURCES_DIR}/${NINFER_DAV1D_ARCHIVE}"
-  URL_HASH SHA256=${NINFER_DAV1D_SHA256}
-  PREFIX "${_ninfer_media}/dav1d"
-  CONFIGURE_COMMAND ${CMAKE_COMMAND} -E rm -rf <BINARY_DIR>/meson
-  COMMAND ${NINFER_MESON} setup <BINARY_DIR>/meson <SOURCE_DIR>
-    --native-file ${_ninfer_media}/dav1d-native.ini --prefix=${_ninfer_media_prefix} --libdir=lib
-    ${NINFER_DAV1D_OPTIONS}
-  BUILD_COMMAND ${NINFER_NINJA} -C <BINARY_DIR>/meson -j ${_ninfer_media_jobs}
-  INSTALL_COMMAND ${NINFER_NINJA} -C <BINARY_DIR>/meson install
-  INSTALL_BYPRODUCTS ${_ninfer_media_prefix}/lib/libdav1d.a
-  LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)
-
 set(_ninfer_ffmpeg_libraries avformat avcodec swscale avutil)
-set(_ninfer_ffmpeg_archives ${_ninfer_ffmpeg_libraries})
-list(TRANSFORM _ninfer_ffmpeg_archives REPLACE "(.+)" "${_ninfer_media_prefix}/lib/lib\\1.a")
-ExternalProject_Add(ninfer_ffmpeg_build
-  URL "${NINFER_MEDIA_SOURCES_DIR}/${NINFER_FFMPEG_ARCHIVE}"
-  URL_HASH SHA256=${NINFER_FFMPEG_SHA256}
-  PREFIX "${_ninfer_media}/ffmpeg"
-  DEPENDS ninfer_dav1d_build
-  # Only the dav1d built above may satisfy --enable-libdav1d.
-  CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env --unset=PKG_CONFIG_PATH
-    PKG_CONFIG_LIBDIR=${_ninfer_media_prefix}/lib/pkgconfig
-    <SOURCE_DIR>/configure --prefix=${_ninfer_media_prefix} --cc=${_ninfer_ffmpeg_cc}
-    --pkg-config=${PKG_CONFIG_EXECUTABLE} --pkg-config-flags=--static ${_ninfer_ffmpeg_nasm}
-    ${NINFER_FFMPEG_OPTIONS}
-  BUILD_COMMAND ${NINFER_MAKE} -j${_ninfer_media_jobs}
-  INSTALL_COMMAND ${NINFER_MAKE} install
-  INSTALL_BYPRODUCTS ${_ninfer_ffmpeg_archives}
-  LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)
+if(NINFER_CI_MEDIA)
+  set(_ninfer_media_prefix "${NINFER_CI_MEDIA}/third_party/media/install")
+  file(MAKE_DIRECTORY "${_ninfer_media}")
+else()
+  find_package(PkgConfig REQUIRED)
+  find_program(NINFER_MESON meson REQUIRED)
+  find_program(NINFER_NINJA NAMES ninja ninja-build REQUIRED)
+  find_program(NINFER_MAKE NAMES gmake make REQUIRED)
+  set(_ninfer_meson_nasm "")
+  set(_ninfer_ffmpeg_nasm "")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    # The decoders' x86 SIMD routines are NASM sources.
+    find_program(NINFER_NASM nasm REQUIRED)
+    set(_ninfer_meson_nasm "nasm = '${NINFER_NASM}'\n")
+    set(_ninfer_ffmpeg_nasm "--x86asmexe=${NINFER_NASM}")
+  endif()
+
+  # Both builds compile through the project's C compiler and its launcher, so a compiler cache
+  # serves them as it serves the rest of the build.
+  set(_ninfer_media_cc ${CMAKE_C_COMPILER_LAUNCHER} ${CMAKE_C_COMPILER})
+  list(JOIN _ninfer_media_cc " " _ninfer_ffmpeg_cc)
+  list(TRANSFORM _ninfer_media_cc PREPEND "'")
+  list(TRANSFORM _ninfer_media_cc APPEND "'")
+  list(JOIN _ninfer_media_cc ", " _ninfer_meson_cc)
+  # The inner builds run beside the outer one; a bound keeps a quota-limited host from running a
+  # compiler per reported core.
+  cmake_host_system_information(RESULT _ninfer_media_jobs QUERY NUMBER_OF_LOGICAL_CORES)
+  if(_ninfer_media_jobs GREATER 16)
+    set(_ninfer_media_jobs 16)
+  endif()
+
+  set(_ninfer_media_prefix "${_ninfer_media}/install")
+  file(WRITE "${_ninfer_media}/dav1d-native.ini"
+    "[binaries]\nc = [${_ninfer_meson_cc}]\n${_ninfer_meson_nasm}")
+
+  ExternalProject_Add(ninfer_dav1d_build
+    URL "${NINFER_MEDIA_SOURCES_DIR}/${NINFER_DAV1D_ARCHIVE}"
+    URL_HASH SHA256=${NINFER_DAV1D_SHA256}
+    PREFIX "${_ninfer_media}/dav1d"
+    CONFIGURE_COMMAND ${CMAKE_COMMAND} -E rm -rf <BINARY_DIR>/meson
+    COMMAND ${NINFER_MESON} setup <BINARY_DIR>/meson <SOURCE_DIR>
+      --native-file ${_ninfer_media}/dav1d-native.ini --prefix=${_ninfer_media_prefix} --libdir=lib
+      ${NINFER_DAV1D_OPTIONS}
+    BUILD_COMMAND ${NINFER_NINJA} -C <BINARY_DIR>/meson -j ${_ninfer_media_jobs}
+    INSTALL_COMMAND ${NINFER_NINJA} -C <BINARY_DIR>/meson install
+    INSTALL_BYPRODUCTS ${_ninfer_media_prefix}/lib/libdav1d.a
+    LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)
+
+  set(_ninfer_ffmpeg_archives ${_ninfer_ffmpeg_libraries})
+  list(TRANSFORM _ninfer_ffmpeg_archives REPLACE "(.+)" "${_ninfer_media_prefix}/lib/lib\\1.a")
+  ExternalProject_Add(ninfer_ffmpeg_build
+    URL "${NINFER_MEDIA_SOURCES_DIR}/${NINFER_FFMPEG_ARCHIVE}"
+    URL_HASH SHA256=${NINFER_FFMPEG_SHA256}
+    PREFIX "${_ninfer_media}/ffmpeg"
+    DEPENDS ninfer_dav1d_build
+    # Only the dav1d built above may satisfy --enable-libdav1d.
+    CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env --unset=PKG_CONFIG_PATH
+      PKG_CONFIG_LIBDIR=${_ninfer_media_prefix}/lib/pkgconfig
+      <SOURCE_DIR>/configure --prefix=${_ninfer_media_prefix} --cc=${_ninfer_ffmpeg_cc}
+      --pkg-config=${PKG_CONFIG_EXECUTABLE} --pkg-config-flags=--static ${_ninfer_ffmpeg_nasm}
+      ${NINFER_FFMPEG_OPTIONS}
+    BUILD_COMMAND ${NINFER_MAKE} -j${_ninfer_media_jobs}
+    INSTALL_COMMAND ${NINFER_MAKE} install
+    INSTALL_BYPRODUCTS ${_ninfer_ffmpeg_archives}
+    LOG_CONFIGURE ON LOG_BUILD ON LOG_INSTALL ON LOG_OUTPUT_ON_FAILURE ON)
+
+endif()
 
 # Imported targets must name an existing include directory when the build is generated.
 file(MAKE_DIRECTORY "${_ninfer_media_prefix}/include")
@@ -118,7 +124,9 @@ set_target_properties(ninfer_ffmpeg_avformat PROPERTIES
 add_library(ninfer_ffmpeg INTERFACE)
 target_include_directories(ninfer_ffmpeg SYSTEM INTERFACE "${_ninfer_media_prefix}/include")
 target_link_libraries(ninfer_ffmpeg INTERFACE ninfer_ffmpeg_avformat ninfer_ffmpeg_swscale)
-add_dependencies(ninfer_ffmpeg ninfer_ffmpeg_build)
+if(NOT NINFER_CI_MEDIA)
+  add_dependencies(ninfer_ffmpeg ninfer_ffmpeg_build)
+endif()
 set(NINFER_FFMPEG_TARGET ninfer_ffmpeg)
 
 # scripts/package-linux-release.py ships each archive with its licence and records this.

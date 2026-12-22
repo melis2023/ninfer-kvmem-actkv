@@ -9,6 +9,7 @@
 
 #include "core/device_launch.h"
 #include "models/dexter/kernels.h"
+#include "ops/common/device_route_lookup.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 
@@ -362,13 +363,31 @@ inline int multiprocessors() {
     return count;
 }
 
-template <int M, int K, class Tile, class Output>
+template <int M, int K, class Tile, class Output, bool Banded>
 __global__ void __launch_bounds__(Tile::kThreads, Tile::kBlocks)
     int8_product_kernel(Int8Rows x, Int8Matrix weight, Output output, int tokens) {
-    // The last tokens first: their blocks may be the long ones.
     constexpr int columns = M / Tile::kRows;
-    const int m0          = blockIdx.x % columns * Tile::kRows;
-    const int n0          = tokens - (int(blockIdx.x) / columns + 1) * Tile::kTokens;
+    const int block = int(blockIdx.x);
+    int column, tile;
+    if constexpr (Banded) {
+        // Visit the token tiles of one weight tile together. Limit each band to 16 tiles
+        // and 1 MiB of activation codes. The last band can have fewer tiles.
+        constexpr int capacity = (1024 * 1024) / (Tile::kTokens * K);
+        static_assert(capacity > 0);
+        constexpr int width = capacity < 16 ? capacity : 16;
+        const int band      = block / (columns * width);
+        const int first     = band * width;
+        const int length    = min(width, tokens / Tile::kTokens - first);
+        const int offset    = block - first * columns;
+        column              = offset / length;
+        tile                = first + offset % length;
+    } else {
+        // Launch all blocks for the last tokens first. Their fine codes take longer.
+        column = blockIdx.x % columns;
+        tile   = block / columns;
+    }
+    const int m0 = column * Tile::kRows;
+    const int n0 = tokens - (tile + 1) * Tile::kTokens;
     if constexpr (Tile::kFine) {
         if (n0 >= x.fine_from) {
             int8_product_block<M, K, Tile, typename Tile::FineRingType, true>(x, weight, output,
@@ -383,7 +402,14 @@ __global__ void __launch_bounds__(Tile::kThreads, Tile::kBlocks)
 template <int M, int K, class Tile, class Output>
 void int8_product_over(const Int8Rows& x, const Int8Matrix& weight, const Output& output, int count,
                        cudaStream_t stream) {
-    constexpr auto kernel = int8_product_kernel<M, K, Tile, Output>;
+    auto kernel = int8_product_kernel<M, K, Tile, Output, false>;
+    if constexpr (M * K > 2 * 1024 * 1024) {
+        // Keep short passes on the original kernel, including a cached cursor step.
+        if (count > 4 * kTile &&
+            ops::device_route_schedule("dexter_int8_product", count) == "banded") {
+            kernel = int8_product_kernel<M, K, Tile, Output, true>;
+        }
+    }
     constexpr int shared  = Tile::kShared;
     if constexpr (shared > 48 * 1024) { ninfer::raise_dynamic_shared_memory(kernel, shared); }
     kernel<<<M / Tile::kRows*(count / Tile::kTokens), Tile::kThreads, shared, stream>>>(

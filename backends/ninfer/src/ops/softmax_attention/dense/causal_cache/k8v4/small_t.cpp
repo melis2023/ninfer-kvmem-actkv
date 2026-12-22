@@ -11,6 +11,7 @@
 #include "ops/softmax_attention/dense/causal_cache/small_t_invocation.h"
 #include "ops/softmax_attention/dense/causal_cache/small_t_quantized_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/small_t_reduce_launch.h"
+#include "ops/softmax_attention/dense/causal_cache/sm60/small_t_launch.h"
 #include "ops/softmax_attention/dense/causal_cache/sm70/small_t_quant_launch.h"
 
 #include <cstdint>
@@ -33,6 +34,12 @@ void causal_attention_small_t_k8v4_launch_for(const Tensor& q, CacheInput input,
         small_t_partial_launch(q, positions, scale, cache, invocation, logical_capacity, splits,
                                partial_acc, partial_m, partial_l, stream);
     const auto launch_partial = [&] {
+#if defined(NINFER_TIER_PASCAL)
+        if (current_device_pascal()) {
+            launch_small_t_quantized_sm60<Geometry, CacheInput, true, false>(partial, input);
+            return;
+        }
+#endif
 #if defined(NINFER_TIER_VOLTA)
         if (current_device_volta()) {
             // Volta's own kernel (sm70/small_t_quant.cuh): the same grid, splits and partial

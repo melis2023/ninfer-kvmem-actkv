@@ -376,7 +376,7 @@ void flash_next_case(int tokens, bool counter, std::mt19937& rng) {
     Tensor t_ids(ids.p, DType::I32, {kTop, tokens});
     Tensor t_weights(weights.p, DType::FP32, {kTop, tokens});
     Tensor t_shared(shared.p, DType::FP32, {tokens});
-    WorkspaceArena workspace(ops::moe_route_workspace_bytes(tokens, kExperts));
+    WorkspaceArena workspace(ops::moe_route_workspace_bytes(tokens, kExperts, kHidden));
     ops::moe_route(t_m, t_router, t_gate, workspace, t_ids, t_weights, t_shared, nullptr,
                    counter ? static_cast<std::uint32_t*>(done.p) : nullptr, held.bias);
     check(cudaDeviceSynchronize(), "moe_route");

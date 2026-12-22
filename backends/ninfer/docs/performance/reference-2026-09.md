@@ -5,6 +5,9 @@ the models' full 262,144-token window where the card holds it, with this line's 
 route profile of each card (built in), `--gdn-state-fp16`, text only, one request at a time unless a
 section says otherwise.
 
+For Qwen3.8 GSQ-RCO IQ3_S and Bonsai **2.5**, see the [December comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html).
+The September tables use the official Qwen3.8 weights and Bonsai **2**.
+
 ## RTX 5090
 
 ### Ternary Bonsai 2 27B
@@ -703,7 +706,7 @@ node.
 
 **Software.** This repository at the commit that ships the built-in profiles, built for the card
 (`sm_86`, `sm_89`, `sm_120a` on the `mma.sync` path), CUDA 13.1. Artifacts:
-[Ternary-Bonsai-2-27B-NInfer-v3](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-v3) and
+[Ternary-Bonsai-2-27B-NInfer-all](https://huggingface.co/WaveCut/Ternary-Bonsai-2-27B-NInfer-all) and
 [Qwen3.8-27B-NInfer](https://huggingface.co/neroued/Qwen3.8-27B-NInfer) (`groupwise-int`).
 
 **Server.** `ninfer-serve <artifact> --max-context W --kv-capacity W --max-concurrency 1 --kv-dtype KV

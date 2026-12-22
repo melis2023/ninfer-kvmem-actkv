@@ -15,6 +15,7 @@
 
 namespace ninfer::ops {
 
+
 // The segment of invariant reductions for an engine whose calls see at most `max_context` keys:
 // the fewest keys, a multiple of the 64-key page, that keep every window within the small-T
 // launch's split capacity.
@@ -80,10 +81,11 @@ namespace ninfer::ops {
 /**
  * Dense, non-causal single-segment attention.
  *
- * The registered profile is D=72, Hq=Hkv=16, scale=1/sqrt(72). q/k/v are BF16 [72,16,T]
- * with contiguous feature and head dimensions; their token stride may be padded. out is contiguous
- * BF16 [72,16,T]. Every query attends all T keys. q/k/v/out are mutually non-overlapping, inputs
- * are unchanged, out is completely overwritten, and the Op has no persistent state side effect.
+ * The registered profiles are D=64, D=72, D=96 and D=128, Hq=Hkv=16, scale=1/sqrt(D). q/k/v are
+ * BF16 [D,16,T] with contiguous feature and head dimensions; their token stride may be padded.
+ * out is contiguous BF16 [D,16,T]. Every query attends all T keys. q/k/v/out are mutually
+ * non-overlapping, inputs are unchanged, out is completely overwritten, and the Op has no
+ * persistent state side effect.
  * The single segment needs no transient workspace.
  */
 void softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
@@ -91,7 +93,7 @@ void softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                        Tensor& out, cudaStream_t stream);
 
 /**
- * Packed block-diagonal dense attention for the same D72/H16 profile.
+ * Packed block-diagonal dense attention for the same D64, D72, D96 and D128 profiles of 16 heads.
  *
  * cu_seqlens is contiguous device I32 [S+1], starts at 0, ends at T, and is strictly increasing.
  * Each range [cu_seqlens[s],cu_seqlens[s+1]) is an independent non-causal segment; no score crosses

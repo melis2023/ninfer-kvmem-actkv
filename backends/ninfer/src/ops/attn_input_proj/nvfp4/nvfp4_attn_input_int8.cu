@@ -97,9 +97,9 @@ void nvfp4_attn_input_int8_launch(const Tensor& x, const Weight& weight, Tensor&
     // The interleaved plane the MMQ mainloop reads and the two separated planes the grouped
     // mainloop reads cost the same bytes per token; only the quantiser that fills them differs.
     const bool mmq_route  = mmq::select(kCols, tokens, table);
-    // Below the crossover the MMVQ-shaped mainloop reads these same two planes, so it needs no
-    // second quantisation pass and none of the interleaved form's routing.
-    const bool mmvq_route = mmvq::select(tokens);
+    // In the row-form band the narrow kernel (or the legacy MMVQ-shaped port) reads these same
+    // two planes, so it needs no second quantisation pass and none of the interleaved form's routing.
+    const bool mmvq_route = narrow::row_form(tokens, table);
     DeviceSpan codes;
     DeviceSpan scales;
     if (mmq_route) {
@@ -147,7 +147,7 @@ void nvfp4_attn_input_int8_fused_norm_launch(const Tensor& residual, const Tenso
 
     auto scope = workspace.scope();
     const bool mmq_route  = mmq::select(kCols, tokens, table);
-    const bool mmvq_route = mmvq::select(tokens);
+    const bool mmvq_route = narrow::row_form(tokens, table);
     if (mmq_route) {
         throw std::invalid_argument(
             "nvfp4 attn_input_proj int8 fused: the interleaved MMQ plane is the own chain's");

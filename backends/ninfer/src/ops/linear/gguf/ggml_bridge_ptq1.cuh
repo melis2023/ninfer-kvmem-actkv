@@ -4,40 +4,74 @@
 // blocks (ggml-common.h block_ptq1_0). A lane takes whole 128-value blocks: its qs words hold their
 // values in value order (word g of qs[0..15], digit t: values 16 t + 4 g ..; word g of qs[16..23]:
 // values 80 + 8 t + 4 g ..), so walking a word's five base-3 digits in turn yields the words of the
-// activation's four 32-value slices in turn, and no lane ever decodes a digit it does not use. The
-// vector kernel's slice decoders (ggml_bridge_vec.cuh) give each lane one slice; here a slice's
-// eight words would come from different words and digits per slice, which a warp would run as four
-// divergent paths.
+// activation's four 32-value slices in turn, and no lane ever decodes a digit it does not use.
 //
-// A row set is two weight rows (two consecutive rows, or a fused product's gate row and its up row)
-// that share their activation loads; G lanes take a row set, lane q its blocks q, q + G, ..., where
-// G is 8, or 16 or 32 when a product's row sets are too few to keep the SMs busy or a lane would walk
-// too many blocks (group_lanes). The
-// activation is transposed (gguf::vector_activation_transposed): the lanes of a row set read
-// neighbouring 16 bytes of one plane, and each slice's (d, sum) pair comes from one load of a block's
-// four (16 bytes) or, on Blackwell, from its own (4 bytes; kSliceScales). Each
-// slice's integer dot is exact: the {0, 1, 2} digits' dot less the slice's exact sum of
-// activations, which the activation carries, equal to the dot of the digits less one. The float
-// sums then run slice by slice and block by block, each lane its blocks in order, and the G lanes'
-// sums meet in a butterfly.
+// Where the card's profile names it, the staged schedule copies single-column weights to shared
+// memory with cp.async.cg (sm_80 and newer).
+// Both schedules use the same reduction groups and sum the same slices in the same order.
 
+#include "../../common/device_route_lookup.h"
+#include "../../common/device_tier.h"
 #include "ggml_bridge_vec_launch.cuh"
 #include "../../../core/pdl_arch.cuh"
 
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 
 namespace ninfer::ops::gguf::detail::ptq1 {
 
-inline constexpr int kWarps       = 4;
+inline constexpr int kWarps           = 4;
 // Blocks per SM that one launch of several products may hold (ggml_bridge_vec.cuh
 // kVecJobsBlocksPerSm, whose measurements set it).
 inline constexpr int kJobsBlocksPerSm = 10;
-inline constexpr int kBlockValues = 128;
-inline constexpr int kBlockBytes  = 28;
-inline constexpr int kBlockWords  = kBlockBytes / 4;
+inline constexpr int kBlockValues     = 128;
+inline constexpr int kBlockBytes      = 28;
+inline constexpr int kBlockWords      = kBlockBytes / 4;
 // Columns this kernel takes in one launch.
-inline constexpr int kMaxColumns  = 8;
+inline constexpr int kMaxColumns      = 8;
+
+[[nodiscard]] inline bool use_staged(int columns) {
+    // The tier is the loaded image's: a driver can JIT older PTX, which has no cp.async.
+    const DeviceTier tier = current_device_tier();
+    return (tier == DeviceTier::Ampere || tier == DeviceTier::Blackwell) &&
+           device_route_schedule("gguf_vector/ptq1_0", columns) == "staged";
+}
+
+__device__ __forceinline__ void cp_async_cg_16(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const std::uint32_t dst = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(gmem_src)
+                 : "memory");
+#else
+    (void)smem_dst;
+    (void)gmem_src;
+#endif
+}
+
+__device__ __forceinline__ void cp_async_ca_4(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const std::uint32_t dst = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(dst), "l"(gmem_src)
+                 : "memory");
+#else
+    (void)smem_dst;
+    (void)gmem_src;
+#endif
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+#endif
+}
 
 // The digits still to come of four bytes, each byte as ((byte * 3^t) mod 256) in a 16-bit lane:
 // bytes 0 and 1 in `lo`, bytes 2 and 3 in `hi`. A lane times three stays below 2^16.
@@ -117,7 +151,7 @@ __device__ __forceinline__ void slice_words(Block& blk, std::uint32_t (&w)[8]) {
         w[3] = next(blk.b[1]);
         w[4] = next<true>(blk.b[0]);
         w[5] = next<true>(blk.b[1]);
-        std::uint32_t h      = blk.h;
+        std::uint32_t h        = blk.h;
         const std::uint32_t p0 = h * 3u;
         h                      = p0 & 0x00FF00FFu;
         const std::uint32_t p1 = h * 3u;
@@ -133,7 +167,7 @@ __device__ __forceinline__ void slice_words(Block& blk, std::uint32_t (&w)[8]) {
 __device__ __forceinline__ int dot8(const std::uint32_t (&w)[8], const int (&a)[8]) {
     int acc = 0;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) { acc = __dp4a(int(w[i]), a[i], acc); }
+    for (int i = 0; i < 8; ++i) { acc = ggml_cuda_dp4a(int(w[i]), a[i], acc); }
     return acc;
 }
 
@@ -188,6 +222,115 @@ __device__ __forceinline__ void slice(const VecArgs& p, int planes, int blk_inde
     }
 }
 
+// Helpers for the T=1 staged path (lazy tail unpack + fused dp4a).
+__device__ __forceinline__ int4 load_plane1(const VecArgs& p, int planes, int blk_index,
+                                            int plane) {
+    const auto* q = reinterpret_cast<const int4*>(p.qs) + blk_index;
+    return __ldg(q + plane * planes);
+}
+
+template <bool Last>
+__device__ __forceinline__ void dot_a4_1(Walk (&a)[4], const int4& v, int& acc) {
+    acc = ggml_cuda_dp4a(int(next<Last>(a[0])), v.x, acc);
+    acc = ggml_cuda_dp4a(int(next<Last>(a[1])), v.y, acc);
+    acc = ggml_cuda_dp4a(int(next<Last>(a[2])), v.z, acc);
+    acc = ggml_cuda_dp4a(int(next<Last>(a[3])), v.w, acc);
+}
+
+__device__ __forceinline__ void dot_b4_1(Walk (&b)[2], const int4& v, int& acc) {
+    acc = ggml_cuda_dp4a(int(next(b[0])), v.x, acc);
+    acc = ggml_cuda_dp4a(int(next(b[1])), v.y, acc);
+    acc = ggml_cuda_dp4a(int(next(b[0])), v.z, acc);
+    acc = ggml_cuda_dp4a(int(next(b[1])), v.w, acc);
+}
+
+__device__ __forceinline__ void dot_tail4_1(Walk (&b)[2], std::uint32_t w6, const int4& v,
+                                            int& acc) {
+    acc                    = ggml_cuda_dp4a(int(next<true>(b[0])), v.x, acc);
+    acc                    = ggml_cuda_dp4a(int(next<true>(b[1])), v.y, acc);
+    std::uint32_t h        = __byte_perm(w6, 0, 0x4140);
+    const std::uint32_t p0 = h * 3u;
+    h                      = p0 & 0x00FF00FFu;
+    const std::uint32_t p1 = h * 3u;
+    h                      = p1 & 0x00FF00FFu;
+    acc                    = ggml_cuda_dp4a(int(__byte_perm(p0, p1, 0x7531)), v.z, acc);
+    const std::uint32_t p2 = h * 3u;
+    h                      = p2 & 0x00FF00FFu;
+    const std::uint32_t p3 = h * 3u;
+    acc                    = ggml_cuda_dp4a(int(__byte_perm(p2, p3, 0x7531)), v.w, acc);
+}
+
+template <int S>
+__device__ __forceinline__ void slice_finish1(const int4& scales, const int (&dot)[2],
+                                              float (&part)[2]) {
+    const int pair = component(scales, S);
+    const float d  = __half2float(__ushort_as_half(static_cast<unsigned short>(pair & 0xFFFF)));
+    const int sum  = pair >> 16;
+    part[0]        = fmaf(d, float(dot[0] - sum), part[0]);
+    part[1]        = fmaf(d, float(dot[1] - sum), part[1]);
+}
+
+__device__ __forceinline__ void compute_block_pair1(const VecArgs& p, int nb, int blk_index,
+                                                    Walk (&a)[2][4],
+                                                    const std::uint32_t (&tail)[2][3],
+                                                    float (&acc)[2]) {
+    float part[2]     = {0.0f, 0.0f};
+    const int4 scales = __ldg(reinterpret_cast<const int4*>(p.ds) + blk_index);
+
+    {
+        int dot[2] = {0, 0};
+        int4 v     = load_plane1(p, nb, blk_index, 0);
+        dot_a4_1<false>(a[0], v, dot[0]);
+        dot_a4_1<false>(a[1], v, dot[1]);
+        v = load_plane1(p, nb, blk_index, 1);
+        dot_a4_1<false>(a[0], v, dot[0]);
+        dot_a4_1<false>(a[1], v, dot[1]);
+        slice_finish1<0>(scales, dot, part);
+    }
+    {
+        int dot[2] = {0, 0};
+        int4 v     = load_plane1(p, nb, blk_index, 2);
+        dot_a4_1<false>(a[0], v, dot[0]);
+        dot_a4_1<false>(a[1], v, dot[1]);
+        v = load_plane1(p, nb, blk_index, 3);
+        dot_a4_1<false>(a[0], v, dot[0]);
+        dot_a4_1<false>(a[1], v, dot[1]);
+        slice_finish1<1>(scales, dot, part);
+    }
+    Walk b[2][2];
+    {
+        int dot[2] = {0, 0};
+        int4 v     = load_plane1(p, nb, blk_index, 4);
+        dot_a4_1<true>(a[0], v, dot[0]);
+        dot_a4_1<true>(a[1], v, dot[1]);
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            b[r][0] = start(tail[r][0]);
+            b[r][1] = start(tail[r][1]);
+        }
+        v = load_plane1(p, nb, blk_index, 5);
+        dot_b4_1(b[0], v, dot[0]);
+        dot_b4_1(b[1], v, dot[1]);
+        slice_finish1<2>(scales, dot, part);
+    }
+    {
+        int dot[2] = {0, 0};
+        int4 v     = load_plane1(p, nb, blk_index, 6);
+        dot_b4_1(b[0], v, dot[0]);
+        dot_b4_1(b[1], v, dot[1]);
+        v = load_plane1(p, nb, blk_index, 7);
+        dot_tail4_1(b[0], tail[0][2], v, dot[0]);
+        dot_tail4_1(b[1], tail[1][2], v, dot[1]);
+        slice_finish1<3>(scales, dot, part);
+    }
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const float d =
+            __half2float(__ushort_as_half(static_cast<unsigned short>(tail[r][2] >> 16)));
+        acc[r] = fmaf(d, part[r], acc[r]);
+    }
+}
+
 // Warps an SM below which a product's row sets take more lanes each: a lane's blocks follow one
 // another, and too few warps leave the SM waiting on them (RTX 5090, the untransposed activation:
 // K = 17408 over 5120 rows took 14.9 us at 16 lanes a row set, 20.9 us at 8, 16.1 us at 32; 10240
@@ -230,7 +373,6 @@ __device__ __forceinline__ void set_rows(const VecArgs& p, int set, int (&row)[2
     }
 }
 
-// A dependent launch's first weight lines before it waits (sm_90+), as vec::prefetch_first_rows.
 template <bool Fused>
 __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block, int group) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -256,15 +398,15 @@ __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block,
 #endif
 }
 
-// The row sets block `block` of `blocks` takes: each warp 32 / group of them at a time.
+// The compiled route: direct __ldg reads, no shared memory.
 template <int T, bool Fused>
 __device__ __forceinline__ void rows(const VecArgs& p, int block, int blocks, int group) {
-    const int warp   = threadIdx.x >> 5;
-    const int lane   = threadIdx.x & 31;
-    const int per    = 32 / group;
-    const int q      = lane % group;
-    const int nb     = p.k / kBlockValues;
-    const int sets   = row_sets(p.rows, Fused);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int per  = 32 / group;
+    const int q    = lane % group;
+    const int nb   = p.k / kBlockValues;
+    const int sets = row_sets(p.rows, Fused);
     for (int set0 = (block * kWarps + warp) * per; set0 < sets; set0 += blocks * kWarps * per) {
         const int mine = set0 + lane / group;
         int row[2];
@@ -283,7 +425,6 @@ __device__ __forceinline__ void rows(const VecArgs& p, int block, int blocks, in
             for (int r = 0; r < 2; ++r) { load_block(base[r] + std::int64_t(q) * kBlockBytes, cur[r]); }
         }
         for (int b = q; b < nb; b += group) {
-            // The next block's words are in flight while this one is decoded.
             std::uint32_t nxt[2][kBlockWords];
             if (b + group < nb) {
 #pragma unroll
@@ -332,7 +473,6 @@ __device__ __forceinline__ void rows(const VecArgs& p, int block, int blocks, in
             }
         }
         if (mine >= sets) { continue; }
-        // Lane q of the set stores the columns j = q mod group.
 #pragma unroll
         for (int j = 0; j < T; ++j) {
             if (j % group != q) { continue; }
@@ -346,6 +486,122 @@ __device__ __forceinline__ void rows(const VecArgs& p, int block, int blocks, in
     }
 }
 
+template <int Group>
+__device__ __forceinline__ void issue_chunk(std::uint32_t (&smem_warp)[2][32 * kBlockWords],
+                                            const std::uint8_t* base0, const std::uint8_t* base1,
+                                            int b0, int nb, int g_id, int q, bool aligned16) {
+    const int blocks_left      = min(Group, nb - b0);
+    const int smem_off         = g_id * Group * kBlockWords;
+    const std::int64_t bo      = std::int64_t(b0) * kBlockBytes;
+    const std::uint8_t* src[2] = {base0 + bo, base1 + bo};
+    if (aligned16 && ((blocks_left & 3) == 0)) {
+        const int n16 = (blocks_left * kBlockWords) >> 2;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            std::uint32_t* dst = smem_warp[r] + smem_off;
+            if (q < n16) { cp_async_cg_16(dst + 4 * q, src[r] + 16 * q); }
+            if (q + Group < n16) {
+                cp_async_cg_16(dst + 4 * (q + Group), src[r] + 16 * (q + Group));
+            }
+        }
+    } else {
+        const int n4 = blocks_left * kBlockWords;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            std::uint32_t* dst = smem_warp[r] + smem_off;
+#pragma unroll
+            for (int i = 0; i < kBlockWords; ++i) {
+                const int idx = i * Group + q;
+                if (idx < n4) { cp_async_ca_4(dst + idx, src[r] + 4 * idx); }
+            }
+        }
+    }
+    cp_async_commit();
+}
+
+// The staged T=1 cp.async.cg kernel, with 7 KiB of shared memory.
+template <bool Fused, int Group>
+__launch_bounds__(kWarps * 32, 6) __global__ void staged_kernel(VecArgs p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int warp       = threadIdx.x >> 5;
+    const int lane       = threadIdx.x & 31;
+    constexpr int per    = 32 / Group;
+    const int q          = lane & (Group - 1);
+    const int g_id       = lane >> (Group == 8 ? 3 : Group == 16 ? 4 : 5);
+    const int nb         = p.k / kBlockValues;
+    const int sets       = row_sets(p.rows, Fused);
+    const int first_set0 = (int(blockIdx.x) * kWarps + warp) * per;
+    const int stride     = int(gridDim.x) * kWarps * per;
+    if (first_set0 >= sets) { return; }
+
+    __shared__ __align__(16) std::uint32_t smem[kWarps][2][32 * kBlockWords];
+    const bool aligned16 =
+        ((reinterpret_cast<std::uintptr_t>(p.weight) & 15u) == 0u) && ((p.row_bytes & 15) == 0);
+
+    int row[2];
+    set_rows<Fused>(p, min(first_set0 + g_id, sets - 1), row);
+    const std::uint8_t* base[2] = {p.weight + std::int64_t(row[0]) * p.row_bytes,
+                                   p.weight + std::int64_t(row[1]) * p.row_bytes};
+    issue_chunk<Group>(smem[warp], base[0], base[1], 0, nb, g_id, q, aligned16);
+
+    for (int set0 = first_set0; set0 < sets; set0 += stride) {
+        const int mine                   = set0 + g_id;
+        float acc[2]                     = {0.0f, 0.0f};
+        const std::uint8_t* next_base[2] = {nullptr, nullptr};
+        const bool has_next_set          = (set0 + stride < sets);
+        for (int b0 = 0; b0 < nb; b0 += Group) {
+            cp_async_wait<0>();
+            __syncwarp();
+            const int b = b0 + q;
+            Walk a[2][4];
+            std::uint32_t tail[2][3];
+            if (b < nb) {
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const std::uint32_t* s = smem[warp][r] + lane * kBlockWords;
+#pragma unroll
+                    for (int g = 0; g < 4; ++g) { a[r][g] = start(s[g]); }
+                    tail[r][0] = s[4];
+                    tail[r][1] = s[5];
+                    tail[r][2] = s[6];
+                }
+            }
+            __syncwarp();
+            if (b0 + Group < nb) {
+                issue_chunk<Group>(smem[warp], base[0], base[1], b0 + Group, nb, g_id, q,
+                                   aligned16);
+            } else if (has_next_set) {
+                int nrow[2];
+                set_rows<Fused>(p, min(set0 + stride + g_id, sets - 1), nrow);
+                next_base[0] = p.weight + std::int64_t(nrow[0]) * p.row_bytes;
+                next_base[1] = p.weight + std::int64_t(nrow[1]) * p.row_bytes;
+                issue_chunk<Group>(smem[warp], next_base[0], next_base[1], 0, nb, g_id, q,
+                                   aligned16);
+            }
+            if (b < nb) { compute_block_pair1(p, nb, b, a, tail, acc); }
+        }
+        base[0] = next_base[0];
+        base[1] = next_base[1];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+#pragma unroll
+            for (int o = Group / 2; o > 0; o >>= 1) {
+                acc[r] += __shfl_xor_sync(0xFFFFFFFFu, acc[r], o);
+            }
+        }
+        if (mine >= sets || q != 0) { continue; }
+        if constexpr (Fused) {
+            vec_store(p.out, mine, 0, vec_gate(acc[0], p.out.activation) * acc[1]);
+        } else {
+            vec_store(p.out, 2 * mine, 0, acc[0]);
+            if (2 * mine + 1 < p.rows) { vec_store(p.out, 2 * mine + 1, 0, acc[1]); }
+        }
+    }
+#else
+    (void)p;
+#endif
+}
+
 template <int T, bool Fused>
 __launch_bounds__(kWarps * 32) __global__ void kernel(VecArgs p, int group) {
     if (p.prefetch) { prefetch_first_rows<Fused>(p, int(blockIdx.x), group); }
@@ -353,13 +609,10 @@ __launch_bounds__(kWarps * 32) __global__ void kernel(VecArgs p, int group) {
     rows<T, Fused>(p, blockIdx.x, gridDim.x, group);
 }
 
-// Each product's lanes a row set, as it would take them alone.
 struct Groups {
     int lanes[kMaxVecJobs];
 };
 
-// Up to kMaxVecJobs products of one K in one launch: blocks [p.first[j], p.first[j + 1]) take
-// product j's row sets as kernel() takes a product's.
 template <int T>
 __launch_bounds__(kWarps * 32) __global__ void jobs_kernel(VecJobs p, Groups groups) {
     const int b = blockIdx.x;
@@ -397,20 +650,38 @@ int resident_blocks(Kernel kernel) {
     return (row_sets(rows, fused) + per_block - 1) / per_block;
 }
 
+template <bool Fused, int Group>
+void launch_staged_group(const VecArgs& args, cudaStream_t stream) {
+    static const int resident = resident_blocks(staged_kernel<Fused, Group>);
+    const int blocks =
+        std::min(launch_blocks(args.rows, Fused, Group), resident * device_facts().sm_count);
+    VecArgs a  = args;
+    a.prefetch = false;
+    ninfer::pdl::launch_arch(blocks, kWarps * 32, 0, stream, staged_kernel<Fused, Group>, a);
+    check(cudaGetLastError(), "ptq1 vector product launch");
+}
+
 template <int T, bool Fused>
 void launch(const VecArgs& args, cudaStream_t stream) {
+    const int group = group_lanes(args.k, row_sets(args.rows, Fused));
+    if constexpr (T == 1) {
+        if (use_staged(T)) {
+            switch (group) {
+            case 8: return launch_staged_group<Fused, 8>(args, stream);
+            case 16: return launch_staged_group<Fused, 16>(args, stream);
+            default: return launch_staged_group<Fused, 32>(args, stream);
+            }
+        }
+    }
     static const int resident = resident_blocks(kernel<T, Fused>);
-    const int group           = group_lanes(args.k, row_sets(args.rows, Fused));
     const int blocks =
         std::min(launch_blocks(args.rows, Fused, group), resident * device_facts().sm_count);
-    VecArgs a   = args;
-    a.prefetch  = ninfer::pdl::arch_dependent(stream);
+    VecArgs a  = args;
+    a.prefetch = ninfer::pdl::arch_dependent(stream);
     ninfer::pdl::launch_arch(blocks, kWarps * 32, 0, stream, kernel<T, Fused>, a, group);
     check(cudaGetLastError(), "ptq1 vector product launch");
 }
 
-// Products share a launch while their blocks fit kJobsBlocksPerSm per SM, as the vector
-// kernel's jobs_launch; a product left alone takes the one-product kernel.
 template <int T>
 void jobs_launch(const VecJobs& args, cudaStream_t stream) {
     static const int resident = resident_blocks(jobs_kernel<T>);
@@ -418,9 +689,9 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
     for (int i = 0; i < args.count; ++i) {
         group[i] = group_lanes(args.job[i].k, row_sets(args.job[i].rows, false));
     }
-    const int budget          = kJobsBlocksPerSm * device_facts().sm_count;
-    const int cap             = resident * device_facts().sm_count;
-    const bool prefetch       = ninfer::pdl::arch_dependent(stream);
+    const int budget    = kJobsBlocksPerSm * device_facts().sm_count;
+    const int cap       = resident * device_facts().sm_count;
+    const bool prefetch = ninfer::pdl::arch_dependent(stream);
     for (int begin = 0; begin < args.count;) {
         int end    = begin + 1;
         int blocks = launch_blocks(args.job[begin].rows, false, group[begin]);
@@ -437,7 +708,7 @@ void jobs_launch(const VecJobs& args, cudaStream_t stream) {
         }
         VecJobs part{};
         Groups lanes{};
-        part.count = end - begin;
+        part.count            = end - begin;
         int want[kMaxVecJobs] = {}, total = 0;
         for (int i = 0; i < part.count; ++i) {
             part.job[i]          = args.job[begin + i];

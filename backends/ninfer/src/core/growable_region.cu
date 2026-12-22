@@ -9,12 +9,56 @@
 
 namespace ninfer {
 
+GranulePool::GranulePool(std::size_t granules, int device) : device_(device) {
+    granule_ = vmm::granularity(device);
+    if (granule_ == 0) {
+        throw std::invalid_argument("a granule pool requires CUDA virtual memory management on "
+                                    "device " + std::to_string(device));
+    }
+    vmm::ensure_driver_initialized();
+    CUmemAllocationProp prop{};
+    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id   = device;
+    free_.reserve(granules);
+    try {
+        for (std::size_t i = 0; i < granules; ++i) {
+            CUmemGenericAllocationHandle handle{};
+            vmm::check_device_allocation(cuMemCreate(&handle, granule_, &prop, 0),
+                                         "cuMemCreate(granule pool)");
+            free_.push_back(handle);
+        }
+    } catch (...) {
+        for (const auto handle : free_) { (void)cuMemRelease(handle); }
+        throw;
+    }
+    total_ = granules;
+}
+
+GranulePool::~GranulePool() {
+    // Every region that maps from the pool has given its granules back.
+    for (const auto handle : free_) { (void)cuMemRelease(handle); }
+}
+
+CUmemGenericAllocationHandle GranulePool::take() noexcept {
+    if (free_.empty()) { return 0; }
+    const auto handle = free_.back();
+    free_.pop_back();
+    return handle;
+}
+
+void GranulePool::give(CUmemGenericAllocationHandle handle) noexcept { free_.push_back(handle); }
+
 GrowableRegion::GrowableRegion(std::size_t bytes, Options options) : options_(std::move(options)) {
     if (bytes == 0) { throw std::invalid_argument("a growable region must not be empty"); }
     granule_ = vmm::granularity(options_.device);
     if (granule_ == 0) {
         throw std::invalid_argument("a growable region requires CUDA virtual memory management "
                                     "on device " + std::to_string(options_.device));
+    }
+    if (options_.pool != nullptr &&
+        (options_.pool->device() != options_.device || options_.pool->granule() != granule_)) {
+        throw std::invalid_argument("a growable region maps from a pool of another device");
     }
     bytes_ = (bytes + granule_ - 1) / granule_ * granule_;
     access_.push_back(options_.device);
@@ -63,6 +107,19 @@ void GrowableRegion::reset() noexcept {
 
 bool GrowableRegion::map_granule(std::size_t index) {
     if (handles_[index] != 0) { return true; }
+    if (options_.pool != nullptr) {
+        const auto handle = options_.pool->take();
+        if (handle == 0) { return false; }
+        try {
+            vmm::map(base_ + index * granule_, granule_, handle, access_);
+        } catch (...) {
+            options_.pool->give(handle);
+            throw;
+        }
+        handles_[index] = handle;
+        ++mapped_;
+        return true;
+    }
     CUmemAllocationProp prop{};
     prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -85,7 +142,11 @@ bool GrowableRegion::map_granule(std::size_t index) {
 void GrowableRegion::unmap_granule(std::size_t index) noexcept {
     if (handles_[index] == 0) { return; }
     (void)vmm::unmap(base_ + index * granule_, granule_);
-    (void)cuMemRelease(handles_[index]);
+    if (options_.pool != nullptr) {
+        options_.pool->give(handles_[index]);
+    } else {
+        (void)cuMemRelease(handles_[index]);
+    }
     handles_[index] = 0;
     --mapped_;
 }

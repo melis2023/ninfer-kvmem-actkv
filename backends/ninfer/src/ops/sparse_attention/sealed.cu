@@ -8,6 +8,9 @@
 // code words go from the pool through registers into them. Up to eight queries spread their tiles
 // over nine CTAs and a second launch merges the warps' partial softmaxes; in wider calls one CTA of
 // four warps takes a query and KV head whole.
+//
+// Mistral 5 reads up to 2048 single positions a query: its list holds their blocks, each with a mask
+// of the rows read, and no own block apart; a tile's rows outside the masks score nothing.
 #include "ops/sparse_attention/sealed.h"
 
 #include "core/arena.h"
@@ -32,23 +35,25 @@ namespace ninfer::ops::sealed {
 namespace {
 
 constexpr int D           = kRunDim;
-constexpr int kTopBlocks  = 512;
 constexpr int kPageBlocks = kPageRows / 4; // selected blocks a page, the runs of a tile
 constexpr int kWarps      = 4;
 constexpr int kThreads    = kWarps * 32;
-// 513 runs in two kinds of tiles take at most 33.
+// 513 runs in two kinds of tiles take at most 33, a few more than the warps of the split CTAs; 2048
+// take up to 130, four times as many.
 constexpr int kSplits = 9;
 
 // The query's list: blocks [0, sink) of the sequence's first page, [sink, window) of sealed pages,
-// [window, count) of later edge pages, then its own incomplete block.
+// [window, count) of later edge pages, then its own incomplete block, if `own`.
 struct List {
     const int* blocks;
+    const std::uint8_t* masks; // null: every row of a block
     int sink;
     int window;
     int count;
     int position;
+    bool own;
 
-    __device__ __forceinline__ int own_rows() const { return (position + 1) & 3; }
+    __device__ __forceinline__ int own_rows() const { return own ? (position + 1) & 3 : 0; }
 
     __device__ __forceinline__ int sealed_runs() const { return window - sink; }
 
@@ -56,10 +61,29 @@ struct List {
         return sink + count - window + (own_rows() != 0 ? 1 : 0);
     }
 
+    // The entry of the list's edge run `j`; `count` for the own block.
+    __device__ __forceinline__ int edge_entry(int j) const {
+        const int at = j < sink ? j : window + j - sink;
+        return at < count ? at : count;
+    }
+
     // The block of the list's edge run `j`.
     __device__ __forceinline__ int edge_block(int j) const {
-        const int at = j < sink ? j : window + j - sink;
+        const int at = edge_entry(j);
         return at < count ? blocks[at] : (position + 1) >> 2;
+    }
+
+    // The rows of a tile that its runs' masks read, bit 4 r + j for row j of run r: lane r < 16
+    // holds entry `entry` of run r (`count` for the own block).
+    __device__ __forceinline__ std::uint64_t visible(int entry, int lane) const {
+        if (masks == nullptr) { return ~std::uint64_t{0}; }
+        const unsigned own_mask = lane < 16 && entry < count ? masks[entry] & 15U : 15U;
+        std::uint64_t rows      = 0;
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            rows |= static_cast<std::uint64_t>(__shfl_sync(0xffffffffu, own_mask, r)) << (4 * r);
+        }
+        return rows;
     }
 };
 
@@ -82,11 +106,14 @@ __global__ void __launch_bounds__(kThreads, resident_ctas_bound(kThreads, 2))
     __shared__ float merged[Split ? 1 : kRows][Split ? 1 : D];
     __shared__ float stats[Split ? 1 : kWarps][3][16];
 
-    const int lane    = static_cast<int>(threadIdx.x) & 31;
-    const int warp    = static_cast<int>(threadIdx.x) >> 5;
-    const int t       = static_cast<int>(blockIdx.x);
-    const int head    = static_cast<int>(blockIdx.y);
-    const int q_heads = call.kv_heads * call.group;
+    const int lane       = static_cast<int>(threadIdx.x) & 31;
+    const int warp       = static_cast<int>(threadIdx.x) >> 5;
+    const int t          = static_cast<int>(blockIdx.x);
+    const int head       = static_cast<int>(blockIdx.y) / call.head_groups;
+    const int head_group = static_cast<int>(blockIdx.y) % call.head_groups;
+    const int q_heads    = call.kv_heads * call.head_groups * call.group;
+    // The call's query row of the CTA's first.
+    const int group_row = ((t * call.kv_heads + head) * call.head_groups + head_group) * call.group;
 
     List list;
     list.position = *caches.of[Split ? t : 0].first + (Split ? caches.of[t].offset : t);
@@ -101,7 +128,9 @@ __global__ void __launch_bounds__(kThreads, resident_ctas_bound(kThreads, 2))
         }
     };
     list.count            = call.counts[t];
-    list.blocks           = call.selected + static_cast<std::int64_t>(t) * kTopBlocks;
+    list.blocks           = call.selected + static_cast<std::int64_t>(t) * call.stride;
+    list.masks = call.masks ? call.masks + static_cast<std::int64_t>(t) * call.stride : nullptr;
+    list.own   = call.own;
     const int window_page = sealed_kv_window_page(list.position);
     {
         int sink = 0, window = 0;
@@ -119,10 +148,9 @@ __global__ void __launch_bounds__(kThreads, resident_ctas_bound(kThreads, 2))
     }
     for (int row = warp; row < 16; row += kWarps) {
         if (row < call.group) {
-            store_query_row<D>(
-                Rows{call.q, RowType::Bf16},
-                (static_cast<std::int64_t>(t) * call.kv_heads + head) * call.group + row,
-                Queries{query_bytes, query_scale, query_sum}, 0, row, call.scale, lane);
+            store_query_row<D>(Rows{call.q, RowType::Bf16}, group_row + row,
+                               Queries{query_bytes, query_scale, query_sum}, 0, row, call.scale,
+                               lane);
         } else if (lane == 0) {
             query_scale[row] = 0.0F;
             query_sum[row]   = 0;
@@ -162,6 +190,8 @@ __global__ void __launch_bounds__(kThreads, resident_ctas_bound(kThreads, 2))
         int run[kBlocks];
         if (coded) {
             const std::int32_t* const table = cache(&SparseCache::table);
+            const std::uint64_t visible =
+                list.visible(list.sink + first + min(lane & 15, runs - 1), lane);
 #pragma unroll
             for (int b = 0; b < kBlocks; ++b) {
                 run[b] = list.blocks[list.sink + first + min(4 * b + (lane & 3), runs - 1)];
@@ -175,8 +205,10 @@ __global__ void __launch_bounds__(kThreads, resident_ctas_bound(kThreads, 2))
             page.key_pages   = cache(&SparseCache::key_pages);
             page.value_pages = cache(&SparseCache::value_pages);
             page.runs.set(run, lane);
-            rows.visit(page, query, page, 8, last, lane, NoBias{}, 0, none);
+            rows.visit(page, query, page, 8, last, lane, NoBias{}, 0, none, visible);
         } else {
+            const std::uint64_t visible =
+                list.visible(list.edge_entry(first + min(lane & 15, runs - 1)), lane);
             const int window_first = sealed_kv_window_page(*cache(&SparseCache::first));
 #pragma unroll
             for (int b = 0; b < kBlocks; ++b) {
@@ -194,12 +226,11 @@ __global__ void __launch_bounds__(kThreads, resident_ctas_bound(kThreads, 2))
                           {}};
             page.runs.set(run, lane);
             rows.visit(page, query, page, 2 * div_up(live, kBlockRows), last, lane, NoBias{}, 0,
-                       none);
+                       none, visible);
         }
     }
     rows.finish();
 
-    const int group_row = (t * call.kv_heads + head) * call.group; // of the call's query rows
     if constexpr (Split) {
         const std::int64_t base =
             static_cast<std::int64_t>(static_cast<int>(blockIdx.z) * kWarps + warp) * call.tokens *
@@ -339,7 +370,9 @@ std::size_t sparse_attention_workspace_bytes(std::int32_t q_heads, std::int32_t 
 void sparse_attention(const SparseCall& call, std::span<const SparseCache> caches,
                       WorkspaceArena& workspace, __nv_bfloat16* out, const AttentionGate& gate,
                       cudaStream_t stream) {
-    if (call.group < 1 || call.group > 16 || call.format.order != ValueOrder::Runs) {
+    if (call.group < 1 || call.group > 16 || call.head_groups < 1 ||
+        (call.head_groups > 1 && call.group != 16) || call.stride < 1 ||
+        call.stride > kSparseMostEntries || call.format.order != ValueOrder::Runs) {
         throw std::invalid_argument("sealed KV: unsupported sparse attention call");
     }
     const bool split = call.tokens <= kSparseSplitTokens;
@@ -348,7 +381,8 @@ void sparse_attention(const SparseCall& call, std::span<const SparseCache> cache
     }
     auto scope        = workspace.scope();
     Partials partials = {};
-    if (split) { partials = allocate(workspace, call.kv_heads * call.group, call.tokens); }
+    const int q_heads = call.kv_heads * call.head_groups * call.group;
+    if (split) { partials = allocate(workspace, q_heads, call.tokens); }
     with_call(
         call.format, call.group, split, [&]<int Sets, int KeyBits, int ValueBits, bool Split>() {
             Caches<Split> own;
@@ -357,13 +391,13 @@ void sparse_attention(const SparseCall& call, std::span<const SparseCache> cache
                 if (caches.size() == 1) { own.of[t].offset += t; }
             }
             sparse_runs_kernel<Sets, KeyBits, ValueBits, Split>
-                <<<dim3(call.tokens, call.kv_heads, Split ? kSplits : 1), kThreads, 0, stream>>>(
-                    call, own, partials, out);
+                <<<dim3(call.tokens, call.kv_heads * call.head_groups, Split ? kSplits : 1),
+                   kThreads, 0, stream>>>(call, own, partials, out);
         });
     CUDA_CHECK(cudaGetLastError());
     if (!split) { return; }
     if (gate.ready != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(stream, gate.ready)); }
-    const int rows = call.tokens * call.kv_heads * call.group;
+    const int rows = call.tokens * q_heads;
     sparse_merge_kernel<<<rows, kReduceWarps * 32, 0, stream>>>(
         partials, rows, static_cast<const __nv_bfloat16*>(gate.data), out);
     CUDA_CHECK(cudaGetLastError());

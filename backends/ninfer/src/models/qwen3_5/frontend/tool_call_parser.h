@@ -13,7 +13,6 @@
 
 namespace ninfer::models::qwen3_5::frontend {
 
-// Qwen's call envelope, shared by the parser and by the formats a frontend builds around it.
 inline constexpr std::string_view kToolOpen  = "<tool_call>";
 inline constexpr std::string_view kToolClose = "</tool_call>";
 
@@ -45,9 +44,7 @@ struct ToolCallOutputContract {
         DeclaredTypes,
     };
 
-    enum class Encoding : std::uint8_t { NonStrict, RawString, Json };
     struct Parameter {
-        Encoding encoding = Encoding::NonStrict;
         std::string name;
         NormalizationPolicy policy = NormalizationPolicy::Legacy;
         TypeSet types;
@@ -57,24 +54,20 @@ struct ToolCallOutputContract {
         std::string name;
         std::vector<Parameter> parameters;
         bool unambiguous = true;
+        // Declared `strict: true`: its arguments are generated under its parameters' JSON Schema
+        // (schema_json) rather than as free text.
         bool strict = false;
         std::string schema_json;
-        std::size_t declaration_index = 0;
     };
 
     std::vector<Tool> tools;
-    bool constrained = false;
-    bool required = false;
-    bool parallel = true;
     bool enforce_declared_names = false;
-    bool duplicate_names = false;
     // Function whose call opener the rendered prompt already carries, empty when the model chooses
     // freely. It lives here because the prompt that carries the opener is the only thing that knows
     // it: a second, independently supplied copy could name a different tool and the continuation
     // would be attributed to that one. The Qwen decoder and, for a Gemma 4 request, the Gemma
     // decoder both start inside that call; the syntax of the opener is the model's own.
     std::string forced_tool_name;
-    std::string continuation;
 };
 
 // Markdown code state of a text read so far: an open fence (a run of three or more backticks or
@@ -107,6 +100,14 @@ struct ParsedToolCallOutput {
 [[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,
                                 std::string_view forced_tool_name = {});
+
+// The declared tool a generated name means. Models trained on namespaced functions write
+// `functions.bash`, `bash.bash` or `bash.exec` for a declared `bash`: a name no tool declares is the
+// one declared tool whose name is what precedes its first dot or follows its last one. A declared
+// name, and a name that fits no tool or several, comes back as it is. The result views `name` or
+// `contract`.
+[[nodiscard]] std::string_view declared_tool_name(std::string_view name,
+                                                  const ToolCallOutputContract& contract);
 
 // A call whose arguments came as untyped text, (name, value) pairs in order (Qwen's syntax and
 // Flint's), with each value read by its declared parameter's types; a mismatch or an undeclared
