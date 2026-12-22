@@ -610,7 +610,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                                  ? "the artifact's files"
                                  : "device memory";
     if (const auto& stored = model->storage_stats(); stored.files_bytes > 0) {
-        expert_place = "pinned host memory (" + std::to_string(stored.pinned_bytes >> 20) +
+        expert_place = "pinned host memory (" +
+                       std::to_string(stored.pinned_or_files_bytes >> 20) +
                        " MiB) and the artifact's files (" +
                        std::to_string(stored.files_bytes >> 20) + " MiB)" +
                        pinned_block_end_note(stored) + ", read as disk experts";

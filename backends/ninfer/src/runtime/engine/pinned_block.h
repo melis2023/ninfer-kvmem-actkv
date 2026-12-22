@@ -20,7 +20,7 @@ namespace ninfer::runtime {
         return " (pinned up to the host's available memory, " +
                mib(stats.pinned_block_limit_bytes) + ")";
     case artifact::PinnedBlockEnd::Pinnable:
-        return " (pinned up to what the GPU's shared memory segment can still lock, " +
+        return " (automatic weight registration budget per adapter, " +
                mib(stats.pinned_block_limit_bytes) + ", less " +
                mib(artifact::kPinnedHeadroomBytes) + " for later pins)";
     case artifact::PinnedBlockEnd::Refused:

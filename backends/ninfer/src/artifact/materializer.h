@@ -134,6 +134,8 @@ struct MaterializationStats {
     std::uint64_t retained_host_bytes   = 0;
     std::uint64_t owned_value_bytes     = 0;
     std::uint64_t pinned_bytes          = 0; // pinned and mapped blocks plus registered Host objects
+    // Payload admitted under files_after_bytes. Excludes required pins, mappings and padding.
+    std::uint64_t pinned_or_files_bytes  = 0;
     std::uint64_t mapped_bytes          = 0; // the mapped block alone
     std::uint64_t peak_staging_bytes    = 0;
     std::size_t device_object_count     = 0;

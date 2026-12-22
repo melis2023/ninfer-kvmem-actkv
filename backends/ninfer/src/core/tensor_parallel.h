@@ -441,7 +441,7 @@ private:
 [[nodiscard]] std::vector<double> rank_copy_bandwidth(const DeviceContext& context);
 
 // Each rank's bus speed: the bandwidth of a copy from pinned host memory to its card in bytes per
-// second, shared evenly by the ranks one card holds. Measured with a short copy on each card.
+// second, shared evenly by the ranks one card holds. Median of three timed copies per card.
 [[nodiscard]] std::vector<double> rank_host_copy_bandwidth(const DeviceContext& context);
 
 // Each rank's free device memory now, shared evenly by the ranks one card holds.

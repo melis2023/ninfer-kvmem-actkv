@@ -2544,6 +2544,9 @@ __launch_bounds__(kDownWarps * 32) __global__ void moe_decode_down_rows_kernel(M
             const float total   = butterfly<kLanes, kOwn * C>(v, part);
             constexpr int kEach = kLanes / (kOwn * C);
             const int own = part / kEach, j = own % C;
+            // Another lane may have added the last expert's product to this token's sum, and the
+            // shuffles above order no memory.
+            __syncwarp();
             if (part % kEach == 0 && j < n) {
                 const int pair    = record.pairs[j];
                 const float value = scaled ? total * p.scales[3 * record.expert + 2] : total;

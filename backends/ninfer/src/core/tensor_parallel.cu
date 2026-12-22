@@ -4,6 +4,7 @@
 #include "core/device_wait.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <cstdio>
 #include <limits>
@@ -1219,13 +1220,13 @@ std::vector<double> measured_copy_bandwidth(const DeviceContext& context, bool f
         DeviceBinding bind(context.rank(rank).device);
         void* source      = nullptr;
         void* destination = nullptr;
-        cudaEvent_t start = nullptr;
-        cudaEvent_t stop  = nullptr;
+        std::array<cudaEvent_t, kTimedCopies + 1> stamps{};
         cudaStream_t stream = nullptr;
         const auto release = [&] {
             if (stream != nullptr) { (void)cudaStreamDestroy(stream); }
-            if (start != nullptr) { (void)cudaEventDestroy(start); }
-            if (stop != nullptr) { (void)cudaEventDestroy(stop); }
+            for (auto event : stamps) {
+                if (event != nullptr) { (void)cudaEventDestroy(event); }
+            }
             if (source != nullptr) {
                 (void)(from_host ? ninfer::free_host_memory(source)
                                  : ninfer::free_device_memory(source));
@@ -1241,21 +1242,31 @@ std::vector<double> measured_copy_bandwidth(const DeviceContext& context, bool f
             }
             check_allocation(cudaMalloc(&destination, kBytes), "bandwidth cudaMalloc");
             check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "bandwidth stream");
-            check(cudaEventCreate(&start), "bandwidth event");
-            check(cudaEventCreate(&stop), "bandwidth event");
+            const int intervals = from_host ? kTimedCopies : 1;
+            for (int i = 0; i <= intervals; ++i) {
+                check(cudaEventCreate(&stamps[i]), "bandwidth event");
+            }
             if (!from_host) { check(cudaMemsetAsync(source, 0, kBytes, stream), "bandwidth memset"); }
             check(cudaMemcpyAsync(destination, source, kBytes, kind, stream), "bandwidth warm-up");
-            check(cudaEventRecord(start, stream), "bandwidth record");
+            check(cudaEventRecord(stamps[0], stream), "bandwidth record");
             for (int copy = 0; copy < kTimedCopies; ++copy) {
                 check(cudaMemcpyAsync(destination, source, kBytes, kind, stream), "bandwidth copy");
+                if (from_host || copy + 1 == kTimedCopies) {
+                    check(cudaEventRecord(stamps[from_host ? copy + 1 : 1], stream),
+                          "bandwidth record");
+                }
             }
-            check(cudaEventRecord(stop, stream), "bandwidth record");
-            check(ninfer::wait_for_event(stop), "bandwidth synchronize");
-            float milliseconds = 0.0F;
-            check(cudaEventElapsedTime(&milliseconds, start, stop), "bandwidth elapsed");
+            check(ninfer::wait_for_event(stamps[intervals]), "bandwidth synchronize");
+            // One slow host transfer should not move an entire layer's split. Time the same
+            // three transfers individually, with one wait. Keep the device-copy batch intact.
+            std::array<float, kTimedCopies> ms{};
+            for (int i = 0; i < intervals; ++i) {
+                check(cudaEventElapsedTime(&ms[i], stamps[i], stamps[i + 1]), "bandwidth elapsed");
+            }
+            if (from_host) { std::sort(ms.begin(), ms.end()); }
             // A device copy reads and writes every byte; a host copy crosses the bus once.
-            const double moved = (from_host ? 1.0 : 2.0) * static_cast<double>(kBytes) * kTimedCopies;
-            out[rank] = moved / (std::max(static_cast<double>(milliseconds), 1e-3) * 1e-3);
+            const double moved = static_cast<double>(kBytes) * (from_host ? 1 : 2 * kTimedCopies);
+            out[rank] = moved / (std::max(double(ms[intervals / 2]), 1e-3) * 1e-3);
         } catch (...) {
             release();
             throw;
