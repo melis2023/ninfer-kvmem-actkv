@@ -395,7 +395,7 @@ if(NOT EXISTS "${NINFER_KVMEM_SOURCE_DIR}/include/kvmem/memory_contract.hpp")
   message(FATAL_ERROR "Set NINFER_KVMEM_SOURCE_DIR to the portable KVMem core")
 endif()
 add_subdirectory("${NINFER_KVMEM_SOURCE_DIR}" "kvmem-core" EXCLUDE_FROM_ALL)
-kvmem_enable_cuda_recall()
+kvmem_enable_cuda_recall(CUDART_TARGET CUDA::cudart_static)
 
 # --- Subdirectories ----------------------------------------------------------
 add_subdirectory(src)
