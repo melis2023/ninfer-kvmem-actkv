@@ -73,7 +73,8 @@ void materialized_linear_dynamic_grouped_conv_add_dispatch(
     const DeviceSpan storage  = workspace.alloc_bytes(plan.workspace_bytes);
     const std::int32_t tokens = x.ne[1] * x.ne[2];
     Tensor projected(storage.data, DType::BF16, {5120, tokens});
-    linear(x.view({x.ne[0], tokens}), projection_weight, projected, stream);
+    linear(x.view({x.ne[0], tokens}), projection_weight, projected, LinearPolicy::A16Only,
+           workspace, stream);
     dynamic_grouped_conv_finish_launch(projected, base_kernel, finish_delta, residual, x.ne[1],
                                        stream);
 }

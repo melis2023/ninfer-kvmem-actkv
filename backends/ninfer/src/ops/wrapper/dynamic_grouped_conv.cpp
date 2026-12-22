@@ -70,14 +70,29 @@ void require_finish_projection_weight(const Weight& weight, std::int32_t input_r
         weight.padded_shape[3] != 1 || weight.qhigh != nullptr || weight.high_plane_bytes != 0 ||
         weight.payload_bytes < payload_bytes || !aligned_to(weight.qdata, 16) ||
         !aligned_to(weight.scales, 16)) {
-        throw std::invalid_argument("linear dynamic grouped conv add: invalid projection_weight");
+        throw std::invalid_argument(
+            "linear dynamic grouped conv add: invalid projection_weight qtype=" +
+            std::to_string(static_cast<int>(weight.qtype)) +
+            " layout=" + std::to_string(static_cast<int>(weight.layout)) +
+            " scale_dtype=" + std::to_string(static_cast<int>(weight.scale_dtype)) +
+            " group_size=" + std::to_string(weight.group_size) +
+            " group=" + std::to_string(weight.group) + " ndim=" + std::to_string(weight.ndim) +
+            " n=" + std::to_string(weight.n) + " k=" + std::to_string(weight.k) +
+            " input_rows=" + std::to_string(input_rows) +
+            " shape=[" + std::to_string(weight.shape[0]) + "," + std::to_string(weight.shape[1]) +
+            "] padded=[" + std::to_string(weight.padded_shape[0]) + "," +
+            std::to_string(weight.padded_shape[1]) + "] qhigh=" +
+            std::to_string(weight.qhigh != nullptr ? 1 : 0) + " payload=" +
+            std::to_string(weight.payload_bytes) + " need=" + std::to_string(payload_bytes));
     }
 }
 
 // A row-split projection of any other format goes through Linear, which validates its registered
 // format and shape; the fused routes are Q8's.
 bool materialized_projection(const Weight& weight, std::int32_t input_rows) {
-    return weight.qtype != QType::Q8_G32_FP16 && weight.layout == QuantLayout::RowSplit &&
+    return weight.qtype != QType::Q8_G32_FP16 &&
+           (weight.layout == QuantLayout::RowSplit ||
+            (weight.layout == QuantLayout::GgufBlocks && is_gguf(weight.qtype))) &&
            weight.ndim == 2 && weight.n == kHidden && weight.k == input_rows &&
            weight.qdata != nullptr && weight.payload != nullptr;
 }
