@@ -301,7 +301,13 @@ void validate_batched_attention_tensors(const Tensor& q, const Tensor& positions
         envelope.max_visible_keys > kCausalAttentionMaximumVisibleKeys ||
         envelope.max_visible_keys > capacity ||
         (!masked && envelope.max_visible_keys < static_cast<std::uint32_t>(width))) {
-        throw std::invalid_argument(std::string(op) + ": invalid execution envelope or table");
+        throw std::invalid_argument(
+            std::string(op) + ": invalid execution envelope or table min=" +
+            std::to_string(envelope.min_visible_keys) + " max=" +
+            std::to_string(envelope.max_visible_keys) + " capacity=" +
+            std::to_string(capacity) + " width=" + std::to_string(width) + " batch=" +
+            std::to_string(batch) + " masked=" + std::to_string(masked ? 1 : 0) +
+            " table_rows=" + std::to_string(cache.block_tables.ne[1]));
     }
 }
 

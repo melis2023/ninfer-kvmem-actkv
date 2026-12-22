@@ -1572,8 +1572,18 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             bool finalized                   = false;
             while (remaining != 0) {
                 // A prior chunk's window compression moved the resident window; the shift must be
-                // current for this chunk's positions and MTP bridge.
-                schedule_state.cache_position_shift = sequence.window.removed_tokens;
+                // current for this chunk's positions and MTP bridge. A chunk that reaches the
+                // device window maps onto it (prepare_window's mapped_end), so the shift also
+                // covers the overflow: the attention envelope then stays within the window.
+                std::uint32_t shift = sequence.window.removed_tokens;
+                if (kvmem_window_tokens != 0) {
+                    const std::uint32_t frontier =
+                        std::min<std::uint32_t>(staged.prompt_tokens,
+                                                staged.cursor + std::min<std::uint32_t>(
+                                                                    remaining, prefill_chunk));
+                    if (frontier > capacity) { shift = std::max(shift, frontier - capacity); }
+                }
+                schedule_state.cache_position_shift = shift;
                 if (staged.first_pass_sample_valid && staged.readout_probe_count == 0) {
                     staged.readout_probe_count = arm_readout(
                         std::span<const TokenId>(&staged.first_pass_sample, 1));

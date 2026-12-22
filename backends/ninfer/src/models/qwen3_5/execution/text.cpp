@@ -3705,8 +3705,17 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                                           static_cast<std::int32_t>(pass.scatter_indices.size()),
                                           !pass.vision.host_embeddings.empty());
         pass.positions = pass.roots.positions;
-        ops::fill_i32_positions(pass.positions, base_i + pass.t0, s);
+        // KVMem compacts the cache positions by the removed prefix; RoPE keeps the logical one.
+        const std::int32_t cache_position =
+            std::max(0, base_i + pass.t0 - static_cast<std::int32_t>(cache_position_shift_));
+        ops::fill_i32_positions(pass.positions, cache_position, s);
         pass.rope_positions = pass.positions;
+        if (cache_position_shift_ != 0) {
+            pass.rope_positions = pass.roots.rope_positions.data != nullptr
+                                      ? pass.roots.rope_positions
+                                      : work_.alloc(DType::I32, {pass.len});
+            ops::fill_i32_positions(pass.rope_positions, base_i + pass.t0 + rope_delta_, s);
+        }
         if (multimodal != nullptr) {
             pass.rope_positions = pass.roots.rope_positions;
             std::vector<std::int32_t> rope_positions_host(static_cast<std::size_t>(3) * pass.len);
@@ -3920,7 +3929,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 // The anchor (the token just sampled) fills position base_i + T: proposal i
                 // takes the target's key for position base_i + T + i + 1.
                 Tensor ar_position = io_.mtp->position.slice(0, 0, 1);
-                ops::set_i32_scalar(ar_position, base_i + T, s);
+                ops::set_i32_scalar(ar_position,
+                                    base_i + T - static_cast<int>(cache_position_shift_), s);
                 set_proposal_key(ar_position, 1);
                 mtp_prefill_chunk(mtp_ids, xf, mtp_input_embeddings_ptr, pass.positions,
                                   pass.rope_positions, pass.envelope, true, &io_.mtp->ar_hidden,
@@ -3933,7 +3943,10 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                     Tensor next_token = io_.mtp->draft_tokens.slice(0, i, 1);
                     Tensor next_hidden =
                         work_.alloc(DType::BF16, {dimension(config_.hidden_size), 1});
-                    const auto ar_visible = static_cast<std::uint32_t>(base_i + T + i);
+                    const auto ar_frontier = static_cast<std::uint32_t>(base_i + T + i);
+                    const auto ar_visible =
+                        ar_frontier > cache_position_shift_ ? ar_frontier - cache_position_shift_
+                                                            : 0U;
                     const ops::CausalAttentionExecutionEnvelope ar_envelope{ar_visible, ar_visible};
                     mtp_forward_ar_step(prev_token, io_.mtp->ar_hidden, ar_position, ar_envelope,
                                         next_hidden, logits, next_token);
@@ -4058,7 +4071,10 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             pass.kv_only = pass.kv_only && std::find(tap.layers.begin(), tap.layers.end(), last) ==
                                                tap.layers.end();
         }
-        const auto visible = static_cast<std::uint32_t>(base_i + t0 + len);
+        const auto frontier = static_cast<std::uint32_t>(base_i + t0 + len);
+        // KVMem compacts positions by the removed prefix; the envelope stays within the window.
+        const auto visible =
+            frontier > cache_position_shift_ ? frontier - cache_position_shift_ : 0U;
         pass.envelope =
             ops::CausalAttentionExecutionEnvelope{.min_visible_keys   = visible,
                                                   .max_visible_keys   = visible,
@@ -4163,7 +4179,9 @@ PrefillChunkResult TextContext::prefill_final_batch(std::span<const PrefillSegme
             any_readout = any_readout || !segment.readout.empty();
             if (segment.output == SegmentOutput::Sample) { sample_rows.push_back(row); }
         }
-        const auto visible = static_cast<std::uint32_t>(frontier);
+        const auto visible = frontier > cache_position_shift_
+                                 ? static_cast<std::uint32_t>(frontier) - cache_position_shift_
+                                 : 0U;
         bindings[static_cast<std::size_t>(i)] = SegmentBinding{
             .column                 = columns,
             .columns                = length,
