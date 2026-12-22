@@ -91,6 +91,9 @@ struct ExecutorOptions {
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // full-attention rows (0: each sequence owns rows for its whole context; --kv-page-budget).
     std::uint64_t kv_page_budget_bytes = 0;
+    // Pinned host memory the KV page pool may keep spilled granules in (KVMem's Host tier,
+    // --kvmem-host-mib); 0 keeps every granule on the device.
+    std::uint64_t kv_host_bytes = 0;
     // Prompt rows of the largest image and of a video's largest pair of frames (0: none); with
     // either, the model's vision tower encodes the prompts' media.
     std::uint32_t image_cells = 0;

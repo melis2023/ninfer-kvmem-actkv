@@ -53,7 +53,19 @@ void KvPagePool::add(std::uint32_t owner, GrowableRegion& region, std::size_t of
                                  .ratio  = 1});
     if (std::find(regions_.begin(), regions_.end(), &region) == regions_.end()) {
         regions_.push_back(&region);
+        region.set_host_granule_limit(host_limit_);
     }
+}
+
+void KvPagePool::set_host_granules(std::size_t count) noexcept {
+    host_limit_ = count;
+    for (GrowableRegion* region : regions_) { region->set_host_granule_limit(count); }
+}
+
+std::size_t KvPagePool::host_granules() const noexcept {
+    std::size_t out = 0;
+    for (const GrowableRegion* region : regions_) { out += region->host_granules(); }
+    return out;
 }
 
 void KvPagePool::add_compressed(std::uint32_t owner, GrowableRegion& region, std::size_t offset,
@@ -81,7 +93,7 @@ void KvPagePool::require_sequence(const std::string& family) const {
         for (const Rows& r : owners_[o]) { capacity = std::max(capacity, r.capacity()); }
         most = std::max(most, pages_for(o, capacity));
     }
-    if (most > pages()) {
+    if (most > pages() + host_limit_) {
         throw std::invalid_argument("--kv-page-budget: one " + family +
                                     " sequence of --max-context positions needs " +
                                     std::to_string((std::uint64_t(most) * page_bytes()) >> 20) +
@@ -134,7 +146,10 @@ bool KvPagePool::reserve(std::uint32_t owner, std::uint32_t positions, cudaStrea
     positions = round(positions);
     if (positions <= granted_.at(owner)) { return true; }
     const std::uint32_t need = pages_for(owner, positions);
-    if (counted_ - held_[owner] + need > pages()) { return false; }
+    // Host tier: a spilled granule stays readable in pinned host memory, so the logical
+    // capacity is the device pool plus the host limit; map_granule() moves granules to the
+    // host as the device pool runs out.
+    if (counted_ - held_[owner] + need > pages() + host_limit_) { return false; }
     for (const Rows& r : owners_[owner]) {
         const std::size_t bytes = r.extent(positions);
         if (bytes == 0) { continue; }

@@ -43,6 +43,12 @@ public:
     void add_compressed(std::uint32_t owner, GrowableRegion& region, std::size_t offset,
                         std::size_t entry_bytes, std::uint32_t ratio, std::size_t row_bytes);
 
+    // Host tier: up to `count` granules of the pool's regions may live in pinned host memory,
+    // read and written in place across the bus (KVMem's Host tier). The pool then spills the
+    // oldest granules when a reservation would otherwise exceed the device. Zero keeps every
+    // granule on the device.
+    void set_host_granules(std::size_t count) noexcept;
+    [[nodiscard]] std::size_t host_granules() const noexcept;
     // Refuses a pool that cannot hold one whole sequence of every owner (the rows' capacity), so
     // a request the context admits always fits once the busy ones end.
     void require_sequence(const std::string& family) const;
@@ -87,6 +93,7 @@ private:
     std::vector<GrowableRegion*> regions_;
     std::vector<std::uint32_t> granted_, held_;
     std::uint64_t counted_ = 0;
+    std::size_t host_limit_ = 0;
 };
 
 } // namespace ninfer::models

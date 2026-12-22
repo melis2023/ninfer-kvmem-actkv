@@ -265,6 +265,16 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.kv_cache      = options.kv_cache;
     executor.tensor_transport = options.tensor_parallel_transport;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
+    // KVMem's Host tier: the KV page pool spills its oldest granules to pinned host memory up to
+    // this budget (the policy layer is still the simple FIFO spill, not KVMem's selection).
+    executor.kv_host_bytes = options.kvmem.host_bytes;
+    if (options.kvmem.selected_tokens != 0) {
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "Muse Glimmer: KVMem Host tier %llu MiB, device window %llu tokens (B+R)",
+            static_cast<unsigned long long>(options.kvmem.host_bytes >> 20),
+            static_cast<unsigned long long>(options.kvmem.device_tokens()));
+    }
     executor.image_cells   = image_cells;
     executor.frame_cells   = frame_cells;
     executor.embeddings =

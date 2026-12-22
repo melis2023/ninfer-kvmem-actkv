@@ -495,6 +495,12 @@ struct Executor::Impl {
             if (pooled) {
                 pages = std::make_unique<KvPagePool>(page_budget, device_id,
                                                      options.sequences, 256);
+                // KVMem's Host tier: granules past the device window stay readable in pinned
+                // host memory at the same address.
+                if (options.kv_host_bytes != 0) {
+                    pages->set_host_granules(
+                        static_cast<std::size_t>(options.kv_host_bytes / pages->page_bytes()));
+                }
             }
         }
         const auto* ablation        = model.ablation() ? &*model.ablation() : nullptr;

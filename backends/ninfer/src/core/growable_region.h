@@ -6,6 +6,7 @@
 #include <cuda_runtime.h> // cudaStream_t
 
 #include <cstddef>
+#include <optional>
 #include <vector>
 
 namespace ninfer {
@@ -80,6 +81,27 @@ public:
     // Bytes of the granules [offset, offset + bytes) touches that are not mapped.
     [[nodiscard]] std::size_t unmapped_bytes(std::size_t offset, std::size_t bytes) const noexcept;
 
+    // Host tier: at most `count` mapped granules may live in pinned host memory, read and written
+    // in place across the bus (KVMem's Host tier). Zero (default) keeps every granule on the
+    // device. A spilled granule keeps its address, so kernels need no change.
+    void set_host_granule_limit(std::size_t count) noexcept { host_limit_ = count; }
+    [[nodiscard]] std::size_t host_granules() const noexcept { return host_count_; }
+    [[nodiscard]] std::size_t host_granule_limit() const noexcept { return host_limit_; }
+    [[nodiscard]] bool mapped_granule(std::size_t index) const noexcept {
+        return index < handles_.size() && handles_[index] != 0;
+    }
+    [[nodiscard]] bool host_granule(std::size_t index) const noexcept {
+        return index < on_host_.size() && on_host_[index];
+    }
+    // Moves granule `index` to pinned host memory (false at the limit, or when it is not mapped).
+    // `stream` must be drained of every work that addresses the granule.
+    [[nodiscard]] bool spill_granule(std::size_t index, cudaStream_t stream);
+    // Moves it back to device memory; false when no device granule can be supplied.
+    [[nodiscard]] bool restore_granule(std::size_t index, cudaStream_t stream);
+    // Spills the lowest mapped device granule to host memory (the oldest rows of a FIFO cache);
+    // the index, or nothing when the limit is reached or nothing is left to spill.
+    [[nodiscard]] std::optional<std::size_t> spill_lowest(cudaStream_t stream);
+
     // Model suspend: every granule goes back to the device (or its pool), then the same granules
     // map again. restore_backing throws (leaving nothing mapped) when they cannot be supplied.
     void release_backing();
@@ -87,7 +109,7 @@ public:
 
 private:
     void reset() noexcept;
-    bool map_granule(std::size_t index);
+    bool map_granule(std::size_t index, cudaStream_t stream);
     void unmap_granule(std::size_t index) noexcept;
 
     CUdeviceptr base_    = 0;
@@ -98,6 +120,9 @@ private:
     std::vector<int> access_; // owner first, then peers
     std::vector<CUmemGenericAllocationHandle> handles_;
     std::vector<bool> wanted_; // the granules restore_backing maps again
+    std::vector<bool> on_host_; // the granules spilled to pinned host memory
+    std::size_t host_limit_ = 0;
+    std::size_t host_count_ = 0;
     bool released_ = false;
 };
 
