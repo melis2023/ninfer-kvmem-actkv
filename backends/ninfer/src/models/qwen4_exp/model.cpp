@@ -10,6 +10,7 @@
 #include "models/expert_pinning.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/load/bindings.h"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_tier.h"
 #include "runtime/engine/diagnostics.h"
 
@@ -1881,14 +1882,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             throw std::logic_error("rank policies: no device for pipeline rank " +
                                    std::to_string(weight.rank));
         }
-        const int cc        = ops::device_compute_capability(device.rank(weight.rank).device);
+        const int cc        = ops::detail::current_device_compute_capability(
+            device.rank(weight.rank).device);
         const bool blackwell =
             ops::device_tier(device.rank(weight.rank).device) == ops::DeviceTier::Blackwell;
         // A Blackwell rank keeps every permission the build and the artifact gave it. Elsewhere the
         // FP8 A8 permission runs only with --ada-fp8 on an sm_89 rank, and the NVFP4 A4 permission
         // nowhere, as a 120a route.
         const bool sm89_a8 =
-            options.ada_fp8 && cc == ops::kSm89ComputeCapability;
+            options.ada_fp8 && cc == ops::detail::kSm89ComputeCapability;
         for (qwen3_5::WeightUse& use : weight.uses) {
             if (use.policy == ops::LinearPolicy::AllowA4) {
                 ++nvfp4_a4_demoted;
