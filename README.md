@@ -27,10 +27,6 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
   QSP 词表桥、CLSM Gated DeltaNet reader 与 Causal Tail Corrector。
 - **转换工具目录**按模型整理：`models/muse/config` 与 `models/qwen4/{conversion-input,templates}`。
 
-> 显存提示：Muse 30B 权重约 15.6–17.4 GiB，在 16 GB 显卡上无法完整加载；
-> 识图与长上下文运行需要 ≥24 GB 显卡。DSpine2-b8 已在 Qwen4-35B-A3B 上实测通过。
-
-
 
 # Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS
 ```bat
