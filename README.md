@@ -42,6 +42,21 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
   ```
 该模型运行效率非常高，实测5060ti速度在55t/s，token利用率接近150t/s的千问4，思考非常短，推荐尝试。
 
+### Muse 64K 实测（2026-12-23，RTX 5060 Ti 16GB，sk4v4）
+
+WebUI 同路径 `/v1/chat/completions`（含聊天模板与 thinking），64K 上下文，贪心：
+
+| 输入 | 预填充 | 解码 | 草稿接受 |
+|---|---:|---:|---:|
+| 英文 64K | 875.5 tok/s | 82.70 tok/s | 11 / 13 |
+| 中文 64K | 865.3 tok/s | 55.37 tok/s | 9 / 21 |
+| 混合 64K | 873.9 tok/s | 57.13 tok/s | 9 / 22 |
+
+原始 completion 接口（`/v1/completions`，同一 64K 上下文）：英文 112.49、中文 58.14、混合 86.85 tok/s。
+短 prompt（5–7 token）时解码约 58–103 tok/s。测试方法：`tests` 侧用 HTTP 请求发送重复文本构造 64K prompt，
+读取返回的 `timings`（`prompt_per_second`、`predicted_per_second`）。
+
+
 模型地址：
 
 https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF
