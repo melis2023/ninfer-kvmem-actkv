@@ -349,40 +349,39 @@ int dense_async_offered(int rows, int columns, std::int64_t row_bytes) {
         .async;
 }
 template <ggml_type T>
-int moe_async_offered(int rows, int k, int columns, std::int64_t row_bytes) {
+gguf::detail::MatrixLaunch moe_launch(int rows, int k, int columns, std::int64_t row_bytes) {
     return gguf::detail::select_moe_launch<T>(rows, k, columns, true,
-                                              gguf::detail::async_copy_width<T>(row_bytes, 0))
-        .async;
+                                              gguf::detail::async_copy_width<T>(row_bytes, 0));
 }
 struct AsyncCase {
     gguf::GgmlType type;
     const char* dense_key;
     const char* moe_key;
     int (*dense)(int, int, std::int64_t);
-    int (*moe)(int, int, int, std::int64_t);
+    gguf::detail::MatrixLaunch (*moe)(int, int, int, std::int64_t);
 };
 const AsyncCase kAsyncCases[] = {
     {gguf::GgmlType::Q4_K, "gguf_matrix/q4_k", "gguf_moe_matrix/q4_k",
-     dense_async_offered<GGML_TYPE_Q4_K>, moe_async_offered<GGML_TYPE_Q4_K>},
+     dense_async_offered<GGML_TYPE_Q4_K>, moe_launch<GGML_TYPE_Q4_K>},
     {gguf::GgmlType::Q5_K, "gguf_matrix/q5_k", "gguf_moe_matrix/q5_k",
-     dense_async_offered<GGML_TYPE_Q5_K>, moe_async_offered<GGML_TYPE_Q5_K>},
+     dense_async_offered<GGML_TYPE_Q5_K>, moe_launch<GGML_TYPE_Q5_K>},
     {gguf::GgmlType::Q4_0, "gguf_matrix/q4_0", "gguf_moe_matrix/q4_0",
-     dense_async_offered<GGML_TYPE_Q4_0>, moe_async_offered<GGML_TYPE_Q4_0>},
+     dense_async_offered<GGML_TYPE_Q4_0>, moe_launch<GGML_TYPE_Q4_0>},
     {gguf::GgmlType::Q5_0, "gguf_matrix/q5_0", "gguf_moe_matrix/q5_0",
-     dense_async_offered<GGML_TYPE_Q5_0>, moe_async_offered<GGML_TYPE_Q5_0>},
+     dense_async_offered<GGML_TYPE_Q5_0>, moe_launch<GGML_TYPE_Q5_0>},
     {gguf::GgmlType::Q8_0, "gguf_matrix/q8_0", "gguf_moe_matrix/q8_0",
-     dense_async_offered<GGML_TYPE_Q8_0>, moe_async_offered<GGML_TYPE_Q8_0>},
+     dense_async_offered<GGML_TYPE_Q8_0>, moe_launch<GGML_TYPE_Q8_0>},
     {gguf::GgmlType::IQ4_NL, "gguf_matrix/iq4_nl", "gguf_moe_matrix/iq4_nl",
-     dense_async_offered<GGML_TYPE_IQ4_NL>, moe_async_offered<GGML_TYPE_IQ4_NL>},
+     dense_async_offered<GGML_TYPE_IQ4_NL>, moe_launch<GGML_TYPE_IQ4_NL>},
     // Steps of whole 8-byte words: staged in 8-byte copies.
     {gguf::GgmlType::Q2_0, "gguf_matrix/q2_0", "gguf_moe_matrix/q2_0",
-     dense_async_offered<GGML_TYPE_Q2_0>, moe_async_offered<GGML_TYPE_Q2_0>},
+     dense_async_offered<GGML_TYPE_Q2_0>, moe_launch<GGML_TYPE_Q2_0>},
     {gguf::GgmlType::IQ4_XS, "gguf_matrix/iq4_xs", "gguf_moe_matrix/iq4_xs",
-     dense_async_offered<GGML_TYPE_IQ4_XS>, moe_async_offered<GGML_TYPE_IQ4_XS>},
+     dense_async_offered<GGML_TYPE_IQ4_XS>, moe_launch<GGML_TYPE_IQ4_XS>},
     {gguf::GgmlType::IQ1_M, nullptr, "gguf_moe_matrix/iq1_m", nullptr,
-     moe_async_offered<GGML_TYPE_IQ1_M>},
+     moe_launch<GGML_TYPE_IQ1_M>},
     {gguf::GgmlType::NVFP4, "gguf_matrix/nvfp4", "gguf_moe_matrix/nvfp4",
-     dense_async_offered<GGML_TYPE_NVFP4>, moe_async_offered<GGML_TYPE_NVFP4>},
+     dense_async_offered<GGML_TYPE_NVFP4>, moe_launch<GGML_TYPE_NVFP4>},
     // Dense products only: two 28-byte blocks a step, staged in 8-byte copies.
     {gguf::GgmlType::PTQ1_0, "gguf_matrix/ptq1_0", nullptr, dense_async_offered<GGML_TYPE_PTQ1_0>,
      nullptr},
@@ -492,7 +491,7 @@ void compare_moe_routes(const TypeCase& c, const AsyncCase& a, int pairs, int ex
     int index = 0;
     for (const char* schedule : {"", "async"}) {
         const ninfer::ops::DeviceRouteForce force(a.moe_key, schedule);
-        offered[index] = a.moe(rows, k, pairs / experts, row_bytes);
+        offered[index] = a.moe(rows, k, pairs / experts, row_bytes).async;
         DeviceBuffer plane(plane_bytes);
         check(cudaMemset(plane.p, 0xA5, plane_bytes), "moe route plane");
         const gguf::MoeTable table{reinterpret_cast<const void* const*>(table_storage.p), row_bytes,
@@ -551,7 +550,15 @@ void compare_moe_widths(const TypeCase& c, const AsyncCase& a) {
         return;
     }
     const auto offered =
-        offered_tiles(c, a.moe_key, [&](int columns) { return a.moe(640, 2560, columns, 0); });
+        offered_tiles(c, a.moe_key, [&](int columns) { return a.moe(640, 2560, columns, 0).async; });
+    {
+        // Forty pairs an expert: two tiles of 32 on Ampere and Ada, one of 64 elsewhere.
+        const ninfer::ops::DeviceRouteForce force(a.moe_key, "");
+        const int tile = gguf::detail::device_facts().cc / 100 == 8 ? 32 : 64;
+        if (a.moe(640, 2560, 40, 0).J != tile) {
+            throw std::runtime_error(std::string(c.name) + ": unexpected tile for 40 pairs an expert");
+        }
+    }
     for (const int pairs : {64, 128, 192, 256, 384, 512, 1024, 4096, 8192}) {
         compare_moe_routes(c, a, pairs, offered.at(column_tile(pairs / 8)));
     }

@@ -287,6 +287,7 @@ Json preparation_json(const RequestLogContext& context) {
                 {"media_preprocess", stats.media_preprocess_seconds},
                 {"media_preprocess_work", stats.media_preprocess_work_seconds},
                 {"tokenize", stats.tokenize_seconds},
+                {"sampled_tokens", stats.sampled_tokens},
                 {"media_items", stats.media_items},
                 {"media_bytes", stats.media_bytes},
                 {"raw_patches", stats.raw_patches},

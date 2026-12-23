@@ -29,7 +29,8 @@ the log at that path.
 Every line is one `ninfer_serve_request_log` schema-v30 JSON object. All events carry
 `timestamp_unix_ms` and a process-unique `server_instance_id`; request IDs are monotonic only within
 that server instance. Successful request-start records include request-scoped acquisition,
-media-preprocessing wall/work, tokenizer, cache hit/miss/single-flight, and payload-size fields;
+media-preprocessing wall/work, tokenizer (with `sampled_tokens`, the prompt tokens taken from
+[earlier replies as sampled](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#the-tokens-of-earlier-replies)), cache hit/miss/single-flight, and payload-size fields;
 they do not infer request behavior from process-global counter deltas.
 
 | Event | Contents |
@@ -52,7 +53,8 @@ It excludes startup warmup and grouped decision reads. Concurrent requests compa
 order, so isolate the conversation.
 
 - `previous_prompt`, `previous_generated` and `prompt` are token counts. `common` counts identical
-  leading IDs. `cached` counts tokens the Engine actually reused.
+  leading IDs. `cached` counts tokens the Engine actually reused. `sampled` counts the prompt's
+  tokens taken from [earlier replies as sampled](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#the-tokens-of-earlier-replies).
 - `mismatch=prompt` or `mismatch=generated` gives the first differing pair (`previous_id`,
   `replay_id`) and its zero-based `offset` within that part of the previous turn.
 - `match=full` means the new prompt starts with the entire previous sequence.

@@ -13,7 +13,7 @@
 #define MMQ_NWARPS               8
 
 typedef void (*ggml_cuda_mmq_load_tiles_t)(const char * __restrict__ x, int * x_tile, const int kbx0, const int i_max, const int stride);
-typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00);
+typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max);
 typedef void (*ggml_cuda_mmq_write_back_t)(const float * __restrict__ sum, const int32_t * __restrict__ get_rows_to_sorted,
     float * __restrict__ dst, const float * __restrict__ y_scale, const int stride, const int i_max, const int j_max);
 
@@ -1015,7 +1015,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_stage_tile_x(
 #endif
 
 template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1 = GGML_PREC_Q8,
-          typename Dst = float, bool accumulate = false, int async_tiles = 0>
+          typename Dst = float, bool accumulate = false, int async_tiles = 0,
+          bool partial_tiles = false>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, Dst * __restrict__ dst, float * __restrict__ tmp_fixup,
@@ -1025,6 +1026,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         float * dst_partial = nullptr, const int partial_stride = 0) {
 
     // async_tiles: 0 for the synchronous loop, else the staging copy's width in bytes.
+    // partial_tiles (NInfer): the products stop at the tile's last column. The test costs a full tile
+    // up to 4 %, so the dense products leave it out.
+    const int j_max = partial_tiles ? tile_y_max_j : J - 1;
     static_assert(!async_tiles || (ggml_cuda_mmq_async_tiles_supported(type, J, fallback) &&
                                    ggml_cuda_mmq_async_word_supported(type, async_tiles)),
                   "async tiles are staged for steps of whole 8-byte words at J = 16, 32, 64 and 128 only");
@@ -1072,14 +1076,14 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
             __syncthreads();
 
             ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y_next, y + ncols_y * ((kb0 * qk / ne_block) * sz + sz));
-            vec_dot(tile_x, tile_y, sum, 0);
+            vec_dot(tile_x, tile_y, sum, 0, j_max);
             cp_async_wait_all();
             __syncthreads();
 
             const int kb0_next = kb0 + blocks_per_iter < kb0_stop ? kb0 + blocks_per_iter : kb0;
             ggml_cuda_mmq_stage_tile_x<type, I, nwarps * warp_size, async_tiles>(x_raw, x, offset_x + kb0_next, stride_row_x);
             ggml_cuda_mmq_stage_tile_y<J, nwarps * warp_size>(tile_y, y + ncols_y * (kb0_next * qk / ne_block) * sz);
-            vec_dot(tile_x, tile_y_next, sum, MMQ_TILE_NE_K);
+            vec_dot(tile_x, tile_y_next, sum, MMQ_TILE_NE_K, j_max);
             cp_async_wait_all();
             __syncthreads();
         }
@@ -1099,7 +1103,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, 0);
+        vec_dot(tile_x, tile_y, sum, 0, j_max);
 
         __syncthreads();
 
@@ -1115,7 +1119,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K, j_max);
 
         __syncthreads();
     }

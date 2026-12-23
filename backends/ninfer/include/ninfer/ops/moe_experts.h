@@ -270,13 +270,15 @@ void moe_experts_gguf_combine(std::span<const Tensor> parts, Tensor& y, cudaStre
  * (device-resident shared banks past eight tokens). Allocations stay in the caller's workspace
  * scope until the sum is read. Given `side`, a call of up to eight tokens runs there and returns
  * side->join, recorded after its work, for the caller to wait on before it reads the sum; otherwise
- * it returns nullptr.
+ * it returns nullptr. A call of more than eight tokens may take `plane` FP32 [hidden, tokens] in
+ * place of `fixed`: e_shared(m) stays there without `shared`, for a sum that weights it.
  */
 [[nodiscard]] cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
                                                   const GgufMoeWeights& banks,
                                                   WorkspaceArena& workspace,
                                                   unsigned long long* fixed, cudaStream_t stream,
-                                                  const GgufMoeSide* side = nullptr);
+                                                  const GgufMoeSide* side = nullptr,
+                                                  float* plane            = nullptr);
 [[nodiscard]] std::size_t moe_experts_gguf_shared_workspace_bytes(std::int32_t tokens);
 
 /**
@@ -381,7 +383,9 @@ struct GgufLatentStage {
     std::int32_t tokens          = 0;
     std::int32_t top             = 0;
     std::int32_t pairs           = 0;    // routed pairs: tokens * top
-    unsigned long long* fixed    = nullptr; // [tokens][2560]
+    unsigned long long* fixed    = nullptr; // [tokens][2560]; null where U's rows join in one sum
+    const float* shared_plane    = nullptr; // [tokens][2560]: that sum's shared expert, unweighted
+    const float* shared_weights  = nullptr; // [tokens]
     unsigned long long* latent   = nullptr; // S [tokens * groups][width]
     float* encoded               = nullptr; // xl [tokens * groups][width]
     std::int32_t* sources        = nullptr; // [pairs]: the xl column of each pair, or -1

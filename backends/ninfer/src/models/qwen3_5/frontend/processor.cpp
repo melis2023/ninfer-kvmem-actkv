@@ -2119,7 +2119,8 @@ std::uint32_t gemma_budget_at_most(std::uint64_t bound) {
 }
 
 EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
-                                 std::size_t maximum_tokens, MediaPads pads) {
+                                 std::size_t maximum_tokens, MediaPads pads,
+                                 SampledRuns* sampled) {
     if (!rendered.media_placeholders.empty()) {
         throw std::logic_error("rendered chat contains unexpanded media placeholders");
     }
@@ -2145,10 +2146,20 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
         byte_boundaries.push_back(run.bytes.end);
     }
 
-    BoundaryEncodedText tokenized = tokenizer.encode_with_boundaries(
-        rendered.text, byte_boundaries, EncodeOptions{.max_tokens = maximum_tokens},
-        rendered.literal_spans);
-    encoded.input_ids = std::move(tokenized.input_ids);
+    const auto encode = [&](SampledRuns* runs) {
+        return tokenizer.encode_with_boundaries(
+            rendered.text, byte_boundaries,
+            EncodeOptions{.max_tokens = maximum_tokens, .sampled = runs}, rendered.literal_spans);
+    };
+    BoundaryEncodedText tokenized = encode(sampled);
+    if (tokenized.sampled_tokens != 0 && tokenized.input_ids.size() >= maximum_tokens) {
+        // The replies' own tokens can be more than the tokenizer's: never refuse a prompt for them.
+        SampledRuns none;
+        tokenized = encode(&none);
+    }
+    encoded.input_ids      = std::move(tokenized.input_ids);
+    encoded.open_run       = tokenized.open_run;
+    encoded.sampled_tokens = tokenized.sampled_tokens;
     if (encoded.input_ids.size() == maximum_tokens) { return encoded; }
     std::size_t boundary_index = 0;
     const auto to_frontier     = [](std::size_t frontier, std::string_view kind) {
@@ -2276,9 +2287,24 @@ Processor::Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& cha
     (void)media_token_id(tokenizer_, kVideoPad);
 }
 
+std::size_t count_rendered_chat(const Tokenizer& tokenizer, const RenderedChat& rendered,
+                                std::size_t maximum_prompt_tokens, MediaPads pads,
+                                SampledRuns* sampled) {
+    constexpr std::size_t unlimited = std::numeric_limits<std::size_t>::max();
+    if (sampled != nullptr && maximum_prompt_tokens < unlimited) {
+        const std::size_t count =
+            encode_rendered_chat(tokenizer, rendered, maximum_prompt_tokens + 1U, pads, sampled)
+                .input_ids.size();
+        if (count <= maximum_prompt_tokens) { return count; }
+    }
+    return encode_rendered_chat(tokenizer, rendered, unlimited, pads).input_ids.size();
+}
+
 std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
                                     ChatRenderOptions render_options,
-                                    const PreparationControl& control) const {
+                                    const PreparationControl& control,
+                                    std::size_t maximum_prompt_tokens,
+                                    SampledRuns* sampled) const {
     check_preparation_control(control);
     const std::vector<ChatPart*> parts = media_parts(messages);
     refuse_image_only_video(parts, options_);
@@ -2319,9 +2345,8 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
     } catch (const media::decode::Error& error) { throw_decode_error(error); }
     rendered = expand_placeholders(std::move(rendered), items, options_);
     const std::size_t count =
-        encode_rendered_chat(tokenizer_, rendered, std::numeric_limits<std::size_t>::max(),
-                             media_pads(options_))
-            .input_ids.size();
+        count_rendered_chat(tokenizer_, rendered, maximum_prompt_tokens,
+                               media_pads(options_), sampled);
     check_preparation_control(control, "tokenization");
     return count;
 }
@@ -2344,7 +2369,7 @@ void bound_merged_tokens(ProcessorOptions& options, std::uint64_t merged_tokens)
 ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                                   ChatRenderOptions render_options,
                                   const PreparationControl& control,
-                                  std::size_t maximum_prompt_tokens) const {
+                                  std::size_t maximum_prompt_tokens, SampledRuns* sampled) const {
     check_preparation_control(control);
     const std::vector<ChatPart*> parts = media_parts(messages);
     refuse_image_only_video(parts, options_);
@@ -2531,7 +2556,7 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     rendered                    = expand_placeholders(std::move(rendered), items, options_);
     const auto tokenize_started = Clock::now();
     EncodedChat encoded         = encode_rendered_chat(
-        tokenizer_, rendered, encode_limit, media_pads(options_));
+        tokenizer_, rendered, encode_limit, media_pads(options_), sampled);
     stats.tokenize_seconds +=
         std::chrono::duration<double>(Clock::now() - tokenize_started).count();
     check_preparation_control(control, "tokenization");
@@ -2547,6 +2572,8 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     output.rewrite_execution_frontiers = std::move(encoded.rewrite_execution_frontiers);
     output.message_boundaries          = std::move(encoded.message_boundaries);
     output.cache_boundaries            = std::move(encoded.cache_boundaries);
+    output.open_run                    = encoded.open_run;
+    output.sampled_tokens              = encoded.sampled_tokens;
     stats.prompt_tokens                = output.input_ids.size();
     enforce_media_resource_limits(stats, options_);
 

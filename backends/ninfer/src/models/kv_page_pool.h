@@ -46,20 +46,36 @@ public:
     // Host tier: up to `count` granules of the pool's regions may live in pinned host memory,
     // read and written in place across the bus (KVMem's Host tier). The pool then spills the
     // oldest granules when a reservation would otherwise exceed the device. Zero keeps every
-    // granule on the device.
+    // granule on the device. `count` bounds the whole pool: its regions share one budget.
     void set_host_granules(std::size_t count) noexcept;
     [[nodiscard]] std::size_t host_granules() const noexcept;
+    [[nodiscard]] std::size_t host_granules_limit() const noexcept { return host_budget_.total(); }
     // Refuses a pool that cannot hold one whole sequence of every owner (the rows' capacity), so
     // a request the context admits always fits once the busy ones end.
     void require_sequence(const std::string& family) const;
 
+    // The device granules, and the logical capacity: device + Host tier. A reservation is bounded
+    // by capacity(), and admission must see the same number or it waits for pages that are free.
     [[nodiscard]] std::uint32_t pages() const noexcept;
+    [[nodiscard]] std::uint32_t capacity() const noexcept;
+    [[nodiscard]] std::uint32_t owners() const noexcept {
+        return static_cast<std::uint32_t>(owners_.size());
+    }
     [[nodiscard]] std::size_t page_bytes() const noexcept { return granules_->granule(); }
     // The pages `owner`'s rows reach with `positions` positions, counted alone: a granule two
     // owners share counts for both, so the pages the owners hold never undercount the mapped ones.
     [[nodiscard]] std::uint32_t pages_for(std::uint32_t owner, std::uint32_t positions) const;
     [[nodiscard]] std::uint32_t held(std::uint32_t owner) const { return held_.at(owner); }
     [[nodiscard]] std::uint32_t granted(std::uint32_t owner) const { return granted_.at(owner); }
+    // Whether every granule `owner`'s rows map for [first, first + tokens) positions lives in the
+    // Host tier (a block with a complete host copy), for KVMem's logical catalog.
+    [[nodiscard]] bool block_hosted(std::uint32_t owner, std::uint32_t first,
+                                    std::uint32_t tokens) const;
+    // Moves every granule every owner's rows map for [first, first + tokens) to the Host tier, and
+    // back. False when a granule is unmapped, the Host tier is full (spill) or the device has no
+    // granule left (restore).
+    [[nodiscard]] bool spill_block(std::uint32_t first, std::uint32_t tokens, cudaStream_t stream);
+    [[nodiscard]] bool restore_block(std::uint32_t first, std::uint32_t tokens, cudaStream_t stream);
     // Maps `owner`'s rows through `positions` (rounded up to the tile), the new granules zeroed on
     // `zero`; false, with nothing changed, when the pages held would exceed the pool.
     [[nodiscard]] bool reserve(std::uint32_t owner, std::uint32_t positions, cudaStream_t zero);
@@ -93,7 +109,8 @@ private:
     std::vector<GrowableRegion*> regions_;
     std::vector<std::uint32_t> granted_, held_;
     std::uint64_t counted_ = 0;
-    std::size_t host_limit_ = 0;
+    // Shared by every region the pool adds: the Host tier's limit is the pool's.
+    mutable HostGranuleBudget host_budget_;
 };
 
 } // namespace ninfer::models

@@ -1540,6 +1540,8 @@ public:
     mutable std::unique_ptr<text::BannedScriptsVocabulary> banned_scripts_vocabulary;
     fi::CompiledChatTemplate chat_template;
     std::shared_ptr<const fi::Tokenizer> tokenizer;
+    // The tokens of recent replies (ContextCacheHints::keep_sampled_tokens).
+    std::shared_ptr<fi::SampledRuns> sampled_runs = std::make_shared<fi::SampledRuns>();
     fi::ProcessorOptions processor;
     std::uint32_t video_batch_tokens = 0;
     std::shared_ptr<fi::MediaPreprocessCache> media_cache;
@@ -1642,7 +1644,12 @@ PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {
         .media_singleflight_waits      = stats.media_singleflight_waits,
         .built_patch_bytes             = stats.built_patch_bytes,
         .reused_patch_bytes            = stats.reused_patch_bytes,
+        .sampled_tokens                = stats.sampled_tokens,
     };
+}
+
+PreparedPrompt::ReplyKeeper PreparedPrompt::take_reply_keeper() noexcept {
+    return data_ == nullptr ? ReplyKeeper{} : std::exchange(data_->reply_keeper, {});
 }
 
 std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
@@ -1860,6 +1867,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     }
     std::vector<std::optional<std::uint32_t>> message_boundaries;
     std::vector<std::optional<std::uint32_t>> cache_boundaries;
+    fi::SampledRuns* const sampled =
+        cache_hints.keep_sampled_tokens ? impl_->sampled_runs.get() : nullptr;
+    std::optional<fi::OpenRun> open_run;
     if (has_media) {
         fi::Processor processor(*impl_->tokenizer, impl_->chat_template, impl_->processor,
                                 impl_->media_cache);
@@ -1868,7 +1878,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             processed = processor.process(
                 std::move(messages),
                 render_options(options, impl_->tool_call_syntax(), rendered_markers), control,
-                prompt_context);
+                prompt_context, sampled);
         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
         result.starts_in_reasoning   = processed.starts_in_reasoning;
@@ -1902,6 +1912,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.prepare.media_preprocess_work_seconds =
             processed.stats.media_preprocess_work_seconds;
         result.prepare.tokenize_seconds    = processed.stats.tokenize_seconds;
+        result.prepare.sampled_tokens      = processed.sampled_tokens;
+        open_run                           = processed.open_run;
         result.identity.rewrite_checkpoint = processed.rewrite_checkpoint;
         result.identity.rewrite_execution_frontiers =
             std::move(processed.rewrite_execution_frontiers);
@@ -1916,7 +1928,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         impl_->assign_loop_cd(result);
         const auto tokenize_started = Clock::now();
         fi::EncodedChat encoded     = fi::encode_rendered_chat(
-            *impl_->tokenizer, rendered, static_cast<std::size_t>(prompt_context) + 1U);
+            *impl_->tokenizer, rendered, static_cast<std::size_t>(prompt_context) + 1U,
+            fi::kQwenMediaPads, sampled);
         result.prepare.tokenize_seconds =
             std::chrono::duration<double>(Clock::now() - tokenize_started).count();
         fi::check_preparation_control(control, "tokenization");
@@ -1924,6 +1937,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             throw_context_length_exceeded(impl_->max_context);
         }
         result.token_ids                   = std::move(encoded.input_ids);
+        result.prepare.sampled_tokens      = encoded.sampled_tokens;
+        open_run                           = encoded.open_run;
         result.identity.rewrite_checkpoint = encoded.rewrite_checkpoint;
         result.identity.rewrite_execution_frontiers =
             std::move(encoded.rewrite_execution_frontiers);
@@ -1932,6 +1947,15 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         assign_text_positions(result);
     }
     (void)checked_token_count(result.token_ids.size());
+    if (open_run) {
+        const auto first = static_cast<std::ptrdiff_t>(open_run->first_token);
+        result.reply_keeper =
+            [tokenizer = impl_->tokenizer, runs = impl_->sampled_runs, before = open_run->before,
+             open = std::vector<int>(result.token_ids.begin() + first, result.token_ids.end())](
+                std::span<const TokenId> reply) {
+                fi::remember_reply(*tokenizer, *runs, before, open, reply);
+            };
+    }
     // A graft occupies positions [0, n) in front of the rendered prompt; every frontier the
     // rendered prompt produced moves by n. Applied before anything holds views into the tokens.
     if (graft) {
@@ -2021,8 +2045,12 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     fi::check_preparation_control(control);
     const PromptOptions options           = input.options;
+    fi::SampledRuns* const sampled =
+        input.context_cache.keep_sampled_tokens ? impl_->sampled_runs.get() : nullptr;
     const PromptGraft* graft              = impl_->find_graft(options.graft);
     const std::size_t graft_tokens        = graft ? graft_context_slots(*graft) : 0U;
+    const std::size_t prompt_context =
+        impl_->max_context > graft_tokens ? impl_->max_context - graft_tokens : 0U;
     std::vector<fi::ChatMessage> messages = convert_messages(std::move(input.messages));
     const bool has_media =
         std::any_of(messages.begin(), messages.end(),
@@ -2034,7 +2062,8 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
         const fi::RenderedChat rendered = impl_->chat_template.render(
             messages, render_options(options, impl_->tool_call_syntax()), control);
         const std::uint32_t count = checked_token_count(
-            graft_tokens + fi::encode_rendered_chat(*impl_->tokenizer, rendered).input_ids.size());
+            graft_tokens + fi::count_rendered_chat(*impl_->tokenizer, rendered, prompt_context,
+                                                   fi::kQwenMediaPads, sampled));
         fi::check_preparation_control(control, "tokenization");
         return count;
     }
@@ -2045,7 +2074,8 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
         return checked_token_count(
             graft_tokens + processor.count_tokens(
                                std::move(messages),
-                               render_options(options, impl_->tool_call_syntax()), control));
+                               render_options(options, impl_->tool_call_syntax()), control,
+                               prompt_context, sampled));
     } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
 }
 
@@ -2053,8 +2083,10 @@ runtime::VisionEmbeddingCache* Frontend::vision_embedding_cache() const noexcept
     return impl_ ? impl_->media_cache.get() : nullptr;
 }
 
-void Frontend::clear_media_cache() const noexcept {
-    if (impl_ && impl_->media_cache) { impl_->media_cache->clear(); }
+void Frontend::clear_caches() const noexcept {
+    if (!impl_) { return; }
+    impl_->sampled_runs->clear();
+    if (impl_->media_cache) { impl_->media_cache->clear(); }
 }
 
 std::shared_ptr<PreparedMediaPayload>
@@ -2165,6 +2197,7 @@ PreparedPrompt Frontend::append_read_tokens(PreparedPrompt prompt,
     data.ngram_archive_sources.clear();
     data.ngram_snapshot.reset();
     data.ngram_index.reset();
+    data.reply_keeper = {}; // the reply no longer follows the rendered text
     data.token_ids.insert(data.token_ids.end(), tokens.begin(), tokens.end());
     data.token_types.resize(count, 0);
     data.positions = std::move(positions);

@@ -15,6 +15,7 @@
 #include "models/dspine/runtime.h"
 #include "models/kv_page_pool.h"
 #include "models/muse_glimmer/kernels.h"
+#include "models/muse_glimmer/memory_tier.h"
 #include "models/muse_glimmer/rank_team.h"
 #include "models/muse_glimmer/vision.h"
 #include "models/muse_glimmer/vision_kernels.h"
@@ -250,6 +251,10 @@ struct Executor::Impl {
     // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes) behind the full blocks'
     // areas, which give their granules back to it before it goes.
     std::unique_ptr<KvPagePool> pages;
+    // KVMem's logical view over the pool: a block is one pool tile of positions across every
+    // full-attention plane. The session publishes a view version after each grant change.
+    std::shared_ptr<GranuleMemoryBackend> kv_mem_backend;
+    std::unique_ptr<kvmem::MemorySession> kv_mem_session;
     std::vector<LayerPlan> layers;
     kernels::TokenRows embedding;
     ops::SingleProjectionWeight head;
@@ -639,6 +644,38 @@ struct Executor::Impl {
             }
             pages->require_sequence("Muse Glimmer");
             kv_bytes += std::uint64_t(pages->pages()) * pages->page_bytes();
+            // KVMem's Host tier: the pool's logical view, driven at every grant change.
+            if (options.kv_host_bytes != 0) {
+                std::vector<GranulePlane> planes;
+                for (std::uint32_t li = 0; li < layers.size(); ++li) {
+                    const LayerPlan& p = layers[li];
+                    if (!p.full || kv_heads == 0) { continue; }
+                    const auto add = [&](const KvArea& a, kvmem::PayloadPlaneKind kind) {
+                        if (a.rows == 0 || a.position_bytes == 0) { return; }
+                        planes.push_back({.layer          = li,
+                                          .kind           = kind,
+                                          .rows           = std::uint32_t(a.rows),
+                                          .position_bytes = a.position_bytes});
+                    };
+                    if (kv.quantized()) {
+                        add(p.k_codes, kvmem::PayloadPlaneKind::Key);
+                        add(p.k_scales, kvmem::PayloadPlaneKind::KeyScale);
+                        add(p.v_codes, kvmem::PayloadPlaneKind::Value);
+                        add(p.v_scales, kvmem::PayloadPlaneKind::ValueScale);
+                    } else if (kv.sealed()) {
+                        add(p.k_codes, kvmem::PayloadPlaneKind::Key);
+                        add(p.v_codes, kvmem::PayloadPlaneKind::Value);
+                    } else {
+                        add(p.k, kvmem::PayloadPlaneKind::Key);
+                        add(p.v, kvmem::PayloadPlaneKind::Value);
+                    }
+                }
+                if (!planes.empty()) {
+                    kv_mem_backend = std::make_shared<GranuleMemoryBackend>(
+                        *pages, std::move(planes), 256, std::uint64_t(global_slots), 1, stream);
+                    kv_mem_session = std::make_unique<kvmem::MemorySession>(kv_mem_backend);
+                }
+            }
         }
         if (kv_heads > 0) {
             const std::size_t staging = std::size_t(prefill_ring) * kv_heads * row_f16;
@@ -2234,8 +2271,36 @@ struct Executor::Impl {
     // Before a call that writes or reads `sequence`'s positions below `end`, outside capture: its
     // full blocks' rows are mapped through the 256-slot tile that holds `end`. Admission granted a
     // request's positions already; a call past them takes pages the pool has left.
+    // Publishes KVMem's view of the pool: the blocks up to the largest grant, each resident in the
+    // device view (the Host tier keeps the address). The pool's granules moved with the grant.
+    void publish_view() {
+        if (!kv_mem_session) { return; }
+        std::uint64_t frontier = 0;
+        for (std::uint32_t s = 0; s < options.sequences; ++s) {
+            frontier = std::max<std::uint64_t>(frontier, pages->granted(s));
+        }
+        kv_mem_backend->set_frontier(frontier);
+        const std::uint64_t page = kv_mem_backend->block_tokens();
+        const kvmem::MemoryBudget budget{
+            .selected_tokens    = static_cast<std::uint64_t>(round_up(frontier, page)),
+            .reserve_tokens     = 0,
+            .device_tokens      = static_cast<std::uint64_t>(round_up(global_slots, page)),
+            .host_payload_bytes = options.kv_host_bytes};
+        kv_mem_session->prepare(kv_mem_backend->stamp(), kv_mem_backend->blocks(), {}, budget);
+        while (kv_mem_session->advance() != kvmem::MemoryPhase::Ready) {}
+        kv_mem_session->publish();
+    }
+
+    // Reserves `sequence`'s rows through `tokens`; a grant that grew publishes the view.
+    bool reserve(std::uint32_t sequence, std::uint32_t tokens) {
+        const std::uint32_t before = pages->granted(sequence);
+        if (!pages->reserve(sequence, tokens, stream)) { return false; }
+        if (pages->granted(sequence) != before) { publish_view(); }
+        return true;
+    }
+
     void back(std::uint32_t sequence, std::uint32_t end) {
-        if (pages && !pages->reserve(sequence, end, stream)) {
+        if (pages && !reserve(sequence, end)) {
             throw InsufficientMemory("Muse Glimmer: the KV page pool has no pages left for " +
                                      std::to_string(end) + " positions of sequence " +
                                      std::to_string(sequence) + "; raise --kv-page-budget");
@@ -2247,7 +2312,9 @@ struct Executor::Impl {
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
         if (!pages) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
+        const std::uint32_t before = pages->granted(sequence);
         pages->trim(sequence, std::max(tokens, positions.at(sequence)));
+        if (pages->granted(sequence) != before) { publish_view(); }
     }
 
     void warm_up() {
@@ -2278,7 +2345,7 @@ struct Executor::Impl {
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> tokens;
         for (std::uint32_t b = 1; b <= std::min<std::uint32_t>(options.sequences, 8); ++b) {
-            const bool held = pages == nullptr || pages->reserve(b - 1, 1, stream);
+            const bool held = pages == nullptr || reserve(b - 1, 1);
             if (!(team != nullptr ? team->all(rank, held) : held)) { break; }
             sequences.push_back(b - 1);
             tokens.push_back(2);
@@ -2300,6 +2367,7 @@ struct Executor::Impl {
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         if (pages) {
             for (std::uint32_t s = 0; s < options.sequences; ++s) { pages->trim(s, 0); }
+            publish_view();
         }
     }
 
@@ -2587,6 +2655,8 @@ ExecutorMemory Executor::rank_memory(std::size_t rank) const {
                           .kv_backed_bytes     = impl.kv_bytes,
                           .kv_grows            = false,
                           .kv_pages            = pages ? pages->pages() : 0,
+                          .kv_host_pages       = pages ? static_cast<std::uint32_t>(
+                                                              pages->host_granules()) : 0,
                           .kv_page_bytes       = pages ? pages->page_bytes() : 0,
                           .kv_page_positions   = pages ? pages->positions(0) : 0,
                           .workspace_bytes     = 0,
@@ -2700,7 +2770,8 @@ void Executor::reset(std::uint32_t sequence, bool keep_pages) {
 bool Executor::paged_kv() const noexcept { return impl_->pages != nullptr; }
 
 std::uint32_t Executor::kv_pool_pages() const noexcept {
-    return impl_->pages ? impl_->pages->pages() : 0;
+    // Admission sees the logical capacity: the device granules plus the Host tier's.
+    return impl_->pages ? impl_->pages->capacity() : 0;
 }
 
 std::uint32_t Executor::pages_for(std::uint32_t sequence, std::uint32_t tokens) const {
@@ -2717,7 +2788,7 @@ bool Executor::reserve_pages(std::uint32_t sequence, std::uint32_t tokens) {
     bool held = true;
     each_rank(
         [&](Impl& impl) {
-            if (impl.pages) { held = impl.pages->reserve(sequence, tokens, impl.stream) && held; }
+            if (impl.pages) { held = impl.reserve(sequence, tokens) && held; }
         },
         false);
     return held;

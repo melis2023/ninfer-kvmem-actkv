@@ -15,5 +15,6 @@ target_sources(ninfer_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/load/vision_overlay.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/vision_cpu.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/resources.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/sampled_runs.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/tokenizer.cpp"
 )

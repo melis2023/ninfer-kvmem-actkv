@@ -13,6 +13,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -103,6 +104,10 @@ public:
     [[nodiscard]] explicit operator bool() const noexcept;
     [[nodiscard]] std::unique_ptr<NgramArchive::Request> bind_ngram(NgramArchive& archive,
                                                                     const NgramSessionHints& hints);
+    // Keeps the reply's tokens for the prompts that repeat it (ContextCacheHints::
+    // keep_sampled_tokens). Empty when the prompt keeps none; the prompt gives it up.
+    using ReplyKeeper = std::function<void(std::span<const TokenId>)>;
+    [[nodiscard]] ReplyKeeper take_reply_keeper() noexcept;
 
 private:
     explicit PreparedPrompt(std::unique_ptr<PreparedPromptData> data) noexcept;
@@ -152,7 +157,8 @@ public:
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
-    void clear_media_cache() const noexcept;
+    // Forgets the prepared media and the tokens of earlier replies.
+    void clear_caches() const noexcept;
     // Borrowed from the model frontend; the executor does not own it.
     [[nodiscard]] runtime::VisionEmbeddingCache* vision_embedding_cache() const noexcept;
     // Request-owned temporary BF16 output; no eviction or blocking on the media budget.

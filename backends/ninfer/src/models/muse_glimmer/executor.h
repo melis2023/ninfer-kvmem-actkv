@@ -118,6 +118,8 @@ struct ExecutorMemory {
     // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
     // sequence holds with the whole pool.
     std::uint32_t kv_pages          = 0;
+    // Of the pool's pages, those now in the Host tier (KVMem's --kvmem-host-mib).
+    std::uint32_t kv_host_pages     = 0;
     std::uint64_t kv_page_bytes     = 0;
     std::uint32_t kv_page_positions = 0;
     std::uint64_t workspace_bytes = 0;

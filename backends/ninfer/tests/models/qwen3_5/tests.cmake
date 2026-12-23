@@ -52,6 +52,11 @@ ninfer_add_test(ninfer_qwen3_5_frontend_test
   NEEDS_SOURCE_DIR
   LIBRARIES ninfer_engine ninfer_core ninfer::json)
 
+ninfer_add_test(ninfer_sampled_tokens_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sampled_tokens.cpp"
+  NEEDS_SOURCE_DIR
+  LIBRARIES ninfer_engine ninfer_core ninfer::json)
+
 ninfer_add_test(ninfer_gemma4_output_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gemma_output.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)

@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -35,7 +36,7 @@ KvPagePool::KvPagePool(std::size_t budget, int device, std::uint32_t owners, std
 }
 
 GrowableRegion::Options KvPagePool::region_options() const noexcept {
-    return {.device = granules_->device(), .pool = granules_.get()};
+    return {.device = granules_->device(), .pool = granules_.get(), .host = &host_budget_};
 }
 
 void KvPagePool::add(std::uint32_t owner, GrowableRegion& region, std::size_t offset,
@@ -53,20 +54,14 @@ void KvPagePool::add(std::uint32_t owner, GrowableRegion& region, std::size_t of
                                  .ratio  = 1});
     if (std::find(regions_.begin(), regions_.end(), &region) == regions_.end()) {
         regions_.push_back(&region);
-        region.set_host_granule_limit(host_limit_);
     }
 }
 
 void KvPagePool::set_host_granules(std::size_t count) noexcept {
-    host_limit_ = count;
-    for (GrowableRegion* region : regions_) { region->set_host_granule_limit(count); }
+    host_budget_.set_total(count);
 }
 
-std::size_t KvPagePool::host_granules() const noexcept {
-    std::size_t out = 0;
-    for (const GrowableRegion* region : regions_) { out += region->host_granules(); }
-    return out;
-}
+std::size_t KvPagePool::host_granules() const noexcept { return host_budget_.used(); }
 
 void KvPagePool::add_compressed(std::uint32_t owner, GrowableRegion& region, std::size_t offset,
                                 std::size_t entry_bytes, std::uint32_t ratio,
@@ -89,11 +84,11 @@ void KvPagePool::add_compressed(std::uint32_t owner, GrowableRegion& region, std
 void KvPagePool::require_sequence(const std::string& family) const {
     std::uint32_t most = 0;
     for (std::uint32_t o = 0; o < owners_.size(); ++o) {
-        std::uint32_t capacity = 0;
-        for (const Rows& r : owners_[o]) { capacity = std::max(capacity, r.capacity()); }
-        most = std::max(most, pages_for(o, capacity));
+        std::uint32_t row_positions = 0;
+        for (const Rows& r : owners_[o]) { row_positions = std::max(row_positions, r.capacity()); }
+        most = std::max(most, pages_for(o, row_positions));
     }
-    if (most > pages() + host_limit_) {
+    if (most > capacity()) {
         throw std::invalid_argument("--kv-page-budget: one " + family +
                                     " sequence of --max-context positions needs " +
                                     std::to_string((std::uint64_t(most) * page_bytes()) >> 20) +
@@ -105,6 +100,12 @@ void KvPagePool::require_sequence(const std::string& family) const {
 
 std::uint32_t KvPagePool::pages() const noexcept {
     return static_cast<std::uint32_t>(granules_->total());
+}
+
+std::uint32_t KvPagePool::capacity() const noexcept {
+    const std::uint64_t total = std::uint64_t(pages()) + host_budget_.total();
+    return static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(total, std::numeric_limits<std::uint32_t>::max()));
 }
 
 std::uint32_t KvPagePool::round(std::uint32_t positions) const noexcept {
@@ -149,7 +150,7 @@ bool KvPagePool::reserve(std::uint32_t owner, std::uint32_t positions, cudaStrea
     // Host tier: a spilled granule stays readable in pinned host memory, so the logical
     // capacity is the device pool plus the host limit; map_granule() moves granules to the
     // host as the device pool runs out.
-    if (counted_ - held_[owner] + need > pages() + host_limit_) { return false; }
+    if (counted_ - held_[owner] + need > capacity()) { return false; }
     for (const Rows& r : owners_[owner]) {
         const std::size_t bytes = r.extent(positions);
         if (bytes == 0) { continue; }
@@ -203,9 +204,11 @@ void KvPagePool::trim(std::uint32_t owner, std::uint32_t positions) {
 }
 
 std::uint32_t KvPagePool::positions(std::uint32_t owner) const {
-    std::uint32_t capacity = 0;
-    for (const Rows& r : owners_.at(owner)) { capacity = std::max(capacity, r.capacity()); }
-    std::uint32_t lo = 0, hi = round(capacity) / tile_;
+    std::uint32_t row_positions = 0;
+    for (const Rows& r : owners_.at(owner)) {
+        row_positions = std::max(row_positions, r.capacity());
+    }
+    std::uint32_t lo = 0, hi = round(row_positions) / tile_;
     while (lo < hi) {
         const std::uint32_t mid = lo + (hi - lo + 1) / 2;
         if (pages_for(owner, mid * tile_) <= pages()) {
@@ -214,7 +217,68 @@ std::uint32_t KvPagePool::positions(std::uint32_t owner) const {
             hi = mid - 1;
         }
     }
-    return std::min(lo * tile_, capacity);
+    return std::min(lo * tile_, row_positions);
+}
+
+bool KvPagePool::block_hosted(std::uint32_t owner, std::uint32_t first,
+                              std::uint32_t tokens) const {
+    if (tokens == 0) { return true; }
+    const std::size_t g = granules_->granule();
+    for (const Rows& r : owners_.at(owner)) {
+        const std::size_t from = r.extent(first);
+        const std::size_t to   = r.extent(first + tokens);
+        if (to == from) { continue; }
+        for (std::uint32_t i = 0; i < r.rows; ++i) {
+            const std::size_t row = r.offset + std::size_t(i) * r.stride;
+            for (std::size_t at = (row + from) / g * g; at < row + to; at += g) {
+                const std::size_t index = at / g;
+                if (!r.region->mapped_granule(index) || !r.region->host_granule(index)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool KvPagePool::spill_block(std::uint32_t first, std::uint32_t tokens, cudaStream_t stream) {
+    const std::size_t g = granules_->granule();
+    for (std::uint32_t owner = 0; owner < owners(); ++owner) {
+        for (const Rows& r : owners_.at(owner)) {
+            const std::size_t from = r.extent(first);
+            const std::size_t to   = r.extent(first + tokens);
+            if (to == from) { continue; }
+            for (std::uint32_t i = 0; i < r.rows; ++i) {
+                const std::size_t row = r.offset + std::size_t(i) * r.stride;
+                for (std::size_t at = (row + from) / g * g; at < row + to; at += g) {
+                    const std::size_t index = at / g;
+                    if (r.region->host_granule(index)) { continue; }
+                    if (!r.region->spill_granule(index, stream)) { return false; }
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool KvPagePool::restore_block(std::uint32_t first, std::uint32_t tokens, cudaStream_t stream) {
+    const std::size_t g = granules_->granule();
+    for (std::uint32_t owner = 0; owner < owners(); ++owner) {
+        for (const Rows& r : owners_.at(owner)) {
+            const std::size_t from = r.extent(first);
+            const std::size_t to   = r.extent(first + tokens);
+            if (to == from) { continue; }
+            for (std::uint32_t i = 0; i < r.rows; ++i) {
+                const std::size_t row = r.offset + std::size_t(i) * r.stride;
+                for (std::size_t at = (row + from) / g * g; at < row + to; at += g) {
+                    const std::size_t index = at / g;
+                    if (!r.region->host_granule(index)) { continue; }
+                    if (!r.region->restore_granule(index, stream)) { return false; }
+                }
+            }
+        }
+    }
+    return true;
 }
 
 std::uint64_t KvPagePool::mapped_bytes() const noexcept {

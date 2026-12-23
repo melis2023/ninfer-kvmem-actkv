@@ -141,6 +141,7 @@ struct PrepareStats {
     std::size_t media_singleflight_waits = 0;
     std::size_t built_patch_bytes        = 0;
     std::size_t reused_patch_bytes       = 0;
+    std::size_t sampled_tokens           = 0;
 };
 
 // Prompt boundary facts for hybrid prefix-cache tap placement
@@ -231,6 +232,7 @@ struct PreparedPromptData {
     // A chat request with thinking off on a model whose loop adapter contrasts its last pass: it
     // runs without LoopCD-Hidden, which lora_key carries.
     bool loop_cd_off = false;
+    PreparedPrompt::ReplyKeeper reply_keeper;
 
     [[nodiscard]] std::span<const std::int32_t> position_axis(int axis) const;
 

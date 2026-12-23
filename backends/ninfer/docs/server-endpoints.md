@@ -375,7 +375,7 @@ even a short session is a few hundred MB: a 39-token Qwen3.8-27B session takes 2
 
 `POST /v1/cache/clear` makes the model forget every earlier prompt: retained sessions, checkpoints
 and cached prefixes on the GPUs, in host memory and in the disk tier (`--disk-kv-path`), prepared
-images, and the answers kept for repeated reads. The next request reads its whole prompt, as after a
+images, the tokens of earlier replies, and the answers kept for repeated reads. The next request reads its whole prompt, as after a
 start. Saved session files, stored Responses and the weights stay, and so does the startup's reserved
 memory. The body is empty or `{}`, and `?model=` names one of several models. The answer is
 `{"model": ID, "cleared": true}`, or `409 cache_busy` while a request runs; requests that wait in

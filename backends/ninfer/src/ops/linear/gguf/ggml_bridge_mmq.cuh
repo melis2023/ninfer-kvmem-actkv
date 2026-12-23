@@ -8,9 +8,11 @@
 #include "../../../core/device_shared_memory.h"
 #include "../../common/device_route_lookup.h"
 
+#include <algorithm>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <type_traits>
 
 namespace ninfer::ops::gguf::detail {
@@ -282,6 +284,14 @@ void matrix_product_impl(const void* weight, std::int64_t row_bytes, int rows, i
     throw std::invalid_argument("gguf matrix product: unexpected column tile");
 }
 
+// Whether a tile's products stop at its last column. With 16 columns the test costs these types as
+// much as it saves or more (up to 15 % slower on an RTX 4090, Q6_K up to 21 % on a GTX 1070 Ti);
+// wider tiles gain in every type on average.
+template <ggml_type type, int J>
+inline constexpr bool kMoePartialTiles =
+    J > 16 || (type != GGML_TYPE_IQ1_M && type != GGML_TYPE_IQ3_S && type != GGML_TYPE_IQ3_XXS &&
+               type != GGML_TYPE_Q6_K);
+
 // ggml's tile loop over the experts a router selected: one CTA per row tile and listed (expert,
 // column tile), the expert's rows reached through a table of base pointers (a bank, a cache slot
 // or mapped host memory) instead of a fixed stride. Column c of the activation is the routing's
@@ -332,7 +342,8 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, false, prec),
         const int offset_y     = (col_low + jt * J) * int(sizeof(block_q8_1_mmq) / sizeof(int));
         const int tile_x_max_i = rows - it * I - 1;
         const int tile_y_max_j = col_diff - jt * J - 1;
-        mul_mat_q_process_tile<type, J, false, false, prec, float, false, async>(
+        mul_mat_q_process_tile<type, J, false, false, prec, float, false, async,
+                               kMoePartialTiles<type, J>>(
             static_cast<const char*>(experts[expert]), it * I * stride_row_x, y + offset_y,
             ids_dst_shared, dst + it * I, nullptr,
             prec == GGML_PREC_Q4 ? y_scale + col_low + jt * J : nullptr, stride_row_x, ncols_y,
@@ -340,11 +351,17 @@ __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, false, prec),
     }
 }
 
-// The column tile for products whose experts take `columns` pairs on average: the narrowest tile
-// that holds them, or the widest available. Zero when no tile of this type fits the geometry (the
-// rows a whole number of row tiles; k a whole number of the kernel's K steps, or of blocks over a
-// 256-value step when zeros follow the bank, or over the FP4 kernel's 512-value step, which reads
-// up to 252 bytes past a row) or the device.
+// The column tile for products whose experts take `columns` pairs on average, or zero when no tile
+// of this type fits the geometry (the rows a whole number of row tiles; k a whole number of the
+// kernel's K steps, or of blocks over a 256-value step when zeros follow the bank, or over the FP4
+// kernel's 512-value step, which reads up to 252 bytes past a row) or the device. The products skip
+// a tile's empty columns, so the call takes the narrowest tile that holds one and a half times the
+// average: more experts then need one tile. The exceptions are the FP4 kernel and, on Ampere and Ada
+// cards, the synchronous loop of every type but Q2_K: 64 columns run no faster than two tiles of 32
+// there, so they take 32 columns up to an average of 64 and 128 above it (measured on a GTX 1070 Ti,
+// an RTX 2080 Ti, an RTX 3090, an RTX 4090 and an RTX 5090). A tile whose staging buffers do not fit
+// the device's shared memory (Q8_0's of 128) leaves the asynchronous loop its widest tile that does,
+// which the profile's band for that width chose.
 template <ggml_type type, ggml_prec prec = GGML_PREC_Q8>
 MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy = 0,
                                int active_experts = 0) {
@@ -361,6 +378,26 @@ MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy
                mmq_get_nbytes_shared(config, device.cc) <= device.shared_per_block_optin;
     };
     MatrixLaunch best;
+    const auto async_bytes = [&](int J) -> std::size_t {
+        const auto config = ggml_cuda_mmq_get_config(type, J, false, device.cc, prec);
+        return ggml_cuda_mmq_async_tiles_supported(type, J, false) && fits(config)
+                   ? mmq_get_nbytes_shared(config, device.cc, true)
+                   : std::numeric_limits<std::size_t>::max();
+    };
+    bool async = false;
+    if constexpr (async_matrix_built<type>() && prec == GGML_PREC_Q8) {
+        int widest = 0;
+        for (const int J : kMatrixColumnTiles) {
+            if (async_bytes(J) <= device.shared_per_block_optin) { widest = J; }
+        }
+        async = copy != 0 && widest != 0 && ggml_cuda_mmq_async_tiles_available(device.cc) &&
+                device_route_schedule(async_moe_matrix_key<type>(),
+                                      widest < kMatrixColumnTiles[3] ? std::min(columns, widest)
+                                                                     : columns) == "async";
+    }
+    const bool even = async || type == GGML_TYPE_Q2_K ||
+                      (device.cc / 100 != 8 && prec != GGML_PREC_Q4);
+    const int held  = even ? columns + columns / 2 : columns > 16 && columns <= 64 ? 32 : columns;
     int forced_tile = 0;
     if (active_experts > 0) {
         forced_tile = profile_column_tile<type>(rows, k, columns, active_experts, prec == GGML_PREC_Q4);
@@ -375,22 +412,21 @@ MatrixLaunch select_moe_launch(int rows, int k, int columns, bool tail, int copy
             ggml_cuda_mmq_get_config(type, J, false, device.cc, prec);
         if (!fits(config)) { continue; }
         const std::size_t shared = mmq_get_nbytes_shared(config, device.cc);
+        if (async && !forced_tile && async_bytes(J) > device.shared_per_block_optin) { continue; }
+        if (!even && !forced_tile && J == 64 &&
+            fits(ggml_cuda_mmq_get_config(type, 128, false, device.cc, prec))) {
+            continue;
+        }
         best.J       = J;
         best.I       = config.I;
         best.threads = config.nthreads;
         best.shared  = shared;
-        if (J >= columns) { break; }
+        if (J >= held) { break; }
     }
     if constexpr (async_matrix_built<type>() && prec == GGML_PREC_Q8) {
-        if (ggml_cuda_mmq_async_tiles_supported(type, best.J, false) && copy != 0 &&
-            ggml_cuda_mmq_async_tiles_available(device.cc) &&
-            device_route_schedule(async_moe_matrix_key<type>(), columns) == "async") {
-            const std::size_t async_shared = mmq_get_nbytes_shared(
-                ggml_cuda_mmq_get_config(type, best.J, false, device.cc), device.cc, true);
-            if (async_shared <= device.shared_per_block_optin) {
-                best.async  = copy;
-                best.shared = async_shared;
-            }
+        if (async && best.J != 0 && async_bytes(best.J) <= device.shared_per_block_optin) {
+            best.async  = copy;
+            best.shared = async_bytes(best.J);
         }
     }
     return best;

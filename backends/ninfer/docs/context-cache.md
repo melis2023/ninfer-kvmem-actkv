@@ -47,6 +47,28 @@ from the mapped files. Each page is still checked against its CRC, and a batch t
 not complete within 10 seconds falls back to the mapped reads. This path has been checked to compile
 against Windows headers but has not been run.
 
+## The tokens of earlier replies
+
+The cache holds a reply as the tokens the model sampled. The next prompt brings that reply back as
+text, and a model can spell a text in other tokens than the tokenizer does: one such place would end
+the match there. In every family the server therefore keeps the sampled tokens of recent replies
+and gives them back to the prompt where the returned text is the same:
+
+- A reply counts as returned when the rendered conversation is the same from its start to the
+  end of a run of ordinary text (the reasoning, the answer or a call's arguments between two of the
+  model's marker tokens). An edit keeps the runs before it.
+- The prompt's text never changes. Everything else takes the tokenizer's tokens: edited or trimmed
+  text, a tool call whose JSON the client wrote again in another form, a reply another server
+  wrote.
+- Only the runs that differ from the tokenizer's are kept, in up to 16 MiB of host memory, the least
+  recently used going first. A restart or `POST /v1/cache/clear` empties it, so the first turn
+  after one can still read a reply again.
+- A prompt that fits the context only in the tokenizer's tokens takes those.
+- With `--no-prefix-reuse` a prompt takes the tokenizer's tokens only. So do the prompts of
+  `/completion` and `/v1/completions`.
+
+`sampled_tokens` in the [request log](https://iamwavecut.github.io/ninfer-all/docs/request-logs.html#structured-request-log) counts the prompt tokens taken this way.
+
 ## Context cache of the other families
 
 Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and

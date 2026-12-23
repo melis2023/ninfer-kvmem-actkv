@@ -73,6 +73,7 @@ GrowableRegion::GrowableRegion(std::size_t bytes, Options options) : options_(st
     handles_.assign(bytes_ / granule_, 0);
     wanted_.assign(bytes_ / granule_, false);
     on_host_.assign(bytes_ / granule_, false);
+    host_budget_ = options_.host;
 }
 
 GrowableRegion::~GrowableRegion() { reset(); }
@@ -84,6 +85,7 @@ GrowableRegion::GrowableRegion(GrowableRegion&& other) noexcept
       handles_(std::move(other.handles_)), wanted_(std::move(other.wanted_)),
       on_host_(std::move(other.on_host_)), host_limit_(std::exchange(other.host_limit_, 0)),
       host_count_(std::exchange(other.host_count_, 0)),
+      host_budget_(std::exchange(other.host_budget_, nullptr)),
       released_(std::exchange(other.released_, false)) {}
 
 GrowableRegion& GrowableRegion::operator=(GrowableRegion&& other) noexcept {
@@ -100,6 +102,7 @@ GrowableRegion& GrowableRegion::operator=(GrowableRegion&& other) noexcept {
         on_host_  = std::move(other.on_host_);
         host_limit_ = std::exchange(other.host_limit_, 0);
         host_count_ = std::exchange(other.host_count_, 0);
+        host_budget_ = std::exchange(other.host_budget_, nullptr);
         released_ = std::exchange(other.released_, false);
     }
     return *this;
@@ -116,7 +119,9 @@ bool GrowableRegion::map_granule(std::size_t index, cudaStream_t stream) {
     if (handles_[index] != 0) { return true; }
     if (options_.pool != nullptr) {
         auto handle = options_.pool->take();
-        if (handle == 0 && host_count_ < host_limit_) {
+        const bool host_room = host_budget_ != nullptr ? host_budget_->available() != 0
+                                                       : host_count_ < host_limit_;
+        if (handle == 0 && host_room) {
             // The device pool is spent: the oldest mapped granule moves to pinned host memory,
             // keeping its address, and its device granule funds this one.
             if (spill_lowest(stream)) { handle = options_.pool->take(); }
@@ -158,6 +163,7 @@ void GrowableRegion::unmap_granule(std::size_t index) noexcept {
         (void)cuMemRelease(handles_[index]);
         on_host_[index] = false;
         --host_count_;
+        if (host_budget_ != nullptr) { host_budget_->give(); }
     } else if (options_.pool != nullptr) {
         options_.pool->give(handles_[index]);
     } else {
@@ -178,29 +184,38 @@ void check_cuda(cudaError_t status, const char* what) {
 
 bool GrowableRegion::spill_granule(std::size_t index, cudaStream_t stream) {
     if (index >= handles_.size() || handles_[index] == 0 || on_host_[index]) { return false; }
-    if (host_count_ >= host_limit_) { return false; }
-    // Stage the bytes, swap the mapping for pinned host memory and copy them back: the address
-    // stays the same, so kernels read and write it across the bus in place.
-    PinnedHostBuffer staging(granule_);
-    check_cuda(cudaMemcpyAsync(staging.data(), reinterpret_cast<void*>(base_ + index * granule_),
-                              granule_, cudaMemcpyDeviceToHost, stream), "spill read");
-    check_cuda(cudaStreamSynchronize(stream), "spill read");
-    const CUmemGenericAllocationHandle device_handle = handles_[index];
-    NINFER_CU_CHECK(vmm::unmap(base_ + index * granule_, granule_));
-    const CUmemGenericAllocationHandle host_handle = vmm::create_host(granule_);
-    vmm::map(base_ + index * granule_, granule_, host_handle, access_);
-    check_cuda(cudaMemcpyAsync(reinterpret_cast<void*>(base_ + index * granule_), staging.data(),
-                              granule_, cudaMemcpyHostToDevice, stream), "spill write");
-    check_cuda(cudaStreamSynchronize(stream), "spill write");
-    if (options_.pool != nullptr) {
-        options_.pool->give(device_handle);
-    } else {
-        (void)cuMemRelease(device_handle);
+    if (host_budget_ != nullptr) {
+        if (!host_budget_->take()) { return false; }
+    } else if (host_count_ >= host_limit_) {
+        return false;
     }
-    handles_[index] = host_handle;
-    on_host_[index] = true;
-    ++host_count_;
-    return true;
+    try {
+        // Stage the bytes, swap the mapping for pinned host memory and copy them back: the address
+        // stays the same, so kernels read and write it across the bus in place.
+        PinnedHostBuffer staging(granule_);
+        check_cuda(cudaMemcpyAsync(staging.data(), reinterpret_cast<void*>(base_ + index * granule_),
+                                  granule_, cudaMemcpyDeviceToHost, stream), "spill read");
+        check_cuda(cudaStreamSynchronize(stream), "spill read");
+        const CUmemGenericAllocationHandle device_handle = handles_[index];
+        NINFER_CU_CHECK(vmm::unmap(base_ + index * granule_, granule_));
+        const CUmemGenericAllocationHandle host_handle = vmm::create_host(granule_);
+        vmm::map(base_ + index * granule_, granule_, host_handle, access_);
+        check_cuda(cudaMemcpyAsync(reinterpret_cast<void*>(base_ + index * granule_), staging.data(),
+                                  granule_, cudaMemcpyHostToDevice, stream), "spill write");
+        check_cuda(cudaStreamSynchronize(stream), "spill write");
+        if (options_.pool != nullptr) {
+            options_.pool->give(device_handle);
+        } else {
+            (void)cuMemRelease(device_handle);
+        }
+        handles_[index] = host_handle;
+        on_host_[index] = true;
+        ++host_count_;
+        return true;
+    } catch (...) {
+        if (host_budget_ != nullptr) { host_budget_->give(); }
+        throw;
+    }
 }
 
 bool GrowableRegion::restore_granule(std::size_t index, cudaStream_t stream) {
@@ -230,6 +245,7 @@ bool GrowableRegion::restore_granule(std::size_t index, cudaStream_t stream) {
     handles_[index] = device_handle;
     on_host_[index] = false;
     --host_count_;
+    if (host_budget_ != nullptr) { host_budget_->give(); }
     return true;
 }
 

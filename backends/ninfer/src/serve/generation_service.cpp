@@ -776,6 +776,9 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
                 protocol_allows_engine_automatic;
             input.context_cache.allow_engine_prefix_grid =
                 input.context_cache.allow_engine_prefix_grid || options_.auto_prefix_grid;
+            // A request outside the cache takes the tokenizer's tokens, whatever ran before it.
+            input.context_cache.keep_sampled_tokens =
+                cache_participation == CacheParticipation::ReadWrite;
             if (options_.derive_session_keys && !input.context_cache.session_key &&
                 cache_participation == CacheParticipation::ReadWrite) {
                 input.context_cache.session_key = derived_session_key(request);
@@ -1040,7 +1043,8 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     }
     if (!prepared.trace_prompt.empty()) {
         const auto line = prefix_trace_->complete(std::move(prepared.trace_prompt), outcome.tokens,
-                                                  result.reused_prompt_tokens);
+                                                  result.reused_prompt_tokens,
+                                                  prepared.preparation.sampled_tokens);
         if (!line.empty()) { write_console_log(ConsoleLogLevel::Info, line); }
     }
     return outcome;

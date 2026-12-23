@@ -32,8 +32,8 @@ inline void check(cudaError_t status, const char* what) {
     }
 }
 
-// Column tiles instantiated for the matrix kernel. A product is launched with the smallest number
-// of column tiles these allow, which is where ggml's own selection lands for them as well.
+// Column tiles instantiated for the matrix kernel (select_matrix_launch and select_moe_launch
+// choose among them).
 inline constexpr int kMatrixColumnTiles[] = {16, 32, 64, 128};
 
 } // namespace ninfer::ops::gguf::detail

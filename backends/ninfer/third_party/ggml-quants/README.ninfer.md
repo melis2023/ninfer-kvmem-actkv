@@ -24,6 +24,10 @@ NInfer compiles ggml's integer tensor-core matrix multiplication (`ggml-cuda/mmq
 dequantizers through the bridge in `src/ops/linear/gguf/`, as a separate archive, and keeps only the
 headers that code includes. Products of up to eight tokens use NInfer's own kernel
 (`ggml_bridge_vec.cuh`), which reads the grids and block structs from `ggml-common.h`.
+The products of a partial column tile stop at its last column (`j_max` of the `vec_dot` functions)
+where `mul_mat_q_process_tile` is built with `partial_tiles`: NInfer's routed-expert kernel, whose
+experts rarely fill their last tile (except 16-column tiles of IQ1_M, IQ3_S, IQ3_XXS and Q6_K). The dense
+products keep the full tile, which the test would slow.
 
 The flash-attention kernel (`ggml-cuda/fattn-mma-f16.cuh` with `fattn-common.cuh` and
 `cp-async.cuh`, same base commit) runs Gemma 4's prompt attention (head widths 256 and 512)

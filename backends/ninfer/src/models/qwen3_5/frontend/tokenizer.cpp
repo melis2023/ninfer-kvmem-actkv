@@ -1907,6 +1907,13 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
     return true;
 }
 
+// Appends the tokens a model sampled for this run, when they spell its text and stay below
+// max_tokens. A boundary inside the run is exact at a token's end; ahead of it only the run's start
+// is stable, since the tokens after it do not follow from the text alone.
+bool append_sampled(BoundaryEncodedText& encoded, const TokenizerVocabulary& vocabulary,
+                    std::span<const int> tokens, std::string_view text, std::size_t text_offset,
+                    std::span<const IndexedByteBoundary> boundaries, std::size_t max_tokens);
+
 } // namespace
 
 // Parsed vocabulary and merge tables contain no references to the JSON assets.
@@ -1926,6 +1933,7 @@ struct TokenizerVocabulary {
     std::vector<std::string> decoded_token_bytes_;
     std::vector<bool> valid_token_ids_;
     std::vector<bool> special_token_ids_;
+    std::vector<bool> added_token_ids_;
     BpeMergeTable bpe_merge_rules_;
     std::array<int, 256> byte_token_ids_{};
     std::vector<AddedToken> added_tokens_;
@@ -1938,6 +1946,9 @@ struct TokenizerVocabulary {
 void TokenizerVocabulary::index_added_token(std::size_t index) {
     const std::string& content = added_tokens_[index].content;
     if (content.empty()) { return; }
+    const auto id = static_cast<std::size_t>(added_tokens_[index].id);
+    if (id >= added_token_ids_.size()) { added_token_ids_.resize(id + 1); }
+    added_token_ids_[id] = true;
     auto& candidates = added_token_candidates_[static_cast<unsigned char>(content.front())];
     if (candidates.empty()) { added_initials_.push_back(content.front()); }
     candidates.push_back(index);
@@ -2159,6 +2170,7 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
         [](IndexedByteBoundary lhs, IndexedByteBoundary rhs) { return lhs.offset < rhs.offset; });
     if (options.max_tokens == 0) { return encoded; }
 
+    TextHash before; // the text ahead of the next piece, with options.sampled
     std::size_t boundary_cursor     = 0;
     const auto boundary_end_through = [&](std::size_t offset) {
         std::size_t end = boundary_cursor;
@@ -2169,6 +2181,17 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
         const std::size_t request_end = boundary_end_through(end);
         const auto requests = std::span<const IndexedByteBoundary>(boundaries)
                                   .subspan(boundary_cursor, request_end - boundary_cursor);
+        if (options.sampled) {
+            encoded.open_run = OpenRun{.before = before, .first_token = encoded.input_ids.size()};
+            before.add(text.substr(begin, end - begin));
+            if (const auto tokens = options.sampled->find(before, end - begin);
+                tokens && append_sampled(encoded, *vocabulary_, *tokens,
+                                         text.substr(begin, end - begin), begin, requests,
+                                         options.max_tokens)) {
+                boundary_cursor = request_end;
+                return true;
+            }
+        }
         const bool complete =
             vocabulary_->sentencepiece_
                 ? append_sentencepiece_run(
@@ -2241,12 +2264,50 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
                                     .stable_frontier = encoded.input_ids.size()};
             ++boundary_cursor;
         }
+        if (options.sampled) { before.add(match_token->content); }
         pos            = token_end;
         ordinary_begin = pos;
     }
     (void)append_ordinary(ordinary_begin, text.size());
     return encoded;
 }
+
+namespace {
+
+bool append_sampled(BoundaryEncodedText& encoded, const TokenizerVocabulary& vocabulary,
+                    std::span<const int> tokens, std::string_view text, std::size_t text_offset,
+                    std::span<const IndexedByteBoundary> boundaries, std::size_t max_tokens) {
+    const std::size_t token_base = encoded.input_ids.size();
+    if (tokens.size() >= max_tokens - token_base) { return false; }
+    std::vector<TokenBoundaryResult> found(boundaries.size());
+    std::size_t at = 0, boundary = 0;
+    const auto settle = [&](std::size_t frontier, bool last) {
+        for (; boundary < boundaries.size() && boundaries[boundary].offset - text_offset <= at;
+             ++boundary) {
+            const bool exact = boundaries[boundary].offset - text_offset == at;
+            found[boundary]  = TokenBoundaryResult{
+                 .exact_frontier  = exact ? std::optional<std::size_t>(frontier) : std::nullopt,
+                 .stable_frontier = exact && (at == 0 || last) ? frontier : token_base};
+        }
+    };
+    settle(token_base, false);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const std::string_view bytes =
+            vocabulary.decoded_token_bytes_[static_cast<std::size_t>(tokens[i])];
+        if (text.substr(at, bytes.size()) != bytes) { return false; }
+        at += bytes.size();
+        settle(token_base + i + 1, i + 1 == tokens.size());
+    }
+    if (at != text.size()) { return false; }
+    encoded.input_ids.insert(encoded.input_ids.end(), tokens.begin(), tokens.end());
+    encoded.sampled_tokens += tokens.size();
+    for (std::size_t i = 0; i < boundaries.size(); ++i) {
+        encoded.boundaries[boundaries[i].index] = found[i];
+    }
+    return true;
+}
+
+} // namespace
 
 std::string Tokenizer::decode(std::span<const int> ids, DecodeOptions options) const {
     std::string text;
@@ -2286,6 +2347,11 @@ std::string_view Tokenizer::decode_token_bytes(int id, bool skip_special_tokens)
 bool Tokenizer::is_special_token(int id) const noexcept {
     return id >= 0 && static_cast<std::size_t>(id) < vocabulary_->special_token_ids_.size() &&
            vocabulary_->special_token_ids_[static_cast<std::size_t>(id)];
+}
+
+bool Tokenizer::is_added_token(int id) const noexcept {
+    return id >= 0 && static_cast<std::size_t>(id) < vocabulary_->added_token_ids_.size() &&
+           vocabulary_->added_token_ids_[static_cast<std::size_t>(id)];
 }
 
 bool Tokenizer::is_valid_token(int id) const noexcept {

@@ -14,6 +14,7 @@
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
+#include "ops/moe_experts/expert_sum.h"
 
 #include <cuda_bf16.h>
 
@@ -225,23 +226,6 @@ __global__ void latent_products_kernel(const float* __restrict__ values,
     }
 }
 
-// fixed[t][r] += each routed group's U row r of token t, weight one, rounded as the vector
-// kernel's weighted output rounds it. One thread per (token, row).
-__global__ void add_group_rows_kernel(const float* __restrict__ rows,
-                                      const std::int32_t* __restrict__ group_ids, int groups,
-                                      std::int64_t count, unsigned long long* __restrict__ fixed) {
-    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= count) { return; }
-    const std::int64_t t = i / kHidden, r = i % kHidden;
-    unsigned long long sum = 0;
-    for (int g = 0; g < groups; ++g) {
-        const std::int64_t c = t * groups + g;
-        if (group_ids[c] < 0) { continue; }
-        sum += static_cast<unsigned long long>(fixed_product(rows[c * kHidden + r], 1.0f));
-    }
-    fixed[i] += sum;
-}
-
 __global__ void fixed_to_float_kernel(const unsigned long long* __restrict__ fixed,
                                       float* __restrict__ out, std::int64_t count) {
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -274,8 +258,15 @@ GgufLatentStage latent_begin(const Tensor& m, const Tensor& ids, const Tensor* s
     stage.top          = top;
     stage.pairs        = tokens * top;
     const int columns  = tokens * G;
-    stage.fixed        = static_cast<unsigned long long*>(
-        workspace.alloc(DType::I64, {kHidden, tokens}).data);
+    // Where U runs on the matrix kernel, its rows and the shared expert's make one sum at the end.
+    const bool joined = matrix_capable(tokens, banks.decode, kHidden, L, false);
+    float* plane      = nullptr;
+    if (!joined) {
+        stage.fixed = static_cast<unsigned long long*>(
+            workspace.alloc(DType::I64, {kHidden, tokens}).data);
+    } else if (shared != nullptr) {
+        plane = static_cast<float*>(workspace.alloc(DType::FP32, {kHidden, tokens}).data);
+    }
     stage.latent       = static_cast<unsigned long long*>(workspace.alloc(DType::I64, {L, columns}).data);
     stage.encoded      = static_cast<float*>(workspace.alloc(DType::FP32, {L, columns}).data);
     stage.sources      = static_cast<std::int32_t*>(workspace.alloc(DType::I32, {stage.pairs}).data);
@@ -291,7 +282,10 @@ GgufLatentStage latent_begin(const Tensor& m, const Tensor& ids, const Tensor* s
                 "the latent inputs' layout differs from moe_latent_gguf_input_bytes");
         stage.inputs = workspace.alloc(DType::U8, {static_cast<std::int32_t>(bytes)}).data;
     }
-    CUDA_CHECK(cudaMemsetAsync(stage.fixed, 0, sizeof(unsigned long long) * kHidden * tokens, stream));
+    if (!joined) {
+        CUDA_CHECK(cudaMemsetAsync(stage.fixed, 0, sizeof(unsigned long long) * kHidden * tokens,
+                                   stream));
+    }
     CUDA_CHECK(cudaMemsetAsync(stage.latent, 0, sizeof(unsigned long long) * L * columns, stream));
     latent_routes_kernel<<<blocks_for(tokens, 128), 128, 0, stream>>>(
         static_cast<const std::int32_t*>(ids.data), banks.labels, tokens, G, top, group_begin,
@@ -299,7 +293,9 @@ GgufLatentStage latent_begin(const Tensor& m, const Tensor& ids, const Tensor* s
     CUDA_CHECK(cudaGetLastError());
     if (shared != nullptr) {
         stage.join = moe_experts_gguf_shared(m, *shared, shared_banks(banks), workspace,
-                                             stage.fixed, stream, side);
+                                             stage.fixed, stream, side, plane);
+        stage.shared_plane   = plane;
+        stage.shared_weights = static_cast<const float*>(shared->data);
     }
     const gguf::MoeRouting routing =
         gguf::moe_sort_routes(stage.group_ids, columns, G, stage.group_routing, stream);
@@ -484,9 +480,11 @@ void latent_add(const GgufLatentStage& stage, const Tensor& ids, const Tensor& w
     CUDA_CHECK(cudaGetLastError());
 }
 
-// U over the group sums into the stage's output sum; the caller stores or copies it.
+// U over the group sums. In a stage with a `fixed` sum its weighted rows join that sum, which the
+// caller stores or copies; otherwise they make the whole output in `out`, with the shared expert's.
 void latent_decode(const GgufLatentStage& stage, const gguf::MoeRouting& routing,
-                   const GgufLatentWeights& banks, WorkspaceArena& workspace, cudaStream_t stream) {
+                   const GgufLatentWeights& banks, WorkspaceArena& workspace, void* out,
+                   detail::SumTo to, cudaStream_t stream) {
     const int G = banks.groups, L = banks.width;
     const std::int32_t tokens = stage.tokens, columns = tokens * G;
     auto scope = workspace.scope();
@@ -498,7 +496,7 @@ void latent_decode(const GgufLatentStage& stage, const gguf::MoeRouting& routing
     const int active     = std::min(columns, G);
     const auto decode    = type_of(banks.decode);
     const auto u_table   = table(banks.decode, kHidden, L);
-    if (matrix_capable(tokens, banks.decode, kHidden, L, false)) {
+    if (stage.fixed == nullptr) {
         Tensor x = workspace.alloc(
             DType::U8, {static_cast<std::int32_t>(gguf::moe_matrix_activation_bytes(L, columns))});
         gguf::quantize_moe_matrix_activation_f32(
@@ -507,10 +505,17 @@ void latent_decode(const GgufLatentStage& stage, const gguf::MoeRouting& routing
         Tensor rows = workspace.alloc(DType::FP32, {kHidden, columns});
         gguf::moe_matrix_product(decode, u_table, routing, active, columns, false, x.data,
                                  static_cast<float*>(rows.data), stream);
-        const std::int64_t count = std::int64_t(kHidden) * tokens;
-        add_group_rows_kernel<<<blocks_for(count), 256, 0, stream>>>(
-            static_cast<const float*>(rows.data), stage.group_ids, G, count, stage.fixed);
-        CUDA_CHECK(cudaGetLastError());
+        detail::launch_expert_sum({.products       = static_cast<const float*>(rows.data),
+                                   .weights        = stage.group_weights,
+                                   .ids            = stage.group_ids,
+                                   .per_token      = G,
+                                   .rows           = kHidden,
+                                   .tokens         = tokens,
+                                   .shared         = stage.shared_plane,
+                                   .shared_weights = stage.shared_weights,
+                                   .out            = out,
+                                   .to             = to},
+                                  stream);
         return;
     }
     Tensor x = workspace.alloc(
@@ -645,10 +650,12 @@ void moe_latent_gguf_add_products(const GgufLatentStage& stage, const float* val
 
 void moe_latent_gguf_finish(const GgufLatentStage& stage, const GgufLatentWeights& banks,
                             WorkspaceArena& workspace, Tensor& y, cudaStream_t stream) {
-    require(stage.fixed != nullptr && shaped(y, DType::FP32, kHidden, stage.tokens),
+    require(stage.latent != nullptr && shaped(y, DType::FP32, kHidden, stage.tokens),
             "y must be FP32 [2560, tokens]");
     check_banks(banks);
-    latent_decode(stage, stage_routing(stage, banks), banks, workspace, stream);
+    latent_decode(stage, stage_routing(stage, banks), banks, workspace, y.data,
+                  detail::SumTo::Values, stream);
+    if (stage.fixed == nullptr) { return; }
     if (stage.join != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(stream, stage.join, 0)); }
     const std::int64_t count = std::int64_t(kHidden) * stage.tokens;
     store_kernel<<<blocks_for(count), 256, 0, stream>>>(stage.fixed, static_cast<float*>(y.data),
@@ -711,7 +718,9 @@ void moe_latent_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& weig
         group_end, static_cast<std::int32_t*>(kept.data));
     CUDA_CHECK(cudaGetLastError());
     latent_add(stage, kept, weights, banks, workspace, stream);
-    latent_decode(stage, stage_routing(stage, banks), banks, workspace, stream);
+    latent_decode(stage, stage_routing(stage, banks), banks, workspace, fixed.data,
+                  detail::SumTo::Fixed, stream);
+    if (stage.fixed == nullptr) { return; }
     if (stage.join != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(stream, stage.join, 0)); }
     CUDA_CHECK(cudaMemcpyAsync(fixed.data, stage.fixed,
                                sizeof(unsigned long long) * kHidden * tokens,

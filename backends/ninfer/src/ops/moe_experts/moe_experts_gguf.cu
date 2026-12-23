@@ -1,12 +1,12 @@
 // ninfer::ops - Qwen3.8-Flash-Next MoE experts over GGUF block banks (contract in
 // include/ninfer/ops/moe_experts.h). The router's pairs are grouped by expert on the device; the
-// gate/up products then run once per active expert over all of its tokens, the down products
-// accumulate weighted into a fixed-point plane, and the shared expert takes the same path as a
-// one-expert bank that every token selects. Up to eight tokens run the vector kernel's MoE form
-// (ops/linear/gguf). Wider calls, which need device-resident banks, run all three projections
-// through the integer tensor-core matrix kernel where the block type has one; up to
-// kGgufMoeSplitTokens tokens, an expert with at most kGgufMoeVectorPairs pairs keeps the vector
-// kernel.
+// gate/up products then run once per active expert over all of its tokens, the down products add up
+// weighted in fixed point, and the shared expert takes the same path as a one-expert bank that every
+// token selects. Up to eight tokens run the vector kernel's MoE form (ops/linear/gguf). Wider calls,
+// which need device-resident banks, run all three projections through the integer tensor-core matrix
+// kernel where the block type has one, and add the routed and the shared expert's down planes in one
+// pass; up to kGgufMoeSplitTokens tokens, an expert with at most kGgufMoeVectorPairs pairs keeps the
+// vector kernel.
 #include "ninfer/expert_limits.h"
 #include "ninfer/ops/moe_experts.h"
 
@@ -18,6 +18,7 @@
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
+#include "ops/moe_experts/expert_sum.h"
 #include "core/pdl_arch.cuh"
 #include "ops/moe_experts/moe_experts_nvfp4_tc.h"
 
@@ -134,95 +135,17 @@ struct SwigluMiddle {
     }
 };
 
-// fixed[t][r] += each of token t's pairs' contribution weights[p] * down[p][r] in 2^-32 fixed
-// point, rounded per pair as the vector products round it. One thread per (token, row).
-__global__ void accumulate_fixed_kernel(const float* __restrict__ down,
-                                        const float* __restrict__ weights,
-                                        const std::int32_t* __restrict__ ids, int per_token,
-                                        int rows, std::int64_t count,
-                                        unsigned long long* __restrict__ fixed,
-                                        const float* scales = nullptr) {
-    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= count) { return; }
-    const std::int64_t t = i / rows, r = i % rows;
-    unsigned long long sum = 0;
-    for (int j = 0; j < per_token; ++j) {
-        const std::int64_t p = t * per_token + j;
-        if (ids[p] < 0) { continue; } // a pair another stage adds
-        const float value =
-            scales ? down[p * rows + r] * scales[3 * ids[p] + 2] : down[p * rows + r];
-        sum += static_cast<unsigned long long>(fixed_product(value, weights[p]));
-    }
-    fixed[i] += sum;
-}
-
-// Adjacent output rows share each pair's routing metadata. Do not mix the rows'
-// fixed-point sums or move the rounding past the per-pair weighting.
-template <int Top, int V, bool Scaled>
-__global__ void accumulate_fixed_vec_kernel(const float* __restrict__ down,
-                                            const float* __restrict__ weights,
-                                            const std::int32_t* __restrict__ ids, int per_token,
-                                            int rows, std::int64_t count,
-                                            unsigned long long* __restrict__ fixed,
-                                            const float* __restrict__ scales) {
-    const std::int64_t i = V * (std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x);
-    if (i >= count) { return; }
-    const std::int64_t t = i / rows;
-    const int r = int(i % rows);
-    const int top = Top != 0 ? Top : per_token;
-    unsigned long long sum[V] = {};
-    for (int j = 0; j < top; ++j) {
-        const std::int64_t p = t * top + j;
-        const int id = ids[p];
-        if (id < 0) { continue; }
-        const float weight = weights[p];
-        const float* src = down + p * rows + r;
-        float values[V];
-        if constexpr (V == 4) {
-            const float4 v = *reinterpret_cast<const float4*>(src);
-            values[0] = v.x;
-            values[1] = v.y;
-            values[2] = v.z;
-            values[3] = v.w;
-        } else {
-            const float2 v = *reinterpret_cast<const float2*>(src);
-            values[0] = v.x;
-            values[1] = v.y;
-        }
-#pragma unroll
-        for (int x = 0; x < V; ++x) {
-            float value = values[x];
-            if constexpr (Scaled) { value *= scales[3 * id + 2]; }
-            sum[x] += static_cast<unsigned long long>(fixed_product(value, weight));
-        }
-    }
-#pragma unroll
-    for (int x = 0; x < V; ++x) { fixed[i + x] += sum[x]; }
-}
-
-template <int V, int Threads>
-void launch_fixed_vec(const float* down, const float* weights, const std::int32_t* ids,
-                      int per_token, int rows, std::int64_t count, unsigned long long* fixed,
-                      const float* scales, cudaStream_t stream) {
-    const auto blocks = static_cast<unsigned>((count + V * Threads - 1) / (V * Threads));
-    const auto launch = [&]<int Top, bool Scaled>() {
-        accumulate_fixed_vec_kernel<Top, V, Scaled><<<blocks, Threads, 0, stream>>>(
-            down, weights, ids, per_token, rows, count, fixed, scales);
-    };
-    if (per_token == 1 && scales == nullptr) {
-        launch.template operator()<1, false>();
-    } else if (per_token == 8) {
-        if (scales != nullptr) {
-            launch.template operator()<8, true>();
-        } else {
-            launch.template operator()<8, false>();
-        }
-    } else if (scales != nullptr) {
-        launch.template operator()<0, true>();
-    } else {
-        launch.template operator()<0, false>();
-    }
-}
+// Where a bank's down products go. `fixed` alone: weighted into that sum. `plane`: they stay there,
+// [tokens][rows] of a one-expert bank, without their weights. `out`: weighted, with those of a
+// `shared` plane when given, they make the call's whole sum there.
+struct BankSum {
+    unsigned long long* fixed   = nullptr;
+    float* plane                = nullptr;
+    const float* shared         = nullptr;
+    const float* shared_weights = nullptr;
+    void* out                   = nullptr;
+    detail::SumTo to            = detail::SumTo::Values;
+};
 
 // y[t][r] = the 2^-32 fixed-point sum plus the external products of token t's pairs (each rounded
 // per pair as the kernels round theirs). One thread per (token, row).
@@ -354,7 +277,7 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
               const float* pair_weights, const __nv_bfloat16* m, const void* activation,
               std::int32_t tokens, const GgufExpertTable& gate, const GgufExpertTable& up,
               const GgufExpertTable& down, int hidden, int width, bool device_resident,
-              bool iq1m_matrix, WorkspaceArena& workspace, unsigned long long* fixed,
+              bool iq1m_matrix, WorkspaceArena& workspace, const BankSum& sum,
               cudaStream_t stream, const float* scales = nullptr) {
     require(tokens <= kVectorTokens || device_resident,
             "a call of more than eight tokens needs device-resident banks");
@@ -487,8 +410,8 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
         gguf::moe_vector_product(down_type, down_table, routing, active, 1, per_token,
                                  middle_q.data, pairs, out, chunk, stream);
     };
-    if (!down_matrix && scales == nullptr) {
-        down_vector(split.all, gguf::MoeOutput{.weighted = fixed, .weights = pair_weights});
+    if (!down_matrix && scales == nullptr && sum.fixed != nullptr) {
+        down_vector(split.all, gguf::MoeOutput{.weighted = sum.fixed, .weights = pair_weights});
         return;
     }
     // The middle in routing order, its values padded to whole 256-value steps. In a divided call
@@ -501,8 +424,10 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
         gguf::quantize_moe_matrix_activation(gguf::moe_matrix_activation(down_type, width, down.a4),
                                              middle_p, split.all, pairs, 1, middle_x.data, stream);
     }
-    Tensor down_plane = workspace.alloc(DType::FP32, {hidden, pairs});
-    auto* down_p      = static_cast<float*>(down_plane.data);
+    float* down_p = sum.plane;
+    if (down_p == nullptr) {
+        down_p = static_cast<float*>(workspace.alloc(DType::FP32, {hidden, pairs}).data);
+    }
     if (down_matrix) {
         gguf::moe_matrix_product(down_type, down_table, split.matrix, active, pairs, true,
                                  middle_x.data, down_p, stream);
@@ -510,30 +435,20 @@ void run_bank(const Tensor& routing_ids, std::int32_t pairs, std::int32_t expert
     if (!down_matrix || divided) {
         down_vector(down_matrix ? split.vector : split.all, gguf::MoeOutput{.f32 = down_p});
     }
-    const std::int64_t count = std::int64_t(hidden) * tokens;
-    const auto* ids = static_cast<const std::int32_t*>(routing_ids.data);
-    char key[96];
-    std::snprintf(key, sizeof(key), "gguf_moe_reduce/%d/%d/%s", hidden, per_token,
-                  scales != nullptr ? "scaled" : "unscaled");
-    const auto route = device_route_schedule(key, tokens);
-    const auto aligned = [&](int width) {
-        return hidden % width == 0 &&
-               reinterpret_cast<std::uintptr_t>(down_p) % (width * sizeof(float)) == 0;
-    };
-    if (route == "vec2" && aligned(2)) {
-        launch_fixed_vec<2, 256>(down_p, pair_weights, ids, per_token, hidden, count, fixed, scales,
-                                 stream);
-    } else if (route == "vec4" && aligned(4)) {
-        launch_fixed_vec<4, 256>(down_p, pair_weights, ids, per_token, hidden, count, fixed, scales,
-                                 stream);
-    } else if (route == "vec4_128" && aligned(4)) {
-        launch_fixed_vec<4, 128>(down_p, pair_weights, ids, per_token, hidden, count, fixed, scales,
-                                 stream);
-    } else {
-        accumulate_fixed_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
-            down_p, pair_weights, ids, per_token, hidden, count, fixed, scales);
-    }
-    CUDA_CHECK(cudaGetLastError());
+    if (sum.plane != nullptr) { return; }
+    const bool whole = sum.out != nullptr;
+    detail::launch_expert_sum({.products       = down_p,
+                               .weights        = pair_weights,
+                               .ids            = ids_p,
+                               .scales         = scales,
+                               .per_token      = per_token,
+                               .rows           = hidden,
+                               .tokens         = tokens,
+                               .shared         = sum.shared,
+                               .shared_weights = sum.shared_weights,
+                               .out            = whole ? sum.out : sum.fixed,
+                               .to = whole ? sum.to : detail::SumTo::AddFixed},
+                              stream);
 }
 
 // The routing of a one-expert bank every token selects, laid out as moe_sort_routes lays it out
@@ -660,6 +575,73 @@ Shape check_stage_inputs(const Tensor& m, const Tensor& ids, const Tensor& weigh
 }
 } // namespace
 
+namespace {
+// run_bank of the shared expert, which every token selects.
+void run_shared_bank(const Tensor& shared, const __nv_bfloat16* m, const void* activation,
+                     std::int32_t tokens, const GgufMoeWeights& banks, WorkspaceArena& workspace,
+                     const BankSum& sum, cudaStream_t stream) {
+    require(shared.dtype == DType::FP32 && shared.is_contiguous() && shared.numel() == tokens,
+            "shared must be FP32 [tokens]");
+    require_shared_width(banks);
+    auto scope = workspace.scope();
+    Tensor ids = workspace.alloc(DType::I32, {tokens});
+    CUDA_CHECK(cudaMemsetAsync(ids.data, 0, ids.bytes(), stream));
+    run_bank(ids, tokens, 1, 1, static_cast<const float*>(shared.data), m, activation, tokens,
+             banks.shared_gate, banks.shared_up, banks.shared_down, banks.hidden,
+             banks.shared_width, banks.device_resident, banks.iq1m_matrix, workspace, sum, stream);
+}
+
+// A wide call whose routed down products take the matrix kernel, in one sum over the routed and the
+// shared expert's down planes: `out` receives FP32 values or the fixed-point sum. The shared
+// expert's plane is the smaller, so it runs first and waits. False, with nothing queued, for every
+// other call.
+bool run_joined(const Tensor& m, const Tensor& ids, const Tensor& weights, const Tensor* shared,
+                const GgufMoeWeights& banks, WorkspaceArena& workspace, void* out, detail::SumTo to,
+                cudaStream_t stream) {
+    const Shape g             = check_stage_inputs(m, ids, weights, banks);
+    const std::int32_t tokens = m.ne[1], pairs = tokens * g.top;
+    const auto matrix = [&](const GgufExpertTable& t, std::int32_t n, std::int32_t experts,
+                            bool gate_up, int rows, int k) {
+        return matrix_capable(tokens, n, experts, banks.iq1m_matrix, gate_up, t, rows, k);
+    };
+    if (!matrix(banks.down, pairs, banks.experts, false, g.hidden, g.width)) { return false; }
+    require(banks.experts >= g.top && banks.experts <= kExperts,
+            "experts must be in [top-k, 512]");
+    // Only the vector kernel reads the tokens' own activations.
+    const int width   = banks.shared_width;
+    const bool vector = tokens <= kGgufMoeSplitTokens ||
+                        !matrix(banks.gate, pairs, banks.experts, true, g.width, g.hidden) ||
+                        !matrix(banks.up, pairs, banks.experts, true, g.width, g.hidden) ||
+                        (shared != nullptr &&
+                         (!matrix(banks.shared_gate, tokens, 1, true, width, g.hidden) ||
+                          !matrix(banks.shared_up, tokens, 1, true, width, g.hidden)));
+    const auto* m_p   = static_cast<const __nv_bfloat16*>(m.data);
+    void* activation  = nullptr;
+    if (vector) {
+        activation =
+            workspace
+                .alloc(DType::U8, {static_cast<std::int32_t>(
+                                      gguf::vector_activation_bytes(g.hidden, tokens))})
+                .data;
+        gguf::quantize_vector_activation(m_p, g.hidden, tokens, nullptr, activation, stream);
+    }
+    BankSum sum{.out = out, .to = to};
+    if (shared != nullptr) {
+        auto* const plane =
+            static_cast<float*>(workspace.alloc(DType::FP32, {g.hidden, tokens}).data);
+        run_shared_bank(*shared, m_p, activation, tokens, banks, workspace, BankSum{.plane = plane},
+                        stream);
+        sum.shared         = plane;
+        sum.shared_weights = static_cast<const float*>(shared->data);
+    }
+    run_bank(ids, pairs, banks.experts, g.top, static_cast<const float*>(weights.data), m_p,
+             activation, tokens, banks.gate, banks.up, banks.down, g.hidden, g.width,
+             banks.device_resident, banks.iq1m_matrix, workspace, sum, stream,
+             banks.expert_scales);
+    return true;
+}
+} // namespace
+
 GgufMoeStage moe_experts_gguf_begin(const Tensor& m, WorkspaceArena& workspace,
                                     cudaStream_t stream, std::int32_t top) {
     const std::int32_t tokens = m.ne[1];
@@ -694,20 +676,11 @@ void moe_experts_gguf_add(const GgufMoeStage& stage, const Tensor& m, const Tens
     const auto* m_p           = static_cast<const __nv_bfloat16*>(m.data);
     run_bank(ids, tokens * g.top, banks.experts, g.top, static_cast<const float*>(weights.data),
              m_p, stage.activation, tokens, banks.gate, banks.up, banks.down, g.hidden, g.width,
-             banks.device_resident, banks.iq1m_matrix, workspace, stage.fixed, stream,
+             banks.device_resident, banks.iq1m_matrix, workspace, BankSum{.fixed = stage.fixed}, stream,
              banks.expert_scales);
     if (shared != nullptr) {
-        require(shared->dtype == DType::FP32 && shared->is_contiguous() &&
-                    shared->numel() == tokens,
-                "shared must be FP32 [tokens]");
-        require_shared_width(banks);
-        auto scope        = workspace.scope();
-        Tensor shared_ids = workspace.alloc(DType::I32, {tokens});
-        CUDA_CHECK(cudaMemsetAsync(shared_ids.data, 0, shared_ids.bytes(), stream));
-        run_bank(shared_ids, tokens, 1, 1, static_cast<const float*>(shared->data), m_p,
-                 stage.activation, tokens, banks.shared_gate, banks.shared_up, banks.shared_down,
-                 g.hidden, banks.shared_width, banks.device_resident, banks.iq1m_matrix,
-                 workspace, stage.fixed, stream);
+        run_shared_bank(*shared, m_p, stage.activation, tokens, banks, workspace,
+                        BankSum{.fixed = stage.fixed}, stream);
     }
 }
 
@@ -1134,14 +1107,15 @@ GgufMoeDecode moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids,
 cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
                                     const GgufMoeWeights& banks, WorkspaceArena& workspace,
                                     unsigned long long* fixed, cudaStream_t stream,
-                                    const GgufMoeSide* side) {
+                                    const GgufMoeSide* side, float* plane) {
     const std::int32_t tokens = m.ne[1];
     const Shape g             = shape_of(banks.hidden, banks.top);
     require(tokens > 0 && shaped(m, DType::BF16, g.hidden, tokens),
             "m must be BF16 [hidden, tokens]");
     require(shared.dtype == DType::FP32 && shared.is_contiguous() && shared.numel() == tokens,
             "shared must be FP32 [tokens]");
-    require(fixed != nullptr, "the shared expert needs a sum");
+    require((fixed != nullptr) != (plane != nullptr) && (plane == nullptr || tokens > kVectorTokens),
+            "the shared expert needs a sum, or a wide call a plane");
     require_shared_width(banks);
     if (tokens > kVectorTokens) {
         // The bank pass keeps its scope to itself, so it stays on the call's stream.
@@ -1149,12 +1123,8 @@ cudaEvent_t moe_experts_gguf_shared(const Tensor& m, const Tensor& shared,
             DType::U8, {static_cast<std::int32_t>(gguf::vector_activation_bytes(g.hidden, tokens))});
         const auto* m_p = static_cast<const __nv_bfloat16*>(m.data);
         gguf::quantize_vector_activation(m_p, g.hidden, tokens, nullptr, activation.data, stream);
-        Tensor shared_ids = workspace.alloc(DType::I32, {tokens});
-        CUDA_CHECK(cudaMemsetAsync(shared_ids.data, 0, shared_ids.bytes(), stream));
-        run_bank(shared_ids, tokens, 1, 1, static_cast<const float*>(shared.data), m_p,
-                 activation.data, tokens, banks.shared_gate, banks.shared_up, banks.shared_down,
-                 g.hidden, banks.shared_width, banks.device_resident, banks.iq1m_matrix,
-                 workspace, fixed, stream);
+        run_shared_bank(shared, m_p, activation.data, tokens, banks, workspace,
+                        BankSum{.fixed = fixed, .plane = plane}, stream);
         return nullptr;
     }
     GgufMoeDecode out;
@@ -1346,7 +1316,11 @@ void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
                                        nullptr, nullptr, y, stream);
         return;
     }
-    const auto stage  = moe_experts_gguf_begin(m, workspace, stream, g.top);
+    if (run_joined(m, ids, weights, shared, banks, workspace, y.data, detail::SumTo::Values,
+                   stream)) {
+        return;
+    }
+    const auto stage = moe_experts_gguf_begin(m, workspace, stream, g.top);
     moe_experts_gguf_add(stage, m, ids, weights, shared, banks, workspace, stream);
     moe_experts_gguf_finish(stage, y, stream);
 }
@@ -1415,6 +1389,10 @@ void moe_experts_gguf_part(const Tensor& m, const Tensor& ids, const Tensor& wei
         decode_down(state, kept, nullptr, weights, banks, nullptr, stream);
         CUDA_CHECK(
             cudaMemcpyAsync(fixed.data, state.fixed, bytes, cudaMemcpyDeviceToDevice, stream));
+        return;
+    }
+    if (run_joined(m, kept, weights, shared, banks, workspace, fixed.data,
+                   detail::SumTo::Fixed, stream)) {
         return;
     }
     const auto stage = moe_experts_gguf_begin(m, workspace, stream, g.top);

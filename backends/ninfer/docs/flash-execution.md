@@ -50,7 +50,8 @@ Trace the model and its buffers through a forward pass.
   and a prompt chunk of up to 64 tokens runs alone in every placement (without the lossy
   `--expert-tail-skip`), so a call's result does not depend on where its experts reside. The matrix
   kernel runs one CTA per row tile and per column tile that holds pairs (the sort that groups the
-  pairs lists those tiles for each tile width), rather than one per expert and possible column tile
+  pairs lists those tiles for each tile width), and its products stop at a tile's last column,
+  rather than one per expert and possible column tile
   (on an RTX 3090 with IQ3_S host experts, a 31,865-token prompt prefilled at 1.71k instead of 1.61k
   tokens/s). That kernel reads a 640-value down row in 256-value steps, so it decodes the bytes
   after a down matrix as the down's blocks: in a bank they are the next expert's down or zeros after

@@ -39,6 +39,35 @@ private:
     std::vector<CUmemGenericAllocationHandle> free_;
 };
 
+// KVMem's Host tier: one budget of pinned-host granules shared by the regions of a pool, so the
+// tier's limit is the pool's and not each region's. A spill takes a granule and the region that
+// unmap()s or restore()s a host granule gives it back.
+class HostGranuleBudget {
+public:
+    explicit HostGranuleBudget(std::size_t total = 0) noexcept : total_(total) {}
+
+    HostGranuleBudget(const HostGranuleBudget&)            = delete;
+    HostGranuleBudget& operator=(const HostGranuleBudget&) = delete;
+
+    void set_total(std::size_t total) noexcept { total_ = total; }
+    [[nodiscard]] std::size_t total() const noexcept { return total_; }
+    [[nodiscard]] std::size_t used() const noexcept { return used_; }
+    [[nodiscard]] std::size_t available() const noexcept { return used_ < total_ ? total_ - used_ : 0; }
+
+    [[nodiscard]] bool take() noexcept {
+        if (used_ >= total_) { return false; }
+        ++used_;
+        return true;
+    }
+    void give() noexcept {
+        if (used_ != 0) { --used_; }
+    }
+
+private:
+    std::size_t total_ = 0;
+    std::size_t used_  = 0;
+};
+
 // Device memory at addresses fixed for the region's lifetime whose physical backing follows what
 // its owner uses: whole granules map and unmap anywhere inside the reservation when the owner asks,
 // so a cache sized for a whole context costs only the granules its positions have reached, and an
@@ -53,6 +82,9 @@ public:
         // Where the granules come from: the device, or a pool on the same device that outlives
         // the region, whose granules return to it when unmapped.
         GranulePool* pool = nullptr;
+        // KVMem's Host tier: the shared host-granule budget the region's spills draw from (none:
+        // set_host_granule_limit() bounds this region alone).
+        HostGranuleBudget* host = nullptr;
     };
 
     GrowableRegion() noexcept = default;
@@ -84,9 +116,12 @@ public:
     // Host tier: at most `count` mapped granules may live in pinned host memory, read and written
     // in place across the bus (KVMem's Host tier). Zero (default) keeps every granule on the
     // device. A spilled granule keeps its address, so kernels need no change.
+    // The limit of this region alone; ignored when the region draws from a shared HostGranuleBudget.
     void set_host_granule_limit(std::size_t count) noexcept { host_limit_ = count; }
     [[nodiscard]] std::size_t host_granules() const noexcept { return host_count_; }
-    [[nodiscard]] std::size_t host_granule_limit() const noexcept { return host_limit_; }
+    [[nodiscard]] std::size_t host_granule_limit() const noexcept {
+        return host_budget_ != nullptr ? host_budget_->total() : host_limit_;
+    }
     [[nodiscard]] bool mapped_granule(std::size_t index) const noexcept {
         return index < handles_.size() && handles_[index] != 0;
     }
@@ -123,6 +158,7 @@ private:
     std::vector<bool> on_host_; // the granules spilled to pinned host memory
     std::size_t host_limit_ = 0;
     std::size_t host_count_ = 0;
+    HostGranuleBudget* host_budget_ = nullptr;
     bool released_ = false;
 };
 

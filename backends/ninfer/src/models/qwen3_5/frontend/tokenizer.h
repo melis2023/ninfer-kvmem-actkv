@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/qwen3_5/frontend/sampled_runs.h"
 #include "text/byte_span.h"
 
 #include <nlohmann/json.hpp>
@@ -20,6 +21,9 @@ namespace ninfer::models::qwen3_5::frontend {
 struct EncodeOptions {
     bool parse_added_tokens = true;
     std::size_t max_tokens  = std::numeric_limits<std::size_t>::max();
+    // Replies whose own tokens stand in for the tokenizer's where the text is theirs. With it a
+    // complete encoding also reports its last run (BoundaryEncodedText::open_run).
+    SampledRuns* sampled = nullptr;
 };
 
 struct DecodeOptions {
@@ -138,6 +142,9 @@ struct TokenBoundaryResult {
 struct BoundaryEncodedText {
     std::vector<int> input_ids;
     std::vector<TokenBoundaryResult> boundaries;
+    std::optional<OpenRun> open_run;
+    // The tokens taken from EncodeOptions::sampled.
+    std::size_t sampled_tokens = 0;
 };
 
 class OrdinaryRunCache;
@@ -168,6 +175,8 @@ public:
     [[nodiscard]] std::size_t vocab_size() const noexcept;
 
     [[nodiscard]] bool is_special_token(int id) const noexcept;
+    // Whether encoding text can produce this token as an added token, special or not.
+    [[nodiscard]] bool is_added_token(int id) const noexcept;
     [[nodiscard]] bool is_valid_token(int id) const noexcept;
     [[nodiscard]] bool has_exact_token_domain(std::size_t size) const noexcept;
 

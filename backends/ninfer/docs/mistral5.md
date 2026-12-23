@@ -536,7 +536,9 @@ answers (128 new tokens, one run each):
 ## Prefix reuse
 
 Continuing a reply requires the same token IDs. Equal token counts can hide different Tekken
-splits. A client or template can also change the bytes of a tool call when it serializes JSON.
+splits. Where the returned text is unchanged, the server gives the prompt
+[the tokens the model sampled](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#the-tokens-of-earlier-replies).
+A client or template can also change the bytes of a tool call when it serializes JSON.
 If the replay diverges inside a reply, the recurrent state at its end cannot serve that prefix.
 For a reusable reply with at least 1,024 generated tokens already fed to the model when
 the first tool call starts, the Engine tries to keep one more checkpoint. It saves the

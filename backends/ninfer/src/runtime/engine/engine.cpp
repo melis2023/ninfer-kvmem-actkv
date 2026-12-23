@@ -893,12 +893,22 @@ public:
 
     template <class Submission>
     Impl(std::shared_ptr<void> keep_alive, Submission submission,
-         ResolvedSamplingParameters sampling)
+         ResolvedSamplingParameters sampling,
+         models::qwen3_5::PreparedPrompt::ReplyKeeper keep_reply = {})
         : state_(std::make_unique<Model<Submission>>(std::move(keep_alive), std::move(submission))),
-          sampling_(sampling) {}
+          sampling_(sampling), keep_reply_(std::move(keep_reply)) {}
 
     GenerationResult wait(OutputSink* sink, const CancellationView& cancellation) {
-        return state_->wait(sink, cancellation);
+        GenerationResult result = state_->wait(sink, cancellation);
+        // Before the caller has the whole reply, so before a prompt can repeat it.
+        if (keep_reply_) {
+            try {
+                keep_reply_(result.generated_token_ids);
+            } catch (const std::bad_alloc&) {
+                // The next prompt takes the tokenizer's tokens for this reply.
+            }
+        }
+        return result;
     }
 
     [[nodiscard]] const ResolvedSamplingParameters& resolved_sampling() const noexcept {
@@ -912,6 +922,7 @@ public:
 private:
     std::unique_ptr<Concept> state_;
     ResolvedSamplingParameters sampling_;
+    models::qwen3_5::PreparedPrompt::ReplyKeeper keep_reply_;
 };
 
 GenerationHandle::GenerationHandle() noexcept                              = default;
@@ -1926,9 +1937,12 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
                 }
                 using Core = typename CoreState::element_type;
                 std::vector<typename Core::GroupMember> group;
+                std::vector<models::qwen3_5::PreparedPrompt::ReplyKeeper> keepers;
                 group.reserve(queued.size());
+                keepers.reserve(queued.size());
                 for (const std::size_t index : queued) {
                     GenerationSubmission& submission = submissions[index];
+                    keepers.push_back(submission.prompt.impl_->value.take_reply_keeper());
                     group.push_back(typename Core::GroupMember{
                         .prompt           = std::move(submission.prompt.impl_->value),
                         .prompt_summary   = resolved[index].summary,
@@ -1942,7 +1956,7 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
                 for (std::size_t k = 0; k < queued.size(); ++k) {
                     handles[queued[k]] = GenerationHandle(std::make_unique<GenerationHandle::Impl>(
                         std::move(keep_alive[k]), std::move(members[k]),
-                        resolved[queued[k]].sampling));
+                        resolved[queued[k]].sampling, std::move(keepers[k])));
                 }
             }
         },
@@ -2219,7 +2233,7 @@ void Engine::clear_context_cache() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     std::scoped_lock io(impl_->slot_io_mutex);
     if (impl_->with_own_core([](auto& core) { core.clear_context_cache(); })) {
-        impl_->frontend().clear_media_cache();
+        impl_->frontend().clear_caches();
         return;
     }
     std::visit(
@@ -2234,7 +2248,7 @@ void Engine::clear_context_cache() {
             }
         },
         impl_->core);
-    impl_->frontend().clear_media_cache();
+    impl_->frontend().clear_caches();
 }
 
 std::vector<SlotState> Engine::slot_states() const {

@@ -558,6 +558,11 @@ struct ContextCacheHints {
     // Advance the named session lineage when session_key is present. This does not require an
     // anonymous content-matched source to be retained.
     bool update_session_index = true;
+    // Keep the tokens the model sampled for this prompt's reply, and give earlier replies in the
+    // prompt theirs where the returned text is unchanged, so the prompt goes on matching the
+    // cache where the tokenizer would spell a reply in other tokens. The text is the same either
+    // way. Off: every token comes from the tokenizer.
+    bool keep_sampled_tokens = true;
 };
 
 struct PromptInput {
@@ -628,6 +633,9 @@ struct PromptPreparationStats {
     std::size_t media_singleflight_waits = 0;
     std::size_t built_patch_bytes        = 0;
     std::size_t reused_patch_bytes       = 0;
+    // Prompt tokens of earlier replies kept as the model sampled them, where the tokenizer
+    // spells their text in others (ContextCacheHints::keep_sampled_tokens).
+    std::size_t sampled_tokens           = 0;
 };
 
 enum class FinishReason : std::uint8_t {
