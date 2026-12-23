@@ -8,7 +8,8 @@
 - **ActKV**：面向行动的检索保持策略（LRFU 历史排序等），提升长会话关键块召回。
 
 QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前往 kvmem 原作者。
-近期ninfer更新比较频繁，可自行尝试编译，目前在qwen4 35b下，gsqiq3xs，在deepseek harness中，能够实现95+的decode，2000+的prefill，与其他引擎扔有差异。
+
+近期ninfer更新比较频繁，可自行尝试编译，目前在qwen4 35b下，gsqiq3xs，在deepseek harness中，能够实现100+的decode，2000+的prefill，与其他引擎扔有差异。
 后续会逐步同步ninfer上游，本项目扔作为研究使用。
 
 #最新更新加入Muse-Glimmer-1.5-30B的支持，暂时需要自己编译
