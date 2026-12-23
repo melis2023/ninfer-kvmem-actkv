@@ -15,9 +15,11 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::models::dspine {
@@ -54,6 +56,17 @@ public:
 
     [[nodiscard]] const Config& config() const noexcept { return config_; }
     [[nodiscard]] const Operands& operands() const noexcept { return operands_; }
+    // DSpine2 (Config::version 2): every artifact parameter under its checkpoint name, the `dspine2/`
+    // prefix stripped, and every 2-D BF16 matrix prepared for ops::linear. Empty for v1.
+    struct DSpine2Operands {
+        std::map<std::string, Tensor> tensors;
+        std::map<std::string, ops::SingleProjectionWeight> linear;
+        [[nodiscard]] const Tensor& tensor(std::string_view name) const;
+        [[nodiscard]] const ops::SingleProjectionWeight& matrix(std::string_view name) const;
+    };
+    [[nodiscard]] const DSpine2Operands* dspine2_operands() const noexcept {
+        return dspine2_operands_ ? &*dspine2_operands_ : nullptr;
+    }
     [[nodiscard]] const std::string& name() const noexcept { return name_; }
     [[nodiscard]] const std::filesystem::path& path() const noexcept { return path_; }
     // The artifact's identity, which a stored image of the drafter's ring depends on.
@@ -81,6 +94,7 @@ private:
     std::vector<qwen3_5::BoundWeight> bound_;
     Config config_;
     Operands operands_;
+    std::optional<DSpine2Operands> dspine2_operands_;
     std::string name_;
     std::filesystem::path path_;
     std::uint64_t device_bytes_ = 0;

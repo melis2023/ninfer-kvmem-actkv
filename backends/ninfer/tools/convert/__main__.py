@@ -55,7 +55,9 @@ from .hy4_flash import Hy4GGUFShards
 from .hy4_flash import build_model as build_hy4_flash
 from .dspine import RECIPES as DSPINE_RECIPES
 from .dspine import build_model as build_dspine
+from .dspine import build_dspine2
 from .dspine import is_dspine
+from .dspine import is_dspine2
 from .dmtp import build_model as build_dmtp, is_dmtp
 from .dexter import RECIPES as DEXTER_RECIPES
 from .dexter import build_model as build_dexter
@@ -374,16 +376,18 @@ def main(argv=None):
             raise ValueError("--loop-passes, --loop-cd-omega and --loop-cd-ref set a DeepSeek-V4.1 "
                              "loop adapter overlay's defaults; a Qwen adapter's come from its "
                              "metadata")
-        if is_dmtp(base.config) or is_dspine(base.config):
+        if is_dmtp(base.config) or is_dspine(base.config) or is_dspine2(base.config):
             dmtp = is_dmtp(base.config)
-            component = "dmtp" if dmtp else "dspine"
+            dspine2 = not dmtp and is_dspine2(base.config)
+            component = "dmtp" if dmtp else ("dspine2" if dspine2 else "dspine")
             if (paths or overrides or args.layers or args.proposal
                     or (args.components or component) != component):
                 raise ValueError(f"The {component} drafter converts alone with --model DRAFTER "
                                  f"--recipe {component}_bf16. Load it with --draft-model")
             if dmtp and (args.recipe != "dmtp_bf16" or args.override):
                 raise ValueError("DMTP requires --recipe dmtp_bf16 without overrides")
-            model = build_dmtp(base) if dmtp else build_dspine(base)
+            model = (build_dmtp(base) if dmtp
+                     else (build_dspine2(base) if dspine2 else build_dspine(base)))
             recipe = Recipe(model)
             if not dmtp:
                 _function(args.recipe)(model, recipe, {"base": base})

@@ -18,6 +18,8 @@ class Reader;
 namespace ninfer::models::dspine {
 
 struct Config {
+    // 1: DSpineDraftModel (v1); 2: Qwen4DSpine2DraftModel (DSpine2 b8).
+    std::uint32_t version                = 1;
     std::uint32_t hidden_size             = 0;
     std::uint32_t intermediate_size       = 0;
     std::uint32_t num_hidden_layers       = 0;
@@ -42,6 +44,30 @@ struct Config {
     std::uint32_t rank       = 0;
     std::uint32_t head_top_k = 0;
     float bridge_eps         = 0;
+
+    // DSpine2 only (version 2): the geometry of the QSA reader, the QSP bridge, CLSM and the
+    // Causal Tail Corrector, kept for the runtime stages.
+    std::uint32_t num_proposals       = 0;
+    std::uint32_t qsa_head_dim        = 0;
+    std::uint32_t qsa_rotary_dim      = 0;
+    std::uint32_t qsa_num_heads       = 0;
+    std::uint32_t qsa_num_kv_heads    = 0;
+    std::uint32_t qsp_core_k          = 0;
+    std::uint32_t qsp_num_clusters    = 0;
+    std::uint32_t qsp_cluster_cap     = 0;
+    std::uint32_t qsp_top_clusters    = 0;
+    std::uint32_t qsp_translator_rank = 0;
+    std::uint32_t qsp_spine_dim       = 0;
+    std::uint32_t qsp_num_heads       = 0;
+    std::uint32_t tail_intermediate   = 0;
+    std::uint32_t tail_heads          = 0;
+    std::uint32_t aux_fusion_rank     = 0;
+    std::uint32_t ctx_slot_rank       = 0;
+    // The target QSA layers the QSA reader of each drafter layer reads, in drafter order.
+    std::vector<std::uint32_t> qsa_target_layers;
+    bool enable_clsm_gdn             = false;
+    bool enable_qsp_bridge           = false;
+    bool use_fp8_weights             = false;
 
     [[nodiscard]] std::uint32_t taps() const noexcept {
         return static_cast<std::uint32_t>(target_layer_ids.size());

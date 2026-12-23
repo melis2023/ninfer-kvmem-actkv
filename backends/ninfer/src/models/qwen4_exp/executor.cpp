@@ -29,6 +29,7 @@
 #include "models/qwen4_exp/dmtp.h"
 #include "models/qwen4_exp/draft_mentions.h"
 #include "models/dspine/drafter.h"
+#include "models/dspine/dspine2.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_draft_prefetch.h"
 #include "models/expert_profile.h"
@@ -1191,21 +1192,36 @@ public:
     MaskedDrafter(std::unique_ptr<dspine::Drafter> dspine,
                   std::vector<CyclicKVCacheLayerView> ring)
         : dspine_(std::move(dspine)), ring_(std::move(ring)) {}
+    explicit MaskedDrafter(std::unique_ptr<dspine::DSpine2Runtime> dspine2)
+        : dspine2_(std::move(dspine2)) {}
 
-    explicit operator bool() const noexcept { return dflash2_ || dspine_ || dmtp_; }
+    explicit operator bool() const noexcept { return dflash2_ || dspine_ || dspine2_ || dmtp_; }
     // The executor calls it as it would a pointer to either drafter.
     const MaskedDrafter* operator->() const noexcept { return this; }
 
     [[nodiscard]] std::uint32_t taps() const {
         if (dmtp_) { return DmtpModel::taps.size(); }
+        if (dspine2_) { return 8; }
         return dflash2_ ? dflash2_->taps() : dspine_->config().taps();
     }
+
+    dspine::DSpine2Runtime* dspine2() const noexcept { return dspine2_.get(); }
 
     void materialize(const DFlash2ContextCall& call, WorkspaceArena& work,
                      cudaStream_t stream) const {
         if (dmtp_) { return dmtp_->materialize(call, work, stream); }
         if (dflash2_) {
             dflash2_->materialize(call, work, stream);
+            return;
+        }
+        if (dspine2_) {
+            dspine2_->materialize({.features  = call.features,
+                                   .positions = call.positions,
+                                   .counts    = call.counts,
+                                   .lanes     = call.lanes,
+                                   .min_count = call.min_count,
+                                   .max_count = call.max_count},
+                                  work, stream);
             return;
         }
         dspine_->materialize({.features  = call.features,
@@ -1220,6 +1236,22 @@ public:
     void propose(const DFlash2ProposalCall& call, WorkspaceArena& work, cudaStream_t stream) const {
         if (dflash2_) {
             dflash2_->propose(call, work, stream);
+            return;
+        }
+        if (dspine2_) {
+            dspine2_->propose({.anchors       = call.anchors,
+                               .frontiers     = call.frontiers,
+                               .valid_columns = call.valid_columns,
+                               .lanes         = call.lanes,
+                               .configs       = call.configs,
+                               .batch         = call.batch,
+                               .width         = call.width,
+                               .drafts        = call.drafts,
+                               .candidates    = call.candidates,
+                               .proposal_q    = call.proposal_q,
+                               .confidence    = call.confidence,
+                               .coupled       = call.coupled},
+                              work, stream);
             return;
         }
         dspine_->propose({.anchors       = call.anchors,
@@ -1240,6 +1272,7 @@ private:
     std::unique_ptr<DmtpDrafter> dmtp_;
     std::unique_ptr<DFlash2Drafter> dflash2_;
     std::unique_ptr<dspine::Drafter> dspine_;
+    std::unique_ptr<dspine::DSpine2Runtime> dspine2_;
     std::vector<CyclicKVCacheLayerView> ring_;
 };
 
@@ -1462,6 +1495,10 @@ struct Executor::Impl {
     std::int32_t dflash2_head_rows       = 0;
     const std::int32_t* dflash2_head_ids = nullptr;
     DeviceBuffer dspine_table;
+    // DSpine2's per-request state: the entry state, the GDN boundary rows and the QSA selection.
+    DeviceBuffer dspine2_state, dspine2_head_storage, dspine2_embed_storage;
+    DeviceBuffer dspine2_selections;
+    Tensor dspine2_lm_head, dspine2_embed_rows;
     std::vector<std::int32_t> tap_of;
     // Whether the drafter's features are the next visit's attention read of a tapped layer's
     // streams (the drafter's target_feature attention_read) rather than their mean.
@@ -2115,6 +2152,7 @@ struct Executor::Impl {
             allocate_drafter();
         }
         allocate_attention_kv();
+        if (auto* runtime = drafter.dspine2()) { bind_dspine2(*runtime); }
         allocate_staging();
         extend_span();
         allocate_device_span();
@@ -2893,10 +2931,24 @@ struct Executor::Impl {
     // rank) and the text layers it taps: the mean of a tapped layer's streams.
     void plan_dspine() {
         const dspine::Config& c = model.dspine()->config();
+        if (c.version == 2 && (device.size() != 1 || options.sequences != 1 ||
+            (options.kv_cache != KvCacheStorage::BFloat16 &&
+             options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64) || options.gdn_state_fp16 ||
+            config.visits() != 40 || config.head_dim != 256 || config.num_key_value_heads != 2 ||
+            config.indexer_block_budget() != 512)) {
+            throw std::invalid_argument("DSpine2 b8 requires Qwen4-35B, one GPU, one sequence, FP32 GDN and BF16 or rk8v4 KV");
+        }
         RankBinding bind(device, model.head_rank());
         dflash2_head = make_projection(
             std::vector{model.input(model.weights().output_head, "text/final_hidden")});
         assign_taps(c.target_layer_ids);
+        if (c.version == 2) {
+            // Capture the inputs to linear attention 34/38 and the final mixer output.
+            tap_reads = true;
+            tap_of.at(33) = 5;
+            tap_of.at(37) = 6;
+            tap_of.at(39) = 7;
+        }
     }
 
     // The feature columns a pass captures: a verification of every sequence, each sequence's
@@ -3381,7 +3433,10 @@ struct Executor::Impl {
             bytes = std::max(bytes,
                              projection_workspace(head, static_cast<std::int32_t>(max_logit_rows)));
         }
-        if (options.dspine && verify_width > 0 && rank == model.head_rank()) {
+        if (options.dspine && verify_width > 0 && rank == model.head_rank() && model.dspine()->config().version == 2) {
+            bytes = std::max(bytes, dspine::DSpine2Runtime::proposal_workspace_bytes(
+                *model.dspine(), 8, static_cast<int>(options.sequences)));
+        } else if (options.dspine && verify_width > 0 && rank == model.head_rank()) {
             const dspine::Model& spine = *model.dspine();
             const auto s               = static_cast<std::int32_t>(options.sequences);
             const auto proposal_width  = static_cast<std::int32_t>(options.draft_tokens + 1);
@@ -5329,17 +5384,21 @@ struct Executor::Impl {
             full = plan_cyclic_kv_cache(builder, 1, options.max_context, g.kv_heads, g.head_dim,
                                         static_cast<std::int32_t>(s));
         }
-        ring_backing = DeviceBuffer(builder.finish(256, "masked drafter context ring"));
-        ring_backing.fill(0);
-        ring = std::make_unique<CyclicKVCache>(DeviceSpan{ring_backing.p, ring_backing.bytes},
-                                               layout);
+        const bool v2 = options.dspine && model.dspine()->config().version == 2;
+        if (!v2) {
+            ring_backing = DeviceBuffer(builder.finish(256, "masked drafter context ring"));
+            ring_backing.fill(0);
+            ring = std::make_unique<CyclicKVCache>(DeviceSpan{ring_backing.p, ring_backing.bytes},
+                                                   layout);
+        }
         // Proposal: anchors, frontiers, live widths and lanes (one region each, staged together),
         // ids and positions [W, S], drafts [K, S], candidates and their probabilities [16, K, S],
         // confidences [K, S]; context calls: positions, then counts and lanes (staged together).
         const std::size_t r = io_region(s);
+        const int candidates = v2 ? 1024 : 16;
         const std::array<std::size_t, 13> regions{
             r, r, r, r, io_region(proposal_width * s), io_region(proposal_width * s),
-            io_region(k * s), io_region(16 * k * s), io_region(16 * k * s), io_region(k * s),
+            io_region(k * s), io_region(candidates * k * s), io_region(candidates * k * s), io_region(k * s),
             io_region(feature_columns), r, r};
         std::size_t total = 0;
         for (const std::size_t bytes : regions) { total += bytes; }
@@ -5377,7 +5436,7 @@ struct Executor::Impl {
         }
         dflash2_readback = std::make_unique<PinnedHostBuffer>(2 * k * s * 4);
         std::vector<CyclicKVCacheLayerView> views;
-        for (std::uint32_t l = 0; l < ring->layer_count(); ++l) {
+        for (std::uint32_t l = 0; ring && l < ring->layer_count(); ++l) {
             views.push_back(ring->layer_view(l));
         }
         const auto head_projection = [this](const Tensor& hidden, Tensor& logits,
@@ -5394,6 +5453,11 @@ struct Executor::Impl {
                                         .select_shards = {},
                                         .rows          = static_cast<int>(config.vocab_size)},
                             domain}));
+        } else if (v2) {
+            drafter = MaskedDrafter(std::make_unique<dspine::DSpine2Runtime>(
+                *model.dspine(), dspine::DSpine2Target{}, options.max_context,
+                static_cast<std::int32_t>(s), static_cast<std::int32_t>(proposal_width)));
+            memory.ranks[head].state_bytes += drafter.dspine2()->derived_bytes();
         } else if (options.dspine) {
             const dspine::Config& c = model.dspine()->config();
             dspine_table            = DeviceBuffer(dspine::head_write_bytes(c));
@@ -5452,6 +5516,120 @@ struct Executor::Impl {
         }
     }
 
+    // The target's resources of a DSpine2 drafter: the head and token rows, the QSA reader's pages,
+    // the GDN reader's states and the per-request state pools, bound once the layers and sequences
+    // exist (after allocate_sequences).
+    void bind_dspine2(dspine::DSpine2Runtime& runtime) {
+        const dspine::Config& dc    = model.dspine()->config();
+        const std::uint32_t requests = static_cast<std::uint32_t>(options.sequences);
+        const std::int32_t hidden   = static_cast<std::int32_t>(config.hidden_size);
+        const std::size_t head_rank = model.head_rank();
+        RankBinding binding(device, head_rank);
+        if (stream_slots && options.kv_cache == KvCacheStorage::BFloat16) {
+            throw std::invalid_argument("DSpine2 b8 requires resident KV for BF16");
+        }
+        dspine::DSpine2Target target;
+        target.hidden = config.hidden_size;
+        target.vocab  = config.vocab_size;
+        target.layers = config.num_hidden_layers;
+        target.domain = domain;
+        target.embed  = &embedding_table;
+        const Weight head_weight = native_weight(model.weight(model.weights().output_head).view);
+        const auto plain_rows = [&](const Weight& weight, DeviceBuffer& storage) {
+            if (weight.k != hidden || weight.n != int(config.vocab_size)) {
+                throw std::invalid_argument("DSpine2 requires full target vocabulary rows");
+            }
+            if (weight.qtype == QType::BF16 && weight.layout == QuantLayout::Contiguous) {
+                return Tensor(const_cast<void*>(weight.qdata), DType::BF16, {hidden, weight.n});
+            }
+            storage = DeviceBuffer(std::size_t(hidden) * weight.n * 2);
+            Tensor matrix(storage.p, DType::BF16, {hidden, weight.n});
+            std::vector<int> indices(weight.n);
+            std::iota(indices.begin(), indices.end(), 0);
+            DeviceBuffer ids(indices.size() * sizeof(int));
+            ids.copy_from_host(indices.data(), ids.bytes);
+            const auto stream = ranks[head_rank].stream;
+            for (int i = 0; i < weight.n; i += 4096) {
+                const int count = std::min(4096, weight.n - i);
+                Tensor out = matrix.slice(1, i, count);
+                ops::embedding(Tensor(static_cast<int*>(ids.p) + i, DType::I32, {count}), weight, out, stream);
+            }
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            memory.ranks[head_rank].state_bytes += storage.bytes;
+            return matrix;
+        };
+        dspine2_lm_head = plain_rows(head_weight, dspine2_head_storage);
+        dspine2_embed_rows = plain_rows(embedding_table, dspine2_embed_storage);
+        target.lm_head    = &dspine2_lm_head;
+        target.embed_rows = &dspine2_embed_rows;
+        // The QSA reader's pages: one plane pair a drafter layer, of its target QSA layer.
+        dspine2_selections = DeviceBuffer(std::size_t(feature_columns) * 5 * 512 * sizeof(int));
+        dspine2_selections.fill(0);
+        memory.ranks[head_rank].workspace_bytes += dspine2_selections.bytes;
+        target.selections = Tensor(dspine2_selections.p, DType::I32, {512, 5, int(feature_columns)});
+        const auto planes = kv_planes();
+        for (std::uint32_t i = 0; i < config.visits(); ++i) {
+            if (!layers[i].qsa) { continue; }
+            const std::uint32_t layer = config.visit_layer(i);
+            const auto found = std::find(dc.qsa_target_layers.begin(), dc.qsa_target_layers.end(),
+                                         layer);
+            if (found == dc.qsa_target_layers.end()) { continue; }
+            const auto slot = std::size_t(found - dc.qsa_target_layers.begin());
+            if (slot >= target.qsa.size()) { continue; }
+            const LayerState& state = sequences.front().layers[i];
+            dspine::DSpine2Target::Qsa& q = target.qsa[slot];
+            const auto pages_n = static_cast<std::int32_t>(pages);
+            q.k_pages = Tensor(state.kv[0].p, planes[0].second,
+                               {planes[0].first, static_cast<std::int32_t>(kPagedKVPageSize),
+                                static_cast<std::int32_t>(config.num_key_value_heads), pages_n});
+            q.v_pages = Tensor(state.kv[1].p, planes[1].second,
+                               {planes[1].first, static_cast<std::int32_t>(kPagedKVPageSize),
+                                static_cast<std::int32_t>(config.num_key_value_heads), pages_n});
+            const auto view = sequence_kv(state, ranks[head_rank], 2);
+            q.block_table = view.block_table;
+            q.k_scale = view.k_scale_pages;
+            q.v_scale = view.v_scale_pages;
+            q.page_tokens = static_cast<std::int32_t>(kPagedKVPageSize);
+            q.kv_heads    = static_cast<std::int32_t>(config.num_key_value_heads);
+            q.head_dim    = static_cast<std::int32_t>(config.head_dim);
+            ++target.qsa_layers;
+        }
+        // The GDN reader's states: the target layers 34 and 38.
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            if (!layers[i].gdn) { continue; }
+            const std::uint32_t layer = config.visit_layer(i);
+            const int which           = layer == 34 ? 0 : (layer == 38 ? 1 : -1);
+            if (which < 0) { continue; }
+            const auto view = ranks[head_rank].gdn->layer_view(gdn_local[i]);
+            target.gdn[which].recurrent   = view.recurrent;
+            target.gdn[which].conv        = view.conv;
+            target.gdn[which].value_heads = view.recurrent.ne[2];
+        }
+        // The per-request state, one row a sequence.
+        const std::uint64_t h = std::uint64_t(hidden);
+        const std::uint64_t bytes = 12 * h * 2 + 5 * 2048 * 4 + 3 * 256;
+        dspine2_state = DeviceBuffer(std::size_t(bytes));
+        dspine2_state.fill(0);
+        auto* at = static_cast<std::byte*>(dspine2_state.p);
+        const auto take = [&](DType dtype, std::initializer_list<std::int32_t> shape) {
+            Tensor t(at, dtype, shape);
+            const std::uint64_t used = std::uint64_t(t.bytes());
+            at += (used + 255) / 256 * 256;
+            return t;
+        };
+        const auto rows = static_cast<std::int32_t>(requests);
+        target.requests   = requests;
+        target.h_prev     = take(DType::BF16, {hidden, rows});
+        target.aux_prev   = take(DType::BF16, {hidden, 5, rows});
+        target.bnd_x[0]   = take(DType::BF16, {hidden, 3, rows});
+        target.bnd_x[1]   = take(DType::BF16, {hidden, 3, rows});
+        target.bnd_valid  = take(DType::I32, {3, rows});
+        target.qsa_slots  = take(DType::I32, {2048, rows, 5});
+        target.qsa_cnts   = take(DType::I32, {rows, 5});
+        memory.ranks[head_rank].state_bytes += dspine2_state.bytes;
+        runtime.bind(std::move(target));
+    }
+
     // DMTP appends the full-history layer to its four sliding layers separately.
     struct DrafterGeometry {
         std::uint32_t layers = 0, taps = 0;
@@ -5461,7 +5639,7 @@ struct Executor::Impl {
         if (model.dmtp()) { return {4, 5, 2, 256}; }
         if (options.dspine) {
             const dspine::Config& c = model.dspine()->config();
-            return {c.num_hidden_layers, c.taps(), static_cast<std::int32_t>(c.num_key_value_heads),
+            return {c.num_hidden_layers, c.version == 2 ? 8U : c.taps(), static_cast<std::int32_t>(c.num_key_value_heads),
                     static_cast<std::int32_t>(c.head_dim)};
         }
         const DFlash2Config& c = *model.dflash2_config();
@@ -7686,6 +7864,18 @@ struct Executor::Impl {
             CUDA_CHECK(cudaEventRecord(rank.side.join, rank.side.stream));
             CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
         }
+        if (drafter.dspine2() && capture.count > 0) {
+            const int start = std::max(part.column, capture.first);
+            const int end = std::min(part.column + n, capture.first + capture.count);
+            const auto& targets = model.dspine()->config().qsa_target_layers;
+            for (std::size_t j = 0; start < end && j < targets.size(); ++j) {
+                if (!layers[targets[j]].qsa || &a != &*layers[targets[j]].qsa) { continue; }
+                const auto dst = (capture.column + start - capture.first) * 5 + j;
+                CUDA_CHECK(cudaMemcpy2DAsync(static_cast<int*>(dspine2_selections.p) + dst * 512,
+                    5 * 512 * 4, static_cast<int*>(selected.data) + (start - part.column) * 512,
+                    512 * 4, 512 * 4, end - start, cudaMemcpyDeviceToDevice, s));
+            }
+        }
         if (rows) {
             (*rows)[static_cast<std::size_t>(row)] = read;
             return;
@@ -9827,6 +10017,7 @@ struct Executor::Impl {
     // (allocate_device_span), which may be none. Dense Qwen4 has no experts to read once, and its
     // MLP runs per chunk: no spans.
     [[nodiscard]] std::uint32_t planned_span_tokens() const {
+        if (options.dspine && model.dspine()->config().version == 2) { return 0; }
         const bool native = std::any_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
             return plan.moe.native && !plan.moe.streamed_fp8();
         });
@@ -11902,8 +12093,8 @@ struct Executor::Impl {
             .ids           = Tensor(io.ids, DType::I32, {w, n}),
             .positions     = Tensor(io.positions, DType::I32, {w, n}),
             .drafts        = Tensor(io.drafts, DType::I32, {ki, n}),
-            .candidates    = Tensor(io.candidates, DType::I32, {16, ki, n}),
-            .proposal_q    = Tensor(io.q, DType::FP32, {16, ki, n}),
+            .candidates    = Tensor(io.candidates, DType::I32, {drafter.dspine2() ? 1024 : 16, ki, n}),
+            .proposal_q    = Tensor(io.q, DType::FP32, {drafter.dspine2() ? 1024 : 16, ki, n}),
             .confidence    = Tensor(io.confidence, DType::FP32, {ki, n}),
             .coupled       = coupled};
         const auto body = [&] { drafter->propose(call, *rank.workspace, rank.stream); };
@@ -12709,7 +12900,7 @@ struct Executor::Impl {
     // Whether the next drafts of a lone sequence may follow its verification (follow()): the MTP
     // block or the masked drafter in CUDA Graphs on one device that holds every expert.
     [[nodiscard]] bool follows() const {
-        return !model.dmtp() && (mtp || options.dflash2 || options.dspine) && options.follow_drafts &&
+        return !drafter.dspine2() && !model.dmtp() && (mtp || options.dflash2 || options.dspine) && options.follow_drafts &&
                options.cuda_graphs && device.size() == 1 && !cache && !stream && !hybrid && !misses;
     }
 
@@ -13633,7 +13824,10 @@ struct Executor::Impl {
             out.mtp.push_back(snapshot_buffer(sequence.mtp.tail.bytes, head, out));
             out.mtp.push_back(snapshot_buffer(sequence.mtp_pending.bytes, head, out));
         }
-        if (drafter && out.ring.bytes == 0) {
+        if (drafter.dspine2() && out.ring.bytes == 0) {
+            RankBinding bind(device, model.head_rank());
+            out.ring = snapshot_buffer(dspine2_state.bytes, model.head_rank(), out);
+        } else if (drafter && out.ring.bytes == 0) {
             RankBinding bind(device, model.head_rank());
             const auto lane = ring->slot_view(0);
             out.ring = snapshot_buffer((lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers,
@@ -13711,7 +13905,9 @@ struct Executor::Impl {
             add(model.head_rank(), sequence.mtp.tail.bytes);
             add(model.head_rank(), sequence.mtp_pending.bytes);
         }
-        if (drafter) {
+        if (drafter.dspine2()) {
+            add(model.head_rank(), dspine2_state.bytes);
+        } else if (drafter) {
             const auto lane = ring->slot_view(0);
             add(model.head_rank(), (lane.k_layer_bytes + lane.v_layer_bytes) * lane.layers);
         }
@@ -13908,7 +14104,9 @@ struct Executor::Impl {
                            sequence.mtp_pending.bytes, head});
         }
         dmtp_regions(sequence, blocks * kImageBlockTokens, position, out);
-        if (drafter) {
+        if (drafter.dspine2()) {
+            out.push_back({at ? at->ring.p : dspine2_state.p, dspine2_state.bytes, model.head_rank()});
+        } else if (drafter) {
             // The ring lane's slots of the positions before `position` (all of them past the
             // window), each layer's K then V, head by head while they are partly written.
             const std::size_t head = model.head_rank();
@@ -14083,6 +14281,13 @@ struct Executor::Impl {
         if (!drafter || snapshot.ring.bytes == 0) { return; }
         RankBinding bind(device, model.head_rank());
         const cudaStream_t stream = ranks[model.head_rank()].stream;
+        if (drafter.dspine2()) {
+            auto* live = dspine2_state.p;
+            auto* kept = snapshot.ring.p;
+            CUDA_CHECK(cudaMemcpyAsync(save ? kept : live, save ? live : kept, dspine2_state.bytes,
+                                       cudaMemcpyDefault, stream));
+            return;
+        }
         const auto lane = ring->slot_view(static_cast<std::int32_t>(sequence.slot));
         auto* kept      = static_cast<std::byte*>(snapshot.ring.p);
         for (std::uint32_t l = 0; l < lane.layers; ++l) {

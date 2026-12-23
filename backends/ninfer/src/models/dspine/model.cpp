@@ -98,7 +98,61 @@ ops::SingleProjectionWeight projection(const BoundWeight& bound) {
     return ops::prepare_linear_weight(input(bound));
 }
 
+// A direct parameter's Tensor: the stored shape reversed (the last axis fastest), up to rank 4.
+Tensor dspine2_tensor(const BoundWeight& bound) {
+    const auto& shape = bound.view.shape;
+    if (shape.empty() || shape.size() > 4) {
+        throw std::invalid_argument(bound.name + ": a DSpine2 tensor must have rank 1..4");
+    }
+    const auto dim = [&](std::size_t i) {
+        const auto extent = shape[shape.size() - 1 - i];
+        if (extent == 0 || extent > std::uint64_t(std::numeric_limits<std::int32_t>::max())) {
+            throw std::invalid_argument(bound.name + ": tensor extent outside i32");
+        }
+        return static_cast<std::int32_t>(extent);
+    };
+    switch (shape.size()) {
+    case 1: return weight_tensor(bound.view, {dim(0)});
+    case 2: return weight_tensor(bound.view, {dim(0), dim(1)});
+    case 3: return weight_tensor(bound.view, {dim(0), dim(1), dim(2)});
+    default: return weight_tensor(bound.view, {dim(0), dim(1), dim(2), dim(3)});
+    }
+}
+
+Model::DSpine2Operands bind_dspine2(Bindings& b, const Config&) {
+    Model::DSpine2Operands out;
+    const auto& reader    = b.binder.reader();
+    const auto& directory = reader.directory();
+    for (const auto& entry : directory.bindings) {
+        const std::string& name = entry.first;
+        if (name.rfind("dspine2/", 0) != 0) { continue; }
+        if (entry.second.parts.size() != 1 || !entry.second.whole_object) {
+            throw std::invalid_argument(name + ": expected one direct object");
+        }
+        const auto& geometry = reader.geometry(entry.second.parts.front().object);
+        if (geometry.format != QType::BF16 && geometry.format != QType::FP32 &&
+            geometry.format != QType::INT32) {
+            throw std::invalid_argument(name + ": a DSpine2 parameter must be BF16, FP32 or INT32");
+        }
+        (void)b.direct(name, geometry.shape, geometry.format);
+    }
+    if (directory.bindings.size() != 244) { throw std::invalid_argument("DSpine2 b8: expected 244 weights"); }
+    return out;
+}
+
 } // namespace
+
+const Tensor& Model::DSpine2Operands::tensor(std::string_view name) const {
+    const auto found = tensors.find(std::string(name));
+    if (found == tensors.end()) { throw std::out_of_range("DSpine2: no tensor " + std::string(name)); }
+    return found->second;
+}
+
+const ops::SingleProjectionWeight& Model::DSpine2Operands::matrix(std::string_view name) const {
+    const auto found = linear.find(std::string(name));
+    if (found == linear.end()) { throw std::out_of_range("DSpine2: no matrix " + std::string(name)); }
+    return found->second;
+}
 
 Model::~Model() = default;
 
@@ -122,7 +176,13 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& path, DeviceConte
     model->config_ = read_config(*reader, path);
     artifact::Binder binder(*reader);
     Bindings b(binder);
-    const Ids ids = bind(b, model->config_);
+    Ids ids;
+    std::optional<Model::DSpine2Operands> second;
+    if (model->config_.version == 1) {
+        ids = bind(b, model->config_);
+    } else {
+        second = bind_dspine2(b, model->config_);
+    }
     // Every weight sits on rank 0, the target's head device: the A8/A4 permissions a stored
     // weight carries hold only where that device runs the 120a code. The standalone drafter has
     // no --ada-fp8 knob of its own; it never admits the sm_89 A8 routes.
@@ -136,6 +196,27 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& path, DeviceConte
         artifact::MaterializeOptions{.suspendable     = materialize.suspendable,
                                      .retained_reader = materialize.suspendable ? reader : nullptr});
     model->bound_      = qwen3_5::loading::resolve_weights(std::move(pending), model->backing_);
+    if (second) {
+        // DSpine2: every parameter under its checkpoint name; 2-D BF16 matrices prepared for
+        // ops::linear. The runtime stages that read them live in the dspine2 drafter.
+        Model::DSpine2Operands& out = *second;
+        for (const BoundWeight& bound : model->bound_) {
+            std::string key = bound.name;
+            constexpr std::string_view prefix = "dspine2/";
+            if (key.rfind(prefix, 0) == 0) { key.erase(0, prefix.size()); }
+            const bool matrix =
+                bound.view.shape.size() == 2 && !bound.view.parts.empty() &&
+                bound.view.parts.front().parent != nullptr &&
+                bound.view.parts.front().parent->geometry.format == QType::BF16;
+            if (matrix) {
+                out.linear.emplace(
+                    key, ops::prepare_linear_weight(
+                             ops::WeightInput{bound.view, ops::LinearPolicy::A16Only, std::nullopt}));
+            }
+            out.tensors.emplace(std::move(key), dspine2_tensor(bound));
+        }
+        model->dspine2_operands_ = std::move(*second);
+    } else {
     const auto& bound  = model->bound_;
     const auto at      = [&](WeightId id) -> const BoundWeight& { return bound.at(id.index); };
     Operands& out      = model->operands_;
@@ -184,6 +265,7 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& path, DeviceConte
             throw artifact::ArtifactError(path.string() +
                                           ": the DSpine norms, bias and tables must be BF16");
         }
+    }
     }
     model->name_         = reader->directory().metadata.value("name", std::string("DSpine"));
     model->path_         = path;

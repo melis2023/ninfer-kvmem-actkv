@@ -45,8 +45,68 @@ Config parse_config(const Json& value) {
     require(value.is_object(), "expected an object");
     const auto& architectures = value.at("architectures");
     require(architectures.is_array() && architectures.size() == 1 &&
-                architectures[0] == "DSpineDraftModel" && value.value("model_type", "") == "qwen3",
+                (architectures[0] == "DSpineDraftModel" ||
+                 architectures[0] == "DSpine2DraftModel") &&
+                value.value("model_type", "") == "qwen3",
             "architecture/model_type mismatch");
+    if (architectures[0] == "DSpine2DraftModel") {
+        Config out;
+        out.version                = 2;
+        out.hidden_size            = integer(value, "hidden_size");
+        out.intermediate_size      = integer(value, "intermediate_size");
+        out.num_hidden_layers      = integer(value, "num_hidden_layers");
+        out.num_attention_heads    = integer(value, "num_attention_heads");
+        out.num_key_value_heads    = integer(value, "num_key_value_heads");
+        out.head_dim               = integer(value, "head_dim");
+        out.max_position_embeddings = integer(value, "max_position_embeddings");
+        out.vocab_size             = integer(value, "vocab_size");
+        out.block_size             = integer(value, "block_size");
+        out.num_proposals          = integer(value, "num_proposals");
+        out.rms_norm_eps           = real(value, "rms_norm_eps");
+        out.rope_theta = real(value.at("rope_parameters"), "rope_theta");
+        const auto& flash = value.at("dflash_config");
+        out.num_target_layers = integer(flash, "num_target_layers");
+        out.mask_token_id = integer(flash, "mask_token_id");
+        out.sliding_window = 2048;
+        const Json& second         = value.at("dspine2_config");
+        require(second.is_object(), "dspine2_config must be an object");
+        require(integer(second, "version") == 2, "dspine2_config.version must be 2");
+        out.qsa_head_dim        = integer(second, "qsa_head_dim");
+        out.qsa_rotary_dim      = integer(second, "qsa_rotary_dim");
+        out.qsa_num_heads       = integer(second, "qsa_num_heads");
+        out.qsa_num_kv_heads    = integer(second, "qsa_num_kv_heads");
+        out.qsp_core_k          = integer(second, "qsp_core_k");
+        out.qsp_num_clusters    = integer(second, "qsp_num_clusters");
+        out.qsp_cluster_cap     = integer(second, "qsp_cluster_cap");
+        out.qsp_top_clusters    = integer(second, "qsp_top_clusters");
+        out.qsp_translator_rank = integer(second, "qsp_translator_rank");
+        out.qsp_spine_dim       = integer(second, "qsp_spine_dim");
+        out.qsp_num_heads       = integer(second, "qsp_num_heads");
+        out.tail_intermediate   = integer(second, "tail_intermediate_size");
+        out.tail_heads          = integer(second, "tail_num_heads");
+        out.aux_fusion_rank     = integer(second, "aux_fusion_rank");
+        out.ctx_slot_rank       = integer(second, "ctx_slot_rank");
+        out.enable_clsm_gdn     = second.value("enable_clsm_gdn", false);
+        out.enable_qsp_bridge   = second.value("enable_qsp_bridge", false);
+        out.use_fp8_weights     = second.value("use_fp8_weights", false);
+        if (second.contains("qsa_target_layers")) {
+            const Json& list = second.at("qsa_target_layers");
+            require(list.is_array(), "qsa_target_layers must be an array");
+            for (const Json& item : list) {
+                out.qsa_target_layers.push_back(
+                    static_cast<std::uint32_t>(artifact::require_u64(item, "qsa_target_layers")));
+            }
+        }
+        out.target_layer_ids = second.at("target_layer_ids").get<std::vector<std::uint32_t>>();
+        require(out.hidden_size == 2048 && out.vocab_size == 248320 && out.num_target_layers == 40 &&
+                out.block_size == 8 && out.num_proposals == 7 && out.num_hidden_layers == 5 &&
+                out.enable_clsm_gdn && out.enable_qsp_bridge && out.qsa_num_heads == 16 &&
+                out.qsa_num_kv_heads == 2 && out.qsa_head_dim == 256 && out.qsa_rotary_dim == 64 &&
+                out.target_layer_ids == std::vector<std::uint32_t>{19,23,27,31,35} &&
+                out.qsa_target_layers == std::vector<std::uint32_t>{23,27,31,35,39},
+                "unsupported DSpine2 geometry (expected Qwen4-35B b8)");
+        return out;
+    }
     Config out;
     out.hidden_size             = integer(value, "hidden_size");
     out.intermediate_size       = integer(value, "intermediate_size");
@@ -110,12 +170,13 @@ Config parse_config(const Json& value) {
 bool is_dspine_artifact(const artifact::Reader& reader) {
     const auto& components = reader.directory().components;
     if (components.size() != 1) { return false; }
-    const auto found = components.find("dspine");
+    const bool v2 = components.contains("dspine2");
+    const auto found = components.find(v2 ? "dspine2" : "dspine");
     if (found == components.end()) { return false; }
     const auto& config = found->second.config;
     return config.is_object() && config.contains("architectures") &&
            config.at("architectures").is_array() && config.at("architectures").size() == 1 &&
-           config.at("architectures")[0] == "DSpineDraftModel";
+           config.at("architectures")[0] == (v2 ? "DSpine2DraftModel" : "DSpineDraftModel");
 }
 
 } // namespace
@@ -123,9 +184,9 @@ bool is_dspine_artifact(const artifact::Reader& reader) {
 Config read_config(const artifact::Reader& reader, const std::filesystem::path& path) {
     if (!is_dspine_artifact(reader)) {
         throw ArtifactError(path.string() + ": not a DSpine drafter artifact (its only component "
-                                            "must be dspine; convert one with tools/convert)");
+                                            "must be dspine or dspine2; convert one with tools/convert)");
     }
-    return parse_config(reader.directory().component("dspine").config);
+    return parse_config(reader.directory().components.begin()->second.config);
 }
 
 Config read_config(const std::filesystem::path& path) {
