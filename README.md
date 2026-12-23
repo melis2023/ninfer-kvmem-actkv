@@ -13,7 +13,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 #最新更新加入Muse-Glimmer-1.5-30B的支持，暂时需要自己编译
 
-#Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS
+# Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS
 
   --host 127.0.0.1 --port 8080 --model-id muse-glimmer --api-key 123 ^
   --max-context 200000 ^
