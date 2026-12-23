@@ -13,6 +13,18 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 #最新更新加入Muse-Glimmer-1.5-30B的支持，暂时需要自己编译
 
+## 最近更新（2026-12-23）
+
+- **Muse Glimmer 转换**：文本可用 GGUF，视觉用 Hugging Face 分片
+  `model-00012-of-00012.safetensors`（不是 mmproj GGUF），草稿可用 dflash GGUF：
+  `--recipe muse_glimmer_gguf --source gguf=TEXT.gguf --source dflash2=DFLASH.gguf --components text,vision,dflash2`。
+  模型文件页：https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B/files
+- **DSpine2-b8 草稿模型**：Qwen4-35B-A3B 的独立 DSpine2-b8 drafter 可用
+  `--spec dspine --draft-model` 加载，内含 QSA reader（读 target 选中的页）、QSP 词表桥、
+  CLSM Gated DeltaNet reader 与 Causal Tail Corrector。
+- 转换工具目录按模型整理：`models/muse/config` 与 `models/qwen4/{conversion-input,templates}`。
+
+
 # Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS
 ```bat
   --host 127.0.0.1 --port 8080 --model-id muse-glimmer --api-key 123 ^
