@@ -10,6 +10,27 @@
 QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前往 kvmem 原作者。
 近期ninfer更新比较频繁，可自行尝试编译，目前在qwen4 35b下，gsqiq3xs，在deepseek harness中，能够实现95+的decode，2000+的prefill，与其他引擎扔有差异。
 后续会逐步同步ninfer上游，本项目扔作为研究使用。
+
+#最新更新加入Muse-Glimmer-1.5-30B的支持，暂时需要自己编译
+
+#Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS
+
+  --host 127.0.0.1 --port 8080 --model-id muse-glimmer --api-key 123 ^
+  --max-context 200000 ^
+  --prefill-chunk 512 ^
+  --kv-dtype sk4v4 ^
+  --vision --vision-max-merged 4096 ^
+  --embedding-residency host --device-state-slots 0 ^
+  --spec dflash2 --draft-tokens 4 ^
+  --temperature 1.0 --top-p 0.95 --top-k 64 --min-p 0.0
+该模型运行效率非常高，实测5060ti速度在55t/s，token利用率接近150t/s的千问4，思考非常短，推荐尝试。
+
+模型地址：
+
+https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF
+
+https://modelscope.cn/models/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF
+
 # QWEN4 35B-8G RAM
 
 ### 64K llm_speedtest 测速（2026-12-21）
