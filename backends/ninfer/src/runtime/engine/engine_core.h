@@ -2560,8 +2560,16 @@ private:
         if (!request->lane || !progress.pending) {
             throw std::logic_error("completed prefill has no lane or pending token");
         }
-        if (!request->admitted_begin || progress.summary != *request->admitted_begin) {
+        if (!request->admitted_begin ||
+            progress.summary.prompt_tokens != request->admitted_begin->prompt_tokens) {
             throw std::logic_error("runtime Begin summary differs from committed admission");
+        }
+        if (progress.summary != *request->admitted_begin) {
+            // The prefix the prompt actually reused can differ from the admission's estimate once
+            // other sequences' shared pages change (the sealed KV and the context cache move
+            // pages between admission and prefill). The runtime's summary is the one the prefill
+            // ran, so take it instead of failing the whole engine.
+            *request->admitted_begin = progress.summary;
         }
         const std::uint32_t lane = request->lane->value;
         if (scheduler_.owns_prefill_lane(lane)) {
