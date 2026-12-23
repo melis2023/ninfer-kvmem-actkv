@@ -14,7 +14,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 #最新更新加入Muse-Glimmer-1.5-30B的支持，暂时需要自己编译
 
 # Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS
-
+```bat
   --host 127.0.0.1 --port 8080 --model-id muse-glimmer --api-key 123 ^
   --max-context 200000 ^
   --prefill-chunk 512 ^
@@ -23,6 +23,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
   --embedding-residency host --device-state-slots 0 ^
   --spec dflash2 --draft-tokens 4 ^
   --temperature 1.0 --top-p 0.95 --top-k 64 --min-p 0.0
+  ```
 该模型运行效率非常高，实测5060ti速度在55t/s，token利用率接近150t/s的千问4，思考非常短，推荐尝试。
 
 模型地址：
