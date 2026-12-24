@@ -1945,6 +1945,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "adaptive-mtp", [&](bool on) {
                 options.speculative.mtp_policy = on ? MtpDraftPolicy::Adaptive : MtpDraftPolicy::Fixed;
+                options.speculative.mtp_policy_explicit = true;
             })) {
             continue;
         }

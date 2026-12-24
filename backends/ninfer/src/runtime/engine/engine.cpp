@@ -405,6 +405,23 @@ EngineOptions with_family_speculation(EngineOptions options) {
             "each require Muse Glimmer generation "
             "with --spec dflash2, one slot and no --adaptive-mtp");
     }
+    // A manually configured Muse Glimmer GGUF DFlash2 gets the same adaptive draft width that the
+    // automatic engine selects. At long context a fixed maximum width keeps verifying drafts that
+    // the drafter's confidence has already abandoned, which lowers acceptance and wastes a round.
+    // Explicit --no-adaptive-mtp, draft probes, floors, trees and GEMV order stay fixed.
+    if (!speculative.automatic && speculative.backend == SpeculativeBackend::DFlash2 &&
+        speculative.mtp_policy == MtpDraftPolicy::Fixed && !speculative.mtp_policy_explicit &&
+        speculative.draft_probes && !speculative.draft_min_p && !speculative.draft_min_joint_p &&
+        !speculative.draft_gemv_order && !speculative.draft_tree &&
+        options.purpose == EnginePurpose::Generation && options.max_concurrency == 1 &&
+        options.devices.size() <= 1 && !options.tensor_parallel &&
+        runtime::is_muse_glimmer_artifact(options.artifact_path) &&
+        head_compute_capability(options) >= 80) {
+        const artifact::Reader reader(options.artifact_path);
+        if (models::muse_glimmer::has_gguf_text(reader)) {
+            speculative.mtp_policy = MtpDraftPolicy::Adaptive;
+        }
+    }
     if (!speculative.automatic || speculative.backend != SpeculativeBackend::None ||
         options.purpose != EnginePurpose::Generation) {
         return options;
