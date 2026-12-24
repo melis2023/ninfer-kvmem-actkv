@@ -390,6 +390,9 @@ std::string usage_text(const char* argv0) {
            "  --nvfp4-w4a16                 on a native-FP4 card, run NVFP4 weights on the\n"
            "                                dequantising A16 routes instead of W4A4 (no-op\n"
            "                                elsewhere; wins over --nvfp4-w4a8-int)\n"
+           "  --int4-w4a8                   packed INT4 weights (Muse Glimmer INT4): INT8\n"
+           "                                activations, one scale a token, as the release was\n"
+           "                                trained; default BF16\n"
            "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"
            "                                core: --prefill-cublas. Mistral 5: Q8 dense products\n"
            "                                except on Volta, Turing, A100-class and RTX A6000.\n"
@@ -709,6 +712,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.nvfp4_w4a8_int = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a16",
                                           [&](bool on) { options.nvfp4_w4a16 = on; })) {
+        } else if (product::switch_option(arg, "int4-w4a8",
+                                          [&](bool on) { options.int4_w4a8 = on; })) {
         } else if (arg == "--lookup-ngram") {
             options.speculative.lookup_ngram = parse_u32(value("--lookup-ngram"), "lookup-ngram");
         } else if (arg == "--lookup-draft-tokens") {

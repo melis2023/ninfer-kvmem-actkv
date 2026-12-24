@@ -194,7 +194,7 @@ struct Hash {
             for (const auto rows : config.engram.layer_rows) { table_rows += rows; }
             engram.emplace(config.engram, token_map);
             per_token     = engram->rows_per_token();
-            iq4_row_bytes = models::deepseek_v41::kEngramRowBytes;
+            iq4_row_bytes = config.engram.head_dim / 32 * 18;
         } else {
             const auto config = models::qwen4_exp::parse_text_config(text.config);
             constants         = models::qwen4_exp::derive_ngram_hash_constants(config.ngram);

@@ -139,8 +139,26 @@ struct DecodeAttentionArgs {
     bool pair_rows = false;       // share identical INT8 splits across adjacent verification rows
     __nv_bfloat16* out = nullptr; // [B][Hq * D]
 };
+
+// Copies the complete prefix through max(positions[0..rows)) from a host-VMM KV region to a
+// device-resident staging cache. Used by Muse full-attention layers when --kv-host-vmm is enabled.
+struct HostKvStageArgs {
+    const __half* k_src = nullptr;
+    const __half* v_src = nullptr;
+    __half* k_dst = nullptr;
+    __half* v_dst = nullptr;
+    const std::int32_t* positions = nullptr;
+    int rows = 0;
+    std::int64_t src_slots = 0, dst_slots = 0;
+    int heads = 0, head_dim = 0;
+    // Copies cells [from_cell, cells). `cells` is exclusive. positions, when supplied, derives
+    // cells as max(positions)+1.
+    std::int64_t from_cell = 0, cells = 0;
+};
+void stage_host_kv(const HostKvStageArgs& args, cudaStream_t stream);
+
 [[nodiscard]] std::size_t decode_attention_workspace_floats(int batch, int query_heads,
-                                                            int splits);
+                                                             int splits);
 void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream);
 
 // Encodes F16 rows into a quantized plane (models/flint/kernels.h's kv_store).

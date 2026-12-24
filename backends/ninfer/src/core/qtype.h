@@ -79,6 +79,14 @@ enum class QType : std::uint16_t {
     FRACTIONAL_Q4_G256 = 38,
     // Transpose each 4 x 4 array of code bytes for one K32 MMA fragment.
     FRACTIONAL_Q4_G256_MMA = 39,
+    // One bit a value over {-1, +1} times one binary16 d per 128 columns (ggml's Q1_0, GgufBlocks):
+    // d, then 16 bytes, value j bit j % 8 of byte j / 8, set for +d.
+    GGUF_Q1_0 = 40,
+    // ggml's Q4_1 and Q5_1 (GgufBlocks), 32 values code * d + m of unsigned 4- and 5-bit codes: the
+    // binary16 d and m, (Q5_1: a word whose bit j is value j's fifth bit,) 16 bytes, value j < 16 the
+    // low nibble of byte j, value j + 16 its high nibble.
+    GGUF_Q4_1 = 41,
+    GGUF_Q5_1 = 42,
 };
 
 [[nodiscard]] constexpr bool is_fractional_q4(QType q) {
@@ -88,7 +96,8 @@ enum class QType : std::uint16_t {
 [[nodiscard]] constexpr bool is_gguf(QType format) {
     return (format >= QType::GGUF_Q8_0 && format <= QType::GGUF_Q2_0) ||
            format == QType::GGUF_MXFP4 || format == QType::GGUF_NVFP4 ||
-           format == QType::GGUF_PTQ1_0;
+           format == QType::GGUF_PTQ1_0 ||
+           (format >= QType::GGUF_Q1_0 && format <= QType::GGUF_Q5_1);
 }
 
 struct GgufBlockShape {
@@ -123,6 +132,9 @@ struct GgufBlockShape {
     case QType::GGUF_MXFP4: return {32, 17};
     case QType::GGUF_NVFP4: return {64, 36};
     case QType::GGUF_PTQ1_0: return {128, 28};
+    case QType::GGUF_Q1_0: return {128, 18};
+    case QType::GGUF_Q4_1: return {32, 20};
+    case QType::GGUF_Q5_1: return {32, 24};
     default: return {};
     }
 }

@@ -251,6 +251,79 @@ def grouped_absmax(request: PrepareRequest) -> PreparedMethod:
     return request.job(produce=produce)
 
 
+# The value of each E2M1 code; bit 3 is the sign.
+_E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
+                     dtype=torch.float32)
+# The largest scaled value whose group scale, a sixth of it, E4M3 can hold (448).
+_NVFP4_PEAK = 2688.0
+
+
+def nvfp4_absmax(request: PrepareRequest) -> PreparedMethod:
+    """NVFP4 words of real values: the matrix times 2688 / max|w|, the stored weight divisor, in
+    groups of 16 with an E4M3 scale of a sixth of the group's largest magnitude and the nearest
+    E2M1 codes."""
+    if request.target.format != "nvfp4" or len(request.target.shape) != 2:
+        raise ValueError("nvfp4_absmax requires an nvfp4 matrix target")
+    _preflight(request)
+    n, k = request.target.shape
+
+    def rows(begin, end):
+        values = request.values(begin * k, end * k)
+        if not values.dtype.is_floating_point:
+            raise TypeError("nvfp4_absmax source must provide floating-point values")
+        return values.to(torch.float32).reshape(end - begin, k)
+
+    def produce(output):
+        step = max(128, request.rows_per_chunk // 128 * 128)  # whole tiles of the layout
+        chunks = [(begin, min(n, begin + step)) for begin in range(0, n, step)]
+        peak = max(float(rows(begin, end).abs().amax()) for begin, end in chunks)
+        divisor = struct.pack("<f", _NVFP4_PEAK / peak if peak > 0 else 1.0)
+        factor = struct.unpack("<f", divisor)[0]
+        for begin, end in chunks:
+            values = rows(begin, end)
+            groups = (values * factor).reshape(end - begin, k // 16, 16)
+            scales = (groups.abs().amax(dim=-1) / 6.0).clamp(max=448.0).to(torch.float8_e4m3fn)
+            real = scales.to(torch.float32).unsqueeze(-1)
+            scaled = torch.where(real > 0, groups / real.clamp(min=2.0**-10), 0.0)
+            codes = (scaled.unsqueeze(-1) - _E2M1).abs().argmin(dim=-1)
+            output.note_error(values, (_E2M1[codes] * real / factor).reshape(end - begin, k))
+            codes = codes.to(torch.uint8)
+            output.write_codes(
+                begin, (codes[..., ::2] | (codes[..., 1::2] << 4)).reshape(end - begin, k // 2),
+                scales.view(torch.uint8), divisor)
+
+    return request.job(produce=produce)
+
+
+def mxfp8_absmax(request: PrepareRequest) -> PreparedMethod:
+    """MXFP8 words of real values: groups of 32 with the smallest power-of-two scale (E8M0) that
+    keeps the group's largest magnitude within E4M3's 448, and the nearest E4M3 codes."""
+    if request.target.format != "mxfp8" or len(request.target.shape) != 2:
+        raise ValueError("mxfp8_absmax requires an mxfp8 matrix target")
+    _preflight(request)
+    n, k = request.target.shape
+
+    def produce(output):
+        for begin in range(0, n, request.rows_per_chunk):
+            end = min(n, begin + request.rows_per_chunk)
+            values = request.values(begin * k, end * k)
+            if not values.dtype.is_floating_point:
+                raise TypeError("mxfp8_absmax source must provide floating-point values")
+            values = values.to(torch.float32).reshape(end - begin, k)
+            groups = values.reshape(end - begin, k // 32, 32)
+            # amax / 448 = mantissa 2^exponent with the mantissa in [0.5, 1).
+            mantissa, exponent = torch.frexp(groups.abs().amax(dim=-1) / 448.0)
+            exponent = (exponent - (mantissa == 0.5).to(exponent.dtype)).clamp(-126, 127)
+            scale = torch.ldexp(torch.ones(exponent.shape), exponent).unsqueeze(-1)
+            codes = (groups / scale).to(torch.float8_e4m3fn)
+            output.note_error(values,
+                              (codes.to(torch.float32) * scale).reshape(end - begin, k))
+            output.write_codes(begin, codes.view(torch.uint8).reshape(end - begin, k),
+                               (exponent + 127).to(torch.uint8), packed=True)
+
+    return request.job(produce=produce)
+
+
 def grouped_search(request: PrepareRequest) -> PreparedMethod:
     """Grouped integer codes whose FP16 scales minimize importance-weighted rounding error.
 

@@ -10,7 +10,7 @@ import pytest
 from tools.convert import deepseek_v41
 from tools.convert.sources.gguf import TYPE_BF16, TYPE_F32, GGUFFile, write_gguf
 
-TYPE_Q8_0, TYPE_Q5_K, TYPE_IQ4_NL, TYPE_I32, TYPE_I64, TYPE_MXFP4 = 8, 13, 20, 26, 27, 39
+TYPE_Q4_0, TYPE_Q8_0, TYPE_Q5_K, TYPE_IQ4_NL, TYPE_I32, TYPE_I64, TYPE_MXFP4 = 2, 8, 13, 20, 26, 27, 39
 
 HIDDEN, VOCAB, HEADS, HEAD_DIM, ROPE = 256, 512, 2, 64, 16
 Q_RANK, O_RANK, GROUPS = 64, 32, 2
@@ -102,10 +102,11 @@ def _blocks(generator, rows, columns, block_values, block_bytes, scale_bytes=2):
     return blocks.reshape(rows, -1)
 
 
-def _release(tmp_path, kv=None, offsets=None, ratios=RATIOS):
+def _release(tmp_path, kv=None, offsets=None, ratios=RATIOS, mixed=False):
     """A three-block DeepSeek-V4.1 release (window-only, ratio 2, ratio 1; Engram in block 0): the
     HF text files, a GGUF split in two shards and the Engram GGUF. `ratios` gives other blocks
-    (their GGUF metadata from `kv`)."""
+    (their GGUF metadata from `kv`); `mixed` stores the experts' up matrices in Q4_0 beside Q8_0
+    gates."""
 
     hf = tmp_path / "hf"
     hf.mkdir()
@@ -185,10 +186,15 @@ def _release(tmp_path, kv=None, offsets=None, ratios=RATIOS):
         vector(g + "exp_probs_b.bias", (EXPERTS,), shard=shard)
         for bank, rows, k in (("gate", WIDTH, HIDDEN), ("up", WIDTH, HIDDEN),
                               ("down", HIDDEN, WIDTH)):
-            put(g + f"ffn_{bank}_exps.weight", (EXPERTS, rows, k), TYPE_Q8_0,
-                _blocks(generator, EXPERTS * rows, k, 32, 34), shard)
+            up = mixed and bank == "up"
+            put(g + f"ffn_{bank}_exps.weight", (EXPERTS, rows, k), TYPE_Q4_0 if up else TYPE_Q8_0,
+                _blocks(generator, EXPERTS * rows, k, 32, 18 if up else 34), shard)
         q8(g + "ffn_gate_shexp.weight", WIDTH, HIDDEN, shard)
-        q8(g + "ffn_up_shexp.weight", WIDTH, HIDDEN, shard)
+        if mixed:
+            put(g + "ffn_up_shexp.weight", (WIDTH, HIDDEN), TYPE_Q4_0,
+                _blocks(generator, WIDTH, HIDDEN, 32, 18), shard)
+        else:
+            q8(g + "ffn_up_shexp.weight", WIDTH, HIDDEN, shard)
         q8(g + "ffn_down_shexp.weight", HIDDEN, WIDTH, shard)
         if i in ENGRAM_LAYERS:
             q8(g + "engram_wkv.weight", (HC + 1) * HIDDEN, columns * ENGRAM_DIM, shard)
@@ -490,6 +496,21 @@ def test_the_artifact_keeps_the_gguf_rows_and_the_engram_table(tmp_path):
             stored["engram_token_map.weight"].tobytes()
         assert artifact.read_object(resources["chat_template.jinja"]) == \
             (deepseek_v41.DEFAULT_RESOURCES / "chat_template.jinja").read_bytes()
+
+
+def test_gate_and_up_in_different_formats_are_banks_and_matrices_of_their_own(tmp_path):
+    from tools.artifact.reader import Artifact
+
+    hf, first, table, stored = _release(tmp_path, mixed=True)
+    with Artifact(_convert(tmp_path, hf, first, table)) as artifact:
+        bindings = artifact.directory.bindings
+        for layer in range(3):
+            g, p = f"blk.{layer}.ffn_", f"text/layers/{layer}/moe/"
+            assert p + "gate_up" not in bindings
+            for name, tensor in (("gate", "gate_exps"), ("up", "up_exps"),
+                                 ("shared_gate", "gate_shexp"), ("shared_up", "up_shexp")):
+                assert (artifact.read_object(bindings[p + name]["object"])
+                        == stored[g + tensor + ".weight"].tobytes())
 
 
 def test_the_model_and_its_table_convert_apart(tmp_path):

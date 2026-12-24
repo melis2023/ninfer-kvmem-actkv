@@ -44,15 +44,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import block_source
-from .methods import cast_direct, grouped_absmax, import_encoded
+from .gguf_blocks import assign_matrix, matrix_source
+from .methods import cast_direct, grouped_absmax
 from .resources import token_domain
 from .sources.gguf import GGUFFile
 from .sources.logical import LogicalSource, array_source
 from .sources.safetensors import SafetensorsSource, tensor_source
-from .ternary import rows
 
 ARCHITECTURES = ("Gemma4ForConditionalGeneration", "Gemma4ForCausalLM")
 # The masked block drafters a Gemma 4 artifact can carry: DFlash, and DSpark (DFlash's backbone with
@@ -200,16 +198,6 @@ def _load_resources(root: Path, vocab: int, overrides: dict, vision: bool):
 def _direct(gguf: GGUFFile, tensor: str, shape: tuple[int, ...]) -> LogicalSource:
     values = gguf.read_direct(tensor).astype(np.float32).reshape(shape)
     return array_source(torch.from_numpy(np.ascontiguousarray(values)), tensor)
-
-
-def _matrix(gguf: GGUFFile, tensor: str, shape: tuple[int, int]) -> LogicalSource:
-    info = gguf.info(tensor)
-    if info.type_id not in GGUF_FORMATS_BY_TYPE:
-        raise ValueError(f"{tensor}: expected ggml block rows, found {info.type_name}")
-    stored = (int(np.prod(info.shape[:-1])), info.shape[-1])
-    if stored != shape:
-        raise ValueError(f"{tensor}: stored {info.shape}, expected rows x columns {shape}")
-    return block_source(gguf, tensor, shape, rows())
 
 
 def _bf16_matrix(gguf: GGUFFile, tensor: str, shape: tuple[int, int]) -> LogicalSource:
@@ -497,7 +485,9 @@ def build_model(base, gguf: GGUFFile, *, mtp: GGUFFile | None = None,
         _drafter(model, store, component, records[component]["config"])
 
     def matrix(name, tensor, shape, inputs, source=gguf):
-        model.add(Parameter(name, shape, _matrix(source, tensor, shape), inputs=tuple(inputs),
+        model.add(Parameter(name, shape, matrix_source(source, tensor, shape,
+                                                       scaled=tensor.endswith("ffn_down_exps.weight")),
+                            inputs=tuple(inputs),
                             residency=name.split("/", 1)[0]))
 
     def vector(name, tensor, shape, source=gguf):
@@ -613,7 +603,8 @@ def build_model(base, gguf: GGUFFile, *, mtp: GGUFFile | None = None,
 
 
 def gemma4_gguf(model, recipe, sources):
-    """Every matrix keeps its GGUF blocks; vectors are FP32. Q, K and V of a layer share one parent
+    """Every matrix keeps its GGUF blocks, or its BF16 values where the GGUF stores
+    floating-point words; vectors are FP32. Q, K and V of a layer share one parent
     when the GGUF stores them in one format (a mixed-format quantization such as Q4_K_M keeps V
     apart), and an MLP's gate and up rows share one when their formats match (a mixed-format
     quantization may store up in a wider format than gate). A DFlash or DSpark drafter's
@@ -637,9 +628,7 @@ def gemma4_gguf(model, recipe, sources):
             recipe.assign(name, format=fmt, method=cast_direct, source=parameter.source,
                           **({"activation_policy": "A16Only"} if parameter.projection else {}))
         elif parameter.projection:
-            fmt = formats[name] = parameter.source.read_encoded(0, 1).format
-            recipe.assign(name, format=fmt, method=import_encoded, source=parameter.source,
-                          activation_policy="AllowA8")
+            formats[name] = assign_matrix(recipe, name, parameter.source, "AllowA8")
         else:
             recipe.assign(name, format="fp32", method=cast_direct, source=parameter.source)
     for i, kind in enumerate(model.config["layer_types"]):

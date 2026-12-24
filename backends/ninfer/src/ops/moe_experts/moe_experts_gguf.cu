@@ -260,12 +260,9 @@ void vector_gate_up(const gguf::MoeRouting& routing, int active, int per_token,
                                 active, per_token, activation, tokens, middle_p, chunk, stream);
         return;
     }
-    gguf::moe_vector_product(detail::gguf_type(gate.format), gate_table, routing, active, per_token,
-                             per_token, activation, tokens, gguf::MoeOutput{.f32 = gate_p}, chunk,
-                             stream);
-    gguf::moe_vector_product(detail::gguf_type(up.format), up_table, routing, active, per_token,
-                             per_token, activation, tokens,
-                             gguf::MoeOutput{.bf16 = middle_p, .gate = gate_p}, chunk, stream);
+    gguf::moe_vector_swiglu_pair(detail::gguf_type(gate.format), detail::gguf_type(up.format),
+                                 gate_table, up_table, routing, active, per_token, per_token,
+                                 activation, tokens, gate_p, middle_p, chunk, stream);
 }
 
 // One bank's pass: the middle of every pair, then its weighted down product into `fixed`. The

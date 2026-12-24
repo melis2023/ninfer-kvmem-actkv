@@ -113,9 +113,8 @@ blocks, as Underdog-Saluki's releases do, has their values rounded to BF16.
 `--source mtp=HEAD.safetensors` replaces the file's MTP head with another one, such as the looped
 release's calibrated head, whose projections take the official recipe's Q8 rows. An untied BF16
 output head, which some community builds keep beside their blocks, is stored as `bf16` with the same
-words; no other unquantized type is accepted. All eighteen `gguf_*` block types are supported:
-Q8_0, Q2_0, Q4_0, Q5_0, Q2_K to Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL
-and IQ4_XS ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html)). The recipe undoes llama.cpp's Qwen3.5 exporter
+words; no other unquantized type is accepted. Every block type that llama.cpp multiplies is supported
+([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)). The recipe undoes llama.cpp's Qwen3.5 exporter
 conventions the same way `bonsai2_27b_ternary` does, by row gathers and exact small-tensor
 transforms. The one convention a row copy cannot undo is the tiled value-head order of the GDN
 output projection's (`ssm_out`) input columns. Its stored blocks keep that order, and importing
@@ -242,8 +241,7 @@ runtime options and measurements:
 
 `qwen3_8_flash_next_gguf` reads Unsloth's Qwen4-35B-A3B GGUFs with the release's `config.json` and
 `tokenizer-compat` files as `--model`. Each quantized release is two shards, the model and the
-n-gram table (IQ4_NL, Q5_1 or Q8_0 rows of 128 values; the runtime decodes IQ4_NL and Q8_0 rows,
-not Q5_1). A BF16 table GGUF, as ISTA-DASLab and Unsloth publish it, converts with `--components ngram`
+n-gram table (IQ4_NL, Q5_1 or Q8_0 rows of 128 values, all of which the runtime decodes). A BF16 table GGUF, as ISTA-DASLab and Unsloth publish it, converts with `--components ngram`
 and is the recommended table ([the n-gram tables](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)). The model
 shard holds the MTP block after the 40 layers (`nextn_predict_layers` 1), which the `mtp` component
 reads without `--source mtp`, and llama.cpp's concatenated matrices (`attn_qkv_gate`,
@@ -317,6 +315,8 @@ GGUF's metadata against the config (the block geometry, the sliding-window and r
 the RoPE base, sigmoid gating with normalized weights, the expert widths) and imports every row as
 stored: llama.cpp keeps the experts' gate and up projections as two banks, which the artifact
 interleaves per expert ([gate rows; up rows] of expert 0, then expert 1), moving whole rows only.
+Where the two have different block types, as in many of bartowski's files, they stay two banks; so do
+Hy4-Flash's and DeepSeek-V4.1's.
 Commands, runtime defaults and measurements: [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html).
 
 ## DeepSeek-V4.1-Flash GGUF releases

@@ -132,6 +132,8 @@ std::vector<int> half_fields(QType q) {
         return {80, 82};
     case QType::GGUF_Q3_K:
         return {108};
+    case QType::GGUF_Q4_1:
+    case QType::GGUF_Q5_1:
     case QType::GGUF_Q4_K:
     case QType::GGUF_Q5_K:
         return {0, 2};
@@ -1181,6 +1183,38 @@ int main() {
              2,
              {160, 260},
              12},
+            // llama.cpp's Q1_0, Q4_1 and Q5_1 in every role, on both kernels, against the CPU's
+            // products.
+            {"q1_0 bank",
+             Q::GGUF_Q1_0,
+             Q::GGUF_Q1_0,
+             Q::GGUF_Q1_0,
+             Q::GGUF_Q1_0,
+             Q::GGUF_Q1_0,
+             Q::GGUF_Q1_0,
+             4,
+             {1, 2, 3, 8, 24, 260},
+             kExperts},
+            {"q4_1/q5_1 bank",
+             Q::GGUF_Q4_1,
+             Q::GGUF_Q4_1,
+             Q::GGUF_Q5_1,
+             Q::GGUF_Q4_1,
+             Q::GGUF_Q4_1,
+             Q::GGUF_Q5_1,
+             4,
+             {1, 2, 3, 8, 24, 260},
+             kExperts},
+            {"q5_1/q4_1 unfused",
+             Q::GGUF_Q5_1,
+             Q::GGUF_Q4_1,
+             Q::GGUF_Q4_1,
+             Q::GGUF_Q5_1,
+             Q::GGUF_Q5_1,
+             Q::GGUF_Q4_1,
+             4,
+             {1, 5, 24},
+             kExperts},
             // Gate and up in different types take the unfused path.
             {"iq2_s/iq2_xxs unfused",
              Q::GGUF_IQ2_S,

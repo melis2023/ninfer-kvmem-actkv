@@ -85,6 +85,9 @@ public:
         // KVMem's Host tier: the shared host-granule budget the region's spills draw from (none:
         // set_host_granule_limit() bounds this region alone).
         HostGranuleBudget* host = nullptr;
+        // Back every mapped granule with pinned Host NUMA memory from the outset. Intended for
+        // long-lived KV arrays that are explicitly staged into device memory before attention.
+        bool host_vmm = false;
     };
 
     GrowableRegion() noexcept = default;
@@ -122,6 +125,7 @@ public:
     [[nodiscard]] std::size_t host_granule_limit() const noexcept {
         return host_budget_ != nullptr ? host_budget_->total() : host_limit_;
     }
+    [[nodiscard]] bool host_vmm() const noexcept { return options_.host_vmm; }
     [[nodiscard]] bool mapped_granule(std::size_t index) const noexcept {
         return index < handles_.size() && handles_[index] != 0;
     }

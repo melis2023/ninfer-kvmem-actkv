@@ -34,11 +34,11 @@ default without `--kv-dtype` (`mxfp8`) and quantizes the same eight full-attenti
 `--loop-kv last-full` or `last-all` scores the [shared loop KV](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-loop-kv) in calls of
 up to 256 tokens; `report.json` records the mode as `loop_kv`. A model with a
 [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html#running), its own or an overlay that `--loop-adapter` attaches, scores the
-adapter's passes and LoopCD unless `--loop-passes`, `--loop-cd-omega` or `--loop-cd-ref` say
-otherwise, as Inkling 2 scores [LoopCD-Hidden](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-hidden) with `--loop-cd-omega` and
+adapter's passes, LoopCD and halting head unless `--loop-passes`, `--loop-cd-omega`, `--loop-cd-ref`
+or `--loop-halt-threshold` say otherwise, as Inkling 2 scores [LoopCD-Hidden](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-hidden) with `--loop-cd-omega` and
 [LoopCD-Logits](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#loopcd-logits) with `--loop-cd-mode logits` or `adaptive` beside it;
-`report.json` records them as `loop_adapter`, `loop_passes`, `loop_cd_mode`, `loop_cd_omega` and
-`loop_cd_ref`. Flint
+`report.json` records them as `loop_adapter`, `loop_passes`, `loop_cd_mode`, `loop_cd_omega`,
+`loop_cd_ref` and `loop_halt_threshold`. Flint
 and Muse Glimmer score their F16 caches without `--kv-dtype` (or with `bf16`) and quantize their
 14 and 13 full-attention blocks under `int8`, `rk8v4`, `rk4v4`, `fp8`, `mxfp8`, `nvfp4`, `k8v4`,
 `rk4v4-e8`, `rk2v4-e8` or a sealed format ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#kv-cache)); DeepSeek-V4.1 keeps BF16 and
@@ -53,6 +53,8 @@ an `fp8` cache with its in-register dequant kernel (as
 `ninfer-serve --fast-prefill-kernel` prefills); `report.json` records it as `fast_prefill_kernel`.
 `--fast-prefill` scores through the lossy prompt routes it turns on (Mistral 5's integer
 products, Muse Glimmer's int8 tensor cores on Ada cards); `report.json` records it as `fast_prefill`.
+`--gguf-shared-scales` scores a GGUF's products with one activation scale per 128 values;
+`report.json` records it as `gguf_shared_scales`. `--int4-w4a8` scores packed INT4 weights with INT8 activations (`int4_w4a8`).
 Use the [experimental MoE routing options](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing) to compare expert
 counts on the same corpus. The report's `prefill_signature` and default output path include
 the override, for example `-k16` or `-k16-token-alpha`.

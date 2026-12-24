@@ -82,6 +82,9 @@ bool cooperative_loads(int width) {
             if (width > 4) { return false; }
         }
     }
+    if constexpr (type == GGML_TYPE_Q5_K && Family == VectorFamily::Dense) {
+        return device_route_schedule("gguf_vector/q5_k", width) == "cooperative";
+    }
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
         constexpr bool q4 = type == GGML_TYPE_Q4_K;
         constexpr std::string_view key = Family == VectorFamily::Dense
@@ -106,6 +109,9 @@ constexpr std::string_view moe_columns_key(bool spread) {
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q8_0, "q8_0");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q4_0, "q4_0");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q5_0, "q5_0");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q1_0, "q1_0");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q4_1, "q4_1");
+        NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q5_1, "q5_1");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q2_0, "q2_0");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q2_K, "q2_k");
         NINFER_MOE_COLUMNS_KEY(GGML_TYPE_Q3_K, "q3_k");
@@ -341,6 +347,87 @@ struct Decoder<GGML_TYPE_Q5_0> {
     }
 };
 
+// Q4_1 and Q5_1: unsigned codes c (Q4_0's and Q5_0's places), value c * d + m. The dot takes m as
+// the K-quants' minimum, with the opposite sign.
+template <>
+struct Decoder<GGML_TYPE_Q4_1> {
+    static constexpr int kBlockElems = 32, kBlockBytes = 20, kTableWords = 0;
+
+    __device__ static const std::uint32_t* table() { return nullptr; }
+
+    __device__ __forceinline__ static void decode(const std::uint8_t* b, int, const std::uint32_t*,
+                                                  Slice& s) {
+        const auto* w   = reinterpret_cast<const std::uint32_t*>(b); // blocks of whole words
+        const float2 dm = __half22float2(*reinterpret_cast<const half2*>(w));
+        s.f[0]          = dm.x;
+        s.f[1]          = -dm.y;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const std::uint32_t q = w[1 + j];
+            s.w[j]                = int(q & 0x0F0F0F0Fu);
+            s.w[j + 4]            = int((q >> 4) & 0x0F0F0F0Fu);
+        }
+    }
+
+    __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float sum) {
+        return cpu_product_min(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)), s.f[1], sum);
+    }
+};
+
+template <>
+struct Decoder<GGML_TYPE_Q5_1> {
+    static constexpr int kBlockElems = 32, kBlockBytes = 24, kTableWords = 0;
+
+    __device__ static const std::uint32_t* table() { return nullptr; }
+
+    __device__ __forceinline__ static void decode(const std::uint8_t* b, int, const std::uint32_t*,
+                                                  Slice& s) {
+        const auto* w          = reinterpret_cast<const std::uint32_t*>(b);
+        const float2 dm        = __half22float2(*reinterpret_cast<const half2*>(w));
+        const std::uint32_t qh = w[1];
+        s.f[0]                 = dm.x;
+        s.f[1]                 = -dm.y;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const std::uint32_t q = w[2 + j];
+            s.w[j]     = int((q & 0x0F0F0F0Fu) | Decoder<GGML_TYPE_Q5_0>::high_bits(qh >> (4 * j)));
+            s.w[j + 4] = int(((q >> 4) & 0x0F0F0F0Fu) |
+                             Decoder<GGML_TYPE_Q5_0>::high_bits(qh >> (16 + 4 * j)));
+        }
+    }
+
+    __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float sum) {
+        return cpu_product_min(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)), s.f[1], sum);
+    }
+};
+
+// Q1_0: 128 bits, value +d where bit j % 8 of byte j / 8 is set and -d where it is not. A block is
+// four 32-value slices.
+template <>
+struct Decoder<GGML_TYPE_Q1_0> {
+    static constexpr int kBlockElems = 128, kBlockBytes = 18, kTableWords = 0;
+
+    __device__ static const std::uint32_t* table() { return nullptr; }
+
+    // Four bits as four bytes of 1 (set) or -1.
+    __device__ __forceinline__ static int signs(std::uint32_t bits) {
+        const std::uint32_t ones = ((bits & 0xFu) * 0x00204081u) & 0x01010101u;
+        return int(~(ones * 0xFFu) | 0x01010101u);
+    }
+
+    __device__ __forceinline__ static void decode(const std::uint8_t* b, int u, const std::uint32_t*,
+                                                  Slice& s) {
+        s.f[0]                = half_at(b);
+        const std::uint32_t q = u32_a2(b + 2 + 4 * u);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { s.w[j] = signs(q >> (4 * j)); }
+    }
+
+    __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
+        return cpu_product(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)));
+    }
+};
+
 // Q2_0: 64 two-bit codes c, value d * (c - 1); value j is bits 2(j % 4) of byte j / 4. A block is
 // two 32-value slices.
 template <>
@@ -416,6 +503,7 @@ template <class D, bool Cooperative = false>
 __device__ __forceinline__ void decode_words(const std::uint8_t* b, int sub,
                                              const std::uint32_t* table, Slice& s) {
     if constexpr (Cooperative && (std::is_same_v<D, Decoder<GGML_TYPE_Q4_K>> ||
+                                  std::is_same_v<D, Decoder<GGML_TYPE_Q5_K>> ||
                                   std::is_same_v<D, Decoder<GGML_TYPE_Q6_K>>)) {
         D::template decode<true>(b, sub, table, s);
     } else {
@@ -617,6 +705,7 @@ template <>
 struct Decoder<GGML_TYPE_Q5_K> {
     static constexpr int kBlockElems = 256, kBlockBytes = 176, kTableWords = 0;
     __device__ static const std::uint32_t* table() { return nullptr; }
+    template <bool Cooperative = false>
     __device__ __forceinline__ static void decode(const std::uint8_t* b, int u,
                                                   const std::uint32_t*, Slice& s) {
         const float2 dm = __half22float2(*reinterpret_cast<const half2*>(b));
@@ -624,15 +713,32 @@ struct Decoder<GGML_TYPE_Q5_K> {
         scale_min_k4(b + 4, u, sc, m);
         s.f[0]          = dm.x * float(sc);
         s.f[1]          = dm.y * float(m);
-        const uint4* qh = reinterpret_cast<const uint4*>(b + 16);
         const uint4* ql = reinterpret_cast<const uint4*>(b + 48 + 32 * (u / 2));
-        const uint4 h0 = qh[0], h1 = qh[1], l0 = ql[0], l1 = ql[1];
-        const std::uint32_t hv[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
-        const std::uint32_t lv[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
         const int shift = 4 * (u & 1);
+        if constexpr (Cooperative) {
+            const unsigned mask      = 0xFFu << (threadIdx.x & 24);
+            const std::uint32_t my_h = reinterpret_cast<const std::uint32_t*>(b + 16)[u];
+            const uint4 own          = ql[u & 1];
+            const std::uint32_t own_v[4] = {own.x, own.y, own.z, own.w};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            s.w[i] = int(((lv[i] >> shift) & 0x0F0F0F0Fu) | (((hv[i] >> u) << 4) & 0x10101010u));
+            for (int i = 0; i < 4; ++i) {
+                const std::uint32_t p  = __shfl_xor_sync(mask, own_v[i], 1, 8);
+                const std::uint32_t w0 = (u & 1) ? p : own_v[i];
+                const std::uint32_t w1 = (u & 1) ? own_v[i] : p;
+                const std::uint32_t h0 = __shfl_sync(mask, my_h, i, 8);
+                const std::uint32_t h1 = __shfl_sync(mask, my_h, i + 4, 8);
+                s.w[i]     = int(((w0 >> shift) & 0x0F0F0F0Fu) | (((h0 >> u) << 4) & 0x10101010u));
+                s.w[i + 4] = int(((w1 >> shift) & 0x0F0F0F0Fu) | (((h1 >> u) << 4) & 0x10101010u));
+            }
+        } else {
+            const uint4* qh           = reinterpret_cast<const uint4*>(b + 16);
+            const uint4 h0 = qh[0], h1 = qh[1], l0 = ql[0], l1 = ql[1];
+            const std::uint32_t hv[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+            const std::uint32_t lv[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                s.w[i] = int(((lv[i] >> shift) & 0x0F0F0F0Fu) | (((hv[i] >> u) << 4) & 0x10101010u));
+            }
         }
     }
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float sum) {
@@ -3313,6 +3419,11 @@ void vec_launch(const VecJobs& args, int columns, bool fused, cudaStream_t strea
             return launch.template operator()<true>();
         }
     }
+    if constexpr (type == GGML_TYPE_Q5_K) {
+        if (!fused && vec::cooperative_loads<type>(std::min(columns, 8))) {
+            return launch.template operator()<true>();
+        }
+    }
     launch.template operator()<false>();
 }
 
@@ -3323,7 +3434,8 @@ namespace vec {
 template <ggml_type type>
 __device__ __forceinline__ float slice_value(const Slice& s, int e, int j) {
     const float c = float(static_cast<std::int8_t>(std::uint32_t(s.w[e]) >> (8 * j)));
-    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+    if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q4_1 ||
+                  type == GGML_TYPE_Q5_1) {
         return s.f[0] * c - s.f[1];
     } else if constexpr (type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ2_XS ||
                          type == GGML_TYPE_IQ2_S || type == GGML_TYPE_NVFP4) {

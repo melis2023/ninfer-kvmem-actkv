@@ -65,6 +65,8 @@ std::vector<int> half_fields(QType q) {
     switch (q) {
     case QType::GGUF_Q2_K: return {80, 82};
     case QType::GGUF_Q3_K: return {108};
+    case QType::GGUF_Q4_1:
+    case QType::GGUF_Q5_1:
     case QType::GGUF_Q4_K:
     case QType::GGUF_Q5_K: return {0, 2};
     case QType::GGUF_Q6_K: return {208};
@@ -461,7 +463,8 @@ int main() {
                        {"IQ2_XS", QType::GGUF_IQ2_XS},   {"IQ2_S", QType::GGUF_IQ2_S},
                        {"IQ3_XXS", QType::GGUF_IQ3_XXS}, {"IQ3_S", QType::GGUF_IQ3_S},
                        {"IQ4_XS", QType::GGUF_IQ4_XS},   {"NVFP4", QType::GGUF_NVFP4},
-                       {"Q2_K", QType::GGUF_Q2_K}};
+                       {"Q2_K", QType::GGUF_Q2_K},       {"Q1_0", QType::GGUF_Q1_0},
+                       {"Q4_1", QType::GGUF_Q4_1},       {"Q5_1", QType::GGUF_Q5_1}};
         const int ks[] = {640, 704, 1024, 1152, 1280, 1792, 2048, 2304, 2560, 2816};
         for (const auto& [name, format] : formats) {
             require(ops::gguf_cpu_supported(format), "a format has no CPU product");

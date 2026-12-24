@@ -443,6 +443,16 @@ hf download WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all Muse-Glimmer
 ninfer-serve --config configs/muse-glimmer-iq3_xxs.ini
 ```
 
+On a 12 GB card take [IQ2_XS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-NInfer-all) with 65,536
+tokens or [IQ2_S](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-NInfer-all), which scores
+higher, with 32,768 ([memory, speed and quality](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq2_xs-and-iq2_s)):
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-NInfer-all Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-ninferall-v4.ninfer \
+  --local-dir models
+ninfer-serve --config configs/muse-glimmer-iq2_xs.ini
+```
+
 ## Flint
 
 Unsloth's UD-Q4_K_XL GGUF as one artifact ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html)); 23.4 GiB of weights fit a 32 GB card.

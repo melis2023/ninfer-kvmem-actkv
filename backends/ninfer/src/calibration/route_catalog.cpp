@@ -20,7 +20,8 @@ namespace ninfer::calibration {
 namespace {
 
 // Every block type of the MoE vector products (ggml_bridge.cu's moe_launcher).
-constexpr std::array<std::string_view, 20> kMoeColumnsFormats = {
+constexpr std::array<std::string_view, 23> kMoeColumnsFormats = {
+    "q1_0",    "q4_1",   "q5_1",
     "q8_0",    "q4_0",   "q5_0",  "q2_0",    "q2_k",  "q3_k",  "q4_k",   "q5_k",   "q6_k",  "iq2_xxs",
     "iq2_xs",  "iq2_s",  "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4"};
 
@@ -45,6 +46,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     }
     if (!pre_turing && !turing_shapes) { add("gguf_vector/ptq1_0", {"staged"}); }
     add("gguf_vector/q4_k", {"scalar", "cooperative"});
+    add("gguf_vector/q5_k", {"scalar", "cooperative"});
     add("gguf_vector/q6_k", {"scalar", "cooperative"});
     add("gguf_moe_vector/q4_k", {"scalar", "cooperative"});
     add("gguf_moe_vector/q6_k", {"scalar", "cooperative"});
@@ -62,7 +64,8 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         // The asynchronous MMQ tile loop per format (ggml_cuda_mmq_async_row_bytes); IQ1_M has
         // the routed-expert matrix kernel only.
         for (const char* format :
-             {"q4_k", "q5_k", "q4_0", "q5_0", "q8_0", "iq4_nl", "q2_0", "iq4_xs", "nvfp4"}) {
+             {"q4_k", "q5_k", "q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "iq4_nl", "q2_0", "iq4_xs",
+              "nvfp4"}) {
             add(std::string("gguf_matrix/") + format, {"async"});
             add(std::string("gguf_moe_matrix/") + format, {"async"});
         }

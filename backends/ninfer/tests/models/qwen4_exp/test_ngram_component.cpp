@@ -217,12 +217,12 @@ int run() {
         "q8.ninfer", {{"ngram", {{"config", descriptor(config, q8.format, other)}}}},
         &q8, rows, false);
     const auto q8_source = ngram_table_source(ninfer::artifact::Reader(q8_path), q8_path, config);
-    require(q8_source.format == ninfer::ops::NgramRowFormat::Q8_0 &&
+    require(q8_source.format == ninfer::QType::GGUF_Q8_0 &&
                 q8_source.layout.row_bytes == 170 && q8_source.layout.rows == rows &&
                 q8_source.layout.segments[0].bytes == rows * 170,
             "Q8_0 table did not select unchanged 170-byte GGUF rows");
     const auto q8_external = ngram_table_source(bare_reader, bare, config, q8_path);
-    require(q8_external.format == ninfer::ops::NgramRowFormat::Q8_0 &&
+    require(q8_external.format == ninfer::QType::GGUF_Q8_0 &&
                 q8_external.table_digest == other && q8_external.model_digest == digest &&
                 q8_external.table_format == q8.format && q8_external.model_format == iq4.format,
             "external Q8_0 table lost the selected or original descriptor");
@@ -231,7 +231,7 @@ int run() {
         "fp8.ninfer", {{"ngram", {{"config", descriptor(config, fp8.format, digest)}}}},
         &fp8, rows, false);
     const auto fp8_source = ngram_table_source(ninfer::artifact::Reader(fp8_path), fp8_path, config);
-    require(fp8_source.format == ninfer::ops::NgramRowFormat::Fp8E4M3RowScale &&
+    require(fp8_source.format == ninfer::QType::FP8_E4M3FN_ROW_FP16 &&
                 fp8_source.layout.row_bytes == 162 && fp8_source.layout.rows == rows &&
                 fp8_source.layout.segments[0].bytes == rows * 162,
             "FP8 table did not select interleaved FP16 row decoding");
@@ -244,7 +244,7 @@ int run() {
 
     // The model's own rows: one segment of its file, where the payload stores them.
     const NgramTableSource own = ngram_table_source(embedded_reader, embedded, config);
-    require(own.format == ninfer::ops::NgramRowFormat::Iq4Nl && own.layout.row_bytes == 90 &&
+    require(own.format == ninfer::QType::GGUF_IQ4_NL && own.layout.row_bytes == 90 &&
                 own.layout.rows == rows,
             "embedded table geometry");
     require(own.layout.segments.size() == 1 && own.layout.segments[0].path == embedded &&
@@ -305,13 +305,13 @@ int run() {
                 other_table.model_digest == digest && other_table.layout.row_bytes == 90,
             "a table of another digest");
     const NgramTableSource other_format = ngram_table_source(bare_reader, bare, config, widened);
-    require(other_format.format == ninfer::ops::NgramRowFormat::Bf16 &&
+    require(other_format.format == ninfer::QType::BF16 &&
                 other_format.layout.row_bytes == kWidth * 2 &&
                 other_format.layout.segments[0].bytes == rows * kWidth * 2 &&
                 other_format.table_format == bf16.format && other_format.model_format == iq4.format,
             "the table in another row format");
     const auto fp8_for_bare = ngram_table_source(bare_reader, bare, config, fp8_path);
-    require(fp8_for_bare.format == ninfer::ops::NgramRowFormat::Fp8E4M3RowScale &&
+    require(fp8_for_bare.format == ninfer::QType::FP8_E4M3FN_ROW_FP16 &&
                 fp8_for_bare.layout.row_bytes == 162,
             "the table as FP8 rows");
     // A table written for another hash does not.
@@ -365,6 +365,9 @@ int run_narrow() {
     for (const auto& [table, bytes] : std::vector<std::pair<Table, std::uint32_t>>{
              {Table{"gguf_iq4_nl", 72, "gguf_blocks_v1"}, 72},
              {Table{"gguf_q8_0", 136, "gguf_blocks_v1"}, 136},
+             {Table{"gguf_q5_1", 96, "gguf_blocks_v1"}, 96},
+             {Table{"gguf_q4_1", 80, "gguf_blocks_v1"}, 80},
+             {Table{"gguf_q1_0", 18, "gguf_blocks_v1"}, 18},
              {Table{"bf16", 256, "contiguous_le_v1"}, 256},
              {Table{"fp8_e4m3fn_row_fp16", 130, "row_interleaved_v1"}, 130}}) {
         const auto path = dir.write(
@@ -405,7 +408,7 @@ int writer_fixture(const std::filesystem::path& path, const std::filesystem::pat
     require(source.hot_profile && source.hot_profile->tokens == 12345 &&
                 source.hot_profile->rows == std::vector<std::uint32_t>{17, 3, 99},
             "Python writer's embedded profile differs from the C++ hash or row order");
-    require(source.format == ops::NgramRowFormat::Fp8E4M3RowScale && source.layout.rows == 424,
+    require(source.format == QType::FP8_E4M3FN_ROW_FP16 && source.layout.rows == 424,
             "Python writer selected the wrong n-gram encoding");
     std::vector<std::uint16_t> decoded(424 * kWidth);
     require(std::filesystem::file_size(oracle) == decoded.size() * 2, "oracle size mismatch");

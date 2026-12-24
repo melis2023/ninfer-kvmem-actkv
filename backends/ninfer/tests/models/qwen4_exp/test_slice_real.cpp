@@ -217,7 +217,7 @@ void ple(Context& c, int layer, const fs::path& rows_file) {
     Device d_rows(staged), d_emb(static_cast<std::size_t>(kH) * c.tokens * 2);
     Tensor t_rows(d_rows.buffer.p, DType::U8, {320, static_cast<std::int32_t>(ids.size())});
     Tensor emb(d_emb.buffer.p, DType::BF16, {kH, c.tokens});
-    ops::ngram_embed_rows(t_rows, ops::NgramRowFormat::Bf16, 16, emb, c.device.stream);
+    ops::ngram_embed_rows(t_rows, QType::BF16, 16, emb, c.device.stream);
     Device d_key(static_cast<std::size_t>(kWidth) * c.tokens * 2), d_value(static_cast<std::size_t>(kH) * c.tokens * 2);
     Tensor key(d_key.buffer.p, DType::BF16, {kWidth, c.tokens}), value(d_value.buffer.p, DType::BF16, {kH, c.tokens});
     project(c, p + "key_proj.weight", emb, key, kWidth, kH);

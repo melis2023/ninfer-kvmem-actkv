@@ -16,6 +16,45 @@
 namespace ninfer::models::muse_glimmer::kernels {
 namespace {
 
+__global__ void stage_host_kv_kernel(HostKvStageArgs a) {
+    std::int64_t cells = a.cells;
+    std::int64_t first = a.from_cell;
+    if (a.positions != nullptr) {
+        cells = 0;
+        for (int row = 0; row < a.rows; ++row) {
+            const std::int64_t position = a.positions[row];
+            cells = max(cells, position + 1);
+        }
+    }
+    first = max(std::int64_t(0), min(first, cells));
+    if (cells <= first) { return; }
+    constexpr std::int64_t kWordsPerCell = 128 / 8;
+    const std::int64_t cell_words = (cells - first) * kWordsPerCell;
+    const std::int64_t total_words = cell_words * a.heads;
+    const std::int64_t stride = std::int64_t(gridDim.x) * blockDim.x;
+    const auto copy_word = [&](std::int64_t i) {
+        const std::int64_t head = i / cell_words;
+        const std::int64_t within = i % cell_words;
+        const std::int64_t cell = first + within / kWordsPerCell;
+        const std::int64_t word = within % kWordsPerCell;
+        const std::int64_t src = head * a.src_slots * (a.head_dim / 8) + cell * (a.head_dim / 8) + word;
+        const std::int64_t dst = head * a.dst_slots * (a.head_dim / 8) + cell * (a.head_dim / 8) + word;
+        reinterpret_cast<uint4*>(a.k_dst)[dst] = reinterpret_cast<const uint4*>(a.k_src)[src];
+        reinterpret_cast<uint4*>(a.v_dst)[dst] = reinterpret_cast<const uint4*>(a.v_src)[src];
+    };
+    // Match PR #3996's four-vector software pipeline: each lane issues four independent coalesced
+    // Host-VMM reads before moving to the next grid stride, reducing address/loop overhead on the
+    // PCIe-bound copy while keeping the cell-major layout understood by Muse's attention kernel.
+    std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    for (; i + 3 * stride < total_words; i += 4 * stride) {
+        copy_word(i);
+        copy_word(i + stride);
+        copy_word(i + 2 * stride);
+        copy_word(i + 3 * stride);
+    }
+    for (; i < total_words; i += stride) { copy_word(i); }
+}
+
 void check_launch(const char* what) {
     const cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) {
@@ -729,6 +768,25 @@ __global__ void kv_load_kernel(KvLoadArgs a) {
 }
 
 } // namespace
+
+void stage_host_kv(const HostKvStageArgs& args, cudaStream_t stream) {
+    if (args.positions == nullptr && args.cells <= args.from_cell) { return; }
+    if (!args.k_src || !args.v_src || !args.k_dst || !args.v_dst ||
+        (args.positions == nullptr && args.cells <= 0) ||
+        (args.positions != nullptr && args.rows <= 0) || args.heads <= 0 || args.head_dim != 128 ||
+        args.src_slots <= 0 || args.dst_slots <= 0 ||
+        args.dst_slots < args.src_slots) {
+        throw std::invalid_argument("muse_glimmer stage_host_kv: invalid staging parameters");
+    }
+    // Every CTA computes the small row-position maximum; the copy itself remains parallel and
+    // graph replay reads the positions written for this invocation.
+    const std::int64_t max_cells = args.positions != nullptr ? args.dst_slots : args.cells;
+    const std::int64_t words = std::max<std::int64_t>(0, max_cells - args.from_cell) *
+                               args.heads * args.head_dim / 8;
+    const int blocks = std::max(1, std::min(256, int((words + 1023) / 1024)));
+    stage_host_kv_kernel<<<blocks, 256, 0, stream>>>(args);
+    check_launch("stage_host_kv");
+}
 
 void embed(const TokenRows& table, const std::int32_t* ids, int tokens, float eps, float* h,
            __nv_bfloat16* raw, cudaStream_t stream) {

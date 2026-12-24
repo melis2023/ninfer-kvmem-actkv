@@ -114,17 +114,6 @@ __global__ void gemv_f32_kernel(int m, int n, int k, const float* __restrict__ w
     }
 }
 
-__global__ void gather_bf16_to_f32_kernel(const __nv_bfloat16* __restrict__ table,
-                                          const std::int32_t* __restrict__ tokens, int count,
-                                          int hidden, std::int64_t dst_stride,
-                                          float* __restrict__ dst) {
-    const int t = blockIdx.x;
-    if (t >= count) { return; }
-    const __nv_bfloat16* src = table + std::int64_t(tokens[t]) * hidden;
-    float* row               = dst + std::int64_t(t) * dst_stride;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) { row[i] = __bfloat162float(src[i]); }
-}
-
 __global__ void expand_streams_kernel(float* __restrict__ h, int tokens, int streams, int hidden) {
     const std::int64_t idx   = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t total = std::int64_t(tokens) * hidden;
@@ -769,64 +758,24 @@ __global__ void mla_gate_mul_kernel(const float* __restrict__ attn, const float*
     if (i < total) { out[i] = __float2bfloat16(attn[i] * sigmoid_f(gate[i])); }
 }
 
-__device__ __constant__ std::int8_t kIq4NlTable[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-
-__device__ __forceinline__ float decode_engram_elem(QType fmt, const std::uint8_t* row, int elem) {
-    const int blk = elem >> 5;
-    const int sub = elem & 31;
-    if (fmt == QType::GGUF_Q4_0) {
-        const std::uint8_t* p = row + blk * 18;
-        __half d_h;
-        memcpy(&d_h, p, 2);
-        const float d   = __half2float(d_h);
-        const int byte  = p[2 + (sub & 15)];
-        const int nib   = (sub < 16) ? (byte & 0x0F) : (byte >> 4);
-        return float(nib - 8) * d;
-    }
-    if (fmt == QType::GGUF_IQ4_NL) {
-        const std::uint8_t* p = row + blk * 18;
-        __half d_h;
-        memcpy(&d_h, p, 2);
-        const float d   = __half2float(d_h);
-        const int byte  = p[2 + (sub & 15)];
-        const int nib   = (sub < 16) ? (byte & 0x0F) : (byte >> 4);
-        return float(kIq4NlTable[nib]) * d;
-    }
-    // GGUF_Q8_0
-    const std::uint8_t* p = row + blk * 34;
-    __half d_h;
-    memcpy(&d_h, p, 2);
-    const float d         = __half2float(d_h);
-    const std::int8_t q   = static_cast<std::int8_t>(p[2 + sub]);
-    return float(q) * d;
-}
-
-__global__ void engram_decode_norm_kernel(QType fmt, const std::uint8_t* __restrict__ raw_rows,
-                                          int row_bytes, int tokens, int n_cols, int head_dim,
-                                          const float* __restrict__ lookup_norm,
-                                          const std::uint8_t* __restrict__ valid,
-                                          __nv_bfloat16* __restrict__ out) {
+__global__ void engram_norm_kernel(const float* __restrict__ rows, int tokens, int n_cols,
+                                   int head_dim, const float* __restrict__ lookup_norm,
+                                   const std::uint8_t* __restrict__ valid,
+                                   __nv_bfloat16* __restrict__ out) {
     const int tc = blockIdx.x;
     if (tc >= tokens * n_cols) { return; }
     const int t    = tc / n_cols;
     const int col  = tc % n_cols;
     const bool ok  = valid == nullptr || valid[t] != 0;
-    const std::uint8_t* rptr = raw_rows + std::int64_t(tc) * row_bytes;
-    __nv_bfloat16* dst       = out + std::int64_t(tc) * head_dim;
+    const float* vals  = rows + std::int64_t(tc) * head_dim;
+    __nv_bfloat16* dst = out + std::int64_t(tc) * head_dim;
     if (!ok) {
         for (int i = threadIdx.x; i < head_dim; i += blockDim.x) { dst[i] = __float2bfloat16(0.0F); }
         return;
     }
-    extern __shared__ float sh[];
-    float* vals  = sh;
-    float* rsmem = sh + head_dim;
-    float sq     = 0.0F;
-    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
-        const float v = decode_engram_elem(fmt, rptr, i);
-        vals[i]       = v;
-        sq += v * v;
-    }
+    __shared__ float rsmem[8];
+    float sq = 0.0F;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) { sq += vals[i] * vals[i]; }
     const float inv_rms = rsqrtf(block_sum(sq, rsmem) / float(head_dim) + kEngramEps);
     const float* ln     = lookup_norm + std::int64_t(col) * head_dim;
     for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
@@ -925,7 +874,8 @@ __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __res
     if (i < total) { out[i] = __float2bfloat16(silu_f(gate[i]) * up[i]); }
 }
 
-__global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t x_stride, int rows,
+__global__ void clamped_swiglu_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                      std::int64_t x_stride, int rows,
                                       int width, float limit, const float* __restrict__ scale,
                                       int per_token, __nv_bfloat16* __restrict__ out,
                                       std::int64_t out_stride) {
@@ -933,9 +883,9 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows || i >= width) { return; }
     const float sc = scale != nullptr ? scale[r / per_token] : 1.0F;
-    const float* p = x + std::int64_t(r) * x_stride;
-    const float g  = fminf(p[i] * sc, limit);
-    const float u  = fminf(fmaxf(p[width + i] * sc, -limit), limit);
+    const std::int64_t at = std::int64_t(r) * x_stride + i;
+    const float g         = fminf(gate[at] * sc, limit);
+    const float u         = fminf(fmaxf(up[at] * sc, -limit), limit);
     // silu.h's SiLU, which the CPU's share of the decode misses computes bit for bit
     // (gguf_cpu_clamped_swiglu_bf16 without BF16 inputs).
     out[std::int64_t(r) * out_stride + i] = __float2bfloat16(ops::portable_silu(g) * u);
@@ -1086,14 +1036,6 @@ void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_
     }
 }
 
-void gather_bf16_to_f32(const __nv_bfloat16* table, const std::int32_t* tokens, int count,
-                        int hidden, std::int64_t dst_stride, float* dst, cudaStream_t stream) {
-    if (count <= 0) { return; }
-    gather_bf16_to_f32_kernel<<<count, 256, 0, stream>>>(table, tokens, count, hidden, dst_stride,
-                                                         dst);
-    check_cuda(cudaGetLastError(), "gather_bf16_to_f32");
-}
-
 void expand_streams(float* h, int tokens, int streams, int hidden, cudaStream_t stream) {
     const std::int64_t total = std::int64_t(tokens) * hidden;
     expand_streams_kernel<<<int((total + 255) / 256), 256, 0, stream>>>(h, tokens, streams, hidden);
@@ -1239,12 +1181,10 @@ void mla_gate_mul(const float* attn, const float* gate, int tokens, int width, _
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
-void engram_decode_norm(QType format, const std::uint8_t* raw_rows, int row_bytes, int tokens,
-                        int n_cols, int head_dim, const float* lookup_norm,
-                        const std::uint8_t* valid, __nv_bfloat16* out, cudaStream_t stream) {
-    const std::size_t shmem = (std::size_t(head_dim) + 8) * sizeof(float);
-    engram_decode_norm_kernel<<<tokens * n_cols, 128, shmem, stream>>>(
-        format, raw_rows, row_bytes, tokens, n_cols, head_dim, lookup_norm, valid, out);
+void engram_norm(const float* rows, int tokens, int n_cols, int head_dim, const float* lookup_norm,
+                 const std::uint8_t* valid, __nv_bfloat16* out, cudaStream_t stream) {
+    engram_norm_kernel<<<tokens * n_cols, 128, 0, stream>>>(rows, tokens, n_cols, head_dim,
+                                                            lookup_norm, valid, out);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1271,26 +1211,26 @@ void swiglu(const float* gate, const float* up, int rows, int width, __nv_bfloat
 
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool split) {
     dim3 block(256);
     dim3 grid((width + 255) / 256, rows);
     clamped_swiglu_kernel<<<grid, block, 0, stream>>>(
-        x, x_stride, rows, width, limit, scale, per_token, out, out_stride);
+        x, x + (split ? std::int64_t(rows) * x_stride : std::int64_t(width)), x_stride, rows, width, limit, scale, per_token, out, out_stride);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
 struct ClampedMiddle {
-    const float* __restrict__ x;
-    int width;
+    const float* __restrict__ gate;
+    const float* __restrict__ up;
+    std::int64_t stride;
     float limit;
     const float* __restrict__ scale;
     int per_token;
 
     __device__ __forceinline__ float4 operator()(int pair, int i0) const {
         const float sc   = scale != nullptr ? scale[pair / per_token] : 1.0F;
-        const float* p   = x + std::int64_t(pair) * (2 * width);
-        const float4 g4  = *reinterpret_cast<const float4*>(p + i0);
-        const float4 u4  = *reinterpret_cast<const float4*>(p + width + i0);
+        const float4 g4  = *reinterpret_cast<const float4*>(gate + pair * stride + i0);
+        const float4 u4  = *reinterpret_cast<const float4*>(up + pair * stride + i0);
         const auto one   = [this, sc](float a, float b) {
             const float g = fminf(a * sc, limit);
             const float u = fminf(fmaxf(b * sc, -limit), limit);
@@ -1302,10 +1242,13 @@ struct ClampedMiddle {
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           bool split) {
     ops::gguf::quantize_moe_glu_activation(
-        plan, routing, pairs, ClampedMiddle{x, width, limit, scale, std::max(per_token, 1)}, out,
-        stream);
+        plan, routing, pairs,
+        ClampedMiddle{x, x + (split ? std::int64_t(pairs) * width : std::int64_t(width)),
+                      std::int64_t(split ? 1 : 2) * width, limit, scale, std::max(per_token, 1)},
+        out, stream);
 }
 
 void moe_combine_replace(float* y, int tokens, int width, const float* rows, const float* weights,

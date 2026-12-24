@@ -42,6 +42,10 @@ Recommended community GGUF quantizations:
 - **128 GB+ RAM (`Xylolabs/Hy4-flash-GGUF`, `Q4M-E4`):** higher-precision `Q4` experts + `Q4_0`
   Engram shard.
 
+Other GGUFs of the model convert in any block type ([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)), those whose
+experts store gate and up rows in different types included. A GGUF with fewer experts than Tencent's
+checkpoint (a pruned one) does not.
+
 The converter reads the config, tokenizer and chat template from Tencent's Hugging Face checkpoint.
 Pass the GGUF weights as named sources. For the dondon Q2_K_M release with the Q4_0 Engram table,
 build a single artifact with this command.

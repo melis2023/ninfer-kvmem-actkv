@@ -439,8 +439,8 @@ and IQ1_S's `factor * fma(d, dot, (delta - 1) * s)` over its codes 0 to 2. Slice
 SiLU (and Gemma 4's GELU) is `ops/common/silu.h` on both sides, built from correctly rounded
 operations only, and the middle is rounded to BF16 before it is quantized for the down product. No
 compiler fuses these steps on either side: the GPU kernels spell them with `_rn` intrinsics and the
-CPU sources build without floating-point contraction. Q2_0, Q4_0, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K,
-Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 have CPU
+CPU sources build without floating-point contraction. Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
+Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 have CPU
 products. The CPU selects AVX2 with FMA and F16C when available. On x86 machines with AVX
 and SSE4.1 but without that combination, including Ivy Bridge, it uses 128-bit integer operations.
 Each half of a 32-value slice widens signed bytes to 16 bits before the dot product.

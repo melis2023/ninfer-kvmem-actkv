@@ -54,6 +54,8 @@ constexpr Format kFormats[] = {
     {"iq2_s", QType::GGUF_IQ2_S, 0},     {"iq3_xxs", QType::GGUF_IQ3_XXS, 0},
     {"iq3_s", QType::GGUF_IQ3_S, 0},     {"iq4_nl", QType::GGUF_IQ4_NL, 0},
     {"iq4_xs", QType::GGUF_IQ4_XS, 0},   {"mxfp4", QType::GGUF_MXFP4, -1},
+    {"q1_0", QType::GGUF_Q1_0, 0},       {"q4_1", QType::GGUF_Q4_1, 0},
+    {"q5_1", QType::GGUF_Q5_1, 0},
 };
 
 struct Shape {

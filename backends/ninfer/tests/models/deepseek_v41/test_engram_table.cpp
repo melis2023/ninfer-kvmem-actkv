@@ -180,13 +180,16 @@ Object resource(const std::string& id, std::vector<std::byte> content) {
             std::move(content)};
 }
 
-Object table_tensor(std::uint64_t rows) {
+constexpr std::uint32_t kEngramRowBytes = 144; // 256 IQ4_NL values
+
+Object table_tensor(std::uint64_t rows, const char* format = "gguf_iq4_nl",
+                    std::uint32_t row_bytes = kEngramRowBytes) {
     return {{{"id", "table"},
              {"kind", "tensor"},
              {"shape", {rows, 256}},
-             {"format", "gguf_iq4_nl"},
-             {"layout", "gguf_blocks_v1"}},
-            rows * kEngramRowBytes,
+             {"format", format},
+             {"layout", std::string_view(format) == "bf16" ? "contiguous_le_v1" : "gguf_blocks_v1"}},
+            rows * row_bytes,
             {}};
 }
 
@@ -293,6 +296,40 @@ int run() {
         .table_rows = rows, .fingerprint = fingerprint, .tokens = 1, .rows = {std::uint32_t(rows)}};
     refuses([&] { check_engram_profile(past, model_reader, config, "past"); },
             "duplicate or out-of-range", "a profile row past the table");
+
+    // The rows in other formats the runtime decodes, and a format it does not.
+    struct Format {
+        const char* name;
+        ninfer::QType type;
+        std::uint32_t row_bytes;
+    };
+    for (const Format& f : {Format{"gguf_q5_1", ninfer::QType::GGUF_Q5_1, 192},
+                            Format{"gguf_q4_k", ninfer::QType::GGUF_Q4_K, 144},
+                            Format{"bf16", ninfer::QType::BF16, 512}}) {
+        Json described      = descriptor(config, digest);
+        described["format"] = f.name;
+        const auto path     = dir.write(std::string(f.name) + ".ninfer",
+                                        {{"text", {{"config", Json::object()}}},
+                                         {"engram", {{"config", described}}}},
+                                        {table_tensor(rows, f.name, f.row_bytes)},
+                                        {{"engram/table", {{"object", "table"}}}});
+        const auto source = engram_table_source(ninfer::artifact::Reader(path), path, config);
+        require(source.row_format == f.type && source.layout.row_bytes == f.row_bytes &&
+                    source.layout.segments[0].bytes == rows * f.row_bytes,
+                std::string("a table of ") + f.name + " rows");
+    }
+    {
+        Json described      = descriptor(config, digest);
+        described["format"] = "fp32";
+        const auto path     = dir.write("fp32.ninfer",
+                                        {{"text", {{"config", Json::object()}}},
+                                         {"engram", {{"config", described}}}},
+                                        {table_tensor(rows)},
+                                        {{"engram/table", {{"object", "table"}}}});
+        refuses([&] {
+            (void)engram_table_source(ninfer::artifact::Reader(path), path, config);
+        }, "stored as fp32", "a row format the runtime does not decode");
+    }
 
     // A model without its token map has no fingerprint to check against.
     const auto mapless = dir.write(

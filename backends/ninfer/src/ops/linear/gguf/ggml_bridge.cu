@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <type_traits>
 
 // ggml's GGML_ABORT/GGML_ASSERT land here; only the vendored headers' own invariants reach it.
 extern "C" void ggml_abort(const char* file, int line, const char* fmt, ...) {
@@ -120,6 +121,12 @@ MoeLaunch moe_launcher(GgmlType type) {
         return moe_launch<GGML_TYPE_Q4_0>;
     case GgmlType::Q5_0:
         return moe_launch<GGML_TYPE_Q5_0>;
+    case GgmlType::Q1_0:
+        return moe_launch<GGML_TYPE_Q1_0>;
+    case GgmlType::Q4_1:
+        return moe_launch<GGML_TYPE_Q4_1>;
+    case GgmlType::Q5_1:
+        return moe_launch<GGML_TYPE_Q5_1>;
     case GgmlType::Q2_0:
         return moe_launch<GGML_TYPE_Q2_0>;
     case GgmlType::Q2_K:
@@ -168,6 +175,9 @@ Fn decode_launcher(GgmlType type) {
     case GgmlType::Q8_0: return Pick<GGML_TYPE_Q8_0>::launch;
     case GgmlType::Q4_0: return Pick<GGML_TYPE_Q4_0>::launch;
     case GgmlType::Q5_0: return Pick<GGML_TYPE_Q5_0>::launch;
+    case GgmlType::Q1_0: return Pick<GGML_TYPE_Q1_0>::launch;
+    case GgmlType::Q4_1: return Pick<GGML_TYPE_Q4_1>::launch;
+    case GgmlType::Q5_1: return Pick<GGML_TYPE_Q5_1>::launch;
     case GgmlType::Q2_0: return Pick<GGML_TYPE_Q2_0>::launch;
     case GgmlType::Q2_K: return Pick<GGML_TYPE_Q2_K>::launch;
     case GgmlType::Q3_K: return Pick<GGML_TYPE_Q3_K>::launch;
@@ -398,6 +408,12 @@ VectorLaunch vector_launch(GgmlType type) {
         return vec_launch<GGML_TYPE_Q4_0>;
     case GgmlType::Q5_0:
         return vec_launch<GGML_TYPE_Q5_0>;
+    case GgmlType::Q1_0:
+        return vec_launch<GGML_TYPE_Q1_0>;
+    case GgmlType::Q4_1:
+        return vec_launch<GGML_TYPE_Q4_1>;
+    case GgmlType::Q5_1:
+        return vec_launch<GGML_TYPE_Q5_1>;
     case GgmlType::Q2_0:
         return vec_launch<GGML_TYPE_Q2_0>;
     case GgmlType::Q2_K: return vec_launch<GGML_TYPE_Q2_K>;
@@ -514,6 +530,22 @@ __global__ void store_plane_kernel(const float* __restrict__ in, std::int64_t in
     vec_store(out, row, column, in[column * in_column_stride + row]);
 }
 
+// Block (row, part): the row's values [256 part, 256 part + 256).
+template <typename T>
+__global__ void bf16_rows_kernel(const __nv_bfloat16* __restrict__ table, int k,
+                                 const std::int32_t* __restrict__ ids, T* __restrict__ out,
+                                 std::int64_t out_stride) {
+    const int i = int(blockIdx.y) * blockDim.x + int(threadIdx.x);
+    if (i >= k) { return; }
+    const std::int64_t r = blockIdx.x;
+    const __nv_bfloat16 v = table[std::int64_t(ids[r]) * k + i];
+    if constexpr (std::is_same_v<T, float>) {
+        out[r * out_stride + i] = __bfloat162float(v);
+    } else {
+        out[r * out_stride + i] = v;
+    }
+}
+
 __global__ void gather_columns_kernel(const __nv_bfloat16* __restrict__ x, int k,
                                       const std::int32_t* __restrict__ input_columns,
                                       __nv_bfloat16* __restrict__ out) {
@@ -551,7 +583,8 @@ template <ggml_type type>
 inline constexpr bool kSmallBlocks =
     type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0 ||
     type == GGML_TYPE_Q2_0 || type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_MXFP4 ||
-    type == GGML_TYPE_NVFP4 || type == GGML_TYPE_PTQ1_0;
+    type == GGML_TYPE_NVFP4 || type == GGML_TYPE_PTQ1_0 || type == GGML_TYPE_Q1_0 ||
+    type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1;
 
 template <ggml_type type, int threads, typename dst_t>
 __global__ void dequantize_rows_kernel(const char* __restrict__ weight, std::int64_t row_bytes,
@@ -587,6 +620,33 @@ __global__ void dequantize_rows_kernel(const char* __restrict__ weight, std::int
             const int low  = j < QK5_0 / 2 ? (b.qs[j] & 0xF) : (b.qs[j - QK5_0 / 2] >> 4);
             const int code = low | int(((qh >> j) & 1u) << 4);
             y[i]           = ggml_cuda_cast<dst_t>(__half2float(b.d) * float(code - 16));
+        }
+    } else if constexpr (type == GGML_TYPE_Q1_0) {
+        const block_q1_0* blocks = static_cast<const block_q1_0*>(x) + blockIdx.x * (QK_K / QK1_0);
+        for (int i = threadIdx.x; i < count; i += threads) {
+            const block_q1_0& b = blocks[i / QK1_0];
+            const int j         = i % QK1_0;
+            const float d       = __half2float(b.d);
+            y[i]                = ggml_cuda_cast<dst_t>((b.qs[j / 8] >> (j % 8)) & 1 ? d : -d);
+        }
+    } else if constexpr (type == GGML_TYPE_Q4_1) {
+        const block_q4_1* blocks = static_cast<const block_q4_1*>(x) + blockIdx.x * (QK_K / QK4_1);
+        for (int i = threadIdx.x; i < count; i += threads) {
+            const block_q4_1& b = blocks[i / QK4_1];
+            const int j         = i % QK4_1;
+            const int code      = j < QK4_1 / 2 ? (b.qs[j] & 0xF) : (b.qs[j - QK4_1 / 2] >> 4);
+            y[i] = ggml_cuda_cast<dst_t>(__half2float(b.dm.x) * float(code) + __half2float(b.dm.y));
+        }
+    } else if constexpr (type == GGML_TYPE_Q5_1) {
+        const block_q5_1* blocks = static_cast<const block_q5_1*>(x) + blockIdx.x * (QK_K / QK5_1);
+        for (int i = threadIdx.x; i < count; i += threads) {
+            const block_q5_1& b = blocks[i / QK5_1];
+            const int j         = i % QK5_1;
+            std::uint32_t qh;
+            memcpy(&qh, b.qh, sizeof(qh));
+            const int low  = j < QK5_1 / 2 ? (b.qs[j] & 0xF) : (b.qs[j - QK5_1 / 2] >> 4);
+            const int code = low | int(((qh >> j) & 1u) << 4);
+            y[i] = ggml_cuda_cast<dst_t>(__half2float(b.dm.x) * float(code) + __half2float(b.dm.y));
         }
     } else if constexpr (type == GGML_TYPE_Q2_0) {
         const block_q2_0* blocks = static_cast<const block_q2_0*>(x) + blockIdx.x * (QK_K / QK2_0);
@@ -707,6 +767,15 @@ void dispatch_dequantize(GgmlType type, const void* weight, std::int64_t row_byt
     case GgmlType::Q5_0:
         return launch_dequantize<GGML_TYPE_Q5_0, 64>(weight, row_bytes, k, row_ids, rows, out,
                                                      out_row_stride, stream);
+    case GgmlType::Q1_0:
+        return launch_dequantize<GGML_TYPE_Q1_0, 64>(weight, row_bytes, k, row_ids, rows, out,
+                                                     out_row_stride, stream);
+    case GgmlType::Q4_1:
+        return launch_dequantize<GGML_TYPE_Q4_1, 64>(weight, row_bytes, k, row_ids, rows, out,
+                                                     out_row_stride, stream);
+    case GgmlType::Q5_1:
+        return launch_dequantize<GGML_TYPE_Q5_1, 64>(weight, row_bytes, k, row_ids, rows, out,
+                                                     out_row_stride, stream);
     case GgmlType::Q2_0:
         return launch_dequantize<GGML_TYPE_Q2_0, 64>(weight, row_bytes, k, row_ids, rows, out,
                                                      out_row_stride, stream);
@@ -762,6 +831,9 @@ BlockShape block_shape(GgmlType type) {
     case GgmlType::MXFP4: return {32, 17};
     case GgmlType::NVFP4: return {64, 36};
     case GgmlType::PTQ1_0: return {128, 28};
+    case GgmlType::Q1_0: return {128, 18};
+    case GgmlType::Q4_1: return {32, 20};
+    case GgmlType::Q5_1: return {32, 24};
     }
     throw std::invalid_argument("gguf: unsupported block type");
 }
@@ -1159,6 +1231,21 @@ void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t 
         type)(args, stream);
 }
 
+void moe_vector_swiglu_pair(GgmlType gate_type, GgmlType up_type, const MoeTable& gate,
+                            const MoeTable& up, const MoeRouting& routing, int max_active,
+                            int column_group, int per_token, const void* activation, int columns,
+                            float* gate_rows, __nv_bfloat16* out, int chunk, cudaStream_t stream) {
+    MoeOutput gates;
+    gates.f32 = gate_rows;
+    moe_vector_product(gate_type, gate, routing, max_active, column_group, per_token, activation,
+                       columns, gates, chunk, stream);
+    MoeOutput middles;
+    middles.bf16 = out;
+    middles.gate = gate_rows;
+    moe_vector_product(up_type, up, routing, max_active, column_group, per_token, activation,
+                       columns, middles, chunk, stream);
+}
+
 bool moe_decode_transposed(GgmlType type) {
     // Decoder<type>::kTransposed of ggml_bridge_vec.cuh.
     return type == GgmlType::Q2_0;
@@ -1247,7 +1334,8 @@ bool matrix_activation_f16_sums(GgmlType type) {
 }
 
 bool vector_activation_f16_sums(GgmlType type) {
-    return type == GgmlType::Q4_K || type == GgmlType::Q5_K || type == GgmlType::IQ1_S;
+    return type == GgmlType::Q4_K || type == GgmlType::Q5_K || type == GgmlType::IQ1_S ||
+           type == GgmlType::Q4_1 || type == GgmlType::Q5_1;
 }
 
 std::size_t matrix_activation_bytes(int k, int columns) {
@@ -1572,6 +1660,12 @@ std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns, int k) {
         return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_0>(rows, columns, k);
     case GgmlType::Q5_0:
         return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_0>(rows, columns, k);
+    case GgmlType::Q1_0:
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q1_0>(rows, columns, k);
+    case GgmlType::Q4_1:
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q4_1>(rows, columns, k);
+    case GgmlType::Q5_1:
+        return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q5_1>(rows, columns, k);
     case GgmlType::Q2_0:
         return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_0>(rows, columns, k);
     case GgmlType::Q2_K: return detail::matrix_fixup_bytes_impl<GGML_TYPE_Q2_K>(rows, columns, k);
@@ -1608,6 +1702,9 @@ void matrix_product(GgmlType type, const void* weight, std::int64_t row_bytes, i
         NINFER_GGUF_MATRIX_CASE(Q8_0);
         NINFER_GGUF_MATRIX_CASE(Q4_0);
         NINFER_GGUF_MATRIX_CASE(Q5_0);
+        NINFER_GGUF_MATRIX_CASE(Q1_0);
+        NINFER_GGUF_MATRIX_CASE(Q4_1);
+        NINFER_GGUF_MATRIX_CASE(Q5_1);
         NINFER_GGUF_MATRIX_CASE(Q2_0);
         NINFER_GGUF_MATRIX_CASE(Q2_K);
         NINFER_GGUF_MATRIX_CASE(Q3_K);
@@ -1652,6 +1749,9 @@ void matrix_product_bf16(GgmlType type, const void* weight, std::int64_t row_byt
         NINFER_GGUF_MATRIX_CASE(Q8_0);
         NINFER_GGUF_MATRIX_CASE(Q4_0);
         NINFER_GGUF_MATRIX_CASE(Q5_0);
+        NINFER_GGUF_MATRIX_CASE(Q1_0);
+        NINFER_GGUF_MATRIX_CASE(Q4_1);
+        NINFER_GGUF_MATRIX_CASE(Q5_1);
         NINFER_GGUF_MATRIX_CASE(Q2_0);
         NINFER_GGUF_MATRIX_CASE(Q2_K);
         NINFER_GGUF_MATRIX_CASE(Q3_K);
@@ -1693,6 +1793,9 @@ bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail, bool a4) {
         NINFER_GGUF_MOE_FITS_CASE(Q8_0);
         NINFER_GGUF_MOE_FITS_CASE(Q4_0);
         NINFER_GGUF_MOE_FITS_CASE(Q5_0);
+        NINFER_GGUF_MOE_FITS_CASE(Q1_0);
+        NINFER_GGUF_MOE_FITS_CASE(Q4_1);
+        NINFER_GGUF_MOE_FITS_CASE(Q5_1);
         NINFER_GGUF_MOE_FITS_CASE(Q2_0);
         NINFER_GGUF_MOE_FITS_CASE(Q2_K);
         NINFER_GGUF_MOE_FITS_CASE(Q3_K);
@@ -1721,10 +1824,11 @@ namespace {
 
 // The vector kernel's time over the matrix kernel's for one product of routed experts: a line in
 // the call's routed rows per expert of the layer, fitted for the 9 to 64 tokens of decode calls by
-// tools/bench/gguf_moe_route_table.py over ninfer_gguf_moe_matrix_bench on an RTX 3090 (350 W,
-// PCIe 4.0 x16), November 27, 2026, at the expert shapes of Flint (k 2048 and 512), Gemma 4 26B
-// (2816 and 704, 768 for the 256-value blocks), Inkling 2 (3072 and 1152, 1280 for the 256-value
-// blocks) and DeepSeek-V4.1 (5120 and 2304). Rows sorted by type and k.
+// tools/bench/gguf_moe_route_table.py over ninfer_gguf_moe_matrix_bench on an RTX 3090 (350 W, PCIe
+// 4.0 x16), November 27, 2026 (Q1_0, Q4_1 and Q5_1: 420 W, December 23, 2026), at the expert shapes
+// of Flint (k 2048 and 512), Gemma 4 26B (2816 and 704, 768 for the 256-value blocks), Inkling 2
+// (3072 and 1152, 1280 for the 256-value blocks) and DeepSeek-V4.1 (5120 and 2304). Rows sorted by
+// type and k.
 struct MoeRouteFit {
     GgmlType type;
     int k;
@@ -1801,6 +1905,15 @@ constexpr MoeRouteFit kMoeRouteFits[] = {
     {GgmlType::NVFP4, 2048, 0.655F, 0.133F},
     {GgmlType::NVFP4, 2816, 0.621F, 0.105F},
     {GgmlType::NVFP4, 3072, 0.587F, 0.089F},
+    {GgmlType::Q1_0, 512, 1.341F, 0.420F},
+    {GgmlType::Q1_0, 768, 0.997F, 0.328F},
+    {GgmlType::Q1_0, 1152, 0.519F, 0.184F},
+    {GgmlType::Q1_0, 1280, 0.608F, 0.212F},
+    {GgmlType::Q1_0, 2048, 0.681F, 0.254F},
+    {GgmlType::Q1_0, 2304, 0.548F, 0.111F},
+    {GgmlType::Q1_0, 2816, 0.479F, 0.148F},
+    {GgmlType::Q1_0, 3072, 0.631F, 0.146F},
+    {GgmlType::Q1_0, 5120, 0.565F, 0.121F},
     {GgmlType::Q2_0, 512, 1.264F, 0.359F},
     {GgmlType::Q2_0, 704, 0.902F, 0.245F},
     {GgmlType::Q2_0, 1152, 0.654F, 0.151F},
@@ -1825,6 +1938,14 @@ constexpr MoeRouteFit kMoeRouteFits[] = {
     {GgmlType::Q4_0, 2048, 0.582F, 0.130F},
     {GgmlType::Q4_0, 2816, 0.460F, 0.088F},
     {GgmlType::Q4_0, 3072, 0.509F, 0.091F},
+    {GgmlType::Q4_1, 512, 0.803F, 0.198F},
+    {GgmlType::Q4_1, 704, 0.611F, 0.190F},
+    {GgmlType::Q4_1, 1152, 0.498F, 0.103F},
+    {GgmlType::Q4_1, 2048, 0.581F, 0.125F},
+    {GgmlType::Q4_1, 2304, 0.497F, 0.034F},
+    {GgmlType::Q4_1, 2816, 0.465F, 0.066F},
+    {GgmlType::Q4_1, 3072, 0.504F, 0.094F},
+    {GgmlType::Q4_1, 5120, 0.492F, 0.075F},
     {GgmlType::Q4_K, 512, 0.919F, 0.233F},
     {GgmlType::Q4_K, 768, 0.785F, 0.186F},
     {GgmlType::Q4_K, 1280, 0.587F, 0.127F},
@@ -1837,6 +1958,14 @@ constexpr MoeRouteFit kMoeRouteFits[] = {
     {GgmlType::Q5_0, 2048, 0.552F, 0.142F},
     {GgmlType::Q5_0, 2816, 0.481F, 0.077F},
     {GgmlType::Q5_0, 3072, 0.516F, 0.082F},
+    {GgmlType::Q5_1, 512, 0.867F, 0.197F},
+    {GgmlType::Q5_1, 704, 0.682F, 0.167F},
+    {GgmlType::Q5_1, 1152, 0.540F, 0.098F},
+    {GgmlType::Q5_1, 2048, 0.628F, 0.123F},
+    {GgmlType::Q5_1, 2304, 0.560F, 0.042F},
+    {GgmlType::Q5_1, 2816, 0.529F, 0.066F},
+    {GgmlType::Q5_1, 3072, 0.559F, 0.088F},
+    {GgmlType::Q5_1, 5120, 0.560F, 0.063F},
     {GgmlType::Q5_K, 512, 0.972F, 0.234F},
     {GgmlType::Q5_K, 768, 0.840F, 0.194F},
     {GgmlType::Q5_K, 1280, 0.629F, 0.139F},
@@ -1882,19 +2011,22 @@ double moe_vector_matrix_ratio(GgmlType type, int k, std::int64_t pairs, std::in
     return (1.0 - w) * at(*below) + w * at(*above);
 }
 
-bool moe_vector_call_pays(GgmlType gate_up, GgmlType down, int hidden, int width,
+bool moe_vector_call_pays(GgmlType gate, GgmlType up, GgmlType down, int hidden, int width,
                           std::int64_t pairs, std::int64_t experts) {
-    const BlockShape g = block_shape(gate_up);
-    const BlockShape d = block_shape(down);
-    // The matrix kernel's time follows the products' weights: [gate; up] has 2 x width rows over
+    // The matrix kernel's time follows the products' weights: gate and up have width rows over
     // hidden, down hidden rows over width.
-    const double gate_up_bytes =
-        2.0 * width * hidden * static_cast<double>(g.bytes) / static_cast<double>(g.elements);
-    const double down_bytes =
-        static_cast<double>(hidden) * width * static_cast<double>(d.bytes) / static_cast<double>(d.elements);
-    return gate_up_bytes * moe_vector_matrix_ratio(gate_up, hidden, pairs, experts) +
-               down_bytes * moe_vector_matrix_ratio(down, width, pairs, experts) <=
-           gate_up_bytes + down_bytes;
+    double vector = 0, matrix = 0;
+    const auto add = [&](GgmlType type, int k) {
+        const BlockShape block = block_shape(type);
+        const double bytes     = static_cast<double>(hidden) * width *
+                             static_cast<double>(block.bytes) / static_cast<double>(block.elements);
+        vector += bytes * moe_vector_matrix_ratio(type, k, pairs, experts);
+        matrix += bytes;
+    };
+    add(gate, hidden);
+    add(up, hidden);
+    add(down, width);
+    return vector <= matrix;
 }
 
 
@@ -1918,6 +2050,9 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
             NINFER_GGUF_MOE_SM70_CASE(Q8_0);
             NINFER_GGUF_MOE_SM70_CASE(Q4_0);
             NINFER_GGUF_MOE_SM70_CASE(Q5_0);
+            NINFER_GGUF_MOE_SM70_CASE(Q1_0);
+            NINFER_GGUF_MOE_SM70_CASE(Q4_1);
+            NINFER_GGUF_MOE_SM70_CASE(Q5_1);
             NINFER_GGUF_MOE_SM70_CASE(Q2_0);
             NINFER_GGUF_MOE_SM70_CASE(Q2_K);
             NINFER_GGUF_MOE_SM70_CASE(Q3_K);
@@ -1959,6 +2094,9 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
         NINFER_GGUF_MOE_MATRIX_CASE(Q8_0);
         NINFER_GGUF_MOE_MATRIX_CASE(Q4_0);
         NINFER_GGUF_MOE_MATRIX_CASE(Q5_0);
+        NINFER_GGUF_MOE_MATRIX_CASE(Q1_0);
+        NINFER_GGUF_MOE_MATRIX_CASE(Q4_1);
+        NINFER_GGUF_MOE_MATRIX_CASE(Q5_1);
         NINFER_GGUF_MOE_MATRIX_CASE(Q2_0);
         NINFER_GGUF_MOE_MATRIX_CASE(Q2_K);
         NINFER_GGUF_MOE_MATRIX_CASE(Q3_K);
@@ -1996,6 +2134,27 @@ void store_plane(const float* in, std::int64_t in_column_stride, int rows, int c
     detail::store_plane_kernel<<<dim3((rows + 255) / 256, columns, 1), 256, 0, stream>>>(
         in, in_column_stride, rows, store);
     detail::check(cudaGetLastError(), "store plane launch");
+}
+
+namespace {
+template <typename T>
+void launch_bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, int rows,
+                      T* out, std::int64_t out_row_stride, cudaStream_t stream) {
+    if (rows <= 0) { return; }
+    detail::bf16_rows_kernel<T><<<dim3(rows, (k + 255) / 256, 1), 256, 0, stream>>>(
+        table, k, row_ids, out, out_row_stride);
+    detail::check(cudaGetLastError(), "bf16 rows launch");
+}
+} // namespace
+
+void bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, int rows, float* out,
+               std::int64_t out_row_stride, cudaStream_t stream) {
+    launch_bf16_rows(table, k, row_ids, rows, out, out_row_stride, stream);
+}
+
+void bf16_rows(const __nv_bfloat16* table, int k, const std::int32_t* row_ids, int rows,
+               __nv_bfloat16* out, std::int64_t out_row_stride, cudaStream_t stream) {
+    launch_bf16_rows(table, k, row_ids, rows, out, out_row_stride, stream);
 }
 
 void gather_columns(const __nv_bfloat16* x, int k, int columns, const std::int32_t* input_columns,

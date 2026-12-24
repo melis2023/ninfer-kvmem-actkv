@@ -873,15 +873,17 @@ __global__ void route_decode_kernel(const float* __restrict__ x, int hidden, int
 constexpr int kGuardThreads = 128;
 
 // One block per pair. A warp's step covers 32 aligned values, the span of one F16 sum.
-__global__ void swiglu_rows_kernel(const float* __restrict__ x, int width,
+__global__ void swiglu_rows_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                   std::int64_t stride, int width,
                                    __nv_bfloat16* __restrict__ out, float* __restrict__ weights) {
     ninfer::pdl::arch_enter_glue();
     const std::int64_t p = blockIdx.x;
-    const float* row     = x + p * 2 * width;
+    const float* g       = gate + p * stride;
+    const float* u       = up + p * stride;
     __nv_bfloat16* o     = out + p * width;
     float largest        = 0.0f;
     for (int r = threadIdx.x; r < width; r += blockDim.x) {
-        const __nv_bfloat16 v = __float2bfloat16(ops::portable_silu(row[r]) * row[width + r]);
+        const __nv_bfloat16 v = __float2bfloat16(ops::portable_silu(g[r]) * u[r]);
         o[r]                  = v;
         if (weights != nullptr) { largest = fmaxf(largest, fabsf(warp_sum(__bfloat162float(v)))); }
     }
@@ -898,13 +900,13 @@ __global__ void swiglu_rows_kernel(const float* __restrict__ x, int width,
 // swiglu_rows_kernel's middles of pair p without weights, values i0 .. i0 + 3, for
 // quantize_moe_glu_activation.
 struct SwigluMiddle {
-    const float* __restrict__ x;
-    int width;
+    const float* __restrict__ gate;
+    const float* __restrict__ up;
+    std::int64_t stride;
 
     __device__ __forceinline__ float4 operator()(int p, int i0) const {
-        const float* row = x + std::int64_t(p) * 2 * width;
-        const float4 g   = *reinterpret_cast<const float4*>(row + i0);
-        const float4 u   = *reinterpret_cast<const float4*>(row + width + i0);
+        const float4 g = *reinterpret_cast<const float4*>(gate + p * stride + i0);
+        const float4 u = *reinterpret_cast<const float4*>(up + p * stride + i0);
         const auto one   = [](float a, float b) {
             return __bfloat162float(__float2bfloat16(ops::portable_silu(a) * b));
         };
@@ -1233,22 +1235,27 @@ void route_select(const float* x, int hidden, int tokens, const float* router, i
 }
 
 void swiglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, float* weights,
-                 cudaStream_t stream) {
+                 cudaStream_t stream, bool split) {
     if (width % 32 != 0) { throw std::invalid_argument("flint swiglu_rows: width % 32 != 0"); }
     if (pairs <= 0 || width <= 0) { return; }
-    ninfer::pdl::launch_arch(pairs, kGuardThreads, 0, stream, swiglu_rows_kernel, x, width, out,
-                             weights);
+    ninfer::pdl::launch_arch(pairs, kGuardThreads, 0, stream, swiglu_rows_kernel, x,
+                             x + (split ? std::int64_t(pairs) * width : std::int64_t(width)),
+                             std::int64_t(split ? 1 : 2) * width, width, out, weights);
     check_launch("swiglu_rows");
 }
 
 void swiglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
-                   const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+                   const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                   bool split) {
     if (width % 32 != 0 || plan.k != width) {
         throw std::invalid_argument("flint swiglu_matrix: whole 32-value groups of the plan's K");
     }
     if (pairs <= 0) { return; }
-    ops::gguf::quantize_moe_glu_activation(plan, routing, pairs, SwigluMiddle{x, width}, out,
-                                           stream);
+    ops::gguf::quantize_moe_glu_activation(
+        plan, routing, pairs,
+        SwigluMiddle{x, x + (split ? std::int64_t(pairs) * width : std::int64_t(width)),
+                     std::int64_t(split ? 1 : 2) * width},
+        out, stream);
 }
 
 void scale_columns(__nv_bfloat16* x, int rows, int columns, float* h, int h_rows, float* scale,

@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 // KVMem's logical view of the shared KV page pool (models/kv_page_pool.h). A block is `block_tokens`
 // positions of every full-attention plane, and the record's planes are those areas' rows for them.

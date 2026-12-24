@@ -219,11 +219,6 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
             mg::load_lora(options.lora_adapters, model->config(), *steering));
     }
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
-    // KVMem bounds the device KV window to B+R (its Host tier holds the rest); without it the
-    // logical context ceiling is the whole cache.
-    const bool kvmem_on = options.kvmem.selected_tokens != 0;
-    const std::uint32_t kv_capacity =
-        kvmem_on ? static_cast<std::uint32_t>(options.kvmem.device_tokens()) : options.max_context;
     auto instance = std::make_unique<MuseGlimmerInstance>(MuseGlimmerInstance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
@@ -237,7 +232,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                                  .vision_max_merged_tokens = media_bound,
                                  .steering                 = steering}),
         .executor = nullptr,
-        .capacity = kv_capacity});
+        .capacity = options.max_context});
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     mg::ExecutorOptions executor;
@@ -248,7 +243,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
             models::qwen3_5::lora_identity(*steering, instance->default_lora);
     }
     executor.image_blocks  = options.context_cache.host_cache_sharing.value();
-    executor.max_context   = kv_capacity;
+    executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, false);
     executor.draft_tokens  = draft_tokens;
@@ -258,25 +253,28 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.draft_gemv_order = speculative.draft_gemv_order;
     executor.nvfp4_a4      = !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int;
     executor.nvfp4_int8    = options.nvfp4_w4a8_int && !options.nvfp4_w4a16;
+    executor.int4_int8     = options.int4_w4a8 && mg::has_packed_int4_text(reader);
     // --fast-prefill: the prompt passes' blocks on the int8 tensor cores where they beat the
     // card's default W4A16 route (docs/muse-glimmer.md#fast-prefill); --nvfp4-w4a16 and
     // --nvfp4-w4a8-int name every pass's route themselves.
     // A GGUF's text blocks have no NVFP4 projection for either route.
     const bool gguf_text    = mg::has_gguf_text(reader);
+    // Before Ada the vector kernels take six to eight rows of these blocks slower than the matrix
+    // kernels take nine: with fixed widths of 4, 5, 7 and 8 drafts an RTX 3090 decoded code at
+    // 102.1, 94.9, 92.1 and 105.1 tok/s and a story at 66.2, 57.5, 50.7 and 55.3.
+    if (gguf_text && device.compute_capability() < 89) { instance->costly_drafts = {5, 7}; }
     const bool int8_prompts = fast_prefill_int8(device.compute_capability());
     executor.fast_prefill   = options.fast_prefill && int8_prompts && !gguf_text &&
                             !options.nvfp4_w4a16 &&
                             !options.nvfp4_w4a8_int;
     executor.kv_cache      = options.kv_cache;
+    executor.kv_host_vmm   = options.muse_kv_host_vmm;
     executor.tensor_transport = options.tensor_parallel_transport;
-    // KVMem drives the pool's Host tier, so it needs a pool even when --kv-page-budget is not
-    // given: half a GiB of device pages is enough for the B+R window of a 16 GB card.
-    std::uint64_t page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
-    if (page_budget_bytes == 0 && kvmem_on) { page_budget_bytes = 512ULL << 20; }
-    executor.kv_page_budget_bytes = page_budget_bytes;
-    // KVMem's Host tier: the KV page pool spills its oldest granules to pinned host memory up to
-    // this budget (the policy layer is still the simple FIFO spill, not KVMem's selection).
+    executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.kv_host_bytes = options.kvmem.host_bytes;
+    executor.kvmem_device_tokens = options.kvmem.selected_tokens != 0
+                                       ? options.kvmem.device_tokens()
+                                       : 0;
     if (options.kvmem.selected_tokens != 0) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,
@@ -357,6 +355,14 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                            "Muse Glimmer: vision tower resident, images up to %u rows and video "
                            "frame pairs up to %u; encode workspace %.0f MiB",
                            image_cells, frame_cells, double(memory.vision_encode_bytes) / 1048576.0);
+    }
+    if (options.int4_w4a8) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           executor.int4_int8
+                               ? "Muse Glimmer: INT8 activations for the packed INT4 weights "
+                                 "(--int4-w4a8)"
+                               : "Muse Glimmer: --int4-w4a8 does not apply: the text blocks are not "
+                                 "packed INT4 in the tensor cores' order (fractional_q4_g256_mma)");
     }
     if (executor.fast_prefill) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,

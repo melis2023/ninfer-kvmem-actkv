@@ -557,8 +557,8 @@ void q2_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, 
     rows_in_lane_order<Form::Whole>(w, x, row_begin, row_end, y, y_stride, decode, dot);
 }
 
-// The signed codes of a 32-value block: Q8_0's bytes, IQ4_NL's values, Q4_0's nibbles less 8 or
-// Q5_0's five bits less 16 (decode_slice's).
+// The codes of a 32-value block: Q8_0's bytes, IQ4_NL's values, Q4_0's nibbles less 8, Q5_0's five
+// bits less 16, or Q4_1's and Q5_1's unsigned codes (decode_slice's).
 template <QType F>
 inline __m256i block32_codes(const std::uint8_t* block) {
     if constexpr (F == QType::GGUF_IQ4_NL) {
@@ -566,33 +566,43 @@ inline __m256i block32_codes(const std::uint8_t* block) {
     } else if constexpr (F == QType::GGUF_Q8_0) {
         return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(block + 2));
     } else {
-        const std::uint8_t* q = block + (F == QType::GGUF_Q5_0 ? 6 : 2);
+        constexpr bool offset = F == QType::GGUF_Q4_1 || F == QType::GGUF_Q5_1; // d and m
+        constexpr bool five   = F == QType::GGUF_Q5_0 || F == QType::GGUF_Q5_1;
+        const std::uint8_t* q = block + (offset ? 4 : 2) + (five ? 4 : 0);
         const __m128i bytes   = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
         const __m128i nib     = _mm_set1_epi8(15);
         __m256i codes = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(bytes, 4), nib), _mm_and_si128(bytes, nib));
-        if constexpr (F == QType::GGUF_Q5_0) {
-            codes = _mm256_or_si256(codes, _mm256_and_si256(bit_bytes(load32(block + 2)), _mm256_set1_epi8(16)));
-            return _mm256_sub_epi8(codes, _mm256_set1_epi8(16));
+        if constexpr (five) {
+            codes = _mm256_or_si256(codes, _mm256_and_si256(bit_bytes(load32(q - 4)), _mm256_set1_epi8(16)));
+        }
+        if constexpr (offset) {
+            return codes;
         } else {
-            return _mm256_sub_epi8(codes, _mm256_set1_epi8(8));
+            return _mm256_sub_epi8(codes, _mm256_set1_epi8(five ? 16 : 8));
         }
     }
 }
 
-// Q8_0, IQ4_NL, Q4_0 and Q5_0: a slice is a block.
+// Q8_0, IQ4_NL, Q4_0, Q5_0, Q4_1 and Q5_1: a slice is a block. The last two hold unsigned codes and
+// an offset, taken as the K-quants' minimum with the opposite sign.
 template <QType F>
 void block32_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
                   float* y, std::size_t y_stride) {
-    constexpr int bytes = gguf_block_shape(F).bytes;
-    const auto decode   = [](const std::uint8_t* row, int g, int live, Group& group) {
+    constexpr int bytes   = gguf_block_shape(F).bytes;
+    constexpr bool offset = F == QType::GGUF_Q4_1 || F == QType::GGUF_Q5_1;
+    const auto decode     = [](const std::uint8_t* row, int g, int live, Group& group) {
         group.factor[0] = halves_at(row + std::size_t(8 * g) * bytes, bytes, 0, live);
+        if constexpr (offset) {
+            group.factor[1] = _mm256_xor_ps(halves_at(row + std::size_t(8 * g) * bytes + 2, bytes, 0, live),
+                                            _mm256_set1_ps(-0.0F));
+        }
         for (int i = 0; i < 8; ++i) {
             if (i >= live) {
                 group.magnitude[i] = group.sign[i] = _mm256_setzero_si256();
                 continue;
             }
             const __m256i codes = block32_codes<F>(row + std::size_t(8 * g + i) * bytes);
-            group.magnitude[i]  = _mm256_sign_epi8(codes, codes);
+            group.magnitude[i]  = offset ? codes : _mm256_sign_epi8(codes, codes);
             group.sign[i]       = codes;
         }
     };
@@ -600,10 +610,42 @@ void block32_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_be
         const std::int8_t* a = x.codes(t) + g * 256;
         __m256i u[8];
         for (int i = 0; i < 8; ++i) {
-            // A slice past the row's end has no codes: its sign bytes zero the activation.
+            // A slice past the row's end has no codes and reads no activation.
             const __m256i v = i < live ? _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + 32 * i))
                                        : _mm256_setzero_si256();
-            u[i] = dot_u8s8(group.magnitude[i], _mm256_sign_epi8(v, group.sign[i]));
+            u[i] = dot_u8s8(group.magnitude[i], offset ? v : _mm256_sign_epi8(v, group.sign[i]));
+        }
+        const Dots d = halves8(u);
+        return _mm256_add_epi32(d.first, d.second);
+    };
+    rows_in_lane_order<offset ? Form::Minimum : Form::Whole>(w, x, row_begin, row_end, y, y_stride,
+                                                             decode, dot);
+}
+
+// Q1_0: a 128-value block is four slices of 32 bits each, so a group is two blocks and a row may end
+// after the first. A slice's products are its activations, negated where the bit is clear.
+inline void q1_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begin, int row_end,
+                    float* y, std::size_t y_stride) {
+    const auto decode = [](const std::uint8_t* row, int g, int live, Group& group) {
+        const std::uint8_t* block = row + std::size_t(2 * g) * 18;
+        const __m128 first        = _mm_set1_ps(half_at(block));
+        const __m128 second       = live > 4 ? _mm_set1_ps(half_at(block + 18)) : _mm_setzero_ps();
+        group.factor[0]           = _mm256_set_m128(second, first);
+        for (int i = 0; i < 8; ++i) {
+            // -1 where the bit is clear, +1 where it is set; nothing past the row's end.
+            group.sign[i] = i < live ? sign_bytes(~load32(block + (i / 4) * 18 + 2 + 4 * (i % 4)))
+                                     : _mm256_setzero_si256();
+        }
+    };
+    const auto dot = [&x](int t, int g, int live, const Group& group) {
+        const std::int8_t* a = x.codes(t) + g * 256;
+        const __m256i one    = _mm256_set1_epi8(1);
+        __m256i u[8];
+        for (int i = 0; i < 8; ++i) {
+            u[i] = i < live ? dot_u8s8(one, _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                                                                a + 32 * i)),
+                                                            group.sign[i]))
+                            : _mm256_setzero_si256();
         }
         const Dots d = halves8(u);
         return _mm256_add_epi32(d.first, d.second);
@@ -834,6 +876,9 @@ inline void rows_x86(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row
     case QType::GGUF_Q8_0: return block32_rows<QType::GGUF_Q8_0>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q4_0: return block32_rows<QType::GGUF_Q4_0>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q5_0: return block32_rows<QType::GGUF_Q5_0>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_Q4_1: return block32_rows<QType::GGUF_Q4_1>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_Q5_1: return block32_rows<QType::GGUF_Q5_1>(w, x, row_begin, row_end, y, y_stride);
+    case QType::GGUF_Q1_0: return q1_rows(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q4_K: return k_rows<QType::GGUF_Q4_K>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q5_K: return k_rows<QType::GGUF_Q5_K>(w, x, row_begin, row_end, y, y_stride);
     case QType::GGUF_Q6_K: return k_rows<QType::GGUF_Q6_K>(w, x, row_begin, row_end, y, y_stride);

@@ -15,7 +15,6 @@
 #include "models/dspine/runtime.h"
 #include "models/kv_page_pool.h"
 #include "models/muse_glimmer/kernels.h"
-#include "models/muse_glimmer/memory_tier.h"
 #include "models/muse_glimmer/rank_team.h"
 #include "models/muse_glimmer/vision.h"
 #include "models/muse_glimmer/vision_kernels.h"
@@ -31,6 +30,7 @@
 #include "ops/linear/gguf/gguf_linear.h"
 
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <array>
@@ -86,6 +86,14 @@ void route_nvfp4_int8(ops::SingleProjectionWeight& w) {
     if (takes_nvfp4_int8(w)) { w.policy = ops::LinearPolicy::AllowNvfp4Int8; }
 }
 
+// --int4-w4a8: a packed INT4 projection in the tensor cores' order takes INT8 activations at every
+// width.
+void route_int4_int8(ops::SingleProjectionWeight& w) {
+    if (w.weight.qtype == QType::FRACTIONAL_Q4_G256_MMA) {
+        w.policy = ops::LinearPolicy::AllowA8Int;
+    }
+}
+
 // The rows of several projections of one input, one part after the other: one part where they are
 // rows of one stored parent (the release's formats), a part per projection where each is a matrix
 // of its own (a GGUF's blocks, whose format differs from matrix to matrix).
@@ -115,7 +123,7 @@ JointProjection joint_projection(const Model& model, std::initializer_list<Weigh
 
 // A context-sized cache plane: rows of `row_bytes`, `rows` of them for each owner (a sequence's
 // KV heads), `position_bytes` a position, zeroed. Owned whole, or a growable region whose granules
-// come from the shared KV page pool as far as each owner's grant reaches (Impl::back).
+// come from the shared device KV page pool as far as each owner's grant reaches (Impl::back).
 struct KvArea {
     DeviceBuffer owned;
     GrowableRegion region;
@@ -125,11 +133,14 @@ struct KvArea {
 
     KvArea() = default;
     KvArea(std::size_t owners, int rows_per_owner, std::size_t row, std::size_t position,
-           const KvPagePool* pool = nullptr)
+           const KvPagePool* pool = nullptr, bool host_vmm = false, int device = 0)
         : bytes(owners * std::size_t(rows_per_owner) * row), row_bytes(row),
           position_bytes(position), rows(rows_per_owner) {
         if (pool != nullptr) {
             region = GrowableRegion(bytes, pool->region_options());
+            p      = region.data();
+        } else if (host_vmm) {
+            region = GrowableRegion(bytes, GrowableRegion::Options{.device = device, .host_vmm = true});
             p      = region.data();
         } else {
             owned = DeviceBuffer(bytes);
@@ -248,15 +259,12 @@ struct Executor::Impl {
     models::SealedSequences sealed;
     DeviceBuffer d_row_slots;
     float eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.0f, multiplier = 1.0f, cap = 1.0f;
-    // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes) behind the full blocks'
-    // areas, which give their granules back to it before it goes.
+    // Optional device-only shared KV page pool behind the full-attention areas.
     std::unique_ptr<KvPagePool> pages;
-    // KVMem's logical view over the pool: a block is one pool tile of positions across every
-    // full-attention plane. The session publishes a view version after each grant change.
-    std::shared_ptr<GranuleMemoryBackend> kv_mem_backend;
-    std::unique_ptr<kvmem::MemorySession> kv_mem_session;
     std::vector<LayerPlan> layers;
     kernels::TokenRows embedding;
+    std::optional<Weight>
+        gguf_table; // the token table in a GGUF's blocks, read in place of `embedding`
     ops::SingleProjectionWeight head;
     const float* final_norm = nullptr;
     DeviceBuffer inv_freq;
@@ -355,6 +363,9 @@ struct Executor::Impl {
         // them on one device.
         const TensorShare& share = model.share(rank);
         kv            = kv_format(options.kv_cache);
+        if (options.kv_host_vmm && options.sequences != 1) {
+            throw std::invalid_argument("Muse Glimmer --kv-host-vmm currently supports one sequence");
+        }
         // Longer sealed calls publish completed pages before speculative commit.
         if (kv.sealed() && options.lookup_tokens > 63) {
             throw std::invalid_argument("Muse Glimmer with sealed KV accepts at most 63 lookup drafts");
@@ -368,6 +379,22 @@ struct Executor::Impl {
         window        = int(config.sliding_window);
         width         = int(share.mlp_end - share.mlp_begin);
         qkvg_rows     = 2 * (query_heads + kv_heads) * head_dim;
+        if (options.kvmem_device_tokens != 0 && options.kv_page_budget_bytes == 0) {
+            std::uint64_t bytes_per_token = 0;
+            for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+                if (!config.full_attention[i]) { continue; }
+                if (kv.quantized()) {
+                    bytes_per_token += kv_code_bytes(kv.key) * std::size_t(kv_heads) +
+                                       kv_scale_bytes(kv.key) * std::size_t(kv_heads) +
+                                       kv_code_bytes(kv.value) * std::size_t(kv_heads) +
+                                       kv_scale_bytes(kv.value) * std::size_t(kv_heads);
+                } else {
+                    bytes_per_token += 2 * std::size_t(kv_heads) * head_dim * sizeof(__half);
+                }
+            }
+            options.kv_page_budget_bytes =
+                std::uint64_t(options.kvmem_device_tokens) * bytes_per_token;
+        }
         // A team divides the pool's budget as it divides the KV heads, so its pages hold the
         // positions one device's would.
         page_budget = options.kv_page_budget_bytes / config.num_key_value_heads * std::uint64_t(kv_heads);
@@ -410,9 +437,11 @@ struct Executor::Impl {
             const bool bf16       = table.qtype == QType::BF16;
             const bool nvfp4 = table.qtype == QType::NVFP4 && table.scales != nullptr &&
                                table.weight_scale_divisor > 0;
-            if (table.n != padded_vocab || table.k != hidden || !(fractional || bf16 || nvfp4)) {
-                throw std::invalid_argument("muse_glimmer: expected NVFP4, fractional Q4 or BF16 "
-                                            "table [" +
+            const bool blocks = table.layout == QuantLayout::GgufBlocks;
+            if (table.n != padded_vocab || table.k != hidden ||
+                !(fractional || bf16 || nvfp4 || blocks)) {
+                throw std::invalid_argument("muse_glimmer: expected NVFP4, fractional Q4, BF16 or "
+                                            "GGUF table [" +
                                             std::to_string(padded_vocab) + ", " +
                                             std::to_string(hidden) + "]");
             }
@@ -423,10 +452,12 @@ struct Executor::Impl {
             embedding.fractional = fractional;
             embedding.bf16            = bf16;
             if (nvfp4) { embedding.inverse_divisor = 1.0f / table.weight_scale_divisor; }
+            if (blocks) { gguf_table = table; }
         }
         final_norm = fp32(model, rw.final_norm, hidden);
         if (root()) {
             head = projection(model, {w.output_head}, true);
+            if (options.int4_int8) { route_int4_int8(head); }
             if (head.weight.n != padded_vocab || head.weight.k != hidden) {
                 throw std::invalid_argument("muse_glimmer: the head must be [" +
                                             std::to_string(padded_vocab) + ", " +
@@ -465,7 +496,7 @@ struct Executor::Impl {
                 const std::size_t heads  = std::size_t(kv_heads) * std::size_t(sequences);
                 const std::size_t copies = options.checkpoints ? 2 : 1;
                 needed += config.full_attention[i]
-                              ? (pooled ? 0 : std::size_t(global_slots) * full_row * heads)
+                              ? (pooled || options.kv_host_vmm ? 0 : std::size_t(global_slots) * full_row * heads)
                               : copies * std::size_t(ring) * f16_row * heads;
                 if (config.full_attention[i] && kv.sealed() && kv_heads > 0) {
                     needed += copies * models::SealedSequences::edge_bytes(geometry()) *
@@ -500,8 +531,6 @@ struct Executor::Impl {
             if (pooled) {
                 pages = std::make_unique<KvPagePool>(page_budget, device_id,
                                                      options.sequences, 256);
-                // KVMem's Host tier: granules past the device window stay readable in pinned
-                // host memory at the same address.
                 if (options.kv_host_bytes != 0) {
                     pages->set_host_granules(
                         static_cast<std::size_t>(options.kv_host_bytes / pages->page_bytes()));
@@ -537,6 +566,14 @@ struct Executor::Impl {
                 }
                 for (auto& part : p.gate_up.parts) { route_nvfp4_int8(part); }
                 route_nvfp4_int8(p.down);
+            }
+            if (options.int4_int8) {
+                if (kv_heads > 0) {
+                    for (auto& part : p.qkvg.parts) { route_int4_int8(part); }
+                    route_int4_int8(p.output);
+                }
+                for (auto& part : p.gate_up.parts) { route_int4_int8(part); }
+                route_int4_int8(p.down);
             }
             if ((kv_heads > 0 && (p.qkvg.rows != qkvg_rows || p.output.weight.n != hidden)) ||
                 p.gate_up.rows != 2 * width || p.down.weight.n != hidden) {
@@ -583,9 +620,11 @@ struct Executor::Impl {
                                        bool rotated) {
                     const std::size_t code = kv_code_bytes(coding), scale = kv_scale_bytes(coding);
                     codes  = KvArea(std::size_t(sequences), kv_heads, std::size_t(p.slots) * code,
-                                    code, pages.get());
+                                    code, pages.get(), options.kv_host_vmm && pages == nullptr,
+                                    device_id);
                     scales = KvArea(std::size_t(sequences), kv_heads,
-                                    std::size_t(p.slots) * scale, scale, pages.get());
+                                    std::size_t(p.slots) * scale, scale, pages.get(),
+                                    options.kv_host_vmm && pages == nullptr, device_id);
                     kv_bytes += codes.fixed_bytes() + scales.fixed_bytes();
                     KvPlaneView view;
                     view.codes      = static_cast<std::uint8_t*>(codes.p);
@@ -606,7 +645,7 @@ struct Executor::Impl {
                 for (const bool values : {false, true}) {
                     KvArea& area = values ? p.v_codes : p.k_codes;
                     area         = KvArea(std::size_t(sequences), 1, sealed.sequence_bytes(values),
-                                          sealed.position_bytes(values), pages.get());
+                                          sealed.position_bytes(values), pages.get(), false, device_id);
                     kv_bytes += area.fixed_bytes();
                 }
                 p.edges = DeviceBuffer(sealed.edge_bytes() * std::size_t(sequences));
@@ -615,8 +654,9 @@ struct Executor::Impl {
             } else {
                 for (KvArea* area : {&p.k, &p.v}) {
                     *area = KvArea(std::size_t(sequences), kv_heads,
-                                   std::size_t(p.head_stride) * sizeof(__half), row_f16,
-                                   p.full ? pages.get() : nullptr);
+                                    std::size_t(p.head_stride) * sizeof(__half), row_f16,
+                                    p.full ? pages.get() : nullptr,
+                                    p.full && options.kv_host_vmm && pages == nullptr, device_id);
                     kv_bytes += area->fixed_bytes();
                 }
             }
@@ -644,36 +684,17 @@ struct Executor::Impl {
             }
             pages->require_sequence("Muse Glimmer");
             kv_bytes += std::uint64_t(pages->pages()) * pages->page_bytes();
-            // KVMem's Host tier: the pool's logical view, driven at every grant change.
-            if (options.kv_host_bytes != 0) {
-                std::vector<GranulePlane> planes;
-                for (std::uint32_t li = 0; li < layers.size(); ++li) {
-                    const LayerPlan& p = layers[li];
-                    if (!p.full || kv_heads == 0) { continue; }
-                    const auto add = [&](const KvArea& a, kvmem::PayloadPlaneKind kind) {
-                        if (a.rows == 0 || a.position_bytes == 0) { return; }
-                        planes.push_back({.layer          = li,
-                                          .kind           = kind,
-                                          .rows           = std::uint32_t(a.rows),
-                                          .position_bytes = a.position_bytes});
-                    };
-                    if (kv.quantized()) {
-                        add(p.k_codes, kvmem::PayloadPlaneKind::Key);
-                        add(p.k_scales, kvmem::PayloadPlaneKind::KeyScale);
-                        add(p.v_codes, kvmem::PayloadPlaneKind::Value);
-                        add(p.v_scales, kvmem::PayloadPlaneKind::ValueScale);
-                    } else if (kv.sealed()) {
-                        add(p.k_codes, kvmem::PayloadPlaneKind::Key);
-                        add(p.v_codes, kvmem::PayloadPlaneKind::Value);
-                    } else {
-                        add(p.k, kvmem::PayloadPlaneKind::Key);
-                        add(p.v, kvmem::PayloadPlaneKind::Value);
+        }
+        if (options.kv_host_vmm) {
+            for (LayerPlan& p : layers) {
+                for (const KvArea* area : full_areas(p)) {
+                    auto& host_area = const_cast<KvArea&>(*area);
+                    if (!host_area.region.map(0, host_area.bytes, stream)) {
+                        throw InsufficientMemory("Muse Glimmer: failed to map Host-VMM global KV");
                     }
-                }
-                if (!planes.empty()) {
-                    kv_mem_backend = std::make_shared<GranuleMemoryBackend>(
-                        *pages, std::move(planes), 256, std::uint64_t(global_slots), 1, stream);
-                    kv_mem_session = std::make_unique<kvmem::MemorySession>(kv_mem_backend);
+                    // Host-backed KV has no initialized content at startup, so the first attention
+                    // call must stage the whole prefix (including any positions omitted by a short
+                    // prompt chunk's capped prefill workspace).
                 }
             }
         }
@@ -688,7 +709,7 @@ struct Executor::Impl {
                 mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
                                    std::size_t(options.prefill_chunk) * 2);
             }
-            if (kv.quantized()) {
+            if (kv.quantized() || options.kv_host_vmm) {
                 for (KvArea* area : {&full_stage_k, &full_stage_v}) {
                     *area = KvArea(1, kv_heads, std::size_t(global_slots) * row_f16, row_f16);
                 }
@@ -972,8 +993,13 @@ struct Executor::Impl {
         target.domain = static_cast<std::int32_t>(model.resources().public_token_count);
         target.logits = DType::FP32;
         target.embed  = [this](const Tensor& ids, Tensor& rows, cudaStream_t on) {
-            kernels::embed(embedding, static_cast<const std::int32_t*>(ids.data), ids.ne[0], eps,
-                           nullptr, static_cast<__nv_bfloat16*>(rows.data), on);
+            const auto* tokens = static_cast<const std::int32_t*>(ids.data);
+            auto* raw          = static_cast<__nv_bfloat16*>(rows.data);
+            if (gguf_table) {
+                ops::detail::table_rows(*gguf_table, tokens, ids.ne[0], raw, hidden, on);
+            } else {
+                kernels::embed(embedding, tokens, ids.ne[0], eps, nullptr, raw, on);
+            }
         };
         target.head = [this](const Tensor& x, Tensor& logits, WorkspaceArena& work,
                              cudaStream_t on) {
@@ -1157,13 +1183,16 @@ struct Executor::Impl {
             }
         }
         add(linear);
-        if (kv.quantized()) { // a decode call's F16 rows of a quantized full block
-            add(std::size_t(decode_rows()) * 2 * kv_heads * head_dim * sizeof(__half));
-        }
+            if (kv.quantized()) { // a decode call's F16 rows of a quantized full block
+                add(std::size_t(decode_rows()) * 2 * kv_heads * head_dim * sizeof(__half));
+            }
         if (kv.sealed() && kv_heads > 0) { // a pass's staged rows and its attention
             add(t * 2 * kv_heads * head_dim * sizeof(__half));
             add(std::max(sealed.workspace_bytes(1, int(t)),
                          sealed.workspace_bytes(decode_rows(), 1)));
+        }
+        if (options.kv_host_vmm && kv_heads > 0) {
+            add(std::size_t(global_slots) * kv_heads * head_dim * 2 * sizeof(__half));
         }
         add(kernels::decode_attention_workspace_floats(
                 decode_rows(), query_heads, std::max(decode_splits_full, decode_splits_sliding)) *
@@ -1267,8 +1296,13 @@ struct Executor::Impl {
 
     // The staged tokens' rows, normalized (the embedding's weightless norm), into FP32 h [T][H].
     void embed(int tokens, float* h) {
-        kernels::embed(embedding, static_cast<const std::int32_t*>(d_tokens.p), tokens, eps, h,
-                       nullptr, stream);
+        const auto* ids = static_cast<const std::int32_t*>(d_tokens.p);
+        if (gguf_table) {
+            ops::detail::table_rows(*gguf_table, ids, tokens, h, hidden, stream);
+            kernels::rms_norm(h, nullptr, hidden, tokens, eps, nullptr, h, stream);
+        } else {
+            kernels::embed(embedding, ids, tokens, eps, h, nullptr, stream);
+        }
     }
 
     // out FP32 [T][N] = w x for BF16 rows x [T][K].
@@ -1626,10 +1660,10 @@ struct Executor::Impl {
             // its planes.
             const std::int64_t seq_offset =
                 quantized ? 0 : std::int64_t(pc.sequence) * p.seq_stride;
-            const __half* full_k = quantized ? static_cast<const __half*>(full_stage_k.p)
-                                             : static_cast<const __half*>(p.k.p) + seq_offset;
-            const __half* full_v = quantized ? static_cast<const __half*>(full_stage_v.p)
-                                             : static_cast<const __half*>(p.v.p) + seq_offset;
+            __half* full_k = quantized ? static_cast<__half*>(full_stage_k.p)
+                                       : static_cast<__half*>(p.k.p) + seq_offset;
+            __half* full_v = quantized ? static_cast<__half*>(full_stage_v.p)
+                                       : static_cast<__half*>(p.v.p) + seq_offset;
             if (seals) {
                 const std::int64_t kv_floats = std::int64_t(kv_heads) * head_dim;
                 __half* k                    = sealed_rows + std::int64_t(pc.row) * kv_floats;
@@ -1673,7 +1707,37 @@ struct Executor::Impl {
                 qa.seq_stride  = 0;
                 qa.head_stride = p.head_stride;
             }
+            if (p.full && options.kv_host_vmm && !quantized) {
+                // Stage the committed prefix before writing this prompt chunk; the just-written
+                // tail is staged separately below.
+                kernels::HostKvStageArgs prefix{.k_src = static_cast<const __half*>(p.k.p) + seq_offset,
+                                                .v_src = static_cast<const __half*>(p.v.p) + seq_offset,
+                                                .k_dst = static_cast<__half*>(full_stage_k.p),
+                                                .v_dst = static_cast<__half*>(full_stage_v.p),
+                                                .src_slots = p.slots,
+                                                .dst_slots = global_slots,
+                                                .heads = kv_heads,
+                                                .head_dim = head_dim,
+                                                .from_cell = 0,
+                                                .cells = first};
+                kernels::stage_host_kv(prefix, stream);
+            }
             kernels::qkv_post(qa, stream);
+            if (p.full && options.kv_host_vmm && !quantized) {
+                kernels::HostKvStageArgs tail{.k_src = static_cast<const __half*>(p.k.p) + seq_offset,
+                                               .v_src = static_cast<const __half*>(p.v.p) + seq_offset,
+                                               .k_dst = static_cast<__half*>(full_stage_k.p),
+                                               .v_dst = static_cast<__half*>(full_stage_v.p),
+                                               .src_slots = p.slots,
+                                               .dst_slots = global_slots,
+                                               .heads = kv_heads,
+                                               .head_dim = head_dim,
+                                               .from_cell = first,
+                                               .cells = first + pc.t};
+                kernels::stage_host_kv(tail, stream);
+                full_k = static_cast<__half*>(full_stage_k.p);
+                full_v = static_cast<__half*>(full_stage_v.p);
+            }
             if (quantized) {
                 // The piece's rows into the planes (slot = position, a branch pass's too), then
                 // every row up to the piece's end back into the staging as the planes hold them.
@@ -1764,6 +1828,13 @@ struct Executor::Impl {
                                            [](const PassPiece& pc) { return pc.logit_rows == 0; });
         const bool branching = !branches.empty();
         const bool several   = pieces.size() > 1;
+        if (options.kv_host_vmm) {
+            if (pieces.size() != 1 || branching) {
+                throw std::invalid_argument(
+                    "Muse Glimmer --kv-host-vmm currently requires a single non-branching prompt piece");
+            }
+            const PassPiece& pc = pieces.front();
+        }
         for (const PassPiece& pc : pieces) {
             if (pc.first + std::uint32_t(pc.t) > options.max_context) {
                 throw std::invalid_argument("muse_glimmer forward: context capacity exceeded");
@@ -1934,8 +2005,15 @@ struct Executor::Impl {
         const int splits = p.full ? decode_splits_full : decode_splits_sliding;
         kernels::DecodeAttentionArgs da;
         da.q           = q;
-        da.k_cache     = static_cast<const __half*>(p.k.p);
-        da.v_cache     = static_cast<const __half*>(p.v.p);
+        // BF16 Host-VMM decode reads the mapped global cache directly. Prompt prefill still uses
+        // full_stage_k/v; avoiding a full-context D2D staging copy on every decode step trades
+        // coalesced VRAM reads for PCIe-backed VMM loads.
+        da.k_cache     = options.kv_host_vmm && p.full
+                             ? static_cast<const __half*>(p.k.p)
+                             : static_cast<const __half*>(p.k.p);
+        da.v_cache     = options.kv_host_vmm && p.full
+                             ? static_cast<const __half*>(p.v.p)
+                             : static_cast<const __half*>(p.v.p);
         da.k_plane     = p.k_plane;
         da.v_plane     = p.v_plane;
         da.seq_stride  = p.seq_stride;
@@ -2271,32 +2349,9 @@ struct Executor::Impl {
     // Before a call that writes or reads `sequence`'s positions below `end`, outside capture: its
     // full blocks' rows are mapped through the 256-slot tile that holds `end`. Admission granted a
     // request's positions already; a call past them takes pages the pool has left.
-    // Publishes KVMem's view of the pool: the blocks up to the largest grant, each resident in the
-    // device view (the Host tier keeps the address). The pool's granules moved with the grant.
-    void publish_view() {
-        if (!kv_mem_session) { return; }
-        std::uint64_t frontier = 0;
-        for (std::uint32_t s = 0; s < options.sequences; ++s) {
-            frontier = std::max<std::uint64_t>(frontier, pages->granted(s));
-        }
-        kv_mem_backend->set_frontier(frontier);
-        const std::uint64_t page = kv_mem_backend->block_tokens();
-        const kvmem::MemoryBudget budget{
-            .selected_tokens    = static_cast<std::uint64_t>(round_up(frontier, page)),
-            .reserve_tokens     = 0,
-            .device_tokens      = static_cast<std::uint64_t>(round_up(global_slots, page)),
-            .host_payload_bytes = options.kv_host_bytes};
-        kv_mem_session->prepare(kv_mem_backend->stamp(), kv_mem_backend->blocks(), {}, budget);
-        while (kv_mem_session->advance() != kvmem::MemoryPhase::Ready) {}
-        kv_mem_session->publish();
-    }
-
     // Reserves `sequence`'s rows through `tokens`; a grant that grew publishes the view.
     bool reserve(std::uint32_t sequence, std::uint32_t tokens) {
-        const std::uint32_t before = pages->granted(sequence);
-        if (!pages->reserve(sequence, tokens, stream)) { return false; }
-        if (pages->granted(sequence) != before) { publish_view(); }
-        return true;
+        return pages->reserve(sequence, tokens, stream);
     }
 
     void back(std::uint32_t sequence, std::uint32_t end) {
@@ -2312,9 +2367,7 @@ struct Executor::Impl {
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
         if (!pages) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
-        const std::uint32_t before = pages->granted(sequence);
         pages->trim(sequence, std::max(tokens, positions.at(sequence)));
-        if (pages->granted(sequence) != before) { publish_view(); }
     }
 
     void warm_up() {
@@ -2367,7 +2420,6 @@ struct Executor::Impl {
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         if (pages) {
             for (std::uint32_t s = 0; s < options.sequences; ++s) { pages->trim(s, 0); }
-            publish_view();
         }
     }
 
@@ -2655,9 +2707,10 @@ ExecutorMemory Executor::rank_memory(std::size_t rank) const {
                           .kv_backed_bytes     = impl.kv_bytes,
                           .kv_grows            = false,
                           .kv_pages            = pages ? pages->pages() : 0,
-                          .kv_host_pages       = pages ? static_cast<std::uint32_t>(
-                                                              pages->host_granules()) : 0,
-                          .kv_page_bytes       = pages ? pages->page_bytes() : 0,
+                           // Report the configured Host tier capacity, not its current usage. The
+                           // Engine uses this field to distinguish a device-only page pool from
+                           // KVMem's logical device+Host context when publishing max capacity.
+                           .kv_page_bytes       = pages ? pages->page_bytes() : 0,
                           .kv_page_positions   = pages ? pages->positions(0) : 0,
                           .workspace_bytes     = 0,
                           .drafter_bytes       = impl.spine ? impl.spine->device_bytes() : 0,

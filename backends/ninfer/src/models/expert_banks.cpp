@@ -2,6 +2,7 @@
 
 #include "core/weight_view.h"
 
+#include <stdexcept>
 #include <utility>
 
 namespace ninfer::models {
@@ -21,19 +22,19 @@ struct StoredBank {
 
 StoredBank stored_bank(const artifact::Reader& reader,
                        const artifact::ParameterReference& reference, std::uint64_t rows,
-                       std::uint64_t k, bool native_rows) {
+                       std::uint64_t k, bool mxfp8_rows) {
     const auto& parts = reference.binding.parts;
     if (parts.size() != 1) {
         throw artifact::ArtifactError(reference.name + ": expert bank must be one stored region");
     }
     const auto& part     = parts.front();
     const auto& geometry = reader.geometry(part.object);
-    const bool bf16      = native_rows && geometry.format == QType::BF16;
-    const bool mxfp8     = native_rows && geometry.format == QType::MXFP8;
+    const bool bf16      = geometry.format == QType::BF16;
+    const bool mxfp8     = mxfp8_rows && geometry.format == QType::MXFP8;
     if ((!is_gguf(geometry.format) && !bf16 && !mxfp8) || geometry.shape.size() != 2 ||
         geometry.shape[1] != k || part.begin % k || part.end - part.begin != rows * k) {
         throw artifact::ArtifactError(reference.name + ": experts must be stored GGUF block" +
-                                      (native_rows ? ", BF16 or MXFP8 rows" : " rows"));
+                                      (mxfp8_rows ? ", BF16 or MXFP8 rows" : " or BF16 rows"));
     }
     StoredBank out{part.object, geometry.format, part.begin / k};
     if (bf16) {
@@ -61,18 +62,63 @@ StoredBank stored_bank(const artifact::Reader& reader,
 
 } // namespace
 
+bool split_expert_banks(const artifact::Binder& binder, const std::string& prefix) {
+    return binder.contains(prefix + "up");
+}
+
+ExpertBankReferences expert_bank_references(artifact::Binder& binder, const std::string& prefix,
+                                            const std::string& product_input,
+                                            const std::string& down_input, std::uint64_t experts,
+                                            std::uint64_t width, std::uint64_t input,
+                                            artifact::Residency residency) {
+    ExpertBankReferences out;
+    const auto bank = [&](const std::string& name, std::uint64_t rows, std::uint64_t k,
+                          const std::string& activation) {
+        out.push_back(binder.parameter(name, {experts * rows, k}, residency));
+        // Uses still belong to the family contract, even without a resident operand.
+        const auto& contract = binder.use(name, activation);
+        if (!contract.activation_policy || !contract.auxiliaries.empty()) {
+            throw artifact::ArtifactError(
+                name + ": streamed GGUF experts require an activation policy and no auxiliaries");
+        }
+    };
+    if (split_expert_banks(binder, prefix)) {
+        bank(prefix + "gate", width, input, product_input);
+        bank(prefix + "up", width, input, product_input);
+    } else {
+        bank(prefix + "gate_up", 2 * width, input, product_input);
+    }
+    bank(prefix + "down", input, width, down_input);
+    return out;
+}
+
 StoredExpertBanks::StoredExpertBanks(const artifact::Reader& reader,
                                      std::span<const ExpertBankReferences> layers,
                                      const ExpertBankShape& shape)
     : width_(shape.gated ? shape.width : 0) {
-    const std::uint64_t gate_up_rows = shape.width + width_, down_rows = shape.input;
-    for (const auto& [gate_up_reference, down_reference] : layers) {
+    const std::uint64_t down_rows = shape.input;
+    for (const ExpertBankReferences& references : layers) {
+        const bool split = references.size() == 3;
+        if (references.size() != 2 && !(split && shape.gated)) {
+            throw std::invalid_argument("expert banks: [gate; up] and down, or gate, up and down");
+        }
+        const auto& gate_up_reference    = references.front();
+        const auto& down_reference       = references.back();
+        const std::uint64_t gate_up_rows = split ? shape.width : shape.width + width_;
         const StoredBank gate_up = stored_bank(reader, gate_up_reference,
                                                shape.experts * gate_up_rows, shape.input,
-                                               shape.native_rows);
+                                               shape.mxfp8_rows);
+        const StoredBank up              = split
+                                               ? stored_bank(reader, references[1], shape.experts * shape.width,
+                                                             shape.input, shape.mxfp8_rows)
+                                               : gate_up;
         const StoredBank down = stored_bank(reader, down_reference, shape.experts * down_rows,
-                                            shape.width, shape.native_rows);
+                                            shape.width, shape.mxfp8_rows);
         const bool mxfp8 = gate_up.format == QType::MXFP8;
+        if (split && (mxfp8 || up.format == QType::MXFP8)) {
+            throw artifact::ArtifactError(gate_up_reference.name +
+                                          ": MXFP8 experts keep gate and up rows in one bank");
+        }
         if (mxfp8 != (down.format == QType::MXFP8)) {
             throw artifact::ArtifactError(gate_up_reference.name +
                                           ": a layer's expert banks are both MXFP8 or neither");
@@ -90,13 +136,22 @@ StoredExpertBanks::StoredExpertBanks(const artifact::Reader& reader,
         };
         auto& experts = pieces_.emplace_back();
         for (std::uint64_t e = 0; e < shape.experts; ++e) {
-            experts.push_back({rows(gate_up, e, gate_up_rows), rows(down, e, down_rows)});
+            experts.push_back({rows(gate_up, e, gate_up_rows)});
+            if (split) { experts.back().push_back(rows(up, e, shape.width)); }
+            experts.back().push_back(rows(down, e, down_rows));
             if (mxfp8) {
                 experts.back().push_back(scales(gate_up, e, gate_up_rows));
                 experts.back().push_back(scales(down, e, down_rows));
             }
         }
-        banks_.push_back({gate_up.format, down.format, gate_up.row_bytes, down.row_bytes, {}});
+        banks_.push_back({gate_up.format,
+                          up.format,
+                          down.format,
+                          gate_up.row_bytes,
+                          up.row_bytes,
+                          down.row_bytes,
+                          split,
+                          {}});
     }
 }
 
@@ -112,12 +167,16 @@ StoredExpertBanks::resolve(const artifact::Reader& reader,
                 blobs.push_back(stored_expert_blob(reader, backing, piece, mxfp8 ? 0 : kRowTail));
             }
         }
-        // The executors' expert tables: gate rows, up rows, the [gate; up] parent and down rows,
-        // or for MXFP8 the [gate; up] scales, down scales, [gate; up] codes and down codes.
-        bank.delivery.aliases =
-            mxfp8 ? std::vector<ExpertAlias>{{2, 0}, {3, 0}, {0, 0}, {1, 0}}
-                  : std::vector<ExpertAlias>{
-                        {0, 0}, {0, width_ * bank.gate_up_row_bytes}, {0, 0}, {1, 0}};
+        // The executors' expert tables: gate rows, up rows, the [gate; up] parent (split banks: the
+        // gate rows again) and down rows, or for MXFP8 the [gate; up] scales, down scales,
+        // [gate; up] codes and down codes.
+        if (mxfp8) {
+            bank.delivery.aliases = {{2, 0}, {3, 0}, {0, 0}, {1, 0}};
+        } else if (bank.split) {
+            bank.delivery.aliases = {{0, 0}, {1, 0}, {0, 0}, {2, 0}};
+        } else {
+            bank.delivery.aliases = {{0, 0}, {0, width_ * bank.gate_up_row_bytes}, {0, 0}, {1, 0}};
+        }
     }
     return std::move(banks_);
 }

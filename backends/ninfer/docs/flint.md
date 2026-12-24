@@ -158,6 +158,12 @@ blocks), the dense MLPs, token table and head in Q8_0, the shared experts in Q8_
 IQ4_XS, the routed experts' [gate; up] banks in IQ4_XS, Q5_K, Q4_K or IQ3_S and their down banks
 in Q5_K, IQ4_XS, Q6_K or Q8_0, block by block as the GGUF chose them.
 
+Other GGUFs of the model convert the same way in any block type, BF16 included
+([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)). bartowski's IQ2_XXS stores the gate and up rows of 11 blocks'
+routed experts and of 23 blocks' shared ones in different types; the artifact then keeps them as
+matrices of their own (12,034,598,656 bytes). Recursive's NVFP4 GGUF multiplies each matrix's, and
+each expert's, products by a stored factor, which the recipe does not carry, so it is refused.
+
 ## Running
 
 To change the number of routed experts per token, see

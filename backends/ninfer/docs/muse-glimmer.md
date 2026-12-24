@@ -4,12 +4,13 @@
 30-billion-parameter model that reads text, images and video (`MuseGlimmerForConditionalGeneration`,
 released on 2026-12-18 under Apache-2.0). NInfer runs it on one CUDA GPU from Meta's
 [NVFP4 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), its weights as
-stored, the text model of a [llama.cpp GGUF](#gguf-blocks) in its own blocks, or the
-[packed INT4 text checkpoint](#packed-int4). The family has its executor (`src/models/muse_glimmer`) and Engine core
+stored, the text model of a [llama.cpp GGUF](#gguf-blocks) in its own blocks, the
+[packed INT4 text checkpoint](#packed-int4), or a [BF16 checkpoint](#bf16-checkpoints) such as a
+fine-tune, quantised to NVFP4. The family has its executor (`src/models/muse_glimmer`) and Engine core
 (`src/runtime/engine/muse_glimmer_core`), with the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols.
 
-Three artifacts carry the text model, the vision tower and the release's
+Five artifacts carry the text model, the vision tower and the release's
 [DFlash2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant):
 
 | Artifact | File | Bytes | Components |
@@ -17,13 +18,15 @@ Three artifacts carry the text model, the vision tower and the release's
 | [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all) | `Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer` | 19,305,465,860 (17.98 GiB) | `text`, `vision`, `dflash2` |
 | [Muse Glimmer 1.5 30B Uncensored NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all) | `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` | 19,308,251,140 (17.98 GiB) | `text`, `vision`, `dflash2`, `ablation` |
 | [Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all) | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer` | 16,247,476,992 (15.13 GiB) | `text`, `vision`, `dflash2` |
+| [Muse Glimmer 1.5 30B GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-NInfer-all) | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-ninferall-v4.ninfer` | 15,425,387,776 (14.37 GiB) | `text`, `vision`, `dflash2` |
+| [Muse Glimmer 1.5 30B GSQ-RCO IQ2_XS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-NInfer-all) | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-ninferall-v4.ninfer` | 14,608,936,192 (13.61 GiB) | `text`, `vision`, `dflash2` |
 
 The Uncensored artifact adds OpenUncensored's
 [runtime ablation](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) as its
-`ablation` component; its weights are the same bytes as the NVFP4 artifact's. The GSQ-RCO IQ3_XXS
-artifact takes its text model from ISTA-DASLab's
-[3-bit GGUF](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
-([below](#gsq-rco-iq3_xxs)), the tower and the drafter from Meta's release.
+`ablation` component; its weights are the same bytes as the NVFP4 artifact's. The GSQ-RCO
+artifacts take their text model from ISTA-DASLab's
+[GGUFs](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) of 3.00, 2.75 and 2.50 bits a weight
+([IQ3_XXS](#gsq-rco-iq3_xxs), [IQ2_S and IQ2_XS](#gsq-rco-iq2_xs-and-iq2_s)), the tower and the drafter from Meta's release.
 
 ## Run
 
@@ -69,7 +72,8 @@ tokens (`configs/muse-glimmer.ini`) 1.98 GiB, and `--kv-dtype sk4v4` at 131,072 
   gives it, a format of its own for each of a block's eight matrices. Most products quantize their
   activation to ggml's int8 `q8_1` numbers; the IQ1_M matrices, 13 of the 417, dequantize for more than 64 columns ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)):
   a block's query, key, value and gate share one quantized input, as do its MLP's gate and up. The
-  token table keeps its BF16 words. `--nvfp4-w4a16`, `--nvfp4-w4a8-int`, `--fast-prefill` and
+  token table keeps its BF16 words, or its blocks where the GGUF stores blocks. An NVFP4 GGUF (Unsloth's) becomes the
+  NVFP4 weights of the previous item, its factors their multipliers. `--nvfp4-w4a16`, `--nvfp4-w4a8-int`, `--fast-prefill` and
   `--draft-gemv-order` do not apply to these matrices.
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
@@ -145,7 +149,8 @@ call. On an RTX 3090 the drafter's ring, features and workspace take 235 MiB bes
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
 Volta or newer GPU, and 4 on older GPUs and across devices. With [GGUF blocks](#gsq-rco-iq3_xxs) a single
-Ada or Blackwell GPU uses 4 and an older one 3.
+Ampere or newer GPU [adapts the width](#gsq-rco-iq3_xxs) of each round between 1 and 15 drafts
+(`--adaptive-mtp`), and an older one uses 3.
 The target checks every proposal without a confidence cutoff. A context lookup of 8 tokens
 (`--lookup-ngram 8`) proposes where the reply repeats its context. It runs alone if the artifact
 has no drafter. At
@@ -922,14 +927,16 @@ The builds are of 22 December 2026, CUDA 12.9 on the V100 and P40 and CUDA 13.4 
 |  | F16 | 1,000,065 | 1 h 22 min | 202.1 | 20.5 | — |
 | Tesla P40, 250 W | F16 | 4,097 | 16.6 s | 246.6 | 8.8 | 12.6 |
 |  | F16 | 64,000 | 5 min 56 s | 180.0 | 8.4 | 13.3 |
+|  | `int8` | 1,000,065 | 8 h 18 min | 33.5 | 4.5 | — |
 
-A dash marks a run that was not completed. A million-token prompt reads slower than a short one because the 13 full-attention blocks score
+A dash marks a run that was not made or not completed. A million-token prompt reads slower than a short one because the 13 full-attention blocks score
 every earlier position. At that length a verification of several rows costs far more than a single
 step: drafts gained 2% on the PRO 6000, and lost 21% on the RTX 5090, 26% on the
 RTX 4090 and 35% on the RTX 3090. `--spec none` turns them off. The million
 tokens take 13.1 GiB of cache in F16 and 6.8 GiB in `int8`. With the weights and workspace that was 27.0
 and 21.7 GiB of the GPU without drafts, 28.8 and 21.1 GiB with them: on 24 GB the Engine halves the prompt
-chunk to 1,024 tokens to make room for the drafter.
+chunk to 1,024 tokens to make room for the drafter. The P40 ran in 1,024-token chunks without drafts too,
+in 19.4 GiB.
 
 **Beside NVFP4.** On each card the same build and documents with the
 [NVFP4 artifact](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all), at 7 drafts (4 on the V100):
@@ -979,11 +986,26 @@ is the faster one for replies, 22.0 and 19.6 tok/s with 7 drafts in the [documen
 | Tesla P40, 250 W | story | 11.3 | 11.2 | 9.7 | — | 8.0 |
 | Tesla P40, 250 W | C++ queue | 12.4 | 12.6 | 11.6 | — | 9.1 |
 
-A GGUF verification costs more for each added row than an NVFP4 one. Without `--spec` a lone request takes 4
-drafts a round on Ada and Blackwell and 3 on older cards, where three were faster than four in all nine
-requests, by 0.5–16%. On the RTX 4090 four were faster in every request, on the RTX 5090 three in two of
-three. The A100 and Turing cards follow the older cards' rule without a measurement of their own.
-`--spec dflash2 --draft-tokens N --lookup-ngram 8` sets another width.
+These widths ran on releases of 22 December 2026. A GGUF verification of up to eight rows costs more for each
+added row than an NVFP4 one, and little more past them: 15 drafts gain on code and lose on prose. Without `--spec` a
+lone request on Ampere and newer therefore adapts each round between 1 and 15 drafts (`--adaptive-mtp`) to
+how far the drafts survive and what the rounds of each width cost. Before Ada it steps over 5 to 7 drafts, whose
+six to eight rows take longer than nine; with `--adaptive-mtp` a `--draft-tokens` limit of 5 to 7 therefore acts
+as 4 there. The measured costs carry over between requests: the median of the first three rounds of a new request rescales them
+to its context length. The fixed widths before it (4 on the RTX 5090 and 4090, 3 on the
+RTX 3090) and the adaptive one, greedy, low effort, tok/s:
+
+| Card | C++ queue | Recurrence | Story | Explanation in Russian | 8,191-token summary |
+|---|---:|---:|---:|---:|---:|
+| RTX 5090, 575 W | 255.9, 279.4 | 324.4, 383.7 | 157.3, 162.6 | 144.5, 152.9 | 179.6, 185.6 |
+| RTX 4090, 450 W | 187.4, 193.3 | 248.0, 322.1 | 125.0, 123.8 | 105.0, 106.3 | 141.5, 140.2 |
+| RTX 3090, 350 W | 97.9, 105.0 | 124.8, 165.4 | 71.3, 70.0 | 62.2, 62.3 | 79.0, 79.3 |
+
+Older cards take 3 drafts, where three were faster than four in all nine requests above, by 0.5–16%. The A100
+follows the RTX 3090's rule and Turing the older cards' without a measurement of their own. The width follows
+measured times, so where two tokens' logits nearly tie a greedy reply can differ between two runs; a fixed width
+with `--no-draft-probes` repeats.
+`--spec dflash2 --draft-tokens N --lookup-ngram 8` sets a fixed width.
 
 **Numerical checks.** All 627 text tensors of the artifact were compared with the GGUF, rows in the
 release's order: every byte is equal. An FP64 run of the stored weights
@@ -998,6 +1020,64 @@ exchanged data through host memory, decode without drafts rose from 55.6 to 68.3
 ISTA-DASLab [reports](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) for this GGUF in llama.cpp, at reasoning
 effort `xhigh`, AIME25 98.96, GPQA-Diamond 90.40 and LiveCodeBench v6 91.62, against 100.00, 90.74 and 91.05
 for the BF16 model. These benchmarks were not repeated in NInfer.
+
+### GSQ-RCO IQ2_XS and IQ2_S
+
+The two smaller builds of the same series put the text model on a 12 GB card. They differ from IQ3_XXS in the
+formats alone: the same BF16 token table in host memory, vision tower and DFlash2 drafter, and the same
+[conversion](#gguf-blocks) with the other file as `--source gguf=`.
+
+| | IQ2_XS | IQ2_S | IQ3_XXS |
+|---|---:|---:|---:|
+| Text weights, bits a weight on average | 2.50 | 2.75 | 3.00 |
+| Text weights on the GPU | 7.72 GiB | 8.48 GiB | 9.24 GiB |
+| [Artifact](https://iamwavecut.github.io/ninfer-all/docs/models.html#muse-glimmer-15) | 13.61 GiB | 14.37 GiB | 15.13 GiB |
+| Mean NLL of 2,013 text tokens, lower is better | 2.1163 | 1.9457 | 1.9242 |
+| AIME25 | 97.50 | 98.96 | 98.96 |
+| GPQA-Diamond | 86.87 | 87.21 | 90.40 |
+| LiveCodeBench v6 | 85.90 | 90.29 | 91.62 |
+
+The mean NLL is the engine's on an RTX 4090. The last three rows are
+[ISTA-DASLab's](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF), of the GGUFs in llama.cpp at reasoning
+effort `xhigh`, and were not repeated in NInfer. IQ2_XS loses the most, in plain text and in code: take IQ2_S where it fits.
+
+**On a 12 GB card.** An RTX 3060 at 170 W under Linux, without a display, `--embedding-residency host`. Greedy requests through
+`ninfer-serve` with 256 new tokens, two a cell, the slower decode shown, release 2026-12-23.1:
+
+| Build | Context | Drafts | GPU memory | Input tokens | First token | Prompt tok/s | Decode tok/s |
+|---|---:|---|---:|---:|---:|---:|---:|
+| IQ2_XS | 65,536 | default | 11.4 GiB | 4,066 | 7.0 s | 581 | 42.9 |
+|  |  |  |  | 63,987 | 2 min 0 s | 533 | 28.3 |
+| IQ2_XS | 65,536 | none | 10.0 GiB | 4,066 | 7.0 s | 584 | 30.1 |
+|  |  |  |  | 63,987 | 1 min 59 s | 536 | 25.8 |
+| IQ2_S | 32,768 | default | 11.5 GiB | 4,066 | 6.9 s | 586 | 42.1 |
+| IQ2_S | 65,536 | none | 10.8 GiB | 4,066 | 6.8 s | 597 | 28.7 |
+|  |  |  |  | 63,987 | 1 min 57 s | 547 | 27.3 |
+
+At 65,536 tokens the drafter does not fit beside IQ2_S, with an `int8` cache either; without `--spec` the Engine then
+runs without drafts and says so in its log. With `--vision` at 32,768 tokens neither build has room for the
+drafter: 11.2 GiB for IQ2_XS and 10.5 GiB for IQ2_S, and each answered a question about an image. A card that also drives a
+desktop has less memory than these runs had. Windows was not tried. `configs/muse-glimmer-iq2_xs.ini`
+serves 65,536 tokens and `configs/muse-glimmer-iq2_s.ini` 32,768, both with drafts and without images.
+
+**On an RTX 4090** at 450 W, the same requests and release with a 65,536-token context:
+
+| Build | GPU memory, drafts and none | Input tokens | First token | Prompt tok/s | Decode tok/s | Default drafts, tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| IQ2_XS | 12.2 and 10.3 GiB | 4,066 | 1.2 s | 3,283 | 87.2 | 178.2 |
+|  |  | 63,994 | 20.7 s | 3,088 | 81.1 | 119.7 |
+| IQ2_S | 12.9 and 11.1 GiB | 4,066 | 1.2 s | 3,340 | 81.0 | 173.8 |
+|  |  | 63,994 | 20.2 s | 3,165 | 83.6 | 139.3 |
+| IQ3_XXS | 13.7 and 11.8 GiB | 4,066 | 1.2 s | 3,381 | 75.3 | 139.6 |
+|  |  | 63,994 | 19.9 s | 3,215 | 70.8 | 108.8 |
+
+Without drafts IQ2_XS decodes 15–16% faster than IQ3_XXS and IQ2_S 8–18%, with drafts 10–28% and 24–28%. Prompts
+read 1–4% slower.
+
+**Numerical checks.** All 627 text tensors of each artifact are the GGUF's, byte for byte, rows in the release's order. On the
+2,013 tokens of the first table an FP64 run of the stored weights gave a mean NLL of 2.1125 for IQ2_XS and
+1.9446 for IQ2_S. The engine gave 2.1163 and 1.9457 on the RTX 4090, and 2.1120 and 1.9506 on the RTX 3060: up to 0.006
+from it. IQ3_XXS came within 0.0003 on another passage.
 
 ## Convert
 
@@ -1073,6 +1153,37 @@ recipe moves those whole rows back to the release's order, which changes no bloc
 norms of a layer are FP32 gains 1 + w in the GGUF already. The head and the BF16 token table gain 64
 zero rows. The recipe checks the GGUF's metadata against the release's config and refuses a GGUF
 with learned query or key norms, a token table in a block format, or tensors it would leave out.
+
+### BF16 checkpoints
+
+`muse_glimmer_nvfp4_bf16` quantises a BF16 checkpoint of the release's geometry, such as a fine-tune
+without an NVFP4 release, to the formats of the NVFP4 artifact. The example takes
+[Muse Glimmer 1.5 30B Unbound](https://huggingface.co/nokeepai/Muse-Glimmer-1.5-30B-Unbound):
+
+```bash
+hf download nokeepai/Muse-Glimmer-1.5-30B-Unbound --local-dir Muse-Glimmer-1.5-30B-Unbound
+hf download nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf --local-dir .
+python3.11 -m tools.convert --model Muse-Glimmer-1.5-30B-Unbound --recipe muse_glimmer_nvfp4_bf16 \
+  --device cpu --source dflash2=dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf \
+  --components text,vision,dflash2 --name 'Muse Glimmer 1.5 30B Unbound NVFP4' \
+  --out Muse-Glimmer-1.5-30B-Unbound-NVFP4-ninferall-v4.ninfer
+```
+
+The text matrices, the token table, the head and the vision tower's first MLP matrices become NVFP4:
+one FP32 divisor a matrix that brings its largest weight to 2,688, the largest NVFP4 value, one E4M3
+scale per 16 weights from their largest magnitude, and the nearest E2M1 code. The tower's attention
+and second MLP matrices become MXFP8, one power of two per 32 weights. The rounding uses the weights
+alone, without the calibration of Meta's release. The artifact holds no input scales, so its MLPs
+run with BF16 activations on Blackwell too, or in INT8 with `--nvfp4-w4a8-int`.
+
+The Unbound artifact takes 20,477,917,440 bytes (19.07 GiB) with the drafter in Q8_0. On an RTX 4090
+it answered text, image and tool-call requests; DFlash2 had 50 % of its drafts accepted on a coding
+request and 40 % on an image description. Its perplexity has not been compared with the BF16
+checkpoint's.
+
+With every recipe but `muse_glimmer_int4`, `--source dflash2=` also takes a llama.cpp `dflash` GGUF
+of the drafter: its block matrices stay as stored, and its norms, convolution bases and codebooks
+become BF16.
 
 ## Uncensored
 

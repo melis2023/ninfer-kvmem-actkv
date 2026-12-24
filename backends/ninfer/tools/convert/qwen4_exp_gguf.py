@@ -37,7 +37,6 @@ layouts.
 
 from __future__ import annotations
 
-import hashlib
 from math import prod
 
 import numpy as np
@@ -49,13 +48,16 @@ from .gguf_blocks import (
     GGML_Q8_0,
     _dequantize,
     _vision_source,
+    assign_matrix,
     block_format,
     block_source,
     dequantize_q8_0,
     q2_native_source,
     q8_native_source,
     quantize_q8_0,
+    table_digest,
 )
+from .gguf_blocks import matrix_source as stored_matrix
 from .methods import cast_direct, import_encoded
 from .sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32, GGUFFile
 from .sources.logical import EncodedRows, LogicalSource, array_source
@@ -690,46 +692,6 @@ def _norm(gguf: GGUFFile, tensor: str, zero_centred: bool) -> LogicalSource:
     return _direct(values - 1.0 if zero_centred else values, torch.bfloat16, tensor)
 
 
-def _bf16_rows(gguf: GGUFFile, tensor: str, shape: tuple[int, int], select: RowMap,
-               columns: np.ndarray | None = None) -> LogicalSource:
-    """Selected rows of a direct matrix, as BF16 (BF16 words are kept exactly), their columns in
-    the logical order (stored column c is logical input element ``columns[c]``)."""
-
-    info = gguf.info(tensor)
-    flat = (prod(info.shape[:-1]), info.shape[-1])
-    dtype = {TYPE_BF16: np.dtype("<u2"), TYPE_F16: np.dtype("<f2"),
-             TYPE_F32: np.dtype("<f4")}[info.type_id]
-    if flat[1] != shape[1]:
-        raise ValueError(f"{tensor}: direct source and logical row widths differ")
-    permutation = None if columns is None else np.argsort(columns)
-
-    def read(begin: int, end: int) -> torch.Tensor:
-        if begin == end:
-            return torch.empty(0, dtype=torch.bfloat16)
-        first, last = begin // shape[1], -(-end // shape[1])
-        index = np.asarray(select(first, last), dtype=np.int64)
-        if index.shape != (last - first,) or index.min() < 0 or index.max() >= flat[0]:
-            raise ValueError(f"{tensor}: selected direct rows exceed the source shape")
-        unique, inverse = np.unique(index, return_inverse=True)
-        words = np.empty((unique.size, flat[1]), dtype=dtype)
-        splits = np.flatnonzero(np.diff(unique) != 1) + 1
-        row_bytes = flat[1] * dtype.itemsize
-        # Read only consecutive selected runs; preflight and chunked output never retain a matrix.
-        for low, high in zip((0, *splits.tolist()), (*splits.tolist(), unique.size)):
-            raw = gguf.tensor_bytes(tensor, int(unique[low]) * row_bytes,
-                                    (int(unique[high - 1]) + 1) * row_bytes)
-            words[low:high] = raw.view(dtype).reshape(high - low, flat[1])
-        words = words[inverse]
-        if permutation is not None:
-            words = words[:, permutation]
-        words = np.ascontiguousarray(words)
-        values = (torch.from_numpy(words.view(np.int16)).view(torch.bfloat16)
-                  if info.type_id == TYPE_BF16 else torch.from_numpy(words).to(torch.bfloat16))
-        return values.reshape(-1)[begin - first * shape[1]:end - first * shape[1]]
-
-    return LogicalSource(shape, f"{tensor}[{info.type_name}]{list(shape)}", read)
-
-
 def matrix_source(
     gguf: GGUFFile, tensor: str, shape: tuple[int, int], select: RowMap,
     columns: np.ndarray | None = None,
@@ -737,9 +699,8 @@ def matrix_source(
     """Rows of a stored matrix: encoded ggml rows (True) or BF16 values (False). ``columns`` is the
     stored input order of a matrix over permuted columns (block_source)."""
 
-    if gguf.info(tensor).type_id in GGUF_FORMATS_BY_TYPE:
-        return block_source(gguf, tensor, shape, select, columns), True
-    return _bf16_rows(gguf, tensor, shape, select, columns), False
+    source = block_source(gguf, tensor, shape, select, columns)
+    return source, source.read_encoded is not None
 
 
 def bf16_matrix_source(
@@ -747,9 +708,7 @@ def bf16_matrix_source(
 ) -> tuple[LogicalSource, bool]:
     """A matrix as BF16 values: kept when stored BF16, decoded from its blocks otherwise."""
 
-    if gguf.info(tensor).type_id in GGUF_FORMATS_BY_TYPE:
-        return block_source(gguf, tensor, shape, rows()), False
-    return _bf16_rows(gguf, tensor, shape, rows()), False
+    return block_source(gguf, tensor, shape, rows()), False
 
 
 def hc_matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int],
@@ -761,9 +720,7 @@ def hc_matrix_source(gguf: GGUFFile, tensor: str, shape: tuple[int, int],
     info = gguf.info(tensor)
     if info.type_id == GGML_Q8_0:
         return block_source(gguf, tensor, shape, rows(first))
-    stored = (block_source(gguf, tensor, shape, rows(first))
-              if info.type_id in GGUF_FORMATS_BY_TYPE
-              else _bf16_rows(gguf, tensor, shape, rows(first)))
+    stored = block_source(gguf, tensor, shape, rows(first))
     columns = shape[1]
     empty = torch.empty(0, dtype=torch.float16)
 
@@ -1077,21 +1034,19 @@ def _group_moe(recipe, m: str, experts: int, formats: dict[str, str]) -> None:
 
 
 def configure_ngram_gguf(model, recipe, table):
-    """Bind BF16, IQ4_NL or Q8_0 table rows and hash their unchanged stored bytes."""
+    """Bind the table's rows as the GGUF stores them, ggml blocks or BF16, and hash their bytes."""
     if not isinstance(table, GGUFFile):
         raise ValueError("--source ngram must name the release's n-gram table shard (.gguf)")
     descriptor = model.components["ngram"]["config"]
-    source = ngram_source(table, descriptor["rows"], descriptor.get("row_width", NGRAM_WIDTH))
-    direct = source.read_encoded is None
-    descriptor["format"] = "bf16" if direct else source.read_encoded(0, 1).format
-    if descriptor["format"] not in ("bf16", "gguf_iq4_nl", "gguf_q8_0"):
-        raise ValueError("the n-gram GGUF table must contain BF16, IQ4_NL or Q8_0 rows")
+    source = stored_matrix(table, NGRAM_TENSOR,
+                           (descriptor["rows"], descriptor.get("row_width", NGRAM_WIDTH)))
+    descriptor["format"] = ("bf16" if source.read_encoded is None
+                            else source.read_encoded(0, 1).format)
     size = table.info(NGRAM_TENSOR).nbytes
     print(f"hashing the n-gram table ({size / 1e9:.1f} GB)", flush=True)
-    descriptor["table_sha256"] = table_digest(table)
+    descriptor["table_sha256"] = table_digest(table, NGRAM_TENSOR)
     if "ngram/table" in model.parameters:
-        recipe.assign("ngram/table", format=descriptor["format"],
-                      method=cast_direct if direct else import_encoded, source=source)
+        assign_matrix(recipe, "ngram/table", source, None)
 
 
 def qwen3_8_flash_next_gguf(model, recipe, sources, *, preserve=False, compat_bf16=False):
@@ -1300,32 +1255,6 @@ def check_hash_constants(gguf: GGUFFile, descriptor: dict) -> None:
                              "derives")
 
 
-def ngram_source(gguf: GGUFFile, rows_count: int, row_width: int = NGRAM_WIDTH) -> LogicalSource:
-    """The table's rows: ggml blocks as encoded rows, or a BF16 table's words as values."""
-
-    info = gguf.info(NGRAM_TENSOR)
-    if info.shape == (rows_count, row_width) and info.type_id == TYPE_BF16:
-        def read(begin: int, end: int) -> torch.Tensor:
-            words = gguf.tensor_bytes(NGRAM_TENSOR, 2 * begin, 2 * end)
-            return torch.from_numpy(words).view(torch.bfloat16)
-
-        return LogicalSource(info.shape, f"{gguf.path}:{NGRAM_TENSOR}", read)
-    if info.shape != (rows_count, row_width) or info.type_id not in GGUF_FORMATS_BY_TYPE:
-        raise ValueError(f"{gguf.path}: {NGRAM_TENSOR} is {info.type_name} {info.shape}")
-    return block_source(gguf, NGRAM_TENSOR, (rows_count, row_width), rows())
-
-
-def table_digest(gguf: GGUFFile) -> str:
-    """SHA-256 of the n-gram table's bytes, which the artifact stores unchanged, row for row."""
-
-    size = gguf.info(NGRAM_TENSOR).nbytes
-    digest = hashlib.sha256()
-    step = 1 << 28
-    for begin in range(0, size, step):
-        digest.update(gguf.tensor_bytes(NGRAM_TENSOR, begin, min(begin + step, size)))
-    return digest.hexdigest()
-
-
 RECIPES = {
     "qwen3_8_flash_next_gguf": qwen3_8_flash_next_gguf,
     "qwen3_8_flash_next_gguf_preserve": qwen3_8_flash_next_gguf_preserve,
@@ -1348,7 +1277,6 @@ __all__ = [
     "validate_mtp",
     "with_gguf_expert_count",
     "with_mtp_expert_count",
-    "ngram_source",
     "qwen3_8_flash_next_gguf",
     "qwen3_8_flash_next_gguf_preserve",
     "qwen3_8_flash_next_gsq_q2",

@@ -61,7 +61,9 @@ struct MoeWeights {
     WeightId routed_down, routed_up;
     WeightId shared_gate, shared_up, shared_down;
     std::optional<WeightId> gate_up, down;
-    std::vector<WeightId> gate_up_shares, down_shares;
+    // Set where the gate and up rows lie in two banks; gate_up is then the gate rows' bank.
+    std::optional<WeightId> up;
+    std::vector<WeightId> gate_up_shares, up_shares, down_shares;
 };
 
 struct LayerWeights {

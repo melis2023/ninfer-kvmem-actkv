@@ -56,7 +56,7 @@ The tile loop has an asynchronous form at each column tile the bridge launches (
 are staged through `cp.async` while the current one is multiplied, the weights unpack from shared
 memory, and the loop takes three barriers an iteration instead of four. The values are unchanged. It
 covers the formats whose 256-value step is a whole number of 8-byte words
-(`ggml_cuda_mmq_async_row_bytes`): Q4_0, Q5_0, Q8_0, IQ4_NL, Q4_K, Q5_K and NVFP4 copy 16 bytes at a time,
+(`ggml_cuda_mmq_async_row_bytes`): Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, IQ4_NL, Q4_K, Q5_K and NVFP4 copy 16 bytes at a time,
 Q2_0, PTQ1_0, IQ4_XS and IQ1_M 8 bytes at a time (`cp_async_ca_8`, added to `cp-async.cuh` with a `#pragma
 once` so the kernel header can include it). Rows that start on 4 bytes only, whose value count is
 not a whole number of 256-value steps (Gemma 4's 704- and 2112-wide rows in the 32-value formats),
@@ -67,3 +67,16 @@ later builds), the format's step bytes of shared memory per row on top of the lo
 92.5 KiB at J = 128; Q8_0 fits the 99 KiB of an RTX 3090 only at J = 64 and narrower), and a row
 count that is a whole number of row tiles, since the copy has no row clamp. The bridge selects it
 per format through the `gguf_matrix/<format>` and `gguf_moe_matrix/<format>` device routes.
+
+The synchronous loop has a form for the grid and K formats that starts each step's weight loads into
+registers while the previous step multiplies (`ggml_cuda_mmq_fetch`, `ggml_cuda_mmq_take` and
+`ggml_cuda_mmq_read_tiles` in `mmq-load-tiles.cuh`): the loaders take a reader as their first argument, and
+one pass of the same code issues the loads while a second unpacks them. `ggml_cuda_mmq_reads_ahead` chooses
+it by format, column tile and architecture. The codebooks of IQ1_*, IQ2_* and IQ3_* are copied to shared
+memory once a block (`ggml_cuda_mmq_fill_grid`, `ggml_cuda_mmq_grid_bytes`), and stay in global memory where
+the copy does not fit or measured slower: in 128-column tiles on Turing for the codebooks past 2 KiB, in routed
+experts on Pascal, and in routed experts' tiles of up to 32 columns for the codebooks past 2 KiB on Volta, Ampere
+and Ada, and for IQ1_M's on Blackwell. The loaders negate
+bytes and test bits with integer arithmetic (`ggml_cuda_mmq_negate`, `ggml_cuda_mmq_ksigns`,
+`ggml_cuda_mmq_sub4`) in place of the SIMD video instructions that GPUs after Kepler emulate. The values are
+unchanged.

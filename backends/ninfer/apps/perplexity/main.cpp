@@ -112,6 +112,8 @@ struct Options {
     bool prefill_a8                     = true;
     bool prefill_cublas                 = false;
     bool fast_prefill                   = false;
+    bool gguf_shared_scales             = false;
+    bool int4_w4a8                      = false;
     bool prefill_cublas_projections     = true;
     bool fast_prefill_kernel            = false;
     // NVFP4 W4A8 (int8 tensor cores): the family needs the model layer's admission flag, the same
@@ -150,7 +152,8 @@ std::string usage_text() {
            "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
            "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
            "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
-           "                                    (LoopCD scores every token)\n"
+           "       [--loop-halt-threshold X|auto]   (LoopCD and the halting head score every token;\n"
+           "       --loop-early-exit and --loop-scope change decode steps only and do not apply)\n"
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|"
            "sk4v4|sk4v2|sk2v2|mxfp8]\n"
            "       [--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3] [--output <directory>]\n"
@@ -169,10 +172,14 @@ std::string usage_text() {
            "       [--prefill-cublas [--no-prefill-cublas-projections]] [--fast-prefill-kernel]\n"
            "       [--fast-prefill]    (the lossy prompt routes past the defaults; scoring runs\n"
            "        the prompt phase, so this is how their perplexity cost is measured)\n"
+           "       [--gguf-shared-scales]  (lossy: one activation scale per 128 values in the\n"
+           "        matrix products of GGUF weights)\n"
            "       [--nvfp4-w4a8-int]   (NVFP4 weights on the int8 tensor cores; --linear-routes\n"
            "        is the NINFER_LINEAR_ROUTES env, legacy=own MMQ, unified=grouped mainloop)\n"
            "       [--nvfp4-w4a16]     (NVFP4 weights on the A16 routes of a native-FP4 card\n"
            "        instead of W4A4; wins over --nvfp4-w4a8-int)\n"
+           "       [--int4-w4a8]       (packed INT4 weights with INT8 activations, one scale a\n"
+           "        token, as the release was trained)\n"
            "       [--ada-fp8]         (FP8 A8 routes on sm_89 cards where the shape is\n"
            "        registered; a build without the sm_89 A8 unit refuses the flag)\n"
            "       (--prefill-cublas scores through the cuBLAS prefill route, which is how its\n"
@@ -391,6 +398,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.prefill_cublas = on; })) {
         } else if (ninfer::product::switch_option(option, "fast-prefill",
                                                    [&](bool on) { out.fast_prefill = on; })) {
+        } else if (ninfer::product::switch_option(option, "int4-w4a8",
+                                                   [&](bool on) { out.int4_w4a8 = on; })) {
+        } else if (ninfer::product::switch_option(option, "gguf-shared-scales",
+                                                   [&](bool on) { out.gguf_shared_scales = on; })) {
         } else if (ninfer::product::switch_option(option, "prefill-cublas-projections",
                                                    [&](bool on) { out.prefill_cublas_projections = on; })) {
         } else if (option == "--log-level") {
@@ -589,6 +600,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.prefill_a8       = options.prefill_a8;
     engine_options.prefill_cublas   = options.prefill_cublas;
     engine_options.fast_prefill     = options.fast_prefill;
+    engine_options.gguf_shared_scales = options.gguf_shared_scales;
+    engine_options.int4_w4a8          = options.int4_w4a8;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.fast_prefill_kernel        = options.fast_prefill_kernel;
     engine_options.nvfp4_w4a8_int             = options.nvfp4_w4a8_int;
@@ -776,6 +789,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"rope_scaling_factor", options.rope_scaling_factor},
           {"rope_scaling_original_context", options.rope_scaling_original_context},
           {"fast_prefill", options.fast_prefill},
+          {"gguf_shared_scales", options.gguf_shared_scales},
+          {"int4_w4a8", options.int4_w4a8},
           {"fast_prefill_kernel", options.fast_prefill_kernel},
           {"stride_tokens", options.disjoint ? options.context : options.stride},
           {"windows", options.disjoint ? "disjoint" : "sliding"},
@@ -791,7 +806,10 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"loop_cd_omega", options.loop_depth.cd_omega ? nlohmann::json(*options.loop_depth.cd_omega)
                                                          : nlohmann::json("auto")},
           {"loop_cd_ref", ninfer::product::loop_cd_reference_name(options.loop_depth.cd_reference)},
-          {"loop_cd_mode", ninfer::product::loop_cd_mode_name(options.loop_depth.cd_mode)}}},
+          {"loop_cd_mode", ninfer::product::loop_cd_mode_name(options.loop_depth.cd_mode)},
+          {"loop_halt_threshold", options.loop_depth.halt_threshold
+                                      ? nlohmann::json(*options.loop_depth.halt_threshold)
+                                      : nlohmann::json("auto")}}},
         {"timing",
          {{"load_seconds", load.load_seconds},
           {"read_and_tokenize_seconds", preflight_seconds},

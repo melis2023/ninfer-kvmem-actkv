@@ -19,6 +19,10 @@ namespace ninfer::models::hy4_flash {
 struct CpuExpertLayer {
     QType gate_up = QType::GGUF_Q8_0, down = QType::GGUF_Q8_0;
     std::int64_t gate_up_row_bytes = 0, down_row_bytes = 0;
+    // Gate and up rows in two banks (ExpertBanks::split): gate_up is then the gate rows' format.
+    bool split                = false;
+    QType up                  = gate_up;
+    std::int64_t up_row_bytes = 0;
 };
 
 class CpuExperts final : public ExpertCpuProducts {
@@ -42,8 +46,10 @@ private:
         std::int32_t expert = -1;
         std::vector<int> pairs, tokens;
         const std::uint8_t* gate_up = nullptr;
+        const std::uint8_t* up_rows = nullptr;
         const std::uint8_t* down    = nullptr;
         ops::GgufCpuActivation input, middle;
+        ops::GgufCpuActivation up_input; // the up rows' of split banks in a layout of their own
         std::vector<float> gate, up, rows;
         std::vector<std::uint16_t> middle_bf16;
     };

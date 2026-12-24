@@ -130,6 +130,32 @@ void decode_slice(QType format, const std::uint8_t* row, int slice, GgufCpuSlice
         }
         return;
     }
+    case QType::GGUF_Q4_1:
+    case QType::GGUF_Q5_1: {
+        // d and m, (Q5_1: the word of fifth bits,) then Q4_0's nibbles, all unsigned: c d + m, m as
+        // the K-quants' minimum with the opposite sign.
+        const bool five           = format == QType::GGUF_Q5_1;
+        const std::uint8_t* block = row + std::size_t(slice) * (five ? 24 : 20);
+        out.factor[0]             = half_to_float(load16(block));
+        out.factor[1]             = -half_to_float(load16(block + 2));
+        const std::uint32_t qh    = five ? load32(block + 4) : 0U;
+        const std::uint8_t* qs    = block + (five ? 8 : 4);
+        for (int j = 0; j < 16; ++j) {
+            out.weights[j]      = static_cast<std::int8_t>((qs[j] & 15U) | (((qh >> j) & 1U) << 4));
+            out.weights[j + 16] = static_cast<std::int8_t>((qs[j] >> 4) | (((qh >> (j + 16)) & 1U) << 4));
+        }
+        return;
+    }
+    case QType::GGUF_Q1_0: {
+        // A 128-value block is four slices: d, then a bit a value, set for +1 and clear for -1.
+        const std::uint8_t* block = row + std::size_t(slice / 4) * 18;
+        out.factor[0]             = half_to_float(load16(block));
+        const std::uint32_t bits  = load32(block + 2 + 4 * (slice % 4));
+        for (int j = 0; j < 32; ++j) {
+            out.weights[j] = static_cast<std::int8_t>(int((bits >> j) & 1U) * 2 - 1);
+        }
+        return;
+    }
     case QType::GGUF_NVFP4: {
         // Four UE4M3 scale bytes, one per 16 values, then 32 bytes of E2M1 codes (ggml's values,
         // doubled); a 64-value block is two slices. Value v of sub-block u is the low nibble of
@@ -535,9 +561,12 @@ GgufCpuBackend automatic_backend() noexcept {
 
 bool gguf_cpu_supported(QType format) noexcept {
     switch (format) {
+    case QType::GGUF_Q1_0:
     case QType::GGUF_Q2_0:
     case QType::GGUF_Q4_0:
+    case QType::GGUF_Q4_1:
     case QType::GGUF_Q5_0:
+    case QType::GGUF_Q5_1:
     case QType::GGUF_Q8_0:
     case QType::GGUF_Q2_K:
     case QType::GGUF_Q3_K:

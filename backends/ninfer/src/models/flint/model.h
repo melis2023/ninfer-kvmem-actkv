@@ -44,8 +44,10 @@ struct AttentionWeights {
 struct MoeWeights {
     WeightId router, shared_gate, shared_up, shared_down;
     std::optional<WeightId> gate_up, down; // without expert parallelism
+    // Set where the gate and up rows lie in two banks; gate_up is then the gate rows' bank.
+    std::optional<WeightId> up;
     // Expert parallelism: each rank's rows of the two banks (its experts), by rank.
-    std::vector<WeightId> gate_up_shares, down_shares;
+    std::vector<WeightId> gate_up_shares, up_shares, down_shares;
 };
 
 struct LayerWeights {

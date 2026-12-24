@@ -2709,13 +2709,7 @@ struct Executor::Impl {
     // Rows ids[0, n) of the token table or the head as FP32 rows `ld` apart, every value exact.
     void table_rows(const Weight& w, const std::int32_t* ids, int n, float* out, std::int64_t ld,
                     cudaStream_t on) const {
-        if (w.qtype == QType::BF16) {
-            kernels::bf16_rows_f32(static_cast<const __nv_bfloat16*>(w.qdata), w.k, ids, n, out, ld,
-                                   on);
-            return;
-        }
-        gguf::dequantize_rows(ops::detail::gguf_type(w.qtype), w.qdata, row_bytes(w), w.k, ids, n,
-                              out, ld, on);
+        ops::detail::table_rows(w, ids, n, out, ld, on);
     }
 
     // W x into FP32 [T][column_stride] from row `row`, x in the call's form: q8_1 rows (up to 8)
@@ -3750,7 +3744,7 @@ struct Executor::Impl {
         if (cpu_experts && cpu_experts->supports(std::size_t(p.delivery_layer))) { return true; }
         const std::int64_t pairs   = std::int64_t(c.t) * config.top_k_experts;
         const std::int64_t experts = config.num_experts;
-        return gguf::moe_vector_call_pays(p.gate_up_type, p.down_type, hidden,
+        return gguf::moe_vector_call_pays(p.gate_up_type, p.gate_up_type, p.down_type, hidden,
                                           int(config.moe_intermediate_size), pairs, experts);
     }
 

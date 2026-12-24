@@ -506,7 +506,8 @@ static_assert(sizeof(block_iq4_xs) == sizeof(ggml_half) + sizeof(uint16_t) + QK_
 #elif defined(GGML_COMMON_IMPL_CUDA) || defined(GGML_COMMON_IMPL_HIP) || defined(GGML_COMMON_IMPL_MUSA)
 #include <cstdint>
 
-#define GGML_TABLE_BEGIN(type, name, size) static const __device__ type name[size] = {
+// 8-byte aligned: ggml_cuda_mmq_fill_grid copies the 4-byte tables two entries at a time.
+#define GGML_TABLE_BEGIN(type, name, size) static const __device__ __align__(8) type name[size] = {
 #define GGML_TABLE_END() };
 
 #define GGML_COMMON_IMPL

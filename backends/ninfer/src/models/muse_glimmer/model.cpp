@@ -227,6 +227,14 @@ bool has_gguf_text(const artifact::Reader& reader) {
     return is_muse_glimmer(reader) && stored_as_gguf(reader, "text/layers/0/mlp/down");
 }
 
+bool has_packed_int4_text(const artifact::Reader& reader) {
+    const auto& bindings = reader.directory().bindings;
+    const auto down      = bindings.find("text/layers/0/mlp/down");
+    return is_muse_glimmer(reader) && down != bindings.end() && !down->second.parts.empty() &&
+           reader.geometry(down->second.parts.front().object).format ==
+               QType::FRACTIONAL_Q4_G256_MMA;
+}
+
 bool host_embedding_suits(const artifact::Reader& reader) {
     const auto& bindings = reader.directory().bindings;
     const auto table     = bindings.find("text/token_embedding");

@@ -115,7 +115,8 @@ def _tiny_table_config():
 
 
 @pytest.mark.parametrize("type_id,format_name,block_bytes", [
-    (TYPE_IQ4_NL, "gguf_iq4_nl", 18), (8, "gguf_q8_0", 34),
+    (TYPE_IQ4_NL, "gguf_iq4_nl", 18), (8, "gguf_q8_0", 34), (2, "gguf_q4_0", 18),
+    (3, "gguf_q4_1", 20), (6, "gguf_q5_0", 22), (7, "gguf_q5_1", 24),
 ])
 def test_the_table_artifact_stores_the_rows_and_their_digest(
     tmp_path, type_id, format_name, block_bytes,
@@ -138,7 +139,7 @@ def test_the_table_artifact_stores_the_rows_and_their_digest(
                [(qwen4_exp_gguf.NGRAM_TENSOR, (rows, 160), type_id, blocks.tobytes())])
     expected = hashlib.sha256(blocks.tobytes()).hexdigest()
     with GGUFFile(shard) as table:
-        assert qwen4_exp_gguf.table_digest(table) == expected
+        assert qwen4_exp_gguf.table_digest(table, qwen4_exp_gguf.NGRAM_TENSOR) == expected
         model = qwen4_exp.build_model(Base(), components=("ngram",))
         recipe = Recipe(model)
         qwen4_exp_gguf.qwen3_8_flash_next_gguf(model, recipe, {"ngram": table})
@@ -152,6 +153,42 @@ def test_the_table_artifact_stores_the_rows_and_their_digest(
         assert descriptor["rows"] == rows and descriptor["row_width"] == 160
         stored = directory.bindings["ngram/table"]["object"]
         assert hashlib.sha256(artifact.read_object(stored)).hexdigest() == expected
+
+
+@pytest.mark.parametrize("type_name", ["F8_E4M3", "F16", "F32"])
+def test_a_table_of_other_floating_words_stores_the_bf16_words_of_its_values(tmp_path, type_name):
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+
+    class Base:
+        config = _tiny_table_config()
+        root = tmp_path
+
+    rows = 424
+    codes = np.resize(np.array([c for c in range(256) if c & 0x7f != 0x7f], dtype=np.uint8),
+                      rows * 160)
+    exponent, mantissa = (codes >> 3 & 15).astype(int), (codes & 7).astype(int)
+    values = np.where(exponent == 0, np.ldexp(mantissa / 8, -6),
+                      np.ldexp(1 + mantissa / 8, exponent - 7)).astype(np.float32)
+    values = np.where(codes & 0x80, -values, values).astype(np.float32)
+    stored = {"F8_E4M3": (43, codes), "F16": (1, values.astype(np.float16)), "F32": (0, values)}
+    type_id, words = stored[type_name]
+    shard = tmp_path / "table.gguf"
+    write_gguf(shard, {"general.architecture": "qwen4exp"},
+               [(qwen4_exp_gguf.NGRAM_TENSOR, (rows, 160), type_id, words.tobytes())])
+    expected = (values.view("<u4") >> 16).astype("<u2").tobytes()
+    with GGUFFile(shard) as table:
+        model = qwen4_exp.build_model(Base(), components=("ngram",))
+        recipe = Recipe(model)
+        qwen4_exp_gguf.qwen3_8_flash_next_gguf(model, recipe, {"ngram": table})
+        output = tmp_path / "table.ninfer"
+        convert(model, recipe, output, device="cpu")
+    with Artifact(output) as artifact:
+        descriptor = artifact.directory.components["ngram"]["config"]
+        assert descriptor["format"] == "bf16"
+        assert descriptor["table_sha256"] == hashlib.sha256(expected).hexdigest()
+        assert artifact.read_object(artifact.directory.bindings["ngram/table"]["object"]) == expected
 
 
 def test_a_bf16_table_keeps_every_word_whatever_the_chunk(tmp_path):
@@ -185,8 +222,8 @@ def test_a_bf16_table_keeps_every_word_whatever_the_chunk(tmp_path):
             stored = artifact.directory.bindings["ngram/table"]["object"]
             assert artifact.read_object(stored) == words
     # Another row count is refused.
-    with GGUFFile(shard) as table, pytest.raises(ValueError, match="BF16"):
-        qwen4_exp_gguf.ngram_source(table, rows + 8, 160)
+    with GGUFFile(shard) as table, pytest.raises(ValueError, match="rows x columns"):
+        qwen4_exp_gguf.stored_matrix(table, qwen4_exp_gguf.NGRAM_TENSOR, (rows + 8, 160))
 
 
 def test_an_expert_pruned_release_takes_its_own_expert_count(tmp_path):

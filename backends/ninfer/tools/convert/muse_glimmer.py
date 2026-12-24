@@ -50,8 +50,9 @@ Beside `text`:
 ggml block format the GGUF stores it in, block for block; the other components still come from
 `--model` (Meta's NVFP4 directory) and `--source`. llama.cpp's exporter stores each head's query and
 key rows interleaved for its rotation, (0, D/2, 1, D/2 + 1, ...) of the release's order: the recipe
-moves the whole rows back, which changes no block. A BF16 token table keeps its words. The norms are
-the GGUF's FP32 gains, 1 + w but for the final norm's w.
+moves the whole rows back, which changes no block. BF16 matrices keep their words. A GGUF of the
+release's NVFP4 words keeps each matrix's multiplier beside its blocks: those matrices become the
+release's own NVFP4 words again. The norms are the GGUF's FP32 gains, 1 + w but for the final norm's w.
 
     python -m tools.convert --model Muse-Glimmer-1.5-30B-NVFP4 --recipe muse_glimmer_gguf \\
         --source gguf=Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf \\
@@ -75,6 +76,7 @@ codebooks become BF16.
 from __future__ import annotations
 
 import json
+import struct
 from pathlib import Path
 
 import numpy as np
@@ -82,7 +84,7 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import bf16_source, block_source
+from .gguf_blocks import (FLOAT_WORDS, bf16_source, block_source, matrix_multiplier, nvfp4_words)
 from .methods import cast_direct, import_encoded, mxfp8_absmax, nvfp4_absmax
 from .resources import token_domain
 from .sources.gguf import TYPE_BF16, GGUFFile
@@ -377,18 +379,51 @@ def rotation_rows(head_dim: int) -> RowMap:
 
 def gguf_matrix(gguf: GGUFFile, tensor: str, shape: tuple[int, int], *,
                 select: RowMap | None = None, rows: int | None = None) -> LogicalSource:
-    """A stored matrix as the GGUF holds it (ggml blocks or BF16 words), zero rows after its own up to
-    `rows`."""
+    """A stored matrix as the GGUF holds it (ggml blocks or BF16 values), zero rows after its own up
+    to `rows`. An NVFP4 matrix with a multiplier of its own takes the release's NVFP4 words, whose
+    divisor the multiplier is (gguf_nvfp4)."""
 
     info = gguf.info(tensor)
     if tuple(info.shape) != shape:
         raise ValueError(f"{tensor}: stored {info.shape}, expected rows x columns {shape}")
     padded = (shape[0] if rows is None else rows, shape[1])
-    if info.type_id == TYPE_BF16 and select is None:
-        return bf16_source(gguf, tensor, padded, shape[0])
-    if info.type_id not in GGUF_FORMATS_BY_TYPE:
-        raise ValueError(f"{tensor}: expected ggml block rows, found {info.type_name}")
+    if info.type_id not in GGUF_FORMATS_BY_TYPE and info.type_id not in FLOAT_WORDS:
+        raise ValueError(f"{tensor}: expected ggml block rows or a BF16, F16 or F32 matrix, found "
+                         f"{info.type_name}")
+    if matrix_multiplier(gguf, tensor) is not None:
+        return gguf_nvfp4(gguf, tensor, padded, select or rows_as_stored(), shape[0])
     return block_source(gguf, tensor, padded, select or rows_as_stored(), stored_rows=shape[0])
+
+
+def gguf_nvfp4(gguf: GGUFFile, tensor: str, shape: tuple[int, int], select: RowMap,
+               stored_rows: int) -> LogicalSource:
+    """A GGUF's NVFP4 matrix as nvfp4_source gives a ModelOpt one: its codes and E4M3 scales, the
+    reciprocals of its multiplier `.scale` and of its activations' `.input_scale`."""
+
+    blocks = block_source(gguf, tensor, shape, select, stored_rows=stored_rows, scaled=True)
+    stem = tensor.removesuffix(".weight")
+
+    def factor(name: str) -> float:
+        value = np.asarray(gguf.read_direct(name), dtype=np.float32).reshape(-1)
+        if value.size != 1 or not np.isfinite(value[0]) or value[0] <= 0:
+            raise ValueError(f"{name}: expected one positive factor, found {value[:4]}")
+        return float(value[0])
+
+    multiplier = factor(stem + ".scale")
+    divisor = struct.pack("<f", 1.0 / multiplier)
+
+    def encoded(begin: int, end: int) -> EncodedRows:
+        codes, scales = nvfp4_words(blocks.read_encoded(begin, end).codes.numpy())
+        return EncodedRows("nvfp4", torch.from_numpy(codes), torch.from_numpy(scales), divisor)
+
+    def values(begin: int, end: int) -> torch.Tensor:
+        return blocks.values(begin, end).to(torch.float32) * multiplier
+
+    calibrated = stem + ".input_scale"
+    return LogicalSource(
+        shape, f"{tensor}[gguf_nvfp4 as nvfp4]{list(shape)}", values, encoded, lambda: divisor,
+        (lambda: struct.pack("<f", 1.0 / factor(calibrated)))
+        if calibrated in gguf.tensors else None)
 
 
 def gguf_gain(gguf: GGUFFile, tensor: str, shape: tuple[int]) -> LogicalSource:
@@ -454,6 +489,9 @@ def validate_gguf(gguf: GGUFFile, config: dict) -> None:
                 raise ValueError(f"{tensor}: a learned query or key norm is not implemented")
             taken.add(tensor)
         taken |= {f"blk.{i}.{name}.weight" for name in (*GGUF_MATRICES, *GGUF_GAINS)}
+    taken |= {name.removesuffix(".weight") + factor for name in taken
+              for factor in (".scale", ".input_scale")
+              if matrix_multiplier(gguf, name) is not None}
     left = sorted(set(gguf.tensors) - taken - {"rope_freqs.weight"})
     if left:
         raise ValueError(f"{gguf.path}: unexpected tensors {left[:4]}")
@@ -761,9 +799,6 @@ def build_model(base: SafetensorsSource, *, vision: bool = False,
         def text_gain(name, tensor, shape, centered):
             add(name, shape, gguf_gain(gguf, names[tensor], shape), (), "text", "fp32")
 
-    if gguf is not None and gguf.info("token_embd.weight").type_id != TYPE_BF16:
-        raise ValueError("a Muse Glimmer GGUF's token table must be BF16, the format the embedding "
-                         f"reads, not {gguf.info('token_embd.weight').type_name}")
     text_matrix("text/token_embedding", TEXT + "embed_tokens", (vocab, h), padded=rows)
     text_matrix("text/output_head", "lm_head", (vocab, h), ("text/final_hidden",), padded=rows)
     text_gain("text/final_norm", TEXT + "norm.weight", (h,), False)
@@ -869,7 +904,9 @@ def _dflash2(model, store: SafetensorsSource | GGUFFile, drafter: dict, add, pro
         for i in range(drafter["num_hidden_layers"]):
             names |= {f"layers.{i}.{ours}": f"blk.{i}.{theirs}"
                       for ours, theirs in DFLASH2_GGUF_LAYER.items()}
-        if left := sorted(set(store.tensors) - set(names.values())):
+        factors = {name.removesuffix(".weight") + ".scale" for name in names.values()
+                   if matrix_multiplier(store, name) is not None}
+        if left := sorted(set(store.tensors) - set(names.values()) - factors):
             raise ValueError(f"{store.path}: the recipe would leave out {left[:4]}")
 
         def matrix(name, prefix, shape, inputs):
@@ -921,11 +958,9 @@ def _assign(model, recipe, stored: str, *, quantize: bool = False):
     """Every parameter as its source holds it, or with `quantize` a BF16 source's matrices in their
     formats; `stored` is the text matrices' format, "gguf" for a GGUF's own."""
 
-    # A GGUF's token table is BF16, so its head tells.
-    probe = model.parameters["text/output_head" if stored == "gguf" else "text/token_embedding"]
+    probe = model.parameters["text/token_embedding"]
     if (model.config.get("architectures") != [TEXT_ARCHITECTURE] or
-            not (probe.direct_format.startswith("gguf_") if stored == "gguf"
-                 else probe.direct_format == stored) or
+            (stored != "gguf" and probe.direct_format != stored) or
             (stored != "gguf" and (probe.source.read_encoded is None) != quantize)):
         raise ValueError("expected a Muse Glimmer checkpoint with "
                          f"{'BF16' if quantize else stored} text weights")
@@ -948,12 +983,15 @@ def _assign(model, recipe, stored: str, *, quantize: bool = False):
         else:
             recipe.assign(name, format=fmt, method=cast_direct, source=parameter.source)
 
-    # A GGUF's matrices stay one object each: their formats differ within a block.
-    for i in range(model.config["num_hidden_layers"] if stored != "gguf" else 0):
+    # A GGUF's block matrices stay one object each: their formats differ within a block.
+    for i in range(model.config["num_hidden_layers"]):
         p = f"text/layers/{i}/"
         a = p + "attention/"
-        recipe.group([a + "query", a + "key", a + "value", a + "gate"])
-        recipe.group([p + "mlp/gate", p + "mlp/up"])
+        for group in ([a + "query", a + "key", a + "value", a + "gate"],
+                      [p + "mlp/gate", p + "mlp/up"]):
+            if stored != "gguf" or all(model.parameters[name].direct_format == "nvfp4"
+                                       for name in group):
+                recipe.group(group)
     if "vision" in model.components:
         for i in range(model.components["vision"]["config"]["num_hidden_layers"]):
             a = f"vision/layers/{i}/attention/"
@@ -979,7 +1017,7 @@ def muse_glimmer_int4(model, recipe, sources):
 
 
 def muse_glimmer_gguf(model, recipe, sources):
-    """Keep the GGUF's blocks, its BF16 token table and its FP32 norms."""
+    """Keep the GGUF's blocks, its BF16 matrices and its FP32 norms."""
     _assign(model, recipe, "gguf")
 
 

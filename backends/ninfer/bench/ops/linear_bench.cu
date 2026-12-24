@@ -256,6 +256,8 @@ const std::vector<GgufBenchType>& gguf_bench_types() {
         {QType::GGUF_IQ3_S, "iq3_s", {0}},     {QType::GGUF_IQ4_NL, "iq4_nl", {0}},
         {QType::GGUF_IQ4_XS, "iq4_xs", {0}},   {QType::GGUF_Q4_0, "q4_0", {0}},
         {QType::GGUF_Q5_0, "q5_0", {0}},       {QType::GGUF_Q2_0, "q2_0", {0}},
+        {QType::GGUF_Q1_0, "q1_0", {0}},       {QType::GGUF_Q4_1, "q4_1", {0, 2}},
+        {QType::GGUF_Q5_1, "q5_1", {0, 2}},
     };
     return types;
 }
@@ -388,8 +390,8 @@ void usage(const char* argv0) {
                  "[options]\n"
                  "  %s --suite qwen3_6_27b|qwen3_6_35b_a3b|all [options]\n"
                  "  --qtype also takes a GGUF block type (q8_0, q2_k, q3_k, q4_k, q5_k, q6_k,\n"
-                 "  iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs, q4_0, q5_0, q2_0) over\n"
-                 "  random blocks.\n\n"
+                 "  iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, iq4_nl, iq4_xs, q4_0, q4_1, q5_0, q5_1,\n"
+                 "  q1_0, q2_0) over random blocks.\n\n"
                  "Options:\n"
                  "  --policy a16|a8|a4|a8int|nvfp4int8 Activation-compute policy (default a16).\n"
                  "  --out bf16|fp32    Output dtype (default bf16); fp32 is a tensor-parallel\n"

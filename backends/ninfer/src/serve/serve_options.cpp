@@ -342,6 +342,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --nvfp4-w4a16                 native-FP4 cards: NVFP4 weights on the A16\n"
            "                                routes instead of W4A4 (GGUF NVFP4 experts:\n"
            "                                int8 activations)\n"
+           "  --int4-w4a8                   packed INT4 weights (Muse Glimmer INT4): INT8\n"
+           "                                activations, one scale a token, as the release was\n"
+           "                                trained; default BF16\n"
            "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"
            "                                core: --prefill-cublas. Mistral 5: Q8 dense products\n"
            "                                except on Volta, Turing, A100-class and RTX A6000.\n"
@@ -409,9 +412,13 @@ std::string serve_usage_text(const char* argv0) {
            "                                resuming the model (also per suspend request)\n"
            "\n"
            "KV CACHE\n"
-           "  --kv-page-budget N            pool every sequence's context-sized KV in N MiB\n"
-           "                                (families other than Qwen3.5; default 0:\n"
-           "                                separate caches)\n"
+            "  --kv-page-budget N            pool every sequence's context-sized KV in N MiB\n"
+            "                                (families other than Qwen3.5; default 0:\n"
+            "                                separate caches)\n"
+            "  --kv-host-vmm                 Muse Glimmer: back global full-attention KV in\n"
+            "                                pinned Host VMM; int8/fp8 planes are read\n"
+            "                                directly by attention, bf16/fp16 uses VRAM staging\n"
+            "                                (one sequence)\n"
            "  --qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3\n"
            "                                Qwen4/Flash-Next: the indexer's pooled keys'\n"
            "                                format (bf16 halves their device memory, int8\n"
@@ -589,7 +596,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                request at a time whose artifact has its\n"
            "                                drafter, dflash2 for Muse Glimmer with its\n"
            "                                drafter up to 2 slots (7 drafts for one slot\n"
-           "                                on a single Volta or newer GPU, 4 otherwise),\n"
+           "                                on a single Volta or newer GPU, or 1..15\n"
+           "                                adapting with GGUF blocks on Ampere and newer\n"
+           "                                and 3 on an older card; 4 otherwise),\n"
            "                                else none; dspark: the release's\n"
            "                                DSpark drafter\n"
            "                                (DeepSeek-V4.1, Inkling 2); dflash2 on Inkling 2:\n"
@@ -1020,6 +1029,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--kv-page-budget") {
             options.kv_page_budget_mib = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--kv-page-budget"), "kv-page-budget"));
+            continue;
+        }
+        if (arg == "--kv-host-vmm") {
+            options.muse_kv_host_vmm = true;
             continue;
         }
         if (arg == "--qsa-indexer-dtype") {
@@ -2072,6 +2085,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "nvfp4-w4a16", [&](bool on) { options.nvfp4_w4a16 = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "int4-w4a8", [&](bool on) { options.int4_w4a8 = on; })) {
             continue;
         }
         if (product::switch_option(arg, "fast-prefill",

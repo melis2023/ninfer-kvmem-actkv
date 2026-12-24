@@ -444,6 +444,209 @@ def test_direction_gguf_preserves_each_projection(tmp_path):
                 np.testing.assert_allclose(b @ a, -strength * v @ (v.T @ w), atol=2e-6, rtol=2e-6)
 
 
+class Recorder:
+    """What a method writes: codes, scales and the divisor of the whole matrix, and its error."""
+
+    def __init__(self):
+        self.codes, self.scales, self.divisor, self.error = [], [], None, 0.0
+
+    def note_error(self, source, stored):
+        self.error += float((stored.double() - source.double()).square().sum())
+
+    def write_codes(self, begin, codes, scales, weight_divisor=None, packed=False):
+        assert codes.dtype == torch.uint8 and scales.dtype == torch.uint8
+        self.codes.append(codes)
+        self.scales.append(scales)
+        self.divisor = weight_divisor
+
+
+def _quantize(method, format, values):
+    from tools.artifact.schema import TensorSpec
+    from tools.convert.methods import MethodInput, PrepareRequest
+    from tools.convert.sources.logical import array_source
+
+    recorder = Recorder()
+    method(PrepareRequest(
+        target=TensorSpec(id="t", shape=tuple(values.shape), format=format,
+                          layout="row_split_k128_v1"),
+        inputs=(MethodInput("t", array_source(values, "t"), ()),), policies={}, parameters={},
+        rows_per_chunk=48)).produce(recorder)
+    return torch.cat(recorder.codes), torch.cat(recorder.scales), recorder
+
+
+def _spread_values(n, k, group):
+    """BF16 values whose groups' largest magnitudes cover every place between powers of two."""
+    generator = torch.Generator().manual_seed(4)
+    values = torch.rand((n, k), generator=generator) * 2 - 1
+    values *= torch.exp2(torch.rand((n, k // group), generator=generator) * 8 - 10
+                         ).repeat_interleave(group, 1)
+    values[0, :group] = 0
+    return values.bfloat16()
+
+
+def test_mxfp8_absmax_rounds_to_the_finest_scale_that_holds_the_group():
+    from tools.convert.methods import mxfp8_absmax
+
+    values = _spread_values(128, 256, 32)
+    values[1, 0], values[1, 32] = 448.0, -449.0  # the largest E4M3 magnitude and one above it
+    codes, exponents, recorder = _quantize(mxfp8_absmax, "mxfp8", values)
+    assert not ((codes & 0x7F) == 0x7F).any()
+    scale = torch.exp2(exponents.double() - 127).repeat_interleave(32, 1)
+    decoded = codes.view(torch.float8_e4m3fn).double() * scale
+    error = (decoded - values.double()).abs()
+    # Half a step of a 4-bit significand, or of the subnormals.
+    assert bool((error <= torch.maximum(values.double().abs() / 16, scale * 2.0**-10)).all())
+    largest = values.double().abs().reshape(128, -1, 32).amax(-1) / scale[:, ::32]
+    assert bool((largest <= 448).all()) and bool((largest[largest > 0] > 224).all())
+    assert recorder.error == pytest.approx(float(error.square().sum()), rel=1e-6)
+
+
+def test_nvfp4_absmax_takes_the_nearest_codes_under_the_peak_divisor():
+    from tools.convert.methods import nvfp4_absmax
+
+    values = _spread_values(128, 256, 16)
+    codes, scales, recorder = _quantize(nvfp4_absmax, "nvfp4", values)
+    divisor = struct.unpack("<f", recorder.divisor)[0]
+    assert divisor == pytest.approx(2688.0 / float(values.abs().max()), rel=1e-6)
+    nibbles = torch.stack((codes & 15, codes >> 4), dim=-1).reshape(128, 256)
+    real = scales.view(torch.float8_e4m3fn).double().repeat_interleave(16, 1) / divisor
+    exact = values.double()
+    error = (E2M1.double()[nibbles.long()] * real - exact).abs()
+    best = (exact.unsqueeze(-1) - E2M1.double() * real.unsqueeze(-1)).abs().amin(-1)
+    assert bool((error <= best * (1 + 1e-6)).all())
+    # The scale is a sixth of the group's peak, rounded to E4M3 (1/16 of it at most).
+    peak = exact.abs().reshape(128, -1, 16).amax(-1) / 6
+    stored = real[:, ::16]
+    assert bool(((stored - peak).abs() <= peak / 16 + 2.0**-10 / divisor).all())
+    assert recorder.error == pytest.approx(float(error.square().sum()), rel=1e-6)
+
+
+def _write_drafter_gguf(path) -> dict:
+    """The fixture drafter as a llama.cpp dflash GGUF: Q8_0 matrices and codebooks, FP32 norms."""
+    import gguf
+
+    rng = np.random.default_rng(6)
+    writer = gguf.GGUFWriter(str(path), "dflash")
+    for key, value in {
+            "embedding_length": H, "feed_forward_length": WIDTH, "block_count": DRAFT_LAYERS,
+            "attention.head_count": 2, "attention.head_count_kv": DRAFT_KV,
+            "attention.key_length": D, "attention.sliding_window": 64, "block_size": 4,
+            "conv_kernel_size": 2, "conv_group_size": GROUP, "selector_rank": RANK,
+            "selector_top_k": 4, "attention.layer_norm_rms_epsilon": 1e-5,
+            "rope.freq_base": 500000.0}.items():
+        (writer.add_float32 if isinstance(value, float) else writer.add_uint32)(
+            "dflash." + key, value)
+    writer.add_array("dflash.target_layers", [1, 2])
+    writer.add_uint32("tokenizer.ggml.mask_token_id", 199)
+    tensors = {}
+
+    def matrix(name, n, k):
+        value = rng.normal(size=(n, k)).astype(np.float32)
+        tensors[name] = gguf.quants.quantize(value, gguf.GGMLQuantizationType.Q8_0)
+        writer.add_tensor(name, tensors[name], raw_dtype=gguf.GGMLQuantizationType.Q8_0)
+
+    def direct(name, *shape):
+        tensors[name] = rng.normal(size=shape).astype(np.float32)
+        writer.add_tensor(name, tensors[name])
+
+    matrix("fc.weight", H, 2 * H)
+    matrix("selector_hidden.weight", RANK, H)
+    matrix("selector_predecessor.weight", VOCAB, RANK)
+    matrix("selector_successor.weight", VOCAB, RANK)
+    direct("enc.output_norm.weight", H)
+    direct("output_norm.weight", H)
+    for i in range(DRAFT_LAYERS):
+        g = f"blk.{i}."
+        for name, n, k in (("attn_q", 2 * D, H), ("attn_k", DRAFT_KV * D, H),
+                           ("attn_v", DRAFT_KV * D, H), ("attn_output", H, 2 * D),
+                           ("ffn_gate", WIDTH, H), ("ffn_up", WIDTH, H), ("ffn_down", H, WIDTH),
+                           ("attn_conv_proj", 4 * (H // GROUP), H),
+                           ("ffn_conv_proj", 4 * (H // GROUP), H)):
+            matrix(f"{g}{name}.weight", n, k)
+        direct(g + "attn_norm.weight", H)
+        direct(g + "ffn_norm.weight", H)
+        direct(g + "attn_q_norm.weight", D)
+        direct(g + "attn_k_norm.weight", D)
+        direct(g + "attn_conv_base", 2, 2, H)
+        direct(g + "ffn_conv_base", 2, 2, H)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return tensors
+
+
+@pytest.mark.parametrize("recipe_name", ["muse_glimmer_nvfp4", "muse_glimmer_nvfp4_bf16"])
+def test_a_gguf_drafter_keeps_its_blocks_beside_stored_or_quantised_weights(tmp_path, recipe_name):
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.gguf import GGUFFile
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    pytest.importorskip("gguf")
+    from safetensors.torch import save_file
+
+    release = _write_release(tmp_path / "release")
+    plain = recipe_name.endswith("_bf16")
+    if plain:
+        # The same checkpoint before quantisation: every matrix as BF16 values.
+        for prefix in release.values:
+            for suffix in (".weight_scale", ".weight_scale_2", ".weight_scale_inv", ".input_scale"):
+                release.tensors.pop(prefix + suffix, None)
+            release.tensors[prefix + ".weight"] = release.bf16(
+                prefix + ".weight", *release.values[prefix].shape)
+        save_file(release.tensors, tmp_path / "release" / "model.safetensors")
+    drafter = _write_drafter_gguf(tmp_path / "drafter.gguf")
+    out = tmp_path / "muse.ninfer"
+    with (SafetensorsSource(tmp_path / "release") as base,
+          GGUFFile(tmp_path / "drafter.gguf") as dflash2):
+        model = muse_glimmer.build_model(base, vision=True, dflash2=dflash2)
+        other = "muse_glimmer_nvfp4" if plain else "muse_glimmer_nvfp4_bf16"
+        with pytest.raises(ValueError, match="text weights"):
+            muse_glimmer.RECIPES[other](model, Recipe(model), {})
+        recipe = Recipe(model)
+        muse_glimmer.RECIPES[recipe_name](model, recipe, {"base": base, "dflash2": dflash2})
+        convert(model, recipe, out, device="cpu", rows_per_chunk=64)
+    with Artifact(out) as artifact:
+        draft = artifact.directory.components["dflash2"]["config"]
+        assert draft["target_layer_ids"] == [1, 2] and draft["num_target_layers"] == LAYERS + 1
+        for name, tensor in (("feature_projection", "fc.weight"),
+                             ("candidate_selector/hidden_projection", "selector_hidden.weight"),
+                             ("layers/0/attention/key", "blk.0.attn_k.weight"),
+                             ("layers/0/mlp_conv/kernel_projection", "blk.0.ffn_conv_proj.weight")):
+            assert artifact.object(_parts(artifact, "dflash2/" + name)[0]).format == "gguf_q8_0"
+        for name, tensor in (("layers/0/attention_conv/base_kernel", "blk.0.attn_conv_base"),
+                             ("context_norm", "enc.output_norm.weight")):
+            parent, begin, end = _parts(artifact, "dflash2/" + name)
+            assert artifact.object(parent).format == "bf16"
+            words = np.frombuffer(artifact.read_object(parent), "<i2")[begin:end].copy()
+            assert torch.equal(torch.from_numpy(words).view(torch.bfloat16),
+                               torch.from_numpy(drafter[tensor]).bfloat16().reshape(-1))
+        # NVFP4 activations need the release's input scale, which a BF16 checkpoint lacks.
+        for use in artifact.directory.uses:
+            if use["parameter"].startswith("text/layers/") and "/mlp/" in use["parameter"]:
+                assert use["activation_policy"] == ("A16Only" if plain else "AllowA4")
+                assert ("activation_input_divisor" in use.get("auxiliaries", {})) != plain
+        if not plain:
+            return
+        # Every matrix close to its BF16 values, the padding rows zero.
+        for name, prefix, k in (
+                ("text/token_embedding", "model.language_model.embed_tokens", H),
+                ("text/layers/1/attention/gate",
+                 "model.language_model.layers.1.self_attn.gate_proj", H),
+                ("text/layers/0/mlp/down", "model.language_model.layers.0.mlp.down_proj", WIDTH),
+                ("vision/layers/1/mlp/fc1", "model.vision_tower.layers.1.mlp.fc1", VH)):
+            rows, divisor = _nvfp4_rows(artifact, name, k)
+            exact = release.tensors[prefix + ".weight"].float()
+            error = (rows[:exact.shape[0]] / divisor - exact).norm() / exact.norm()
+            assert float(error) < 0.15
+            assert not rows[exact.shape[0]:].any()
+        for name in ("attention/key", "mlp/fc2"):
+            parent = _parts(artifact, "vision/layers/0/" + name)[0]
+            assert artifact.object(parent).format == "mxfp8"
+
+
 def _write_gguf(path, blocks: dict, norms: dict, **overrides) -> None:
     """A llama.cpp muse-glimmer GGUF: `blocks` its matrices as (type name, encoded rows)."""
 
@@ -562,6 +765,67 @@ def test_a_gguf_keeps_its_blocks_with_the_release_order_of_rotated_rows(tmp_path
         # The tower still comes from the release's directory.
         parent, _, _ = _parts(artifact, "vision/layers/0/mlp/fc1")
         assert artifact.object(parent).format == "nvfp4"
+
+
+def test_a_gguf_of_scaled_nvfp4_matrices_takes_the_release_words(tmp_path, monkeypatch):
+    """llama.cpp multiplies an NVFP4 matrix's products by its `.scale` and calibrates its
+    activations by `.input_scale`: the artifact's divisors are their reciprocals. The token table
+    beside them may be in blocks."""
+
+    from tools.artifact.reader import Artifact
+    from tools.convert.gguf_blocks import dequantize_nvfp4, matrix_source
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.gguf import GGUFFile
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    gguf = pytest.importorskip("gguf")
+    if "NVFP4" not in gguf.GGMLQuantizationType.__members__:
+        pytest.skip("this gguf package has no NVFP4 type")
+    blocks, norms = _gguf_release(monkeypatch, tmp_path)
+    rng = np.random.default_rng(9)
+    shapes = {"attn_q": (HEADS * D, H), "attn_k": (KV_HEADS * D, H), "attn_v": (KV_HEADS * D, H),
+              "attn_gate": (HEADS * D, H), "attn_output": (H, HEADS * D), "ffn_gate": (WIDTH, H),
+              "ffn_up": (WIDTH, H), "ffn_down": (H, WIDTH)}
+    matrices = {f"blk.{i}.{name}": shape for i in range(LAYERS) for name, shape in shapes.items()}
+    factors = {}
+    for name, (n, k) in (matrices | {"output": (VOCAB, H)}).items():
+        blocks[name + ".weight"] = ("NVFP4", rng.integers(0, 127, (n, k // 64 * 36), np.uint8))
+        # The release shares one factor between the matrices it stores as one parent.
+        shared = name.replace("ffn_gate", "ffn_up")
+        if name.endswith(("attn_q", "attn_k", "attn_v", "attn_gate")):
+            shared = name.split(".attn_")[0]
+        factor = factors.setdefault(shared, np.float32(2e-5 * (1 + len(factors))))
+        norms[name + ".scale"] = np.array([factor], np.float32)
+        if ".ffn_" in name:
+            norms[name + ".input_scale"] = np.array([factor * 50], np.float32)
+    blocks["token_embd.weight"] = ("Q8_0", rng.integers(0, 120, (VOCAB, H // 32 * 34), np.uint8))
+    _write_gguf(tmp_path / "text.gguf", blocks, norms)
+    out = tmp_path / "gguf.ninfer"
+    with (SafetensorsSource(tmp_path / "base") as base,
+          GGUFFile(tmp_path / "text.gguf") as stored):
+        with pytest.raises(ValueError, match="does not store"):
+            matrix_source(stored, "blk.0.ffn_up.weight", (WIDTH, H))
+        model = muse_glimmer.build_model(base, gguf=stored)
+        recipe = Recipe(model)
+        muse_glimmer.muse_glimmer_gguf(model, recipe, {})
+        convert(model, recipe, out, device="cpu", rows_per_chunk=37)
+    with Artifact(out) as artifact:
+        table, _, _ = _parts(artifact, "text/token_embedding")
+        assert artifact.object(table).format == "gguf_q8_0"
+        for name, tensor, (n, k) in (("text/output_head", "output", (VOCAB, H)),
+                                     ("text/layers/1/mlp/up", "blk.1.ffn_up", (WIDTH, H)),
+                                     ("text/layers/1/mlp/down", "blk.1.ffn_down", (H, WIDTH)),
+                                     ("text/layers/1/attention/value", "blk.1.attn_v",
+                                      (KV_HEADS * D, H))):
+            rows, divisor = _nvfp4_rows(artifact, name, k)
+            factor = float(norms[tensor + ".scale"][0])
+            assert divisor == pytest.approx(1.0 / factor, rel=1e-6)
+            expected = dequantize_nvfp4(blocks[tensor + ".weight"][1])
+            assert np.array_equal(rows[:n].numpy(), expected)
+        for role in ("gate", "up"):
+            assert (_parts(artifact, f"text/layers/0/mlp/{role}")[0]
+                    == _parts(artifact, "text/layers/0/mlp/gate")[0])
 
 
 @pytest.mark.parametrize("change, message", [

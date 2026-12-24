@@ -195,6 +195,8 @@ private:
 [[nodiscard]] bool has_ablation(const artifact::Reader& reader);
 // Whether the text blocks keep a GGUF's blocks.
 [[nodiscard]] bool has_gguf_text(const artifact::Reader& reader);
+// Whether the text blocks keep packed INT4 in the tensor cores' order, which --int4-w4a8 multiplies.
+[[nodiscard]] bool has_packed_int4_text(const artifact::Reader& reader);
 
 // What `--embedding-residency auto` selects: host memory for a GGUF's BF16 table (2.5 GiB; a step
 // reads one 13 KiB row of it a token) where this host holds it (qwen3_5::host_embedding_suits), the

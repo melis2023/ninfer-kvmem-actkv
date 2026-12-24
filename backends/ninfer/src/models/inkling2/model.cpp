@@ -462,7 +462,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto materialization = std::move(binder).finish();
     StoredExpertBanks stored_experts(
         reader, expert_references,
-        {.experts = e, .width = w, .input = h, .native_rows = true});
+        {.experts = e, .width = w, .input = h, .mxfp8_rows = true});
     if (options.experts == ExpertResidency::Host) {
         order_pinned_experts(materialization, device, reader, "inkling2", stored_experts.pieces(),
                              options.expert_pinning);

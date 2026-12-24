@@ -1,10 +1,12 @@
 #include "ops/linear/q4/fractional.h"
 
 #include "core/device_launch.h"
+#include "core/device_shared_memory.h"
 #include "core/fractional_q4.cuh"
 #include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_route_lookup.h"
 #include "core/qtype.h"
+#include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 
 #include <stdexcept>
@@ -98,9 +100,9 @@ __device__ __forceinline__ unsigned packed_pair(const FractionalQ4Block& group, 
     return __bfloat16_as_ushort(v.x) | (unsigned(__bfloat16_as_ushort(v.y)) << 16);
 }
 
-// Each warp reuses one represented 16 x 16 tile across M groups of eight tokens.
+// The plain packing: each warp reuses one represented 16 x 16 tile across M groups of eight tokens.
 // Keep the full K reduction on that warp and mask the last token tile on load and store.
-template <bool Packed, class Out>
+template <class Out>
 __global__ void prompt_product(const FractionalQ4Block* weights, const B* x, Out* out, int n, int k,
                                int tokens) {
 #if __CUDA_ARCH__ >= 800
@@ -117,22 +119,11 @@ __global__ void prompt_product(const FractionalQ4Block* weights, const B* x, Out
         const auto& hi = a[8 * groups + g];
 #    pragma unroll 4
         for (int j = 0; j < 16; ++j) {
-            unsigned a0, a1, a2, a3;
-            if constexpr (Packed) {
-                const int word = 4 * (j / 2) + c;
-                const auto l = reinterpret_cast<const unsigned*>(lo.codes)[word] >> (16 * (j % 2));
-                const auto h = reinterpret_cast<const unsigned*>(hi.codes)[word] >> (16 * (j % 2));
-                a0 = packed_pair(lo, l);
-                a1 = packed_pair(hi, h);
-                a2 = packed_pair(lo, l >> 8);
-                a3 = packed_pair(hi, h >> 8);
-            } else {
-                const int pos = 8 * j + c;
-                a0 = pair(lo, pos);
-                a1 = pair(hi, pos);
-                a2 = pair(lo, pos + 4);
-                a3 = pair(hi, pos + 4);
-            }
+            const int pos = 8 * j + c;
+            const unsigned a0 = pair(lo, pos);
+            const unsigned a1 = pair(hi, pos);
+            const unsigned a2 = pair(lo, pos + 4);
+            const unsigned a3 = pair(hi, pos + 4);
 #    pragma unroll
             for (int m = 0; m < M; ++m) {
                 unsigned b0 = 0, b1 = 0;
@@ -159,6 +150,119 @@ __global__ void prompt_product(const FractionalQ4Block* weights, const B* x, Out
         }
     }
 #endif
+}
+
+// prompt_product's sums, bit for bit, for the MMA packing from staged tiles: a block takes 64 rows and
+// Columns tokens, its warps 16 rows and Columns / 2 tokens each. Two stages of 128 inputs hold the
+// codes and the activations, so 64 rows share each read of a token and Columns tokens each read of a
+// group; the weights expand once for a warp's tokens.
+constexpr int kStagedRows  = 64;
+constexpr int kStagedCodes = 64 + 16; // bytes of a row's codes, ldmatrix's rows on distinct banks
+constexpr int kStagedInput = 256 + 16;
+
+constexpr int staged_bytes(int columns) {
+    return 2 * (kStagedRows * kStagedCodes + columns * kStagedInput);
+}
+
+template <int Columns, class Out>
+__global__ void staged_product(const FractionalQ4Block* __restrict__ weights,
+                               const B* __restrict__ x, Out* __restrict__ out, int n, int k,
+                               int tokens) {
+#if __CUDA_ARCH__ >= 800
+    constexpr int M      = Columns / 16;
+    constexpr int kStage = kStagedRows * kStagedCodes + Columns * kStagedInput;
+    extern __shared__ __align__(16) unsigned char staged[];
+    const int lane = threadIdx.x % 32, r = lane / 4, c = lane % 4;
+    const int warp_row = threadIdx.x / 32 % 4, warp_token = threadIdx.x / 128;
+    const int row0 = blockIdx.x * kStagedRows, token0 = blockIdx.y * Columns;
+    const int groups = k / 256, halves = 2 * groups;
+    const auto stage = [&](int half) {
+        unsigned char* at = staged + half % 2 * kStage;
+        for (int p = threadIdx.x; p < kStagedRows * 16; p += blockDim.x) {
+            const int i = p / 16, word = p % 16;
+            if (row0 + i >= n) { break; }
+            const auto& group = weights[std::int64_t(row0 + i) * groups + half / 2];
+            cp_async<4>(at + i * kStagedCodes + word * 4, group.codes + half % 2 * 64 + word * 4);
+        }
+        at += kStagedRows * kStagedCodes;
+        for (int p = threadIdx.x; p < Columns * 16; p += blockDim.x) {
+            const int i = p / 16, piece = p % 16;
+            if (token0 + i >= tokens) { break; }
+            cp_async<16>(at + i * kStagedInput + piece * 16,
+                         x + std::int64_t(token0 + i) * k + half * 128 + piece * 8);
+        }
+        cp_commit();
+    };
+    const int row   = row0 + warp_row * 16 + r;
+    const int token = token0 + warp_token * M * 8;
+    const bool real = row0 + warp_row * 16 < n && token < tokens;
+    const auto* lo = weights + std::int64_t(row) * groups;
+    const auto* hi = lo + std::int64_t(8) * groups;
+    float result[M][4]{};
+    stage(0);
+    for (int half = 0; half < halves; ++half) {
+        cp_wait<0>();
+        __syncthreads(); // the stage has landed, and every warp has read the one before
+        if (half + 1 < halves) { stage(half + 1); }
+        if (!real) { continue; }
+        const float scale[2]  = {__half2float(lo[half / 2].scale), __half2float(hi[half / 2].scale)};
+        const float offset[2] = {__half2float(lo[half / 2].offset),
+                                 __half2float(hi[half / 2].offset)};
+        const auto widen_pair = [&](unsigned byte, int part) {
+            const auto v = __floats2bfloat162_rn((float(byte & 15) + offset[part]) * scale[part],
+                                                 (float(byte >> 4 & 15) + offset[part]) * scale[part]);
+            return __bfloat16_as_ushort(v.x) | unsigned(__bfloat16_as_ushort(v.y)) << 16;
+        };
+        const unsigned base  = smem_addr(staged + half % 2 * kStage);
+        const unsigned codes = base +
+                               (warp_row * 16 + lane / 8 % 2 * 8 + lane % 8) * kStagedCodes +
+                               lane / 16 * 16;
+        const unsigned input = base + kStagedRows * kStagedCodes +
+                               (warp_token * M * 8 + lane / 16 * 8 + lane % 8) * kStagedInput +
+                               lane / 8 % 2 * 16;
+#    pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            unsigned word[4]; // lo and hi of 32 inputs, then of the next 32
+            ldmatrix_x4(word[0], word[1], word[2], word[3], codes + part * 32);
+#    pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned l  = word[j / 2 * 2] >> (j % 2 * 16);
+                const unsigned h  = word[j / 2 * 2 + 1] >> (j % 2 * 16);
+                const unsigned a0 = widen_pair(l, 0), a1 = widen_pair(h, 1);
+                const unsigned a2 = widen_pair(l >> 8, 0), a3 = widen_pair(h >> 8, 1);
+#    pragma unroll
+                for (int m = 0; m < M; m += 2) {
+                    unsigned b0, b1, b2, b3;
+                    ldmatrix_x4(b0, b1, b2, b3,
+                                input + m * 8 * kStagedInput + part * 128 + j * 32);
+                    auto &u = result[m], &v = result[m + 1];
+                    mma_bf16(u[0], u[1], u[2], u[3], a0, a1, a2, a3, b0, b1);
+                    mma_bf16(v[0], v[1], v[2], v[3], a0, a1, a2, a3, b2, b3);
+                }
+            }
+        }
+    }
+    if (!real) { return; }
+#    pragma unroll
+    for (int m = 0; m < M; ++m) {
+#    pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int t = token + m * 8 + c * 2 + i % 2;
+            if (t < tokens) { store(out + std::int64_t(t) * n + row + i / 2 * 8, result[m][i]); }
+        }
+    }
+#endif
+}
+
+template <int Columns, class Out>
+void launch_staged(const FractionalQ4Block* a, const B* b, Out* out, int n, int k, int t,
+                   cudaStream_t stream) {
+    const unsigned tiles = unsigned(t + Columns - 1) / Columns;
+    if (tiles > 65535) { throw std::invalid_argument("fractional Q4: too many tokens"); }
+    raise_dynamic_shared_memory(staged_product<Columns, Out>, staged_bytes(Columns));
+    staged_product<Columns><<<dim3((unsigned(n) + kStagedRows - 1) / kStagedRows, tiles), 256,
+                              staged_bytes(Columns), stream>>>(a, b, out, n, k, t);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // Verification uses 8*M tokens. W warps partition whole groups and
@@ -290,10 +394,17 @@ void launch(const Tensor& x, const Weight& w, Out* out, cudaStream_t stream) {
             } else {
                 matrix_product<2, 4, Packed, Steps><<<rows, 128, 0, stream>>>(a, b, out, w.n, w.k, t);
             }
+        } else if constexpr (Packed) {
+            const int whole = t % 64 <= 32 ? t / 64 * 64 : t;
+            if (whole > 0) { launch_staged<64>(a, b, out, w.n, w.k, whole, stream); }
+            if (whole < t) {
+                launch_staged<32>(a, b + std::int64_t(whole) * w.k,
+                                  out + std::int64_t(whole) * w.n, w.n, w.k, t - whole, stream);
+            }
         } else {
             const unsigned tiles = (unsigned(t) + 63) / 64;
             if (tiles > 65535) { throw std::invalid_argument("fractional Q4: too many tokens"); }
-            prompt_product<Packed><<<dim3((rows + 3) / 4, tiles), 128, 0, stream>>>(a, b, out, w.n, w.k, t);
+            prompt_product<<<dim3((rows + 3) / 4, tiles), 128, 0, stream>>>(a, b, out, w.n, w.k, t);
         }
     }
     CUDA_CHECK(cudaGetLastError());
@@ -314,18 +425,23 @@ void product(const Tensor& x, const Weight& w, Out* out, cudaStream_t stream) {
 } // namespace
 
 void validate_fractional_q4(int n, int k, LinearPolicy policy) {
-    if (k <= 0 || k % 256 || n <= 0 || n % 16 || policy != LinearPolicy::A16Only) {
-        throw std::invalid_argument(
-            "fractional Q4: expected A16, complete 16-row tiles and 256-column groups");
+    if (k <= 0 || k % 256 || n <= 0 || n % 16 ||
+        (policy != LinearPolicy::A16Only && policy != LinearPolicy::AllowA8Int)) {
+        throw std::invalid_argument("fractional Q4: expected A16 or integer A8, complete 16-row "
+                                    "tiles and 256-column groups");
     }
 }
 
 void fractional_q4(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
-                   cudaStream_t stream) {
+                   WorkspaceArena* workspace, cudaStream_t stream) {
     validate_fractional_q4(w.n, w.k, policy);
     if (w.layout != QuantLayout::RowBlocks || !w.qdata ||
         reinterpret_cast<std::uintptr_t>(w.qdata) % 4 || w.group != 256) {
         throw std::invalid_argument("fractional Q4: invalid row blocks");
+    }
+    if (policy == LinearPolicy::AllowA8Int && workspace != nullptr &&
+        w.qtype == QType::FRACTIONAL_Q4_G256_MMA) {
+        return fractional_q4_int8(x, w, out, *workspace, stream);
     }
     if (out.dtype == DType::FP32) {
         product(x, w, static_cast<float*>(out.data), stream);

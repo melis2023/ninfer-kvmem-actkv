@@ -8,6 +8,7 @@ import pytest
 from tools.convert import flint
 from tools.convert.sources.gguf import TYPE_BF16, TYPE_F32, GGUFFile, write_gguf
 
+TYPE_Q4_0 = 2
 TYPE_Q8_0 = 8
 TYPE_Q5_K = 13
 
@@ -34,6 +35,13 @@ def _hf_config(**overrides):
 
 def _q8_0(generator, rows, columns):
     blocks = generator.integers(0, 256, size=(rows, columns // 32, 34), dtype=np.uint8)
+    scales = generator.uniform(0.01, 0.02, size=(rows, columns // 32)).astype(np.float16)
+    blocks[:, :, :2] = scales.view(np.uint8).reshape(rows, columns // 32, 2)
+    return blocks.reshape(rows, -1)
+
+
+def _q4_0(generator, rows, columns):
+    blocks = generator.integers(0, 256, size=(rows, columns // 32, 18), dtype=np.uint8)
     scales = generator.uniform(0.01, 0.02, size=(rows, columns // 32)).astype(np.float16)
     blocks[:, :, :2] = scales.view(np.uint8).reshape(rows, columns // 32, 2)
     return blocks.reshape(rows, -1)
@@ -66,9 +74,10 @@ def _gguf_kv(**overrides):
     return kv
 
 
-def _release(tmp_path, kv=None):
+def _release(tmp_path, kv=None, up=None):
     """A three-block Flint release (dense full, MoE sliding, MoE full): the HF text files and a
-    GGUF in llama.cpp's naming. Block 2's experts are Q5_K, everything else Q8_0."""
+    GGUF in llama.cpp's naming. Block 2's experts are Q5_K, everything else Q8_0, but the `up`
+    matrices Q4_0 on request, as a mixed-format GGUF stores them."""
     hf = tmp_path / "hf"
     hf.mkdir()
     (hf / "config.json").write_text(json.dumps(_hf_config()))
@@ -85,6 +94,8 @@ def _release(tmp_path, kv=None):
     tensors, stored = [], {}
 
     def block(name, shape, rows, kind=TYPE_Q8_0):
+        if up == TYPE_Q4_0 and ".ffn_up" in name:
+            rows, kind = _q4_0(generator, len(rows), HIDDEN), TYPE_Q4_0
         tensors.append((name, shape, kind, rows.tobytes()))
         stored[name] = rows
 
@@ -210,3 +221,30 @@ def test_the_artifact_keeps_the_gguf_rows_and_interleaves_each_experts_gate_and_
             assert np.array_equal(router, stored[g + "ffn_gate_inp.weight"].reshape(-1))
         sinks = np.frombuffer(stored_bytes("text/layers/1/attention/sinks"), dtype=np.float32)
         assert np.array_equal(sinks, stored["blk.1.attn_sinks.weight"])
+
+
+def test_gate_and_up_in_different_formats_are_banks_and_matrices_of_their_own(tmp_path):
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    hf, path, stored = _release(tmp_path, up=TYPE_Q4_0)
+    output = tmp_path / "flint.ninfer"
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf:
+        model = flint.build_model(base, gguf)
+        recipe = Recipe(model)
+        flint.flint_gguf(model, recipe, {"base": base, "gguf": gguf})
+        convert(model, recipe, output, device="cpu", rows_per_chunk=96)
+    with Artifact(output) as artifact:
+        bindings = artifact.directory.bindings
+        pairs = [("text/layers/0/mlp/", "blk.0.ffn_{}.weight")]
+        for layer in (1, 2):
+            pairs += [(f"text/layers/{layer}/moe/", f"blk.{layer}.ffn_{{}}_exps.weight"),
+                      (f"text/layers/{layer}/moe/shared_", f"blk.{layer}.ffn_{{}}_shexp.weight")]
+            assert f"text/layers/{layer}/moe/gate_up" not in bindings
+        for name, tensor in pairs:
+            for part in ("gate", "up"):
+                binding = bindings[name + part]
+                assert (artifact.read_object(binding["object"])
+                        == stored[tensor.format(part)].tobytes())

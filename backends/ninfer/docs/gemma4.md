@@ -31,9 +31,9 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   integer matrix kernels for prompt chunks and other wider calls, the
   expert products over the routed experts only. A mixed-format GGUF of the same model (a Q4_K_M
   quantization with Q6_K values, Q6_K MLP up projections beside Q4_K gates, Q5_0 or Q8_0 expert
-  down projections) converts and runs the same way, each matrix in its own format: an MLP's gate
-  and up are one parent under the fused kernel where their formats match, and two products where
-  they differ.
+  down projections; Q5_1 down projections in Unsloth's UD-Q4_K_M; BF16 experts in its UD-Q8_K_XL)
+  converts and runs the same way, each matrix in its own format: an MLP's gate and up are one
+  parent under the fused kernel where their formats match, and two products where they differ.
 - **The full-attention cache holds values only.** Those blocks' keys are their values times the
   key norm's gamma, rotated: the cache keeps V (10 KiB per token for the five blocks) and the
   attention derives each key from it as it reads it, with the same rotations the keys were stored
@@ -790,8 +790,8 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   at most half the process's CPUs). The CPU computes GeGLU over the [gate; up] rows, the BF16 middle
   quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
   fixed-point sums ([the CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share) describes the arithmetic),
-  so outputs do not depend on the split. Q2_0, Q4_0, Q5_0, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
-  IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 blocks have CPU
+  so outputs do not depend on the split. Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K,
+  Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 blocks have CPU
   products; other layers copy every miss. An expert the CPU computed takes no slot; the cache's
   rounds decide whether it enters. A decode or verification call of 9 to 64 tokens has a CPU share
   when its experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix

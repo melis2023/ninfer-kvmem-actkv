@@ -299,6 +299,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.max_context              = options.max_context;
     engine_options.kv_capacity              = options.kv_capacity;
     engine_options.kv_page_budget_mib         = options.kv_page_budget_mib;
+    engine_options.muse_kv_host_vmm            = options.muse_kv_host_vmm;
     engine_options.qsa_indexer_dtype          = options.qsa_indexer_dtype;
     engine_options.kvmem                    = options.kvmem;
     engine_options.max_concurrency          = options.max_concurrency;

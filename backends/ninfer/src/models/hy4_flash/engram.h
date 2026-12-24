@@ -1,7 +1,7 @@
 #pragma once
 
 // The Engram table and n-gram hasher of Tencent Hy4-Flash. Reuses qwen4_exp::NgramTableReader
-// for SSD/RAM/hot-row reads and supports gguf_q4_0, gguf_iq4_nl and gguf_q8_0 row formats.
+// for SSD/RAM/hot-row reads; ops::ngram_embed_rows decodes the rows in any format it supports.
 
 #include "artifact/reader.h"
 #include "core/qtype.h"

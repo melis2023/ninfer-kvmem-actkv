@@ -1624,12 +1624,12 @@ void bf16_experts_case(int tokens, int rows, int k_, int x_div, int experts, std
                    " pairs alone " + (apart ? "the same bits" : "DIFFER"));
     }
 
-    // bf16_rows_f32 of some table rows (the expert bank as a [experts rows][k] table).
+    // gguf::bf16_rows of some table rows (the expert bank as a [experts rows][k] table).
     const std::vector<std::int32_t> pick{0, 7, rows * experts - 1, 3};
     DeviceBuffer d_pick = upload(pick), d_rows(pick.size() * std::size_t(k_ + 16) * 4);
-    k::bf16_rows_f32(as<bf16>(d_w), k_, as<std::int32_t>(d_pick), int(pick.size()),
-                     as<float>(d_rows), k_ + 16, nullptr);
-    sync("bf16_rows_f32");
+    ops::gguf::bf16_rows(as<bf16>(d_w), k_, as<std::int32_t>(d_pick), int(pick.size()),
+                         as<float>(d_rows), k_ + 16, nullptr);
+    sync("bf16_rows");
     const auto table_rows = download<float>(d_rows, pick.size() * std::size_t(k_ + 16));
     std::size_t wrong = 0;
     for (std::size_t i = 0; i < pick.size(); ++i) {
@@ -1638,7 +1638,7 @@ void bf16_experts_case(int tokens, int rows, int k_, int x_div, int experts, std
                      __bfloat162float(w[std::size_t(pick[i]) * k_ + j]);
         }
     }
-    report(wrong == 0, "bf16_rows_f32 of " + std::to_string(pick.size()) + " rows of width " +
+    report(wrong == 0, "bf16_rows of " + std::to_string(pick.size()) + " rows of width " +
                            std::to_string(k_) + ": " + std::to_string(wrong) + " values differ");
 }
 
@@ -1866,7 +1866,10 @@ std::vector<std::uint8_t> expert_blocks(QType q, int rows, int depth, std::mt199
             continue;
         }
         std::memcpy(&bytes[at], &h, 2);
-        if (q == QType::GGUF_Q4_K || q == QType::GGUF_Q5_K) { std::memcpy(&bytes[at + 2], &h, 2); }
+        if (q == QType::GGUF_Q4_K || q == QType::GGUF_Q5_K || q == QType::GGUF_Q4_1 ||
+            q == QType::GGUF_Q5_1) {
+            std::memcpy(&bytes[at + 2], &h, 2);
+        }
     }
     return bytes;
 }
@@ -2163,6 +2166,8 @@ int main() {
         cpu_experts_case("IQ2_S/IQ4_NL", QType::GGUF_IQ2_S, QType::GGUF_IQ4_NL, false, 4, rng);
         cpu_experts_case("IQ3_XXS/IQ4_NL", QType::GGUF_IQ3_XXS, QType::GGUF_IQ4_NL, false, 5, rng);
         cpu_experts_case("IQ3_S/Q2_0", QType::GGUF_IQ3_S, QType::GGUF_Q2_0, false, 8, rng);
+        cpu_experts_case("Q1_0/Q1_0", QType::GGUF_Q1_0, QType::GGUF_Q1_0, false, 4, rng);
+        cpu_experts_case("Q4_1/Q5_1", QType::GGUF_Q4_1, QType::GGUF_Q5_1, false, 5, rng);
         // A wide decode call (an ordinary round of 9..64 requests) on the vector kernels.
         cpu_experts_case("NVFP4/NVFP4", QType::GGUF_NVFP4, QType::GGUF_NVFP4, true, 64, rng);
         cpu_experts_case("IQ4_XS/IQ4_NL", QType::GGUF_IQ4_XS, QType::GGUF_IQ4_NL, false, 17, rng);

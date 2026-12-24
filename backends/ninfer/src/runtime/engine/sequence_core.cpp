@@ -378,7 +378,10 @@ struct SequenceCore<Instance>::Impl {
     std::thread worker;
 
     Impl(Instance& i, DeviceContext& d, const EngineOptions& options)
-        : instance(i), device(d), max_context(options.max_context), kv_cache(options.kv_cache),
+        // Use the capacity actually granted by the model instance, rather than the requested
+        // Engine max_context. This keeps speculative rows and admission within the model's
+        // physical KV capacity.
+        : instance(i), device(d), max_context(i.capacity), kv_cache(options.kv_cache),
           max_outstanding(std::size_t(options.max_concurrency) + options.max_pending_requests),
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
@@ -402,6 +405,9 @@ struct SequenceCore<Instance>::Impl {
             // Each draft is a step of the drafter's own, so the narrowest width is one.
             mtp_controller.emplace();
             mtp_controller->reset(model_drafts, 1);
+            if constexpr (requires { i.costly_drafts; }) {
+                mtp_controller->avoid(i.costly_drafts.first, i.costly_drafts.second);
+            }
         }
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights are loaded when it is

@@ -5,6 +5,11 @@
 // happens whatever the Use's policy says -- and accumulates in FP32: ggml's vector kernel through
 // eight columns (PTQ1_0's own kernels through gguf::vector_columns), its integer tensor-core kernel
 // above.
+//
+// A mixed-format GGUF keeps some matrices in BF16 (or F16, stored as BF16). gguf_project, gguf_linear,
+// gguf_linear_add, gguf_swiglu, gguf_embedding and table_rows take those too: a BF16 matrix multiplies
+// the BF16 activation as ops::linear does, unquantized. The functions that take only a quantized
+// activation (gguf_vector_project) do not.
 
 #include "core/arena.h"
 #include "core/graph_branch.h"
@@ -25,6 +30,9 @@ namespace ninfer::ops::detail {
 
 // Throws unless `w` is a resident GGUF matrix over whole blocks.
 void require_gguf(const Weight& w, const char* label);
+
+// Whether a GGUF family runs a matrix of this format: a GGUF block format or BF16.
+[[nodiscard]] bool gguf_or_bf16(QType format) noexcept;
 
 enum class GgufEpilogue {
     Store,       // out = W x
@@ -132,5 +140,12 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
 
 // Gather of token-table rows: out[:, i] = W[ids[i], :] as BF16.
 void gguf_embedding(const Weight& table, const Tensor& ids, Tensor& out, cudaStream_t stream);
+
+// Rows ids[0, n) of a GGUF or BF16 table, `stride` values apart: every value exact in FP32, or in
+// BF16.
+void table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, float* out,
+                std::int64_t stride, cudaStream_t stream);
+void table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, __nv_bfloat16* out,
+                std::int64_t stride, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

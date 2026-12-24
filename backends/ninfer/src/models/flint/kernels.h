@@ -182,14 +182,16 @@ __host__ __device__ inline int f16_sum_exponent(float largest) {
 // (width % 32 == 0). With `weights` [pairs], a row whose largest sum of 32 values (r = 32i to
 // 32i + 31) passes kF16SumLimit is written times 2^-k, the least power of two that brings it under
 // the limit, and weights[p] is multiplied by 2^k: both factors are exact, so the weighted down
-// product is unchanged and its activation's F16 sums stay finite.
+// product is unchanged and its activation's F16 sums stay finite. With `split`, x holds the gate
+// rows of every pair and then their up rows, [pairs][width] each.
 void swiglu_rows(const float* x, int pairs, int width, __nv_bfloat16* out, float* weights,
-                 cudaStream_t stream);
+                 cudaStream_t stream, bool split = false);
 // swiglu_rows's middles without `weights` as the down product's matrix activation `out` of plan
 // `plan` (gguf::moe_matrix_activation of the down type over width, one without F16 sums): the
 // bytes gguf::quantize_moe_matrix_activation writes from them in `routing`'s order.
 void swiglu_matrix(const float* x, int pairs, int width, const ops::gguf::MoeMatrixActivation& plan,
-                   const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
+                   const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                   bool split = false);
 
 // The vector activation (Q8Rows of [pairs][width]) of a decode or verification call's BF16 middle
 // rows [pairs][width] for a down product whose vector dot reads the F16 sums

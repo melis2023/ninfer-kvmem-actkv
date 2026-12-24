@@ -21,7 +21,8 @@ void slice_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_begi
     const bool delta = w.format == QType::GGUF_IQ1_S;
     const bool six   = w.format == QType::GGUF_Q6_K || w.format == QType::GGUF_Q3_K ||
                      w.format == QType::GGUF_NVFP4;
-    const bool min   = w.format == QType::GGUF_Q4_K || w.format == QType::GGUF_Q5_K;
+    const bool min   = w.format == QType::GGUF_Q4_K || w.format == QType::GGUF_Q5_K ||
+                     w.format == QType::GGUF_Q4_1 || w.format == QType::GGUF_Q5_1;
     const bool mins  = w.format == QType::GGUF_Q2_K;
     std::vector<float> lanes(std::size_t(tokens) * 32);
     GgufCpuSlice slice;

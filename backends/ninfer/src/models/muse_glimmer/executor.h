@@ -82,6 +82,8 @@ struct ExecutorOptions {
     // The blocks' and the vision tower's NVFP4 projections take int8 activations on the int8
     // tensor cores (W4A8, --nvfp4-w4a8-int) at every width, in place of their A16 or A4 routes.
     bool nvfp4_int8 = false;
+    // The blocks' and the head's packed INT4 projections take INT8 activations (--int4-w4a8).
+    bool int4_int8 = false;
     // Prompt passes (prompt chunks and causal scoring) run the blocks' NVFP4 projections on the
     // int8 tensor cores as nvfp4_int8 does; decode, drafted verification, the head and the vision
     // tower keep their routes (--fast-prefill, on the cards where that is faster).
@@ -91,9 +93,11 @@ struct ExecutorOptions {
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // full-attention rows (0: each sequence owns rows for its whole context; --kv-page-budget).
     std::uint64_t kv_page_budget_bytes = 0;
-    // Pinned host memory the KV page pool may keep spilled granules in (KVMem's Host tier,
-    // --kvmem-host-mib); 0 keeps every granule on the device.
+    // KVMem Host tier granules attached to the shared device KV page pool.
     std::uint64_t kv_host_bytes = 0;
+    std::uint32_t kvmem_device_tokens = 0;
+    // Host-VMM backed global KV; prompt/decode attention must use the executor's VRAM staging.
+    bool kv_host_vmm = false;
     // Prompt rows of the largest image and of a video's largest pair of frames (0: none); with
     // either, the model's vision tower encodes the prompts' media.
     std::uint32_t image_cells = 0;
@@ -118,8 +122,6 @@ struct ExecutorMemory {
     // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
     // sequence holds with the whole pool.
     std::uint32_t kv_pages          = 0;
-    // Of the pool's pages, those now in the Host tier (KVMem's --kvmem-host-mib).
-    std::uint32_t kv_host_pages     = 0;
     std::uint64_t kv_page_bytes     = 0;
     std::uint32_t kv_page_positions = 0;
     std::uint64_t workspace_bytes = 0;

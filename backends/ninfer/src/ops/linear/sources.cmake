@@ -1,6 +1,7 @@
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/linear.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/q4/fractional.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/q4/fractional_int8.cu"
   "${CMAKE_CURRENT_LIST_DIR}/part_projection.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/common/route_table.cpp"
 )

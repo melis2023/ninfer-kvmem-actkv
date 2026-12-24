@@ -165,3 +165,109 @@ def test_a_split_refuses_a_repeated_tensor_and_a_wrong_count(tmp_path):
         open_gguf(shards[0])
     with pytest.raises(ValueError, match="first shard"):
         GGUFSplit(shards[1])
+
+
+def _q2_0_values(blocks: np.ndarray) -> np.ndarray:
+    """ggml's dequantize_row_q2_0: (code - 1) d, four codes a byte, low bits first."""
+
+    out = []
+    for block in blocks.reshape(-1, 18):
+        d = float(np.frombuffer(block[:2].tobytes(), dtype="<f2")[0])
+        out += [(((int(block[2 + j // 4]) >> (2 * (j % 4))) & 3) - 1) * d for j in range(64)]
+    return np.array(out)
+
+
+def _tq2_0_values(blocks: np.ndarray) -> np.ndarray:
+    """ggml's dequantize_row_tq2_0 (TQ2_0 blocks of 66 bytes)."""
+
+    out = []
+    for block in blocks.reshape(-1, 66):
+        d = float(np.frombuffer(block[64:].tobytes(), dtype="<f2")[0])
+        for j in range(0, 64, 32):
+            for digit in range(4):
+                out += [(((int(block[j + m]) >> (2 * digit)) & 3) - 1) * d for m in range(32)]
+    return np.array(out)
+
+
+def _base3_values(block: np.ndarray, stages, d: float) -> list[float]:
+    """The staged base-3 digits of ggml's dequantize_row_tq1_0 and _ptq1_0."""
+
+    out, at = [], 0
+    for width, digits in stages:
+        for digit in range(digits):
+            for m in range(width):
+                q = int(block[at + m]) * 3**digit & 0xFF
+                out.append((((q * 3) >> 8) - 1) * d)
+        at += width
+    return out
+
+
+def test_ternary_types_become_q2_0_blocks_of_the_same_values(tmp_path):
+    rng = np.random.default_rng(34)
+    rows, columns = 3, 512
+
+    def scale(count):
+        words = rng.uniform(-0.02, 0.02, size=count).astype("<f2")
+        return words[:, None].view(np.uint8)
+
+    # Five digits of 243 values a byte, as quantize_row_tq1_0 writes them.
+    base3 = (rng.integers(0, 243, size=(rows * 2, 52)) * 256 + 242) // 243
+    tq1 = np.concatenate([base3.astype(np.uint8), scale(rows * 2)], axis=1)
+    codes = rng.integers(0, 3, size=(rows * 2, 64, 4), dtype=np.uint8)
+    tq2 = np.concatenate([codes[..., 0] | codes[..., 1] << 2 | codes[..., 2] << 4 | codes[..., 3] << 6,
+                          scale(rows * 2)], axis=1)
+    base3 = (rng.integers(0, 243, size=(rows * 4, 26)) * 256 + 242) // 243
+    ptq1 = np.concatenate([base3.astype(np.uint8), scale(rows * 4)], axis=1)
+    path = tmp_path / "ternary.gguf"
+    write_gguf(path, {"general.architecture": "test"}, [
+        ("tq1", (rows, columns), 34, tq1.tobytes()),
+        ("tq2", (rows, columns), 35, tq2.tobytes()),
+        ("blk.0.ffn_up_exps.weight", (rows, columns), 143, ptq1.tobytes()),
+        ("dense", (rows, columns), 143, ptq1.tobytes()),
+    ])
+    want = {
+        "tq1": np.array(sum((_base3_values(b, ((32, 5), (16, 5), (4, 4)),
+                                           float(b[52:].copy().view("<f2")[0])) for b in tq1), [])),
+        "tq2": _tq2_0_values(tq2),
+        "blk.0.ffn_up_exps.weight": np.array(
+            sum((_base3_values(b, ((16, 5), (8, 5), (2, 4)),
+                               float(b[26:].copy().view("<f2")[0])) for b in ptq1), [])),
+    }
+    with GGUFFile(path) as gguf:
+        assert not gguf.truncated()
+        assert gguf.info("dense").type_name == "PTQ1_0"
+        assert np.array_equal(gguf.tensor_bytes("dense"), ptq1.reshape(-1))
+        for name, values in want.items():
+            info = gguf.info(name)
+            assert (info.type_name, info.nbytes) == ("Q2_0", rows * columns // 64 * 18)
+            whole = gguf.tensor_bytes(name)
+            assert np.array_equal(_q2_0_values(whole), values)
+            assert np.array_equal(gguf.read_blocks(name, 1, 3), whole.reshape(rows, -1)[1:3])
+            assert np.array_equal(gguf.tensor_bytes(name, 77, 301), whole[77:301])
+
+
+def test_f8_e4m3_values_become_bf16_words(tmp_path):
+    codes = np.array([c for c in range(256) if c & 0x7F != 0x7F] + [0, 0], dtype=np.uint8)
+    path = tmp_path / "fp8.gguf"
+    write_gguf(path, {"general.architecture": "test"},
+               [("w", (4, 64), 43, codes.tobytes()), ("nan", (2,), 43, bytes((1, 0xFF)))])
+    want = []
+    for code in codes.tolist():
+        exponent, mantissa = (code >> 3) & 15, code & 7
+        magnitude = mantissa * 2.0**-9 if exponent == 0 else (1 + mantissa / 8) * 2.0 ** (exponent - 7)
+        want.append(-magnitude if code & 0x80 else magnitude)
+    with GGUFFile(path) as gguf:
+        assert gguf.info("w").type_id == TYPE_BF16
+        assert np.array_equal(gguf.read_direct("w").reshape(-1), np.array(want, dtype=np.float32))
+        assert np.array_equal(np.signbit(gguf.read_direct("w").reshape(-1)), codes >= 0x80)
+        assert np.array_equal(gguf.read_bf16_words("w", 1, 3), gguf.read_bf16_words("w")[1:3])
+        with pytest.raises(ValueError, match="finite"):
+            gguf.tensor_bytes("nan")
+
+
+@pytest.mark.parametrize(("type_id", "message"), [
+    (9, r"ggml type 9 \(Q8_1\) holds no weights"), (15, "Q8_K"), (28, "F64"), (99, "unknown ggml type 99"),
+])
+def test_types_without_a_weight_product_are_named(type_id, message):
+    with pytest.raises(ValueError, match=message):
+        gguf_module.TensorInfo("w", (2, 256), type_id, 0).nbytes

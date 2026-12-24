@@ -38,11 +38,6 @@ void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_
                                 int a_head_stride, int a_token_stride, const __nv_bfloat16* b,
                                 float* out, int out_head_stride, int out_token_stride,
                                 cudaStream_t stream);
-
-// Copy token embeddings [T][H] from BF16 table [vocab][H] into stream 0 of h [T][S][H] FP32.
-void gather_bf16_to_f32(const __nv_bfloat16* table, const std::int32_t* tokens, int count,
-                        int hidden, std::int64_t dst_stride, float* dst, cudaStream_t stream);
-
 // h[t][s] = h[t][0] for s = 1..streams-1.
 void expand_streams(float* h, int tokens, int streams, int hidden, cudaStream_t stream);
 
@@ -197,11 +192,10 @@ void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream);
 void mla_gate_mul(const float* attn, const float* gate, int tokens, int width, __nv_bfloat16* out,
                   cudaStream_t stream);
 
-// Decode Engram table rows (`Q4_0`, `IQ4_NL`, or `Q8_0`), RMS-norm each row (eps = kEngramEps),
-// multiply by lookup_norm[col][d] and valid[t], store BF16 [T][n_cols * head_dim].
-void engram_decode_norm(QType format, const std::uint8_t* raw_rows, int row_bytes, int tokens,
-                        int n_cols, int head_dim, const float* lookup_norm,
-                        const std::uint8_t* valid, __nv_bfloat16* out, cudaStream_t stream);
+// RMS-norm each decoded Engram table row (FP32 [T][n_cols][head_dim], eps = kEngramEps), multiply
+// by lookup_norm[col][d] and valid[t], store BF16 [T][n_cols * head_dim].
+void engram_norm(const float* rows, int tokens, int n_cols, int head_dim, const float* lookup_norm,
+                 const std::uint8_t* valid, __nv_bfloat16* out, cudaStream_t stream);
 
 // Apply Engram delta in place to residual streams h[T][S][H]:
 //   kv_full = kv + kv_b  ([T][S+1][H]), key = kv_full[:S], value = kv_full[S]
@@ -230,14 +224,17 @@ void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int 
 void swiglu(const float* gate, const float* up, int rows, int width, __nv_bfloat16* out,
             cudaStream_t stream);
 
-// Clamped SwiGLU (routed experts): out = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)).
+// Clamped SwiGLU (routed experts): out = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)). With
+// `split`, x holds the gate rows of every pair and then their up rows, [pairs][width] each
+// (x_stride = width).
 void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, float limit,
                     const float* scale, int per_token, __nv_bfloat16* out, std::int64_t out_stride,
-                    cudaStream_t stream);
+                    cudaStream_t stream, bool split = false);
 
 void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
                            int per_token, const ops::gguf::MoeMatrixActivation& plan,
-                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream);
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream,
+                           bool split = false);
 
 // y[t] = sum_k weights[t*top_k+k] * rows[t*top_k+k] (or from 2^-32 fixed-point sums).
 void moe_combine_replace(float* y, int tokens, int width, const float* rows, const float* weights,

@@ -411,10 +411,6 @@ void situ_matrix(const float* gu, std::int64_t stride, int pairs, int width,
                  const ops::gguf::MoeMatrixActivation& plan, const ops::gguf::MoeRouting& routing,
                  void* out, cudaStream_t stream);
 
-// Rows ids[0, rows) of a BF16 table [*][k] as FP32 rows `out_stride` apart, exactly.
-void bf16_rows_f32(const __nv_bfloat16* table, int k, const std::int32_t* ids, int rows,
-                   float* out, std::int64_t out_stride, cudaStream_t stream);
-
 // out = bf16(cap tanh(in / cap)) for `n` logits.
 void softcap_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, float cap,
                   cudaStream_t stream);

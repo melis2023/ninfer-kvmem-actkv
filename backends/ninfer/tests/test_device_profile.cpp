@@ -177,8 +177,10 @@ void test_compiled_table_names_catalog_schedules() {
         const auto& sparse =
             ninfer::calibration::calibration_candidates("gguf_moe_columns/q5_k/whole", tier);
         expect(dense == std::vector<std::string>{"four", "eight"} &&
-                   sparse == std::vector<std::string>{"one"},
-               "dense Q5_K tiles and sparse MoE columns have separate schedules");
+                   sparse == std::vector<std::string>{"one"} &&
+                   ninfer::calibration::calibration_candidates("gguf_vector/q5_k", tier) ==
+                       std::vector<std::string>{"scalar", "cooperative"},
+               "dense Q5_K tiles, cooperative Q5_K loads and sparse MoE columns have separate schedules");
         const std::string& digest = ninfer::calibration::calibration_route_catalog_digest(tier);
         expect(digest.size() == 16 &&
                    digest.find_first_not_of("0123456789abcdef") == std::string::npos,

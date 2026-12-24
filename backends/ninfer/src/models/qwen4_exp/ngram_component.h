@@ -23,7 +23,7 @@ namespace ninfer::models::qwen4_exp {
 
 struct NgramTableSource {
     NgramTableLayout layout;
-    ops::NgramRowFormat format = ops::NgramRowFormat::Bf16;
+    QType format = QType::BF16; // of the rows the reader returns (ops::ngram_embed_rows)
     std::optional<NgramProfile> hot_profile;
     // The selected table's descriptor, and the one the model's component names; they differ when
     // another table of the same shape stands in for the model's.

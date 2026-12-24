@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace ninfer::runtime {
 
@@ -47,6 +48,9 @@ struct MuseGlimmerInstance {
     std::uint64_t draft_bytes() const { return 0; }
 
     std::unique_ptr<models::muse_glimmer::Model> model;
+    // Draft widths a lone request's adaptive rounds step over, first to last (none where last is
+    // below first).
+    std::pair<std::uint32_t, std::uint32_t> costly_drafts{1, 0};
     models::qwen3_5::Frontend frontend;
     std::unique_ptr<Executor> executor;
     std::uint32_t capacity             = 0;

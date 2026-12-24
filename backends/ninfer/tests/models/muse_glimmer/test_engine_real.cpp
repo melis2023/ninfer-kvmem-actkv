@@ -267,9 +267,10 @@ void check_drafting(const char* artifact) {
         const int capability = 10 * major + minor;
         const bool gguf      = models::muse_glimmer::has_gguf_text(artifact::Reader(artifact));
         const std::uint32_t width =
-            gguf ? (capability >= 89 ? 4U : 3U) : (capability >= 70 ? 7U : 4U);
+            gguf ? (capability >= 80 ? 15U : 3U) : (capability >= 70 ? 7U : 4U);
+        const auto policy = gguf && capability >= 80 ? MtpDraftPolicy::Adaptive : MtpDraftPolicy::Fixed;
         expect(chosen.backend == SpeculativeBackend::DFlash2 && chosen.draft_tokens == width &&
-                   !chosen.draft_min_p &&
+                   chosen.mtp_policy == policy && !chosen.draft_min_p &&
                    chosen.lookup_ngram == SpeculativeOptions::kAutomaticLookupNgram,
                "automatic drafting chooses DFlash2 without a floor, a context lookup beside it");
         const auto result = engine.generate(engine.prepare(prompt), greedy(128, false));
@@ -336,6 +337,37 @@ void check_drafting(const char* artifact) {
            "Gumbel sampling with DFlash2 runs drafted rounds");
     expect(first.generated_token_ids == second.generated_token_ids,
            "Gumbel sampling with DFlash2 gives the same tokens for the same seed");
+}
+
+// KVMem gives Muse a B+R device window even when the requested model context is larger.
+// Exercise generation close to that physical boundary with DFlash2 enabled: the sequence core
+// must stop at the granted capacity instead of submitting an over-wide verify to the worker.
+void check_kvmem_capacity(const char* artifact) {
+    EngineOptions options            = base(artifact, 1);
+    options.max_context              = 8192;
+    options.prefill_chunk            = 128;
+    options.kvmem.selected_tokens    = 256;
+    options.kvmem.reserve_tokens     = 256;
+    options.kvmem.host_bytes         = 1ULL << 30;
+    options.kv_capacity              = KvCapacityPolicy::explicit_capacity(512);
+    options.speculative.backend      = SpeculativeBackend::DFlash2;
+    options.speculative.draft_tokens = 4;
+    Engine engine(options);
+    auto prompt = engine.prepare_tokens(raw_prompt(480, 73), false);
+    const auto result = engine.generate(std::move(prompt), greedy(64, true));
+    std::cout << nlohmann::json{{"kind", "kvmem-capacity"},
+                                {"capacity", engine.memory_summary().max_context},
+                                {"generated", result.generated_token_ids.size()},
+                                {"finish", int(result.finish_reason)},
+                                {"drafted", result.speculative.drafted_tokens}}
+                     .dump()
+              << std::endl;
+    expect(engine.memory_summary().max_context == 512,
+           "Muse KVMem reports its B+R logical capacity");
+    expect(result.finish_reason == FinishReason::ContextCapacity &&
+               result.generated_token_ids.size() <= 33,
+           "DFlash2 stops generation at the KVMem window boundary");
+    expect(!engine.has_failed(), "KVMem context exhaustion does not fail the Muse Engine");
 }
 
 void check_thinking_budget(const char* artifact) {
@@ -501,6 +533,7 @@ int main() {
         check_kv(artifact);
         check_prefix_reuse(artifact);
         check_drafting(artifact);
+        check_kvmem_capacity(artifact);
         check_thinking_budget(artifact);
         check_tool_calls(artifact);
         const char* image = std::getenv("NINFER_MUSE_IMAGE");

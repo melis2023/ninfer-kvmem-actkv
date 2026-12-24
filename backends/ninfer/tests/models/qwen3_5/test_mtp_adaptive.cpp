@@ -58,6 +58,13 @@ void costs_are_measured_then_scaled() {
     require(std::abs(costs.cost(1, 3) - 0.030F) < 1e-6F, "a measured width reports its seconds");
     require(std::abs(costs.cost(1, 1) - 0.030F * shape_one / shape_three) < 1e-6F,
             "an unmeasured width scales from the measured one");
+    for (int round = 0; round < 8; ++round) { costs.observe(1, 5, round < 2 ? 0.150 : 0.040); }
+    require(std::abs(costs.cost(1, 5) - 0.040F) < 1e-6F,
+            "the rounds that prepare a width's graph entered its cost");
+    costs.requests_changed();
+    for (int round = 0; round < 3; ++round) { costs.observe(1, 3, 0.015); }
+    require(std::abs(costs.cost(1, 5) - 0.020F) < 1e-6F,
+            "a shorter context's rounds did not rescale the other widths");
     require(costs.cost(2, 3) == shape_three, "batch sizes are measured separately");
 }
 
@@ -70,8 +77,10 @@ struct Simulation {
 // round at a width, `seconds` its cost.
 template <typename Accept, typename Seconds>
 Simulation simulate(std::uint32_t maximum, Accept accept, Seconds seconds,
-                    std::uint32_t floor = 3) {
+                    std::uint32_t floor = 3, std::uint32_t avoid_first = 1,
+                    std::uint32_t avoid_last = 0) {
     MtpAdaptiveBatchController controller;
+    controller.avoid(avoid_first, avoid_last);
     controller.reset(maximum, floor);
     MtpAdaptiveSignal signal;
     Simulation out;
@@ -81,6 +90,7 @@ Simulation simulate(std::uint32_t maximum, Accept accept, Seconds seconds,
     for (int round = 0; round < 300; ++round) {
         const std::uint32_t window = controller.select(signals, available, room, 7);
         require(window >= 1 && window <= maximum, "the selected width is outside the range");
+        require(window < avoid_first || window > avoid_last, "the controller chose an avoided width");
         controller.observe_execution(1, window, seconds(window));
         signal.observe(window, accept(window));
         out.widest       = std::max(out.widest, window);
@@ -112,6 +122,57 @@ void the_controller_widens_and_narrows() {
         7, [](std::uint32_t window) { return window < 2 ? window : 2U; }, stepped, 1);
     require(partial.final_window >= 2 && partial.final_window <= 3,
             "two surviving drafts did not settle at two or three");
+    // Five to seven drafts cost more a round than eight (a GGUF text model's vector kernels before
+    // Ada): the controller steps over them where drafts survive and stays below where they do not.
+    const auto ridge = [](std::uint32_t window) {
+        return window >= 8 ? 0.038 : 0.014 + 0.0045 * window;
+    };
+    const Simulation over = simulate(
+        15, [](std::uint32_t window) { return window; }, ridge, 1, 5, 7);
+    require(over.final_window >= 12, "full acceptance did not cross the costly widths");
+    const Simulation below = simulate(
+        15, [](std::uint32_t window) { return std::min(window, 1U); }, ridge, 1, 5, 7);
+    require(below.final_window <= 2, "one surviving draft did not settle below the costly widths");
+}
+
+// Tokens per second of a request whose drafts survive with 95 % a position, after a request whose
+// rounds took `slowdown` times as long (none for 0).
+double rate_after(double slowdown) {
+    MtpAdaptiveBatchController controller;
+    controller.reset(15, 1);
+    controller.avoid(5, 7);
+    std::uint32_t state = 20'261'223U;
+    double tokens = 0.0, total = 0.0;
+    const std::array<std::uint32_t, 1> available{15};
+    const std::array<std::uint32_t, 1> room{4096};
+    for (std::uint64_t request = slowdown > 0.0 ? 1 : 2; request <= 2; ++request) {
+        MtpAdaptiveSignal signal;
+        const std::array<const MtpAdaptiveSignal*, 1> signals{&signal};
+        const double factor = request == 1 ? slowdown : 1.0;
+        for (int round = 0; round < 400; ++round) {
+            const std::uint32_t window = controller.select(signals, available, room, request);
+            const double seconds =
+                factor * (window >= 8 ? 0.034 + 0.0005 * window : 0.014 + 0.0045 * window);
+            std::uint32_t accepted = 0;
+            for (; accepted < window; ++accepted) {
+                state = state * 1664525U + 1013904223U;
+                if ((state >> 8U) % 100U >= 95U) { break; }
+            }
+            controller.observe_execution(1, window, seconds);
+            signal.observe(window, accepted);
+            if (request == 2) { tokens += accepted + 1.0; total += seconds; }
+        }
+    }
+    return tokens / total;
+}
+
+void costs_follow_the_context() {
+    const double fresh = rate_after(0.0);
+    for (const double slowdown : {0.5, 0.8, 1.1, 1.2, 1.5, 3.0, 8.0}) {
+        const double after = rate_after(slowdown);
+        std::printf("after rounds of %.1fx: %.0f tok/s, fresh %.0f\n", slowdown, after, fresh);
+        require(after > 0.85 * fresh, "costs of another request's context held the width down");
+    }
 }
 
 // Rounds of `rows` rows under the masked drafters' controller (widths 15 and 7). `draw` gives the
@@ -529,6 +590,7 @@ int main() {
         survival_follows_acceptance();
         costs_are_measured_then_scaled();
         the_controller_widens_and_narrows();
+        costs_follow_the_context();
         the_masked_width_follows_survival_and_cost();
         the_packed_plan_spends_rows_on_survival();
         a_cut_row_probes_its_first_draft();

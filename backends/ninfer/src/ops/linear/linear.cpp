@@ -118,7 +118,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
                      WorkspaceArena* workspace, cudaStream_t stream,
                      const void* vector_input = nullptr) {
     if (is_fractional_q4(w.qtype)) {
-        detail::fractional_q4(x, w, out, policy, stream);
+        detail::fractional_q4(x, w, out, policy, workspace, stream);
         return;
     }
     if (sm70_route(x, w, policy, workspace)) {
@@ -238,7 +238,9 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
 
     if (is_fractional_q4(qtype)) {
         detail::validate_fractional_q4(output_rows, input_rows, policy);
-        return 0;
+        return policy == LinearPolicy::AllowA8Int && qtype == QType::FRACTIONAL_Q4_G256_MMA
+                   ? detail::fractional_q4_int8_bytes(input_rows, max_tokens)
+                   : 0;
     }
     if (is_gguf(qtype)) {
         const detail::GgufShape shape{qtype, output_rows, input_rows};

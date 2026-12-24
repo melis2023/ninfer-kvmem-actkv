@@ -1,5 +1,8 @@
 #include "models/hy4_flash/engram.h"
 
+#include "artifact/formats.h"
+#include "ninfer/ops/ngram_rows.h"
+
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -12,12 +15,15 @@ using artifact::Json;
 
 constexpr const char* kTableBinding = "engram/table";
 
-QType parse_row_format(std::string_view fmt, const std::filesystem::path& artifact) {
-    if (fmt == "gguf_q4_0") { return QType::GGUF_Q4_0; }
-    if (fmt == "gguf_iq4_nl") { return QType::GGUF_IQ4_NL; }
-    if (fmt == "gguf_q8_0") { return QType::GGUF_Q8_0; }
-    throw ArtifactError(artifact.string() + ": unsupported Hy4-Flash Engram table format " +
-                        std::string(fmt) + " (expected gguf_q4_0, gguf_iq4_nl or gguf_q8_0)");
+QType parse_row_format(const std::string& format, std::uint64_t width,
+                       const std::filesystem::path& artifact) {
+    const QType type = artifact::parse_format(format);
+    if (!ops::ngram_row_supported(type, width)) {
+        throw ArtifactError(artifact.string() + ": the Hy4-Flash Engram table is stored as " +
+                            format + "; the runtime decodes rows of " + std::to_string(width) +
+                            " values in bf16 or GGUF blocks that fill them");
+    }
+    return type;
 }
 
 struct Descriptor {
@@ -49,7 +55,7 @@ Descriptor descriptor(const artifact::Reader& reader, const std::filesystem::pat
     out.rows   = rows;
     out.width  = static_cast<std::uint32_t>(width);
     out.format = artifact::require_id(c.at("format"), "format");
-    out.qtype  = parse_row_format(out.format, artifact);
+    out.qtype  = parse_row_format(out.format, width, artifact);
     out.digest = c.at("table_sha256").get<std::string>();
     if (out.digest.size() != 64 ||
         out.digest.find_first_not_of("0123456789abcdef") != std::string::npos) {
@@ -71,8 +77,7 @@ qwen4_exp::NgramTableLayout stored_rows(const artifact::Reader& reader,
     if (tensor.format != d.format) {
         throw ArtifactError(artifact.string() + ": Engram table format mismatch");
     }
-    const auto block                = gguf_block_shape(d.qtype);
-    const std::uint32_t row_bytes   = (d.width / block.elements) * block.bytes;
+    const std::uint32_t row_bytes   = ops::ngram_row_bytes(d.qtype, d.width);
     const std::uint64_t table_bytes = d.rows * row_bytes;
     if (tensor.shape != artifact::Shape{d.rows, d.width} || part.begin != 0 ||
         tensor.bytes != table_bytes) {

@@ -23,6 +23,7 @@
 #include "../../ops/kv_cache_e8_root_host.h"
 #include "../../ops/kv_cache_lloyd4_oracle.h"
 #include "../../ops/kv_row128_hadamard_oracle.h"
+#include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -36,6 +37,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -200,6 +202,8 @@ void fractional_case() {
                                                            {width, 16},
                                                            {width, 17},
                                                            {width, 65},
+                                                           {width, 128},
+                                                           {width, 164},
                                                            {4096, 65},
                                                            {19968, 16}}) {
         weight.qtype = QType::FRACTIONAL_Q4_G256;
@@ -251,6 +255,100 @@ void fractional_case() {
         const double rms = std::sqrt(error / power);
         report(rounded_ok && rms < 1e-4, "fractional Q4 K=" + std::to_string(k_in) +
                                              " T=" + std::to_string(t) + " RMS " + num(rms));
+    }
+}
+
+// The MMA packing with INT8 activations against exact sums of the stored codes and activations
+// quantized here: a token's largest magnitude over 127 as binary16, codes rounded to even.
+void fractional_int8_case() {
+    std::mt19937 rng(77);
+    for (auto [n, k, t] : std::vector<std::array<int, 3>>{{80, kHidden, 1},
+                                                          {80, kHidden, 2},
+                                                          {80, kHidden, 8},
+                                                          {80, kHidden, 16},
+                                                          {80, kHidden, 17},
+                                                          {80, kHidden, 33},
+                                                          {80, kHidden, 65},
+                                                          {80, kHidden, 128},
+                                                          {80, kHidden, 150},
+                                                          {208, 4096, 270},
+                                                          {16, 19968, 1},
+                                                          {16, 19968, 40},
+                                                          {16, 256, 3}}) {
+        const int groups = k / 256;
+        std::vector<std::uint8_t> packed(std::size_t(n) * groups * 132);
+        std::vector<double> weights(std::size_t(n) * k);
+        for (int i = 0; i < n * groups; ++i) {
+            auto* raw            = packed.data() + std::size_t(i) * 132;
+            const __half params[] = {__float2half(float(i % 23 + 1) / 93.f),
+                                     __float2half(float(i % 13) / 8.f - 8.5625f)};
+            for (int j = 0; j < 128; ++j) {
+                const auto byte = std::uint8_t(rng());
+                raw[16 * (j / 16) + 4 * (j % 4) + (j / 4) % 4] = byte;
+                for (int half = 0; half < 2; ++half) {
+                    weights[std::size_t(i) * 256 + 2 * j + half] =
+                        (double((byte >> (4 * half)) & 15) + double(__half2float(params[1]))) *
+                        double(__half2float(params[0]));
+                }
+            }
+            std::memcpy(raw + 128, params, 4);
+        }
+        // Token 0 is zero but for one input where several tokens run; the others differ in range.
+        std::vector<__nv_bfloat16> values(std::size_t(t) * k, __float2bfloat16(0.0f));
+        for (int i = 0; i < t; ++i) {
+            const float range = std::ldexp(1.0f, i % 11 - 6);
+            for (int j = 0; j < k; ++j) {
+                if (i == 0 && t > 1 && j != 5) { continue; }
+                values[std::size_t(i) * k + j] =
+                    __float2bfloat16(range * float(int(rng() % 4001) - 2000) / 512.f);
+            }
+        }
+        auto x = upload(values), codes = upload(packed);
+        Weight weight{};
+        weight.qtype  = QType::FRACTIONAL_Q4_G256_MMA;
+        weight.layout = QuantLayout::RowBlocks;
+        weight.qdata  = codes.p;
+        weight.group  = 256;
+        weight.n      = n;
+        weight.k      = k;
+        WorkspaceArena workspace(ops::linear_workspace_capacity_bytes(
+            weight.qtype, n, k, ops::LinearPolicy::AllowA8Int, 1, t));
+        DeviceBuffer y(std::size_t(n) * t * 4);
+        const Tensor input(x.p, DType::BF16, {k, t});
+        Tensor out(y.p, DType::FP32, {n, t});
+        ops::linear(input, weight, out, ops::LinearPolicy::AllowA8Int, workspace, nullptr);
+        const auto actual = download<float>(y, std::size_t(n) * t);
+        Tensor half(y.p, DType::BF16, {n, t});
+        ops::linear(input, weight, half, ops::LinearPolicy::AllowA8Int, workspace, nullptr);
+        const auto rounded = download<__nv_bfloat16>(y, std::size_t(n) * t);
+        double worst       = 0;
+        bool same          = true;
+        for (int i = 0; i < t; ++i) {
+            double most = 0;
+            for (int j = 0; j < k; ++j) {
+                most = std::max(most, std::fabs(bf(values[std::size_t(i) * k + j])));
+            }
+            const double scale = __half2float(
+                __float2half(float(std::max(most / 127.0, std::ldexp(1.0, -24)))));
+            std::vector<double> a(k);
+            for (int j = 0; j < k; ++j) {
+                a[j] = std::clamp(std::nearbyint(bf(values[std::size_t(i) * k + j]) / scale),
+                                  -127.0, 127.0);
+            }
+            double error = 0, power = 0;
+            for (int r = 0; r < n; ++r) {
+                double dot = 0;
+                for (int j = 0; j < k; ++j) { dot += a[j] * weights[std::size_t(r) * k + j]; }
+                const std::size_t at = std::size_t(i) * n + r;
+                error += (actual[at] - dot * scale) * (actual[at] - dot * scale);
+                power += dot * scale * dot * scale;
+                same &= bf(rounded[at]) == bf(__float2bfloat16(actual[at]));
+            }
+            worst = std::max(worst, std::sqrt(error / power));
+        }
+        report(same && worst < 2e-6, "fractional Q4 INT8 N=" + std::to_string(n) +
+                                         " K=" + std::to_string(k) + " T=" + std::to_string(t) +
+                                         " RMS " + num(worst));
     }
 }
 
@@ -1193,6 +1291,7 @@ int main() {
     try {
         std::mt19937 rng(1218);
         fractional_case();
+        fractional_int8_case();
         embed_case(true, rng);
         embed_case(false, rng);
         bf16_embed_case(rng);

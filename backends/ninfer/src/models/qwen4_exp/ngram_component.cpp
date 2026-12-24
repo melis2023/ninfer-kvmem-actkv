@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/ngram_component.h"
 
+#include "artifact/formats.h"
 #include "models/qwen4_exp/ngram_hash.h"
 
 #include <stdexcept>
@@ -31,13 +32,16 @@ void require_equal(const std::filesystem::path& artifact, std::uint64_t actual,
     }
 }
 
-ops::NgramRowFormat row_format(const std::filesystem::path& artifact, const std::string& format) {
-    if (format == "gguf_iq4_nl") { return ops::NgramRowFormat::Iq4Nl; }
-    if (format == "gguf_q8_0") { return ops::NgramRowFormat::Q8_0; }
-    if (format == "bf16") { return ops::NgramRowFormat::Bf16; }
-    if (format == "fp8_e4m3fn_row_fp16") { return ops::NgramRowFormat::Fp8E4M3RowScale; }
-    throw ArtifactError(artifact.string() + ": the n-gram table is stored as " + format +
-                        "; the runtime decodes gguf_iq4_nl, gguf_q8_0, bf16, nf4_g16_e4m3fn and fp8_e4m3fn_row_fp16 rows");
+QType row_format(const std::filesystem::path& artifact, const std::string& format,
+                 std::uint64_t width) {
+    const QType type = artifact::parse_format(format);
+    if (!ops::ngram_row_supported(type, width)) {
+        throw ArtifactError(artifact.string() + ": the n-gram table is stored as " + format +
+                            "; the runtime decodes rows of " + std::to_string(width) +
+                            " values in bf16, fp8_e4m3fn_row_fp16, nf4_g16_e4m3fn or GGUF blocks "
+                            "that fill them");
+    }
+    return type;
 }
 
 // What a `ngram` component says about its table, checked against the model's text config.
@@ -119,7 +123,7 @@ NgramTableSource stored_rows(const artifact::Reader& reader, const std::filesyst
     NgramTableSource out;
     out.table_format                = d.format;
     out.table_digest                = d.digest;
-    out.format = nf4 ? ops::NgramRowFormat::Bf16 : row_format(artifact, tensor.format);
+    out.format = nf4 ? QType::BF16 : row_format(artifact, tensor.format, d.width);
     out.layout.row_bytes =
         ops::ngram_row_bytes(out.format, static_cast<std::uint32_t>(d.width));
     out.layout.rows                 = d.rows;

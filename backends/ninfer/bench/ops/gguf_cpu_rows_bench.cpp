@@ -39,7 +39,8 @@ constexpr Format kFormats[] = {
     {"IQ1_M", QType::GGUF_IQ1_M},     {"IQ2_XXS", QType::GGUF_IQ2_XXS}, {"IQ2_S", QType::GGUF_IQ2_S},
     {"IQ3_XXS", QType::GGUF_IQ3_XXS}, {"IQ3_S", QType::GGUF_IQ3_S},     {"IQ4_XS", QType::GGUF_IQ4_XS},
     {"IQ2_XS", QType::GGUF_IQ2_XS},   {"Q3_K", QType::GGUF_Q3_K},       {"NVFP4", QType::GGUF_NVFP4},
-    {"Q2_K", QType::GGUF_Q2_K},
+    {"Q2_K", QType::GGUF_Q2_K},       {"Q1_0", QType::GGUF_Q1_0},       {"Q4_1", QType::GGUF_Q4_1},
+    {"Q5_1", QType::GGUF_Q5_1},
 };
 
 std::vector<std::string> split(const std::string& text) {
@@ -94,7 +95,8 @@ std::vector<std::uint8_t> random_rows(QType format, int k, std::size_t rows, std
                              : format == QType::GGUF_Q2_K ? 80
                                                           : 0;
             std::memcpy(p + d_at, &d, 2);
-            if (format == QType::GGUF_Q2_K || format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K) {
+            if (format == QType::GGUF_Q2_K || format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K ||
+                format == QType::GGUF_Q4_1 || format == QType::GGUF_Q5_1) {
                 std::memcpy(p + d_at + 2, &dmin, 2);
             }
         }

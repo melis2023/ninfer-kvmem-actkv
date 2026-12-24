@@ -86,7 +86,8 @@ std::vector<double> default_expert_split(const artifact::Reader& reader,
     return models::default_expert_split(
         reader, [](std::string_view name) { return name.starts_with("text/"); },
         [](std::string_view name) {
-            return name.ends_with("/moe/gate_up") || name.ends_with("/moe/down");
+            return name.ends_with("/moe/gate_up") || name.ends_with("/moe/gate") ||
+                   name.ends_with("/moe/up") || name.ends_with("/moe/down");
         },
         rank_free, speed);
 }
@@ -184,32 +185,36 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             const auto residency = options.experts == ExpertResidency::Host
                                        ? artifact::Residency::PinnedOrFiles
                                            : artifact::Residency::Values;
-            expert_references.push_back({
-                binder.parameter(m + "gate_up", {e * 2 * w, h}, residency),
-                binder.parameter(m + "down", {e * h, w}, residency)});
-            // Uses still belong to the family contract, even without a resident operand.
-            for (const auto& use : {std::pair{m + "gate_up", m + "input"},
-                                    std::pair{m + "down", m + "product"}}) {
-                const auto& contract = binder.use(use.first, use.second);
-                if (!contract.activation_policy || !contract.auxiliaries.empty()) {
-                    throw artifact::ArtifactError(use.first +
-                        ": streamed GGUF experts require an activation policy and no auxiliaries");
-                }
-            }
+            expert_references.push_back(
+                expert_bank_references(binder, m, m + "input", m + "product", e, w, h, residency));
         } else if (!owners.empty()) {
             for (std::size_t r = 0; r < device.size(); ++r) {
                 const auto held    = owners[i - config.dense_layers][r];
-                const auto gate_up = qwen3_5::loading::expert_rows(held, 2 * w);
                 const auto down    = qwen3_5::loading::expert_rows(held, h);
-                moe.gate_up_shares.push_back(
-                    b.piece(m + "gate_up", {e * 2 * w, h}, {m + "input"}, {}, r, gate_up));
+                const auto bank    = [&](std::vector<WeightId>& shares, const char* name,
+                                      std::uint64_t rows) {
+                    shares.push_back(b.piece(m + name, {e * rows, h}, {m + "input"}, {}, r,
+                                                qwen3_5::loading::expert_rows(held, rows)));
+                    tail(b, shares.back());
+                };
+                if (split_expert_banks(binder, m)) {
+                    bank(moe.gate_up_shares, "gate", w);
+                    bank(moe.up_shares, "up", w);
+                } else {
+                    bank(moe.gate_up_shares, "gate_up", 2 * w);
+                }
                 moe.down_shares.push_back(
                     b.piece(m + "down", {e * h, w}, {m + "product"}, {}, r, down));
                 tail(b, moe.down_shares.back());
-                tail(b, moe.gate_up_shares.back());
             }
         } else {
-            moe.gate_up = b.parameter(m + "gate_up", {e * 2 * w, h}, {m + "input"});
+            if (split_expert_banks(binder, m)) {
+                moe.gate_up = b.parameter(m + "gate", {e * w, h}, {m + "input"});
+                moe.up      = b.parameter(m + "up", {e * w, h}, {m + "input"});
+                tail(b, *moe.up);
+            } else {
+                moe.gate_up = b.parameter(m + "gate_up", {e * 2 * w, h}, {m + "input"});
+            }
             moe.down    = b.parameter(m + "down", {e * h, w}, {m + "product"});
             tail(b, *moe.down);
             tail(b, *moe.gate_up);

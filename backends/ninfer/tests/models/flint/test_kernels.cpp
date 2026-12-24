@@ -723,6 +723,18 @@ void ring_copy(std::mt19937& rng) {
     report(wrong == 0, "ring_copy " + std::to_string(wrong) + " wrong");
 }
 
+// Products [pairs][2 width] (each pair's gate row, then its up row) as split banks give them: every
+// pair's gate row, then every pair's up row.
+std::vector<float> split_rows(const std::vector<float>& x, int pairs, int width) {
+    std::vector<float> out(x.size());
+    for (int p = 0; p < pairs; ++p) {
+        const float* row = x.data() + std::size_t(p) * 2 * width;
+        std::copy_n(row, width, out.data() + std::size_t(p) * width);
+        std::copy_n(row + width, width, out.data() + std::size_t(pairs + p) * width);
+    }
+    return out;
+}
+
 void swiglu(std::mt19937& rng) {
     constexpr int pairs = 13, width = 1024;
     std::normal_distribution<float> normal(0.0f, 3.0f);
@@ -745,6 +757,16 @@ void swiglu(std::mt19937& rng) {
         }
     }
     report(worst < 8e-3, "swiglu_rows worst " + std::to_string(worst));
+    const std::vector<float> apart = split_rows(x, pairs, width);
+    dx.copy_from_host(apart.data(), apart.size() * 4);
+    out.fill(0x5A);
+    k::swiglu_rows(static_cast<const float*>(dx.p), pairs, width,
+                   static_cast<__nv_bfloat16*>(out.p), nullptr, nullptr, true);
+    check(cudaDeviceSynchronize(), "swiglu_rows split");
+    std::vector<__nv_bfloat16> split(got.size());
+    out.copy_to_host(split.data(), split.size() * 2);
+    report(std::memcmp(split.data(), got.data(), got.size() * 2) == 0,
+           "swiglu_rows of split banks: the joined banks' words");
 }
 
 // swiglu_matrix against gguf::quantize_moe_matrix_activation over swiglu_rows's middles in a
@@ -761,9 +783,11 @@ void swiglu_matrix(std::mt19937& rng) {
         for (auto& v : x) { v = normal(rng); }
         std::vector<std::int32_t> ids(pairs);
         for (auto& id : ids) { id = expert(rng); }
-        DeviceBuffer dx(x.size() * 4), d_ids(ids.size() * 4),
+        const std::vector<float> apart = split_rows(x, pairs, width);
+        DeviceBuffer dx(x.size() * 4), d_apart(x.size() * 4), d_ids(ids.size() * 4),
             middle(std::size_t(pairs) * width * 2), routes(gguf::moe_routing_bytes(experts, pairs));
         dx.copy_from_host(x.data(), x.size() * 4);
+        d_apart.copy_from_host(apart.data(), apart.size() * 4);
         d_ids.copy_from_host(ids.data(), ids.size() * 4);
         const gguf::MoeRouting routing = gguf::moe_sort_routes(
             static_cast<const std::int32_t*>(d_ids.p), pairs, experts, routes.p, nullptr);
@@ -790,6 +814,12 @@ void swiglu_matrix(std::mt19937& rng) {
                                          : std::to_string(gguf::matrix_activation_layout(down))) +
                                (a == b ? ": the same bytes as" : ": DIFFERS from") +
                                " quantize_moe_matrix_activation over swiglu_rows");
+            got.fill(0x5A);
+            k::swiglu_matrix(static_cast<const float*>(d_apart.p), pairs, width, plan, routing,
+                             got.p, nullptr, true);
+            check(cudaDeviceSynchronize(), "swiglu_matrix split");
+            got.copy_to_host(b.data(), bytes);
+            report(a == b, "swiglu_matrix of split banks");
         }
     }
 }

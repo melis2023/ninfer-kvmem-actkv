@@ -68,7 +68,8 @@ bool CpuExperts::computes(const CpuExpertLayer& layer, int hidden, int width) no
     const auto fits = [](QType format, int k) {
         return ops::gguf_cpu_supported(format) && k % gguf_block_shape(format).elements == 0;
     };
-    return fits(layer.gate_up, hidden) && fits(layer.down, width);
+    return fits(layer.gate_up, hidden) && fits(layer.down, width) &&
+           (!layer.split || fits(layer.up, hidden));
 }
 
 std::size_t CpuExperts::activation_bytes(int tokens) const {
@@ -113,15 +114,21 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
             job.pairs.push_back(p);
             job.tokens.push_back(p / top_k_);
         }
-        if (job.pairs.empty() || work.blobs[i].size() < 2) {
+        if (job.pairs.empty() || work.blobs[i].size() < (layer.split ? 3U : 2U)) {
             throw std::invalid_argument("Flint CPU experts: an expert without pairs or blobs");
         }
         job.gate_up = reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]);
-        job.down    = reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]);
+        job.up_rows = layer.split ? reinterpret_cast<const std::uint8_t*>(work.blobs[i][1])
+                                  : job.gate_up + std::size_t(width_) * layer.gate_up_row_bytes;
+        job.down    = reinterpret_cast<const std::uint8_t*>(work.blobs[i][layer.split ? 2 : 1]);
         const std::size_t n = job.pairs.size();
         job.input.fit(int(n), hidden_);
         job.middle.fit(int(n), width_);
         job.input.load_q8_1(layer.gate_up, codes, ds, job.tokens);
+        if (layer.split) {
+            job.up_input.fit(int(n), hidden_);
+            job.up_input.load_q8_1(layer.up, codes, ds, job.tokens);
+        }
         job.middle.reset(layer.down, int(n));
         job.gate.resize(n * width_);
         job.up.resize(n * width_);
@@ -145,11 +152,11 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         const RowTask& task = tasks[index];
         Job& job            = jobs_[task.part / 2];
         const bool is_up    = (task.part & 1U) != 0;
+        const bool own      = is_up && layer.split;
         const ops::GgufCpuMatrix w{
-            layer.gate_up,
-            job.gate_up + (is_up ? std::size_t(width_) * layer.gate_up_row_bytes : 0),
-            layer.gate_up_row_bytes, width_, hidden_};
-        ops::gguf_cpu_rows(w, job.input, task.begin, task.end,
+            own ? layer.up : layer.gate_up, is_up ? job.up_rows : job.gate_up,
+            own ? layer.up_row_bytes : layer.gate_up_row_bytes, width_, hidden_};
+        ops::gguf_cpu_rows(w, own ? job.up_input : job.input, task.begin, task.end,
                            (is_up ? job.up : job.gate).data(), width_, backend_);
     });
     const auto rows_done = work.pool ? work.pool->finished() : Clock::now();

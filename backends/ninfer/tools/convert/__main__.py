@@ -552,7 +552,7 @@ def main(argv=None):
                                  "vision=MMPROJ.gguf, text,dspark its DSpark drafter from --source "
                                  "dspark=DRAFTER.gguf and text,dflash2 its DFlash2 drafter from "
                                  "--source dflash2=DIR")
-            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
+            gguf = stack.enter_context(open_gguf(paths["gguf"]))
             vision = stack.enter_context(GGUFFile(paths["vision"])) if "vision" in paths else None
             dspark = stack.enter_context(GGUFFile(paths["dspark"])) if "dspark" in paths else None
             dflash2 = (stack.enter_context(SafetensorsSource(paths["dflash2"]))
@@ -601,7 +601,7 @@ def main(argv=None):
                        if "dflash2" in paths else None)
             ablation = (stack.enter_context(SafetensorsSource(paths["ablation"]))
                         if "ablation" in paths else None)
-            gguf = stack.enter_context(GGUFFile(paths["gguf"])) if "gguf" in paths else None
+            gguf = stack.enter_context(open_gguf(paths["gguf"])) if "gguf" in paths else None
             model = build_muse_glimmer(base, vision="vision" in wanted, dflash2=dflash2,
                                        ablation=ablation, gguf=gguf, resource_overrides=overrides)
             recipe = Recipe(model)
@@ -631,7 +631,7 @@ def main(argv=None):
         if flint:
             if "gguf" not in paths or args.layers or (args.components or "text") != "text":
                 raise ValueError("Flint converts its text component from --source gguf=FILE")
-            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
+            gguf = stack.enter_context(open_gguf(paths["gguf"]))
             model = build_flint(base, gguf, resource_overrides=overrides)
             recipe = Recipe(model)
             flint_sources = {"base": base, "gguf": gguf}
@@ -665,8 +665,8 @@ def main(argv=None):
                                  "vision=MMPROJ.gguf, text,dflash a DFlash drafter from --source "
                                  "dflash=DIR and text,dspark a DSpark drafter from --source "
                                  "dspark=DIR")
-            gguf = stack.enter_context(GGUFFile(paths["gguf"]))
-            mtp = stack.enter_context(GGUFFile(paths["mtp"])) if "mtp" in paths else None
+            gguf = stack.enter_context(open_gguf(paths["gguf"]))
+            mtp = stack.enter_context(open_gguf(paths["mtp"])) if "mtp" in paths else None
             vision = stack.enter_context(GGUFFile(paths["vision"])) if "vision" in paths else None
             drafters = {name: stack.enter_context(SafetensorsSource(paths[name]))
                         for name in ("dflash", "dspark") if name in paths}

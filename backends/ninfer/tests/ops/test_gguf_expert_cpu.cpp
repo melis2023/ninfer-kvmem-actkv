@@ -115,10 +115,27 @@ void scale_min_k4(int j, const std::uint8_t* q, int& d, int& m) {
     }
 }
 
-// ggml-quants.c's dequantize_row_q4_0, _q5_0, _q2_K, _q4_K, _q5_K and _q6_K (llama.cpp a25c9865,
+// ggml-quants.c's dequantize_row_q1_0, _q4_0, _q4_1, _q5_0, _q5_1, _q2_K, _q4_K, _q5_K and _q6_K (llama.cpp a25c9865,
 // MIT), with FP64 output, from the stored bytes (ggml-common.h's layouts): one block to its values,
 // and the K-quants' minimum per 32 values.
 void reference_plain_block(QType format, const std::uint8_t* x, double* y, double* minimum) {
+    if (format == QType::GGUF_Q1_0) {
+        const double d = exact_half(load16(x));
+        for (int j = 0; j < 128; ++j) { y[j] = (x[2 + j / 8] >> (j % 8)) & 1 ? d : -d; }
+        return;
+    }
+    if (format == QType::GGUF_Q4_1 || format == QType::GGUF_Q5_1) {
+        const bool five = format == QType::GGUF_Q5_1;
+        const double d = exact_half(load16(x)), m = exact_half(load16(x + 2));
+        const std::uint8_t* qs = x + (five ? 8 : 4);
+        for (int j = 0; j < 32; ++j) {
+            int code = j < 16 ? qs[j] & 0x0F : qs[j - 16] >> 4;
+            if (five) { code |= ((x[4 + j / 8] >> (j % 8)) & 1) << 4; }
+            y[j] = d * code + m;
+        }
+        minimum[0] = -m;
+        return;
+    }
     if (format == QType::GGUF_Q4_0) {
         const double d = exact_half(load16(x));
         for (int j = 0; j < 16; ++j) {
@@ -264,7 +281,8 @@ void reference_nvfp4(const std::uint8_t* x, double* y) {
 }
 
 bool k_minimum(QType format) {
-    return format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K || format == QType::GGUF_IQ1_S;
+    return format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K || format == QType::GGUF_IQ1_S ||
+           format == QType::GGUF_Q4_1 || format == QType::GGUF_Q5_1;
 }
 
 // ggml-quants.c's dequantize_row_iq1_s, _iq1_m, _iq2_xxs, _iq2_s, _iq3_xxs, _iq3_s, _iq4_nl and
@@ -468,7 +486,8 @@ Matrix make(QType format, int rows, int k, std::mt19937& rng) {
     }
     if (format == QType::GGUF_Q4_0 || format == QType::GGUF_Q5_0 || format == QType::GGUF_Q2_K ||
         format == QType::GGUF_Q3_K || format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K ||
-        format == QType::GGUF_Q6_K) {
+        format == QType::GGUF_Q6_K || format == QType::GGUF_Q1_0 || format == QType::GGUF_Q4_1 ||
+        format == QType::GGUF_Q5_1) {
         // Random codes and scales; the block multipliers are set to sensible sizes.
         const auto [group, block] = gguf_block_shape(format);
         Matrix m{format, rows, k, std::int64_t(k / group) * block, {}, {}, {}};
@@ -971,6 +990,18 @@ int main() {
                 check(gate_up, tokens, rng);
                 check(down, tokens, rng);
             }
+        }
+        // llama.cpp's older block types: whole blocks of every family's expert widths, Q1_0's 128
+        // values leaving half a group at 640 and 1152.
+        for (const QType format : {QType::GGUF_Q1_0, QType::GGUF_Q4_1, QType::GGUF_Q5_1}) {
+            for (const auto& [rows, k] : {std::pair{1408, 2816}, {2560, 640}, {512, 1152}, {640, 2304}}) {
+                const Matrix m = make(format, rows, k, rng);
+                for (const int tokens : {1, 2, 3, 4, 5, 8, 9}) { check(m, tokens, rng); }
+            }
+            require(gguf_cpu_supported(format), "a plain block type is not supported");
+        }
+        for (const QType format : {QType::GGUF_Q4_1, QType::GGUF_Q5_1}) {
+            check(make(format, 2816, 704, rng), 3, rng);
         }
         for (const QType format : {QType::GGUF_Q2_K, QType::GGUF_Q4_K, QType::GGUF_Q5_K,
                                    QType::GGUF_Q6_K}) {

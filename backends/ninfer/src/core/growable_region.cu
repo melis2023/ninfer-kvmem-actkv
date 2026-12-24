@@ -61,6 +61,13 @@ GrowableRegion::GrowableRegion(std::size_t bytes, Options options) : options_(st
         (options_.pool->device() != options_.device || options_.pool->granule() != granule_)) {
         throw std::invalid_argument("a growable region maps from a pool of another device");
     }
+    if (options_.host_vmm) {
+        const std::size_t host_granule = vmm::host_granularity(options_.device);
+        if (options_.pool != nullptr || host_granule == 0 || granule_ % host_granule != 0) {
+            throw std::invalid_argument(
+                "a Host-VMM growable region requires mappable pinned Host memory and no device pool");
+        }
+    }
     bytes_ = (bytes + granule_ - 1) / granule_ * granule_;
     access_.push_back(options_.device);
     for (const int peer : options_.peers) {
@@ -117,6 +124,20 @@ void GrowableRegion::reset() noexcept {
 
 bool GrowableRegion::map_granule(std::size_t index, cudaStream_t stream) {
     if (handles_[index] != 0) { return true; }
+    if (options_.host_vmm) {
+        const CUmemGenericAllocationHandle handle = vmm::create_host(granule_);
+        try {
+            vmm::map(base_ + index * granule_, granule_, handle, access_);
+        } catch (...) {
+            (void)cuMemRelease(handle);
+            throw;
+        }
+        handles_[index] = handle;
+        on_host_[index] = true;
+        ++host_count_;
+        ++mapped_;
+        return true;
+    }
     if (options_.pool != nullptr) {
         auto handle = options_.pool->take();
         const bool host_room = host_budget_ != nullptr ? host_budget_->available() != 0

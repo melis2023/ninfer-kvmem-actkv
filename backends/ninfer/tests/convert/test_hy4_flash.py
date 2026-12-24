@@ -113,7 +113,9 @@ def _hf_config():
     }
 
 
-def _build_synthetic_release(tmp_path: Path):
+def _build_synthetic_release(tmp_path: Path, mixed=False):
+    """`mixed`: the routed and the shared experts' up matrices in Q4_0 beside Q8_0 gates."""
+    up_type, up_rows = (TYPE_Q4_0, _q4_0) if mixed else (TYPE_Q8_0, _q8_0)
     rng = np.random.default_rng(1234)
     hf = tmp_path / "hf"
     hf.mkdir()
@@ -281,12 +283,12 @@ def _build_synthetic_release(tmp_path: Path):
                 (g + "ffn_routed_up.weight", TYPE_Q8_0, (HIDDEN, EXP_LAT), _q8_0(rng, HIDDEN, EXP_LAT)),
                 (g + "ffn_gate_exps.weight", TYPE_Q8_0, (EXPERTS, EXP_FF, EXP_LAT),
                  _q8_0(rng, EXPERTS * EXP_FF, EXP_LAT)),
-                (g + "ffn_up_exps.weight", TYPE_Q8_0, (EXPERTS, EXP_FF, EXP_LAT),
-                 _q8_0(rng, EXPERTS * EXP_FF, EXP_LAT)),
+                (g + "ffn_up_exps.weight", up_type, (EXPERTS, EXP_FF, EXP_LAT),
+                 up_rows(rng, EXPERTS * EXP_FF, EXP_LAT)),
                 (g + "ffn_down_exps.weight", TYPE_Q8_0, (EXPERTS, EXP_LAT, EXP_FF),
                  _q8_0(rng, EXPERTS * EXP_LAT, EXP_FF)),
                 (g + "ffn_gate_shexp.weight", TYPE_Q8_0, (EXP_FF, HIDDEN), _q8_0(rng, EXP_FF, HIDDEN)),
-                (g + "ffn_up_shexp.weight", TYPE_Q8_0, (EXP_FF, HIDDEN), _q8_0(rng, EXP_FF, HIDDEN)),
+                (g + "ffn_up_shexp.weight", up_type, (EXP_FF, HIDDEN), up_rows(rng, EXP_FF, HIDDEN)),
                 (g + "ffn_down_shexp.weight", TYPE_Q8_0, (HIDDEN, EXP_FF), _q8_0(rng, HIDDEN, EXP_FF)),
             ]
 
@@ -349,3 +351,22 @@ def test_hy4_flash_convert_and_reference(tmp_path: Path):
         res = hy4_ref.forward(gguf, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     assert res["logits"].shape == (10, VOCAB)
     assert np.all(np.isfinite(res["logits"]))
+
+
+def test_gate_and_up_in_different_formats_are_banks_of_their_own(tmp_path: Path):
+    hf, shard1, _ = _build_synthetic_release(tmp_path, mixed=True)
+    out = tmp_path / "hy4.ninfer"
+    subprocess.run([sys.executable, "-m", "tools.convert", "--model", str(hf), "--recipe",
+                    "hy4_flash_gguf", "--source", f"gguf={shard1}", "--components", "text,engram",
+                    "--out", str(out), "--device", "cpu"],
+                   cwd=Path(__file__).resolve().parents[2], check=True)
+    with Artifact(out) as reader, GGUFFile(shard1) as gguf:
+        bindings = reader.directory.bindings
+        assert "text/layers/1/moe/gate_up" not in bindings
+        for name, tensor in (("gate", "ffn_gate_exps"), ("up", "ffn_up_exps"),
+                             ("shared_gate", "ffn_gate_shexp"), ("shared_up", "ffn_up_shexp")):
+            stored = reader.object(binding_parts(bindings[f"text/layers/1/moe/{name}"],
+                                                 reader.by_id)[0][0])
+            assert stored.format == ("gguf_q4_0" if "up" in name else "gguf_q8_0")
+            assert (bytes(reader.read_object(stored.id))
+                    == bytes(gguf.tensor_bytes(f"blk.1.{tensor}.weight")))
