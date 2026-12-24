@@ -122,6 +122,8 @@ void compact_tree(const TreeCommit& args, cudaStream_t stream);
 struct DecodeAttentionArgs {
     // For one verification tree, the ancestor rows (including self) at each depth.
     const std::int32_t* paths = nullptr;
+    const int* route = nullptr; // visible count followed by four-token block IDs
+    bool route_gathered = false; // true when selected blocks were already gathered into k_cache/v_cache
     const float* q         = nullptr; // [B][Hq][D]
     const __half* k_cache  = nullptr;
     const __half* v_cache  = nullptr;
@@ -160,6 +162,28 @@ void stage_host_kv(const HostKvStageArgs& args, cudaStream_t stream);
 [[nodiscard]] std::size_t decode_attention_workspace_floats(int batch, int query_heads,
                                                              int splits);
 void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream);
+void mean_k_sum_blocks(const __half* k, float* sums, int first_block, int blocks, int rows,
+                       int heads, int stride, cudaStream_t stream);
+const int* mean_k_route(int* ids, const int* pos, int budget, int reserve, cudaStream_t stream);
+
+struct GatherKvArgs {
+    const int* coarse_pages = nullptr;
+    const __half* local_k = nullptr;
+    const __half* local_v = nullptr;
+    int coarse_tokens = 0;
+    bool preload = false;
+    const int* route = nullptr;
+    const int* positions = nullptr;
+    const __half* src_k = nullptr;
+    const __half* src_v = nullptr;
+    __half* dst_k = nullptr;
+    __half* dst_v = nullptr;
+    std::int64_t src_head_stride = 0;
+    std::int64_t dst_head_stride = 0;
+    int kv_heads = 0;
+    int max_tokens = 0;
+};
+void gather_kv(const GatherKvArgs& args, cudaStream_t stream);
 
 // Encodes F16 rows into a quantized plane (models/flint/kernels.h's kv_store).
 struct KvStoreArgs {

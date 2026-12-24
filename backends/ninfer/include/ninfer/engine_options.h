@@ -660,8 +660,10 @@ enum class CudaMemoryPolicy : std::uint8_t {
 // Optional sparse KV working set. B and R are independent whole-page budgets;
 // Host retains native page records, including quantization scale planes.
 enum class KvmemQuerySource { User, Action, Auto };
+enum class KvmemRecallStrategy { Legacy, Layerwise };
 
 struct KvmemOptions {
+    KvmemRecallStrategy recall_strategy = KvmemRecallStrategy::Legacy;
     std::uint32_t query_replay_max_tokens = 2048;
     std::uint32_t query_max_tokens = 512; // tail of the actual last-user span, matching llama.cpp
     bool lrfu = false;

@@ -272,6 +272,37 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.tensor_transport = options.tensor_parallel_transport;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.kv_host_bytes = options.kvmem.host_bytes;
+    if (options.kvmem.selected_tokens != 0) {
+        if (options.tensor_parallel || options.kv_cache != KvCacheStorage::BFloat16 ||
+            options.kvmem.disk_bytes != 0) {
+            throw std::invalid_argument(
+                "Muse Glimmer KVMem Mean-K needs single-GPU bf16 KV without Disk tier");
+        }
+        executor.kvmem_selected_tokens = options.kvmem.selected_tokens;
+        executor.kv_reserve_tokens = options.kvmem.reserve_tokens;
+        executor.query_limit = options.kvmem.query_max_tokens;
+        executor.graph_alpha = options.kvmem.graph_alpha;
+        executor.sink_tokens = options.kvmem.sink_tokens;
+        executor.recent_tokens = options.kvmem.recent_tokens;
+        if (dflash2 && options.kvmem.recall_strategy == KvmemRecallStrategy::Legacy) {
+            // DFlash2's draft ring must stay protected while the target verifies drafts. Align the
+            // effective recent window to 64-token pages, keeping at least one sink page.
+            const std::uint32_t ring = model->dflash2_config()->sliding_window;
+            std::uint32_t effective =
+                std::max(options.kvmem.recent_tokens, ring);
+            effective = (effective + 63) / 64 * 64;
+            const std::uint32_t max_recent =
+                options.kvmem.selected_tokens > 64 ? options.kvmem.selected_tokens - 64 : 64;
+            effective = std::min(effective, max_recent);
+            executor.recent_tokens = effective;
+        }
+        executor.kvmem_lrfu = options.kvmem.lrfu;
+        executor.kvmem_lrfu_lambda = options.kvmem.lrfu_lambda;
+        executor.kvmem_lrfu_top_fraction = options.kvmem.lrfu_top_fraction;
+        executor.kvmem_score_agg_max = options.kvmem.score_agg_max;
+        executor.kvmem_query_meanq_cosine = options.kvmem.query_meanq_cosine;
+        executor.per_layer = options.kvmem.recall_strategy == KvmemRecallStrategy::Layerwise;
+    }
     executor.kvmem_device_tokens = options.kvmem.selected_tokens != 0
                                        ? options.kvmem.device_tokens()
                                        : 0;

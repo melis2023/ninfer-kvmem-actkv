@@ -1,5 +1,16 @@
 #include "models/dspine/proposal_tree.h"
 #include "models/muse_glimmer/executor.h"
+#include "models/legacy_query_span.h"
+#include "kvmem/host_kv_storage.hpp"
+#include "kvmem/raw_kv_store.hpp"
+#include "kvmem/kvmem_store.hpp"
+#include "kvmem/page_softmax_cuda.hpp"
+#include "kvmem/graph_recall.hpp"
+#include "models/legacy_recall.h"
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
+#include <cuda_runtime_api.h>
 #include "models/muse_glimmer/lora.h"
 
 #include "core/decode_graph.h"
@@ -45,6 +56,40 @@
 
 namespace ninfer::models::muse_glimmer {
 namespace {
+
+struct HostKvBuffer {
+    void* host = nullptr, *dev = nullptr;
+    std::size_t bytes = 0;
+};
+
+struct HostPlanes {
+    kvmem::HostKvStorage storage;
+    kvmem::HostKvRecord record;
+    std::uint8_t* base = nullptr, *device = nullptr;
+    std::size_t used = 0;
+
+    HostPlanes(std::size_t capacity, std::size_t total)
+        : storage(capacity), record(storage.allocate(total)) {
+        base = record.writable_data();
+        std::memset(base, 0, total);
+        CUDA_CHECK(cudaHostRegister(base, total, cudaHostRegisterMapped | cudaHostRegisterPortable));
+        void* ptr = nullptr;
+        const auto rc = cudaHostGetDevicePointer(&ptr, base, 0);
+        if (rc != cudaSuccess) {
+            cudaHostUnregister(base);
+            CUDA_CHECK(rc);
+        }
+        device = static_cast<std::uint8_t*>(ptr);
+    }
+    HostPlanes(const HostPlanes&) = delete;
+    ~HostPlanes() { cudaHostUnregister(base); }
+    HostKvBuffer take(std::size_t bytes) {
+        if (bytes > record.size() - used) throw std::logic_error("Glimmer host plane overflow");
+        HostKvBuffer view{base + used, device + used, bytes};
+        used += bytes;
+        return view;
+    }
+};
 
 namespace gguf = ops::gguf;
 
@@ -126,6 +171,7 @@ JointProjection joint_projection(const Model& model, std::initializer_list<Weigh
 // come from the shared device KV page pool as far as each owner's grant reaches (Impl::back).
 struct KvArea {
     DeviceBuffer owned;
+    HostKvBuffer host_owned;
     GrowableRegion region;
     void* p = nullptr;
     std::size_t bytes = 0, row_bytes = 0, position_bytes = 0;
@@ -133,7 +179,8 @@ struct KvArea {
 
     KvArea() = default;
     KvArea(std::size_t owners, int rows_per_owner, std::size_t row, std::size_t position,
-           const KvPagePool* pool = nullptr, bool host_vmm = false, int device = 0)
+           const KvPagePool* pool = nullptr, bool host_vmm = false, int device = 0,
+           HostPlanes* host_mapped = nullptr)
         : bytes(owners * std::size_t(rows_per_owner) * row), row_bytes(row),
           position_bytes(position), rows(rows_per_owner) {
         if (pool != nullptr) {
@@ -142,6 +189,9 @@ struct KvArea {
         } else if (host_vmm) {
             region = GrowableRegion(bytes, GrowableRegion::Options{.device = device, .host_vmm = true});
             p      = region.data();
+        } else if (host_mapped != nullptr) {
+            host_owned = host_mapped->take(bytes);
+            p = host_owned.dev;
         } else {
             owned = DeviceBuffer(bytes);
             owned.fill(0);
@@ -149,7 +199,10 @@ struct KvArea {
         }
     }
     // Device bytes the area holds whatever its owners reach (none: a pool's).
-    [[nodiscard]] std::size_t fixed_bytes() const noexcept { return region ? 0 : bytes; }
+    [[nodiscard]] std::size_t fixed_bytes() const noexcept {
+        return (region || host_owned.host != nullptr) ? 0 : bytes;
+    }
+    [[nodiscard]] std::size_t host_bytes() const noexcept { return host_owned.bytes; }
 };
 
 struct LayerPlan {
@@ -168,6 +221,7 @@ struct LayerPlan {
     // run's keeps its pages in k_codes and v_codes, a row a sequence, beside its edge store
     // (models/sealed_sequences.h).
     KvArea k, v;
+    DeviceBuffer res_k, res_v;
     KvArea k_codes, k_scales, v_codes, v_scales;
     KvPlaneView k_plane, v_plane;
     DeviceBuffer edges;
@@ -262,6 +316,32 @@ struct Executor::Impl {
     // Optional device-only shared KV page pool behind the full-attention areas.
     std::unique_ptr<KvPagePool> pages;
     std::vector<LayerPlan> layers;
+    std::unique_ptr<HostPlanes> host_planes;
+    std::uint64_t host_kv_bytes = 0;
+    bool mean_kv = false;
+    int mean_pages = 0, generation_window = 0, gather_slots = 0;
+    std::int64_t gather_head_stride = 0;
+    std::unique_ptr<kvmem::RawKvStore> statistics;
+    std::unique_ptr<kvmem::KvMemStore> selector;
+    std::unique_ptr<kvmem::PageSoftmaxCuda> query_scorer;
+    kvmem::RawKvStoreConfig statistics_config{};
+    kvmem::KvMemStoreConfig selector_config{};
+    std::vector<int> selected_ids;
+    DeviceBuffer mean_ids, sum_scratch, scorer_workspace, d_compact_slot, d_pos_scalar;
+    float* query_host = nullptr;
+    float* sum_host = nullptr;
+    std::vector<std::vector<float>> query_rows;
+    std::vector<std::uint32_t> query_counts;
+    std::uint32_t query_begin = 0, query_count = 0;
+    std::vector<std::uint32_t> active_pages;
+    std::uint32_t tail_page = 0;
+    std::uint32_t registered_tokens = 0;
+    std::uint32_t mean_stats_written = 0;
+    std::uint32_t mean_stats_max_blocks = 0;
+    bool resident_dirty = true;
+    std::uint32_t resident_tail_start = 0;
+    void* pinned_query = nullptr;
+    std::size_t pinned_query_bytes = 0;
     kernels::TokenRows embedding;
     std::optional<Weight>
         gguf_table; // the token table in a GGUF's blocks, read in place of `embedding`
@@ -366,6 +446,7 @@ struct Executor::Impl {
         if (options.kv_host_vmm && options.sequences != 1) {
             throw std::invalid_argument("Muse Glimmer --kv-host-vmm currently supports one sequence");
         }
+        mean_kv = options.kvmem_selected_tokens != 0;
         // Longer sealed calls publish completed pages before speculative commit.
         if (kv.sealed() && options.lookup_tokens > 63) {
             throw std::invalid_argument("Muse Glimmer with sealed KV accepts at most 63 lookup drafts");
@@ -379,6 +460,77 @@ struct Executor::Impl {
         window        = int(config.sliding_window);
         width         = int(share.mlp_end - share.mlp_begin);
         qkvg_rows     = 2 * (query_heads + kv_heads) * head_dim;
+        if (mean_kv) {
+            if (options.draft_tree || options.per_layer) {
+                throw std::invalid_argument(
+                    "Muse Glimmer KVMem currently supports the Legacy strategy without a draft tree");
+            }
+            const int full_layers = int(std::count(config.full_attention.begin(),
+                                                   config.full_attention.end(), true));
+            if (options.sequences != 1 || model.ranks() != 1 || kv.sealed() || kv.quantized() ||
+                head_dim != 128 ||
+                full_layers != 13 ||
+                options.kvmem_selected_tokens % 64 || options.kvmem_selected_tokens < 128 ||
+                options.kv_reserve_tokens < 64 || options.kv_reserve_tokens % 64 ||
+                options.kv_host_bytes == 0) {
+                throw std::invalid_argument(
+                    "Muse Glimmer KVMem Mean-K needs one F16 stream, 13 global layers, and "
+                    "64-token aligned budget/reserve");
+            }
+        }
+        if (mean_kv) {
+            options.kv_page_budget_bytes = 0;
+            page_budget = 0;
+            const int slots = int(round_up(options.max_context + 1, 256));
+            const std::uint32_t max_blocks = std::uint32_t(slots / 64);
+            mean_pages = std::min(options.kvmem_selected_tokens / 64, max_blocks);
+            generation_window = std::min(options.kv_reserve_tokens, unsigned(slots));
+            gather_slots = mean_pages * 64 + generation_window + int(verify_drafts);
+            gather_head_stride = std::int64_t(gather_slots) * head_dim;
+            selected_ids.assign(route_words(), 0);
+            mean_ids = DeviceBuffer(selected_ids.size() * sizeof(int));
+            mean_ids.fill(0);
+            d_compact_slot = DeviceBuffer(std::size_t(verify_drafts + 1) * sizeof(int));
+            d_compact_slot.fill(0);
+            d_pos_scalar = DeviceBuffer(sizeof(int));
+            d_pos_scalar.fill(0);
+            statistics_config.n_layer = 13;
+            statistics_config.n_embd_k = std::uint32_t(kv_heads * head_dim);
+            statistics_config.block_tokens = 64;
+            selector_config.lrfu = options.kvmem_lrfu;
+            selector_config.lrfu_lambda = options.kvmem_lrfu_lambda;
+            selector_config.lrfu_top_fraction = options.kvmem_lrfu_top_fraction;
+            selector_config.block_tokens = 64;
+            selector_config.select_budget = std::uint32_t(mean_pages * 64);
+            selector_config.sink_blocks = options.sink_tokens / 64;
+            selector_config.recent_blocks = options.recent_tokens / 64;
+            statistics = std::make_unique<kvmem::RawKvStore>(statistics_config);
+            selector = std::make_unique<kvmem::KvMemStore>(selector_config);
+            const auto scorer_bytes = kvmem::PageSoftmaxCuda::workspace_bytes(
+                max_blocks, std::uint32_t(query_heads), std::uint32_t(kv_heads),
+                std::uint32_t(head_dim));
+            scorer_workspace = DeviceBuffer(scorer_bytes);
+            query_scorer = std::make_unique<kvmem::PageSoftmaxCuda>(
+                device_id, scorer_workspace.p, scorer_bytes, max_blocks,
+                std::uint32_t(query_heads), std::uint32_t(kv_heads), std::uint32_t(head_dim));
+            mean_stats_max_blocks = max_blocks;
+            sum_scratch = DeviceBuffer(
+                std::size_t(13) * max_blocks * kv_heads * head_dim * sizeof(float));
+            const std::size_t q_bytes =
+                std::size_t(options.prefill_chunk) * query_heads * head_dim * sizeof(float);
+            CUDA_CHECK(cudaHostAlloc(&pinned_query, q_bytes, cudaHostAllocPortable));
+            query_host = static_cast<float*>(pinned_query);
+            pinned_query_bytes = q_bytes;
+            const std::size_t sum_bytes =
+                std::size_t(13) * max_blocks * kv_heads * head_dim * sizeof(float);
+            CUDA_CHECK(cudaHostAlloc(&sum_host, sum_bytes, cudaHostAllocPortable));
+            query_rows.assign(13, {});
+            query_counts.assign(13, 0);
+            std::fprintf(stderr,
+                         "Glimmer KVMem: mean-k pages=%d sink=%u recent=%u reserve=%d lrfu=%d\n",
+                         mean_pages, options.sink_tokens, options.recent_tokens,
+                         generation_window, int(options.kvmem_lrfu));
+        }
         if (options.kvmem_device_tokens != 0 && options.kv_page_budget_bytes == 0) {
             std::uint64_t bytes_per_token = 0;
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
@@ -487,7 +639,7 @@ struct Executor::Impl {
             std::size_t needed = 0;
             const std::size_t f16_row = 2 * row_f16, full_row = full_row_bytes();
             // A rank past the KV heads holds no cache.
-            const bool pooled         = page_budget != 0 && kv_heads > 0;
+            const bool pooled         = page_budget != 0 && kv_heads > 0 && !mean_kv;
             const std::size_t granule = pooled ? vmm::granularity(device_id) : 0;
             if (pooled && granule != 0) {
                 needed += page_budget / granule * granule;
@@ -496,18 +648,30 @@ struct Executor::Impl {
                 const std::size_t heads  = std::size_t(kv_heads) * std::size_t(sequences);
                 const std::size_t copies = options.checkpoints ? 2 : 1;
                 needed += config.full_attention[i]
-                              ? (pooled || options.kv_host_vmm ? 0 : std::size_t(global_slots) * full_row * heads)
+                              ? (pooled || options.kv_host_vmm || mean_kv ? 0 : std::size_t(global_slots) * full_row * heads)
                               : copies * std::size_t(ring) * f16_row * heads;
                 if (config.full_attention[i] && kv.sealed() && kv_heads > 0) {
                     needed += copies * models::SealedSequences::edge_bytes(geometry()) *
                               std::size_t(sequences);
                 }
             }
+            std::size_t planned_host_bytes = 0;
+            if (mean_kv && kv_heads > 0) {
+                const std::size_t heads = std::size_t(kv_heads) * std::size_t(sequences);
+                planned_host_bytes = std::size_t(13) * std::size_t(global_slots) * full_row * heads;
+                if (planned_host_bytes > options.kv_host_bytes) {
+                    throw InsufficientMemory(
+                        "Muse Glimmer KVMem Mean-K host KV needs " +
+                        std::to_string(planned_host_bytes >> 20) + " MiB, above --kvmem-host-mib " +
+                        std::to_string(options.kv_host_bytes >> 20) + " MiB");
+                }
+                needed += std::size_t(13) * std::size_t(gather_slots) * 2 * kv_heads * row_f16;
+            }
             needed += std::size_t(prefill_ring) * 2 * kv_heads * row_f16;
             if (!kv.sealed() && kv_heads > 0) {
                 needed += std::size_t(options.prefill_chunk) * global_slots * 2;
             }
-            if (kv.quantized()) { needed += std::size_t(global_slots) * kv_heads * f16_row; }
+            if (kv.quantized() || mean_kv) { needed += std::size_t(global_slots) * kv_heads * f16_row; }
             if (options.dflash2 && root()) {
                 needed += dspine::Runtime::planned_bytes(*model.dflash2_config(), *model.dflash2(),
                                                          DType::FP32, spine_options());
@@ -535,6 +699,13 @@ struct Executor::Impl {
                     pages->set_host_granules(
                         static_cast<std::size_t>(options.kv_host_bytes / pages->page_bytes()));
                 }
+            }
+            if (planned_host_bytes != 0) {
+                host_planes = std::make_unique<HostPlanes>(options.kv_host_bytes,
+                                                           planned_host_bytes);
+                std::fprintf(stderr, "Glimmer KVMem: host mapped %.0f MiB (%lld bytes)\n",
+                             double(planned_host_bytes) / 1048576.0,
+                             static_cast<long long>(planned_host_bytes));
             }
         }
         const auto* ablation        = model.ablation() ? &*model.ablation() : nullptr;
@@ -655,9 +826,11 @@ struct Executor::Impl {
                 for (KvArea* area : {&p.k, &p.v}) {
                     *area = KvArea(std::size_t(sequences), kv_heads,
                                     std::size_t(p.head_stride) * sizeof(__half), row_f16,
-                                    p.full ? pages.get() : nullptr,
-                                    p.full && options.kv_host_vmm && pages == nullptr, device_id);
+                                    p.full && !mean_kv ? pages.get() : nullptr,
+                                    p.full && options.kv_host_vmm && pages == nullptr, device_id,
+                                    p.full && mean_kv ? host_planes.get() : nullptr);
                     kv_bytes += area->fixed_bytes();
+                    host_kv_bytes += area->host_bytes();
                 }
             }
             if (options.checkpoints && kv_heads > 0) {
@@ -675,6 +848,7 @@ struct Executor::Impl {
             for (LayerPlan& p : layers) {
                 for (const KvArea* a : full_areas(p)) {
                     auto& area = const_cast<KvArea&>(*a);
+                    if (!area.region) { continue; }
                     for (std::uint32_t o = 0; o < options.sequences; ++o) {
                         pages->add(o, area.region, std::size_t(o) * area.rows * area.row_bytes,
                                    std::uint32_t(area.rows), area.row_bytes, area.position_bytes,
@@ -709,9 +883,21 @@ struct Executor::Impl {
                 mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
                                    std::size_t(options.prefill_chunk) * 2);
             }
-            if (kv.quantized() || options.kv_host_vmm) {
+            if (kv.quantized() || options.kv_host_vmm || mean_kv) {
                 for (KvArea* area : {&full_stage_k, &full_stage_v}) {
                     *area = KvArea(1, kv_heads, std::size_t(global_slots) * row_f16, row_f16);
+                }
+            }
+            if (mean_kv) {
+                const std::size_t res_bytes =
+                    std::size_t(gather_slots) * std::size_t(kv_heads) * row_f16;
+                for (LayerPlan& p : layers) {
+                    if (!p.full) continue;
+                    p.res_k = DeviceBuffer(res_bytes);
+                    p.res_v = DeviceBuffer(res_bytes);
+                    p.res_k.fill(0);
+                    p.res_v.fill(0);
+                    kv_bytes += 2 * res_bytes;
                 }
             }
         }
@@ -777,7 +963,240 @@ struct Executor::Impl {
         }
     }
 
-    ~Impl() { ninfer::wait_for_stream(stream); }
+    ~Impl() {
+        ninfer::wait_for_stream(stream);
+        if (pinned_query) { CUDA_CHECK(cudaFreeHost(pinned_query)); }
+        if (sum_host) { CUDA_CHECK(cudaFreeHost(sum_host)); }
+    }
+
+    void set_query_tokens(std::uint32_t begin, std::uint32_t count) {
+        query_begin = begin;
+        query_count = count;
+        for (auto& rows : query_rows) rows.clear();
+        std::fill(query_counts.begin(), query_counts.end(), 0u);
+    }
+
+    // A new request owns a fresh logical history. Keep the allocated statistics/scorer storage but
+    // reset the Mean-K index and selector so warmup or the previous prompt cannot leak into it.
+    void reset_mean_state() {
+        if (!mean_kv) { return; }
+        statistics->clear();
+        selector = std::make_unique<kvmem::KvMemStore>(selector_config);
+        active_pages.clear();
+        tail_page = 0;
+        registered_tokens = 0;
+        mean_stats_written = 0;
+        resident_dirty = true;
+        resident_tail_start = 0;
+        query_begin = 0;
+        query_count = 0;
+        for (auto& rows : query_rows) rows.clear();
+        std::fill(query_counts.begin(), query_counts.end(), 0u);
+        std::fill(selected_ids.begin(), selected_ids.end(), 0);
+        mean_ids.fill();
+    }
+
+    void capture_query(std::size_t li, int first, int t, const float* q, int width) {
+        if (!mean_kv || query_count == 0) return;
+        const int lo = std::max(first, int(query_begin));
+        const int hi = std::min(first + t, int(query_begin + query_count));
+        if (hi <= lo) return;
+        const std::size_t floats = std::size_t(hi - lo) * std::size_t(width);
+        if (floats > pinned_query_bytes / sizeof(float) &&
+            floats > std::size_t(options.prefill_chunk) * query_heads * head_dim) return;
+        CUDA_CHECK(cudaMemcpyAsync(query_host, q + std::size_t(lo - first) * width,
+                                   floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto& kept = query_rows[li / 4];
+        kept.insert(kept.end(), query_host, query_host + floats);
+        query_counts[li / 4] += std::uint32_t(hi - lo);
+    }
+
+    [[nodiscard]] std::size_t route_words() const {
+        // Verify drafts extend the resident gather buffer, not the selected+reserve route index.
+        return (std::size_t(mean_pages) * 64 + std::size_t(generation_window)) / 4 + 2;
+    }
+
+    void upload_routes() {
+        const std::size_t words = route_words();
+        std::fill(selected_ids.begin(), selected_ids.end(), 0);
+        selected_ids[words - 1] = int(tail_page) * 64;
+        int offset = 1;
+        for (std::uint32_t page : active_pages) {
+            for (int j = 0; j < 16; ++j) {
+                if (std::size_t(offset) < words - 1) {
+                    selected_ids[offset++] = int(page) * 16 + j;
+                }
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(mean_ids.p, selected_ids.data(), words * sizeof(int),
+                                   cudaMemcpyHostToDevice, stream));
+        resident_dirty = true;
+    }
+
+    // The prompt accumulates Mean-K sums in one device buffer per layer. Only block selection
+    // needs them on the host, so copy the whole completed index once instead of synchronizing
+    // after every 512-token prompt chunk.
+    void materialize_mean_stats(std::uint32_t frontier) {
+        if (!mean_kv) { return; }
+        const std::uint32_t blocks = frontier / 64;
+        if (blocks <= mean_stats_written) { return; }
+        const std::size_t width = std::size_t(kv_heads) * head_dim;
+        for (std::uint32_t layer = 0; layer < 13; ++layer) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                sum_host + std::size_t(layer) * blocks * width,
+                static_cast<const float*>(sum_scratch.p) +
+                    std::size_t(layer) * mean_stats_max_blocks * width,
+                std::size_t(blocks) * width * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (std::uint32_t layer = 0; layer < 13; ++layer) {
+            for (std::uint32_t block = 0; block < blocks; ++block) {
+                statistics->write_layer_mean_sum(block * 64, 64, layer,
+                                                sum_host +
+                                                    (std::size_t(layer) * blocks + block) * width);
+            }
+        }
+        mean_stats_written = blocks;
+    }
+
+    void select_history(std::uint32_t frontier) {
+        if (!mean_kv) return;
+        // Selected pages are complete 64-token pages. The partially written tail is gathered as
+        // the growing decode window and is never duplicated in the selected page set.
+        const std::uint32_t blocks = frontier / 64;
+        tail_page = blocks;
+        const std::uint32_t budget = std::uint32_t(mean_pages);
+        if (std::getenv("GLIMMER_AUDIT_PAGES"))
+            std::fprintf(stderr, "GLIMMER_SELECT frontier=%u blocks=%u budget=%u query=[%u,%u) rows=%u\n",
+                         frontier, blocks, budget, query_begin, query_count,
+                         query_counts.empty() ? 0u : query_counts.front());
+        const bool complete_query = query_count >= 32 && query_counts.size() == 13 &&
+            std::all_of(query_counts.begin(), query_counts.end(),
+                        [&](std::uint32_t n) { return n == query_count; });
+        if (blocks > budget && complete_query) {
+            const auto stats_start = std::chrono::steady_clock::now();
+            materialize_mean_stats(frontier);
+            const auto stats_end = std::chrono::steady_clock::now();
+            const auto frame = kvmem::query_score_frame(std::uint64_t(blocks) * 64, 64, budget,
+                                                        selector_config.sink_blocks,
+                                                        selector_config.recent_blocks, {});
+            const std::vector<std::uint32_t> counts(13, query_count);
+            std::vector<const float*> rows(13);
+            for (std::size_t i = 0; i < 13; ++i) rows[i] = query_rows[i].data();
+            const kvmem::PageQueryView view{nullptr, counts.data(), 13, query_count,
+                                            std::uint32_t(query_heads), std::uint32_t(kv_heads),
+                                            std::uint32_t(head_dim), rows.data()};
+            const auto scores = legacy_scores(*statistics, query_scorer.get(), frame, view,
+                                              nullptr, options.kvmem_query_meanq_cosine,
+                                              options.kvmem_score_agg_max, {}, 0.0);
+            selector->begin_retrieval_round();
+            selector->set_retrieval_scores(scores);
+            auto pages = selector->pick_graph_blocks({});
+            selector->commit_retrieval_round();
+            if (std::getenv("GLIMMER_AUDIT_PAGES")) {
+                const auto score_end = std::chrono::steady_clock::now();
+                std::fprintf(stderr, "GLIMMER_SELECT_TIMING stats=%.1fms score=%.1fms\n",
+                             std::chrono::duration<double, std::milli>(stats_end - stats_start).count(),
+                             std::chrono::duration<double, std::milli>(score_end - stats_end).count());
+            }
+            if (!pages.empty()) {
+                active_pages.assign(pages.begin(), pages.end());
+            }
+        } else {
+            active_pages.clear();
+            for (std::uint32_t i = 0; i < std::min(blocks, budget); ++i) active_pages.push_back(i);
+        }
+        if (std::getenv("GLIMMER_AUDIT_PAGES") && !active_pages.empty()) {
+            std::fprintf(stderr, "GLIMMER_PAGES selected=%zu first=%u last=%u has0=%d\n",
+                         active_pages.size(), active_pages.front(), active_pages.back(),
+                         int(std::find(active_pages.begin(), active_pages.end(), 0u) != active_pages.end()));
+        }
+        upload_routes();
+    }
+
+    void flush_resident_tail(std::uint32_t end_pos) {
+        if (!mean_kv || resident_dirty || end_pos <= resident_tail_start) { return; }
+        const std::uint32_t count = end_pos - resident_tail_start;
+        const std::uint32_t base  = tail_page * 64;
+        const std::uint32_t keep  = std::min(base, std::uint32_t(mean_pages * 64));
+        const std::uint32_t slot0 = keep + resident_tail_start - base;
+        for (LayerPlan& p : layers) {
+            if (!p.full) { continue; }
+            const std::size_t width = std::size_t(count) * head_dim * sizeof(__half);
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                static_cast<__half*>(p.k.host_owned.host) +
+                    std::size_t(resident_tail_start) * head_dim,
+                std::size_t(p.head_stride) * sizeof(__half),
+                static_cast<const __half*>(p.res_k.p) + std::size_t(slot0) * head_dim,
+                std::size_t(gather_head_stride) * sizeof(__half), width, kv_heads,
+                cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                static_cast<__half*>(p.v.host_owned.host) +
+                    std::size_t(resident_tail_start) * head_dim,
+                std::size_t(p.head_stride) * sizeof(__half),
+                static_cast<const __half*>(p.res_v.p) + std::size_t(slot0) * head_dim,
+                std::size_t(gather_head_stride) * sizeof(__half), width, kv_heads,
+                cudaMemcpyDeviceToHost, stream));
+        }
+        resident_tail_start = end_pos;
+    }
+
+    void ensure_decode_room(std::uint32_t position) {
+        if (!mean_kv) { return; }
+        if (position / 64 < tail_page + std::uint32_t(generation_window / 64)) { return; }
+        flush_resident_tail(position);
+        for (std::uint32_t page = tail_page; page < position / 64; ++page) {
+            active_pages.push_back(page);
+        }
+        std::sort(active_pages.begin(), active_pages.end());
+        active_pages.erase(std::unique(active_pages.begin(), active_pages.end()),
+                           active_pages.end());
+        if (active_pages.size() > std::size_t(mean_pages)) {
+            const std::size_t sink =
+                std::min<std::size_t>(selector_config.sink_blocks, mean_pages);
+            std::vector<std::uint32_t> kept(active_pages.begin(),
+                                             active_pages.begin() + std::ptrdiff_t(sink));
+            const std::size_t recent = std::size_t(mean_pages) - sink;
+            kept.insert(kept.end(),
+                        active_pages.end() - std::ptrdiff_t(recent), active_pages.end());
+            active_pages = std::move(kept);
+        }
+        tail_page = position / 64;
+        upload_routes();
+        if (std::getenv("GLIMMER_AUDIT_PAGES")) {
+            std::fprintf(stderr, "GLIMMER_PRESSURE position=%u pages=%zu tail=%u\n", position,
+                         active_pages.size(), tail_page);
+        }
+    }
+
+    void materialize_resident(std::uint32_t frontier) {
+        if (!mean_kv || frontier == 0) return;
+        resident_tail_start = frontier;
+        int last = int(frontier - 1);
+        CUDA_CHECK(cudaMemcpyAsync(d_pos_scalar.p, &last, sizeof(last), cudaMemcpyHostToDevice, stream));
+        // The Legacy strategy uses one shared selection for all 13 global layers, so one route
+        // kernel fills the tail entries for every layer's gather.
+        const int* route = kernels::mean_k_route(
+            static_cast<int*>(mean_ids.p), static_cast<const int*>(d_pos_scalar.p),
+            mean_pages * 64, generation_window, stream);
+        for (LayerPlan& p : layers) {
+            if (!p.full) continue;
+            kernels::GatherKvArgs ga;
+            ga.route = route;
+            ga.positions = static_cast<const int*>(d_pos_scalar.p);
+            ga.src_k = static_cast<const __half*>(p.k.p);
+            ga.src_v = static_cast<const __half*>(p.v.p);
+            ga.dst_k = static_cast<__half*>(p.res_k.p);
+            ga.dst_v = static_cast<__half*>(p.res_v.p);
+            ga.src_head_stride = p.head_stride;
+            ga.dst_head_stride = gather_head_stride;
+            ga.kv_heads = kv_heads;
+            ga.max_tokens = gather_slots;
+            kernels::gather_kv(ga, stream);
+        }
+        resident_dirty = false;
+    }
 
     // ---- Media ------------------------------------------------------------------------------------
 
@@ -823,6 +1242,17 @@ struct Executor::Impl {
     }
 
     void set_media(std::uint32_t s, const qwen3_5::PreparedPromptData& prompt) {
+        if (mean_kv) {
+            auto span = qwen3_5::detail::bounded_memory_query(prompt, options.query_limit);
+            if (span.count == 0 && !prompt.token_ids.empty()) {
+                const std::uint32_t limit =
+                    options.query_limit ? options.query_limit : std::uint32_t(prompt.token_ids.size());
+                const std::uint32_t begin =
+                    std::uint32_t(prompt.token_ids.size()) - std::min<std::size_t>(limit, prompt.token_ids.size());
+                span = {begin, std::uint32_t(prompt.token_ids.size()) - begin};
+            }
+            set_query_tokens(span.begin, span.count);
+        }
         Media& m = media.at(s);
         if (!prompt.vision_items.empty() && !receives_media) {
             throw std::invalid_argument("Muse Glimmer: this engine runs without its vision tower; "
@@ -1723,6 +2153,26 @@ struct Executor::Impl {
                 kernels::stage_host_kv(prefix, stream);
             }
             kernels::qkv_post(qa, stream);
+            if (mean_kv && p.full) {
+                capture_query(li, first, pc.t, qa.q_out, q_floats);
+                const int count = first + pc.t;
+                const int first_block = first / 64;
+                const int blocks = (count + 63) / 64 - first_block;
+                const std::size_t width = std::size_t(kv_heads) * head_dim;
+                kernels::mean_k_sum_blocks(full_k,
+                                         static_cast<float*>(sum_scratch.p) +
+                                             (std::size_t(li / 4) * mean_stats_max_blocks +
+                                              std::size_t(first_block)) * width,
+                                         first_block, blocks, count, kv_heads, p.head_stride, stream);
+                CUDA_CHECK(cudaGetLastError());
+                if (li == 51) {
+                    const std::uint32_t full_tokens = (std::uint32_t(count) / 64 * 64);
+                    if (full_tokens > registered_tokens) {
+                        selector->register_append(full_tokens - registered_tokens);
+                        registered_tokens = full_tokens;
+                    }
+                }
+            }
             if (p.full && options.kv_host_vmm && !quantized) {
                 kernels::HostKvStageArgs tail{.k_src = static_cast<const __half*>(p.k.p) + seq_offset,
                                                .v_src = static_cast<const __half*>(p.v.p) + seq_offset,
@@ -1758,6 +2208,17 @@ struct Executor::Impl {
                 }
             }
             if (!attends) { continue; }
+            if (mean_kv && p.full) {
+                const auto pitch = std::size_t(p.head_stride) * sizeof(__half);
+                const auto width = std::size_t(pc.full_slots) * head_dim * sizeof(__half);
+                CUDA_CHECK(cudaMemcpy2DAsync(full_stage_k.p, pitch, p.k.host_owned.host, pitch,
+                                             width, kv_heads, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpy2DAsync(full_stage_v.p, pitch, p.v.host_owned.host, pitch,
+                                             width, kv_heads, cudaMemcpyHostToDevice, stream));
+                full_k = static_cast<__half*>(full_stage_k.p);
+                full_v = static_cast<__half*>(full_stage_v.p);
+                if (li == 51 && pc.logit_rows) select_history(first + pc.t);
+            }
             float* piece_q = q + std::int64_t(pc.row) * q_floats;
             if (quantized && p.k_plane.rotated) {
                 ops::kv128::rotate_queries(piece_q, std::int64_t(pc.t) * query_heads, stream);
@@ -2000,24 +2461,24 @@ struct Executor::Impl {
 
     // A decode call's gated attention over the F16 caches or the quantized planes.
     void decode_planes(const LayerPlan& p, const float* q, const float* qkvg, int b,
-                       __nv_bfloat16* out, bool pair_rows, bool tree) {
+                       __nv_bfloat16* out, bool pair_rows, bool tree, const int* route = nullptr) {
         auto scope       = workspace->scope();
         const int splits = p.full ? decode_splits_full : decode_splits_sliding;
         kernels::DecodeAttentionArgs da;
         da.q           = q;
+        da.route       = route;
+        da.route_gathered = mean_kv && p.full && route != nullptr;
         // BF16 Host-VMM decode reads the mapped global cache directly. Prompt prefill still uses
         // full_stage_k/v; avoiding a full-context D2D staging copy on every decode step trades
         // coalesced VRAM reads for PCIe-backed VMM loads.
-        da.k_cache     = options.kv_host_vmm && p.full
-                             ? static_cast<const __half*>(p.k.p)
-                             : static_cast<const __half*>(p.k.p);
-        da.v_cache     = options.kv_host_vmm && p.full
-                             ? static_cast<const __half*>(p.v.p)
-                             : static_cast<const __half*>(p.v.p);
+        da.k_cache     = da.route_gathered ? static_cast<const __half*>(p.res_k.p)
+                                           : static_cast<const __half*>(p.k.p);
+        da.v_cache     = da.route_gathered ? static_cast<const __half*>(p.res_v.p)
+                                           : static_cast<const __half*>(p.v.p);
         da.k_plane     = p.k_plane;
         da.v_plane     = p.v_plane;
-        da.seq_stride  = p.seq_stride;
-        da.head_stride = p.head_stride;
+        da.seq_stride  = da.route_gathered ? gather_head_stride * kv_heads : p.seq_stride;
+        da.head_stride = da.route_gathered ? gather_head_stride : p.head_stride;
         da.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
         da.positions   = static_cast<const std::int32_t*>(d_positions.p);
         da.batch       = b;
@@ -2060,6 +2521,11 @@ struct Executor::Impl {
                 : nullptr;
         kernels::rms_norm(h, layers.front().input_norm, hidden, b, eps, x, nullptr, stream);
         const int q_floats = query_heads * head_dim;
+        const int* route =
+            mean_kv ? kernels::mean_k_route(static_cast<int*>(mean_ids.p),
+                                            static_cast<const int*>(d_positions.p),
+                                            mean_pages * 64, generation_window, stream)
+                    : nullptr;
         for (std::size_t li = 0; li < layers.size(); ++li) {
             const LayerPlan& p = layers[li];
             auto layer_scope   = workspace->scope();
@@ -2069,6 +2535,7 @@ struct Executor::Impl {
             }
             auto* qkvg =
                 static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * qkvg_rows * 4).data);
+            const int* layer_route = mean_kv && p.full ? route : nullptr;
             project(x, p.qkvg, qkvg, b, gemv_order);
             auto* q =
                 static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * q_floats * 4).data);
@@ -2102,6 +2569,15 @@ struct Executor::Impl {
                 qa.ring        = 0;
                 qa.slots       = static_cast<const std::int32_t*>(seals ? d_row_slots.p
                                                                          : d_identity.p);
+            } else if (mean_kv && p.full) {
+                qa.k_cache     = static_cast<__half*>(p.res_k.p);
+                qa.v_cache     = static_cast<__half*>(p.res_v.p);
+                qa.sequences   = nullptr;
+                qa.sequence    = 0;
+                qa.seq_stride  = 0;
+                qa.head_stride = gather_head_stride;
+                qa.ring        = 0;
+                qa.slots       = static_cast<const std::int32_t*>(d_compact_slot.p);
             } else {
                 qa.k_cache     = static_cast<__half*>(p.k.p);
                 qa.v_cache     = static_cast<__half*>(p.v.p);
@@ -2137,7 +2613,7 @@ struct Executor::Impl {
                 g.out         = gated;
                 kernels::gate(g, stream);
             } else {
-                decode_planes(p, q, qkvg, b, gated, pair_rows, tree);
+                decode_planes(p, q, qkvg, b, gated, pair_rows, tree, layer_route);
             }
             block_rest(li, h, gated, b, x, mlp_x, final_f32, gemv_order);
             store_tap(spine ? spine_tap_after[li] : -1, h, 0, b);
@@ -2237,6 +2713,18 @@ struct Executor::Impl {
         }
         for (int i = 0; i < b; ++i) { back(sequences[i], positions[sequences[i]] + 1); }
         stage(tokens, pos, seq);
+        if (mean_kv) {
+            if (b != 1) {
+                throw std::logic_error("Glimmer decode without a committed prompt");
+            }
+            ensure_decode_room(std::uint32_t(pos[0]));
+            if (resident_dirty) { materialize_resident(std::uint32_t(pos[0])); }
+            const int base = int(tail_page) * 64;
+            const int keep = std::min(base, mean_pages * 64);
+            const int compact_slot = keep + pos[0] - base;
+            CUDA_CHECK(cudaMemcpyAsync(d_compact_slot.p, &compact_slot, sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
+        }
         run_graph(std::uint32_t(b), [&] { decode_body(b, true); });
         for (int i = 0; i < b; ++i) {
             const std::uint32_t at = positions[sequences[i]]++;
@@ -2297,6 +2785,22 @@ struct Executor::Impl {
         }
         stage(tokens, pos, seq);
         const bool one = n == 1;
+        if (mean_kv) {
+            if (!one) {
+                throw std::logic_error("Glimmer Mean-K verify needs one sequence");
+            }
+            ensure_decode_room(std::uint32_t(pos[0]));
+            if (resident_dirty) { materialize_resident(std::uint32_t(pos[0])); }
+            const int base = int(tail_page) * 64;
+            const int keep = std::min(base, mean_pages * 64);
+            std::vector<int> compact_slots(static_cast<std::size_t>(rows));
+            for (int i = 0; i < rows; ++i) {
+                compact_slots[std::size_t(i)] = keep + (pos[i] - base);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_compact_slot.p, compact_slots.data(),
+                                       compact_slots.size() * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
+        }
         const bool pair =
             one && (rows == 8 || rows == 16) && paired_rows[rows / 16] && pos[0] >= 16384;
         const auto key = pair ? kPairVerifyKey : (!one && kv.sealed() ? kSealedVerifyKey : kVerifyKey);
@@ -2421,6 +2925,7 @@ struct Executor::Impl {
         if (pages) {
             for (std::uint32_t s = 0; s < options.sequences; ++s) { pages->trim(s, 0); }
         }
+        reset_mean_state();
     }
 
     // ---- Checkpoints, images and rewinds ----------------------------------------------------------
@@ -2815,6 +3320,7 @@ void Executor::reset(std::uint32_t sequence, bool keep_pages) {
             impl.image_floors.lower(sequence, 0);
             impl.ring_floor.at(sequence) = 0;
             impl.clear_media(sequence);
+            impl.reset_mean_state();
             if (!keep_pages) { impl.trim_pages(sequence, 0); }
         },
         false);
@@ -2853,6 +3359,10 @@ void Executor::trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
 
 void Executor::set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt) {
     each_rank([&](Impl& impl) { impl.set_media(sequence, prompt); }, false);
+}
+
+bool Executor::kvmem_prefix_reuse_safe() const noexcept {
+    return impl_ == nullptr || impl_->options.kvmem_selected_tokens == 0;
 }
 
 double Executor::vision_seconds(std::uint32_t sequence) const {

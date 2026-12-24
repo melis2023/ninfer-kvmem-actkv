@@ -96,6 +96,16 @@ struct ExecutorOptions {
     // KVMem Host tier granules attached to the shared device KV page pool.
     std::uint64_t kv_host_bytes = 0;
     std::uint32_t kvmem_device_tokens = 0;
+    // Upstream Muse KVMem Mean-K retrieval (single-GPU F16, with or without DFlash2).
+    std::uint32_t kvmem_selected_tokens = 0;
+    std::uint32_t kv_reserve_tokens = 0;
+    std::uint32_t query_limit = 0;
+    double graph_alpha = 0.0;
+    std::uint32_t sink_tokens = 0, recent_tokens = 0;
+    bool kvmem_lrfu = false;
+    double kvmem_lrfu_lambda = 0.5, kvmem_lrfu_top_fraction = 0.9;
+    bool kvmem_score_agg_max = false, kvmem_query_meanq_cosine = false;
+    bool per_layer = false; // reserved: Layerwise recall is not yet ported
     // Host-VMM backed global KV; prompt/decode attention must use the executor's VRAM staging.
     bool kv_host_vmm = false;
     // Prompt rows of the largest image and of a video's largest pair of frames (0: none); with
@@ -179,6 +189,10 @@ public:
     // The sequence's prompt media: its items and their patches, encoded as its prompt chunks reach
     // their placeholder tokens (items wholly before the sequence's position are in its state).
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
+    // Mean-K selection owns an attention-node index that the generic prefix image does not carry.
+    // Until query replay/full KVMem prefix snapshots are ported, the Engine must not reuse a
+    // partial Muse KVMem prefix image.
+    [[nodiscard]] bool kvmem_prefix_reuse_safe() const noexcept;
     // Seconds the sequence's media encodes took since set_media().
     [[nodiscard]] double vision_seconds(std::uint32_t sequence) const;
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;

@@ -3405,8 +3405,14 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
             throw std::invalid_argument("prompt_logprobs scores text prompts without branches");
         }
         // A scored prompt computes every position and leaves nothing in the context cache.
+        bool prefix_reuse_safe = true;
+        if constexpr (requires {
+                          impl_->instance.executor->kvmem_prefix_reuse_safe();
+                      }) {
+            prefix_reuse_safe = impl_->instance.executor->kvmem_prefix_reuse_safe();
+        }
         request->reusable   = options.execution.allow_prefix_reuse && identity.reusable &&
-                              !request->scores_prompt;
+                              !request->scores_prompt && prefix_reuse_safe;
         request->disposable = data.tap_hints.disposable;
         request->lora_scales = data.lora_scales;
         request->lora_key    = data.lora_key;

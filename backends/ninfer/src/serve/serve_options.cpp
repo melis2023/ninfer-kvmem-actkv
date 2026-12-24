@@ -1035,6 +1035,13 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.muse_kv_host_vmm = true;
             continue;
         }
+        if (arg == "--kvmem-recall-strategy") {
+            const std::string value = require_value("--kvmem-recall-strategy");
+            if (value == "legacy") { options.kvmem.recall_strategy = KvmemRecallStrategy::Legacy; }
+            else if (value == "layerwise") { options.kvmem.recall_strategy = KvmemRecallStrategy::Layerwise; }
+            else { throw std::invalid_argument("--kvmem-recall-strategy must be legacy or layerwise"); }
+            continue;
+        }
         if (arg == "--qsa-indexer-dtype") {
             const auto dtype = parse_qsa_indexer_dtype(require_value("--qsa-indexer-dtype"));
             if (!dtype) {

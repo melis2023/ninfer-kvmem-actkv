@@ -505,12 +505,15 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
     const int position = a.positions[b];
     const int sequence = a.sequences[b];
     const int lo_all   = a.ring != 0 ? max(0, position - a.window + 1) : 0;
-    const int n_all    = position + 1 - lo_all;
+    const int n_all    = a.route
+                             ? (a.route_gathered ? a.route[0] + (position - a.positions[0])
+                                                 : a.route[0])
+                             : position + 1 - lo_all;
     const int active   = decode_active_splits(n_all, a.splits);
     if (split >= active) { return; }
     const int chunk = ((n_all + active - 1) / active + kTile - 1) / kTile * kTile;
     const int lo    = lo_all + split * chunk;
-    const int hi    = min(position + 1, lo + chunk);
+    const int hi    = min(lo_all + n_all, lo + chunk);
 
     if constexpr (Mode != SplitRows::Single) {
         const int peer = b ^ 1;
@@ -559,6 +562,13 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
         next = make_uint4(0, 0, 0, 0);
         if (r < count) {
             int p = tile + r;
+            if (a.route && !a.route_gathered) {
+                const int selected = a.route[0] - (position % 4 + 1);
+                if (selected < position - position % 4) {
+                    p = p < selected ? a.route[1 + p / 4] * 4 + p % 4
+                                     : position - position % 4 + (p - selected);
+                }
+            }
             if constexpr (Tree) {
                 // Keep the chain's logical positions and split boundaries. Only remap
                 // the new tokens, whose physical rows need not be consecutive.
@@ -691,7 +701,11 @@ __global__ void decode_combine_kernel(DecodeAttentionArgs a) {
     const std::int64_t first = (std::int64_t(b) * a.query_heads + head) * a.splits;
     const int position = a.positions[b];
     const int lo_all   = a.ring != 0 ? max(0, position - a.window + 1) : 0;
-    const int active   = decode_active_splits(position + 1 - lo_all, a.splits);
+    const int n_all    = a.route
+                             ? (a.route_gathered ? a.route[0] + (position - a.positions[0])
+                                                 : a.route[0])
+                             : position + 1 - lo_all;
+    const int active   = decode_active_splits(n_all, a.splits);
     __shared__ float weight[kCombineThreads];
     __shared__ float max_s, inv_l;
     const int s0   = threadIdx.x;
@@ -1047,4 +1061,50 @@ void kv_load(const KvLoadArgs& args, cudaStream_t stream) {
     check_launch("kv_load");
 }
 
+__global__ void gather_kv_kernel(GatherKvArgs a) {
+    const int p_out = blockIdx.x * 8 + (threadIdx.x >> 4);
+    const int c     = threadIdx.x & 15;
+    const int head  = blockIdx.y;
+    const int n_all = a.preload ? min(a.coarse_pages[0], a.coarse_tokens) : a.route[0];
+    if (p_out >= n_all) { return; }
+    const int position = a.preload ? 0 : a.positions[0];
+    const int selected = n_all - (position % 4 + 1);
+    int src_pos = p_out;
+    if (selected < position - position % 4) {
+        src_pos = p_out < selected ? a.route[1 + p_out / 4] * 4 + p_out % 4
+                                   : position - position % 4 + (p_out - selected);
+    }
+    if (a.preload) src_pos = a.coarse_pages[1 + p_out / 4] * 4 + p_out % 4;
+    const bool local = a.local_k && src_pos < min(a.coarse_pages[0], a.coarse_tokens);
+    const auto* src_k = local ? a.local_k : a.src_k;
+    const auto* src_v = local ? a.local_v : a.src_v;
+    const std::int64_t src_off =
+        std::int64_t(head) * (local ? std::int64_t(a.coarse_tokens) * kD : a.src_head_stride) +
+        std::int64_t(src_pos) * kD + c * 8;
+    const std::int64_t dst_off =
+        std::int64_t(head) * a.dst_head_stride + std::int64_t(p_out) * kD + c * 8;
+    *reinterpret_cast<uint4*>(a.dst_k + dst_off) = *reinterpret_cast<const uint4*>(src_k + src_off);
+    *reinterpret_cast<uint4*>(a.dst_v + dst_off) = *reinterpret_cast<const uint4*>(src_v + src_off);
+}
+
+void gather_kv(const GatherKvArgs& args, cudaStream_t stream) {
+    if (args.max_tokens <= 0 || args.kv_heads <= 0) { return; }
+    const dim3 grid((args.max_tokens + 7) / 8, args.kv_heads, 1);
+    ninfer::pdl::launch_arch(grid, 128, 0, stream, gather_kv_kernel, args);
+    check_launch("gather_kv");
+}
+
+} // namespace ninfer::models::muse_glimmer::kernels
+
+#include "mean_k.cuh"
+
+namespace ninfer::models::muse_glimmer::kernels {
+void mean_k_sum_blocks(const __half* k, float* sums, int first_block, int blocks, int rows,
+                       int heads, int stride, cudaStream_t stream) {
+    glimmer_mean::sum_blocks(reinterpret_cast<const half*>(k), sums, first_block, blocks, rows,
+                             heads, stride, stream);
+}
+const int* mean_k_route(int* ids, const int* pos, int budget, int reserve, cudaStream_t stream) {
+    return glimmer_mean::route(ids, pos, budget, reserve, stream);
+}
 } // namespace ninfer::models::muse_glimmer::kernels
