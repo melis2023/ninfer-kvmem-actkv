@@ -1094,6 +1094,114 @@ void gather_kv(const GatherKvArgs& args, cudaStream_t stream) {
     check_launch("gather_kv");
 }
 
+template <KvCoding KC, KvCoding VC>
+__global__ void gather_quant_kv_kernel(GatherQuantKvArgs a) {
+    const int p_out = blockIdx.x * 8 + (threadIdx.x >> 4);
+    const int c     = threadIdx.x & 15;
+    const int head  = blockIdx.y;
+    const int n_all = a.route[0];
+    if (p_out >= n_all) { return; }
+    const int position = a.positions[0];
+    const int selected = n_all - (position % 4 + 1);
+    int src_pos = p_out;
+    if (selected < position - position % 4) {
+        src_pos = p_out < selected ? a.route[1 + p_out / 4] * 4 + p_out % 4
+                                   : position - position % 4 + (p_out - selected);
+    }
+    const uint4 kw = ops::kv128::chunk_word<KC>(
+        row_codes(a.k_plane, 0, head, src_pos),
+        row_scales(a.k_plane, 0, head, src_pos), c);
+    const uint4 vw = ops::kv128::chunk_word<VC>(
+        row_codes(a.v_plane, 0, head, src_pos),
+        row_scales(a.v_plane, 0, head, src_pos), c);
+    const std::int64_t dst_off =
+        std::int64_t(head) * a.dst_head_stride + std::int64_t(p_out) * kD + c * 8;
+    *reinterpret_cast<uint4*>(a.dst_k + dst_off) = kw;
+    *reinterpret_cast<uint4*>(a.dst_v + dst_off) = vw;
+}
+
+template <KvCoding KC, KvCoding VC>
+void launch_gather_quant_kv(const GatherQuantKvArgs& args, const dim3& grid, cudaStream_t stream) {
+    ninfer::pdl::launch_arch(grid, 128, 0, stream, gather_quant_kv_kernel<KC, VC>, args);
+}
+
+template <KvCoding KC>
+void launch_gather_quant_v(const GatherQuantKvArgs& args, const dim3& grid, cudaStream_t stream) {
+    switch (args.v_plane.coding) {
+    case KvCoding::Int8G64: launch_gather_quant_kv<KC, KvCoding::Int8G64>(args, grid, stream); break;
+    case KvCoding::Int4G32: launch_gather_quant_kv<KC, KvCoding::Int4G32>(args, grid, stream); break;
+    case KvCoding::Lloyd4: launch_gather_quant_kv<KC, KvCoding::Lloyd4>(args, grid, stream); break;
+    case KvCoding::Mxfp8: launch_gather_quant_kv<KC, KvCoding::Mxfp8>(args, grid, stream); break;
+    case KvCoding::Fp8Row: launch_gather_quant_kv<KC, KvCoding::Fp8Row>(args, grid, stream); break;
+    case KvCoding::Nvfp4G16:
+        launch_gather_quant_kv<KC, KvCoding::Nvfp4G16>(args, grid, stream);
+        break;
+    case KvCoding::Int4E8: launch_gather_quant_kv<KC, KvCoding::Int4E8>(args, grid, stream); break;
+    case KvCoding::RootE8: launch_gather_quant_kv<KC, KvCoding::RootE8>(args, grid, stream); break;
+    default: throw std::invalid_argument("muse_glimmer gather_quant_kv: invalid V coding");
+    }
+}
+
+void gather_quant_kv(const GatherQuantKvArgs& args, cudaStream_t stream) {
+    if (args.max_tokens <= 0 || args.kv_heads <= 0) { return; }
+    const dim3 grid((args.max_tokens + 7) / 8, args.kv_heads, 1);
+    switch (args.k_plane.coding) {
+    case KvCoding::Int8G64:
+        launch_gather_quant_v<KvCoding::Int8G64>(args, grid, stream);
+        break;
+    case KvCoding::Int4G32:
+        launch_gather_quant_v<KvCoding::Int4G32>(args, grid, stream);
+        break;
+    case KvCoding::Lloyd4:
+        launch_gather_quant_v<KvCoding::Lloyd4>(args, grid, stream);
+        break;
+    case KvCoding::Mxfp8:
+        launch_gather_quant_v<KvCoding::Mxfp8>(args, grid, stream);
+        break;
+    case KvCoding::Fp8Row:
+        launch_gather_quant_v<KvCoding::Fp8Row>(args, grid, stream);
+        break;
+    case KvCoding::Nvfp4G16:
+        launch_gather_quant_v<KvCoding::Nvfp4G16>(args, grid, stream);
+        break;
+    case KvCoding::Int4E8:
+        launch_gather_quant_v<KvCoding::Int4E8>(args, grid, stream);
+        break;
+    case KvCoding::RootE8:
+        launch_gather_quant_v<KvCoding::RootE8>(args, grid, stream);
+        break;
+    default: throw std::invalid_argument("muse_glimmer gather_quant_kv: invalid K coding");
+    }
+    check_launch("gather_quant_kv");
+}
+
+__global__ void rotate_k_rows_kernel(__half* k, const int* slots, int rows, int kv_heads,
+                                     std::int64_t head_stride) {
+    const int row  = blockIdx.x;
+    const int head = blockIdx.y;
+    if (row >= rows) { return; }
+    const int lane = threadIdx.x;
+    const int slot = slots[row];
+    __half* base = k + std::int64_t(head) * head_stride + std::int64_t(slot) * kD;
+    float x[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { x[i] = __half2float(base[lane + 32 * i]); }
+    ops::kv128::hadamard128(x, lane);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        base[lane + 32 * i] =
+            __float2half_rn(__fmul_rn(x[i], ops::kv128::kRotatedRowScale));
+    }
+}
+
+void rotate_k_rows(__half* k, const int* slots, int rows, int kv_heads,
+                   std::int64_t head_stride, cudaStream_t stream) {
+    if (rows <= 0 || kv_heads <= 0) { return; }
+    rotate_k_rows_kernel<<<dim3(rows, kv_heads), 32, 0, stream>>>(k, slots, rows, kv_heads,
+                                                                  head_stride);
+    check_launch("rotate_k_rows");
+}
+
 } // namespace ninfer::models::muse_glimmer::kernels
 
 #include "mean_k.cuh"

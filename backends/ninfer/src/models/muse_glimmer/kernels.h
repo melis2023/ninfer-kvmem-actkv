@@ -185,6 +185,25 @@ struct GatherKvArgs {
 };
 void gather_kv(const GatherKvArgs& args, cudaStream_t stream);
 
+// Gathers selected 4-token route blocks from host-resident quantized K/V planes, decoding them to
+// the F16 resident working set. Every Muse quantized row coding is supported.
+struct GatherQuantKvArgs {
+    KvPlaneView k_plane, v_plane;
+    const int* route = nullptr;
+    const int* positions = nullptr;
+    __half* dst_k = nullptr;
+    __half* dst_v = nullptr;
+    std::int64_t dst_head_stride = 0;
+    int kv_heads = 0;
+    int max_tokens = 0;
+};
+void gather_quant_kv(const GatherQuantKvArgs& args, cudaStream_t stream);
+
+// Rotates newly decoded F16 K rows at the compact resident slots into the Hadamard basis used by a
+// rotated quantized key plane. `slots` holds one compact slot per row.
+void rotate_k_rows(__half* k, const int* slots, int rows, int kv_heads,
+                   std::int64_t head_stride, cudaStream_t stream);
+
 // Encodes F16 rows into a quantized plane (models/flint/kernels.h's kv_store).
 struct KvStoreArgs {
     const __half* src             = nullptr;

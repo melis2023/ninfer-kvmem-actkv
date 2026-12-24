@@ -338,6 +338,9 @@ struct Executor::Impl {
     std::uint32_t registered_tokens = 0;
     std::uint32_t mean_stats_written = 0;
     std::uint32_t mean_stats_max_blocks = 0;
+    std::uint64_t last_prompt_hash = 0;
+    bool have_prompt_hash = false;
+    bool preserve_selection = false;
     bool resident_dirty = true;
     std::uint32_t resident_tail_start = 0;
     void* pinned_query = nullptr;
@@ -467,15 +470,15 @@ struct Executor::Impl {
             }
             const int full_layers = int(std::count(config.full_attention.begin(),
                                                    config.full_attention.end(), true));
-            if (options.sequences != 1 || model.ranks() != 1 || kv.sealed() || kv.quantized() ||
-                head_dim != 128 ||
+            if (options.sequences != 1 || model.ranks() != 1 || kv.sealed() ||
+                options.kv_host_vmm || head_dim != 128 ||
                 full_layers != 13 ||
                 options.kvmem_selected_tokens % 64 || options.kvmem_selected_tokens < 128 ||
                 options.kv_reserve_tokens < 64 || options.kv_reserve_tokens % 64 ||
                 options.kv_host_bytes == 0) {
                 throw std::invalid_argument(
-                    "Muse Glimmer KVMem Mean-K needs one F16 stream, 13 global layers, and "
-                    "64-token aligned budget/reserve");
+                    "Muse Glimmer KVMem Mean-K needs one non-sealed KV stream, 13 global layers, "
+                    "and 64-token aligned budget/reserve");
             }
         }
         if (mean_kv) {
@@ -791,12 +794,16 @@ struct Executor::Impl {
                                        bool rotated) {
                     const std::size_t code = kv_code_bytes(coding), scale = kv_scale_bytes(coding);
                     codes  = KvArea(std::size_t(sequences), kv_heads, std::size_t(p.slots) * code,
-                                    code, pages.get(), options.kv_host_vmm && pages == nullptr,
-                                    device_id);
+                                    code, p.full && !mean_kv ? pages.get() : nullptr,
+                                    p.full && !mean_kv && options.kv_host_vmm && pages == nullptr,
+                                    device_id, p.full && mean_kv ? host_planes.get() : nullptr);
                     scales = KvArea(std::size_t(sequences), kv_heads,
-                                    std::size_t(p.slots) * scale, scale, pages.get(),
-                                    options.kv_host_vmm && pages == nullptr, device_id);
+                                    std::size_t(p.slots) * scale, scale,
+                                    p.full && !mean_kv ? pages.get() : nullptr,
+                                    p.full && !mean_kv && options.kv_host_vmm && pages == nullptr,
+                                    device_id, p.full && mean_kv ? host_planes.get() : nullptr);
                     kv_bytes += codes.fixed_bytes() + scales.fixed_bytes();
+                    host_kv_bytes += codes.host_bytes() + scales.host_bytes();
                     KvPlaneView view;
                     view.codes      = static_cast<std::uint8_t*>(codes.p);
                     view.scales     = static_cast<std::uint8_t*>(scales.p);
@@ -986,6 +993,9 @@ struct Executor::Impl {
         tail_page = 0;
         registered_tokens = 0;
         mean_stats_written = 0;
+        last_prompt_hash = 0;
+        have_prompt_hash = false;
+        preserve_selection = false;
         resident_dirty = true;
         resident_tail_start = 0;
         query_begin = 0;
@@ -1062,6 +1072,12 @@ struct Executor::Impl {
 
     void select_history(std::uint32_t frontier) {
         if (!mean_kv) return;
+        if (preserve_selection && !active_pages.empty()) {
+            // Exact repeat of the previous prompt reused its KV and selection; only the route tail
+            // may need republishing after the Engine's short suffix replay.
+            upload_routes();
+            return;
+        }
         // Selected pages are complete 64-token pages. The partially written tail is gathered as
         // the growing decode window and is never duplicated in the selected page set.
         const std::uint32_t blocks = frontier / 64;
@@ -1071,9 +1087,11 @@ struct Executor::Impl {
             std::fprintf(stderr, "GLIMMER_SELECT frontier=%u blocks=%u budget=%u query=[%u,%u) rows=%u\n",
                          frontier, blocks, budget, query_begin, query_count,
                          query_counts.empty() ? 0u : query_counts.front());
-        const bool complete_query = query_count >= 32 && query_counts.size() == 13 &&
+        const std::uint32_t query_rows_count =
+            query_counts.empty() ? 0u : query_counts.front();
+        const bool complete_query = query_rows_count > 0 && query_counts.size() == 13 &&
             std::all_of(query_counts.begin(), query_counts.end(),
-                        [&](std::uint32_t n) { return n == query_count; });
+                        [&](std::uint32_t n) { return n == query_rows_count; });
         if (blocks > budget && complete_query) {
             const auto stats_start = std::chrono::steady_clock::now();
             materialize_mean_stats(frontier);
@@ -1081,10 +1099,10 @@ struct Executor::Impl {
             const auto frame = kvmem::query_score_frame(std::uint64_t(blocks) * 64, 64, budget,
                                                         selector_config.sink_blocks,
                                                         selector_config.recent_blocks, {});
-            const std::vector<std::uint32_t> counts(13, query_count);
+            const std::vector<std::uint32_t> counts(13, query_rows_count);
             std::vector<const float*> rows(13);
             for (std::size_t i = 0; i < 13; ++i) rows[i] = query_rows[i].data();
-            const kvmem::PageQueryView view{nullptr, counts.data(), 13, query_count,
+            const kvmem::PageQueryView view{nullptr, counts.data(), 13, query_rows_count,
                                             std::uint32_t(query_heads), std::uint32_t(kv_heads),
                                             std::uint32_t(head_dim), rows.data()};
             const auto scores = legacy_scores(*statistics, query_scorer.get(), frame, view,
@@ -1111,6 +1129,9 @@ struct Executor::Impl {
             std::fprintf(stderr, "GLIMMER_PAGES selected=%zu first=%u last=%u has0=%d\n",
                          active_pages.size(), active_pages.front(), active_pages.back(),
                          int(std::find(active_pages.begin(), active_pages.end(), 0u) != active_pages.end()));
+            std::fprintf(stderr, "GLIMMER_PAGE_LIST");
+            for (const auto page : active_pages) { std::fprintf(stderr, " %u", page); }
+            std::fprintf(stderr, "\n");
         }
         upload_routes();
     }
@@ -1123,6 +1144,27 @@ struct Executor::Impl {
         const std::uint32_t slot0 = keep + resident_tail_start - base;
         for (LayerPlan& p : layers) {
             if (!p.full) { continue; }
+            if (kv.quantized()) {
+                for (const auto& [plane, src] :
+                     {std::pair{p.k_plane, static_cast<const __half*>(p.res_k.p)},
+                      std::pair{p.v_plane, static_cast<const __half*>(p.res_v.p)}}) {
+                    kernels::KvStoreArgs store;
+                    store.src             = src + std::size_t(slot0) * head_dim;
+                    store.src_head_stride = gather_head_stride;
+                    store.src_first       = 0;
+                    store.dst_slots       = nullptr;
+                    store.dst_first       = resident_tail_start;
+                    store.sequence        = 0;
+                    store.rows            = count;
+                    store.heads           = kv_heads;
+                    store.dst             = plane;
+                    // The resident F16 rows already have the plane's rotated representation; do
+                    // not rotate them a second time when encoding the Host update.
+                    store.dst.rotated     = false;
+                    kernels::kv_store(store, stream);
+                }
+                continue;
+            }
             const std::size_t width = std::size_t(count) * head_dim * sizeof(__half);
             CUDA_CHECK(cudaMemcpy2DAsync(
                 static_cast<__half*>(p.k.host_owned.host) +
@@ -1182,6 +1224,20 @@ struct Executor::Impl {
             mean_pages * 64, generation_window, stream);
         for (LayerPlan& p : layers) {
             if (!p.full) continue;
+            if (kv.quantized()) {
+                kernels::GatherQuantKvArgs ga;
+                ga.k_plane = p.k_plane;
+                ga.v_plane = p.v_plane;
+                ga.route = route;
+                ga.positions = static_cast<const int*>(d_pos_scalar.p);
+                ga.dst_k = static_cast<__half*>(p.res_k.p);
+                ga.dst_v = static_cast<__half*>(p.res_v.p);
+                ga.dst_head_stride = gather_head_stride;
+                ga.kv_heads = kv_heads;
+                ga.max_tokens = gather_slots;
+                kernels::gather_quant_kv(ga, stream);
+                continue;
+            }
             kernels::GatherKvArgs ga;
             ga.route = route;
             ga.positions = static_cast<const int*>(d_pos_scalar.p);
@@ -1196,6 +1252,46 @@ struct Executor::Impl {
             kernels::gather_kv(ga, stream);
         }
         resident_dirty = false;
+    }
+
+    // A prefix-reused sequence has KV rows but no Mean-K index. Rebuild the full-block K sums from
+    // the Host planes once, before the new suffix is prefilled; block selection will materialize
+    // them again together with the suffix's sums.
+    void rebuild_mean_prefix(std::uint32_t frontier) {
+        if (!mean_kv || frontier == 0) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        const std::uint32_t blocks = frontier / 64;
+        if (blocks == 0) { return; }
+        const std::size_t width = std::size_t(kv_heads) * head_dim;
+        for (std::uint32_t li = 0; li < layers.size(); ++li) {
+            const LayerPlan& p = layers[li];
+            if (!p.full) { continue; }
+            const __half* src = nullptr;
+            if (kv.quantized()) {
+                kernels::KvLoadArgs load;
+                load.src             = p.k_plane;
+                load.sequence        = 0;
+                load.begin           = 0;
+                load.end             = int(frontier);
+                load.heads           = kv_heads;
+                load.dst             = static_cast<__half*>(full_stage_k.p);
+                load.dst_head_stride = p.head_stride;
+                kernels::kv_load(load, stream);
+                src = static_cast<const __half*>(full_stage_k.p);
+            } else {
+                src = static_cast<const __half*>(p.k.p);
+            }
+            kernels::mean_k_sum_blocks(
+                src,
+                static_cast<float*>(sum_scratch.p) +
+                    std::size_t(li / 4) * mean_stats_max_blocks * width,
+                0, int(blocks), int(frontier), kv_heads, p.head_stride, stream);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        const std::uint32_t full_tokens = blocks * 64;
+        selector->register_append(full_tokens);
+        registered_tokens = full_tokens;
+        mean_stats_written = 0;
     }
 
     // ---- Media ------------------------------------------------------------------------------------
@@ -1243,6 +1339,28 @@ struct Executor::Impl {
 
     void set_media(std::uint32_t s, const qwen3_5::PreparedPromptData& prompt) {
         if (mean_kv) {
+            std::uint64_t hash = 1469598103934665603ULL;
+            for (const auto token : prompt.token_ids) {
+                hash ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(token));
+                hash *= 1099511628211ULL;
+            }
+            const std::uint32_t prefix =
+                std::min<std::uint32_t>(positions.at(s), std::uint32_t(prompt.token_ids.size()));
+            const bool same = have_prompt_hash && last_prompt_hash == hash;
+            const bool can_preserve =
+                prefix > 0 && same && !active_pages.empty() &&
+                tail_page == std::uint32_t(prompt.token_ids.size() / 64);
+            if (!can_preserve) {
+                reset_mean_state();
+                preserve_selection = false;
+                if (prefix > 0) { rebuild_mean_prefix(prefix); }
+            } else {
+                // Same prompt: its prior selection is still valid. The Engine may still replay a
+                // small turn-closure suffix; keep the selection rather than rescoring a tiny tail.
+                preserve_selection = true;
+            }
+            have_prompt_hash  = true;
+            last_prompt_hash  = hash;
             auto span = qwen3_5::detail::bounded_memory_query(prompt, options.query_limit);
             if (span.count == 0 && !prompt.token_ids.empty()) {
                 const std::uint32_t limit =
@@ -2153,26 +2271,6 @@ struct Executor::Impl {
                 kernels::stage_host_kv(prefix, stream);
             }
             kernels::qkv_post(qa, stream);
-            if (mean_kv && p.full) {
-                capture_query(li, first, pc.t, qa.q_out, q_floats);
-                const int count = first + pc.t;
-                const int first_block = first / 64;
-                const int blocks = (count + 63) / 64 - first_block;
-                const std::size_t width = std::size_t(kv_heads) * head_dim;
-                kernels::mean_k_sum_blocks(full_k,
-                                         static_cast<float*>(sum_scratch.p) +
-                                             (std::size_t(li / 4) * mean_stats_max_blocks +
-                                              std::size_t(first_block)) * width,
-                                         first_block, blocks, count, kv_heads, p.head_stride, stream);
-                CUDA_CHECK(cudaGetLastError());
-                if (li == 51) {
-                    const std::uint32_t full_tokens = (std::uint32_t(count) / 64 * 64);
-                    if (full_tokens > registered_tokens) {
-                        selector->register_append(full_tokens - registered_tokens);
-                        registered_tokens = full_tokens;
-                    }
-                }
-            }
             if (p.full && options.kv_host_vmm && !quantized) {
                 kernels::HostKvStageArgs tail{.k_src = static_cast<const __half*>(p.k.p) + seq_offset,
                                                .v_src = static_cast<const __half*>(p.v.p) + seq_offset,
@@ -2195,7 +2293,7 @@ struct Executor::Impl {
                            int(pc.sequence), nullptr, nullptr);
                 for (const auto& [plane, dst] :
                      {std::pair{p.k_plane, full_k}, std::pair{p.v_plane, full_v}}) {
-                    if (!attends) { break; }
+                    if (!attends && !mean_kv) { break; }
                     kernels::KvLoadArgs load;
                     load.src             = plane;
                     load.sequence        = int(pc.sequence);
@@ -2207,22 +2305,46 @@ struct Executor::Impl {
                     kernels::kv_load(load, stream);
                 }
             }
-            if (!attends) { continue; }
-            if (mean_kv && p.full) {
-                const auto pitch = std::size_t(p.head_stride) * sizeof(__half);
-                const auto width = std::size_t(pc.full_slots) * head_dim * sizeof(__half);
-                CUDA_CHECK(cudaMemcpy2DAsync(full_stage_k.p, pitch, p.k.host_owned.host, pitch,
-                                             width, kv_heads, cudaMemcpyHostToDevice, stream));
-                CUDA_CHECK(cudaMemcpy2DAsync(full_stage_v.p, pitch, p.v.host_owned.host, pitch,
-                                             width, kv_heads, cudaMemcpyHostToDevice, stream));
-                full_k = static_cast<__half*>(full_stage_k.p);
-                full_v = static_cast<__half*>(full_stage_v.p);
-                if (li == 51 && pc.logit_rows) select_history(first + pc.t);
-            }
             float* piece_q = q + std::int64_t(pc.row) * q_floats;
-            if (quantized && p.k_plane.rotated) {
+            if ((attends || mean_kv) && quantized && p.k_plane.rotated) {
                 ops::kv128::rotate_queries(piece_q, std::int64_t(pc.t) * query_heads, stream);
             }
+            if (mean_kv && p.full) {
+                if (!quantized) {
+                    // F16 host planes need their full prefix staged for the dense prefill
+                    // attention and for Mean-K statistics. Quantized layers have just decoded
+                    // the same prefix into full_stage_k/v above.
+                    const auto pitch = std::size_t(p.head_stride) * sizeof(__half);
+                    const auto width = std::size_t(pc.full_slots) * head_dim * sizeof(__half);
+                    CUDA_CHECK(cudaMemcpy2DAsync(full_stage_k.p, pitch, p.k.host_owned.host, pitch,
+                                                 width, kv_heads, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpy2DAsync(full_stage_v.p, pitch, p.v.host_owned.host, pitch,
+                                                 width, kv_heads, cudaMemcpyHostToDevice, stream));
+                    full_k = static_cast<__half*>(full_stage_k.p);
+                    full_v = static_cast<__half*>(full_stage_v.p);
+                }
+                capture_query(li, first, pc.t, piece_q, q_floats);
+                const int count = first + pc.t;
+                const int first_block = first / 64;
+                const int blocks = (count + 63) / 64 - first_block;
+                const std::size_t width = std::size_t(kv_heads) * head_dim;
+                kernels::mean_k_sum_blocks(
+                    full_k,
+                    static_cast<float*>(sum_scratch.p) +
+                        (std::size_t(li / 4) * mean_stats_max_blocks +
+                         std::size_t(first_block)) * width,
+                    first_block, blocks, count, kv_heads, p.head_stride, stream);
+                CUDA_CHECK(cudaGetLastError());
+                if (li == 51) {
+                    const std::uint32_t full_tokens = (std::uint32_t(count) / 64 * 64);
+                    if (full_tokens > registered_tokens) {
+                        selector->register_append(full_tokens - registered_tokens);
+                        registered_tokens = full_tokens;
+                    }
+                    if (pc.logit_rows) { select_history(first + pc.t); }
+                }
+            }
+            if (!attends) { continue; }
             gguf::FlashAttentionArgs fa;
             fa.head_dim       = head_dim;
             fa.query_heads    = query_heads;
@@ -2477,6 +2599,12 @@ struct Executor::Impl {
                                            : static_cast<const __half*>(p.v.p);
         da.k_plane     = p.k_plane;
         da.v_plane     = p.v_plane;
+        if (da.route_gathered) {
+            // The resident working set always holds decoded F16 rows, even when the Host plane is
+            // quantized; select the F16 attention kernel explicitly.
+            da.k_plane = KvPlaneView{};
+            da.v_plane = KvPlaneView{};
+        }
         da.seq_stride  = da.route_gathered ? gather_head_stride * kv_heads : p.seq_stride;
         da.head_stride = da.route_gathered ? gather_head_stride : p.head_stride;
         da.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
@@ -2550,7 +2678,7 @@ struct Executor::Impl {
             qa.inv_freq    = p.full ? nullptr : static_cast<const float*>(inv_freq.p);
             qa.q_out       = q;
             qa.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
-            const bool quantized = p.full && kv.quantized();
+            const bool quantized = p.full && kv.quantized() && !mean_kv;
             const bool seals     = p.full && kv.sealed();
             if (seals || quantized) {
                 // Row r's K and V at a workspace staging: a sealed call's rows [r][KV heads][D],
@@ -2594,6 +2722,13 @@ struct Executor::Impl {
                 if (p.k_plane.rotated) {
                     ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream);
                 }
+            }
+            if (mean_kv && p.full && kv.quantized() && p.k_plane.rotated) {
+                // The resident cache holds decoded F16 rows of the rotated quantized key plane.
+                kernels::rotate_k_rows(static_cast<__half*>(p.res_k.p),
+                                       static_cast<const int*>(d_compact_slot.p), b, kv_heads,
+                                       gather_head_stride, stream);
+                ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream);
             }
             auto* gated = static_cast<__nv_bfloat16*>(
                 workspace->alloc_bytes(std::size_t(b) * q_floats * 2).data);
@@ -3362,7 +3497,9 @@ void Executor::set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptDa
 }
 
 bool Executor::kvmem_prefix_reuse_safe() const noexcept {
-    return impl_ == nullptr || impl_->options.kvmem_selected_tokens == 0;
+    // Prefix reuse is supported: the KV image carries the Host planes and sliding rings, and
+    // set_media() rebuilds the Mean-K index for the reused prefix before the suffix is prefilled.
+    return true;
 }
 
 double Executor::vision_seconds(std::uint32_t sequence) const {

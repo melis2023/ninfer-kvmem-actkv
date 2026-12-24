@@ -273,10 +273,9 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.kv_host_bytes = options.kvmem.host_bytes;
     if (options.kvmem.selected_tokens != 0) {
-        if (options.tensor_parallel || options.kv_cache != KvCacheStorage::BFloat16 ||
-            options.kvmem.disk_bytes != 0) {
+        if (options.tensor_parallel || options.kvmem.disk_bytes != 0) {
             throw std::invalid_argument(
-                "Muse Glimmer KVMem Mean-K needs single-GPU bf16 KV without Disk tier");
+                "Muse Glimmer KVMem Mean-K needs single-GPU KV without Disk tier");
         }
         executor.kvmem_selected_tokens = options.kvmem.selected_tokens;
         executor.kv_reserve_tokens = options.kvmem.reserve_tokens;
