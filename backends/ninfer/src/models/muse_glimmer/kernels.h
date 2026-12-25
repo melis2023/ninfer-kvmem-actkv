@@ -92,6 +92,11 @@ void gate(const GateArgs& args, cudaStream_t stream);
 void build_mask(__half* mask, int tokens, int slots, int first, int ring, int window,
                 cudaStream_t stream, const std::int32_t* starts = nullptr, int shared = 0);
 
+// A decode/verify pass's causal mask over a route-gathered key buffer: row t sees slots
+// s < route[0] + t (route[0] is the device-side gathered key count of the first row).
+void build_route_mask(__half* mask, int tokens, int slots, const std::int32_t* route,
+                      cudaStream_t stream);
+
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream);
 
 // Copies the K and V rows of positions [begin, end) of one sequence from one ring to another.

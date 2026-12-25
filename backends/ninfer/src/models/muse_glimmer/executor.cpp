@@ -240,6 +240,10 @@ constexpr std::uint32_t kSealedVerifyKey = 2000;
 // A verification width may occur on both sides of the INT8 pairing threshold.
 constexpr std::uint32_t kPairVerifyKey   = 3000;
 constexpr std::uint32_t kTreeVerifyKey   = 4000;
+// KVMem full-route decode graphs (flash attention over the route-gathered F16 rows).
+constexpr std::uint32_t kFlashDecodeKey     = 5000;
+constexpr std::uint32_t kFlashPairVerifyKey = 6000;
+constexpr std::uint32_t kFlashVerifyKey     = 7000;
 
 // The positions a sequence can take back beyond a round's drafts: its rings hold this many past
 // the window (rewind_slack()).
@@ -320,7 +324,7 @@ struct Executor::Impl {
     std::unique_ptr<HostPlanes> host_planes;
     std::uint64_t host_kv_bytes = 0;
     bool mean_kv = false;
-    int mean_pages = 0, generation_window = 0, gather_slots = 0;
+    int mean_pages = 0, generation_window = 0, gather_slots = 0, route_decode_slots = 0;
     std::int64_t gather_head_stride = 0;
     std::unique_ptr<kvmem::RawKvStore> statistics;
     std::unique_ptr<kvmem::KvMemStore> selector;
@@ -344,6 +348,7 @@ struct Executor::Impl {
     std::vector<std::uint32_t> query_counts;
     std::uint32_t query_begin = 0, query_count = 0;
     std::vector<std::uint32_t> active_pages;
+    bool decode_route_full = false;
     std::uint32_t tail_page = 0;
     // --kvmem-keep: structural logical pages of the current prompt (64-token pages).
     std::vector<std::uint32_t> keep_system_pages, keep_tool_pages, keep_task_pages,
@@ -504,7 +509,10 @@ struct Executor::Impl {
             mean_pages = std::min(options.kvmem_selected_tokens / 64, max_blocks);
             generation_window = std::min(options.kv_reserve_tokens, unsigned(slots));
             gather_slots = mean_pages * 64 + generation_window + int(verify_drafts);
-            gather_head_stride = std::int64_t(gather_slots) * head_dim;
+            // Flash attention over the gathered decode rows takes a whole number of 256-slot
+            // blocks; its fixed mask marks the valid route prefix.
+            route_decode_slots = int(round_up(std::size_t(gather_slots) + 256, 256));
+            gather_head_stride = std::int64_t(route_decode_slots) * head_dim;
             selected_ids.assign(route_words(), 0);
             mean_ids = DeviceBuffer(selected_ids.size() * sizeof(int));
             mean_ids.fill(0);
@@ -693,7 +701,7 @@ struct Executor::Impl {
                         std::to_string(planned_host_bytes >> 20) + " MiB, above --kvmem-host-mib " +
                         std::to_string(options.kv_host_bytes >> 20) + " MiB");
                 }
-                needed += std::size_t(13) * std::size_t(gather_slots) * 2 * kv_heads * row_f16;
+                needed += std::size_t(13) * std::size_t(route_decode_slots) * 2 * kv_heads * row_f16;
             }
             needed += std::size_t(prefill_ring) * 2 * kv_heads * row_f16;
             if (!kv.sealed() && kv_heads > 0) {
@@ -936,7 +944,7 @@ struct Executor::Impl {
             }
             if (mean_kv) {
                 const std::size_t res_bytes =
-                    std::size_t(gather_slots) * std::size_t(kv_heads) * row_f16;
+                    std::size_t(route_decode_slots) * std::size_t(kv_heads) * row_f16;
                 for (LayerPlan& p : layers) {
                     if (!p.full) continue;
                     p.res_k = DeviceBuffer(res_bytes);
@@ -1313,6 +1321,7 @@ struct Executor::Impl {
         statistics->clear();
         selector = std::make_unique<kvmem::KvMemStore>(selector_config);
         active_pages.clear();
+        decode_route_full = false;
         tail_page = 0;
         registered_tokens = 0;
         mean_stats_written = 0;
@@ -1352,6 +1361,7 @@ struct Executor::Impl {
 
     void upload_routes() {
         const std::size_t words = route_words();
+        decode_route_full = mean_pages > 0 && std::uint64_t(active_pages.size()) * 64 >= 16384;
         std::fill(selected_ids.begin(), selected_ids.end(), 0);
         selected_ids[words - 1] = int(tail_page) * 64;
         int offset = 1;
@@ -2168,6 +2178,10 @@ struct Executor::Impl {
         add(kernels::decode_attention_workspace_floats(
                 decode_rows(), query_heads, std::max(decode_splits_full, decode_splits_sliding)) *
             4);
+        if (mean_kv) { // a decode pass's route mask and flash-attention output rows
+            add(std::size_t(decode_rows()) * std::size_t(route_decode_slots) * sizeof(__half));
+            add(std::size_t(decode_rows()) * q_floats * sizeof(float));
+        }
         return bytes + (std::size_t(16) << 20);
     }
 
@@ -3212,9 +3226,50 @@ struct Executor::Impl {
 
     // A decode call's gated attention over the F16 caches or the quantized planes.
     void decode_planes(const LayerPlan& p, const float* q, const float* qkvg, int b,
-                       __nv_bfloat16* out, bool pair_rows, bool tree, const int* route = nullptr) {
+                       __nv_bfloat16* out, bool pair_rows, bool tree, const int* route = nullptr,
+                       const __half* route_mask = nullptr, int route_slots = 0) {
         auto scope       = workspace->scope();
         const int splits = p.full ? decode_splits_full : decode_splits_sliding;
+        if (mean_kv && p.full && route != nullptr && route_mask != nullptr && !tree) {
+            // The gathered rows are a plain F16 cache: one masked flash-attention launch replaces
+            // the scalar decode kernel for single rows and each verification round alike.
+            const int q_floats = query_heads * head_dim;
+            float* fa_out = static_cast<float*>(
+                workspace->alloc_bytes(std::size_t(b) * std::size_t(q_floats) * sizeof(float)).data);
+            const std::size_t fa_bytes =
+                gguf::flash_attention_workspace_bytes(head_dim, query_heads, kv_heads, b);
+            void* fa_space = workspace->alloc_bytes(fa_bytes).data;
+            gguf::FlashAttentionArgs fa;
+            fa.head_dim        = head_dim;
+            fa.query_heads     = query_heads;
+            fa.kv_heads        = kv_heads;
+            fa.tokens          = b;
+            fa.q               = q;
+            fa.q_token_stride  = q_floats;
+            fa.k               = p.res_k.p;
+            fa.v               = p.res_v.p;
+            fa.row_bytes       = std::int64_t(head_dim) * 2;
+            fa.head_bytes      = gather_head_stride * 2;
+            fa.slots           = route_slots;
+            fa.first_position  = route_slots - b;
+            fa.window          = 0;
+            fa.mask            = route_mask;
+            fa.mask_row_halves = std::int64_t(route_slots);
+            fa.windows         = nullptr;
+            fa.out             = fa_out;
+            fa.scale           = 1.0f / std::sqrt(float(head_dim));
+            gguf::flash_attention(fa, fa_space, fa_bytes, stream);
+            kernels::GateArgs g;
+            g.attn        = fa_out;
+            g.qkvg        = qkvg;
+            g.qkvg_stride = qkvg_rows;
+            g.gate        = (query_heads + 2 * kv_heads) * head_dim;
+            g.width       = q_floats;
+            g.tokens      = b;
+            g.out         = out;
+            kernels::gate(g, stream);
+            return;
+        }
         kernels::DecodeAttentionArgs da;
         da.q           = q;
         da.route       = route;
@@ -3283,6 +3338,14 @@ struct Executor::Impl {
                                             static_cast<const int*>(d_positions.p),
                                             mean_pages * 64, generation_window, stream)
                     : nullptr;
+        __half* route_mask = nullptr;
+        if (mean_kv && !tree && decode_route_full) {
+            route_mask = static_cast<__half*>(
+                workspace->alloc_bytes(std::size_t(b) * std::size_t(route_decode_slots) *
+                                       sizeof(__half))
+                    .data);
+            kernels::build_route_mask(route_mask, b, route_decode_slots, route, stream);
+        }
         for (std::size_t li = 0; li < layers.size(); ++li) {
             const LayerPlan& p = layers[li];
             auto layer_scope   = workspace->scope();
@@ -3377,7 +3440,8 @@ struct Executor::Impl {
                 g.out         = gated;
                 kernels::gate(g, stream);
             } else {
-                decode_planes(p, q, qkvg, b, gated, pair_rows, tree, layer_route);
+                decode_planes(p, q, qkvg, b, gated, pair_rows, tree, layer_route, route_mask,
+                              route_decode_slots);
             }
             block_rest(li, h, gated, b, x, mlp_x, final_f32, gemv_order);
             store_tap(spine ? spine_tap_after[li] : -1, h, 0, b);
@@ -3489,7 +3553,8 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemcpyAsync(d_compact_slot.p, &compact_slot, sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
         }
-        run_graph(std::uint32_t(b), [&] { decode_body(b, true); });
+        run_graph((mean_kv && decode_route_full ? kFlashDecodeKey : 0U) + std::uint32_t(b),
+                  [&] { decode_body(b, true); });
         for (int i = 0; i < b; ++i) {
             const std::uint32_t at = positions[sequences[i]]++;
             seal_rows(sequences[i], at, at + 1);
@@ -3565,9 +3630,15 @@ struct Executor::Impl {
                                        compact_slots.size() * sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
         }
+        // KVMem's verify reads gathered F16 rows through the route; the paired kernel handles
+        // any two adjacent verification rows there, not only the 8- and 16-row widths.
         const bool pair =
-            one && (rows == 8 || rows == 16) && paired_rows[rows / 16] && pos[0] >= 16384;
-        const auto key = pair ? kPairVerifyKey : (!one && kv.sealed() ? kSealedVerifyKey : kVerifyKey);
+            one && rows >= 2 &&
+            (mean_kv || ((rows == 8 || rows == 16) && paired_rows[rows / 16] && pos[0] >= 16384));
+        const bool flash_route = mean_kv && decode_route_full;
+        const auto key =
+            flash_route ? (pair ? kFlashPairVerifyKey : kFlashVerifyKey)
+                        : (pair ? kPairVerifyKey : (!one && kv.sealed() ? kSealedVerifyKey : kVerifyKey));
         run_graph(key + std::uint32_t(rows), [&] { decode_body(rows, false, one, pair); });
         verify_widths = std::move(row_widths);
     }

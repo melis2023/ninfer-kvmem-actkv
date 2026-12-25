@@ -406,6 +406,16 @@ __global__ void build_mask_kernel(__half* mask, int tokens, int slots, int first
     mask[std::int64_t(t) * slots + s] = visible ? __float2half(0.0f) : __float2half(-INFINITY);
 }
 
+__global__ void build_route_mask_kernel(__half* mask, int tokens, int slots,
+                                        const std::int32_t* __restrict__ route) {
+    ninfer::pdl::arch_enter_glue();
+    const int s = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (s >= slots) { return; }
+    const int visible = route[0] + t;
+    mask[std::int64_t(t) * slots + s] = s < visible ? __float2half(0.0f) : __float2half(-INFINITY);
+}
+
 __global__ void ring_copy_kernel(RingCopyArgs a) {
     ninfer::pdl::arch_enter_glue();
     const int p = a.begin + blockIdx.x, h = blockIdx.y;
@@ -519,7 +529,11 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
         const int peer = b ^ 1;
         bool shared    = false;
         if (peer < a.batch && a.sequences[peer] == sequence) {
-            const int keys = a.positions[peer] + 1;
+            int keys = a.positions[peer] + 1;
+            if (a.route) {
+                keys = a.route_gathered ? a.route[0] + (a.positions[peer] - a.positions[0])
+                                        : a.route[0];
+            }
             const int n    = decode_active_splits(keys, a.splits);
             const int span = ((keys + n - 1) / n + kTile - 1) / kTile * kTile;
             shared = split < n && chunk == span && hi == min(keys, lo + span);
@@ -861,6 +875,14 @@ void build_mask(__half* mask, int tokens, int slots, int first, int ring, int wi
     check_launch("build_mask");
 }
 
+void build_route_mask(__half* mask, int tokens, int slots, const std::int32_t* route,
+                      cudaStream_t stream) {
+    const dim3 grid(blocks_for(slots, 256), tokens, 1);
+    ninfer::pdl::launch_arch(grid, 256, 0, stream, build_route_mask_kernel, mask, tokens, slots,
+                             route);
+    check_launch("build_route_mask");
+}
+
 void ring_copy(const RingCopyArgs& a, cudaStream_t stream) {
     if (a.end <= a.begin) { return; }
     if (a.head_dim % 8 != 0) { throw std::invalid_argument("muse_glimmer ring_copy: head width"); }
@@ -937,8 +959,19 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
         ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
             decode_attention_kernel<KvCoding::F16, KvCoding::F16, SplitRows::Single, true>, args);
     } else if (kc == KvCoding::F16 && vc == KvCoding::F16) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::F16, KvCoding::F16>, args);
+        if (args.pair_rows && args.batch >= 2) {
+            const dim3 pairs(args.batch / 2, args.kv_heads, args.splits);
+            ninfer::pdl::launch_arch(
+                pairs, kDecodeThreads, 0, stream,
+                decode_attention_kernel<KvCoding::F16, KvCoding::F16, SplitRows::Pair>, args);
+            ninfer::pdl::launch_arch(
+                grid, kDecodeThreads, 0, stream,
+                decode_attention_kernel<KvCoding::F16, KvCoding::F16, SplitRows::Remainder>, args);
+        } else {
+            ninfer::pdl::launch_arch(
+                grid, kDecodeThreads, 0, stream,
+                decode_attention_kernel<KvCoding::F16, KvCoding::F16>, args);
+        }
     } else if (args.ring != 0) {
         throw std::invalid_argument("muse_glimmer decode attention: quantized planes are linear "
                                     "caches");
