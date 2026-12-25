@@ -33,6 +33,42 @@ std::size_t partial_suffix(std::string_view text, std::string_view marker) {
     return 0;
 }
 
+constexpr std::string_view kAtemOpenPrefix  = "<atem:";
+constexpr std::string_view kAtemClosePrefix = "</atem:";
+
+std::size_t atem_partial_suffix(std::string_view text) {
+    return std::max(partial_suffix(text, kAtemOpenPrefix),
+                    partial_suffix(text, kAtemClosePrefix));
+}
+
+using Json = nlohmann::ordered_json;
+
+bool trigger_inside_text(std::string_view markup) {
+    return markup.find(kMuseInvokeClose) == std::string_view::npos;
+}
+
+GeneratedToolCall malformed_muse_call(std::string_view markup) {
+    Json arguments = Json::object();
+    const std::size_t invoke = markup.find(kMuseInvokeOpen);
+    if (invoke != std::string_view::npos) {
+        const std::size_t begin = invoke + kMuseInvokeOpen.size();
+        const std::size_t end   = markup.find("\">", begin);
+        if (end != std::string_view::npos) {
+            arguments["intended_function"] =
+                std::string(markup.substr(begin, end - begin));
+        }
+    }
+    arguments["error"] =
+        trigger_inside_text(markup)
+            ? "The output ended before the tool call was closed, so nothing was executed. Issue "
+              "the call again; if it was long, split the work into smaller calls."
+            : "The tool call markup was malformed, so nothing was executed. Issue the call again "
+              "with a <atem:function_calls> block, each <atem:invoke name=\"...\"> opened and "
+              "closed, and every parameter inside its own <atem:parameter> tags.";
+    return GeneratedToolCall{.name          = "malformed_tool_call",
+                             .arguments_json = arguments.dump()};
+}
+
 // `open` at `at` (after white space), an attribute value up to `">`, moving `at` past it.
 bool take_name(std::string_view text, std::size_t& at, std::string_view open, std::string& out) {
     skip_space(text, at);
@@ -44,8 +80,6 @@ bool take_name(std::string_view text, std::size_t& at, std::string_view open, st
     at  = end + 2;
     return !out.empty();
 }
-
-using Json = nlohmann::ordered_json;
 
 Json literal(std::string_view text) {
     return Json{{"type", "const_string"}, {"value", std::string(text)}};
@@ -293,77 +327,131 @@ MuseToolCallDecoder::MuseToolCallDecoder(std::shared_ptr<const ToolCallOutputCon
 
 std::string MuseToolCallDecoder::feed(std::string_view text) {
     std::string published;
+    if (dropping_) { return published; }
     pending_.append(text);
+    const auto publish = [&](std::string_view bytes) {
+        published.append(bytes);
+        code_.feed(bytes);
+    };
     for (;;) {
-        if (!in_call_) {
-            const std::size_t open = pending_.find(kMuseCallsOpen);
-            if (open == std::string::npos) {
-                const std::size_t hold = partial_suffix(pending_, kMuseCallsOpen);
-                published.append(pending_, 0, pending_.size() - hold);
+        if (in_call_) {
+            if (malformed_) {
+                region_.append(pending_);
+                pending_.clear();
+                return published;
+            }
+            const std::size_t close = pending_.find(kMuseCallsClose);
+            if (close == std::string::npos) {
+                const std::size_t hold = partial_suffix(pending_, kMuseCallsClose);
+                region_.append(pending_, 0, pending_.size() - hold);
                 pending_.erase(0, pending_.size() - hold);
                 return published;
             }
-            published.append(pending_, 0, open);
-            pending_.erase(0, open + kMuseCallsOpen.size());
-            in_call_                 = true;
-            diagnostics_.marker_seen = true;
+            region_.append(pending_, 0, close);
+            pending_.erase(0, close + kMuseCallsClose.size());
+            in_call_                 = false;
+            const std::size_t before = calls_.size();
+            const std::string_view forced =
+                seeded_bytes_ != 0 ? std::string_view(contract_->forced_tool_name)
+                                   : std::string_view{};
+            if (parse_muse_calls(region_, forced, *contract_, calls_, diagnostics_)) {
+                diagnostics_.structured_call_count +=
+                    static_cast<std::uint32_t>(calls_.size() - before);
+            } else {
+                diagnostics_.fallback_reason          = ToolCallParseFallbackReason::MalformedStructure;
+                diagnostics_.malformed_call_reported  = true;
+                diagnostics_.recovered                = true;
+                diagnostics_.trailing_content_dropped = true;
+                calls_.push_back(malformed_muse_call(region_));
+                dropping_ = true;
+                pending_.clear();
+                region_.clear();
+                seeded_bytes_ = 0;
+                return published;
+            }
             region_.clear();
             seeded_bytes_ = 0;
+            continue;
         }
-        const std::size_t close = pending_.find(kMuseCallsClose);
-        if (close == std::string::npos) {
-            const std::size_t hold = partial_suffix(pending_, kMuseCallsClose);
-            region_.append(pending_, 0, pending_.size() - hold);
+        const std::size_t open = std::min(pending_.find(kAtemOpenPrefix),
+                                          pending_.find(kAtemClosePrefix));
+        if (open == std::string::npos) {
+            const std::size_t hold = atem_partial_suffix(pending_);
+            publish(std::string_view(pending_).substr(0, pending_.size() - hold));
             pending_.erase(0, pending_.size() - hold);
             return published;
         }
-        region_.append(pending_, 0, close);
-        pending_.erase(0, close + kMuseCallsClose.size());
-        in_call_                  = false;
-        const std::size_t before  = calls_.size();
-        const std::string_view forced =
-            seeded_bytes_ != 0 ? std::string_view(contract_->forced_tool_name) : std::string_view{};
-        if (parse_muse_calls(region_, forced, *contract_, calls_, diagnostics_)) {
-            diagnostics_.structured_call_count += static_cast<std::uint32_t>(calls_.size() - before);
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            // Only what the model produced: a forced call's head came from the prompt.
-            if (seeded_bytes_ == 0) { published.append(kMuseCallsOpen); }
-            published.append(region_, seeded_bytes_, std::string::npos);
-            published.append(kMuseCallsClose);
+        MarkdownCodeTracker before = code_;
+        before.feed(std::string_view(pending_).substr(0, open));
+        if (before.in_code()) {
+            publish(std::string_view(pending_).substr(0, open + 1));
+            pending_.erase(0, open + 1);
+            continue;
         }
-        region_.clear();
-        seeded_bytes_ = 0;
+        publish(std::string_view(pending_).substr(0, open));
+        pending_.erase(0, open);
+        diagnostics_.marker_seen = true;
+        if (pending_.size() < kMuseCallsOpen.size() &&
+            kMuseCallsOpen.starts_with(std::string_view(pending_))) {
+            // A valid call opener is still arriving; a marker is only malformed once it differs.
+            return published;
+        }
+        if (pending_.starts_with(kMuseCallsOpen)) {
+            pending_.erase(0, kMuseCallsOpen.size());
+            in_call_ = true;
+            region_.clear();
+            seeded_bytes_ = 0;
+            continue;
+        }
+        malformed_                   = true;
+        in_call_                     = true;
+        diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
+        region_.append(pending_);
+        pending_.clear();
+        return published;
     }
 }
 
 MuseToolCallDecoder::Terminal MuseToolCallDecoder::finish() {
     Terminal out;
-    if (in_call_) {
+    if (!dropping_ && in_call_) {
         region_.append(pending_);
-        // A call ended without its closing tags is read only when its invoke is whole: a forced
-        // turn that ends after `</atem:invoke>` misses only the block's close.
-        const std::size_t before = calls_.size();
-        const std::string_view forced =
-            seeded_bytes_ != 0 ? std::string_view(contract_->forced_tool_name) : std::string_view{};
-        std::string_view body(region_);
-        while (!body.empty() && space(body.back())) { body.remove_suffix(1); }
-        if (body.ends_with(kMuseInvokeClose) &&
-            parse_muse_calls(body, forced, *contract_, calls_, diagnostics_)) {
-            diagnostics_.structured_call_count += static_cast<std::uint32_t>(calls_.size() - before);
-            if (seeded_bytes_ != 0) { diagnostics_.forced_call_closed = true; }
+        if (malformed_) {
+            diagnostics_.malformed_call_reported  = true;
+            diagnostics_.recovered                = true;
+            diagnostics_.trailing_content_dropped = true;
+            calls_.push_back(malformed_muse_call(region_));
         } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (seeded_bytes_ == 0) { out.content.append(kMuseCallsOpen); }
-            out.content.append(region_, seeded_bytes_, std::string::npos);
+            // A call ended without its closing tags is read only when its invoke is whole: a forced
+            // turn that ends after `</atem:invoke>` misses only the block's close.
+            const std::size_t before = calls_.size();
+            const std::string_view forced =
+                seeded_bytes_ != 0 ? std::string_view(contract_->forced_tool_name)
+                                   : std::string_view{};
+            std::string_view body(region_);
+            while (!body.empty() && space(body.back())) { body.remove_suffix(1); }
+            if (body.ends_with(kMuseInvokeClose) &&
+                parse_muse_calls(body, forced, *contract_, calls_, diagnostics_)) {
+                diagnostics_.structured_call_count +=
+                    static_cast<std::uint32_t>(calls_.size() - before);
+                if (seeded_bytes_ != 0) { diagnostics_.forced_call_closed = true; }
+            } else {
+                diagnostics_.malformed_call_reported  = true;
+                diagnostics_.fallback_reason          = ToolCallParseFallbackReason::MalformedStructure;
+                diagnostics_.recovered                = true;
+                diagnostics_.trailing_content_dropped = true;
+                calls_.push_back(malformed_muse_call(region_));
+            }
         }
-    } else {
+    } else if (!dropping_) {
         out.content = pending_;
     }
     pending_.clear();
     region_.clear();
     seeded_bytes_   = 0;
     in_call_        = false;
+    malformed_      = false;
+    dropping_       = false;
     out.tool_calls  = std::move(calls_);
     out.diagnostics = diagnostics_;
     return out;

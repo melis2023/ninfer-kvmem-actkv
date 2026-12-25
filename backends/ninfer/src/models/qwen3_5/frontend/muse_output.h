@@ -17,6 +17,7 @@
 // are, other values as JSON, read by the parameter's declared types.
 
 #include "ninfer/request.h"
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -133,6 +134,13 @@ private:
     // Bytes of region_ that came from the prompt's forced opener rather than from the model.
     std::size_t seeded_bytes_ = 0;
     bool in_call_             = false;
+    // A marker outside a <atem:function_calls> block, or a block that failed to parse: no byte of
+    // this region is trusted, and finish() reports the reserved error call.
+    bool malformed_           = false;
+    // After a malformed region, later output belongs to the same failed turn and is dropped.
+    bool dropping_            = false;
+    // Markdown code state of published content: ATEM markup inside a code example is ordinary text.
+    MarkdownCodeTracker code_;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
 };

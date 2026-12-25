@@ -22,8 +22,9 @@
 // answer or a turn of calls without it.
 //
 // Tool calls: MuseToolCallDecoder pulls calls out of streamed content (markup split at every byte),
-// undoes attribute escapes in names, keeps values as written, returns an unreadable or unterminated
-// block to content, and starts a forced call in its invoke.
+// undoes attribute escapes in names, keeps values as written, reports unreadable ATEM as the
+// reserved malformed_tool_call so the model can retry, keeps ATEM examples inside Markdown code as
+// text, and starts a forced call in its invoke.
 
 #include "models/qwen3_5/frontend/chat_template.h"
 #include "models/qwen3_5/frontend/frontend.h"
@@ -551,10 +552,11 @@ void test_prompt_and_output() {
                         true);
         expect(turn.content.empty() && turn.calls.size() == 1,
                "forced call without its block close: [" + turn.content + "]");
-        // An unreadable forced call returns only the model's bytes.
+        // An unreadable forced call is reported as a reserved error call.
         turn = generate(frontend, forced, bytes("oops</atem:function_calls>"), false);
-        expect(turn.calls.empty() && turn.content == "oops</atem:function_calls>",
-               "an unreadable forced call returns to content: " + turn.content);
+        expect(turn.calls.size() == 1 && turn.calls.front().name == "malformed_tool_call" &&
+                   turn.content.empty(),
+               "an unreadable forced call becomes malformed: " + turn.content);
     }
     {
         // A continued answer: the model's tokens are content.
@@ -731,6 +733,19 @@ void test_tool_calls() {
                "one call");
     }
     {
+        // The prefix and a partial opener may arrive in the same stream chunk.
+        fi::MuseToolCallDecoder decoder(weather_contract());
+        std::string streamed;
+        streamed += decoder.feed("Checking. <atem:fu");
+        streamed += decoder.feed("nction_calls>\n<atem:invoke name=\"get_weather\">\n" + city +
+                                 "</atem:invoke>\n</atem:function_calls>");
+        auto terminal = decoder.finish();
+        streamed += terminal.content;
+        expect(streamed == "Checking. " && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls[0].name == "get_weather",
+               "a partial opener after text is still one call: " + streamed);
+    }
+    {
         // Two invokes in one block, a value with markup characters and spaces kept as written, a
         // name with escaped quotes and ampersands.
         std::string streamed;
@@ -763,17 +778,21 @@ void test_tool_calls() {
          {std::string("<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo"),
           std::string("<atem:invoke name=\"get_weather\">\n</atem:parameter>"),
           std::string("<atem:invoke>\n</atem:invoke>"), std::string("text"), std::string()}) {
-        // An unreadable block returns to content as it was written.
+        // An unreadable block is reported as a reserved error call, so the model retries instead
+        // of its turn ending on raw markup.
         std::string streamed;
         const std::string text = "a<atem:function_calls>" + body + "</atem:function_calls>b";
         const auto terminal    = run(text, streamed);
-        expect(terminal.tool_calls.empty() && streamed == text &&
+        expect(terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls.front().name == "malformed_tool_call" &&
+                   terminal.diagnostics.malformed_call_reported && streamed == "a" &&
                    terminal.diagnostics.fallback_reason ==
                        ninfer::ToolCallParseFallbackReason::MalformedStructure,
-               "unreadable block returns to content: " + streamed);
+               "unreadable block becomes a malformed-call report: " + streamed);
     }
     {
-        // An unterminated block that holds a whole invoke is a call; one that does not is content.
+        // An unterminated block that holds a whole invoke is still a call; one that does not is
+        // reported as malformed markup rather than being returned as text.
         std::string streamed;
         auto terminal = run("<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n" + city +
                                 "</atem:invoke>\n",
@@ -783,8 +802,36 @@ void test_tool_calls() {
         streamed.clear();
         const std::string cut = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n" + city;
         terminal              = run(cut, streamed);
-        expect(terminal.tool_calls.empty() && streamed == cut,
-               "unterminated block without its invoke close: " + streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls.front().name == "malformed_tool_call" &&
+                   terminal.diagnostics.malformed_call_reported,
+               "unterminated block without its invoke close is malformed: " + streamed);
+    }
+    {
+        // The reported Muse output left the outer function_calls opener out and wrote bare
+        // parameter tags with call closers. Those bytes are a failed call, not an answer.
+        std::string streamed;
+        const std::string leaked =
+            "Checking. <atem:parameter name=\"pattern\">x</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls>";
+        const auto terminal = run(leaked, streamed);
+        expect(streamed == "Checking. " && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls.front().name == "malformed_tool_call" &&
+                   terminal.diagnostics.malformed_call_reported &&
+                   terminal.diagnostics.fallback_reason ==
+                       ninfer::ToolCallParseFallbackReason::MalformedStructure,
+               "bare ATEM parameters become a malformed-call report: " + streamed + " calls=" +
+                   std::to_string(terminal.tool_calls.size()) + " reported=" +
+                   std::to_string(terminal.diagnostics.malformed_call_reported));
+    }
+    {
+        // ATEM markup quoted in Markdown code is an example, not a call.
+        std::string streamed;
+        const std::string example =
+            "Example: `<atem:parameter name=\"city\">Oslo</atem:parameter>`";
+        const auto terminal = run(example, streamed);
+        expect(streamed == example && terminal.tool_calls.empty(),
+               "ATEM markup inside inline code stays text: " + streamed);
     }
     {
         // A forced call starts in its invoke; another function's name is not that call.
