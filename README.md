@@ -25,7 +25,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
   `launch_muse.profile.json`、`muse-200-393.bat`、`muse-200-gsq.bat` 已同步。
 
 
-# Muse-Glimmer-1.5-30B（512K KVMem 推荐配置）
+# Muse-Glimmer-1.5-30B（16G-512K KVMem 推荐配置）
 
 ```bat
 dist\ninfer-cuda13-win64-sm75-120a\infer-serve.exe ^
