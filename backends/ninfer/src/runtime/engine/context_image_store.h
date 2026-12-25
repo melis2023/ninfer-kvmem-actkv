@@ -363,6 +363,8 @@ public:
         std::uint32_t hits      = 0;
         std::shared_ptr<Anchor> anchor;
         Votes ancestors;
+        // A retained conversation's snapshot: best-effort saves do not displace it.
+        bool retained = false;
     };
 
     // `profile` names what an image's bytes mean; `image_bytes` is the executor's image size at a
@@ -502,6 +504,15 @@ public:
             if (served > out.second) { out = {i, served}; }
         }
         return out;
+    }
+
+    // Marks an existing image as a retained conversation snapshot, or clears the mark.
+    bool set_retained(std::span<const TokenId> tokens, std::span<const ContextMediaMark> media,
+                      bool retained, const ContextImageIdentity& identity = {}) {
+        const auto at = index(tokens, media, identity);
+        if (!at) { return false; }
+        images_[*at].retained = retained;
+        return true;
     }
 
     // Keep an already selected source through the outgoing slot's best-effort saves.
@@ -1190,12 +1201,16 @@ private:
         for (std::size_t i = 0; i < images_.size(); ++i) {
             const auto& image = images_[i];
             if (image.pages.empty() || image.anchor.use_count() > 1) { continue; }
-            if (admission == ImageAdmission::BestEffort && (forks(image) || heat(image))) {
+            if (admission == ImageAdmission::BestEffort &&
+                (image.retained || forks(image) || heat(image))) {
                 continue;
             }
             order.push_back(i);
         }
         std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+            if (images_[a].retained != images_[b].retained) {
+                return !images_[a].retained;
+            }
             return colder(images_[a], images_[b]);
         });
         std::unordered_map<const std::byte*, long> owners;

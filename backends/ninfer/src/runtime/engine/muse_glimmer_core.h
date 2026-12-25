@@ -31,6 +31,9 @@ namespace ninfer::runtime {
 
 struct MuseGlimmerInstance {
     static constexpr auto family = "muse_glimmer";
+    // The generic context image store keeps this family's KVMem conversations as bounded
+    // retained session snapshots (--kvmem-sessions).
+    static constexpr bool kvmem_session_history = true;
     using Executor               = models::muse_glimmer::Executor;
     using Snapshot               = models::muse_glimmer::SequenceSnapshot;
     using Image                  = models::muse_glimmer::SequenceImage;

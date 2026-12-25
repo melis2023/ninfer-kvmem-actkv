@@ -261,6 +261,15 @@ struct SequenceCore<Instance>::Impl {
         bool disposable         = false; // its last request's
     };
 
+    // A conversation an ImageStore-backed family keeps for switching back without prefilling it
+    // again (--kvmem-sessions): its last complete endpoint tokens and media, most recently used
+    // by its `order`.
+    struct RetainedSession {
+        std::vector<TokenId> tokens;
+        std::vector<MediaMark> media;
+        std::uint64_t order = 0;
+    };
+
     struct SampleRow {
         const ResolvedSamplingParameters* params = nullptr;
         std::uint32_t position                   = 0;
@@ -330,6 +339,11 @@ struct SequenceCore<Instance>::Impl {
     Store store;
     // Each sequence\'s host pages that its state still holds (--host-cache-sharing).
     std::vector<typename Store::Lineage> lineages;
+    // Families with retained conversation snapshots keep up to this many inactive sessions'
+    // context images; 0 leaves the generic image cache policy unchanged. The table is ordered by
+    // `order` for LRU eviction, and an entry's private images carry ContextImageStore::Image::retained.
+    std::uint32_t retained_session_limit = 0;
+    std::vector<RetainedSession> retained_sessions;
     // The host images' budget bytes that could not be pinned at startup (pin_reserve).
     std::uint64_t host_refused = 0;
     // Session slots (session_slots.h).
@@ -437,6 +451,11 @@ struct SequenceCore<Instance>::Impl {
             cache_save     = cache.hybrid.persistent_save;
             restore_prefix_cache(store, cache_file, cache_identity, diagnostics);
             stats.host_kv_occupied_bytes = store.host_used();
+        }
+        if constexpr (requires { Instance::kvmem_session_history; }) {
+            if (options.kvmem.selected_tokens != 0 && reuse_prefixes) {
+                retained_session_limit = options.kvmem.retained_sessions;
+            }
         }
         const std::size_t rows = slots.size();
         // A sampling call's columns per row: one, or a verification's drafts and bonus.
@@ -1024,45 +1043,171 @@ struct SequenceCore<Instance>::Impl {
 
     // Keeps the state of sequence `s` up to `tokens` (its live state, or its checkpoint `at`) in
     // the store, unless the store already holds that prefix or it is too short to be worth it.
-    void store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
+    // Returns whether the store now holds an image of those tokens.
+    bool store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
                      const std::vector<MediaMark>& media, const typename Instance::Snapshot* at,
-                     PrefixReusePath path) {
-        if (!store.enabled()) { return; }
+                     PrefixReusePath path,
+                     ImageAdmission admission = ImageAdmission::BestEffort) {
+        if (!store.enabled()) { return false; }
         const bool frontier = path == PrefixReusePath::SharedStablePrefix ||
                               path == PrefixReusePath::PrivateLongAnchor;
         if (frontier ? !image_pays(static_cast<std::uint32_t>(tokens.size()))
                      : tokens.size() < kMinStoredTokens) {
-            return;
+            return false;
         }
         auto& executor      = *instance.executor;
         const auto position = at != nullptr ? at->position : executor.position(s);
-        if (position != tokens.size()) { return; } // the state holds other tokens
+        if (position != tokens.size()) { return false; } // the state holds other tokens
+        const auto identity = state_identity(s, at);
         store.trim(lineages[s], executor.take_image_floor(s));
         const auto bytes = store.put(
             tokens, media, path, position, lineages[s],
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
             },
-            ImageAdmission::BestEffort, state_identity(s, at));
-        if (!bytes) { return; }
-        std::lock_guard lock(stats_mutex);
-        stats.state_d2h_count += 1;
-        stats.state_d2h_bytes += *bytes;
-        stats.host_kv_occupied_bytes = store.host_used();
+            admission, identity);
+        if (!bytes) { return store.index(tokens, media, identity).has_value(); }
+        {
+            std::lock_guard lock(stats_mutex);
+            stats.state_d2h_count += 1;
+            stats.state_d2h_bytes += *bytes;
+            stats.host_kv_occupied_bytes = store.host_used();
+        }
+        return true;
+    }
+
+    // ---- Retained conversation sessions (--kvmem-sessions) ----------------------------------------
+    // A family with Instance::kvmem_session_history keeps up to `retained_sessions` inactive
+    // conversations' context images. Their private snapshots are saved with Required admission
+    // (displacing older best-effort images instead of being skipped) and marked retained, so a
+    // switch to another conversation and back resumes without prefilling it again. The oldest
+    // session beyond the limit gives up its private images, like the upstream KVMem Host history
+    // directory.
+
+    [[nodiscard]] bool retained_history_enabled() const noexcept {
+        return retained_session_limit != 0 && store.enabled();
+    }
+
+    // Whether `prefix` (with its media marks) is an exact token/media prefix of `full`.
+    static bool state_prefix(const std::vector<TokenId>& prefix,
+                             const std::vector<MediaMark>& prefix_media,
+                             const std::vector<TokenId>& full,
+                             const std::vector<MediaMark>& full_media) {
+        if (prefix.size() > full.size() ||
+            !std::equal(prefix.begin(), prefix.end(), full.begin())) {
+            return false;
+        }
+        std::size_t marks = 0;
+        while (marks < full_media.size() && full_media[marks].begin < prefix.size()) { ++marks; }
+        return marks == prefix_media.size() &&
+               std::equal(prefix_media.begin(), prefix_media.end(), full_media.begin());
+    }
+
+    void drop_retained_session(const RetainedSession& session) {
+        store.drop_if([&](const typename Store::Image& image) {
+            return image.retained &&
+                   state_prefix(image.tokens, image.media, session.tokens, session.media);
+        });
+    }
+
+    static bool prompt_matches_session(const RetainedSession& session, const Request& r) {
+        return state_prefix(session.tokens, session.media, r.prompt_tokens, r.media) ||
+               state_prefix(r.prompt_tokens, r.media, session.tokens, session.media);
+    }
+
+    // Makes room before saving `tokens`: a new conversation beyond the limit evicts the least
+    // recently used inactive session and its private images; a continuation of a retained
+    // conversation keeps its slot. The incoming request's matching conversation is never the
+    // victim, and when no other slot can be freed the outgoing state is not retained.
+    bool prepare_retained_session(const std::vector<TokenId>& tokens,
+                                  const std::vector<MediaMark>& media,
+                                  const Request* incoming) {
+        if (!retained_history_enabled() || tokens.size() < kMinStoredTokens) { return false; }
+        for (const auto& session : retained_sessions) {
+            if (state_prefix(session.tokens, session.media, tokens, media) ||
+                state_prefix(tokens, media, session.tokens, session.media)) {
+                return true;
+            }
+        }
+        while (retained_sessions.size() >= retained_session_limit) {
+            auto victim = retained_sessions.end();
+            for (auto it = retained_sessions.begin(); it != retained_sessions.end(); ++it) {
+                if (incoming != nullptr && prompt_matches_session(*it, *incoming)) { continue; }
+                if (victim == retained_sessions.end() || it->order < victim->order) { victim = it; }
+            }
+            if (victim == retained_sessions.end()) { return false; }
+            drop_retained_session(*victim);
+            retained_sessions.erase(victim);
+        }
+        return true;
+    }
+
+    // Records sequence `s`'s endpoint and marks its saved private images retained.
+    void commit_retained_session(std::uint32_t s, const Slot& slot) {
+        if (!retained_history_enabled() || slot.disposable ||
+            slot.fed.size() < kMinStoredTokens) {
+            return;
+        }
+        const auto fed_identity = state_identity(s, nullptr);
+        bool saved = store.set_retained(slot.fed, slot.media, true, fed_identity);
+        if (!slot.anchor.empty() && slot.anchor.size() <= slot.fed.size() &&
+            std::equal(slot.anchor.begin(), slot.anchor.end(), slot.fed.begin())) {
+            saved = store.set_retained(slot.anchor, slot.anchor_media, true,
+                                       state_identity(s, &slot.snapshot)) ||
+                    saved;
+        }
+        if (!saved) { return; }
+        auto entry = retained_sessions.end();
+        for (auto it = retained_sessions.begin(); it != retained_sessions.end(); ++it) {
+            if (state_prefix(it->tokens, it->media, slot.fed, slot.media) ||
+                state_prefix(slot.fed, slot.media, it->tokens, it->media)) {
+                entry = it;
+                break;
+            }
+        }
+        if (entry == retained_sessions.end()) {
+            retained_sessions.push_back(RetainedSession{});
+            entry = retained_sessions.end() - 1;
+        }
+        entry->tokens = slot.fed;
+        entry->media  = slot.media;
+        entry->order  = ++use_clock;
+    }
+
+    // Refreshes a retained conversation's LRU order when a request reuses it.
+    void touch_retained_for_prompt(const Request& r) {
+        if (!retained_history_enabled() || retained_sessions.empty()) { return; }
+        RetainedSession* best = nullptr;
+        for (auto& session : retained_sessions) {
+            if (session.tokens.size() <= r.prompt_tokens.size() &&
+                state_prefix(session.tokens, session.media, r.prompt_tokens, r.media) &&
+                (best == nullptr || session.tokens.size() > best->tokens.size())) {
+                best = &session;
+            }
+        }
+        if (best != nullptr) { best->order = ++use_clock; }
     }
 
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
-    // closed at, and where it ended.
-    void retire(std::uint32_t s) {
+    // closed at, and where it ended. `incoming` is the request taking the sequence, whose own
+    // retained conversation is protected from eviction.
+    void retire(std::uint32_t s, const Request* incoming = nullptr) {
         Slot& slot          = slots[s];
         const bool anchored = !slot.anchor.empty() && slot.anchor.size() <= slot.fed.size() &&
                               std::equal(slot.anchor.begin(), slot.anchor.end(), slot.fed.begin());
+        const bool retain = retained_history_enabled() && !slot.disposable &&
+                            prepare_retained_session(slot.fed, slot.media, incoming);
+        const ImageAdmission admission =
+            retain ? ImageAdmission::Required : ImageAdmission::BestEffort;
         if (anchored) {
-            store_image(s, slot.anchor, slot.anchor_media, &slot.snapshot, slot.anchor_path);
+            store_image(s, slot.anchor, slot.anchor_media, &slot.snapshot, slot.anchor_path,
+                        admission);
         }
         if (slot.fed != slot.anchor && !slot.disposable) {
-            store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
+            store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint,
+                        admission);
         }
+        if (retain) { commit_retained_session(s, slot); }
     }
 
     // Loads the stored image of `tokens` and `media` computed as `identity` (state_identity) into
@@ -1282,7 +1427,7 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<TokenId> tokens  = store.images()[image].tokens;
                 std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path   = store.images()[image].path;
-                retire(s);
+                retire(s, &r);
                 // Retiring may have dropped or moved the image: restore_stored finds it again.
                 if (restore_stored(s, tokens, media, r.lora_key)) {
                     forget(slot);
@@ -1307,7 +1452,7 @@ struct SequenceCore<Instance>::Impl {
             }
         }
         if (reused == 0) {
-            if (reuse_prefixes) { retire(s); }
+            if (reuse_prefixes) { retire(s, &r); }
             executor.reset(s, /*keep_pages=*/executor.paged_kv());
             forget(slot);
         }
@@ -1320,6 +1465,7 @@ struct SequenceCore<Instance>::Impl {
         if constexpr (requires { executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt)); }) {
             executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
         }
+        if (reused > 0) { touch_retained_for_prompt(r); }
         slot.request    = request;
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;

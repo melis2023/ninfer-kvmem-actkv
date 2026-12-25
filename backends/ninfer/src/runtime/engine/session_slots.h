@@ -315,6 +315,7 @@ void clear_context_cache(Impl& impl) {
     }
     for (std::uint32_t slot = 0; slot < count; ++slot) { impl.clear_session(slot); }
     impl.store.drop_if([](const auto&) { return true; });
+    if constexpr (requires { impl.retained_sessions.clear(); }) { impl.retained_sessions.clear(); }
     publish_slot_states(impl);
 }
 
