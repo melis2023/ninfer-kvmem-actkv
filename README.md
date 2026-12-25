@@ -78,6 +78,8 @@ https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF
 
 https://modelscope.cn/models/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF
 
+https://modelscope.cn/models/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink
+
 # QWEN4 35B-8G RAM
 
 ### 64K llm_speedtest 测速（2026-12-21）
