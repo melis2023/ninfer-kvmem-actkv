@@ -51,6 +51,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -335,6 +336,9 @@ struct Executor::Impl {
     std::uint32_t query_begin = 0, query_count = 0;
     std::vector<std::uint32_t> active_pages;
     std::uint32_t tail_page = 0;
+    // --kvmem-keep: structural logical pages of the current prompt (64-token pages).
+    std::vector<std::uint32_t> keep_system_pages, keep_tool_pages, keep_task_pages,
+        keep_brief_pages, keep_sink_pages;
     std::uint32_t registered_tokens = 0;
     std::uint32_t mean_stats_written = 0;
     std::uint32_t mean_stats_max_blocks = 0;
@@ -530,9 +534,9 @@ struct Executor::Impl {
             query_rows.assign(13, {});
             query_counts.assign(13, 0);
             std::fprintf(stderr,
-                         "Glimmer KVMem: mean-k pages=%d sink=%u recent=%u reserve=%d lrfu=%d\n",
+                         "Glimmer KVMem: mean-k pages=%d sink=%u recent=%u reserve=%d lrfu=%d keep=%d\n",
                          mean_pages, options.sink_tokens, options.recent_tokens,
-                         generation_window, int(options.kvmem_lrfu));
+                         generation_window, int(options.kvmem_lrfu), int(options.kvmem_keep));
         }
         if (options.kvmem_device_tokens != 0 && options.kv_page_budget_bytes == 0) {
             std::uint64_t bytes_per_token = 0;
@@ -983,10 +987,287 @@ struct Executor::Impl {
         std::fill(query_counts.begin(), query_counts.end(), 0u);
     }
 
+    static constexpr std::uint32_t kKeepPageTokens = 64;
+
+    void clear_keep_pages() {
+        keep_system_pages.clear();
+        keep_tool_pages.clear();
+        keep_task_pages.clear();
+        keep_brief_pages.clear();
+        keep_sink_pages.clear();
+    }
+
+    // --kvmem-keep: structural pages of the current prompt -- the system preamble, declared tool
+    // definitions and recent tool messages, the task query, the first user brief and the dynamic
+    // sink before the first user turn. Caps follow the Qwen KVMem keep policy.
+    void retain_prompt_spans(const qwen3_5::PreparedPromptData& prompt) {
+        clear_keep_pages();
+        if (!options.kvmem_keep) { return; }
+        const std::uint32_t total_pages =
+            std::uint32_t((prompt.token_ids.size() + kKeepPageTokens - 1) / kKeepPageTokens);
+        if (total_pages == 0) { return; }
+        const std::uint32_t keep = std::uint32_t(mean_pages);
+        if (!keep) { return; }
+        // A template that exposes no separate tools region (Muse renders the tool definitions
+        // inside the system preamble) gets the 10% + 40% system/tools share for that preamble.
+        const std::uint32_t system_cap =
+            prompt.tools_region ? std::max(1U, keep * 10U / 100U)
+                                : std::max(1U, keep * 50U / 100U);
+        const std::uint32_t tool_cap   = std::max(1U, keep * 40U / 100U);
+        const std::uint32_t task_cap   = std::max(1U, keep * 5U / 100U);
+        const std::uint32_t brief_cap  = std::max(1U, keep * 3U / 100U);
+        const auto span_pages = [&](const qwen3_5::TokenSpan& span, std::uint32_t cap,
+                                    bool pin_tail, std::vector<std::uint32_t>& pages) {
+            if (span.count == 0 || cap == 0) { return; }
+            const std::uint64_t token_end = std::min<std::uint64_t>(
+                static_cast<std::uint64_t>(span.begin) + span.count, prompt.token_ids.size());
+            if (token_end <= span.begin) { return; }
+            const std::uint32_t first = static_cast<std::uint32_t>(span.begin) / kKeepPageTokens;
+            const std::uint32_t last = static_cast<std::uint32_t>(
+                (token_end + kKeepPageTokens - 1U) / kKeepPageTokens);
+            if (last <= first) { return; }
+            if (last - first <= cap) {
+                for (auto page = first; page < last; ++page) pages.push_back(page);
+                return;
+            }
+            if (!pin_tail) {
+                for (auto page = first; page < first + cap; ++page) pages.push_back(page);
+                return;
+            }
+            pages.push_back(first);
+            const std::uint32_t tail_begin = last - (cap - 1U);
+            for (auto page = tail_begin; page < last; ++page) pages.push_back(page);
+        };
+        const std::uint32_t first_user =
+            prompt.first_user_region ? prompt.first_user_region->begin
+                                     : static_cast<std::uint32_t>(prompt.token_ids.size());
+        qwen3_5::TokenSpan system_span{0, 0};
+        if (prompt.tools_region) {
+            const std::uint32_t tools_begin = prompt.tools_region->begin;
+            const std::uint32_t tools_end =
+                static_cast<std::uint32_t>(prompt.tools_region->begin + prompt.tools_region->count);
+            if (tools_begin <= kKeepPageTokens && tools_end < first_user) {
+                system_span = qwen3_5::TokenSpan{tools_end, first_user - tools_end};
+            } else if (tools_begin > 0) {
+                system_span = qwen3_5::TokenSpan{0, std::min(tools_begin, first_user)};
+            }
+        } else if (first_user > 0) {
+            system_span = qwen3_5::TokenSpan{0, first_user};
+        }
+        span_pages(system_span, system_cap, false, keep_system_pages);
+        if (prompt.tools_region) { span_pages(*prompt.tools_region, tool_cap, true, keep_tool_pages); }
+        const std::uint32_t tool_error_cap    = std::max(1U, keep * 3U / 100U);
+        const std::uint32_t tool_mutation_cap = std::max(1U, keep * 3U / 100U);
+        const std::uint32_t tool_example_cap  = std::max(1U, keep * 8U / 100U);
+        const auto add_tool_kind = [&](qwen3_5::PreparedPromptData::ToolMessageKind kind,
+                                       std::uint32_t cap, std::size_t limit) {
+            if (limit == 0 || cap == 0) { return; }
+            std::vector<const qwen3_5::PreparedPromptData::ToolMessageSpan*> selected;
+            for (auto it = prompt.memory_tool_messages.rbegin();
+                 it != prompt.memory_tool_messages.rend() && selected.size() < limit; ++it) {
+                if (it->kind == kind) { selected.push_back(&*it); }
+            }
+            if (selected.empty()) { return; }
+            const std::uint32_t per_message_cap =
+                std::max(1U, cap / static_cast<std::uint32_t>(selected.size()));
+            for (const auto* entry : selected) {
+                span_pages(entry->span, per_message_cap, true, keep_tool_pages);
+            }
+        };
+        add_tool_kind(qwen3_5::PreparedPromptData::ToolMessageKind::Error, tool_error_cap,
+                      options.kvmem_tool_recent_errors);
+        add_tool_kind(qwen3_5::PreparedPromptData::ToolMessageKind::Mutation, tool_mutation_cap,
+                      options.kvmem_tool_recent_mutations);
+        {
+            std::vector<const qwen3_5::PreparedPromptData::ToolMessageSpan*> selected;
+            std::unordered_set<std::string> seen_success;
+            for (auto it = prompt.memory_tool_successes.rbegin();
+                 it != prompt.memory_tool_successes.rend() &&
+                 selected.size() < options.kvmem_tool_recent_successes; ++it) {
+                const std::string key = it->tool_name + "\n" + it->file_key;
+                if (!it->file_key.empty() && !seen_success.insert(key).second) { continue; }
+                selected.push_back(&*it);
+            }
+            if (!selected.empty()) {
+                const std::uint32_t tool_success_cap = std::max(1U, keep * 4U / 100U);
+                const std::uint32_t per_success_cap =
+                    std::max(1U, tool_success_cap / static_cast<std::uint32_t>(selected.size()));
+                for (const auto* entry : selected) {
+                    span_pages(entry->span, per_success_cap, true, keep_tool_pages);
+                }
+            }
+        }
+        {
+            std::vector<const qwen3_5::PreparedPromptData::ToolMessageSpan*> selected;
+            std::unordered_set<std::string> seen_read_files;
+            for (auto it = prompt.memory_tool_messages.rbegin();
+                 it != prompt.memory_tool_messages.rend() &&
+                 selected.size() < options.kvmem_tool_recent_messages; ++it) {
+                if (it->kind != qwen3_5::PreparedPromptData::ToolMessageKind::Call &&
+                    it->kind != qwen3_5::PreparedPromptData::ToolMessageKind::Result &&
+                    it->kind != qwen3_5::PreparedPromptData::ToolMessageKind::Read) {
+                    continue;
+                }
+                if (it->kind == qwen3_5::PreparedPromptData::ToolMessageKind::Read &&
+                    !it->file_key.empty() &&
+                    !seen_read_files.insert(it->file_key).second) {
+                    continue;
+                }
+                selected.push_back(&*it);
+            }
+            if (!selected.empty()) {
+                const std::uint32_t per_message_cap =
+                    std::max(1U, tool_example_cap / static_cast<std::uint32_t>(selected.size()));
+                for (const auto* entry : selected) {
+                    span_pages(entry->span, per_message_cap, true, keep_tool_pages);
+                }
+            }
+        }
+        if (prompt.memory_query) { span_pages(*prompt.memory_query, task_cap, true, keep_task_pages); }
+        if (prompt.first_user_region) {
+            span_pages(*prompt.first_user_region, brief_cap, true, keep_brief_pages);
+        }
+        const std::uint32_t sink_cap = std::max(1U, keep * 10U / 100U);
+        const std::uint32_t first_user_page =
+            first_user > 0 ? static_cast<std::uint32_t>(first_user / kKeepPageTokens)
+                           : total_pages;
+        const std::uint32_t sink_end = std::min({first_user_page, total_pages, sink_cap});
+        for (std::uint32_t page = 0; page < sink_end; ++page) keep_sink_pages.push_back(page);
+        const auto normalize = [total_pages](std::vector<std::uint32_t>& pages) {
+            std::erase_if(pages, [total_pages](std::uint32_t page) { return page >= total_pages; });
+            std::sort(pages.begin(), pages.end());
+            pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+        };
+        normalize(keep_system_pages);
+        normalize(keep_tool_pages);
+        normalize(keep_task_pages);
+        normalize(keep_brief_pages);
+        normalize(keep_sink_pages);
+        if (std::getenv("GLIMMER_AUDIT_KEEP")) {
+            std::fprintf(stderr,
+                         "GLIMMER_KEEP system=%zu tools=%zu task=%zu brief=%zu sink=%zu pages=%u\n",
+                         keep_system_pages.size(), keep_tool_pages.size(),
+                         keep_task_pages.size(), keep_brief_pages.size(),
+                         keep_sink_pages.size(), total_pages);
+        }
+    }
+
+    // --kvmem-keep: pages selection must keep beyond the selector's fixed sink and recent bands,
+    // capped at 70% of the budget so retrieval and recent pages still have room.
+    std::vector<std::uint32_t> keep_mandatory_pages(std::uint32_t blocks,
+                                                    std::uint32_t budget) const {
+        std::vector<std::uint32_t> out;
+        if (!options.kvmem_keep || blocks == 0 || budget == 0) { return out; }
+        const std::uint32_t sink = std::min(selector_config.sink_blocks, budget);
+        const std::uint32_t recent = std::min(selector_config.recent_blocks, budget - sink);
+        const std::uint32_t structural_cap = budget * 70U / 100U;
+        if (sink + recent >= structural_cap) { return out; }
+        const std::uint32_t room = std::min(budget - sink - recent,
+                                            structural_cap - sink - recent);
+        if (room == 0) { return out; }
+        std::vector<std::uint8_t> used(blocks, 0);
+        for (std::uint32_t page = 0; page < sink && page < blocks; ++page) { used[page] = 1; }
+        const auto add = [&](const std::vector<std::uint32_t>& pages, bool newest) {
+            if (out.size() >= room) { return; }
+            std::vector<std::uint32_t> pending;
+            for (const std::uint32_t page : pages) {
+                if (page < blocks && !used[page]) { pending.push_back(page); }
+            }
+            std::sort(pending.begin(), pending.end());
+            pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
+            const std::size_t left = room - out.size();
+            if (pending.size() > left) {
+                if (newest) {
+                    pending.erase(pending.begin(),
+                                  pending.end() - static_cast<std::ptrdiff_t>(left));
+                } else {
+                    pending.resize(left);
+                }
+            }
+            for (const std::uint32_t page : pending) {
+                used[page] = 1;
+                out.push_back(page);
+            }
+        };
+        add(keep_sink_pages, false);
+        add(keep_system_pages, false);
+        add(keep_tool_pages, false);
+        add(keep_task_pages, true);
+        add(keep_brief_pages, false);
+        std::sort(out.begin(), out.end());
+        return out;
+    }
+
+    // Without a proven Query, keep the selector's sink/recent bands and structural keep pages,
+    // then fill the rest of the budget with the newest pages instead of only the oldest pages.
+    std::vector<std::uint32_t> keep_fallback_pages(std::uint32_t blocks,
+                                                   std::uint32_t budget) const {
+        std::vector<std::uint32_t> pages;
+        if (blocks == 0 || budget == 0) { return pages; }
+        pages.reserve(budget);
+        std::vector<std::uint8_t> used(blocks, 0);
+        const auto add = [&](std::uint32_t page) {
+            if (page < blocks && !used[page] && pages.size() < budget) {
+                used[page] = 1;
+                pages.push_back(page);
+            }
+        };
+        const std::uint32_t sink = std::min(selector_config.sink_blocks, budget);
+        for (std::uint32_t page = 0; page < sink; ++page) { add(page); }
+        for (const std::uint32_t page : keep_sink_pages) { add(page); }
+        const std::uint32_t recent = std::min(selector_config.recent_blocks, blocks);
+        for (std::uint32_t i = 0; i < recent; ++i) { add(blocks - 1 - i); }
+        for (const std::uint32_t page : keep_system_pages) { add(page); }
+        for (const std::uint32_t page : keep_tool_pages) { add(page); }
+        for (const std::uint32_t page : keep_task_pages) { add(page); }
+        for (const std::uint32_t page : keep_brief_pages) { add(page); }
+        for (std::uint32_t page = blocks; page > 0 && pages.size() < budget; --page) {
+            add(page - 1);
+        }
+        std::sort(pages.begin(), pages.end());
+        return pages;
+    }
+
+    // Decode pressure: keep the sink, structural keep pages (at most 70% of the budget), and then
+    // the newest active pages up to the budget.
+    std::vector<std::uint32_t> keep_decode_pages(std::uint32_t blocks, std::uint32_t budget,
+                                                 const std::vector<std::uint32_t>& active) const {
+        std::vector<std::uint32_t> pages;
+        if (blocks == 0 || budget == 0) { return pages; }
+        pages.reserve(budget);
+        std::vector<std::uint8_t> used(blocks, 0);
+        const auto add = [&](std::uint32_t page) {
+            if (page < blocks && !used[page] && pages.size() < budget) {
+                used[page] = 1;
+                pages.push_back(page);
+            }
+        };
+        const std::uint32_t structural_cap = budget * 70U / 100U;
+        const std::uint32_t sink = std::min(selector_config.sink_blocks, budget);
+        for (std::uint32_t page = 0; page < sink; ++page) { add(page); }
+        const auto add_structural = [&](const std::vector<std::uint32_t>& source) {
+            for (const std::uint32_t page : source) {
+                if (pages.size() >= structural_cap) { break; }
+                add(page);
+            }
+        };
+        add_structural(keep_sink_pages);
+        add_structural(keep_system_pages);
+        add_structural(keep_tool_pages);
+        add_structural(keep_task_pages);
+        add_structural(keep_brief_pages);
+        for (auto it = active.rbegin(); it != active.rend() && pages.size() < budget; ++it) {
+            add(*it);
+        }
+        std::sort(pages.begin(), pages.end());
+        return pages;
+    }
+
     // A new request owns a fresh logical history. Keep the allocated statistics/scorer storage but
     // reset the Mean-K index and selector so warmup or the previous prompt cannot leak into it.
     void reset_mean_state() {
         if (!mean_kv) { return; }
+        clear_keep_pages();
         statistics->clear();
         selector = std::make_unique<kvmem::KvMemStore>(selector_config);
         active_pages.clear();
@@ -1093,12 +1374,15 @@ struct Executor::Impl {
             std::all_of(query_counts.begin(), query_counts.end(),
                         [&](std::uint32_t n) { return n == query_rows_count; });
         if (blocks > budget && complete_query) {
+            const std::vector<std::uint32_t> mandatory =
+                options.kvmem_keep ? keep_mandatory_pages(blocks, budget)
+                                   : std::vector<std::uint32_t>{};
             const auto stats_start = std::chrono::steady_clock::now();
             materialize_mean_stats(frontier);
             const auto stats_end = std::chrono::steady_clock::now();
             const auto frame = kvmem::query_score_frame(std::uint64_t(blocks) * 64, 64, budget,
                                                         selector_config.sink_blocks,
-                                                        selector_config.recent_blocks, {});
+                                                        selector_config.recent_blocks, mandatory);
             const std::vector<std::uint32_t> counts(13, query_rows_count);
             std::vector<const float*> rows(13);
             for (std::size_t i = 0; i < 13; ++i) rows[i] = query_rows[i].data();
@@ -1110,7 +1394,7 @@ struct Executor::Impl {
                                               options.kvmem_score_agg_max, {}, 0.0);
             selector->begin_retrieval_round();
             selector->set_retrieval_scores(scores);
-            auto pages = selector->pick_graph_blocks({});
+            auto pages = selector->pick_graph_blocks(mandatory);
             selector->commit_retrieval_round();
             if (std::getenv("GLIMMER_AUDIT_PAGES")) {
                 const auto score_end = std::chrono::steady_clock::now();
@@ -1121,6 +1405,8 @@ struct Executor::Impl {
             if (!pages.empty()) {
                 active_pages.assign(pages.begin(), pages.end());
             }
+        } else if (blocks > budget && options.kvmem_keep) {
+            active_pages = keep_fallback_pages(blocks, budget);
         } else {
             active_pages.clear();
             for (std::uint32_t i = 0; i < std::min(blocks, budget); ++i) active_pages.push_back(i);
@@ -1195,16 +1481,36 @@ struct Executor::Impl {
         active_pages.erase(std::unique(active_pages.begin(), active_pages.end()),
                            active_pages.end());
         if (active_pages.size() > std::size_t(mean_pages)) {
-            const std::size_t sink =
-                std::min<std::size_t>(selector_config.sink_blocks, mean_pages);
-            std::vector<std::uint32_t> kept(active_pages.begin(),
-                                             active_pages.begin() + std::ptrdiff_t(sink));
-            const std::size_t recent = std::size_t(mean_pages) - sink;
-            kept.insert(kept.end(),
-                        active_pages.end() - std::ptrdiff_t(recent), active_pages.end());
-            active_pages = std::move(kept);
+            if (options.kvmem_keep) {
+                active_pages = keep_decode_pages(position / 64, std::uint32_t(mean_pages),
+                                                 active_pages);
+            } else {
+                const std::size_t sink =
+                    std::min<std::size_t>(selector_config.sink_blocks, mean_pages);
+                std::vector<std::uint32_t> kept(active_pages.begin(),
+                                                 active_pages.begin() + std::ptrdiff_t(sink));
+                const std::size_t recent = std::size_t(mean_pages) - sink;
+                kept.insert(kept.end(),
+                            active_pages.end() - std::ptrdiff_t(recent), active_pages.end());
+                active_pages = std::move(kept);
+            }
         }
         tail_page = position / 64;
+        if (std::getenv("GLIMMER_AUDIT_KEEP")) {
+            const auto contains = [](const std::vector<std::uint32_t>& pages, std::uint32_t page) {
+                return std::binary_search(pages.begin(), pages.end(), page);
+            };
+            std::size_t kept = 0;
+            for (const std::uint32_t page : active_pages) {
+                if (contains(keep_system_pages, page) || contains(keep_tool_pages, page) ||
+                    contains(keep_task_pages, page) || contains(keep_brief_pages, page) ||
+                    contains(keep_sink_pages, page)) {
+                    ++kept;
+                }
+            }
+            std::fprintf(stderr, "GLIMMER_PRESSURE_KEEP position=%u pages=%zu kept=%zu\n",
+                         position, active_pages.size(), kept);
+        }
         upload_routes();
         if (std::getenv("GLIMMER_AUDIT_PAGES")) {
             std::fprintf(stderr, "GLIMMER_PRESSURE position=%u pages=%zu tail=%u\n", position,
@@ -1359,6 +1665,7 @@ struct Executor::Impl {
                 // small turn-closure suffix; keep the selection rather than rescoring a tiny tail.
                 preserve_selection = true;
             }
+            retain_prompt_spans(prompt);
             have_prompt_hash  = true;
             last_prompt_hash  = hash;
             auto span = qwen3_5::detail::bounded_memory_query(prompt, options.query_limit);

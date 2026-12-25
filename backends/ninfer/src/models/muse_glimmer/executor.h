@@ -105,6 +105,13 @@ struct ExecutorOptions {
     bool kvmem_lrfu = false;
     double kvmem_lrfu_lambda = 0.5, kvmem_lrfu_top_fraction = 0.9;
     bool kvmem_score_agg_max = false, kvmem_query_meanq_cosine = false;
+    // --kvmem-keep: structural pins (system preamble, tool definitions and tool messages, task
+    // query and first user brief) and the sink before the first user turn survive reselection.
+    bool kvmem_keep = false;
+    std::uint32_t kvmem_tool_recent_messages = 4;
+    std::uint32_t kvmem_tool_recent_errors = 2;
+    std::uint32_t kvmem_tool_recent_mutations = 2;
+    std::uint32_t kvmem_tool_recent_successes = 2;
     bool per_layer = false; // reserved: Layerwise recall is not yet ported
     // Host-VMM backed global KV; prompt/decode attention must use the executor's VRAM staging.
     bool kv_host_vmm = false;

@@ -300,6 +300,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         executor.kvmem_lrfu_top_fraction = options.kvmem.lrfu_top_fraction;
         executor.kvmem_score_agg_max = options.kvmem.score_agg_max;
         executor.kvmem_query_meanq_cosine = options.kvmem.query_meanq_cosine;
+        executor.kvmem_keep = options.kvmem.keep;
+        executor.kvmem_tool_recent_messages = options.kvmem.tool_recent_messages;
+        executor.kvmem_tool_recent_errors = options.kvmem.tool_recent_errors;
+        executor.kvmem_tool_recent_mutations = options.kvmem.tool_recent_mutations;
+        executor.kvmem_tool_recent_successes = options.kvmem.tool_recent_successes;
         executor.per_layer = options.kvmem.recall_strategy == KvmemRecallStrategy::Layerwise;
     }
     executor.kvmem_device_tokens = options.kvmem.selected_tokens != 0
