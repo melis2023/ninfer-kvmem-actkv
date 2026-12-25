@@ -38,6 +38,17 @@ ninfer "$model" --max-context 8192 --reasoning-effort low --max-new 200 \
 ninfer-serve "$model" --port 8080
 ```
 
+On a 16 GB card at long context, KVMem with the DFlash2 draft vocabulary (the shortlist
+is automatic):
+
+```bash
+ninfer-serve "$model" --port 8080 \
+  --max-context 512000 --prefill-chunk 256 --kv-dtype int8 \
+  --kvmem-budget 36834 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep \
+  --embedding-residency host --device-state-slots 0 --vision \
+  --spec dflash2 --draft-tokens 7 --draft-kv-dtype bf16
+```
+
 On a 24 GB RTX 4090 the weights take 17.8 GiB of the device with the vision tower and the
 drafter (1.7 GiB of them the drafter's; its two selector codebooks, 197 MiB, stay in mapped host
 memory, and the draft vocabulary's shortlisted rows add 64.3 MiB on the device). With one
@@ -559,6 +570,11 @@ every page is still written losslessly to the Host tier and remains retrievable.
 chunk runs a probe pass whose query rows select pages with Mean-K, then a second pass that attends
 those older pages in front of the recent window, so its first logits and the decode state include
 the retrieved history. `--kvmem-prefill-window 0` restores full-prefix prompt attention.
+
+The device window is set by `--kvmem-budget` plus `--kvmem-gen-reserve` (38,848 tokens
+for 36,834 + 2,048), not by `--max-context`: on a 16 GB card 512K and 256K launches
+both hold that device window and the same workspace (631 MiB), while 256K leaves about
+1.68 GiB more of the Host KV pages free (3,353 → 1,677 MiB).
 
 ## Numerical checks
 

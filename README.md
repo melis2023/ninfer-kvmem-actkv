@@ -28,33 +28,61 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
   QSP 词表桥、CLSM Gated DeltaNet reader 与 Causal Tail Corrector。
 - **转换工具目录**按模型整理：`models/muse/config` 与 `models/qwen4/{conversion-input,templates}`。
 
+## 最近更新（2026-12-26）
 
-# Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS
+- **Muse KVMem 512K 优化**：窗口化流式 prefill（`--kvmem-prefill-window`，默认 32768，
+  保留 preamble 页；0 恢复全前缀精确 prefill）、KVMem flash-attention decode 与
+  paired F16 verify、DFlash2 草稿短词表（65,807 基础 token + 1,024 动态上下文行；
+  完整 selector codebook 仍 mapped host，短词表行进显存，自动启用）。
+- 推荐启动命令与实测见下方 Muse 章节；`launch_35b.pyw` Muse 页面默认值、
+  `launch_muse.profile.json`、`muse-200-393.bat`、`muse-200-gsq.bat` 已同步。
+
+
+# Muse-Glimmer-1.5-30B（512K KVMem 推荐配置）
+
 ```bat
-  --host 127.0.0.1 --port 8080 --model-id muse-glimmer --api-key 123 ^
-  --max-context 200000 ^
-  --prefill-chunk 512 ^
-  --kv-dtype sk4v4 ^
-  --vision --vision-max-merged 4096 ^
-  --embedding-residency host --device-state-slots 0 ^
-  --spec dflash2 --draft-tokens 4 ^
+dist\ninfer-cuda13-win64-sm75-120a\infer-serve.exe ^
+  I:\model\ISTA-DASLab\Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF\Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Q3-XXS.ninfer ^
+  --host 127.0.0.1 --port 8080 --model-id muse-glimmer ^
+  --max-context 512000 ^
+  --prefill-chunk 256 ^
+  --kv-dtype int8 ^
+  --kvmem-budget 36834 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep ^
+  --vision --embedding-residency host --device-state-slots 0 ^
+  --spec dflash2 --draft-tokens 7 --draft-kv-dtype bf16 ^
   --temperature 1.0 --top-p 0.95 --top-k 64 --min-p 0.0
-  ```
-该模型运行效率非常高，实测5060ti速度在55t/s，token利用率接近150t/s的千问4，思考非常短，推荐尝试。
+```
 
-### Muse 64K 实测（2026-12-23，RTX 5060 Ti 16GB，sk4v4）
+- GSQ-RCO IQ3_XXS 模型：把路径换成 `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.ninfer` 即可。
+- `launch_35b.pyw` Muse 页面默认值、`launch_muse.profile.json`、`muse-200-393.bat`、
+  `muse-200-gsq.bat` 已同步这套参数。
+- DFlash2 草稿短词表自动启用：65,807 基础 token + 1,024 上下文行；完整两张 selector
+  codebook 仍在 mapped host（197.3 MiB），短词表 codebook 行 64.3 MiB + 行映射约
+  1.5 MiB 在显存。64K 稳态 512-token decode 由 54.5 提升到 **56.0 tok/s（+2.7%）**，
+  接受率持平（44.4% → 44.6%）。
+- `--kvmem-prefill-window` 默认 32768（窗口化流式 prefill），设 0 恢复全前缀精确 prefill。
+- 详细说明见 `dist/ninfer-cuda13-win64-sm75-120a/MUSE-OPTIMIZATION.md`。
 
-WebUI 同路径 `/v1/chat/completions`（含聊天模板与 thinking），64K 上下文，贪心：
+### Muse 实测（2026-12-26，RTX 5060 Ti 16GB，Coder393 Q3-XXS，greedy）
 
-| 输入 | 预填充 | 解码 | 草稿接受 |
-|---|---:|---:|---:|
-| 英文 64K | 875.5 tok/s | 82.70 tok/s | 11 / 13 |
-| 中文 64K | 865.3 tok/s | 55.37 tok/s | 9 / 21 |
-| 混合 64K | 873.9 tok/s | 57.13 tok/s | 9 / 22 |
+| 测试 | 结果 |
+|---|---|
+| 64K 稳态 512-token decode（ignore_eos） | 基线 54.5 → **56.0 tok/s**；接受 304/684（44.4%）→ 304/681（44.6%） |
+| 64K 召回（needle@8K，`XRAY-7391-QUARTZ`） | prompt 64,638，prefill 63.4s / 1019.3 tok/s，recall ✅ |
+| 512K 召回（needle@360K，`XRAY-7391-QUARTZ`） | prompt 503,657，wall 504.8s，prefill 504.2s / **998.9 tok/s**，13-token decode 42.4 tok/s，recall ✅ |
+| 512K 启动（vision on） | 18.5s，free **262.7 MiB** |
+| 256K 启动（vision on） | free **292.3 MiB**（仅多 30 MiB；runtime 1.48 GiB 与 workspace 631 MiB 不变，省的是 Host KV 3353→1677 MiB） |
+| 短请求 2+2=4 | 9 token，accepted 6/6，86 tok/s |
 
-原始 completion 接口（`/v1/completions`，同一 64K 上下文）：英文 112.49、中文 58.14、混合 86.85 tok/s。
-短 prompt（5–7 token）时解码约 58–103 tok/s。测试方法：`tests` 侧用 HTTP 请求发送重复文本构造 64K prompt，
-读取返回的 `timings`（`prompt_per_second`、`predicted_per_second`）。
+注意：
+
+- `--max-context` 降到 256K 不会缩小 KVMem 设备窗口（由 `--kvmem-budget 36834 +
+  --kvmem-gen-reserve 2048 = 38,848` token 决定）或 workspace；要省显存需调
+  budget/reserve、`--prefill-chunk`、`--vision` 或关闭 DFlash2 短词表（省 65.8 MiB）。
+- 当前 artifact 的 DFlash2 来自 `dflash-...-Q3_K.gguf`（总权重 1.366 GiB）；
+  换 `dflash-...-Q4_K_M.gguf` 会多约 **385 MiB** 显存，当前 512K free 263 MiB 装不下。
+- ninfer 不支持 EXL3 权重格式；EXL3 3.5bpw（如 Honkware 的 Muse EXL3）不能直接转换，
+  需先用 ExLlamaV3 反量化为 BF16 再用 ninfer 配方重新量化，或保留 BF16（约 60 GB）。
 
 
 模型地址：
