@@ -1580,6 +1580,24 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
     const auto map_boundary = [&](std::size_t boundary, std::string_view kind) {
         return map_expanded_boundary(boundary, source.size(), expansions, kind);
     };
+    if (rendered.memory_query) {
+        rendered.memory_query->begin = map_boundary(rendered.memory_query->begin, "memory query");
+        rendered.memory_query->end = map_boundary(rendered.memory_query->end, "memory query");
+    }
+    if (rendered.first_user_region) {
+        rendered.first_user_region->begin =
+            map_boundary(rendered.first_user_region->begin, "first user");
+        rendered.first_user_region->end =
+            map_boundary(rendered.first_user_region->end, "first user");
+    }
+    if (rendered.tools_region) {
+        rendered.tools_region->begin = map_boundary(rendered.tools_region->begin, "tools");
+        rendered.tools_region->end   = map_boundary(rendered.tools_region->end, "tools");
+    }
+    if (rendered.action_region) {
+        rendered.action_region->begin = map_boundary(rendered.action_region->begin, "action");
+        rendered.action_region->end   = map_boundary(rendered.action_region->end, "action");
+    }
     for (auto& span : rendered.literal_spans) {
         span.begin = map_boundary(span.begin, "literal span");
         span.end   = map_boundary(span.end, "literal span");
@@ -2145,6 +2163,22 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
         byte_boundaries.push_back(run.bytes.begin);
         byte_boundaries.push_back(run.bytes.end);
     }
+    if (rendered.memory_query) {
+        byte_boundaries.push_back(rendered.memory_query->begin);
+        byte_boundaries.push_back(rendered.memory_query->end);
+    }
+    if (rendered.first_user_region) {
+        byte_boundaries.push_back(rendered.first_user_region->begin);
+        byte_boundaries.push_back(rendered.first_user_region->end);
+    }
+    if (rendered.tools_region) {
+        byte_boundaries.push_back(rendered.tools_region->begin);
+        byte_boundaries.push_back(rendered.tools_region->end);
+    }
+    if (rendered.action_region) {
+        byte_boundaries.push_back(rendered.action_region->begin);
+        byte_boundaries.push_back(rendered.action_region->end);
+    }
 
     const auto encode = [&](SampledRuns* runs) {
         return tokenizer.encode_with_boundaries(
@@ -2161,6 +2195,33 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
     encoded.open_run       = tokenized.open_run;
     encoded.sampled_tokens = tokenized.sampled_tokens;
     if (encoded.input_ids.size() == maximum_tokens) { return encoded; }
+    const auto encoded_span = [&](std::size_t begin_index, std::size_t end_index)
+        -> std::optional<TokenSpan> {
+        const auto& begin = tokenized.boundaries.at(begin_index);
+        const auto& end   = tokenized.boundaries.at(end_index);
+        if (!begin.exact_frontier || !end.exact_frontier ||
+            *begin.exact_frontier >= *end.exact_frontier) {
+            return std::nullopt;
+        }
+        return TokenSpan{*begin.exact_frontier, *end.exact_frontier - *begin.exact_frontier};
+    };
+    std::size_t boundary_cursor = tokenized.boundaries.size();
+    if (rendered.action_region) {
+        boundary_cursor -= 2;
+        encoded.action_region = encoded_span(boundary_cursor, boundary_cursor + 1);
+    }
+    if (rendered.tools_region) {
+        boundary_cursor -= 2;
+        encoded.tools_region = encoded_span(boundary_cursor, boundary_cursor + 1);
+    }
+    if (rendered.first_user_region) {
+        boundary_cursor -= 2;
+        encoded.first_user_region = encoded_span(boundary_cursor, boundary_cursor + 1);
+    }
+    if (rendered.memory_query) {
+        boundary_cursor -= 2;
+        encoded.memory_query = encoded_span(boundary_cursor, boundary_cursor + 1);
+    }
     std::size_t boundary_index = 0;
     const auto to_frontier     = [](std::size_t frontier, std::string_view kind) {
         if (frontier > std::numeric_limits<std::uint32_t>::max()) {
@@ -2233,6 +2294,10 @@ EncodedChat encode_rendered_chat(const Tokenizer& tokenizer, const RenderedChat&
             .frame_index = run.frame_index,
         });
     }
+    if (rendered.memory_query) { boundary_index += 2; }
+    if (rendered.first_user_region) { boundary_index += 2; }
+    if (rendered.tools_region) { boundary_index += 2; }
+    if (rendered.action_region) { boundary_index += 2; }
     if (boundary_index != tokenized.boundaries.size()) {
         throw std::logic_error("rendered token boundary result count changed during encoding");
     }
@@ -2570,6 +2635,10 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     output.input_ids                   = std::move(encoded.input_ids);
     output.rewrite_checkpoint          = encoded.rewrite_checkpoint;
     output.rewrite_execution_frontiers = std::move(encoded.rewrite_execution_frontiers);
+    output.memory_query                = encoded.memory_query;
+    output.first_user_region           = encoded.first_user_region;
+    output.tools_region                = encoded.tools_region;
+    output.action_region               = encoded.action_region;
     output.message_boundaries          = std::move(encoded.message_boundaries);
     output.cache_boundaries            = std::move(encoded.cache_boundaries);
     output.open_run                    = encoded.open_run;

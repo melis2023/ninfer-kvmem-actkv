@@ -42,6 +42,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1813,7 +1814,72 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         impl_->max_context - (graft ? graft_context_slots(*graft) : 0U);
     std::vector<ChatRole> message_roles;
     message_roles.reserve(input.messages.size());
-    for (const ChatMessage& message : input.messages) { message_roles.push_back(message.role); }
+    struct ToolMessageMeta {
+        PreparedPromptData::ToolMessageKind kind = PreparedPromptData::ToolMessageKind::Result;
+        std::string file_key;
+        std::string tool_name;
+    };
+    const auto normalize_tool_name = [](std::string name) {
+        std::transform(name.begin(), name.end(), name.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return name;
+    };
+    const auto tool_file_key = [](const std::string& arguments) -> std::string {
+        try {
+            const Json value = Json::parse(arguments);
+            std::string path;
+            if (value.contains("file_path") && value["file_path"].is_string()) {
+                path = value["file_path"].get<std::string>();
+            } else if (value.contains("path") && value["path"].is_string()) {
+                path = value["path"].get<std::string>();
+            }
+            // WorkBuddy mixes C:/... and C:\... for the same file. Normalize the
+            // separator so both spellings share one keep anchor.
+            std::replace(path.begin(), path.end(), '\\', '/');
+            return path;
+        } catch (...) {
+        }
+        return {};
+    };
+    std::vector<ToolMessageMeta> tool_meta;
+    tool_meta.reserve(input.messages.size());
+    std::unordered_map<std::string, std::pair<std::string, std::string>> tool_calls;
+    for (const ChatMessage& message : input.messages) {
+        message_roles.push_back(message.role);
+        ToolMessageMeta meta;
+        if (message.role == ChatRole::Assistant && !message.tool_calls.empty()) {
+            meta.kind      = PreparedPromptData::ToolMessageKind::Call;
+            meta.tool_name = normalize_tool_name(message.tool_calls.front().name);
+            meta.file_key  = tool_file_key(message.tool_calls.front().arguments_json);
+            for (const ToolCall& call : message.tool_calls) {
+                tool_calls[call.id] = {normalize_tool_name(call.name),
+                                       tool_file_key(call.arguments_json)};
+            }
+        } else if (message.role == ChatRole::Tool) {
+            std::string text;
+            for (const MessagePart& part : message.parts) {
+                if (part.kind == MessagePartKind::Text) { text += part.text; }
+            }
+            const bool is_error =
+                text.rfind("Error:", 0) == 0 ||
+                text.find("unknown tool") != std::string::npos ||
+                text.find("not found") != std::string::npos ||
+                text.find("file changed since it was read") != std::string::npos;
+            const auto call = tool_calls.find(message.tool_call_id);
+            const std::string name =
+                call == tool_calls.end() ? std::string{} : call->second.first;
+            meta.tool_name = name;
+            if (call != tool_calls.end()) { meta.file_key = call->second.second; }
+            if (is_error) {
+                meta.kind = PreparedPromptData::ToolMessageKind::Error;
+            } else if (name == "write" || name == "edit") {
+                meta.kind = PreparedPromptData::ToolMessageKind::Mutation;
+            } else if (name == "read") {
+                meta.kind = PreparedPromptData::ToolMessageKind::Read;
+            }
+        }
+        tool_meta.push_back(std::move(meta));
+    }
     const auto tool_call_output = fi::build_tool_call_output_contract(
         options.tool_jsons, !options.tool_jsons.empty(), options.forced_tool_name);
     const std::optional<std::uint32_t> leading_boundary =
@@ -1891,6 +1957,22 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.token_types         = std::move(processed.token_types);
         result.positions           = std::move(processed.positions);
         result.rope_delta          = processed.rope_delta;
+        result.memory_query        = processed.memory_query
+                                         ? std::optional<TokenSpan>(TokenSpan{processed.memory_query->begin,
+                                                                              processed.memory_query->count})
+                                         : std::nullopt;
+        result.first_user_region   = processed.first_user_region
+                                         ? std::optional<TokenSpan>(TokenSpan{processed.first_user_region->begin,
+                                                                              processed.first_user_region->count})
+                                         : std::nullopt;
+        result.tools_region        = processed.tools_region
+                                         ? std::optional<TokenSpan>(TokenSpan{processed.tools_region->begin,
+                                                                              processed.tools_region->count})
+                                         : std::nullopt;
+        result.action_query        = processed.action_region
+                                         ? std::optional<TokenSpan>(TokenSpan{processed.action_region->begin,
+                                                                              processed.action_region->count})
+                                         : std::nullopt;
         result.vision_items.reserve(processed.vision_items.size());
         result.media_payloads.reserve(processed.media_payloads.size());
         if (processed.vision_items.size() != processed.media_payloads.size()) {
@@ -1943,6 +2025,22 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.token_ids                   = std::move(encoded.input_ids);
         result.prepare.sampled_tokens      = encoded.sampled_tokens;
         open_run                           = encoded.open_run;
+        result.memory_query                = encoded.memory_query
+                                                 ? std::optional<TokenSpan>(TokenSpan{encoded.memory_query->begin,
+                                                                                      encoded.memory_query->count})
+                                                 : std::nullopt;
+        result.first_user_region           = encoded.first_user_region
+                                                 ? std::optional<TokenSpan>(TokenSpan{encoded.first_user_region->begin,
+                                                                                      encoded.first_user_region->count})
+                                                 : std::nullopt;
+        result.tools_region                = encoded.tools_region
+                                                 ? std::optional<TokenSpan>(TokenSpan{encoded.tools_region->begin,
+                                                                                      encoded.tools_region->count})
+                                                 : std::nullopt;
+        result.action_query                = encoded.action_region
+                                                 ? std::optional<TokenSpan>(TokenSpan{encoded.action_region->begin,
+                                                                                      encoded.action_region->count})
+                                                 : std::nullopt;
         result.identity.rewrite_checkpoint = encoded.rewrite_checkpoint;
         result.identity.rewrite_execution_frontiers =
             std::move(encoded.rewrite_execution_frontiers);
@@ -1973,6 +2071,72 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     // request builds on, so it publishes no prefix of its own; a prefill graft is replayed, and its
     // end is published as a shared prefix.
     const bool is_direct_graft = graft && graft->kind != GraftKind::PrefillKV;
+    if (options.continuation == PromptContinuationMode::NewAssistantTurn &&
+        !message_boundaries.empty()) {
+        result.memory_input_end = message_boundaries.back().value_or(0);
+    }
+    std::optional<std::uint32_t> last_boundary;
+    for (std::size_t i = 0; i + 1 < message_boundaries.size(); ++i) {
+        if (message_boundaries[i + 1]) {
+            const bool known_start       = message_boundaries[i].has_value() || i == 0;
+            const bool tool_result       = i < message_roles.size() &&
+                                           message_roles[i] == ChatRole::Tool;
+            // Some templates (Muse) render an assistant tool-call message without source
+            // provenance of its own, leaving the boundary before its tool result unset. Pair the
+            // result with the previous known boundary so the tool result can still be pinned.
+            const bool merged_tool_start = !known_start && tool_result && last_boundary.has_value();
+            if ((known_start || merged_tool_start) && *message_boundaries[i + 1] > 0) {
+                const auto begin = known_start ? message_boundaries[i].value_or(0)
+                                               : *last_boundary;
+                const auto end   = *message_boundaries[i + 1];
+                if (begin < end && end <= result.token_ids.size()) {
+                const TokenSpan span{begin, end - begin};
+                result.memory_messages.push_back(span);
+                if (i < message_roles.size()) {
+                    const ChatRole role = message_roles[i];
+                    // Keep the assistant tool-call message paired with its tool result. A result
+                    // alone shows the output but not the tool name/arguments the model should
+                    // imitate.
+                    const bool tool_result = role == ChatRole::Tool;
+                    const bool tool_call = role == ChatRole::Assistant &&
+                        i + 1 < message_roles.size() && message_roles[i + 1] == ChatRole::Tool;
+                    if (tool_result || tool_call) {
+                        PreparedPromptData::ToolMessageSpan entry;
+                        entry.span = span;
+                        if (i < tool_meta.size()) {
+                            entry.kind      = tool_meta[i].kind;
+                            entry.file_key  = tool_meta[i].file_key;
+                            entry.tool_name = tool_meta[i].tool_name;
+                        }
+                        if (tool_result &&
+                            entry.kind != PreparedPromptData::ToolMessageKind::Error) {
+                            // One success per (tool, file), newest wins. A successful
+                            // Edit replaces the older Read anchor for the same file.
+                            const auto same = std::find_if(
+                                result.memory_tool_successes.begin(),
+                                result.memory_tool_successes.end(),
+                                [&](const PreparedPromptData::ToolMessageSpan& existing) {
+                                    return existing.tool_name == entry.tool_name &&
+                                        existing.file_key == entry.file_key;
+                                });
+                            if (same != result.memory_tool_successes.end()) {
+                                result.memory_tool_successes.erase(same);
+                            }
+                            result.memory_tool_successes.push_back(entry);
+                            constexpr std::size_t kMaximumToolSuccesses = 8;
+                            if (result.memory_tool_successes.size() > kMaximumToolSuccesses) {
+                                result.memory_tool_successes.erase(
+                                    result.memory_tool_successes.begin());
+                            }
+                        }
+                        result.memory_tool_messages.push_back(std::move(entry));
+                    }
+                }
+                }
+            }
+        }
+        if (message_boundaries[i + 1]) { last_boundary = message_boundaries[i + 1]; }
+    }
     if (impl_->ngram_archive_enabled && options.speculative_drafting) {
         const std::span<const TokenId> tokens(result.token_ids);
         auto add = [&](std::span<const TokenId> span, NgramSourceKind kind, int priority) {

@@ -649,6 +649,26 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     } else if (options.tool_call_syntax == ToolCallSyntax::Gemma) {
         result.model_opens_reasoning = new_turn && context.value("enable_thinking", false);
     }
+    // The union of the rendered tool-definition regions. A template that folds tools into the
+    // system preamble without input provenance leaves this empty; KVMem then falls back to the
+    // positional sink.
+    if (!tool_tags.empty()) {
+        std::optional<text::ByteSpan> tools;
+        const auto include_tool = [&](text::ByteSpan bytes) {
+            if (!tools) {
+                tools = bytes;
+            } else {
+                tools->begin = std::min(tools->begin, bytes.begin);
+                tools->end   = std::max(tools->end, bytes.end);
+            }
+        };
+        for (const auto tag : tool_tags) {
+            if (const auto region = unique_output_region(output, tag); region) {
+                include_tool(*region);
+            }
+        }
+        result.tools_region = tools;
+    }
     result.media_placeholders           = layout.media_placeholders;
     result.rewrite_execution_boundaries = layout.execution_boundaries;
     result.message_boundaries.resize(messages.size() + 1);
@@ -711,6 +731,38 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         content_regions[i] = extent;
         if (extent) message_blocks[i] = containing_message(layout, *extent);
         if (message_blocks[i]) ++block_users[*message_blocks[i]];
+    }
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        if (real_user(messages[i])) {
+            result.first_user_region = content_regions[i];
+            break;
+        }
+    }
+    // Tool continuation: score history against the action that opened the tool call,
+    // not against the user's original question. Accept both the raw tool-result turn
+    // and the follow-up user turn immediately after it.
+    const bool tool_continuation =
+        (!messages.empty() && messages.back().role == ChatRole::Tool) ||
+        (messages.size() >= 2 && messages[messages.size() - 2].role == ChatRole::Tool);
+    if (tool_continuation) {
+        for (std::size_t i = messages.size(); i > 0; --i) {
+            const auto& message = messages[i - 1];
+            if (message.role == ChatRole::Assistant && !message.tool_calls.empty()) {
+                result.action_region = content_regions[i - 1];
+                break;
+            }
+        }
+    }
+    for (std::size_t i = messages.size(); i > 0; --i) {
+        if (real_user(messages[i - 1])) {
+            // Ordinary tool continuation is append + Pressure, even on a cold
+            // session. Transport roles, rather than cached Q availability, decide.
+            const bool tools = std::any_of(messages.begin() + i, messages.end(),
+                [](const auto& message) { return message.role == ChatRole::Tool ||
+                    (message.role == ChatRole::User && !real_user(message)); });
+            if (!tools) result.memory_query = content_regions[i - 1];
+            break;
+        }
     }
     for (std::size_t i = 0; i < messages.size(); ++i) {
         if (!message_blocks[i]) continue;
