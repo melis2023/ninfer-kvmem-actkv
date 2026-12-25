@@ -105,6 +105,8 @@ struct ExecutorOptions {
     bool kvmem_lrfu = false;
     double kvmem_lrfu_lambda = 0.5, kvmem_lrfu_top_fraction = 0.9;
     bool kvmem_score_agg_max = false, kvmem_query_meanq_cosine = false;
+    // KVMem prompt prefill window in tokens (0: full prefix; default 32768).
+    std::uint32_t kvmem_prefill_window = 32768;
     // --kvmem-keep: structural pins (system preamble, tool definitions and tool messages, task
     // query and first user brief) and the sink before the first user turn survive reselection.
     bool kvmem_keep = false;

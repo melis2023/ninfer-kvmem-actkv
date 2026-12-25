@@ -700,6 +700,12 @@ struct KvmemOptions {
     // Values below 64 are rejected when KVMem is enabled; the default keeps one page.
     std::uint32_t sink_tokens = 0;
     std::uint32_t recent_tokens = 64;
+    // Muse Glimmer KVMem prefill: full-attention prompt chunks attend to at most the last N
+    // tokens (page-aligned) plus the current chunk, bounding the prefill staging buffer and mask
+    // memory and letting long prompts prefill in linear time. 0 keeps the full-prefix attention.
+    // Every page's KV is still written losslessly to the Host tier and remains eligible for
+    // retrieval during decode.
+    std::uint32_t prefill_window_tokens = 32768;
     // Trailing tool call/result messages pinned with the tool definitions. They keep the last
     // working tool name and call shape in context when the budget evicts older history.
     std::uint32_t tool_recent_messages = 4;

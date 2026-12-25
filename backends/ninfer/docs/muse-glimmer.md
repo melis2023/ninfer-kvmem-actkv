@@ -531,6 +531,22 @@ in 4,096-token windows at a 2,048-token stride (RTX 5090). Over the engine test'
 `mxfp8` keeps 44 of F16's tokens on the RTX 5090, `fp8` and `k8v4` 38, `nvfp4` 31, `rk2v4-e8` 27
 and `rk4v4-e8` 20.
 
+### KVMem
+
+With `--kvmem-budget N` and `--kvmem-gen-reserve R` the 13 full-attention layers keep their
+quantized KV in mapped Host planes (`--kvmem-host-mib N`) and gather onto the device a working set
+of at most N tokens of history plus R generation tokens. Mean-K page scores over 64-token pages
+choose the pages each query attends; `--kvmem-keep` pins the system preamble, tool definitions,
+task and brief pages and the sink across selections, and `--kvmem-sessions N` keeps inactive
+conversations' KVMem state for reuse.
+
+`--kvmem-prefill-window N` (default 32,768) makes each prompt chunk attend only the last N tokens
+(page aligned), the opening preamble pages and the current chunk instead of the whole prefix;
+every page is still written losslessly to the Host tier and remains retrievable. The final prompt
+chunk runs a probe pass whose query rows select pages with Mean-K, then a second pass that attends
+those older pages in front of the recent window, so its first logits and the decode state include
+the retrieved history. `--kvmem-prefill-window 0` restores full-prefix prompt attention.
+
 ## Numerical checks
 
 `tools/reference/muse_glimmer.py` runs the text model in FP64 from the stored NVFP4 words, with the

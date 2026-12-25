@@ -1070,6 +1070,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.kvmem.keep = true;
             continue;
         }
+        if (arg == "--kvmem-prefill-window") {
+            options.kvmem.prefill_window_tokens = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value(arg.c_str()), "kvmem-prefill-window"));
+            continue;
+        }
         if (arg == "--kvmem-query-source") {
             const std::string value = require_value(arg.c_str());
             if (value == "user") options.kvmem.query_source = KvmemQuerySource::User;

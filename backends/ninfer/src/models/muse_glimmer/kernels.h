@@ -68,6 +68,9 @@ struct QkvArgs {
     int ring     = 0;
     // [T]; the position whose slot token t's K and V take, when it is not the token's own.
     const std::int32_t* slots = nullptr;
+    // Added to the chosen slot (positions[t] or slots[t]); a staged window maps absolute positions
+    // into its compact buffer without a device-side per-token slot table.
+    int slot_offset = 0;
 };
 void qkv_post(const QkvArgs& args, cudaStream_t stream);
 
@@ -164,6 +167,10 @@ void stage_host_kv(const HostKvStageArgs& args, cudaStream_t stream);
 void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream);
 void mean_k_sum_blocks(const __half* k, float* sums, int first_block, int blocks, int rows,
                        int heads, int stride, cudaStream_t stream);
+// Like mean_k_sum_blocks, for a windowed staging buffer whose row 0 is logical block
+// `src_block_base`; `rows` stays the absolute token frontier.
+void mean_k_sum_blocks_stage(const __half* k, float* sums, int src_block_base, int first_block,
+                             int blocks, int rows, int heads, int stride, cudaStream_t stream);
 const int* mean_k_route(int* ids, const int* pos, int budget, int reserve, cudaStream_t stream);
 
 struct GatherKvArgs {
@@ -221,6 +228,8 @@ void kv_store(const KvStoreArgs& args, cudaStream_t stream);
 struct KvLoadArgs {
     KvPlaneView src;
     int sequence = 0, begin = 0, end = 0, heads = 0;
+    // Destination row for `begin`; -1 keeps the source position as the destination slot.
+    int dst_begin = -1;
     __half* dst                  = nullptr;
     std::int64_t dst_head_stride = 0;
 };

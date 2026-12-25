@@ -20,6 +20,27 @@ inline void sum_blocks(const half* k, float* sums, int first_block, int blocks, 
     sum64<<<dim3(blocks, H), 128, 0, st>>>(k, sums, first_block, rows, H, stride);
 }
 
+// Windowed staging: stage row 0 is logical block src_block_base. `sums` is already offset to the
+// first logical block; rows are clipped to the absolute token frontier.
+__global__ void sum64_stage(const half* k, float* sums, int src_block_base, int first_block,
+                            int rows, int H, int stride) {
+    const int block = first_block + int(blockIdx.x);
+    const int h = int(blockIdx.y), d = int(threadIdx.x);
+    const int src_base = (block - src_block_base) * 64;
+    const int end = min((block + 1) * 64, rows) - src_block_base * 64;
+    float sum = 0;
+    for (int i = src_base; i < end; i++)
+        sum += __half2float(k[h * stride + size_t(i) * 128 + d]);
+    sums[(size_t(blockIdx.x) * H + h) * 128 + d] = sum;
+}
+
+inline void sum_blocks_stage(const half* k, float* sums, int src_block_base, int first_block,
+                             int blocks, int rows, int H, int stride, cudaStream_t st) {
+    if (blocks <= 0) return;
+    sum64_stage<<<dim3(blocks, H), 128, 0, st>>>(k, sums, src_block_base, first_block, rows, H,
+                                                 stride);
+}
+
 // Route format matches gather: sorted groups of four, then the implicit current partial group.
 __global__ void extend(int* ids, const int* position, int budget, int reserve) {
     const int t = *position;

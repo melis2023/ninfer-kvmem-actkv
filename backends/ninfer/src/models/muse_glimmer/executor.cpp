@@ -329,6 +329,15 @@ struct Executor::Impl {
     kvmem::KvMemStoreConfig selector_config{};
     std::vector<int> selected_ids;
     DeviceBuffer mean_ids, sum_scratch, scorer_workspace, d_compact_slot, d_pos_scalar;
+    // --kvmem-prefill-window: bounded F16 staging and chunk masks for full-attention prompt
+    // passes (Muse KVMem with quantized KV); the opening preamble pages stay staged in every
+    // window.
+    bool windowed_prefill = false;
+    std::size_t prefill_stage_slots = 0;
+
+    // Pages selected after the last prompt chunk's probe pass, attended by its second pass.
+    std::vector<std::uint32_t> prefill_extra_pages;
+    bool prefill_probe_pass = false;
     float* query_host = nullptr;
     float* sum_host = nullptr;
     std::vector<std::vector<float>> query_rows;
@@ -339,6 +348,8 @@ struct Executor::Impl {
     // --kvmem-keep: structural logical pages of the current prompt (64-token pages).
     std::vector<std::uint32_t> keep_system_pages, keep_tool_pages, keep_task_pages,
         keep_brief_pages, keep_sink_pages;
+    // Hot selected pages kept across decode-pressure trims (bounded sticky pool).
+    std::vector<std::uint32_t> sticky_pages;
     std::uint32_t registered_tokens = 0;
     std::uint32_t mean_stats_written = 0;
     std::uint32_t mean_stats_max_blocks = 0;
@@ -534,9 +545,10 @@ struct Executor::Impl {
             query_rows.assign(13, {});
             query_counts.assign(13, 0);
             std::fprintf(stderr,
-                         "Glimmer KVMem: mean-k pages=%d sink=%u recent=%u reserve=%d lrfu=%d keep=%d\n",
+                         "Glimmer KVMem: mean-k pages=%d sink=%u recent=%u reserve=%d lrfu=%d keep=%d prefill_window=%u\n",
                          mean_pages, options.sink_tokens, options.recent_tokens,
-                         generation_window, int(options.kvmem_lrfu), int(options.kvmem_keep));
+                         generation_window, int(options.kvmem_lrfu), int(options.kvmem_keep),
+                         options.kvmem_prefill_window);
         }
         if (options.kvmem_device_tokens != 0 && options.kv_page_budget_bytes == 0) {
             std::uint64_t bytes_per_token = 0;
@@ -575,6 +587,15 @@ struct Executor::Impl {
         ring         = int(round_up(config.sliding_window + verify_drafts + kRewindSlack, 16));
         prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
         global_slots = int(round_up(options.max_context + 1, 256));
+        windowed_prefill = mean_kv && kv.quantized() && options.kvmem_prefill_window > 0;
+        prefill_stage_slots = std::size_t(global_slots);
+        if (windowed_prefill) {
+            const std::size_t want = std::size_t(options.kvmem_prefill_window) +
+                                     options.prefill_chunk + 64 +
+                                     (std::size_t(mean_pages) + 8U) * 64;
+            prefill_stage_slots =
+                std::min<std::size_t>(std::size_t(global_slots), round_up(want, 256));
+        }
         positions.assign(options.sequences, 0);
         lora_keys.resize(options.sequences);
         if (const auto& edit = options.lora) {
@@ -676,9 +697,15 @@ struct Executor::Impl {
             }
             needed += std::size_t(prefill_ring) * 2 * kv_heads * row_f16;
             if (!kv.sealed() && kv_heads > 0) {
-                needed += std::size_t(options.prefill_chunk) * global_slots * 2;
+                needed += windowed_prefill
+                              ? std::size_t(options.prefill_chunk) * prefill_stage_slots * 2
+                              : std::size_t(options.prefill_chunk) * global_slots * 2;
             }
-            if (kv.quantized() || mean_kv) { needed += std::size_t(global_slots) * kv_heads * f16_row; }
+            if (kv.quantized() || mean_kv) {
+                const std::size_t stage_slots =
+                    windowed_prefill ? prefill_stage_slots : std::size_t(global_slots);
+                needed += stage_slots * kv_heads * f16_row;
+            }
             if (options.dflash2 && root()) {
                 needed += dspine::Runtime::planned_bytes(*model.dflash2_config(), *model.dflash2(),
                                                          DType::FP32, spine_options());
@@ -891,12 +918,20 @@ struct Executor::Impl {
             staging_v.fill(0);
             kv_bytes += 2 * staging;
             if (!kv.sealed()) {
-                mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
-                                   std::size_t(options.prefill_chunk) * 2);
+                if (windowed_prefill) {
+                    mask_full = KvArea(1, 1,
+                                       std::size_t(options.prefill_chunk) * prefill_stage_slots * 2,
+                                       std::size_t(options.prefill_chunk) * 2);
+                } else {
+                    mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
+                                       std::size_t(options.prefill_chunk) * 2);
+                }
             }
             if (kv.quantized() || options.kv_host_vmm || mean_kv) {
+                const std::size_t stage_slots =
+                    windowed_prefill ? prefill_stage_slots : std::size_t(global_slots);
                 for (KvArea* area : {&full_stage_k, &full_stage_v}) {
-                    *area = KvArea(1, kv_heads, std::size_t(global_slots) * row_f16, row_f16);
+                    *area = KvArea(1, kv_heads, stage_slots * row_f16, row_f16);
                 }
             }
             if (mean_kv) {
@@ -995,6 +1030,7 @@ struct Executor::Impl {
         keep_task_pages.clear();
         keep_brief_pages.clear();
         keep_sink_pages.clear();
+        sticky_pages.clear();
     }
 
     // --kvmem-keep: structural pages of the current prompt -- the system preamble, declared tool
@@ -1256,6 +1292,12 @@ struct Executor::Impl {
         add_structural(keep_tool_pages);
         add_structural(keep_task_pages);
         add_structural(keep_brief_pages);
+        // Sticky hot pages first, then the newest active pages (which include the generated
+        // tail) fill the rest.
+        for (const std::uint32_t page : sticky_pages) {
+            if (pages.size() >= budget) { break; }
+            add(page);
+        }
         for (auto it = active.rbegin(); it != active.rend() && pages.size() < budget; ++it) {
             add(*it);
         }
@@ -1365,7 +1407,8 @@ struct Executor::Impl {
         tail_page = blocks;
         const std::uint32_t budget = std::uint32_t(mean_pages);
         if (std::getenv("GLIMMER_AUDIT_PAGES"))
-            std::fprintf(stderr, "GLIMMER_SELECT frontier=%u blocks=%u budget=%u query=[%u,%u) rows=%u\n",
+            std::fprintf(stderr,
+                         "GLIMMER_SELECT frontier=%u blocks=%u budget=%u query=[%u,%u) rows=%u\n",
                          frontier, blocks, budget, query_begin, query_count,
                          query_counts.empty() ? 0u : query_counts.front());
         const std::uint32_t query_rows_count =
@@ -1373,6 +1416,7 @@ struct Executor::Impl {
         const bool complete_query = query_rows_count > 0 && query_counts.size() == 13 &&
             std::all_of(query_counts.begin(), query_counts.end(),
                         [&](std::uint32_t n) { return n == query_rows_count; });
+        std::vector<double> page_scores;
         if (blocks > budget && complete_query) {
             const std::vector<std::uint32_t> mandatory =
                 options.kvmem_keep ? keep_mandatory_pages(blocks, budget)
@@ -1392,8 +1436,17 @@ struct Executor::Impl {
             const auto scores = legacy_scores(*statistics, query_scorer.get(), frame, view,
                                               nullptr, options.kvmem_query_meanq_cosine,
                                               options.kvmem_score_agg_max, {}, 0.0);
+            // Neighbour smoothing: a fact split across a 64-token page boundary must select both
+            // adjacent pages, not just the side that happens to carry the higher mean score.
+            std::vector<double> selection_scores = scores;
+            for (std::size_t i = 0; i < scores.size(); ++i) {
+                double s = scores[i];
+                if (i > 0) { s = std::max(s, scores[i - 1]); }
+                if (i + 1 < scores.size()) { s = std::max(s, scores[i + 1]); }
+                selection_scores[i] = s;
+            }
             selector->begin_retrieval_round();
-            selector->set_retrieval_scores(scores);
+            selector->set_retrieval_scores(selection_scores);
             auto pages = selector->pick_graph_blocks(mandatory);
             selector->commit_retrieval_round();
             if (std::getenv("GLIMMER_AUDIT_PAGES")) {
@@ -1404,12 +1457,48 @@ struct Executor::Impl {
             }
             if (!pages.empty()) {
                 active_pages.assign(pages.begin(), pages.end());
+                page_scores = selection_scores;
             }
         } else if (blocks > budget && options.kvmem_keep) {
             active_pages = keep_fallback_pages(blocks, budget);
         } else {
             active_pages.clear();
             for (std::uint32_t i = 0; i < std::min(blocks, budget); ++i) active_pages.push_back(i);
+        }
+        // The hot-page pool: pages selected for the current query that are not otherwise pinned
+        // by keep/sink/recent. Decode pressure preserves up to 45% of the budget of them, so long
+        // generations keep seeing the distant pages retrieved at prompt end.
+        sticky_pages.clear();
+        if (!page_scores.empty()) {
+            const auto pinned = [&](std::uint32_t page) {
+                return std::binary_search(keep_system_pages.begin(), keep_system_pages.end(), page) ||
+                       std::binary_search(keep_tool_pages.begin(), keep_tool_pages.end(), page) ||
+                       std::binary_search(keep_task_pages.begin(), keep_task_pages.end(), page) ||
+                       std::binary_search(keep_brief_pages.begin(), keep_brief_pages.end(), page) ||
+                       std::binary_search(keep_sink_pages.begin(), keep_sink_pages.end(), page);
+            };
+            std::vector<std::pair<double, std::uint32_t>> ranked;
+            const std::uint32_t sink_n = std::min(selector_config.sink_blocks, blocks);
+            const std::uint32_t recent_n =
+                std::min(selector_config.recent_blocks, blocks > sink_n ? blocks - sink_n : 0U);
+            const std::uint32_t recent_begin = blocks - recent_n;
+            for (const std::uint32_t page : active_pages) {
+                if (page < sink_n || page >= recent_begin || pinned(page)) { continue; }
+                if (page < page_scores.size()) { ranked.emplace_back(page_scores[page], page); }
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+                return a.first != b.first ? a.first > b.first : a.second > b.second;
+            });
+            const std::size_t cap = std::size_t(budget) * 45U / 100U;
+            for (std::size_t i = 0; i < ranked.size() && sticky_pages.size() < cap; ++i) {
+                sticky_pages.push_back(ranked[i].second);
+            }
+        } else {
+            const std::size_t cap = std::size_t(budget) * 45U / 100U;
+            for (const std::uint32_t page : active_pages) {
+                if (sticky_pages.size() >= cap) { break; }
+                sticky_pages.push_back(page);
+            }
         }
         if (std::getenv("GLIMMER_AUDIT_PAGES") && !active_pages.empty()) {
             std::fprintf(stderr, "GLIMMER_PAGES selected=%zu first=%u last=%u has0=%d\n",
@@ -1569,29 +1658,56 @@ struct Executor::Impl {
         const std::uint32_t blocks = frontier / 64;
         if (blocks == 0) { return; }
         const std::size_t width = std::size_t(kv_heads) * head_dim;
+        const bool windowed = windowed_prefill;
+        const std::int64_t stage_rows = windowed ? std::int64_t(prefill_stage_slots)
+                                                 : std::int64_t(global_slots);
+        const std::int64_t stage_stride = stage_rows * head_dim;
+        const std::uint32_t window_blocks =
+            windowed ? std::max<std::uint32_t>(1U, std::uint32_t(stage_rows / 64)) : blocks;
         for (std::uint32_t li = 0; li < layers.size(); ++li) {
             const LayerPlan& p = layers[li];
             if (!p.full) { continue; }
+            float* layer_sums = static_cast<float*>(sum_scratch.p) +
+                                std::size_t(li / 4) * mean_stats_max_blocks * width;
             const __half* src = nullptr;
             if (kv.quantized()) {
-                kernels::KvLoadArgs load;
-                load.src             = p.k_plane;
-                load.sequence        = 0;
-                load.begin           = 0;
-                load.end             = int(frontier);
-                load.heads           = kv_heads;
-                load.dst             = static_cast<__half*>(full_stage_k.p);
-                load.dst_head_stride = p.head_stride;
-                kernels::kv_load(load, stream);
-                src = static_cast<const __half*>(full_stage_k.p);
+                if (!windowed) {
+                    kernels::KvLoadArgs load;
+                    load.src             = p.k_plane;
+                    load.sequence        = 0;
+                    load.begin           = 0;
+                    load.end             = int(frontier);
+                    load.heads           = kv_heads;
+                    load.dst             = static_cast<__half*>(full_stage_k.p);
+                    load.dst_head_stride = p.head_stride;
+                    kernels::kv_load(load, stream);
+                    src = static_cast<const __half*>(full_stage_k.p);
+                    kernels::mean_k_sum_blocks(src, layer_sums, 0, int(blocks), int(frontier),
+                                               kv_heads, p.head_stride, stream);
+                } else {
+                    src = static_cast<const __half*>(full_stage_k.p);
+                    for (std::uint32_t b = 0; b < blocks; b += window_blocks) {
+                        const std::uint32_t nb = std::min(window_blocks, blocks - b);
+                        kernels::KvLoadArgs load;
+                        load.src             = p.k_plane;
+                        load.sequence        = 0;
+                        load.begin           = int(b * 64);
+                        load.end             = int((b + nb) * 64);
+                        load.dst_begin       = 0;
+                        load.heads           = kv_heads;
+                        load.dst             = static_cast<__half*>(full_stage_k.p);
+                        load.dst_head_stride = stage_stride;
+                        kernels::kv_load(load, stream);
+                        kernels::mean_k_sum_blocks_stage(src, layer_sums + std::size_t(b) * width,
+                                                         int(b), int(b), int(nb), int(frontier),
+                                                         kv_heads, stage_stride, stream);
+                    }
+                }
             } else {
                 src = static_cast<const __half*>(p.k.p);
+                kernels::mean_k_sum_blocks(src, layer_sums, 0, int(blocks), int(frontier),
+                                           kv_heads, p.head_stride, stream);
             }
-            kernels::mean_k_sum_blocks(
-                src,
-                static_cast<float*>(sum_scratch.p) +
-                    std::size_t(li / 4) * mean_stats_max_blocks * width,
-                0, int(blocks), int(frontier), kv_heads, p.head_stride, stream);
         }
         CUDA_CHECK(cudaGetLastError());
         const std::uint32_t full_tokens = blocks * 64;
@@ -2334,12 +2450,76 @@ struct Executor::Impl {
              std::find(branches.begin(), branches.end(), 0U) != branches.end())) {
             throw std::invalid_argument("muse_glimmer forward_branches: invalid branches");
         }
+        const std::uint32_t first = positions[sequence];
         std::vector<PassPiece> pieces{PassPiece{.sequence   = sequence,
-                                                .first      = positions[sequence],
+                                                .first      = first,
                                                 .t          = t,
                                                 .logit_rows = int(logit_rows),
                                                 .state_at   = state_at}};
+        const bool double_pass =
+            windowed_prefill && logit_rows > 0 && branches.empty() && first > 0 &&
+            std::uint64_t(first) + std::uint64_t(t) > options.kvmem_prefill_window;
+        if (!double_pass) {
+            pass(pieces, tokens, branches, shared);
+            return;
+        }
+        // The last prompt chunk first runs with the bounded window to obtain its query rows and
+        // select pages; its second pass also attends those selected older pages, so the first
+        // logits and the final query state see the retrieved distant context. Sliding layers keep
+        // their own ring: back it up across the probe pass and restore it before the real pass.
+        const std::uint32_t saved_ring_floor = ring_floor[sequence];
+        std::vector<std::uint8_t*> ring_src;
+        std::vector<std::size_t> ring_bytes;
+        std::size_t backup_bytes = 0;
+        if (kv_heads > 0) {
+            for (const LayerPlan& p : layers) {
+                if (p.full || p.k.bytes == 0 || p.v.bytes == 0) { continue; }
+                ring_src.push_back(static_cast<std::uint8_t*>(p.k.p));
+                ring_bytes.push_back(p.k.bytes);
+                backup_bytes += p.k.bytes;
+                ring_src.push_back(static_cast<std::uint8_t*>(p.v.p));
+                ring_bytes.push_back(p.v.bytes);
+                backup_bytes += p.v.bytes;
+            }
+        }
+        std::vector<std::uint8_t> ring_backup(backup_bytes);
+        if (backup_bytes != 0) {
+            for (std::size_t i = 0, off = 0; i < ring_src.size(); ++i) {
+                CUDA_CHECK(cudaMemcpyAsync(ring_backup.data() + off, ring_src[i], ring_bytes[i],
+                                           cudaMemcpyDeviceToHost, stream));
+                off += ring_bytes[i];
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        std::vector<std::size_t> saved_query_sizes(query_rows.size());
+        for (std::size_t i = 0; i < query_rows.size(); ++i) {
+            saved_query_sizes[i] = query_rows[i].size();
+        }
+        const std::vector<std::uint32_t> saved_query_counts = query_counts;
+        prefill_probe_pass = true;
         pass(pieces, tokens, branches, shared);
+        prefill_probe_pass = false;
+        // The probe pass's query captures and mean sums belong to the probe only; the real pass
+        // re-captures the same rows so the scorer sees one copy.
+        for (std::size_t i = 0; i < query_rows.size(); ++i) {
+            query_rows[i].resize(saved_query_sizes[i]);
+        }
+        query_counts = saved_query_counts;
+        if (backup_bytes != 0) {
+            for (std::size_t i = 0, off = 0; i < ring_src.size(); ++i) {
+                CUDA_CHECK(cudaMemcpyAsync(ring_src[i], ring_backup.data() + off, ring_bytes[i],
+                                           cudaMemcpyHostToDevice, stream));
+                off += ring_bytes[i];
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        positions[sequence]  = first;
+        ring_floor[sequence] = saved_ring_floor;
+        const std::uint32_t first_block = first / 64;
+        mean_stats_written             = std::min(mean_stats_written, first_block);
+        prefill_extra_pages = active_pages;
+        pass(pieces, tokens, branches, shared);
+        prefill_extra_pages.clear();
     }
 
     void forward_pieces(std::span<const PromptPiece> in) {
@@ -2508,6 +2688,141 @@ struct Executor::Impl {
             qa.q_out       = q + std::int64_t(pc.row) * q_floats;
             qa.sequence    = int(pc.sequence);
             qa.slots       = branching ? static_cast<const std::int32_t*>(d_slots.p) : nullptr;
+            if (windowed_prefill && p.full) {
+                if (branching || pieces.size() != 1) {
+                    throw std::logic_error(
+                        "Muse Glimmer windowed prefill supports one non-branching piece");
+                }
+                const std::int64_t stage_stride =
+                    std::int64_t(prefill_stage_slots) * std::int64_t(head_dim);
+                __half* stage_k = static_cast<__half*>(full_stage_k.p);
+                __half* stage_v = static_cast<__half*>(full_stage_v.p);
+                const int history_start =
+                    std::max(0, first - int(options.kvmem_prefill_window)) / 64 * 64;
+                const int H = first - history_start;
+                // The last chunk's second pass also attends pages selected from its probe pass,
+                // placed before the recent window in the staging buffer.
+                std::vector<std::uint32_t> extra;
+                if (!prefill_extra_pages.empty()) {
+                    const std::uint32_t limit_page = std::uint32_t(history_start / 64);
+                    for (const std::uint32_t page : prefill_extra_pages) {
+                        if (page < limit_page) { extra.push_back(page); }
+                    }
+                    std::sort(extra.begin(), extra.end());
+                    extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+                }
+                // Keep the opening pages (BOS and the system preamble) in every staged window:
+                // filling the recent window alone drops the prompt's framing from each chunk's
+                // local attention and degrades the stored KV of facts deep in a long prompt.
+                // They are the earliest tokens, so the chronological stage order is preserved.
+                if (history_start > 0) {
+                    const std::uint32_t limit_page = std::uint32_t(history_start / 64);
+                    constexpr std::uint32_t kPreamblePages = 4;
+                    for (std::uint32_t page = 0; page < std::min(kPreamblePages, limit_page);
+                         ++page) {
+                        if (std::find(extra.begin(), extra.end(), page) == extra.end()) {
+                            extra.push_back(page);
+                        }
+                    }
+                    std::sort(extra.begin(), extra.end());
+                    extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+                }
+                const int S = int(extra.size()) * 64;
+                if (S + H + pc.t > int(prefill_stage_slots)) {
+                    throw std::logic_error("Muse Glimmer windowed prefill stage overflow");
+                }
+                qa.k_cache     = stage_k;
+                qa.v_cache     = stage_v;
+                qa.sequence    = 0;
+                qa.seq_stride  = 0;
+                qa.head_stride = stage_stride;
+                qa.ring        = 0;
+                qa.slots       = nullptr;
+                qa.slot_offset = S - history_start;
+                kernels::qkv_post(qa, stream);
+                store_rows(p, stage_k, stage_v, stage_stride, S + H, pc.t, first, 0, nullptr, nullptr);
+                for (const auto& [plane, dst] :
+                     {std::pair{p.k_plane, stage_k}, std::pair{p.v_plane, stage_v}}) {
+                    kernels::KvLoadArgs load;
+                    load.src             = plane;
+                    load.sequence        = 0;
+                    load.heads           = kv_heads;
+                    load.dst             = dst;
+                    load.dst_head_stride = stage_stride;
+                    // Selected older pages at the front, followed by the recent window.
+                    for (std::size_t run = 0; run < extra.size();) {
+                        std::size_t end = run + 1;
+                        while (end < extra.size() && extra[end] == extra[end - 1] + 1) { ++end; }
+                        load.begin     = int(extra[run]) * 64;
+                        load.end       = int(extra[end - 1] + 1) * 64;
+                        load.dst_begin = int(run) * 64;
+                        kernels::kv_load(load, stream);
+                        run = end;
+                    }
+                    if (H > 0) {
+                        load.begin     = history_start;
+                        load.end       = first;
+                        load.dst_begin = S;
+                        kernels::kv_load(load, stream);
+                    }
+                    load.begin     = first;
+                    load.end       = first + pc.t;
+                    load.dst_begin = S + H;
+                    kernels::kv_load(load, stream);
+                }
+                float* piece_q = q + std::int64_t(pc.row) * q_floats;
+                if (p.k_plane.rotated) {
+                    ops::kv128::rotate_queries(piece_q, std::int64_t(pc.t) * query_heads, stream);
+                }
+                capture_query(li, first, pc.t, piece_q, q_floats);
+                const int count        = first + pc.t;
+                const int first_block  = first / 64;
+                const int blocks       = (count + 63) / 64 - first_block;
+                const std::size_t width = std::size_t(kv_heads) * head_dim;
+                if (blocks > 0) {
+                    kernels::mean_k_sum_blocks_stage(
+                        stage_k + std::size_t(S) * head_dim,
+                        static_cast<float*>(sum_scratch.p) +
+                            (std::size_t(li / 4) * mean_stats_max_blocks +
+                             std::size_t(first_block)) * width,
+                        history_start / 64, first_block, blocks, count, kv_heads, stage_stride,
+                        stream);
+                    CUDA_CHECK(cudaGetLastError());
+                }
+                if (li == 51) {
+                    const std::uint32_t full_tokens = (std::uint32_t(count) / 64 * 64);
+                    if (full_tokens > registered_tokens) {
+                        selector->register_append(full_tokens - registered_tokens);
+                        registered_tokens = full_tokens;
+                    }
+                    if (pc.logit_rows) { select_history(first + pc.t); }
+                }
+                if (attends) {
+                    const int fa_slots = int(round_up(std::size_t(S + H + pc.t), 256));
+                    kernels::build_mask(mask_full, pc.t, fa_slots, S + H, 0, 0, stream, nullptr, 0);
+                    gguf::FlashAttentionArgs fa;
+                    fa.head_dim        = head_dim;
+                    fa.query_heads     = query_heads;
+                    fa.kv_heads        = kv_heads;
+                    fa.tokens          = pc.t;
+                    fa.q               = piece_q;
+                    fa.q_token_stride  = q_floats;
+                    fa.k               = stage_k;
+                    fa.v               = stage_v;
+                    fa.row_bytes       = std::int64_t(head_dim) * 2;
+                    fa.head_bytes      = stage_stride * 2;
+                    fa.slots           = fa_slots;
+                    fa.first_position  = S + H;
+                    fa.window          = 0;
+                    fa.mask            = mask_full;
+                    fa.mask_row_halves = std::int64_t(fa_slots);
+                    fa.windows         = nullptr;
+                    fa.out             = attn;
+                    fa.scale           = 1.0f / std::sqrt(float(head_dim));
+                    gguf::flash_attention(fa, fa_space, fa_bytes, stream);
+                }
+                continue;
+            }
             // A sliding block attends over the staging ring: the window before the piece first
             // comes over from the sequence's ring, the piece's keys land there, and the window
             // that ends the piece goes back. A full block's keys and values land in the
@@ -2717,6 +3032,10 @@ struct Executor::Impl {
         const bool kv_only   = std::all_of(pieces.begin(), pieces.end(),
                                            [](const PassPiece& pc) { return pc.logit_rows == 0; });
         const bool branching = !branches.empty();
+        if (windowed_prefill && (branching || pieces.size() != 1)) {
+            throw std::logic_error(
+                "Muse Glimmer windowed prefill supports one non-branching piece");
+        }
         const bool several   = pieces.size() > 1;
         if (options.kv_host_vmm) {
             if (pieces.size() != 1 || branching) {
@@ -2785,16 +3104,19 @@ struct Executor::Impl {
         for (PassPiece& pc : pieces) {
             pc.full_slots = int(round_up(pc.first + std::uint32_t(pc.t), 256));
             pc.mask_at    = mask_at;
-            mask_at += std::size_t(pc.t) * std::size_t(pc.full_slots);
+            if (!windowed_prefill) {
+                mask_at += std::size_t(pc.t) * std::size_t(pc.full_slots);
+            }
             widest = std::max(widest, pc.t);
             kernels::build_mask(mask_ring + std::size_t(pc.row) * prefill_ring, pc.t, prefill_ring,
                                 int(pc.first), prefill_ring, window, stream, d_branch_starts,
                                 int(shared));
-            if (mask_full == nullptr) { continue; }
+            if (mask_full == nullptr || windowed_prefill) { continue; }
             kernels::build_mask(mask_full + pc.mask_at, pc.t, pc.full_slots, int(pc.first), 0, 0,
                                 stream, d_branch_starts, int(shared));
         }
-        const Windows windows = attention_windows(pieces, t, mask_ring, mask_full);
+        const Windows windows =
+            attention_windows(pieces, t, mask_ring, windowed_prefill ? nullptr : mask_full);
         // Each block's normalized input rows; after the last block, the final-normed rows.
         auto* x = static_cast<__nv_bfloat16*>(
             workspace->alloc_bytes(std::size_t(t) * hidden * 2).data);
@@ -2833,7 +3155,7 @@ struct Executor::Impl {
             }
         }
         if (finished && last_tap) { store_tap(spine_final_tap, final_f32, tap_first, tap_rows); }
-        if (spine && tap_rows > 0) {
+        if (spine && tap_rows > 0 && !prefill_probe_pass) {
             for (const PassPiece& pc : pieces) {
                 const int from = tap_from(pc);
                 spine->commit(spine->lane(pc.sequence), pc.first + std::uint32_t(from),

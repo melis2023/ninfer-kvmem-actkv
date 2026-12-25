@@ -353,7 +353,7 @@ __global__ void qkv_post_kernel(QkvArgs a) {
     const float kinv = rsqrtf(block_sum(k0 * k0 + k1 * k1) / float(kD) + a.eps);
     const float n0 = k0 * kinv, n1 = k1 * kinv;
     const int sequence = a.sequences != nullptr ? a.sequences[t] : a.sequence;
-    const int stored   = a.slots != nullptr ? a.slots[t] : a.positions[t];
+    const int stored   = (a.slots != nullptr ? a.slots[t] : a.positions[t]) + a.slot_offset;
     const int slot     = a.ring != 0 ? stored % a.ring : stored;
     const std::int64_t at = std::int64_t(sequence) * a.seq_stride +
                             std::int64_t(kh) * a.head_stride + std::int64_t(slot) * kD;
@@ -775,8 +775,10 @@ __global__ void kv_load_kernel(KvLoadArgs a) {
     if (i >= n) { return; }
     const int c    = int(i % kChunks);
     const int head = int(i / kChunks % a.heads);
-    const int slot = a.begin + int(i / kChunks / a.heads);
-    *reinterpret_cast<uint4*>(a.dst + head * a.dst_head_stride + std::int64_t(slot) * kD + 8 * c) =
+    const int row  = int(i / kChunks / a.heads);
+    const int slot = a.begin + row;
+    const int dst_slot = a.dst_begin >= 0 ? a.dst_begin + row : slot;
+    *reinterpret_cast<uint4*>(a.dst + head * a.dst_head_stride + std::int64_t(dst_slot) * kD + 8 * c) =
         ops::kv128::chunk_word<C>(row_codes(a.src, a.sequence, head, slot),
                                   row_scales(a.src, a.sequence, head, slot), c);
 }
@@ -1211,6 +1213,11 @@ void mean_k_sum_blocks(const __half* k, float* sums, int first_block, int blocks
                        int heads, int stride, cudaStream_t stream) {
     glimmer_mean::sum_blocks(reinterpret_cast<const half*>(k), sums, first_block, blocks, rows,
                              heads, stride, stream);
+}
+void mean_k_sum_blocks_stage(const __half* k, float* sums, int src_block_base, int first_block,
+                             int blocks, int rows, int heads, int stride, cudaStream_t stream) {
+    glimmer_mean::sum_blocks_stage(reinterpret_cast<const half*>(k), sums, src_block_base,
+                                   first_block, blocks, rows, heads, stride, stream);
 }
 const int* mean_k_route(int* ids, const int* pos, int budget, int reserve, cudaStream_t stream) {
     return glimmer_mean::route(ids, pos, budget, reserve, stream);

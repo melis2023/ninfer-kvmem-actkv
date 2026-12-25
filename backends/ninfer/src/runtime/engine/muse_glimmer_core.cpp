@@ -300,6 +300,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         executor.kvmem_lrfu_top_fraction = options.kvmem.lrfu_top_fraction;
         executor.kvmem_score_agg_max = options.kvmem.score_agg_max;
         executor.kvmem_query_meanq_cosine = options.kvmem.query_meanq_cosine;
+        executor.kvmem_prefill_window = options.kvmem.prefill_window_tokens;
         executor.kvmem_keep = options.kvmem.keep;
         executor.kvmem_tool_recent_messages = options.kvmem.tool_recent_messages;
         executor.kvmem_tool_recent_errors = options.kvmem.tool_recent_errors;
