@@ -14,6 +14,7 @@ struct MemoryStatisticsShard {
     Tensor ranges;
     // Post-RoPE target Q of three spread layers, and the page-mass sample workspace.
     Tensor attention_queries;
+    Tensor attention_tokens;
     Tensor attention_rows;
     Tensor attention_positions;
     Tensor attention_scratch;

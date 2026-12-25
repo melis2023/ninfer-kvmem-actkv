@@ -518,6 +518,12 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             out.memory_query_workspace = add_tensor(
                 builder, DType::U8, {dimension(query_bytes)}, "memory page-softmax workspace");
         }
+        out.memory_statistics.front().attention_tokens = add_tensor(
+            builder, DType::I32,
+            {dimension(std::max<std::size_t>(
+                effective_prefill_chunk,
+                (widest_verify_window(plan) + 1U) * plan.max_concurrency))},
+            "memory consumed token capture");
     }
     if (plan.causal_scoring) {
         const auto tile = static_cast<std::int32_t>(

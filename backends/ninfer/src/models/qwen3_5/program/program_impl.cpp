@@ -872,6 +872,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             stats.key_sums        = layout.key_sums.bind(backings[rank]);
             stats.query_sums      = layout.query_sums.bind(backings[rank]);
             stats.attention_queries = layout.attention_queries.bind(backings[rank]);
+            if (rank == 0) { stats.attention_tokens = layout.attention_tokens.bind(backings[rank]); }
             stats.attention_rows = layout.attention_rows.bind(backings[rank]);
             stats.attention_positions = layout.attention_positions.bind(backings[rank]);
             stats.attention_scratch = layout.attention_scratch.bind(backings[rank]);
@@ -881,6 +882,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             stats.candidate_origin = layout.candidate_origin.bind(backings[rank]);
             candidates.key_sums        = layout.candidate_keys.bind(backings[rank]);
             candidates.query_sums      = stats.query_sums;
+            candidates.attention_tokens = stats.attention_tokens;
             candidates.ranges          = stats.ranges;
             candidates.candidate_origin = stats.candidate_origin;
             DeviceBinding binding(device.rank(rank).device);

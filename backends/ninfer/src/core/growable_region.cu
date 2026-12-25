@@ -284,7 +284,9 @@ bool GrowableRegion::map(std::size_t offset, std::size_t bytes, cudaStream_t zer
     if (offset > bytes_ || bytes > bytes_ - offset) {
         throw std::out_of_range("growable region: a range past the reservation");
     }
-    if (released_) { throw std::logic_error("growable region: backing is released"); }
+    // A suspend released the device granules at fixed virtual addresses. Reproduce them on the
+    // first subsequent map instead of failing startup when a graph or cache grows the arena.
+    if (released_) { restore_backing(); }
     const std::size_t first = offset / granule_;
     const std::size_t end   = (offset + bytes + granule_ - 1) / granule_;
     std::vector<std::size_t> created;

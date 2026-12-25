@@ -305,6 +305,17 @@ TextContext::TextContext(DeviceContext& ctx, const execution::Parameters& weight
 
 TextContext::~TextContext() = default;
 
+void TextContext::capture_attention_tokens(const Tensor& ids) {
+    if (!statistics_) { return; }
+    const auto tokens = statistics_->ranks.front().attention_tokens;
+    if (!tokens.data || ids.dtype != DType::I32 || !ids.is_contiguous() ||
+        ids.numel() > tokens.numel()) {
+        throw std::logic_error("KVMem consumed token capture exceeds its planned capacity");
+    }
+    CUDA_CHECK(cudaMemcpyAsync(tokens.data, ids.data, ids.bytes(), cudaMemcpyDeviceToDevice,
+                               ctx_.stream));
+}
+
 void TextContext::set_linear_state_slots(std::int32_t source_slot, std::int32_t destination_slot) {
     if (source_slot < 0 || source_slot >= state_.slot_count() || destination_slot < 0 ||
         destination_slot >= state_.slot_count()) {
@@ -1389,6 +1400,7 @@ void TextContext::ordinary_decode_batch(const Tensor& ids, const Tensor& cache_p
 
         Tensor x = work_.alloc(DType::BF16, {dimension(config_.hidden_size), batch});
         embed_input(ids, x, stream);
+        capture_attention_tokens(ids);
         NullTap tap;
         run_layers(x, Phase::Verify, tap);
         ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, hidden, stream);
@@ -1449,6 +1461,7 @@ void TextContext::target_verify_batch_impl(const Tensor& ids, const Tensor& cach
         Tensor x        = work_.alloc(DType::BF16, {dimension(config_.hidden_size), columns});
         Tensor flat_ids = ids.view({columns});
         embed_input(flat_ids, x, stream);
+        capture_attention_tokens(flat_ids);
         if constexpr (Tap::enabled) { tap.begin(x); }
         run_layers(x, Phase::Verify, tap);
         if constexpr (requires { tap.capture_positions(cache_positions, stream); }) {
@@ -3758,6 +3771,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
 
         Tensor x = pass.roots.residual;
         embed_input(ids_device, x, s);
+        capture_attention_tokens(ids_device);
         if (!pass.scatter_indices.empty()) {
             Tensor indices_device = pass.roots.scatter_indices;
             copy_i32(pass.scatter_indices.data(), indices_device, s);

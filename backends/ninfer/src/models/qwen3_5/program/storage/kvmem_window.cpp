@@ -1187,6 +1187,7 @@ std::unique_ptr<KvmemPrefixCheckpoint> ProgramImpl::capture_memory_checkpoint(Se
     checkpoint->history = window.selector->retrieval_checkpoint();
     checkpoint->graph   = window.graph;
     checkpoint->feedback = window.feedback.snapshot();
+    checkpoint->attention_scope = window.attention_scope;
     const auto bytes = state_images->host_layout().image_bytes;
     checkpoint->state = std::make_unique<PinnedHostBuffer>(bytes);
     std::memset(checkpoint->state->data(), 0, bytes);
@@ -1468,6 +1469,7 @@ void ProgramImpl::restore_memory_prefix(SequenceState& sequence, const KvmemPref
     window.graph = checkpoint.graph;
     // The discarded suffix must not leak its attention feedback into the restored view.
     window.feedback.restore(checkpoint.feedback);
+    window.attention_scope = checkpoint.attention_scope;
     window.statistics_frontier = frontier;
     window.archive.resize(pages);
     window.host_versions.resize(pages);

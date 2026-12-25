@@ -1883,6 +1883,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
         result.starts_in_reasoning   = processed.starts_in_reasoning;
         result.model_opens_reasoning = processed.model_opens_reasoning;
+        const auto memory_open  = impl_->tokenizer->encode(" thinking");
+        const auto memory_close = impl_->tokenizer->encode("</think>");
+        if (memory_open.size() == 1) { result.memory_think_open = memory_open[0]; }
+        if (memory_close.size() == 1) { result.memory_think_close = memory_close[0]; }
         impl_->assign_loop_cd(result);
         result.token_types         = std::move(processed.token_types);
         result.positions           = std::move(processed.positions);

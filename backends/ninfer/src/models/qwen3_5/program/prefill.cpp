@@ -788,6 +788,12 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
                 staged.prompt.context_cache.update_session_index;
             sequence.window.media_pages = memory_image_pages(staged.prompt);
             reserve_memory_history(sequence, request, staged.prompt);
+            if (staged.prompt.starts_in_reasoning || staged.prompt.memory_think_open >= 0 ||
+                staged.prompt.memory_think_close >= 0) {
+                sequence.window.think_open  = staged.prompt.memory_think_open;
+                sequence.window.think_close = staged.prompt.memory_think_close;
+                sequence.window.attention_scope = {staged.prompt.starts_in_reasoning, 0};
+            }
             // Publish the current prompt's structural retention spans before the first prefill
             // chunk. Doing this at materialization is too early (the continuation slot is still
             // unbound).

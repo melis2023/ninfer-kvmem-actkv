@@ -64,6 +64,7 @@ struct MemoryStatisticsLayout {
     TensorLayout prefill_origin;
     TensorLayout query_sums;
     TensorLayout attention_queries;
+    TensorLayout attention_tokens;
     TensorLayout attention_rows;
     TensorLayout attention_positions;
     TensorLayout attention_scratch;

@@ -104,40 +104,37 @@ void ProgramImpl::observe_memory_attention(SequenceState& sequence, std::uint32_
     const auto query_last = std::min(end, state.query_end);
     std::vector<std::uint32_t> rows;
     std::uint32_t decode_column_base = 0;
-    if (!prefill) {
-        // Decode: the model's own output rows. Sample one row per 16 eligible tokens, as the
-        // reference does; sampling every accepted row of a speculative round made the
-        // attention_page_mass calls outside the decode batch cost a fifth of decode time.
-        const auto eligible_before = state.output_eligible;
-        state.output_eligible += accepted;
-        if (state.output_eligible < 16 || row_width == 0 ||
-            first_column + accepted > row_width) {
-            advance_empty();
-            return;
-        }
-        for (std::uint32_t i = 0; i < accepted; ++i) {
-            if ((eligible_before + i + 1U) % 16U == 0U) rows.push_back(i);
-        }
-        state.output_eligible %= 16U;
-        if (rows.empty()) {
-            advance_empty();
-            return;
-        }
-        decode_column_base = first_column;
-    } else if (state.output_begin && state.output_begin > begin) {
-        // The previous request's generated tokens, re-processed as this prefill's chunk.
-        // Their attention built the conversation's own flow; observe them into the graph.
-        const auto output_first =
-            std::min<std::uint32_t>(accepted, state.output_begin - begin);
-        rows.resize(accepted - output_first);
-        std::iota(rows.begin(), rows.end(), output_first);
+    auto next_scope = state.attention_scope;
+    const auto output_first = state.output_begin && state.output_begin > begin
+        ? std::min<std::uint32_t>(accepted, state.output_begin - begin) : 0u;
+    const bool output = state.output_begin && output_first < accepted;
+    if (output) {
+        // Accepted output rows: use the consumed-token scope so thinking-control tokens are
+        // skipped before their attention mass is sampled. Sampling every thinking row made
+        // graph propagation fail with a partial visible-window mass.
+        std::vector<std::int32_t> tokens(accepted);
+        const auto& captured = memory_statistics->ranks.front().attention_tokens;
+        DeviceBinding binding(device.rank(0).device);
+        const auto stream = device.stream_for_rank(0);
+        CUDA_CHECK(cudaMemcpyAsync(tokens.data(),
+                                   static_cast<const std::int32_t*>(captured.data) + first_column,
+                                   tokens.size() * sizeof(tokens[0]), cudaMemcpyDeviceToHost,
+                                   stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto plan = kvmem::accepted_output_samples(next_scope, tokens.data() + output_first,
+                                                   accepted - output_first, state.think_open,
+                                                   state.think_close);
+        rows      = std::move(plan.rows);
+        next_scope = plan.state;
+        for (auto& row : rows) { row += output_first; }
+        decode_column_base = prefill ? 0u : first_column;
     } else {
         const auto query_first = std::max(begin, state.query_begin);
         const auto query_last = std::min(end, state.query_end);
-        if (query_last > query_first) {
+        if (prefill && query_last > query_first) {
             rows.resize(query_last - query_first);
             std::iota(rows.begin(), rows.end(), query_first - begin);
-        } else if (!state.query_replay_active && accepted >= 64) {
+        } else if (prefill && !state.query_replay_active && accepted >= 64) {
             // Reference alignment: query_replayed also marks an already evaluated user
             // Query on restore; its new assistant prefix still needs feedback. Suppress
             // only the actual replay (query_replay_active), not every later prefill.
@@ -154,6 +151,7 @@ void ProgramImpl::observe_memory_attention(SequenceState& sequence, std::uint32_
         // An accepted span without rows still extends the graph's exact frontier; see
         // advance_empty above. During a bounded query replay this is the normal path.
         advance_empty();
+        state.attention_scope = next_scope;
         return;
     }
     std::vector<kvmem::AcceptedAttentionRow> observations(rows.size());
@@ -237,12 +235,12 @@ void ProgramImpl::observe_memory_attention(SequenceState& sequence, std::uint32_
     }
     state.graph = kvmem::prepare_graph_accept(
         state.graph, state.graph.accepted_through, end, observations, 32u << 20);
-    if (!prefill) {
+    state.attention_scope = next_scope;
+    if (output) {
         // The model's own output flow feeds the pressure scores the same way the reference
         // does: later reselections keep the pages the answer generation attended.
         for (const auto& row : observations) { state.feedback.observe_output(row.mass); }
-    }
-    if (prefill && query_last <= query_first) {
+    } else if (prefill && query_last <= query_first) {
         // Prefill rows (outside the query) advance the feedback's sampling cursor.
         std::vector<std::uint64_t> exposed;
         for (auto page : logical_pages) { exposed.push_back(std::uint64_t(page) * 64); }

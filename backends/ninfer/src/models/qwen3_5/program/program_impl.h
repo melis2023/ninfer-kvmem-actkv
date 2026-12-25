@@ -556,6 +556,7 @@ struct KvmemPrefixCheckpoint {
     // checkpoint rolls the feedback back with it, so a discarded suffix can never leak
     // its mass into the restored view.
     kvmem::AttentionFeedbackSnapshot feedback;
+    kvmem::OutputSampleState attention_scope;
     std::shared_ptr<PinnedHostBuffer> state;
     // Idle-only attachment in the same disk account as native KV. Active
     // checkpoints use the existing pinned representation and GPU copy path.
@@ -675,10 +676,14 @@ struct KvmemWindowState {
     // are propagated one hop through it before top-k selection.
     kvmem::GraphSnapshot graph;
     kvmem::AttentionFeedback feedback;
+    // Consumed-token sampling scope for graph feedback: skips thinking-control tokens so
+    // their attention mass never enters the output-feedback graph.
+    kvmem::OutputSampleState attention_scope;
     // Where the model's own output begins in the sequence (set when prefill hands over to
     // decode); decode observations sample rows past it into the graph.
     std::uint32_t output_begin = 0;
     std::uint32_t output_eligible = 0;
+    std::int32_t think_open = -1, think_close = -1;
     std::uint32_t statistics_frontier = 0;
     std::uint32_t query_tokens = 0;
     std::uint32_t query_begin = 0, query_end = 0;

@@ -170,6 +170,7 @@ public:
     void set_weight_read_ahead(WeightReadAhead* lanes) noexcept { weight_ahead_ = lanes; }
 
     void set_memory_statistics(const MemoryStatistics* value) noexcept { statistics_ = value; }
+    void capture_attention_tokens(const Tensor& ids);
     void set_cache_position_shift(std::uint32_t shift) noexcept { cache_position_shift_ = shift; }
 
     TextContext(const TextContext&)            = delete;

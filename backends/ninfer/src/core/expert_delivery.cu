@@ -147,11 +147,11 @@ struct Storage {
     }
     void release_backing() {
         if (growable) { growable.release_backing(); }
-        else { region.release_backing(); }
+        else if (region) { region.release_backing(); }
     }
     void restore_backing() {
         if (growable) { growable.restore_backing(); }
-        else { region.restore_backing(); }
+        else if (region) { region.restore_backing(); }
     }
 };
 
