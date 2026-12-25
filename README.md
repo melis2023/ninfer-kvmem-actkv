@@ -14,19 +14,6 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 #最新更新加入Muse-Glimmer-1.5-30B的支持，暂时需要自己编译
 
-## 最近更新（2026-12-23）
-
-- **Muse Glimmer 1.5 30B 支持**：文本组件、视觉塔、DFlash2 草稿均可运行。
-  转换时文本可用 GGUF，视觉用 Hugging Face 分片 `model-00012-of-00012.safetensors`
-  （mmproj GGUF 不是视觉来源），草稿可用 dflash GGUF：
-  `--recipe muse_glimmer_gguf --source gguf=TEXT.gguf --source dflash2=DFLASH.gguf --components text,vision,dflash2`。
-  模型文件页：https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B/files
-- **视觉转换修复**：Muse 转换器同步到 ninfer-all 最新代码，包含 MXFP8 量化中
-  E4M3 溢出码保留符号的修复（原先 `-Inf` 会被写成 `+448`，导致视觉权重出错）。
-- **DSpine2-b8 草稿支持**：Qwen4-35B-A3B 的独立 DSpine2-b8 drafter 可用
-  `--spec dspine --draft-model` 加载，内含 QSA reader（读 target 选中的页）、
-  QSP 词表桥、CLSM Gated DeltaNet reader 与 Causal Tail Corrector。
-- **转换工具目录**按模型整理：`models/muse/config` 与 `models/qwen4/{conversion-input,templates}`。
 
 ## 最近更新（2026-12-26）
 
