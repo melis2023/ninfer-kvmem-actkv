@@ -31,7 +31,29 @@ struct DeviceArgs {
     int steps;
     float softcap; // > 0: each edge becomes softcap * tanh(edge / softcap)
     bool coupled;  // a Gumbel row draws at the decode key of the position its draft fills
+    // Optional BF16 draft-vocabulary shortlist: device rows [256, S] of the listed tokens, and
+    // the device map token -> shortlist row (-1: the whole table's row).
+    const void* predecessor_short    = nullptr;
+    const void* successor_short      = nullptr;
+    const std::int32_t* token_to_row = nullptr;
 };
+
+// The BF16 codebook row of token `token`, from the shortlist when the token is listed and from
+// the whole table otherwise.
+__device__ __forceinline__ const __nv_bfloat16* bf16_codebook_row(const DeviceArgs& a,
+                                                                  bool predecessor, int token) {
+    if (a.token_to_row != nullptr) {
+        const std::int32_t listed = a.token_to_row[token];
+        if (listed >= 0) {
+            const auto* rows = static_cast<const __nv_bfloat16*>(
+                predecessor ? a.predecessor_short : a.successor_short);
+            return rows + static_cast<std::int64_t>(listed) * kRank;
+        }
+    }
+    const auto* rows =
+        static_cast<const __nv_bfloat16*>(predecessor ? a.predecessor : a.successor);
+    return rows + static_cast<std::int64_t>(token) * kRank;
+}
 
 // Whether row `batch` draws by Gumbel-max at the decode key (DeviceArgs::coupled).
 __device__ __forceinline__ bool coupled_row(const DeviceArgs& a, int batch) {
@@ -186,8 +208,7 @@ __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& share
                 q4 ? q4_value(row, first + k) : q8_value(row, first + k);
     } else {
         cp_async<16, Cache::cg>(&shared.successors[warp * kRank + lane * 8],
-                                static_cast<const __nv_bfloat16*>(a.successor) +
-                                    static_cast<std::int64_t>(token) * kRank + lane * 8);
+                                bf16_codebook_row(a, false, token) + lane * 8);
         cp_commit();
     }
     // Publish the preceding draw before reading its token. Successor prefetch is independent.
@@ -201,8 +222,8 @@ __device__ void score_row(const DeviceArgs& a, int column, SelectorShared& share
             : a.format == kCodebookQ8
                 ? q8_value(static_cast<const unsigned char*>(a.predecessor) +
                                predecessor * kQ8RowBytes, tid)
-                : __bfloat162float(static_cast<const __nv_bfloat16*>(
-                      a.predecessor)[predecessor * kRank + tid]);
+                : __bfloat162float(
+                      bf16_codebook_row(a, true, static_cast<int>(predecessor))[tid]);
         shared.product[tid] =
             value * __bfloat162float(a.hidden[static_cast<std::int64_t>(column) * kRank + tid]);
     }
@@ -327,7 +348,10 @@ void candidate_selector_path_launch(SelectorRoute route, const Tensor& candidate
                           confidence,
                           candidate_ids.ne[1],
                           edge_softcap,
-                          coupled};
+                          coupled,
+                          codebooks.predecessor_short,
+                          codebooks.successor_short,
+                          codebooks.token_to_row};
     if (route == SelectorRoute::Direct) {
         CUDA_CHECK(pdl::launch_consumer({dim3(candidate_ids.ne[2]), dim3(512), 0, stream},
                                         selector_walk_kernel, args));

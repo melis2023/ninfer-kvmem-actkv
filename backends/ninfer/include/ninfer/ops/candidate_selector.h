@@ -75,6 +75,27 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              const Tensor* edges = nullptr);
 
 /**
+ * The Tensor overload with a draft-vocabulary shortlist. The whole BF16 codebooks [256,V] stay
+ * wherever they are (typically mapped host memory). predecessor_shortlist and successor_shortlist
+ * are device BF16 [256,S] rows of the listed tokens, and token_to_row is a device I32 [V] map:
+ * token_to_row[token] >= 0 names the token's row in the shortlist tables, while -1 makes the Op
+ * read the token's row of the whole table. A shortlisted token's rows in the shortlist tables
+ * must equal its rows in the whole tables; the DFlash2 drafter copies them once at startup. The
+ * results are identical to the overload without shortlist for the same inputs, and the two
+ * shortlist tables and map must not overlap any other operand, output, codebook. S is in [1,V].
+ */
+void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
+                             const Tensor& projected_hidden, const Tensor& anchors,
+                             const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+                             const Tensor& base_positions, const SamplingConfig* configs,
+                             Tensor& drafts, Tensor& proposal_q,
+                             const Tensor& predecessor_shortlist, const Tensor& successor_shortlist,
+                             const Tensor& token_to_row, WorkspaceArena& workspace,
+                             cudaStream_t stream, Tensor* confidence = nullptr,
+                             float edge_softcap = 0.0F, bool coupled = false,
+                             const Tensor* edges = nullptr);
+
+/**
  * The same Op over codebooks stored as ggml Q4_0 rows (a GGUF drafter's, kept as stored): each
  * Weight is GGUF_Q4_0 with n=V rows of k=256 values, a row 8 blocks of 18 bytes (a binary16 scale
  * d and 16 bytes of codes; value j of a block is d * (q_j - 8), q_j the low nibble of byte j for

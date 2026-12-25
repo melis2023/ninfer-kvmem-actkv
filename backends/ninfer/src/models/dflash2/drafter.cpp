@@ -82,6 +82,29 @@ Drafter::Drafter(const Config& config, Operands operands, Target target,
                     codebook->ne[1] == dim(c.vocab_size),
                 "the selector's codebooks must be BF16 [rank, vocab]");
     }
+    const bool listed = p_.predecessor_shortlist.data != nullptr ||
+                        p_.successor_shortlist.data != nullptr ||
+                        p_.shortlist_token_to_row.data != nullptr;
+    if (listed) {
+        const std::int32_t rows = p_.predecessor_shortlist.ne[1];
+        require(p_.predecessor_shortlist.data != nullptr &&
+                    p_.successor_shortlist.data != nullptr &&
+                    p_.shortlist_token_to_row.data != nullptr &&
+                    p_.predecessor_shortlist.dtype == DType::BF16 &&
+                    p_.successor_shortlist.dtype == DType::BF16 &&
+                    p_.shortlist_token_to_row.dtype == DType::I32 &&
+                    p_.predecessor_shortlist.ne[0] == dim(c.selector_rank) &&
+                    p_.successor_shortlist.ne[0] == dim(c.selector_rank) &&
+                    rows >= 1 && rows <= dim(c.vocab_size) &&
+                    p_.successor_shortlist.ne[1] == rows &&
+                    p_.predecessor_shortlist.ne[2] == 1 && p_.predecessor_shortlist.ne[3] == 1 &&
+                    p_.successor_shortlist.ne[2] == 1 && p_.successor_shortlist.ne[3] == 1 &&
+                    p_.shortlist_token_to_row.ne[0] == dim(c.vocab_size) &&
+                    p_.shortlist_token_to_row.ne[1] == 1 &&
+                    p_.shortlist_token_to_row.ne[2] == 1 &&
+                    p_.shortlist_token_to_row.ne[3] == 1,
+                "the selector's shortlist must be BF16 [rank, S] rows and an I32 [vocab] map");
+    }
     require(max_batch_ >= 1 && max_batch_ <= 8, "at most eight rows a call");
     require(max_width_ >= 2 && std::uint32_t(max_width_) <= c.block_size,
             "a block of 2..block_size columns");
@@ -267,7 +290,12 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
                                      cudaMemcpyDeviceToDevice, stream));
     }
     Tensor scores = work.alloc(DType::FP32, {kCandidates, k, b});
-    {
+    if (target_.head_topk) {
+        auto head_scope   = work.scope();
+        Tensor candidates = call.candidates.view({kCandidates, masks});
+        Tensor flat       = scores.view({kCandidates, masks});
+        target_.head_topk(hidden, candidates, flat, work, stream);
+    } else {
         auto head_scope   = work.scope();
         Tensor logits     = work.alloc(target_.logits, {dim(c.head_rows()), masks});
         target_.head(hidden, logits, work, stream);
@@ -282,12 +310,21 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
     Tensor drafts     = call.drafts;
     Tensor proposal_q = call.proposal_q;
     Tensor confidence = call.confidence;
-    ops::candidate_selector_path(call.candidates, scores, projected, call.anchors,
-                                 p_.predecessor_codebook, p_.successor_codebook, call.frontiers,
-                                 call.configs, drafts, proposal_q, work, stream,
-                                 confidence.data != nullptr ? &confidence : nullptr,
-                                 c.selector_softcap, call.coupled,
-                                 call.edges.data ? &call.edges : nullptr);
+    if (p_.shortlist_token_to_row.data != nullptr) {
+        ops::candidate_selector_path(
+            call.candidates, scores, projected, call.anchors, p_.predecessor_codebook,
+            p_.successor_codebook, call.frontiers, call.configs, drafts, proposal_q,
+            p_.predecessor_shortlist, p_.successor_shortlist, p_.shortlist_token_to_row, work,
+            stream, confidence.data != nullptr ? &confidence : nullptr, c.selector_softcap,
+            call.coupled, call.edges.data ? &call.edges : nullptr);
+    } else {
+        ops::candidate_selector_path(call.candidates, scores, projected, call.anchors,
+                                     p_.predecessor_codebook, p_.successor_codebook,
+                                     call.frontiers, call.configs, drafts, proposal_q, work,
+                                     stream, confidence.data != nullptr ? &confidence : nullptr,
+                                     c.selector_softcap, call.coupled,
+                                     call.edges.data ? &call.edges : nullptr);
+    }
 }
 
 std::size_t Drafter::context_workspace_bytes(const Config& c, const Operands& p,

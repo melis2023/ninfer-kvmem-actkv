@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cuda_runtime_api.h>
 #include "models/muse_glimmer/lora.h"
+#include "models/muse_glimmer/draft_vocab.h"
 
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
@@ -31,9 +32,11 @@
 #include "models/muse_glimmer/vision_kernels.h"
 #include "models/sealed_sequences.h"
 #include "ninfer/ops/batch_rows.h"
+#include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/nvfp4_decode.h"
+#include "ninfer/ops/speculative_round.h"
 #include "ninfer/ops/weight_input.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/kv_cache/row128_rotate.h"
@@ -369,6 +372,26 @@ struct Executor::Impl {
     std::optional<Weight>
         gguf_table; // the token table in a GGUF's blocks, read in place of `embedding`
     ops::SingleProjectionWeight head;
+    // DFlash2 draft vocabulary: the listed tokens' selector codebook rows and token -> row map
+    // on the device. The target head and the whole codebooks stay where they are: the head on
+    // the device (shortlisted rows read through Weight::output_rows), the whole codebooks in
+    // mapped host memory for any token the shortlist does not hold.
+    bool dflash_shortlist                = false;
+    std::uint32_t dflash_shortlist_rows = 0; // listed base tokens
+    std::uint32_t dflash_head_rows      = 0; // base + 1024 context rows, rounded up to 128
+    std::uint64_t dflash_shortlist_bytes = 0;
+    DeviceBuffer dflash_shortlist_ids,   // I32 [base]: the listed token ids
+        dflash_head_ids,                 // I32 [head rows]: row -> token id (head gather / remap)
+        dflash_head_valid,               // I32 [head rows]: 1 for a row in use, else 0
+        dflash_shortlist_pred, dflash_shortlist_succ, dflash_shortlist_row_of;
+    // Host state of the draft vocabulary's context-row ring (tokens conversations use that the
+    // list lacks, oldest replaced first): the base list stays listed; context rows append to the
+    // head's row map (and read their selector rows from the whole mapped host codebooks).
+    std::vector<std::uint8_t> dflash_scored; // token: 0 unlisted, 1 base, 2 context
+    std::vector<std::int32_t> dflash_ring;
+    std::uint64_t dflash_ring_at = 0;
+    std::vector<std::int32_t> dflash_head_ids_host, dflash_head_valid_host;
+    bool dflash_head_dirty = false;
     const float* final_norm = nullptr;
     DeviceBuffer inv_freq;
     std::vector<std::uint32_t> positions;
@@ -652,6 +675,7 @@ struct Executor::Impl {
                                             std::to_string(hidden) + "]");
             }
         }
+        if (options.dflash2 && root()) { make_dflash_shortlist(); }
         {
             // The rotation of the sliding-window blocks, as the reference computes it in FP32.
             std::vector<float> freq(head_dim / 2);
@@ -717,6 +741,7 @@ struct Executor::Impl {
             if (options.dflash2 && root()) {
                 needed += dspine::Runtime::planned_bytes(*model.dflash2_config(), *model.dflash2(),
                                                          DType::FP32, spine_options());
+                needed += dflash_shortlist_bytes;
             }
             plan_vision();
             needed += media_io_bytes;
@@ -1961,6 +1986,153 @@ struct Executor::Impl {
         return o;
     }
 
+    // A token a conversation uses that neither the listed tokens nor the context ring holds takes
+    // the next context row, in place of the oldest.
+    void note_dflash_token(std::int32_t token) {
+        if (!dflash_shortlist || dflash_ring.empty() || token < 0 ||
+            std::size_t(token) >= dflash_scored.size() || dflash_scored[std::size_t(token)] != 0) {
+            return;
+        }
+        const std::size_t slot = std::size_t(dflash_ring_at % dflash_ring.size());
+        const std::int32_t old  = dflash_ring[slot];
+        if (old >= 0) { dflash_scored[std::size_t(old)] = 0; }
+        dflash_ring[slot]                 = token;
+        dflash_scored[std::size_t(token)] = 2;
+        ++dflash_ring_at;
+        const std::size_t row = std::size_t(dflash_shortlist_rows) + slot;
+        dflash_head_ids_host[row]   = token;
+        dflash_head_valid_host[row] = 1;
+        dflash_head_dirty           = true;
+    }
+
+    // Notes the latest up to 768 tokens of a prompt that the listed tokens and context rows lack,
+    // in prompt order (the draft vocabulary's context-row prompt cap, as in basalt).
+    void note_dflash_prompt(std::span<const std::int32_t> tokens) {
+        if (!dflash_shortlist || tokens.empty()) { return; }
+        constexpr std::size_t kPromptRows = 768;
+        std::vector<std::int32_t> take;
+        take.reserve(std::min(tokens.size(), kPromptRows));
+        for (std::size_t i = tokens.size(); i-- > 0 && take.size() < kPromptRows;) {
+            const std::int32_t token = tokens[i];
+            if (token < 0 || std::size_t(token) >= dflash_scored.size() ||
+                dflash_scored[std::size_t(token)] != 0) {
+                continue;
+            }
+            dflash_scored[std::size_t(token)] = 3;
+            take.push_back(token);
+        }
+        for (const std::int32_t token : take) { dflash_scored[std::size_t(token)] = 0; }
+        for (auto it = take.rbegin(); it != take.rend(); ++it) { note_dflash_token(*it); }
+    }
+
+    // Publishes the context rows noted since the last upload to the device head map (rare: only
+    // when a token outside the list and context ring appears).
+    void upload_dflash_head_map() {
+        if (!dflash_head_dirty) { return; }
+        const std::size_t bytes = std::size_t(dflash_head_rows) * sizeof(std::int32_t);
+        dflash_head_ids.copy_from_host(dflash_head_ids_host.data(), bytes);
+        dflash_head_valid.copy_from_host(dflash_head_valid_host.data(), bytes);
+        dflash_head_dirty = false;
+    }
+
+    // DFlash2 draft vocabulary: builds the shortlist and context-row buffers once, before
+    // allocation checks. The listed tokens' head rows stay in text/output_head and are read
+    // through Weight::output_rows; only their selector codebook rows are copied to the device,
+    // while the whole codebooks stay in mapped host memory for tokens outside the list (including
+    // context rows, which the head map adds without changing the selector shortlist map).
+    void make_dflash_shortlist() {
+        if (!options.dflash2 || !model.dflash2() || !model.dflash2_config()) { return; }
+        const QType qtype = head.weight.qtype;
+        if (!is_gguf(qtype) || qtype == QType::GGUF_PTQ1_0) {
+            std::fprintf(stderr, "Glimmer DFlash2 shortlist: off (the head is not a row-gatherable "
+                                 "GGUF matrix)\n");
+            return;
+        }
+        const auto& fc = *model.dflash2_config();
+        const dflash2::Operands& operands = *model.dflash2();
+        if (operands.predecessor_codebook.dtype != DType::BF16 ||
+            operands.successor_codebook.dtype != DType::BF16 ||
+            operands.predecessor_codebook.ne[0] != std::int32_t(fc.selector_rank) ||
+            operands.successor_codebook.ne[0] != std::int32_t(fc.selector_rank) ||
+            operands.predecessor_codebook.ne[1] != std::int32_t(fc.vocab_size) ||
+            operands.successor_codebook.ne[1] != std::int32_t(fc.vocab_size)) {
+            return;
+        }
+        const std::uint32_t domain =
+            std::min<std::uint32_t>(model.resources().public_token_count, fc.vocab_size);
+        std::vector<std::int32_t> tokens = dflash2_shortlist_tokens();
+        std::erase_if(tokens, [domain](std::int32_t id) {
+            return id < 0 || static_cast<std::uint32_t>(id) >= domain;
+        });
+        std::sort(tokens.begin(), tokens.end());
+        tokens.erase(std::unique(tokens.begin(), tokens.end()), tokens.end());
+        if (tokens.size() < 16 || tokens.size() > std::size_t(domain)) { return; }
+        const std::uint32_t listed = static_cast<std::uint32_t>(tokens.size());
+        const std::uint32_t rank   = fc.selector_rank;
+        constexpr std::uint32_t kContextRows = 1024;
+        const std::uint32_t head_rows = static_cast<std::uint32_t>(
+            (std::uint64_t(listed) + kContextRows + 127) / 128 * 128);
+        dflash_shortlist_ids = DeviceBuffer(std::size_t(listed) * sizeof(std::int32_t));
+        dflash_shortlist_ids.copy_from_host(tokens.data(),
+                                           std::size_t(listed) * sizeof(std::int32_t));
+        std::vector<std::int32_t> row_of(fc.vocab_size, -1);
+        for (std::uint32_t i = 0; i < listed; ++i) {
+            row_of[std::size_t(tokens[i])] = static_cast<std::int32_t>(i);
+        }
+        dflash_shortlist_row_of = DeviceBuffer(std::size_t(fc.vocab_size) * sizeof(std::int32_t));
+        dflash_shortlist_row_of.copy_from_host(row_of.data(),
+                                               row_of.size() * sizeof(std::int32_t));
+        // The head's row map: the listed tokens, then the context ring (unused rows hold token 0
+        // and valid = 0, masked to -inf after the projection).
+        dflash_head_ids_host.assign(head_rows, 0);
+        dflash_head_valid_host.assign(head_rows, 0);
+        for (std::uint32_t i = 0; i < listed; ++i) {
+            dflash_head_ids_host[i]   = tokens[i];
+            dflash_head_valid_host[i] = 1;
+        }
+        dflash_head_ids = DeviceBuffer(std::size_t(head_rows) * sizeof(std::int32_t));
+        dflash_head_valid = DeviceBuffer(std::size_t(head_rows) * sizeof(std::int32_t));
+        dflash_head_ids.copy_from_host(dflash_head_ids_host.data(),
+                                       dflash_head_ids_host.size() * sizeof(std::int32_t));
+        dflash_head_valid.copy_from_host(dflash_head_valid_host.data(),
+                                         dflash_head_valid_host.size() * sizeof(std::int32_t));
+        dflash_scored.assign(fc.vocab_size, 0);
+        for (const std::int32_t token : tokens) {
+            dflash_scored[std::size_t(token)] = 1;
+        }
+        dflash_ring.assign(kContextRows, -1);
+        dflash_ring_at    = 0;
+        dflash_head_dirty = false;
+        const std::size_t table_bytes = std::size_t(listed) * rank * sizeof(std::uint16_t);
+        dflash_shortlist_pred = DeviceBuffer(table_bytes);
+        dflash_shortlist_succ = DeviceBuffer(table_bytes);
+        kernels::gather_bf16_rows(
+            static_cast<const __nv_bfloat16*>(operands.predecessor_codebook.data),
+            static_cast<const std::int32_t*>(dflash_shortlist_ids.p),
+            static_cast<__nv_bfloat16*>(dflash_shortlist_pred.p), static_cast<int>(listed),
+            static_cast<int>(rank), stream);
+        kernels::gather_bf16_rows(
+            static_cast<const __nv_bfloat16*>(operands.successor_codebook.data),
+            static_cast<const std::int32_t*>(dflash_shortlist_ids.p),
+            static_cast<__nv_bfloat16*>(dflash_shortlist_succ.p), static_cast<int>(listed),
+            static_cast<int>(rank), stream);
+        dflash_shortlist_rows  = listed;
+        dflash_head_rows       = head_rows;
+        dflash_shortlist_bytes = dflash_shortlist_ids.bytes + dflash_shortlist_row_of.bytes +
+                                 dflash_head_ids.bytes + dflash_head_valid.bytes +
+                                 dflash_shortlist_pred.bytes + dflash_shortlist_succ.bytes;
+        dflash_shortlist = true;
+        const std::size_t codebook_bytes =
+            std::size_t(fc.vocab_size) * rank * sizeof(std::uint16_t) * 2;
+        std::fprintf(stderr,
+                     "Glimmer DFlash2 shortlist: %u base tokens + %u context rows; head reads %u "
+                     "of %d rows; selector rows %.1f MiB on device; whole codebooks %.1f MiB in "
+                     "mapped host memory\n",
+                     listed, kContextRows, head_rows, head.weight.n,
+                     double(table_bytes * 2) / 1048576.0,
+                     double(codebook_bytes) / 1048576.0);
+    }
+
     // The drafter reads the target's token rows as the table holds them (before the embedding's
     // norm, as the release's drafter embeds them) and its head's logits linear in the hidden rows,
     // the head's own products without output_multiplier or the soft cap: the selector adds its
@@ -1987,7 +2159,38 @@ struct Executor::Impl {
             // Select directly from the padded head. The public domain excludes every pad row.
             ops::linear(x, head.weight, logits, head.policy, work, on);
         };
-        spine = std::make_unique<dspine::Runtime>(*model.dflash2_config(), *model.dflash2(),
+        dflash2::Operands operands = *model.dflash2();
+        if (dflash_shortlist) {
+            const auto rank = std::int32_t(model.dflash2_config()->selector_rank);
+            const auto rows = std::int32_t(dflash_shortlist_rows);
+            operands.predecessor_shortlist = Tensor(
+                dflash_shortlist_pred.p, DType::BF16, {rank, rows});
+            operands.successor_shortlist = Tensor(
+                dflash_shortlist_succ.p, DType::BF16, {rank, rows});
+            operands.shortlist_token_to_row = Tensor(
+                dflash_shortlist_row_of.p, DType::I32,
+                {std::int32_t(model.dflash2_config()->vocab_size)});
+            target.head_topk = [this](const Tensor& x, Tensor& candidate_ids, Tensor& scores,
+                                      WorkspaceArena& work, cudaStream_t on) {
+                auto scope               = work.scope();
+                const std::int32_t masks = x.ne[1];
+                const std::int32_t rows  = static_cast<std::int32_t>(dflash_head_rows);
+                ops::SingleProjectionWeight short_head = head;
+                short_head.weight.n = rows;
+                short_head.weight.output_rows =
+                    static_cast<const std::int32_t*>(dflash_head_ids.p);
+                Tensor logits = work.alloc(DType::FP32, {rows, masks});
+                ops::linear(x, short_head.weight, logits, short_head.policy, work, on);
+                kernels::mask_invalid_logit_rows(
+                    static_cast<float*>(logits.data),
+                    static_cast<const std::int32_t*>(dflash_head_valid.p), rows, masks, on);
+                ops::candidate_topk(logits, rows, candidate_ids, scores, work, on);
+                Tensor every = candidate_ids.view({16 * masks});
+                ops::proposal_remap_token_ids(
+                    every, static_cast<const std::int32_t*>(dflash_head_ids.p), rows, on);
+            };
+        }
+        spine = std::make_unique<dspine::Runtime>(*model.dflash2_config(), std::move(operands),
                                                   std::move(target), spine_options());
         // Target layer v is block v's input, the output of the block before it; the last one,
         // num_hidden_layers, the final norm's rows.
@@ -2464,6 +2667,7 @@ struct Executor::Impl {
              std::find(branches.begin(), branches.end(), 0U) != branches.end())) {
             throw std::invalid_argument("muse_glimmer forward_branches: invalid branches");
         }
+        if (dflash_shortlist && branches.empty()) { note_dflash_prompt(tokens); }
         const std::uint32_t first = positions[sequence];
         std::vector<PassPiece> pieces{PassPiece{.sequence   = sequence,
                                                 .first      = first,
@@ -2559,6 +2763,9 @@ struct Executor::Impl {
         if (tokens.size() > options.prefill_chunk) {
             throw std::invalid_argument("muse_glimmer forward_pieces: more tokens than a prompt "
                                         "chunk");
+        }
+        if (dflash_shortlist) {
+            for (const PromptPiece& piece : in) { note_dflash_prompt(piece.tokens); }
         }
         pass(pieces, tokens, {}, 0);
     }
@@ -3680,6 +3887,10 @@ struct Executor::Impl {
             lanes.push_back(spine->lane(s));
             at.push_back(positions[s]);
         }
+        if (dflash_shortlist) {
+            for (const std::int32_t anchor : anchors) { note_dflash_token(anchor); }
+            upload_dflash_head_map();
+        }
         spine->draft(lanes, anchors, at, k, drafts, confidence, stream, samplers, tree);
     }
 
@@ -4053,7 +4264,8 @@ ExecutorMemory Executor::rank_memory(std::size_t rank) const {
                            .kv_page_bytes       = pages ? pages->page_bytes() : 0,
                           .kv_page_positions   = pages ? pages->positions(0) : 0,
                           .workspace_bytes     = 0,
-                          .drafter_bytes       = impl.spine ? impl.spine->device_bytes() : 0,
+                          .drafter_bytes       = (impl.spine ? impl.spine->device_bytes() : 0) +
+                                                 impl.dflash_shortlist_bytes,
                           .vision_encode_bytes = impl.vision_workspace_bytes + impl.media_io_bytes,
                           .vision_window_bytes = impl.tower ? impl.tower->window_bytes() : 0,
                           .vision_pinned_bytes = impl.tower ? impl.tower->pinned_bytes() : 0};

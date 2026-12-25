@@ -841,6 +841,45 @@ void scatter_rows(const float* src, const std::int32_t* rows, int count, int hid
     check_launch("scatter_rows");
 }
 
+__global__ void gather_bf16_rows_kernel(const __nv_bfloat16* __restrict__ src,
+                                        const std::int32_t* __restrict__ ids,
+                                        __nv_bfloat16* __restrict__ dst, int values) {
+    ninfer::pdl::arch_enter_glue();
+    const int row = blockIdx.x;
+    const uint4* in = reinterpret_cast<const uint4*>(src + std::int64_t(ids[row]) * values);
+    uint4* out      = reinterpret_cast<uint4*>(dst + std::int64_t(row) * values);
+    const int chunks = values / 8;
+    for (int j = threadIdx.x; j < chunks; j += blockDim.x) { out[j] = in[j]; }
+}
+
+void gather_bf16_rows(const __nv_bfloat16* src, const std::int32_t* ids, __nv_bfloat16* dst,
+                      int rows, int values, cudaStream_t stream) {
+    if (rows <= 0) { return; }
+    if (values <= 0 || values % 8 != 0) {
+        throw std::invalid_argument("gather_bf16_rows: values must be a positive multiple of 8");
+    }
+    ninfer::pdl::launch_arch(rows, 128, 0, stream, gather_bf16_rows_kernel, src, ids, dst, values);
+    check_launch("gather_bf16_rows");
+}
+
+__global__ void mask_invalid_logit_rows_kernel(float* logits, const std::int32_t* valid, int rows,
+                                               int columns) {
+    ninfer::pdl::arch_enter();
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows || valid[r] != 0) { return; }
+    for (int c = 0; c < columns; ++c) {
+        logits[std::int64_t(c) * rows + r] = -INFINITY;
+    }
+}
+
+void mask_invalid_logit_rows(float* logits, const std::int32_t* valid, int rows, int columns,
+                             cudaStream_t stream) {
+    if (rows <= 0 || columns <= 0) { return; }
+    ninfer::pdl::launch_arch((rows + 255) / 256, 256, 0, stream, mask_invalid_logit_rows_kernel,
+                             logits, valid, rows, columns);
+    check_launch("mask_invalid_logit_rows");
+}
+
 void tail(const TailArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0) { return; }
     if (args.lora.count) {

@@ -49,6 +49,16 @@ void candidate_selector_path_dispatch(const Tensor& candidate_ids, const Tensor&
             if (begin < tb + codebooks.bytes && tb < end)
                 throw std::invalid_argument("selector workspace overlaps a codebook");
         }
+        if (codebooks.predecessor_short != nullptr) {
+            for (const void* rows : {codebooks.predecessor_short, codebooks.successor_short}) {
+                const auto tb = reinterpret_cast<std::uintptr_t>(rows);
+                if (begin < tb + codebooks.shortlist_bytes && tb < end)
+                    throw std::invalid_argument("selector workspace overlaps a shortlist");
+            }
+            const auto tb = reinterpret_cast<std::uintptr_t>(codebooks.token_to_row);
+            if (begin < tb + codebooks.token_to_row_bytes && tb < end)
+                throw std::invalid_argument("selector workspace overlaps a shortlist map");
+        }
         const auto cb = reinterpret_cast<std::uintptr_t>(configs);
         if (begin < cb + candidate_ids.ne[2] * sizeof(SamplingConfig) && cb < end)
             throw std::invalid_argument("selector workspace overlaps configs");

@@ -40,7 +40,8 @@ ninfer-serve "$model" --port 8080
 
 On a 24 GB RTX 4090 the weights take 17.8 GiB of the device with the vision tower and the
 drafter (1.7 GiB of them the drafter's; its two selector codebooks, 197 MiB, stay in mapped host
-memory). With one sequence, an F16 cache of 65,536 tokens leaves 3.05 GiB free, one of 131,072
+memory, and the draft vocabulary's shortlisted rows add 64.3 MiB on the device). With one
+sequence, an F16 cache of 65,536 tokens leaves 3.05 GiB free, one of 131,072
 tokens (`configs/muse-glimmer.ini`) 1.98 GiB, and `--kv-dtype sk4v4` at 131,072 tokens 3.70 GiB
 (`--memory-plan`). On an RTX 5090, one sequence of 8,192 tokens with prompt chunks of 2,048 takes
 508 MiB of workspace without drafts.
@@ -146,6 +147,18 @@ takes the head's logits as the release's drafter computes them, without the targ
 output_multiplier and soft cap, and reads its best 16 public tokens directly from the head's FP32
 output. A round drafts a block of up to 15 tokens in one pass, and the target verifies them in one
 call. On an RTX 3090 the drafter's ring, features and workspace take 235 MiB beside its weights.
+
+The drafter reads the head through a draft-vocabulary shortlist, as basalt's DFlash2 drafters do.
+`text/output_head` stays on the device, but each round's head projection reads 65,807 listed
+rows through an output-row gather: the 65,536 most frequent tokens of a mixed English, Chinese,
+chat and code corpus under the model's tokenizer, plus the 256 byte tokens and the model's
+control tokens. A further 1,024 context rows follow the list and are filled with the latest
+unlisted prompt tokens (up to 768 a prompt) and each round's anchor, the oldest replaced first;
+the row map is fixed in size, so CUDA graphs stay valid. The selector's two whole BF16 codebooks
+stay in mapped host memory; their 65,807 listed rows (64.3 MiB) are copied once to the device
+and read there, while a context row's selector row is read from mapped host memory. The
+shortlist is automatic when the head is a row-gatherable GGUF matrix (every block type but
+PTQ1_0); another head reads every row as before.
 
 Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
 Volta or newer GPU, and 4 on older GPUs and across devices. With [GGUF blocks](#gsq-rco-iq3_xxs) a single

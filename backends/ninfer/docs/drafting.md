@@ -51,7 +51,10 @@ penalties, and prefix reuse. An artifact without the companion weights reports a
 component when selected. Vision, MTP and DFlash follow the same rule: their weights are required
 only when that component is enabled at startup. In every family, DFlash2's two selector codebooks
 stay in mapped host memory, from which a round reads a few of their rows: with Qwen3.8-27B's
-248,320 tokens they would take 0.24 GiB of device memory in BF16.
+248,320 tokens they would take 0.24 GiB of device memory in BF16. Muse Glimmer's drafter also
+keeps a draft-vocabulary shortlist of listed rows and conversation context rows on the device
+for its head, with the listed tokens' selector rows copied there too (64 MiB of codebook rows,
+[details](muse-glimmer.md#drafting)).
 
 A Qwen3.6-35B-A3B artifact converted with
 [incoai's DFlash2 drafter](https://huggingface.co/incoai/Qwen3.6-35B-A3B-DFlash2)

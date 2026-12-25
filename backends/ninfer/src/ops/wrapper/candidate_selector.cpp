@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ninfer::ops {
 namespace {
@@ -50,7 +51,7 @@ void require_nonoverlap(const Tensor& candidate_ids, const Tensor& unary_scores,
                         const detail::SelectorCodebooks& codebooks,
                         const Tensor& base_positions, const SamplingConfig* configs,
                         const Tensor& drafts, const Tensor& proposal_q) {
-    const std::array<Range, 10> ranges{{
+    std::vector<Range> ranges{
         {candidate_ids.data, candidate_ids.bytes(), "candidate_ids"},
         {unary_scores.data, unary_scores.bytes(), "unary_scores"},
         {projected_hidden.data, projected_hidden.bytes(), "projected_hidden"},
@@ -62,7 +63,15 @@ void require_nonoverlap(const Tensor& candidate_ids, const Tensor& unary_scores,
          "configs"},
         {drafts.data, drafts.bytes(), "drafts"},
         {proposal_q.data, proposal_q.bytes(), "proposal_q"},
-    }};
+    };
+    if (codebooks.predecessor_short != nullptr) {
+        ranges.push_back(
+            {codebooks.predecessor_short, codebooks.shortlist_bytes, "predecessor_shortlist"});
+        ranges.push_back(
+            {codebooks.successor_short, codebooks.shortlist_bytes, "successor_shortlist"});
+        ranges.push_back(
+            {codebooks.token_to_row, codebooks.token_to_row_bytes, "shortlist_token_to_row"});
+    }
     for (std::size_t first = 0; first < ranges.size(); ++first) {
         for (std::size_t second = first + 1; second < ranges.size(); ++second) {
             if (overlaps(ranges[first], ranges[second])) {
@@ -173,6 +182,45 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                                               detail::kCodebookBf16};
     select_path(candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions,
                 configs, drafts, proposal_q, confidence, edge_softcap, coupled, workspace, stream, edges);
+}
+
+void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
+                             const Tensor& projected_hidden, const Tensor& anchors,
+                             const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+                             const Tensor& base_positions, const SamplingConfig* configs,
+                             Tensor& drafts, Tensor& proposal_q,
+                             const Tensor& predecessor_shortlist, const Tensor& successor_shortlist,
+                             const Tensor& token_to_row, WorkspaceArena& workspace,
+                             cudaStream_t stream, Tensor* confidence, float edge_softcap,
+                             bool coupled, const Tensor* edges) {
+    const std::int32_t rows = predecessor_codebook.ne[1];
+    if (rows < kCandidates) {
+        throw std::invalid_argument("candidate_selector_path: a codebook holds fewer rows than "
+                                    "the candidates");
+    }
+    require_tensor(predecessor_codebook, DType::BF16, kRank, rows, 1, 1, "predecessor_codebook");
+    require_tensor(successor_codebook, DType::BF16, kRank, rows, 1, 1, "successor_codebook");
+    const std::int32_t listed = predecessor_shortlist.ne[1];
+    if (listed < 1 || listed > rows) {
+        throw std::invalid_argument("candidate_selector_path: invalid shortlist rows");
+    }
+    require_tensor(predecessor_shortlist, DType::BF16, kRank, listed, 1, 1,
+                   "predecessor_shortlist");
+    require_tensor(successor_shortlist, DType::BF16, kRank, listed, 1, 1,
+                   "successor_shortlist");
+    require_tensor(token_to_row, DType::I32, rows, 1, 1, 1, "shortlist_token_to_row");
+    detail::SelectorCodebooks codebooks{predecessor_codebook.data, successor_codebook.data,
+                                        predecessor_codebook.bytes(),
+                                        detail::kCodebookBf16};
+    codebooks.predecessor_short =
+        predecessor_shortlist.data;
+    codebooks.successor_short = successor_shortlist.data;
+    codebooks.token_to_row    = static_cast<const std::int32_t*>(token_to_row.data);
+    codebooks.shortlist_bytes = static_cast<std::size_t>(kRank) * std::size_t(listed) * 2;
+    codebooks.token_to_row_bytes = static_cast<std::size_t>(rows) * sizeof(std::int32_t);
+    select_path(candidate_ids, unary_scores, projected_hidden, anchors, codebooks, base_positions,
+                configs, drafts, proposal_q, confidence, edge_softcap, coupled, workspace, stream,
+                edges);
 }
 
 void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,

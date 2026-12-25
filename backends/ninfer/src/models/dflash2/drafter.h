@@ -45,6 +45,10 @@ struct Operands {
     ops::SingleProjectionWeight feature_projection;  // [H, taps * H]
     ops::SingleProjectionWeight selector_projection; // [256, H]
     Tensor predecessor_codebook, successor_codebook; // BF16 [256, vocab]
+    // Optional draft-vocabulary shortlist: device BF16 rows [256, S] of the listed tokens and
+    // the device I32 [vocab] map from a token to its shortlist row (-1: the whole table).
+    Tensor predecessor_shortlist, successor_shortlist;
+    Tensor shortlist_token_to_row;
     std::vector<LayerOperands> layers;
 };
 

@@ -21,6 +21,13 @@ struct SelectorCodebooks {
     const void* successor   = nullptr;
     std::size_t bytes       = 0; // each codebook's
     int format              = kCodebookBf16;
+    // Optional BF16 draft-vocabulary shortlist: device rows [256, S] of the listed tokens and the
+    // device I32 [V] map from a token to its shortlist row (-1: the token's row of the whole table).
+    const void* predecessor_short   = nullptr;
+    const void* successor_short     = nullptr;
+    const std::int32_t* token_to_row = nullptr;
+    std::size_t shortlist_bytes      = 0; // each shortlist table's
+    std::size_t token_to_row_bytes   = 0;
 };
 
 SelectorRoute candidate_selector_path_route(int steps, int batch);

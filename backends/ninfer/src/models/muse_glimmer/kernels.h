@@ -47,6 +47,16 @@ void rms_norm(const float* x, const float* w, int hidden, int tokens, float eps,
 void scatter_rows(const float* src, const std::int32_t* rows, int count, int hidden, float* h,
                   cudaStream_t stream);
 
+// dst[r] = the `values` BF16 values of row ids[r] of src (rows of `values`), r in [0, rows);
+// `values` a multiple of 8.
+void gather_bf16_rows(const __nv_bfloat16* src, const std::int32_t* ids, __nv_bfloat16* dst,
+                      int rows, int values, cudaStream_t stream);
+
+// Sets logits[r, c] = -inf for every row r with valid[r] == 0; logits is contiguous FP32
+// [rows, columns] with rows fastest.
+void mask_invalid_logit_rows(float* logits, const std::int32_t* valid, int rows, int columns,
+                             cudaStream_t stream);
+
 // The attention input of one block after its [Q; K; V; gate] product (FP32 rows of
 // 2 Hq D + 2 Hkv D): per head, Q and K normed without a gain, Q times q_scale; with inv_freq both
 // rotated by NeoX pairs (i, i + D/2) at angle position * inv_freq[i]; Q to FP32 [T][Hq][D], K and V
