@@ -41,6 +41,27 @@ inline void sum_blocks_stage(const half* k, float* sums, int src_block_base, int
                                                  stride);
 }
 
+// Resident-tail variant: block `first_block`'s rows start at slot `slot0` and advance one slot per
+// token. `stride` is the resident head stride (in half elements).
+__global__ void sum64_slots(const half* k, float* sums, int slot0, int first_block, int rows,
+                            int H, std::int64_t stride) {
+    const int b = first_block + int(blockIdx.x), h = int(blockIdx.y), d = int(threadIdx.x);
+    const int first_pos = b * 64;
+    const int slot_block = slot0 + (b - first_block) * 64;
+    float sum = 0;
+    const int end = min((b + 1) * 64, rows);
+    for (int i = first_pos; i < end; i++)
+        sum += __half2float(k[std::int64_t(h) * stride +
+                             std::int64_t(slot_block + (i - first_pos)) * 128 + d]);
+    sums[(size_t(blockIdx.x) * H + h) * 128 + d] = sum;
+}
+
+inline void sum_blocks_slots(const half* k, float* sums, int slot0, int first_block, int blocks,
+                             int rows, int H, std::int64_t stride, cudaStream_t st) {
+    if (blocks <= 0) return;
+    sum64_slots<<<dim3(blocks, H), 128, 0, st>>>(k, sums, slot0, first_block, rows, H, stride);
+}
+
 // Route format matches gather: sorted groups of four, then the implicit current partial group.
 __global__ void extend(int* ids, const int* position, int budget, int reserve) {
     const int t = *position;

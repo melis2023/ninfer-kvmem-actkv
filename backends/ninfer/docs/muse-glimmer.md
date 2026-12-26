@@ -580,6 +580,18 @@ retrieved history in view rather than the local window alone. `GLIMMER_PREFILL_C
 overrides the carried page cap (0 disables carrying) and `GLIMMER_PREFILL_PROBE_INTERVAL` overrides
 the probe interval in tokens.
 
+Decode-time re-retrieval keeps long generations aligned with the current query. The full-attention
+query rows of decoded and accepted tokens are captured in a small device ring (verification rows
+first into a temporary buffer, copied into the ring when their tokens commit). Whenever the device
+window slides, about every `--kvmem-gen-reserve` generated tokens, the Mean-K sums of the blocks
+completed since the last selection are computed from the resident F16 rows and the selector is run
+again over prompt and generated pages with the last 64 generated tokens' query rows; the refreshed
+selection replaces the prompt-end selection (keeping the `--kvmem-keep` structural pages and the
+selector's sink/recent pages), and its route is gathered before the next decode step. This lets
+pages retrieved for the model's ongoing reasoning replace pages that were only relevant to the
+original prompt. `GLIMMER_DECODE_REFRESH=0` disables the refresh, and
+`GLIMMER_DECODE_PROBE_ROWS` sets the query-row count (8 to 256, default 64).
+
 The device window is set by `--kvmem-budget` plus `--kvmem-gen-reserve` (38,848 tokens
 for 36,834 + 2,048), not by `--max-context`: on a 16 GB card 512K and 256K launches
 both hold that device window and the same workspace (631 MiB), while 256K leaves about

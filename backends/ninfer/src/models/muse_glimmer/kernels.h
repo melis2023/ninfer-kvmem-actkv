@@ -186,7 +186,20 @@ void mean_k_sum_blocks(const __half* k, float* sums, int first_block, int blocks
 // `src_block_base`; `rows` stays the absolute token frontier.
 void mean_k_sum_blocks_stage(const __half* k, float* sums, int src_block_base, int first_block,
                              int blocks, int rows, int heads, int stride, cudaStream_t stream);
+// Like mean_k_sum_blocks, for resident F16 keys at compact slots: block `first_block`'s first row
+// is at resident slot `slot0`, successive rows at successive slots.
+void mean_k_sum_blocks_slots(const __half* k, float* sums, int slot0, int first_block, int blocks,
+                             int rows, int heads, std::int64_t stride, cudaStream_t stream);
 const int* mean_k_route(int* ids, const int* pos, int budget, int reserve, cudaStream_t stream);
+
+// Decode-time retrieval query capture. `ring_slots` > 0 writes each row to slot
+// positions[row] % ring_slots; 0 writes row r to slot r (a verification staging pass).
+void capture_decode_q(const float* q, float* out, const int* positions, int rows, int q_floats,
+                      int ring_slots, cudaStream_t stream);
+// Copies the first `kept` rows of a verification staging buffer (stride `temp_rows`) into the
+// ring at slots (start_position + row) % ring_slots, for each of `layers` query groups.
+void commit_decode_q(const float* temp, float* ring, int layers, int kept, int start_position,
+                     int ring_slots, int temp_rows, int q_floats, cudaStream_t stream);
 
 struct GatherKvArgs {
     const int* coarse_pages = nullptr;

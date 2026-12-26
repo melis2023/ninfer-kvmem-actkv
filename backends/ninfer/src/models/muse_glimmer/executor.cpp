@@ -9,6 +9,7 @@
 #include "models/legacy_recall.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <chrono>
 #include <cuda_runtime_api.h>
 #include "models/muse_glimmer/lora.h"
@@ -336,6 +337,9 @@ struct Executor::Impl {
     kvmem::KvMemStoreConfig selector_config{};
     std::vector<int> selected_ids;
     DeviceBuffer mean_ids, sum_scratch, scorer_workspace, d_compact_slot, d_pos_scalar;
+    // Decode-time re-retrieval: the full-attention Q rows of recent committed generation tokens
+    // (a device ring, with a temporary buffer for verification rows copied in on commit).
+    DeviceBuffer decode_q_ring, decode_q_temp;
     // --kvmem-prefill-window: bounded F16 staging and chunk masks for full-attention prompt
     // passes (Muse KVMem with quantized KV); the opening preamble pages stay staged in every
     // window.
@@ -373,6 +377,14 @@ struct Executor::Impl {
     bool preserve_selection = false;
     bool resident_dirty = true;
     std::uint32_t resident_tail_start = 0;
+    // Decode-time re-retrieval state: at each decode pressure boundary the selector is refreshed
+    // with the Mean-K scores of the last `decode_probe_rows` generated tokens' queries.
+    bool decode_refresh = false;
+    std::uint32_t decode_probe_rows = 64;
+    std::uint32_t decode_probe_temp_rows = 0;
+    std::uint32_t decode_q_origin = 0;
+    bool decode_q_origin_valid = false;
+    std::uint64_t decode_refresh_count = 0;
     void* pinned_query = nullptr;
     std::size_t pinned_query_bytes = 0;
     kernels::TokenRows embedding;
@@ -582,6 +594,38 @@ struct Executor::Impl {
             CUDA_CHECK(cudaHostAlloc(&sum_host, sum_bytes, cudaHostAllocPortable));
             query_rows.assign(13, {});
             query_counts.assign(13, 0);
+            // Decode-time re-retrieval: on by default with KVMem. The query rows of decoded or
+            // accepted tokens are kept in a small device ring; at every decode pressure boundary
+            // the selector is refreshed from them (and the completed blocks' Mean-K sums).
+            decode_refresh = true;
+            if (const char* env = std::getenv("GLIMMER_DECODE_REFRESH")) {
+                if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0) {
+                    decode_refresh = false;
+                }
+            }
+            decode_probe_rows = 64;
+            if (const char* env = std::getenv("GLIMMER_DECODE_PROBE_ROWS")) {
+                const unsigned long parsed = std::strtoul(env, nullptr, 10);
+                if (parsed <= 256UL) { decode_probe_rows = std::uint32_t(parsed); }
+            }
+            decode_probe_rows = std::min<std::uint32_t>(decode_probe_rows, options.prefill_chunk);
+            if (decode_probe_rows < 8) { decode_refresh = false; }
+            if (decode_refresh) {
+                const std::size_t q_floats = std::size_t(query_heads) * head_dim;
+                decode_probe_temp_rows = std::max<std::uint32_t>(1U, verify_drafts + 1U);
+                const std::size_t ring_bytes =
+                    std::size_t(13) * decode_probe_rows * q_floats * sizeof(float);
+                const std::size_t temp_bytes =
+                    std::size_t(13) * decode_probe_temp_rows * q_floats * sizeof(float);
+                decode_q_ring = DeviceBuffer(ring_bytes);
+                decode_q_ring.fill(0);
+                decode_q_temp = DeviceBuffer(temp_bytes);
+                kv_bytes += ring_bytes + temp_bytes;
+            }
+            if (std::getenv("GLIMMER_AUDIT_PAGES")) {
+                std::fprintf(stderr, "Glimmer KVMem: decode refresh=%d rows=%u temp_rows=%u\n",
+                             int(decode_refresh), decode_probe_rows, decode_probe_temp_rows);
+            }
             std::fprintf(stderr,
                          "Glimmer KVMem: mean-k pages=%d sink=%u recent=%u reserve=%d lrfu=%d keep=%d prefill_window=%u\n",
                          mean_pages, options.sink_tokens, options.recent_tokens,
@@ -1378,6 +1422,9 @@ struct Executor::Impl {
         tail_page = 0;
         registered_tokens = 0;
         mean_stats_written = 0;
+        decode_q_origin = 0;
+        decode_q_origin_valid = false;
+        decode_refresh_count = 0;
         last_prompt_hash = 0;
         have_prompt_hash = false;
         preserve_selection = false;
@@ -1430,70 +1477,62 @@ struct Executor::Impl {
         resident_dirty = true;
     }
 
-    // The prompt accumulates Mean-K sums in one device buffer per layer. Only block selection
-    // needs them on the host, so copy the whole completed index once instead of synchronizing
-    // after every 512-token prompt chunk.
+    // The prompt (and decode pressures) accumulate Mean-K sums in one device buffer per layer.
+    // Only block selection needs them on the host, so copy the blocks completed since the last
+    // call once instead of synchronizing after every prompt chunk or decode step.
     void materialize_mean_stats(std::uint32_t frontier) {
         if (!mean_kv) { return; }
         const std::uint32_t blocks = frontier / 64;
         if (blocks <= mean_stats_written) { return; }
+        const std::uint32_t from = mean_stats_written;
+        const std::uint32_t count = blocks - from;
         const std::size_t width = std::size_t(kv_heads) * head_dim;
         for (std::uint32_t layer = 0; layer < 13; ++layer) {
             CUDA_CHECK(cudaMemcpyAsync(
-                sum_host + std::size_t(layer) * blocks * width,
+                sum_host + std::size_t(layer) * count * width,
                 static_cast<const float*>(sum_scratch.p) +
-                    std::size_t(layer) * mean_stats_max_blocks * width,
-                std::size_t(blocks) * width * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    (std::size_t(layer) * mean_stats_max_blocks + from) * width,
+                std::size_t(count) * width * sizeof(float), cudaMemcpyDeviceToHost, stream));
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
         for (std::uint32_t layer = 0; layer < 13; ++layer) {
-            for (std::uint32_t block = 0; block < blocks; ++block) {
-                statistics->write_layer_mean_sum(block * 64, 64, layer,
-                                                sum_host +
-                                                    (std::size_t(layer) * blocks + block) * width);
+            for (std::uint32_t j = 0; j < count; ++j) {
+                statistics->write_layer_mean_sum(
+                    (from + j) * 64, 64, layer,
+                    sum_host + (std::size_t(layer) * count + j) * width);
             }
         }
         mean_stats_written = blocks;
     }
 
-    void select_history(std::uint32_t frontier) {
-        if (!mean_kv) return;
-        if (preserve_selection && !active_pages.empty()) {
-            // Exact repeat of the previous prompt reused its KV and selection; only the route tail
-            // may need republishing after the Engine's short suffix replay.
-            upload_routes();
-            return;
-        }
-        // Selected pages are complete 64-token pages. The partially written tail is gathered as
-        // the growing decode window and is never duplicated in the selected page set.
-        const std::uint32_t blocks = frontier / 64;
-        tail_page = blocks;
+    // Score the full blocks [0, blocks) with the supplied per-layer query rows, select up to the
+    // budget with Mean-K, and refresh active_pages/sticky_pages. Used by the prompt probe and by
+    // the decode-time refresh; the caller publishes the route (upload_routes) afterwards.
+    bool apply_history_selection(std::uint32_t blocks, std::uint32_t rows_count,
+                                 const std::vector<std::vector<float>>& rows_by_layer,
+                                 bool from_decode) {
         const std::uint32_t budget = std::uint32_t(mean_pages);
-        if (std::getenv("GLIMMER_AUDIT_PAGES"))
-            std::fprintf(stderr,
-                         "GLIMMER_SELECT frontier=%u blocks=%u budget=%u query=[%u,%u) rows=%u\n",
-                         frontier, blocks, budget, query_begin, query_count,
-                         query_counts.empty() ? 0u : query_counts.front());
-        const std::uint32_t query_rows_count =
-            query_counts.empty() ? 0u : query_counts.front();
-        const bool complete_query = query_rows_count > 0 && query_counts.size() == 13 &&
-            std::all_of(query_counts.begin(), query_counts.end(),
-                        [&](std::uint32_t n) { return n == query_rows_count; });
+        const std::size_t q_width = std::size_t(query_heads) * head_dim;
+        const bool complete_query = rows_count > 0 && rows_by_layer.size() == 13 &&
+            std::all_of(rows_by_layer.begin(), rows_by_layer.end(), [&](const auto& rows) {
+                return rows.size() == std::size_t(rows_count) * q_width;
+            });
         std::vector<double> page_scores;
+        bool scored = false;
         if (blocks > budget && complete_query) {
             const std::vector<std::uint32_t> mandatory =
                 options.kvmem_keep ? keep_mandatory_pages(blocks, budget)
                                    : std::vector<std::uint32_t>{};
             const auto stats_start = std::chrono::steady_clock::now();
-            materialize_mean_stats(frontier);
+            materialize_mean_stats(blocks * 64);
             const auto stats_end = std::chrono::steady_clock::now();
             const auto frame = kvmem::query_score_frame(std::uint64_t(blocks) * 64, 64, budget,
                                                         selector_config.sink_blocks,
                                                         selector_config.recent_blocks, mandatory);
-            const std::vector<std::uint32_t> counts(13, query_rows_count);
+            const std::vector<std::uint32_t> counts(13, rows_count);
             std::vector<const float*> rows(13);
-            for (std::size_t i = 0; i < 13; ++i) rows[i] = query_rows[i].data();
-            const kvmem::PageQueryView view{nullptr, counts.data(), 13, query_rows_count,
+            for (std::size_t i = 0; i < 13; ++i) rows[i] = rows_by_layer[i].data();
+            const kvmem::PageQueryView view{nullptr, counts.data(), 13, rows_count,
                                             std::uint32_t(query_heads), std::uint32_t(kv_heads),
                                             std::uint32_t(head_dim), rows.data()};
             const auto scores = legacy_scores(*statistics, query_scorer.get(), frame, view,
@@ -1514,23 +1553,30 @@ struct Executor::Impl {
             selector->commit_retrieval_round();
             if (std::getenv("GLIMMER_AUDIT_PAGES")) {
                 const auto score_end = std::chrono::steady_clock::now();
-                std::fprintf(stderr, "GLIMMER_SELECT_TIMING stats=%.1fms score=%.1fms\n",
+                std::fprintf(stderr, "GLIMMER_SELECT_TIMING%s stats=%.1fms score=%.1fms\n",
+                             from_decode ? "_DECODE" : "",
                              std::chrono::duration<double, std::milli>(stats_end - stats_start).count(),
                              std::chrono::duration<double, std::milli>(score_end - stats_end).count());
             }
             if (!pages.empty()) {
                 active_pages.assign(pages.begin(), pages.end());
-                page_scores = selection_scores;
+                page_scores = std::move(selection_scores);
+                scored = true;
             }
-        } else if (blocks > budget && options.kvmem_keep) {
-            active_pages = keep_fallback_pages(blocks, budget);
-        } else {
-            active_pages.clear();
-            for (std::uint32_t i = 0; i < std::min(blocks, budget); ++i) active_pages.push_back(i);
+        }
+        if (!scored) {
+            if (blocks > budget && options.kvmem_keep) {
+                active_pages = keep_fallback_pages(blocks, budget);
+            } else {
+                active_pages.clear();
+                for (std::uint32_t i = 0; i < std::min(blocks, budget); ++i) {
+                    active_pages.push_back(i);
+                }
+            }
         }
         // The hot-page pool: pages selected for the current query that are not otherwise pinned
         // by keep/sink/recent. Decode pressure preserves up to 45% of the budget of them, so long
-        // generations keep seeing the distant pages retrieved at prompt end.
+        // generations keep seeing the distant pages retrieved for the latest query.
         sticky_pages.clear();
         if (!page_scores.empty()) {
             const auto pinned = [&](std::uint32_t page) {
@@ -1563,6 +1609,30 @@ struct Executor::Impl {
                 sticky_pages.push_back(page);
             }
         }
+        return complete_query && blocks > budget;
+    }
+
+    void select_history(std::uint32_t frontier) {
+        if (!mean_kv) return;
+        if (preserve_selection && !active_pages.empty()) {
+            // Exact repeat of the previous prompt reused its KV and selection; only the route tail
+            // may need republishing after the Engine's short suffix replay.
+            upload_routes();
+            return;
+        }
+        // Selected pages are complete 64-token pages. The partially written tail is gathered as
+        // the growing decode window and is never duplicated in the selected page set.
+        const std::uint32_t blocks = frontier / 64;
+        tail_page = blocks;
+        const std::uint32_t budget = std::uint32_t(mean_pages);
+        if (std::getenv("GLIMMER_AUDIT_PAGES"))
+            std::fprintf(stderr,
+                         "GLIMMER_SELECT frontier=%u blocks=%u budget=%u query=[%u,%u) rows=%u\n",
+                         frontier, blocks, budget, query_begin, query_count,
+                         query_counts.empty() ? 0u : query_counts.front());
+        const std::uint32_t query_rows_count =
+            query_counts.empty() ? 0u : query_counts.front();
+        apply_history_selection(blocks, query_rows_count, query_rows, false);
         if (std::getenv("GLIMMER_AUDIT_PAGES") && !active_pages.empty()) {
             std::fprintf(stderr, "GLIMMER_PAGES selected=%zu first=%u last=%u has0=%d\n",
                          active_pages.size(), active_pages.front(), active_pages.back(),
@@ -1684,32 +1754,129 @@ struct Executor::Impl {
         resident_tail_start = end_pos;
     }
 
+    // The complete blocks since the last materialization still have all their rows in the resident
+    // tail (positions [tail_page * 64, position)); fold their F16 keys into the Mean-K index so the
+    // decode-time refresh can score generated history as well as the prompt.
+    void materialize_resident_means(std::uint32_t position) {
+        if (!decode_refresh || kv_heads <= 0) { return; }
+        const std::uint32_t blocks = position / 64;
+        if (blocks <= mean_stats_written) { return; }
+        const std::uint32_t from = mean_stats_written;
+        const std::uint32_t count = blocks - from;
+        const std::uint32_t base = tail_page * 64;
+        const std::uint32_t keep = std::min(base, std::uint32_t(mean_pages * 64));
+        const int slot0 =
+            int(std::int64_t(keep) + std::int64_t(from) * 64 - std::int64_t(base));
+        const std::size_t width = std::size_t(kv_heads) * head_dim;
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            const LayerPlan& p = layers[li];
+            if (!p.full) { continue; }
+            const std::size_t layer = li / 4;
+            if (layer >= 13) { continue; }
+            kernels::mean_k_sum_blocks_slots(
+                static_cast<const __half*>(p.res_k.p),
+                static_cast<float*>(sum_scratch.p) +
+                    (layer * mean_stats_max_blocks + from) * width,
+                slot0, int(from), int(count), int(position), kv_heads, gather_head_stride, stream);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        materialize_mean_stats(position);
+    }
+
+    // Re-select the active pages from the Q rows of the last generated tokens at a decode pressure
+    // boundary, so long generations follow the current query instead of the prompt-end selection.
+    bool refresh_decode_selection(std::uint32_t position) {
+        if (!decode_refresh || !decode_q_origin_valid || decode_q_ring.p == nullptr ||
+            position <= decode_q_origin) {
+            return false;
+        }
+        const std::uint32_t blocks = position / 64;
+        const std::uint32_t budget = std::uint32_t(mean_pages);
+        if (blocks <= budget) { return false; }
+        const std::uint32_t generated = position - decode_q_origin;
+        const std::uint32_t rows = std::min<std::uint32_t>(decode_probe_rows, generated);
+        if (rows == 0) { return false; }
+        if (blocks * 64 > registered_tokens) {
+            selector->register_append(blocks * 64 - registered_tokens);
+            registered_tokens = blocks * 64;
+        }
+        if (selector->block_count() != blocks) { return false; }
+        const std::size_t q_floats = std::size_t(query_heads) * head_dim;
+        const std::size_t count = std::size_t(rows) * q_floats;
+        std::vector<std::vector<float>> rows_by_layer(13);
+        for (auto& layer_rows : rows_by_layer) { layer_rows.resize(count); }
+        const std::uint32_t first = position - rows;
+        std::vector<std::uint32_t> slots(rows);
+        for (std::uint32_t i = 0; i < rows; ++i) {
+            slots[i] = std::uint32_t(first + i) % decode_probe_rows;
+        }
+        for (std::size_t layer = 0; layer < 13; ++layer) {
+            const float* ring_layer = static_cast<const float*>(decode_q_ring.p) +
+                layer * std::size_t(decode_probe_rows) * q_floats;
+            CUDA_CHECK(cudaMemcpyAsync(query_host, ring_layer,
+                                       std::size_t(decode_probe_rows) * q_floats * sizeof(float),
+                                       cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            for (std::uint32_t i = 0; i < rows; ++i) {
+                std::memcpy(rows_by_layer[layer].data() + std::size_t(i) * q_floats,
+                            query_host + std::size_t(slots[i]) * q_floats,
+                            q_floats * sizeof(float));
+            }
+        }
+        if (std::getenv("GLIMMER_AUDIT_PAGES")) {
+            std::fprintf(stderr,
+                         "GLIMMER_DECODE_SELECT position=%u blocks=%u budget=%u query=[%u,%u) rows=%u\n",
+                         position, blocks, budget, first, first + rows, rows);
+        }
+        const bool applied = apply_history_selection(blocks, rows, rows_by_layer, true);
+        if (applied) {
+            ++decode_refresh_count;
+            if (std::getenv("GLIMMER_AUDIT_PAGES") && !active_pages.empty()) {
+                std::fprintf(stderr,
+                             "GLIMMER_DECODE_PAGES selected=%zu first=%u last=%u has0=%d\n",
+                             active_pages.size(), active_pages.front(), active_pages.back(),
+                             int(std::find(active_pages.begin(), active_pages.end(), 0u) !=
+                                 active_pages.end()));
+            }
+            return true;
+        }
+        return false;
+    }
+
     void ensure_decode_room(std::uint32_t position) {
         if (!mean_kv) { return; }
         if (position / 64 < tail_page + std::uint32_t(generation_window / 64)) { return; }
         flush_resident_tail(position);
-        for (std::uint32_t page = tail_page; page < position / 64; ++page) {
-            active_pages.push_back(page);
+        const std::uint32_t new_tail = position / 64;
+        bool refreshed = false;
+        if (decode_refresh) {
+            materialize_resident_means(position);
+            if (new_tail > tail_page) { refreshed = refresh_decode_selection(position); }
         }
-        std::sort(active_pages.begin(), active_pages.end());
-        active_pages.erase(std::unique(active_pages.begin(), active_pages.end()),
-                           active_pages.end());
-        if (active_pages.size() > std::size_t(mean_pages)) {
-            if (options.kvmem_keep) {
-                active_pages = keep_decode_pages(position / 64, std::uint32_t(mean_pages),
-                                                 active_pages);
-            } else {
-                const std::size_t sink =
-                    std::min<std::size_t>(selector_config.sink_blocks, mean_pages);
-                std::vector<std::uint32_t> kept(active_pages.begin(),
-                                                 active_pages.begin() + std::ptrdiff_t(sink));
-                const std::size_t recent = std::size_t(mean_pages) - sink;
-                kept.insert(kept.end(),
-                            active_pages.end() - std::ptrdiff_t(recent), active_pages.end());
-                active_pages = std::move(kept);
+        if (!refreshed) {
+            for (std::uint32_t page = tail_page; page < new_tail; ++page) {
+                active_pages.push_back(page);
+            }
+            std::sort(active_pages.begin(), active_pages.end());
+            active_pages.erase(std::unique(active_pages.begin(), active_pages.end()),
+                               active_pages.end());
+            if (active_pages.size() > std::size_t(mean_pages)) {
+                if (options.kvmem_keep) {
+                    active_pages = keep_decode_pages(new_tail, std::uint32_t(mean_pages),
+                                                     active_pages);
+                } else {
+                    const std::size_t sink =
+                        std::min<std::size_t>(selector_config.sink_blocks, mean_pages);
+                    std::vector<std::uint32_t> kept(active_pages.begin(),
+                                                     active_pages.begin() + std::ptrdiff_t(sink));
+                    const std::size_t recent = std::size_t(mean_pages) - sink;
+                    kept.insert(kept.end(),
+                                active_pages.end() - std::ptrdiff_t(recent), active_pages.end());
+                    active_pages = std::move(kept);
+                }
             }
         }
-        tail_page = position / 64;
+        tail_page = new_tail;
         if (std::getenv("GLIMMER_AUDIT_KEEP")) {
             const auto contains = [](const std::vector<std::uint32_t>& pages, std::uint32_t page) {
                 return std::binary_search(pages.begin(), pages.end(), page);
@@ -1727,8 +1894,8 @@ struct Executor::Impl {
         }
         upload_routes();
         if (std::getenv("GLIMMER_AUDIT_PAGES")) {
-            std::fprintf(stderr, "GLIMMER_PRESSURE position=%u pages=%zu tail=%u\n", position,
-                         active_pages.size(), tail_page);
+            std::fprintf(stderr, "GLIMMER_PRESSURE position=%u pages=%zu tail=%u refreshed=%d\n",
+                         position, active_pages.size(), tail_page, int(refreshed));
         }
     }
 
@@ -2774,6 +2941,8 @@ struct Executor::Impl {
              std::uint64_t(first) + std::uint64_t(t) >= prefill_next_probe);
         if (!final_probe && !periodic_probe) {
             pass(pieces, tokens, branches, shared);
+            decode_q_origin       = positions[sequence];
+            decode_q_origin_valid = true;
             return;
         }
         // The final prompt chunk runs a probe pass with the bounded window to obtain the request's
@@ -2858,6 +3027,8 @@ struct Executor::Impl {
         prefill_extra_pages = active_pages;
         pass(pieces, tokens, branches, shared);
         prefill_extra_pages.clear();
+        decode_q_origin       = positions[sequence];
+        decode_q_origin_valid = true;
     }
 
     void forward_pieces(std::span<const PromptPiece> in) {
@@ -2888,6 +3059,10 @@ struct Executor::Impl {
             for (const PromptPiece& piece : in) { note_dflash_prompt(piece.tokens); }
         }
         pass(pieces, tokens, {}, 0);
+        for (const PromptPiece& piece : in) {
+            decode_q_origin       = positions[piece.sequence];
+            decode_q_origin_valid = true;
+        }
     }
 
     // Executor::score: chunks of one head call's rows. A rank past 0 runs the same chunks and
@@ -3757,6 +3932,26 @@ struct Executor::Impl {
                                        gather_head_stride, stream);
                 ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream);
             }
+            if (decode_refresh && p.full && !tree) {
+                const std::size_t qf = std::size_t(q_floats);
+                const std::size_t qlayer = li / 4;
+                if (qlayer < 13) {
+                    if (keep) {
+                        kernels::capture_decode_q(
+                            q,
+                            static_cast<float*>(decode_q_ring.p) +
+                                qlayer * std::size_t(decode_probe_rows) * qf,
+                            static_cast<const int*>(d_positions.p), b, q_floats,
+                            int(decode_probe_rows), stream);
+                    } else if (b <= int(decode_probe_temp_rows)) {
+                        kernels::capture_decode_q(
+                            q,
+                            static_cast<float*>(decode_q_temp.p) +
+                                qlayer * std::size_t(decode_probe_temp_rows) * qf,
+                            static_cast<const int*>(d_positions.p), b, q_floats, 0, stream);
+                    }
+                }
+            }
             auto* gated = static_cast<__nv_bfloat16*>(
                 workspace->alloc_bytes(std::size_t(b) * q_floats * 2).data);
             if (seals) {
@@ -3994,6 +4189,14 @@ struct Executor::Impl {
             if (spine) {
                 spine->commit(spine->lane(s), positions[s], std::uint32_t(column), kept[j],
                               stream);
+            }
+            if (decode_refresh && sequences.size() == 1 && decode_q_temp.p != nullptr &&
+                decode_q_ring.p != nullptr) {
+                kernels::commit_decode_q(
+                    static_cast<const float*>(decode_q_temp.p),
+                    static_cast<float*>(decode_q_ring.p), 13, int(kept[j]), int(positions[s]),
+                    int(decode_probe_rows), int(decode_probe_temp_rows),
+                    query_heads * head_dim, stream);
             }
             seal_rows(s, positions[s], positions[s] + kept[j]);
             positions[s] += kept[j];
@@ -4262,6 +4465,8 @@ struct Executor::Impl {
         lora_keys.at(sequence) = image.lora;
         image_floors.loaded(sequence);
         ring_floor.at(sequence) = image.position;
+        decode_q_origin         = image.position;
+        decode_q_origin_valid   = true;
     }
 
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
@@ -4276,6 +4481,8 @@ struct Executor::Impl {
         lora_keys[sequence] = from.lora;
         image_floors.lower(sequence, from.position);
         ring_floor[sequence] = from.position;
+        decode_q_origin      = from.position;
+        decode_q_origin_valid = true;
     }
 
     // A position's window lies in the rings while the sequence has written fewer positions past
@@ -4302,6 +4509,8 @@ struct Executor::Impl {
         }
         positions[sequence] = at - tokens;
         image_floors.lower(sequence, at - tokens);
+        decode_q_origin        = at - tokens;
+        decode_q_origin_valid  = true;
         return true;
     }
 };

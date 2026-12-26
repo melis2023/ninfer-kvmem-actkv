@@ -1276,6 +1276,53 @@ void rotate_k_rows(__half* k, const int* slots, int rows, int kv_heads,
     check_launch("rotate_k_rows");
 }
 
+__global__ void capture_decode_q_kernel(const float* q, float* out, const int* positions, int rows,
+                                        int q_floats, int ring_slots) {
+    const int r = int(blockIdx.y);
+    if (r >= rows) { return; }
+    const int slot = ring_slots > 0 ? positions[r] % ring_slots : r;
+    const float* src = q + std::size_t(r) * q_floats;
+    float* dst       = out + std::size_t(slot) * q_floats;
+    for (int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x); i < q_floats;
+         i += int(blockDim.x) * int(gridDim.x)) {
+        dst[i] = src[i];
+    }
+}
+
+void capture_decode_q(const float* q, float* out, const int* positions, int rows, int q_floats,
+                      int ring_slots, cudaStream_t stream) {
+    if (!q || !out || rows <= 0 || q_floats <= 0) { return; }
+    const int blocks = (q_floats + 255) / 256;
+    capture_decode_q_kernel<<<dim3(blocks, rows), 256, 0, stream>>>(q, out, positions, rows,
+                                                                    q_floats, ring_slots);
+    check_launch("capture_decode_q");
+}
+
+__global__ void commit_decode_q_kernel(const float* temp, float* ring, int layers, int kept,
+                                       int start_position, int ring_slots, int temp_rows,
+                                       int q_floats) {
+    const int r = int(blockIdx.x);
+    const int layer = int(blockIdx.y);
+    if (r >= kept || layer >= layers) { return; }
+    const int slot = (start_position + r) % ring_slots;
+    const float* src =
+        temp + (std::size_t(layer) * std::size_t(temp_rows) + std::size_t(r)) * q_floats;
+    float* dst = ring + (std::size_t(layer) * std::size_t(ring_slots) + std::size_t(slot)) *
+                           std::size_t(q_floats);
+    for (int i = int(threadIdx.x); i < q_floats; i += int(blockDim.x)) { dst[i] = src[i]; }
+}
+
+void commit_decode_q(const float* temp, float* ring, int layers, int kept, int start_position,
+                     int ring_slots, int temp_rows, int q_floats, cudaStream_t stream) {
+    if (!temp || !ring || layers <= 0 || kept <= 0 || ring_slots <= 0 || temp_rows <= 0 ||
+        q_floats <= 0) {
+        return;
+    }
+    commit_decode_q_kernel<<<dim3(kept, layers), 256, 0, stream>>>(
+        temp, ring, layers, kept, start_position, ring_slots, temp_rows, q_floats);
+    check_launch("commit_decode_q");
+}
+
 } // namespace ninfer::models::muse_glimmer::kernels
 
 #include "mean_k.cuh"
@@ -1290,6 +1337,11 @@ void mean_k_sum_blocks_stage(const __half* k, float* sums, int src_block_base, i
                              int blocks, int rows, int heads, int stride, cudaStream_t stream) {
     glimmer_mean::sum_blocks_stage(reinterpret_cast<const half*>(k), sums, src_block_base,
                                    first_block, blocks, rows, heads, stride, stream);
+}
+void mean_k_sum_blocks_slots(const __half* k, float* sums, int slot0, int first_block, int blocks,
+                             int rows, int heads, std::int64_t stride, cudaStream_t stream) {
+    glimmer_mean::sum_blocks_slots(reinterpret_cast<const half*>(k), sums, slot0, first_block,
+                                   blocks, rows, heads, stride, stream);
 }
 const int* mean_k_route(int* ids, const int* pos, int budget, int reserve, cudaStream_t stream) {
     return glimmer_mean::route(ids, pos, budget, reserve, stream);
