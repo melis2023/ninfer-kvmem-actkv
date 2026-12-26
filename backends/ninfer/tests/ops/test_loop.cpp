@@ -931,6 +931,126 @@ int run_stack_cd(std::int32_t streams, std::int32_t hidden, std::int32_t groups,
     return failures;
 }
 
+// --- the halting head --------------------------------------------------------------------------
+
+// The depth a column takes after `pass`, by the formula in FP64, and the columns ops that read it,
+// bit for bit. The threshold lies apart from every column's logit by more than its FP32 error. The
+// head's first pass (`starts`) finds other calls' depths in the buffer, a later one the columns
+// that earlier passes settled.
+int run_halt(std::int32_t streams, std::int32_t hidden, std::int32_t columns, std::int32_t pass,
+             bool starts, std::uint32_t seed) {
+    const std::int32_t width = streams * hidden;
+    const std::string label  = "loop_stack_halt S=" + std::to_string(streams) + " H=" +
+                              std::to_string(hidden) + " T=" + std::to_string(columns) + " pass=" +
+                              std::to_string(pass) + (starts ? " starting" : "");
+    auto state = uniform(std::size_t(width) * columns, seed, -10.0F, 10.0F);
+    // A column of zeros: the epsilon alone keeps its RMS.
+    if (columns > 2) { std::fill_n(state.begin() + width, width, 0.0F); }
+    const auto weight = uniform(hidden, seed + 1, -0.02F, 0.02F);
+    const auto mix    = uniform(streams, seed + 2, -0.5F, 0.5F);
+    const std::vector<float> bias{0.001F};
+    std::vector<double> logit(columns);
+    for (std::int32_t t = 0; t < columns; ++t) {
+        double squares = 0, dot = 0;
+        for (std::int32_t i = 0; i < hidden; ++i) {
+            double c = 0;
+            for (std::int32_t s = 0; s < streams; ++s) {
+                c += double(mix[s]) * state[(std::size_t(t) * streams + s) * hidden + i];
+            }
+            squares += c * c;
+            dot += c * weight[i];
+        }
+        logit[t] = dot / std::sqrt(squares / hidden + 1e-6) + bias[0];
+    }
+    // The threshold in the middle of the widest gap between two logits (half the columns halt).
+    auto sorted = logit;
+    std::sort(sorted.begin(), sorted.end());
+    double threshold = sorted[0] - 1.0;
+    double gap       = 0;
+    for (std::size_t i = sorted.size() / 4; i + 1 < sorted.size(); ++i) {
+        if (sorted[i + 1] - sorted[i] > gap) {
+            gap       = sorted[i + 1] - sorted[i];
+            threshold = 0.5 * (sorted[i + 1] + sorted[i]);
+        }
+    }
+    int failures = 0;
+    if (columns > 1 && gap < 1e-4) {
+        std::cerr << label << ": the columns' logits lie too close to test\n";
+        ++failures;
+    }
+    std::vector<int> depth(columns), expected(columns);
+    for (std::int32_t t = 0; t < columns; ++t) {
+        depth[t]     = starts ? 7 - t % 8 : t % 3 == 0 ? 1 + t % (pass - 1) : 0;
+        const int at = starts ? 0 : depth[t];
+        expected[t]  = at == 0 && logit[t] >= threshold ? pass : at;
+    }
+    DeviceBuffer ds = to_device_f32(state), dw = to_device_f32(weight), dl = to_device_f32(mix),
+                 db = to_device_f32(bias), dd = to_device_i32(depth);
+    Tensor depths(dd.p, DType::I32, {columns});
+    const Tensor st(ds.p, DType::FP32, {width, columns});
+    ops::loop_stack_halt(st,
+                         {.weight  = Tensor(dw.p, DType::FP32, {hidden}),
+                          .streams = Tensor(dl.p, DType::FP32, {streams}),
+                          .bias    = Tensor(db.p, DType::FP32, {1})},
+                         float(threshold), pass, starts, depths, nullptr);
+    std::vector<int> got(columns);
+    cuda_synchronize();
+    cuda_check(cudaMemcpy(got.data(), dd.p, got.size() * sizeof(int), cudaMemcpyDeviceToHost),
+               "copy the depths");
+    if (got != expected) {
+        std::cerr << label << ": a depth differs from the formula's\n";
+        ++failures;
+    }
+
+    // The columns settled at this pass: copied, cleared, and their lanes.
+    const auto before = uniform(std::size_t(width) * columns, seed + 3, -1.0F, 1.0F);
+    const auto u      = uniform(std::size_t(24) * columns, seed + 4, -1.0F, 1.0F);
+    const std::vector<int> lanes{2, 0, 1};
+    DeviceBuffer into = to_device_f32(before), du = to_device_f32(u), dn = to_device_i32(lanes);
+    DeviceBuffer drows(std::size_t(columns) * sizeof(int));
+    Tensor destination(into.p, DType::FP32, {width, columns}), ut(du.p, DType::FP32, {24, columns}),
+        rows(drows.p, DType::I32, {columns});
+    const std::int32_t row_width = (columns + 2) / 3;
+    const ops::LoopDepthColumns selected{depths, pass, pass};
+    ops::loop_copy_columns(st, selected, destination, nullptr);
+    ops::loop_clear_columns(ut, {depths, 1, pass}, nullptr);
+    ops::loop_column_lanes({.lane_omega = {},
+                            .rows       = Tensor(dn.p, DType::I32, {3}),
+                            .row_width  = row_width},
+                           selected, rows, nullptr);
+    cuda_synchronize();
+    std::vector<float> copied(before.size()), cleared(u.size());
+    std::vector<int> own(columns);
+    const auto fetch = [](auto& to, const DeviceBuffer& from) {
+        cuda_check(cudaMemcpy(to.data(), from.p, to.size() * 4, cudaMemcpyDeviceToHost),
+                   "copy a result");
+    };
+    fetch(copied, into);
+    fetch(cleared, du);
+    fetch(own, drows);
+    for (std::int32_t t = 0; t < columns; ++t) {
+        const bool here  = expected[t] == pass;
+        const auto* want = (here ? state : before).data() + std::size_t(t) * width;
+        if (!std::equal(want, want + width, copied.begin() + std::ptrdiff_t(t) * width)) {
+            std::cerr << label << ": loop_copy_columns, column " << t << '\n';
+            ++failures;
+        }
+        for (std::int32_t r = 0; r < 24; ++r) {
+            const std::size_t i = std::size_t(t) * 24 + r;
+            if (cleared[i] != (expected[t] >= 1 ? 0.0F : u[i])) {
+                std::cerr << label << ": loop_clear_columns, column " << t << '\n';
+                ++failures;
+                break;
+            }
+        }
+        if (own[t] != (here ? lanes[t / row_width] : -1)) {
+            std::cerr << label << ": loop_column_lanes, column " << t << '\n';
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 // --- lowrank_expand_add_many ----------------------------------------------------------------
 
 // Several expansions of one u in one launch against one lowrank_expand_add call each, byte for
@@ -1483,6 +1603,21 @@ int run_refusals() {
                                        .rows = Tensor(row.p, DType::I32, {4}), .row_width = 1};
         ops::loop_stack_cd_hidden(mt, Tensor(r.p, DType::FP32, {64, 4}), 3, omega, true, nullptr);
     });
+    refuse("loop_stack_halt streams apart from the state", [&] {
+        DeviceBuffer s(64 * 4 * 4), at(16);
+        Tensor depth(at.p, DType::I32, {4});
+        ops::loop_stack_halt(Tensor(s.p, DType::FP32, {64, 4}),
+                             {.weight  = Tensor(f.p, DType::FP32, {16}),
+                              .streams = Tensor(f.p, DType::FP32, {3}),
+                              .bias    = Tensor(f.p, DType::FP32, {1})},
+                             0.0F, 1, true, depth, nullptr);
+    });
+    refuse("loop_copy_columns depth too short", [&] {
+        DeviceBuffer s(64 * 4 * 4), d(64 * 4 * 4), at(16);
+        Tensor destination(d.p, DType::FP32, {64, 4});
+        ops::loop_copy_columns(Tensor(s.p, DType::FP32, {64, 4}),
+                               {Tensor(at.p, DType::I32, {3}), 1, 1}, destination, nullptr);
+    });
     refuse("loop_cd_logits reference aliases z", [&] {
         DeviceBuffer lane(4), row(4);
         const ops::LoopLaneOmega omega{.lane_omega = Tensor(lane.p, DType::FP32, {1}),
@@ -1622,6 +1757,15 @@ int main() {
     failures += run_stack_cd(4, 2560, 1, 4, {0.15F, 0.0F}, {0, 1, 0, 3}, true, 128);
     failures += run_stack_cd(4, 2560, 4, 3, {0.3F}, {0, 0, 0}, true, 129);
     failures += run_stack_cd(4, 2560, 1, 2, {-0.2F}, {0, 0}, false, 130);
+    // DeepSeek-V4.1's halting head: decode, verification and prompt widths from its first pass on
+    // (the first or the second); ragged streams.
+    for (const std::int32_t columns : {1, 8, 70}) {
+        failures += run_halt(4, 5120, columns, 1, true, 180 + columns);
+        failures += run_halt(4, 5120, columns, 2, true, 190 + columns);
+        failures += run_halt(4, 5120, columns, 2, false, 200 + columns);
+        failures += run_halt(4, 5120, columns, 3, false, 210 + columns);
+    }
+    failures += run_halt(3, 20, 9, 2, false, 220);
     failures += run_cd(5120, 6, 1, {0.15F, 0.0F, 0.3F}, {0, 1, 2, 0, 5, 2}, true, 50);
     failures += run_cd(5120, 8, 2, {0.15F}, {0, 0, 0, 0}, true, 51);
     failures += run_cd(5120, 3, 1, {-0.2F, 0.4F}, {0, 1, 1}, false, 52);

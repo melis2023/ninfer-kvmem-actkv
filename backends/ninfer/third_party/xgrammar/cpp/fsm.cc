@@ -1062,11 +1062,14 @@ FSMWithStartEnd FSMWithStartEnd::Plus() const {
 }
 
 FSMWithStartEnd FSMWithStartEnd::Optional() const {
+  // The empty match starts and ends in a state that nothing leads back to. From start_ an edge to
+  // the end would also be open to a repetition at the start, `(a+b)?` after each `a`.
   FSM fsm = fsm_.Copy();
-  if (!ends_.empty()) {
-    fsm.AddEpsilonEdge(start_, ends_.front());
-  }
-  return FSMWithStartEnd(fsm, start_, ends_);
+  const auto new_start = fsm.AddState();
+  fsm.AddEpsilonEdge(new_start, start_);
+  std::vector<int32_t> ends = ends_;
+  ends.push_back(new_start);
+  return FSMWithStartEnd(fsm, new_start, std::move(ends));
 }
 
 Result<FSMWithStartEnd> FSMWithStartEnd::Not(int max_result_num_states) const {

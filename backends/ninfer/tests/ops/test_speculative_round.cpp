@@ -513,7 +513,7 @@ struct SparseAcceptSuite {
                     oracle_uniform(configs[static_cast<std::size_t>(row)].seed,
                                    initial_lengths[static_cast<std::size_t>(row)] + column + 1,
                                    ops::kSamplePurposeSpeculativeAccept);
-                if (p >= q || uniform * q < p) {
+                if (q > 0 && (p >= q || uniform * q < p)) {
                     ++accepted_count;
                     continue;
                 }
@@ -1079,6 +1079,46 @@ struct SparseAcceptSuite {
                 std::to_string(kSparseDrafts) + (stochastic ? " stochastic" : " greedy"),
             targets, logits, drafts, ids, q, extents, lengths, anchors, configs, history, {false},
             nullptr, mtp_onehot);
+    }
+
+    // A draft whose stored proposal probability is 0, which a draw proposes when rounding ends it
+    // past the last kept candidate. No probability of the target licenses it: the even rows give it
+    // one, the odd rows none.
+    int impossible_draft_case() {
+        std::vector<int> targets(kSparseColumns * kSparseBatch, 500),
+            drafts(kSparseDrafts * kSparseBatch, 515);
+        std::vector<std::uint16_t> logits(static_cast<std::size_t>(kSparsePhysicalRows) *
+                                              kSparseColumns * kSparseBatch,
+                                          f32_to_bf16(-20.0f));
+        std::vector<int> ids(kSparseCandidates * kSparseDrafts * kSparseBatch),
+            extents(kSparseBatch, kSparseDrafts), lengths(kSparseBatch, 7000),
+            anchors(kSparseBatch, -1);
+        std::vector<float> q(ids.size(), 0.0f);
+        std::vector<ops::SamplingConfig> configs(kSparseBatch);
+        std::vector<int> history(kSparseTokenDomain * kSparseBatch, 0);
+        for (int row = 0; row < kSparseBatch; ++row) {
+            configs[row].temperature = 1.0f;
+            configs[row].top_k       = 4;
+            configs[row].seed        = 811 + row;
+            for (int col = 0; col < kSparseDrafts; ++col) {
+                const int base = sparse_candidate_index(row, col, 0);
+                for (int rank = 0; rank < 16; ++rank) {
+                    ids[base + rank] = 500 + rank;
+                    q[base + rank]   = rank < 15 ? 1.0f / 15.0f : 0.0f;
+                }
+            }
+            for (int col = 0; col < kSparseColumns; ++col) {
+                for (int rank = 0; rank < 4; ++rank) {
+                    logits[sparse_logit_index(row, col, 500 + rank)] =
+                        f32_to_bf16(2.0f - 0.25f * float(rank));
+                }
+                if (row % 2 == 0) { logits[sparse_logit_index(row, col, 515)] = f32_to_bf16(1.75f); }
+            }
+        }
+        return execute_sparse_accept_case(
+            "sparse draft of probability 0, K=" + std::to_string(kSparseDrafts) +
+                " B=" + std::to_string(kSparseBatch),
+            targets, logits, drafts, ids, q, extents, lengths, anchors, configs, history, {false});
     }
 
     int sparse_general_mixed_case() {
@@ -2385,6 +2425,7 @@ int main(int argc, char** argv) {
     for (int k : {1, 5, 15}) {
         for (int batch : {1, 8}) {
             failures += SparseAcceptSuite(k, batch).generated_general_case(true);
+            failures += SparseAcceptSuite(k, batch).impossible_draft_case();
         }
     }
     failures += deterministic_sampling_case();

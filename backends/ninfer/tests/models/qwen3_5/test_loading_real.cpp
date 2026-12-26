@@ -239,6 +239,15 @@ int main(int argc, char** argv) {
             artifact::Reader reader(path);
             auto plan = qwen::plan_load(reader, options);
             check_selection(plan, options);
+            if (options.vision && plan.config().vision) {
+                // The overlay tail takes the device weights of any drafter, also of one that keeps
+                // part of its weights in host memory (DFlash2's selector codebooks).
+                LoadOptions overlay      = options;
+                overlay.vision_residency = VisionResidency::Overlay;
+                const auto streamed      = qwen::plan_load(reader, overlay, path);
+                require(streamed.materialization().evictable_tail_bytes > 0,
+                        "an overlay Vision plan has nothing to lend");
+            }
             {
                 // The default pipeline split follows each device's free memory, and the first stage
                 // also holds the embedding and head.

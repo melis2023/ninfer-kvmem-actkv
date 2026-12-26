@@ -15,6 +15,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -43,6 +44,10 @@ struct OpenAIResponsesPromptRequest {
     std::optional<std::string> prompt_cache_key;
     std::optional<std::string> reasoning_summary;
 };
+
+// What `reasoning.encrypted_content` starts with when this server wrote it; the raw reasoning
+// follows. Other servers' values carry no such mark and stay opaque.
+inline constexpr std::string_view kReasoningMirror = "ninfer-reasoning-v1:";
 
 struct OpenAIResponsesCreateRequest {
     OpenAIResponsesPromptRequest prompt;

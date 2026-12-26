@@ -222,15 +222,14 @@ struct Geometry {
 constexpr Geometry kGeometries[] = {
     {"d256-h24-kv4", 24, 4},
     {"d256-h16-kv2", 16, 2},
+    {"d256-h16-kv4", 16, 4},
 };
 
-// Tensor-parallel shares of those two: one rank's run of KV heads with the query heads that read
-// them.
+// Tensor-parallel shares of those: one rank's run of KV heads with the query heads that read them.
+// Eight query heads over two KV heads are also Qwen3.5's 2B and 0.8B.
 constexpr Geometry kShareGeometries[] = {
-    {"d256-h18-kv3", 18, 3},
-    {"d256-h12-kv2", 12, 2},
-    {"d256-h6-kv1", 6, 1},
-    {"d256-h8-kv1", 8, 1},
+    {"d256-h18-kv3", 18, 3}, {"d256-h12-kv2", 12, 2}, {"d256-h6-kv1", 6, 1}, {"d256-h8-kv1", 8, 1},
+    {"d256-h12-kv3", 12, 3}, {"d256-h8-kv2", 8, 2},   {"d256-h4-kv1", 4, 1},
 };
 
 ops::AttentionHeadGeometry op_geometry(const Geometry& geometry) {
@@ -3729,7 +3728,7 @@ int run_wide_copy_cases(KvCacheStorage storage) {
         // Single-row prefill with the small-prefill hint: widths 17-64 over a long context take
         // chunked small-T, a short context and widths outside 17-64 keep their routes, and the
         // route threshold (64 or 80 visible keys per row) is crossed from both sides.
-        const std::int32_t keys_per_row = geometry.q_heads == 16 ? 80 : 64;
+        const std::int32_t keys_per_row = geometry.query_group() == 8 ? 80 : 64;
         const auto prefill = [](std::int32_t width, std::int32_t base, std::uint32_t seed) {
             return AttentionCase{.tokens        = width,
                                  .base          = base,
@@ -5038,19 +5037,19 @@ int run_softmax_attention_prompt_split_tests() {
     return failures ? 1 : 0;
 }
 
-// Every INT8-family small-T tier of both geometries (int8/small_t_tier.h), forced at each of its
+// Every INT8-family small-T tier of each geometry (int8/small_t_tier.h), forced at each of its
 // widths, against the FP64 oracle: the pipelined tier over INT8 caches, the tiled ones over rk8v4.
 // A single row and a batch with masked columns over fragmented pages cover each tier's batch forms.
 // For the pipelined tier, empty, page-crossing and deep caches cover splits that hold the appended
-// positions and splits that issue their first tile before the append; an envelope past the populated
-// keys replays through a CUDA Graph; a zero query covers the remaining entry point. main sets
-// NINFER_SMALLT_PV_F16 from the ctest entry, so the FP32 and FP16 PV forms run separately.
+// positions and splits that issue their first tile before the append; an envelope past the
+// populated keys replays through a CUDA Graph; a zero query covers the remaining entry point. main
+// sets NINFER_SMALLT_PV_F16 from the ctest entry, so the FP32 and FP16 PV forms run separately.
 int run_softmax_attention_small_t_tier_tests() {
     if (cuda_unavailable()) return 77;
     using ops::detail::SmallTI8Tier;
     int failures = 0;
     for (const Geometry& geometry : kGeometries) {
-        const std::int32_t widths = 48 / geometry.query_group();
+        const std::int32_t widths = std::min(8, 48 / geometry.query_group());
         for (std::int32_t width = 1; width <= widths; ++width) {
             const int rows = ops::detail::small_t_i8_row_tiles(geometry.query_group(), width);
             const std::uint32_t seed = 940u + 16u * static_cast<std::uint32_t>(geometry.q_heads) +
@@ -5065,7 +5064,7 @@ int run_softmax_attention_small_t_tier_tests() {
                 const CachePlan& plan = pipelined ? kPlanInt8 : kPlanRk8v4;
                 const ops::DeviceRouteForce force(
                     ops::detail::small_t_i8_route_key(
-                        geometry.q_heads,
+                        geometry.query_group(), geometry.q_heads,
                         pipelined ? KvCacheStorage::Int8Group64
                                   : KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
                         width),

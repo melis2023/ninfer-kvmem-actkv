@@ -1,0 +1,67 @@
+#include "models/qwen3_5/frontend/maintained_template.h"
+
+#include "models/qwen3_5/frontend/digest.h"
+
+#include <initializer_list>
+#include <string>
+
+namespace ninfer::models::qwen3_5::frontend {
+namespace {
+
+using namespace std::literals::string_view_literals;
+
+std::string joined(std::initializer_list<std::string_view> parts) {
+    std::string text;
+    for (const std::string_view part : parts) { text += part; }
+    return text;
+}
+
+// The texts are generated from their files at configure time (frontend_sources.cmake).
+MaintainedTemplate qwen3_6() {
+    static const std::string text = joined({
+@NINFER_QWEN3_6_TEMPLATE@    });
+    return {"Qwen3.6", "qwen3_6.jinja", text};
+}
+
+MaintainedTemplate qwen3_8() {
+    static const std::string text = joined({
+@NINFER_QWEN3_8_TEMPLATE@    });
+    return {"Qwen3.8", "qwen3_8.jinja", text};
+}
+
+MaintainedTemplate deepseek_v41() {
+    static const std::string text = joined({
+@NINFER_DEEPSEEK_V41_TEMPLATE@    });
+    return {"DeepSeek-V4.1", "deepseek_v41/chat_template.jinja", text, true};
+}
+
+struct StoredText {
+    std::string_view sha256;
+    MaintainedTemplate (*maintained)();
+};
+
+constexpr StoredText kStoredTexts[] = {
+    // The chat templates of Qwen's repositories, two revisions of each release that render the
+    // same: the later one marks the assistant's own text for training.
+    {"e84f32a23fdda27689f868aa4a1a5621f41133e51a48d7f3efcbea2839574259", qwen3_6},
+    {"1b8361565cc35d47551d342214cff341c0f1a9685ce529c7ce31de0ed3616248", qwen3_6},
+    {"c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", qwen3_8},
+    {"af16f654968d47d09a6c604e00370b12dbc21f76456f59c9e98b82e84d9f6375", qwen3_8},
+    // The converter's DeepSeek-V4.1 template before images, before it refused unknown roles, and
+    // before it opened a turn behind every last message.
+    {"eb50bd058cc05dff218a6563bb74c56c9218d430e840ab011be9bf786b932ec7", deepseek_v41},
+    {"7a0b0cd76f270df4f700ffebb7a71c0cc30e4ee83d2312cd62e0a10dc257e26d", deepseek_v41},
+    {"6327779a9cbaa6bfba3b32abddeafe661f53a36458bbc0d5a54d7934a99eace3", deepseek_v41},
+};
+
+} // namespace
+
+std::optional<MaintainedTemplate> maintained_template(std::string_view stored) {
+    const std::string digest = sha256_hex(sha256(stored));
+    for (const StoredText& text : kStoredTexts) {
+        if (text.sha256 == digest) { return text.maintained(); }
+    }
+    return std::nullopt;
+}
+
+} // namespace ninfer::models::qwen3_5::frontend

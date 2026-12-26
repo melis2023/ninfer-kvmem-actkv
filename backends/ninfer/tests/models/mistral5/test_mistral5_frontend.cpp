@@ -37,6 +37,7 @@
 #include <limits>
 #include <span>
 #include <sstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -279,11 +280,12 @@ void test_prompt() {
             input.messages.insert(input.messages.begin() + 2,
                                   text_message(ninfer::ChatRole::Assistant, "intro"));
         }
-        for (const bool keep : {false, true}) {
-            input.options.preserve_thinking = keep;
-            const auto prompt = frontend.prepare(input);
+        for (const std::optional<bool> preserve :
+             {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+            input.options.preserve_thinking = preserve;
+            const auto prompt               = frontend.prepare(input);
             expect((decoded(prompt.token_ids()).find("[THINK]old plan[/THINK]") !=
-                    std::string::npos) == keep,
+                    std::string::npos) == preserve.value_or(true),
                    "closed reasoning follows preserve_thinking");
         }
     }
@@ -300,18 +302,31 @@ void test_prompt() {
             {.role = ninfer::ChatRole::Tool,
              .parts = {fi::ChatPart::text_part("result")},
              .tool_call_id = "aaaaaaaaa"}};
-        const auto embedded = fi::CompiledChatTemplate::resolve(
-            "{% for m in messages %}{{ m.reasoning_content | default('') }}{{ m.content }}{% endfor %}");
         auto closed = messages;
         closed.push_back(messages.front());
-        fi::ChatRenderOptions legacy;
-        legacy.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
-        expect(embedded.render(closed, legacy).text.find("ongoing") == std::string::npos,
-               "embedded templates omit prior reasoning by default");
-        for (const bool keep : {false, true}) {
+        // The two rules that published artifacts embed: print always, drop when undefined.
+        for (const char* source :
+             {"{% for m in messages %}{{ m.reasoning_content | default('') }}{{ m.content }}"
+              "{% endfor %}",
+              "{% for m in messages %}{% if preserve_thinking is defined and preserve_thinking %}"
+              "{{ m.reasoning_content | default('') }}{% endif %}{{ m.content }}{% endfor %}"}) {
+            const auto embedded = fi::CompiledChatTemplate::resolve(source);
+            for (const std::optional<bool> preserve :
+                 {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+                fi::ChatRenderOptions options;
+                options.tool_call_syntax  = fi::ToolCallSyntax::Mistral5;
+                options.preserve_thinking = preserve;
+                expect((embedded.render(closed, options).text.find("ongoing") !=
+                        std::string::npos) == preserve.value_or(true),
+                       "embedded templates keep prior reasoning unless a request drops it");
+            }
+        }
+        for (const std::optional<bool> preserve :
+             {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}}) {
+            const bool keep = preserve.value_or(true);
             fi::ChatRenderOptions options;
-            options.tool_call_syntax = fi::ToolCallSyntax::Mistral5;
-            options.preserve_thinking = keep;
+            options.tool_call_syntax  = fi::ToolCallSyntax::Mistral5;
+            options.preserve_thinking = preserve;
             const auto open = chat.render(messages, options);
             expect(open.text.find("[THINK]ongoing[/THINK]") != std::string::npos,
                    "keep reasoning through tool results");
@@ -498,16 +513,18 @@ void test_prompt() {
 
 std::shared_ptr<const fi::ToolCallOutputContract> weather_contract(std::string_view forced = {}) {
     const std::vector<std::string> tools = {
-        R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})"};
+        R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})",
+        R"({"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer"},"end_line":{"type":"integer"}}}}})"};
     return fi::build_tool_call_output_contract(tools, true, forced);
 }
 
 // Feeds `text` a byte at a time; `streamed` collects the content.
 fi::Mistral5ToolCallDecoder::Terminal run(std::string_view text, std::string& streamed,
-                                          std::string_view forced = {}) {
+                                          std::string_view forced = {},
+                                          bool ended_by_model     = true) {
     fi::Mistral5ToolCallDecoder decoder(weather_contract(forced));
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
-    auto terminal = decoder.finish();
+    auto terminal = decoder.finish(ended_by_model);
     streamed += terminal.content;
     return terminal;
 }
@@ -595,6 +612,124 @@ void test_decoder() {
                "a call cut in its name returns to content: " + streamed);
     }
     {
+        // The model ends the turn after a whole list and leaves out the brackets around it.
+        const std::string open =
+            R"({"questions": [{"header": "Auth", "options": [{"label": "SSH"}, {"label": "Skip"}]})";
+        const Json whole = Json::parse(open + "]}");
+        std::string streamed;
+        auto terminal = run("Hm. [TOOL_CALLS]question[ARGS]" + open + "\n", streamed);
+        expect(streamed == "Hm. " && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls[0].name == "question" &&
+                   arguments_are(terminal.tool_calls[0], whole) && terminal.diagnostics.recovered &&
+                   terminal.diagnostics.recovered_call_count == 1 &&
+                   terminal.diagnostics.structured_call_count == 1,
+               "a call without its last brackets is read: " + streamed);
+        streamed.clear();
+        terminal = run(open, streamed, "question");
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   arguments_are(terminal.tool_calls[0], whole),
+               "a forced call without its last brackets is read: " + streamed);
+        // The same text cut at the output limit, and arguments that end inside a value or close a
+        // bracket that is not open, stay text.
+        streamed.clear();
+        terminal = run("[TOOL_CALLS]question[ARGS]" + open, streamed, {}, false);
+        expect(terminal.tool_calls.empty() && streamed == "[TOOL_CALLS]question[ARGS]" + open &&
+                   !terminal.diagnostics.recovered,
+               "a call cut at the limit returns to content: " + streamed);
+        for (const std::string broken :
+             {std::string(R"({"a": [1, 2)"), std::string(R"({"a": {"b": 1},)"),
+              std::string(R"({"a": "b")"), std::string(R"({"a": [1})"), std::string("{")}) {
+            streamed.clear();
+            terminal = run("[TOOL_CALLS]f[ARGS]" + broken, streamed);
+            expect(terminal.tool_calls.empty() && streamed == "[TOOL_CALLS]f[ARGS]" + broken,
+                   "arguments that end inside a value return to content: " + streamed);
+        }
+    }
+    {
+        // The model leaves out opening quotes of parameter names, an odd and an even number of
+        // them.
+        const std::string open = "[TOOL_CALLS]read_file[ARGS]";
+        std::string streamed;
+        const auto terminal =
+            run(open + R"({"path": "a.html", start_line": 1, end_line": 100})" + open +
+                    R"({"path": "b.js", start_line": 145, "end_line": 180})" + open +
+                    R"({ path": "c, start_line\": 2", "end_line": 9})" + open +
+                    R"({"path": "d.css", "start_line": 330, "end_line": 450})",
+                streamed);
+        const std::vector<Json> expected{
+            {{"path", "a.html"}, {"start_line", 1}, {"end_line", 100}},
+            {{"path", "b.js"}, {"start_line", 145}, {"end_line", 180}},
+            {{"path", "c, start_line\": 2"}, {"end_line", 9}},
+            {{"path", "d.css"}, {"start_line", 330}, {"end_line", 450}}};
+        bool same = terminal.tool_calls.size() == expected.size();
+        for (std::size_t call = 0; same && call < expected.size(); ++call) {
+            same = terminal.tool_calls[call].name == "read_file" &&
+                   arguments_are(terminal.tool_calls[call], expected[call]);
+        }
+        expect(same && streamed.empty() && terminal.diagnostics.recovered &&
+                   terminal.diagnostics.recovered_call_count == 3 &&
+                   terminal.diagnostics.structured_call_count == 4,
+               "calls without some opening quotes are read: " + streamed);
+        // Only a declared parameter gets its quote.
+        for (const std::string broken :
+             {open + R"({"path": "a", line": 1, x": 2})",
+              open + R"({"path": {start_line": 1, a": 2}})",
+              "[TOOL_CALLS]f[ARGS]" + std::string(R"({path": "a", b": 1})")}) {
+            streamed.clear();
+            const auto kept = run(broken, streamed);
+            expect(kept.tool_calls.empty() && streamed == broken,
+                   "an undeclared name stays as written: " + streamed);
+        }
+    }
+    {
+        // A quote left open runs into the calls behind it, which are calls all the same.
+        const std::string good = R"([TOOL_CALLS]get_weather[ARGS]{"city": "Oslo"})";
+        for (const std::string broken :
+             {std::string(R"([TOOL_CALLS]read_file[ARGS]{"path": "a, "end_line": 3})"),
+              std::string(R"([TOOL_CALLS]get_weather[ARGS]{"town": 1, town": 2})")}) {
+            std::string streamed;
+            auto terminal = run("Hm. " + broken + good + "\n" + good, streamed);
+            expect(streamed == "Hm. " + broken && terminal.tool_calls.size() == 2 &&
+                       arguments_are(terminal.tool_calls[0], {{"city", "Oslo"}}) &&
+                       arguments_are(terminal.tool_calls[1], {{"city", "Oslo"}}) &&
+                       terminal.diagnostics.fallback_reason ==
+                           ninfer::ToolCallParseFallbackReason::MalformedStructure,
+                   "the calls behind a broken one are read: " + streamed);
+            // Cut at the output limit, the open string may be the argument itself.
+            streamed.clear();
+            terminal = run(broken + good, streamed, {}, false);
+            expect(terminal.tool_calls.empty() && streamed == broken + good,
+                   "a cut call keeps its text: " + streamed);
+        }
+        // Closers left out before a further call.
+        std::string streamed;
+        auto terminal = run(R"([TOOL_CALLS]f[ARGS]{"a": {"b": [1]})" + good + good, streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 3 &&
+                   arguments_are(terminal.tool_calls[0], Json::parse(R"({"a": {"b": [1]}})")),
+               "a call without its last bracket before others: " + streamed);
+        // Calls that an argument quotes are text, whether the call is whole or broken.
+        for (const std::string arguments :
+             {std::string(R"({\"city\": \"Rome\"})"), std::string("{}")}) {
+            const std::string quoted =
+                R"([TOOL_CALLS]read_file[ARGS]{"path": "{} [TOOL_CALLS]get_weather[ARGS])" +
+                arguments + R"(")";
+            streamed.clear();
+            terminal = run(quoted + "}" + good, streamed);
+            expect(streamed.empty() && terminal.tool_calls.size() == 2,
+                   "a quoted call: " + streamed);
+            streamed.clear();
+            terminal = run(quoted + ", x: 1}", streamed);
+            expect(terminal.tool_calls.empty() && streamed == quoted + ", x: 1}",
+                   "a quoted call in a broken one: " + streamed);
+        }
+        const std::string bare =
+            R"([TOOL_CALLS]f[ARGS]{"a": "say "hi" {} [TOOL_CALLS]get_weather[ARGS]{"city": "Rome"}"})";
+        streamed.clear();
+        terminal = run(bare, streamed);
+        expect(terminal.tool_calls.empty() && streamed == bare,
+               "a call quoted without escapes: " + streamed);
+    }
+    {
         // A forced call: the prompt holds `[TOOL_CALLS]get_weather[ARGS]`.
         std::string streamed;
         auto terminal = run(R"({"city": "Lima"}[TOOL_CALLS]f[ARGS]{})", streamed, "get_weather");
@@ -617,17 +752,19 @@ struct Turn {
 // Generates `tokens` and </s>, one token a round.
 Turn generate(const ninfer::models::qwen3_5::Frontend& frontend,
               const ninfer::models::qwen3_5::PreparedPrompt& prompt,
-              std::vector<ninfer::TokenId> tokens) {
-    auto session =
-        frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+              std::vector<ninfer::TokenId> tokens, const ninfer::StopPolicy& stop = {}) {
+    auto session = frontend.make_output_session(prompt, stop,
+                                                ninfer::OutputOptions{.tool_name_max_length = 64});
     tokens.push_back(kEos);
     Turn turn;
     for (const ninfer::TokenId token : tokens) {
-        (void)session.preview_model(std::span(&token, 1), 4096, ninfer::FinishReason::OutputLimit);
+        const auto decision =
+            session.preview_model(std::span(&token, 1), 4096, ninfer::FinishReason::OutputLimit);
         for (const ninfer::OutputDelta& delta : session.commit_preview()) {
             (delta.channel == ninfer::OutputChannel::Reasoning ? turn.reasoning : turn.content) +=
                 delta.text;
         }
+        if (decision.finish_reason != ninfer::FinishReason::None) { break; }
     }
     turn.calls = session.take_tool_calls();
     return turn;
@@ -671,6 +808,60 @@ void test_output_session() {
                    turn.content + "'");
     }
     {
+        // A call in the XML notation of agent harnesses.
+        const Turn turn = generate(
+            frontend, prompt,
+            joined({{kThinkOpen},
+                    bytes("Plan"),
+                    {kThinkClose},
+                    bytes("Sure.\n<invoke name=\"get_weather\">\n<parameter name=\"city\">Oslo"
+                          "</parameter>\n</invoke>")}));
+        expect(turn.reasoning == "Plan" && turn.content == "Sure." && turn.calls.size() == 1 &&
+                   arguments_are(turn.calls[0], {{"city", "Oslo"}}),
+               "an XML call: content '" + turn.content + "', calls " +
+                   std::to_string(turn.calls.size()));
+    }
+    {
+        // A thought between two calls, and one behind a marker of calls that the text names.
+        const auto call =
+            joined({{kCallOpen}, bytes("get_weather"), {kArgs}, bytes(R"({"city": "a"})")});
+        const auto more = joined({{kThinkOpen}, bytes("More"), {kThinkClose}});
+        Turn turn       = generate(frontend, prompt, joined({bytes("Sure."), call, more, call}));
+        expect(turn.reasoning == "More" && turn.content == "Sure." && turn.calls.size() == 2,
+               "a thought between calls: '" + turn.reasoning + "', '" + turn.content + "'");
+        turn =
+            generate(frontend, prompt,
+                     joined({bytes("The "), {kCallOpen}, bytes(" marker\n"), more, bytes("OK")}));
+        expect(turn.reasoning == "More" && turn.calls.empty() &&
+                   turn.content == "The [TOOL_CALLS] marker\nOK",
+               "a thought behind a named marker: '" + turn.reasoning + "', '" + turn.content + "'");
+    }
+    {
+        // The markers of the reasoning in a call's argument and in inline code are text.
+        const Turn turn = generate(frontend, prompt,
+                                   joined({{kThinkOpen},
+                                           bytes("Plan"),
+                                           {kThinkClose},
+                                           bytes("Use `"),
+                                           {kThinkOpen},
+                                           bytes("` and `"),
+                                           {kThinkClose},
+                                           bytes("`."),
+                                           {kCallOpen},
+                                           bytes("get_weather"),
+                                           {kArgs},
+                                           bytes(R"({"city": "a)"),
+                                           {kThinkOpen},
+                                           bytes("b"),
+                                           {kThinkClose},
+                                           bytes(R"(c"})")}));
+        expect(turn.reasoning == "Plan" && turn.content == "Use `[THINK]` and `[/THINK]`." &&
+                   turn.calls.size() == 1 &&
+                   arguments_are(turn.calls[0], {{"city", "a[THINK]b[/THINK]c"}}),
+               "shown reasoning markers: reasoning '" + turn.reasoning + "', content '" +
+                   turn.content + "', calls " + std::to_string(turn.calls.size()));
+    }
+    {
         // v11's call id between the name and the arguments.
         const Turn turn = generate(frontend, prompt,
                                    joined({{kCallOpen},
@@ -691,6 +882,24 @@ void test_output_session() {
                    turn.calls[0].name == "get_weather" &&
                    arguments_are(turn.calls[0], {{"city", "Lima"}}),
                "forced call: content '" + turn.content + "'");
+    }
+    {
+        // The model ends the turn after a whole list and leaves out the brackets around it.
+        const auto open =
+            joined({{kCallOpen}, bytes("get_weather"), {kArgs}, bytes(R"({"city": ["Oslo"])")});
+        const Turn turn = generate(frontend, prompt, joined({bytes("Sure."), open}));
+        expect(turn.content == "Sure." && turn.calls.size() == 1 &&
+                   turn.calls[0].name == "get_weather" &&
+                   arguments_are(turn.calls[0], {{"city", {"Oslo"}}}),
+               "a call without its last bracket: content '" + turn.content + "'");
+        // A caller's stop token can fall between two members, so its call stays text.
+        const auto cut = joined({open, bytes(",")});
+        ninfer::StopPolicy stop;
+        stop.token_ids     = {cut.back()};
+        const Turn stopped = generate(frontend, prompt, cut, stop);
+        expect(stopped.calls.empty() &&
+                   stopped.content == R"([TOOL_CALLS]get_weather[ARGS]{"city": ["Oslo"])",
+               "a call cut at a caller's stop token: content '" + stopped.content + "'");
     }
     {
         // Without tools, [TOOL_CALLS] neither ends reasoning nor reaches the output.

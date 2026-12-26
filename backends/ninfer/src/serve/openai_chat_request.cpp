@@ -2,6 +2,7 @@
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
+#include "product/prompt_input/tool_history.h"
 
 #include <algorithm>
 #include <cctype>
@@ -319,8 +320,8 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
         } else if (type == "video_url") {
             // Qwen, vLLM, and SGLang use video_url as a Chat Completions extension for
             // multimodal models. NInfer maps it to the Engine's native Video input.
-            if (turn.role != ChatRole::User) {
-                bad_request("video_url is only supported on user messages", "messages",
+            if (turn.role != ChatRole::User && turn.role != ChatRole::Tool) {
+                bad_request("video_url is only supported on user or tool messages", "messages",
                             "modality_not_supported");
             }
             parsed.kind   = ContentKind::Video;
@@ -334,6 +335,24 @@ void parse_content_parts(const Json& content, ChatTurn& turn, std::size_t index)
         }
         turn.content.push_back(std::move(parsed));
     }
+}
+
+// A history call's arguments as the chat templates take them, a JSON object: none and `null`, how
+// clients replay a call without arguments, are the empty one.
+std::string require_history_arguments(const Json& call, const std::string& param) {
+    if (!call.contains("arguments") || !call.at("arguments").is_string()) {
+        bad_request("function calls of the history must contain string arguments", param);
+    }
+    std::string arguments = call.at("arguments").get<std::string>();
+    if (arguments.find_first_not_of(" \t\r\n") == std::string::npos) { return "{}"; }
+    refuse_deep_json(arguments, "function call of the history", param);
+    const Json value = Json::parse(arguments, nullptr, false);
+    if (value.is_null()) { return "{}"; }
+    if (!value.is_object()) {
+        bad_request("the arguments of a function call of the history must encode a JSON object",
+                    param, "invalid_tool_history");
+    }
+    return arguments;
 }
 
 std::vector<ToolCall> parse_assistant_tool_calls(const Json& message, std::size_t index) {
@@ -361,14 +380,10 @@ std::vector<ToolCall> parse_assistant_tool_calls(const Json& message, std::size_
             bad_request("tool_calls entries must contain a function object", prefix + ".function");
         }
         const Json& function = value.at("function");
-        if (!function.contains("arguments") || !function.at("arguments").is_string()) {
-            bad_request("function tool_calls must contain string arguments",
-                        prefix + ".function.arguments");
-        }
-        calls.push_back(
-            ToolCall{.id   = value.at("id").get<std::string>(),
-                     .name = require_function_name(function, prefix + ".function.name", false),
-                     .arguments_json = function.at("arguments").get<std::string>()});
+        calls.push_back(ToolCall{
+            .id             = value.at("id").get<std::string>(),
+            .name           = require_function_name(function, prefix + ".function.name", false),
+            .arguments_json = require_history_arguments(function, prefix + ".function.arguments")});
     }
     return calls;
 }
@@ -384,13 +399,10 @@ std::optional<ToolCall> parse_legacy_assistant_function_call(const Json& message
                         " function_call must be an object",
                     "messages");
     }
-    if (!call.contains("arguments") || !call.at("arguments").is_string()) {
-        bad_request("assistant function_call must contain string arguments", "messages");
-    }
-    return ToolCall{.id   = {},
-                    .name = require_function_name(
-                        call, "messages[" + std::to_string(index) + "].function_call.name", false),
-                    .arguments_json = call.at("arguments").get<std::string>()};
+    const std::string prefix = "messages[" + std::to_string(index) + "].function_call";
+    return ToolCall{.id             = {},
+                    .name           = require_function_name(call, prefix + ".name", false),
+                    .arguments_json = require_history_arguments(call, prefix + ".arguments")};
 }
 
 std::optional<std::string> parse_assistant_reasoning(const Json& message, std::size_t index) {
@@ -565,6 +577,8 @@ void parse_messages(const Json& body, bool assistant_prefill, GenerationRequest&
     for (std::size_t index = 0; index < messages.size(); ++index) {
         output.messages.push_back(parse_message(messages.at(index), index));
     }
+    product::name_calls_without_ids(output.messages);
+    product::order_tool_results(output.messages);
     // A trailing assistant message is an assistant prefill, as on /v1/messages: the client sends
     // back a partial assistant turn and the Engine continues it in place.
     if (assistant_prefill && output.messages.back().role == ChatRole::Assistant) {

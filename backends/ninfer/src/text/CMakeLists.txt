@@ -2,7 +2,9 @@ add_library(ninfer_text STATIC
   unicode.cpp
   bad_words.cpp
   banned_scripts.cpp
+  exact_json.cpp
   structured_output.cpp
+  schema_forms.cpp
   schema_normalization.cpp
   string_constraints.cpp
   ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c

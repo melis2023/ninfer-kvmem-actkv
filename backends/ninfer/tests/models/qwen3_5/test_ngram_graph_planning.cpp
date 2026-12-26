@@ -11,6 +11,8 @@
 #include <cstdlib>
 #include <iostream>
 #include <map>
+#include <optional>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 
@@ -32,7 +34,7 @@ void verify_profiles() {
             for (const unsigned neural : {1U, 2U, 3U, 5U, 8U, 15U}) {
                 for (unsigned width = 1; width <= 63; ++width) {
                     const auto profiles =
-                        mtp_graph_profiles(capacity, width, neural, kGeometry, storage);
+                        mtp_graph_profiles(capacity, width, neural, kGeometry, storage, 1);
                     require(!profiles.empty(), "valid verification width needs graph profiles");
                     unsigned frontier = 0;
                     std::map<unsigned, int> launches_of_class;
@@ -104,18 +106,22 @@ void verify_profiles() {
 }
 
 // The planner's allowance for one MTP graph family verifying `verify` drafts and proposing
-// `neural`, one executable per topology class.
+// `neural`, one executable per topology class at the measured price of the device's graphs, where
+// there is one.
 std::size_t expected_family_bytes(unsigned capacity, unsigned verify, unsigned neural,
-                                  ninfer::KvCacheStorage storage) {
+                                  ninfer::KvCacheStorage storage,
+                                  const std::optional<qwen::detail::GraphPrice>& price) {
     std::map<std::uint32_t, std::size_t> classes;
-    for (const auto& profile : mtp_graph_profiles(capacity, verify, neural, kGeometry, storage)) {
+    for (const auto& profile :
+         mtp_graph_profiles(capacity, verify, neural, kGeometry, storage, 1)) {
         const auto visible = std::min<std::uint64_t>(
             capacity, static_cast<std::uint64_t>(profile.max) + verify + neural);
 #ifdef NINFER_SM8X_COMPAT
-        const std::size_t bytes = (visible <= 4096 ? (verify >= 3 ? 64ULL : 16ULL) : 86ULL) << 20;
+        const std::size_t mib = visible <= 4096 ? (verify >= 3 ? 64ULL : 16ULL) : 86ULL;
 #else
-        const std::size_t bytes = (visible <= 4096 ? 12ULL : 82ULL) << 20;
+        const std::size_t mib = visible <= 4096 ? 12ULL : 82ULL;
 #endif
+        const std::size_t bytes = price ? price->draft_class(1) : mib << 20;
         classes[profile.topology_class] =
             std::max<std::size_t>(classes[profile.topology_class], bytes);
     }
@@ -127,6 +133,16 @@ std::size_t expected_family_bytes(unsigned capacity, unsigned verify, unsigned n
     return total;
 }
 
+// The plain steps' executables, which the batch gate runs under MTP too.
+std::size_t expected_ordinary_bytes(unsigned capacity, ninfer::KvCacheStorage storage) {
+    std::set<std::uint32_t> classes;
+    for (const auto& profile :
+         qwen::detail::ordinary_graph_profiles(capacity, kGeometry, storage, 1)) {
+        classes.insert(profile.topology_class);
+    }
+    return classes.size() * (12ULL << 20);
+}
+
 void verify_real_plan(const char* artifact) {
     ninfer::DeviceContext device;
     auto selected          = ninfer::models::load_options(ninfer::EngineOptions{});
@@ -135,7 +151,8 @@ void verify_real_plan(const char* artifact) {
     selected.proposal_head = ninfer::ProposalHead::Optimized;
     auto model             = qwen::load_model(artifact, selected, device);
     const qwen::execution::Parameters parameters(*model);
-    unsigned cases          = 0;
+    const auto price = qwen::detail::measured_graph_price(device.compute_capability());
+    unsigned cases   = 0;
     constexpr auto kStorage = ninfer::KvCacheStorage::Int8Group64;
     for (unsigned capacity : {128U, 4090U, 4096U, 8192U, 32768U, 262144U}) {
         for (unsigned neural : {1U, 2U, 3U, 4U, 5U, 15U}) {
@@ -162,9 +179,11 @@ void verify_real_plan(const char* artifact) {
                 }
                 // Neural rounds keep their own family at the draft window; copy rounds add one at
                 // the ngram window that still proposes the draft window.
-                std::size_t expected = expected_family_bytes(capacity, neural, neural, kStorage);
+                std::size_t expected =
+                    (price ? price->first : 0) + expected_ordinary_bytes(capacity, kStorage) +
+                    expected_family_bytes(capacity, neural, neural, kStorage, price);
                 if (ngram != 0) {
-                    expected += expected_family_bytes(capacity, ngram, neural, kStorage);
+                    expected += expected_family_bytes(capacity, ngram, neural, kStorage, price);
                 }
                 require(bytes[1] >= bytes[0] && bytes[1] - bytes[0] == expected,
                         "planned graph allowance does not cover the neural and copy families");

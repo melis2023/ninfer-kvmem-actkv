@@ -111,11 +111,13 @@
             {{- '\n</｜DSML｜ calls>' -}}
         {%- endif -%}
         {{- '<｜end▁of▁sentence｜>' -}}
+    {%- else -%}
+        {{- raise_exception('Unknown role: ' ~ message.role) -}}
     {%- endif -%}
-    {#- The assistant header after a turn's last message: before the assistant's reply, or as the
-        generation prompt. -#}
-    {%- set opens = (message.role in ['user', 'tool'] and (next is none or next.role not in ['user', 'tool'])) or (message.role == 'system' and i > 0) -%}
-    {%- if opens and ((next is none and add_generation_prompt) or (next is not none and next.role == 'assistant')) -%}
+    {#- The assistant header: before the reply to a message of another role, and as the generation
+        prompt behind the last message, whatever its role. The release's encoder leaves it out
+        behind a system message that starts the conversation and behind a final answer. -#}
+    {%- if (next is none and add_generation_prompt) or (next is not none and next.role == 'assistant' and message.role != 'assistant') -%}
         {{- '<｜Assistant｜>' -}}
         {%- if thinking and (not drop_thinking or i >= ns.last_user) -%}
             {{- '<think>' -}}

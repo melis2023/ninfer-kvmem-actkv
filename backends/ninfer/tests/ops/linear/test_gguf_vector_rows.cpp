@@ -1,26 +1,40 @@
 // The vector kernels' products against the CPU's scalar expert rows (gguf_cpu_rows), which compute
 // the GPU's decode arithmetic bit for bit and which test_gguf_expert_cpu holds against FP64 from
-// independently decoded blocks. The routed experts' one-column form (moe_vector_product at chunk 1,
-// a decode step's): FP32 rows, gated BF16 rows and the weighted 2^-32 fixed-point sums. The dense
-// form (vector_product, vector_swiglu) at one, three and eight columns and in its wide form at 9, 20
-// and 64: FP32 rows and fused BF16 middles; gguf_project within GgufColumnsAlone at 9, 32 and 64
-// columns, which takes the wide form. Every value must equal the CPU's to the bit, for every format with a CPU product. K
-// covers whole lane passes (K/32 a multiple of 32) and K whose last pass leaves lanes idle, whose
+// independently decoded blocks. Every value must equal the CPU's to the bit, for every format with
+// a CPU product.
+// The products over routed experts (moe_vector_product, moe_vector_swiglu) in calls of one, two,
+// three and eight tokens: FP32 rows, fused and gated BF16 middles and the weighted 2^-32
+// fixed-point sums, by the compiled routes and with every product's device profile route at one
+// column a pass and, in Q4_K and Q6_K, at cooperative loads. MXFP4, which has no CPU product, is
+// held to its own rows by the compiled routes.
+// The dense form (vector_product, vector_swiglu) at one, three and eight columns and in its wide
+// form at 9, 20 and 64: FP32 rows and fused BF16 middles; gguf_project within GgufColumnsAlone at
+// 9, 32 and 64 columns, which takes the wide form.
+// K covers whole lane passes (K/32 a multiple of 32) and K whose last pass leaves lanes idle, whose
 // last slices the kernels spread over the lanes in one to three rounds (K 640, 704, 1152, 1280,
 // 1792, 2304, 2560, 2816); the row counts end in part of a warp's rows.
 // Gate and up of two formats (a mixed-format GGUF's Gemma 4 MLP): gate's FP32 rows, then up's rows
 // times their GELU, equal the CPU's rows and GeGLU and, in one format, the fused middles.
 
+#include "calibration/route_catalog.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "ops/common/device_route.h"
+#include "ops/common/device_tier.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
+#include "ninfer/ops/moe_experts.h"
+#include "ops/ternary_blocks.h"
+
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "ggml-common.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -31,6 +45,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -41,7 +56,8 @@ namespace {
 using namespace ninfer;
 namespace gguf = ops::gguf;
 
-constexpr int kExperts = 8, kTopK = 4, kDistinct = 3;
+// As many experts as a call of eight tokens routes pairs, for its columns a pass to have a route.
+constexpr int kTopK = 4, kExperts = 8 * kTopK, kDistinct = 3;
 
 void check(cudaError_t status, const char* what) {
     if (status != cudaSuccess) {
@@ -70,14 +86,19 @@ std::vector<int> half_fields(QType q) {
     case QType::GGUF_Q4_K:
     case QType::GGUF_Q5_K: return {0, 2};
     case QType::GGUF_Q6_K: return {208};
+    case QType::GGUF_P5_1:
+        return {38};
     case QType::GGUF_IQ1_M:
+    case QType::GGUF_MXFP4:
+    case QType::GGUF_T3_2:
     case QType::GGUF_NVFP4: return {};
     default: return {0};
     }
 }
 
-// Random codes; the multipliers at sizes a quantizer writes (Q6_K's a hundred times smaller), IQ1_M's
-// spread over its scale words, NVFP4's UE4M3 scale bytes 1..31.
+// Random codes; the multipliers at sizes a quantizer writes (Q6_K's a hundred times smaller),
+// IQ1_M's spread over its scale words, NVFP4's UE4M3 scale bytes 1..31, MXFP4's scales 2^-12 ..
+// 2^-7.
 std::vector<std::uint8_t> random_blocks(QType q, int rows, int k, std::mt19937& rng) {
     const auto block         = gguf_block_shape(q);
     const std::int64_t count = std::int64_t(rows) * (k / block.elements);
@@ -104,22 +125,88 @@ std::vector<std::uint8_t> random_blocks(QType q, int rows, int k, std::mt19937& 
         if (q == QType::GGUF_NVFP4) {
             for (int s = 0; s < 4; ++s) { base[s] = static_cast<std::uint8_t>(1 + byte(rng) % 31); }
         }
+        if (q == QType::GGUF_T3_2) {
+            ninfer::test::random_t3_2_scales(base, t3_2_grid, least, rng);
+        }
+        if (q == QType::GGUF_MXFP4) { base[0] = static_cast<std::uint8_t>(115 + byte(rng) % 6); }
     }
     return bytes;
 }
 
 std::uint32_t bits(float value) { return std::bit_cast<std::uint32_t>(value); }
 
-void run_case(const char* name, QType format, int rows, int k, std::mt19937& rng) {
+// A profile that runs every product over routed experts with the schedule `schedule` of the routes
+// `family`.
+std::shared_ptr<const ops::DeviceRouteProfile> every_product(const std::string& family,
+                                                             const char* schedule) {
+    auto profile = std::make_shared<ops::DeviceRouteProfile>();
+    for (const auto& entry : calibration::calibration_route_catalog(ops::current_device_tier())) {
+        if (entry.key.starts_with(family)) { profile->routes[entry.key] = {{8, schedule}}; }
+    }
+    require(!profile->routes.empty(), "the route catalog has no key " + family + "...");
+    return profile;
+}
+
+// The stored format of distinct matrix i of a bank: a GGUF_T3_2 bank also holds P5_1 experts, which
+// its table marks (ops::kGgufP51Expert).
+QType matrix_format(QType format, int i) {
+    return format == QType::GGUF_T3_2 && i % 2 != 0 ? QType::GGUF_P5_1 : format;
+}
+
+const void* marked(const void* base, QType stored) {
+    const auto at = reinterpret_cast<std::uintptr_t>(base);
+    return reinterpret_cast<const void*>(stored == QType::GGUF_P5_1 ? at | ops::kGgufP51Expert
+                                                                    : at);
+}
+
+// The CPU's rows of every pair from the GPU's own quantized activation of `columns` columns: pair p
+// takes its expert's matrix and column p / column_group.
+std::vector<float> pair_rows(QType format, const std::vector<std::vector<std::uint8_t>>& banks,
+                             int rows, int k, const std::vector<std::int32_t>& ids,
+                             const DeviceBuffer& activation, int columns, int column_group) {
+    std::vector<std::uint8_t> q(gguf::vector_activation_bytes(k, columns));
+    activation.copy_to_host(q.data(), q.size());
+    ops::GgufCpuActivation in(1, k);
+    std::vector<float> out(ids.size() * std::size_t(rows));
+    for (std::size_t p = 0; p < ids.size(); ++p) {
+        const std::vector<int> column{static_cast<int>(p) / column_group};
+        const int matrix   = ids[p] % kDistinct;
+        const QType stored = matrix_format(format, matrix);
+        const auto block   = gguf_block_shape(stored);
+        in.load_q8_1(stored, reinterpret_cast<const std::int8_t*>(q.data()),
+                     reinterpret_cast<const std::uint16_t*>(
+                         q.data() + gguf::vector_activation_scales_offset(k, columns)),
+                     column);
+        ops::gguf_cpu_rows({stored, banks[std::size_t(matrix)].data(),
+                            std::int64_t(k / block.elements) * block.bytes, rows, k},
+                           in, 0, rows, out.data() + p * std::size_t(rows), std::size_t(rows),
+                           ops::GgufCpuBackend::Scalar);
+    }
+    return out;
+}
+
+struct MoeRows {
+    std::vector<float> gate;                // [pairs][rows]
+    std::vector<std::uint16_t> fused;       // [pairs][rows], one launch over gate and up
+    std::vector<std::uint16_t> gated;       // [pairs][rows], up's launch over `gate`
+    std::vector<unsigned long long> summed; // [tokens][rows]
+};
+
+// The products over routed experts of a call of `tokens` tokens.
+void run_case(const char* name, QType format, int k, int tokens, std::mt19937& rng) {
+    // Fewer rows where the CPU computes more pairs.
+    const int rows               = tokens == 1 ? 70 : 38;
     const auto block             = gguf_block_shape(format);
     const std::int64_t row_bytes = std::int64_t(k / block.elements) * block.bytes;
     const gguf::GgmlType type    = ops::detail::gguf_type(format);
+    const int pairs              = tokens * kTopK;
+    const int chunk              = tokens <= 2 ? tokens : tokens <= 4 ? 4 : 8;
     // Two projections of the same shape: gate rows and up (or plain) rows.
     std::vector<std::vector<std::uint8_t>> gate, up;
     std::vector<DeviceBuffer> banks;
     for (int i = 0; i < kDistinct; ++i) {
         for (auto* set : {&gate, &up}) {
-            set->push_back(random_blocks(format, rows, k, rng));
+            set->push_back(random_blocks(matrix_format(format, i), rows, k, rng));
             banks.emplace_back(set->back().size() + 256);
             check(cudaMemset(banks.back().p, 0, set->back().size() + 256), "zero a bank");
             banks.back().copy_from_host(set->back().data(), set->back().size());
@@ -127,8 +214,10 @@ void run_case(const char* name, QType format, int rows, int k, std::mt19937& rng
     }
     std::vector<const void*> table(2 * std::size_t(kExperts));
     for (int e = 0; e < kExperts; ++e) {
-        table[std::size_t(e)]            = banks[2 * std::size_t(e % kDistinct)].p;
-        table[std::size_t(kExperts + e)] = banks[2 * std::size_t(e % kDistinct) + 1].p;
+        const QType stored    = matrix_format(format, e % kDistinct);
+        table[std::size_t(e)] = marked(banks[2 * std::size_t(e % kDistinct)].p, stored);
+        table[std::size_t(kExperts + e)] =
+            marked(banks[2 * std::size_t(e % kDistinct) + 1].p, stored);
     }
     DeviceBuffer d_table(table.size() * sizeof(void*));
     d_table.copy_from_host(table.data(), table.size() * sizeof(void*));
@@ -136,87 +225,110 @@ void run_case(const char* name, QType format, int rows, int k, std::mt19937& rng
     const gguf::MoeTable gate_table{tables, row_bytes, rows, k};
     const gguf::MoeTable up_table{tables + kExperts, row_bytes, rows, k};
 
-    // One token routed to kTopK distinct experts (two of them sharing a bank).
-    std::normal_distribution<float> normal(0.0f, 1.0f);
-    std::vector<__nv_bfloat16> x(static_cast<std::size_t>(k));
-    for (auto& v : x) { v = __float2bfloat16(2.0f * normal(rng)); }
-    const std::vector<std::int32_t> ids{5, 1, 7, 2};
+    // Every token routed to kTopK of six experts, which a call's tokens so share.
+    std::vector<std::int32_t> ids, pool{5, 1, 7, 2, 30, 12};
+    for (int t = 0; t < tokens; ++t) {
+        ids.insert(ids.end(), pool.begin(), pool.begin() + kTopK);
+        std::shuffle(pool.begin(), pool.end(), rng);
+    }
     std::uniform_real_distribution<float> unit(0.05f, 2.5f);
-    std::vector<float> weights(kTopK);
+    std::vector<float> weights(ids.size());
     for (auto& w : weights) { w = unit(rng); }
-    DeviceBuffer d_x(x.size() * 2), d_ids(ids.size() * 4), d_w(weights.size() * 4);
-    d_x.copy_from_host(x.data(), x.size() * 2);
+    DeviceBuffer d_ids(ids.size() * 4), d_w(weights.size() * 4);
     d_ids.copy_from_host(ids.data(), ids.size() * 4);
     d_w.copy_from_host(weights.data(), weights.size() * 4);
-    DeviceBuffer d_xq(gguf::vector_activation_bytes(k, 1));
-    gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_x.p), k, 1, nullptr,
-                                     d_xq.p, nullptr);
-    DeviceBuffer d_routing(gguf::moe_routing_bytes(kExperts, kTopK));
-    const gguf::MoeRouting routing = gguf::moe_sort_routes(static_cast<const std::int32_t*>(d_ids.p),
-                                                           kTopK, kExperts, d_routing.p, nullptr);
+    DeviceBuffer d_routing(gguf::moe_routing_bytes(kExperts, pairs));
+    const gguf::MoeRouting routing = gguf::moe_sort_routes(
+        static_cast<const std::int32_t*>(d_ids.p), pairs, kExperts, d_routing.p, nullptr);
+    // A column a token for the first two projections, one a pair for the summed one.
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    const auto activation = [&](int columns) {
+        std::vector<__nv_bfloat16> x(std::size_t(k) * columns);
+        for (auto& v : x) { v = __float2bfloat16(2.0f * normal(rng)); }
+        DeviceBuffer d_x(x.size() * 2), d_xq(gguf::vector_activation_bytes(k, columns));
+        d_x.copy_from_host(x.data(), x.size() * 2);
+        gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_x.p), k, columns,
+                                         nullptr, d_xq.p, nullptr);
+        check(cudaDeviceSynchronize(), "quantize the activation");
+        return d_xq;
+    };
+    const DeviceBuffer token_x = activation(tokens), pair_x = activation(pairs);
 
-    const std::size_t plane = std::size_t(kTopK) * rows;
-    DeviceBuffer d_gate(plane * 4), d_up(plane * 2), d_fixed(std::size_t(rows) * 8);
-    check(cudaMemset(d_fixed.p, 0, std::size_t(rows) * 8), "zero the sums");
-    gguf::MoeOutput gate_out;
-    gate_out.f32 = static_cast<float*>(d_gate.p);
-    gguf::moe_vector_product(type, gate_table, routing, kTopK, kTopK, kTopK, d_xq.p, 1, gate_out, 1,
-                             nullptr);
-    gguf::MoeOutput gated;
-    gated.bf16 = static_cast<__nv_bfloat16*>(d_up.p);
-    gated.gate = static_cast<const float*>(d_gate.p);
-    gguf::moe_vector_product(type, up_table, routing, kTopK, kTopK, kTopK, d_xq.p, 1, gated, 1,
-                             nullptr);
-    gguf::MoeOutput weighted;
-    weighted.weighted = static_cast<unsigned long long*>(d_fixed.p);
-    weighted.weights  = static_cast<const float*>(d_w.p);
-    gguf::moe_vector_product(type, up_table, routing, kTopK, kTopK, kTopK, d_xq.p, 1, weighted, 1,
-                             nullptr);
-    check(cudaDeviceSynchronize(), "the products");
-    std::vector<float> got_gate(plane);
-    std::vector<std::uint16_t> got_gated(plane);
-    std::vector<unsigned long long> got_fixed(static_cast<std::size_t>(rows));
-    d_gate.copy_to_host(got_gate.data(), plane * 4);
-    d_up.copy_to_host(got_gated.data(), plane * 2);
-    d_fixed.copy_to_host(got_fixed.data(), std::size_t(rows) * 8);
+    const std::size_t plane = std::size_t(pairs) * rows, sums = std::size_t(tokens) * rows;
+    DeviceBuffer d_gate(plane * 4), d_fused(plane * 2), d_gated(plane * 2), d_summed(sums * 8);
+    const auto products = [&] {
+        for (DeviceBuffer* out : {&d_gate, &d_fused, &d_gated}) { out->fill(0xff); }
+        d_summed.fill(0);
+        gguf::MoeOutput gate_out;
+        gate_out.f32 = static_cast<float*>(d_gate.p);
+        gguf::moe_vector_product(type, gate_table, routing, pairs, kTopK, kTopK, token_x.p, tokens,
+                                 gate_out, chunk, nullptr);
+        gguf::moe_vector_swiglu(type, gate_table, up_table, routing, pairs, kTopK, kTopK,
+                                token_x.p, tokens, static_cast<__nv_bfloat16*>(d_fused.p), chunk,
+                                nullptr);
+        gguf::MoeOutput gated;
+        gated.bf16 = static_cast<__nv_bfloat16*>(d_gated.p);
+        gated.gate = static_cast<const float*>(d_gate.p);
+        gguf::moe_vector_product(type, up_table, routing, pairs, kTopK, kTopK, token_x.p, tokens,
+                                 gated, chunk, nullptr);
+        gguf::MoeOutput weighted;
+        weighted.weighted = static_cast<unsigned long long*>(d_summed.p);
+        weighted.weights  = static_cast<const float*>(d_w.p);
+        gguf::moe_vector_product(type, up_table, routing, pairs, 1, kTopK, pair_x.p, pairs,
+                                 weighted, chunk, nullptr);
+        check(cudaDeviceSynchronize(), "the products");
+        MoeRows got{std::vector<float>(plane), std::vector<std::uint16_t>(plane),
+                    std::vector<std::uint16_t>(plane), std::vector<unsigned long long>(sums)};
+        d_gate.copy_to_host(got.gate.data(), plane * 4);
+        d_fused.copy_to_host(got.fused.data(), plane * 2);
+        d_gated.copy_to_host(got.gated.data(), plane * 2);
+        d_summed.copy_to_host(got.summed.data(), sums * 8);
+        return got;
+    };
+    const MoeRows asked = products();
 
-    // The CPU's products from the GPU's own quantized activation.
-    std::vector<std::uint8_t> q(gguf::vector_activation_bytes(k, 1));
-    d_xq.copy_to_host(q.data(), q.size());
-    ops::GgufCpuActivation in(1, k);
-    const std::vector<int> column{0};
-    in.load_q8_1(format, reinterpret_cast<const std::int8_t*>(q.data()),
-                 reinterpret_cast<const std::uint16_t*>(q.data() +
-                                                        gguf::vector_activation_scales_offset(k, 1)),
-                 column);
-    std::vector<unsigned long long> want_fixed(static_cast<std::size_t>(rows), 0);
-    std::size_t wrong_gate = 0, wrong_gated = 0, wrong_fixed = 0;
-    for (int p = 0; p < kTopK; ++p) {
-        const auto bank = std::size_t(ids[std::size_t(p)] % kDistinct);
-        std::vector<float> g(static_cast<std::size_t>(rows)), u(static_cast<std::size_t>(rows));
-        ops::gguf_cpu_rows({format, gate[bank].data(), row_bytes, rows, k}, in, 0, rows, g.data(),
-                           std::size_t(rows), ops::GgufCpuBackend::Scalar);
-        ops::gguf_cpu_rows({format, up[bank].data(), row_bytes, rows, k}, in, 0, rows, u.data(),
-                           std::size_t(rows), ops::GgufCpuBackend::Scalar);
-        std::vector<std::uint16_t> m(static_cast<std::size_t>(rows));
-        ops::gguf_cpu_swiglu_bf16(g.data(), u.data(), std::size_t(rows), m.data(),
+    MoeRows want = asked;
+    if (ops::gguf_cpu_supported(format)) {
+        want.gate    = pair_rows(format, gate, rows, k, ids, token_x, tokens, kTopK);
+        const auto u = pair_rows(format, up, rows, k, ids, token_x, tokens, kTopK);
+        ops::gguf_cpu_swiglu_bf16(want.gate.data(), u.data(), plane, want.fused.data(),
                                   ops::GgufCpuBackend::Scalar);
-        for (int r = 0; r < rows; ++r) {
-            const std::size_t at = std::size_t(p) * rows + r;
-            wrong_gate += bits(got_gate[at]) != bits(g[std::size_t(r)]) ? 1 : 0;
-            wrong_gated += got_gated[at] != m[std::size_t(r)] ? 1 : 0;
-            want_fixed[std::size_t(r)] += static_cast<unsigned long long>(
-                ops::fixed_product(u[std::size_t(r)], weights[std::size_t(p)]));
+        const auto v = pair_rows(format, up, rows, k, ids, pair_x, pairs, 1);
+        std::fill(want.summed.begin(), want.summed.end(), 0ULL);
+        for (std::size_t at = 0; at < plane; ++at) {
+            const std::size_t p = at / rows;
+            want.summed[p / kTopK * rows + at % rows] +=
+                static_cast<unsigned long long>(ops::fixed_product(v[at], weights[p]));
         }
     }
-    for (int r = 0; r < rows; ++r) {
-        wrong_fixed += got_fixed[std::size_t(r)] != want_fixed[std::size_t(r)] ? 1 : 0;
+    const auto compare = [&](const MoeRows& got, const char* route) {
+        std::size_t wrong_gate = 0, wrong_fused = 0, wrong_gated = 0, wrong_summed = 0;
+        for (std::size_t at = 0; at < plane; ++at) {
+            wrong_gate += bits(got.gate[at]) != bits(want.gate[at]) ? 1 : 0;
+            wrong_fused += got.fused[at] != want.fused[at] ? 1 : 0;
+            wrong_gated += got.gated[at] != want.fused[at] ? 1 : 0;
+        }
+        for (std::size_t at = 0; at < sums; ++at) {
+            wrong_summed += got.summed[at] != want.summed[at] ? 1 : 0;
+        }
+        std::cout << "  " << name << " rows " << rows << " k " << k << " tokens " << tokens << ", "
+                  << route << ": " << wrong_gate << " FP32, " << wrong_fused << " fused BF16, "
+                  << wrong_gated << " gated BF16, " << wrong_summed << " fixed-point rows differ\n";
+        require(wrong_gate == 0 && wrong_fused == 0 && wrong_gated == 0 && wrong_summed == 0,
+                "a product over routed experts has other bits than the CPU's rows");
+    };
+    compare(asked, "as asked");
+    const auto compare_route = [&](const char* family, const char* schedule, const char* what) {
+        const auto saved = ops::installed_device_route_profile();
+        ops::install_device_route_profile(every_product(family, schedule));
+        const MoeRows got = products();
+        ops::install_device_route_profile(saved);
+        compare(got, what);
+    };
+    if (chunk > 1) { compare_route("gguf_moe_columns/", "one", "one column a pass"); }
+    if (format == QType::GGUF_Q4_K || format == QType::GGUF_Q6_K) {
+        compare_route("gguf_moe_vector/", "cooperative", "cooperative loads");
     }
-    std::cout << "  " << name << " rows " << rows << " k " << k << ": "
-              << wrong_gate << " FP32, " << wrong_gated << " gated BF16, " << wrong_fixed
-              << " fixed-point rows differ\n";
-    require(wrong_gate == 0 && wrong_gated == 0 && wrong_fixed == 0,
-            "a one-column MoE vector product differs from the CPU's rows");
 }
 
 // vector_product (FP32 rows) and vector_swiglu (BF16 middles) of `columns` columns against the
@@ -470,7 +582,7 @@ int main() {
             require(ops::gguf_cpu_supported(format), "a format has no CPU product");
             for (const int k : ks) {
                 if (k % gguf_block_shape(format).elements != 0) { continue; }
-                run_case(name, format, 70, k, rng);
+                for (const int tokens : {1, 2, 3, 8}) { run_case(name, format, k, tokens, rng); }
                 // Past eight columns the vector kernel's wide form, eight a pass.
                 for (const int columns : {1, 3, 8, 9, 20, 64}) {
                     dense_case(name, format, 70, k, columns, rng);
@@ -478,6 +590,22 @@ int main() {
             }
             const int k = 2048 % gguf_block_shape(format).elements == 0 ? 2048 : 2304;
             for (const int columns : {9, 32, 64}) { alone_case(name, format, 70, k, columns, rng); }
+        }
+
+        // The other formats of routed experts.
+        const struct {
+            const char* name;
+            QType format;
+        } routed[] = {{"MXFP4", QType::GGUF_MXFP4}, {"TQ2_T", QType::GGUF_TQ2_T},
+                      {"TQK6", QType::GGUF_TQK6},   {"TQK7", QType::GGUF_TQK7},
+                      {"TQP5", QType::GGUF_TQP5},   {"TQP6", QType::GGUF_TQP6},
+                      {"TQP7", QType::GGUF_TQP7},   {"T3_2 beside P5_1", QType::GGUF_T3_2}};
+
+        for (const auto& [name, format] : routed) {
+            for (const int k : ks) {
+                if (k % gguf_block_shape(format).elements != 0) { continue; }
+                for (const int tokens : {1, 2, 3, 8}) { run_case(name, format, k, tokens, rng); }
+            }
         }
         // Gemma 4's hidden sizes (26B 2816, 31B 5376) and what a Q4_K_M or Q4_0 release mixes.
         const struct {

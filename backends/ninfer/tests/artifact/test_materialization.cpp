@@ -301,6 +301,22 @@ void pinned_or_files(DeviceContext& device) {
                 "the locked block did not hold the whole objects the pinned block left");
     }
     {
+        // What the pinned block leaves of a Windows budget: 4 GiB for later pins, or what a KV
+        // cache that streams from host memory needs with its margin where that is more. An explicit
+        // cap replaces the estimate but leaves that cache its room.
+        constexpr std::uint64_t kMiB = 1ULL << 20;
+        require(block_headroom({}) == 4096 * kMiB &&
+                    block_headroom({.later_pins_bytes = 100 * kMiB}) == 4196 * kMiB,
+                "the automatic headroom changed");
+        require(block_headroom({.required_pins_bytes = 1000 * kMiB}) == 4096 * kMiB &&
+                    block_headroom({.required_pins_bytes = 7594 * kMiB}) == (7594 + 512) * kMiB,
+                "a streamed KV cache larger than the automatic headroom lost its room");
+        require(!block_headroom({.files_after_bytes = 14000 * kMiB}) &&
+                    block_headroom({.files_after_bytes   = 14000 * kMiB,
+                                    .required_pins_bytes = 3797 * kMiB}) == (3797 + 512) * kMiB,
+                "an explicit cap took the room of a streamed KV cache");
+    }
+    {
         constexpr std::size_t kPart = 64 << 10;
         HostPages pages(3 * kPart);
         for (std::size_t i = 0; i < pages.size(); i += 4096) { pages.data()[i] = std::byte(i >> 12); }
@@ -898,6 +914,23 @@ void pipeline_rank_placement() {
     require(plan.device_rank_count() == 2 && plan.device_capacity(0) == 528 &&
                 plan.device_capacity(1) == 8,
             "per-rank device capacities were not planned independently");
+    {
+        // A selected piece without a rank takes the one it is given later, or the first.
+        for (const bool placed : {false, true}) {
+            Binder late(reader);
+            const ObjectHandle piece =
+                late.select_device(matrix, {.rows = {{0, 2}}, .columns = {{0, 130}}}, std::nullopt);
+            if (placed) {
+                late.device_rank(piece, 1);
+                rejects([&] { late.device_rank(piece, 0); },
+                        "one piece was accepted on two different devices");
+            }
+            const auto pieces = std::move(late).finish();
+            require(pieces.device_rank_count() == (placed ? 2 : 1) &&
+                        pieces.device_capacity(placed ? 1 : 0) > 0,
+                    "a selected piece did not follow its rank");
+        }
+    }
     for (const auto& placement : plan.device_objects) {
         require((placement.object.index == divisors.index) == (placement.rank == 1) &&
                     placement.offset == 0,

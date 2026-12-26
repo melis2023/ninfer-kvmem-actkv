@@ -179,8 +179,8 @@ int run_parts(int tokens, const Bank& gate_up, const Bank& down, const DeviceBuf
             DeviceBuffer middle(std::size_t(pairs) * kWidth * 2),
                 act2(gguf::vector_activation_bytes(kWidth, pairs));
             gguf::moe_vector_swiglu(gguf::GgmlType::Q4_0, t_gate, t_up, routing, max_active, kTopK,
-                                    act.p, tokens, static_cast<__nv_bfloat16*>(middle.p), chunk,
-                                    nullptr, gguf::GateActivation::GeluTanh);
+                                    kTopK, act.p, tokens, static_cast<__nv_bfloat16*>(middle.p),
+                                    chunk, nullptr, gguf::GateActivation::GeluTanh);
             gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(middle.p), kWidth,
                                              pairs, nullptr, act2.p, nullptr);
             check(cudaMemset(fixed, 0, sums * 8), "zero a part");
@@ -351,8 +351,8 @@ int run(int tokens, const Bank& gate_up, const Bank& down, std::mt19937& rng,
         gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(d_x.p), kHidden, tokens,
                                          nullptr, act.p, nullptr);
         gguf::moe_vector_swiglu(gguf::GgmlType::Q4_0, t_gate, t_up, routing, max_active, kTopK,
-                                act.p, tokens, static_cast<__nv_bfloat16*>(d_middle.p), chunk,
-                                nullptr, gguf::GateActivation::GeluTanh);
+                                kTopK, act.p, tokens, static_cast<__nv_bfloat16*>(d_middle.p),
+                                chunk, nullptr, gguf::GateActivation::GeluTanh);
         check(cudaDeviceSynchronize(), "vector geglu");
         d_middle.copy_to_host(middle.data(), middle.size() * 2);
         DeviceBuffer act2(gguf::vector_activation_bytes(kWidth, pairs));
@@ -493,8 +493,9 @@ int run_grouped(int hidden, int width, gguf::GateActivation activation, int toke
     const int max_active = std::min(pairs, kExperts);
     check(cudaMemset(act2.p, 0, act2_bytes), "zero the activation");
     check(cudaMemset(fixed.p, 0, sums * 8), "zero the sum");
-    gguf::moe_vector_swiglu(kType, t_gate, t_up, routing, max_active, kTopK, act.p, tokens,
-                            static_cast<__nv_bfloat16*>(middle.p), chunk, nullptr, activation);
+    gguf::moe_vector_swiglu(kType, t_gate, t_up, routing, max_active, kTopK, kTopK, act.p,
+                            tokens, static_cast<__nv_bfloat16*>(middle.p), chunk, nullptr,
+                            activation);
     gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(middle.p), width, pairs,
                                      nullptr, act2.p, nullptr);
     gguf::MoeOutput out;

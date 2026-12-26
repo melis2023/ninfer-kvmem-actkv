@@ -2,14 +2,38 @@
 
 #include <nlohmann/json.hpp>
 
+#include <charconv>
+
 namespace jinja {
-string value_float_t::as_string() const {
-    if (std::isnan(val_flt)) return std::string("nan");
-    if (std::isinf(val_flt)) return std::string(val_flt < 0 ? "-inf" : "inf");
-    return nlohmann::ordered_json(val_flt).dump();
+namespace {
+
+// The shortest text that reads back as `number`, laid out as Python's repr() does: an exponent
+// below 1e-4 and from 1e16, a fraction otherwise.
+std::string float_text(double number) {
+    char buffer[32];
+    const auto written =
+        std::to_chars(buffer, buffer + sizeof(buffer), number, std::chars_format::scientific);
+    std::string text(buffer, written.ptr); // -d.ddde+dd
+    const size_t mark  = text.find('e');
+    const int exponent = std::stoi(text.substr(mark + 1));
+    if (exponent < -4 || exponent >= 16) return text;
+    text.resize(mark);
+    const size_t first = text.starts_with('-') ? 1 : 0;
+    std::erase(text, '.');
+    if (exponent < 0) {
+        text.insert(first, "0." + std::string(static_cast<size_t>(-exponent - 1), '0'));
+        return text;
+    }
+    const size_t point = first + 1 + static_cast<size_t>(exponent);
+    if (text.size() <= point) text.append(point - text.size() + 1, '0');
+    return text.insert(point, ".");
 }
 
-namespace {
+std::string json_float(double number) {
+    if (std::isnan(number)) return "NaN";
+    if (std::isinf(number)) return number < 0 ? "-Infinity" : "Infinity";
+    return float_text(number);
+}
 
 void write_json(std::ostringstream& out, const value& input, int level, int indent,
                 std::string_view item_separator, std::string_view key_separator, bool ensure_ascii,
@@ -20,16 +44,10 @@ void write_json(std::ostringstream& out, const value& input, int level, int inde
     else if (is_val<value_bool>(input))
         out << (input->as_bool() ? "true" : "false");
     else if (is_val<value_int>(input))
-        out << input->as_int();
-    else if (is_val<value_float>(input)) {
-        const auto number = input->as_float();
-        if (std::isnan(number))
-            out << "NaN";
-        else if (std::isinf(number))
-            out << (number < 0 ? "-Infinity" : "Infinity");
-        else
-            out << Json(number).dump();
-    } else if (is_val<value_string>(input)) {
+        out << input->as_string().str();
+    else if (is_val<value_float>(input))
+        out << json_float(input->as_float());
+    else if (is_val<value_string>(input)) {
         out << Json(input->as_string().str()).dump(-1, ' ', ensure_ascii);
     } else if (is_val<value_array>(input) || is_val<value_object>(input)) {
         if (std::find(ancestors.begin(), ancestors.end(), input.get()) != ancestors.end()) {
@@ -57,6 +75,8 @@ void write_json(std::ostringstream& out, const value& input, int level, int inde
                     name = key->as_bool() ? "true" : "false";
                 else if (key->is_none())
                     name = "null";
+                else if (is_val<value_float>(key))
+                    name = json_float(key->as_float());
                 else if (key->is_numeric())
                     name = key->as_string().str();
                 else
@@ -75,6 +95,12 @@ void write_json(std::ostringstream& out, const value& input, int level, int inde
 }
 
 } // namespace
+
+string value_float_t::as_string() const {
+    if (std::isnan(val_flt)) return std::string("nan");
+    if (std::isinf(val_flt)) return std::string(val_flt < 0 ? "-inf" : "inf");
+    return float_text(val_flt);
+}
 
 std::string value_to_json(const value& input, int indent, std::string_view item_separator,
                           std::string_view key_separator, bool ensure_ascii, bool sort_keys) {

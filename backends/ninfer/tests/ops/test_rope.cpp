@@ -204,8 +204,9 @@ std::vector<double> rope_oracle(const std::vector<float>& input, const std::vect
                 int axis        = 0;
                 double exponent = 0.0;
                 if (geometry.axes == 2) {
-                    axis     = pair / 18;
-                    exponent = -2.0 * static_cast<double>(pair % 18) / 36.0;
+                    const int axis_pairs = geometry.rotary_dim / 4;
+                    axis                 = pair / axis_pairs;
+                    exponent = -2.0 * static_cast<double>(pair % axis_pairs) / (2.0 * axis_pairs);
                 } else {
                     axis     = geometry.axes == 3 ? pair % 3 : 0;
                     exponent = -2.0 * static_cast<double>(pair) / geometry.rotary_dim;
@@ -549,35 +550,33 @@ int run_fp32_case(const Geometry& geometry, int heads, int first_position) {
     return failures + dx.verify_guards("rope FP32") + dp.verify_guards("rope FP32 positions");
 }
 
-int run_vision_packed_case() {
-    constexpr int kHeadDim = 72;
-    constexpr int kHeads   = 16;
-    constexpr int kTokens  = 11;
-    constexpr int kPlane   = kHeadDim * kHeads;
-    constexpr int kStride  = 3 * kPlane;
-    constexpr Geometry geometry{"vision packed qkv", kHeadDim, kHeadDim, 2, kTokens, kVisionTheta};
+int run_vision_packed_case(int head_dim, int heads) {
+    constexpr int kTokens = 11;
+    const int plane       = head_dim * heads;
+    const int stride      = 3 * plane;
+    const Geometry geometry{"vision packed qkv", head_dim, head_dim, 2, kTokens, kVisionTheta};
 
-    const auto q      = make_bf16_input(dense_elements(kHeadDim, kHeads, kTokens), 0x4001U);
-    const auto k      = make_bf16_input(dense_elements(kHeadDim, kHeads, kTokens), 0x4002U);
-    const auto v      = make_bf16_input(dense_elements(kHeadDim, kHeads, kTokens), 0x4003U);
+    const auto q      = make_bf16_input(dense_elements(head_dim, heads, kTokens), 0x4001U);
+    const auto k      = make_bf16_input(dense_elements(head_dim, heads, kTokens), 0x4002U);
+    const auto v      = make_bf16_input(dense_elements(head_dim, heads, kTokens), 0x4003U);
     const auto q_bits = to_bf16_bits(q);
     const auto k_bits = to_bf16_bits(k);
     const auto v_bits = to_bf16_bits(v);
-    std::vector<std::uint16_t> packed(static_cast<std::size_t>(kStride) * kTokens);
+    std::vector<std::uint16_t> packed(static_cast<std::size_t>(stride) * kTokens);
     for (int token = 0; token < kTokens; ++token) {
-        const std::size_t dense_base  = static_cast<std::size_t>(token) * kPlane;
-        const std::size_t packed_base = static_cast<std::size_t>(token) * kStride;
-        std::copy_n(q_bits.data() + dense_base, kPlane, packed.data() + packed_base);
-        std::copy_n(k_bits.data() + dense_base, kPlane, packed.data() + packed_base + kPlane);
-        std::copy_n(v_bits.data() + dense_base, kPlane, packed.data() + packed_base + 2 * kPlane);
+        const std::size_t dense_base  = static_cast<std::size_t>(token) * plane;
+        const std::size_t packed_base = static_cast<std::size_t>(token) * stride;
+        std::copy_n(q_bits.data() + dense_base, plane, packed.data() + packed_base);
+        std::copy_n(k_bits.data() + dense_base, plane, packed.data() + packed_base + plane);
+        std::copy_n(v_bits.data() + dense_base, plane, packed.data() + packed_base + 2 * plane);
     }
     std::vector<int> positions(2 * kTokens);
     for (int token = 0; token < kTokens; ++token) {
         positions[token]           = token / 4;
         positions[kTokens + token] = token % 4;
     }
-    const auto q_expected = rope_oracle(q, positions, geometry, kHeads);
-    const auto k_expected = rope_oracle(k, positions, geometry, kHeads);
+    const auto q_expected = rope_oracle(q, positions, geometry, heads);
+    const auto k_expected = rope_oracle(k, positions, geometry, heads);
 
     GuardedDeviceBuffer packed_device(packed.size() * sizeof(std::uint16_t));
     GuardedDeviceBuffer position_device(positions.size() * sizeof(int));
@@ -586,35 +585,35 @@ int run_vision_packed_case() {
 
     auto* packed_data = static_cast<std::uint16_t*>(packed_device.data());
     Tensor position_tensor(position_device.data(), DType::I32, {kTokens, 2});
-    Tensor q_tensor(packed_data, DType::BF16, {kHeadDim, kHeads, kTokens});
-    Tensor k_tensor(packed_data + kPlane, DType::BF16, {kHeadDim, kHeads, kTokens});
-    q_tensor.nb[2] = static_cast<std::int64_t>(kStride) * sizeof(std::uint16_t);
-    k_tensor.nb[2] = static_cast<std::int64_t>(kStride) * sizeof(std::uint16_t);
-    ops::rope(position_tensor, kHeadDim, kVisionTheta, q_tensor, k_tensor, nullptr);
+    Tensor q_tensor(packed_data, DType::BF16, {head_dim, heads, kTokens});
+    Tensor k_tensor(packed_data + plane, DType::BF16, {head_dim, heads, kTokens});
+    q_tensor.nb[2] = static_cast<std::int64_t>(stride) * sizeof(std::uint16_t);
+    k_tensor.nb[2] = static_cast<std::int64_t>(stride) * sizeof(std::uint16_t);
+    ops::rope(position_tensor, head_dim, kVisionTheta, q_tensor, k_tensor, nullptr);
     cuda_synchronize();
 
     const auto got = from_device<std::uint16_t>(packed_device.data(), packed.size());
-    std::vector<std::uint16_t> q_storage(static_cast<std::size_t>(kStride) * kTokens);
-    std::vector<std::uint16_t> k_storage(static_cast<std::size_t>(kStride) * kTokens);
+    std::vector<std::uint16_t> q_storage(static_cast<std::size_t>(stride) * kTokens);
+    std::vector<std::uint16_t> k_storage(static_cast<std::size_t>(stride) * kTokens);
     for (int token = 0; token < kTokens; ++token) {
-        const std::size_t packed_base = static_cast<std::size_t>(token) * kStride;
-        std::copy_n(got.data() + packed_base, kPlane, q_storage.data() + packed_base);
-        std::copy_n(got.data() + packed_base + kPlane, kPlane, k_storage.data() + packed_base);
+        const std::size_t packed_base = static_cast<std::size_t>(token) * stride;
+        std::copy_n(got.data() + packed_base, plane, q_storage.data() + packed_base);
+        std::copy_n(got.data() + packed_base + plane, plane, k_storage.data() + packed_base);
     }
 
     int failures = 0;
     failures +=
-        verify_rope_profile("vision packed q", gather_dense(q_storage, kPlane, kStride, kTokens),
-                            q_expected, q, geometry, kHeads);
+        verify_rope_profile("vision packed q", gather_dense(q_storage, plane, stride, kTokens),
+                            q_expected, q, geometry, heads);
     failures +=
-        verify_rope_profile("vision packed k", gather_dense(k_storage, kPlane, kStride, kTokens),
-                            k_expected, k, geometry, kHeads);
+        verify_rope_profile("vision packed k", gather_dense(k_storage, plane, stride, kTokens),
+                            k_expected, k, geometry, heads);
     for (int token = 0; token < kTokens; ++token) {
-        const std::size_t dense_base  = static_cast<std::size_t>(token) * kPlane;
-        const std::size_t packed_base = static_cast<std::size_t>(token) * kStride;
+        const std::size_t dense_base  = static_cast<std::size_t>(token) * plane;
+        const std::size_t packed_base = static_cast<std::size_t>(token) * stride;
         if (!std::equal(v_bits.begin() + static_cast<std::ptrdiff_t>(dense_base),
-                        v_bits.begin() + static_cast<std::ptrdiff_t>(dense_base + kPlane),
-                        got.begin() + static_cast<std::ptrdiff_t>(packed_base + 2 * kPlane))) {
+                        v_bits.begin() + static_cast<std::ptrdiff_t>(dense_base + plane),
+                        got.begin() + static_cast<std::ptrdiff_t>(packed_base + 2 * plane))) {
             std::cerr << "vision packed qkv: V plane changed at token=" << token << '\n';
             ++failures;
             break;
@@ -682,6 +681,14 @@ int main() {
     failures +=
         run_pair_case({"35b text native-context tail", 256, 64, 1, 7, kTextTheta}, 16, 2, 262'137);
     failures += run_pair_case({"35b text mrope", 256, 64, 3, 7, kTextTheta}, 16, 2, 2048, 16, 8);
+    // Qwen3.5 9B and 4B rotate 16 query and 4 key heads, 2B and 0.8B 8 and 2.
+    for (int axes : {1, 3}) {
+        for (int tokens : {1, 7, 128}) {
+            failures += run_pair_case({"9b text", 256, 64, axes, tokens, kTextTheta}, 16, 4, 4096);
+            failures += run_pair_case({"2b text", 256, 64, axes, tokens, kTextTheta}, 8, 2, 4096);
+        }
+        failures += run_single_case({"2b mtp q", 256, 64, axes, 9, kTextTheta}, 8, 8192);
+    }
 
     // YaRN at four times a 262,144-token window, for both head geometries, 1-D and MRoPE, and the
     // single-tensor form. Positions stay low: the phase is formed in FP32 as in the unscaled table.
@@ -738,7 +745,11 @@ int main() {
     failures += run_single_case({"27b mtp k mrope", 256, 64, 3, 128, kTextTheta}, 4, 8192);
     failures += run_single_case({"35b mtp k text", 256, 64, 1, 5, kTextTheta}, 2, 16384, 8);
 
-    failures += run_vision_packed_case();
+    // The Qwen3.5 tower, and those of Qwen3.5 4B and 2B, and of 0.8B.
+    for (const auto& [head_dim, heads] :
+         {std::pair{72, 16}, std::pair{64, 16}, std::pair{64, 12}}) {
+        failures += run_vision_packed_case(head_dim, heads);
+    }
 
     // The frequency schedules the in-kernel rotations take: Flash-Next's indexer at Qwen's quarter
     // head, Gemma 4's full-attention blocks at their proportional schedule, and factor one.

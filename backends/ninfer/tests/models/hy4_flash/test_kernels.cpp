@@ -4,13 +4,22 @@
 //  - split_rotate_q, pack_absorbed_q, mla_kv_post (SWA ring and linear sparse)
 //  - indexer_pool_update, indexer_scores, indexer_select_pools (kpool=4, multi-step streaming and
 //    tail-ring preservation across speculative verification rollback)
-//  - mla_attention with learnable attn_sinks (SWA window, sparse visible positions, splits=1 vs 4)
-//    and mla_gate_mul
-//  - engram_norm (of rows ops::ngram_embed_rows decodes; independent FP64 decoding of Q4_0 blocks) and
+//  - mla_attention with learnable attn_sinks: calls of 1 to 8 tokens of three sequences at 1, 8 and
+//    16 splits, over a sliding window in a wrapped ring and over the sparse mode's dense and
+//    selected keys, fewer than the splits among them
+//  - indexer_prompt_scores over several tiles of pools, indexer_scores of the same tokens, and
+//    indexer_select_pools of their scores, ties included, against a sort
+//  - mla_prompt_attention of a prompt's run: a sliding window that fills and wraps its ring within
+//    the call, and dense then selected keys of the sparse mode
+//  - engram_norm (of rows ops::ngram_embed_rows decodes; independent FP64 decoding of Q4_0 blocks)
+//  and
 //    engram_apply (HY_V4_FLASH_ENGRAM_EPS, kv_b bias, signed-sqrt gate + hc_scale, valid=0 no-op)
-//  - route_sigmoid_bias, swiglu, clamped_swiglu (min(g, 10) * clamp(u, -10, 10)), and its middles
-//    bit for bit as the CPU's share of the decode misses computes them (gguf_cpu_clamped_swiglu_bf16
-//    with FP32 inputs, every CPU backend, rows scaled per token)
+//  - route_sigmoid_bias against a sort at banks of 40 to 1024 experts, with and without a bias
+//    toward experts the device holds; rows of NaN scores name distinct experts of the bank and
+//    leave the other rows as they are
+//  - swiglu, clamped_swiglu (min(g, 10) * clamp(u, -10, 10)), and its middles
+//    bit for bit as the CPU's share of the decode misses computes them
+//    (gguf_cpu_clamped_swiglu_bf16 with FP32 inputs, every CPU backend, rows scaled per token)
 
 #include "core/device_buffer.h"
 #include "core/expert_delivery.h"
@@ -22,6 +31,8 @@
 #include "ops/common/fixed_point.cuh"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
+#include "ops/moe_experts/stq_rows.h"
+#include "ops/stq_oracle.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -32,6 +43,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -373,6 +385,413 @@ void test_indexer_and_mla(std::mt19937& rng, cudaStream_t stream) {
     require(max_abs_diff(f4, mla_ref) < 5e-3F, "mla_attention splits=4 mismatch");
 }
 
+std::vector<__half> to_half(const std::vector<float>& x) {
+    std::vector<__half> out(x.size());
+    std::transform(x.begin(), x.end(), out.begin(), [](float v) { return __float2half(v); });
+    return out;
+}
+
+// One query's attention over the latent rows `keys` with the head's sink: out[0 .. kv_l).
+void attend(const __half* q, const std::vector<const __half*>& keys, int kv_l, int row, float sink,
+            float scale, double* out) {
+    std::vector<double> scores;
+    double best = sink;
+    for (const __half* key : keys) {
+        double dot = 0.0;
+        for (int d = 0; d < row; ++d) {
+            dot += double(__half2float(q[d])) * double(__half2float(key[d]));
+        }
+        scores.push_back(dot * scale);
+        best = std::max(best, scores.back());
+    }
+    double sum = std::exp(sink - best);
+    for (double& x : scores) { sum += x = std::exp(x - best); }
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        for (int d = 0; d < kv_l; ++d) {
+            out[d] += scores[i] / sum * double(__half2float(keys[i][d]));
+        }
+    }
+}
+
+// A query's split and rotation, its packed row, and the latent rows of two sequences' tokens in a
+// ring and in a linear cache.
+void test_latent_rows(std::mt19937& rng, cudaStream_t stream) {
+    const int tokens = 3, heads = 2, nope = 192, rope = 64, kv_l = 512, row = kv_l + rope;
+    const float eps = 1e-5F;
+    const std::vector<std::int32_t> position{5, 70, 71}, sequence{1, 0, 1};
+    std::vector<float> freq(rope / 2);
+    for (int p = 0; p < rope / 2; ++p) {
+        freq[p] = float(std::pow(1e4, -2.0 * double(p) / double(rope)));
+    }
+    const auto rotate = [&](const float* x, int pos, double* out) {
+        for (int p = 0; p < rope / 2; ++p) {
+            const double angle = double(pos) * double(freq[p]);
+            const double s = std::sin(angle), c = std::cos(angle);
+            out[2 * p]     = x[2 * p] * c - x[2 * p + 1] * s;
+            out[2 * p + 1] = x[2 * p] * s + x[2 * p + 1] * c;
+        }
+    };
+    const auto q           = rand_vec(rng, std::size_t(tokens) * heads * (nope + rope));
+    const auto q_abs       = rand_vec(rng, std::size_t(tokens) * heads * kv_l);
+    const auto latent      = rand_vec(rng, std::size_t(tokens) * row);
+    const auto norm        = rand_vec(rng, kv_l, 0.5F, 1.5F);
+    const std::size_t rows = std::size_t(tokens) * heads;
+    std::vector<double> want_nope(rows * nope), want_rope(rows * rope), want_row(rows * row);
+    for (std::size_t r = 0; r < rows; ++r) {
+        const float* from = q.data() + r * (nope + rope);
+        std::copy_n(from, nope, want_nope.begin() + std::ptrdiff_t(r) * nope);
+        rotate(from + nope, position[r / heads], want_rope.data() + r * rope);
+        std::copy_n(q_abs.begin() + std::ptrdiff_t(r) * kv_l, kv_l,
+                    want_row.begin() + std::ptrdiff_t(r) * row);
+        std::copy_n(want_rope.begin() + std::ptrdiff_t(r) * rope, rope,
+                    want_row.begin() + std::ptrdiff_t(r) * row + kv_l);
+    }
+    DeviceBuffer d_q(q.size() * 4), d_abs(q_abs.size() * 4), d_latent(latent.size() * 4),
+        d_norm(norm.size() * 4), d_freq(freq.size() * 4), d_pos(tokens * 4), d_seq(tokens * 4),
+        d_nope(rows * nope * 2), d_rope(rows * rope * 4), d_row(rows * row * 2);
+    d_q.copy_from_host(q.data(), d_q.bytes);
+    d_abs.copy_from_host(q_abs.data(), d_abs.bytes);
+    d_latent.copy_from_host(latent.data(), d_latent.bytes);
+    d_norm.copy_from_host(norm.data(), d_norm.bytes);
+    d_freq.copy_from_host(freq.data(), d_freq.bytes);
+    d_pos.copy_from_host(position.data(), d_pos.bytes);
+    d_seq.copy_from_host(sequence.data(), d_seq.bytes);
+    K::split_rotate_q(static_cast<const float*>(d_q.p), tokens, heads, nope, rope,
+                      static_cast<const std::int32_t*>(d_pos.p),
+                      static_cast<const float*>(d_freq.p), static_cast<__nv_bfloat16*>(d_nope.p),
+                      static_cast<float*>(d_rope.p), stream);
+    K::pack_absorbed_q(static_cast<const float*>(d_abs.p), static_cast<const float*>(d_rope.p),
+                       tokens, heads, kv_l, rope, static_cast<__half*>(d_row.p), stream);
+    check_cuda_test(cudaStreamSynchronize(stream), "query rows sync");
+    std::vector<__nv_bfloat16> got_nope(rows * nope);
+    std::vector<float> got_rope(rows * rope), wide_nope(rows * nope), wide_row(rows * row);
+    std::vector<__half> got_row(rows * row);
+    d_nope.copy_to_host(got_nope.data(), d_nope.bytes);
+    d_rope.copy_to_host(got_rope.data(), d_rope.bytes);
+    d_row.copy_to_host(got_row.data(), d_row.bytes);
+    std::transform(got_nope.begin(), got_nope.end(), wide_nope.begin(),
+                   [](__nv_bfloat16 v) { return __bfloat162float(v); });
+    std::transform(got_row.begin(), got_row.end(), wide_row.begin(),
+                   [](__half v) { return __half2float(v); });
+    require(max_abs_diff(wide_nope, want_nope) <= 0x1p-9F, "split_rotate_q nope mismatch");
+    require(max_abs_diff(got_rope, want_rope) < 2e-5F, "split_rotate_q rotary mismatch");
+    require(max_abs_diff(wide_row, want_row) < 6e-4F, "pack_absorbed_q mismatch");
+
+    for (const int ring : {64, 0}) {
+        const int slots = ring > 0 ? ring : 80;
+        std::vector<double> want(std::size_t(2) * slots * row, 0.0);
+        for (int t = 0; t < tokens; ++t) {
+            const float* from = latent.data() + std::size_t(t) * row;
+            const int slot    = ring > 0 ? position[t] % ring : position[t];
+            double* to        = want.data() + (std::size_t(sequence[t]) * slots + slot) * row;
+            double square     = 0.0;
+            for (int i = 0; i < kv_l; ++i) { square += double(from[i]) * from[i]; }
+            const double inverse = 1.0 / std::sqrt(square / kv_l + eps);
+            for (int i = 0; i < kv_l; ++i) { to[i] = from[i] * inverse * norm[i]; }
+            rotate(from + kv_l, position[t], to + kv_l);
+        }
+        DeviceBuffer d_cache(want.size() * 2);
+        d_cache.fill(0);
+        K::mla_kv_post({.kv_pe      = static_cast<const float*>(d_latent.p),
+                        .tokens     = tokens,
+                        .kv_lora    = kv_l,
+                        .qk_rope    = rope,
+                        .kv_norm    = static_cast<const float*>(d_norm.p),
+                        .rms_eps    = eps,
+                        .positions  = static_cast<const std::int32_t*>(d_pos.p),
+                        .freq       = static_cast<const float*>(d_freq.p),
+                        .cache      = static_cast<__half*>(d_cache.p),
+                        .seq_stride = std::int64_t(slots) * row,
+                        .sequences  = static_cast<const std::int32_t*>(d_seq.p),
+                        .ring       = ring},
+                       stream);
+        check_cuda_test(cudaStreamSynchronize(stream), "latent rows sync");
+        std::vector<__half> cache(want.size());
+        std::vector<float> got(want.size());
+        d_cache.copy_to_host(cache.data(), d_cache.bytes);
+        std::transform(cache.begin(), cache.end(), got.begin(),
+                       [](__half v) { return __half2float(v); });
+        require(max_abs_diff(got, want) < 2e-3F, "mla_kv_post mismatch");
+    }
+}
+
+// Decode calls of 1 to 8 tokens of three sequences: one that starts, one within the first keys and
+// one past them, whose ring has wrapped.
+void test_decode_attention(bool sliding, std::mt19937& rng, cudaStream_t stream) {
+    const int heads = 5, kv_l = 512, qk_r = 64, row = kv_l + qk_r, sequences = 3;
+    const int window = 48, ring = sliding ? 64 : 0, top_k = 64, last = 203;
+    const int slots   = sliding ? ring : last;
+    const float scale = 1.0F / 16.0F;
+    const std::vector<std::int32_t> sequence{0, 0, 1, 2, 2, 2, 1, 2};
+    const std::vector<std::int32_t> position{0, 1, 39, 199, 200, 201, 40, 202};
+    const std::vector<int> reached{2, 41, last}; // positions of each sequence
+    const auto rows = to_half(rand_vec(rng, std::size_t(sequences) * last * row, -0.5F, 0.5F));
+    const auto key  = [&](int s, int p) { return rows.data() + (std::size_t(s) * last + p) * row; };
+    std::vector<__half> cache(std::size_t(sequences) * slots * row, __float2half(1000.0F));
+    for (int s = 0; s < sequences; ++s) {
+        for (int p = sliding ? std::max(0, reached[s] - ring) : 0; p < reached[s]; ++p) {
+            std::copy_n(key(s, p), row,
+                        cache.begin() +
+                            (std::ptrdiff_t(s) * slots + (sliding ? p % ring : p)) * row);
+        }
+    }
+    const int most   = int(sequence.size());
+    const auto q     = to_half(rand_vec(rng, std::size_t(most) * heads * row, -6.0F, 6.0F));
+    const auto sinks = rand_vec(rng, heads, -4.0F, 4.0F);
+    std::vector<std::int32_t> vis_pos(std::size_t(most) * top_k, 0), vis_count(most, 0);
+    std::vector<double> want(std::size_t(most) * heads * kv_l, 0.0);
+    for (int t = 0; t < most; ++t) {
+        std::vector<std::int32_t> seen;
+        for (int p = sliding ? std::max(0, position[t] - window + 1) : 0; p <= position[t]; ++p) {
+            seen.push_back(p);
+        }
+        if (!sliding && position[t] >= top_k) {
+            std::shuffle(seen.begin(), seen.end(), rng);
+            seen.resize(position[t] == 200 ? 3 : top_k - position[t] % 4);
+            std::sort(seen.begin(), seen.end());
+            std::copy(seen.begin(), seen.end(), vis_pos.begin() + std::ptrdiff_t(t) * top_k);
+            vis_count[t] = int(seen.size());
+        }
+        std::vector<const __half*> keys;
+        for (const int p : seen) { keys.push_back(key(sequence[t], p)); }
+        for (int h = 0; h < heads; ++h) {
+            attend(q.data() + (std::size_t(t) * heads + h) * row, keys, kv_l, row, sinks[h], scale,
+                   want.data() + (std::size_t(t) * heads + h) * kv_l);
+        }
+    }
+    DeviceBuffer d_cache(cache.size() * 2), d_q(q.size() * 2), d_sinks(sinks.size() * 4),
+        d_seq(most * 4), d_position(most * 4), d_pos(vis_pos.size() * 4), d_count(most * 4),
+        d_partial(K::mla_attention_workspace_floats(most, heads, kv_l, 16) * 4),
+        d_out(want.size() * 2);
+    d_cache.copy_from_host(cache.data(), cache.size() * 2);
+    d_q.copy_from_host(q.data(), q.size() * 2);
+    d_sinks.copy_from_host(sinks.data(), sinks.size() * 4);
+    d_seq.copy_from_host(sequence.data(), most * 4);
+    d_position.copy_from_host(position.data(), most * 4);
+    d_pos.copy_from_host(vis_pos.data(), vis_pos.size() * 4);
+    d_count.copy_from_host(vis_count.data(), most * 4);
+    for (const int splits : {1, 8, 16}) {
+        for (const int tokens : {1, 2, 5, 8}) {
+            d_out.fill(0xff);
+            d_partial.fill(0xff);
+            K::mla_attention(
+                {.q                = static_cast<const __half*>(d_q.p),
+                 .tokens           = tokens,
+                 .heads            = heads,
+                 .kv_lora          = kv_l,
+                 .qk_rope          = qk_r,
+                 .positions        = static_cast<const std::int32_t*>(d_position.p),
+                 .sequences        = static_cast<const std::int32_t*>(d_seq.p),
+                 .cache            = static_cast<const __half*>(d_cache.p),
+                 .cache_seq_stride = std::int64_t(slots) * row,
+                 .ring             = ring,
+                 .window_size      = sliding ? window : 0,
+                 .vis_pos          = sliding ? nullptr : static_cast<const std::int32_t*>(d_pos.p),
+                 .vis_count = sliding ? nullptr : static_cast<const std::int32_t*>(d_count.p),
+                 .top_k     = sliding ? 0 : top_k,
+                 .sinks     = static_cast<const float*>(d_sinks.p),
+                 .scale     = scale,
+                 .splits    = splits,
+                 .partial   = static_cast<float*>(d_partial.p),
+                 .out       = static_cast<__nv_bfloat16*>(d_out.p)},
+                stream);
+            check_cuda_test(cudaStreamSynchronize(stream), "decode attention sync");
+            std::vector<__nv_bfloat16> out(std::size_t(tokens) * heads * kv_l);
+            d_out.copy_to_host(out.data(), out.size() * 2);
+            double worst = 0.0;
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                const double apart = std::abs(double(__bfloat162float(out[i])) - want[i]);
+                worst              = apart <= worst ? worst : apart; // a NaN stays
+            }
+            const std::string what = std::string("mla_attention ") +
+                                     (sliding ? "sliding" : "sparse") + ", " +
+                                     std::to_string(tokens) + " tokens, " + std::to_string(splits) +
+                                     " splits: worst " + std::to_string(worst);
+            if (tokens == most) { std::cout << what << '\n'; }
+            require(worst < 2e-3, what);
+        }
+    }
+}
+
+// A prompt's scores against FP64, then the pools each token selects against a stable sort.
+void test_prompt_indexer(std::mt19937& rng, cudaStream_t stream) {
+    const int idx_h = 3, idx_d = 128, kpool = 4, top_k = 64, tokens = 70, first = 33100;
+    const int n_top = top_k / kpool - 1, width = (first + tokens) / kpool + 1, skipped = 2;
+    const float scale = 0.05F;
+    const auto iq     = rand_vec(rng, std::size_t(tokens) * idx_h * idx_d);
+    const auto wt     = rand_vec(rng, std::size_t(tokens) * idx_h, 0.0F, 1.0F);
+    auto pools_f      = rand_vec(rng, std::size_t(width) * idx_d);
+    // Equal pools score the same: the first ones win.
+    for (int g = 0; g < width; ++g) {
+        if (g % 5 == 0) {
+            std::copy_n(pools_f.begin() + (g % 40) * idx_d, idx_d, pools_f.begin() + g * idx_d);
+        }
+    }
+    std::vector<__half> pools(pools_f.size());
+    std::transform(pools_f.begin(), pools_f.end(), pools.begin(),
+                   [](float v) { return __float2half(v); });
+    std::vector<std::int32_t> pos(tokens);
+    std::iota(pos.begin(), pos.end(), first);
+    DeviceBuffer d_iq(iq.size() * 4), d_wt(wt.size() * 4), d_pools(pools.size() * 2),
+        d_pos(pos.size() * 4), d_scores(std::size_t(tokens) * width * 4),
+        d_out(std::size_t(tokens) * top_k * 4), d_count(std::size_t(tokens) * 4);
+    const std::size_t work_bytes = K::indexer_prompt_scores_bytes(idx_h, idx_d);
+    DeviceBuffer d_work(work_bytes);
+    d_iq.copy_from_host(iq.data(), iq.size() * 4);
+    d_wt.copy_from_host(wt.data(), wt.size() * 4);
+    d_pools.copy_from_host(pools.data(), pools.size() * 2);
+    d_pos.copy_from_host(pos.data(), pos.size() * 4);
+    d_scores.fill(0);
+    K::indexer_prompt_scores({static_cast<const float*>(d_iq.p), static_cast<const float*>(d_wt.p),
+                              scale, tokens, idx_h, idx_d, kpool, width,
+                              static_cast<const std::int32_t*>(d_pos.p), nullptr, 0,
+                              static_cast<const __half*>(d_pools.p), std::int64_t(width) * idx_d,
+                              static_cast<float*>(d_scores.p)},
+                             first, skipped, d_work.p, work_bytes, stream);
+    std::vector<float> scores(std::size_t(tokens) * width);
+    check_cuda_test(cudaStreamSynchronize(stream), "indexer sync");
+    d_scores.copy_to_host(scores.data(), scores.size() * 4);
+    std::vector<double> want(scores.size(), 0.0);
+    for (int t = skipped; t < tokens; ++t) {
+        for (int g = 0; g < pos[t] / kpool; ++g) {
+            double total = 0.0;
+            for (int h = 0; h < idx_h; ++h) {
+                double dot = 0.0;
+                for (int d = 0; d < idx_d; ++d) {
+                    dot += double(iq[(std::size_t(t) * idx_h + h) * idx_d + d]) *
+                           double(__half2float(pools[std::size_t(g) * idx_d + d]));
+                }
+                total += std::max(dot, 0.0) * wt[std::size_t(t) * idx_h + h];
+            }
+            want[std::size_t(t) * width + g] = total * scale;
+        }
+    }
+    require(max_abs_diff(scores, want) < 2e-6F, "indexer_prompt_scores mismatch");
+    DeviceBuffer d_step(d_scores.bytes);
+    d_step.fill(0);
+    K::indexer_scores({static_cast<const float*>(d_iq.p), static_cast<const float*>(d_wt.p), scale,
+                       tokens, idx_h, idx_d, kpool, width,
+                       static_cast<const std::int32_t*>(d_pos.p), nullptr, 0,
+                       static_cast<const __half*>(d_pools.p), std::int64_t(width) * idx_d,
+                       static_cast<float*>(d_step.p)},
+                      stream);
+    check_cuda_test(cudaStreamSynchronize(stream), "indexer step sync");
+    std::vector<float> step(scores.size());
+    d_step.copy_to_host(step.data(), step.size() * 4);
+    std::fill_n(step.begin(), std::size_t(skipped) * width, 0.0F);
+    require(max_abs_diff(step, want) < 2e-6F, "indexer_scores mismatch");
+    K::indexer_select_pools(static_cast<const float*>(d_scores.p), width, tokens,
+                            static_cast<const std::int32_t*>(d_pos.p), kpool, top_k, true,
+                            static_cast<std::int32_t*>(d_out.p),
+                            static_cast<std::int32_t*>(d_count.p), stream);
+    check_cuda_test(cudaStreamSynchronize(stream), "selection sync");
+    std::vector<std::int32_t> got(std::size_t(tokens) * top_k), count(tokens);
+    d_out.copy_to_host(got.data(), got.size() * 4);
+    d_count.copy_to_host(count.data(), count.size() * 4);
+    int tied = 0;
+    for (int t = 0; t < tokens; ++t) {
+        const float* row = scores.data() + std::size_t(t) * width;
+        const int group  = pos[t] / kpool;
+        std::vector<int> order(group);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return row[a] > row[b]; });
+        tied += row[order[n_top - 1]] == row[order[n_top]];
+        order.resize(n_top);
+        std::sort(order.begin(), order.end());
+        std::vector<std::int32_t> expected;
+        for (const int g : order) {
+            for (int m = 0; m < kpool; ++m) { expected.push_back(g * kpool + m); }
+        }
+        for (int p = group * kpool; p <= pos[t]; ++p) { expected.push_back(p); }
+        require(count[t] == int(expected.size()) &&
+                    std::equal(expected.begin(), expected.end(),
+                               got.begin() + std::ptrdiff_t(t) * top_k),
+                "indexer_select_pools differs from the sort at token " + std::to_string(t));
+    }
+    std::cout << "indexer: " << tied << " of " << tokens << " selections end in a tie\n";
+    require(tied > 0, "no selection of the test ends in a tie");
+}
+
+// A run of tokens against the FP64 attention of each token over the keys it sees.
+void test_prompt_attention(bool sliding, std::mt19937& rng, cudaStream_t stream) {
+    const int heads = 5, kv_l = 512, qk_r = 64, row = kv_l + qk_r;
+    const int window = 48, top_k = 64;
+    const int tokens = sliding ? 150 : 61, first = sliding ? 30 : 40, last = first + tokens;
+    const int ring    = sliding ? window - 1 + tokens : 0;
+    const int slots   = sliding ? ring : last;
+    const float scale = 1.0F / 16.0F;
+    const auto rows   = to_half(rand_vec(rng, std::size_t(last) * row, -0.5F, 0.5F)); // by position
+    const auto q      = to_half(rand_vec(rng, std::size_t(tokens) * heads * row, -6.0F, 6.0F));
+    const auto sinks  = rand_vec(rng, heads, -4.0F, 4.0F);
+    std::vector<__half> cache(std::size_t(slots) * row, __float2half(1000.0F));
+    for (int p = sliding ? std::max(0, first - window + 1) : 0; p < last; ++p) {
+        std::copy_n(rows.begin() + std::ptrdiff_t(p) * row, row,
+                    cache.begin() + std::ptrdiff_t(sliding ? p % ring : p) * row);
+    }
+    // Tokens below position top_k see every key, the others a sorted selection.
+    std::vector<std::int32_t> vis_pos(std::size_t(tokens) * top_k, 0), vis_count(tokens, 0);
+    std::vector<std::vector<int>> seen(tokens);
+    for (int t = 0; t < tokens; ++t) {
+        const int pos = first + t;
+        for (int p = sliding ? std::max(0, pos - window + 1) : 0; p <= pos; ++p) {
+            seen[t].push_back(p);
+        }
+        if (sliding || pos < top_k) { continue; }
+        std::shuffle(seen[t].begin(), seen[t].end(), rng);
+        seen[t].resize(top_k - pos % 4);
+        std::sort(seen[t].begin(), seen[t].end());
+        std::copy(seen[t].begin(), seen[t].end(), vis_pos.begin() + std::ptrdiff_t(t) * top_k);
+        vis_count[t] = int(seen[t].size());
+    }
+    std::vector<double> want(std::size_t(tokens) * heads * kv_l, 0.0);
+    for (int t = 0; t < tokens; ++t) {
+        std::vector<const __half*> keys;
+        for (const int p : seen[t]) { keys.push_back(rows.data() + std::size_t(p) * row); }
+        for (int h = 0; h < heads; ++h) {
+            attend(q.data() + (std::size_t(t) * heads + h) * row, keys, kv_l, row, sinks[h], scale,
+                   want.data() + (std::size_t(t) * heads + h) * kv_l);
+        }
+    }
+    const std::size_t work_bytes =
+        K::mla_prompt_attention_bytes(heads, kv_l, qk_r, sliding ? window : top_k);
+    DeviceBuffer d_cache(cache.size() * 2), d_q(q.size() * 2), d_sinks(sinks.size() * 4),
+        d_pos(vis_pos.size() * 4), d_count(vis_count.size() * 4), d_work(work_bytes),
+        d_out(want.size() * 2);
+    d_cache.copy_from_host(cache.data(), cache.size() * 2);
+    d_q.copy_from_host(q.data(), q.size() * 2);
+    d_sinks.copy_from_host(sinks.data(), sinks.size() * 4);
+    d_pos.copy_from_host(vis_pos.data(), vis_pos.size() * 4);
+    d_count.copy_from_host(vis_count.data(), vis_count.size() * 4);
+    K::mla_prompt_attention(
+        {.q              = static_cast<const __half*>(d_q.p),
+         .tokens         = tokens,
+         .heads          = heads,
+         .kv_lora        = kv_l,
+         .qk_rope        = qk_r,
+         .first_position = first,
+         .cache          = static_cast<const __half*>(d_cache.p),
+         .ring           = ring,
+         .window_size    = sliding ? window : 0,
+         .dense_below    = sliding ? 0 : top_k,
+         .vis_pos        = sliding ? nullptr : static_cast<const std::int32_t*>(d_pos.p),
+         .vis_count      = sliding ? nullptr : static_cast<const std::int32_t*>(d_count.p),
+         .top_k          = sliding ? 0 : top_k,
+         .sinks          = static_cast<const float*>(d_sinks.p),
+         .scale          = scale,
+         .out            = static_cast<__nv_bfloat16*>(d_out.p)},
+        d_work.p, work_bytes, stream);
+    check_cuda_test(cudaStreamSynchronize(stream), "prompt attention sync");
+    std::vector<__nv_bfloat16> out(want.size());
+    d_out.copy_to_host(out.data(), out.size() * 2);
+    std::vector<float> got(out.size());
+    std::transform(out.begin(), out.end(), got.begin(),
+                   [](__nv_bfloat16 v) { return __bfloat162float(v); });
+    const float worst = max_abs_diff(got, want);
+    std::cout << "mla_prompt_attention " << (sliding ? "sliding" : "sparse") << ": worst " << worst
+              << "\n";
+    require(worst < 2e-3F, "mla_prompt_attention mismatch");
+}
+
 void test_engram_and_moe_ops(std::mt19937& rng, cudaStream_t stream) {
     // 1. Engram Q4_0 block decode + lookup_norm + engram_apply
     const int T = 2, n_cols = 2, hd = 32, S = 4, H = 64;
@@ -519,6 +938,132 @@ void test_engram_and_moe_ops(std::mt19937& rng, cudaStream_t stream) {
             sum += wts[t * top_k + k];
         }
         require(std::abs(sum - double(rscale)) < 1e-4, "route weight sum != routed_scaling_factor");
+    }
+
+    // The selection against a stable sort by score plus bias, at the family's bank, a pruned one
+    // and the widest, with rounded logits so that experts tie across warps. A held run adds its
+    // bias to the experts whose table entries lie in the device's range or in one of its extra
+    // ranges; the weights stay the plain scores'.
+    struct RouteCase {
+        int experts, chosen;
+        bool held;
+    };
+
+    for (const auto [experts, chosen, held] : std::vector<RouteCase>{{512, 16, false},
+                                                                     {512, 16, true},
+                                                                     {384, 16, false},
+                                                                     {40, 16, true},
+                                                                     {1024, 32, false},
+                                                                     {1024, 32, true}}) {
+        const int rows = 9;
+        auto scores    = rand_vec(rng, rows * experts, -4.0F, 4.0F);
+        for (int i = 0; i < rows * experts; ++i) {
+            if (i / experts % 3 != 0) { scores[i] = std::round(scores[i] * 4.0F) / 4.0F; }
+        }
+        auto bias = rand_vec(rng, experts, -0.2F, 0.2F);
+        for (float& b : bias) { b = std::round(b * 8.0F) / 8.0F; }
+        DeviceBuffer dscores(scores.size() * 4), dbias(bias.size() * 4), dchosen(rows * chosen * 4),
+            dweights(rows * chosen * 4);
+        dscores.copy_from_host(scores.data(), scores.size() * 4);
+        dbias.copy_from_host(bias.data(), bias.size() * 4);
+        std::vector<const void*> table(experts);
+        for (int e = 0; e < experts; ++e) {
+            table[e] = reinterpret_cast<const void*>(std::uintptr_t(0x1000 + 0x100 * (e * 7 % 97)));
+        }
+        const std::vector<std::uintptr_t> ranges{0x4000, 0x4400, 0x6000, 0x6100};
+        DeviceBuffer dtable(table.size() * sizeof(void*)),
+            dranges(ranges.size() * sizeof(std::uintptr_t));
+        dtable.copy_from_host(table.data(), dtable.bytes);
+        dranges.copy_from_host(ranges.data(), dranges.bytes);
+        ExpertRouteBias toward;
+        if (held) {
+            toward = {.tables = static_cast<const void* const*>(dtable.p),
+                      .low    = 0x1000,
+                      .high   = 0x2000,
+                      .ranges = static_cast<const std::uintptr_t*>(dranges.p),
+                      .count  = 2,
+                      .bias   = 0.25F};
+        }
+        K::route_sigmoid_bias(static_cast<const float*>(dscores.p),
+                              static_cast<const float*>(dbias.p), rows, experts, chosen, rscale,
+                              static_cast<std::int32_t*>(dchosen.p),
+                              static_cast<float*>(dweights.p), stream, toward);
+        for (int e = 0; e < experts && held; ++e) {
+            const auto at = reinterpret_cast<std::uintptr_t>(table[e]);
+            if (at < 0x2000 || (at >= 0x4000 && at < 0x4400) || (at >= 0x6000 && at < 0x6100)) {
+                bias[e] += toward.bias;
+            }
+        }
+        check_cuda_test(cudaStreamSynchronize(stream), "route sync");
+        std::vector<std::int32_t> got(rows * chosen);
+        std::vector<float> weights(rows * chosen);
+        dchosen.copy_to_host(got.data(), got.size() * 4);
+        dweights.copy_to_host(weights.data(), weights.size() * 4);
+        for (int t = 0; t < rows; ++t) {
+            const auto score = [&](int e) {
+                return 1.0 / (1.0 + std::exp(-double(scores[t * experts + e])));
+            };
+            std::vector<int> order(experts);
+            std::iota(order.begin(), order.end(), 0);
+            // Equal logits and biases tie; other pairs differ by far more than FP32 rounds.
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                const double x = score(a) + bias[a], y = score(b) + bias[b];
+                return x - y > 1e-9;
+            });
+            double sum = 0.0;
+            for (int k = 0; k < chosen; ++k) { sum += score(order[k]); }
+            for (int k = 0; k < chosen; ++k) {
+                const int e = got[t * chosen + k];
+                require(e >= 0 && e < experts &&
+                            std::abs(score(e) + bias[e] - score(order[k]) - bias[order[k]]) < 3e-7,
+                        "route rank " + std::to_string(k) + " of " + std::to_string(experts));
+                if (scores[t * experts + e] == scores[t * experts + order[k]] &&
+                    bias[e] == bias[order[k]]) {
+                    require(e == order[k], "a tie went to a higher expert id");
+                }
+                const double want = score(e) * rscale / sum;
+                require(std::abs(weights[t * chosen + k] - want) < 1e-6 * want + 1e-7,
+                        "route weight");
+            }
+        }
+    }
+
+    // NaN scores (a hidden state that overflowed): a row of them selects experts 0..top_k-1, a row
+    // with three finite scores those and then the lowest ids, the other rows as before.
+    {
+        const int rows   = 4;
+        auto scores      = rand_vec(rng, rows * E, -3.0F, 3.0F);
+        const auto route = [&](const std::vector<float>& bias) {
+            DeviceBuffer dscores(scores.size() * 4), dbias(bias.size() * 4),
+                drouted(rows * top_k * 4), dweights(rows * top_k * 4);
+            dscores.copy_from_host(scores.data(), scores.size() * 4);
+            dbias.copy_from_host(bias.data(), bias.size() * 4);
+            K::route_sigmoid_bias(static_cast<const float*>(dscores.p),
+                                  static_cast<const float*>(dbias.p), rows, E, top_k, rscale,
+                                  static_cast<std::int32_t*>(drouted.p),
+                                  static_cast<float*>(dweights.p), stream);
+            check_cuda_test(cudaStreamSynchronize(stream), "route NaN rows");
+            std::vector<std::int32_t> routed(rows * top_k);
+            drouted.copy_to_host(routed.data(), routed.size() * 4);
+            return routed;
+        };
+        const auto clean = route(rbias);
+        std::vector<float> partly(E, 0.0F);
+        partly[50] = 0.3F;
+        partly[33] = 0.2F;
+        partly[2]  = 0.1F;
+        for (int e = 0; e < E; ++e) {
+            scores[E + e]     = std::nanf("");
+            scores[2 * E + e] = partly[e] != 0.0F ? 40.0F : std::nanf("");
+        }
+        const auto poisoned = route(rbias), three = route(partly);
+        const std::vector<std::int32_t> expected{50, 33, 2, 0, 1, 3, 4, 5};
+        for (int k = 0; k < top_k; ++k) {
+            require(poisoned[top_k + k] == k && three[top_k + k] == k, "route of a NaN row");
+            require(three[2 * top_k + k] == expected[k], "route of a partly NaN row");
+            require(poisoned[k] == clean[k] && poisoned[3 * top_k + k] == clean[3 * top_k + k],
+                    "a NaN row changed another row's experts");
+        }
     }
 
     // clamped_swiglu with values beyond +/-10
@@ -798,9 +1343,9 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
                                            up_type.value_or(gate_up_type), up_row}},
                        kLat, kWidth, kTopK, limit);
     std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
-    std::memcpy(inputs.data(), xq.data(), cpu.activation_bytes(tokens));
-    d_w.copy_to_host(inputs.data() + cpu.activation_bytes(tokens), cpu.weight_bytes(tokens));
-    d_scale.copy_to_host(inputs.data() + cpu.activation_bytes(tokens) + cpu.weight_bytes(tokens),
+    std::memcpy(inputs.data(), xq.data(), cpu.activation_bytes(0, tokens));
+    d_w.copy_to_host(inputs.data() + cpu.activation_bytes(0, tokens), cpu.weight_bytes(tokens));
+    d_scale.copy_to_host(inputs.data() + cpu.activation_bytes(0, tokens) + cpu.weight_bytes(tokens),
                          md::CpuExperts::scale_bytes(tokens));
     const auto on_cpu = [&](const std::vector<std::int32_t>& experts) {
         std::vector<std::vector<const std::byte*>> blobs;
@@ -864,6 +1409,142 @@ void test_cpu_experts(QType gate_up_type, QType down_type, int tokens, std::mt19
             what);
 }
 
+// The same of experts in OrbitQuant's STQ rows, as run_stq_experts runs them and as the CPU
+// computes them from the input the GPU rotated and quantized. Expert e has the rate rates[e mod n]
+// of the n given.
+void test_stq_cpu_experts(const std::vector<int>& rates, int tokens, std::mt19937& rng,
+                          cudaStream_t stream) {
+    namespace gguf     = ops::gguf;
+    namespace md       = models::hy4_flash;
+    namespace stq      = test::stq;
+    constexpr int kLat = 1536, kWidth = 1536, kTopK = 16, kExperts = 40;
+    constexpr float limit = 10.0F;
+    const int pairs       = tokens * kTopK, distinct = std::max<int>(3, int(rates.size()));
+    const auto rate       = [&](int e) { return rates[std::size_t(e) % rates.size()]; };
+    const stq::DeviceBasis up_basis(stq::make_basis(rng, kLat, 512, 1, 0));
+    const stq::DeviceBasis down_basis(stq::make_basis(rng, kWidth, 512, 1, 0));
+    std::vector<stq::Matrix> gate_up, down;
+    std::vector<DeviceBuffer> banks;
+    std::vector<const void*> table(4 * std::size_t(kExperts));
+    for (int i = 0; i < distinct; ++i) {
+        gate_up.push_back(stq::make_matrix(rng, 2 * kWidth, kLat, rate(i), {}));
+        down.push_back(stq::make_matrix(rng, kLat, kWidth, rate(i), {}));
+        banks.push_back(test::to_device(gate_up.back().payload));
+        banks.push_back(test::to_device(down.back().payload));
+    }
+    std::vector<QType> formats;
+    for (int e = 0; e < kExperts; ++e) {
+        const auto i = std::size_t(e % distinct);
+        formats.push_back(stq::stq_format(gate_up[i].rate));
+        for (const int bank : {0, 1}) {
+            const auto* tiles = static_cast<const std::byte*>(banks[2 * i + std::size_t(bank)].p);
+            table[std::size_t(bank * kExperts + e)]       = tiles;
+            table[std::size_t((2 + bank) * kExperts + e)] =
+                tiles + (bank == 0 ? gate_up : down)[i].geometry.scale_offset;
+        }
+    }
+    const DeviceBuffer d_table = test::to_device(table);
+    const auto* tables         = static_cast<const void* const*>(d_table.p);
+
+    std::vector<float> x(std::size_t(tokens) * kLat), weights(static_cast<std::size_t>(pairs));
+    std::normal_distribution<float> normal(0.0F, 2.0F);
+    std::uniform_real_distribution<float> unit(0.05F, 2.5F);
+    std::generate(x.begin(), x.end(), [&] { return normal(rng); });
+    std::generate(weights.begin(), weights.end(), [&] { return unit(rng); });
+    std::vector<std::int32_t> ids(weights.size()), pool(kExperts);
+    std::iota(pool.begin(), pool.end(), 0);
+    for (int t = 0; t < tokens; ++t) {
+        std::shuffle(pool.begin(), pool.end(), rng);
+        std::copy_n(pool.begin(), kTopK, ids.begin() + std::ptrdiff_t(t) * kTopK);
+    }
+    const DeviceBuffer d_x = test::to_device_bf16(x), d_ids = test::to_device(ids),
+                       d_w = test::to_device(weights);
+    DeviceBuffer d_in(ops::stq_expert_input_bytes(tokens, kLat, up_basis.input)),
+        d_middle_in(ops::stq_expert_input_bytes(pairs, kWidth, down_basis.input)),
+        d_routing(gguf::moe_routing_bytes(kExperts, pairs));
+    const auto input   = ops::stq_expert_input(static_cast<const __nv_bfloat16*>(d_x.p), tokens, kLat,
+                                               up_basis.input, d_in.p, stream);
+    const auto routing = gguf::moe_sort_routes(static_cast<const std::int32_t*>(d_ids.p), pairs,
+                                               kExperts, d_routing.p, stream);
+    const std::size_t sums = std::size_t(tokens) * kLat;
+    DeviceBuffer d_gu(std::size_t(pairs) * 2 * kWidth * 4), d_mid(std::size_t(pairs) * kWidth * 2),
+        d_dn(std::size_t(pairs) * kLat * 4), d_fixed(sums * 8);
+    check_cuda_test(cudaMemsetAsync(d_fixed.p, 0, d_fixed.bytes, stream), "zero the sums");
+    const int max_active = std::min(pairs, kExperts);
+    const ops::StqExpertWidths widths(formats);
+    ops::stq_expert_rows({tables, tables + 2 * kExperts, &widths}, 2 * kWidth, kLat, up_basis.input,
+                         routing, max_active, pairs, input, kTopK, static_cast<float*>(d_gu.p),
+                         stream);
+    K::clamped_swiglu(static_cast<const float*>(d_gu.p), 2 * kWidth, pairs, kWidth, limit, nullptr,
+                      kTopK, static_cast<__nv_bfloat16*>(d_mid.p), kWidth, stream);
+    const auto middle = ops::stq_expert_input(static_cast<const __nv_bfloat16*>(d_mid.p), pairs, kWidth,
+                                              down_basis.input, d_middle_in.p, stream);
+    ops::stq_expert_rows({tables + kExperts, tables + 3 * kExperts, &widths}, kLat, kWidth,
+                         down_basis.input, routing, max_active, pairs, middle, 1,
+                         static_cast<float*>(d_dn.p), stream);
+    gguf::moe_weighted_rows(static_cast<const float*>(d_dn.p),
+                            static_cast<const std::int32_t*>(d_ids.p),
+                            static_cast<const float*>(d_w.p), tokens, kTopK, kLat,
+                            static_cast<unsigned long long*>(d_fixed.p), stream);
+    check_cuda_test(cudaStreamSynchronize(stream), "STQ experts");
+    std::vector<unsigned long long> gpu(sums), cpu_sums(sums);
+    d_fixed.copy_to_host(gpu.data(), d_fixed.bytes);
+
+    md::CpuExpertLayer layer;
+    layer.gate_up = layer.up = layer.down = formats.front();
+    layer.down_basis = std::make_shared<ops::StqCpuBasis>(down_basis.input, kWidth);
+    for (const QType format : formats) {
+        layer.stq_gate_up.push_back(
+            {format, ops::stq_expert_factor(format, kLat, up_basis.input)});
+        layer.stq_down.push_back(
+            {format, ops::stq_expert_factor(format, kWidth, down_basis.input)});
+    }
+    md::CpuExperts cpu({layer}, kLat, kWidth, kTopK, limit);
+    require(cpu.supports(0), "the CPU takes STQ experts");
+    std::vector<std::byte> inputs(cpu.input_bytes()), products(cpu.product_bytes());
+    // The parts as the executor hands them to ExpertDelivery::begin.
+    std::byte* at     = inputs.data();
+    const auto append = [&](const void* data, std::size_t bytes) {
+        check_cuda_test(cudaMemcpy(at, data, bytes, cudaMemcpyDeviceToHost), "a CPU input");
+        at += bytes;
+    };
+    append(input.codes, std::size_t(tokens) * kLat);
+    append(input.scales, std::size_t(tokens) * 4);
+    append(d_w.p, cpu.weight_bytes(tokens));
+    std::vector<std::int32_t> active = ids;
+    std::sort(active.begin(), active.end());
+    active.erase(std::unique(active.begin(), active.end()), active.end());
+    std::vector<std::vector<const std::byte*>> blobs;
+    for (const std::int32_t e : active) {
+        const auto i      = std::size_t(e % distinct);
+        const auto* up    = reinterpret_cast<const std::byte*>(gate_up[i].payload.data());
+        const auto* rows  = reinterpret_cast<const std::byte*>(down[i].payload.data());
+        blobs.push_back({up, rows, up + gate_up[i].geometry.scale_offset,
+                         rows + down[i].geometry.scale_offset});
+    }
+    ExpertCpuProducts::Work work;
+    work.experts  = active;
+    work.blobs    = blobs;
+    work.ids      = ids;
+    work.inputs   = inputs.data();
+    work.products = products.data();
+    (void)cpu.compute(work);
+    std::memcpy(cpu_sums.data(), products.data(), sums * 8);
+    std::size_t wrong = 0, zero = 0;
+    for (std::size_t i = 0; i < sums; ++i) {
+        wrong += cpu_sums[i] != gpu[i] ? 1 : 0;
+        zero += gpu[i] == 0 ? 1 : 0;
+    }
+    const std::string what = "Hy4-Flash CPU experts of " + std::to_string(rates.size()) +
+                             " STQ widths from " + std::to_string(rates.front() / 16.0) +
+                             " bits T=" + std::to_string(tokens) + ": " +
+                             std::to_string(active.size()) +
+                             " experts, " + std::to_string(wrong) + " sums differ, " +
+                             std::to_string(zero) + " zero";
+    std::cout << what << '\n';
+    require(wrong == 0 && zero * 100 < sums, what);
+}
+
 } // namespace
 
 int main() {
@@ -875,6 +1556,12 @@ int main() {
         std::mt19937 rng(20261204);
         test_ihc(rng, stream);
         test_indexer_and_mla(rng, stream);
+        test_latent_rows(rng, stream);
+        test_prompt_indexer(rng, stream);
+        for (const bool sliding : {true, false}) {
+            test_decode_attention(sliding, rng, stream);
+            test_prompt_attention(sliding, rng, stream);
+        }
         test_engram_and_moe_ops(rng, stream);
         for (const int tokens : {1, 3, 8}) {
             test_cpu_experts(QType::GGUF_IQ1_S, QType::GGUF_IQ1_S, tokens, rng, stream);
@@ -882,6 +1569,8 @@ int main() {
             test_cpu_experts(QType::GGUF_IQ2_S, QType::GGUF_IQ3_S, tokens, rng, stream);
             test_cpu_experts(QType::GGUF_IQ1_S, QType::GGUF_Q2_K, tokens, rng, stream,
                              QType::GGUF_IQ2_S);
+            test_stq_cpu_experts({32}, tokens, rng, stream);
+            test_stq_cpu_experts({24, 28, 32, 40, 48, 64}, tokens, rng, stream);
         }
         check_cuda_test(cudaStreamDestroy(stream), "stream destroy");
         std::cout << "hy4_flash_kernels_test: PASS\n";

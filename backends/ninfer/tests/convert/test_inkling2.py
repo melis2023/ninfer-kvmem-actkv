@@ -129,13 +129,18 @@ def _write(path, tensors: dict) -> None:
                [(name, shape, type_id, data) for name, (shape, type_id, data) in tensors.items()])
 
 
+def _norm(model: GGUFFile) -> torch.Tensor:
+    h = CONFIG["hidden_size"]
+    return inkling2._direct(model, "token_embd_norm.weight", (h,)).values(0, h)
+
+
 def _dspark(path) -> Model:
     """`_dspark` with the file as drafter and model (it carries the model's embedding norm); the
     file ends before the first layer's tensors."""
 
     model = Model(components={})
     with GGUFFile(path) as gguf, pytest.raises(KeyError, match="blk.0.ctx_norm"):
-        inkling2._dspark(model, gguf, DRAFTER, CONFIG, gguf)
+        inkling2._dspark(model, gguf, DRAFTER, CONFIG, _norm(gguf))
     return model
 
 
@@ -174,7 +179,7 @@ def test_a_drafter_table_that_bf16_does_not_hold_is_refused(tmp_path):
     _write(path, _drafter_tensors(np.random.default_rng(6), **{
         "markov_w1.weight": ((rows, rank), TYPE_Q8_0, blocks.tobytes())}))
     with GGUFFile(path) as gguf, pytest.raises(ValueError, match="not BF16 values"):
-        inkling2._dspark(Model(components={}), gguf, DRAFTER, CONFIG, gguf)
+        inkling2._dspark(Model(components={}), gguf, DRAFTER, CONFIG, _norm(gguf))
 
 
 def _not_softmax(rng):
@@ -195,7 +200,7 @@ def test_a_drafter_the_release_does_not_describe_is_refused(tmp_path, change, me
     path = tmp_path / "drafter.gguf"
     _write(path, _drafter_tensors(rng, **change(rng)))
     with GGUFFile(path) as gguf, pytest.raises(ValueError, match=message):
-        inkling2._dspark(Model(components={}), gguf, DRAFTER, CONFIG, gguf)
+        inkling2._dspark(Model(components={}), gguf, DRAFTER, CONFIG, _norm(gguf))
 
 
 def test_a_drafter_of_another_models_embedding_norm_is_refused(tmp_path):
@@ -207,7 +212,7 @@ def test_a_drafter_of_another_models_embedding_norm_is_refused(tmp_path):
                [("token_embd_norm.weight", (h,), TYPE_F32, _f32(np.linspace(0.5, 1.6, h)))])
     with GGUFFile(drafter) as d, GGUFFile(target) as t, \
             pytest.raises(ValueError, match="embedding norm is not the model's"):
-        inkling2._dspark(Model(components={}), d, DRAFTER, CONFIG, t)
+        inkling2._dspark(Model(components={}), d, DRAFTER, CONFIG, _norm(t))
 
 
 def test_the_earlier_drafter_layout_is_refused(tmp_path):
@@ -271,6 +276,14 @@ def test_the_dflash2_config_is_the_releases_with_the_final_norm_tap_counted():
 def test_a_dflash2_drafter_the_release_does_not_describe_is_refused(changes, message):
     with pytest.raises(ValueError, match=message):
         inkling2.dflash2_config(_release(**changes), LOOPED)
+
+
+def test_a_padded_dflash2_drafter_gives_a_model_without_padding_the_rows_of_its_tokens():
+    tokens = LOOPED["unpadded_vocab_size"]
+    out = inkling2.dflash2_config(_release(), {**LOOPED, "vocab_size": tokens})
+    assert out["vocab_size"] == tokens < _release()["vocab_size"]
+    with pytest.raises(ValueError, match="vocab_size"):
+        inkling2.dflash2_config(_release(vocab_size=tokens - 1), {**LOOPED, "vocab_size": tokens})
 
 
 def _write_safetensors(root, tensors: dict) -> None:
@@ -363,6 +376,22 @@ def test_the_dflash2_drafter_is_read_as_stored_and_its_projections_become_q8_row
     assert all(formats[name] == "bf16" for name in set(params) - q8)
     assert recipe.assigned["dflash2/candidate_selector/hidden_projection"][
         "activation_policy"] == "A16Only"
+
+
+def test_the_dflash2_codebooks_of_a_model_without_padding_are_the_first_rows(tmp_path):
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    tensors = _small_dflash2_tensors(np.random.default_rng(11))
+    _write_safetensors(tmp_path, tensors)
+    model = Model(components={})
+    with SafetensorsSource(tmp_path) as store:
+        inkling2._dflash2(model, store, {**SMALL_DFLASH2, "vocab_size": 5})
+        name = "candidate_selector/successor_codebook"
+        source = model.parameters["dflash2/" + name].source
+        words = tensors[name.replace("/", ".")][:5]
+        assert source.shape == words.shape
+        got = source.values(0, words.size).to(torch.bfloat16).view(torch.uint16).numpy()
+        np.testing.assert_array_equal(got.reshape(words.shape), words)
 
 
 def test_a_dflash2_tensor_stored_wider_than_bf16_is_refused(tmp_path):

@@ -1,5 +1,7 @@
 #include "text/schema_normalization.h"
 
+#include "text/schema_forms.h"
+
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <optional>
@@ -246,7 +248,9 @@ private:
 
 std::string normalize_json_schema(std::string_view schema) {
     try {
-        return Normalizer(Json::parse(schema)).normalize().dump();
+        Json parsed = Json::parse(schema);
+        refuse_deep_schema(parsed);
+        return Normalizer(rewrite_schema_forms(std::move(parsed))).normalize().dump();
     } catch (const Json::exception& error) {
         throw std::invalid_argument(std::string("invalid JSON schema for normalization: ") + error.what());
     }

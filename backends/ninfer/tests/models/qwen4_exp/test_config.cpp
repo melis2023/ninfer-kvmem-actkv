@@ -385,7 +385,7 @@ int run() {
     const NgramHashConstants constants = derive_ngram_hash_constants(config.ngram);
     require(constants.rows == 320001536ULL, "n-gram table rows");
     require(!config.fp32_direct && config.norm_unit_offset && !config.hc_prefill_inject &&
-                config.gdn_a_is_log && !config.expert_output_scales,
+                config.gdn_a_is_log && !config.expert_output_scales && !config.expert_rotation,
             "existing artifacts retain their weight conventions");
     Json basalt                 = fixture();
     basalt["fp32_direct"]       = true;
@@ -398,10 +398,50 @@ int run() {
                 !preserved.gdn_a_is_log && preserved.expert_output_scales,
             "Basalt's stored weight conventions parse");
     require(!config.gdn_gate_silu, "Flash-Next gates Gated DeltaNet with a sigmoid");
-    for (const char* field : {"fp32_direct", "norm_unit_offset", "hc_prefill_inject",
-                              "gdn_a_is_log", "gdn_gate_silu", "expert_output_scales"}) {
+    for (const char* field :
+         {"fp32_direct", "norm_unit_offset", "hc_prefill_inject", "gdn_a_is_log", "gdn_gate_silu",
+          "expert_output_scales", "expert_rotation", "shared_expert_rotation"}) {
         expect_refusal([&](Json& c) { c[field] = 1; }, std::string(field) + " must be boolean");
     }
+
+    Json rotated               = fixture();
+    rotated["expert_rotation"] = true;
+    const auto rotated_experts = parse_text_config(rotated);
+    require(rotated_experts.expert_rotation && rotated_experts.expert_rotation_block == 128 &&
+                !rotated_experts.shared_expert_rotation,
+            "rotated routed experts parse");
+    rotated["shared_expert_rotation"] = true;
+    require(parse_text_config(rotated).shared_expert_rotation, "a rotated shared expert parses");
+    expect_refusal([](Json& c) { c["expert_rotation_block"] = 512; },
+                   "a rotation block without a rotation");
+    expect_refusal([](Json& c) { c["shared_expert_rotation"] = true; },
+                   "a rotated shared expert without a rotation");
+    for (const int block : {64, 512, 1024}) {
+        // 512 does not divide this model's 640 middle values.
+        expect_refusal(
+            [&](Json& c) {
+                c["expert_rotation"]       = true;
+                c["expert_rotation_block"] = block;
+            },
+            "a rotation block of " + std::to_string(block));
+    }
+    rotated                           = a3b_fixture();
+    rotated["expert_rotation"]        = true;
+    rotated["shared_expert_rotation"] = true;
+    rotated["expert_rotation_block"]  = 512;
+    require(parse_text_config(rotated).expert_rotation_block == 512, "blocks of 512 parse");
+    rotated["shared_expert_intermediate_size"] = 1024;
+    bool refused                               = false;
+    try {
+        (void)parse_text_config(rotated);
+    } catch (const ninfer::artifact::ArtifactError&) { refused = true; }
+    require(refused, "a wider rotated shared expert is refused");
+    expect_refusal(
+        [](Json& c) {
+            c["expert_rotation"]      = true;
+            c["expert_output_scales"] = true;
+        },
+        "rotated experts with multipliers");
 
     // A 3..5 source slice starts at a QSA block and contains no PLE. Local layer numbers
     // describe this stack; they do not imply the full checkpoint's every-fourth phase.
@@ -460,6 +500,12 @@ int run() {
             c["expert_output_scales"] = true;
         },
         "ordinary expert scales on a latent MoE");
+    expect_refusal(
+        [&](Json& c) {
+            c["latent_moe"]      = latent["latent_moe"];
+            c["expert_rotation"] = true;
+        },
+        "rotated experts on a latent MoE");
     require(edge0.latent_moe && edge0.latent_moe->width == 1792 && edge0.latent_moe->groups == 8 &&
                 edge0.latent_moe->expert_scales && !edge0.latent_moe->column_scale,
             "Edge0's latent MoE parses");

@@ -4,6 +4,7 @@
 // <channel|>` and tool calls `<|tool_call>call:NAME{key:value,...}<tool_call|>`, whose strings are
 // delimited by `<|"|>`.
 
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "ninfer/request.h"
 
 #include <cstddef>
@@ -15,7 +16,6 @@
 namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
-struct ToolCallOutputContract;
 
 // The special tokens of the dialect; -1 where the vocabulary lacks one.
 struct GemmaMarkers {
@@ -32,6 +32,7 @@ struct GemmaMarkers {
     }
 };
 
+inline constexpr std::string_view kGemmaChannelOpen = "<|channel>";
 inline constexpr std::string_view kGemmaCallOpen  = "<|tool_call>";
 inline constexpr std::string_view kGemmaCallClose = "<tool_call|>";
 inline constexpr std::string_view kGemmaQuote     = "<|\"|>";
@@ -59,21 +60,37 @@ public:
     explicit GemmaToolCallDecoder(std::string_view forced_tool_name = {});
 
     [[nodiscard]] std::string feed(std::string_view text);
-    [[nodiscard]] Terminal finish();
+    // `ended_by_model`: the turn ended with the model's own stop token, not at a limit or one of
+    // the caller's stop tokens or strings, which may have cut a value.
+    [[nodiscard]] Terminal finish(bool ended_by_model);
 
 private:
+    // Reads region_ as a call into calls_. `ended`: the model ended it, or its message, there.
+    [[nodiscard]] bool read_call(bool ended);
+    // Reads the held call again: no string quotes a closing marker, the first one ends its call.
+    void read_without_quotes();
+
+    CallText text_;
     std::string pending_;
     std::string region_;
     // Bytes at the head of region_ that came from the prompt rather than from the model; non-zero
     // only while the region being read is the forced call.
     std::size_t seeded_bytes_ = 0;
     bool in_call_             = false;
+    // Whether region_ holds a closing marker that a string still open may quote, and whether the
+    // calls are read again after that proved wrong: the first marker then ends its call.
+    bool holds_close_ = false;
+    bool quotes_      = true;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
 };
 
 // `call:NAME{...}` (the text between the call markers) as a structured call; false when unreadable.
-[[nodiscard]] bool parse_gemma_call(std::string_view region, GeneratedToolCall& out);
+// With `repaired`, the model ended the call, or its message, with `region`: the brackets that it
+// left out behind a whole array or object at the end are supplied, and `repaired` says whether any
+// were.
+[[nodiscard]] bool parse_gemma_call(std::string_view region, GeneratedToolCall& out,
+                                    bool* repaired = nullptr);
 
 // The calls a structured final response may give instead (an XGrammar structural tag), or the rest
 // of the call the prompt opened and any further calls: declared names, the arguments as free text.

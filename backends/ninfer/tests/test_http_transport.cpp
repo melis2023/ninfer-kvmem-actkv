@@ -249,10 +249,14 @@ int test_ngram_generation() {
     return failures;
 }
 
-int test_sse_response_headers() {
+int test_response_headers() {
+    httplib::Response json;
+    ninfer::serve::set_owned_json_content(json, "{}", nullptr);
     httplib::Response response;
     ninfer::serve::prepare_sse_response(response);
-    return check(response.get_header_value("Cache-Control") == "no-cache" &&
+    return check(json.get_header_value("Content-Type") == "application/json; charset=utf-8",
+                 "a JSON answer does not name its encoding") +
+           check(response.get_header_value("Cache-Control") == "no-cache" &&
                      response.get_header_value("X-Accel-Buffering") == "no",
                  "SSE response lost its no-cache or anti-buffering header");
 }
@@ -269,6 +273,20 @@ int test_prompt_json_member_order() {
             parsed.at("messages").at(0).at("content").at(0).at("input").dump() ==
                 R"({"zeta":"last","alpha":{"yankee":2,"bravo":true}})",
         "HTTP request JSON changed prompt-bearing object member order");
+}
+
+int test_deep_body() {
+    httplib::Request request;
+    const auto status = [&](std::size_t levels) {
+        request.body =
+            "{\"tools\":" + std::string(levels - 1, '[') + std::string(levels - 1, ']') + "}";
+        try {
+            (void)ninfer::serve::parse_json_body(request);
+            return 200;
+        } catch (const ninfer::serve::ApiException& error) { return error.error().status; }
+    };
+    return check(status(128) == 200 && status(129) == 400 && status(100000) == 400,
+                 "a body nested too deeply was not refused before it is parsed");
 }
 
 #if defined(__linux__) || defined(_WIN32)
@@ -458,8 +476,8 @@ int test_successor_binds_over_time_wait() {
 
 int main() {
     int failures = test_lora_header() + test_ngram_identity() + test_ngram_generation() +
-                   test_sse_transport() + test_sse_response_headers() +
-                   test_prompt_json_member_order();
+                   test_sse_transport() + test_response_headers() +
+                   test_prompt_json_member_order() + test_deep_body();
 #if defined(__linux__) || defined(_WIN32)
     failures += test_inherited_socket_liveness();
 #endif

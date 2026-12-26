@@ -221,6 +221,68 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
     return ok ? 0 : 1;
 }
 
+// Equal scores give every visible value the same probability. With repeated
+// values even a modest channel can saturate an unnormalized half accumulator.
+// This closed-form oracle also covers stream-k fixup and partially filled tiles.
+int repeated(int d, int kv_heads, int slots, int rows) {
+    constexpr int heads = 16;
+    const auto value = [](int i) {
+        constexpr float values[] = {19.58f, -22.67f, 5.36f, -1.75f, 64.0f};
+        if (i < 5) { return __float2half(values[i]); }
+        // Then a mantissa of its own for each channel: half sums round each one differently.
+        const float mantissa = 1.f + float(i % 512) / 512.f;
+        return __float2half(std::ldexp(i % 2 == 0 ? mantissa : -mantissa, i % 5));
+    };
+    const std::size_t count = std::size_t(slots) * kv_heads * d;
+    std::vector<__half> v(count);
+    for (std::size_t i = 0; i < count; ++i) { v[i] = value(int(i % d)); }
+    std::vector<__half> mask(std::size_t(slots) * rows);
+    for (int t = 0; t < rows; ++t) {
+        for (int j = 0; j < slots; ++j) {
+            mask[std::size_t(t) * slots + j] =
+                __float2half(j <= slots - rows + t ? 0.f : -std::numeric_limits<float>::infinity());
+        }
+    }
+    const std::size_t elements = std::size_t(rows) * heads * d;
+    DeviceBuffer q(elements * 4), k(count * 2), values(count * 2), bias(mask.size() * 2);
+    DeviceBuffer out(elements * 4);
+    q.fill();
+    k.fill();
+    values.copy_from_host(v.data(), values.bytes);
+    bias.copy_from_host(mask.data(), bias.bytes);
+    DeviceBuffer work(std::max<std::size_t>(
+        256, gguf::flash_attention_workspace_bytes(d, heads, kv_heads, rows)));
+    gguf::FlashAttentionArgs args;
+    args.head_dim        = d;
+    args.query_heads     = heads;
+    args.kv_heads        = kv_heads;
+    args.tokens          = rows;
+    args.q               = static_cast<const float*>(q.p);
+    args.q_token_stride  = heads * d;
+    args.k               = k.p;
+    args.v               = values.p;
+    args.row_bytes       = d * 2;
+    args.head_bytes      = slots * d * 2;
+    args.slots           = slots;
+    args.first_position  = slots - rows;
+    args.mask            = bias.p;
+    args.mask_row_halves = slots;
+    args.out             = static_cast<float*>(out.p);
+    gguf::flash_attention(args, work.p, work.bytes, nullptr);
+    std::vector<float> got(elements);
+    out.copy_to_host(got.data(), out.bytes);
+    double worst = 0;
+    for (std::size_t i = 0; i < elements; ++i) {
+        const double expected = __half2float(value(int(i % d)));
+        const double relative = std::abs(got[i] / expected - 1);
+        if (!std::isfinite(relative)) { return 1; }
+        worst = std::max(worst, relative);
+    }
+    std::cout << "Repeated values D=" << d << " slots=" << slots << " worst=" << worst << '\n';
+    // The mean of equal values is the value: only the last rounding to half may remain, one unit.
+    return worst > 1e-3 ? 1 : 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -266,6 +328,19 @@ int main(int argc, char** argv) {
                     failures += run(128, 2, 5, slots - 9, rng, slots, limit_kv, true);
                 }
             }
+            // A full tile of query rows past 4,096 slots: each of its columns has a query.
+            failures += run(512, 2, 13, 16371, rng, 16384, true);
+            failures += run(256, 8, 3, 8187, rng, 8192, true, true);
+            // Tiles enough that a block runs whole ones, and that a block ends one tile and starts
+            // the next (stream-k, up to 80 blocks).
+            for (const bool whole : {true, false}) {
+                failures += run(512, 2, whole ? 240 : 128, 6000, rng, 8192, true);
+                failures += run(256, 8, whole ? 225 : 128, 6000, rng, 8192, true);
+            }
+            failures += repeated(128, 2, 131072, 511);
+            failures += repeated(256, 8, 8192, 53);
+            failures += repeated(512, 2, 16384, 37);
+            failures += repeated(512, 2, 30720, 1);
             // Sliding windows over a staging ring (Flint's 512 at width 128 with sinks, Gemma's
             // 1024 at width 256), a chunk whose rows wrap past the ring's end, with and without
             // the windows.

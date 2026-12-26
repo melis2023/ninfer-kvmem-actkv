@@ -522,7 +522,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
         const bool drafted_concurrency =
             options.max_concurrency == 1 ||
             (options.expert_residency == ExpertResidency::Host &&
-             options.max_concurrency <= SpeculativeOptions::kAutomaticNanoHostDraftConcurrency);
+             options.max_concurrency <= SpeculativeOptions::kAutomaticHostDraftConcurrency);
         if (drafted_concurrency &&
             artifact::Reader(options.artifact_path).directory().components.contains("mtp")) {
             int major = 0, minor = 0;
@@ -534,7 +534,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
                 if (options.expert_residency == ExpertResidency::Disk) {
                     cudaDeviceProp properties{};
                     CUDA_CHECK(cudaGetDeviceProperties(&properties, head));
-                    if (properties.totalGlobalMem < SpeculativeOptions::kAutomaticNanoDiskDraftMemory) {
+                    if (properties.totalGlobalMem < SpeculativeOptions::kAutomaticDiskDraftMemory) {
                         return options;
                     }
                 }
@@ -575,7 +575,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
             artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
             speculative.backend = SpeculativeBackend::DSpark;
             if (options.expert_residency == ExpertResidency::Host) {
-                speculative.draft_confidence = SpeculativeOptions::kAutomaticDSparkHostConfidence;
+                speculative.draft_confidence = 0.7F; // kAutomaticDSparkHostConfidence before upstream removed it
             }
         }
         return options;

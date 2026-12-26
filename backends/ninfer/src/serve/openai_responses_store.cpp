@@ -1,5 +1,7 @@
 #include "serve/openai_responses_store.h"
 
+#include "serve/json_dump.h"
+
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -24,9 +26,9 @@ std::size_t estimate_turn_bytes(const ChatTurn& turn) {
 
 std::size_t record_envelope_bytes(const StoredOpenAIResponse& record) {
     std::size_t bytes = sizeof(StoredOpenAIResponse) + record.id.size() +
-                        record.session_key.size() + record.response.dump().size();
+                        record.session_key.size() + dump_response(record.response).size();
     for (const nlohmann::json& item : record.input_items) {
-        bytes += sizeof(nlohmann::json) + item.dump().size();
+        bytes += sizeof(nlohmann::json) + dump_response(item).size();
     }
     return bytes;
 }
@@ -36,15 +38,6 @@ std::size_t checked_add(std::size_t left, std::size_t right, const char* label) 
         throw std::overflow_error(label);
     }
     return left + right;
-}
-
-[[noreturn]] void throw_store_capacity() {
-    ApiError error;
-    error.status  = 500;
-    error.type    = "server_error";
-    error.code    = "response_store_capacity_exceeded";
-    error.message = "response exceeds the configured local response store capacity";
-    throw ApiException(std::move(error));
 }
 
 } // namespace
@@ -93,7 +86,14 @@ std::shared_ptr<const StoredOpenAIResponse> OpenAIResponsesStore::get(const std:
     return found->second.response;
 }
 
-void OpenAIResponsesStore::put(StoredOpenAIResponse response) {
+std::shared_ptr<const StoredOpenAIResponse>
+OpenAIResponsesStore::peek(const std::string& id) const {
+    std::lock_guard lock(mutex_);
+    const auto found = records_.find(id);
+    return found == records_.end() ? nullptr : found->second.response;
+}
+
+bool OpenAIResponsesStore::put(StoredOpenAIResponse response) {
     if (response.id.empty() || response.session_key.empty() ||
         response.session_key.size() > kMaximumContextCacheSessionKeyBytes ||
         !response.response.is_object()) {
@@ -103,7 +103,7 @@ void OpenAIResponsesStore::put(StoredOpenAIResponse response) {
     const std::size_t envelope_bytes = record_envelope_bytes(response);
     const std::size_t context_bytes  = response.context ? response.context->cumulative_bytes : 0;
     if (envelope_bytes > max_bytes_ || context_bytes > max_bytes_ - envelope_bytes) {
-        throw_store_capacity();
+        return false;
     }
 
     auto owned = std::make_shared<const StoredOpenAIResponse>(std::move(response));
@@ -135,12 +135,15 @@ void OpenAIResponsesStore::put(StoredOpenAIResponse response) {
         if (lru_.empty()) { throw std::logic_error("response store LRU is empty"); }
         auto victim = std::prev(lru_.end());
         if (*victim == owned->id) {
-            if (victim == lru_.begin()) { throw_store_capacity(); }
+            if (victim == lru_.begin()) {
+                throw std::logic_error("response store holds one response beyond its capacity");
+            }
             --victim;
         }
         const std::string victim_id = *victim;
         erase_locked(victim_id);
     }
+    return true;
 }
 
 bool OpenAIResponsesStore::erase(const std::string& id) {

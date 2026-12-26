@@ -35,10 +35,9 @@ struct token {
         pipe,                 // |
 
         call_operator,                  // ()
-        additive_binary_operator,       // + - ~
-        multiplicative_binary_operator, // * / %
+        additive_binary_operator,       // + - ~, a sign too
+        multiplicative_binary_operator, // * / // % and **
         comparison_binary_operator,     // < > <= >= == !=
-        unary_operator,                 // ! - +
         comment,                        // {# ... #}
     };
 
@@ -97,8 +96,6 @@ static std::string type_to_string(token::type t) {
         return "multiplicative_binary_operator";
     case token::comparison_binary_operator:
         return "comparison_binary_operator";
-    case token::unary_operator:
-        return "unary_operator";
     case token::comment:
         return "comment";
     default:
@@ -113,8 +110,8 @@ struct lexer_result {
 
 struct lexer {
     const std::map<char, char> escape_chars = {
-        {'n', '\n'}, {'t', '\t'},  {'r', '\r'},  {'b', '\b'},  {'f', '\f'},
-        {'v', '\v'}, {'\\', '\\'}, {'\'', '\''}, {'\"', '\"'},
+        {'n', '\n'}, {'t', '\t'}, {'r', '\r'},  {'b', '\b'},  {'f', '\f'},
+        {'v', '\v'}, {'a', '\a'}, {'\\', '\\'}, {'\'', '\''}, {'\"', '\"'},
     };
 
     static bool is_word(char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; }
@@ -125,6 +122,8 @@ struct lexer {
         // Trimmed control sequences
         {"{%-", token::open_statement},
         {"-%}", token::close_statement},
+        {"{%+", token::open_statement},
+        {"+%}", token::close_statement},
         {"{{-", token::open_expression},
         {"-}}", token::close_expression},
         // Control sequences
@@ -154,7 +153,9 @@ struct lexer {
         {"+", token::additive_binary_operator},
         {"-", token::additive_binary_operator},
         {"~", token::additive_binary_operator},
+        {"**", token::multiplicative_binary_operator},
         {"*", token::multiplicative_binary_operator},
+        {"//", token::multiplicative_binary_operator},
         {"/", token::multiplicative_binary_operator},
         {"%", token::multiplicative_binary_operator},
         // Assignment operator

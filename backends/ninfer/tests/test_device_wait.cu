@@ -52,6 +52,12 @@ __global__ void spin_until_set(const unsigned int* flag) {
     while (released.load(cuda::memory_order_acquire) == 0) { ninfer::core::device_poll_pause(1000); }
 }
 
+__global__ void wait_until_set(const unsigned int* flag, std::uint64_t limit_ns) {
+    cuda::atomic_ref<const unsigned int, cuda::thread_scope_system> answered(*flag);
+    ninfer::core::HostAnswerWait wait(limit_ns);
+    while (answered.load(cuda::memory_order_acquire) == 0) { wait.pause(256); }
+}
+
 // The device's stream held by spin_until_set until release(): one block, or as many as every
 // multiprocessor can hold at once, which leaves no room for another kernel's block anywhere.
 class HeldDevice {
@@ -229,6 +235,29 @@ int switched_off() {
     return status == cudaSuccess ? 0 : 8;
 }
 
+// A kernel's wait for the host's answer, which arrives after two seconds (`answer`) or never: under
+// a one-second limit the kernel traps, without a limit or within it the stream goes on.
+int host_answer(std::uint64_t limit_ns, bool answer) {
+    set_limit("0");
+    ninfer::DeviceContext device(0);
+    unsigned int* flag = nullptr;
+    CUDA_CHECK(cudaHostAlloc(&flag, sizeof(*flag), cudaHostAllocMapped));
+    *flag                = 0;
+    unsigned int* mapped = nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&mapped), flag, 0));
+    wait_until_set<<<1, 1, 0, device.stream>>>(mapped, limit_ns);
+    CUDA_CHECK(cudaGetLastError());
+    std::thread service([&] {
+        std::this_thread::sleep_for(milliseconds(2000));
+        if (answer) { std::atomic_ref<unsigned int>(*flag).store(1, std::memory_order_release); }
+    });
+    const cudaError_t status = cudaStreamSynchronize(device.stream);
+    service.join();
+    // The trap leaves the context unusable, its destructors included.
+    std::fflush(stderr);
+    _exit(status == cudaSuccess ? 0 : 12);
+}
+
 // A limit that is not a whole number of seconds refuses the DeviceContext.
 int refused_limit() {
     set_limit("two");
@@ -404,6 +433,16 @@ int main() {
     const Outcome off = run_child(switched_off);
     failures += check(off.exited && off.status == 0,
                       "a zero limit did not turn the watches off", off);
+
+    const Outcome unanswered = run_child([] { return host_answer(1'000'000'000ULL, false); });
+    failures += check(unanswered.exited && unanswered.status == 12 && unanswered.seconds < 15.0,
+                      "a kernel waited for the host past its limit", unanswered);
+    const Outcome late = run_child([] { return host_answer(20'000'000'000ULL, true); });
+    failures += check(late.exited && late.status == 0,
+                      "a host answer within the kernel's limit ended the wait", late);
+    const Outcome unlimited = run_child([] { return host_answer(0, true); });
+    failures += check(unlimited.exited && unlimited.status == 0,
+                      "a kernel's wait without a limit ended early", unlimited);
 
     const Outcome refused = run_child(refused_limit);
     failures += check(refused.exited && refused.status == 0,

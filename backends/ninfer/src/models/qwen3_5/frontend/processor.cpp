@@ -2385,9 +2385,9 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
         .max_video_duration_seconds = options_.max_video_duration_seconds,
         .checkpoint                 = [&control] { check_preparation_control(control); },
     };
+    // Each item keeps its own limits; their sum may pass the context, as a counted text may.
     std::vector<VisionItem> items;
     items.reserve(parts.size());
-    PreprocessStats stats;
     try {
         for (const ChatPart* part : parts) {
             check_preparation_control(control);
@@ -2403,8 +2403,6 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
             PreprocessStats item_stats;
             add_budget(item_stats, item, options_);
             enforce_media_item_resource_limits(item_stats, segmented_video(item, options_));
-            add_budget(stats, item, options_);
-            enforce_media_resource_limits(stats, options_);
             items.push_back(std::move(item));
         }
     } catch (const media::decode::Error& error) { throw_decode_error(error); }

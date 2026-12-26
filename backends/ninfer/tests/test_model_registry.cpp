@@ -3,7 +3,9 @@
 // by putting the least recently used idle model to sleep (or unloading it when it cannot sleep),
 // waking a sleeping model, leases holding a model in place, a busy model making way for a waiting
 // one after the switch delay and not before its hold time, idle sleep, explicit load/unload/sleep,
-// the event stream, the preset/models-directory catalog with its option precedence, and the choice
+// a failed load answering all that waited for it, a client that leaves, a sleep that fails for
+// good, the event stream, the preset/models-directory catalog with its option precedence and the
+// n-gram tables beside the models, and the choice
 // between a model's copies: a conversation returns to the copy that read it, new ones spread out,
 // and a busy or failed copy is passed over.
 
@@ -41,6 +43,8 @@ struct Journal {
     std::map<std::string, int> alive;
     // Read by the registry's idle thread: entries exist before a service is loaded.
     std::map<std::string, std::atomic<bool>> failing;
+    // The models whose suspend fails: as busy this many times, or for good when negative.
+    std::map<std::string, int> sleepless;
 };
 
 class FakeService final : public ModelService {
@@ -60,7 +64,13 @@ public:
 
     bool suspendable() const override { return suspendable_; }
 
-    void suspend() override { journal_.calls.push_back("sleep " + id_); }
+    void suspend() override {
+        if (const auto found = journal_.sleepless.find(id_); found != journal_.sleepless.end()) {
+            if (found->second < 0) { throw std::runtime_error("no memory for the snapshot"); }
+            if (found->second-- > 0) { throw ModelBusy("still settling"); }
+        }
+        journal_.calls.push_back("sleep " + id_);
+    }
 
     void resume() override { journal_.calls.push_back("wake " + id_); }
 
@@ -167,6 +177,117 @@ bool wait_for(const std::function<bool()>& done, std::chrono::milliseconds limit
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
     return done();
+}
+
+void failed_load_answers_its_waiters() {
+    std::atomic<int> loads{0};
+    std::atomic<bool> broken{true};
+    Journal journal;
+    const ModelServiceFactory slow = [&](const ModelDefinition& definition) {
+        ++loads;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        if (broken) { throw std::runtime_error("out of memory"); }
+        return std::make_unique<FakeService>(definition.id, true, journal);
+    };
+    ModelRegistry registry({model("a")}, RegistryPolicy{}, slow, true);
+    std::atomic<int> refused{0};
+    std::vector<std::thread> requests;
+    for (int request = 0; request < 4; ++request) {
+        requests.emplace_back([&] {
+            try {
+                (void)registry.acquire("a");
+            } catch (const ModelLoadFailed& error) {
+                refused += std::string(error.what()).find("out of memory") != std::string::npos;
+            }
+        });
+    }
+    for (std::thread& request : requests) { request.join(); }
+    expect(refused == 4 && loads == 1, "one failed load answers every request that waited for it");
+    broken = false;
+    { auto lease = registry.acquire("a"); }
+    expect(loads == 2 && state_of(registry, "a") == ModelState::Loaded,
+           "the next request loads the model again");
+}
+
+void a_client_that_leaves_stops_waiting() {
+    Journal journal;
+    RegistryPolicy policy;
+    policy.models_max   = 1;
+    policy.switch_after = std::chrono::seconds(1);
+    policy.hold_min     = std::chrono::seconds(0);
+    policy.client_poll  = std::chrono::milliseconds(50);
+    ModelRegistry registry({model("a"), model("b"), model("c")}, policy, factory(journal), true);
+    auto running = std::make_unique<ModelRegistry::Lease>(registry.acquire("a"));
+    std::atomic<bool> gone{false}, cancelled{false};
+    std::thread waiting([&] {
+        try {
+            (void)registry.acquire("b", std::nullopt, {}, [&] { return gone.load(); });
+        } catch (const ModelWaitCancelled&) { cancelled = true; }
+    });
+    expect(wait_for([&] { return registry.status("a")->draining; }, std::chrono::seconds(5)),
+           "the waiting request drains the busy model");
+    gone = true;
+    waiting.join();
+    expect(cancelled && !registry.status("a")->draining && state_of(registry, "b") == ModelState::Unloaded,
+           "a client that left gives the drained model back and loads nothing");
+    running.reset();
+    { auto lease = registry.acquire("c"); }
+    expect(state_of(registry, "c") == ModelState::Loaded, "the room is free for the next request");
+}
+
+void sleep_that_fails() {
+    Journal journal;
+    RegistryPolicy policy;
+    policy.models_max = 1;
+    std::vector<std::string> reports;
+    const auto report = [&](const std::string& id, const std::string& error) {
+        reports.push_back(id + ": " + error);
+    };
+    {
+        journal.sleepless["a"] = 2;
+        ModelRegistry registry({model("a"), model("b")}, policy, factory(journal), true, report);
+        { auto lease = registry.acquire("a"); }
+        { auto lease = registry.acquire("b"); }
+        expect(state_of(registry, "a") == ModelState::Sleeping && reports.empty(),
+               "a model that still settles a request is asked again");
+    }
+    {
+        journal.sleepless["a"] = -1;
+        ModelRegistry registry({model("a"), model("b")}, policy, factory(journal), true, report);
+        { auto lease = registry.acquire("a"); }
+        const auto asked = std::chrono::steady_clock::now();
+        { auto lease = registry.acquire("b"); }
+        expect(state_of(registry, "a") == ModelState::Unloaded &&
+                   std::chrono::steady_clock::now() - asked < std::chrono::seconds(2) &&
+                   reports == std::vector<std::string>{"a: no memory for the snapshot"},
+               "a model that cannot sleep for good is reported once and unloaded for room");
+    }
+    {
+        reports.clear();
+        policy.sleep_idle = std::chrono::seconds(1);
+        ModelRegistry registry({model("a")}, policy, factory(journal), true, report);
+        { auto lease = registry.acquire("a"); }
+        std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+        expect(state_of(registry, "a") == ModelState::Loaded && reports.size() == 1,
+               "an idle model that cannot sleep stays loaded and is reported once");
+    }
+}
+
+void idle_unload_leaves_held_models() {
+    Journal journal;
+    RegistryPolicy policy;
+    policy.models_max  = 2;
+    policy.unload_idle = std::chrono::seconds(1);
+    ModelRegistry registry({model("held"), model("asleep")}, policy, factory(journal), true);
+    registry.load("held");
+    registry.load("asleep");
+    registry.sleep("held", true);
+    registry.sleep("asleep");
+    expect(wait_for([&] { return state_of(registry, "asleep") == ModelState::Unloaded; },
+                    std::chrono::seconds(5)),
+           "an idle sleeping model is unloaded");
+    expect(state_of(registry, "held") == ModelState::Sleeping,
+           "a model put to sleep to stay there is not");
 }
 
 void busy_model_makes_way() {
@@ -474,6 +595,37 @@ device-profile = off
     const auto found = discover_models(directory);
     expect(found.size() == 2 && found[0].id == "flat" && found[1].id == "nested",
            "a models directory yields its artifacts and single-artifact subdirectories");
+
+    // Tables lie beside the models that name them: "nested" wants d2, "flat" a table that is not
+    // there, "two" holds two models.
+    for (const char* name : {"nested/table-d1.ninfer", "nested/table-d2.ninfer", "table-d3.ninfer",
+                             "two/x.ninfer", "two/y.ninfer", "two/table-d4.ninfer"}) {
+        std::filesystem::create_directories((directory / name).parent_path());
+        std::ofstream(directory / name) << "x";
+    }
+    const ArtifactTableReader table_of = [](const std::filesystem::path& path) -> ArtifactTable {
+        const std::string stem = path.stem().string();
+        if (stem.starts_with("table-")) { return {.alone = true, .digest = stem.substr(6)}; }
+        if (stem == "weights") { return {.alone = false, .digest = "d2"}; }
+        if (stem == "flat") { return {.alone = false, .digest = "d9"}; }
+        return {};
+    };
+    const auto told = discover_models(directory, table_of);
+    expect(told.size() == 2 && told[0].id == "flat" &&
+               told[0].table.filename() == "table-d3.ninfer" && told[1].id == "nested" &&
+               told[1].table.filename() == "table-d2.ninfer",
+           "tables are no models, and a model takes the one it names or the only one beside it");
+    const auto served = build_catalog(
+        directory, ninfer::product::parse_config_text("[*]\nmodel-suspend=true\n[nested]\n"
+                                                      "model-suspend=true\n"),
+        router, table_of);
+    expect(served.size() == 2 && served[1].layers.size() == 4 &&
+               served[1].layers[0].arguments ==
+                   std::vector<std::string>({"--ngram-table", told[1].table.string()}) &&
+               !served[0].needs_suspend && served[1].needs_suspend,
+           "the table is the lowest layer, and only a model's own section needs suspend");
+    expect(discover_models(directory).size() == 4,
+           "without the headers every artifact counts and a subdirectory is one model");
     std::filesystem::remove_all(directory);
 }
 
@@ -488,6 +640,10 @@ int main() {
         idle_sleep_and_events();
         observing_is_not_use();
         failed_model_reloads();
+        failed_load_answers_its_waiters();
+        a_client_that_leaves_stops_waiting();
+        sleep_that_fails();
+        idle_unload_leaves_held_models();
         single_model_mode();
         copies_of_one_model();
         conversation_prefixes();

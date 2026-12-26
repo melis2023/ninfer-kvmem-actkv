@@ -37,6 +37,14 @@ class ChangeScopesTest(unittest.TestCase):
                 self.assertTrue(result['native'])
                 self.assertTrue(result['changed'])
 
+    def test_data_compiled_into_a_host_unit_builds_both(self):
+        for path, unit in SCOPES.HOST_DATA.items():
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file() and (ROOT / unit).is_file())
+                result = SCOPES.classify([path])
+                self.assertTrue(result['native'] and result['changed'] and result['host'])
+                self.assertEqual(SCOPES.object_shards([path], []), 0)
+
     def test_shipped_files_select_packaging_without_object_jobs(self):
         for path in ['docs/release-archive-linux.md', 'docs/release-archive-windows.md', 'LICENSE',
                      'configs/model.json', 'scripts/nvidia-application-profile.json', 'scripts/package-release.sh']:

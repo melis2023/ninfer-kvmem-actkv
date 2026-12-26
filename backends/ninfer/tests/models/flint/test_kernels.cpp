@@ -20,6 +20,8 @@
 //  - swiglu_rows, alone and with the route weights taking the power of two of a row whose 32-value
 //    sums pass the F16 limit; swiglu_matrix: the bytes gguf::quantize_moe_matrix_activation writes
 //    over swiglu_rows's middles, for a down type of each schedule without F16 sums and NVFP4;
+//  - the experts' own factors (PairScales, route's scales) against rows and weights multiplied
+//    beforehand, bit for bit;
 //    scale_columns and unscale_columns: the scaled values are the exact multiples, the limit holds
 //    after them, and h returns bit for bit.
 //  - quantize_pairs: the decode middles' guard (the same powers of two, the rows within the limit
@@ -824,6 +826,106 @@ void swiglu_matrix(std::mt19937& rng) {
     }
 }
 
+// The experts' own factors (PairScales): swiglu_rows and swiglu_matrix give the bytes they give over
+// rows multiplied beforehand, and route and route_select the weights times each expert's entry 2.
+void factors(std::mt19937& rng) {
+    namespace gguf = ninfer::ops::gguf;
+    constexpr int pairs = 517, width = 512, experts = 256;
+    std::normal_distribution<float> normal(0.0f, 3.0f);
+    std::uniform_real_distribution<float> factor(3e-6f, 2e-5f);
+    std::uniform_int_distribution<int> expert(0, experts - 1);
+    std::vector<float> scales(3 * experts), x(std::size_t(pairs) * 2 * width), multiplied(x.size());
+    std::vector<std::int32_t> ids(pairs);
+    for (auto& v : scales) { v = factor(rng); }
+    for (auto& v : x) { v = 1e5f * normal(rng); }
+    for (int p = 0; p < pairs; ++p) {
+        ids[p] = expert(rng);
+        for (int r = 0; r < 2 * width; ++r) {
+            const std::size_t i = std::size_t(p) * 2 * width + r;
+            multiplied[i]       = x[i] * scales[3 * std::size_t(ids[p]) + (r < width ? 0 : 1)];
+        }
+    }
+    DeviceBuffer dx(x.size() * 4), dm(x.size() * 4), d_ids(pairs * 4), d_scales(scales.size() * 4),
+        a(std::size_t(pairs) * width * 2), b(a.bytes),
+        routes(gguf::moe_routing_bytes(experts, pairs));
+    dx.copy_from_host(x.data(), dx.bytes);
+    dm.copy_from_host(multiplied.data(), dm.bytes);
+    d_ids.copy_from_host(ids.data(), d_ids.bytes);
+    d_scales.copy_from_host(scales.data(), d_scales.bytes);
+    const k::PairScales each{static_cast<const std::int32_t*>(d_ids.p),
+                             static_cast<const float*>(d_scales.p)};
+    const auto same = [](const DeviceBuffer& p, const DeviceBuffer& q) {
+        check(cudaDeviceSynchronize(), "factors");
+        std::vector<std::uint8_t> u(p.bytes), v(q.bytes);
+        p.copy_to_host(u.data(), u.size());
+        q.copy_to_host(v.data(), v.size());
+        return u == v;
+    };
+    k::swiglu_rows(static_cast<const float*>(dm.p), pairs, width,
+                   static_cast<__nv_bfloat16*>(a.p), nullptr, nullptr);
+    k::swiglu_rows(static_cast<const float*>(dx.p), pairs, width,
+                   static_cast<__nv_bfloat16*>(b.p), nullptr, nullptr, false, each);
+    report(same(a, b), "swiglu_rows with factors");
+    const gguf::MoeRouting routing = gguf::moe_sort_routes(
+        static_cast<const std::int32_t*>(d_ids.p), pairs, experts, routes.p, nullptr);
+    const gguf::MoeMatrixActivation plan =
+        gguf::moe_matrix_activation(gguf::GgmlType::NVFP4, width, true);
+    DeviceBuffer want(gguf::moe_matrix_activation_bytes(width, pairs)), got(want.bytes);
+    want.fill(0x5A);
+    got.fill(0x5A);
+    k::swiglu_matrix(static_cast<const float*>(dm.p), pairs, width, plan, routing, want.p, nullptr);
+    k::swiglu_matrix(static_cast<const float*>(dx.p), pairs, width, plan, routing, got.p, nullptr,
+                     false, each);
+    report(same(want, got), "swiglu_matrix with factors");
+
+    for (const int tokens : {1, 8, 9, 100}) {
+        std::vector<float> rows(std::size_t(tokens) * kHidden), router(std::size_t(kExperts) * kHidden),
+            table(3 * std::size_t(kExperts));
+        for (auto& v : rows) { v = normal(rng); }
+        for (auto& v : router) { v = 0.01f * normal(rng); }
+        for (auto& v : table) { v = factor(rng); }
+        const int n = tokens * kTopK;
+        DeviceBuffer d_rows(rows.size() * 4), d_router(router.size() * 4), d_table(table.size() * 4),
+            logits(std::size_t(tokens) * kExperts * 4), out(n * 4), plain(n * 4), scaled(n * 4),
+            arrays((2 * kExperts + 2 + n) * 4), done(4);
+        d_rows.copy_from_host(rows.data(), d_rows.bytes);
+        d_router.copy_from_host(router.data(), d_router.bytes);
+        d_table.copy_from_host(table.data(), d_table.bytes);
+        done.fill();
+        const auto run = [&](const DeviceBuffer& to, const float* of, bool select) {
+            const auto* in = static_cast<const float*>(d_rows.p);
+            const auto* r  = static_cast<const float*>(d_router.p);
+            auto* base     = static_cast<std::int32_t*>(arrays.p);
+            if (select) {
+                k::route_select(in, kHidden, tokens, r, kExperts, kTopK,
+                                static_cast<float*>(logits.p), static_cast<std::int32_t*>(out.p),
+                                static_cast<float*>(to.p), base, base + kExperts + 1,
+                                base + kExperts + 1 + n, base + 2 * kExperts + 1 + n,
+                                static_cast<std::uint32_t*>(done.p), nullptr, {}, nullptr, of);
+            } else {
+                k::route(in, kHidden, tokens, r, kExperts, kTopK, static_cast<float*>(logits.p),
+                         static_cast<std::int32_t*>(out.p), static_cast<float*>(to.p), nullptr, {},
+                         false, of);
+            }
+            check(cudaDeviceSynchronize(), "route with factors");
+        };
+        for (const bool select : {false, true}) {
+            if (select && tokens > 8) { continue; }
+            run(plain, nullptr, select);
+            run(scaled, static_cast<const float*>(d_table.p), select);
+            std::vector<float> w(n), s(n);
+            std::vector<std::int32_t> e(n);
+            plain.copy_to_host(w.data(), n * 4);
+            scaled.copy_to_host(s.data(), n * 4);
+            out.copy_to_host(e.data(), n * 4);
+            bool ok = true;
+            for (int i = 0; i < n; ++i) { ok = ok && s[i] == w[i] * table[3 * std::size_t(e[i]) + 2]; }
+            report(ok, std::string(select ? "route_select" : "route") + " with factors T=" +
+                           std::to_string(tokens));
+        }
+    }
+}
+
 double largest_sum(const __nv_bfloat16* row, int n) {
     double largest = 0;
     for (int b = 0; b < n; b += 32) {
@@ -1095,6 +1197,7 @@ int main() {
         ring_copy(rng);
         swiglu(rng);
         swiglu_matrix(rng);
+        factors(rng);
         swiglu_guard(rng);
         pair_guard(rng);
         column_guard(rng);

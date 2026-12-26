@@ -1,6 +1,7 @@
 #include "serve/rerank.h"
 
 #include "serve/generation_service.h"
+#include "serve/json_dump.h"
 #include "serve/request_validation.h"
 
 #include <nlohmann/json.hpp>
@@ -97,7 +98,8 @@ GenerationRequest make_rerank_judgement(const RerankRequest& request, const std:
     ChatTurn user = text_turn(ChatRole::User, "<Instruct>: " + request.instruction +
                                                   "\n<Query>: " + request.query + "\n<Document>: ");
     user.content.front().cache_boundary_after = CacheBoundary{};
-    user.content.push_back(ContentPart{.kind = ContentKind::Text, .text = document});
+    user.content.push_back(
+        ContentPart{.kind = ContentKind::Text, .text = document, .continues_previous = true});
     out.messages.push_back(std::move(user));
     out.enable_thinking      = false;
     out.max_tokens           = 1;
@@ -165,11 +167,8 @@ std::string make_rerank_response(const RerankRequest& request, std::vector<Reran
         }
         results.push_back(std::move(result));
     }
-    const auto dump = [](const OutJson& value) {
-        return value.dump(-1, ' ', false, OutJson::error_handler_t::replace);
-    };
-    if (request.tei) { return dump(results); }
-    return dump(
+    if (request.tei) { return dump_response(results); }
+    return dump_response(
         OutJson{{"model", request.model},
                 {"object", "list"},
                 {"usage", {{"prompt_tokens", prompt_tokens}, {"total_tokens", prompt_tokens}}},

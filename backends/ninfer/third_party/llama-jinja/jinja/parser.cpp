@@ -3,9 +3,13 @@
 #include "parser.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <initializer_list>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace jinja {
@@ -19,6 +23,7 @@ static bool is_type(const statement_ptr& ptr) {
 class parser {
     const std::vector<token>& tokens;
     size_t current = 0;
+    size_t loops   = 0; // loops around the current statement in its macro or call block
 
     std::string source; // for error reporting
 
@@ -107,7 +112,7 @@ private:
         const auto pos = current;
         // Consume {{ }} tokens
         expect(token::open_expression, "Expected {{");
-        auto result = parse_expression();
+        auto result = parse_tuple();
         expect(token::close_expression, "Expected }}");
         return mk_stmt<output_statement>(pos, std::move(result));
     }
@@ -146,13 +151,14 @@ private:
             expect_identifier("endfor");
             expect(token::close_statement, "Expected %}");
 
-        } else if (name == "break") {
+        } else if (name == "break" || name == "continue") {
+            if (loops == 0) {
+                throw parser_exception("Parser Error: " + name + " outside a loop", source,
+                                       tokens[start_pos].pos);
+            }
             expect(token::close_statement, "Expected %}");
-            result = mk_stmt<break_statement>(start_pos);
-
-        } else if (name == "continue") {
-            expect(token::close_statement, "Expected %}");
-            result = mk_stmt<continue_statement>(start_pos);
+            result = mk_stmt<loop_control_statement>(
+                start_pos, name == "break" ? loop_control::stop : loop_control::skip);
 
         } else if (name == "call") {
             statements caller_args;
@@ -162,29 +168,24 @@ private:
                 caller_args = parse_args();
                 // has_caller_args = true;
             }
-            auto callee = parse_primary_expression();
-            if (!is_type<identifier>(callee)) throw std::runtime_error("Expected identifier");
-
-            auto call_args = parse_args();
+            auto call_expr = parse_call_member_expression();
+            if (!is_type<call_expression>(call_expr)) throw std::runtime_error("Expected a call");
             expect(token::close_statement, "Expected %}");
 
+            const size_t outer_loops = std::exchange(loops, 0);
             statements body;
             while (!is_statement({"endcall"})) { body.push_back(parse_any()); }
+            loops = outer_loops;
 
             expect(token::open_statement, "Expected {%");
             expect_identifier("endcall");
             expect(token::close_statement, "Expected %}");
 
-            auto call_expr =
-                mk_stmt<call_expression>(start_pos, std::move(callee), std::move(call_args));
             result = mk_stmt<call_statement>(start_pos, std::move(call_expr),
                                              std::move(caller_args), std::move(body));
 
         } else if (name == "filter") {
-            auto filter_node = parse_primary_expression();
-            if (is_type<identifier>(filter_node) && is(token::open_paren)) {
-                filter_node = parse_call_expression(std::move(filter_node));
-            }
+            auto filter_node = parse_filter();
             expect(token::close_statement, "Expected %}");
 
             statements body;
@@ -209,15 +210,19 @@ private:
 
     statement_ptr parse_set_statement(size_t start_pos) {
         // NOTE: `set` acts as both declaration statement and assignment expression
-        auto left           = parse_expression_sequence();
+        auto left           = parse_tuple();
         statement_ptr value = nullptr;
-        statements body;
+        statements filters, body;
 
         if (is(token::equals)) {
             ++current;
-            value = parse_expression_sequence();
+            value = parse_tuple();
         } else {
-            // parsing multiline set here
+            // parsing multiline set here, `{% set x %}` or `{% set x | trim %}`
+            while (auto* filtered = dynamic_cast<filter_expression*>(left.get())) {
+                filters.insert(filters.begin(), std::move(filtered->filter));
+                left = statement_ptr(std::move(filtered->operand));
+            }
             expect(token::close_statement, "Expected %}");
             while (!is_statement({"endset"})) { body.push_back(parse_any()); }
             expect(token::open_statement, "Expected {%");
@@ -225,7 +230,7 @@ private:
         }
         expect(token::close_statement, "Expected %}");
         return mk_stmt<set_statement>(start_pos, std::move(left), std::move(value),
-                                      std::move(body));
+                                      std::move(filters), std::move(body));
     }
 
     statement_ptr parse_if_statement(size_t start_pos) {
@@ -259,40 +264,65 @@ private:
         auto name = parse_primary_expression();
         auto args = parse_args();
         expect(token::close_statement, "Expected %}");
+        const size_t outer_loops = std::exchange(loops, 0);
         statements body;
         // Keep going until we hit {% endmacro
         while (!is_statement({"endmacro"})) { body.push_back(parse_any()); }
+        loops = outer_loops;
         return mk_stmt<macro_statement>(start_pos, std::move(name), std::move(args),
                                         std::move(body));
     }
 
-    statement_ptr parse_expression_sequence(bool primary = false) {
+    // Items between commas are a tuple, with a comma behind the last one or without; a single item
+    // without a comma is the item itself. Parentheses alone are the empty tuple.
+    enum class tuple_items { expressions, loop_targets, loop_sequence };
+
+    statement_ptr parse_tuple(bool parenthesized = false,
+                              tuple_items kind   = tuple_items::expressions) {
+        const bool loop_targets = kind == tuple_items::loop_targets;
         size_t start_pos = current;
-        statements exprs;
-        exprs.push_back(primary ? parse_primary_expression() : parse_expression());
-        bool is_tuple = is(token::comma);
-        while (is(token::comma)) {
+        statements items;
+        bool is_tuple = false;
+        while (!is(token::close_paren) && !is(token::close_statement) &&
+               !is(token::close_expression) && !(loop_targets && is_identifier("in"))) {
+            // A loop's `if` behind its sequence is its own.
+            items.push_back(loop_targets                         ? parse_primary_expression()
+                            : kind == tuple_items::loop_sequence ? parse_logical_or_expression()
+                                                                 : parse_expression());
+            if (!is(token::comma)) break;
             ++current; // consume comma
-            exprs.push_back(primary ? parse_primary_expression() : parse_expression());
+            is_tuple = true;
         }
-        return is_tuple ? mk_stmt<tuple_literal>(start_pos, std::move(exprs)) : std::move(exprs[0]);
+        if (!is_tuple && !items.empty()) return std::move(items[0]);
+        if (!is_tuple && !parenthesized) {
+            throw parser_exception("Parser Error: Expected an expression", source, peek().pos);
+        }
+        return mk_stmt<tuple_literal>(start_pos, std::move(items));
     }
 
     statement_ptr parse_for_statement(size_t start_pos) {
         // e.g., `message` in `for message in messages`
-        auto loop_var = parse_expression_sequence(true); // should be an identifier/tuple
+        auto loop_var =
+            parse_tuple(false, tuple_items::loop_targets); // should be an identifier/tuple
         if (!is_identifier("in")) throw std::runtime_error("Expected 'in'");
         ++current; // consume 'in'
 
         // `messages` in `for message in messages`
-        auto iterable = parse_expression();
+        auto iterable = parse_tuple(false, tuple_items::loop_sequence);
+        statement_ptr test;
+        if (is_identifier("if")) {
+            ++current; // consume 'if'
+            test = parse_expression();
+        }
         expect(token::close_statement, "Expected %}");
 
         statements body;
         statements alternate;
 
         // Keep going until we hit {% endfor or {% else
+        ++loops;
         while (!is_statement({"endfor", "else"})) { body.push_back(parse_any()); }
+        --loops;
 
         if (is_statement({"else"})) {
             ++current; // consume {%
@@ -301,7 +331,7 @@ private:
             while (!is_statement({"endfor"})) { alternate.push_back(parse_any()); }
         }
         return mk_stmt<for_statement>(start_pos, std::move(loop_var), std::move(iterable),
-                                      std::move(body), std::move(alternate));
+                                      std::move(test), std::move(body), std::move(alternate));
     }
 
     statement_ptr parse_expression() {
@@ -324,7 +354,7 @@ private:
                 return mk_stmt<ternary_expression>(pos0, std::move(test), std::move(a),
                                                    std::move(false_expr));
             } else {
-                // Select expression on iterable
+                // Without an else it is undefined where the test fails.
                 return mk_stmt<select_expression>(start_pos, std::move(a), std::move(test));
             }
         }
@@ -364,91 +394,119 @@ private:
     }
 
     statement_ptr parse_comparison_expression() {
-        // NOTE: membership has same precedence as comparison
-        // e.g., ('a' in 'apple' == 'b' in 'banana') evaluates as ('a' in ('apple' == ('b' in
-        // 'banana')))
-        auto left = parse_additive_expression();
+        // NOTE: membership has the same precedence as comparison, and a chain of them compares as
+        // in Python: `1 < x <= 5`, and ('a' in 'apple' == 'apple') is ('a' in 'apple') and ('apple'
+        // == 'apple')
+        size_t start_pos = current;
+        auto first       = parse_additive_expression();
+        std::vector<std::pair<token, statement_ptr>> rest;
         while (true) {
             token op;
-            size_t start_pos = current;
             if (is_identifier("not") && peek(1).t == token::identifier && peek(1).value == "in") {
                 op = {token::identifier, "not in", tokens[current].pos};
                 ++current; // consume 'not'
                 ++current; // consume 'in'
-            } else if (is_identifier("in")) {
-                op = next();
-            } else if (is(token::comparison_binary_operator)) {
+            } else if (is_identifier("in") || is(token::comparison_binary_operator)) {
+                if (rest.empty()) start_pos = current;
                 op = next();
             } else
                 break;
-            left = mk_stmt<binary_expression>(start_pos, op, std::move(left),
-                                              parse_additive_expression());
+            rest.emplace_back(op, parse_additive_expression());
+        }
+        if (rest.empty()) return first;
+        return mk_stmt<comparison_expression>(start_pos, std::move(first), std::move(rest));
+    }
+
+    bool is_operator(token::type type, std::initializer_list<std::string_view> names) const {
+        return is(type) && std::find(names.begin(), names.end(), peek().value) != names.end();
+    }
+
+    // Left-associative operators `names` of one precedence between operands of the next one.
+    template <typename Operand>
+    statement_ptr parse_operators(token::type type, std::initializer_list<std::string_view> names,
+                                  Operand&& operand) {
+        auto left = operand();
+        while (is_operator(type, names)) {
+            size_t start_pos = current;
+            auto op          = next();
+            left = mk_stmt<binary_expression>(start_pos, op, std::move(left), operand());
         }
         return left;
     }
 
+    // From the loosest: + and -, then ~, then * / // %, then **, then a sign.
     statement_ptr parse_additive_expression() {
-        auto left = parse_multiplicative_expression();
-        while (is(token::additive_binary_operator)) {
-            size_t start_pos = current;
-            auto op          = next();
-            left             = mk_stmt<binary_expression>(start_pos, op, std::move(left),
-                                                          parse_multiplicative_expression());
-        }
-        return left;
+        return parse_operators(token::additive_binary_operator, {"+", "-"}, [&] {
+            return parse_operators(token::additive_binary_operator, {"~"}, [&] {
+                return parse_operators(
+                    token::multiplicative_binary_operator, {"*", "/", "//", "%"}, [&] {
+                        return parse_operators(token::multiplicative_binary_operator, {"**"},
+                                               [&] { return parse_unary_expression(); });
+                    });
+            });
+        });
     }
 
-    statement_ptr parse_multiplicative_expression() {
-        auto left = parse_test_expression();
-        while (is(token::multiplicative_binary_operator)) {
+    statement_ptr parse_unary_expression(bool with_filters = true) {
+        statement_ptr operand;
+        if (is_operator(token::additive_binary_operator, {"+", "-"})) {
             size_t start_pos = current;
-            auto op          = next();
-            left =
-                mk_stmt<binary_expression>(start_pos, op, std::move(left), parse_test_expression());
+            auto sign        = next();
+            // -x|abs is (-x)|abs
+            operand = mk_stmt<unary_expression>(start_pos, sign, parse_unary_expression(false));
+        } else {
+            operand = parse_call_member_expression();
         }
-        return left;
+        return with_filters ? parse_filters_and_tests(std::move(operand)) : std::move(operand);
     }
 
-    statement_ptr parse_test_expression() {
-        auto operand = parse_filter_expression();
-        while (is_identifier("is")) {
+    // The name of a filter, with its arguments if it has parentheses.
+    statement_ptr parse_filter() {
+        size_t start_pos = current;
+        auto filter      = parse_primary_expression();
+        if (!is(token::open_paren)) return filter;
+        return mk_stmt<call_expression>(start_pos, std::move(filter), parse_args());
+    }
+
+    statement_ptr parse_filters_and_tests(statement_ptr operand) {
+        while (true) {
             size_t start_pos = current;
-            ++current; // consume 'is'
-            bool negate = false;
-            if (is_identifier("not")) {
-                ++current;
-                negate = true;
+            if (is(token::pipe)) {
+                ++current; // consume pipe
+                operand = mk_stmt<filter_expression>(start_pos, std::move(operand), parse_filter());
+            } else if (is_identifier("is")) {
+                ++current; // consume 'is'
+                bool negate = false;
+                if (is_identifier("not")) {
+                    ++current;
+                    negate = true;
+                }
+                operand =
+                    mk_stmt<test_expression>(start_pos, std::move(operand), negate, parse_test());
+            } else {
+                return operand;
             }
-            auto test_id = parse_primary_expression();
-            if (is(token::open_paren)) {
-                test_id = parse_call_expression(std::move(test_id));
-            } else if (is(token::string_literal) || is(token::numeric_literal) ||
-                       is(token::open_square_bracket) || is(token::open_curly_bracket) ||
-                       (is(token::identifier) && !is_identifier("else") && !is_identifier("or") &&
-                        !is_identifier("and") && !is_identifier("is"))) {
-                // A test's one argument without parentheses, as Jinja reads `x is sameas false`
-                // and `x is divisibleby 3`.
-                size_t arg_pos = current;
-                statements args;
-                args.push_back(parse_member_expression(parse_primary_expression()));
-                test_id = mk_stmt<call_expression>(arg_pos, std::move(test_id), std::move(args));
-            }
-            operand =
-                mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }
-        return operand;
     }
 
-    statement_ptr parse_filter_expression() {
-        auto operand = parse_call_member_expression();
-        while (is(token::pipe)) {
-            size_t start_pos = current;
-            ++current; // consume pipe
-            auto filter = parse_primary_expression();
-            if (is(token::open_paren)) filter = parse_call_expression(std::move(filter));
-            operand = mk_stmt<filter_expression>(start_pos, std::move(operand), std::move(filter));
+    statement_ptr parse_test() {
+        size_t start_pos = current;
+        auto test        = parse_primary_expression();
+        statements args;
+        if (is(token::open_paren)) {
+            args = parse_args();
+        } else if (is(token::string_literal) || is(token::numeric_literal) ||
+                   is(token::open_square_bracket) || is(token::open_curly_bracket) ||
+                   (is(token::identifier) && !is_identifier("else") && !is_identifier("or") &&
+                    !is_identifier("and") && !is_identifier("is") && !is_identifier("if") &&
+                    !is_identifier("in") && !is_identifier("not"))) {
+            // A test's one argument without parentheses, as Jinja reads `x is sameas false` and
+            // `x is divisibleby 3`.
+            args.push_back(parse_call_member_expression());
+        } else {
+            return test;
         }
-        return operand;
+        return mk_stmt<call_expression>(start_pos, std::move(test), std::move(args));
     }
 
     statement_ptr parse_call_member_expression() {
@@ -472,11 +530,11 @@ private:
         statements args;
         while (!is(token::close_paren)) {
             statement_ptr arg;
-            // unpacking: *expr
-            if (peek().t == token::multiplicative_binary_operator && peek().value == "*") {
-                size_t start_pos = current;
-                ++current; // consume *
-                arg = mk_stmt<spread_expression>(start_pos, parse_expression());
+            // unpacking: *expr, and **expr into keyword arguments
+            if (is_operator(token::multiplicative_binary_operator, {"*", "**"})) {
+                size_t start_pos    = current;
+                const bool keywords = next().value == "**";
+                arg = mk_stmt<spread_expression>(start_pos, parse_expression(), keywords);
             } else {
                 arg = parse_expression();
                 if (is(token::equals)) {
@@ -552,10 +610,13 @@ private:
         auto t           = next();
         switch (t.t) {
         case token::numeric_literal:
-            if (t.value.find('.') != std::string::npos) {
-                return mk_stmt<float_literal>(start_pos, std::stod(t.value));
-            } else {
+            if (t.value.find_first_of(".e") != std::string::npos) {
+                return mk_stmt<float_literal>(start_pos, std::strtod(t.value.c_str(), nullptr));
+            }
+            try {
                 return mk_stmt<integer_literal>(start_pos, std::stoll(t.value));
+            } catch (const std::out_of_range&) {
+                throw parser_exception("Parser Error: integer literal past 64 bits", source, t.pos);
             }
         case token::string_literal: {
             std::string val = t.value;
@@ -565,7 +626,7 @@ private:
         case token::identifier:
             return mk_stmt<identifier>(start_pos, t.value);
         case token::open_paren: {
-            auto expr = parse_expression_sequence();
+            auto expr = parse_tuple(true);
             expect(token::close_paren, "Expected )");
             return expr;
         }

@@ -3,7 +3,9 @@
 // records, the prefix cache file and its build identity, and where a prompt's message checkpoint
 // lies. Images here are byte patterns of a fake executor; the families' probes check real state.
 
+#include "core/host_copy.h"
 #include "cuda_availability.h"
+#include "ninfer/request.h"
 #include "runtime/engine/context_image_store.h"
 
 #include <cuda_runtime.h>
@@ -25,6 +27,7 @@
 
 namespace {
 
+using ninfer::HostCopyRefused;
 using ninfer::PrefixCacheSaveControl;
 using ninfer::PrefixReusePath;
 using ninfer::TokenId;
@@ -199,6 +202,20 @@ void check_retention(const std::filesystem::path& root) {
               "even live votes and repeated hits expire under new demand");
     }
     {
+        // The image a request chose is the oldest and nobody restored it yet: the state its slot
+        // leaves is saved in another one's place.
+        Store store;
+        configure(store, 8, {}, false);
+        put(store, a);
+        put(store, b);
+        const auto chosen = store.index(a, {});
+        if (!chosen) { throw std::runtime_error("missing prefix"); }
+        const auto guard = store.protect(*chosen);
+        put(store, c);
+        check(loads(store, a, 100, 100) && !store.index(b, {}) && store.index(c, {}),
+              "a chosen image outlives the saves before its restore");
+    }
+    {
         Store store;
         configure(store, 8, {}, false);
         put(store, a);
@@ -305,6 +322,108 @@ void check_pin_behind() {
         check(store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
                   !store.pins_ahead() && loads(store, a, 100, 1),
               "without room the store's thread pins nothing and the budget shrinks");
+    }
+}
+
+// A copy the driver refuses for want of memory runs again once its stream is empty; the second
+// refusal is the caller's, and leaves no error behind that a kernel launch would report.
+void check_refused_queue() {
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreate(&stream) != cudaSuccess) { throw std::runtime_error("cudaStreamCreate"); }
+    const auto refused = [] {
+        void* none = nullptr;
+        return cudaMalloc(&none, std::size_t(1) << 60U);
+    };
+    check(refused() == cudaErrorMemoryAllocation, "an exabyte is refused for want of memory");
+    int calls = 0;
+    ninfer::queue_host_copy(stream, [&] { return ++calls == 1 ? refused() : cudaSuccess; });
+    check(calls == 2 && cudaPeekAtLastError() == cudaSuccess, "a refused copy is queued again");
+    calls       = 0;
+    bool thrown = false;
+    try {
+        ninfer::queue_host_copy(stream, [&] {
+            ++calls;
+            return refused();
+        });
+    } catch (const std::bad_alloc&) { thrown = true; } // what recovers from those recovers from it
+    check(thrown && calls == 2 && cudaPeekAtLastError() == cudaSuccess,
+          "a copy refused twice is reported, and the thread's last error is clear");
+    (void)cudaStreamDestroy(stream);
+}
+
+// A refused copy costs the store that image alone where it had room for it: its pages are
+// unpinned, the budget keeps what stays pinned, and later images are stored and read as before.
+void check_refused_copies(const std::filesystem::path& root) {
+    const auto a = prompt(100), b = prompt(200), c = prompt(300);
+    const auto refuse_save = [](std::span<std::byte* const> pages, std::size_t page_bytes,
+                                std::size_t) -> Header {
+        std::memset(pages[0], 0, page_bytes);
+        throw HostCopyRefused();
+    };
+    const auto refused_load = [](Store& store, const std::vector<TokenId>& tokens) {
+        try {
+            (void)store.load(tokens, {}, own(),
+                             [](const Header&, std::span<std::byte* const>, std::size_t) {
+                                 throw HostCopyRefused();
+                             });
+        } catch (const ninfer::RequestError& error) {
+            return error.kind() == ninfer::RequestErrorKind::Unavailable;
+        }
+        return false;
+    };
+    std::vector<std::uint64_t> notices;
+    const auto open = [&](Store& store, std::uint64_t pages, const std::filesystem::path& disk) {
+        notices.clear();
+        ContextImageStoreOptions options;
+        options.host_budget  = pages * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = disk;
+        options.disk_budget  = disk.empty() ? 0 : 64 * kPage;
+        options.disk_restore = !disk.empty();
+        options.copy_refused = [&](std::uint64_t budget) { notices.push_back(budget); };
+        store.configure(options, "test-image3-profile", image_bytes, {});
+        store.pin_reserve();
+    };
+    {
+        Store store;
+        open(store, 12, {});
+        check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)) &&
+                  !store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), refuse_save),
+              "a refused save stores nothing");
+        check(!store.index(b, {}) && store.host_used() == 4 * kPage &&
+                  store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
+                  !store.pins_ahead() && notices == std::vector<std::uint64_t>{4 * kPage},
+              "its pages are unpinned, and the budget keeps what the other images hold");
+        check(store.index(a, {}).has_value(), "the other images stay");
+        check(store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3)) &&
+                  loads(store, c, 300, 3) && !store.index(a, {}),
+              "the next save runs within the smaller budget");
+    }
+    {
+        Store store;
+        open(store, 8, {});
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        check(refused_load(store, a), "a refused load ends as an error of the request");
+        check(!store.index(a, {}) && store.host_pinned() == 4 * kPage &&
+                  store.host_budget() == 4 * kPage && notices.size() == 1 &&
+                  loads(store, b, 200, 2),
+              "the image leaves the host pages, the others stay");
+        check(refused_load(store, b) && store.host_pinned() == 0 && store.host_budget() == 0 &&
+                  !store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3)),
+              "a store without pages stores nothing");
+    }
+    {
+        Store store;
+        open(store, 8, root / "refused");
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        check(refused_load(store, a) && store.index(a, {}) && loads(store, a, 100, 1),
+              "with a disk tier the image of a refused load reads back from its file");
+        const auto best = [&] { return store.best([](const auto&) { return 1U; }).second; };
+        check(best() == 1 && refused_load(store, a) && store.index(a, {}) &&
+                  store.host_budget() == 0 && best() == 0 && store.copies_refused() == 2,
+              "an image on disk that the smaller budget has no room for serves no prompt");
     }
 }
 
@@ -908,6 +1027,8 @@ int main() {
         check_pin_ahead();
         check_pin_behind();
         check_pinnable_room();
+        check_refused_queue();
+        check_refused_copies(root);
         check_disk_tier(root);
         check_records(root);
         check_cache_file(root);

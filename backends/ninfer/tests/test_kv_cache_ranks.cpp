@@ -13,6 +13,7 @@
 #include "core/device.h"
 #include "core/host_kv_arena.h"
 #include "core/paged_kv_cache.h"
+#include "core/sealed_kv.h"
 #include "cuda_availability.h"
 
 #include <cuda_runtime.h>
@@ -354,7 +355,36 @@ int exercise_layout_errors() {
     return failures;
 }
 
+// A pool of one more page takes the same bytes more at every size, also where a page's rows end
+// between two alignments: a sealed page of one, two or three heads.
+int exercise_page_bytes() {
+    int failures = 0;
+    for (const std::int32_t heads : {1, 2, 3, 4}) {
+        for (const int bits : {2, 4}) {
+            const ninfer::KVPlaneGeometry plane{ninfer::DType::U8,
+                                                ninfer::sealed_kv_row_bytes(bits, 256), heads, 256};
+            const auto bytes = [&](std::uint32_t pages) {
+                ninfer::LayoutBuilder builder;
+                ninfer::KVPageGeometry geometry;
+                geometry.planes = {plane, plane, plane};
+                (void)ninfer::plan_device_kv_page_pool(
+                    builder, {.page_group_count = pages, .geometry = std::move(geometry)});
+                return builder.finish(256);
+            };
+            const std::size_t page = bytes(9) - bytes(8);
+            for (std::uint32_t pages = 1; pages < 20; ++pages) {
+                failures += expect(bytes(pages) == pages * page,
+                                   "a pool of " + std::to_string(pages) + " sealed pages of " +
+                                       std::to_string(heads) + " heads is not as many times one");
+            }
+        }
+    }
+    return failures;
+}
+
 int run() {
+    int failures = exercise_page_bytes();
+    if (failures != 0) { return 1; }
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
     if (cuda_unavailable(count_err) || (count_err == cudaSuccess && count == 0)) {
@@ -367,7 +397,6 @@ int run() {
     const int device_ids[2] = {0, 0};
     ninfer::DeviceContext context(std::span<const int>(device_ids, 2));
 
-    int failures = 0;
     failures += exercise(context, ninfer::PagedKVPlaneOrder::PageMajor, "page-major");
     failures += exercise(context, ninfer::PagedKVPlaneOrder::HeadMajor, "head-major");
     failures += exercise_layout_errors();

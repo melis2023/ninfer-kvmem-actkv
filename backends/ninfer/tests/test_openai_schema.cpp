@@ -295,6 +295,7 @@ int test_structured_output() {
     {
         auto lenient = body;
         lenient["response_format"]["json_schema"].erase("strict");
+        lenient["response_format"]["json_schema"]["description"] = nullptr;
         failures += check(!parse(lenient).generation.structured_output.strict,
                           "a json_schema without strict:true keeps JSON Schema defaults");
     }
@@ -843,18 +844,18 @@ int test_tools() {
         check(parse(body).generation.tools.empty(), "tool_choice auto is neutral without tools");
 
     Json history = base_request();
-    history["messages"] =
-        Json::array({Json{{"role", "user"}, {"content", "weather?"}},
-                     Json{{"role", "assistant"},
-                          {"content", nullptr},
-                          {"tool_calls",
-                           Json::array({Json{{"id", "call_1"},
-                                             {"type", "function"},
-                                             {"function", Json{{"name", "weather"},
-                                                               {"arguments", "not-json-yet"}}}}})}},
-                     Json{{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "sunny"}}});
+    history["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "weather?"}},
+         Json{{"role", "assistant"},
+              {"content", nullptr},
+              {"tool_calls",
+               Json::array({Json{{"id", "call_1"},
+                                 {"type", "function"},
+                                 {"function", Json{{"name", "weather"},
+                                                   {"arguments", R"({"city": "Oslo"})"}}}}})}},
+         Json{{"role", "tool"}, {"tool_call_id", "call_1"}, {"content", "sunny"}}});
     failures += check(parse(history).generation.has_tool_history(),
-                      "tool-call history follows wire types without inventing JSON validation");
+                      "tool-call history lowers to Engine tool history");
 
     Json mixed_assistant        = base_request();
     mixed_assistant["messages"] = Json::array(
@@ -938,6 +939,8 @@ int test_messages_and_media() {
     };
     failures +=
         check(content_rejected("assistant", "image_url"), "assistant media history rejected");
+    failures +=
+        check(content_rejected("assistant", "video_url"), "assistant video history rejected");
     failures += check(content_rejected("system", "image_url"),
                       "system media rejected at protocol boundary");
 
@@ -966,8 +969,11 @@ int test_messages_and_media() {
 
     body["messages"].back()["content"] = Json::array(
         {Json{{"type", "video_url"}, {"video_url", "https://example.test/capture.mp4"}}});
-    failures += check(api_error([&] { (void)parse(body); }).code == "modality_not_supported",
-                      "tool result video remains outside the Chat compatibility extension");
+    const GenerationRequest tool_video = parse(body).generation;
+    failures += check(tool_video.messages.back().role == ninfer::ChatRole::Tool &&
+                          tool_video.messages.back().content.size() == 1 &&
+                          tool_video.messages.back().content[0].kind == ContentKind::Video,
+                      "a tool result's video is a media part of its turn");
 
     body = base_request();
     body["messages"][0]["content"] =
@@ -1042,6 +1048,28 @@ int test_messages_and_media() {
                           legacy.messages[1].tool_calls[0].name == "legacy" &&
                           legacy.messages[2].role == ninfer::ChatRole::Tool,
                       "legacy function-call history lowers to Engine tool history");
+    failures += check(!legacy.messages[1].tool_calls[0].id.empty() &&
+                          legacy.messages[2].tool_call_id == legacy.messages[1].tool_calls[0].id,
+                      "a legacy call and its result share a made id");
+
+    // Arguments of the history: none and null are the empty object, and text that is not a JSON
+    // object is a 400 that names its place.
+    for (const char* arguments : {"", " ", "null"}) {
+        body["messages"][1]["function_call"]["arguments"] = arguments;
+        failures += check(parse(body).generation.messages[1].tool_calls[0].arguments_json == "{}",
+                          "a call without arguments keeps the empty object");
+    }
+    for (const char* arguments : {R"({"path": "x)", "[1]", "text"}) {
+        body["messages"][1]["function_call"]["arguments"] = arguments;
+        try {
+            (void)parse(body);
+            failures += check(false, "history arguments that are no JSON object were accepted");
+        } catch (const ApiException& e) {
+            failures += check(e.error().param == "messages[1].function_call.arguments",
+                              "the refused arguments are named");
+        }
+    }
+    body["messages"][1]["function_call"]["arguments"] = "{}";
 
     body["messages"][2]["content"] = nullptr;
     failures += check(parse(body).generation.messages[2].role == ninfer::ChatRole::Tool,
@@ -1064,6 +1092,88 @@ int test_messages_and_media() {
         "mcp.server.get weather";
     failures += check(parse(body).generation.has_tool_history(),
                       "history tool-call names are not restricted to the definition charset");
+    return failures;
+}
+
+// JSON inside a string of the request, which the body's own limit does not see.
+int test_deep_json_in_strings() {
+    const auto nested = [](std::size_t levels) {
+        std::string text = "1";
+        for (std::size_t i = 0; i < levels; ++i) { text = "{\"a\":" + text + "}"; }
+        return text;
+    };
+    const auto history = [&](std::size_t levels) {
+        Json body        = base_request();
+        body["messages"] = Json::array(
+            {Json{{"role", "user"}, {"content", "go"}},
+             Json{{"role", "assistant"},
+                  {"content", nullptr},
+                  {"tool_calls",
+                   Json::array({Json{
+                       {"id", "a"},
+                       {"type", "function"},
+                       {"function", Json{{"name", "probe"}, {"arguments", nested(levels)}}}}})}},
+             Json{{"role", "tool"}, {"tool_call_id", "a"}, {"content", "ok"}}});
+        return api_error([&] { (void)parse(std::move(body)); });
+    };
+    int failures = check(history(128).message == "no exception", "128 levels of arguments");
+    for (const std::size_t levels : {std::size_t{129}, std::size_t{100000}}) {
+        const ApiError error = history(levels);
+        failures +=
+            check(error.status == 400 && error.message.find("128 levels") != std::string::npos,
+                  "arguments nested " + std::to_string(levels) + " deep: " + error.message);
+    }
+    return failures;
+}
+
+// The results after an assistant message take the order of its calls; results that do not each name
+// a different call of that message keep the order they arrived in.
+int test_tool_result_order() {
+    const Json user = {{"role", "user"}, {"content", "go"}};
+    const auto call = [](const char* ids) {
+        Json calls = Json::array();
+        for (const char id : std::string_view(ids)) {
+            calls.push_back(Json{{"id", std::string(1, id)},
+                                 {"type", "function"},
+                                 {"function", Json{{"name", "probe"}, {"arguments", "{}"}}}});
+        }
+        return Json{{"role", "assistant"}, {"content", nullptr}, {"tool_calls", std::move(calls)}};
+    };
+    const auto result = [](const char* id) {
+        return Json{{"role", "tool"}, {"tool_call_id", id}, {"content", id}};
+    };
+    // The results' texts in prompt order, `.` for every other message.
+    const auto order = [](Json messages) {
+        Json body        = base_request();
+        body["messages"] = std::move(messages);
+        std::string out;
+        for (const ChatTurn& turn : parse(std::move(body)).generation.messages) {
+            out += turn.role == ninfer::ChatRole::Tool ? turn.content.at(0).text : ".";
+        }
+        return out;
+    };
+    int failures = 0;
+    failures +=
+        check(order(Json::array({user, call("abc"), result("c"), result("a"), result("b")})) ==
+                  "..abc",
+              "parallel tool results did not take the order of their calls");
+    failures += check(order(Json::array({user, call("abc"), result("c"), result("a")})) == "..ac",
+                      "part of the tool results did not take the order of the calls");
+    failures += check(order(Json::array({user, call("ab"), result("b"), result("a"), user,
+                                         call("ba"), result("a"), result("b"), user})) ==
+                          "..ab..ba.",
+                      "tool results did not follow the calls of their own assistant message");
+    failures +=
+        check(order(Json::array({user, call("ab"), result("b"), result("x"), result("a")})) ==
+                      "..bxa" &&
+                  order(Json::array({user, call("ab"), result("b"), result("a"), result("b")})) ==
+                      "..bab" &&
+                  order(Json::array({user, call("aab"), result("b"), result("a"), result("a")})) ==
+                      "..baa",
+              "tool results without a call of their own were reordered");
+    failures += check(order(Json::array({user, call("ab"), result("b"), user, result("a")})) ==
+                          "..b.a",
+                      "a tool result was moved across another message");
     return failures;
 }
 
@@ -1431,6 +1541,16 @@ int test_aggregate_response() {
     const Json slotted = Json::parse(make_chat_completion_response(identity(), retained));
     failures += check(slotted["id_slot"] == 3 && slotted["session_digest"] == "0123456789abcdef",
                       "aggregate response omits the retained slot identity");
+    GenerationOutcome malformed = outcome;
+    malformed.text              = "\xC0" "a";
+    const Json replaced = Json::parse(make_chat_completion_response(identity(), malformed));
+    failures += check(replaced["choices"][0]["message"]["content"] == "\xEF\xBF\xBD" "a",
+                      "a completion with bytes that are not UTF-8 failed to render");
+    ApiError unreadable;
+    unreadable.message = "bad \xC0";
+    failures += check(Json::parse(make_error_body(unreadable))["error"]["message"] ==
+                          "bad \xEF\xBF\xBD",
+                      "an error with bytes that are not UTF-8 failed to render");
 
     outcome.text.clear();
     outcome.tool_calls.push_back(ninfer::GeneratedToolCall{
@@ -1727,6 +1847,15 @@ int test_common_objects() {
                                                                     ["input_modalities"] ==
                               vision_input,
                       "a --vision server did not advertise image and video input");
+    ModelDescription unloaded;
+    unloaded.id            = "asleep";
+    unloaded.max_model_len = 65536;
+    unloaded.status        = "unloaded";
+    unloaded.loaded_facts  = false;
+    const Json listed      = Json::parse(make_model_object(unloaded, 7));
+    failures += check(listed["max_model_len"] == 65536 && listed["context_length"] == 65536 &&
+                          listed["status"]["value"] == "unloaded" && !listed.contains("meta"),
+                      "a model that is not loaded lost its context limit");
     const Json error = Json::parse(make_error_body(
         ApiError{.status = 400, .message = "bad", .param = "messages", .code = "invalid"}));
     failures += check(error["error"]["param"] == "messages" && error["error"]["code"] == "invalid",
@@ -1897,6 +2026,7 @@ int main() {
     failures += test_tools();
     failures += test_tool_name_diagnostics();
     failures += test_messages_and_media();
+    failures += test_deep_json_in_strings() + test_tool_result_order();
     failures += test_reasoning_and_extensions();
     failures += test_stops_and_ranges();
     failures += test_bad_words();

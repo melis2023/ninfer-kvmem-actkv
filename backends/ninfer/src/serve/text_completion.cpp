@@ -1,6 +1,7 @@
 #include "serve/text_completion.h"
 
 #include "serve/generation_service.h"
+#include "serve/json_dump.h"
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
@@ -321,11 +322,7 @@ void parse_openai_controls(const Json& body, TextCompletionRequest& output) {
     }
 }
 
-std::string dump(const OutJson& value) {
-    return value.dump(-1, ' ', false, OutJson::error_handler_t::replace);
-}
-
-std::string event(const OutJson& payload) { return "data: " + dump(payload) + "\n\n"; }
+std::string event(const OutJson& payload) { return "data: " + dump_response(payload) + "\n\n"; }
 
 const char* stop_type(ninfer::FinishReason reason) noexcept {
     switch (reason) {
@@ -534,7 +531,7 @@ TextCompletionContext make_text_completion_context(const TextCompletionRequest& 
 std::string make_text_completion_response(const TextCompletionContext& context,
                                           const GenerationOutcome& outcome) {
     if (context.response.dialect == TextCompletionDialect::LlamaCpp) {
-        return dump(llama_final(context, outcome, false));
+        return dump_response(llama_final(context, outcome, false));
     }
     OutJson payload    = openai_base(context);
     payload["choices"] = OutJson::array(
@@ -545,7 +542,7 @@ std::string make_text_completion_response(const TextCompletionContext& context,
     payload["usage"]   = openai_usage_json(outcome);
     payload["timings"] = completion_timings_json(outcome);
     add_slot_identity(payload, outcome);
-    return dump(payload);
+    return dump_response(payload);
 }
 
 TextCompletionStream::TextCompletionStream(TextCompletionContext context)

@@ -145,6 +145,42 @@ void offline() {
     expect(resolve_artifact("local.ninfer", quiet) == "local.ninfer",
            "resolve_artifact leaves a path alone");
 
+    // The same model in an earlier container beside the current one.
+    fs::remove(snapshot / "model.ninfer");
+    fs::remove(snapshot / "extra" / "second.ninfer");
+    std::ofstream(snapshot / "model-ninfer-v3.ninfer").put('x');
+    expect(fetch({"owner/repo", ""}, quiet) == snapshot / "model-ninfer-v3.ninfer",
+           "an earlier container alone is the repository's artifact");
+    std::ofstream(snapshot / "model-ninferall-v4.ninfer").put('x');
+    expect(fetch({"owner/repo", ""}, quiet) == snapshot / "model-ninferall-v4.ninfer",
+           "the current container answers for a repository that also keeps an earlier one");
+    expect(fetch({"owner/repo", "model-ninfer-v3.ninfer"}, quiet) ==
+               snapshot / "model-ninfer-v3.ninfer",
+           "the earlier container answers to its name");
+    std::ofstream(snapshot / "model-r2-ninferall-v4.ninfer").put('x');
+    std::ofstream(snapshot / "model-r10-ninferall-v4.ninfer").put('x');
+    expect(fetch({"owner/repo", ""}, quiet) == snapshot / "model-r10-ninferall-v4.ninfer",
+           "the latest conversion answers for a repository that also keeps the earlier ones");
+    expect(fetch({"owner/repo", "model-ninferall-v4.ninfer"}, quiet) ==
+               snapshot / "model-ninferall-v4.ninfer",
+           "the first conversion answers to its name");
+    std::ofstream(snapshot / "model-rocky-ninferall-v4.ninfer").put('x');
+    expect(refuses([&] { (void)fetch({"owner/repo", ""}, quiet); },
+                   "owner/repo:model-rocky-ninferall-v4.ninfer"),
+           "a model whose name continues with -r is another model");
+    fs::remove(snapshot / "model-rocky-ninferall-v4.ninfer");
+    // Without the first conversion the number belongs to the model's name.
+    std::ofstream(snapshot / "lora-r16-ninferall-v4.ninfer").put('x');
+    std::ofstream(snapshot / "lora-r32-ninferall-v4.ninfer").put('x');
+    expect(refuses([&] { (void)fetch({"owner/repo", ""}, quiet); },
+                   "owner/repo:lora-r16-ninferall-v4.ninfer"),
+           "two ranks of an adapter are two files");
+    fs::remove(snapshot / "lora-r16-ninferall-v4.ninfer");
+    fs::remove(snapshot / "lora-r32-ninferall-v4.ninfer");
+    std::ofstream(snapshot / "other-ninfer-v3.ninfer").put('x');
+    expect(refuses([&] { (void)fetch({"owner/repo", ""}, quiet); }, "owner/repo:other-ninfer-v3.ninfer"),
+           "an earlier container of another model is one of several");
+
     set_variable("HF_HUB_OFFLINE", "");
     set_variable("HF_HUB_CACHE", "");
     fs::remove_all(root);

@@ -1,3 +1,7 @@
+ninfer_add_test(ninfer_deepseek_v41_config_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_config.cpp"
+  LIBRARIES ninfer_model_loading)
+
 ninfer_add_test(ninfer_deepseek_v41_kernels_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kernels.cpp"
   LIBRARIES ninfer_model_runtime)

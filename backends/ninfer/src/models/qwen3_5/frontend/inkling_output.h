@@ -8,6 +8,7 @@
 // header itself (the chat template has no generation prompt) and decides whether it reasons; the
 // turn ends with `<|content_model_end_sampling|>`. All of these are special tokens.
 
+#include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "ninfer/request.h"
 
 #include <cstddef>
@@ -20,7 +21,6 @@
 namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
-struct ToolCallOutputContract;
 
 inline constexpr std::string_view kInklingHeader    = "<|message_model|>";
 inline constexpr std::string_view kInklingThinking  = "<|content_thinking|>";
@@ -71,10 +71,22 @@ public:
     explicit InklingToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
 
     [[nodiscard]] std::string feed(std::string_view text);
-    [[nodiscard]] Terminal finish();
+
+    // A message ended or another began: a call that is still open ended with it. Returns its text
+    // when it could not be read.
+    [[nodiscard]] std::string begin_message();
+    // `ended_by_model`: the turn ended with the model's own stop token, not at a limit or one of
+    // the caller's stop tokens or strings.
+    [[nodiscard]] Terminal finish(bool ended_by_model);
 
 private:
+    // Reads region_ as a call into calls_. `ended`: the model ended it, or its message, there.
+    [[nodiscard]] bool read_call(bool ended);
+    // The turn or the message ended inside a call: reads it, or adds its text to `content`.
+    void end_call(bool ended_by_model, std::string& content);
+
     std::shared_ptr<const ToolCallOutputContract> contract_;
+    CallText text_;
     std::string pending_;
     std::string region_;
     bool in_call_ = false;
@@ -89,10 +101,13 @@ private:
 [[nodiscard]] bool parse_inkling_call(std::string_view region, std::string_view forced,
                                       GeneratedToolCall& out);
 
-// parse_inkling_call for a call the model closed with `<|end_message|>`: a JSON whose last value is
-// whole but which lacks the closers of the objects and arrays around it is read with them appended
+// parse_inkling_call for a call the model ended, with `<|end_message|>` or without: a JSON whose
+// last value is whole but which lacks the closers of the objects and arrays around it is read with
+// them appended, and one that lacks the opening quote of a parameter's name that `contract`
+// declares with it
 // (`repaired`). Anything else, a call ending inside a value included, reads only as it was written.
 [[nodiscard]] bool parse_closed_inkling_call(std::string_view region, std::string_view forced,
+                                             const ToolCallOutputContract* contract,
                                              GeneratedToolCall& out, bool& repaired);
 
 // Grammars of Inkling's calls, XGrammar structural-tag formats. Every JSON call block

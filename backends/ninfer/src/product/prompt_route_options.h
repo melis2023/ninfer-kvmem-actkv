@@ -3,9 +3,11 @@
 // The prompt-phase route options that ninfer, ninfer-serve and ninfer-perplexity share:
 //   --prefill-tail exact|full|N    DeepSeek-V4.1-Flash's decoder blocks over a prompt's tail
 //   --iq1m-experts matrix|vector   the kernel of wide calls' IQ1_M routed experts
+//   --bos-expert-guard             DeepSeek-V4.1-Flash-1214's first-token experts
 
 #include "ninfer/engine_options.h"
 #include "ninfer/model_enums.h"
+#include "product/option_layers.h"
 
 #include <charconv>
 #include <cstdint>
@@ -20,11 +22,13 @@ struct PromptRouteFlags {
     PrefillTail prefill_tail        = PrefillTail::Exact;
     std::uint32_t prefill_tail_rows = 0;
     bool iq1m_expert_matrix         = true;
+    bool first_token_expert_guard   = false;
 
     void apply(EngineOptions& options) const {
-        options.prefill_tail       = prefill_tail;
-        options.prefill_tail_rows  = prefill_tail_rows;
-        options.iq1m_expert_matrix = iq1m_expert_matrix;
+        options.prefill_tail             = prefill_tail;
+        options.prefill_tail_rows        = prefill_tail_rows;
+        options.iq1m_expert_matrix       = iq1m_expert_matrix;
+        options.first_token_expert_guard = first_token_expert_guard;
     }
 };
 
@@ -45,6 +49,12 @@ inline constexpr const char* kIq1mExpertsHelp =
     "                                down (default), or the vector kernel; the\n"
     "                                sums round differently (DeepSeek-V4.1,\n"
     "                                Qwen3.8-Flash-Next)\n";
+
+inline constexpr const char* kBosExpertGuardHelp =
+    "  --bos-expert-guard            DeepSeek-V4.1-Flash-1214: keep the 22 routed\n"
+    "                                experts that amplify the first token of a text\n"
+    "                                for that token, against broken answers to\n"
+    "                                short prompts (lossy, default off)\n";
 
 // Applies `option` when it is one of the options above, taking its argument from `value()`;
 // false leaves it to the caller. `tail` false: --prefill-tail is not an option of the caller
@@ -81,7 +91,8 @@ bool parse_prompt_route_option(std::string_view option, PromptRouteFlags& out, V
             throw std::invalid_argument("--iq1m-experts must be matrix or vector");
         }
     } else {
-        return false;
+        return switch_option(option, "bos-expert-guard",
+                             [&](bool on) { out.first_token_expert_guard = on; });
     }
     return true;
 }

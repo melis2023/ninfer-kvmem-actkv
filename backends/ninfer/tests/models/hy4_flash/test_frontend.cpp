@@ -56,7 +56,8 @@ void test_hy4_tool_decoder() {
     const auto inner    = std::string_view(payload).substr(
         open_pos + kHy4CallsOpen.size(),
         payload.find(kHy4CallsClose) - (open_pos + kHy4CallsOpen.size()));
-    require(parse_hy4_calls(inner, *contract, calls, diag), "parse_hy4_calls failed");
+    require(parse_hy4_calls(inner, {}, *contract, {}, calls, diag) == CallBlockState::Read,
+            "parse_hy4_calls failed");
     require(calls.size() == 2, "expected 2 parsed tool calls");
     require(calls[0].name == "get_weather", "first tool call name mismatch");
     require(calls[0].arguments_json.find("\"city\":\"Tokyo\"") != std::string::npos,
@@ -71,7 +72,7 @@ void test_hy4_tool_decoder() {
     for (std::size_t i = 0; i < payload.size(); ++i) {
         content += dec.feed(std::string_view(payload).substr(i, 1));
     }
-    auto tail = dec.finish();
+    auto tail = dec.finish(true);
     content += tail.content;
     require(content == "Let me check.\n", "streamed content mismatch");
     require(tail.tool_calls.size() == 2, "streamed tool call count mismatch");
@@ -98,7 +99,10 @@ constexpr std::array<std::string_view, 14> kMarkers = {"<｜hy_start:opensource�
 constexpr int kTurnMarkers                          = 3;
 constexpr int kEndId                                = 258;
 constexpr int kTokens                               = 256 + int(kMarkers.size());
+// The release's template refuses `none` and `off`; `no_think` is its switch.
 constexpr std::string_view kTemplate =
+    "{% if reasoning_effort is defined and reasoning_effort in ['none', 'off'] %}{{ "
+    "raise_exception('effort') }}{% endif %}"
     "{% for m in messages %}<｜hy_start:opensource｜>{{ m.role }}<｜hy_middle:opensource｜>"
     "{{ m.content }}<｜hy_end:opensource｜>{% endfor %}{% if add_generation_prompt %}"
     "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>"
@@ -259,10 +263,52 @@ void test_hy4_grammars() {
         const auto session = frontend.make_output_session(prompt(false, false, true, "get_weather"),
                                                           {}, {}, {}, json);
         const auto grammar = session.grammar_state();
-        require(admits(*grammar, "", kHy4KeyOpen) && !admits(*grammar, "", "{") &&
-                    admits(*grammar, city + tail, end),
-                "a forced call beside a response format starts in its arguments");
+        // The tool requires `city`, so the prompt holds the first argument's opener.
+        const std::string key_open(kHy4KeyOpen);
+        const std::string days = "days" + std::string(kHy4KeyClose) + std::string(kHy4ValueOpen) +
+                                 "3" + std::string(kHy4ValueClose);
+        require(admits(*grammar, "", "c") && admits(*grammar, "", "d") &&
+                    !admits(*grammar, "", kHy4KeyOpen) && !admits(*grammar, "", "{") &&
+                    admits(*grammar, city.substr(key_open.size()) + key_open + days + tail, end) &&
+                    admits(*grammar, city.substr(key_open.size()) + tail, end) &&
+                    !admits(*grammar, days, kHy4KeyOpen),
+                "a forced call beside a response format starts in its first argument");
+        const auto input  = prompt(false, false, true, "get_weather");
+        const auto ids    = input.token_ids();
+        const auto ending = tokens_of(head + "get_weather" + key_open);
+        require(std::vector<ninfer::TokenId>(ids.end() - std::ptrdiff_t(ending.size()),
+                                             ids.end()) == ending,
+                "a forced call's prompt ends in its first argument's opener");
+        auto free = frontend.make_output_session(input, {}, {}, {}, {});
+        (void)free.preview_model(tokens_of(city.substr(key_open.size()) + tail + end), 256,
+                                 ninfer::FinishReason::OutputLimit);
+        (void)free.commit_preview();
+        const auto calls = free.take_tool_calls();
+        require(calls.size() == 1 && calls[0].name == "get_weather" &&
+                    calls[0].arguments_json == R"({"city":"Oslo"})",
+                "a forced call from its first argument's key");
     }
+    {
+        // A function without required parameters: the prompt ends in its name, which the model must
+        // not continue into another function's.
+        const std::vector<std::string> tools = {
+            R"({"type":"function","function":{"name":"search","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}})"};
+        for (const std::string name : {"", "_web"}) {
+            Hy4ToolCallDecoder decoder(build_tool_call_output_contract(tools, true, "search"));
+            const std::string content = decoder.feed(name + tail);
+            const auto terminal       = decoder.finish(true);
+            require(terminal.tool_calls.size() == (name.empty() ? 1U : 0U) &&
+                        content + terminal.content == (name.empty() ? "" : name + tail),
+                    "a forced call is the named function's");
+        }
+    }
+    // A required parameter that the function does not declare opens no argument.
+    require(
+        !forced_call_opens_argument(*build_tool_call_output_contract(
+            std::vector<std::string>{
+                R"({"type":"function","function":{"name":"h","parameters":{"type":"object","required":["a"]}}})"},
+            true, "h")),
+        "an undeclared parameter opened an argument");
     for (const auto& format : {ninfer::StructuredOutputOptions{}, json}) {
         bool refused = false;
         try {

@@ -2,8 +2,6 @@
 #include "runtime.h"
 
 #include <cctype>
-#include <functional>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -55,75 +53,123 @@ lexer_result lexer::tokenize(const std::string& source) {
     size_t start_pos           = 0;
     size_t curly_bracket_depth = 0;
 
-    using pred         = std::function<bool(char)>;
-    auto consume_while = [&](const pred& predicate) -> std::string {
-        std::string str;
-        while (predicate(src[pos])) {
-            // check for escape char
-            if (src[pos] == '\\') {
-                // consume backslash
-                ++pos;
-                // check for end of input
-                if (pos >= src.size()) {
-                    throw lexer_exception("unexpected end of input after escape character", source,
-                                          pos);
-                }
-                // add escaped char
-                char escaped_char = src[pos++];
-                // NInfer: Python's \xHH and \uHHHH, a code point written as UTF-8 (Flint's
-                // template strips "\x00" from message text).
-                if (escaped_char == 'x' || escaped_char == 'u') {
-                    const size_t digits = escaped_char == 'x' ? 2 : 4;
-                    if (pos + digits > src.size()) {
-                        throw lexer_exception("truncated \\x or \\u escape", source, pos);
-                    }
-                    unsigned long code = 0;
-                    for (size_t i = 0; i < digits; ++i) {
-                        const char hex = src[pos + i];
-                        if (!std::isxdigit(static_cast<unsigned char>(hex))) {
-                            throw lexer_exception("invalid \\x or \\u escape", source, pos);
-                        }
-                        const bool digit = std::isdigit(static_cast<unsigned char>(hex)) != 0;
-                        code             = code * 16 + static_cast<unsigned long>(
-                                                digit ? hex - '0' : std::tolower(hex) - 'a' + 10);
-                    }
-                    pos += digits;
-                    if (code < 0x80) {
-                        str += static_cast<char>(code);
-                    } else if (code < 0x800) {
-                        str += static_cast<char>(0xC0 | (code >> 6));
-                        str += static_cast<char>(0x80 | (code & 0x3F));
-                    } else {
-                        str += static_cast<char>(0xE0 | (code >> 12));
-                        str += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
-                        str += static_cast<char>(0x80 | (code & 0x3F));
-                    }
-                    continue;
-                }
-                if (escape_chars.find(escaped_char) == escape_chars.end()) {
-                    throw lexer_exception(std::string("unknown escape character \\") + escaped_char,
-                                          source, pos);
-                }
-                char unescaped_char = escape_chars.at(escaped_char);
-                str += unescaped_char;
-                continue;
-            }
+    const auto at = [&](size_t index) { return index < src.size() ? src[index] : '\0'; };
 
-            str += src[pos++];
-            if (pos > src.size()) {
-                throw lexer_exception("unexpected end of input during consume_while", source, pos);
-            }
-        }
+    auto consume_while = [&](bool (*predicate)(char)) -> std::string {
+        std::string str;
+        while (pos < src.size() && predicate(src[pos])) { str += src[pos++]; }
         return str;
     };
 
-    auto consume_numeric = [&]() -> std::string {
-        std::string num = consume_while(is_integer);
-        if (pos < src.size() && src[pos] == '.' && pos + 1 < src.size() &&
-            is_integer(src[pos + 1])) {
+    // The code point of an escape of `count` hexadecimal digits at pos, as UTF-8.
+    const auto escaped_code_point = [&](size_t count) -> std::string {
+        if (pos + count > src.size()) {
+            throw lexer_exception("truncated \\x, \\u or \\U escape", source, pos);
+        }
+        unsigned long code = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const char hex = src[pos + i];
+            if (!std::isxdigit(static_cast<unsigned char>(hex))) {
+                throw lexer_exception("invalid \\x, \\u or \\U escape", source, pos);
+            }
+            code = code * 16 + static_cast<unsigned long>(
+                                   is_integer(hex) ? hex - '0' : std::tolower(hex) - 'a' + 10);
+        }
+        if (code > 0x10FFFF) throw lexer_exception("escape past U+10FFFF", source, pos);
+        pos += count;
+        std::string out;
+        if (code < 0x80) {
+            out += static_cast<char>(code);
+        } else {
+            const int continuation         = code < 0x800 ? 1 : code < 0x10000 ? 2 : 3;
+            constexpr unsigned long lead[] = {0, 0xC0, 0xE0, 0xF0};
+            out += static_cast<char>(lead[continuation] | (code >> (6 * continuation)));
+            for (int shift = 6 * (continuation - 1); shift >= 0; shift -= 6) {
+                out += static_cast<char>(0x80 | ((code >> shift) & 0x3F));
+            }
+        }
+        return out;
+    };
+
+    // The text of a string literal whose opening quote is behind pos, with Python's escapes: one
+    // that Python does not know keeps its backslash.
+    auto consume_string = [&](char quote) -> std::string {
+        std::string str;
+        while (pos < src.size() && src[pos] != quote) {
+            if (src[pos] != '\\') {
+                str += src[pos++];
+                continue;
+            }
+            if (++pos >= src.size()) {
+                throw lexer_exception("unexpected end of input after escape character", source,
+                                      pos);
+            }
+            const char escaped = src[pos++];
+            if (escaped == 'x' || escaped == 'u' || escaped == 'U') {
+                str += escaped_code_point(escaped == 'x' ? 2 : escaped == 'u' ? 4 : 8);
+            } else if (escaped >= '0' && escaped <= '7') {
+                int code = escaped - '0';
+                for (int i = 0; i < 2 && at(pos) >= '0' && at(pos) <= '7'; ++i) {
+                    code = code * 8 + (src[pos++] - '0');
+                }
+                if (code >= 0x80) str += static_cast<char>(0xC0 | (code >> 6));
+                str += static_cast<char>(code >= 0x80 ? 0x80 | (code & 0x3F) : code);
+            } else if (const auto it = escape_chars.find(escaped); it != escape_chars.end()) {
+                str += it->second;
+            } else if (escaped != '\n') { // a line continuation leaves nothing
+                str += '\\';
+                str += escaped;
+            }
+        }
+        if (pos >= src.size()) {
+            throw lexer_exception("unexpected end of input in a string", source, start_pos);
+        }
+        ++pos; // Skip closing quote
+        return str;
+    };
+
+    // A number: 12, 1_000, 0x1f, 0o17, 0b11, 1.5, 1e-3. Behind a dot it is an index, so `a.1.0`
+    // reads two of them.
+    auto consume_numeric = [&](bool index) -> std::string {
+        const auto digit_of = [](char c) {
+            return is_integer(c)                                  ? c - '0'
+                   : std::isxdigit(static_cast<unsigned char>(c)) ? std::tolower(c) - 'a' + 10
+                                                                  : 99;
+        };
+        const auto digits = [&](int base) {
+            std::string out;
+            while (digit_of(at(pos)) < base ||
+                   (at(pos) == '_' && !out.empty() && digit_of(at(pos + 1)) < base)) {
+                if (src[pos] != '_') out += src[pos];
+                ++pos;
+            }
+            return out;
+        };
+        if (!index && src[pos] == '0') {
+            const char kind =
+                static_cast<char>(std::tolower(static_cast<unsigned char>(at(pos + 1))));
+            const int base = kind == 'x' ? 16 : kind == 'o' ? 8 : kind == 'b' ? 2 : 0;
+            if (base != 0 && digit_of(at(pos + 2)) < base) {
+                pos += 2;
+                try {
+                    return std::to_string(std::stoll(digits(base), nullptr, base));
+                } catch (const std::out_of_range&) {
+                    throw lexer_exception("integer literal past 64 bits", source, start_pos);
+                }
+            }
+        }
+        std::string num = digits(10);
+        if (index) return num;
+        if (at(pos) == '.' && is_integer(at(pos + 1))) {
             ++pos; // Consume '.'
-            std::string frac = consume_while(is_integer);
-            num += "." + frac;
+            num += "." + digits(10);
+        }
+        const bool sign = at(pos + 1) == '+' || at(pos + 1) == '-';
+        if ((at(pos) == 'e' || at(pos) == 'E') && is_integer(at(pos + (sign ? 2 : 1)))) {
+            num += 'e';
+            ++pos;
+            if (sign) num += src[pos++];
+            num += digits(10);
         }
         return num;
     };
@@ -166,7 +212,8 @@ lexer_result lexer::tokenize(const std::string& source) {
                 // strip if: -[%}#]}text
                 is_rstrip_block = c0 == '-' && (c1 == '%' || c1 == '}' || c1 == '#') && c2 == '}';
                 // match behavior of hf.js: exclude {{ and }} cases, regex: ([#%-]})
-                last_block_can_rm_newline = (c1 == '#' || c1 == '%' || c1 == '-') && c2 == '}';
+                last_block_can_rm_newline =
+                    c0 != '+' && (c1 == '#' || c1 == '%' || c1 == '-') && c2 == '}';
             }
 
             size_t start = pos;
@@ -178,20 +225,22 @@ lexer_result lexer::tokenize(const std::string& source) {
             }
 
             // equivalent to hf.js code: template.replace(/^[ \t]*({[#%-])/gm, "$1");
-            if (opt_lstrip_blocks && src[pos] == '{' && next_pos_is({'%', '#', '-'})) {
+            // {%+ keeps the space before the block, +%} the line break behind it
+            if (opt_lstrip_blocks && src[pos] == '{' && next_pos_is({'%', '#', '-'}) &&
+                !next_pos_is({'+'}, 2)) {
                 size_t current = end;
                 while (current > start) {
                     char c = src[current - 1];
-                    if (current == 1) {
-                        end = 0; // Trim from the start of the string
-                        break;
-                    }
                     if (c == '\n') {
                         end = current; // Trim from the start of the line
                         break;
                     }
                     if (!std::isspace(static_cast<unsigned char>(c))) {
                         break; // Found non-whitespace before newline, keep
+                    }
+                    if (current == 1) {
+                        end = 0; // Trim from the start of the string
+                        break;
                     }
                     --current;
                 }
@@ -241,52 +290,12 @@ lexer_result lexer::tokenize(const std::string& source) {
             continue;
         }
 
-        if (src[pos] == '-' && (last_token_type == token::open_expression ||
-                                last_token_type == token::open_statement)) {
-            pos++; // consume '-' in {%- or {{-
-            if (pos >= src.size()) break;
-        }
-
         // Consume (and ignore) all whitespace inside Jinja statements or expressions
-        consume_while([](char c) { return std::isspace(static_cast<unsigned char>(c)); });
+        consume_while([](char c) { return std::isspace(static_cast<unsigned char>(c)) != 0; });
 
         if (pos >= src.size()) break;
 
         char ch = src[pos];
-
-        bool is_closing_block = ch == '-' && next_pos_is({'%', '}'});
-
-        // Check for unary operators
-        if (!is_closing_block && (ch == '-' || ch == '+')) {
-            start_pos                   = pos;
-            token::type last_token_type = tokens.empty() ? token::eof : tokens.back().t;
-            if (last_token_type == token::text || last_token_type == token::eof) {
-                throw lexer_exception(std::string("unexpected character: ") + ch, source, pos);
-            }
-            switch (last_token_type) {
-            case token::identifier:
-            case token::numeric_literal:
-            case token::string_literal:
-            case token::close_paren:
-            case token::close_square_bracket:
-                // Part of a binary operator
-                // a - 1, 1 - 1, true - 1, "apple" - 1, (1) - 1, a[1] - 1
-                // Continue parsing normally
-                break;
-            default: {
-                // Is part of a unary operator
-                // (-1), [-1], (1 + -1), not -1, -apple
-                ++pos; // Consume the operator
-
-                // Check for numbers following the unary operator
-                std::string num   = consume_numeric();
-                std::string value = std::string(1, ch) + num;
-                token::type t     = num.empty() ? token::unary_operator : token::numeric_literal;
-                tokens.push_back({t, value, start_pos});
-                continue;
-            }
-            }
-        }
 
         // Try to match one of the tokens in the mapping table
         bool matched = false;
@@ -315,16 +324,15 @@ lexer_result lexer::tokenize(const std::string& source) {
         if (ch == '\'' || ch == '"') {
             start_pos = pos;
             ++pos; // Skip opening quote
-            std::string str = consume_while([ch](char c) { return c != ch; });
-            tokens.push_back({token::string_literal, str, start_pos});
-            ++pos; // Skip closing quote
+            tokens.push_back({token::string_literal, consume_string(ch), start_pos});
             continue;
         }
 
         // Numbers
         if (is_integer(ch)) {
-            start_pos       = pos;
-            std::string num = consume_numeric();
+            start_pos        = pos;
+            const bool index = !tokens.empty() && tokens.back().t == token::dot;
+            std::string num  = consume_numeric(index);
             tokens.push_back({token::numeric_literal, num, start_pos});
             continue;
         }

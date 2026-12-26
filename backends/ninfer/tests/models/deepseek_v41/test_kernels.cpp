@@ -29,7 +29,8 @@
 //  - the grouped output projection of one to eight tokens as one vector product over the groups:
 //    every value the bits of its group's own vector product (Q5_K).
 //  - route (ties to the lower id, the softplus branch past 20, image rows by the image routing
-//    bias; a NaN row takes experts 0..top_k-1, the other rows select as without it),
+//    bias, the rows of a guard; a NaN row takes experts 0..top_k-1, the other rows select as
+//    without it),
 //    clamped_swiglu (the clamps, rows scaled per token), clamped_swiglu_matrix (the bytes
 //    gguf::quantize_moe_matrix_activation writes over clamped_swiglu's middles, every schedule
 //    and NVFP4's 4-bit activations on Blackwell),
@@ -38,7 +39,7 @@
 //    (image) positions and of the positions after them, in one call and across calls.
 //  - place_rows: an image's BF16 rows into stream 0 of their positions, nothing else written.
 //  - guard_columns (in one call and in calls of six columns) and unscale_columns, ring_copy,
-//    f32_to_bf16.
+//    ring_mirror (more pairs than one launch takes), f32_to_bf16.
 //  - the DSpark drafter's: sparse_attention of a draft block (the window and the block's own
 //    rows), stream_mean, markov_step (a chain, ties, the domain), markov_scores (a sampled
 //    step's row, whose first maximum is markov_step's draft) and dspark_confidence.
@@ -374,6 +375,34 @@ void gemm(int m, int n, int depth, std::mt19937& rng) {
     }
     report(worst <= 1e-5, "gemm_f32 " + std::to_string(m) + "x" + std::to_string(depth) + ", " +
                               std::to_string(n) + " rows: worst " + num(worst));
+}
+
+// The rows of a product of at most eight tokens have the same bits however many blocks run beside
+// theirs: more rows than multiprocessors load fewer steps ahead than a few rows do.
+void gemm_rows(int m, int n, int depth, int part, std::mt19937& rng) {
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    std::vector<float> w(std::size_t(m) * depth), x(std::size_t(n) * depth);
+    for (auto& v : w) { v = normal(rng); }
+    for (auto& v : x) { v = normal(rng); }
+    DeviceBuffer dw = upload(w), dx = upload(x), whole(std::size_t(n) * m * 4);
+    DeviceBuffer some(std::size_t(n) * part * 4);
+    k::gemm_f32(m, n, depth, as<float>(dw), as<float>(dx), as<float>(whole), nullptr);
+    sync("gemm_f32");
+    const auto want = download<float>(whole, std::size_t(n) * m);
+    int differ      = 0;
+    for (int r = 0; r + part <= m; r += part) {
+        k::gemm_f32(part, n, depth, as<float>(dw) + std::size_t(r) * depth, as<float>(dx),
+                    as<float>(some), nullptr);
+        sync("gemm_f32 of a few rows");
+        const auto got = download<float>(some, std::size_t(n) * part);
+        for (int t = 0; t < n; ++t) {
+            differ += std::memcmp(&got[std::size_t(t) * part], &want[std::size_t(t) * m + r],
+                                  std::size_t(part) * 4) != 0;
+        }
+    }
+    report(differ == 0, "gemm_f32 " + std::to_string(m) + "x" + std::to_string(depth) + ", " +
+                            std::to_string(n) + " rows against its output rows by " +
+                            std::to_string(part));
 }
 
 // Products [pairs][2 width] (each pair's gate row, then its up row) as split banks give them: every
@@ -1919,8 +1948,11 @@ void attention_output(bool token_major, std::mt19937& rng) {
 
 // The router of `tokens` rows; with `ties`, no bias and row t's logits equal in the experts e with
 // e % 7 == t % 7 and below them elsewhere: that group's lowest ids, across warps.
-// With `images`, every third row is an image's, which selects by the image routing bias.
-void route(int tokens, bool ties, std::mt19937& rng, bool images = false, int top = kTopK) {
+// With `images`, every third row is an image's, which selects by the image routing bias. With
+// `guard`, only every fourth row holds the first token: the others rank the experts below 8 and
+// each row's highest logit's expert last, image rows from their own bias.
+void route(int tokens, bool ties, std::mt19937& rng, bool images = false, int top = kTopK,
+           bool guard = false) {
     std::normal_distribution<float> normal(0.0f, 2.0f);
     std::uniform_real_distribution<float> uniform(-0.1f, 0.1f);
     std::vector<float> logits(std::size_t(tokens) * kExperts), bias(kExperts), image_bias(kExperts);
@@ -1937,24 +1969,37 @@ void route(int tokens, bool ties, std::mt19937& rng, bool images = false, int to
         logits[std::size_t(t) * kExperts + (t * 37) % kExperts] = 25.0f;
     }
     const float scale = 1.5f;
+    std::vector<float> guard_bias = bias, guard_image_bias = image_bias;
+    std::vector<std::int32_t> row_tokens(static_cast<std::size_t>(tokens));
+    for (int t = 0; t < tokens; ++t) { row_tokens[std::size_t(t)] = t % 4 == 0 ? 7 : 100 + t; }
+    for (int i = 0; i < 8 + tokens; ++i) {
+        const auto e        = std::size_t(i < 8 ? i : ((i - 8) * 37) % kExperts);
+        guard_bias[e]       = -1.0e4f;
+        guard_image_bias[e] = -1.0e4f;
+    }
     DeviceBuffer dl = upload(logits), db = upload(bias), di = upload(image_bias),
-                 dm = upload(image), ids(std::size_t(tokens) * top * 4),
+                 dm = upload(image), dg = upload(guard_bias), dgi = upload(guard_image_bias),
+                 dt = upload(row_tokens), ids(std::size_t(tokens) * top * 4),
                  weights(std::size_t(tokens) * top * 4);
     k::route(as<float>(dl), as<float>(db), tokens, kExperts, top, scale, as<std::int32_t>(ids),
              as<float>(weights), nullptr, images ? as<float>(di) : nullptr,
-             images ? as<std::uint8_t>(dm) : nullptr);
+             images ? as<std::uint8_t>(dm) : nullptr, {},
+             guard ? k::RouteGuard{as<float>(dg), as<float>(dgi), as<std::int32_t>(dt), 7}
+                   : k::RouteGuard{});
     sync("route");
     const auto got_ids = download<std::int32_t>(ids, std::size_t(tokens) * top);
     const auto got_w   = download<float>(weights, std::size_t(tokens) * top);
     std::size_t wrong = 0, close = 0;
     double worst = 0.0;
     for (int t = 0; t < tokens; ++t) {
+        const bool guarded   = guard && row_tokens[std::size_t(t)] != 7;
+        const auto& row_bias = image[std::size_t(t)] ? (guarded ? guard_image_bias : image_bias)
+                                                     : (guarded ? guard_bias : bias);
         std::vector<double> s(kExperts), sel(kExperts);
         for (int e = 0; e < kExperts; ++e) {
             s[std::size_t(e)] =
                 std::sqrt(std::log1p(std::exp(double(logits[std::size_t(t) * kExperts + e]))));
-            sel[std::size_t(e)] =
-                s[std::size_t(e)] + (image[std::size_t(t)] ? image_bias : bias)[std::size_t(e)];
+            sel[std::size_t(e)] = s[std::size_t(e)] + row_bias[std::size_t(e)];
         }
         std::vector<int> order(kExperts);
         std::iota(order.begin(), order.end(), 0);
@@ -1980,7 +2025,7 @@ void route(int tokens, bool ties, std::mt19937& rng, bool images = false, int to
     }
     report(wrong == 0 && worst <= 1e-5 && (tokens < 4 || close * 4 <= std::size_t(tokens)),
            std::string("route ") + (ties ? "ties" : std::to_string(tokens) + " rows") +
-               (images ? " with image rows" : "") + ": " +
+               (images ? " with image rows" : "") + (guard ? " and a guard" : "") + ": " +
                std::to_string(wrong) + " wrong ids, weights " + num(worst) + ", " +
                std::to_string(close) + " rows too close to judge");
 }
@@ -2445,6 +2490,46 @@ void copies(std::mt19937& rng) {
     report(wrong == 0,
            "ring_copy between rings of 256 and 768: " + std::to_string(wrong) + " wrong");
 
+    // ring_mirror: each row's window row alone, from every pair's rings to its other's. More pairs
+    // than one launch takes, three sequences, positions past the ring's end. With flags, the rows
+    // they name alone.
+    for (const bool flagged : {false, true}) {
+        constexpr int pairs = 130, sequences = 3, rows = 5;
+        constexpr std::int64_t stride = std::int64_t(small) * row;
+        const std::vector<std::int32_t> seq{2, 0, 2, 1, 2}, pos{255, 256, 256, 1023, 257},
+            flags{1, 0, 0, 1, 1};
+        const std::size_t rings = std::size_t(sequences) * stride;
+        std::vector<std::uint8_t> from; // two sources, which the pairs take in turn
+        for (int i = 0; i < 2 * sequences; ++i) {
+            const auto part = random_window_rows(small, rng);
+            from.insert(from.end(), part.begin(), part.end());
+        }
+        DeviceBuffer df = upload(from), dq = upload(seq), dp = upload(pos), dg = upload(flags),
+                     dt = upload(std::vector<std::uint8_t>(rings * pairs, kSentinelByte));
+        std::vector<k::RingPair> list;
+        for (int i = 0; i < pairs; ++i) {
+            list.push_back({as<std::uint8_t>(df) + std::size_t(i % 2) * rings,
+                            as<std::uint8_t>(dt) + std::size_t(i) * rings});
+        }
+        k::ring_mirror(list, small, stride, as<std::int32_t>(dq), as<std::int32_t>(dp),
+                       flagged ? as<std::int32_t>(dg) : nullptr, rows, nullptr);
+        sync("ring_mirror");
+        std::vector<std::uint8_t> want(2 * rings, kSentinelByte);
+        for (int r = 0; r < 2 * rows; ++r) {
+            if (flagged && flags[std::size_t(r % rows)] == 0) { continue; }
+            const std::size_t at = std::size_t(r / rows) * rings +
+                                   std::size_t(seq[r % rows]) * stride +
+                                   std::size_t(pos[r % rows] % small) * row;
+            std::copy_n(from.begin() + std::ptrdiff_t(at), row, want.begin() + std::ptrdiff_t(at));
+        }
+        const auto to       = download<std::uint8_t>(dt, rings * pairs);
+        std::size_t differ = 0;
+        for (std::size_t i = 0; i < to.size(); ++i) { differ += to[i] != want[i % (2 * rings)] ? 1 : 0; }
+        report(differ == 0, "ring_mirror of " + std::to_string(pairs) + " ring pairs" +
+                                (flagged ? ", three of five rows: " : ": ") +
+                                std::to_string(differ) + " wrong");
+    }
+
     // f32_to_bf16 rounds to nearest, ties to even, as the host conversion does.
     constexpr std::size_t n = 100003;
     std::normal_distribution<float> normal(0.0f, 100.0f);
@@ -2767,6 +2852,12 @@ int main() {
         gemm(512, 40, kHidden, rng);
         gemm(7, 5, 130, rng);
         {
+            std::mt19937 own(128); // beside the other inputs
+            for (const int rows : {128, 256}) {
+                for (int n = 1; n <= 8; ++n) { gemm_rows(rows, n, kHidden, 16, own); }
+            }
+        }
+        {
             std::mt19937 own(5200); // a tail past the loads ahead, beside the other inputs
             gemm(24, 2, 5200, own);
         }
@@ -2781,6 +2872,11 @@ int main() {
         hyper_connections(3, 20, rng);
         hyper_connections(1, 1, rng);
         hyper_connections(9, 3, rng);
+        {
+            std::mt19937 own(964); // 96 blocks of the projection, more than most cards have
+                                   // multiprocessors
+            hyper_connections(8, 20, own);
+        }
         rms_rows(1, rng);
         rms_rows(13, rng);
 
@@ -2888,6 +2984,9 @@ int main() {
         route(9, true, rng);
         route(9, false, rng, true);
         route(9, false, rng, true, 16);
+        route(1, false, rng, false, kTopK, true);
+        route(40, false, rng, false, kTopK, true);
+        route(9, false, rng, true, 16, true);
         route_nan(rng);
         swiglu(5, true, rng);
         swiglu(3, false, rng);

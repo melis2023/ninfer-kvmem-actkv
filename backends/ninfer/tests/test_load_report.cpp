@@ -112,10 +112,13 @@ int main() {
                           degenerate.at("occupancy").at("device_main_kv_tokens") == 262110 &&
                           degenerate.at("occupancy").at("device_main_kv_pages") == 0,
                       "an Engine without KV pages reports its device KV tokens");
-    failures += check(Json::parse(make_load_report(capacity, unpaged))
-                              .at("occupancy")
-                              .at("device_main_kv_tokens") == 0,
-                      "a paged Engine counts its device KV by pages only");
+    LoadSample pooled                          = unpaged;
+    pooled.stats.device_main_kv_occupied_pages = 100;
+    pooled.stats.device_kv_occupied_tokens     = 5321;
+    const Json both                            = Json::parse(make_load_report(capacity, pooled));
+    failures += check(both.at("occupancy").at("device_main_kv_pages") == 100 &&
+                          both.at("occupancy").at("device_main_kv_tokens") == 5321,
+                      "an Engine that counts pages and tokens reports both");
 
     // /stats: the same snapshot with the ingress peak, and the Engine counters since startup in
     // the throughput record's shape, averaged over the uptime.

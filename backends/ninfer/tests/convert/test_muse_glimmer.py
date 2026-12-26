@@ -673,8 +673,8 @@ def _write_gguf(path, blocks: dict, norms: dict, **overrides) -> None:
     writer.close()
 
 
-def _gguf_release(monkeypatch, tmp_path):
-    for name, value in (("H", 256), ("WIDTH", 512), ("D", 128)):
+def _gguf_release(monkeypatch, tmp_path, hidden=256):
+    for name, value in (("H", hidden), ("WIDTH", 512), ("D", 128)):
         monkeypatch.setitem(globals(), name, value)
     _write_release(tmp_path / "base")
     rng = np.random.default_rng(5)
@@ -851,3 +851,74 @@ def test_a_gguf_with_learned_query_norms_is_refused(tmp_path, monkeypatch):
     _write_gguf(tmp_path / "text.gguf", blocks, norms)
     with GGUFFile(tmp_path / "text.gguf") as stored, pytest.raises(ValueError, match="learned"):
         muse_glimmer.validate_gguf(stored, muse_glimmer.text_config(_config()))
+
+
+def test_scaled_hadamard_text_round_trip(tmp_path, monkeypatch):
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.gguf import GGUFFile, write_gguf
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    pytest.importorskip("gguf")
+    _, norms = _gguf_release(monkeypatch, tmp_path, hidden=512)
+    path = tmp_path / "rotated.gguf"
+    _write_gguf(path, {}, norms)
+    with GGUFFile(path) as source:
+        kv = source.kv
+    rng = np.random.default_rng(515)
+    h = np.array([[1]])
+    for _ in range(9):
+        h = np.kron(h, [[1, 1], [1, -1]])
+    h = (h / np.sqrt(512)).astype("<f2")
+    fixed = {name: (v.shape, 0, v.tobytes()) for name, v in norms.items()}
+    for key in ["token_embd", "output", "blk.0.attn_q", "blk.1.attn_q"]:
+        fixed[key + ".hadamard"] = (h.shape, 1, h.tobytes())
+    for key in ["token_embd", "output"]:
+        fixed[key + ".weight"] = ((VOCAB, H), 3, rng.bytes(VOCAB * H // 32 * 20))
+        fixed[key + ".in_scale"] = ((H,), 0, rng.random(H, np.float32).tobytes())
+    for i in range(LAYERS):
+        for name in ("attn_q", "attn_k", "attn_v", "attn_gate", "attn_output",
+                     "ffn_gate", "ffn_up", "ffn_down"):
+            key = f"blk.{i}.{name}"
+            fixed[key + ".in_scale"] = ((H,), 0, rng.random(H, np.float32).tobytes())
+            if name in ("attn_k", "attn_v"):
+                fixed[key + ".weight"] = ((KV_HEADS * D, H), 8, rng.bytes(KV_HEADS * D * H // 32 * 34))
+            else:
+                fixed[key + ".weight"] = ((H, H), 144, rng.bytes(H * H // 256 * 58))
+                fixed[key + ".out_scale"] = ((H,), 0, rng.random(H, np.float32).tobytes())
+
+    def write():
+        write_gguf(path, kv, [(key, *v) for key, v in fixed.items()])
+
+    write()
+    out = tmp_path / "ternary.ninfer"
+    with SafetensorsSource(tmp_path / "base") as base, GGUFFile(path) as stored:
+        model = muse_glimmer.build_model(base, gguf=stored)
+        assert model.config["scaled_hadamard_block"] == 512
+        recipe = Recipe(model)
+        muse_glimmer.muse_glimmer_gguf(model, recipe, {})
+        convert(model, recipe, out, device="cpu", rows_per_chunk=37)
+    order = np.arange(H).reshape(HEADS, D // 2, 2).transpose(0, 2, 1).reshape(-1)
+    with Artifact(out) as artifact:
+        for suffix, fmt in (("weight", "gguf_tq1_g"), ("in_scale", "fp32"), ("out_scale", "fp32")):
+            key = "text/layers/1/attention/query" + ("" if suffix == "weight" else "/" + suffix)
+            parent, _, _ = _parts(artifact, key)
+            assert artifact.object(parent).format == fmt
+            raw = np.frombuffer(fixed["blk.1.attn_q." + suffix][2], np.uint8).reshape(H, -1)
+            assert artifact.read_object(parent) == (raw if suffix == "in_scale" else raw[order]).tobytes()
+
+    def reject(message):
+        write()
+        with (SafetensorsSource(tmp_path / "base") as base, GGUFFile(path) as stored,
+              pytest.raises(ValueError, match=message)):
+            muse_glimmer.build_model(base, gguf=stored)
+
+    key = "blk.1.attn_q.hadamard"
+    original = fixed[key]
+    h[-1, -1] *= -1
+    fixed[key] = (h.shape, 1, h.tobytes())
+    reject("attn_q.hadamard")
+    fixed[key] = original
+    fixed["blk.0.ffn_gate.in_scale"] = ((H,), 0, np.full(H, np.nan, np.float32).tobytes())
+    reject("nonfinite")

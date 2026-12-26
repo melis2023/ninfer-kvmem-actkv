@@ -151,7 +151,9 @@ private:
                   std::shared_ptr<const frontend::MuseMarkers> muse         = {},
                   // The Muse message the generation prompt leaves open: its header (a new
                   // turn), a call's body (a forced call) or a content body (a continuation).
-                  std::optional<frontend::MuseBlock> muse_start             = {});
+                  std::optional<frontend::MuseBlock> muse_start = {},
+                  // A response format constrains the answer.
+                  bool formatted = false);
     std::unique_ptr<Impl> impl_;
     std::unique_ptr<BadWords> bad_words_;
 

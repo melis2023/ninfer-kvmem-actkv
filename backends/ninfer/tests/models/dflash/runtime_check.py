@@ -22,8 +22,8 @@ the Markov head, and checks:
   for bit what that lane proposes.
 
 The long sequence commits 3000 positions in one call, wider than the sliding window's ring, and
-both sequences commit a decode step in one row commit. Exit 77 without CUDA or without numpy and
-torch.
+both sequences commit a decode step in one row commit and then three verified rounds, one with a row
+wider than a round's context call takes. Exit 77 without CUDA or without numpy and torch.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ FULL = 4096  # dflash::full_window at max_context 3100 and a block of 8
 SEQUENCES, KEPT_STATES, MAX_CONTEXT = 2, 1, 3100
 DRAFT_TOKENS, DRAFT_ROWS, COMMIT_ROWS = 7, 2, 2
 FEATURE_COLUMNS, PIECE_COLUMNS = 3000, 4096
-POSITIONS = (41, 3001)  # each sequence's features: a commit, then one row commit
+POSITIONS = (81, 3020)  # each sequence's features: a commit, a row commit, then three rounds
 
 GAP, AGREEMENT, CONFIDENCE, SENSITIVITY, DISCRIMINATION = 0.25, 0.85, 0.06, 0.25, 3.0
 
@@ -149,6 +149,19 @@ def schedule(markov: bool, w, features, anchors) -> tuple[bytes, list]:
     calls.append([5, lane(1), 3001])
     calls.append([6, lane(0, 1), 3001])
     draft([(lane(0, 1), 3001, anchors[3], 1, 7)])
+    # Three verified rounds: 3 and 8 kept positions of 9 columns a sequence, then 25 (past a round's
+    # widest row) and 6, then the long sequence's 5 before the short one's 12.
+    at = {0: (lane(0), 41), 1: (lane(1), 3001)}
+    for round_ in (((0, 3, 9), (1, 8, 9)), ((0, 25, 27), (1, 6, 9)), ((1, 5, 9), (0, 12, 13))):
+        rows, column = [], 0
+        for seq, kept, width in round_:
+            target, first = at[seq]
+            store(seq, first, kept, column)
+            rows += [target, first, column, kept]
+            column += width
+            at[seq] = (target, first + kept)
+        calls.append([8, 2] + rows)
+        draft([(at[0][0], at[0][1], anchors[0], 0, 7), (at[1][0], at[1][1], anchors[1], 1, 7)])
     out += words([len(calls)])
     for call in calls:
         out += words(call)
@@ -310,7 +323,7 @@ def main() -> int:
         return 77
     if probe.returncode != 0:
         return 1
-    generator = torch.Generator().manual_seed(20261127)
+    generator = torch.Generator().manual_seed(20261226)
     features = [torch.randn(n, len(TAPS), H, generator=generator, dtype=torch.float64)
                 for n in POSITIONS]
     anchors = [int(a) for a in torch.randint(0, DOMAIN, (4,), generator=generator)]

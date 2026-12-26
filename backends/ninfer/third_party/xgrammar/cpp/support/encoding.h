@@ -362,9 +362,10 @@ inline std::string EscapeString(
     return std::string({static_cast<char>(codepoint)});
   }
 
-  // convert codepoint to hex
-  char prefix = codepoint <= 0xFF ? 'x' : codepoint <= 0xFFFF ? 'u' : 'U';
-  int width = codepoint <= 0xFF ? 2 : codepoint <= 0xFFFF ? 4 : 8;
+  // Convert the codepoint to hex. The parser reads every hex digit that follows \x, so an e with an
+  // acute accent before the letter a would come back as one codepoint; \u has a fixed width.
+  char prefix = codepoint <= 0xFFFF ? 'u' : 'U';
+  int width = codepoint <= 0xFFFF ? 4 : 8;
   std::stringstream ss;
   ss << std::setfill('0') << std::setw(width) << std::hex << codepoint;
   auto hex = ss.str();

@@ -94,6 +94,11 @@ ninfer_add_op_test(ninfer_linear_gguf_moe_iq1m_test
 # The vector kernels' dense and MoE forms against the CPU's expert rows, bit for bit.
 ninfer_add_op_test(ninfer_linear_gguf_vector_rows_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_vector_rows.cpp"
+  LIBRARIES ninfer_ops ninfer_calibration)
+target_include_directories(ninfer_linear_gguf_vector_rows_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+ninfer_add_op_test(ninfer_linear_gguf_multiplier_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_multiplier.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_linear_gguf_grouped_q5_test
@@ -125,7 +130,7 @@ ninfer_add_op_test(ninfer_linear_gguf_mmq_limits_test
 
 ninfer_add_op_test(ninfer_linear_gguf_cooperative_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_cooperative.cu"
-  LIBRARIES ninfer_ops)
+  LIBRARIES ninfer_ops ninfer_calibration)
 
 target_include_directories(ninfer_linear_gguf_cooperative_test PRIVATE
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/include"
@@ -133,6 +138,15 @@ target_include_directories(ninfer_linear_gguf_cooperative_test PRIVATE
 
 # STQ products (the sushi DSpark drafter's matrices) against an FP64 oracle over an independent
 # decode of the trellis.
+# Products of OrbitQuant's STQ matrices: Linear, LinearAdd, LinearSwiGLU and the input projections.
+ninfer_add_op_test(ninfer_linear_orbit_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_orbit.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_stq_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stq.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_scaled_hadamard_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_scaled_hadamard.cpp"
   LIBRARIES ninfer_ops)

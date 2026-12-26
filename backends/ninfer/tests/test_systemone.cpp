@@ -344,9 +344,9 @@ void prompts() {
                parts[0].text.ends_with("}\n\n") &&
                parts[0].cache_boundary_after == CacheBoundary{} &&
                parts[1].text.rfind("Question: Which team?\n", 0) == 0 &&
-               !parts[1].cache_boundary_after,
+               parts[1].continues_previous && !parts[1].cache_boundary_after,
            "the state ends the first part, with an explicit cache boundary, and the question "
-           "starts the second");
+           "continues it in the second");
     const ninfer::PromptInput input =
         to_prompt_input(choice, resolve_prompt_semantics(choice, ServeOptions{}),
                         [](const ContentPart&) -> ninfer::OwnedMedia {

@@ -51,6 +51,9 @@ const T* cast_stmt(const statement_ptr& ptr) {
 using visitor_pair = std::pair<std::string, std::vector<statement*>>;
 using visitor_fn   = std::function<void(bool, statement*, std::vector<visitor_pair>)>;
 
+// What {% break %} and {% continue %} ask of the loop around them.
+enum class loop_control { none, skip, stop };
+
 struct context {
     std::shared_ptr<std::string>
         src;                  // for debugging; use shared_ptr to avoid copying on scope creation
@@ -59,6 +62,17 @@ struct context {
     std::function<void()> checkpoint;
 
     visitor_fn visitor;
+
+    // Set by {% break %} and {% continue %}: the statements up to their loop stop at once, and the
+    // loop clears it.
+    loop_control control = loop_control::none;
+
+    // Where the render started on the stack. Macros that call themselves without an end, or once
+    // for each level of a deeply nested value, end in an error instead of a stack overflow.
+    const char* stack_base = nullptr;
+
+    // Where the render notes the statement that failed, for its error message.
+    const statement** failed = nullptr;
 
     // src is optional, used for error reporting
     context(std::string src = "") : src(std::make_shared<std::string>(std::move(src))) {
@@ -82,8 +96,6 @@ struct context {
         return env;
     }
 
-    std::weak_ptr<value_object_t> current_scope() const { return env; }
-
     context(const context& caller, const std::weak_ptr<value_object_t>& lexical_scope) : context() {
         const auto scope = lexical_scope.lock();
         if (!scope) throw std::runtime_error("macro definition scope has expired");
@@ -91,6 +103,8 @@ struct context {
         current_time    = caller.current_time;
         checkpoint      = caller.checkpoint;
         src             = caller.src;
+        stack_base      = caller.stack_base;
+        failed          = caller.failed;
         captured_scopes = caller.captured_scopes;
     }
 
@@ -101,6 +115,8 @@ struct context {
         current_time    = parent.current_time;
         checkpoint      = parent.checkpoint;
         src             = parent.src;
+        stack_base      = parent.stack_base;
+        failed          = parent.failed;
         captured_scopes = parent.captured_scopes;
     }
 
@@ -142,7 +158,7 @@ struct statement {
     // execute_impl must be overridden by derived classes
     virtual value execute_impl(context&) { throw_exec_error(); }
 
-    // execute is the public method to execute a statement with error handling
+    // execute is the public method to execute a statement
     value execute(context&);
 
 private:
@@ -239,11 +255,12 @@ struct tuple_literal;
 struct for_statement : public statement {
     statement_ptr loopvar; // Identifier | TupleLiteral
     statement_ptr iterable;
+    statement_ptr test; // of `for x in items if test`, or null
     statements body;
     statements default_block; // if no iteration took place
 
-    for_statement(statement_ptr&& loopvar, statement_ptr&& iterable, statements&& body,
-                  statements&& default_block);
+    for_statement(statement_ptr&& loopvar, statement_ptr&& iterable, statement_ptr&& test,
+                  statements&& body, statements&& default_block);
 
     std::string type() const override { return "For"; }
 
@@ -253,6 +270,7 @@ struct for_statement : public statement {
         ctx.visitor(false, this,
                     {{"loopvar", {loopvar.get()}},
                      {"iterable", {iterable.get()}},
+                     {"test", {test.get()}},
                      {"body", stmts_to_ptr(body)},
                      {"default_block", stmts_to_ptr(default_block)}});
     }
@@ -260,26 +278,27 @@ struct for_statement : public statement {
 private:
     // Whether the body names `loop`. A body that does not gets no loop object.
     bool body_uses_loop = true;
+    // Whether it asks for more than the iterations so far (`loop.last`, `loop.length`).
+    bool body_looks_ahead = true;
+    // The variables that the body assigns. Each iteration starts without the last one's.
+    std::vector<std::string> body_assigns;
+    std::vector<std::string> default_assigns; // the same of {% else %}, which has its own scope
 };
 
-struct break_statement : public statement {
-    std::string type() const override { return "Break"; }
+// {% break %} and {% continue %}
+struct loop_control_statement : public statement {
+    loop_control control;
 
-    struct signal : public std::exception {
-        const char* what() const noexcept override { return "Break statement executed"; }
-    };
+    explicit loop_control_statement(loop_control control) : control(control) {}
 
-    [[noreturn]] value execute_impl(context&) override { throw break_statement::signal(); }
-};
+    std::string type() const override {
+        return control == loop_control::stop ? "Break" : "Continue";
+    }
 
-struct continue_statement : public statement {
-    std::string type() const override { return "Continue"; }
-
-    struct signal : public std::exception {
-        const char* what() const noexcept override { return "Continue statement executed"; }
-    };
-
-    [[noreturn]] value execute_impl(context&) override { throw continue_statement::signal(); }
+    value execute_impl(context& ctx) override {
+        ctx.control = control;
+        return mk_val<value_undefined>();
+    }
 };
 
 // do nothing
@@ -292,23 +311,26 @@ struct noop_statement : public statement {
 struct set_statement : public statement {
     statement_ptr assignee;
     statement_ptr val;
+    statements filters; // of a block, `{% set x | trim %}`, in their order
     statements body;
 
-    set_statement(statement_ptr&& assignee, statement_ptr&& value, statements&& body)
-        : assignee(std::move(assignee)), val(std::move(value)), body(std::move(body)) {
-        chk_type<expression>(this->assignee);
-        chk_type<expression>(this->val);
-    }
+    set_statement(statement_ptr&& assignee, statement_ptr&& value, statements&& filters,
+                  statements&& body);
 
     std::string type() const override { return "Set"; }
 
     value execute_impl(context& ctx) override;
 
     void visit(context& ctx) override {
-        ctx.visitor(
-            false, this,
-            {{"assignee", {assignee.get()}}, {"value", {val.get()}}, {"body", stmts_to_ptr(body)}});
+        ctx.visitor(false, this,
+                    {{"assignee", {assignee.get()}},
+                     {"value", {val.get()}},
+                     {"filters", stmts_to_ptr(filters)},
+                     {"body", stmts_to_ptr(body)}});
     }
+
+private:
+    std::vector<std::string> body_assigns; // the block's own variables
 };
 
 struct macro_statement : public statement {
@@ -499,21 +521,41 @@ struct object_literal : public expression {
 
 // Complex Expressions
 
+enum class operation {
+    logical_and,
+    logical_or,
+    equal,
+    not_equal,
+    less,
+    less_equal,
+    greater,
+    greater_equal,
+    in,
+    not_in,
+    add,
+    subtract,
+    multiply,
+    divide,
+    floor_divide,
+    modulo,
+    power,
+    concatenate,
+};
+
+// `left op right` for the operators between numbers, strings and arrays, with Python's results.
+value arithmetic(operation op, const value& left, const value& right);
+
 /**
  * An operation with two sides, separated by an operator.
  * Note: Either side can be a Complex Expression, with order
  * of operations being determined by the operator.
  */
 struct binary_expression : public expression {
-    token op;
+    operation op;
     statement_ptr left;
     statement_ptr right;
 
-    binary_expression(token op, statement_ptr&& left, statement_ptr&& right)
-        : op(std::move(op)), left(std::move(left)), right(std::move(right)) {
-        chk_type<expression>(this->left);
-        chk_type<expression>(this->right);
-    }
+    binary_expression(const token& op, statement_ptr&& left, statement_ptr&& right);
 
     std::string type() const override { return "BinaryExpression"; }
 
@@ -525,24 +567,38 @@ struct binary_expression : public expression {
 };
 
 /**
+ * One comparison or membership test, or a chain of them: `1 < x <= 5` is `1 < x and x <= 5` with x
+ * evaluated once.
+ */
+struct comparison_expression : public expression {
+    statement_ptr first;
+    std::vector<std::pair<operation, statement_ptr>> rest;
+
+    comparison_expression(statement_ptr&& first,
+                          std::vector<std::pair<token, statement_ptr>>&& rest);
+
+    std::string type() const override { return "ComparisonExpression"; }
+
+    value execute_impl(context& ctx) override;
+
+    void visit(context& ctx) override {
+        std::vector<statement*> operands;
+        for (const auto& [_, operand] : rest) operands.push_back(operand.get());
+        ctx.visitor(false, this, {{"first", {first.get()}}, {"rest", operands}});
+    }
+};
+
+/**
  * An operation with two sides, separated by the | operator.
  * Operator precedence: https://github.com/pallets/jinja/issues/379#issuecomment-168076202
  */
 struct filter_expression : public expression {
-    // either an expression or a value is allowed
     statement_ptr operand;
-    value_string val; // will be set by filter_statement
-
     statement_ptr filter;
 
     filter_expression(statement_ptr&& operand, statement_ptr&& filter)
         : operand(std::move(operand)), filter(std::move(filter)) {
         chk_type<expression>(this->operand);
-        chk_type<identifier, call_expression>(this->filter);
-    }
-
-    filter_expression(value_string&& val, statement_ptr&& filter)
-        : val(std::move(val)), filter(std::move(filter)) {
         chk_type<identifier, call_expression>(this->filter);
     }
 
@@ -559,10 +615,7 @@ struct filter_statement : public statement {
     statement_ptr filter;
     statements body;
 
-    filter_statement(statement_ptr&& filter, statements&& body)
-        : filter(std::move(filter)), body(std::move(body)) {
-        chk_type<identifier, call_expression>(this->filter);
-    }
+    filter_statement(statement_ptr&& filter, statements&& body);
 
     std::string type() const override { return "FilterStatement"; }
 
@@ -571,6 +624,9 @@ struct filter_statement : public statement {
     void visit(context& ctx) override {
         ctx.visitor(false, this, {{"filter", {filter.get()}}, {"body", stmts_to_ptr(body)}});
     }
+
+private:
+    std::vector<std::string> body_assigns; // the block's own variables
 };
 
 /**
@@ -694,10 +750,13 @@ struct keyword_argument_expression : public expression {
     }
 };
 
+// *argument in a call, or **argument, whose entries are keyword arguments
 struct spread_expression : public expression {
     statement_ptr argument;
+    bool keywords;
 
-    explicit spread_expression(statement_ptr&& argument) : argument(std::move(argument)) {
+    spread_expression(statement_ptr&& argument, bool keywords)
+        : argument(std::move(argument)), keywords(keywords) {
         chk_type<expression>(this->argument);
     }
 
@@ -772,55 +831,25 @@ struct raised_exception : public std::exception {
     const char* what() const noexcept override { return message.c_str(); }
 };
 
-// Used to rethrow exceptions with modified messages
-struct rethrown_exception : public std::exception {
-    std::string message;
-
-    rethrown_exception(const std::string& msg) : message(msg) {}
-
-    const char* what() const noexcept override { return message.c_str(); }
-};
-
 //////////////////////
 
-static void gather_string_parts_recursive(const value& val, value_string& parts) {
-    if (is_val<value_string>(val)) {
-        const auto& str_val = cast_val<value_string>(val)->val_str;
-        parts->val_str.append(str_val);
-    } else if (is_val<value_int>(val) || is_val<value_float>(val) || is_val<value_bool>(val)) {
-        std::string str_val = val->as_string().str();
-        parts->val_str.append(str_val);
-    } else if (is_val<value_array>(val)) {
-        auto items = cast_val<value_array>(val)->as_array();
-        for (const auto& item : items) { gather_string_parts_recursive(item, parts); }
-    }
-}
+// object[key]: an item, or else the method of that name, or undefined. As in Python, an object's
+// own key wins over a method here, and the method wins in object.key.
+value get_item(const value& object, const value& key);
 
-static std::string render_string_parts(const value_string& parts) {
-    std::ostringstream oss;
-    for (const auto& part : parts->val_str.parts) { oss << part.val; }
-    return oss.str();
-}
+// Whether {{ x|name }} is a filter, that filter on `input`, and the test {{ x is name }}. `args`
+// holds what the parentheses do.
+bool is_filter(const std::string& name);
+value apply_filter(std::string name, value input, const func_args& args);
+bool apply_test(const std::string& name, const value& input, const func_args& args);
 
 struct runtime {
     context& ctx;
 
     explicit runtime(context& ctx) : ctx(ctx) {}
 
-    value_array execute(const program& prog) {
-        value_array results = mk_val<value_array>();
-        for (const auto& stmt : prog.body) {
-            value res = stmt->execute(ctx);
-            results->push_back(std::move(res));
-        }
-        return results;
-    }
-
-    static value_string gather_string_parts(const value& val) {
-        value_string parts = mk_val<value_string>();
-        gather_string_parts_recursive(val, parts);
-        return parts;
-    }
+    // What the program prints.
+    value_string execute(const program& prog);
 
     static std::string debug_dump_program(const program& prog, const std::string& src);
 };

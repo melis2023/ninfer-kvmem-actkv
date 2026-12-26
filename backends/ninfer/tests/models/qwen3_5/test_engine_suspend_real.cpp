@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -226,6 +227,38 @@ void run_configuration(const char* artifact, const Configuration& configuration,
     check(engine.residency().resume_count == 2, "two resumes counted");
 }
 
+// A model that stops while it is held suspended still writes its prefix cache file, from the Host
+// tier alone, and a later start resumes the conversation from it.
+void stop_while_suspended(const char* artifact) {
+    std::cout << "running: a stop while suspended" << std::endl;
+    ninfer::EngineOptions options =
+        engine_options(artifact, {.label = "hybrid cache file", .hybrid_cache = true});
+    const std::filesystem::path file =
+        std::filesystem::temp_directory_path() / "ninfer_suspended_stop.cache";
+    std::filesystem::remove(file);
+    options.context_cache.host_cache_budget_bytes    = std::uint64_t(1) << 30;
+    options.context_cache.hybrid.persistent_file     = file;
+    options.context_cache.hybrid.persistent_identity = "suspend-real-test";
+    std::vector<ninfer::TokenId> answer;
+    {
+        ninfer::Engine engine(options);
+        answer = engine.generate(engine.prepare_tokens(long_prompt()), greedy(24, true))
+                     .generated_token_ids;
+        (void)engine.suspend(false);
+    }
+    check(std::filesystem::exists(file), "a suspended model writes its prefix cache file");
+    {
+        ninfer::Engine engine(options);
+        std::vector<ninfer::TokenId> continuation = long_prompt();
+        continuation.insert(continuation.end(), answer.begin(), answer.end());
+        continuation.push_back(198);
+        check(engine.generate(engine.prepare_tokens(std::move(continuation)), greedy(8, true))
+                      .reused_prompt_tokens > 0,
+              "the next start resumes from the file");
+    }
+    std::filesystem::remove(file);
+}
+
 int run() {
     const char* artifact = std::getenv("NINFER_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
@@ -251,6 +284,7 @@ int run() {
     try {
         const Outputs hybrid = reference_of({.label = "hybrid", .hybrid_cache = true});
         run_configuration(artifact, {.label = "hybrid prefix cache", .hybrid_cache = true}, hybrid);
+        stop_while_suspended(artifact);
     } catch (const std::exception& error) {
         std::cout << "hybrid rows skipped: " << error.what() << '\n';
     }

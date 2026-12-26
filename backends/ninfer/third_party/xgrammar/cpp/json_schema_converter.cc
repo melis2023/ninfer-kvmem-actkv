@@ -1759,7 +1759,7 @@ Grammar JSONSchemaConverter::Convert(const SchemaSpecPtr& spec) {
   // This allows $ref: "#" to resolve to "root"
   int32_t root_rule_id = builder_.AddEmptyRuleWithHint("root");
   std::string root_rule_name = builder_.GetRule(root_rule_id).name;
-  uri_to_rule_id_["#"] = root_rule_id;
+  uri_to_rule_id_[{"#", ReferenceLevel()}] = root_rule_id;
 
   // Check if the spec can be directly mapped to an existing rule
   auto cached_rule = GetCache(spec->cache_key);
@@ -3322,8 +3322,9 @@ SchemaSpecPtr JSONSchemaConverter::ResolveRefSchema(
 
 int32_t JSONSchemaConverter::GenerateRef(const RefSpec& spec, const std::string& rule_name) {
   // First check if we have a direct URI mapping (for circular references)
-  if (uri_to_rule_id_.count(spec.uri)) {
-    return RuleRef(uri_to_rule_id_[spec.uri]);
+  const std::pair<std::string, int> reference{spec.uri, ReferenceLevel()};
+  if (uri_to_rule_id_.count(reference)) {
+    return RuleRef(uri_to_rule_id_[reference]);
   }
 
   // Derive rule name from URI path (like original URIToRule) so that the same
@@ -3353,7 +3354,7 @@ int32_t JSONSchemaConverter::GenerateRef(const RefSpec& spec, const std::string&
 
   int32_t allocated_rule_id = builder_.AddEmptyRuleWithHint(rule_name_hint);
   std::string allocated_rule_name = builder_.GetRule(allocated_rule_id).name;
-  uri_to_rule_id_[spec.uri] = allocated_rule_id;
+  uri_to_rule_id_[reference] = allocated_rule_id;
   SchemaSpecPtr resolved = ResolveRefSchema(spec, allocated_rule_name);
   builder_.UpdateRuleBody(allocated_rule_id, GenerateFromSpec(resolved, allocated_rule_name));
   if (!resolved->cache_key.empty()) {
@@ -3411,11 +3412,12 @@ std::optional<std::string> JSONSchemaConverter::JSONFormatToRegexPattern(const s
 
     std::string atext = "[\\w!#$%&'*+/=?^`{|}~-]";
     std::string dot_string = "(" + atext + "+(\\." + atext + "+)*)";
+    // Of the string itself; its quotation marks and backslashes are escaped when it is written.
     std::string quoted_string =
-        "\\\\\"(\\\\[\\x20-\\x7E]|[\\x20\\x21\\x23-\\x5B\\x5D-\\x7E])*\\\\\"";
-    std::string domain =
-        "([A-Za-z0-9]([\\-A-Za-z0-9]*[A-Za-z0-9])?)((\\.[A-Za-z0-9][\\-A-Za-z0-9]*[A-Za-z0-9])*"
-        ")";
+        "\"(\\\\[\\x20-\\x7E]|[\\x20\\x21\\x23-\\x5B\\x5D-\\x7E])*\"";
+    // Labels of letters, digits and inner hyphens, without RFC 1123's limits of length.
+    const std::string label = "[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?";
+    const std::string domain = label + "(\\." + label + ")*";
     m["email"] = "^(" + dot_string + "|" + quoted_string + ")@" + domain + "$";
 
     // RFC 3339 calendar dates, with Gregorian month lengths and leap-year arithmetic.
@@ -3439,32 +3441,26 @@ std::optional<std::string> JSONSchemaConverter::JSONFormatToRegexPattern(const s
         "S)?"
         ")?))?|T(\\d+S|\\d+M(\\d+S)?|\\d+H(\\d+M(\\d+S)?)?)|\\d+W)$";
 
-    std::string decbyte = "(25[0-5]|2[0-4]\\d|[0-1]?\\d?\\d)";
-    m["ipv4"] = "^(" + decbyte + "\\.){3}" + decbyte + "$";
+    // RFC 3986's IPv4address and IPv6address: no leading zeros in a decimal byte.
+    const std::string decbyte = "(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
+    const std::string ipv4 = "(" + decbyte + "\\.){3}" + decbyte;
+    m["ipv4"] = "^" + ipv4 + "$";
+    const std::string h16 = "[0-9a-fA-F]{1,4}";
+    const std::string ls32 = "(" + h16 + ":" + h16 + "|" + ipv4 + ")";
+    // Up to `count` groups before the "::".
+    const auto head = [&](int count) {
+      return "((" + h16 + ":){0," + std::to_string(count - 1) + "}" + h16 + ")?::";
+    };
+    const std::string group = "(" + h16 + ":)";
+    m["ipv6"] = "^(" + group + "{6}" + ls32 + "|::" + group + "{5}" + ls32 + "|" + head(1) + group +
+                "{4}" + ls32 + "|" + head(2) + group + "{3}" + ls32 + "|" + head(3) + group + "{2}" +
+                ls32 + "|" + head(4) + group + ls32 + "|" + head(5) + ls32 + "|" + head(6) + h16 +
+                "|" + head(7) + ")$";
 
-    m["ipv6"] =
-        "("
-        "([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|"
-        "([0-9a-fA-F]{1,4}:){1,7}:|"
-        "([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|"
-        "([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|"
-        "([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|"
-        "([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|"
-        "([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|"
-        "[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|"
-        ":((:[0-9a-fA-F]{1,4}){1,7}|:)|"
-        "::(ffff(:0{1,4}){0,1}:){0,1}"
-        "((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\\.){3,3}"
-        "(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|"
-        "([0-9a-fA-F]{1,4}:){1,4}:"
-        "((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\\.){3,3}"
-        "(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])"
-        ")";
-
-    m["hostname"] = "^([a-z0-9]([a-z0-9-]*[a-z0-9])?)(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$";
+    m["hostname"] = "^" + domain + "$";
     m["uuid"] = "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$";
 
-    std::string schema_pat = "[a-zA-Z][a-zA-Z+\\.-]*";
+    std::string schema_pat = "[a-zA-Z][a-zA-Z0-9+\\.-]*";
     std::string pchar = "([\\w\\.~!$&'()*+,;=:@-]|%[0-9A-Fa-f][0-9A-Fa-f])";
     std::string query_fragment_char = "([\\w\\.~!$&'()*+,;=:@/\\?-]|%[0-9A-Fa-f][0-9A-Fa-f])*";
     std::string query = "(\\?" + query_fragment_char + ")?";
@@ -3491,7 +3487,8 @@ std::optional<std::string> JSONSchemaConverter::JSONFormatToRegexPattern(const s
     authority = "(" + userinfo + "@)?" + host + "(:\\d*)?";
     std::string relative_part =
         "(//" + authority + path_abempty + "|" + path_absolute + "|" + path_noscheme + ")?";
-    m["uri-reference"] = "^" + relative_part + query + fragment + "$";
+    m["uri-reference"] = "^(" + schema_pat + ":" + hier_part + "|" + relative_part + ")" + query +
+                         fragment + "$";
 
     std::string literals =
         "([\\x21\\x23-\\x24\\x26\\x28-\\x3B\\x3D\\x3F-\\x5B\\x5D\\x5F\\x61-\\x7A\\x7E]"

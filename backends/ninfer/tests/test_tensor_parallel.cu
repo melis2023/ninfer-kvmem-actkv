@@ -451,16 +451,13 @@ int run_pieces(std::size_t ranks, int devices, std::span<const std::int64_t> wid
                     const ninfer::TensorParallelPiece piece{.index = index, .offset = offset};
                     for (std::size_t r = 0; r < ranks; ++r) {
                         CUDA_CHECK(cudaSetDevice(ids[r]));
-                        const cudaStream_t side = exchange.side_stream(r);
-                        CUDA_CHECK(cudaEventRecord(exchange.piece_ready(r, index),
-                                                   ctx.rank(r).stream));
-                        CUDA_CHECK(cudaStreamWaitEvent(side, exchange.piece_ready(r, index), 0));
-                        exchange.publish(r, slot,
-                                         r < contributors[round]
-                                             ? static_cast<std::size_t>(count) * sizeof(float)
-                                             : 0,
-                                         replica[r] + offset, side, TensorParallelSum::AddBf16,
-                                         piece);
+                        exchange.publish_piece(r, slot,
+                                               r < contributors[round]
+                                                   ? static_cast<std::size_t>(count) * sizeof(float)
+                                                   : 0,
+                                               replica[r] + offset, ctx.rank(r).stream,
+                                               TensorParallelSum::AddBf16, piece,
+                                               TensorParallelPartials::Fp32);
                     }
                     for (std::size_t r = 0; r < ranks; ++r) {
                         exchange.reduce(r, slot, replica[r] + offset, count, contributors[round],

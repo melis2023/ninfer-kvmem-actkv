@@ -75,6 +75,8 @@ struct ModelStatusSnapshot {
     // Takes no new requests until it has made way for a waiting model.
     bool draining = false;
     std::string copy_of;
+    // --max-context, which a load takes as it is.
+    std::uint32_t max_context = 0;
 };
 
 struct RegistryPolicy {
@@ -86,6 +88,8 @@ struct RegistryPolicy {
     std::chrono::seconds unload_idle{0};
     // How long a request waits for a busy model to make room before it fails.
     std::chrono::seconds room_timeout{600};
+    // How often a waiting request looks whether its client is still there.
+    std::chrono::milliseconds client_poll{500};
     // How long a request waits for room before it drains a busy model; zero never drains one.
     std::chrono::seconds switch_after{30};
     // A model loaded or woken less than this long ago is not drained.
@@ -99,8 +103,9 @@ public:
     virtual ~ModelService()                            = default;
     [[nodiscard]] virtual GenerationService& service() = 0;
     [[nodiscard]] virtual bool suspendable() const     = 0;
-    virtual void suspend()                             = 0;
-    virtual void resume()                              = 0;
+    // Throws ModelBusy while the model still settles a request; any other failure lasts.
+    virtual void suspend() = 0;
+    virtual void resume()  = 0;
 
     // The model's Engine failed Engine-wide and never recovers: only a reload serves it again.
     [[nodiscard]] virtual bool failed() const { return false; }
@@ -122,7 +127,7 @@ public:
         return service_->engine_options().suspend.enabled;
     }
 
-    void suspend() override { (void)service_->suspend(true); }
+    void suspend() override;
 
     void resume() override { (void)service_->resume(); }
 
@@ -142,10 +147,13 @@ struct ModelEvent {
 
 class ModelRegistry {
 public:
+    // Told of a model that could not go to sleep, and why.
+    using SleepFailure = std::function<void(const std::string& model, const std::string& error)>;
+
     // `router` is router mode (several models, GET /models lists them all); single-model mode has
     // exactly one model and its copies, loaded at startup and never unloaded by policy.
     ModelRegistry(std::vector<ModelDefinition> models, RegistryPolicy policy,
-                  ModelServiceFactory factory, bool router);
+                  ModelServiceFactory factory, bool router, SleepFailure sleep_failure = {});
     ~ModelRegistry();
 
     ModelRegistry(const ModelRegistry&)            = delete;
@@ -181,10 +189,13 @@ public:
     // Resolves `model` (an id or alias; empty names the default model) and returns it loaded and
     // leased, loading or waking it -- and making room -- when `autoload` allows. Throws
     // ModelUnknown for a name that matches nothing, ModelNotLoaded when it is not loaded and may
-    // not be, and ModelLoadFailed when loading or waking fails. Of a model with copies, `marks`
-    // (conversation_marks) picks the copy; a copy named by its own id is taken as it is.
+    // not be, and ModelLoadFailed when loading or waking fails, for every request that waited for
+    // that load. Of a model with copies, `marks` (conversation_marks) picks the copy; a copy named
+    // by its own id is taken as it is. `cancelled` ends the wait for a model with ModelWaitCancelled
+    // once it returns true: it is asked every RegistryPolicy::client_poll, under the lock.
     Lease acquire(std::string_view model, std::optional<bool> autoload = std::nullopt,
-                  const std::vector<PrefixMark>& marks = {});
+                  const std::vector<PrefixMark>& marks   = {},
+                  const std::function<bool()>& cancelled = {});
     // Forgets which conversations the leased Engine read, after its context cache was cleared.
     void forget_conversations(const Lease& lease);
     // Whether requests for `model` choose between copies, and so whether acquire needs marks.
@@ -239,13 +250,32 @@ private:
         std::chrono::steady_clock::time_point loaded_at{};
         bool failed = false;
         std::string last_error;
-        bool held     = false;
-        bool draining = false;
+        // The loads and wakes started so far, and the last of them that failed.
+        std::uint64_t attempts       = 0;
+        std::uint64_t failed_attempt = 0;
+        bool held                    = false;
+        bool draining                = false;
+        // Going idle did not put it to sleep, for good: the next try follows its next request.
+        bool sleepless = false;
         // A model with copies: their slots, this one's first. Empty for every other model.
         std::vector<std::size_t> copies;
         ConversationHomes homes;
     };
 
+    // How long a request waits, and what tells that its client left.
+    struct Waiting {
+        std::chrono::steady_clock::time_point deadline;
+        const std::function<bool()>* cancelled = nullptr;
+
+        [[nodiscard]] bool gone() const {
+            return cancelled != nullptr && *cancelled && (*cancelled)();
+        }
+    };
+
+    // Waits for a change until `wake` or the next look for the client; false once the deadline
+    // has passed.
+    [[nodiscard]] bool wait_locked(std::unique_lock<std::mutex>& lock, const Waiting& waiting,
+                                   std::chrono::steady_clock::time_point wake);
     [[nodiscard]] ModelStatusSnapshot snapshot_locked(const Slot& slot) const;
     [[nodiscard]] std::optional<std::size_t> find_locked(std::string_view model) const;
     [[nodiscard]] std::size_t require_locked(std::string_view model) const;
@@ -253,12 +283,20 @@ private:
     [[nodiscard]] std::size_t copy_locked(std::size_t index,
                                           const std::vector<PrefixMark>& marks) const;
     // Brings `index` to Loaded, releasing the lock while the service loads or wakes.
-    void make_loaded_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
+    void make_loaded_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
+                            const std::function<bool()>& cancelled = {});
     // Frees one loaded slot other than `keep`, waiting for one to become idle and draining a busy
-    // one after RegistryPolicy::switch_after; false on timeout.
+    // one after RegistryPolicy::switch_after; false on timeout and once the client left.
     bool make_room_locked(std::unique_lock<std::mutex>& lock, std::size_t keep,
-                          std::chrono::steady_clock::time_point deadline);
+                          const Waiting& waiting);
+    // Puts a loaded model without leases to sleep, or says why not and leaves it loaded.
     void put_to_sleep_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
+    // The same for a model that makes room, which is unloaded where sleep fails for good. False
+    // while the model is busy.
+    bool retire_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
+    // put_to_sleep_locked that reports a lasting failure (SleepFailure).
+    enum class Sleep { Done, Busy, Failed };
+    Sleep try_sleep_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
     void unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index);
     void publish_locked(std::size_t index);
     void release(std::size_t index, bool use) noexcept;
@@ -267,6 +305,7 @@ private:
 
     const RegistryPolicy policy_;
     const ModelServiceFactory factory_;
+    const SleepFailure sleep_failure_;
     const bool router_;
     std::vector<Slot> models_;
     mutable std::mutex mutex_;
@@ -292,6 +331,11 @@ struct ModelLoadFailed : std::runtime_error {
 };
 
 struct ModelBusy : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+// The client left while its request waited for the model.
+struct ModelWaitCancelled : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 

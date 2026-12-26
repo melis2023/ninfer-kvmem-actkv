@@ -16,8 +16,8 @@
 // special tokens; the headers and the ATEM markup are text. Values are untyped: strings as they
 // are, other values as JSON, read by the parameter's declared types.
 
-#include "ninfer/request.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "ninfer/request.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,7 +29,7 @@
 namespace ninfer::models::qwen3_5::frontend {
 
 class Tokenizer;
-struct ToolCallOutputContract;
+enum class CallBlockState : std::uint8_t;
 
 inline constexpr std::string_view kMuseStart          = "<|start|>";
 inline constexpr std::string_view kMuseMessage        = "<|message|>";
@@ -38,6 +38,9 @@ inline constexpr std::string_view kMuseEot            = "<|eot|>";
 inline constexpr std::string_view kMuseAssistant      = "assistant";
 inline constexpr std::string_view kMuseCallsOpen      = "<atem:function_calls>";
 inline constexpr std::string_view kMuseCallsClose     = "</atem:function_calls>";
+// The same without the colon, a slip of the model.
+inline constexpr std::string_view kMuseCallsOpenSlip  = "<atemfunction_calls>";
+inline constexpr std::string_view kMuseCallsCloseSlip = "</atemfunction_calls>";
 inline constexpr std::string_view kMuseInvokeOpen     = "<atem:invoke name=\"";
 inline constexpr std::string_view kMuseInvokeClose    = "</atem:invoke>";
 inline constexpr std::string_view kMuseParameterOpen  = "<atem:parameter name=\"";
@@ -71,6 +74,16 @@ enum class MuseBlock : std::uint8_t { None, Header, Reasoning, Content, Call };
 // The block a header's recipient opens.
 [[nodiscard]] MuseBlock muse_block_for(std::string_view recipient) noexcept;
 
+// Whether `text`, written after a message's end without the `<|start|>` that opens the next one,
+// may still become its header: `assistant` and ` to=RECIPIENT`, either or both, or their beginning.
+[[nodiscard]] bool muse_header_begins(std::string_view text) noexcept;
+
+// The ATEM markup of the call that an empty message to `recipient` stands for, how the model often
+// calls a function without arguments; empty when no such function is declared or it requires a
+// parameter.
+[[nodiscard]] std::string muse_empty_call(std::string_view recipient,
+                                          const ToolCallOutputContract& contract);
+
 // `value` with the template's attribute escapes (&amp; &quot; &#39; &lt; &gt;) undone.
 [[nodiscard]] std::string muse_unescape_attribute(std::string_view value);
 
@@ -78,20 +91,25 @@ enum class MuseBlock : std::uint8_t { None, Header, Reasoning, Content, Call };
 [[nodiscard]] std::string muse_escape_attribute(std::string_view value);
 
 // The calls of one `<atem:function_calls>` block's body (what lies between its tags): each invoke's
-// name and parameters, the values read by the declared parameters' types. False when the body is
-// anything else; `forced` names the function the prompt opened, which the first invoke has to name.
-[[nodiscard]] bool parse_muse_calls(std::string_view body, std::string_view forced,
-                                    const ToolCallOutputContract& contract,
-                                    std::vector<GeneratedToolCall>& out,
-                                    ToolCallParseDiagnostics& diagnostics);
+// name and parameters, the values read by the declared parameters' types. Malformed when the body
+// is anything else; `forced` names the function the prompt opened, which the first invoke has to
+// name. An invoke that has every parameter that its function requires may lack its closing tag
+// (ends_without_tag), and a tag the colon of its name (`</atemparameter>`), slips of the model.
+// `cut_from`: read_call_block.
+[[nodiscard]] CallBlockState parse_muse_calls(std::string_view body, std::string_view forced,
+                                              const ToolCallOutputContract& contract,
+                                              CallReading reading,
+                                              std::vector<GeneratedToolCall>& out,
+                                              ToolCallParseDiagnostics& diagnostics,
+                                              std::size_t* cut_from = nullptr);
 
 // Grammars of Muse Glimmer's calls, XGrammar structural-tag formats over the turn's text, its
-// message markers included. Every `<atem:function_calls>` block holds invokes of declared tools,
-// each parameter written as the chat template writes it; a strict tool's parameters follow its
-// JSON Schema (XGrammar's muse_atem_xml style). The text around blocks (headers, reasoning and
-// content) is free. A forced call starts the format inside its invoke, after the head the prompt
-// ends with. A strict tool's schema that strict arguments cannot honor throws
-// std::invalid_argument.
+// message markers included. Every `<atem:function_calls>` block that opens a message holds invokes
+// of declared tools, each parameter written as the chat template writes it; a strict tool's
+// parameters follow its JSON Schema (XGrammar's muse_atem_xml style). Other text (headers,
+// reasoning and content, also a tag quoted in them) is free. A forced call starts the format inside
+// its invoke, after the head the prompt ends with. A strict tool's schema that strict arguments
+// cannot honor throws std::invalid_argument.
 //
 // A response without a structured final format: the turn's messages, calls as above.
 [[nodiscard]] std::string muse_tool_call_text_format(const ToolCallOutputContract& contract);
@@ -122,25 +140,35 @@ public:
     explicit MuseToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
 
     [[nodiscard]] std::string feed(std::string_view text);
-    [[nodiscard]] Terminal finish();
+
+    // A message ended or another began: a call that is still open ended with it. Returns its text
+    // when it could not be read.
+    [[nodiscard]] std::string begin_message();
+    // `ended_by_model`: the turn ended with the model's own stop token, not at a limit or one of
+    // the caller's stop tokens or strings, which may have cut a value.
+    [[nodiscard]] Terminal finish(bool ended_by_model);
 
     // The bytes a forced call's prompt ends with after `<atem:function_calls>`.
     [[nodiscard]] static std::string forced_invoke_head(std::string_view name);
 
 private:
+    // Reads `body` as a block's calls into calls_.
+    [[nodiscard]] CallBlockState read_block(std::string_view body, CallReading reading,
+                                            std::size_t* cut_from = nullptr);
+    // The turn or the message ended inside a call: reads it, or adds its text to `content`.
+    void end_call(bool ended_by_model, std::string& content);
+
     std::shared_ptr<const ToolCallOutputContract> contract_;
+    CallText text_;
     std::string pending_;
     std::string region_;
     // Bytes of region_ that came from the prompt's forced opener rather than from the model.
     std::size_t seeded_bytes_ = 0;
     bool in_call_             = false;
-    // A marker outside a <atem:function_calls> block, or a block that failed to parse: no byte of
-    // this region is trusted, and finish() reports the reserved error call.
-    bool malformed_           = false;
-    // After a malformed region, later output belongs to the same failed turn and is dropped.
-    bool dropping_            = false;
-    // Markdown code state of published content: ATEM markup inside a code example is ordinary text.
-    MarkdownCodeTracker code_;
+    // Whether region_ holds a closing marker that a value still open may quote, and how the calls
+    // are read: at the turn's end once more with fewer quotes, where that proved wrong.
+    bool holds_close_    = false;
+    ValueReading values_ = ValueReading::Json;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
 };

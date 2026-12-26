@@ -14,6 +14,9 @@ namespace ninfer::serve {
 
 [[noreturn]] void bad_request(std::string message, std::string param = {}, std::string code = {});
 
+// Refuses JSON text that nests more arrays and objects than text::kMaxJsonNesting.
+void refuse_deep_json(std::string_view json, const std::string& what, const std::string& param);
+
 // Refuses an image detail outside auto, low and high (`field`, under request parameter `param`)
 // with image_detail_not_supported, unless the server reads such values as auto
 // (--lenient-image-detail).

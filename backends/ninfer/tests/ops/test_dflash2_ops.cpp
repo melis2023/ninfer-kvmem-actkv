@@ -198,7 +198,7 @@ int run_topk(int rows, int valid, int columns, bool fp32, std::uint32_t seed, bo
     failures += verify_exact((label + " scores").c_str(),
                              from_device<float>(scores.data(), expected_scores.size()),
                              expected_scores);
-    if (!fp32) {
+    {
         // Split a represented column at irregular boundaries, including a padding-only shard.
         std::set<int> bounds{0, 7, valid / 2 + 1, valid, rows};
         const int shards = static_cast<int>(bounds.size()) - 1;
@@ -207,14 +207,16 @@ int run_topk(int rows, int valid, int columns, bool fp32, std::uint32_t seed, bo
         int first = 0, shard = 0;
         for (const int end : bounds) {
             if (end == first) { continue; }
-            const int width = end - first;
-            DeviceBuffer part(std::size_t(width) * columns * 2);
-            cuda_check(cudaMemcpy2D(part.p, std::size_t(width) * 2,
-                                    static_cast<std::uint16_t*>(dl.p) + first,
-                                    std::size_t(rows) * 2, std::size_t(width) * 2, columns,
+            const int width           = end - first;
+            const std::size_t element = fp32 ? 4 : 2;
+            DeviceBuffer part(std::size_t(width) * columns * element);
+            cuda_check(cudaMemcpy2D(part.p, std::size_t(width) * element,
+                                    static_cast<std::uint8_t*>(dl.p) + first * element,
+                                    std::size_t(rows) * element, std::size_t(width) * element,
+                                    columns,
                                     cudaMemcpyDeviceToDevice),
                        "copy candidate shard");
-            Tensor input(part.p, DType::BF16, {width, columns});
+            Tensor input(part.p, fp32 ? DType::FP32 : DType::BF16, {width, columns});
             Tensor list(static_cast<std::int64_t*>(packed.data()) +
                             std::int64_t(shard) * columns * 16,
                         DType::I64, {16, columns});

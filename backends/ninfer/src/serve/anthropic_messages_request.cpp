@@ -1,6 +1,7 @@
 #include "serve/structured_output.h"
 #include "serve/anthropic_messages.h"
 #include "serve/request_validation.h"
+#include "product/prompt_input/tool_history.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -9,7 +10,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -24,11 +24,6 @@ using Json = RequestJson;
 // narrower, but agent hosts send longer names — VS Code Copilot wraps MCP tools
 // as "activate_fallback_mcp_<server>_<tool>", past 64 bytes.
 constexpr std::size_t kMaxToolNameLength = kMaximumToolNameLength;
-
-enum class ParsePurpose {
-    Messages,
-    CountTokens,
-};
 
 [[noreturn]] void invalid_tool_history(std::string message) {
     bad_request(std::move(message), "messages", "invalid_tool_history");
@@ -85,13 +80,18 @@ CacheBoundary explicit_cache_boundary(CacheBoundary::Ttl ttl) {
                          .ttl      = ttl};
 }
 
-std::string require_tool_name(const Json& object, const char* param) {
+// The charset binds definitions and references. A tool_use block of the history keeps the name the
+// model wrote, which any reply may hold.
+std::string require_tool_name(const Json& object, const char* param, bool definition = true) {
     if (!object.contains("name") || !object.at("name").is_string()) {
         bad_request("tool name must be a string", param);
     }
     std::string name = object.at("name").get<std::string>();
-    if (!valid_tool_name(name, kMaxToolNameLength)) {
-        bad_request("tool name must match [A-Za-z0-9_-]{1,128}", param);
+    if (name.empty()) { bad_request("tool name must not be empty", param); }
+    if (definition && !valid_tool_name(name, kMaxToolNameLength)) {
+        bad_request("tool name must match [A-Za-z0-9_-]{1," + std::to_string(kMaxToolNameLength) +
+                        "}",
+                    param);
     }
     return name;
 }
@@ -249,7 +249,7 @@ std::vector<ContentPart> parse_tool_result_content(const Json& block) {
 ToolCall parse_tool_use(const Json& block) {
     ToolCall call;
     call.id   = require_tool_history_id(block, "id", "tool_use block");
-    call.name = require_tool_name(block, "messages");
+    call.name = require_tool_name(block, "messages", false);
     if (!block.contains("input") || !block.at("input").is_object()) {
         bad_request("tool_use blocks must contain an input object", "messages");
     }
@@ -457,7 +457,7 @@ void validate_assistant_tool_ids(const ParsedMessage& message) {
     }
 }
 
-void normalize_tool_history(std::vector<ParsedMessage>& messages) {
+void validate_tool_history(const std::vector<ParsedMessage>& messages) {
     std::vector<std::size_t> result_counts(messages.size(), 0);
     std::vector<bool> paired_result_turn(messages.size(), false);
     for (std::size_t index = 0; index < messages.size(); ++index) {
@@ -469,7 +469,7 @@ void normalize_tool_history(std::vector<ParsedMessage>& messages) {
     }
 
     for (std::size_t index = 0; index < messages.size(); ++index) {
-        ParsedMessage& assistant = messages[index];
+        const ParsedMessage& assistant = messages[index];
         if (assistant.role != ChatRole::Assistant || assistant.turn.tool_calls.empty()) {
             continue;
         }
@@ -479,16 +479,10 @@ void normalize_tool_history(std::vector<ParsedMessage>& messages) {
                                  "' must immediately follow its assistant message");
         }
 
-        ParsedMessage& user            = messages[index + 1U];
+        const ParsedMessage& user      = messages[index + 1U];
         const std::size_t result_count = result_counts[index + 1U];
-        std::unordered_map<std::string, std::size_t> result_by_id;
-        result_by_id.reserve(result_count);
-        for (std::size_t result_index = 0; result_index < result_count; ++result_index) {
-            const ParsedToolResult& result =
-                std::get<ParsedToolResult>(user.user_blocks[result_index]);
-            result_by_id.emplace(result.tool_use_id, result_index);
-        }
-
+        std::unordered_set<std::string> result_ids;
+        result_ids.reserve(result_count);
         std::unordered_set<std::string> call_ids;
         call_ids.reserve(assistant.turn.tool_calls.size());
         for (const ToolCall& call : assistant.turn.tool_calls) { call_ids.insert(call.id); }
@@ -499,24 +493,15 @@ void normalize_tool_history(std::vector<ParsedMessage>& messages) {
                 invalid_tool_history("unknown tool_result id '" + result.tool_use_id +
                                      "' after visible assistant tool_use");
             }
+            result_ids.insert(result.tool_use_id);
         }
         for (const ToolCall& call : assistant.turn.tool_calls) {
-            if (!result_by_id.contains(call.id)) {
+            if (!result_ids.contains(call.id)) {
                 invalid_tool_history("missing tool_result for visible tool_use id '" + call.id +
                                      "'");
             }
         }
 
-        std::vector<ParsedUserBlock> ordered;
-        ordered.reserve(user.user_blocks.size());
-        for (const ToolCall& call : assistant.turn.tool_calls) {
-            ordered.push_back(std::move(user.user_blocks[result_by_id.at(call.id)]));
-        }
-        for (std::size_t block_index = result_count; block_index < user.user_blocks.size();
-             ++block_index) {
-            ordered.push_back(std::move(user.user_blocks[block_index]));
-        }
-        user.user_blocks               = std::move(ordered);
         paired_result_turn[index + 1U] = true;
     }
 
@@ -597,7 +582,7 @@ void parse_messages(const Json& body, GenerationRequest& request) {
 
     // A System message may sit anywhere in the history and renders as its own turn at that
     // position, so an appended one leaves the rendered prefix intact for reuse. The one position it
-    // cannot take is between a tool_use and its tool_result; normalize_tool_history() rejects that.
+    // cannot take is between a tool_use and its tool_result; validate_tool_history() rejects that.
     std::vector<ParsedMessage> parsed;
     parsed.reserve(messages.size());
     for (std::size_t index = 0; index < messages.size(); ++index) {
@@ -632,8 +617,9 @@ void parse_messages(const Json& body, GenerationRequest& request) {
     }
 
     parsed = normalize_same_role_messages(std::move(parsed));
-    normalize_tool_history(parsed);
+    validate_tool_history(parsed);
     lower_messages(std::move(parsed), request);
+    product::order_tool_results(request.messages);
 
     if (!request.messages.empty() && request.messages.back().role == ChatRole::Assistant) {
         const ChatTurn& final = request.messages.back();
@@ -908,13 +894,11 @@ bool thinking_display_omitted(const Json& body) {
            (thinking.at("display") == "omitted" || thinking.at("display") == "updates");
 }
 
-void parse_effort(const Json& body, GenerationRequest& request, ParsePurpose purpose) {
+void parse_effort(const Json& body, GenerationRequest& request) {
     if (!body.contains("output_config") || body.at("output_config").is_null()) { return; }
     const Json& config = body.at("output_config");
     if (!config.is_object()) { bad_request("output_config must be an object", "output_config"); }
-    // count_tokens counts the prompt only; the output format does not change it.
-    if (purpose == ParsePurpose::Messages && config.contains("format") &&
-        !config.at("format").is_null()) {
+    if (config.contains("format") && !config.at("format").is_null()) {
         request.structured_output =
             parse_structured_output(config.at("format"), false, "output_config.format");
         request.structured_output_param = "output_config.format";
@@ -1047,12 +1031,12 @@ void apply_anthropic_prompt_cache_policy(const Json& body, GenerationRequest& re
                       .ttl      = *automatic_ttl};
 }
 
-void parse_common_prompt(const Json& body, GenerationRequest& request, ParsePurpose purpose) {
+void parse_common_prompt(const Json& body, GenerationRequest& request) {
     lower_tools(body, request);
     parse_system(body, request);
     parse_messages(body, request);
     parse_thinking(body, request);
-    parse_effort(body, request, purpose);
+    parse_effort(body, request);
     apply_anthropic_prompt_cache_policy(body, request);
     if (body.contains("container") && !body.at("container").is_null()) {
         bad_request("container requires an external execution environment that NInfer does not "
@@ -1098,7 +1082,7 @@ AnthropicMessagesRequest parse_anthropic_messages_request(const Json& body,
         apply_default_output_limit(result.generation, limits);
     }
 
-    parse_common_prompt(body, result.generation, ParsePurpose::Messages);
+    parse_common_prompt(body, result.generation);
     result.hide_thinking = thinking_display_omitted(body);
     parse_generation_fields(body, result.generation);
     return result;
@@ -1109,7 +1093,7 @@ AnthropicCountTokensRequest parse_anthropic_count_tokens_request(const Json& bod
     AnthropicCountTokensRequest result;
     result.model                           = parse_model(body);
     result.generation.tool_name_max_length = kMaxToolNameLength;
-    parse_common_prompt(body, result.generation, ParsePurpose::CountTokens);
+    parse_common_prompt(body, result.generation);
     return result;
 }
 

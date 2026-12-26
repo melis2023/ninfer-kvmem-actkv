@@ -14,13 +14,14 @@
 // each sequence's position count and FP32 features [positions, taps, hidden]; then the calls, each
 // a code and its operands:
 //
-//   1 store  seq first n tap column          tap `tap` of the sequence's positions [first, first + n)
+//   1 store  seq first n tap column          tap `tap` of the sequence's n positions from `first`
 //   2 commit lane position column count
 //   3 rows   n column, then n x (lane position)  commit_rows
 //   4 copy   from to                          copy_lane
 //   5 save   lane position                    the lane's context-cache image to host memory
 //   6 load   lane position                    the saved image into the lane
 //   7 draft  b k, then b x (lane anchor position)
+//   8 round  n, then n x (lane position column count)  commit_round
 //
 // OUTPUT receives each draft call's drafts (I32 [b, k], row after row), then its confidences
 // (FP32 [b, k]). The target embeds by copying BF16 rows and projects by a BF16 linear head.
@@ -305,6 +306,17 @@ int run(const char* schedule, const char* output_path) {
                       static_cast<std::streamsize>(drafts.size() * 4));
             out.write(reinterpret_cast<const char*>(confidence.data()),
                       static_cast<std::streamsize>(confidence.size() * 4));
+            break;
+        }
+        case 8: {
+            std::vector<dspine::Runtime::Kept> rows(in.word());
+            for (auto& row : rows) {
+                row.lane     = in.word();
+                row.position = in.word();
+                row.column   = in.word();
+                row.count    = in.word();
+            }
+            runtime.commit_round(rows, stream);
             break;
         }
         default: throw std::runtime_error("schedule: unknown call");

@@ -412,6 +412,21 @@ int main() {
     failures += run_batch_case(dspine);
     failures += run_case({8192, ops::SlidingWindowMask::Symmetric}, 16, 8300);
     failures += run_case({4096, ops::SlidingWindowMask::Causal}, 16, 4500);
+    // 16 query heads over 4 KV heads: half of the 32 over 8, what one of two tensor-parallel ranks
+    // runs of Muse Glimmer's DFlash2 drafter.
+    g_query_heads = 16;
+    g_kv_heads    = 4;
+    for (const auto mask : {ops::SlidingWindowMask::Symmetric, ops::SlidingWindowMask::Causal}) {
+        const Profile half{2048, mask};
+        failures += run_case(half, 1, 0);
+        failures += run_case(half, 8, 1);
+        failures += run_case(half, 8, 65, InputProfile::Random, 96, 5);
+        failures += run_case(half, 5, 2047);
+        failures += run_case(half, 8, 2048);
+        failures += run_case(half, 16, 5000);
+        failures += run_case(half, 2, 2048, InputProfile::WindowBoundary);
+        failures += run_batch_case(half);
+    }
     // 16 query heads over 2 KV heads (a query head group of 8, T up to 8): Qwen4-35B-A3B's DFlash2
     // drafter over its 2048 window, causal inside the block as its config declares, and symmetric.
     g_query_heads = 16;

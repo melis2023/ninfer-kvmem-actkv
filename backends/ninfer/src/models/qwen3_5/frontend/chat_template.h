@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -83,6 +84,8 @@ struct ChatPart {
     ChatPartKind kind = ChatPartKind::Text;
     std::string text;
     MediaData media;
+    // MessagePart::continues_previous.
+    bool continues_previous = false;
 
     static ChatPart text_part(std::string value) {
         ChatPart part;
@@ -188,9 +191,18 @@ public:
     // (Inkling, Qwen3.8), "off" (Qwen4), "no_think" (Hy4-Flash), or omitted.
     enum class DisableEffort : std::uint8_t { None, Off, NoThink, Omit };
 
+    // The role a developer message reaches the template with: its own, a system message's, or its
+    // own unless the render leaves the message out. A render that raises on the message's own role
+    // is repeated with the system one.
+    enum class DeveloperRole : std::uint8_t { Own, System, OwnThenSystem };
+
     [[nodiscard]] static CompiledChatTemplate
     resolve(std::string_view source, std::string source_name = "chat_template.jinja",
             nlohmann::ordered_json special_tokens = nlohmann::ordered_json::object());
+    // Renders with `fallback` the conversations that this text refuses, those with a system or
+    // developer message after the first message among them. The turns of one conversation may then
+    // come from either text, so the two have to write the same bytes for the same messages.
+    void set_fallback(CompiledChatTemplate fallback);
     [[nodiscard]] RenderedChat render(const std::vector<ChatMessage>& messages,
                                       ChatRenderOptions options         = {},
                                       const PreparationControl& control = {}) const;
@@ -212,9 +224,12 @@ private:
     // accepted one. Every bit is set until probing ends and whenever the probe cannot render.
     std::uint8_t accepted_efforts_ = 0x3f;
     DisableEffort disable_effort_ = DisableEffort::None;
+    // Found by rendering a developer message first and after an answer at resolve.
+    DeveloperRole developer_role_ = DeveloperRole::Own;
     // Found by rendering a one-message generation prompt with thinking off at resolve; spaced
     // when the probe cannot render.
     ReasoningLayout reasoning_layout_ = ReasoningLayout::Spaced;
+    std::shared_ptr<const CompiledChatTemplate> fallback_;
 };
 
 } // namespace ninfer::models::qwen3_5::frontend

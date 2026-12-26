@@ -78,8 +78,9 @@ void parsing() {
                judgement.messages[1].content.size() == 2 &&
                judgement.messages[1].content[0].text.ends_with("<Query>: q\n<Document>: ") &&
                judgement.messages[1].content[0].cache_boundary_after &&
-               judgement.messages[1].content[1].text == "b",
-           "the query ends the shared part at a cache boundary, the document follows it");
+               judgement.messages[1].content[1].text == "b" &&
+               judgement.messages[1].content[1].continues_previous,
+           "the query ends the shared part at a cache boundary, the document continues it");
     expect(judgement.enable_thinking == false && judgement.max_tokens == 1 && judgement.logprobs &&
                judgement.graft && judgement.graft->empty() &&
                judgement.readout_tokens == answers.tokens,

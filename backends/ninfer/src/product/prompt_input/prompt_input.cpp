@@ -1,6 +1,7 @@
 #include "product/prompt_input/prompt_input.h"
 
 #include "product/media_acquire/acquire.h"
+#include "product/prompt_input/tool_history.h"
 
 #include <nlohmann/json.hpp>
 
@@ -277,6 +278,8 @@ PromptInput prompt_from_messages_json(std::string_view json,
     for (std::size_t i = 0; i < root.size(); ++i) {
         input.messages.push_back(parse_message(root.at(i), i, vision_enabled));
     }
+    name_calls_without_ids(input.messages);
+    order_tool_results(input.messages);
     return input;
 }
 
@@ -323,6 +326,8 @@ void apply_structured_output_instruction(PromptInput& input,
     if (!input.messages.empty() && (input.messages.front().role == ChatRole::System ||
                                     input.messages.front().role == ChatRole::Developer)) {
         // Append a part so explicit boundaries inside the caller's instruction stay unchanged.
+        // Its text opens with a blank line of its own.
+        instruction.continues_previous = true;
         input.messages.front().parts.push_back(std::move(instruction));
     } else {
         ChatMessage system;

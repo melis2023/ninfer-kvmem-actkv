@@ -360,7 +360,8 @@ struct ToolCallParseDiagnostics {
     ToolCallParseFallbackReason fallback_reason = ToolCallParseFallbackReason::None;
     bool recovered                              = false;
     // Calls the recovery pass kept although the strict pass would not: an undeclared name, a
-    // parameter closed by its function, a call missing only its outer tag.
+    // parameter closed by its function, a call missing only its outer tag, or closing tags or
+    // brackets behind a whole array or object.
     std::uint32_t recovered_call_count = 0;
     // A call the recovery pass could not read either was replaced by a call to the reserved error
     // tool, so the client answers with an error and the model gets a turn to retry.
@@ -393,6 +394,10 @@ struct MessagePart {
     MessagePartKind kind = MessagePartKind::Text;
     std::string text;
     OwnedMedia media;
+    // The text goes on where the previous part's text ended: in a message without media nothing
+    // comes between the two, also in a format that separates parts (DeepSeek-V4.1, by a blank
+    // line).
+    bool continues_previous = false;
 };
 
 struct ChatMessage {
@@ -529,7 +534,7 @@ struct PromptCacheMarker {
     PromptCacheMarkerKind kind         = PromptCacheMarkerKind::SharedStablePrefix;
     SharedCandidateEvidence evidence   = SharedCandidateEvidence::ExplicitBoundary;
     PromptCacheMarkerLocation location = PromptCacheMarkerLocation::MessageBoundary;
-    // Byte count within the untrimmed leading System/Developer message.
+    // Byte count within the untrimmed text of the leading System/Developer message's parts.
     std::uint32_t leading_instruction_bytes = 0;
     std::uint32_t after_tool_count          = 0;
     // For MessagePartBoundary, after_message_count identifies the containing message using a

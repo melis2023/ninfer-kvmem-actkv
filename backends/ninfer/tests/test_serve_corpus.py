@@ -204,6 +204,8 @@ def test_selected_kv_reaches_server_and_is_verified(
         )
         validate = lambda: corpus.validate_server_start(event, spec, args.device)
     assert command[command.index("--kv-dtype") + 1] == kv_dtype
+    # Models draft by default, so a row without drafts has to say so.
+    assert command[command.index("--spec") + 1] == "none"
     assert validate() == ("instance", "bindings")
     engine["kv_cache"] = "bf16"
     with pytest.raises(corpus.CampaignError, match="configuration mismatch"):

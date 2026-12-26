@@ -48,10 +48,16 @@ __host__ __device__ unsigned char signature(int layer, int expert, int blob, std
     return static_cast<unsigned char>(x);
 }
 
-// Layer l's down blobs are `step` bytes shorter than layer l - 1's (Fixture).
+// Layer l's down blobs are `step` bytes shorter than layer l - 1's, and those of a layer's experts
+// `mix` bytes apart in turns of three (Fixture).
+__host__ __device__ std::uint64_t down_bytes(int layer, int expert, std::uint64_t step,
+                                             std::uint64_t mix) {
+    return kDown - std::uint64_t(layer) * step - std::uint64_t(expert % 3) * mix;
+}
+
 __global__ void inspect(const void* const* table, const std::int32_t* ids, int pairs, int layer,
                         unsigned long long* failures, unsigned long long* visited,
-                        std::uint64_t step = 256) {
+                        std::uint64_t step = 256, std::uint64_t mix = 0) {
     const int p = blockIdx.x;
     if (p >= pairs || ids[p] < 0) { return; }
     const int expert = ids[p];
@@ -59,7 +65,7 @@ __global__ void inspect(const void* const* table, const std::int32_t* ids, int p
     for (int b = 0; b < 2; ++b) {
         const auto* data = static_cast<const unsigned char*>(table[(b ? 3 : 2) * kExperts + expert]);
         if (!data) { if (!threadIdx.x) { atomicAdd(failures, 1ull); } continue; }
-        const auto bytes = b ? kDown - std::uint64_t(layer) * step : kGu;
+        const auto bytes = b ? down_bytes(layer, expert, step, mix) : kGu;
         // Every represented byte, its last byte, and every tail byte.
         for (std::uint64_t at = threadIdx.x; at < bytes; at += blockDim.x) {
             if (data[at] != signature(layer, expert, b, at)) { atomicAdd(failures, 1ull); }
@@ -108,12 +114,14 @@ __global__ void listed(const std::int32_t* set, int pairs, const std::int32_t* l
 
 // Four layers of sixteen experts, each a [gate; up] blob and a down blob whose layer l is `step`
 // bytes shorter than layer l - 1's: with the default step every layer's slots need their own room.
+// With a `mix` a layer's own experts need rooms of three sizes.
 struct Fixture {
     std::vector<std::unique_ptr<PinnedHostBuffer>> pinned;
     std::vector<ExpertDeliveryLayer> layers;
     std::vector<std::filesystem::path> paths;
 
-    explicit Fixture(bool disk, const std::filesystem::path& directory, std::uint64_t step = 256) {
+    explicit Fixture(bool disk, const std::filesystem::path& directory, std::uint64_t step = 256,
+                     std::uint64_t mix = 0) {
         std::array<std::ofstream, 2> output;
         if (disk) {
             for (int i = 0; i < 2; ++i) {
@@ -136,11 +144,12 @@ struct Fixture {
                     host[b] = static_cast<std::byte*>(pinned.back()->data());
                 }
             }
+            std::array<std::uint64_t, 2> at{};
             for (int e = 0; e < kExperts; ++e) {
                 std::vector<ExpertBlob> expert;
                 for (int b = 0; b < 2; ++b) {
                     ExpertBlob blob;
-                    blob.bytes     = b ? kDown - std::uint64_t(l) * step : kGu;
+                    blob.bytes     = b ? down_bytes(l, e, step, mix) : kGu;
                     blob.zero_tail = kTail;
                     std::vector<unsigned char> data(blob.bytes);
                     for (std::uint64_t i = 0; i < blob.bytes; ++i) { data[i] = signature(l, e, b, i); }
@@ -153,7 +162,8 @@ struct Fixture {
                         file_offsets[0] += split;
                         file_offsets[1] += blob.bytes - split;
                     } else {
-                        auto* target = host[b] + std::uint64_t(e) * blob.bytes;
+                        auto* target = host[b] + at[std::size_t(b)];
+                        at[std::size_t(b)] += blob.bytes;
                         std::memcpy(target, data.data(), data.size());
                         blob.pinned = target;
                         blob.pinned_region = reinterpret_cast<std::uintptr_t>(host[b]);
@@ -300,8 +310,8 @@ int preload_error(DeviceContext& device, const std::filesystem::path& path) {
 }
 
 int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesystem::path& path,
-        bool shifting = false) {
-    Fixture fixture(disk, path);
+        bool shifting = false, std::uint64_t mix = 0) {
+    Fixture fixture(disk, path, 256, mix);
     ExpertDeliveryOptions options;
     options.copy_kernel = copy_kernel;
     options.disk          = disk_reads;
@@ -318,12 +328,12 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
         for (int l = 0; l < kLayers; ++l) {
             const auto call = delivery.begin(l, static_cast<const std::int32_t*>(ids.p), kPairs, device.stream);
             inspect<<<kPairs, 32, 0, device.stream>>>(delivery.tables(l), call.cached_ids, kPairs, l,
-                static_cast<unsigned long long*>(failures.p), static_cast<unsigned long long*>(visited.p));
+                static_cast<unsigned long long*>(failures.p), static_cast<unsigned long long*>(visited.p), 256, mix);
             listed<<<1, 256, 0, device.stream>>>(call.cached_ids, kPairs, call.cached_experts,
                                                  static_cast<unsigned long long*>(failures.p));
             delivery.await(device.stream);
             inspect<<<kPairs, 32, 0, device.stream>>>(delivery.tables(l), call.missing_ids, kPairs, l,
-                static_cast<unsigned long long*>(failures.p), static_cast<unsigned long long*>(visited.p));
+                static_cast<unsigned long long*>(failures.p), static_cast<unsigned long long*>(visited.p), 256, mix);
             listed<<<1, 256, 0, device.stream>>>(call.missing_ids, kPairs, call.missing_experts,
                                                  static_cast<unsigned long long*>(failures.p));
             CUDA_CHECK(cudaGetLastError());
@@ -384,10 +394,10 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
                     (cache ? shifting || stats.promoted_bytes != 0
                            : stats.prefetched_layers != 0 && stats.bank_reuses != 0) &&
                     (!shifting || stats.evictions != 0);
-    std::printf("%s%s cache=%llu bad=%llu pairs=%llu hits=%llu misses=%llu evictions=%llu "
+    std::printf("%s%s%s cache=%llu bad=%llu pairs=%llu hits=%llu misses=%llu evictions=%llu "
                 "admissions=%llu bank_reuses=%llu prefetched=%llu read=%llu copied=%llu "
                 "promoted=%llu banks=%u %s\n",
-                disk_label(disk), shifting ? " shifting" : "", (unsigned long long)cache, bad,
+                disk_label(disk), shifting ? " shifting" : "", mix ? " mixed" : "", (unsigned long long)cache, bad,
                 count, (unsigned long long)stats.hits, (unsigned long long)stats.misses,
                 (unsigned long long)stats.evictions, (unsigned long long)stats.admissions,
                 (unsigned long long)stats.bank_reuses, (unsigned long long)stats.prefetched_layers,
@@ -473,7 +483,7 @@ int prompt_settle(DeviceContext& device, bool disk, std::uint32_t top_k,
     options.pair_capacity = kPairs;
     options.cache_bytes   = 6ULL << 20;
     options.top_k         = top_k;
-    options.tier          = {.every = 4, .decay = 0.75F, .min_gain = 1.5F, .gain_ratio = 1.5F};
+    options.tier          = {.every = 4, .decay = 0.75F};
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     // Expert e < 8 routed 100 - e times: a layer holds its lowest experts, the highest of them
     // coldest, so a settle replaces them highest first and never reaches 0 and 1.
@@ -581,7 +591,7 @@ int lent_landing(DeviceContext& device, bool disk, const std::filesystem::path& 
     std::vector<std::int32_t> held(slots);
     for (int e = 0; e < slots; ++e) { held[e] = e; }
     // Two passes fill both layers' slots; from the third the banks are lent, and layer 1's expert
-    // x, which the tier does not admit against experts its call routes, takes a lent slot.
+    // x takes a free lent slot before any expert leaves the cache.
     const int x = slots;
     for (int pass = 0; pass < 2; ++pass) {
         call(0, held);
@@ -752,8 +762,8 @@ int admission_boundaries(DeviceContext& device) {
 }
 
 // Two layers of twelve experts with a four-slot cache, every call narrow: misses fill the free
-// slots; once they are full, a miss enters only when its routes beat a cold expert its call does
-// not route by the tier's gain.
+// slots; once they are full, a miss takes the slot of the coldest expert of either layer, by routes
+// and age, that its call does not route.
 int tier_policy(DeviceContext& device) {
     constexpr int experts = 12, slots = 4;
     std::vector<std::unique_ptr<PinnedHostBuffer>> sources;
@@ -772,7 +782,8 @@ int tier_policy(DeviceContext& device) {
     options.copy_kernel = copy_kernel;
     options.pair_capacity = 64;
     options.cache_bytes = slots * 256;
-    options.tier.every = 1; // a round at every pass
+    options.lend_banks    = false;
+    options.tier.every    = 0; // admissions only
     ExpertDelivery delivery(device.rank(0), {}, layers, options);
     if (delivery.memory().cache_slots != slots) { throw std::runtime_error("tier: slot count"); }
     DeviceBuffer ids(64 * 4);
@@ -796,21 +807,23 @@ int tier_policy(DeviceContext& device) {
     call(0, {0, 1});
     auto stats = call(1, {0, 1});
     expect(stats.admissions == 4 && stats.evictions == 0, "free slots take every miss");
-    // Pass 2: one pair of a new expert does not beat a held expert's route by 1.5.
+    // Pass 2 routes layer 0's experts again: a new one takes the slot of layer 1's expert 0.
     call(0, {0, 1});
     stats = call(0, {2});
-    expect(stats.evictions == 0 && stats.admissions == 4, "a weak miss stays out of a full cache");
-    stats = call(1, {0, 1});
-    // Pass 3: twenty pairs of expert 3 beat the coldest expert its call does not route.
-    stats = call(0, std::vector<std::int32_t>(20, 3));
-    expect(stats.evictions == 1 && stats.admissions == 5, "a strong miss takes the coldest slot");
-    const auto after = call(0, std::vector<std::int32_t>(20, 3));
-    expect(after.pair_hits - stats.pair_hits == 20, "the admitted expert hits");
-    // The slots serve every layer: a strong miss of layer 1, whose call routes its own held
-    // experts, takes the slot of layer 0's cold expert 1.
-    stats = call(1, {0, 1, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9});
-    expect(stats.evictions == 2 && call(0, {1}).misses == stats.misses + 1,
-           "a strong miss takes another layer's cold expert");
+    expect(stats.evictions == 1 && stats.admissions == 5, "a miss takes the coldest slot");
+    auto after = call(1, {1});
+    expect(after.hits - stats.hits == 1 && after.evictions == 1, "one expert left");
+    // Pass 3: every expert layer 0 holds was routed in this pass, expert 2 the fewest times, and
+    // layer 1's call routes its own expert 1.
+    stats = call(0, {0, 1, 2});
+    expect(stats.hits - after.hits == 3, "the admitted expert hits");
+    after = call(1, {1, 9});
+    expect(after.hits - stats.hits == 1 && after.evictions == 2 && after.admissions == 6,
+           "a miss never takes a slot of its call's experts");
+    stats = call(0, {0, 1});
+    expect(stats.hits - after.hits == 2, "the experts routed more often stay");
+    stats = call(1, {1, 9});
+    expect(stats.hits - after.hits == 4 && stats.evictions == 2, "layer 1 holds its two");
     std::printf("tier policy admissions=%llu evictions=%llu hits=%llu %s\n",
                 (unsigned long long)stats.admissions, (unsigned long long)stats.evictions,
                 (unsigned long long)stats.pair_hits, failures ? "FAIL" : "PASS");
@@ -869,10 +882,11 @@ __global__ void partition(const std::int32_t* ids, const std::int32_t* cached, c
 // (`routed` ten of the sixteen experts) leave the CPU its share too and bring in no other layer's
 // bank.
 int cpu_share(DeviceContext& device, bool disk, double share, const std::filesystem::path& path,
-              int routed = 6) {
+              int routed = 6, std::uint64_t staging_bytes = 0) {
     Fixture fixture(disk, path);
     PairEcho echo;
     ExpertDeliveryOptions options;
+    if (staging_bytes != 0) { options.staging_bytes = staging_bytes; }
     options.copy_kernel = copy_kernel;
     options.disk              = disk_reads;
     options.pair_capacity = kPairs;
@@ -1037,9 +1051,61 @@ int elastic_cache(DeviceContext& device, bool disk, const std::filesystem::path&
            "everything goes back");
     const auto empty = replay(0, 5);
     expect(empty.hits == 0 && empty.misses == kLayers * 5, "an empty cache serves from the banks");
+    // Then the second bank goes too, never the last.
+    const auto bank = full.bank_bytes / 2;
+    expect(full.banks == 2 && delivery.make_room(bank) == bank && delivery.make_room(1) == 0 &&
+               delivery.memory().banks == 1 && delivery.memory().bank_bytes == bank,
+           "an empty cache makes room with its second bank");
+    const auto one = replay(0, 5);
+    expect(one.hits == 0 && one.misses == kLayers * 5, "one bank serves every miss");
     const auto grown = delivery.grow_cache();
-    expect(grown != 0 && delivery.memory().cache_slots == kLayers * kExperts, "growing takes it back");
-    replay(0, 5);
+    expect(grown == bank + full.cache_bytes &&
+               delivery.memory().cache_slots == kLayers * kExperts && delivery.memory().banks == 2,
+           "growing takes both back");
+    {
+        // What the bank frees beyond the request stays in slots, and the bank returns from free
+        // memory that comes in pieces smaller than it is.
+        const auto wanted = full.cache_bytes + 1;
+        const auto room   = delivery.make_room(wanted);
+        const auto fewer  = delivery.memory();
+        expect(room >= wanted && room < wanted + granule && fewer.banks == 1 && fewer.cache_slots != 0,
+               "the slots keep what the bank frees beyond the request");
+        replay(0, 5);
+        const auto piece = [&] {
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            delivery.set_keep_free_bytes(free - granule - granule / 2);
+            delivery.grow_cache();
+            return delivery.memory();
+        };
+        const auto first = piece();
+        expect(first.banks == 1 && first.cache_slots > fewer.cache_slots, "a piece becomes slots");
+        const auto second = piece();
+        expect(second.banks == 2 && second.cache_slots != 0 && second.cache_slots < first.cache_slots,
+               "with enough of them the bank returns");
+        replay(0, 5);
+        delivery.set_keep_free_bytes(options.keep_free_bytes);
+        delivery.grow_cache();
+        expect(delivery.memory().cache_slots == kLayers * kExperts && delivery.memory().banks == 2,
+               "and the slots again");
+    }
+    {
+        // Idle memory changes hands: the slots pay only for what the device lacks.
+        const auto held = delivery.memory().cache_bytes;
+        expect(delivery.give_way(granule) == 0 && delivery.memory().cache_bytes == held,
+               "free memory spares the slots");
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        delivery.set_keep_free_bytes(total);
+        const auto given = delivery.give_way(granule);
+        expect(given >= granule && delivery.memory().cache_bytes == held - given,
+               "without any the slots give way");
+        delivery.set_keep_free_bytes(options.keep_free_bytes);
+        delivery.grow_cache();
+        expect(delivery.memory().cache_slots == kLayers * kExperts, "and come back");
+    }
+    // A copy that has not landed when the next call starts serves only a later one.
+    for (int i = 0; i < 4; ++i) { replay(0, 5); }
     const auto again = replay(0, 5);
     expect(again.hits == kLayers * 5, "the grown slots fill and hit");
     const auto* addresses = delivery.tables(0);
@@ -1165,7 +1231,7 @@ int lent_banks(DeviceContext& device, bool disk, const std::filesystem::path& pa
 
 // Every pair's expert at its table entry: its first, middle and last byte of blob 0.
 __global__ void sampled(const void* const* table, const std::int32_t* ids, int pairs, int layer,
-                        std::uint64_t bytes, unsigned long long* failures) {
+                        std::uint64_t even, std::uint64_t odd, unsigned long long* failures) {
     const int p = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (p >= pairs || ids[p] < 0) { return; }
     const auto* data = static_cast<const unsigned char*>(table[ids[p]]);
@@ -1173,38 +1239,45 @@ __global__ void sampled(const void* const* table, const std::int32_t* ids, int p
         atomicAdd(failures, 1ull);
         return;
     }
+    const std::uint64_t bytes = ids[p] % 2 ? odd : even; // by the expert's number
     const std::uint64_t at[3]{0, bytes / 2, bytes - 1};
     for (const auto a : at) {
         if (data[a] != signature(layer, ids[p], 0, a)) { atomicAdd(failures, 1ull); }
     }
 }
 
-// Layers of two sizes, 64 KiB experts in layers 0 and 1 and 32 KiB ones in layers 2 and 3, 64
-// each: the cache gives every layer as many slots, each its own size, and an expert enters only a
-// slot of its size. An explicit cache of eight slots per layer holds 32 slots where slots of the
-// largest expert would hold 24; once every layer's eight experts fill them, a strong miss of layer
-// 2 takes a slot of its own pool and layers 0 and 1 keep theirs. An elastic cache of every expert
+// Experts of two sizes, 64 per layer: 64 KiB in layers 0 and 1 and 32 KiB in layers 2 and 3, or
+// with `mixed` 32 KiB for the even experts of every layer and 64 KiB for the odd ones. The cache
+// gives both sizes slots for the same share of their experts, and an expert enters only a slot of
+// its size. An explicit cache of eight slots per layer holds 32 slots where slots of the largest
+// expert would hold 24; once every layer's eight experts fill them, a miss of layer 2 takes a slot
+// of its own pool and the experts of the other size keep theirs. An elastic cache of every expert
 // gives back at least what is asked and keeps each layer's routed experts; it gives back
-// everything and takes it again. Every pair reads its expert's bytes.
-int slot_pools(DeviceContext& device) {
+// everything and takes it again. Every pair reads its expert's bytes, in calls of every expert too.
+int slot_pools(DeviceContext& device, bool mixed) {
     constexpr int layer_count = 4, experts = 64;
-    const auto size = [](int layer) { return std::uint64_t(layer < 2 ? 65536 : 32768); };
+    const auto size = [mixed](int layer, int expert) {
+        return std::uint64_t((mixed ? expert % 2 != 0 : layer < 2) ? 65536 : 32768);
+    };
     std::vector<std::unique_ptr<PinnedHostBuffer>> sources;
     std::vector<ExpertDeliveryLayer> layers(layer_count);
     for (int l = 0; l < layer_count; ++l) {
         auto& layer   = layers[std::size_t(l)];
         layer.aliases = {{0, 0}};
-        sources.push_back(std::make_unique<PinnedHostBuffer>(std::size_t(experts * size(l))));
+        std::uint64_t total = 0;
+        for (int e = 0; e < experts; ++e) { total += size(l, e); }
+        sources.push_back(std::make_unique<PinnedHostBuffer>(std::size_t(total)));
         auto* base = static_cast<std::byte*>(sources.back()->data());
+        auto* data = base;
         for (int e = 0; e < experts; ++e) {
-            auto* data = base + std::uint64_t(e) * size(l);
-            for (std::uint64_t at = 0; at < size(l); ++at) {
+            for (std::uint64_t at = 0; at < size(l, e); ++at) {
                 data[at] = std::byte(signature(l, e, 0, at));
             }
             layer.experts.push_back(
                 {ExpertBlob{.pinned        = data,
                             .pinned_region = reinterpret_cast<std::uintptr_t>(base),
-                            .bytes         = size(l)}});
+                            .bytes         = size(l, e)}});
+            data += size(l, e);
         }
     }
     int failures      = 0;
@@ -1224,11 +1297,13 @@ int slot_pools(DeviceContext& device) {
             delivery.begin(std::size_t(layer), static_cast<const std::int32_t*>(ids.p),
                            std::uint32_t(routed.size()), device.stream);
         sampled<<<1, 64, 0, device.stream>>>(delivery.tables(std::size_t(layer)), call.cached_ids,
-                                             int(routed.size()), layer, size(layer),
+                                             int(routed.size()), layer, size(layer, 0),
+                                             size(layer, 1),
                                              static_cast<unsigned long long*>(bad.p));
         delivery.await(device.stream);
         sampled<<<1, 64, 0, device.stream>>>(delivery.tables(std::size_t(layer)), call.missing_ids,
-                                             int(routed.size()), layer, size(layer),
+                                             int(routed.size()), layer, size(layer, 0),
+                                             size(layer, 1),
                                              static_cast<unsigned long long*>(bad.p));
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaStreamSynchronize(device.stream));
@@ -1236,6 +1311,8 @@ int slot_pools(DeviceContext& device) {
         return delivery.stats() - before;
     };
     const std::vector<std::int32_t> eight{0, 1, 2, 3, 4, 5, 6, 7};
+    std::vector<std::int32_t> every(experts);
+    for (int e = 0; e < experts; ++e) { every[std::size_t(e)] = e; }
     const auto pass = [&](ExpertDelivery& delivery) {
         ExpertDeliveryStats total;
         for (int l = 0; l < layer_count; ++l) { total = total + run_call(delivery, l, eight); }
@@ -1245,17 +1322,29 @@ int slot_pools(DeviceContext& device) {
         ExpertDeliveryOptions options;
         options.copy_kernel = copy_kernel;
         options.pair_capacity = 64;
-        options.cache_bytes   = 2 * 8 * size(0) + 2 * 8 * size(2);
+        options.cache_bytes   = 16 * 65536 + 16 * 32768;
         options.lend_banks    = false;
         options.tier.every    = 0; // admissions only
         ExpertDelivery delivery(device.rank(0), {}, layers, options);
-        expect(delivery.memory().cache_slots == 32, "eight slots of its own size for every layer");
+        expect(delivery.memory().cache_slots == 32, "sixteen slots of each size");
         expect(pass(delivery).admissions == 32, "every layer's eight experts enter free slots");
         expect(pass(delivery).hits == 32, "and hit");
-        const auto strong = run_call(delivery, 2, std::vector<std::int32_t>(20, 9));
-        expect(strong.admissions == 1 && strong.evictions == 1, "a strong miss takes a slot");
-        const auto rest = pass(delivery);
-        expect(rest.hits == 31 && rest.misses == 1, "it took one of its own size");
+        // Of layer 2: 32 KiB, or with mixed layers 64 KiB.
+        const auto miss = run_call(delivery, 2, {9});
+        expect(miss.admissions == 1 && miss.evictions == 1, "a miss takes a slot");
+        ExpertDeliveryStats others, own;
+        if (mixed) {
+            for (int l = 0; l < layer_count; ++l) {
+                others = others + run_call(delivery, l, {0, 2, 4, 6});
+            }
+            for (int l = 0; l < layer_count; ++l) {
+                own = own + run_call(delivery, l, {1, 3, 5, 7});
+            }
+        } else {
+            for (int l = 0; l < 2; ++l) { others = others + run_call(delivery, l, eight); }
+            for (int l = 2; l < 4; ++l) { own = own + run_call(delivery, l, eight); }
+        }
+        expect(others.hits == 16 && own.misses != 0, "it took one of its own size");
     }
     {
         ExpertDeliveryOptions options;
@@ -1282,16 +1371,118 @@ int slot_pools(DeviceContext& device) {
         expect(delivery.memory().cache_slots == 0 && delivery.memory().cache_bytes == 0,
                "everything goes back");
         expect(pass(delivery).hits == 0, "an empty cache serves from the banks");
+        for (int l = 0; l < layer_count; ++l) {
+            expect(run_call(delivery, l, every).misses == experts, "and a call of every expert");
+        }
         expect(delivery.grow_cache() == full.cache_bytes &&
                    delivery.memory().cache_slots == full.cache_slots,
                "growing takes it back");
         pass(delivery);
         expect(pass(delivery).hits == 32, "the grown slots fill and hit");
     }
+    {
+        // A bank lent to narrow calls goes back to the device with the experts in its slots.
+        ExpertDeliveryOptions options;
+        options.copy_kernel   = copy_kernel;
+        options.pair_capacity = 64;
+        options.cache_bytes   = 0;
+        options.elastic       = true;
+        ExpertDelivery delivery(device.rank(0), {}, layers, options);
+        for (int p = 0; p < 4; ++p) { pass(delivery); }
+        const auto full = delivery.memory();
+        expect(full.banks == 2 && full.lent_slots != 0 && pass(delivery).misses == 0,
+               "two lent banks hold the routed experts");
+        expect(delivery.make_room(1) == full.bank_bytes / 2 &&
+                   delivery.memory().lent_slots == full.lent_slots / 2,
+               "one goes back");
+        for (int p = 0; p < 3; ++p) { pass(delivery); }
+        for (int l = 0; l < layer_count; ++l) { run_call(delivery, l, every); }
+        expect(delivery.grow_cache() == full.bank_bytes / 2 && delivery.memory().banks == 2,
+               "and comes again");
+        for (int l = 0; l < layer_count; ++l) { run_call(delivery, l, every); }
+        for (int p = 0; p < 4; ++p) { pass(delivery); }
+        expect(delivery.memory().lent_slots == full.lent_slots, "both are lent again");
+    }
     unsigned long long wrong = 0;
     bad.copy_to_host(&wrong, 8);
     expect(wrong == 0, "every pair reads its expert");
-    std::printf("slot pools bad=%llu %s\n", wrong, failures ? "FAIL" : "PASS");
+    std::printf("slot pools%s bad=%llu %s\n", mixed ? " of mixed layers" : "", wrong,
+                failures ? "FAIL" : "PASS");
+    return failures ? 1 : 0;
+}
+
+// Lent banks where one of a layer's 64 experts takes 64 KiB and the others 16 KiB. Packed, a layer
+// fills 1,072 KiB, sixteen slots of the widest expert; a bank lent to narrow calls has room for half
+// of the layer's experts, and a call of every expert takes it back. Every pair reads its expert's
+// bytes.
+int lent_uneven(DeviceContext& device) {
+    constexpr int layer_count = 4, experts = 64;
+    const auto size = [](int expert) { return std::uint64_t(expert == 1 ? 65536 : 16384); };
+    std::vector<std::unique_ptr<PinnedHostBuffer>> sources;
+    std::vector<ExpertDeliveryLayer> layers(layer_count);
+    for (int l = 0; l < layer_count; ++l) {
+        auto& layer   = layers[std::size_t(l)];
+        layer.aliases = {{0, 0}};
+        sources.push_back(std::make_unique<PinnedHostBuffer>(std::size_t(63 * 16384 + 65536)));
+        auto* base = static_cast<std::byte*>(sources.back()->data());
+        auto* data = base;
+        for (int e = 0; e < experts; ++e) {
+            for (std::uint64_t at = 0; at < size(e); ++at) {
+                data[at] = std::byte(signature(l, e, 0, at));
+            }
+            layer.experts.push_back(
+                {ExpertBlob{.pinned        = data,
+                            .pinned_region = reinterpret_cast<std::uintptr_t>(base),
+                            .bytes         = size(e)}});
+            data += size(e);
+        }
+    }
+    ExpertDeliveryOptions options;
+    options.copy_kernel   = copy_kernel;
+    options.pair_capacity = experts;
+    options.cache_bytes   = 0;
+    ExpertDelivery delivery(device.rank(0), {}, layers, options);
+    DeviceBuffer ids(experts * 4), bad(8);
+    bad.fill();
+    const auto pass = [&](int count) {
+        std::vector<std::int32_t> routed(experts, -1);
+        for (int e = 0; e < count; ++e) { routed[std::size_t(e)] = e; }
+        ids.copy_from_host(routed.data(), ids.bytes);
+        const auto before = delivery.stats();
+        for (int l = 0; l < layer_count; ++l) {
+            const auto call = delivery.begin(std::size_t(l), static_cast<const std::int32_t*>(ids.p),
+                                             std::uint32_t(count), device.stream);
+            // The widest expert's first 16 KiB with the others'.
+            sampled<<<1, 64, 0, device.stream>>>(delivery.tables(std::size_t(l)), call.cached_ids,
+                                                 count, l, size(0), size(3),
+                                                 static_cast<unsigned long long*>(bad.p));
+            delivery.await(device.stream);
+            sampled<<<1, 64, 0, device.stream>>>(delivery.tables(std::size_t(l)), call.missing_ids,
+                                                 count, l, size(0), size(3),
+                                                 static_cast<unsigned long long*>(bad.p));
+            CUDA_CHECK(cudaGetLastError());
+        }
+        delivery.drain();
+        return delivery.stats() - before;
+    };
+    int failures      = 0;
+    const auto expect = [&](bool condition, const char* what) {
+        if (!condition) {
+            std::printf("lent banks of uneven experts: %s\n", what);
+            ++failures;
+        }
+    };
+    for (int i = 0; i < 3; ++i) { pass(8); }
+    const auto lent = delivery.memory().lent_slots;
+    expect(lent == delivery.memory().banks * experts / 2, "each bank lends half a layer's slots");
+    expect(pass(8).hits == layer_count * 8, "and its slots hit");
+    expect(pass(experts).lent_evictions != 0 && delivery.memory().lent_slots == 0,
+           "a call of every expert takes them back");
+    unsigned long long wrong = 0;
+    bad.copy_to_host(&wrong, 8);
+    expect(wrong == 0, "every pair reads its expert");
+    std::printf("lent banks of uneven experts slots=%u bad=%llu %s\n", lent, wrong,
+                failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }
 
@@ -1450,13 +1641,17 @@ int main(int argc, char** argv) {
             if (argc == 2 && std::string(argv[1]) == "--preload-only") { continue; }
             failures += admission_boundaries(device);
             failures += tier_policy(device);
-            failures += slot_pools(device);
+            for (const bool mixed : {false, true}) { failures += slot_pools(device, mixed); }
+            failures += lent_uneven(device);
             failures += alignment(device);
             for (bool disk : {false, true}) {
                 for (auto cache : {0ULL, 6ULL << 20, 64ULL << 20}) {
                     failures += run(device, disk, cache, path);
                 }
                 failures += run(device, disk, 6ULL << 20, path, true);
+                for (auto cache : {0ULL, 6ULL << 20}) {
+                    failures += run(device, disk, cache, path, cache != 0, 256);
+                }
                 for (const double share : {0.5, 1.0}) {
                     for (const int routed : {6, 10}) {
                         failures += cpu_share(device, disk, share, path, routed);
@@ -1476,6 +1671,8 @@ int main(int argc, char** argv) {
                 for (auto cache : {0ULL, 6ULL << 20}) { failures += run(device, true, cache, path); }
                 failures += run(device, true, 6ULL << 20, path, true);
                 failures += cpu_share(device, true, 0.5, path);
+                // The share's reads join the last of many parts.
+                failures += cpu_share(device, true, 0.5, path, 6, 4096);
                 failures += lent_banks(device, true, path);
                 failures += span_prefetch(device, true, path);
             }

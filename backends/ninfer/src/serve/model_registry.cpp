@@ -31,9 +31,19 @@ const char* model_state_name(ModelState state) noexcept {
     return "unloaded";
 }
 
+void EngineModelService::suspend() {
+    try {
+        (void)service_->suspend(true);
+    } catch (const RequestError& error) {
+        if (error.kind() == RequestErrorKind::Overloaded) { throw ModelBusy(error.what()); }
+        throw;
+    }
+}
+
 ModelRegistry::ModelRegistry(std::vector<ModelDefinition> models, RegistryPolicy policy,
-                             ModelServiceFactory factory, bool router)
-    : policy_(policy), factory_(std::move(factory)), router_(router) {
+                             ModelServiceFactory factory, bool router, SleepFailure sleep_failure)
+    : policy_(policy), factory_(std::move(factory)), sleep_failure_(std::move(sleep_failure)),
+      router_(router) {
     if (models.empty()) { throw std::invalid_argument("a server needs at least one model"); }
     const std::string model = models.front().id;
     for (ModelDefinition& definition : models) {
@@ -205,6 +215,33 @@ void ModelRegistry::put_to_sleep_locked(std::unique_lock<std::mutex>& lock, std:
     publish_locked(index);
 }
 
+ModelRegistry::Sleep ModelRegistry::try_sleep_locked(std::unique_lock<std::mutex>& lock,
+                                                     std::size_t index) {
+    std::string error = "unknown error";
+    try {
+        put_to_sleep_locked(lock, index);
+        return Sleep::Done;
+    } catch (const ModelBusy&) {
+        return Sleep::Busy;
+    } catch (const std::exception& failure) { error = failure.what(); } catch (...) {
+    }
+    if (sleep_failure_) { sleep_failure_(models_[index].definition.id, error); }
+    return Sleep::Failed;
+}
+
+bool ModelRegistry::retire_locked(std::unique_lock<std::mutex>& lock, std::size_t index) {
+    switch (try_sleep_locked(lock, index)) {
+    case Sleep::Done:
+        return true;
+    case Sleep::Busy:
+        return false;
+    case Sleep::Failed:
+        break;
+    }
+    unload_locked(lock, index);
+    return true;
+}
+
 void ModelRegistry::unload_locked(std::unique_lock<std::mutex>& lock, std::size_t index) {
     Slot& slot = models_[index];
     slot.state = ModelState::Unloading;
@@ -221,8 +258,19 @@ void ModelRegistry::unload_locked(std::unique_lock<std::mutex>& lock, std::size_
     publish_locked(index);
 }
 
+bool ModelRegistry::wait_locked(std::unique_lock<std::mutex>& lock, const Waiting& waiting,
+                                Clock::time_point wake) {
+    if (waiting.cancelled != nullptr && *waiting.cancelled) {
+        wake = std::min(wake, Clock::now() + policy_.client_poll);
+    }
+    return changed_.wait_until(lock, std::min(wake, waiting.deadline)) !=
+               std::cv_status::timeout ||
+           Clock::now() < waiting.deadline;
+}
+
 bool ModelRegistry::make_room_locked(std::unique_lock<std::mutex>& lock, std::size_t keep,
-                                     Clock::time_point deadline) {
+                                     const Waiting& waiting) {
+    const Clock::time_point deadline  = waiting.deadline;
     const Clock::time_point switch_at = Clock::now() + policy_.switch_after;
     // The model this request drained, which it gives back should it stop waiting.
     std::optional<std::size_t> drained;
@@ -238,7 +286,7 @@ bool ModelRegistry::make_room_locked(std::unique_lock<std::mutex>& lock, std::si
         return false;
     };
     for (;;) {
-        if (stopping_) { return give_up(); }
+        if (stopping_ || waiting.gone()) { return give_up(); }
         // Another request for the same model got there first: the caller waits for its load.
         const ModelState wanted = models_[keep].state;
         if (wanted == ModelState::Loading || wanted == ModelState::Loaded) {
@@ -248,10 +296,7 @@ bool ModelRegistry::make_room_locked(std::unique_lock<std::mutex>& lock, std::si
         // The room a drained model leaves belongs to the model it was drained for: another
         // request waits until that one has taken it.
         if (reserved_ && *reserved_ != keep) {
-            if (changed_.wait_until(lock, deadline) == std::cv_status::timeout &&
-                Clock::now() >= deadline) {
-                return false;
-            }
+            if (!wait_locked(lock, waiting, deadline)) { return give_up(); }
             continue;
         }
         if (policy_.models_max == 0 || loaded_count_locked() < policy_.models_max) {
@@ -268,22 +313,14 @@ bool ModelRegistry::make_room_locked(std::unique_lock<std::mutex>& lock, std::si
             if (!victim || slot.last_used < models_[*victim].last_used) { victim = index; }
         }
         if (victim) {
-            if (models_[*victim].service->suspendable()) {
-                try {
-                    put_to_sleep_locked(lock, *victim);
-                } catch (...) {
-                    // Its Engine is still settling the request that just let go of it; look again
-                    // shortly rather than spin.
-                    const auto retry =
-                        std::min(deadline, Clock::now() + std::chrono::milliseconds(50));
-                    if (changed_.wait_until(lock, retry) == std::cv_status::timeout &&
-                        Clock::now() >= deadline) {
-                        return false;
-                    }
-                }
-                continue;
+            if (!models_[*victim].service->suspendable()) {
+                unload_locked(lock, *victim);
+            } else if (!retire_locked(lock, *victim) &&
+                       !wait_locked(lock, waiting,
+                                    Clock::now() + std::chrono::milliseconds(50))) {
+                // Its Engine still settled the request that had just let go of it.
+                return give_up();
             }
-            unload_locked(lock, *victim);
             continue;
         }
         // Every loaded model is busy. Past switch_after, drain the least recently used one loaded
@@ -316,32 +353,45 @@ bool ModelRegistry::make_room_locked(std::unique_lock<std::mutex>& lock, std::si
                 wake = std::min(deadline, switch_at);
             }
         }
-        if (changed_.wait_until(lock, wake) == std::cv_status::timeout &&
-            Clock::now() >= deadline) {
-            return give_up();
-        }
+        if (!wait_locked(lock, waiting, wake)) { return give_up(); }
     }
 }
 
-void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::size_t index) {
-    const Clock::time_point deadline = Clock::now() + policy_.room_timeout;
+void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::size_t index,
+                                       const std::function<bool()>& cancelled) {
+    const Waiting waiting{.deadline  = Clock::now() + policy_.room_timeout,
+                          .cancelled = &cancelled};
+    // The attempts over before this request came. A later one that fails answers it too; only a
+    // request that comes after the failure loads the model again.
+    const std::uint64_t before =
+        models_[index].attempts - (models_[index].state == ModelState::Loading ? 1 : 0);
+    const auto load_error = [this, index] {
+        return ModelLoadFailed("model '" + models_[index].definition.id +
+                               "' failed to load: " + models_[index].last_error);
+    };
     for (;;) {
         Slot& slot = models_[index];
         if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
         if (slot.state == ModelState::Loaded) { return; }
+        if (slot.failed_attempt > before) { throw load_error(); }
+        if (waiting.gone()) { throw ModelWaitCancelled("the client left"); }
         if (slot.state == ModelState::Loading || slot.state == ModelState::Unloading) {
-            if (changed_.wait_until(lock, deadline) == std::cv_status::timeout) {
+            if (!wait_locked(lock, waiting, waiting.deadline)) {
                 throw ModelLoadFailed("model '" + slot.definition.id + "' did not become ready");
             }
             continue;
         }
         const bool waking = slot.state == ModelState::Sleeping;
-        if (!make_room_locked(lock, index, deadline)) {
+        if (!make_room_locked(lock, index, waiting)) {
+            if (waiting.gone()) { throw ModelWaitCancelled("the client left"); }
             throw ModelLoadFailed("no room to load model '" + slot.definition.id +
                                   "': every loaded model is busy");
         }
         if (slot.state != ModelState::Unloaded && slot.state != ModelState::Sleeping) { continue; }
-        slot.state = ModelState::Loading;
+        // Another request's load came and failed while this one waited for room.
+        if (slot.failed_attempt > before) { continue; }
+        const std::uint64_t attempt = ++slot.attempts;
+        slot.state                  = ModelState::Loading;
         publish_locked(index);
         ModelService* const sleeping     = waking ? slot.service.get() : nullptr;
         const ModelDefinition definition = slot.definition;
@@ -358,16 +408,16 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
         lock.lock();
         Slot& done = models_[index];
         if (failure) {
-            done.state  = waking ? ModelState::Sleeping : ModelState::Unloaded;
-            done.failed = true;
+            done.state          = waking ? ModelState::Sleeping : ModelState::Unloaded;
+            done.failed         = true;
+            done.failed_attempt = attempt;
             try {
                 std::rethrow_exception(failure);
             } catch (const std::exception& error) { done.last_error = error.what(); } catch (...) {
                 done.last_error = "unknown error";
             }
             publish_locked(index);
-            throw ModelLoadFailed("model '" + definition.id +
-                                  "' failed to load: " + done.last_error);
+            throw load_error();
         }
         if (created) { done.service = std::move(created); }
         done.state  = ModelState::Loaded;
@@ -380,7 +430,8 @@ void ModelRegistry::make_loaded_locked(std::unique_lock<std::mutex>& lock, std::
 }
 
 ModelRegistry::Lease ModelRegistry::acquire(std::string_view model, std::optional<bool> autoload,
-                                            const std::vector<PrefixMark>& marks) {
+                                            const std::vector<PrefixMark>& marks,
+                                            const std::function<bool()>& cancelled) {
     std::unique_lock lock(mutex_);
     const std::size_t index = copy_locked(require_locked(model), marks);
     Slot& slot              = models_[index];
@@ -389,10 +440,12 @@ ModelRegistry::Lease ModelRegistry::acquire(std::string_view model, std::optiona
     }
     if (slot.state == ModelState::Loaded && slot.draining) {
         // It makes way for a waiting model first, then loads again for this request.
-        const Clock::time_point deadline = Clock::now() + policy_.room_timeout;
+        const Waiting waiting{.deadline  = Clock::now() + policy_.room_timeout,
+                              .cancelled = &cancelled};
         while (slot.state == ModelState::Loaded && slot.draining) {
             if (stopping_) { throw ModelLoadFailed("the server is stopping"); }
-            if (changed_.wait_until(lock, deadline) == std::cv_status::timeout) {
+            if (waiting.gone()) { throw ModelWaitCancelled("the client left"); }
+            if (!wait_locked(lock, waiting, waiting.deadline)) {
                 throw ModelLoadFailed("model '" + slot.definition.id +
                                       "' is making way for another model");
             }
@@ -403,7 +456,7 @@ ModelRegistry::Lease ModelRegistry::acquire(std::string_view model, std::optiona
             throw ModelNotLoaded("model '" + slot.definition.id + "' is " +
                                  model_state_name(slot.state) + " and autoload is off");
         }
-        make_loaded_locked(lock, index);
+        make_loaded_locked(lock, index, cancelled);
     }
     Slot& ready = models_[index];
     ++ready.leases;
@@ -421,6 +474,7 @@ void ModelRegistry::release(std::size_t index, bool use) noexcept {
         if (use) {
             if (slot.requests != 0) { --slot.requests; }
             slot.last_used = Clock::now();
+            slot.sleepless = false;
         }
     }
     changed_.notify_all();
@@ -496,7 +550,8 @@ ModelStatusSnapshot ModelRegistry::snapshot_locked(const Slot& slot) const {
                                .last_used  = slot.last_used,
                                .held       = slot.held,
                                .draining   = slot.draining,
-                               .copy_of    = slot.definition.copy_of};
+                               .copy_of    = slot.definition.copy_of,
+                               .max_context = slot.definition.options.max_context};
 }
 
 std::vector<ModelStatusSnapshot> ModelRegistry::status() const {
@@ -567,10 +622,11 @@ void ModelRegistry::idle_loop() {
                         "the model's Engine failed; it loads again on the next request";
                     unload_locked(lock, index);
                 } else if (slot.state == ModelState::Loaded && policy_.sleep_idle.count() > 0 &&
-                           idle >= policy_.sleep_idle && slot.service->suspendable()) {
-                    put_to_sleep_locked(lock, index);
+                           idle >= policy_.sleep_idle && slot.service->suspendable() &&
+                           !slot.sleepless) {
+                    slot.sleepless = try_sleep_locked(lock, index) == Sleep::Failed;
                 } else if ((slot.state == ModelState::Loaded ||
-                            slot.state == ModelState::Sleeping) &&
+                            (slot.state == ModelState::Sleeping && !slot.held)) &&
                            policy_.unload_idle.count() > 0 && idle >= policy_.unload_idle) {
                     unload_locked(lock, index);
                 }

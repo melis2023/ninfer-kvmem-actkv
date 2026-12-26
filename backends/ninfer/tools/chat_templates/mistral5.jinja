@@ -39,7 +39,7 @@
     tool results whose ids each answer one call of the assistant before them follows the calls'
     order. -#}
 {%- set history = namespace(last_user=-1) -%}
-{%- if not (preserve_thinking is defined and preserve_thinking) -%}
+{%- if preserve_thinking is defined and preserve_thinking is not none and not preserve_thinking -%}
     {%- for message in messages -%}
         {%- if message['role'] == 'user' -%}
             {%- set history.last_user = loop.index0 -%}

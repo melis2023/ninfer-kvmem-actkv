@@ -2290,7 +2290,10 @@ int32_t RepetitionRangeExpanderImpl::HandleRepetitionRange(
       ref_rule_body.type == GrammarBuilder::GrammarExprType::kChoices &&
       ref_rule_body.size() == 1) {
     const auto& ref_choice = base_grammar_->GetGrammarExpr(ref_rule_body[0]);
-    if (ref_choice.size() == 1) {
+    // NInfer: nor a repetition, `(x{2}){0,1}`. Here it would stay a repeat edge beside the other
+    // edges of its state, which a match that stopped halfway could take (see VisitSequence).
+    if (ref_choice.size() == 1 && base_grammar_->GetGrammarExpr(ref_choice[0]).type !=
+                                      GrammarBuilder::GrammarExprType::kRepeat) {
       grammar_expr_id = builder_->AddGrammarExpr(base_grammar_->GetGrammarExpr(ref_choice[0]));
     }
   }

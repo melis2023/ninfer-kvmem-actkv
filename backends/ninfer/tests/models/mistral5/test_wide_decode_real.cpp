@@ -8,10 +8,14 @@
 #include "../wide_decode_check.h"
 #include "real_load.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
-#include <vector>
 #include <iostream>
+#include <numeric>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -58,6 +62,40 @@ auto continue_after_round(ninfer::models::mistral5::Executor& executor,
     return bits;
 }
 
+// Three rounds of `slots`, whose prompts differ in length: drafts, their verification, a commit
+// that keeps part of them. The drafts and their probabilities, a slot's side by side.
+auto draft_rounds(ninfer::models::mistral5::Executor& executor, std::vector<unsigned> slots,
+                  std::uint32_t steps) {
+    std::pair<std::vector<int>, std::vector<float>> out;
+    std::vector<int> anchors;
+    for (auto slot : slots) {
+        executor.reset(slot);
+        executor.forward(slot, ninfer::test::wide_tokens(24 + 13 * slot, slot + 1), 1);
+        anchors.push_back(1001 + int(slot));
+    }
+    for (unsigned round = 0; round < 3; ++round) {
+        std::vector<int> drafts(slots.size() * steps), proposals;
+        std::vector<float> confidence(drafts.size());
+        executor.draft(slots, anchors, steps, drafts, confidence);
+        out.first.insert(out.first.end(), drafts.begin(), drafts.end());
+        out.second.insert(out.second.end(), confidence.begin(), confidence.end());
+        std::vector<unsigned> widths(slots.size(), steps + 1), kept;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            proposals.push_back(anchors[i]);
+            proposals.insert(proposals.end(), drafts.begin() + std::ptrdiff_t(i * steps),
+                             drafts.begin() + std::ptrdiff_t((i + 1) * steps));
+            kept.push_back(1 + (slots[i] + round) % (steps + 1));
+            anchors[i] = 2001 + 100 * int(round) + int(slots[i]);
+        }
+        executor.verify(slots, proposals, widths);
+        executor.commit(slots, kept);
+        // As the Engine, which reads a round's tokens before its next call: a prompt's kernels may
+        // not load while a replayed verification waits for the experts' service.
+        CUDA_CHECK(cudaStreamSynchronize(executor.head_stream()));
+    }
+    return out;
+}
+
 } // namespace
 
 int main() {
@@ -70,8 +108,9 @@ int main() {
     DeviceContext device(0);
     device.bind_to_current_thread();
     const artifact::Reader reader(artifact_path);
-    auto model = test::load_mistral5(reader, artifact_path,
-                                     test::experts_from_env("NINFER_MISTRAL5_EXPERTS"), device);
+    const bool mtp = reader.directory().components.contains("mtp");
+    auto model     = test::load_mistral5(
+        reader, artifact_path, test::experts_from_env("NINFER_MISTRAL5_EXPERTS"), device, mtp);
     const auto domain = std::int32_t(model->resources().public_token_count);
     constexpr std::uint32_t kSequences = 16;
     models::mistral5::Options options;
@@ -79,7 +118,8 @@ int main() {
     options.prefill_chunk = 512;
     options.sequences     = kSequences;
     options.lookup_tokens = 7;
-    options.trail_rows    = 7;
+    options.trail_rows    = 8;
+    options.mtp_tokens    = mtp ? 3 : 0;
     options.holds         = true;
     options.cuda_graphs   = true;
     models::mistral5::Executor executor(*model, device, options);
@@ -95,6 +135,31 @@ int main() {
     // A one-token first row leaves the first rollback row to the second slot.
     check_round(std::array{1U, 0U}, true);
     check_round(std::array{1U});
+    // Slots that draft in one pass get the drafts that each gets alone: two of them with a
+    // verification they share, three and eight whose rows take several passes.
+    for (const auto& [count, steps] : {std::pair{2U, 3U}, {3U, 2U}, {8U, 1U}}) {
+        if (!mtp) { break; }
+        std::vector<unsigned> slots(count);
+        std::iota(slots.rbegin(), slots.rend(), 0U);
+        const auto together = draft_rounds(executor, slots, steps);
+        std::size_t same    = 0;
+        float apart         = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto alone = draft_rounds(executor, {slots[i]}, steps);
+            for (std::size_t round = 0; round < 3; ++round) {
+                for (std::size_t j = 0; j < steps; ++j) {
+                    const std::size_t at = (round * count + i) * steps + j;
+                    same += together.first[at] == alone.first[round * steps + j];
+                    apart = std::max(
+                        apart, std::fabs(together.second[at] - alone.second[round * steps + j]));
+                }
+            }
+        }
+        std::cout << count << " slots, " << steps << " drafts: " << same << " of "
+                  << 3 * count * steps << " as alone, probabilities within " << apart << '\n';
+        test::wide_expect(same == 3 * count * steps && apart < 0.01F,
+                          "slots that draft together get the drafts of each alone");
+    }
     const int failures = test::wide_decode_check(executor, kSequences, domain);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Mistral 5 wide decode\n";
     return failures == 0 ? 0 : 1;

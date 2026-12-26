@@ -187,6 +187,51 @@ int main() {
     }
     failures += check(within, "a prompt's steps must not charge more than its planned steps");
 
+    // A lone prompt's steps of several pieces: two at first, then as many as the time allows.
+    using ninfer::runtime::PromptStepPacing;
+    const auto seconds = [](double value) { return static_cast<std::uint64_t>(value * 1e9); };
+    PromptStepPacing steps(4096, 16384, 32);
+    failures += check(steps.step_cap(16384) == 8192, "the first step takes two pieces");
+    failures += check(steps.step_cap(8192) == 0 && steps.step_cap(5000) == 0,
+                      "a step within the pieces is not cut");
+    failures += check(steps.step_cap(4096 + 31) == 4096 && steps.step_cap(8192 + 32) == 8192 &&
+                          steps.step_cap(4096 + 32) == 0 && steps.step_cap(40) == 0,
+                      "a short tail runs in a step of its own");
+    failures += check(steps.whole_pieces(9000) == 8192 && steps.whole_pieces(1000) == 1000 &&
+                          steps.whole_pieces(0) == 0,
+                      "a cut step holds whole pieces where it holds one");
+    steps.step_done(8192, seconds(2.0));
+    failures += check(steps.step_cap(16384) == 0, "a fast card takes the whole chunk");
+    steps.step_done(5000, seconds(50.0));
+    failures += check(steps.step_cap(16384) == 0, "a step of a part of a piece changes nothing");
+    // The arithmetic takes the time: 0.4 s of experts, 3.3 s a piece.
+    PromptStepPacing slow(4096, 16384, 32);
+    slow.step_done(8192, seconds(7.0));
+    slow.step_done(4096, seconds(3.7));
+    failures += check(slow.step_cap(16384) == 4096, "a slow card keeps one piece a step");
+    slow.step_done(4096, seconds(3.8));
+    failures += check(slow.step_cap(16384) == 4096, "a steady step keeps its pieces");
+    // The experts take it: 10 s of reads, 0.5 s a piece.
+    PromptStepPacing reads(4096, 16384, 32);
+    reads.step_done(8192, seconds(11.0));
+    failures += check(reads.step_cap(16384) == 4096, "one long step says nothing of its parts");
+    reads.step_done(4096, seconds(10.5));
+    failures += check(reads.step_cap(16384) == 0, "steps that the experts fill stay wide");
+    reads.step_done(16384, seconds(12.0));
+    failures += check(reads.step_cap(16384) == 0, "a wide step confirms it");
+    // One odd step (a media item's encode) does not hold the next ones down.
+    PromptStepPacing odd(4096, 16384, 32);
+    odd.step_done(8192, seconds(1.6));
+    odd.step_done(16384, seconds(20.0));
+    odd.step_done(4096, seconds(1.0));
+    odd.step_done(16384, seconds(3.0));
+    failures += check(odd.step_cap(16384) == 0, "an odd step is forgotten");
+    PromptStepPacing whole(1024, 1024, 32);
+    whole.step_done(1024, seconds(60.0));
+    failures += check(whole.step_cap(1024) == 0 && whole.whole_pieces(1500) == 1500 &&
+                          PromptStepPacing().step_cap(16384) == 0,
+                      "a chunk without pieces is never cut");
+
     if (failures == 0) { std::cout << "prefill pacing tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -3,7 +3,16 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+#ifdef _WIN32
+#    include <thread>
+#else
+#    include <pthread.h>
+#endif
 using namespace ninfer;
 using namespace ninfer::text;
 
@@ -11,11 +20,348 @@ void require(bool value, const char* what) {
     if (!value) { throw std::runtime_error(what); }
 }
 
+bool matches(const std::shared_ptr<GrammarState>& grammar, std::string_view text) {
+    const auto trial = grammar->fork();
+    std::vector<TokenId> tokens;
+    for (const unsigned char byte : text) { tokens.push_back(byte); }
+    tokens.push_back(256);
+    try {
+        trial->accept(tokens);
+        return true;
+    } catch (const std::logic_error&) { return false; }
+}
+
+// What common generators of schemas write, with values that are and are not valid under them.
+void test_schema_forms(StructuredCompiler& compiler) {
+    struct Form {
+        std::string schema;
+        std::vector<std::string> valid, invalid;
+    };
+
+    const std::string pets =
+        R"("$defs":{"Cat":{"type":"object","properties":{"kind":{"const":"cat","default":"cat"},)"
+        R"("lives":{"type":"integer"}},"required":["lives"]},"Dog":{"type":"object","properties":)"
+        R"({"kind":{"const":"dog","default":"dog"},"name":{"type":"string"}},"required":["name"]}})";
+    const std::string either = R"("oneOf":[{"$ref":"#/$defs/Cat"},{"$ref":"#/$defs/Dog"}])";
+    const std::vector<Form> forms{
+        // OpenAI's documentation of strict schemas.
+        {R"({"type":["string","null"],"enum":["celsius","fahrenheit"]})",
+         {R"("celsius")"},
+         {"null", R"("kelvin")"}},
+        {R"({"type":["string","null"],"enum":["a",null,1]})", {R"("a")", "null"}, {"1"}},
+        {R"({"type":"number","enum":[1,2.5,"a"]})", {"1", "2.5"}, {R"("a")", "2"}},
+        {R"({"type":["integer","null"],"minimum":0,"maximum":10,"default":null})",
+         {"0", "10", "null"},
+         {"-1", "11", "1.5", R"("1")"}},
+        {R"({"type":["number","integer","null"],"exclusiveMinimum":0})",
+         {"1", "0.5", "null"},
+         {"0", "-1", "true"}},
+        {R"({"type":["string","null"],"pattern":"^[a-z]+$"})",
+         {R"("ab")", "null"},
+         {R"("AB")", R"("")"}},
+        {R"({"type":["string","array"],"format":"date","items":{"type":"integer"},"minItems":1})",
+         {R"("2026-12-24")", "[1]"},
+         {R"("24.12.")", "[]", R"(["a"])"}},
+        {R"({"type":["string","integer"],"const":"a"})", {R"("a")"}, {"1"}},
+        {R"({"type":"string","nullable":true,"maxLength":2})", {R"("ab")", "null"}, {R"("abc")"}},
+        {R"({"type":"string","nullable":false})", {R"("ab")"}, {"null"}},
+        {R"({"type":"integer","format":"uint32","minimum":0})", {"7"}, {"-7"}},
+        {R"({"type":"string","format":"password","minLength":2})", {R"("ab")"}, {R"("a")"}},
+        {R"({"type":"string","format":"uuid","minLength":36,"maxLength":36})",
+         {R"("123e4567-e89b-12d3-a456-426614174000")"},
+         {R"("123e4567-e89b-12d3-a456-42661417400g")"}},
+        {R"({"type":"string","format":"uri","minLength":1,"maxLength":4})",
+         {R"("a:b")", R"("a b")"},
+         {R"("http://a.b")", R"("")"}},
+        {R"({"type":"string","format":"date","pattern":"^2026"})",
+         {R"("2026")"},
+         {R"("2025-01-01")"}},
+        {R"({"const":9007199254740993,"enum":[9007199254740993]})",
+         {"9007199254740993"},
+         {"9007199254740992"}},
+        // Pydantic's reference with a description, and its older form.
+        {R"({"allOf":[{"$ref":"#/$defs/A"}],"title":"T","$defs":{"A":{"type":"boolean"}}})",
+         {"true"},
+         {"1"}},
+        {R"({"type":"object","properties":{"a":{"type":"integer","deprecated":true,"x-order":1}},)"
+         R"("propertyNames":{"type":"string"},"readOnly":true})",
+         {R"({"a":1})"},
+         {R"({"a":"b"})"}},
+        // schemars' enumeration: values apart, and objects of one key.
+        {R"({"oneOf":[{"type":"string","enum":["Unit"]},{"type":"object","properties":{"Pair":)"
+         R"({"type":"integer"}},"required":["Pair"],"additionalProperties":false},{"type":"object",)"
+         R"("properties":{"Text":{"type":"string"}},"required":["Text"],)"
+         R"("additionalProperties":false}]})",
+         {R"("Unit")", R"({"Pair":1})", R"({"Text":"a"})"},
+         {R"("Pair")", R"({"Pair":"a"})", "{}"}},
+        {"{" + either + R"(,"discriminator":{"propertyName":"kind"},)" + pets + "}",
+         {R"({"kind":"cat","lives":9})", R"({"kind":"dog","name":"a"})"},
+         {R"({"kind":"dog","lives":9})", R"({"lives":9})", R"({"kind":"cow","lives":9})"}},
+        {R"({"oneOf":[{"type":"integer","minimum":0},{"type":"null"}]})", {"0", "null"}, {"-1"}},
+        // A reference into a node that the list of types splits.
+        {R"({"type":"object","properties":{"a":{"type":["array","integer"],"minimum":0,"items":)"
+         R"({"type":"boolean"}},"b":{"$ref":"#/properties/a/items"}},"required":["a","b"],)"
+         R"("additionalProperties":false})",
+         {R"({"a":3,"b":true})", R"({"a":[true],"b":false})"},
+         {R"({"a":-3,"b":true})", R"({"a":3,"b":3})"}},
+        // The same beside a definition of the name that such a reference would get.
+        {R"({"type":"object","properties":{"a":{"type":"object","properties":{"x":{"type":)"
+         R"("integer"},"y":{"type":"string"}},"required":["x","y"],"additionalProperties":false},)"
+         R"("b":{"$ref":"#/properties/a/properties/x"},"c":{"$ref":"#/properties/a/properties/y"}},)"
+         R"("required":["b","c"],"additionalProperties":false,"$defs":{"target1":{"type":"null"}}})",
+         {R"({"b":1,"c":"s"})"},
+         {R"({"b":"s","c":"s"})", R"({"b":1,"c":1})"}},
+        // References that end, and one that repeats itself beside another branch.
+        {R"({"$ref":"#/$defs/A","$defs":{"A":{"anyOf":[{"$ref":"#/$defs/A"},{"type":"integer"}]}}})",
+         {"1"},
+         {"null"}},
+        {R"({"type":"object","properties":{"next":{"anyOf":[{"$ref":"#"},{"type":"null"}]}},)"
+         R"("required":["next"],"additionalProperties":false})",
+         {R"({"next":{"next":null}})"},
+         {R"({"next":{}})"}},
+        {R"({"$schema":"https://json-schema.org/draft/2019-09/schema","type":"null"})",
+         {"null"},
+         {"1"}},
+        {R"({"$schema":"http://json-schema.org/draft-07/schema","type":"null"})", {"null"}, {"1"}},
+    };
+    for (const Form& form : forms) {
+        for (const bool strict : {false, true}) {
+            const auto grammar =
+                compiler.compile({StructuredOutputKind::JsonSchema, form.schema, strict});
+            for (const std::string& value : form.valid) {
+                require(matches(grammar, value), (form.schema + " lost " + value).c_str());
+            }
+            for (const std::string& value : form.invalid) {
+                require(!matches(grammar, value), (form.schema + " accepted " + value).c_str());
+            }
+        }
+    }
+    for (const std::string& refused : std::vector<std::string>{
+             // Both branches may hold, or nothing shows that they cannot.
+             R"({"oneOf":[{"type":"integer"},{"type":"number"}]})",
+             R"({"oneOf":[{"type":"boolean","nullable":true},{"type":"null"}]})",
+             R"({"oneOf":[{"type":"string","enum":["a","b"]},{"const":"b"}]})",
+             R"({"oneOf":[{"enum":[1,2]},{"const":2.0}]})", "{" + either + "," + pets + "}",
+             R"({"oneOf":[{"type":"object","properties":{"a":{"const":1}},"required":["a"]},)"
+             R"({"type":"object","properties":{"b":{"const":2}},"required":["b"]}]})",
+             // The root behind `#` need not have the property.
+             R"({"type":"object","properties":{"kind":{"const":"node"},"child":{"oneOf":[{"$ref":)"
+             R"("#"},{"$ref":"#/$defs/Leaf"}],"discriminator":{"propertyName":"kind"}}},"$defs":)"
+             R"({"Leaf":{"type":"object","properties":{"kind":{"const":"leaf"}}}}})",
+             // References that lead back to themselves.
+             R"({"$ref":"#"})", R"({"allOf":[{"$ref":"#"}]})", R"({"anyOf":[{"$ref":"#"}]})",
+             R"({"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/B"},"B":{"$ref":"#/$defs/A"}}})",
+             R"({"type":"array","items":{"$ref":"#/$defs/A"},"$defs":{"A":{"$ref":"#/$defs/A"}}})",
+             R"({"allOf":[{"type":"string"},{"maxLength":3}]})",
+             R"({"allOf":[{"type":"string"}],"maxLength":3})",
+             R"({"type":["string","null"],"enum":[1,2]})",
+             R"({"const":9007199254740993,"enum":[9007199254740992.0]})",
+             R"({"type":["integer","null"],"minimum":3,"maximum":2})",
+             R"({"type":["string","null"],"pattern":"a","maxLength":3})",
+             R"({"type":"object","minProperties":1})", R"({"type":"integer","multipleOf":2})",
+             R"({"$schema":"http://json-schema.org/draft-04/schema#"})"}) {
+        bool failed = false;
+        try {
+            compiler.compile({StructuredOutputKind::JsonSchema, refused});
+        } catch (const std::invalid_argument&) { failed = true; }
+        require(failed, (refused + " was not refused").c_str());
+    }
+
+    // Large unions whose branches differ by a constant.
+    nlohmann::ordered_json constants, tagged;
+    for (int i = 0; i < 1000; ++i) {
+        const std::string name = "v" + std::to_string(i);
+        constants["oneOf"].push_back({{"const", name}, {"title", name}});
+        tagged["oneOf"].push_back({{"$ref", "#/$defs/" + name}});
+        tagged["$defs"][name] = {{"type", "object"},
+                                 {"properties", {{"kind", {{"const", name}}}}},
+                                 {"required", {"kind"}},
+                                 {"additionalProperties", false}};
+    }
+    const auto named = compiler.compile({StructuredOutputKind::JsonSchema, constants.dump()});
+    require(matches(named, R"("v999")") && !matches(named, R"("v1000")"),
+            "a large union of constants was misread");
+    const auto kinds = compiler.compile({StructuredOutputKind::JsonSchema, tagged.dump()});
+    require(matches(kinds, R"({"kind":"v999"})") && !matches(kinds, R"({"kind":"v1000"})"),
+            "a large tagged union was misread");
+}
+
+void test_string_formats(StructuredCompiler& compiler) {
+    struct Format {
+        const char* name;
+        std::vector<const char*> valid, invalid;
+    };
+
+    for (const Format& format : std::vector<Format>{
+             {"email",
+              {"a@b.co", "first.last+tag@sub.example.com", R"("q q"@a.b)", R"("a\"b"@a.b)"},
+              {"a", "a@", "a..b@c.d", "a@b-", R"("q@a.b)", R"(\"q\"@a.b)"}},
+             {"uuid",
+              {"123e4567-e89b-12d3-a456-426614174000"},
+              {"123e4567e89b12d3a456426614174000", "123e4567-e89b-12d3-a456-42661417400g"}},
+             {"ipv4",
+              {"0.0.0.0", "192.168.10.255"},
+              {"01.2.3.4", "256.1.1.1", "1.2.3", "1.2.3.00"}},
+             {"ipv6",
+              {"::", "::1", "1::", "2001:db8::ff00:42:8329", "1:2:3:4:5:6:7:8",
+               "1:2:3:4:5:6:1.2.3.4", "::ffff:1.2.3.4", "64:ff9b::1.2.3.4"},
+              {"1:2:3:4:5:6:7", "12345::", "1::2::3", "::01.2.3.4", "1:2:3:4:5:6:7:8:9"}},
+             {"hostname", {"a", "Example.com", "a-b.c1.org"}, {"-a.com", "a-.com", "a..b", ""}},
+             {"uri",
+              {"http://a.b/c?d=e#f", "h2:x", "mailto:x@y.z", "https://u:p@h:80/a//b/"},
+              {"/a", "http://a b", "http://a:b/", "2h:x"}},
+             {"uri-reference",
+              {"/a/b", "../x?y", "#f", "", "http://a.b", "a:b"},
+              {"a b", "-:b", "%g"}},
+             {"duration",
+              {"P1D", "P1Y2M3D", "PT1H30M", "P2W"},
+              {"P", "PT", "P1Y3D", "P12M3", "1D"}}}) {
+        const auto grammar =
+            compiler.compile({StructuredOutputKind::JsonSchema,
+                              nlohmann::json{{"type", "string"}, {"format", format.name}}.dump()});
+        for (const std::string value : format.valid) {
+            require(matches(grammar, nlohmann::json(value).dump()),
+                    (std::string(format.name) + " lost " + value).c_str());
+        }
+        for (const std::string value : format.invalid) {
+            require(!matches(grammar, nlohmann::json(value).dump()),
+                    (std::string(format.name) + " accepted " + value).c_str());
+        }
+    }
+}
+
+// A group that may be absent or repeated is there whole, however it starts and nests.
+void test_repeated_groups(StructuredCompiler& compiler) {
+    struct Case {
+        std::string pattern, grammar;
+        std::vector<std::string> valid, invalid;
+    };
+
+    for (const Case& test : std::vector<Case>{
+             {"a([0-9]+c)?", R"("a" ([0-9]+ "c")?)", {"a", "a1c", "a12c"}, {"a1", "a12", "ac"}},
+             {"([0-9]*c)?", R"(([0-9]* "c")?)", {"", "c", "1c"}, {"1", "11"}},
+             {"(b(a+c)?d)?", R"(("b" ("a"+ "c")? "d")?)", {"", "bd", "bacd"}, {"bad", "ba"}},
+             {"((bc){2}){0,1}", R"((("b" "c"){2}){0,1})", {"", "bcbc"}, {"bc", "bcbcbc"}},
+             {"((bc){2}){1,2}", R"((("b" "c"){2}){1,2})", {"bcbc", "bcbcbcbc"}, {"bc", "bcbcbc"}},
+             {"((bc){2}){0,2}", R"((("b" "c"){2}){0,2})", {"", "bcbc"}, {"bc", "bcbcbc"}},
+             {"(b(ac){1,2}){1,}",
+              R"(("b" ("a" "c"){1,2}){1,})",
+              {"bac", "bacacbac"},
+              {"", "b", "bacacac", "bacbacacac"}},
+             {"(ba{1,2}){0,}", R"(("b" "a"{1,2}){0,})", {"", "ba", "babaa"}, {"b", "babaaa"}},
+             {"((b{3,})?){1,}", R"((("b"{3,})?){1,})", {"", "bbb", "bbbb"}, {"b", "bb"}},
+             {"(b{1,2}c){2,}", R"(("b"{1,2} "c"){2,})", {"bcbc", "bcbbcbc"}, {"bc", "bcbbbc"}}}) {
+        const auto check = [&](const char* kind, const std::shared_ptr<GrammarState>& grammar,
+                               const char* quote) {
+            for (const std::string& value : test.valid) {
+                require(matches(grammar, quote + value + quote),
+                        (test.pattern + " as " + kind + " lost " + value).c_str());
+            }
+            for (const std::string& value : test.invalid) {
+                require(!matches(grammar, quote + value + quote),
+                        (test.pattern + " as " + kind + " accepted " + value).c_str());
+            }
+        };
+        const auto of = [&](StructuredOutputKind kind, const std::string& text) {
+            StructuredOutputOptions options{kind, {}};
+            options.grammar = text;
+            return compiler.compile(options);
+        };
+        check("a schema's pattern",
+              compiler.compile(
+                  {StructuredOutputKind::JsonSchema,
+                   nlohmann::json{{"type", "string"}, {"pattern", "^(" + test.pattern + ")$"}}
+                       .dump()}),
+              "\"");
+        check("a regular expression", of(StructuredOutputKind::Regex, test.pattern), "");
+        check("a grammar", of(StructuredOutputKind::Grammar, "root ::= " + test.grammar), "");
+    }
+}
+
+// A schema as deep as a request may write it, its references included, compiles on a thread with
+// Windows' stack of 1 MiB; a deeper one is refused before anything walks it.
+void test_deep_schemas(StructuredCompiler& compiler) {
+    const auto references = [](int levels) {
+        std::string schema = R"({"$defs":{)";
+        for (int i = 1; i < levels - 1; ++i) {
+            schema += "\"d" + std::to_string(i) + R"(":{"anyOf":[{"$ref":"#/$defs/d)" +
+                      std::to_string(i + 1) + R"("},{"type":"null"}]},)";
+        }
+        return schema + "\"d" + std::to_string(levels - 1) +
+               R"(":{"type":"integer"}},"$ref":"#/$defs/d1"})";
+    };
+    const auto objects = [](int levels) {
+        std::string schema = R"({"$defs":{)";
+        for (int i = 1; i < levels; ++i) {
+            schema += (i == 1 ? "\"d" : ",\"d") + std::to_string(i) +
+                      R"(":{"type":"object","properties":{"a":{"$ref":"#/$defs/d)" +
+                      std::to_string(i + 1) + R"("}}})";
+        }
+        return schema + ",\"d" + std::to_string(levels) +
+               R"(":{"type":"integer"}},"$ref":"#/$defs/d1"})";
+    };
+    const auto groups = [](int levels) {
+        return R"({"type":"string","pattern":"^)" + std::string(levels, '(') + "a" +
+               std::string(levels, ')') + R"($"})";
+    };
+    const auto compiles = [&](const std::string& schema) {
+        try {
+            (void)compiler.compile({StructuredOutputKind::JsonSchema, schema});
+            return true;
+        } catch (const std::invalid_argument&) { return false; }
+    };
+    std::string failure;
+    const auto check = [&] {
+        for (const int levels : {8, 100}) {
+            if (!compiles(references(levels)) || !compiles(objects(levels)) ||
+                !compiles(groups(levels))) {
+                failure = "a schema " + std::to_string(levels) + " levels deep is refused";
+            }
+        }
+        for (const int levels : {300, 3000, 30000}) {
+            if (compiles(references(levels)) || compiles(objects(levels)) ||
+                compiles(groups(levels))) {
+                failure = "a schema " + std::to_string(levels) + " levels deep compiles";
+            }
+        }
+        // Many schemas side by side and one that leads back into itself are not deep.
+        std::string wide =
+            R"({"$defs":{"n":{"type":"object","properties":{"next":{"anyOf":)"
+            R"([{"$ref":"#/$defs/n"},{"type":"null"}]}}}},"type":"object","properties":{)";
+        for (int i = 0; i < 1000; ++i) {
+            wide += (i == 0 ? "\"p" : ",\"p") + std::to_string(i) + R"(":{"$ref":"#/$defs/n"})";
+        }
+        if (!compiles(wide + "}}")) { failure = "a wide recursive schema is refused"; }
+    };
+#ifdef _WIN32
+    std::thread(check).join();
+#else
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setstacksize(&attributes, 1U << 20);
+    pthread_t thread;
+    const auto body = [](void* work) -> void* {
+        (*static_cast<const decltype(check)*>(work))();
+        return nullptr;
+    };
+    require(pthread_create(&thread, &attributes, body,
+                           const_cast<void*>(static_cast<const void*>(&check))) == 0,
+            "no thread for the deep schemas");
+    pthread_join(thread, nullptr);
+    pthread_attr_destroy(&attributes);
+#endif
+    require(failure.empty(), failure.c_str());
+}
+
 int main() {
     try {
         std::vector<std::string> vocab(257);
         for (int i = 0; i < 256; ++i) { vocab[i] = std::string(1, static_cast<char>(i)); }
         StructuredCompiler compiler(vocab, {256});
+        test_schema_forms(compiler);
+        test_string_formats(compiler);
+        test_repeated_groups(compiler);
+        test_deep_schemas(compiler);
         const auto schema =
             R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"type":"integer"},"minItems":2,"maxItems":2}},"required":["a","b"],"additionalProperties":false})";
         auto state          = compiler.compile({StructuredOutputKind::JsonSchema, schema});
@@ -358,6 +704,23 @@ int main() {
         require(accepts_value(thought, "mull it over</think>\n\nblue") &&
                     !accepts_value(thought, "mull</think>green") && !accepts_value(thought, "blue"),
                 "choice after reasoning lost the reasoning close or the options");
+        // Behind a reasoning phase the schema's grammar is written out and read again: a letter of
+        // Latin-1 before a hexadecimal digit stays that letter in names, constants and options.
+        for (const char* close : {"", "</think>"}) {
+            const std::string before_answer = *close ? std::string("hm") + close : std::string();
+            auto accented                   = compiler.compile(
+                {StructuredOutputKind::JsonSchema,
+                 R"({"type":"object","properties":{"année":{"enum":["España","°C","Größe","жук"]}},
+                    "required":["année"],"additionalProperties":false})"},
+                {.reasoning_close = close});
+            for (const char* value : {"España", "°C", "Größe", "жук"}) {
+                require(accepts_value(accented, before_answer + "{\"année\":\"" + value + "\"}"),
+                        "an accented option was refused");
+            }
+            require(!accepts_value(accented, before_answer + "{\"année\":\"Espa\xE0\xBC\x9A\"}") &&
+                        !accepts_value(accented, before_answer + "{\"annee\":\"°C\"}"),
+                    "an accented option became another text");
+        }
         for (const auto& bad :
              {with(StructuredOutputKind::Regex, "[a-"), with(StructuredOutputKind::Regex, ""),
               with(StructuredOutputKind::Grammar, "root ::= missing"),

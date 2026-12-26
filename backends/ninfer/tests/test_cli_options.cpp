@@ -498,15 +498,18 @@ int run_tests() {
         const auto defaults = parse({"ninfer-cli", "model.ninfer", "--prompt", "x"});
         failures += check(defaults.ngram_table.dedupe && defaults.ngram_table.read_ahead &&
                               defaults.prompt_routes.prefill_tail == ninfer::PrefillTail::Exact &&
-                              defaults.prompt_routes.iq1m_expert_matrix,
+                              defaults.prompt_routes.iq1m_expert_matrix &&
+                              !defaults.prompt_routes.first_token_expert_guard,
                           "CLI did not default to deduplicated, read-ahead Engram rows, the exact "
-                          "prefill tail and IQ1_M experts on the matrix kernel");
+                          "prefill tail, IQ1_M experts on the matrix kernel and no first-token "
+                          "expert guard");
         const auto off = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--ngram-dedupe",
                                 "off", "--ngram-read-ahead", "off", "--prefill-tail", "full",
-                                "--iq1m-experts", "vector"});
+                                "--iq1m-experts", "vector", "--bos-expert-guard"});
         failures += check(!off.ngram_table.dedupe && !off.ngram_table.read_ahead &&
                               off.prompt_routes.prefill_tail == ninfer::PrefillTail::Full &&
-                              !off.prompt_routes.iq1m_expert_matrix,
+                              !off.prompt_routes.iq1m_expert_matrix &&
+                              off.prompt_routes.first_token_expert_guard,
                           "CLI did not preserve the n-gram read and prompt route switches");
         const auto rows = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--prefill-tail",
                                  "512"});
@@ -680,6 +683,10 @@ int run_tests() {
     failures += check(no_probes.speculative.draft_min_joint_p == 0.2F, "CLI lost joint floor");
     failures += check(!no_probes.speculative.draft_probes, "CLI lost --no-draft-probes");
     failures += check(no_probes.speculative.draft_gemv_order, "CLI lost --draft-gemv-order");
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--spec", "dflash2",
+                             "--batch-draft-tokens", "4,3"}).speculative.batch_draft_tokens ==
+                          std::vector<std::uint32_t>{4, 3},
+                      "CLI lost --batch-draft-tokens");
     const auto dflash2_block =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--spec", "dflash2"});
     failures += check(dflash2_block.speculative.backend == ninfer::SpeculativeBackend::DFlash2 &&

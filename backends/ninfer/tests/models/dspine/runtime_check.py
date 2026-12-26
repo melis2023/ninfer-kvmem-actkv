@@ -17,9 +17,9 @@ runs ninfer_dspine_runtime_driver from the ninfer_tests bundle over them and che
 * the oracle's choices depend on the context, so a ring the runtime fills wrongly cannot pass.
 
 The schedule takes FP32 and BF16 taps, a commit from a column offset, a prompt pass wider than the
-ring (its last window commits, then decode steps wrap the ring), row commits of two sequences, lane
-copies, and an image saved from one lane and loaded over another lane's ring. Exit 77 without CUDA
-or without numpy, safetensors and torch.
+ring (its last window commits, then decode steps wrap the ring), row commits of two sequences,
+verified rounds of up to three, lane copies, and an image saved from one lane and loaded over
+another lane's ring. Exit 77 without CUDA or without numpy, safetensors and torch.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ FLT_MIN = 1.1754943508222875e-38
 SEQUENCES, KEPT_STATES, MAX_CONTEXT = 3, 1, 2200
 DRAFT_TOKENS, DRAFT_ROWS, COMMIT_ROWS = 15, 4, 2
 FEATURE_COLUMNS, PIECE_COLUMNS = 2100, 256
-POSITIONS = (43, 8, 2100)  # each sequence's features
+POSITIONS = (64, 29, 2114)  # each sequence's features
 
 GAP, AGREEMENT, CONFIDENCE, MEAN_CONFIDENCE, SENSITIVITY = 0.25, 0.85, 0.06, 0.01, 0.25
 
@@ -182,6 +182,12 @@ class Schedule:
         for i, (target, position) in enumerate(rows):
             self._place(target, position, column + i)
 
+    def round(self, rows):
+        self.calls.append((8, [len(rows)] + [w for row in rows for w in row]))
+        for target, position, column, count in rows:
+            for i in range(count):
+                self._place(target, position + i, column + i)
+
     def copy(self, source, target):
         self.calls.append((4, [source, target]))
         self.lanes[target] = dict(self.lanes[source])
@@ -275,6 +281,20 @@ def build_schedule(anchors: list[int]) -> Schedule:
     s.draft([(lane(0), a[5], 43)], 1)
     s.draft([(lane(0), a[1], 40)], 7)  # a lane past its frontier ...
     s.draft([(lane(0, 1), a[1], 40)], 7)  # ... and the copy taken there
+    # Verified rounds: three sequences (more than a context call's rows) of different counts, then
+    # a row past a round's widest beside a short one, one row alone and two again, each sequence's
+    # columns in call order.
+    at = {0: 43, 1: 8, 2: 2100}
+    for kept in ({0: 1, 1: 16, 2: 6}, {0: 20, 1: 3}, {2: 3}, {2: 5, 1: 2}):
+        rows, column = [], 0
+        for sequence, count in kept.items():
+            for t in taps:
+                s.store(sequence, at[sequence], count, t, True, column)
+            rows.append((lane(sequence), at[sequence], column, count))
+            column += count + 2  # the columns a verification rejected
+            at[sequence] += count
+        s.round(rows)
+    s.draft([(lane(0), a[1], 64), (lane(1), a[4], 29), (lane(2), a[3], 2114)], 7)
     return s
 
 

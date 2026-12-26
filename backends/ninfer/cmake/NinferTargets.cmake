@@ -6,6 +6,35 @@ function(ninfer_internal_includes target)
     ${PROJECT_SOURCE_DIR}/src)
 endfunction()
 
+# ninfer_text_literals(variable file): the file's text as the elements of a C++ string_view array,
+# for a source that configure_file() writes and that joins them once. MSVC rejects a string literal
+# over 16,380 bytes (C2026) and adjacent literals that join to over 65,535 (C1091), so each element
+# is a raw literal of at most 8 KiB that ends on a line boundary. Each is an `sv` literal, whose
+# length the compiler already knows: with libstdc++, Clang measures a plain literal's characters
+# one step at a time and exceeds its constexpr step budget over a long array.
+function(ninfer_text_literals variable file)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${file}")
+  file(READ "${file}" rest)
+  set(literals "")
+  string(LENGTH "${rest}" length)
+  while(length GREATER 0)
+    set(cut ${length})
+    if(length GREATER 8192)
+      string(SUBSTRING "${rest}" 0 8192 head)
+      string(FIND "${head}" "\n" cut REVERSE)
+      if(cut LESS 0)
+        message(FATAL_ERROR "${file} has a line longer than 8 KiB")
+      endif()
+      math(EXPR cut "${cut} + 1")
+    endif()
+    string(SUBSTRING "${rest}" 0 ${cut} part)
+    string(SUBSTRING "${rest}" ${cut} -1 rest)
+    string(APPEND literals "            R\"ninfer_text(${part})ninfer_text\"sv,\n")
+    string(LENGTH "${rest}" length)
+  endwhile()
+  set(${variable} "${literals}" PARENT_SCOPE)
+endfunction()
+
 # Every translation unit under src/ compiles in exactly one target, whose component declares the
 # unit's compile settings and link requirements once; any other target links that target's
 # library. A second target that compiled a copy would have to repeat those requirements by hand,

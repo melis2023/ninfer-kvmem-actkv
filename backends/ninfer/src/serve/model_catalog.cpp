@@ -52,26 +52,59 @@ bool parse_bool(const std::string& section, const std::string& key, const std::s
     throw std::invalid_argument("preset [" + section + "]: " + key + " must be a boolean");
 }
 
+// The models among the artifacts directly in `directory`, each with the table it takes, in the
+// order of their names.
+std::vector<CatalogModel> models_in(const std::filesystem::path& directory,
+                                    const ArtifactTableReader& table_of) {
+    std::vector<std::filesystem::path> artifacts;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        if (is_artifact(entry.path())) { artifacts.push_back(entry.path()); }
+    }
+    std::sort(artifacts.begin(), artifacts.end());
+    struct Table {
+        std::filesystem::path path;
+        std::string digest;
+    };
+    std::vector<CatalogModel> models;
+    std::vector<std::string> wanted;
+    std::vector<Table> tables;
+    for (const std::filesystem::path& path : artifacts) {
+        ArtifactTable table = table_of ? table_of(path) : ArtifactTable{};
+        if (table.alone) {
+            tables.push_back({path, std::move(table.digest)});
+        } else {
+            models.push_back({.id = path.stem().string(), .artifact = path});
+            wanted.push_back(std::move(table.digest));
+        }
+    }
+    for (std::size_t index = 0; index < models.size(); ++index) {
+        if (wanted[index].empty() || tables.empty()) { continue; }
+        const auto named = std::find_if(tables.begin(), tables.end(), [&](const Table& table) {
+            return table.digest == wanted[index];
+        });
+        if (named != tables.end()) {
+            models[index].table = named->path;
+        } else if (tables.size() == 1) {
+            models[index].table = tables.front().path;
+        }
+    }
+    return models;
+}
+
 } // namespace
 
-std::vector<CatalogModel> discover_models(const std::filesystem::path& directory) {
+std::vector<CatalogModel> discover_models(const std::filesystem::path& directory,
+                                          const ArtifactTableReader& table_of) {
     if (!std::filesystem::is_directory(directory)) {
         throw std::invalid_argument("--models-dir is not a directory: " + directory.string());
     }
-    std::vector<CatalogModel> out;
+    std::vector<CatalogModel> out = models_in(directory, table_of);
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        if (is_artifact(entry.path())) {
-            out.push_back({.id = entry.path().stem().string(), .artifact = entry.path()});
-            continue;
-        }
         if (!entry.is_directory()) { continue; }
-        std::vector<std::filesystem::path> artifacts;
-        for (const auto& inner : std::filesystem::directory_iterator(entry.path())) {
-            if (is_artifact(inner.path())) { artifacts.push_back(inner.path()); }
-        }
-        if (artifacts.size() == 1) {
-            out.push_back({.id = entry.path().filename().string(), .artifact = artifacts.front()});
-        }
+        std::vector<CatalogModel> inner = models_in(entry.path(), table_of);
+        if (inner.empty() || (inner.size() > 1 && table_of)) { continue; }
+        inner.front().id = entry.path().filename().string();
+        out.push_back(std::move(inner.front()));
     }
     std::sort(out.begin(), out.end(),
               [](const CatalogModel& a, const CatalogModel& b) { return a.id < b.id; });
@@ -80,9 +113,10 @@ std::vector<CatalogModel> discover_models(const std::filesystem::path& directory
 
 std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::path>& models_dir,
                                         const std::optional<product::ConfigFile>& preset,
-                                        const std::vector<product::ArgumentLayer>& shared) {
+                                        const std::vector<product::ArgumentLayer>& shared,
+                                        const ArtifactTableReader& table_of) {
     std::vector<CatalogModel> models;
-    if (models_dir) { models = discover_models(*models_dir); }
+    if (models_dir) { models = discover_models(*models_dir, table_of); }
     product::ArgumentLayer global{.source = "preset [*]", .arguments = {}};
     if (preset) {
         for (const auto& section : preset->sections) {
@@ -102,8 +136,12 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
             }
             model->layers.push_back({.source = "preset [" + section.name + "]", .arguments = {}});
             for (const auto& [key, value] : section.entries) {
+                if (key == "model-suspend") {
+                    model->needs_suspend = parse_bool(section.name, key, value);
+                }
                 if (key == "model" || key == "artifact") {
                     model->artifact = value;
+                    model->table.clear();
                 } else if (key == "alias") {
                     const auto aliases = split_aliases(value);
                     model->aliases.insert(model->aliases.end(), aliases.begin(), aliases.end());
@@ -133,9 +171,14 @@ std::vector<CatalogModel> build_catalog(const std::optional<std::filesystem::pat
                 throw std::invalid_argument("model id or alias '" + name + "' is used twice");
             }
         }
-        // Precedence, lowest first: the preset's global section, the model's own section, then the
-        // router's configuration files and command line.
-        std::vector<product::ArgumentLayer> layers{global};
+        // Precedence, lowest first: the table found beside the artifact, the preset's global
+        // section, the model's own section, then the router's configuration files and command line.
+        std::vector<product::ArgumentLayer> layers;
+        if (!model.table.empty()) {
+            layers.push_back({.source    = "models directory",
+                              .arguments = {"--ngram-table", model.table.string()}});
+        }
+        layers.push_back(global);
         layers.insert(layers.end(), model.layers.begin(), model.layers.end());
         layers.insert(layers.end(), shared.begin(), shared.end());
         model.layers = std::move(layers);

@@ -1,6 +1,7 @@
 #include "serve/dexter_server.h"
 
 #include "serve/dexter_protocol.h"
+#include "serve/http_transport.h"
 
 #include <httplib.h>
 #include <nlohmann/json.hpp>
@@ -326,7 +327,7 @@ public:
             const auto call = dexter::decode_step(request.body, format);
             response.set_content(answer(call, format), format == dexter::BodyFormat::Msgpack
                                                            ? "application/msgpack"
-                                                           : "application/json");
+                                                           : kJsonType);
         } catch (const std::invalid_argument& error) {
             refuse(response, 400, "invalid_request", error.what());
         } catch (const std::exception& error) {
@@ -350,7 +351,7 @@ public:
         response.status           = status;
         const nlohmann::json body = {{"error", {{"message", message}, {"code", code}}}};
         response.set_content(body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace),
-                             "application/json");
+                             kJsonType);
     }
 
 private:
@@ -491,7 +492,7 @@ public:
             const bool failed = shared.failed;
             response.status   = failed ? 503 : 200;
             response.set_content(failed ? R"({"status":"error"})" : R"({"status":"ok"})",
-                                 "application/json");
+                                 kJsonType);
         });
         server_.Get("/v1/models", with_key([&](const auto&, auto& response) {
                         const nlohmann::json models = {
@@ -499,7 +500,7 @@ public:
                             {"data", nlohmann::json::array({{{"id", model_id},
                                                              {"object", "model"},
                                                              {"owned_by", "ninfer"}}})}};
-                        response.set_content(models.dump(), "application/json");
+                        response.set_content(models.dump(), kJsonType);
                     }));
         return server_.listen_after_bind();
     }

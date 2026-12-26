@@ -269,8 +269,9 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool 
     WorkspaceArena workspace(
         ops::hyper_connection_read_workspace_bytes(kStreams, kHidden, kLowrank, tokens));
 
-    const auto order = decode ? ops::HyperConnectionOrder::Decode
-                              : ops::HyperConnectionOrder::Profiled;
+    const auto order = !decode      ? ops::HyperConnectionOrder::Profiled
+                       : tokens > 8 ? ops::HyperConnectionOrder::DecodeColumns
+                                    : ops::HyperConnectionOrder::Decode;
     const auto run = [&](cudaStream_t stream) {
         if (fused) {
             // Reuse the previous inject plane as the next read's output, as the Engine does.
@@ -330,17 +331,20 @@ int run_case(int tokens, bool with_inject, bool graph, std::uint32_t seed, bool 
             Tensor one = t_stack.slice(2, c, 1);
             Tensor out = t_mixed.slice(1, c, 1);
             Tensor inj = t_weights.slice(1, c, 1);
+            Tensor* const into = with_inject ? &inj : nullptr;
             if (fused) {
                 ops::hyper_connection_write_read(one, t_y.slice(1, c, 1), inj, weights, kEps,
-                                                 workspace, out, &inj, nullptr);
+                                                 workspace, out, into, nullptr);
             } else {
-                ops::hyper_connection_read(one, weights, kEps, workspace, out, &inj, nullptr);
+                ops::hyper_connection_read(one, weights, kEps, workspace, out, into, nullptr);
             }
         }
         cuda_synchronize();
         if (from_device<float>(d_stack.data(), stack.size()) != batch_stack ||
             from_device<std::uint16_t>(d_mixed.data(), y.size()) != batch_mix ||
-            from_device<float>(d_weights.data(), previous.size()) != batch_inject) {
+            // Without inject rows only a fused call's previous values were set.
+            ((with_inject || fused) &&
+             from_device<float>(d_weights.data(), previous.size()) != batch_inject)) {
             std::cerr << label << " differs from independent decode columns\n";
             ++failures;
         }
@@ -597,6 +601,30 @@ int main() {
         }
     }
     ops::install_device_route_profile(saved);
+    // Independent columns past eight in one call, each with the bits of a call of its own: every
+    // group width, the cut last group and the widest call, in each matrix format, with the final
+    // mixer, a BF16 inject beside Q8_0 matrices, values outside the 12-bit codes and graph replays.
+    for (const int hidden : {2048, 2560, 5120}) {
+        use_geometry(hidden, hidden / 8);
+        for (const int tokens : {8, 9, 11, 17, 24, 27, 33, 64}) {
+            if (hidden == 5120 && tokens > 17) { continue; }
+            const std::uint32_t seed = 9100u + hidden + tokens;
+            const bool graph = tokens == 17, fused = tokens % 2 == 1;
+            failures += run_case(tokens, true, graph, seed, fused, true, false, false, false, true);
+            failures += run_case(tokens, true, graph, seed, fused, true, true, false, false, true);
+            failures += run_case(tokens, true, graph, seed, fused, true, false, false, false, true,
+                                 kAll, tokens == 9);
+        }
+        failures += run_case(20, true, false, 9300u + hidden, true, false, true, false, true, true);
+        for (const int tokens : {3, 13, 16}) {
+            const std::uint32_t seed = 9400u + hidden + tokens;
+            const bool fused = tokens == 16;
+            failures += run_case(tokens, false, false, seed, fused, true, false, false, false, true);
+            failures += run_case(tokens, false, false, seed, fused, true, true, false, false, true);
+            failures += run_case(tokens, false, false, seed, fused, true, false, false, false, true,
+                                 kDown | kUp);
+        }
+    }
 
     // The narrow launches an sm_90+ card's route profile may name in place of the cluster pair, per
     // matrix format and geometry (an older card runs them above): separate and fused, under graphs

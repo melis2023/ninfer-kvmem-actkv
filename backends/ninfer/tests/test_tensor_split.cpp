@@ -149,6 +149,12 @@ void fill_cases() {
     check(near(ninfer::fill_shares(std::vector<double>{1, 3}, std::vector<double>{0, 0.5}, true),
                {0.25, 0.75}),
           "a rank without room falls back to speed");
+    // A first card that its own weights fill keeps the smallest share there is, not none.
+    check(ninfer::split_shares(8, ninfer::unit_positions(8, 1),
+                               ninfer::nonempty_shares(ninfer::fill_shares(
+                                   std::vector<double>{1, 1}, std::vector<double>{0, 2}))) ==
+              std::vector<std::uint64_t>{0, 1, 8},
+          "a rank without room keeps the smallest share");
     check_throws([] { (void)ninfer::fill_shares(std::vector<double>{1}, std::vector<double>{}); },
                  "a capacity per rank");
     check_throws(
