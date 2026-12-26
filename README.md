@@ -49,13 +49,15 @@ dist\ninfer-cuda13-win64-sm75-120a\infer-serve.exe ^
   --kv-dtype int8 ^
   --kvmem-budget 36834 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep ^
   --vision --embedding-residency host --device-state-slots 0 ^
-  --spec dflash2 --draft-tokens 7 --draft-kv-dtype bf16 ^
+  --lookup-ngram 4 ^
+  --spec dflash2 --draft-tokens 4 --draft-kv-dtype bf16 ^
   --temperature 1.0 --top-p 0.95 --top-k 64 --min-p 0.0
 ```
 
 - GSQ-RCO IQ3_XXS 模型：把路径换成 `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.ninfer` 即可。
 - `launch_35b.pyw` Muse 页面默认值、`launch_muse.profile.json`、`muse-200-393.bat`、
   `muse-200-gsq.bat` 已同步这套参数。
+- Muse 默认启动参数为 DFlash2 `--draft-tokens 4` + `--lookup-ngram 4`（与 `muse-start.bat`、`launch_muse.profile.json` 一致）；上下文 lookup 命中时优先于 DFlash2 草稿。
 - DFlash2 草稿短词表自动启用：65,807 基础 token + 1,024 上下文行；完整两张 selector
   codebook 仍在 mapped host（197.3 MiB），短词表 codebook 行 64.3 MiB + 行映射约
   1.5 MiB 在显存。64K 稳态 512-token decode 由 54.5 提升到 **56.0 tok/s（+2.7%）**，
