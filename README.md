@@ -17,7 +17,20 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 ## 最近更新（2026-12-26）
 
-- **Muse KVMem 512K 优化**：窗口化流式 prefill（`--kvmem-prefill-window`，默认 32768，
+- **2.1 版本（`ninfer-actkv-2.1`）· Muse KVMem 长上下文质量修复**：
+  - 窗口化 prefill 分块携带 `--kvmem-keep` 结构页（最多一半 carry 上限）与最近 probe
+    热点页（默认最多 96 页 / 6,144 token），并以半窗口（默认 16,384 token）周期 probe
+    刷新选页，避免长 prompt 中间 chunk 只看到局部窗口而写入失真的 KV
+    （`GLIMMER_PREFILL_CARRY_PAGES` / `GLIMMER_PREFILL_PROBE_INTERVAL` 可调）。
+  - decode 窗口滑动时（约每 `--kvmem-gen-reserve` 个生成 token）用最近 64 个生成
+    token 的 full-attention Q 对 prompt + 生成页重新做 Mean-K 选页，更新 active/sticky
+    页；DFlash2/verify 的 Q 在 commit 时入 ring，仅接受 token 参与
+    （`GLIMMER_DECODE_REFRESH=0` 可关闭，`GLIMMER_DECODE_PROBE_ROWS` 可调）。
+  - 修复 `--kvmem-query-scorer meanq-cosine` 选页时 query sums 为空导致的 HTTP 500。
+  - 实测（256K 配置，temp 0，DFlash2 4 drafts + lookup 4，150K token 文档，40 行长输出
+    后回答 3 条深处事实）：当前版 3/3 全对、3m53s、推理 3,140 token；2.0 基线 1/3、
+    5m54s、推理 9,486 token。3 次 decode 重检索后最终答案仍全对且逐字一致。
+- **Muse KVMem 2.0 优化**：窗口化流式 prefill（`--kvmem-prefill-window`，默认 32768，
   保留 preamble 页；0 恢复全前缀精确 prefill）、KVMem flash-attention decode 与
   paired F16 verify、DFlash2 草稿短词表（65,807 基础 token + 1,024 动态上下文行；
   完整 selector codebook 仍 mapped host，短词表行进显存，自动启用）。
