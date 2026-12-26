@@ -1535,8 +1535,23 @@ struct Executor::Impl {
             const kvmem::PageQueryView view{nullptr, counts.data(), 13, rows_count,
                                             std::uint32_t(query_heads), std::uint32_t(kv_heads),
                                             std::uint32_t(head_dim), rows.data()};
+            // MeanQCosine scores from per-layer sums of the query rows; PageSoftmax reads the rows
+            // directly. Building the sums here keeps both scorers working on the same captured Q.
+            std::vector<float> cosine_sums;
+            const float* score_sums = nullptr;
+            if (options.kvmem_query_meanq_cosine) {
+                cosine_sums.assign(std::size_t(13) * q_width, 0.0f);
+                for (std::size_t layer = 0; layer < 13; ++layer) {
+                    for (std::uint32_t r = 0; r < rows_count; ++r) {
+                        const float* row = rows_by_layer[layer].data() + std::size_t(r) * q_width;
+                        float* sum = cosine_sums.data() + layer * q_width;
+                        for (std::size_t i = 0; i < q_width; ++i) { sum[i] += row[i]; }
+                    }
+                }
+                score_sums = cosine_sums.data();
+            }
             const auto scores = legacy_scores(*statistics, query_scorer.get(), frame, view,
-                                              nullptr, options.kvmem_query_meanq_cosine,
+                                              score_sums, options.kvmem_query_meanq_cosine,
                                               options.kvmem_score_agg_max, {}, 0.0);
             // Neighbour smoothing: a fact split across a 64-token page boundary must select both
             // adjacent pages, not just the side that happens to carry the higher mean score.
