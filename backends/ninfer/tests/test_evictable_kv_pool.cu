@@ -6,6 +6,7 @@
 #include "core/device.h"
 #include "core/evictable_kv_pool.h"
 #include "core/kv_expert_loan.h"
+#include "core/workspace_expert_loan.h"
 #include "core/kv_loan.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
@@ -364,6 +365,70 @@ int main() {
             failures += expect(arena.released_granules() == 0 && pages.loaned_pages() == 0 &&
                                    pages.unpromised_free_pages() == 512,
                                "recall_all backs every granule and returns every page");
+        }
+
+        // The memory of wide prompt steps between them: the whole granules of its ranges go to the
+        // expert cache and come back, and stay lent while the device cannot supply them.
+        {
+            ninfer::GrowableRegion region(8 * granule, {.device = device.rank(0).device});
+            failures += expect(region.map(0, 8 * granule), "the workspace is backed whole");
+            std::vector<std::uint64_t> asked;
+            std::uint64_t grown = 0;
+            ninfer::WorkspaceExpertLoan loan(region,
+                                             {{.begin = granule + 1, .end = 4 * granule},
+                                              {.begin = 5 * granule, .end = 7 * granule + 9}},
+                                             ninfer::KvExpertLoan::Cache{[&] { return ++grown; },
+                                                                         [&](std::uint64_t bytes) {
+                                                                             asked.push_back(bytes);
+                                                                             return 0;
+                                                                         }});
+            failures +=
+                expect(ninfer::WorkspaceExpertLoan::lendable_bytes(
+                           {.begin = granule + 1, .end = 4 * granule}, granule) == 2 * granule &&
+                           ninfer::WorkspaceExpertLoan::lendable_bytes(
+                               {.begin = 1, .end = 2 * granule - 1}, granule) == 0,
+                       "only whole granules of a range can be lent");
+            failures += expect(loan.take() && asked.empty(), "nothing is lent at first");
+            loan.lend();
+            loan.lend();
+            failures +=
+                expect(loan.lent() && grown == 1 && region.mapped_bytes() == 4 * granule &&
+                           region.mapped(0, 2 * granule) && region.mapped(4 * granule, granule) &&
+                           region.mapped(7 * granule, granule),
+                       "a loan frees the whole granules of its ranges and nothing beside them");
+            failures += expect(loan.take() && !loan.lent() &&
+                                   asked == std::vector<std::uint64_t>{4 * granule} &&
+                                   region.mapped(0, 8 * granule),
+                               "the cache gives back what the ranges lack");
+            CUDA_CHECK(cudaMemsetAsync(region.data(), 0, region.bytes(), device.stream));
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            failures += expect(true, "the returned memory is writable");
+
+            // Another user of the device holds what a loan freed: the ranges stay lent whole, one
+            // that was mapped already included.
+            loan.lend();
+            std::vector<void*> held;
+            for (std::size_t bytes = std::size_t{1} << 30U; bytes >= granule;) {
+                void* block = nullptr;
+                if (cudaMalloc(&block, bytes) == cudaSuccess) {
+                    held.push_back(block);
+                } else {
+                    (void)cudaGetLastError();
+                    bytes /= 2;
+                }
+            }
+            for (int spare = 0; spare < 2; ++spare) {
+                failures += expect(!loan.take() && loan.lent() && loan.lent_bytes() == 4 * granule,
+                                   "a loan the device cannot return stays lent whole");
+                if (!held.empty()) {
+                    CUDA_CHECK(cudaFree(held.back()));
+                    held.pop_back();
+                }
+            }
+            for (void* block : held) { CUDA_CHECK(cudaFree(block)); }
+            failures +=
+                expect(loan.take() && loan.lent_bytes() == 0 && region.mapped(0, 8 * granule),
+                       "and returns once there is room");
         }
 
         // A KV host tier: granules 2 and 3 of the prefix are pinned host memory that the device

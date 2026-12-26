@@ -13,6 +13,8 @@
 #include "real_load.h"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 
@@ -125,6 +127,76 @@ int main() {
             return 1;
         }
         std::cout << "PASS tree verification and commit\n";
+    }
+    if (assistant) {
+        // A round of two sequences commits the drafter's context in one call: the drafts are those
+        // after a round of each sequence alone.
+        models::muse_glimmer::ExecutorOptions opt;
+        opt.max_context   = 2304;
+        opt.prefill_chunk = 256;
+        opt.sequences     = 2;
+        opt.dflash2       = true;
+        opt.draft_tokens  = 15;
+        opt.shared_rows   = 32;
+        opt.checkpoints   = false;
+        models::muse_glimmer::Executor e(*model, device, opt);
+        const std::array<std::uint32_t, 2> two{0, 1}, lengths{700, 2142};
+        const auto prompt = [&](std::uint32_t s) {
+            e.reset(s);
+            const auto context = test::wide_tokens(lengths[s], 311 + int(s));
+            for (std::size_t i = 0; i < context.size(); i += 256) {
+                const auto chunk = std::min<std::size_t>(256, context.size() - i);
+                e.forward(s, std::span(context).subspan(i, chunk), 1);
+            }
+        };
+        using Drafts      = std::pair<std::vector<std::int32_t>, std::vector<float>>;
+        const auto rounds = [&](std::span<const std::uint32_t> slots) {
+            Drafts out;
+            for (const std::uint32_t s : slots) { prompt(s); }
+            for (int round = 0; round < 3; ++round) {
+                std::vector<std::int32_t> tokens, anchors;
+                std::vector<std::uint32_t> kept;
+                for (const std::uint32_t s : slots) {
+                    const auto ids = test::wide_tokens(17, 320 + 2 * round + int(s));
+                    tokens.insert(tokens.end(), ids.begin(), ids.end() - 1);
+                    anchors.push_back(ids.back());
+                    kept.push_back(std::array<std::uint32_t, 6>{5, 16, 12, 1, 3, 9}[2 * round + s]);
+                }
+                e.verify(slots, tokens);
+                e.commit(slots, kept);
+                std::vector<std::int32_t> drafts(15 * slots.size());
+                std::vector<float> confidence(drafts.size());
+                e.draft(slots, anchors, 15, drafts, confidence);
+                out.first.insert(out.first.end(), drafts.begin(), drafts.end());
+                out.second.insert(out.second.end(), confidence.begin(), confidence.end());
+            }
+            return out;
+        };
+        const Drafts together = rounds(two);
+        std::size_t same = 0, count = 0;
+        float apart = 0;
+        for (const std::uint32_t s : two) {
+            const Drafts alone = rounds({&two[s], 1});
+            for (std::size_t round = 0; round < 3; ++round) {
+                // Behind the first draft that differs the two proposals follow different texts.
+                for (std::size_t i = 0; i < 15; ++i, ++count) {
+                    const std::size_t at = 15 * (2 * round + s) + i;
+                    if (together.first[at] != alone.first[15 * round + i]) {
+                        count += 15 - i;
+                        break;
+                    }
+                    ++same;
+                    apart = std::max(apart,
+                                     std::fabs(together.second[at] - alone.second[15 * round + i]));
+                }
+            }
+        }
+        std::cout << "a shared round's drafts: " << same << " of " << count
+                  << " those of each sequence alone, confidences within " << apart << '\n';
+        if (same * 10 < count * 9 || apart > 0.1F) {
+            std::cerr << "FAIL a round of two sequences changed the drafter's context\n";
+            return 1;
+        }
     }
     const auto domain = std::int32_t(model->resources().public_token_count);
     constexpr std::uint32_t kSequences = 16;

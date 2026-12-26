@@ -66,3 +66,29 @@ the `muse_atem_xml` style frames each parameter as Muse Glimmer's chat template 
 the template's newline, and escapes the names as the template's attributes (`&`, `"`, `'`, `<`,
 `>`). Strict Muse Glimmer tool arguments depend on it; coverage is in
 tests/models/muse_glimmer/test_muse_frontend.cpp.
+
+Reference level supplement (cpp/json_schema_converter.h, .cc and _ext.h): the XML styles write a
+string parameter raw and a string inside a JSON value quoted, so a `$ref` has one rule at each level
+(the parameter list, a parameter's value, inside a JSON value) instead of the rule of its first use.
+Strict tool arguments with shared or recursive definitions depend on it; coverage is in
+tests/test_tool_call_parser.cpp.
+
+Escape supplement (cpp/support/encoding.h): the grammar printer writes a codepoint as `\uXXXX` or
+`\UXXXXXXXX`, never as `\xXX`, because the parser reads every hexadecimal digit after `\x`. A
+schema's grammar behind a reasoning phase is printed and parsed again, so `España` stays `España`.
+Regression: tests/text/test_structured_output.cpp.
+
+Repeated group supplement (cpp/fsm.cc, cpp/grammar_functor.cc): an optional group whose first part
+repeats, `a([0-9]+c)?`, accepted the part alone (`a1`), since the empty match shared the group's
+start state with the repetition. `FSMWithStartEnd::Optional` gives it a start of its own. A
+repetition of a repetition, `(x{2}){0,1}`, accepted one `x`, since the inner one was expanded in
+place into a repeat edge beside other edges; `RepetitionRangeExpanderImpl` keeps the rule of the
+inner one. Patterns, regular expressions and grammars are affected.
+`RegexIR::Repeat` (cpp/fsm_builder.cc) builds `{n,}` as n copies and a star: its edge from the last
+copy back into the one before it also continued what that copy had begun, `(ba{1,2}){1,}` accepted
+`babaaa`.
+
+String format supplement (`JSONFormatToRegexPattern`): `ipv4` and `ipv6` follow RFC 3986 (no leading
+zeros, every place of an IPv4 tail), a `uri`'s scheme may have digits, `uri-reference` includes the
+URIs themselves, and the labels of host names may be single or capital letters. Regressions of both
+supplements are in tests/text/test_structured_output.cpp.

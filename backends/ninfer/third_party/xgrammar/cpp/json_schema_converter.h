@@ -319,6 +319,8 @@ class JSONSchemaConverter {
   virtual int32_t GenerateConst(const ConstSpec& spec, const std::string& rule_name);
   virtual int32_t GenerateEnum(const EnumSpec& spec, const std::string& rule_name);
   virtual int32_t GenerateRef(const RefSpec& spec, const std::string& rule_name);
+  // NInfer: references at different levels do not share a rule.
+  virtual int ReferenceLevel() const { return 0; }
   virtual int32_t GenerateAnyOf(const AnyOfSpec& spec, const std::string& rule_name);
   virtual int32_t GenerateOneOf(const OneOfSpec& spec, const std::string& rule_name);
   virtual int32_t GenerateAllOf(const AllOfSpec& spec, const std::string& rule_name);
@@ -487,7 +489,9 @@ class JSONSchemaConverter {
  private:
   void AddHelperRules();
 
-  std::unordered_map<std::string, int32_t> uri_to_rule_id_;  // For circular reference handling
+  // For circular reference handling. NInfer: a format that writes one schema in different ways by
+  // its nesting level (ReferenceLevel) has a rule of each.
+  std::map<std::pair<std::string, int>, int32_t> uri_to_rule_id_;
   RefResolver ref_resolver_;  // Resolves $ref URI to SchemaSpecPtr at generate time
 
   // Trie over property names, for key patterns that exclude specific properties

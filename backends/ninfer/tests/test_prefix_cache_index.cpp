@@ -332,11 +332,30 @@ void test_backed_before_unbacked() {
     index.acquire_path(match.path);
     const std::uint32_t id = backend.allocate();
     index.begin_device_fill(match.path[0], id);
-    require(index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()))
-                    .candidates[0]
-                    .filling_blocks == 1,
+    const MatchCandidate filling =
+        index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size())).candidates[0];
+    require(filling.filling_blocks == 1 && filling.filling() && !filling.tail_filling,
             "a filling block must be reported");
+    // Waiting for the copy costs no more than making it: the prediction stays what it was when
+    // both blocks were on the Host only.
+    const auto prompt_tokens = static_cast<std::uint32_t>(prompt.size());
+    require(index.choose(index.match(prompt, hashes, {}, prompt_tokens), prompt_tokens)
+                    .predicted_seconds == index.choose(match, prompt_tokens).predicted_seconds,
+            "a filling block must count as one to copy");
+    // The copies ahead of that block on the restore stream delay it: past the time to compute the
+    // prompt, the root is faster.
+    MatchResult delayed = index.match(prompt, hashes, {}, prompt_tokens);
+    require(delayed.candidates[0].landing_bytes == index.config().block_bytes &&
+                index.choose(delayed, prompt_tokens).candidate.has_value(),
+            "a filling block alone is worth the wait");
+    delayed.candidates[0].landing_bytes = std::uint64_t{1} << 40U;
+    require(!index.choose(delayed, prompt_tokens).candidate.has_value(),
+            "a restore longer than the prompt's prefill must not be waited for");
     index.complete_device_fill(match.path[0]);
+    require(!index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()))
+                 .candidates[0]
+                 .filling(),
+            "a landed block must not be reported as filling");
     index.release_path(match.path);
     index.check_invariants();
 }
@@ -585,7 +604,23 @@ void test_tail_device_fill() {
     require(backend.live.count(first) == 0, "an aborted tail fill must return its page");
     const std::uint32_t second = backend.allocate();
     index.begin_tail_device_fill(endpoint.snapshot, second);
+    // Another request that would resume here sees the copy under way: it can neither read the
+    // tail nor start a second copy of it.
+    const auto candidate = [&] {
+        return index.match(prompt, hashes, {}, static_cast<std::uint32_t>(prompt.size()))
+            .candidates.at(0);
+    };
+    const std::uint64_t others = candidate().host_only_blocks * index.config().block_bytes +
+                                 (candidate().image_on_device ? 0U : index.config().image_bytes);
+    require(candidate().tail_filling && candidate().filling() && !candidate().tail_on_device &&
+                candidate().landing_bytes == index.config().block_bytes &&
+                candidate().restore_bytes == others,
+            "a filling tail must be reported, and counted once");
+    require_throws([&] { index.begin_tail_device_fill(endpoint.snapshot, second); },
+                   "a second fill of a filling tail");
     index.complete_tail_device_fill(endpoint.snapshot);
+    require(!candidate().filling() && candidate().tail_on_device,
+            "a landed tail must be resumable");
     index.unpin_snapshot(endpoint.snapshot);
     index.check_invariants();
     const SnapshotView restored = index.snapshot(endpoint.snapshot);
@@ -1740,6 +1775,61 @@ void test_tap_planner() {
     require(plan_taps(1, 0, hints, {}, {}, config).empty(), "no taps for a 1-token prompt");
 }
 
+// A prompt whose steps hold several pieces leaves the snapshots of steps of one piece.
+void test_settled_taps() {
+    constexpr std::uint32_t width = 4096;
+    const auto snapshots = [](std::vector<PlannedTap> taps, std::uint32_t prompt, auto&& pieces) {
+        std::vector<std::uint32_t> taken;
+        std::size_t next     = 0;
+        std::uint32_t cursor = 0, last = 0;
+        const auto take = [&](std::uint32_t position) { taken.push_back(last = position); };
+        while (cursor < prompt) {
+            const std::uint32_t end =
+                cursor + std::min(prompt - cursor, width * static_cast<std::uint32_t>(pieces()));
+            settle_flexible_taps(taps, next, {.origin = cursor, .width = width}, cursor, end,
+                                 prompt, last, {});
+            for (std::size_t tap = next; tap < taps.size(); ++tap) {
+                if (taps[tap].placement == TapPlacement::Exact && taps[tap].position < end) {
+                    take(taps[tap].position);
+                }
+            }
+            cursor = end;
+            if (cursor == prompt) { break; }
+            bool exact = false, flexible = false;
+            for (; next < taps.size(); ++next) {
+                const PlannedTap& tap = taps[next];
+                const bool here =
+                    tap.placement == TapPlacement::Flexible && prompt - cursor <= width;
+                if (tap.position > cursor && !here) { break; }
+                exact = exact || (tap.placement == TapPlacement::Exact && tap.position == cursor);
+                flexible = flexible || tap.placement == TapPlacement::Flexible;
+            }
+            if (exact || (flexible && cursor - last >= kMinimumTapSeparation)) { take(cursor); }
+        }
+        return taken;
+    };
+    std::mt19937 random(7);
+    bool same = true, any = false;
+    for (int round = 0; same && round < 4000; ++round) {
+        const std::uint32_t prompt = 1U + random() % 90'000U;
+        std::vector<PlannedTap> taps;
+        for (std::uint32_t position = random() % 9'000U; position != 0 && position < prompt;
+             position += 1U + random() % 9'000U) {
+            const bool exact = random() % 3U == 0U;
+            // Half of the exact ones lie at a piece's end.
+            if (exact && random() % 2U == 0U) { position = (position / width + 1U) * width; }
+            if (position >= prompt) { break; }
+            taps.push_back({.position  = position,
+                            .placement = exact ? TapPlacement::Exact : TapPlacement::Flexible});
+        }
+        const auto single = snapshots(taps, prompt, [] { return 1U; });
+        const auto wide   = snapshots(taps, prompt, [&] { return 1U + random() % 4U; });
+        same              = single == wide;
+        any               = any || single.size() > 3;
+    }
+    require(same && any, "steps of several pieces must leave the snapshots of single ones");
+}
+
 // A Host tier smaller than a saved one restores whole snapshots with their paths, most valuable
 // first, and never a block no chosen snapshot resumes through.
 void test_restore_plan() {
@@ -1825,6 +1915,7 @@ int main() {
         test_image_write_keeps_superseded_tap();
         test_random_stress();
         test_tap_planner();
+        test_settled_taps();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;

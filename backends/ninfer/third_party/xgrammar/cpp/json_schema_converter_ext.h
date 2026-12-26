@@ -127,6 +127,10 @@ class XMLToolCallingConverter : public JSONSchemaConverter {
   void AddCache(const std::string& key, int32_t rule_id) override;
   std::optional<int32_t> GetCache(const std::string& key) const override;
 
+  // NInfer: the parameter list, a parameter's value (a string raw) and what stands inside a JSON
+  // value.
+  int ReferenceLevel() const override { return nested_object_level_ < 2 ? nested_object_level_ : 2; }
+
  protected:
   // Wrapper strings for XML parameter tags (key prefix/suffix, value prefix, closing suffix)
   struct XMLWrapper {

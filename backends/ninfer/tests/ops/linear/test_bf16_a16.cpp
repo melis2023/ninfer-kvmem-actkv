@@ -282,14 +282,16 @@ int run_selector_linear() {
 
 int run_general_bf16_linear() {
     // Shapes outside the specialised table (14336/5120, 5120/6144, 256/5120) route to the general
-    // runtime-shape GEMM: its GEMV form up to 16 tokens when K is a multiple of 8, the SIMT tile
-    // below 64 tokens and cuBLAS's tensor-core GEMM from 64 on. Cover the minimal tile,
+    // runtime-shape GEMM: up to 16 tokens its GEMV form when K is a multiple of 8 and the SIMT tile
+    // for another K, and cuBLAS's GEMM past them on the cards with BF16 tensor cores (from 64 tokens
+    // on elsewhere, with the GEMV form 16 tokens a launch below). Cover the minimal tile,
     // non-tile-aligned extents (the row/column boundary guards), multi-tile grids, the QAT
     // full-precision vocab head's real shape, Qwen3.8-Flash-Next's BF16 projections (the Gated
     // DeltaNet a/b rows and the sparse-attention indexer), the Gemma 4 vision tower's (the
-    // patch projection, a block's Q/K/V, [gate; up] and down, the projection into the text model)
-    // and a DSpine drafter's code bridge (read, projection, write), with BF16 results and, through
-    // every form of the GEMM, FP32 ones.
+    // patch projection, a block's Q/K/V, [gate; up] and down, the projection into the text model),
+    // a DSpine drafter's code bridge (read, projection, write) and Muse Glimmer's DFlash2 drafter
+    // (the convolutions' coefficients and the selector's projection), with BF16 results and,
+    // through every form of the GEMM, FP32 ones.
     int failures = 0;
     const std::vector<std::pair<int, int>> shapes = {
         {32, 32},   // exactly one 32x32 tile
@@ -307,6 +309,8 @@ int run_general_bf16_linear() {
         {1024, 5120},    // DSpine bridge read
         {1536, 1024},    // DSpine bridge projection
         {5120, 512},     // DSpine bridge write
+        {1664, 6656},    // DFlash2 convolution coefficients
+        {256, 6656},     // DFlash2 selector projection
     };
     for (const auto& [n, k] : shapes) {
         DeviceWeight weight(make_patterned(n, k, 421U));
@@ -315,11 +319,11 @@ int run_general_bf16_linear() {
         const std::vector<int> widths =
             n > 4096 && k > 4096 ? std::vector<int>{1, 2}
             : k == 1152 || k == 768 || k == 4304 ? std::vector<int>{9, 63, 64, 70, 630}
-                                                 : std::vector<int>{1, 2, 3, 7, 8, 9, 12, 15, 16,
-                                                                    17, 32, 33, 128};
+                                                 : std::vector<int>{1,  2,  3,  7,  8,  9,  12, 15,
+                                                                    16, 17, 24, 32, 33, 48, 63, 128};
         for (int tokens : widths) { failures += run_bf16_linear_case(weight, tokens); }
         // FP32 results: the vision tower's projections at its widths and the small shapes at the
-        // GEMV, SIMT and cuBLAS widths.
+        // GEMV and cuBLAS widths.
         if (n <= 4096 || k <= 4096) {
             for (int tokens : k == 1152 || k == 768 || k == 4304 ? std::vector<int>{9, 64, 630}
                                                                  : std::vector<int>{1, 8, 9, 16, 17, 33,
@@ -343,9 +347,9 @@ int run_general_bf16_linear() {
 }
 
 // The GEMV form gives each column the bits a one-token call on that column gives it, at every
-// width it takes (1..16), into BF16 and FP32 outputs: a verification's columns and a decode step
-// read the same products. A card whose FP16 routes (ops/linear/sm70) take these widths has no GEMV
-// form there.
+// width of its launches (1..16), into BF16 and FP32 outputs: a verification's columns and a decode
+// step read the same products. A card whose FP16 routes (ops/linear/sm70) take these widths has no
+// GEMV form there.
 int run_gemv_column_identity() {
     int failures = 0;
     const auto fp16 = ops::detail::sm70::band(QType::BF16, ops::detail::sm70::Product::Linear);

@@ -1,4 +1,6 @@
 #include "serve/openai_common.h"
+
+#include "serve/json_dump.h"
 #include "serve/request_validation.h"
 
 #include <nlohmann/json.hpp>
@@ -299,6 +301,11 @@ Json model_json(const ModelDescription& model, std::int64_t created) {
                     {"created", created},
                     {"owned_by", "ninfer"},
                     {"status", model_status_json(model)}};
+        if (model.max_model_len != 0) {
+            for (const char* key : {"max_model_len", "context_window", "context_length"}) {
+                out[key] = model.max_model_len;
+            }
+        }
         if (!model.path.empty()) { out["path"] = model.path; }
         if (!model.aliases.empty()) { out["aliases"] = model.aliases; }
         return out;
@@ -396,7 +403,7 @@ std::string make_error_body(const ApiError& error) {
     Json rendered     = {{"message", error.message}, {"type", error.type}};
     rendered["param"] = error.param.empty() ? Json(nullptr) : Json(error.param);
     rendered["code"]  = error.code.empty() ? Json(nullptr) : Json(error.code);
-    return Json{{"error", std::move(rendered)}}.dump();
+    return dump_response(Json{{"error", std::move(rendered)}});
 }
 
 std::int64_t unix_time_now() {

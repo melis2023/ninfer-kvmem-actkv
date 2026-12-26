@@ -9,8 +9,8 @@
 //  - qkv_post: per-head norms without a gain, Q times the release's scale, NeoX rotation at theta
 //    500000 (none on the full blocks), K and V at their cache slots (ring, two sequences, a branch
 //    pass's own slots).
-//  - gate over FP32 and BF16 attention rows (in place); swiglu; softcap over padded head
-//    planes wider than the vocabulary; scatter_rows; f32_to_bf16.
+//  - gate over FP32 and BF16 attention rows (in place); swiglu over whole rows and over a slab of
+//    them; softcap over padded head planes wider than the vocabulary; scatter_rows; f32_to_bf16.
 //  - build_mask of a prompt chunk (linear, ring) and of a branch pass; ring_copy between rings.
 //  - decode_attention over the F16 cache (linear and ring, one to 128 splits, short and long
 //    contexts, two sequences, a verification's consecutive rows) and over the quantized planes
@@ -801,20 +801,34 @@ void ring_copy_case(std::mt19937& rng) {
 // ---- elementwise ---------------------------------------------------------------------------------
 
 void swiglu_case(std::mt19937& rng) {
+    // Whole rows, and a slab of them between two that the call leaves alone.
     const int t = 3;
-    auto x      = gaussian(std::size_t(t) * 2 * kMlp, 2.5f, rng);
-    DeviceBuffer d_x = upload(x), d_out(std::size_t(t) * kMlp * 2);
-    k::swiglu(ptr<float>(d_x), t, kMlp, ptr<__nv_bfloat16>(d_out), nullptr);
-    check(cudaDeviceSynchronize(), "swiglu");
-    const auto out = download<__nv_bfloat16>(d_out, std::size_t(t) * kMlp);
-    std::size_t wrong = 0;
-    for (int i = 0; i < t; ++i) {
-        for (int r = 0; r < kMlp; ++r) {
-            const double g = x[std::size_t(i) * 2 * kMlp + r], u = x[std::size_t(i) * 2 * kMlp + kMlp + r];
-            wrong += near_bf16(bf(out[std::size_t(i) * kMlp + r]), g * sigmoid(g) * u) ? 0 : 1;
+    for (const auto& [width, first] : {std::pair{kMlp, 0}, std::pair{4992, 4992}}) {
+        const auto x     = gaussian(std::size_t(t) * 2 * width, 2.5f, rng);
+        DeviceBuffer d_x = upload(x), d_out(std::size_t(t) * kMlp * 2);
+        check(cudaMemset(d_out.p, 0x5a, d_out.bytes), "swiglu");
+        k::swiglu(ptr<float>(d_x), t, width, ptr<__nv_bfloat16>(d_out) + first, kMlp, nullptr);
+        check(cudaDeviceSynchronize(), "swiglu");
+        const auto out = download<__nv_bfloat16>(d_out, std::size_t(t) * kMlp);
+        std::size_t wrong = 0;
+        for (int i = 0; i < t; ++i) {
+            for (int r = 0; r < kMlp; ++r) {
+                const __nv_bfloat16 got = out[std::size_t(i) * kMlp + r];
+                if (r < first || r >= first + width) {
+                    std::uint16_t word = 0;
+                    std::memcpy(&word, &got, sizeof(word));
+                    wrong += word != 0x5a5a;
+                    continue;
+                }
+                const std::size_t at = std::size_t(i) * 2 * width + r - first;
+                const double g = x[at], u = x[at + width];
+                wrong += near_bf16(bf(got), g * sigmoid(g) * u) ? 0 : 1;
+            }
         }
+        report(wrong == 0, "swiglu width " + std::to_string(width) + " at " +
+                               std::to_string(first) + " of rows of 19968: wrong " +
+                               std::to_string(wrong));
     }
-    report(wrong == 0, "swiglu width 19968: wrong " + std::to_string(wrong));
 }
 
 void logits_case(std::mt19937& rng) {
@@ -823,9 +837,20 @@ void logits_case(std::mt19937& rng) {
     auto plane = gaussian(std::size_t(columns) * kPlane, 60.0f, rng);
     DeviceBuffer d_plane = upload(plane), d_cap(std::size_t(columns) * kVocab * 2);
     k::softcap(ptr<float>(d_plane), kPlane, kVocab, columns, multiplier, cap,
-               ptr<__nv_bfloat16>(d_cap), nullptr);
+               ptr<__nv_bfloat16>(d_cap), kVocab, nullptr);
     check(cudaDeviceSynchronize(), "logits");
     const auto capped = download<__nv_bfloat16>(d_cap, std::size_t(columns) * kVocab);
+    // The same columns from two runs of rows, as a divided head writes its own beside another's.
+    constexpr int kFirst = 101120;
+    d_cap.fill(0);
+    k::softcap(ptr<float>(d_plane), kPlane, kFirst, columns, multiplier, cap,
+               ptr<__nv_bfloat16>(d_cap), kVocab, nullptr);
+    k::softcap(ptr<float>(d_plane) + kFirst, kPlane, kVocab - kFirst, columns, multiplier, cap,
+               ptr<__nv_bfloat16>(d_cap) + kFirst, kVocab, nullptr);
+    check(cudaDeviceSynchronize(), "logits in runs of rows");
+    const auto parts = download<__nv_bfloat16>(d_cap, std::size_t(columns) * kVocab);
+    report(std::memcmp(parts.data(), capped.data(), capped.size() * 2) == 0,
+           "softcap in two runs of rows");
     std::size_t wrong = 0;
     for (int c = 0; c < columns; ++c) {
         for (int i = 0; i < kVocab; ++i) {

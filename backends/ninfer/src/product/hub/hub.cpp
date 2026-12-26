@@ -8,11 +8,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -125,8 +127,31 @@ std::string follow(const Url& from, const std::string& location) {
            location;
 }
 
+// The address family of the connections to a host, found at the first one: IPv4 where it answers.
+// The client tries a host's addresses in the system's order, IPv6 first, and gives up at the first
+// one that lets its timeout pass, so a machine whose IPv6 packets go nowhere never got to IPv4.
+int address_family(const Url& url) {
+    static std::mutex guard;
+    static std::map<std::string, int> found;
+    const std::lock_guard<std::mutex> lock(guard);
+    const auto [entry, fresh] = found.try_emplace(url.host + ":" + std::to_string(url.port), AF_UNSPEC);
+    if (fresh) {
+        constexpr time_t kSeconds = 3;
+        auto error                = httplib::Error::Success;
+        const socket_t probe      = httplib::detail::create_client_socket(
+            url.host, {}, url.port, AF_INET, false, false, nullptr, kSeconds, 0, kSeconds, 0, kSeconds,
+            0, {}, error, nullptr);
+        if (probe != INVALID_SOCKET) {
+            httplib::detail::close_socket(probe);
+            entry->second = AF_INET;
+        }
+    }
+    return entry->second;
+}
+
 std::unique_ptr<httplib::SSLClient> client_for(const Url& url) {
     auto client = verifying_https_client(url.host, url.port);
+    client->set_address_family(address_family(url));
     client->set_follow_location(false);
     client->set_path_encode(false);
     client->set_decompress(false);
@@ -224,6 +249,45 @@ std::string cached_commit(const fs::path& repository) {
                : std::string();
 }
 
+// A model's file by its name, which ends in -ninfer-v3.ninfer, -ninferall-v4.ninfer or, for a later
+// conversion of a model whose first one the repository keeps, -r2-ninferall-v4.ninfer (r3, ...).
+// Without that first file -r16 belongs to the model's name, as a LoRA's rank does.
+struct Container {
+    std::string_view model;
+    int revision = -1; // rises with every newer file of the model; -1: a name of another form
+};
+
+Container container_of(std::string_view file, const std::vector<std::string>& files) {
+    constexpr std::string_view v3 = "-ninfer-v3.ninfer", v4 = "-ninferall-v4.ninfer";
+    if (file.ends_with(v3)) { return {file.substr(0, file.size() - v3.size()), 0}; }
+    if (!file.ends_with(v4)) { return {file, -1}; }
+    file.remove_suffix(v4.size());
+    const std::size_t mark = file.rfind("-r");
+    int revision           = 0;
+    if (mark != std::string_view::npos) {
+        const char* const end = file.data() + file.size();
+        const auto [last, error] = std::from_chars(file.data() + mark + 2, end, revision);
+        const std::string model(file.substr(0, mark));
+        const auto kept = [&](std::string_view suffix) {
+            return std::find(files.begin(), files.end(), model + std::string(suffix)) != files.end();
+        };
+        if (error == std::errc() && last == end && revision > 1 && (kept(v4) || kept(v3))) {
+            return {file.substr(0, mark), revision};
+        }
+    }
+    return {file, 1};
+}
+
+// A repository may keep a model's earlier files beside the current one for the programs that name
+// them. The repository's name means the current one.
+bool superseded(std::string_view file, const std::vector<std::string>& files) {
+    const Container own = container_of(file, files);
+    return own.revision >= 0 && std::any_of(files.begin(), files.end(), [&](const std::string& name) {
+        const Container other = container_of(name, files);
+        return other.model == own.model && other.revision > own.revision;
+    });
+}
+
 std::string choose_file(const Reference& reference, const std::vector<std::string>& files) {
     if (!reference.file.empty()) {
         if (std::find(files.begin(), files.end(), reference.file) == files.end()) {
@@ -234,7 +298,7 @@ std::string choose_file(const Reference& reference, const std::vector<std::strin
     }
     std::vector<std::string> artifacts;
     for (const std::string& file : files) {
-        if (file.ends_with(".ninfer")) { artifacts.push_back(file); }
+        if (file.ends_with(".ninfer") && !superseded(file, files)) { artifacts.push_back(file); }
     }
     if (artifacts.size() == 1) { return artifacts.front(); }
     if (artifacts.empty()) {

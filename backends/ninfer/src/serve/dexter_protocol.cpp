@@ -1,5 +1,7 @@
 #include "serve/dexter_protocol.h"
 
+#include "text/exact_json.h"
+
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -170,6 +172,53 @@ Observation observation(const Json& map) {
     return out;
 }
 
+// Reads msgpack with a bounded number of arrays and maps in one another: the parser calls itself
+// for each, on a thread's stack.
+Json from_msgpack(std::string_view bytes) {
+    struct Nesting final : nlohmann::json_sax<Json> {
+        std::size_t depth = 0;
+
+        bool open() { return ++depth <= text::kMaxJsonNesting; }
+
+        bool close() {
+            --depth;
+            return true;
+        }
+
+        bool null() override { return true; }
+
+        bool boolean(bool) override { return true; }
+
+        bool number_integer(number_integer_t) override { return true; }
+
+        bool number_unsigned(number_unsigned_t) override { return true; }
+
+        bool number_float(number_float_t, const string_t&) override { return true; }
+
+        bool string(string_t&) override { return true; }
+
+        bool binary(binary_t&) override { return true; }
+
+        bool start_object(std::size_t) override { return open(); }
+
+        bool key(string_t&) override { return true; }
+
+        bool end_object() override { return close(); }
+
+        bool start_array(std::size_t) override { return open(); }
+
+        bool end_array() override { return close(); }
+
+        bool parse_error(std::size_t, const std::string&, const Json::exception&) override {
+            return false; // from_msgpack() below says what is wrong
+        }
+    } nesting;
+
+    (void)Json::sax_parse(bytes, &nesting, Json::input_format_t::msgpack);
+    if (nesting.depth > text::kMaxJsonNesting) { fail("arrays and maps nested too deeply"); }
+    return Json::from_msgpack(bytes);
+}
+
 std::string encode(const Json& message) {
     std::string out;
     Json::to_msgpack(message, out);
@@ -181,7 +230,7 @@ std::string encode(const Json& message) {
 ClientMessage decode(std::string_view bytes) {
     Json map;
     try {
-        map = Json::from_msgpack(bytes);
+        map = from_msgpack(bytes);
     } catch (const Json::exception& error) { fail(std::string("not msgpack: ") + error.what()); }
     if (!map.is_object()) { fail("a message must be a map"); }
     const std::string type = string(map, "type");
@@ -200,7 +249,7 @@ StepCall decode_step(std::string_view body, BodyFormat format) {
     const bool json = format == BodyFormat::Json;
     Json map;
     try {
-        map = json ? Json::parse(body) : Json::from_msgpack(body);
+        map = json ? Json::parse(body) : from_msgpack(body);
     } catch (const Json::exception& error) {
         fail(std::string(json ? "not JSON: " : "not msgpack: ") + error.what());
     }

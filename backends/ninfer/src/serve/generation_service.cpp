@@ -360,6 +360,8 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
     engine_options.prefill_cublas           = options.prefill_cublas;
     engine_options.fast_prefill             = options.fast_prefill;
+    engine_options.gguf_shared_scales       = options.gguf_shared_scales;
+    engine_options.int4_w4a8                = options.int4_w4a8;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;
     engine_options.speculative              = options.speculative;
     engine_options.solospec_adapter         = options.solospec_adapter;
@@ -450,7 +452,8 @@ void GenerationService::refuse_family_options() const {
         architecture == "Gemma4ForCausalLM" || architecture == "FlintForCausalLM" ||
         architecture == "DeepseekV41ForCausalLM" || architecture == "HYV4FlashForCausalLM" ||
         architecture == "Inkling2ForCausalLM" || architecture == "Qwen4ExpForCausalLM" ||
-        architecture == "Qwen4ForCausalLM";
+        architecture == "Qwen4ForCausalLM" || architecture == "Mistral5ForCausalLM" ||
+        architecture == "MuseGlimmerForCausalLM";
     const bool own_cache_file = own_cache && options_.hybrid_cache_flag == "--prefix-cache-file";
     if (!own_cache && !options_.catalog_cache_flag.empty()) {
         throw std::invalid_argument(options_.hybrid_cache_flag +

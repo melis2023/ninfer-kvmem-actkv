@@ -61,7 +61,7 @@ after a LoopCD state in the context cache:
 ```bash
 NINFER_DEEPSEEK_ARTIFACT=$PWD/models/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-ninfer-v3.ninfer \
 NINFER_DEEPSEEK_ENGRAM_TABLE=$PWD/models/DeepSeek-V4.1-Flash-Engram-IQ4_NL-ninfer-v3.ninfer \
-NINFER_DEEPSEEK_LOOP_ADAPTER=$PWD/models/Looped-DeepSeek-V4.1-Flash-r5a-000300-adapter-ninfer-v3.ninfer \
+NINFER_DEEPSEEK_LOOP_ADAPTER=$PWD/models/Looped-DeepSeek-V4.1-Flash-v41-000060-adapter-ninferall-v4.ninfer \
   ctest --test-dir build -R ninfer_deepseek_v41_loop_real_test --output-on-failure
 ```
 
@@ -75,7 +75,7 @@ an INT8 artifact 1.6 times as far, with one choice in a hundred its own. Each ki
 answer the same with the session's caches and without them:
 
 ```bash
-NINFER_DEXTER_ARTIFACT=$PWD/models/Dexter-1-0.8B-INT8-ninfer-v3.ninfer \
+NINFER_DEXTER_ARTIFACT=$PWD/models/Dexter-1-0.8B-INT8-ninferall-v4.ninfer \
 NINFER_DEXTER_FIRES=$PWD/out/dexter-fires \
   ctest --test-dir build -R ninfer_dexter_real_test --output-on-failure
 ```

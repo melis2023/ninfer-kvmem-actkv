@@ -1,6 +1,7 @@
 // ngram_embed_rows against independently decoded rows of Qwen3.8-Flash-Next's 160 values and
 // Qwen4-35B-A3B's 128: every FP8 E4M3 code (NaN excluded) under FP16 scales across the exponent
-// range, every IQ4_NL code under random FP16 scales, Q8_0 rows exactly and BF16 rows bit-exactly;
+// range, every IQ4_NL code under random FP16 scales, Q8_0 rows exactly and BF16 rows bit-exactly
+// (FP8 and BF16 also of 256 and 96 values and into FP32);
 // Q4_0, Q4_1, Q5_1 and Q1_0 rows, also of the Engram tables' 256 values and into FP32; and the
 // refusal of a row width off whole blocks or past 256.
 #include "core/device_launch.h"
@@ -40,7 +41,7 @@ double decode_fp16(std::uint16_t bits) {
     return sign ? -magnitude : magnitude;
 }
 
-int run_fp8(int heads, int tokens, std::uint32_t seed) {
+int run_fp8(int heads, int tokens, bool fp32, std::uint32_t seed) {
     const int rows = heads * tokens;
     const int row_bytes = static_cast<int>(ops::ngram_row_bytes(QType::FP8_E4M3FN_ROW_FP16, kWidth));
     std::vector<std::uint8_t> staged(static_cast<std::size_t>(rows) * row_bytes);
@@ -61,14 +62,22 @@ int run_fp8(int heads, int tokens, std::uint32_t seed) {
         staged[static_cast<std::size_t>(r) * row_bytes + kWidth]     = static_cast<std::uint8_t>(scale & 0xff);
         staged[static_cast<std::size_t>(r) * row_bytes + kWidth + 1] = static_cast<std::uint8_t>(scale >> 8);
     }
-    GuardedDeviceBuffer d_rows(staged.size()), d_out(expected.size() * 2);
+    GuardedDeviceBuffer d_rows(staged.size()), d_out(expected.size() * (fp32 ? 4 : 2));
     d_rows.copy_from_host(staged.data(), staged.size());
     Tensor t_rows(d_rows.data(), DType::U8, {row_bytes, rows});
-    Tensor t_out(d_out.data(), DType::BF16, {heads * kWidth, tokens});
+    Tensor t_out(d_out.data(), fp32 ? DType::FP32 : DType::BF16, {heads * kWidth, tokens});
     ops::ngram_embed_rows(t_rows, QType::FP8_E4M3FN_ROW_FP16, heads, t_out, nullptr);
     cuda_synchronize();
-    int failures = verify_pointwise("ngram fp8 rows", from_device_bf16(d_out.data(), expected.size()),
-                                    expected, {1.0e-30, 4.0e-3});
+    std::vector<double> got;
+    if (fp32) {
+        const auto values = from_device<float>(d_out.data(), expected.size());
+        got.assign(values.begin(), values.end());
+    } else {
+        got = from_device_bf16(d_out.data(), expected.size());
+    }
+    // An E4M3 value times an FP16 scale is exact in FP32.
+    int failures = verify_pointwise(fp32 ? "ngram fp8 rows as FP32" : "ngram fp8 rows", got, expected,
+                                    {fp32 ? 0.0 : 1.0e-30, fp32 ? 0.0 : 4.0e-3});
     failures += d_rows.verify_guards("ngram fp8 rows input");
     failures += d_out.verify_guards("ngram fp8 rows output");
     return failures;
@@ -214,7 +223,7 @@ int run_blocks(QType format, int heads, int tokens, bool fp32, std::uint32_t see
     return failures;
 }
 
-int run_bf16(int heads, int tokens, std::uint32_t seed) {
+int run_bf16(int heads, int tokens, bool fp32, std::uint32_t seed) {
     const int rows = heads * tokens;
     std::vector<std::uint16_t> staged(static_cast<std::size_t>(rows) * kWidth);
     std::mt19937 random(seed);
@@ -222,13 +231,23 @@ int run_bf16(int heads, int tokens, std::uint32_t seed) {
         v = static_cast<std::uint16_t>(random());
         if ((v & 0x7f80) == 0x7f80) v &= 0xbfff; // keep finite
     }
-    GuardedDeviceBuffer d_rows(staged.size() * 2), d_out(staged.size() * 2);
+    GuardedDeviceBuffer d_rows(staged.size() * 2), d_out(staged.size() * (fp32 ? 4 : 2));
     d_rows.copy_from_host(staged.data(), d_rows.bytes());
     Tensor t_rows(d_rows.data(), DType::U8, {kWidth * 2, rows});
-    Tensor t_out(d_out.data(), DType::BF16, {heads * kWidth, tokens});
+    Tensor t_out(d_out.data(), fp32 ? DType::FP32 : DType::BF16, {heads * kWidth, tokens});
     ops::ngram_embed_rows(t_rows, QType::BF16, heads, t_out, nullptr);
     cuda_synchronize();
-    int failures = verify_exact("ngram bf16 rows", from_device<std::uint16_t>(d_out.data(), staged.size()), staged);
+    int failures = 0;
+    if (fp32) {
+        // A BF16 word is the upper half of its FP32 value.
+        std::vector<std::uint32_t> wide(staged.begin(), staged.end());
+        for (auto& v : wide) { v <<= 16; }
+        failures += verify_exact("ngram bf16 rows as FP32",
+                                 from_device<std::uint32_t>(d_out.data(), staged.size()), wide);
+    } else {
+        failures += verify_exact("ngram bf16 rows",
+                                 from_device<std::uint16_t>(d_out.data(), staged.size()), staged);
+    }
     failures += d_out.verify_guards("ngram bf16 rows output");
     return failures;
 }
@@ -279,14 +298,22 @@ int main() {
     for (const int width : {160, 128}) {
         kWidth = width;
         const auto seed = static_cast<std::uint32_t>(width) * 100U;
-        failures += run_fp8(16, 1, 6100u + seed);
-        failures += run_fp8(16, 33, 6101u + seed);
         failures += run_iq4nl(16, 1, 6300u + seed);
         failures += run_iq4nl(16, 29, 6301u + seed);
         failures += run_q8_0(16, 1);
         failures += run_q8_0(16, 29);
-        failures += run_bf16(16, 1, 6200u + seed);
-        failures += run_bf16(16, 17, 6201u + seed);
+    }
+    // Floating-point rows, also of the Engram tables' 256 (DeepSeek-V4.1) and 96 values (Hy4-Flash),
+    // which are read into FP32.
+    for (const int width : {256, 160, 128, 96}) {
+        kWidth          = width;
+        const auto seed = static_cast<std::uint32_t>(width) * 100U;
+        for (const bool fp32 : {false, true}) {
+            failures += run_fp8(16, 1, fp32, 6100u + seed);
+            failures += run_fp8(16, 33, fp32, 6101u + seed);
+            failures += run_bf16(16, 1, fp32, 6200u + seed);
+            failures += run_bf16(16, 17, fp32, 6201u + seed);
+        }
     }
     // The Engram tables' rows of 256 values, and the two widths above, in ggml's other blocks.
     for (const int width : {256, 160, 128}) {

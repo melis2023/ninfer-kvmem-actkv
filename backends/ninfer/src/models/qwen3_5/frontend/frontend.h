@@ -3,11 +3,13 @@
 #include "ninfer/base.h"
 #include "ninfer/observability/resources.h"
 #include "ninfer/request.h"
+#include "ninfer/types_fwd.h"
 #include "models/qwen3_5/ngram.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/registry.h"
 #include "runtime/contract/request.h"
+#include "runtime/contract/series_draft.h"
 #include "runtime/contract/vision_embedding_cache.h"
 
 #include <array>
@@ -29,6 +31,8 @@ struct Steering;
 
 struct FrontendOptions {
     std::filesystem::path chat_template_path;
+    // Receives the startup diagnostics of the frontend; read only while it is constructed.
+    const DiagnosticObserver* diagnostics = nullptr;
     Architecture architecture              = Architecture::Qwen3_5;
     bool vision_enabled                    = true;
     std::uint32_t max_context              = 2'048;
@@ -153,6 +157,8 @@ public:
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text,
                                                      bool parse_special = true) const;
     [[nodiscard]] std::string token_bytes(TokenId token) const;
+    // How the tokenizer writes numbers, for the drafting of a table's rows (SeriesDraft).
+    [[nodiscard]] const runtime::DigitTokens& digit_tokens() const;
     // The public record of a raw logprob record: the bytes of its token and of each alternative,
     // and its typed readout.
     [[nodiscard]] TokenLogprob token_logprob(const runtime::RawTokenLogprob& raw) const;

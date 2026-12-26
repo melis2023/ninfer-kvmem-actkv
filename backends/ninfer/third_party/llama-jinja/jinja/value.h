@@ -76,9 +76,20 @@ using func_hptr     = value(const func_args&);
 using func_handler  = std::function<func_hptr>;
 using func_builtins = std::map<std::string, func_handler>;
 
-enum value_compare_op { eq, ge, gt, lt, ne };
+enum value_compare_op { eq, ge, gt, le, lt, ne };
 
 bool value_compare(const value& a, const value& b, value_compare_op op);
+
+// Python's `item in container`.
+bool value_contains(const value& container, const value& item);
+
+// What a loop over `input` sees: an array's items, an object's keys, a string's characters, nothing
+// of an undefined value.
+std::vector<value> sequence_items(const value& input);
+
+// input[start:stop:step], with undefined or none for a bound that is not given
+value slice_value(const value& input, const value& start, const value& stop, const value& step,
+                  const context& ctx);
 
 struct value_t {
     int64_t val_int = 0;
@@ -121,7 +132,12 @@ struct value_t {
 
     virtual bool is_undefined() const { return false; }
 
+    // The filters that take this type, by name.
     virtual const func_builtins& get_builtins() const { throw_type_error("has no builtins"); }
+
+    // The methods of this type, as Python names them. A filter is not a method: `schema.length` is
+    // the schema's own key.
+    virtual const func_builtins& get_methods() const;
 
     virtual bool has_key(const value&) { throw_type_error("is not an object value"); }
 
@@ -186,7 +202,7 @@ std::string value_to_json(const value& val, int indent = -1, const std::string_v
                           const std::string_view key_sep = ": ", bool ensure_ascii = false,
                           bool sort_keys = false);
 
-// Note: only used for debugging purposes
+// Python's repr(), which printing an array or an object shows of its values.
 std::string value_to_string_repr(const value& val);
 
 struct not_implemented_exception : public std::runtime_error {
@@ -218,8 +234,15 @@ struct value_int_t : public value_t {
     value_int_t(int64_t v) {
         val_int = v;
         val_flt = static_cast<double>(v);
-        if (static_cast<int64_t>(val_flt) != v) { val_flt = v < 0 ? -INFINITY : INFINITY; }
     }
+
+    // An integer past 64 bits: `written` has its digits.
+    explicit value_int_t(std::string written) : digits(std::move(written)) {
+        val_int = digits.starts_with('-') ? INT64_MIN : INT64_MAX;
+        val_flt = std::strtod(digits.c_str(), nullptr);
+    }
+
+    std::string digits; // empty for an integer that val_int holds
 
     virtual std::string type() const override { return "Integer"; }
 
@@ -227,7 +250,9 @@ struct value_int_t : public value_t {
 
     virtual double as_float() const override { return val_flt; }
 
-    virtual string as_string() const override { return std::to_string(val_int); }
+    virtual string as_string() const override {
+        return digits.empty() ? std::to_string(val_int) : digits;
+    }
 
     virtual bool as_bool() const override { return val_int != 0; }
 
@@ -240,15 +265,23 @@ struct value_int_t : public value_t {
     virtual hasher unique_hash() const noexcept override {
         return hasher(typeid(*this))
             .update(&val_int, sizeof(val_int))
-            .update(&val_flt, sizeof(val_flt));
+            .update(&val_flt, sizeof(val_flt))
+            .update(digits.data(), digits.size());
     }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt;
+        return other.is_numeric() && val_int == other.val_int && val_flt == other.val_flt &&
+               same_digits(other);
     }
 
     virtual bool nonequal(const value_t& other) const override {
-        return !(typeid(*this) == typeid(other) && val_int == other.val_int);
+        return !(typeid(*this) == typeid(other) && val_int == other.val_int && same_digits(other));
+    }
+
+private:
+    bool same_digits(const value_t& other) const {
+        const auto* integer = dynamic_cast<const value_int_t*>(&other);
+        return integer == nullptr ? digits.empty() : digits == integer->digits;
     }
 };
 
@@ -259,7 +292,7 @@ struct value_float_t : public value_t {
 
     value_float_t(double v) {
         val_flt = v;
-        val_int = std::isfinite(v) ? static_cast<int64_t>(v) : 0;
+        val_int = v >= -0x1p63 && v < 0x1p63 ? static_cast<int64_t>(v) : 0;
         val     = mk_val<value_int>(val_int);
     }
 
@@ -311,9 +344,11 @@ struct value_string_t : public value_t {
 
     virtual string as_string() const override { return val_str; }
 
-    virtual bool as_bool() const override { return val_str.length() > 0; }
+    virtual bool as_bool() const override { return val_str.byte_size() > 0; }
 
     virtual const func_builtins& get_builtins() const override;
+
+    virtual const func_builtins& get_methods() const override;
 
     virtual bool is_hashable() const override { return true; }
 
@@ -376,7 +411,7 @@ struct value_array_t : public value_t {
 
     value_array_t(value& v) { val_arr = v->val_arr; }
 
-    value_array_t(std::vector<value>&& arr) { val_arr = arr; }
+    value_array_t(std::vector<value>&& arr) { val_arr = std::move(arr); }
 
     value_array_t(const std::vector<value>& arr) { val_arr = arr; }
 
@@ -448,6 +483,8 @@ struct value_array_t : public value_t {
 
     virtual const func_builtins& get_builtins() const override;
 
+    virtual const func_builtins& get_methods() const override;
+
     virtual bool is_hashable() const override {
         if (std::all_of(val_arr.begin(), val_arr.end(), [&](auto& val) -> bool {
                 return val->is_immutable() && val->is_hashable();
@@ -469,7 +506,7 @@ struct value_array_t : public value_t {
     }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return typeid(*this) == typeid(other) && is_hashable() && other.is_hashable() &&
+        return typeid(*this) == typeid(other) &&
                std::equal(val_arr.begin(), val_arr.end(), other.val_arr.begin(),
                           other.val_arr.end(), value_equivalence());
     }
@@ -480,7 +517,7 @@ using value_array = std::shared_ptr<value_array_t>;
 struct value_tuple_t : public value_array_t {
     value_tuple_t(value& v) { val_arr = v->val_arr; }
 
-    value_tuple_t(std::vector<value>&& arr) { val_arr = arr; }
+    value_tuple_t(std::vector<value>&& arr) { val_arr = std::move(arr); }
 
     value_tuple_t(const std::vector<value>& arr) { val_arr = arr; }
 
@@ -501,7 +538,7 @@ struct value_object_t : public value_t {
     // Each key's position in val_obj, which holds the entries in insertion order. Code that
     // reorders val_obj calls reindex().
     position_map positions;
-    bool has_builtins = true; // context and loop objects do not have builtins
+    bool has_builtins = true; // context, namespace and loop objects have no methods
     value_object_t()  = default;
 
     value_object_t(value& v) {
@@ -588,6 +625,8 @@ struct value_object_t : public value_t {
 
     virtual const func_builtins& get_builtins() const override;
 
+    virtual const func_builtins& get_methods() const override;
+
     virtual bool is_hashable() const override {
         if (std::all_of(val_obj.begin(), val_obj.end(), [&](auto& pair) -> bool {
                 const auto& val = pair.second;
@@ -612,9 +651,12 @@ struct value_object_t : public value_t {
     }
 protected:
     virtual bool equivalent(const value_t& other) const override {
-        return typeid(*this) == typeid(other) && is_hashable() && other.is_hashable() &&
-               std::equal(val_obj.begin(), val_obj.end(), other.val_obj.begin(),
-                          other.val_obj.end(), value_equivalence());
+        // The same entries in any order
+        if (typeid(*this) != typeid(other) || val_obj.size() != other.val_obj.size()) return false;
+        return std::all_of(other.val_obj.begin(), other.val_obj.end(), [&](const auto& entry) {
+            const auto it = positions.find(entry.first);
+            return it != positions.end() && *val_obj[it->second].second == *entry.second;
+        });
     }
 
 private:
@@ -675,7 +717,7 @@ struct value_undefined_t : public value_t {
 
     virtual bool as_bool() const override { return false; }
 
-    virtual std::string as_repr() const override { return type(); }
+    virtual std::string as_repr() const override { return "Undefined"; }
 
     virtual const func_builtins& get_builtins() const override;
 
@@ -704,6 +746,8 @@ public:
     value get_pos(size_t pos) const;
     value get_pos(size_t pos, value default_val) const;
     const std::vector<value>& get_args() const;
+    // The arguments from `first` on, for another function.
+    func_args tail(size_t first) const;
 
     size_t count() const { return args.size(); }
 
@@ -790,6 +834,8 @@ struct value_func_t : public value_t {
 
     virtual std::string type() const override { return "Function"; }
 
+    virtual bool as_bool() const override { return true; }
+
     virtual std::string as_repr() const override {
         return type() + "<" + name + ">(" + (arg0 ? arg0->as_repr() : "") + ")";
     }
@@ -820,8 +866,11 @@ using value_func = std::shared_ptr<value_func_t>;
 struct value_kwarg_t : public value_t {
     std::string key;
     value val;
+    value given; // the key as **dict gave it, with its marks; null for one the template names
 
     value_kwarg_t(const std::string& k, const value& v) : key(k), val(v) {}
+
+    value_kwarg_t(const value& k, const value& v) : key(k->as_string().str()), val(v), given(k) {}
 
     virtual std::string type() const override { return "KwArg"; }
 

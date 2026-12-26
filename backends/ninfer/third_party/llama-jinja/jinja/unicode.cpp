@@ -73,6 +73,23 @@ bool whitespace(std::int32_t cp) {
     return (cp >= 0x1c && cp <= 0x1f) || cp == 0x85 || utf8::is_whitespace(cp);
 }
 
+bool is_letter(std::int32_t cp) {
+    const auto category = utf8proc_category(cp);
+    return category >= UTF8PROC_CATEGORY_LU && category <= UTF8PROC_CATEGORY_LO;
+}
+
+bool is_digit(std::int32_t cp) { return utf8proc_category(cp) == UTF8PROC_CATEGORY_ND; }
+
+bool is_alphanumeric(std::int32_t cp) {
+    const auto category = utf8proc_category(cp);
+    return is_letter(cp) || (category >= UTF8PROC_CATEGORY_ND && category <= UTF8PROC_CATEGORY_NO);
+}
+
+bool is_printable(std::int32_t cp) {
+    const auto category = utf8proc_category(cp);
+    return category != UTF8PROC_CATEGORY_CN && category < UTF8PROC_CATEGORY_ZS;
+}
+
 bool is_upper(std::string_view text) {
     bool found = false;
     for (auto ch : characters(text)) {

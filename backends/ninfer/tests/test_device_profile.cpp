@@ -1,3 +1,4 @@
+#include "calibration/device_calibration.h"
 #include "calibration/route_catalog.h"
 #include "ops/common/device_route.h"
 #include "ops/linear/common/route_table.h"
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -135,6 +137,12 @@ void test_compiled_table_names_catalog_schedules() {
     using ninfer::ops::DeviceTier;
     for (const auto tier :
          {DeviceTier::Pascal, DeviceTier::Volta, DeviceTier::Turing, DeviceTier::Ampere}) {
+        expect(ninfer::calibration::calibration_candidates("gguf_vector/q4_0", tier) ==
+                   std::vector<std::string>{"w1"},
+               "Q4_0 single-warp schedule is available below sm_90");
+        expect(ninfer::calibration::calibration_candidates("gguf_vector/q5_0", tier) ==
+                   std::vector<std::string>{"w1"},
+               "Q5_0 single-warp schedule is available below sm_90");
         expect(ninfer::calibration::calibration_candidates("gguf_vector/q8_0", tier) ==
                    std::vector<std::string>{"w1", "aligned_w1"},
                "Q8_0 single-warp schedules are available below sm_90");
@@ -145,10 +153,12 @@ void test_compiled_table_names_catalog_schedules() {
     const auto& blackwell = ninfer::calibration::calibration_route_catalog(DeviceTier::Blackwell);
     expect(std::none_of(blackwell.begin(), blackwell.end(),
                         [](const auto& entry) {
-                            return entry.key == "gguf_vector/q8_0" ||
+                            return entry.key == "gguf_vector/q4_0" ||
+                                   entry.key == "gguf_vector/q5_0" ||
+                                   entry.key == "gguf_vector/q8_0" ||
                                    entry.key == "gguf_vector_fused/q8_0";
                         }),
-           "Blackwell keeps the compiled four-warp Q8_0 vector routes");
+           "Blackwell keeps the compiled four-warp Q4_0, Q5_0 and Q8_0 vector routes");
     const auto compiled = ninfer::runtime::parse_device_route_profiles(
         ninfer::runtime::compiled_device_route_profiles_json(), "compiled");
     for (const auto& entry : compiled) {
@@ -157,7 +167,14 @@ void test_compiled_table_names_catalog_schedules() {
         for (const auto& [key, bands] : entry.profile.routes) {
             const auto found = std::find_if(catalog.begin(), catalog.end(),
                                             [&](const auto& item) { return item.key == key; });
-            if (found == catalog.end()) { continue; }
+            if (found == catalog.end()) {
+                // Calibration measures every route of the products over routed experts, so one it
+                // does not know would steer nothing.
+                expect(
+                    !key.starts_with("gguf_moe_columns/") && !key.starts_with("gguf_moe_vector/"),
+                    "a compiled route of the products over routed experts is one of the catalog's");
+                continue;
+            }
             for (const auto& band : bands) {
                 const bool known =
                     band.schedule.empty() ||
@@ -175,7 +192,7 @@ void test_compiled_table_names_catalog_schedules() {
         const auto& dense =
             ninfer::calibration::calibration_candidates("gguf_grouped_columns/q5_k", tier);
         const auto& sparse =
-            ninfer::calibration::calibration_candidates("gguf_moe_columns/q5_k/whole", tier);
+            ninfer::calibration::calibration_candidates("gguf_moe_columns/q5_k/whole/up", tier);
         expect(dense == std::vector<std::string>{"four", "eight"} &&
                    sparse == std::vector<std::string>{"one"} &&
                    ninfer::calibration::calibration_candidates("gguf_vector/q5_k", tier) ==
@@ -213,6 +230,69 @@ void test_compiled_table_names_catalog_schedules() {
            "the Pascal, Volta, Turing and Ampere catalogs differ");
 }
 
+// The engine names the number of route keys a profile lacks at startup: only keys that a
+// calibration of the card would add.
+void test_route_coverage() {
+    using ninfer::calibration::calibration_route_catalog;
+    using ninfer::calibration::route_coverage;
+    using ninfer::ops::DeviceTier;
+
+    struct Card {
+        DeviceTier tier;
+        int compute_capability;
+    };
+
+    for (const Card card : {Card{DeviceTier::Pascal, 61}, Card{DeviceTier::Volta, 70},
+                            Card{DeviceTier::Turing, 75}, Card{DeviceTier::Ampere, 86},
+                            Card{DeviceTier::Blackwell, 120}, Card{DeviceTier::Ampere, 120}}) {
+        const auto coverage = [&](const ninfer::ops::DeviceRouteProfile& profile) {
+            return route_coverage(profile, card.tier, card.compute_capability);
+        };
+        ninfer::ops::DeviceRouteProfile profile;
+        expect(coverage(profile).measured > 0 &&
+                   coverage(profile).lacking == coverage(profile).measured,
+               "an empty profile lacks every measured key");
+        for (const auto& entry : calibration_route_catalog(card.tier)) {
+            profile.routes[entry.key] = {{1, ""}};
+        }
+        expect(coverage(profile).lacking == 0, "a profile with the whole catalog lacks nothing");
+        // Chosen by whole-model runs, so a calibration cannot add it.
+        profile.routes.erase("gguf_shared_middle/q8_0/2048");
+        expect(coverage(profile).lacking == 0,
+               "a key that calibration never measures is not lacking");
+        profile.routes.erase("gguf_vector/q4_k");
+        profile.routes.erase("moe_route/bf16/2048");
+        expect(coverage(profile).lacking == 2, "each measured key that the profile misses counts");
+        if (card.compute_capability < 75) { continue; }
+        profile.routes.erase("attn_prompt_split");
+        profile.routes["attn_prompt_fast"] = {{1, ""}};
+        expect(coverage(profile).lacking == 2,
+               "the splits of a prompt kernel that the card does not run are not measured");
+        profile.routes["attn_prompt_fast"] = {{1, "on"}};
+        expect(coverage(profile).lacking == 3, "where the kernel runs, its splits count");
+    }
+    ninfer::ops::DeviceRouteProfile ampere;
+    for (const auto& entry : calibration_route_catalog(DeviceTier::Ampere)) {
+        if (!entry.key.starts_with("hyper_connection/")) { ampere.routes[entry.key] = {{1, ""}}; }
+    }
+    expect(route_coverage(ampere, DeviceTier::Ampere, 86).lacking == 0 &&
+               route_coverage(ampere, DeviceTier::Ampere, 120).lacking != 0,
+           "only cards with thread-block clusters measure the hyper-connection reads");
+}
+
+// Calibration judges the products that one key steers by their summed time.
+void test_replaces_compiled() {
+    const auto replaces = [](std::vector<double> compiled, std::vector<double> candidate) {
+        return ninfer::calibration::replaces_compiled(compiled, candidate, 0.03);
+    };
+    expect(replaces({100, 120}, {86, 122}), "a product may take slightly longer where the sum wins");
+    expect(!replaces({100, 120}, {70, 125}), "no product may take over 3 % longer");
+    expect(!replaces({100, 120}, {98, 118}), "a sum within the margin keeps the compiled route");
+    expect(!replaces({100, 120}, {80, std::numeric_limits<double>::infinity()}),
+           "a schedule that one product cannot run is not taken");
+    expect(replaces({100}, {96}) && !replaces({100}, {98}), "one product answers to the margin alone");
+}
+
 // The cards that ship a measured profile, by the name and compute capability the driver reports, so
 // a change to the hardware-class slug cannot silently orphan their entries.
 void test_builtin_parts() {
@@ -221,6 +301,7 @@ void test_builtin_parts() {
         int major;
         int minor;
         int multiprocessors;
+        int memory_bus_bits = 0; // named where it tells two cards apart
     };
 
     const Part parts[] = {
@@ -262,7 +343,8 @@ void test_builtin_parts() {
         {"NVIDIA A10", 8, 6, 72},
         {"NVIDIA A40", 8, 6, 84},
         {"NVIDIA GeForce RTX 3050", 8, 6, 18},
-        {"NVIDIA GeForce RTX 3060", 8, 6, 28},
+        {"NVIDIA GeForce RTX 3060", 8, 6, 28, 192},
+        {"NVIDIA GeForce RTX 3060", 8, 6, 28, 128}, // 8 GB
         {"NVIDIA GeForce RTX 3060 Ti", 8, 6, 38},
         {"NVIDIA GeForce RTX 3070", 8, 6, 46},
         {"NVIDIA GeForce RTX 3070 Ti", 8, 6, 48},
@@ -292,7 +374,7 @@ void test_builtin_parts() {
     for (const Part& part : parts) {
         const auto found = ninfer::runtime::find_device_route_profile(
             ninfer::runtime::context_cost_hardware_class(part.name, part.major, part.minor),
-            part.multiprocessors, {}, kCatalog);
+            part.multiprocessors, part.memory_bus_bits, {}, kCatalog);
         expect(found.has_value() && !found->routes.empty(), part.name);
     }
 }
@@ -324,15 +406,18 @@ void test_layering() {
 void test_file_lookup() {
     const std::filesystem::path path = temporary_profile_path("lookup");
     (void)ninfer::runtime::upsert_device_route_profile_atomic(path, sample_entry());
-    auto found = ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, path, kCatalog);
+    auto found =
+        ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path, kCatalog);
     expect(found.has_value(), "the stored profile is found");
     expect(found && found->routes.count("attn_pv_f16") == 1, "its routes come back");
-    expect(!ninfer::runtime::find_device_route_profile("test-gpu-sm86", 84, path, kCatalog).has_value(),
+    expect(!ninfer::runtime::find_device_route_profile("test-gpu-sm86", 84, 384, path, kCatalog)
+                .has_value(),
            "a part with another SM count does not take the entry");
 
     std::vector<std::string> lines;
     const auto log = [&](const std::string& line) { lines.push_back(line); };
-    expect(!ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, path, "fedcba9876543210", log)
+    expect(!ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path,
+                                                       "fedcba9876543210", log)
                 .has_value(),
            "an entry of another route catalog is not applied");
     expect(lines.size() == 1 && lines[0].find("Recalibrate") != std::string::npos,
@@ -343,7 +428,7 @@ void test_file_lookup() {
     partial.profile.routes.erase("attn_pv_f16");
     partial.profile.routes["attn_i8_small/h24/rk8v4/w2"] = {{1048576, ""}};
     const auto stored = ninfer::runtime::upsert_device_route_profile_atomic(path, partial);
-    found = ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, path, kCatalog);
+    found = ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path, kCatalog);
     expect(stored.profile.routes.count("attn_pv_f16") == 1 && found &&
                found->routes.count("attn_pv_f16") == 1 &&
                same_bands(found->routes.at("attn_i8_small/h24/rk8v4/w2"), {{1048576, ""}}),
@@ -353,7 +438,8 @@ void test_file_lookup() {
     ninfer::runtime::DeviceProfileEntry other = sample_entry("fedcba9876543210");
     other.profile.routes.erase("attn_pv_f16");
     (void)ninfer::runtime::upsert_device_route_profile_atomic(path, other);
-    found = ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, path, "fedcba9876543210");
+    found = ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path,
+                                                       "fedcba9876543210");
     expect(found && found->routes.count("attn_pv_f16") == 0,
            "an upsert over another catalog replaces the entry");
     std::filesystem::remove(path);
@@ -364,7 +450,7 @@ void test_file_lookup() {
 void test_file_layers_over_builtin() {
     const std::string rtx3090 =
         ninfer::runtime::context_cost_hardware_class("NVIDIA GeForce RTX 3090", 8, 6);
-    const auto builtin = ninfer::runtime::compiled_device_route_profile(rtx3090, 82);
+    const auto builtin = ninfer::runtime::compiled_device_route_profile(rtx3090, 82, 384);
     expect(builtin.has_value(), "the RTX 3090 has a built-in profile");
     if (!builtin) { return; }
     ninfer::runtime::DeviceProfileEntry entry = sample_entry();
@@ -373,7 +459,7 @@ void test_file_layers_over_builtin() {
     entry.profile.routes["attn_pv_f16"] = {{1, ""}};
     const std::filesystem::path path = temporary_profile_path("layer");
     (void)ninfer::runtime::upsert_device_route_profile_atomic(path, entry);
-    const auto found = ninfer::runtime::find_device_route_profile(rtx3090, 82, path, kCatalog);
+    const auto found = ninfer::runtime::find_device_route_profile(rtx3090, 82, 384, path, kCatalog);
     bool kept = found.has_value();
     for (const auto& [key, bands] : builtin->routes) {
         if (key == "attn_pv_f16") { continue; }
@@ -383,10 +469,70 @@ void test_file_layers_over_builtin() {
     expect(found && same_bands(found->routes.at("attn_pv_f16"), {{1, ""}}), "the file's key wins");
 
     // A stale entry leaves the built-in profile in force.
-    const auto stale = ninfer::runtime::find_device_route_profile(rtx3090, 82, path, "fedcba9876543210");
+    const auto stale =
+        ninfer::runtime::find_device_route_profile(rtx3090, 82, 384, path, "fedcba9876543210");
     expect(stale && stale->routes.size() == builtin->routes.size(),
            "an entry of another catalog falls back to the built-in profile");
     std::filesystem::remove(path);
+}
+
+// Two cards of one name and SM count whose memory buses differ (the RTX 3060 of 12 and of 8 GB)
+// keep their own entries; an entry that records no width answers for any card without one of its
+// own.
+void test_memory_bus_width() {
+    const auto width = [](int bits, const char* route) {
+        ninfer::runtime::DeviceProfileEntry entry = sample_entry();
+        entry.profile.memory_bus_bits             = bits;
+        entry.profile.routes["attn_pv_f16"]       = {{1, route}};
+        return entry;
+    };
+    const std::filesystem::path path = temporary_profile_path("bus");
+    const auto route                 = [&](int bits) -> std::string {
+        const auto found =
+            ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, bits, path, kCatalog);
+        return found ? found->routes.at("attn_pv_f16").front().schedule : "none";
+    };
+    (void)ninfer::runtime::upsert_device_route_profile_atomic(path, width(192, "wide"));
+    expect(route(192) == "wide", "an entry answers for the bus width it records");
+    expect(route(128) == "none", "an entry does not answer for a card of another bus width");
+    (void)ninfer::runtime::upsert_device_route_profile_atomic(path, width(128, "narrow"));
+    expect(route(192) == "wide" && route(128) == "narrow",
+           "cards of two bus widths keep an entry each");
+    expect(route(0) == "wide", "a card that reports no width takes the first entry");
+    (void)ninfer::runtime::upsert_device_route_profile_atomic(path, width(0, "unknown"));
+    expect(route(0) == "unknown" && route(192) == "wide" && route(128) == "narrow",
+           "and its own entry once it has one");
+
+    write_text(path, ninfer::runtime::serialize_device_route_profiles(
+                         {width(0, "any"), width(128, "narrow")}));
+    expect(route(128) == "narrow", "the entry of the card's width goes before one without a width");
+    expect(route(192) == "any", "an entry without a width answers for the other cards");
+
+    // Calibrating a card that has its own entry merges into that one alone.
+    ninfer::runtime::DeviceProfileEntry again = width(128, "again");
+    again.profile.routes.erase("attn_i8_small/h24/rk8v4/w2");
+    again = ninfer::runtime::upsert_device_route_profile_atomic(path, again);
+    expect(again.profile.routes.count("attn_i8_small/h24/rk8v4/w2") == 1 && route(128) == "again" &&
+               route(192) == "any",
+           "an upsert replaces the card's own entry and leaves the one without a width");
+
+    // Calibrating the card again gives an entry stored without a width the card's.
+    ninfer::runtime::DeviceProfileEntry partial = width(192, "wide");
+    partial.profile.routes.erase("attn_i8_small/h24/rk8v4/w2");
+    const auto stored = ninfer::runtime::upsert_device_route_profile_atomic(path, partial);
+    expect(stored.profile.memory_bus_bits == 192 &&
+               stored.profile.routes.count("attn_i8_small/h24/rk8v4/w2") == 1,
+           "an upsert replaces the entry without a width and keeps its other keys");
+    expect(route(192) == "wide" && route(128) == "again" && route(256) == "none",
+           "and leaves the entry of another width alone");
+    std::filesystem::remove(path);
+
+    const std::string rtx3060 =
+        ninfer::runtime::context_cost_hardware_class("NVIDIA GeForce RTX 3060", 8, 6);
+    const auto twelve = ninfer::runtime::compiled_device_route_profile(rtx3060, 28, 192);
+    const auto eight  = ninfer::runtime::compiled_device_route_profile(rtx3060, 28, 128);
+    expect(twelve && eight && twelve->origin != eight->origin,
+           "the RTX 3060 of 12 GB and the one of 8 GB have a built-in profile each");
 }
 
 void test_schema_versions_on_disk() {
@@ -395,12 +541,15 @@ void test_schema_versions_on_disk() {
         {"hardware_class": "test-gpu-sm86", "multiprocessors": 82, "routes": {"attn_pv_f16": [[1, "on"]]}}]})");
     std::vector<std::string> lines;
     const auto log = [&](const std::string& line) { lines.push_back(line); };
-    expect(!ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, path, kCatalog, log).has_value(),
-           "a schema_version 1 file is not applied");
+    expect(
+        !ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path, kCatalog, log)
+             .has_value(),
+        "a schema_version 1 file is not applied");
     expect(lines.size() == 1 && lines[0].find("recalibrate") != std::string::npos,
            "a schema_version 1 file is reported with the remedy");
     (void)ninfer::runtime::upsert_device_route_profile_atomic(path, sample_entry());
-    expect(ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, path, kCatalog).has_value(),
+    expect(ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path, kCatalog)
+               .has_value(),
            "calibrating replaces a schema_version 1 file");
 
     write_text(path, R"({"schema": "ninfer.device-route-profiles", "schema_version": 3, "devices": []})");
@@ -486,6 +635,35 @@ void test_wide_tables() {
     ninfer::ops::install_device_route_profile(nullptr);
 }
 
+// A workspace plan asks whether some width of a span takes a schedule; the bands before it, the
+// compiled ones of an empty name among them, do not end the search.
+void test_spans() {
+    using ninfer::ops::device_route_takes;
+    ninfer::ops::DeviceRouteProfile profile = sample_profile();
+    profile.routes["span"] = {{256, ""}, {1024, "bf16"}, {2048, ""}, {4096, "bf16"}};
+    ninfer::ops::install_device_route_profile(
+        std::make_shared<const ninfer::ops::DeviceRouteProfile>(profile));
+    expect(device_route_takes("span", "bf16", 129, 2048) &&
+               device_route_takes("span", "bf16", 1024, 1024) &&
+               device_route_takes("span", "bf16", 1, 257) &&
+               device_route_takes("span", "bf16", 1025, 2049),
+           "a span finds the schedule of a band behind an empty one");
+    expect(!device_route_takes("span", "bf16", 1, 256) &&
+               !device_route_takes("span", "bf16", 1025, 2048) &&
+               !device_route_takes("span", "bf16", 4097, 8192) &&
+               !device_route_takes("span", "bf16", 2049, 2048),
+           "a span without a width of the schedule finds none");
+    expect(!device_route_takes("span", "packed", 1, 4096) &&
+               !device_route_takes("missing", "bf16", 1, 4096),
+           "a span knows neither another schedule nor another key");
+    {
+        const ninfer::ops::DeviceRouteForce force("missing", "bf16");
+        expect(device_route_takes("missing", "bf16", 1, 1), "a forced route answers for a span");
+    }
+    ninfer::ops::install_device_route_profile(nullptr);
+    expect(!device_route_takes("span", "bf16", 1, 4096), "no profile, no schedule");
+}
+
 } // namespace
 
 int main() {
@@ -493,13 +671,17 @@ int main() {
     test_rejects_other_documents();
     test_compiled_table_parses();
     test_compiled_table_names_catalog_schedules();
+    test_route_coverage();
+    test_replaces_compiled();
     test_builtin_parts();
     test_layering();
     test_file_lookup();
     test_file_layers_over_builtin();
+    test_memory_bus_width();
     test_schema_versions_on_disk();
     test_bands_and_force();
     test_wide_tables();
+    test_spans();
     if (failures != 0) {
         std::cerr << failures << " device profile check(s) failed\n";
         return 1;

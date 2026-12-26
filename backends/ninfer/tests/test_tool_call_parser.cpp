@@ -1,15 +1,25 @@
+#include "models/qwen3_5/frontend/deepseek_output.h"
+#include "models/qwen3_5/frontend/flint_output.h"
+#include "models/qwen3_5/frontend/gemma_output.h"
+#include "models/qwen3_5/frontend/hy4_output.h"
+#include "models/qwen3_5/frontend/inkling_output.h"
+#include "models/qwen3_5/frontend/mistral5_output.h"
+#include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "text/structured_output.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -577,6 +587,125 @@ int test_composed_schema_types() {
     failures += check_parameter_schema_mismatch(
         contract, "count", "7.5", "7.5",
         "fractional anyOf integer/null mismatch was not structured");
+
+    // OpenAPI 3.0's nullable.
+    const auto nullable =
+        contract_for("configure", Json{{"text", Json{{"type", "string"}, {"nullable", true}}},
+                                       {"count", Json{{"type", "integer"}, {"nullable", true}}},
+                                       {"word", Json{{"type", "string"}, {"nullable", false}}}});
+    const auto nulls = fi::parse_qwen_tool_call_output(
+        tool_call("configure", {{"text", "null"}, {"count", "null"}, {"word", "null"}}), 64,
+        nullable);
+    failures += check(nulls.tool_calls.size() == 1 &&
+                          Json::parse(nulls.tool_calls.front().arguments_json) ==
+                              Json{{"text", nullptr}, {"count", nullptr}, {"word", "null"}},
+                      "a nullable parameter was not read as null");
+    return failures;
+}
+
+// A parameter's types also come from the schemas it refers to and combines and from the values it
+// lists, and a tool's parameters from those its schema refers to and combines.
+int test_types_through_references_and_lists() {
+    const Json ref  = Json{{"$ref", "#/$defs/Id"}};
+    const Json mode = Json{{"enum", Json::array({"auto", "2"})}};
+    const Json schema{
+        {"$defs", Json{{"Id", Json{{"type", "string"}}},
+                       {"Loop", Json{{"$ref", "#/$defs/Loop"}}},
+                       {"Tree", Json{{"anyOf", Json::array({Json{{"$ref", "#/$defs/Tree"}},
+                                                            Json{{"$ref", "#/$defs/Tree"}},
+                                                            Json{{"$ref", "#/$defs/Tree"}}})}}},
+                       {"Base", Json{{"properties", Json{{"base", Json{{"type", "string"}}}}}}}}},
+        {"allOf", Json::array({Json{{"$ref", "#/$defs/Base"}}})},
+        {"anyOf", Json::array({Json{{"properties", Json{{"left", Json{{"type", "string"}}}}}},
+                               Json{{"properties", Json{{"right", Json{{"type", "integer"}}}}}}})},
+        {"properties",
+         Json{{"id", ref},
+              {"optional_id", Json{{"anyOf", Json::array({ref, Json{{"type", "null"}}})}}},
+              {"wrapped_id", Json{{"allOf", Json::array({ref})}, {"description", "an ID"}}},
+              {"listed", Json{{"enum", Json::array({"2025", "2026"})}}},
+              {"fixed", Json{{"const", "7"}}},
+              {"count", Json{{"enum", Json::array({1, 2})}}},
+              {"mode_or_count", Json{{"anyOf", Json::array({mode, Json{{"type", "integer"}}})}}},
+              {"text_or_count",
+               Json{{"anyOf", Json::array({mode, ref, Json{{"type", "integer"}}})}}},
+              {"paths", Json{{"anyOf", Json::array({ref, Json{{"type", "array"}}})}}},
+              {"body", Json{{"type", Json::array({"string", "object", "null"})}}},
+              {"flag", Json{{"type", Json::array({"boolean", "string"})}}},
+              {"any",
+               Json{{"type", Json::array({"string", "number", "boolean", "array", "object"})}}},
+              {"loop", Json{{"$ref", "#/$defs/Loop"}}},
+              {"tree", Json{{"$ref", "#/$defs/Tree"}}},
+              {"missing", Json{{"$ref", "#/$defs/None"}}}}}};
+    const std::vector<std::string> definitions = {Json{
+        {"type", "function"},
+        {"function",
+         Json{{"name", "f"}, {"parameters", schema}}}}.dump()};
+    const auto contract                        = contract_from_definitions(definitions);
+
+    // (parameter, the value's text, the argument it becomes)
+    struct Case {
+        std::string name;
+        std::string text;
+        Json value;
+    };
+
+    int failures = 0;
+    for (const Case& item :
+         std::vector<Case>{{"id", "2026", "2026"},
+                           {"id", " a ", " a "},
+                           {"optional_id", "2026", "2026"},
+                           {"optional_id", "null", nullptr},
+                           {"wrapped_id", "true", "true"},
+                           {"listed", "2026", "2026"},
+                           {"fixed", "7", "7"},
+                           {"count", "2", 2},
+                           {"mode_or_count", "auto", "auto"},
+                           {"mode_or_count", "2", "2"},
+                           {"mode_or_count", "3", 3},
+                           {"mode_or_count", "other", "other"},
+                           {"text_or_count", "3", "3"},
+                           {"paths", "a.txt", "a.txt"},
+                           {"paths", "[\"a\", \"b\"]", {"a", "b"}},
+                           {"paths", " [1]\n", {1}},
+                           {"paths", "[a, b]", "[a, b]"},
+                           {"paths", "[1] and [2]", "[1] and [2]"},
+                           {"paths", "{\"a\":1}", "{\"a\":1}"},
+                           {"paths", "true", "true"},
+                           {"body", "{\"a\":[1]}", Json{{"a", {1}}}},
+                           {"body", "[1]", "[1]"},
+                           {"body", "{\"a\":", "{\"a\":"},
+                           {"body", "null", nullptr},
+                           {"flag", "false", false},
+                           {"flag", "False", "False"},
+                           {"flag", "\"false\"", "\"false\""},
+                           {"any", "[]", Json::array()},
+                           {"any", "true", true},
+                           {"any", "1.10", "1.10"},
+                           {"any", "123456789012345678901", "123456789012345678901"},
+                           {"loop", "7", 7},
+                           {"tree", "7", 7},
+                           {"missing", "7", 7},
+                           {"base", "7", "7"},
+                           {"left", "7", "7"},
+                           {"right", "7", 7}}) {
+        const auto parsed = fi::parse_qwen_tool_call_output(
+            tool_call("f", {{item.name, item.text}}), 64, *contract);
+        const Json value = parsed.tool_calls.size() == 1
+                               ? Json::parse(parsed.tool_calls.front().arguments_json)
+                                     .value(item.name, Json("no argument"))
+                               : Json("no call");
+        failures +=
+            check(value == item.value, item.name + " " + item.text + " became " + value.dump() +
+                                           ", expected " + item.value.dump());
+    }
+    // A tag that closes itself opens no nested parameter.
+    const std::string markup = "see <parameter name=\"a\" value=\"b\"/> and <parameter=c/>.";
+    const auto parsed =
+        fi::parse_qwen_tool_call_output(tool_call("f", {{"id", markup}}), 64, *contract);
+    failures +=
+        check(parsed.tool_calls.size() == 1 &&
+                  Json::parse(parsed.tool_calls.front().arguments_json) == Json{{"id", markup}},
+              "a value with a self-closed parameter tag was cut");
     return failures;
 }
 
@@ -686,6 +815,17 @@ int test_schema_mismatches_remain_structured() {
     failures += check_parameter_schema_mismatch(
         contract, "array_value", "['a', None]", "\"['a', None]\"",
         "Python array mismatch was not preserved for client validation");
+    // The arguments nest 128 levels at most, as a request's JSON does.
+    const std::string deep = std::string(128, '[') + std::string(128, ']');
+    failures += check_parameter_schema_mismatch(contract, "array_value", deep, '"' + deep + '"',
+                                                "an array of 128 levels was not kept as text");
+    const std::string whole = deep.substr(1, 254);
+    const auto parsed       = fi::parse_qwen_tool_call_output(
+        tool_call("configure", {{"array_value", whole}}), 64, contract);
+    failures +=
+        check(parsed.tool_calls.size() == 1 && Json::parse(parsed.tool_calls[0].arguments_json) ==
+                                                   Json{{"array_value", Json::parse(whole)}},
+              "an array of 127 levels was not read");
     return failures;
 }
 
@@ -696,7 +836,7 @@ int test_unsupported_schema_uses_legacy_policy() {
              {"alias", Json{{"type", "int"}}},
              {"invalid_type_array", Json{{"type", Json::array({"integer", "int"})}}},
              {"partial_anyof", Json{{"anyOf", Json::array({Json{{"type", "integer"}},
-                                                           Json{{"enum", Json::array({1, 2})}}})}}},
+                                                           Json{{"description", "any"}}})}}},
              {"mixed_composition", Json{{"anyOf", Json::array({Json{{"type", "boolean"}}})},
                                         {"oneOf", Json::array({Json{{"type", "null"}}})}}}});
     const std::string text = tool_call("configure", {{"missing_type", "7"},
@@ -1390,6 +1530,8 @@ int test_markdown_quoted_calls() {
         {"~~~\nx\n~~~\n\n" + call, "~~~\nx\n~~~"},
         // A closing fence may be longer than the opener's three and carry trailing whitespace.
         {"~~~\nx\n~~~~  \n" + call, "~~~\nx\n~~~~"},
+        // A call right behind the closing fence.
+        {"```\ncode\n```" + call, "```\ncode\n```"},
         // A fence ends the paragraph, so a backtick left unmatched before it opens no inline code
         // after the fence closes.
         {"Use a ` here\n```\ncode\n```\n" + call, "Use a ` here\n```\ncode\n```"}};
@@ -1405,6 +1547,61 @@ int test_markdown_quoted_calls() {
     }
     failures += check(outcome(call + "\n" + call) == Outcome({args, args}, ""),
                       "two top-level calls did not both fire");
+    // Inline code exists only where its closing backtick follows, so a call behind an unpaired one
+    // is the turn's call when nothing follows it.
+    for (const std::string lead : {"line 435 (`\\`b_int`), let's verify:",
+                                   "Let me open the `config file.\n", "A ` here. "}) {
+        const std::string content = lead.substr(0, lead.find_last_not_of(" \n") + 1);
+        failures += check(outcome(lead + call) == Outcome({args}, content),
+                          "a call behind an unpaired backtick stayed text: " + lead);
+        failures +=
+            check(outcome(lead + call + "\n" + call + "\n") == Outcome({args, args}, content),
+                  "two calls behind an unpaired backtick did not both fire: " + lead);
+        // A closing backtick or prose after it makes it a quoted example.
+        for (const std::string tail : {"`", "\n` is the form.", " runs the tool."}) {
+            failures += check(outcome(lead + call + tail) == Outcome({}, lead + call + tail),
+                              "a call quoted behind a backtick became a call: " + tail);
+            failures += check(outcome(lead + call + tail + "\n\n" + call) ==
+                                  Outcome({args}, lead + call + tail),
+                              "the call after a quoted one did not fire: " + tail);
+        }
+        // A cut can have taken the closing backtick, so the call stays text.
+        fi::ToolCallOutputDecoder cut(contract, 64);
+        std::string text = cut.feed(lead + call);
+        auto terminal    = cut.finish(ninfer::FinishReason::OutputLimit);
+        failures += check(terminal.tool_calls.empty() && text + terminal.content == lead + call,
+                          "a cut turn ran a call behind an unpaired backtick: " + lead);
+    }
+    {
+        // The file such a call writes quotes a call after a blank line: only the outer call runs,
+        // and a cut runs neither.
+        const std::string document = "Call it so:\n\n" + call + "\n\nThat is all.";
+        const std::string outer    = tool_call("write", {{"path", document}});
+        const std::string body     = "A ` here: " + outer;
+        failures += check(outcome(body) == Outcome({Json{{"path", document}}.dump()}, "A ` here:"),
+                          "a call quoted in the value of a call behind a backtick ran");
+        for (const std::string end : {"That is", " all."}) {
+            const std::string half = body.substr(0, body.find(end));
+            fi::ToolCallOutputDecoder cut(contract, 64);
+            const std::string text = cut.feed(half);
+            const auto terminal    = cut.finish(ninfer::FinishReason::OutputLimit);
+            failures += check(terminal.tool_calls.empty() && text + terminal.content == half,
+                              "a call quoted in a cut call behind a backtick ran");
+        }
+    }
+    {
+        // What is settled as quoted streams: a marker alone at the next byte, a call at the byte
+        // after it.
+        fi::ToolCallOutputDecoder decoder(contract, 64);
+        const std::string marker = "The `<tool_call>` tag, `<tool_call><function=x>` too. ";
+        std::string text         = decoder.feed(marker + "x");
+        failures += check(text == marker + "x", "a marker quoted in inline code was held");
+        text = decoder.feed(" `" + call);
+        failures += check(text == " `", "a call behind an unpaired backtick was not held");
+        text = decoder.feed("` and");
+        failures += check(text == call + "` and", "a call quoted in inline code was held");
+        failures += check(decoder.finish().tool_calls.empty(), "a quoted call fired");
+    }
     {
         // A quoted example streams as it arrives instead of waiting for the end of the turn.
         const std::string body = "Format:\n```xml\n" + call + "\n```\nDone.";
@@ -1870,6 +2067,41 @@ int test_strict_tool_arguments() {
     failures += check(!accepts(final_format, "plan</think>" + call("Paris", "0")),
                       "strict call beside a final format escaped its bound");
 
+    // The forms of schemas that generators write, here a nullable enumeration and bound.
+    const std::vector<std::string> forms{
+        R"({"type":"function","function":{"name":"weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":["string","null"],"enum":["Oslo",null]},"days":{"type":["integer","null"],"minimum":1}},"required":["city","days"],"additionalProperties":false}}})"};
+    const auto formed         = contract_from_definitions(forms);
+    const auto formed_grammar = compiler.compile_format(fi::tool_call_text_format(*formed));
+    failures += check(accepts(formed_grammar, call("Oslo", "3")) &&
+                          accepts(formed_grammar, call("null", "null")) &&
+                          !accepts(formed_grammar, call("Rome", "3")) &&
+                          !accepts(formed_grammar, call("Oslo", "0")),
+                      "a strict nullable parameter escaped its schema");
+    const auto nulls = fi::parse_qwen_tool_call_output(call("null", "null"), 64, *formed);
+    failures += check(nulls.tool_calls.size() == 1 &&
+                          nulls.tool_calls.front().arguments_json == R"({"city":null,"days":null})",
+                      "strict nulls did not parse back");
+
+    // Text of a strict parameter that is no string of its schema is the value the grammar meant.
+    const std::vector<std::string> mixed{
+        R"({"type":"function","function":{"name":"weather","strict":true,"parameters":{"type":["object","null"],"properties":{"city":{"type":["integer","string"],"pattern":"^[a-z]+$"},"days":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}},{"$ref":"#/$defs/range"}]}},"required":["city","days"],"$defs":{"range":{"type":"object","properties":{"to":{"type":"integer"}},"required":["to"]}}}}})"};
+    const auto mixed_contract = contract_from_definitions(mixed);
+    const auto mixed_grammar  = compiler.compile_format(fi::tool_call_text_format(*mixed_contract));
+    for (const auto& [city, days, expected] :
+         std::vector<std::tuple<std::string, std::string, std::string>>{
+             {"5", R"(["mon"])", R"({"city":5,"days":["mon"]})"},
+             {"oslo", "[1]", R"({"city":"oslo","days":"[1]"})"},
+             {"oslo", R"({"to":3})", R"({"city":"oslo","days":{"to":3}})"},
+             {"oslo", R"({"to":"3"})", R"({"city":"oslo","days":"{\"to\":\"3\"}"})"},
+             {"oslo", "5", R"({"city":"oslo","days":"5"})"}}) {
+        failures += check(accepts(mixed_grammar, call(city, days)),
+                          "a strict parameter of several types was refused");
+        const auto read = fi::parse_qwen_tool_call_output(call(city, days), 64, *mixed_contract);
+        failures +=
+            check(read.tool_calls.size() == 1 && read.tool_calls.front().arguments_json == expected,
+                  "a strict parameter was read against its schema");
+    }
+
     const std::vector<std::string> unique{
         R"({"type":"function","function":{"name":"tags","strict":true,"parameters":{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"},"uniqueItems":true}}}}})"};
     bool refused = false;
@@ -1880,11 +2112,759 @@ int test_strict_tool_arguments() {
     return failures;
 }
 
+// A strict schema's references hold in every family's form of a call: a definition that a parameter
+// and an element inside a value share, and a schema that refers to itself.
+int test_strict_references_of_every_dialect() {
+    std::vector<std::string> vocab(257);
+    for (int i = 0; i < 256; ++i) { vocab[i] = std::string(1, static_cast<char>(i)); }
+    ninfer::text::StructuredCompiler compiler(vocab, {256});
+
+    // A parameter's value as the XML forms write it: a string raw, anything else as JSON.
+    struct Argument {
+        std::string name;
+        Json value;
+
+        [[nodiscard]] std::string raw() const {
+            return value.is_string() ? value.get<std::string>() : value.dump();
+        }
+    };
+
+    struct Dialect {
+        const char* name;
+        std::string (*format)(const fi::ToolCallOutputContract&);
+        std::function<std::string(const std::vector<Argument>&)> call;
+    };
+
+    const auto json = [](const std::vector<Argument>& arguments) {
+        std::string out;
+        for (const auto& [name, value] : arguments) {
+            out += (out.empty() ? "{" : ", ") + Json(name).dump() + ": " + value.dump();
+        }
+        return out + "}";
+    };
+    const auto tagged = [](std::string head, const std::vector<Argument>& arguments,
+                           const std::function<std::string(const Argument&)>& parameter,
+                           std::string_view tail) {
+        for (const Argument& argument : arguments) { head += parameter(argument) + "\n"; }
+        return head + std::string(tail);
+    };
+    const std::vector<Dialect> dialects{
+        {"Qwen", fi::tool_call_text_format,
+         [&](const auto& arguments) {
+             return tagged(
+                 "<tool_call>\n<function=f>\n", arguments,
+                 [](const Argument& argument) {
+                     return "<parameter=" + argument.name + ">\n" + argument.raw() +
+                            "\n</parameter>";
+                 },
+                 "</function>\n</tool_call>");
+         }},
+        {"Muse", fi::muse_tool_call_text_format,
+         [&](const auto& arguments) {
+             return tagged(
+                 " to=f" + std::string(fi::kMuseMessage) + std::string(fi::kMuseCallsOpen) +
+                     "\n<atem:invoke name=\"f\">\n",
+                 arguments,
+                 [](const Argument& argument) {
+                     return std::string(fi::kMuseParameterOpen) + argument.name + "\">" +
+                            argument.raw() + std::string(fi::kMuseParameterClose);
+                 },
+                 std::string(fi::kMuseInvokeClose) + "\n" + std::string(fi::kMuseCallsClose));
+         }},
+        {"DeepSeek", fi::deepseek_tool_call_text_format,
+         [&](const auto& arguments) {
+             return tagged(
+                 std::string(fi::kDeepSeekCallsOpen) + "\n" + std::string(fi::kDeepSeekInvokeOpen) +
+                     "f\">\n",
+                 arguments,
+                 [](const Argument& argument) {
+                     return std::string(fi::kDeepSeekParameterOpen) + argument.name +
+                            "\" string=\"" + (argument.value.is_string() ? "true" : "false") +
+                            "\">" + argument.raw() + std::string(fi::kDeepSeekParameterClose);
+                 },
+                 std::string(fi::kDeepSeekInvokeClose) + "\n" +
+                     std::string(fi::kDeepSeekCallsClose));
+         }},
+        {"Mistral 5", fi::mistral5_tool_call_text_format,
+         [&](const auto& arguments) { return "[TOOL_CALLS]f[ARGS]" + json(arguments); }},
+        {"Inkling", fi::inkling_tool_call_text_format, [&](const auto& arguments) {
+             return std::string(fi::kInklingCallOpen) +
+                    "{\"name\": \"f\", \"args\": " + json(arguments) + "}" +
+                    std::string(fi::kInklingEnd);
+         }}};
+
+    struct Case {
+        const char* name;
+        const char* parameters;
+        std::vector<Argument> good;
+        std::vector<Argument> bad;
+    };
+
+    const std::vector<Case> cases{
+        {"a definition shared by a parameter and a list",
+         R"({"type":"object","$defs":{"Id":{"type":"string"},"Day":{"type":"object","properties":{"id":{"$ref":"#/$defs/Id"}},"required":["id"],"additionalProperties":false}},"properties":{"a":{"$ref":"#/$defs/Id"},"b":{"type":"array","items":{"$ref":"#/$defs/Id"}},"c":{"$ref":"#/$defs/Day"}},"required":["a","b","c"],"additionalProperties":false})",
+         {{"a", "x y"}, {"b", Json::array({"p", "q"})}, {"c", Json{{"id", "z"}}}},
+         {{"a", "x y"}, {"b", Json::array({1})}, {"c", Json{{"id", "z"}}}}},
+        {"a list before the parameter",
+         R"({"type":"object","$defs":{"Id":{"type":"string"}},"properties":{"a":{"type":"array","items":{"$ref":"#/$defs/Id"}},"b":{"anyOf":[{"$ref":"#/$defs/Id"},{"type":"null"}]}},"required":["a","b"],"additionalProperties":false})",
+         {{"a", Json::array({"p", "q"})}, {"b", "x y"}},
+         {{"a", Json::array({true})}, {"b", "x y"}}},
+        {"a schema that refers to its root",
+         R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"$ref":"#"}}},"required":["a"],"additionalProperties":false})",
+         {{"a", "x"}, {"b", Json::array({Json{{"a", "y"}, {"b", Json::array()}}})}},
+         {{"a", "x"}, {"b", Json::array({Json{{"c", "y"}}})}}},
+        {"a root that is a reference to a recursive definition",
+         R"({"$ref":"#/$defs/Node","$defs":{"Node":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"$ref":"#/$defs/Node"}}},"required":["a"],"additionalProperties":false}}})",
+         {{"a", "x"}, {"b", Json::array({Json{{"a", "y"}, {"b", Json::array()}}})}},
+         {{"a", "x"}, {"b", Json::array({Json{{"c", "y"}}})}}},
+        {"a parameter that is the whole schema",
+         R"({"type":"object","properties":{"a":{"type":"string"},"b":{"$ref":"#"}},"required":["a"],"additionalProperties":false})",
+         {{"a", "x"}, {"b", Json{{"a", "y"}, {"b", Json{{"a", "z"}}}}}},
+         {{"a", "x"}, {"b", Json{{"a", 1}}}}},
+        {"a reference to another parameter",
+         R"({"type":"object","properties":{"a":{"type":"string"},"b":{"type":"array","items":{"$ref":"#/properties/a"}},"c":{"$ref":"#/properties/a"}},"required":["a","b","c"],"additionalProperties":false})",
+         {{"a", "x"}, {"b", Json::array({"y"})}, {"c", "z"}},
+         {{"a", "x"}, {"b", Json::array({2})}, {"c", "z"}}}};
+
+    int failures = 0;
+    for (const Case& item : cases) {
+        const std::vector<std::string> tools{
+            R"J({"type":"function","function":{"name":"f","strict":true,"parameters":)J" +
+            std::string(item.parameters) + "}}"};
+        const auto contract = contract_from_definitions(tools);
+        for (const Dialect& dialect : dialects) {
+            const std::string what = std::string(dialect.name) + ", " + item.name + ": ";
+            std::shared_ptr<ninfer::text::GrammarState> grammar;
+            try {
+                grammar = compiler.compile_format(dialect.format(*contract));
+            } catch (const std::invalid_argument& error) {
+                failures += fail(what + error.what());
+                continue;
+            }
+            // How many bytes of `call` the grammar follows; one more for its end.
+            const auto followed = [&](const std::string& call) {
+                auto state        = grammar->fork();
+                std::size_t count = 0;
+                try {
+                    for (const unsigned char ch : call) {
+                        state->accept(std::vector<ninfer::TokenId>{ch});
+                        ++count;
+                    }
+                    state->accept(std::vector<ninfer::TokenId>{256});
+                    ++count;
+                } catch (const std::logic_error&) {}
+                return count;
+            };
+            const std::string good = dialect.call(item.good);
+            const std::size_t end  = followed(good);
+            failures +=
+                check(end == good.size() + 1, what + "refused after " + good.substr(0, end));
+            const std::string bad = dialect.call(item.bad);
+            failures += check(followed(bad) < bad.size(), what + "accepted " + bad);
+        }
+    }
+
+    // Inkling's template writes a call's keys sorted, so a strict call has them in that order: the
+    // next prompt then repeats the call's tokens.
+    const std::vector<std::string> unsorted{
+        R"J({"type":"function","function":{"name":"f","strict":true,"parameters":{"type":"object","properties":{"b":{"type":"object","properties":{"z":{"type":"integer"},"y":{"type":"integer"}},"required":["z","y"]},"a":{"type":"integer"}},"required":["b","a"]}}})J"};
+    const auto grammar = compiler.compile_format(
+        fi::inkling_tool_call_text_format(*contract_from_definitions(unsorted)));
+    const std::string sorted = std::string(fi::kInklingCallOpen) +
+                               R"({"name": "f", "args": {"a": 1, "b": {"y": 2, "z": 3}}})" +
+                               std::string(fi::kInklingEnd);
+    try {
+        auto state = grammar->fork();
+        for (const unsigned char ch : sorted) { state->accept(std::vector<ninfer::TokenId>{ch}); }
+    } catch (const std::logic_error&) {
+        failures += fail("Inkling's strict call does not have its keys in the template's order");
+    }
+    return failures;
+}
+
+// A syntax that writes argument values raw between tags: a call to `write` inside its block.
+struct TaggedSyntax {
+    std::string name, block_open, call_open, name_end, key_open, key_end, value_open, value_close,
+        call_close, block_close;
+
+    [[nodiscard]] std::string
+    call(std::initializer_list<std::pair<std::string_view, std::string_view>> arguments) const {
+        std::string out = block_open + call_open + "write" + name_end;
+        for (const auto& [key, value] : arguments) {
+            out += key_open + std::string(key) + key_end + std::string(value) + value_close;
+        }
+        return out + call_close + block_close;
+    }
+};
+
+template <typename Decoder>
+int check_quoted_values(const TaggedSyntax& syntax) {
+    const auto contract = output_contract_for(
+        "write", Json{{"path", {{"type", "string"}}}, {"text", {{"type", "string"}}}});
+    const auto arguments = [](std::string_view path, std::string_view text) {
+        return Json{{"path", path}, {"text", text}}.dump();
+    };
+
+    struct Case {
+        std::string what, output;
+        std::vector<std::string> calls; // their arguments
+        std::string content;
+        bool ended_by_model = true;
+    };
+
+    const std::string quoted = "Before. " + syntax.call({{"path", "x"}, {"text", "y"}}) + " After.";
+    const std::string opener = "the tag " + syntax.key_open + "k" + syntax.key_end + " opens";
+    const std::string closer = "a " + syntax.value_close + " b";
+    const std::string block  = "a " + syntax.block_close + " b";
+    const std::string cut    = syntax.block_open + syntax.call_open + "write" + syntax.name_end +
+                               syntax.key_open + "path" + syntax.key_end + "a";
+    const std::string plain  = syntax.call({{"path", "p"}, {"text", "t"}});
+    const std::string value_tag   = "find " + syntax.value_open + " here";
+    const std::string inside      = cut + " doc: " + plain + " then";
+    const std::vector<Case> cases = {
+        {"a quoted call",
+         syntax.call({{"path", quoted}, {"text", quoted}}),
+         {arguments(quoted, quoted)},
+         ""},
+        {"a quoted closing tag",
+         syntax.call({{"path", closer}, {"text", closer}}),
+         {arguments(closer, closer)},
+         ""},
+        {"a quoted end of a block",
+         syntax.call({{"path", block}, {"text", block}}),
+         {arguments(block, block)},
+         ""},
+        {"a quoted opening tag",
+         syntax.call({{"path", "p"}, {"text", opener}}) + "text",
+         {arguments("p", opener)},
+         "text"},
+        {"a quoted opening tag before a call",
+         syntax.call({{"path", "p"}, {"text", opener}}) + plain,
+         {arguments("p", opener), arguments("p", "t")},
+         ""},
+        {"text after a call",
+         plain + "text" + plain,
+         {arguments("p", "t"), arguments("p", "t")},
+         "text"},
+        {"a value without an end before a call",
+         cut + syntax.call_close + syntax.block_close + plain,
+         {arguments("p", "t")},
+         cut + syntax.call_close + syntax.block_close},
+        {"a value without an end", cut, {}, cut},
+        {"an opening tag and a later closing tag",
+         syntax.call({{"path", value_tag}, {"text", closer}}),
+         {arguments(value_tag, closer)},
+         ""},
+        {"an opening tag and a closing tag of the next call",
+         syntax.call({{"path", value_tag}, {"text", "t"}}) +
+             syntax.call({{"path", closer}, {"text", "t"}}),
+         {arguments(value_tag, "t"), arguments(closer, "t")},
+         ""},
+        {"a turn cut after a quoted call", inside, {}, inside, false},
+        {"a turn cut after a call", plain + "text", {arguments("p", "t")}, "text", false},
+        {"a repeated argument",
+         syntax.call({{"path", "a"}, {"text", "t"}, {"path", "p"}}),
+         {arguments("p", "t")},
+         ""},
+    };
+    int failures = 0;
+    for (const Case& test : cases) {
+        for (const std::size_t step : {std::size_t{1}, test.output.size()}) {
+            Decoder decoder(contract);
+            std::string content;
+            for (std::size_t at = 0; at < test.output.size(); at += step) {
+                content += decoder.feed(std::string_view(test.output).substr(at, step));
+            }
+            const auto terminal = decoder.finish(test.ended_by_model);
+            content += terminal.content;
+            bool same       = terminal.tool_calls.size() == test.calls.size() &&
+                              content == test.content &&
+                              terminal.diagnostics.structured_call_count == test.calls.size();
+            std::string got = content;
+            for (std::size_t i = 0; i < terminal.tool_calls.size(); ++i) {
+                got += " | " + terminal.tool_calls[i].arguments_json;
+                same = same &&
+                       Json::parse(terminal.tool_calls[i].arguments_json).dump() == test.calls[i] &&
+                       terminal.tool_calls[i].arguments_json.size() == test.calls[i].size();
+            }
+            failures += check(same, syntax.name + ", " + test.what + ": " + got);
+        }
+    }
+    return failures;
+}
+
+// A turn of two calls, cut at every byte: a call runs once its closing tag stands, and the text of
+// the one that the cut fell into joins the content.
+template <typename Decoder>
+int check_cut_turns(const TaggedSyntax& syntax) {
+    const auto contract = output_contract_for(
+        "write", Json{{"path", {{"type", "string"}}}, {"text", {{"type", "string"}}}});
+    const bool blocks       = !syntax.block_open.empty();
+    const std::string whole = syntax.call({{"path", "p"}, {"text", "t"}});
+    const std::string call =
+        blocks ? whole.substr(syntax.block_open.size(),
+                              whole.size() - syntax.block_open.size() - syntax.block_close.size())
+               : whole;
+    const std::string turn = syntax.block_open + call + call + (blocks ? syntax.block_close : "");
+    // Where the closing tags of the two calls end; white space behind one is no part of it.
+    const std::size_t tail  = call.size() - 1 - call.find_last_not_of('\n');
+    const std::size_t first = syntax.block_open.size() + call.size() - tail;
+    int failures            = 0;
+    for (std::size_t size = 0; size <= turn.size(); ++size) {
+        const std::size_t calls = size < first ? 0 : size < first + call.size() ? 1 : 2;
+        const std::string text  = turn.substr(0, size);
+        Decoder decoder(contract);
+        std::string content = decoder.feed(text);
+        const auto terminal = decoder.finish(false);
+        content += terminal.content;
+        const std::size_t begin = syntax.block_open.size() + calls * call.size();
+        std::string left        = size > begin ? text.substr(begin) : "";
+        if (blocks && (calls == 2 || syntax.block_close.starts_with(left))) { left.clear(); }
+        const std::string expected = calls == 0     ? text
+                                     : left.empty() ? ""
+                                                    : syntax.block_open + left;
+        // The opener of a block takes the white space behind it along.
+        const auto bare = [](std::string value) {
+            std::erase(value, '\n');
+            return value;
+        };
+        failures += check(terminal.tool_calls.size() == calls && bare(content) == bare(expected),
+                          syntax.name + ", a turn cut to \"" + text +
+                              "\": " + std::to_string(terminal.tool_calls.size()) +
+                              " calls and \"" + content + "\"");
+    }
+    return failures;
+}
+
+// A number that a 64-bit integer or a double cannot hold keeps its digits in every family's calls.
+template <class Decoder>
+int check_wide_numbers(const char* name, const std::string& call, const std::string& arguments) {
+    const auto contract = output_contract_for(
+        "write", Json{{"id", Json{{"type", "integer"}}}, {"rate", Json{{"type", "number"}}}});
+    auto decoder = [&] {
+        if constexpr (std::is_constructible_v<Decoder, decltype(contract)>) {
+            return Decoder(contract);
+        } else {
+            return Decoder();
+        }
+    }();
+    (void)decoder.feed(call);
+    const auto terminal = [&] {
+        if constexpr (requires { decoder.finish(true); }) {
+            return decoder.finish(true);
+        } else {
+            return decoder.finish();
+        }
+    }();
+    return check(terminal.tool_calls.size() == 1 &&
+                     terminal.tool_calls.front().arguments_json == arguments,
+                 std::string(name) + ": the digits of a number changed: " +
+                     (terminal.tool_calls.empty() ? std::string("no call")
+                                                  : terminal.tool_calls.front().arguments_json));
+}
+
+int test_wide_numbers() {
+    const std::string id        = "340282366920938463463374607431768211456";
+    const std::string rate      = "0.12345678901234567890123";
+    const std::string arguments = "{\"id\":" + id + ",\"rate\":" + rate + "}";
+    const auto text             = [](std::string_view part) { return std::string(part); };
+    const std::string flint_key = text(fi::kFlintValueClose) + text(fi::kFlintKeyOpen);
+    const std::string hy4_mid   = text(fi::kHy4KeyClose) + text(fi::kHy4ValueOpen);
+    int failures                = check_wide_numbers<fi::FlintToolCallDecoder>(
+        "Flint",
+        text(fi::kFlintCallOpen) + "write" + text(fi::kFlintKeyOpen) + "id" +
+            text(fi::kFlintKeyClose) + text(fi::kFlintValueOpen) + id + flint_key + "rate" +
+            text(fi::kFlintKeyClose) + text(fi::kFlintValueOpen) + rate +
+            text(fi::kFlintValueClose) + text(fi::kFlintCallClose),
+        arguments);
+    failures += check_wide_numbers<fi::Hy4ToolCallDecoder>(
+        "Hy4",
+        text(fi::kHy4CallsOpen) + text(fi::kHy4CallOpen) + "write" + text(fi::kHy4KeyOpen) + "id" +
+            hy4_mid + id + text(fi::kHy4ValueClose) + text(fi::kHy4KeyOpen) + "rate" + hy4_mid +
+            rate + text(fi::kHy4ValueClose) + text(fi::kHy4CallClose) + text(fi::kHy4CallsClose),
+        arguments);
+    failures += check_wide_numbers<fi::DeepSeekToolCallDecoder>(
+        "DeepSeek",
+        text(fi::kDeepSeekCallsOpen) + "\n" + text(fi::kDeepSeekInvokeOpen) + "write\">\n" +
+            text(fi::kDeepSeekParameterOpen) + "id\" string=\"false\">" + id +
+            text(fi::kDeepSeekParameterClose) + "\n" + text(fi::kDeepSeekParameterOpen) +
+            "rate\" string=\"false\">" + rate + text(fi::kDeepSeekParameterClose) + "\n" +
+            text(fi::kDeepSeekInvokeClose) + "\n" + text(fi::kDeepSeekCallsClose),
+        arguments);
+    failures += check_wide_numbers<fi::MuseToolCallDecoder>(
+        "Muse",
+        text(fi::kMuseCallsOpen) + "\n" + text(fi::kMuseInvokeOpen) + "write\">\n" +
+            text(fi::kMuseParameterOpen) + "id\">" + id + text(fi::kMuseParameterClose) + "\n" +
+            text(fi::kMuseParameterOpen) + "rate\">" + rate + text(fi::kMuseParameterClose) + "\n" +
+            text(fi::kMuseInvokeClose) + "\n" + text(fi::kMuseCallsClose),
+        arguments);
+    failures += check_wide_numbers<fi::GemmaToolCallDecoder>(
+        "Gemma",
+        text(fi::kGemmaCallOpen) + "call:write{id:" + id + ",rate:" + rate + "}" +
+            text(fi::kGemmaCallClose),
+        arguments);
+    failures += check_wide_numbers<fi::GemmaToolCallDecoder>(
+        "Gemma, other spellings",
+        text(fi::kGemmaCallOpen) + "call:write{id:-7,rate:.5,most:nan,list:[1e2,007]}" +
+            text(fi::kGemmaCallClose),
+        R"({"id":-7,"rate":0.5,"most":"nan","list":[100.0,7]})");
+    failures += check_wide_numbers<fi::InklingToolCallDecoder>(
+        "Inkling",
+        text(fi::kInklingCallOpen) + "{\"name\":\"write\",\"args\":" + arguments + "}" +
+            text(fi::kInklingEnd),
+        arguments);
+    failures += check_wide_numbers<fi::Mistral5ToolCallDecoder>(
+        "Mistral 5",
+        text(fi::kMistral5CallOpen) + "write" + text(fi::kMistral5Arguments) + arguments,
+        arguments);
+    const auto qwen = fi::parse_qwen_tool_call_output(
+        tool_call("write", {{"id", id}, {"rate", rate}}), 64,
+        contract_for("write",
+                     Json{{"id", Json{{"type", "integer"}}}, {"rate", Json{{"type", "number"}}}}));
+    return failures +
+           check(qwen.tool_calls.size() == 1 && qwen.tool_calls.front().arguments_json == arguments,
+                 "Qwen: the digits of a number changed");
+}
+
+// The answers of a model with another call syntax: complete calls to declared tools that end the
+// answer are its calls in any of the XML forms, everything else is text and keeps streaming.
+int test_foreign_calls() {
+    const auto contract = output_contract_for(
+        "write", Json{{"path", Json{{"type", "string"}}}, {"lines", Json{{"type", "integer"}}}});
+    const std::string open  = "<invoke name=\"write\">\n";
+    const std::string body  = "<parameter name=\"path\">a</parameter>\n"
+                              "<parameter name=\"lines\">2</parameter>\n";
+    const std::string call  = open + body + "</invoke>";
+    const std::string qwen  = "<tool_call>\n<function=write>\n<parameter=path>\na\n</parameter>\n"
+                              "<parameter=lines>\n2\n</parameter>\n</function>\n</tool_call>";
+    const std::string block = "<function_calls>\n" + call + "\n" + call + "\n</function_calls>";
+
+    struct Case {
+        std::string text, content;
+        std::size_t calls;
+    };
+
+    const std::vector<Case> cases{
+        {call, "", 1},
+        {"Writing it.\n\n" + call + "\n", "Writing it.", 1},
+        {"Writing it.\n" + block, "Writing it.", 2},
+        {"See `" + open + "`.\n" + qwen, "See `" + open + "`.", 1},
+        {"The <invoke name=\"other\"> tag.\n" + call, "The <invoke name=\"other\"> tag.", 1},
+        // Text: a quoted call, an undeclared name, a call that text follows or that breaks off.
+        {"```xml\n" + call + "\n```", "```xml\n" + call + "\n```", 0},
+        {"<invoke name=\"other\"></invoke>", "<invoke name=\"other\"></invoke>", 0},
+        {call + "\nruns it.", call + "\nruns it.", 0},
+        {open + body, open + body, 0},
+        {"<function_calls> hold the calls.", "<function_calls> hold the calls.", 0},
+        {"a <tool_call>write", "a <tool_call>write", 0},
+        {"x <", "x <", 0},
+    };
+    int failures = 0;
+    for (const Case& test : cases) {
+        for (const std::size_t step : {std::size_t{1}, std::size_t{7}, test.text.size()}) {
+            for (const bool native : {false, true}) {
+                auto decoder = fi::ToolCallOutputDecoder::foreign(contract, 64);
+                std::string content;
+                for (std::size_t at = 0; at < test.text.size(); at += step) {
+                    content += decoder.feed(std::string_view(test.text).substr(at, step));
+                }
+                const auto terminal = decoder.finish_foreign(native);
+                content += terminal.content;
+                bool same = content == (native ? test.text : test.content) &&
+                            terminal.tool_calls.size() == (native ? 0 : test.calls) &&
+                            terminal.diagnostics.recovered == (!native && test.calls > 0);
+                for (const auto& read : terminal.tool_calls) {
+                    same = same && read.name == "write" &&
+                           read.arguments_json == R"({"path":"a","lines":2})";
+                }
+                failures += check(same, "a foreign answer [" + test.text + "] in steps of " +
+                                            std::to_string(step) + ": [" + content + "], " +
+                                            std::to_string(terminal.tool_calls.size()) + " calls");
+            }
+        }
+    }
+    // Text that opens no call to a declared tool is not held.
+    auto decoder           = fi::ToolCallOutputDecoder::foreign(contract, 64);
+    const std::string text = "<function_calls>\n<invoke name=\"other\">a <tool_call>b";
+    const std::string seen = decoder.feed(text);
+    failures += check(seen == text, "an opener without a declared tool waits: [" + seen + "]");
+    return failures;
+}
+
+template <typename Decoder>
+int check_tagged_syntax(const TaggedSyntax& syntax) {
+    return check_quoted_values<Decoder>(syntax) + check_cut_turns<Decoder>(syntax);
+}
+
+int test_tagged_syntaxes() {
+    return check_tagged_syntax<fi::FlintToolCallDecoder>(
+               {.name        = "Flint",
+                .call_open   = std::string(fi::kFlintCallOpen),
+                .key_open    = std::string(fi::kFlintKeyOpen),
+                .key_end     = std::string(fi::kFlintKeyClose) + std::string(fi::kFlintValueOpen),
+                .value_open  = std::string(fi::kFlintValueOpen),
+                .value_close = std::string(fi::kFlintValueClose),
+                .block_close = std::string(fi::kFlintCallClose)}) +
+           check_tagged_syntax<fi::Hy4ToolCallDecoder>(
+               {.name        = "Hy4",
+                .block_open  = std::string(fi::kHy4CallsOpen),
+                .call_open   = std::string(fi::kHy4CallOpen),
+                .key_open    = std::string(fi::kHy4KeyOpen),
+                .key_end     = std::string(fi::kHy4KeyClose) + std::string(fi::kHy4ValueOpen),
+                .value_open  = std::string(fi::kHy4ValueOpen),
+                .value_close = std::string(fi::kHy4ValueClose),
+                .call_close  = std::string(fi::kHy4CallClose),
+                .block_close = std::string(fi::kHy4CallsClose)}) +
+           check_tagged_syntax<fi::DeepSeekToolCallDecoder>(
+               {.name        = "DeepSeek",
+                .block_open  = std::string(fi::kDeepSeekCallsOpen) + "\n",
+                .call_open   = std::string(fi::kDeepSeekInvokeOpen),
+                .name_end    = "\">\n",
+                .key_open    = std::string(fi::kDeepSeekParameterOpen),
+                .key_end     = "\" string=\"true\">",
+                .value_open  = std::string(fi::kDeepSeekParameterOpen) + "k\" string=\"true\">",
+                .value_close = std::string(fi::kDeepSeekParameterClose),
+                .call_close  = "\n" + std::string(fi::kDeepSeekInvokeClose) + "\n",
+                .block_close = std::string(fi::kDeepSeekCallsClose)}) +
+           check_tagged_syntax<fi::MuseToolCallDecoder>(
+               {.name        = "Muse",
+                .block_open  = std::string(fi::kMuseCallsOpen) + "\n",
+                .call_open   = std::string(fi::kMuseInvokeOpen),
+                .name_end    = "\">\n",
+                .key_open    = std::string(fi::kMuseParameterOpen),
+                .key_end     = "\">",
+                .value_open  = std::string(fi::kMuseParameterOpen) + "k\">",
+                .value_close = std::string(fi::kMuseParameterClose),
+                .call_close  = "\n" + std::string(fi::kMuseInvokeClose) + "\n",
+                .block_close = std::string(fi::kMuseCallsClose)});
+}
+
+// `call`, a dialect's call of `write` with the path "/tmp/a", stays text where the answer's
+// Markdown code quotes it and is a call everywhere else, for every streamed chunking. `close` ends
+// a call of the dialect; `broken` is one that cannot be read and holds a fence. Mistral's decoder
+// drops the text behind a call.
+template <typename Decoder, typename... Arguments>
+int check_code_quotes(const std::string& name, std::string_view open, std::string_view close,
+                      const std::string& call, const std::string& broken,
+                      const Arguments&... arguments) {
+    const std::string opener(open);
+    const bool drops       = std::is_same_v<Decoder, fi::Mistral5ToolCallDecoder>;
+    const std::string rest = drops ? "" : "\nDone.";
+    // The call with a backtick in its value.
+    std::string ticked = call;
+    ticked.replace(ticked.find("/tmp/a"), 6, "a ` b");
+    // Text follows the call: it is an example.
+    const std::vector<std::string> quoted{"Format:\n```xml\n" + call + "\n```\nDone.",
+                                          "Format:\n~~~\n" + call + "\n~~~\nDone.",
+                                          "```" + call + "```",
+                                          "~~~\n~~~shell\n" + call + "\n~~~",
+                                          "````\nx\n```\n" + call + "\n````",
+                                          "Use `" + call + "` like this.",
+                                          "Use ``" + call + "`` like this.",
+                                          "A ` here: " + call + " runs it.",
+                                          "```\n" + call + "\n" + call + "\n```",
+                                          "A ` here: " + ticked + "\n" + call + "\nDone.",
+                                          "The tag `" + opener + "` opens a call.",
+                                          "```\n" + opener + "\n```"};
+    // Text before a call that the model ended its turn with, whether it closed its code or not.
+    const std::vector<std::string> before{"",
+                                          "Now. ",
+                                          "```\ncode\n```\n",
+                                          "```\ncode\n```",
+                                          "~~~\nx\n~~~~ ",
+                                          "`a` and `b` ",
+                                          "``a ` b`` and `c``d` ",
+                                          "Line 435 (`\\`b_int`), let's verify: ",
+                                          "Use a ` here\n```\ncode\n```\n",
+                                          "```\nls",
+                                          "```md\n```sh\nls\n```\n```\n",
+                                          "Format:\n```\n" + call + "\n```\nNow. ",
+                                          "Use `" + call + "`. Now. ",
+                                          "Use `" + ticked + "`. Now. ",
+                                          "He said ``hello''. ",
+                                          "The tag `" + opener + "` opens a call. ",
+                                          "```\n" + opener + "\n```\nNow. "};
+    int failures   = 0;
+    const auto run = [&](const std::string& text, const std::string& content, std::size_t calls,
+                         bool ended_by_model = true) {
+        for (const std::size_t width :
+             {std::size_t{1}, std::size_t{2}, std::size_t{3}, std::size_t{7}, text.size()}) {
+            Decoder decoder(arguments...);
+            std::string streamed;
+            for (std::size_t at = 0; at < text.size(); at += width) {
+                streamed += decoder.feed(std::string_view(text).substr(at, width));
+            }
+            const auto terminal = decoder.finish(ended_by_model);
+            streamed += terminal.content;
+            const bool read = std::all_of(
+                terminal.tool_calls.begin(), terminal.tool_calls.end(), [](const auto& parsed) {
+                    return parsed.name == "write" &&
+                           Json::parse(parsed.arguments_json) == Json{{"path", "/tmp/a"}};
+                });
+            failures += check(streamed == content && terminal.tool_calls.size() == calls && read,
+                              name + ", width " + std::to_string(width) + ": " +
+                                  std::to_string(terminal.tool_calls.size()) + " calls in [" +
+                                  text + "], content [" + streamed + "]");
+        }
+    };
+    for (const std::string& text : quoted) { run(text, text, 0); }
+    for (const std::string& text : before) { run(text + call, text, 1); }
+    run("```\n" + call + "\n" + call + "\n", "```\n", 2);
+    // A cut can have taken the text after the call.
+    run("```\n" + call, "```\n" + call, 0, false);
+    run("A ` here: " + call + "\n", "A ` here: " + call + "\n", 0, false);
+    run("Now. " + call, "Now. ", 1, false);
+    // A blank line ends the inline code before the second call.
+    const std::string paragraph = "Line (`x): " + call + "\n\n";
+    run(paragraph + call, "Line (`x): ", 2);
+    run(paragraph + call, paragraph, 1, false);
+    run(paragraph + call + "\nDone.", paragraph + rest, 1);
+    run(paragraph + call + "\n" + call + "\nDone.", paragraph + (drops ? "" : "\n") + rest, 2);
+    run("He said ``hello''. " + call + "\nDone.", "He said ``hello''. " + rest, 1);
+    // Prose names the tag before the example.
+    const std::string named = "The " + opener + " tag:\n```\n" + call + "\n```\n";
+    run(named + "Now: " + call + "\nDone.", named + "Now: " + rest, 1);
+    const std::string twice = named + "Or:\n```\n" + call + "\n```\nDone.";
+    run(twice, twice, 0);
+    // What a broken call holds is no Markdown of the answer.
+    run(broken + "\n" + call, broken + "\n", 1);
+    // Openers without a call of their own, then one closing tag.
+    std::string openers = "```\n";
+    for (int i = 0; i < 4000; ++i) { openers += opener + " "; }
+    openers += std::string(close) + "\n```\n";
+    Decoder decoder(arguments...);
+    const auto start      = std::chrono::steady_clock::now();
+    std::string published = decoder.feed(openers + call);
+    const auto terminal   = decoder.finish(true);
+    failures += check(published + terminal.content == openers && terminal.tool_calls.size() == 1 &&
+                          std::chrono::steady_clock::now() - start < std::chrono::seconds(2),
+                      name + ": repeated openers lost text or a call, or took long");
+    return failures;
+}
+
+int test_code_quotes_of_every_dialect() {
+    const std::vector<std::string> definitions = {
+        tool_definition("write", Json{{"path", Json{{"type", "string"}}}})};
+    const auto contract = contract_from_definitions(definitions);
+    const auto text     = [](auto... parts) { return (std::string() + ... + std::string(parts)); };
+    return check_code_quotes<fi::FlintToolCallDecoder>(
+               "Flint", fi::kFlintCallOpen, fi::kFlintCallClose,
+               "<tool_call>write<arg_key>path</arg_key><arg_value>/tmp/a</arg_value></tool_call>",
+               "<tool_call>write<arg_key>\n```sh\nls</tool_call>", contract) +
+           check_code_quotes<fi::Hy4ToolCallDecoder>(
+               "Hy4", fi::kHy4CallsOpen, fi::kHy4CallsClose,
+               text(fi::kHy4CallsOpen, fi::kHy4CallOpen, "write", fi::kHy4KeyOpen, "path",
+                    fi::kHy4KeyClose, fi::kHy4ValueOpen, "/tmp/a", fi::kHy4ValueClose,
+                    fi::kHy4CallClose, fi::kHy4CallsClose),
+               text(fi::kHy4CallsOpen, "\n```sh\nls", fi::kHy4CallsClose), contract) +
+           check_code_quotes<fi::DeepSeekToolCallDecoder>(
+               "DeepSeek", fi::kDeepSeekCallsOpen, fi::kDeepSeekCallsClose,
+               text(fi::kDeepSeekCallsOpen, "\n", fi::kDeepSeekInvokeOpen, "write\">\n",
+                    fi::kDeepSeekParameterOpen, "path\" string=\"true\">/tmp/a",
+                    fi::kDeepSeekParameterClose, "\n", fi::kDeepSeekInvokeClose, "\n",
+                    fi::kDeepSeekCallsClose),
+               text(fi::kDeepSeekCallsOpen, "\n```sh\nls", fi::kDeepSeekCallsClose), contract) +
+           check_code_quotes<fi::MuseToolCallDecoder>(
+               "Muse", fi::kMuseCallsOpen, fi::kMuseCallsClose,
+               text(fi::kMuseCallsOpen, "\n", fi::kMuseInvokeOpen, "write\">\n",
+                    fi::kMuseParameterOpen, "path\">/tmp/a", fi::kMuseParameterClose, "\n",
+                    fi::kMuseInvokeClose, "\n", fi::kMuseCallsClose),
+               text(fi::kMuseCallsOpen, "\n```sh\nls", fi::kMuseCallsClose), contract) +
+           check_code_quotes<fi::GemmaToolCallDecoder>(
+               "Gemma", fi::kGemmaCallOpen, fi::kGemmaCallClose,
+               R"(<|tool_call>call:write{path:<|"|>/tmp/a<|"|>}<tool_call|>)",
+               text(fi::kGemmaCallOpen, "call:write\n```sh\nls", fi::kGemmaCallClose)) +
+           check_code_quotes<fi::InklingToolCallDecoder>(
+               "Inkling", fi::kInklingCallOpen, fi::kInklingEnd,
+               text(fi::kInklingCallOpen, R"({"name":"write","args":{"path":"/tmp/a"}})",
+                    fi::kInklingEnd),
+               text(fi::kInklingCallOpen, "{\n```sh\nls", fi::kInklingEnd), contract) +
+           check_code_quotes<fi::Mistral5ToolCallDecoder>(
+               "Mistral 5", fi::kMistral5CallOpen, text(fi::kMistral5Arguments, "{1}"),
+               text(fi::kMistral5CallOpen, "write", fi::kMistral5Arguments, R"({"path":"/tmp/a"})"),
+               text(fi::kMistral5CallOpen, "write", fi::kMistral5Arguments, "{\n```sh\nls}"),
+               contract);
+}
+
+// An example in Markdown code that leaves its value open does not take the call after it for the
+// rest of that value; a call behind a backtick left open keeps the call that its value quotes.
+int test_open_example_before_a_call() {
+    const std::vector<std::string> definitions = {
+        tool_definition("write", Json{{"path", Json{{"type", "string"}}}})};
+    const auto contract = contract_from_definitions(definitions);
+    const std::string example =
+        "Form:\n```\n<tool_call>NAME<arg_key>KEY</arg_key><arg_value>...\n```\nNow: ";
+    const std::string call =
+        "<tool_call>write<arg_key>path</arg_key><arg_value>/tmp/a</arg_value></tool_call>";
+    int failures = 0;
+    for (const std::string rest : {"", "\nDone."}) {
+        fi::FlintToolCallDecoder decoder(contract);
+        std::string content = decoder.feed(example + call + rest);
+        const auto terminal = decoder.finish(true);
+        content += terminal.content;
+        failures +=
+            check(content == example + rest && terminal.tool_calls.size() == 1 &&
+                      terminal.tool_calls.front().name == "write",
+                  "an open example took the call after it: " +
+                      std::to_string(terminal.tool_calls.size()) + " calls in [" + content + "]");
+    }
+    {
+        const std::string value = "doc <tool_call>write<arg_key>path</arg_key><arg_value> end";
+        fi::FlintToolCallDecoder decoder(contract);
+        std::string content = decoder.feed("Line (`x): <tool_call>write<arg_key>path</arg_key>"
+                                           "<arg_value>" +
+                                           value + "</arg_value></tool_call>");
+        const auto terminal = decoder.finish(true);
+        content += terminal.content;
+        failures += check(content == "Line (`x): " && terminal.tool_calls.size() == 1 &&
+                              Json::parse(terminal.tool_calls.front().arguments_json) ==
+                                  Json{{"path", value}},
+                          "a call behind an open backtick lost the call that its value quotes");
+    }
+    {
+        // DeepSeek's opener with the blank line before it, then without.
+        const auto text = [](auto... parts) { return (std::string() + ... + std::string(parts)); };
+        const std::string head =
+            text(fi::kDeepSeekCallsOpen, "\n", fi::kDeepSeekInvokeOpen, "write\">\n",
+                 fi::kDeepSeekParameterOpen, "path\" string=\"true\">");
+        const std::string shown = "```\nx\n\n" + head + "...\n```\nNow: ";
+        fi::DeepSeekToolCallDecoder decoder(contract);
+        std::string content =
+            decoder.feed(text(shown, head, "/tmp/a", fi::kDeepSeekParameterClose, "\n",
+                              fi::kDeepSeekInvokeClose, "\n", fi::kDeepSeekCallsClose));
+        const auto terminal = decoder.finish(true);
+        content += terminal.content;
+        failures += check(
+            content == shown && terminal.tool_calls.size() == 1 &&
+                Json::parse(terminal.tool_calls.front().arguments_json) == Json{{"path", "/tmp/a"}},
+            "a separated open example took DeepSeek's call after it: [" + content + "]");
+    }
+    {
+        // Two calls without their last brace: the first is an example, the second a call.
+        const std::string repaired = std::string(fi::kInklingCallOpen) +
+                                     R"({"name":"write","args":{"path":"/tmp/a"})" +
+                                     std::string(fi::kInklingEnd);
+        fi::InklingToolCallDecoder decoder(contract);
+        std::string content = decoder.feed("A ` here: " + repaired + "\n\n" + repaired + "\nDone.");
+        const auto terminal = decoder.finish(true);
+        failures += check(terminal.tool_calls.size() == 1 && terminal.diagnostics.recovered &&
+                              terminal.diagnostics.recovered_call_count == 1 &&
+                              terminal.diagnostics.fallback_reason ==
+                                  ninfer::ToolCallParseFallbackReason::MalformedStructure,
+                          "a repaired call behind a repaired example lost its diagnostics");
+    }
+    return failures;
+}
+
 int main() {
     int failures = 0;
+    failures += test_code_quotes_of_every_dialect();
+    failures += test_open_example_before_a_call();
+    failures += test_tagged_syntaxes();
     failures += test_duplicate_parameter_keeps_last_value();
     failures += test_constrained_tool_envelope();
     failures += test_strict_tool_arguments();
+    failures += test_strict_references_of_every_dialect();
     failures += test_basic_legacy_parsing();
     failures += test_forced_call_decoder();
     failures += test_multiple_calls();
@@ -1897,7 +2877,10 @@ int main() {
     failures += test_declared_json_types();
     failures += test_boolean_boundary();
     failures += test_exact_integer_boundary();
+    failures += test_foreign_calls();
+    failures += test_wide_numbers();
     failures += test_composed_schema_types();
+    failures += test_types_through_references_and_lists();
     failures += test_empty_declared_non_string_is_omitted();
     failures += test_schema_mismatches_remain_structured();
     failures += test_unsupported_schema_uses_legacy_policy();

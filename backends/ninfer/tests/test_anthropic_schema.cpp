@@ -420,7 +420,8 @@ int test_tool_history() {
     const ninfer::PromptInput normalized_prompt = prompt(normalized);
     failures += check(normalized_prompt.messages[2].parts.size() == 2 &&
                           normalized_prompt.messages[2].parts[0].text == "[tool_error]\n" &&
-                          normalized_prompt.messages[2].parts[1].text == "result B",
+                          normalized_prompt.messages[2].parts[1].text == "result B" &&
+                          normalized_prompt.messages[2].parts[1].continues_previous,
                       "tool result error state did not follow its ID during normalization");
 
     body["messages"][1]["content"] =
@@ -428,6 +429,12 @@ int test_tool_history() {
     failures += check(api_code([&] { (void)parse(body); }) == "invalid_tool_history" &&
                           api_param([&] { (void)parse(body); }) == "messages",
                       "unknown tool_result ID was accepted");
+
+    body["messages"][1]["content"] =
+        Json::array({tool_result("toolu_a", "A"), tool_result("toolu_b", "B"),
+                     tool_result("toolu_unknown", "beside the calls' own")});
+    failures += check(api_code([&] { (void)parse(body); }) == "invalid_tool_history",
+                      "unknown tool_result ID beside complete results was accepted");
 
     body["messages"][1]["content"] =
         Json::array({tool_result("toolu_a", "first"), tool_result("toolu_a", "duplicate")});
@@ -741,10 +748,35 @@ int test_thinking_and_count_tokens() {
 
     body["max_tokens"]                        = 0;
     body["temperature"]                       = "ignored for counting";
-    body["output_config"]                     = Json{{"format", Json{{"type", "json_schema"}}}};
+    body["output_config"] =
+        Json{{"format", Json{{"type", "json_schema"}, {"schema", Json::object()}}}};
     const AnthropicCountTokensRequest counted = parse_anthropic_count_tokens_request(body);
     failures += check(counted.generation.enable_thinking == true,
                       "Count Tokens did not share prompt-affecting Thinking parsing");
+    failures +=
+        check(counted.generation.structured_output.kind == ninfer::StructuredOutputKind::JsonSchema,
+              "Count Tokens left out the output format, which a template may print");
+
+    // The history keeps the names a model wrote; definitions keep the charset.
+    body             = base_request();
+    body["messages"] = Json::array(
+        {Json{{"role", "user"}, {"content", "go"}},
+         Json{{"role", "assistant"},
+              {"content", Json::array({Json{{"type", "tool_use"},
+                                            {"id", "a"},
+                                            {"name", "functions.look up"},
+                                            {"input", Json::object()}}})}},
+         Json{{"role", "user"},
+              {"content",
+               Json::array(
+                   {Json{{"type", "tool_result"}, {"tool_use_id", "a"}, {"content", "done"}}})}}});
+    failures +=
+        check(parse(body).generation.messages[1].tool_calls.at(0).name == "functions.look up",
+              "a replayed tool_use name was refused");
+    body["tools"]            = Json::array({ordinary_tool()});
+    body["tools"][0]["name"] = "functions.look up";
+    failures += check(api_param([&] { (void)parse(body); }) == "tools",
+                      "a tool definition's name lost its charset");
 
     body             = base_request();
     body["thinking"] = Json{{"type", "disabled"}};
@@ -876,6 +908,12 @@ int test_aggregate_and_errors() {
                           response["usage"]["output_tokens_details"]["thinking_tokens"] == 5,
                       "aggregate cache/reasoning usage was fabricated or lost");
 
+    GenerationOutcome malformed = outcome;
+    malformed.text              = "\xC0" "a";
+    failures += check(Json::parse(make_anthropic_messages_response(identity, malformed))["content"][1]
+                                 ["text"] == "\xEF\xBF\xBD" "a",
+                      "a message with bytes that are not UTF-8 failed to render");
+
     outcome.prompt_tokens                   = 10;
     outcome.metrics.prefix_cache_hit_tokens = 1000;
     const Json clamped = Json::parse(make_anthropic_messages_response(identity, outcome));
@@ -916,7 +954,15 @@ int test_tool_call_presentation() {
     });
 
     const Json aggregate = Json::parse(make_anthropic_messages_response(identity, outcome));
+    GenerationOutcome wide = outcome;
+    const std::string digits =
+        R"({"id":340282366920938463463374607431768211456,"rate":0.12345678901234567890123})";
+    wide.tool_calls.front().arguments_json = digits;
     int failures =
+        check(make_anthropic_messages_response(identity, wide).find("\"input\":" + digits) !=
+                  std::string::npos,
+              "Anthropic response changed the digits of a tool input's number");
+    failures +=
         check(aggregate.at("stop_reason") == "tool_use" && aggregate.at("content").size() == 2 &&
                   aggregate.at("content").at(0).at("type") == "text" &&
                   aggregate.at("content").at(1).at("type") == "tool_use" &&

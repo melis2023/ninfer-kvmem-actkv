@@ -116,6 +116,28 @@ def test_drifted_split_pattern_is_normalized_to_standard(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "stored, think_special, expected",
+    [
+        (None, True, True),  # Qwen4, saved by a library older than the flag
+        (False, True, False),  # a stated value stays
+        (None, False, None),  # Qwen3.5-3.8: absent means false
+    ],
+)
+def test_qwen4_ignore_merges_is_restored(tmp_path, stored, think_special, expected):
+    model = {"type": "BPE", "vocab": {"a": 0}}
+    if stored is not None:
+        model["ignore_merges"] = stored
+    tokenizer = {
+        "model": model,
+        "added_tokens": [{"id": 1, "content": "<think>", "special": think_special}],
+    }
+    _write_text_resources(tmp_path, tokenizer, {})
+    references, payloads, _, _ = load_resources(tmp_path, vocab_size=4)
+    result = json.loads(payloads[references["text"]["tokenizer.json"]])["model"]
+    assert result.get("ignore_merges") is expected
+
+
 def test_standard_tokenizer_assets_are_not_reserialized(tmp_path):
     tokenizer = {
         "model": {"type": "BPE", "vocab": {"a": 0}},
@@ -186,3 +208,46 @@ def test_defective_prefix_semantics_are_normalized(tmp_path):
     # Untouched source fields are preserved, not dropped.
     assert stored["eos_token"] == "<|im_end|>"
     assert stored["tokenizer_class"] == "Qwen2Tokenizer"
+
+
+def _release_without_generation_config(tmp_path, *, config, eos_token="<|im_end|>"):
+    tokenizer = {
+        "model": {"type": "BPE", "vocab": {"a": 0}},
+        "added_tokens": [
+            {"id": 1, "content": "<|endoftext|>", "special": True},
+            {"id": 2, "content": "<|im_end|>", "special": True},
+        ],
+    }
+    _write_text_resources(tmp_path, tokenizer, {"eos_token": eos_token})
+    (tmp_path / "generation_config.json").unlink()
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize("config, eos_token, stops", [
+    ({"text_config": {"eos_token_id": 1}}, "<|im_end|>", [2, 1]),
+    ({"eos_token_id": [1, 2]}, {"content": "<|im_end|>"}, [2, 1]),
+    ({"text_config": {"eos_token_id": None}}, "<|im_end|>", [2]),
+    ({"eos_token_id": 1}, None, [1]),
+])
+def test_a_release_without_generation_config_stops_at_its_eos_tokens(
+        tmp_path, capsys, config, eos_token, stops):
+    _release_without_generation_config(tmp_path, config=config, eos_token=eos_token)
+    references, payloads, _, _ = load_resources(tmp_path, vocab_size=4)
+    stored = json.loads(payloads[references["text"]["generation_config.json"]])
+    assert stored == {"eos_token_id": stops}
+    assert f"no generation_config.json: stop tokens {stops}" in capsys.readouterr().out
+
+
+def test_a_missing_generation_config_needs_a_stop_token(tmp_path):
+    _release_without_generation_config(tmp_path, config={"text_config": {}}, eos_token=None)
+    with pytest.raises(ValueError, match="names a stop token"):
+        load_resources(tmp_path, vocab_size=4)
+    # A file named for the role is read, never derived.
+    with pytest.raises(FileNotFoundError):
+        load_resources(tmp_path, vocab_size=4,
+                       overrides={"generation_config.json": tmp_path / "absent.json"})
+    named = tmp_path / "named.json"
+    named.write_text('{"eos_token_id": 2}')
+    references, payloads, _, _ = load_resources(
+        tmp_path, vocab_size=4, overrides={"generation_config.json": named})
+    assert payloads[references["text"]["generation_config.json"]] == named.read_bytes()

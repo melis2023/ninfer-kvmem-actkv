@@ -284,13 +284,15 @@ def cases(business_schemas=()):
     for value in (None, True, 1, [], {}):
         yield make("wrong_type", {"type": "string", "format": "date"}, value)
 
+    # Every date has ten characters; another length is the assertion and the format an annotation.
+    for value in ("2024-02-29", "2025-02-29", "a"):
+        yield make("format_within_lengths",
+                   {"type": "string", "format": "date", "minLength": 10, "maxLength": 10}, value)
+
     unsupported = ({"type": "string", "pattern": r"^(a)\1$"},
                    {"type": "string", "pattern": "a(?=b)"},
                    {"type": "string", "pattern": r"\bcode\b"},
                    {"type": "string", "pattern": "a", "minLength": 1},
-                   {"type": "string", "format": "date", "maxLength": 10},
-                   {"type": "string", "format": "date", "pattern": ".*"},
-                   {"type": "string", "format": "email"},
                    {"type": "string", "pattern": "^cat|dog$"},
                    {"type": "string", "pattern": "^cat|dog"},
                    {"type": "string", "pattern": "cat|dog$"},
@@ -298,7 +300,6 @@ def cases(business_schemas=()):
                    {"type": "string", "pattern": "(?<=a)b"},
                    {"type": "string", "pattern": "(?<!a)b"},
                    {"type": "string", "pattern": "a", "maxLength": 10},
-                   {"type": "string", "format": "date", "minLength": 10},
                    {"type": "string", "pattern": r"\a"},
                    {"type": "string", "pattern": r"\e"},
                    {"type": "string", "pattern": r"\Acode"},

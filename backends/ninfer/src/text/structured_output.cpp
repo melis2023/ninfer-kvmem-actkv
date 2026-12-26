@@ -2,6 +2,7 @@
 #include "ninfer/request.h"
 #include "text/bad_words.h"
 #include "text/banned_scripts.h"
+#include "text/schema_forms.h"
 #include "text/schema_normalization.h"
 #include "text/string_constraints.h"
 #include <bit>
@@ -21,25 +22,6 @@ namespace ninfer::text {
 namespace {
 using Json = nlohmann::ordered_json;
 
-bool schema_value_equal(const Json& left, const Json& right) {
-    if (left.is_number() && right.is_number())
-        return left.get<long double>() == right.get<long double>();
-    if (left.is_object() && right.is_object()) {
-        if (left.size() != right.size()) return false;
-        for (const auto& [key, value] : left.items()) {
-            if (!right.contains(key) || !schema_value_equal(value, right.at(key))) return false;
-        }
-        return true;
-    }
-    if (left.is_array() && right.is_array()) {
-        if (left.size() != right.size()) return false;
-        for (std::size_t index = 0; index < left.size(); ++index)
-            if (!schema_value_equal(left[index], right[index])) return false;
-        return true;
-    }
-    return left == right;
-}
-
 bool contains_schema_reference(const Json& schema) {
     if (!schema.is_object()) return false;
     if (schema.contains("$ref") || schema.contains("$dynamicRef") || schema.contains("$recursiveRef")) return true;
@@ -55,6 +37,17 @@ bool contains_schema_reference(const Json& schema) {
         }
     }
     return false;
+}
+
+// The drafts whose supported keywords mean the same.
+bool supported_dialect(const Json& value) {
+    if (!value.is_string()) { return false; }
+    std::string_view name = value.get_ref<const std::string&>();
+    if (name.ends_with('#')) { name.remove_suffix(1); }
+    return name == "https://json-schema.org/draft/2020-12/schema" ||
+           name == "https://json-schema.org/draft/2019-09/schema" ||
+           name == "http://json-schema.org/draft-07/schema" ||
+           name == "http://json-schema.org/draft-06/schema";
 }
 
 void schema_check(const Json& s) {
@@ -86,8 +79,7 @@ void schema_check(const Json& s) {
                                                               "exclusiveMinimum",
                                                               "exclusiveMaximum"};
     for (const auto& [key, value] : s.items()) {
-        if (key == "$schema" && value != "https://json-schema.org/draft/2020-12/schema" &&
-            value != "http://json-schema.org/draft-07/schema#") {
+        if (key == "$schema" && !supported_dialect(value)) {
             throw std::invalid_argument("unsupported JSON Schema dialect");
         }
         if ((key == "minLength" || key == "maxLength" || key == "minItems" || key == "maxItems" || key == "maxProperties") &&
@@ -106,6 +98,15 @@ void schema_check(const Json& s) {
                 throw std::invalid_argument(
                     "numeric bounds require explicit integer or number type");
             }
+        }
+        if (key == "oneOf") {
+            throw std::invalid_argument(
+                "oneOf needs branches that provably exclude each other: by type, by constants, or "
+                "by an object's required property");
+        }
+        if (key == "allOf") {
+            throw std::invalid_argument("allOf is supported only with one schema and no "
+                                        "constraints beside it");
         }
         if (!annotations.contains(key) && !supported.contains(key)) {
             throw std::invalid_argument("unsupported JSON schema keyword: " + key);
@@ -145,9 +146,6 @@ void schema_check(const Json& s) {
                 (s.contains("pattern") && s.contains("format"))) {
                 throw std::invalid_argument("pattern/format cannot be combined with length bounds or each other");
             }
-            if (key == "format" && value != "date" && value != "date-time" && value != "time") {
-                throw std::invalid_argument("unsupported asserted string format: " + value.get<std::string>());
-            }
         }
         if (key == "$ref" &&
             (!value.is_string() || (value != "#" && !value.get<std::string>().starts_with("#/")))) {
@@ -185,7 +183,9 @@ void schema_check(const Json& s) {
                      (std::string_view(branch) == "enum" && key == "const")) &&
                     s.at("enum").is_array() &&
                     std::any_of(s.at("enum").begin(), s.at("enum").end(),
-                                [&](const auto& candidate) { return schema_value_equal(s.at("const"), candidate); })) {
+                                [&](const auto& candidate) {
+                                    return same_json_value(s.at("const"), candidate);
+                                })) {
                     continue;
                 }
                 if (key == "type" &&

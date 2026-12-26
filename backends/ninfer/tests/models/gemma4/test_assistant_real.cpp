@@ -105,6 +105,7 @@ int main() {
     options.sequences     = 2;
     options.draft_tokens  = kSteps;
     options.draft_min_p   = 1.0F;
+    options.shared_rows    = gemma4::Executor::kMaxSharedRows;
     options.sampled_drafts = true;
     options.kv_cache      = kv_storage(std::getenv("NINFER_GEMMA4_KV"));
     const bool quantized  = options.kv_cache != KvCacheStorage::BFloat16;
@@ -143,6 +144,21 @@ int main() {
     executor.draft(sequences, anchors, cut, kSteps, {}, {}, extents);
     expect(extents[0] == 1 && extents[1] == 1 && cut[0] == drafts[0] && cut[kSteps] == drafts[0],
            "the batched assistant keeps each first token");
+    // A shared round's plan takes the drafts' probabilities: of the same drafts, the same in every
+    // run, none past a row's end.
+    std::vector<float> first_run;
+    for (int pass = 0; pass < 3; ++pass) {
+        std::vector<float> probabilities(2 * kSteps, -1.0F);
+        std::fill(cut.begin(), cut.end(), -1);
+        executor.draft(sequences, anchors, cut, kSteps, {}, {}, extents, probabilities);
+        expect(cut[0] == drafts[0] && cut[kSteps] == drafts[0],
+               "scored drafts are the same drafts");
+        expect(probabilities[0] > 0.0F && probabilities[0] <= 1.0F &&
+                   probabilities[0] == probabilities[kSteps] && probabilities[1] == 0.0F,
+               "a draft's probability");
+        if (pass == 0) { first_run = probabilities; }
+        expect(probabilities == first_run, "a replayed chain gives the same probabilities");
+    }
     executor.reset(1);
     std::cout << nlohmann::json({{"anchor", anchor}, {"drafts", drafts}}).dump() << '\n';
     // Sampled chains (the Engine's drafting under --gumbel-sampling): a row at temperature 0

@@ -91,7 +91,7 @@ void compare(int groups, int rows, int k, std::mt19937& rng) {
                 require(!run(bad, groups, t), "partial block");
                 require(!run(table, 0, t) && !run(table, 65536, t) && !run(table, groups, 9),
                         "invalid grid or width");
-                require(ops::device_route_schedule("gguf_moe_columns/q5_k/whole", 4) == "one",
+                require(ops::device_route_schedule("gguf_moe_columns/q5_k/whole/up", 4) == "one",
                         "grouped override leaked to sparse route");
             }
         }
@@ -105,7 +105,7 @@ int main() {
     const auto saved = ninfer::ops::installed_device_route_profile();
     try {
         auto profile = std::make_shared<ninfer::ops::DeviceRouteProfile>();
-        profile->routes["gguf_moe_columns/q5_k/whole"] = {{8, "one"}};
+        profile->routes["gguf_moe_columns/q5_k/whole/up"] = {{8, "one"}};
         ninfer::ops::install_device_route_profile(profile);
         std::mt19937 rng(832);
         for (int groups : {1, 4, 8, 16}) {

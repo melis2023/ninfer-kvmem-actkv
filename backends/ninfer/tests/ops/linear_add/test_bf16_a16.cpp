@@ -32,10 +32,10 @@ int bf16_a16_rejections() {
     int failures = 0;
     failures += expect_invalid(
         [] {
-            (void)ninfer::ops::linear_add_workspace_capacity_bytes(ninfer::QType::BF16, 5120, 6143,
-                                                                   1, 32);
+            (void)ninfer::ops::linear_add_workspace_capacity_bytes(ninfer::QType::BF16, 5120, 6144,
+                                                                   32, 1);
         },
-        "BF16_A16 LinearAdd workspace shape");
+        "BF16_A16 LinearAdd workspace interval");
 
     ninfer::DeviceBuffer input(static_cast<std::size_t>(6144) * sizeof(std::uint16_t));
     ninfer::DeviceBuffer residual(static_cast<std::size_t>(5120) * sizeof(std::uint16_t));
@@ -63,6 +63,13 @@ int bf16_a16_conformance() {
     return ninfer::test::linear_add::run_shape(
                "BF16_A16 LinearAdd", WeightFormat::BF16,
                ShapeCase{5120, 6144, 431U, kRouteStarts, kRouteInteriors}) +
+           // Qwen3.5 0.8B's and 4B's output projections, which take the general product.
+           ninfer::test::linear_add::run_shape(
+               "BF16_A16 LinearAdd", WeightFormat::BF16,
+               ShapeCase{1024, 2048, 433U, kRouteStarts, kRouteInteriors}) +
+           ninfer::test::linear_add::run_shape(
+               "BF16_A16 LinearAdd", WeightFormat::BF16,
+               ShapeCase{2560, 4096, 439U, kRouteStarts, kRouteInteriors}) +
            bf16_a16_rejections();
 }
 

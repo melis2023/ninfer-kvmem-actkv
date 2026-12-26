@@ -27,10 +27,10 @@
 //  - residual over plain products, 2^-32 fixed-point sums and weighted pair rows, starting a block
 //    or adding to it, keeping the history, with the next depth mix fused; keep_products and
 //    keep_history.
-//  - route: sigmoid scores, the selection bias, ties broken by the lower id (across warps), the
-//    weights' scales;
-//    the sorted route of up to eight rows against route and gguf::moe_sort_routes; the sums both
-//    launches zero.
+//  - route: sigmoid scores, the selection bias, ties broken by the lower id (across warps), NaN
+//    scores after every finite one (distinct experts of the bank, the other rows as before), the
+//    weights' scales; the sorted route of up to eight rows against route and
+//    gguf::moe_sort_routes; the sums both launches zero.
 //  - situ_rows: the BF16 middles equal to the host's situ() bit for bit, and within BF16 rounding
 //    of FP64; situ_q8: the bytes of gguf::quantize_vector_activation over situ_rows's middles;
 //    situ_matrix: the bytes of gguf::quantize_moe_matrix_activation over them, every schedule and
@@ -343,6 +343,24 @@ void gemm_case(int m, int n, int k_, std::int64_t x_stride, std::int64_t out_str
     report(e.rel() < 2e-6, "gemm_f32 " + std::to_string(m) + "x" + std::to_string(k_) + " over " +
                                std::to_string(n) + " row(s)" + (x_stride ? " strided" : "") + ": " +
                                num(e.rel()));
+}
+
+// The rows of a product of at most eight tokens have the same bits however many blocks run beside
+// theirs: more rows than multiprocessors load fewer steps ahead than a few rows do.
+void gemm_rows_case(int m, int n, int k_, int part, std::mt19937& rng) {
+    DeviceBuffer w = upload(normal(std::size_t(m) * k_, 0.05f, rng));
+    DeviceBuffer x = upload(normal(std::size_t(n) * k_, 1.0f, rng));
+    DeviceBuffer whole(std::size_t(n) * m * 4), parts(std::size_t(n) * m * 4);
+    k::gemm_f32(m, n, k_, as<float>(w), as<float>(x), as<float>(whole), nullptr, nullptr);
+    for (int r = 0; r < m; r += part) {
+        k::gemm_f32(std::min(part, m - r), n, k_, as<float>(w) + std::size_t(r) * k_, as<float>(x),
+                    as<float>(parts) + r, nullptr, nullptr, 0, m);
+    }
+    sync("gemm_f32 by parts");
+    report(same_bits(download<float>(whole, std::size_t(n) * m),
+                     download<float>(parts, std::size_t(n) * m)),
+           "gemm_f32 " + std::to_string(m) + "x" + std::to_string(k_) + " over " +
+               std::to_string(n) + " row(s) against its rows by " + std::to_string(part));
 }
 
 // control_down: the down products of 64 rows from the inputs' rows and control_inputs' scales,
@@ -1444,6 +1462,63 @@ void route_case(int tokens, bool scales, std::mt19937& rng, int top = kTopK) {
                (sorted_zeroed ? ", sums zeroed" : ", sums NOT zeroed"));
 }
 
+// NaN scores (a hidden state that overflowed) through both routes: a row of them selects experts
+// 0..top-1, a row with three finite scores those three and then the lowest ids, and the other rows
+// select as they do without it.
+void route_nan_case(bool sorted, std::mt19937& rng, int top = kTopK) {
+    constexpr int kRows = 4;
+    auto logits = normal(std::size_t(kRows) * kExperts, 2.0f, rng);
+    const std::vector<float> bias(kExperts, 0.0f);
+    DeviceBuffer d_bias = upload(bias), ids(std::size_t(kRows) * top * 4),
+                 weights(std::size_t(kRows) * top * 4), pair(std::size_t(kRows) * top * 4),
+                 space(gguf::moe_routing_bytes(kExperts, kRows * top));
+    const auto route = [&] {
+        DeviceBuffer d_logits = upload(logits);
+        k::RouteArgs a;
+        a.hidden     = kHidden;
+        a.tokens     = kRows;
+        a.bias       = as<float>(d_bias);
+        a.experts    = kExperts;
+        a.top_k      = top;
+        a.scale      = 8.0f;
+        a.logits     = as<float>(d_logits);
+        a.ids        = as<std::int32_t>(ids);
+        a.weights    = as<float>(weights);
+        a.pair_scale = as<float>(pair);
+        if (sorted) {
+            const auto view = gguf::moe_sorted_routes(space.p, kRows * top, kExperts);
+            a.sorted        = k::RouteSort{const_cast<std::int32_t*>(view.bounds),
+                                           const_cast<std::int32_t*>(view.sorted),
+                                           const_cast<std::int32_t*>(view.active),
+                                           const_cast<std::int32_t*>(view.active_count),
+                                           const_cast<std::int32_t*>(view.tile_count),
+                                           const_cast<std::int32_t*>(view.tiles),
+                                           view.tile_capacity};
+        }
+        k::route(a, nullptr);
+        sync("route NaN rows");
+        return download<std::int32_t>(ids, std::size_t(kRows) * top);
+    };
+    const auto clean = route();
+    std::vector<std::int32_t> partly{100, 40, 9};
+    for (int x = 0; x < kExperts; ++x) {
+        logits[std::size_t(kExperts) + x]     = std::nanf("");
+        logits[std::size_t(2) * kExperts + x] = x == 100  ? 3.0f
+                                                : x == 40 ? 2.0f
+                                                : x == 9  ? -1.0f
+                                                          : std::nanf("");
+        if (x != 9 && x != 40 && x != 100) { partly.push_back(x); }
+    }
+    const auto got = route();
+    int wrong      = 0;
+    for (int j = 0; j < top; ++j) {
+        wrong += got[j] != clean[j] || got[3 * top + j] != clean[3 * top + j] ? 1 : 0;
+        wrong += got[top + j] != j || got[2 * top + j] != partly[j] ? 1 : 0;
+    }
+    report(wrong == 0, std::string(sorted ? "sorted route" : "route") + " with NaN rows, top " +
+                           std::to_string(top) + ": " + std::to_string(wrong) + " wrong");
+}
+
 // ---- SiTU and the elementwise kernels -----------------------------------------------------------
 
 void situ_case(std::mt19937& rng) {
@@ -2031,6 +2106,12 @@ int main() {
         }
         for (const int n : {1, 3, 8}) { gemm_case(320, n, kHidden, 0, 0, rng); }
         gemm_case(192, 5, 2 * kHidden, 2 * kHidden + 8, 200, rng);
+        {
+            std::mt19937 own(128); // beside the other inputs
+            for (const int rows : {128, 320}) {
+                for (int n = 1; n <= 8; ++n) { gemm_rows_case(rows, n, kHidden, 8, own); }
+            }
+        }
         gemm_case(256, 24, kHidden, 0, 0, rng);
         // Past eight rows: the sinks (24 of 32 outputs), the router, a whole chunk of the taps'
         // 32, the controllers' down and up, and strided rows.
@@ -2142,6 +2223,10 @@ int main() {
         route_case(8, false, rng);
         route_case(64, true, rng);
         route_case(8, true, rng, 16);
+        for (const bool sorted : {false, true}) {
+            route_nan_case(sorted, rng);
+            route_nan_case(sorted, rng, 16);
+        }
         situ_case(rng);
         elementwise_case(rng);
         for (const int tokens : {1, 8, 300}) {

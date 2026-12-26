@@ -45,10 +45,12 @@ class OpenAIResponsesStore {
 public:
     OpenAIResponsesStore(std::size_t max_records, std::size_t max_bytes);
 
-    // get() refreshes LRU recency. Returned immutable records remain valid if
+    // get() refreshes LRU recency, peek() does not. Returned immutable records remain valid if
     // another request evicts or deletes their public store entry.
     std::shared_ptr<const StoredOpenAIResponse> get(const std::string& id);
-    void put(StoredOpenAIResponse response);
+    [[nodiscard]] std::shared_ptr<const StoredOpenAIResponse> peek(const std::string& id) const;
+    // Whether the response was stored: one larger than the whole store is not.
+    bool put(StoredOpenAIResponse response);
     bool erase(const std::string& id);
 
     [[nodiscard]] std::size_t size() const;

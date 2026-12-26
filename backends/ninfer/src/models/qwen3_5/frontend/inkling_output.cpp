@@ -2,10 +2,12 @@
 
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "text/exact_json.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -20,22 +22,40 @@ std::int32_t single_token(const Tokenizer& tokenizer, std::string_view text) {
     return ids.size() == 1 ? ids.front() : -1;
 }
 
-// The length of the longest suffix of `text` that begins `marker` (shorter than the marker).
-std::size_t partial_suffix(std::string_view text, std::string_view marker) {
-    const std::size_t maximum = std::min(text.size(), marker.size() - 1);
-    for (std::size_t size = maximum; size != 0; --size) {
-        if (text.substr(text.size() - size) == marker.substr(0, size)) { return size; }
-    }
-    return 0;
-}
-
 using Json = nlohmann::ordered_json;
+
+// Where a call's schema holds the parameters' own.
+constexpr std::string_view kArgumentsPath = "/properties/args";
+
+// A strict tool's parameters' schema as a part of its call's: its references start at that part,
+// and its properties stand in the order in which the chat template writes a call's keys, sorted, so
+// that the next prompt repeats the call's tokens.
+void place_arguments_schema(Json& schema) {
+    if (!schema.is_object()) { return; }
+    for (auto& [key, value] : schema.items()) {
+        if (key == "$ref" && value.is_string()) {
+            value =
+                "#" + std::string(kArgumentsPath) + value.get_ref<const std::string&>().substr(1);
+        } else if (key == "properties" || key == "$defs" || key == "definitions") {
+            if (!value.is_object()) { continue; }
+            if (key == "properties") { value = nlohmann::json(value); }
+            for (Json& part : value) { place_arguments_schema(part); }
+        } else if (key == "anyOf" || key == "oneOf" || key == "allOf" || key == "prefixItems") {
+            for (Json& part : value) { place_arguments_schema(part); }
+        } else if (key == "items" || key == "additionalProperties") {
+            place_arguments_schema(value);
+        }
+    }
+}
 
 // A call's JSON for `tool`: its name, then its arguments, under the parameters' schema when the
 // tool is strict and any object otherwise.
 Json call_json(const ToolCallOutputContract::Tool& tool) {
-    Json arguments = tool.strict ? Json::parse(strict_tool_parameters_schema(tool))
-                                 : Json{{"type", "object"}};
+    Json arguments{{"type", "object"}};
+    if (tool.strict) {
+        arguments = Json::parse(strict_tool_parameters_schema(tool));
+        place_arguments_schema(arguments);
+    }
     Json schema{{"type", "object"},
                 {"properties",
                  Json{{"name", Json{{"const", tool.name}}}, {"args", std::move(arguments)}}},
@@ -95,48 +115,10 @@ bool read_call(const nlohmann::ordered_json& call, std::string_view forced,
     }
     if (!forced.empty() && name->get_ref<const std::string&>() != forced) { return false; }
     out = GeneratedToolCall{.name           = name->get<std::string>(),
-                            .arguments_json = arguments == call.end() ? std::string("{}")
-                                                                      : arguments->dump()};
+                            .arguments_json = arguments == call.end()
+                                                  ? std::string("{}")
+                                                  : text::dump_exact_json(*arguments)};
     return true;
-}
-
-// `region` with the closers of the objects and arrays it leaves open, when its last byte outside
-// whitespace closes one: the model ended the call after a whole value and dropped only the closers
-// that follow it. Nothing when a string is open, a closer has no opener, nothing is open, or the
-// region ends inside a value (an opener, a comma, a colon, a key, a number, a literal or a
-// string), where appending closers would invent where the model's value ends.
-std::optional<std::string> close_trailing_containers(std::string_view region) {
-    std::vector<char> open;
-    bool in_string = false;
-    bool escaped   = false;
-    for (const char c : region) {
-        if (in_string) {
-            if (escaped) {
-                escaped = false;
-            } else if (c == '\\') {
-                escaped = true;
-            } else if (c == '"') {
-                in_string = false;
-            }
-            continue;
-        }
-        if (c == '"') {
-            in_string = true;
-        } else if (c == '{' || c == '[') {
-            open.push_back(c == '{' ? '}' : ']');
-        } else if (c == '}' || c == ']') {
-            if (open.empty() || open.back() != c) { return std::nullopt; }
-            open.pop_back();
-        }
-    }
-    const std::size_t last = region.find_last_not_of(" \t\r\n");
-    if (in_string || open.empty() || last == std::string_view::npos ||
-        (region[last] != '}' && region[last] != ']')) {
-        return std::nullopt;
-    }
-    std::string closed(region.substr(0, last + 1));
-    closed.append(open.rbegin(), open.rend());
-    return closed;
 }
 
 } // namespace
@@ -187,16 +169,27 @@ bool InklingMarkers::content(std::int32_t token) const noexcept {
 }
 
 bool parse_inkling_call(std::string_view region, std::string_view forced, GeneratedToolCall& out) {
-    return read_call(nlohmann::ordered_json::parse(region, nullptr, false), forced, out);
+    return read_call(text::parse_exact_json(region), forced, out);
 }
 
 bool parse_closed_inkling_call(std::string_view region, std::string_view forced,
-                               GeneratedToolCall& out, bool& repaired) {
+                               const ToolCallOutputContract* contract, GeneratedToolCall& out,
+                               bool& repaired) {
     repaired = false;
     if (parse_inkling_call(region, forced, out)) { return true; }
-    const std::optional<std::string> closed = close_trailing_containers(region);
-    if (!closed ||
-        !read_call(nlohmann::ordered_json::parse(*closed, nullptr, false), forced, out)) {
+    // The call's name stands before its arguments, whose names lie one object deeper.
+    constexpr std::string_view kArguments = "\"args\"";
+    CallJson json;
+    if (const std::size_t at = region.find(kArguments); at != std::string_view::npos) {
+        GeneratedToolCall head;
+        if (parse_inkling_call(std::string(region.substr(0, at)).append(kArguments).append(":{}}"),
+                               forced, head)) {
+            json = CallJson(declared_tool(head.name, contract), 2);
+        }
+    }
+    for (const char byte : region) { (void)json.take(byte); }
+    const std::optional<std::string> closed = close_trailing_containers(json.text());
+    if (!read_call(text::parse_exact_json(closed ? *closed : json.text()), forced, out)) {
         return false;
     }
     repaired = true;
@@ -218,15 +211,10 @@ std::string InklingToolCallDecoder::feed(std::string_view text) {
     pending_.append(text);
     for (;;) {
         if (!in_call_) {
-            const std::size_t open = pending_.find(kInklingCallOpen);
-            if (open == std::string::npos) {
-                const std::size_t hold = partial_suffix(pending_, kInklingCallOpen);
-                published.append(pending_, 0, pending_.size() - hold);
-                pending_.erase(0, pending_.size() - hold);
+            constexpr std::array opens{kInklingCallOpen};
+            if (text_.take_opener(pending_, opens, {published, calls_, diagnostics_}).empty()) {
                 return published;
             }
-            published.append(pending_, 0, open);
-            pending_.erase(0, open + kInklingCallOpen.size());
             in_call_                 = true;
             diagnostics_.marker_seen = true;
             region_.clear();
@@ -241,55 +229,57 @@ std::string InklingToolCallDecoder::feed(std::string_view text) {
         region_.append(pending_, 0, close);
         pending_.erase(0, close + kInklingEnd.size());
         in_call_ = false;
-        GeneratedToolCall call;
-        bool repaired = false;
-        // The model closed this call itself, so a JSON that lacks only the closers after its last
-        // whole value is read with them supplied. A call cut off before its close stays strict
-        // (finish()): its arguments may be incomplete.
-        if (parse_closed_inkling_call(region_, forced_ ? contract_->forced_tool_name : "", call,
-                                      repaired)) {
-            calls_.push_back(std::move(call));
-            ++diagnostics_.structured_call_count;
-            if (repaired) {
-                diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-                diagnostics_.recovered       = true;
-                ++diagnostics_.recovered_call_count;
-            }
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            // Only what the model produced: a forced call's opener came from the prompt.
-            if (!forced_) { published.append(kInklingCallOpen); }
-            published.append(region_);
-            published.append(kInklingEnd);
-        }
+        text_.close_call(read_call(true), region_, kInklingEnd, pending_,
+                         {published, calls_, diagnostics_});
         region_.clear();
         forced_ = false;
     }
 }
 
-InklingToolCallDecoder::Terminal InklingToolCallDecoder::finish() {
-    Terminal out;
-    if (in_call_) {
-        region_.append(pending_);
-        GeneratedToolCall call;
-        if (parse_inkling_call(region_, forced_ ? contract_->forced_tool_name : "", call)) {
-            calls_.push_back(std::move(call));
-            ++diagnostics_.structured_call_count;
-            // A forced turn that ends after its JSON is a complete call missing only its closing
-            // marker; anything less complete does not parse and stays text.
-            if (forced_) { diagnostics_.forced_call_closed = true; }
-        } else {
-            diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-            if (!forced_) { out.content.append(kInklingCallOpen); }
-            out.content.append(region_);
-        }
-    } else {
-        out.content = pending_;
+// Where the model ended the call itself, a JSON that lacks only the closers after its last whole
+// value, or a quote before a parameter's name, is read with them supplied. A call that was cut
+// stays strict: its arguments may be incomplete.
+bool InklingToolCallDecoder::read_call(bool ended) {
+    const std::string_view forced =
+        forced_ ? std::string_view(contract_->forced_tool_name) : std::string_view{};
+    GeneratedToolCall call;
+    bool repaired = false;
+    if (!(ended ? parse_closed_inkling_call(region_, forced, contract_.get(), call, repaired)
+                : parse_inkling_call(region_, forced, call))) {
+        return false;
     }
-    pending_.clear();
+    calls_.push_back(std::move(call));
+    ++diagnostics_.structured_call_count;
+    if (repaired) { count_repaired_call(diagnostics_); }
+    return true;
+}
+
+void InklingToolCallDecoder::end_call(bool ended_by_model, std::string& content) {
+    region_.append(std::exchange(pending_, {}));
+    const bool read = read_call(ended_by_model);
+    // A forced turn that ends after its JSON is a complete call missing only its closing marker;
+    // anything less complete does not parse and stays text.
+    if (text_.finish_call(read, region_, ended_by_model, {content, calls_, diagnostics_}) &&
+        forced_) {
+        diagnostics_.forced_call_closed = true;
+    }
     region_.clear();
-    forced_         = false;
-    in_call_        = false;
+    forced_  = false;
+    in_call_ = false;
+}
+
+std::string InklingToolCallDecoder::begin_message() {
+    std::string content;
+    if (in_call_) { end_call(true, content); }
+    text_.begin_message({content, calls_, diagnostics_});
+    return content;
+}
+
+InklingToolCallDecoder::Terminal InklingToolCallDecoder::finish(bool ended_by_model) {
+    Terminal out;
+    if (in_call_) { end_call(ended_by_model, out.content); }
+    text_.finish_text(std::exchange(pending_, {}), ended_by_model,
+                      {out.content, calls_, diagnostics_});
     out.tool_calls  = std::move(calls_);
     out.diagnostics = diagnostics_;
     return out;

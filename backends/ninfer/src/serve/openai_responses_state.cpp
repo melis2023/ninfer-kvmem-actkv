@@ -1,5 +1,6 @@
 #include "serve/openai_responses.h"
 #include "serve/request_validation.h"
+#include "product/prompt_input/tool_history.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -58,33 +59,26 @@ std::vector<ChatTurn> normalize_call_graph(std::vector<ChatTurn> turns) {
         }
     }
 
-    std::vector<ChatTurn> normalized;
-    normalized.reserve(turns.size());
     for (std::size_t index = 0; index < turns.size();) {
-        ChatTurn& turn = turns[index];
+        const ChatTurn& turn = turns[index];
         if (turn.role == ChatRole::Tool) {
             invalid_tool_history("function_call_output call_id '" + turn.tool_call_id +
                                  "' does not immediately follow its assistant function_call");
         }
-        if (turn.tool_calls.empty()) {
-            normalized.push_back(std::move(turn));
-            ++index;
-            continue;
-        }
+        ++index;
+        if (turn.tool_calls.empty()) { continue; }
 
         std::unordered_map<std::string, std::size_t> positions;
         positions.reserve(turn.tool_calls.size());
         for (std::size_t call_index = 0; call_index < turn.tool_calls.size(); ++call_index) {
             positions.emplace(turn.tool_calls[call_index].id, call_index);
         }
-        normalized.push_back(std::move(turn));
 
-        std::vector<std::optional<ChatTurn>> results(positions.size());
-        std::size_t result_count = 0;
-        std::size_t cursor       = index + 1;
-        while (cursor < turns.size() && turns[cursor].role == ChatRole::Tool) {
-            ChatTurn& result    = turns[cursor];
-            const auto position = positions.find(result.tool_call_id);
+        std::vector<bool> answered(positions.size(), false);
+        std::ptrdiff_t result_count = 0;
+        for (; index < turns.size() && turns[index].role == ChatRole::Tool; ++index) {
+            const ChatTurn& result = turns[index];
+            const auto position    = positions.find(result.tool_call_id);
             if (position == positions.end()) {
                 const auto owner = call_owner.find(result.tool_call_id);
                 if (owner == call_owner.end()) {
@@ -94,39 +88,26 @@ std::vector<ChatTurn> normalize_call_graph(std::vector<ChatTurn> turns) {
                 invalid_tool_history("function_call_output call_id '" + result.tool_call_id +
                                      "' does not immediately follow its assistant call group");
             }
-            const ToolCall& call = normalized.back().tool_calls[position->second];
+            const ToolCall& call = turn.tool_calls[position->second];
             if (result.tool_result_name && *result.tool_result_name != call.name) {
                 invalid_tool_history("function_call_output identity does not match call_id '" +
                                      result.tool_call_id + "'");
             }
-            if (results[position->second]) {
+            if (answered[position->second]) {
                 invalid_tool_history("duplicate function_call_output for call_id '" +
                                      result.tool_call_id + "'");
             }
-            results[position->second] = std::move(result);
+            answered[position->second] = true;
             ++result_count;
-            ++cursor;
         }
-
-        for (std::size_t result_index = 0; result_index < result_count; ++result_index) {
-            if (!results[result_index]) {
-                invalid_tool_history(
-                    "partial function results must cover a prefix of the assistant call group");
-            }
+        if (std::find(answered.begin(), answered.begin() + result_count, false) !=
+            answered.begin() + result_count) {
+            invalid_tool_history(
+                "partial function results must cover a prefix of the assistant call group");
         }
-        for (std::size_t result_index = result_count; result_index < results.size();
-             ++result_index) {
-            if (results[result_index]) {
-                invalid_tool_history(
-                    "partial function results must cover a prefix of the assistant call group");
-            }
-        }
-        for (std::size_t result_index = 0; result_index < result_count; ++result_index) {
-            normalized.push_back(std::move(*results[result_index]));
-        }
-        index = cursor;
     }
-    return normalized;
+    product::order_tool_results(turns);
+    return turns;
 }
 
 ChatTurn instruction_turn(const std::string& text) {
@@ -151,7 +132,7 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
 
     std::shared_ptr<const StoredOpenAIResponse> parent_record;
     if (request.previous_response_id) {
-        parent_record = store.get(*request.previous_response_id);
+        parent_record = store.peek(*request.previous_response_id);
         if (!parent_record) { response_not_found(*request.previous_response_id); }
         resolved.parent = parent_record->context;
     }

@@ -175,9 +175,9 @@ struct RuntimeStats {
     std::uint32_t host_state_occupied_slots            = 0;
     std::uint32_t device_main_kv_occupied_pages        = 0;
     std::uint32_t device_backend_kv_occupied_pages     = 0;
-    // Tokens the device KV holds in an Engine without KV pages (Gemma 4, Flint, DeepSeek-V4.1,
-    // Inkling 2, Qwen3.8-Flash-Next): the sum of its sequences' cached lengths, a retained
-    // conversation's included. Zero where KV pages count the occupancy.
+    // Tokens the device KV holds in the families other than the Qwen3.5-core models: the sum of
+    // the sequences' cached lengths, a retained conversation's included, beside the pages of a page
+    // pool (--kv-page-budget). Zero in a Qwen3.5-core Engine, whose pages alone count.
     std::uint64_t device_kv_occupied_tokens            = 0;
     // Duplicate target KV positions avoided by live sequences sharing whole pages.
     std::uint64_t shared_kv_tokens                     = 0;
@@ -218,6 +218,7 @@ struct RuntimeStats {
     std::uint64_t hybrid_endpoints_created       = 0;
     std::uint64_t hybrid_host_image_writes       = 0;
     std::uint64_t hybrid_host_block_writes       = 0;
+    std::uint64_t hybrid_host_copies_refused     = 0;
     std::uint64_t hybrid_host_image_restores     = 0;
     std::uint64_t hybrid_host_block_restores     = 0;
     std::uint64_t hybrid_host_write_bytes        = 0;

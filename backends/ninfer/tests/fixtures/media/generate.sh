@@ -9,6 +9,7 @@ set -euo pipefail
 #   clip:      6 frames of 64x48 at 6 fps, frame i one solid color (COLORS in the test)
 #   pixels:    one 4x2 image of eight distinct colors (PIXELS in the test)
 #   quadrants: one 64x48 image of four solid quadrants (QUADRANTS in the test)
+#   trimmed:   frames 3 to 5 of the clip, cut without encoding it again
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 ffmpeg=("${FFMPEG:-ffmpeg}" -hide_banner -loglevel error -y)
@@ -43,6 +44,7 @@ palette='split[a][b];[a]palettegen=max_colors=8:reserve_transparent=0:stats_mode
 # Decoded formats; two of the clips carry an audio track, which decoding skips.
 raw clip | "${ffmpeg[@]}" "${clip[@]}" "${tone[@]}" -c:v libx264 -crf 10 -pix_fmt yuv420p \
     -c:a aac "${bitexact[@]}" h264-aac.mp4
+"${ffmpeg[@]}" -ss 0.5 -i h264-aac.mp4 -an -c copy "${bitexact[@]}" trimmed.mp4
 raw clip | "${ffmpeg[@]}" "${clip[@]}" -c:v libx265 -crf 10 -pix_fmt yuv420p -tag:v hvc1 \
     -x265-params log-level=error "${bitexact[@]}" hevc.mov
 raw clip | "${ffmpeg[@]}" "${clip[@]}" -c:v mpeg4 -q:v 2 -pix_fmt yuv420p "${bitexact[@]}" mpeg4.mp4
@@ -56,6 +58,8 @@ raw pixels | "${ffmpeg[@]}" "${pixels[@]}" -c:v png -pix_fmt rgb24 "${bitexact[@
 raw pixels | "${ffmpeg[@]}" "${pixels[@]}" -c:v bmp -pix_fmt bgr24 "${bitexact[@]}" pixels.bmp
 raw pixels | "${ffmpeg[@]}" "${pixels[@]}" -c:v libwebp -lossless 1 "${bitexact[@]}" pixels.webp
 raw pixels | "${ffmpeg[@]}" "${pixels[@]}" -vf "$palette" "${bitexact[@]}" pixels.gif
+raw quadrants | "${ffmpeg[@]}" "${quadrants[@]}" -c:v libx264 -crf 10 -pix_fmt yuv420p \
+    "${bitexact[@]}" quadrants.mp4
 raw quadrants | "${ffmpeg[@]}" "${quadrants[@]}" -c:v libwebp -quality 90 "${bitexact[@]}" quadrants.webp
 
 # Formats outside the list: a container, a codec in a listed container, and an image.

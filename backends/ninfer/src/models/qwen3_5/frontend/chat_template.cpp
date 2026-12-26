@@ -9,6 +9,8 @@
 #include "models/qwen3_5/frontend/mistral5_output.h"
 #include "models/qwen3_5/frontend/muse_output.h"
 #include "models/qwen3_5/frontend/prompt_layout.h"
+#include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "text/exact_json.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -63,7 +65,8 @@ ForcedCallOpener forced_call_opener(ToolCallSyntax syntax) {
         // [TOOL_CALLS] and [ARGS] are control tokens; the call's JSON arguments follow [ARGS].
         return {.head = std::string(kMistral5CallOpen), .tail = kMistral5Arguments};
     case ToolCallSyntax::Flint:
-        // <tool_call> is a token of Flint's vocabulary; the arguments follow the name directly.
+        // <tool_call> is a token of Flint's vocabulary; the arguments follow the name directly
+        // (render_as opens the first where the function requires one).
         return {.head = std::string(kFlintCallOpen), .tail = {}};
     case ToolCallSyntax::DeepSeek:
         // The calls block after the closed reasoning, then the call's invoke tag; its parameters
@@ -92,6 +95,18 @@ struct ContentSource {
     std::uint32_t reasoning_tag = 0;
 };
 
+// Where the first `bytes` bytes of the parts' own text end in the message's joined text, which may
+// hold separators between the parts; `ends` holds the end of each part there.
+std::size_t joined_offset(const std::vector<ChatPart>& parts, const std::vector<std::size_t>& ends,
+                          std::size_t bytes) {
+    std::size_t text = 0;
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+        text += parts[i].text.size();
+        if (bytes <= text) return ends[i] - (text - bytes);
+    }
+    return std::string::npos;
+}
+
 // Thinking efforts in ascending order; bit i of an accepted-effort mask stands for entry i.
 constexpr std::array<std::string_view, 6> kThinkingEfforts = {"minimal", "low",   "medium",
                                                              "high",    "xhigh", "max"};
@@ -99,13 +114,17 @@ constexpr std::array<std::string_view, 6> kThinkingEfforts = {"minimal", "low", 
 // Templates accept different effort sets (the official Qwen3.8 template only low, medium and
 // xhigh), while clients send the standard values. A rejected effort becomes the nearest accepted
 // one, and a tie rounds up so the request thinks at least as much as it asked: high and max
-// become xhigh there. A template that accepts none keeps the request's value and its error.
-std::string_view accepted_effort(std::string_view requested, std::uint8_t accepted) {
+// become xhigh there. DeepSeek's release gives xhigh the budget of high, not of max. A template
+// that accepts none keeps the request's value and its error.
+std::string_view accepted_effort(std::string_view requested, std::uint8_t accepted,
+                                 ToolCallSyntax syntax) {
     const auto found = std::find(kThinkingEfforts.begin(), kThinkingEfforts.end(), requested);
     if (found == kThinkingEfforts.end() || accepted == 0) return requested;
     const auto index = static_cast<std::size_t>(found - kThinkingEfforts.begin());
     const auto has   = [&](std::size_t i) { return ((accepted >> i) & 1U) != 0; };
     if (has(index)) return requested;
+    if (syntax == ToolCallSyntax::DeepSeek && requested == "xhigh")
+        return accepted_effort("high", accepted, syntax);
     for (std::size_t distance = 1; distance < kThinkingEfforts.size(); ++distance) {
         if (index + distance < kThinkingEfforts.size() && has(index + distance))
             return kThinkingEfforts[index + distance];
@@ -119,27 +138,49 @@ struct ProbedEfforts {
     CompiledChatTemplate::DisableEffort disable = CompiledChatTemplate::DisableEffort::None;
 };
 
+// The text of a small conversation with a generation prompt, rendered at resolve to learn how the
+// template behaves; nothing where the template raises.
+std::optional<std::string> probe_render(const text::JinjaTemplate& compiled,
+                                        const Json& special_tokens, Json messages,
+                                        Json context = Json::object()) {
+    std::vector<std::string> control_variables;
+    for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
+    context["continue_final_message"] = false;
+    context["messages"]               = std::move(messages);
+    context["add_generation_prompt"]  = true;
+    context.update(special_tokens);
+    try {
+        return compiled.render(context, {.control_variables = control_variables}).text;
+    } catch (const std::exception&) { return std::nullopt; }
+}
+
+Json probe_message(std::string_view role, std::string_view content = "probe") {
+    return Json{{"role", role}, {"content", content}};
+}
+
+// What the template writes behind a user message to open the assistant's turn, under the variables
+// of `context`: nothing for a template whose model opens its messages itself.
+std::string generation_prompt_after_user(const text::JinjaTemplate& compiled, Json context,
+                                         const text::TemplateRenderOptions& options) {
+    context["messages"]              = Json::array({probe_message("user")});
+    context["add_generation_prompt"] = false;
+    const std::string without        = compiled.render(context, options).text;
+    context["add_generation_prompt"] = true;
+    const std::string with           = compiled.render(context, options).text;
+    return with.starts_with(without) ? with.substr(without.size()) : std::string();
+}
+
 // Renders a one-message chat once per effort to learn which thinking efforts and which disable
 // keyword ("none", "off", or omitted) the template accepts without raising. A template that cannot
 // render the probe without an effort says nothing about its efforts, so every effort stays accepted.
 ProbedEfforts probe_accepted_efforts(const text::JinjaTemplate& compiled,
                                      const Json& special_tokens) {
-    std::vector<std::string> control_variables;
-    for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
-    const text::TemplateRenderOptions execution{.control_variables = control_variables};
-    const Json messages = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
-    const auto renders  = [&](bool enable_thinking, std::optional<std::string_view> effort) {
-        Json context               = Json::object();
-        context["enable_thinking"] = enable_thinking;
+    const auto renders = [&](bool enable_thinking, std::optional<std::string_view> effort) {
+        Json context{{"enable_thinking", enable_thinking}};
         if (effort) context["reasoning_effort"] = *effort;
-        context["continue_final_message"] = false;
-        context["messages"]               = messages;
-        context["add_generation_prompt"]  = true;
-        context.update(special_tokens);
-        try {
-            (void)compiled.render(context, execution);
-            return true;
-        } catch (const std::exception&) { return false; }
+        return probe_render(compiled, special_tokens, Json::array({probe_message("user")}),
+                            std::move(context))
+            .has_value();
     };
     constexpr std::uint8_t kAll = (1U << kThinkingEfforts.size()) - 1U;
     ProbedEfforts out{.accepted = kAll, .disable = CompiledChatTemplate::DisableEffort::None};
@@ -164,20 +205,36 @@ ProbedEfforts probe_accepted_efforts(const text::JinjaTemplate& compiled,
 // reasoning block there as `<think></think>`, Qwen3.5's as `<think>\n\n</think>\n\n`.
 ReasoningLayout probe_reasoning_layout(const text::JinjaTemplate& compiled,
                                        const Json& special_tokens) {
-    std::vector<std::string> control_variables;
-    for (const auto& item : special_tokens.items()) control_variables.push_back(item.key());
-    const text::TemplateRenderOptions execution{.control_variables = control_variables};
-    Json context                      = Json::object();
-    context["enable_thinking"]        = false;
-    context["continue_final_message"] = false;
-    context["messages"] = Json::array({Json{{"role", "user"}, {"content", "probe"}}});
-    context["add_generation_prompt"] = true;
-    context.update(special_tokens);
-    try {
-        return compiled.render(context, execution).text.ends_with("<think></think>")
-                   ? ReasoningLayout::Compact
-                   : ReasoningLayout::Spaced;
-    } catch (const std::exception&) { return ReasoningLayout::Spaced; }
+    const auto prompt = probe_render(compiled, special_tokens, Json::array({probe_message("user")}),
+                                     Json{{"enable_thinking", false}});
+    return prompt && prompt->ends_with("<think></think>") ? ReasoningLayout::Compact
+                                                          : ReasoningLayout::Spaced;
+}
+
+// Renders an instruction in front of a conversation and after an answer, as a developer and as a
+// system message, to find where the template prints which.
+CompiledChatTemplate::DeveloperRole probe_developer_role(const text::JinjaTemplate& compiled,
+                                                         const Json& special_tokens) {
+    using DeveloperRole = CompiledChatTemplate::DeveloperRole;
+    constexpr std::string_view kInstruction = "instruction-probe";
+    const auto prints = [&](std::string_view role, bool first) {
+        Json messages = Json::array({probe_message(role, kInstruction), probe_message("user")});
+        if (!first) {
+            messages.insert(messages.begin(), {probe_message("user"), probe_message("assistant")});
+        }
+        const auto prompt = probe_render(compiled, special_tokens, std::move(messages));
+        return prompt && prompt->find(kInstruction) != std::string::npos;
+    };
+    bool own = false, system = false;
+    for (const bool first : {true, false}) {
+        if (prints("developer", first)) {
+            own = true;
+        } else if (prints("system", first)) {
+            system = true;
+        }
+    }
+    if (!system) return DeveloperRole::Own;
+    return own ? DeveloperRole::OwnThenSystem : DeveloperRole::System;
 }
 
 void merge_option(Json& context, std::string_view key, const Json& value) {
@@ -262,7 +319,8 @@ Json template_parameters(const ChatRenderOptions& options, const Json& special_t
             }
         } else {
             const std::string requested = effort.get<std::string>();
-            context["reasoning_effort"] = accepted_effort(requested, accepted_efforts);
+            context["reasoning_effort"] =
+                accepted_effort(requested, accepted_efforts, options.tool_call_syntax);
         }
     } else if (disable_effort == CompiledChatTemplate::DisableEffort::NoThink &&
                context.contains("enable_thinking") && context["enable_thinking"] == false) {
@@ -294,6 +352,20 @@ bool same_prefix(const text::TemplateOutput& lhs, const text::TemplateOutput& rh
         const auto b = rhs.literal_spans[i];
         if (a.begin != b.begin || std::min(a.end, size) != std::min(b.end, size)) return false;
     }
+}
+
+bool has_text(const ChatMessage& message) {
+    return std::any_of(message.parts.begin(), message.parts.end(), [](const ChatPart& part) {
+        return part.text.find_first_not_of(" \t\r\n\f\v") != std::string::npos;
+    });
+}
+
+// Whether the output holds bytes of the input string that carries `tag`, or the place where
+// trimming collapsed them.
+bool prints_source(const text::TemplateOutput& output, std::uint32_t tag) {
+    const auto tagged = [&](const auto& mark) { return mark.tag == tag; };
+    return std::any_of(output.regions.begin(), output.regions.end(), tagged) ||
+           std::any_of(output.boundary_mappings.begin(), output.boundary_mappings.end(), tagged);
 }
 
 bool real_user(const ChatMessage& message) {
@@ -343,23 +415,37 @@ CompiledChatTemplate CompiledChatTemplate::resolve(std::string_view source, std:
     result.accepted_efforts_   = probed.accepted;
     result.disable_effort_     = probed.disable;
     result.reasoning_layout_   = probe_reasoning_layout(result.compiled_, result.special_tokens_);
+    result.developer_role_     = probe_developer_role(result.compiled_, result.special_tokens_);
     return result;
+}
+
+void CompiledChatTemplate::set_fallback(CompiledChatTemplate fallback) {
+    fallback_ = std::make_shared<const CompiledChatTemplate>(std::move(fallback));
 }
 
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
                                           ChatRenderOptions options,
                                           const PreparationControl& control) const {
+    // A text that raises at a later instruction would first render everything before it.
+    if (fallback_ && messages.size() > 1 &&
+        std::any_of(messages.begin() + 1, messages.end(), [](const ChatMessage& message) {
+            return message.role == ChatRole::System || message.role == ChatRole::Developer;
+        })) {
+        return fallback_->render(messages, std::move(options), control);
+    }
+    // A developer message is a system-level instruction, so a template without the role (the
+    // upstream Qwen templates raise on it, DeepSeek-V4.1's leaves the message out) gets it as a
+    // system message; a template that refuses the system role as well still fails.
+    const bool developer =
+        std::any_of(messages.begin(), messages.end(), [](const ChatMessage& message) {
+            return message.role == ChatRole::Developer;
+        });
+    const bool as_system = developer && developer_role_ == DeveloperRole::System;
     try {
-        return render_as(messages, options, control, false);
+        return render_as(messages, options, control, as_system);
     } catch (const RequestError&) { throw; } catch (const std::invalid_argument&) {
-        // The upstream Qwen templates raise on the developer role. A developer message is a
-        // system-level instruction, so a template that refuses it gets it as one; a template
-        // that refuses the system role as well still fails.
-        if (std::none_of(messages.begin(), messages.end(), [](const ChatMessage& message) {
-                return message.role == ChatRole::Developer;
-            })) {
-            throw;
-        }
+        if (fallback_) return fallback_->render(messages, std::move(options), control);
+        if (!developer || as_system) throw;
         return render_as(messages, options, control, true);
     }
 }
@@ -416,21 +502,19 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
             message.role != ChatRole::Assistant || message.tool_calls.empty()) {
             return false;
         }
-        const bool shown =
-            message.has_media() ||
-            std::any_of(message.parts.begin(), message.parts.end(), [](const ChatPart& part) {
-                return part.text.find_first_not_of(" \t\r\n\f\v") != std::string::npos;
-            });
-        if (!shown) return false;
+        if (!message.has_media() && !has_text(message)) return false;
         return message.reasoning_content.empty() || !context.value("preserve_thinking", false) ||
                std::none_of(messages.begin() + static_cast<std::ptrdiff_t>(index) + 1,
                             messages.end(),
                             [](const ChatMessage& later) { return later.role == ChatRole::User; });
     };
-    // Older Mistral 5 artifacts embed a template that always prints reasoning_content.
-    // Filter before grouping adjacent replies and apply the same rule to the next-turn probe.
-    const bool drop_history = options.tool_call_syntax == ToolCallSyntax::Mistral5 &&
-                              !context.value("preserve_thinking", false);
+    // Mistral 5 reads the reasoning of its earlier turns unless a request drops it. Published
+    // artifacts embed templates that drop it when the variable is undefined, so it is always
+    // defined here; others print it whatever the variable says, so a request that drops it filters
+    // the messages before adjacent replies are grouped, and the next-turn probe likewise.
+    const bool mistral = options.tool_call_syntax == ToolCallSyntax::Mistral5;
+    if (mistral && !context.contains("preserve_thinking")) context["preserve_thinking"] = true;
+    const bool drop_history = mistral && !context.value("preserve_thinking", true);
     std::size_t keep_from = 0;
     if (drop_history) {
         for (std::size_t i = messages.size(); i > 0; --i) {
@@ -440,6 +524,10 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
             }
         }
     }
+    // DeepSeek-V4.1's encoder puts a blank line between the parts of a message, the other formats
+    // nothing. The parts of a message with media reach the template apart, which joins them.
+    const std::string_view part_separator =
+        options.tool_call_syntax == ToolCallSyntax::DeepSeek ? "\n\n" : "";
     std::vector<ContentSource> sources(messages.size());
     // The template messages that the first n input messages became.
     std::vector<std::size_t> context_ends(messages.size() + 1);
@@ -459,6 +547,8 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         if (!message.has_media()) {
             std::string content;
             for (const auto& part : message.parts) {
+                if (!origin.part_ends.empty() && !part.continues_previous)
+                    content += part_separator;
                 content += part.text;
                 origin.part_ends.push_back(content.size());
             }
@@ -494,9 +584,9 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
                      {"type", "function"},
                      {"function",
                       {{"name", call.name},
-                       {"arguments",
-                        (call.arguments_json.empty() ? Json::object()
-                                                     : Json::parse(call.arguments_json))}}}});
+                       {"arguments", (call.arguments_json.empty()
+                                          ? Json::object()
+                                          : text::parse_exact_json(call.arguments_json))}}}});
             }
         }
         if (!message.tool_call_id.empty()) value["tool_call_id"] = message.tool_call_id;
@@ -516,7 +606,7 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     if (!options.tool_jsons.empty()) {
         context["tools"] = Json::array();
         for (std::size_t i = 0; i < options.tool_jsons.size(); ++i) {
-            Json tool = Json::parse(options.tool_jsons[i]);
+            Json tool = text::parse_exact_json(options.tool_jsons[i]);
             // `strict` selects the output contract's grammar; the model reads a definition as its
             // template was trained on it, without that server flag.
             if (tool.is_object()) {
@@ -530,7 +620,7 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     // Like every other input string, the schema's strings stay text: a control token's spelling in
     // them does not become that token.
     if (!options.response_format_json.empty()) {
-        context["response_format"] = Json::parse(options.response_format_json);
+        context["response_format"] = text::parse_exact_json(options.response_format_json);
     }
     std::vector<std::string> control_variables;
     for (const auto& item : special_tokens_.items()) control_variables.push_back(item.key());
@@ -603,6 +693,41 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         ~StopProbes() { stop.store(true, std::memory_order_relaxed); }
     } stop_on_exit{stop_probes};
     auto output = compiled_.render(context, execution);
+    const bool new_turn = !continuation && options.add_generation_prompt;
+    // The conversation without the generation prompt, where a step before the boundaries needed it.
+    std::optional<text::TemplateOutput> history;
+    if (const ChatRole last = messages.back().role;
+        new_turn && last != ChatRole::User && last != ChatRole::Tool) {
+        // A template may write no generation prompt behind an answer (Hy4-Flash's) or behind the
+        // first instruction (DeepSeek-V4.1's release). The turn opens there as it does behind a
+        // user message, unless the template left the answer itself open for the model to continue.
+        const auto content = unique_output_region(output, sources.back().tag);
+        if (last != ChatRole::Assistant || !content || content->end != output.text.size()) {
+            try {
+                if (history_render.valid()) {
+                    history = history_render.get();
+                } else {
+                    Json probe                     = context;
+                    probe["add_generation_prompt"] = false;
+                    history                        = compiled_.render(probe, execution);
+                }
+                if (history->text == output.text) {
+                    output.text +=
+                        generation_prompt_after_user(compiled_, context, next_turn_options);
+                }
+            } catch (const RequestError&) { throw; } catch (const std::invalid_argument&) {
+                // The template renders this conversation only with the generation prompt.
+            }
+        }
+    }
+    if (developer_role_ == DeveloperRole::OwnThenSystem && !developer_as_system) {
+        for (std::size_t i = 0; i < messages.size(); ++i) {
+            if (messages[i].role == ChatRole::Developer && has_text(messages[i]) &&
+                !prints_source(output, sources[i].tag)) {
+                throw std::invalid_argument("chat template leaves out a developer message");
+            }
+        }
+    }
     auto layout = inspect_prompt_layout(output, media, reasoning_layout_);
     if (continuation) {
         const auto content = unique_output_region(output, sources.back().tag);
@@ -632,7 +757,6 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
     // thinking block). Flint and Gemma 4 open their reasoning in a new turn while the template
     // has thinking on: Flint's has no switch (thinking off closes an empty block), Gemma's
     // thinks only when asked.
-    const bool new_turn = !continuation && options.add_generation_prompt;
     if (options.tool_call_syntax == ToolCallSyntax::Inkling) {
         result.model_opens_reasoning = true;
     } else if (options.tool_call_syntax == ToolCallSyntax::Mistral5) {
@@ -682,8 +806,8 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         std::optional<std::size_t> boundary;
         try {
             text::TemplateOutput rendered;
-            if (count == messages.size() && history_render.valid()) {
-                rendered = history_render.get();
+            if (count == messages.size() && (history || history_render.valid())) {
+                rendered = history ? std::move(*history) : history_render.get();
             } else {
                 Json probe = context;
                 probe["messages"].erase(probe["messages"].begin() +
@@ -858,7 +982,9 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         case PromptCacheMarkerLocation::LeadingInstructionBoundary:
             if (instruction(messages.front().role))
                 result.cache_boundaries[i] =
-                    source_boundary(output, sources.front().tag, marker.leading_instruction_bytes);
+                    source_boundary(output, sources.front().tag,
+                                    joined_offset(messages.front().parts, sources.front().part_ends,
+                                                  marker.leading_instruction_bytes));
             break;
         case PromptCacheMarkerLocation::ToolBoundary:
             if (marker.after_tool_count && marker.after_tool_count <= tool_tags.size()) {
@@ -937,7 +1063,16 @@ RenderedChat CompiledChatTemplate::render_as(const std::vector<ChatMessage>& mes
         // The syntax's call opens with the function name; everything the model produces after
         // this can only continue that call. The name is caller text, so it is a literal span like
         // any other user-sourced bytes.
-        const ForcedCallOpener opener = forced_call_opener(options.tool_call_syntax);
+        ForcedCallOpener opener = forced_call_opener(options.tool_call_syntax);
+        if (options.tool_call_syntax == ToolCallSyntax::Flint ||
+            options.tool_call_syntax == ToolCallSyntax::Hy4) {
+            const auto contract =
+                build_tool_call_output_contract(options.tool_jsons, true, options.forced_tool_name);
+            if (forced_call_opens_argument(*contract)) {
+                opener.tail =
+                    options.tool_call_syntax == ToolCallSyntax::Flint ? kFlintKeyOpen : kHy4KeyOpen;
+            }
+        }
         output.text.append(opener.head);
         const std::size_t name_begin = output.text.size();
         output.text.append(options.forced_tool_name);

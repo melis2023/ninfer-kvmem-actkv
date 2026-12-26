@@ -186,6 +186,8 @@ void test_step_calls() {
     wrong("base64 with another character", call("/9g*", seen).dump(), json);
     wrong("no frame at the end", call(nullptr, seen).dump(), json);
     wrong("base64 in msgpack", pack(call("/9gA", seen)), msgpack);
+    // A list in a list, 200,000 times: the parser calls itself for each.
+    wrong("nested lists", std::string(200000, '\x91') + '\x01', msgpack);
     for (const char* name : {"session_id", "observations"}) {
         auto without = call("/9gA", seen);
         without.erase(name);

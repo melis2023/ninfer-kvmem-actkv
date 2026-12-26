@@ -74,6 +74,7 @@ std::string ngram_generation_comment(const NgramArchiveStats& stats) {
 }
 
 RequestJson parse_json_body(const httplib::Request& request) {
+    refuse_deep_json(request.body, "request body", {});
     try {
         return RequestJson::parse(request.body);
     } catch (const std::exception&) { bad_request("request body is not valid JSON"); }
@@ -250,7 +251,7 @@ void configure_http_server_socket(socket_t socket) noexcept {
 
 void set_owned_json_content(httplib::Response& response, std::string body,
                             std::shared_ptr<RequestLifetime> lifetime) {
-    response.set_content(std::move(body), "application/json");
+    response.set_content(std::move(body), kJsonType);
     response.user_data.set("ninfer.request_lifetime", std::move(lifetime));
 }
 

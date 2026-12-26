@@ -63,7 +63,8 @@ int test_lru_and_delete() {
     const OpenAIResponseContext child =
         append_openai_response_context(root, {text_turn(ninfer::ChatRole::Assistant, "child")});
     store.put(record("resp_2", child));
-    (void)store.get("resp_1"); // resp_2 becomes the least-recently used entry.
+    (void)store.get("resp_1");  // resp_2 becomes the least-recently used entry.
+    (void)store.peek("resp_2"); // and stays it.
     store.put(record("resp_3", append_openai_response_context(
                                    root, {text_turn(ninfer::ChatRole::User, "fork")})));
 
@@ -88,14 +89,10 @@ int test_oversized_record() {
     StoredOpenAIResponse large =
         record("resp_large", append_openai_response_context(
                                  {}, {text_turn(ninfer::ChatRole::User, std::string(1024, 'x'))}));
-    std::string code;
-    try {
-        store.put(std::move(large));
-    } catch (const ApiException& exception) { code = exception.error().code; }
     int failures = 0;
-    failures += check(code == "response_store_capacity_exceeded",
-                      "oversized response fails deterministically");
-    failures += check(store.size() == 0, "oversized insertion does not mutate store");
+    failures += check(!store.put(std::move(large)), "an oversized response is not stored");
+    failures +=
+        check(store.size() == 0 && store.bytes() == 0, "oversized insertion does not mutate store");
     return failures;
 }
 

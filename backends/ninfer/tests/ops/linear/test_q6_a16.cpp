@@ -1,10 +1,14 @@
 #include "ops/common/device_route.h"
 #include "ops/linear/common/route_table.h"
+#include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/linear_test_common.h"
 
 #include <array>
 #include <exception>
 #include <iostream>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace {
 using namespace ninfer::test::linear;
@@ -106,6 +110,24 @@ int q6_head_routed_schedules(DType out) {
     }
     return failures;
 }
+
+// In an exact verification's scope several columns of a head take a form of its one-column route:
+// each gets the bits it gets alone. The small-T route takes 32, the others eight.
+int q6_columns_alone() {
+    const ninfer::ops::detail::GgufColumnsAlone alone(true);
+    int failures = 0;
+    for (const std::int32_t k : {2048, 5120}) {
+        const std::string key = "q6_head/248320x" + std::to_string(k);
+        for (const char* schedule : {"", "gemv", "small_t"}) {
+            std::optional<ninfer::ops::DeviceRouteForce> force;
+            if (*schedule != '\0') { force.emplace(key, schedule); }
+            const std::int32_t columns = std::string_view(schedule) == "small_t" ? 32 : 8;
+            failures += run_columns_alone("Q6_A16 head columns", make_q6_g64_fp16_weight, 248320, k,
+                                          229U, columns, DType::BF16);
+        }
+    }
+    return failures;
+}
 } // namespace
 
 int main() {
@@ -126,6 +148,9 @@ int main() {
             std::cout << (table_failures == 0 ? "OK" : "FAIL") << " Q6_A16 Linear ("
                       << (table == LinearRouteTable::Legacy ? "legacy" : "unified") << " routes)\n";
             failures += table_failures;
+            const int alone_failures = q6_columns_alone();
+            std::cout << (alone_failures == 0 ? "OK" : "FAIL") << " Q6_A16 columns alone\n";
+            failures += alone_failures;
         }
         ninfer::ops::detail::force_linear_route_table(std::nullopt);
         for (const DType out : {DType::BF16, DType::FP32}) {

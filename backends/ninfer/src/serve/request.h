@@ -93,6 +93,8 @@ struct ContentPart {
     // or refuses it.
     std::string unknown_image_detail;
     std::optional<CacheBoundary> cache_boundary_after;
+    // ninfer::MessagePart::continues_previous: the server divided one text into parts.
+    bool continues_previous = false;
 };
 
 // OpenAI's image detail values; empty for any other (see settle_image_details).

@@ -1102,33 +1102,15 @@ Result<FSMWithStartEnd> RegexIR::visit(const RegexIR::Repeat& state) const {
     fsm->AddEndState(new_start);
   };
 
-  // Handling {n,}
+  // Handling {n,}: n copies and a star. An edge from the last copy back into the one before it
+  // would also continue what that copy had begun, `(a{1,2}){1,}`.
   if (!has_upper_bound) {
-    for (int i = 2; i < state.lower_bound; i++) {
-      result = FSMWithStartEnd::Concat(std::vector<FSMWithStartEnd>{result, child});
-    }
-    int end_state_of_lower_bound_fsm = -1;
-    for (int end = 0; end < result.NumStates(); ++end) {
-      if (result.IsEndState(end)) {
-        end_state_of_lower_bound_fsm = end;
-        break;
-      }
-    }
-    XGRAMMAR_DCHECK(end_state_of_lower_bound_fsm != -1)
-        << "No end state found in the lower bound FSM.";
-    result = FSMWithStartEnd::Concat(std::vector<FSMWithStartEnd>{result, child});
-    for (int end = 0; end < result.NumStates(); ++end) {
-      if (result.IsEndState(end)) {
-        result.GetFsm().AddEpsilonEdge(end, end_state_of_lower_bound_fsm);
-      }
-    }
-    for (const auto& end : new_ends) {
-      result.AddEndState(end);
-    }
     if (state.lower_bound == 0) {
-      allow_zero_repetitions(&result);
+      return ResultOk(child.Star());
     }
-    return ResultOk(std::move(result));
+    std::vector<FSMWithStartEnd> copies(state.lower_bound, child);
+    copies.push_back(child.Star());
+    return ResultOk(FSMWithStartEnd::Concat(copies));
   }
   // Handling {n, m} or {n}
   for (int i = 2; i <= state.upper_bound; i++) {

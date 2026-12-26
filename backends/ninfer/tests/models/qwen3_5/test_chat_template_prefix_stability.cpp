@@ -5,7 +5,9 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Context reuse serves a request from the cached render of the conversation it extends, which
@@ -15,7 +17,8 @@
 // switch in a late message, two calls in one turn). Without preserved reasoning a new user query
 // drops the reasoning of the closed turns, so that step is checked only with it preserved; a base
 // ending between two results of one call group is no request shape, since the templates render
-// consecutive results as one block.
+// consecutive results as one block. An official Qwen text with the maintained one behind it holds
+// to the same, also at an instruction that only the maintained text accepts.
 namespace {
 
 namespace fi = ninfer::models::qwen3_5::frontend;
@@ -74,6 +77,18 @@ Conversation parallel_calls() {
         message(ChatRole::Tool, "b.cpp contents"),
         message(ChatRole::Assistant, "Both files checked."),
     };
+}
+
+Conversation late_instructions() {
+    Conversation messages = first_turn();
+    messages.push_back(message(ChatRole::System, "The user switched to another branch."));
+    messages.push_back(message(ChatRole::User, "Now show me its callers."));
+    messages.push_back(message(ChatRole::Assistant, "", "I need to search for call sites.",
+                               {{"call_2", "grep", R"({"pattern": "plan_admission\\("})"}}));
+    messages.push_back(message(ChatRole::Tool, "src/engine/core.cpp:1472: plan_admission(state);"));
+    messages.push_back(message(ChatRole::Developer, "Answer in one sentence."));
+    messages.push_back(message(ChatRole::Assistant, "It is called at core.cpp:1472."));
+    return messages;
 }
 
 Conversation head(const Conversation& messages, std::size_t count) {
@@ -143,23 +158,24 @@ int check_pair(const fi::CompiledChatTemplate& compiled, const std::string& labe
     return 0;
 }
 
-int check_template(const char* file, const std::vector<Case>& modes) {
-    std::ifstream in(std::string(NINFER_SOURCE_DIR "/tools/chat_templates/") + file,
-                     std::ios::binary);
-    if (!in) {
-        std::cerr << "missing template " << file << '\n';
-        return 1;
-    }
+fi::CompiledChatTemplate compile(const std::string& file) {
+    std::ifstream in(NINFER_SOURCE_DIR "/" + file, std::ios::binary);
+    if (!in) { throw std::runtime_error("missing template " + file); }
     const std::string source((std::istreambuf_iterator<char>(in)),
                              std::istreambuf_iterator<char>());
-    const auto compiled         = fi::CompiledChatTemplate::resolve(source, file);
+    return fi::CompiledChatTemplate::resolve(source, file);
+}
+
+int check_template(const std::string& file, const fi::CompiledChatTemplate& compiled,
+                   const std::vector<Case>& modes) {
     const Conversation turn1    = first_turn();
     const Conversation turn2    = second_turn();
     const Conversation thinking = thinking_switch();
     const Conversation parallel = parallel_calls();
+    const Conversation late     = late_instructions();
     int failures                = 0;
     for (const Case& mode : modes) {
-        const std::string prefix = std::string(file) + " ";
+        const std::string prefix = file + " ";
         // A render needs the user query, so the shortest base is the instruction and the query.
         for (std::size_t i = 3; i <= turn1.size(); ++i) {
             failures +=
@@ -177,6 +193,10 @@ int check_template(const char* file, const std::vector<Case>& modes) {
             failures += check_pair(compiled, prefix + "parallel calls", mode, head(parallel, i - 1),
                                    head(parallel, i));
         }
+        for (std::size_t i = turn1.size() + 1; i <= late.size(); ++i) {
+            failures += check_pair(compiled, prefix + "late instructions", mode, head(late, i - 1),
+                                   head(late, i));
+        }
     }
     return failures;
 }
@@ -187,8 +207,19 @@ int run() {
                                      {"no-preserve+tools", false, true},
                                      {"no-preserve", false, false}};
     int failures                  = 0;
-    for (const char* file : {"qwen3_6.jinja", "qwen3_8.jinja", "froggeric_v22_5.jinja"}) {
-        failures += check_template(file, modes);
+    for (const char* name : {"qwen3_6", "qwen3_8", "froggeric_v22_5"}) {
+        const std::string file = std::string("tools/chat_templates/") + name + ".jinja";
+        failures += check_template(file, compile(file), modes);
+    }
+    for (const auto& [official, maintained] :
+         {std::pair{"qwen3_6_2026-04", "qwen3_6"}, std::pair{"qwen3_6_2026-11", "qwen3_6"},
+          std::pair{"qwen3_8_2026-08", "qwen3_8"}, std::pair{"qwen3_8_2026-11", "qwen3_8"}}) {
+        const std::string file =
+            std::string("tests/fixtures/qwen_official/") + official + ".jinja";
+        auto compiled = compile(file);
+        compiled.set_fallback(
+            compile(std::string("tools/chat_templates/") + maintained + ".jinja"));
+        failures += check_template(file, compiled, modes);
     }
     if (failures == 0) { std::cout << "ok (prefix stability)\n"; }
     return failures == 0 ? 0 : 1;

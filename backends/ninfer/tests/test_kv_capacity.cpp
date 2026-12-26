@@ -311,6 +311,16 @@ int main() {
                       }).empty(),
                       "a curve whose state slots exceed its reservation was accepted");
 
+    // Drafts chosen without --spec for eight requests of 8,192 tokens stay where every request keeps
+    // its whole context, or where the pool keeps half of its tokens.
+    constexpr std::uint64_t contexts = 8 * 8192;
+    failures += check(ninfer::runtime::drafts_leave_kv(contexts, 1'000'000, contexts),
+                      "drafts gave way to a pool that no request can use");
+    failures += check(ninfer::runtime::drafts_leave_kv(30'000, 60'000, contexts),
+                      "drafts that leave half of the pool gave way");
+    failures += check(!ninfer::runtime::drafts_leave_kv(10'048, 100'352, contexts),
+                      "drafts stayed that leave the requests a tenth of the pool");
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

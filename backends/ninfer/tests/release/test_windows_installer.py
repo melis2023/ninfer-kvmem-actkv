@@ -86,7 +86,8 @@ class WindowsInstallerTest(unittest.TestCase):
         return result, key, link
 
     def test_setup_offers_what_was_measured_on_the_card(self):
-        for gib, key, profile in (('23.99', 'qwen38-27b', ''), ('15.9', 'gemma4-26b-a4b', ''),
+        for gib, key, profile in (('23.99', 'qwen38-27b', ''), ('15.9', 'gemma4-26b-a4b', 'gemma4-26b-a4b-16gb'),
+                                  ("'15,9'", 'gemma4-26b-a4b', 'gemma4-26b-a4b-16gb'),
                                   ('12', 'bonsai2-27b', 'bonsai2-27b-12gb'),
                                   ('7.99', 'bonsai2-27b', 'bonsai2-27b-8gb')):
             for shell in ('powershell', 'pwsh'):

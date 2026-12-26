@@ -1,3 +1,4 @@
+#include "core/cpu_spin_pool.h"
 #include "runtime/engine/host_memory.h"
 
 #include <filesystem>
@@ -29,21 +30,27 @@ void write(const std::filesystem::path& path, const std::string& text) {
 
 int check_registration_budget() {
     using ninfer::pinnable_prefix_bytes;
-    using ninfer::weight_registration_room;
+    using ninfer::shared_pin_room;
+    using ninfer::SharedVideoMemory;
     constexpr std::size_t ends[] = {64 * 1024, kGiB, 2 * kGiB};
     int failures = 0;
-    constexpr int one[] = {2, 2};
-    constexpr int pair[] = {2, 0, 2};
-    constexpr int three[] = {2, 0, 1};
-    failures += check(!weight_registration_room(std::nullopt, pair),
-                      "a platform without a segment budget limited registrations");
-    failures += check(weight_registration_room(60 * kGiB, one) == 60 * kGiB,
-                      "logical ranks on one adapter divided its budget");
-    failures += check(weight_registration_room(60 * kGiB, pair) == 30 * kGiB &&
-                          weight_registration_room(60 * kGiB + 2, three) == 20 * kGiB,
-                      "portable mappings did not share the registration allowance");
-    failures += check(weight_registration_room(0, pair) == 0,
-                      "an exhausted segment lost its limit");
+    // Each GPU's mapping draws on one budget, the tightest.
+    constexpr SharedVideoMemory one[]  = {{10 * kGiB, 60 * kGiB}};
+    constexpr SharedVideoMemory pair[] = {{10 * kGiB, 60 * kGiB}, {10 * kGiB, 64 * kGiB}};
+    failures += check(shared_pin_room({}, 0) == 0, "no adapter gave room");
+    failures += check(shared_pin_room(one, 0) == 50 * kGiB, "one adapter lost room");
+    failures += check(shared_pin_room(one, 20 * kGiB) == 40 * kGiB,
+                      "pins the adapter does not report were not counted");
+    failures += check(shared_pin_room(pair, 0) == 20 * kGiB,
+                      "two mappings did not share one budget");
+    failures += check(shared_pin_room(pair, 30 * kGiB) == 0,
+                      "a spent budget left room for another mapping");
+    // #968: two cards, 98 GiB for all their mappings. The start with 40 GiB for each ran; those
+    // with 50 GiB ran out.
+    constexpr SharedVideoMemory report[] = {{0, 100350 * kMiB}, {0, 100350 * kMiB}};
+    failures += check(shared_pin_room(report, 41392 * kMiB) > 0, "the start that ran was refused");
+    failures += check(shared_pin_room(report, 51184 * kMiB) == 0,
+                      "the start that ran out of memory was admitted");
     failures += check(pinnable_prefix_bytes(ends, true, 6 * kGiB, 4 * kGiB) == 2 * kGiB,
                       "an exact registration fit lost a part");
     failures += check(pinnable_prefix_bytes(ends, true, 6 * kGiB - 1, 4 * kGiB) == kGiB,
@@ -108,6 +115,40 @@ int check_cgroup_probe() {
     return failures;
 }
 
+// The CPU quota is read as the memory limit is: the tightest level on the process's path decides.
+int check_cpu_quota() {
+    using ninfer::cgroup_cpu_quota;
+    int failures = 0;
+    const std::filesystem::path scratch =
+        std::filesystem::temp_directory_path() / "ninfer_cpu_quota_test";
+    std::filesystem::remove_all(scratch);
+    const std::filesystem::path v2 = scratch / "v2";
+    write(v2 / "system.slice" / "cpu.max", "800000 100000\n");
+    write(v2 / "system.slice" / "box.scope" / "cpu.max", "250000 100000\n");
+    write(v2 / "system.slice" / "box.scope" / "leaf" / "cpu.max", "max 100000\n");
+    write(v2 / "system.slice" / "wide.scope" / "cpu.max", "1600000 100000\n");
+    failures += check(cgroup_cpu_quota(v2, "0::/system.slice/box.scope/leaf\n") == 2.5,
+                      "an ancestor's CPU quota was not applied");
+    failures += check(cgroup_cpu_quota(v2, "0::/system.slice/wide.scope\n") == 8.0,
+                      "the tightest CPU quota on the path did not win");
+    failures += check(!cgroup_cpu_quota(v2, "0::/user.slice\n").has_value(),
+                      "a path without a CPU quota reported one");
+    write(v2 / "cpu.max", "200000 100000\n");
+    failures += check(cgroup_cpu_quota(v2, "0::/\n") == 2.0,
+                      "the quota at a container's own root was not applied");
+    const std::filesystem::path v1 = scratch / "v1";
+    write(v1 / "cpu" / "grp" / "cpu.cfs_quota_us", "300000\n");
+    write(v1 / "cpu" / "grp" / "cpu.cfs_period_us", "100000\n");
+    write(v1 / "cpu" / "free" / "cpu.cfs_quota_us", "-1\n");
+    write(v1 / "cpu" / "free" / "cpu.cfs_period_us", "100000\n");
+    failures += check(cgroup_cpu_quota(v1, "4:memory:/x\n3:cpu,cpuacct:/grp\n0::/\n") == 3.0,
+                      "a cgroup v1 CPU quota was not applied");
+    failures += check(!cgroup_cpu_quota(v1, "3:cpu,cpuacct:/free\n").has_value(),
+                      "cgroup v1's -1 was treated as a CPU quota");
+    std::filesystem::remove_all(scratch);
+    return failures;
+}
+
 int check_budget() {
     int failures = 0;
     ContextCacheOptions requested;
@@ -140,8 +181,33 @@ int check_budget() {
 
 } // namespace
 
+int check_zfs_cache() {
+    using ninfer::zfs_cache_reclaimable_bytes;
+    const std::string stats = "13 1 0x01 147 39984 8412398131 1234567890123\n"
+                              "name                            type data\n"
+                              "hits                            4    9184412\n"
+                              "c                               4    68719476736\n"
+                              "c_min                           4    4294967296\n"
+                              "c_max                           4    137438953472\n"
+                              "size                            4    64424509440\n"
+                              "compressed_size                 4    51539607552\n";
+    int failures = check(zfs_cache_reclaimable_bytes(stats) == 56 * kGiB,
+                         "the ZFS cache past its floor was not counted");
+    failures += check(zfs_cache_reclaimable_bytes("size 4 1024\nc_min 4 4096\n") == 0,
+                      "a ZFS cache below its floor gave memory");
+    failures += check(zfs_cache_reclaimable_bytes("") == 0, "a host without ZFS gave memory");
+#if defined(__linux__)
+    // The cache counts only beside the kernel's own /proc/meminfo, not a container manager's.
+    failures += check(ninfer::on_procfs("/proc/self/status"), "a procfs file was not recognised");
+    failures += check(!ninfer::on_procfs("/") && !ninfer::on_procfs("/proc/self/no-such-file"),
+                      "another file passed for a procfs file");
+#endif
+    return failures;
+}
+
 int main() {
-    const int failures = check_cgroup_probe() + check_budget() + check_registration_budget();
+    const int failures = check_cgroup_probe() + check_cpu_quota() + check_budget() +
+                         check_registration_budget() + check_zfs_cache();
     if (failures == 0) { std::cout << "host memory tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

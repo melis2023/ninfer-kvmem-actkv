@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import pytest
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import binding_parts
 from tools.convert import hy4_flash
-from tools.convert.sources.gguf import TYPE_BF16, TYPE_F32, GGUFFile, write_gguf
+from tools.convert.sources.gguf import TYPE_BF16, TYPE_F8_E4M3, TYPE_F32, GGUFFile, write_gguf
 from tools.reference import hy4_flash as hy4_ref
 
 TYPE_Q4_0 = 2
@@ -113,13 +114,17 @@ def _hf_config():
     }
 
 
-def _build_synthetic_release(tmp_path: Path, mixed=False):
-    """`mixed`: the routed and the shared experts' up matrices in Q4_0 beside Q8_0 gates."""
+def _build_synthetic_release(tmp_path: Path, mixed=False, fp8_table=False, hf_experts=EXPERTS):
+    """`mixed`: the routed and the shared experts' up matrices in Q4_0 beside Q8_0 gates.
+    `fp8_table`: the Engram table in F8_E4M3. `hf_experts`: the checkpoint's experts a block, of which
+    the GGUF keeps EXPERTS."""
     up_type, up_rows = (TYPE_Q4_0, _q4_0) if mixed else (TYPE_Q8_0, _q8_0)
     rng = np.random.default_rng(1234)
     hf = tmp_path / "hf"
     hf.mkdir()
-    (hf / "config.json").write_text(json.dumps(_hf_config()))
+    config = _hf_config()
+    config["text_config"]["n_routed_experts"] = hf_experts
+    (hf / "config.json").write_text(json.dumps(config))
     bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
     cs = list(bs)
     n = 0
@@ -295,9 +300,11 @@ def _build_synthetic_release(tmp_path: Path, mixed=False):
     shard1 = tmp_path / "hy4-test-00001-of-00002.gguf"
     shard2 = tmp_path / "hy4-test-00002-of-00002.gguf"
     write_gguf(shard1, kv1, [(n, s, t, a.tobytes()) for n, t, s, a in tensors1])
+    table = (TYPE_Q4_0, _q4_0(rng, total_rows, PLE_HEAD_DIM))
+    if fp8_table:
+        table = (TYPE_F8_E4M3, rng.integers(0, 0x7F, (total_rows, PLE_HEAD_DIM), dtype=np.uint8))
     write_gguf(shard2, {"general.architecture": "hy_v4_flash", "split.no": 1, "split.count": 2}, [
-        ("per_layer_token_embd.weight", (total_rows, PLE_HEAD_DIM), TYPE_Q4_0,
-         _q4_0(rng, total_rows, PLE_HEAD_DIM).tobytes()),
+        ("per_layer_token_embd.weight", (total_rows, PLE_HEAD_DIM), table[0], table[1].tobytes()),
     ])
     return hf, shard1, shard2
 
@@ -353,6 +360,26 @@ def test_hy4_flash_convert_and_reference(tmp_path: Path):
     assert np.all(np.isfinite(res["logits"]))
 
 
+def test_a_pruned_gguf_with_an_fp8_table_keeps_its_experts_and_codes(tmp_path: Path):
+    hf, shard1, shard2 = _build_synthetic_release(tmp_path, fp8_table=True, hf_experts=2 * EXPERTS)
+    out = tmp_path / "hy4.ninfer"
+    subprocess.run([sys.executable, "-m", "tools.convert", "--model", str(hf), "--recipe",
+                    "hy4_flash_gguf", "--source", f"gguf={shard1}", "--components", "text,engram",
+                    "--out", str(out), "--device", "cpu"],
+                   cwd=Path(__file__).resolve().parents[2], check=True)
+    with Artifact(out) as reader, GGUFFile(shard2) as gguf:
+        directory = reader.directory
+        assert directory.components["text"]["config"]["n_routed_experts"] == EXPERTS
+        rows = gguf.stored["per_layer_token_embd.weight"].shape[0]
+        codes = gguf.stored_bytes("per_layer_token_embd.weight", 0, rows * PLE_HEAD_DIM)
+        one = np.tile(np.array([0x00, 0x3C], dtype=np.uint8), (rows, 1))
+        expected = np.concatenate([codes.reshape(rows, PLE_HEAD_DIM), one], axis=1).tobytes()
+        config = directory.components["engram"]["config"]
+        assert config["format"] == "fp8_e4m3fn_row_fp16"
+        assert config["table_sha256"] == hashlib.sha256(expected).hexdigest()
+        assert reader.read_object(directory.bindings["engram/table"]["object"]) == expected
+
+
 def test_gate_and_up_in_different_formats_are_banks_of_their_own(tmp_path: Path):
     hf, shard1, _ = _build_synthetic_release(tmp_path, mixed=True)
     out = tmp_path / "hy4.ninfer"
@@ -370,3 +397,127 @@ def test_gate_and_up_in_different_formats_are_banks_of_their_own(tmp_path: Path)
             assert stored.format == ("gguf_q4_0" if "up" in name else "gguf_q8_0")
             assert (bytes(reader.read_object(stored.id))
                     == bytes(gguf.tensor_bytes(f"blk.1.{tensor}.weight")))
+
+
+def test_orbitquant_experts_replace_the_ggufs(tmp_path: Path):
+    """Files of OrbitQuant's calibration become the banks byte for byte, an object a width; the Uses of
+    both banks carry the tables of their input's basis, and every other matrix is the GGUF's."""
+
+    pytest.importorskip("orbitquant")
+    torch = pytest.importorskip("torch")
+    from orbitquant.rotations import get_rpbh_rotation
+    from safetensors.torch import save_file
+
+    hf, shard1, _ = _build_synthetic_release(tmp_path)
+    pack = tmp_path / "experts"
+    rotation = get_rpbh_rotation(EXP_LAT, 0, "paper")
+
+    def digest(table, dtype):
+        return hashlib.sha256(table.numpy().astype(dtype).tobytes()).hexdigest()
+
+    pack.mkdir()
+    metadata = {"format": "orbitquant-stq", "bits": "2", "activation_bits": "8", "rotation": "rpbh",
+                "rotation_seed": "0", "block_size": "paper", "rotation_rounds": "auto",
+                "tile_order": "output_major", "activation": "absmax_int8", "rounds": "1",
+                "hadamard_block": str(EXP_LAT),
+                "permutation_sha256": digest(rotation.permutation, "<i4"),
+                "signs_sha256": digest(rotation.signs, "i1")}
+    generator = torch.Generator().manual_seed(7)
+    banks = {"gate_up": (2 * EXP_FF, EXP_LAT), "down": (EXP_LAT, EXP_FF)}
+
+    def codes(count, rate, rows, k):
+        return torch.randint(0, 256, (count, rows // 16, k * rate // 8), dtype=torch.uint8,
+                             generator=generator)
+
+    layers = {1: {f"{name}_codes": codes(EXPERTS, 32, *shape) for name, shape in banks.items()}, 2: {}}
+    # The second layer's experts by bits per 16 weights: two of a width lie apart, two of another
+    # follow each other, and a width may have none.
+    widths = {24: [0, 3], 40: [1, 2], 48: []}
+    for rate, held in widths.items():
+        layers[2][f"experts_n{rate}"] = torch.tensor(held, dtype=torch.int32)
+        for name, shape in banks.items():
+            layers[2][f"{name}_codes_n{rate}"] = codes(len(held), rate, *shape)
+    for layer, values in layers.items():
+        for name, (rows, _) in banks.items():
+            values[f"{name}_norms"] = (torch.rand(EXPERTS, rows, generator=generator) + 0.5).to(
+                torch.bfloat16)
+        save_file({f"layers.{layer}.{name}": value for name, value in values.items()},
+                  pack / f"experts-layer-{layer:02d}.safetensors", metadata)
+
+    out = tmp_path / "hy4.ninfer"
+    cmd = [sys.executable, "-m", "tools.convert", "--model", str(hf), "--recipe", "hy4_flash_gguf",
+           "--source", f"gguf={shard1}", "--source", f"experts={pack}", "--components",
+           "text,engram", "--out", str(out), "--device", "cpu"]
+    root = Path(__file__).resolve().parents[2]
+    subprocess.run(cmd, cwd=root, check=True)
+    with Artifact(out) as reader:
+        directory = reader.directory
+        for layer, values in layers.items():
+            for name, used, columns in (("gate_up", "routed_in", EXP_LAT), ("down", "product", EXP_FF)):
+                parameter = f"text/layers/{layer}/moe/{name}"
+                parts = binding_parts(directory.bindings[parameter], reader.by_id)
+                rows = banks[name][0]
+                if layer == 1:
+                    kinds = {"stq2_row_bf16": (values[f"{name}_codes"], range(EXPERTS))}
+                    assert len(parts) == 1
+                else:
+                    kinds = {format: (values[f"{name}_codes_n{rate}"], widths[rate])
+                             for rate, format in ((24, "stq1_5_row_bf16"), (40, "stq2_5_row_bf16"))}
+                    # Where the experts of each run lie among those of their width.
+                    size = rows * columns
+                    assert [(reader.object(id).format, first // size, last // size)
+                            for id, first, last in parts] == [
+                        ("stq1_5_row_bf16", 0, 1), ("stq2_5_row_bf16", 0, 2),
+                        ("stq1_5_row_bf16", 1, 2)]
+                for id in {id for id, _, _ in parts}:
+                    stored = reader.object(id)
+                    tiles, held = kinds.pop(stored.format)
+                    assert stored.layout == "trellis_tiles_m16_v1"
+                    payload = bytes(reader.read_object(stored.id))
+                    norms = values[f"{name}_norms"][list(held)].reshape(-1)
+                    assert payload.startswith(tiles.numpy().tobytes())
+                    assert payload.endswith(norms.view(torch.uint8).numpy().tobytes())
+                assert not kinds
+                use = next(use for use in directory.uses
+                           if (use["parameter"], use["input"]) ==
+                           (parameter, f"text/layers/{layer}/moe/{used}"))
+                assert set(use["auxiliaries"]) == {"rpbh_permutation", "rpbh_signs"}
+        shared = reader.object(binding_parts(directory.bindings["text/layers/1/moe/shared_gate"],
+                                             reader.by_id)[0][0])
+        assert shared.format == "gguf_q8_0"
+
+    # A recipe's change of a bank that lies in objects of several widths.
+    override = tmp_path / "override.py"
+    override.write_text("def edit(model, recipe, sources):\n"
+                        "    recipe.assign('text/layers/2/moe/gate_up', format='bf16')\n")
+    changed = subprocess.run([*cmd, "--override", f"{override}:edit"], cwd=root,
+                             capture_output=True, text=True)
+    assert changed.returncode != 0 and "objects of several formats" in changed.stderr
+
+    # An expert in no list of the layer's widths.
+    kept = pack / "experts-layer-02.safetensors"
+    save_file({f"layers.2.{name}": value for name, value in layers[2].items()}
+              | {"layers.2.experts_n24": torch.tensor([0, 0], dtype=torch.int32)}, kept, metadata)
+    absent = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    assert absent.returncode != 0 and f"each of the {EXPERTS} once" in absent.stderr
+
+    # A tensor the engine has no form for.
+    save_file({f"layers.2.{name}": value for name, value in layers[2].items()}
+              | {"layers.2.outlier_channels": torch.zeros(4, dtype=torch.int32)}, kept, metadata)
+    outliers = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    assert outliers.returncode != 0 and "layers.2.outlier_channels" in outliers.stderr
+
+    # The calibration's rules for "auto" and "paper", or its draw of the seed, are not the installed
+    # packages'.
+    for change, message in (({"rounds": "2"}, "calibrated with 2 rounds"),
+                            ({"permutation_sha256": "0" * 64}, "the permutation table"),
+                            ({"signs_sha256": "0" * 64}, "the signs table")):
+        for layer in (1, 2):
+            save_file({f"layers.{layer}.{name}": value for name, value in layers[layer].items()},
+                      pack / f"experts-layer-{layer:02d}.safetensors", metadata | change)
+        other = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+        assert other.returncode != 0 and message in other.stderr
+
+    (pack / "experts-layer-02.safetensors").unlink()
+    missing = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+    assert missing.returncode != 0 and "no experts of layer 2" in missing.stderr

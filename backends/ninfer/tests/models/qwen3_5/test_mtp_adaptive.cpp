@@ -13,20 +13,25 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <numeric>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
 using ninfer::runtime::BatchSpeculationGate;
 using ninfer::runtime::BatchWidthPlanner;
 using ninfer::runtime::DraftYield;
+using ninfer::runtime::kSharedRoundTotals;
 using ninfer::runtime::MaskedWidthController;
 using ninfer::runtime::MaskedWidthSignal;
 using ninfer::runtime::MtpAdaptiveBatchController;
 using ninfer::runtime::MtpAdaptiveSignal;
 using ninfer::runtime::MtpPackedPlanner;
 using ninfer::runtime::MtpRoundCostModel;
+using ninfer::runtime::SharedRoundCosts;
+using ninfer::runtime::SharedRoundPlanner;
 using ninfer::runtime::SpeculationGate;
 
 void require(bool condition, const char* message) {
@@ -73,15 +78,14 @@ struct Simulation {
     std::uint32_t widest       = 0;
 };
 
-// Rounds of one row with `maximum` drafts always ready; `accept` gives the accepted drafts of a
-// round at a width, `seconds` its cost.
+// Rounds of one row that may have `maximum` drafts; `accept` gives the accepted drafts of a round
+// at a width, `seconds` its cost.
 template <typename Accept, typename Seconds>
 Simulation simulate(std::uint32_t maximum, Accept accept, Seconds seconds,
-                    std::uint32_t floor = 3, std::uint32_t avoid_first = 1,
-                    std::uint32_t avoid_last = 0) {
+                    std::uint32_t avoid_first = 1, std::uint32_t avoid_last = 0) {
     MtpAdaptiveBatchController controller;
     controller.avoid(avoid_first, avoid_last);
-    controller.reset(maximum, floor);
+    controller.reset(maximum);
     MtpAdaptiveSignal signal;
     Simulation out;
     const std::array<const MtpAdaptiveSignal*, 1> signals{&signal};
@@ -104,22 +108,14 @@ void the_controller_widens_and_narrows() {
     const Simulation accepting = simulate(7, [](std::uint32_t window) { return window; }, seconds);
     require(accepting.final_window >= 5, "full acceptance did not widen the window");
     const Simulation rejecting = simulate(7, [](std::uint32_t) { return 0U; }, seconds);
-    require(rejecting.final_window == 3, "no acceptance did not settle at the narrowest width");
+    require(rejecting.final_window == 1, "no acceptance did not settle at one draft");
     const Simulation fixed_short =
         simulate(2, [](std::uint32_t window) { return window; }, seconds);
     require(fixed_short.widest <= 2, "the window exceeded its maximum");
-    // With a floor of one (each draft a step of its own, as in Qwen3.8-Flash-Next) rejected drafts
-    // settle at a single draft, and drafts that keep surviving still widen the window.
-    const Simulation rejecting_floor_one =
-        simulate(7, [](std::uint32_t) { return 0U; }, seconds, 1);
-    require(rejecting_floor_one.final_window == 1, "a floor of one did not settle at one draft");
-    const Simulation accepting_floor_one =
-        simulate(7, [](std::uint32_t window) { return window; }, seconds, 1);
-    require(accepting_floor_one.final_window >= 5, "a floor of one did not widen under acceptance");
     // Drafts that survive about two positions settle between the extremes when every step costs.
     const auto stepped = [](std::uint32_t window) { return 0.012 + 0.004 * window; };
     const Simulation partial = simulate(
-        7, [](std::uint32_t window) { return window < 2 ? window : 2U; }, stepped, 1);
+        7, [](std::uint32_t window) { return window < 2 ? window : 2U; }, stepped);
     require(partial.final_window >= 2 && partial.final_window <= 3,
             "two surviving drafts did not settle at two or three");
     // Five to seven drafts cost more a round than eight (a GGUF text model's vector kernels before
@@ -128,10 +124,10 @@ void the_controller_widens_and_narrows() {
         return window >= 8 ? 0.038 : 0.014 + 0.0045 * window;
     };
     const Simulation over = simulate(
-        15, [](std::uint32_t window) { return window; }, ridge, 1, 5, 7);
+        15, [](std::uint32_t window) { return window; }, ridge, 5, 7);
     require(over.final_window >= 12, "full acceptance did not cross the costly widths");
     const Simulation below = simulate(
-        15, [](std::uint32_t window) { return std::min(window, 1U); }, ridge, 1, 5, 7);
+        15, [](std::uint32_t window) { return std::min(window, 1U); }, ridge, 5, 7);
     require(below.final_window <= 2, "one surviving draft did not settle below the costly widths");
 }
 
@@ -139,7 +135,7 @@ void the_controller_widens_and_narrows() {
 // rounds took `slowdown` times as long (none for 0).
 double rate_after(double slowdown) {
     MtpAdaptiveBatchController controller;
-    controller.reset(15, 1);
+    controller.reset(15);
     controller.avoid(5, 7);
     std::uint32_t state = 20'261'223U;
     double tokens = 0.0, total = 0.0;
@@ -164,6 +160,125 @@ double rate_after(double slowdown) {
         }
     }
     return tokens / total;
+}
+
+// Four requests on a MoE, whose rounds route every column to experts of its own: one draft takes
+// 12 ms, two 17 and three 23, far from the shape a dense model gives. 60 % of the first drafts
+// survive and half of each next one. The times startup measured pick the width from the first round.
+void startup_times_price_the_widths() {
+    const auto seconds = [](std::uint32_t window) {
+        return std::array<double, 3>{0.012, 0.017, 0.023}[window - 1U];
+    };
+    MtpAdaptiveBatchController controller;
+    controller.reset(3);
+    for (std::uint32_t window = 1; window <= 3; ++window) {
+        controller.seed(4, window, seconds(window));
+    }
+    // Two drafts are the fastest here, unless the Engine captured no graph for them.
+    const auto stepped = [](std::uint32_t window) {
+        return std::array<double, 3>{0.015, 0.016, 0.020}[window - 1U];
+    };
+    MtpAdaptiveBatchController skipping;
+    skipping.reset(3);
+    skipping.avoid(2, 2);
+    for (std::uint32_t window = 1; window <= 3; ++window) {
+        skipping.seed(4, window, stepped(window));
+    }
+    std::array<MtpAdaptiveSignal, 4> signals;
+    std::array<const MtpAdaptiveSignal*, 4> views{};
+    for (std::size_t row = 0; row < views.size(); ++row) { views[row] = &signals[row]; }
+    const std::array<std::uint32_t, 4> available{3, 3, 3, 3};
+    const std::array<std::uint32_t, 4> room{4096, 4096, 4096, 4096};
+    std::uint32_t state = 7, one = 0;
+    for (int round = 0; round < 200; ++round) {
+        const std::uint32_t window = controller.select(views, available, room, 7);
+        require(round != 0 || window == 1, "the first round did not take the startup times");
+        controller.observe_execution(4, window, seconds(window));
+        const std::uint32_t skipped = skipping.select(views, available, room, 7);
+        require(skipped != 2, "the controller started at an avoided width");
+        skipping.observe_execution(4, skipped, stepped(skipped));
+        for (MtpAdaptiveSignal& signal : signals) {
+            std::uint32_t accepted = 0;
+            for (; accepted < window; ++accepted) {
+                state = state * 1664525U + 1013904223U;
+                if ((state >> 8U) % 100U >= (accepted == 0 ? 60U : 50U)) { break; }
+            }
+            signal.observe(window, accepted);
+        }
+        one += window == 1 ? 1U : 0U;
+    }
+    std::printf("startup times: %u of 200 rounds with one draft\n", one);
+    require(one >= 180, "wider rounds ran where they commit tokens slower");
+}
+
+// A round of three drafts costs over 1.43 rounds of one, and width two is never captured: its price,
+// scaled from the others, must not keep the controller from three drafts once they survive.
+void an_avoided_width_does_not_block_a_wider_one() {
+    MtpAdaptiveBatchController controller;
+    controller.reset(3);
+    controller.avoid(2, 2);
+    const auto seconds = [](std::uint32_t window) { return window == 1 ? 0.012 : 0.020; };
+    controller.seed(1, 1, seconds(1));
+    controller.seed(1, 3, seconds(3));
+    MtpAdaptiveSignal signal;
+    const std::array<const MtpAdaptiveSignal*, 1> signals{&signal};
+    const std::array<std::uint32_t, 1> available{3};
+    const std::array<std::uint32_t, 1> room{4096};
+    std::uint32_t state = 11, window = 0;
+    for (int round = 0; round < 400; ++round) {
+        window = controller.select(signals, available, room, 7);
+        controller.observe_execution(1, window, seconds(window));
+        std::uint32_t accepted = 0;
+        for (; accepted < window; ++accepted) {
+            state = state * 1664525U + 1013904223U;
+            if ((state >> 8U) % 100U >= (round < 100 ? 30U : 95U)) { break; }
+        }
+        signal.observe(window, accepted);
+        require(round != 99 || window == 1, "drafts that rarely survive did not settle at one");
+    }
+    require(window == 3, "surviving drafts did not reach the width past an avoided one");
+}
+
+// Rounds of requests that decode together, at one and three drafts and at the 15 of a copy.
+void copies_widen_a_round_only_where_they_repay_it() {
+    MtpAdaptiveBatchController controller;
+    controller.reset(3);
+    controller.avoid(2, 2);
+    const auto seconds = [](std::size_t batch, std::uint32_t window) {
+        return 0.010 + 0.0002 * double(batch) * double(window + 1U);
+    };
+    for (const std::size_t batch : {2U, 8U}) {
+        for (const std::uint32_t window : {1U, 3U, 15U}) {
+            controller.seed(batch, window, seconds(batch, window));
+        }
+    }
+    std::array<MtpAdaptiveSignal, 8> signals;
+    std::array<const MtpAdaptiveSignal*, 8> views{};
+    for (std::size_t row = 0; row < views.size(); ++row) {
+        views[row] = &signals[row];
+        for (int round = 0; round < 40; ++round) { signals[row].observe(3, round % 2 == 0 ? 3 : 1); }
+    }
+    const std::array<std::uint32_t, 8> available{3, 3, 3, 3, 3, 3, 3, 3};
+    using Copy = MtpAdaptiveBatchController::Copy;
+    const auto choose = [&](std::size_t batch, std::size_t copying, float survival) {
+        std::array<Copy, 8> copies{};
+        for (std::size_t row = 0; row < copying; ++row) { copies[row] = {15, survival}; }
+        return controller.select_with_copies(
+            std::span<const MtpAdaptiveSignal* const>(views.data(), batch),
+            std::span<const std::uint32_t>(available.data(), batch),
+            std::span<const Copy>(copies.data(), batch), 15);
+    };
+    require(choose(2, 1, 0.9F) == 15, "a surviving copy beside one request ran cut short");
+    require(choose(8, 8, 0.9F) == 15, "a round of copies ran cut short");
+    require(choose(8, 1, 0.9F) == 3, "one copy widened the round of seven other requests");
+    require(choose(2, 1, 0.1F) == 3, "a copy that rarely survives widened the round");
+
+    DraftYield yield;
+    require(std::abs(yield.lookup_survival() - 0.5F) < 1e-6F, "a first copy is worth half");
+    for (int round = 0; round < 100; ++round) { yield.observe_lookup(15, 15); }
+    require(yield.lookup_survival() > 0.95F, "copies that survive did not raise their share");
+    for (int round = 0; round < 100; ++round) { yield.observe_lookup(15, 0); }
+    require(yield.lookup_survival() < 0.2F, "copies that fail did not lower their share");
 }
 
 void costs_follow_the_context() {
@@ -351,6 +466,246 @@ void a_cut_row_probes_its_first_draft() {
     for (int round = 0; round < 12; ++round) { cut.observe(1, 1); }
     cheap.plan(std::array<const MtpAdaptiveSignal*, 1>{&cut}, limits, extents);
     require(extents[0] >= 1, "a first draft that survives again stayed cut");
+}
+
+// Rounds of `requests` requests that verify 1 to `most` rows for each, four of every size, each as
+// long as `verify` says for its rows after a drafter's pass as long as `draft` says for the drafts it
+// was asked for.
+template <typename Verify, typename Draft>
+SharedRoundPlanner measured_rounds(std::size_t requests, std::uint32_t most, Verify&& verify,
+                                   Draft&& draft) {
+    SharedRoundPlanner planner;
+    for (int sample = 0; sample < 4; ++sample) {
+        for (auto rows = static_cast<std::uint32_t>(requests); rows <= requests * most; ++rows) {
+            const std::uint32_t asked = 1U + rows % (most - 1U);
+            planner.observe(requests, requests, asked, draft(asked), rows, verify(rows));
+        }
+    }
+    return planner;
+}
+
+// A round of several requests gives its rows to the drafts most likely to survive, as many as the
+// measured round times repay.
+void a_shared_round_takes_the_likeliest_drafts() {
+    const std::array<float, 4> sure{0.95F, 0.95F, 0.95F, 0.95F};
+    const std::array<float, 4> doubtful{0.02F, 0.9F, 0.9F, 0.9F};
+    const std::array<float, 4> even{0.4F, 0.4F, 0.4F, 0.4F};
+    // The third request's drafts survive a quarter as often as its drafter says.
+    const std::array<SharedRoundPlanner::Row, 3> rows{{{sure}, {doubtful}, {even, 0.25F}}};
+    std::array<std::uint32_t, 3> extents{};
+    const auto drafter = [](std::uint32_t) { return 0.001; };
+    auto cheap =
+        measured_rounds(3, 5, [](std::uint32_t r) { return 0.010 * (1.0 + 0.03 * r); }, drafter);
+    cheap.plan(rows, 4, extents);
+    require(extents[0] == 4, "a request sure of its drafts did not verify them all");
+    require(extents[1] == 0, "drafts after an unlikely first one were verified");
+    require(extents[2] == 0, "a request whose drafts fail verified them");
+
+    // Rounds that step up past eight rows, as a kernel's tile does, end at the tile: the drafts
+    // past it would not repay a round half as long again.
+    auto stepped =
+        measured_rounds(4, 5, [](std::uint32_t r) { return r <= 8 ? 0.010 : 0.015; }, drafter);
+    const std::array<SharedRoundPlanner::Row, 4> four{{{even}, {even}, {even}, {even}}};
+    std::array<std::uint32_t, 4> packed{};
+    const auto drafts = [&] { return std::accumulate(packed.begin(), packed.end(), 0U); };
+    stepped.plan(four, 4, packed);
+    require(drafts() == 4, "a plan passed the tile's rows");
+
+    // A context lookup's drafts share the tile with the drafter's: whole where the request's
+    // lookups hold, none where they keep failing.
+    const auto with_lookup = [&](float yield) {
+        const std::array<SharedRoundPlanner::Row, 4> mixed{
+            {{even}, {even}, {even}, {.yield = yield, .copied = 4}}};
+        stepped.plan(mixed, 4, packed);
+        require(drafts() == 4, "a lookup passed the tile's rows");
+        return packed[3];
+    };
+    require(with_lookup(2.0F) == 4, "a lookup that holds did not take its rows");
+    require(with_lookup(0.25F) == 0, "a lookup that keeps failing took rows from likelier drafts");
+
+    // An executor that verifies eight rows at most: a plan ends there, also where more would pay,
+    // and its rows go to the likeliest drafts.
+    auto narrow =
+        measured_rounds(3, 5, [](std::uint32_t r) { return 0.010 * (1.0 + 0.001 * r); }, drafter);
+    narrow.limit(8);
+    const std::array<SharedRoundPlanner::Row, 3> three{{{sure}, {even}, {even}}};
+    narrow.plan(three, 4, extents);
+    require(std::accumulate(extents.begin(), extents.end(), 0U) == 5, "a plan passed the limit");
+    require(extents[0] >= 3, "a limited plan did not take the likeliest drafts");
+
+    // Rows as dear as a round each: no draft repays its own.
+    auto dear = measured_rounds(3, 5, [](std::uint32_t r) { return 0.01 * r; }, drafter);
+    dear.plan(rows, 4, extents);
+    require(extents == std::array<std::uint32_t, 3>{}, "dear rows still carried drafts");
+}
+
+// Until a total of rows has run, its time follows the ones measured at startup: the plan ends at a
+// tile it has never passed, also once the requests' contexts make every round longer. It takes only
+// totals that the executor keeps a graph of.
+// A request whose drafts fail loses its rows, and gets them back after a while without them.
+void a_request_without_drafts_tries_them_again() {
+    SharedRoundPlanner planner;
+    for (const std::uint32_t rows : {2U, 4U, 8U, 16U}) { planner.seed(rows, 0.010 + 0.0008 * rows); }
+    for (int i = 0; i < 3; ++i) { planner.observe(4, 4, 1, 0.002, 8, 0.0164); }
+    const std::array<float, 1> likely{0.6F};
+    DraftYield failing;
+    const auto drafts = [&] {
+        const std::array<SharedRoundPlanner::Row, 4> rows{
+            {{.probabilities = likely, .yield = failing.ratio()}, {likely}, {likely}, {likely}}};
+        std::array<std::uint32_t, 4> extents{};
+        planner.plan(rows, 1, extents);
+        return extents;
+    };
+    require(drafts()[0] == 1, "a new request took no drafts");
+    int kept = 0;
+    while (drafts()[0] != 0 && ++kept < 100) { failing.observe(likely[0], 0); }
+    require(kept < 100, "a request whose drafts fail kept its rows");
+    int out = 0;
+    while (drafts()[0] == 0 && ++out < 100) { failing.skip(); }
+    require(out > 0 && out < 32, "a request that lost its drafts did not try them again");
+    DraftYield good;
+    for (int i = 0; i < 100; ++i) { good.observe(1.0F, 2); }
+    const float before = good.ratio();
+    good.skip();
+    require(good.ratio() == before, "a round without drafts lowered a good yield");
+}
+
+// Where a copy whose half survives pays no row, its request's next copies are tried as certain
+// ones.
+void copies_left_out_are_tried_again() {
+    SharedRoundPlanner planner;
+    planner.limit(8);
+    // Of four requests, a row that adds 12.5% to the tokens adds 16% to the time.
+    for (const std::uint32_t rows : {4U, 5U, 6U, 7U, 8U}) {
+        planner.seed(rows, 0.010 + 0.0016 * (rows - 4));
+    }
+    DraftYield yield;
+    const auto taken = [&] {
+        const std::array<SharedRoundPlanner::Row, 4> rows{
+            {{.yield = yield.copy_yield(), .copied = 1}, {}, {}, {}}};
+        std::array<std::uint32_t, 4> extents{};
+        planner.plan(rows, 0, extents);
+        if (extents[0] == 0) { yield.leave_out(); }
+        return extents[0] != 0;
+    };
+    require(!yield.rests() && !taken(), "a copy took a row it does not pay");
+    require(yield.rests(), "the drafter did not get the rows of a request whose copy pays none");
+    int out = 1;
+    while (yield.rests() && ++out < 100) { yield.rest(); }
+    require(out > 2 && out < 32, "a request whose copies were left out did not try them again");
+    require(taken(), "a copy tried again took no row");
+    yield.observe_copy(1.0F, 0);
+    require(!yield.rests() && !taken(), "a copy that failed was tried as a certain one again");
+
+    // Without a drafter every match asks the plan.
+    out = 0;
+    while (!taken() && ++out < 100) {}
+    require(out < 32, "a request without a drafter did not try its copies again");
+    for (int i = 0; i < 100; ++i) {
+        yield.observe_copy(0.5F, 1);
+        require(taken(), "copies that survive lost their rows");
+    }
+    require(yield.ratio() > 1.8F, "copies that survive did not raise their yield");
+}
+
+void a_shared_round_starts_from_the_startup_times() {
+    const std::array<float, 7> drafts{0.6F, 0.6F, 0.6F, 0.6F, 0.6F, 0.6F, 0.6F};
+    const auto total = [&](SharedRoundPlanner& planner, std::size_t requests, std::uint32_t asked) {
+        const std::vector<SharedRoundPlanner::Row> rows(
+            requests, SharedRoundPlanner::Row{std::span<const float>(drafts).first(asked)});
+        std::vector<std::uint32_t> extents(requests);
+        planner.plan(rows, asked, extents);
+        return static_cast<std::uint32_t>(requests) +
+               std::accumulate(extents.begin(), extents.end(), 0U);
+    };
+    SharedRoundPlanner planner;
+    for (const std::uint32_t rows : kSharedRoundTotals) {
+        planner.seed(rows, rows <= 16 ? 0.010 : 0.016);
+    }
+    require(total(planner, 8, 3) == 16, "a first round passed the tile measured at startup");
+    for (int round = 0; round < 4; ++round) { planner.observe(8, 8, 3, 0.001, 16, 0.020); }
+    require(total(planner, 8, 3) == 16, "longer rounds moved the plan off the tile");
+    for (std::size_t requests = 2; requests <= SharedRoundPlanner::kMaximumRequests; ++requests) {
+        for (std::uint32_t asked = 1; asked <= 7; ++asked) {
+            SharedRoundPlanner cheap;
+            const std::uint32_t rows = total(cheap, requests, asked);
+            require(std::find(kSharedRoundTotals.begin(), kSharedRoundTotals.end(), rows) !=
+                        kSharedRoundTotals.end(),
+                    "a plan took a total of rows that no round keeps");
+        }
+    }
+}
+
+// The first rounds of a total load its kernels and capture its graph: neither keeps a plan off it.
+void a_total_is_priced_by_its_replays() {
+    SharedRoundCosts costs;
+    for (const double seconds : {0.120, 0.090, 0.012}) { costs.observe(12, seconds); }
+    require(costs.seconds(12) == 0.012F, "a graph's capture stayed in its total's time");
+    costs.observe(12, 1.0);
+    require(costs.seconds(12) < 0.014F, "one delayed round doubled a total's time");
+    require(costs.seconds(13) == 0.0F, "a total without a graph had a time");
+}
+
+// The drafter is asked for as many drafts as repay its pass: more while the last one does, fewer once
+// the drafts stop surviving, and no deeper where every draft makes its pass much longer.
+void a_shared_round_asks_for_drafts_that_repay_the_pass() {
+    const auto verify = [](std::uint32_t r) { return 0.010 * (1.0 + 0.03 * r); };
+    const auto run = [&](SharedRoundPlanner& planner, float survival, int rounds, auto&& draft) {
+        std::array<float, 7> drafts{};
+        drafts.fill(survival);
+        std::array<std::uint32_t, 2> extents{};
+        for (int round = 0; round < rounds; ++round) {
+            const std::uint32_t asked = planner.ask(2, 2, 7);
+            require(asked >= 1 && asked <= 7, "the drafts asked for pass their bound");
+            const std::array<SharedRoundPlanner::Row, 2> rows{
+                {{std::span<const float>(drafts).first(asked)},
+                 {std::span<const float>(drafts).first(asked)}}};
+            planner.plan(rows, asked, extents);
+            const std::uint32_t total = 2 + extents[0] + extents[1];
+            planner.observe(2, 2, asked, draft(asked), total, verify(total));
+        }
+        return planner.ask(2, 2, 7);
+    };
+    const auto cheap = [](std::uint32_t asked) { return 0.001 + 0.00002 * asked; };
+    SharedRoundPlanner planner;
+    require(planner.ask(2, 2, 7) < 7 && planner.ask(2, 2, 2) == 2 && planner.ask(2, 2, 0) == 0,
+            "a first round asked for every draft or passed a cap");
+    require(run(planner, 0.95F, 200, cheap) == 7, "drafts that survive did not deepen the pass");
+    require(run(planner, 0.05F, 400, cheap) <= 2, "drafts that fail kept the pass deep");
+    require(planner.ask(3, 3, 7) == SharedRoundPlanner{}.ask(3, 3, 7),
+            "rounds of two requests decided for three");
+    SharedRoundPlanner dear;
+    require(run(dear, 0.95F, 400, [](std::uint32_t asked) { return 0.030 * asked; }) <= 2,
+            "a pass far longer than its drafts repay was asked for");
+
+    // A pass that steps up after its first draft, where a kernel takes another route: past the step
+    // each draft repays its own rows, but one draft before it commits tokens faster than any of them.
+    const auto stepped = [](std::uint32_t asked) { return asked == 1 ? 0.002 : 0.008; };
+    SharedRoundPlanner planned;
+    require(run(planned, 0.6F, 200, stepped) <= 2, "a plan stayed past the step of the pass");
+    std::array<std::uint32_t, 8> asked{};
+    for (int round = 0; round < 80; ++round) {
+        run(planned, 0.6F, 1, stepped);
+        ++asked[planned.ask(2, 2, 7)];
+    }
+    require(asked[1] >= 60, "a plan asked for the drafts past a step that they do not repay");
+    require(run(planned, 0.97F, 200, stepped) > 2, "drafts that survive did not pass the step");
+
+    // Requests whose lookups propose beside one that drafts: its pass is timed as well.
+    SharedRoundPlanner mixed;
+    const std::array<float, 7> sure{0.95F, 0.95F, 0.95F, 0.95F, 0.95F, 0.95F, 0.95F};
+    std::uint32_t deepest = 0;
+    for (int round = 0; round < 200; ++round) {
+        const std::uint32_t drafts = mixed.ask(2, 1, 7);
+        deepest                    = std::max(deepest, drafts);
+        const std::array<SharedRoundPlanner::Row, 2> rows{
+            {{.copied = 4}, {std::span<const float>(sure).first(drafts)}}};
+        std::array<std::uint32_t, 2> extents{};
+        mixed.plan(rows, drafts, extents);
+        const std::uint32_t total = 2 + extents[0] + extents[1];
+        mixed.observe(2, 1, drafts, cheap(drafts), total, verify(total));
+    }
+    require(deepest == 7, "a request that drafts beside a lookup was kept at the first drafts");
 }
 
 // Steps of a lone request under the gate: a round commits `round_tokens` in `round_seconds`, a plain
@@ -590,10 +945,19 @@ int main() {
         survival_follows_acceptance();
         costs_are_measured_then_scaled();
         the_controller_widens_and_narrows();
+        startup_times_price_the_widths();
+        an_avoided_width_does_not_block_a_wider_one();
+        copies_widen_a_round_only_where_they_repay_it();
         costs_follow_the_context();
         the_masked_width_follows_survival_and_cost();
         the_packed_plan_spends_rows_on_survival();
         a_cut_row_probes_its_first_draft();
+        a_shared_round_takes_the_likeliest_drafts();
+        a_request_without_drafts_tries_them_again();
+        copies_left_out_are_tried_again();
+        a_shared_round_starts_from_the_startup_times();
+        a_total_is_priced_by_its_replays();
+        a_shared_round_asks_for_drafts_that_repay_the_pass();
         the_gate_runs_the_faster_mode();
         fresh_rounds_answer_a_plain_probe();
         the_batch_gate_keeps_a_mode_per_request_count();

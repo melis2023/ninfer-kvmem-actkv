@@ -11,6 +11,7 @@ from tools.convert.sources.gguf import TYPE_BF16, TYPE_F32, GGUFFile, write_gguf
 TYPE_Q4_0 = 2
 TYPE_Q8_0 = 8
 TYPE_Q5_K = 13
+TYPE_NVFP4 = 40
 
 HIDDEN, VOCAB, HEADS, KV_HEADS, HEAD_DIM = 256, 512, 4, 2, 32
 WIDTH, EXPERTS, EXPERT_WIDTH, SHARED = 512, 4, 256, 256
@@ -54,6 +55,12 @@ def _q5_k(generator, rows, columns):
     return blocks.reshape(rows, -1)
 
 
+def _nvfp4(generator, rows, columns):
+    blocks = generator.integers(0, 256, size=(rows, columns // 64, 36), dtype=np.uint8)
+    blocks[:, :, :4] = generator.integers(1, 0x7F, size=(rows, columns // 64, 4))
+    return blocks.reshape(rows, -1)
+
+
 def _gguf_kv(**overrides):
     f = "flint."
     kv = {
@@ -74,10 +81,12 @@ def _gguf_kv(**overrides):
     return kv
 
 
-def _release(tmp_path, kv=None, up=None):
+def _release(tmp_path, kv=None, up=None, factors=None):
     """A three-block Flint release (dense full, MoE sliding, MoE full): the HF text files and a
     GGUF in llama.cpp's naming. Block 2's experts are Q5_K, everything else Q8_0, but the `up`
-    matrices Q4_0 on request, as a mixed-format GGUF stores them."""
+    matrices Q4_0 on request, as a mixed-format GGUF stores them. With `factors` every matrix but
+    the token table is NVFP4 beside its `.scale`: factors(name, count) gives the values, or None to
+    leave the matrix as it is without them."""
     hf = tmp_path / "hf"
     hf.mkdir()
     (hf / "config.json").write_text(json.dumps(_hf_config()))
@@ -96,6 +105,13 @@ def _release(tmp_path, kv=None, up=None):
     def block(name, shape, rows, kind=TYPE_Q8_0):
         if up == TYPE_Q4_0 and ".ffn_up" in name:
             rows, kind = _q4_0(generator, len(rows), HIDDEN), TYPE_Q4_0
+        count = shape[0] if len(shape) == 3 else 1
+        values = factors(name, count) if factors and name != "token_embd.weight" else None
+        if values is not None:
+            rows, kind = _nvfp4(generator, len(rows), shape[-1]), TYPE_NVFP4
+            values = np.asarray(values, dtype=np.float32)
+            stored[name.replace(".weight", ".scale")] = values
+            tensors.append((name.replace(".weight", ".scale"), (count,), TYPE_F32, values.tobytes()))
         tensors.append((name, shape, kind, rows.tobytes()))
         stored[name] = rows
 
@@ -248,3 +264,92 @@ def test_gate_and_up_in_different_formats_are_banks_and_matrices_of_their_own(tm
                 binding = bindings[name + part]
                 assert (artifact.read_object(binding["object"])
                         == stored[tensor.format(part)].tobytes())
+
+
+def test_nvfp4_factors_go_into_the_config_and_the_expert_table(tmp_path):
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    def factors(name, count):
+        # Q, K and V share a factor; block 0's gate and up rows do not.
+        seed = {"attn_k": 3, "attn_v": 3, "attn_q": 3, "ffn_gate": 5, "ffn_up": 7}
+        first = seed.get(name.split(".")[-2], 11)
+        return [first * 1.1e-6 * (1 + e) for e in range(count)]
+
+    hf, path, stored = _release(tmp_path, factors=factors)
+    output = tmp_path / "flint.ninfer"
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf:
+        model = flint.build_model(base, gguf)
+        recipe = Recipe(model)
+        flint.flint_gguf(model, recipe, {"base": base, "gguf": gguf})
+        convert(model, recipe, output, device="cpu", rows_per_chunk=96)
+    with Artifact(output) as artifact:
+        directory = artifact.directory
+        config, bindings = directory.components["text"]["config"], directory.bindings
+        named = config["matrix_multipliers"]
+        for name, tensor in (("text/output_head", "output"),
+                             ("text/layers/1/attention/key", "blk.1.attn_k"),
+                             ("text/layers/0/mlp/gate", "blk.0.ffn_gate"),
+                             ("text/layers/0/mlp/up", "blk.0.ffn_up"),
+                             ("text/layers/2/moe/shared_down", "blk.2.ffn_down_shexp")):
+            assert np.float32(named[name]) == stored[tensor + ".scale"][0]
+        assert "text/token_embedding" not in named
+        assert not any(name.endswith(("moe/gate_up", "moe/down")) for name in named)
+        # One factor keeps Q, K and V one stored parent; two keep gate and up apart.
+        assert "object" not in bindings["text/layers/1/attention/key"]
+        assert (artifact.read_object(bindings["text/layers/0/mlp/gate"]["object"])
+                == stored["blk.0.ffn_gate.weight"].tobytes())
+        assert config["expert_scales"] == [1, 2]
+        for layer in (1, 2):
+            table = np.frombuffer(artifact.read_object(
+                bindings[f"text/layers/{layer}/moe/expert_scales"]["object"]), dtype=np.float32)
+            expected = np.stack([stored[f"blk.{layer}.ffn_{bank}_exps.scale"]
+                                 for bank in ("gate", "up", "down")], axis=1)
+            assert np.array_equal(table.reshape(EXPERTS, 3), expected)
+
+
+def test_blocks_of_other_formats_have_no_expert_factors(tmp_path):
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    hf, path, _ = _release(tmp_path, factors=lambda name, count: (
+        None if name.startswith("blk.2.") and "exps" in name else [2e-6] * count))
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf:
+        model = flint.build_model(base, gguf)
+    assert model.config["expert_scales"] == [1]
+    assert "text/layers/1/moe/expert_scales" in model.parameters
+    assert "text/layers/2/moe/expert_scales" not in model.parameters
+
+
+def test_expert_factors_beside_a_bank_of_another_format_are_refused(tmp_path):
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    hf, path, _ = _release(tmp_path, factors=lambda name, count: (
+        None if name == "blk.2.ffn_down_exps.weight" else [2e-6] * count))
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf:
+        with pytest.raises(ValueError, match="block 2"):
+            flint.build_model(base, gguf)
+
+
+def test_an_expert_factor_that_is_not_positive_is_refused(tmp_path):
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    hf, path, _ = _release(tmp_path, factors=lambda name, count: [
+        0.0 if "exps" in name and e == 2 else 1e-6 for e in range(count)])
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf:
+        with pytest.raises(ValueError, match="positive"):
+            flint.build_model(base, gguf)
+
+
+def test_an_expert_pruned_gguf_takes_its_own_expert_count(tmp_path):
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    hf, path, _ = _release(tmp_path)
+    (hf / "config.json").write_text(json.dumps(_hf_config(num_experts=2 * EXPERTS)))
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf:
+        assert flint.build_model(base, gguf).config["num_experts"] == EXPERTS
+        (hf / "config.json").write_text(json.dumps(_hf_config(num_experts=EXPERTS - 1)))
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf:
+        with pytest.raises(ValueError, match="pruning"):
+            flint.build_model(base, gguf)

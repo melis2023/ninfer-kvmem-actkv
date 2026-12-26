@@ -1,10 +1,12 @@
 #include "text/jinja.h"
 
+#include "text/exact_json.h"
 #include "text/unicode.h"
 
 #include <jinja/parser.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <exception>
 #include <stdexcept>
 #include <unordered_map>
@@ -35,8 +37,14 @@ jinja::value convert(const nlohmann::ordered_json& input, const std::string& poi
         result = mk_val<value_float>(input.get<double>());
     else if (input.is_number_unsigned()) {
         const auto number = input.get<std::uint64_t>();
-        if (number > INT64_MAX) throw std::invalid_argument("Template integer exceeds int64");
-        result = mk_val<value_int>(static_cast<std::int64_t>(number));
+        result = number > INT64_MAX ? mk_val<value_int>(std::to_string(number))
+                                    : mk_val<value_int>(static_cast<std::int64_t>(number));
+    } else if (const auto number = exact_number(input)) {
+        // Python reads a decimal into a double too.
+        result =
+            number->find_first_of(".eE") == std::string_view::npos
+                ? value(mk_val<value_int>(std::string(*number)))
+                : value(mk_val<value_float>(std::strtod(std::string(*number).c_str(), nullptr)));
     } else if (input.is_number_integer())
         result = mk_val<value_int>(input.get<std::int64_t>());
     else if (input.is_string())
@@ -113,7 +121,7 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
                                                 tags, literal));
         }
         jinja::runtime runtime(context);
-        const auto rendered = jinja::runtime::gather_string_parts(runtime.execute(impl_->program));
+        const auto rendered = runtime.execute(impl_->program);
         TemplateOutput result;
         for (const auto& part : rendered->val_str.parts) {
             const auto begin = result.text.size();

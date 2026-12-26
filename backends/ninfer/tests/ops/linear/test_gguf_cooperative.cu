@@ -1,13 +1,20 @@
 #include "ops/linear/gguf/ggml_bridge_vec.cuh"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/common/device_route.h"
+#include "calibration/route_catalog.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <random>
+#include <set>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -265,8 +272,8 @@ void moe_product_case(int k) {
     const int groups = (rows + per_block - 1) / per_block;
     ninfer::ops::DeviceRouteProfile profile;
     profile.hardware_class = "test";
-    constexpr const char* route_key =
-        Type == GGML_TYPE_Q4_K ? "gguf_moe_vector/q4_k" : "gguf_moe_vector/q6_k";
+    const std::string route_key(
+        vec::moe_loads_key<Type>(Fused ? vec::MoeProduct::Fused : vec::MoeProduct::Up));
     profile.routes[route_key] = {{T, "scalar"}};
     ninfer::ops::install_device_route_profile(
         std::make_shared<const ninfer::ops::DeviceRouteProfile>(profile));
@@ -339,7 +346,7 @@ void moe_product_case(int k) {
 
 template <ggml_type Type>
 void moe_products() {
-    for (const int k : {256, 768}) {
+    for (const int k : {256, 768, 1024, 1280}) {
         moe_product_case<Type, 1, false>(k);
         moe_product_case<Type, 2, false>(k);
         moe_product_case<Type, 4, false>(k);
@@ -351,78 +358,210 @@ void moe_products() {
     }
 }
 
+constexpr vec::MoeProduct kProducts[] = {vec::MoeProduct::Up, vec::MoeProduct::Fused,
+                                         vec::MoeProduct::Down};
+
+template <int Type>
+void add_moe_keys(std::vector<std::string_view>& keys) {
+    constexpr auto type = static_cast<ggml_type>(Type);
+    for (const vec::MoeProduct product : kProducts) {
+        for (const std::string_view key :
+             {vec::moe_loads_key<type>(product), vec::moe_columns_key<type>(false, product),
+              vec::kSpreadForm<type> ? vec::moe_columns_key<type>(true, product)
+                                     : std::string_view{}}) {
+            if (!key.empty()) { keys.push_back(key); }
+        }
+    }
+}
+
+template <int... Types>
+std::vector<std::string_view> moe_keys(std::integer_sequence<int, Types...>) {
+    std::vector<std::string_view> keys;
+    (add_moe_keys<Types>(keys), ...);
+    return keys;
+}
+
+// The keys that moe_launch asks a device profile for, over every block type, row form and product,
+// are those that calibration measures on each card, one for each.
+void moe_keys_are_calibrated() {
+    using ninfer::ops::DeviceTier;
+    const auto keys = moe_keys(std::make_integer_sequence<int, GGML_TYPE_COUNT>{});
+    const std::set<std::string_view> asked(keys.begin(), keys.end());
+    if (asked.size() != keys.size()) {
+        throw std::runtime_error("two products over routed experts share a route key");
+    }
+    for (const DeviceTier tier : {DeviceTier::Pascal, DeviceTier::Volta, DeviceTier::Turing,
+                                  DeviceTier::Ampere, DeviceTier::Blackwell}) {
+        std::set<std::string_view> measured;
+        for (const auto& entry : ninfer::calibration::calibration_route_catalog(tier)) {
+            if (entry.key.starts_with("gguf_moe_columns/") ||
+                entry.key.starts_with("gguf_moe_vector/")) {
+                measured.insert(entry.key);
+            }
+        }
+        if (measured != asked) {
+            throw std::runtime_error("the route catalog's keys of the products over routed experts "
+                                     "are not those their launch asks for");
+        }
+    }
+}
+
+void install(const ninfer::ops::DeviceRouteProfile& profile) {
+    ninfer::ops::install_device_route_profile(
+        std::make_shared<const ninfer::ops::DeviceRouteProfile>(profile));
+}
+
+// How moe_launch runs `product` over rows of `k` values under the installed profile, in a call that
+// asks for `chunk` columns a pass and routes `tokens` tokens' eight pairs each to at most `experts`
+// experts.
+template <ggml_type Type>
+vec::MoeSchedule schedule_of(vec::MoeProduct product, int k, int chunk, int experts = 64,
+                             int tokens = 8) {
+    unsigned long long sums = 0;
+    MoeVecArgs args{};
+    args.k         = k;
+    args.per_token = 8;
+    args.pairs     = tokens * args.per_token;
+    args.weighted = product == vec::MoeProduct::Down ? &sums : nullptr;
+    return vec::moe_schedule<Type>(args, experts, product == vec::MoeProduct::Fused, chunk);
+}
+
+template <ggml_type Type>
+bool cooperative_experts(int chunk) {
+    return std::any_of(std::begin(kProducts), std::end(kProducts), [&](vec::MoeProduct product) {
+        return schedule_of<Type>(product, 2048, chunk).cooperative;
+    });
+}
+
+// A profile's route for one product over routed experts leaves the others at the compiled one, for
+// the columns a pass and for the loads, which are those of the columns that the product then runs.
+template <ggml_type Type>
+void moe_schedules() {
+    constexpr bool loads = Type == GGML_TYPE_Q4_K || Type == GGML_TYPE_Q6_K;
+    // Rows of whole passes over 32 slices, and rows with slices past them.
+    for (const int k : {2048, 2304}) {
+        for (const vec::MoeProduct routed : kProducts) {
+            ninfer::ops::DeviceRouteProfile profile;
+            const std::string columns(vec::moe_columns_key<Type>(k % 1024 != 0, routed));
+            profile.routes[columns] = {{4, "one"}, {8, ""}};
+            if constexpr (loads) {
+                const std::string key(vec::moe_loads_key<Type>(routed));
+                profile.routes[key] = {{1, "cooperative"}, {8, "scalar"}};
+            }
+            install(profile);
+            for (const vec::MoeProduct product : kProducts) {
+                const bool own = product == routed;
+                for (const int chunk : {1, 2, 4, 8}) {
+                    const vec::MoeSchedule got = schedule_of<Type>(product, k, chunk);
+                    const int want             = own && chunk <= 4 ? 1 : chunk;
+                    if (got.columns != want || got.cooperative != (loads && own && want == 1)) {
+                        throw std::runtime_error("a route of one product over routed experts "
+                                                 "changed another, or missed its own");
+                    }
+                    // A rank of --tensor-parallel that holds fewer experts than the call has pairs.
+                    if (schedule_of<Type>(product, k, chunk, 43).columns != want) {
+                        throw std::runtime_error("a rank's part of a sparse call lost its route");
+                    }
+                    // Tokens that share experts, as a shared expert's do, share their rows.
+                    if (schedule_of<Type>(product, k, chunk, 8).columns != chunk) {
+                        throw std::runtime_error("a route of sparse calls split a dense one");
+                    }
+                    // Calls wider than the measured ones, still of fewer pairs than experts.
+                    for (const int tokens : {9, 32, 64}) {
+                        if (schedule_of<Type>(product, k, chunk, 512, tokens).columns != chunk) {
+                            throw std::runtime_error("a route of short calls split a wide one");
+                        }
+                    }
+                }
+            }
+            // The up launch of a pair of two block types runs as the fused launch of a pair of one.
+            const float gate = 0;
+            MoeVecArgs apart{};
+            apart.k         = k;
+            apart.per_token = 8;
+            apart.pairs     = 32;
+            apart.gate      = &gate;
+            if (vec::moe_schedule<Type>(apart, 32, false, 4).columns !=
+                (routed == vec::MoeProduct::Fused ? 1 : 4)) {
+                throw std::runtime_error("a gated up product left the fused product's route");
+            }
+            // Rows shorter than a pass over 32 slices have no loads to share.
+            if constexpr (loads) {
+                if (schedule_of<Type>(routed, 768, 1).cooperative) {
+                    throw std::runtime_error("rows without a whole lane pass took shared loads");
+                }
+            }
+        }
+    }
+    ninfer::ops::install_device_route_profile(nullptr);
+}
+
 template <ggml_type Type>
 void route_dispatch() {
     using ninfer::ops::DeviceRouteProfile;
-    using ninfer::ops::install_device_route_profile;
     using Family = vec::VectorFamily;
     constexpr const char* dense_key = Type == GGML_TYPE_Q4_K ? "gguf_vector/q4_k" : "gguf_vector/q6_k";
-    constexpr const char* moe_key = Type == GGML_TYPE_Q4_K ? "gguf_moe_vector/q4_k" : "gguf_moe_vector/q6_k";
     constexpr const char* up_key = Type == GGML_TYPE_Q4_K ? "gguf_moe_up/q4_k" : "gguf_moe_up/q6_k";
     DeviceRouteProfile profile;
     profile.hardware_class = "test";
     for (int width = 1; width <= 8; ++width) {
         profile.routes[dense_key] = {{width, "cooperative"}};
-        install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
+        install(profile);
         if (!vec::cooperative_loads<Type, Family::Dense>(width) ||
-            vec::cooperative_loads<Type, Family::Moe>(width) ||
-            vec::cooperative_loads<Type, Family::MoeUp>(width)) {
+            vec::cooperative_loads<Type, Family::MoeUp>(width) ||
+            cooperative_experts<Type>(width)) {
             throw std::runtime_error("a dense profile enabled the wrong GGUF vector family");
         }
         profile.routes[dense_key] = {{width, "scalar"}};
-        install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
+        install(profile);
         if (vec::cooperative_loads<Type, Family::Dense>(width)) {
             throw std::runtime_error("a scalar dense profile selected cooperative decoding");
         }
     }
+    profile.routes.clear();
+    for (const vec::MoeProduct product : kProducts) {
+        profile.routes[std::string(vec::moe_loads_key<Type>(product))] = {{8, "cooperative"}};
+    }
+    install(profile);
     for (const int width : {1, 2, 4, 8}) {
-        profile.routes.clear();
-        profile.routes[moe_key] = {{width, "cooperative"}};
-        install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
-        if (!vec::cooperative_loads<Type, Family::Moe>(width) ||
+        if (!cooperative_experts<Type>(width) ||
             vec::cooperative_loads<Type, Family::Dense>(width) ||
             vec::cooperative_loads<Type, Family::MoeUp>(width)) {
             throw std::runtime_error("a MoE profile enabled the wrong GGUF vector family");
-        }
-        profile.routes[moe_key] = {{width, "scalar"}};
-        install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
-        if (vec::cooperative_loads<Type, Family::Moe>(width)) {
-            throw std::runtime_error("a scalar MoE profile selected cooperative decoding");
         }
     }
     for (const int width : {1, 2, 4}) {
         profile.routes.clear();
         profile.routes[up_key] = {{width, "cooperative"}};
-        install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
+        install(profile);
         if (!vec::cooperative_loads<Type, Family::MoeUp>(width) ||
             vec::cooperative_loads<Type, Family::Dense>(width) ||
-            vec::cooperative_loads<Type, Family::Moe>(width)) {
+            cooperative_experts<Type>(width)) {
             throw std::runtime_error("a MoE-up profile enabled the wrong GGUF vector family");
         }
         profile.routes[up_key] = {{width, "scalar"}};
-        install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
+        install(profile);
         if (vec::cooperative_loads<Type, Family::MoeUp>(width)) {
             throw std::runtime_error("a scalar MoE-up profile selected cooperative decoding");
         }
     }
     profile.routes[dense_key] = {{8, "unsupported"}};
-    profile.routes[moe_key] = {{8, "unsupported"}};
     profile.routes[up_key] = {{8, "unsupported"}};
-    install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
+    for (const vec::MoeProduct product : kProducts) {
+        profile.routes[std::string(vec::moe_loads_key<Type>(product))] = {{8, "unsupported"}};
+    }
+    install(profile);
     if (vec::cooperative_loads<Type, Family::Dense>(1) ||
-        vec::cooperative_loads<Type, Family::Dense>(8) ||
-        vec::cooperative_loads<Type, Family::Moe>(8) ||
+        vec::cooperative_loads<Type, Family::Dense>(8) || cooperative_experts<Type>(8) ||
         vec::cooperative_loads<Type, Family::MoeUp>(8) ||
         vec::cooperative_loads<Type, Family::Dense>(0) ||
         vec::cooperative_loads<Type, Family::Dense>(9) ||
-        vec::cooperative_loads<Type, Family::Moe>(3) ||
-        vec::cooperative_loads<Type, Family::MoeUp>(8)) {
+        vec::cooperative_loads<Type, Family::MoeUp>(3)) {
         throw std::runtime_error("unsupported cooperative profile route was selected");
     }
-    install_device_route_profile(nullptr);
-    if (vec::cooperative_loads<Type, Family::Dense>(1) ||
-        vec::cooperative_loads<Type, Family::Moe>(8) ||
-        vec::cooperative_loads<Type, Family::MoeUp>(8)) {
+    ninfer::ops::install_device_route_profile(nullptr);
+    if (vec::cooperative_loads<Type, Family::Dense>(1) || cooperative_experts<Type>(8) ||
+        vec::cooperative_loads<Type, Family::MoeUp>(4)) {
         throw std::runtime_error("cooperative route enabled without a profile");
     }
     if (vec::cooperative_loads<GGML_TYPE_Q5_K>(1)) {
@@ -564,20 +703,25 @@ void moe_decode_up_route() {
 }
 
 int main() {
-    int devices = 0;
-    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
-        std::cout << "SKIP: no usable CUDA device\n";
-        return 77;
-    }
     try {
+        // The route keys and the choices they steer, which need no device.
+        moe_keys_are_calibrated();
+        moe_schedules<GGML_TYPE_Q4_K>();
+        moe_schedules<GGML_TYPE_Q6_K>();
+        moe_schedules<GGML_TYPE_NVFP4>();
+        route_dispatch<GGML_TYPE_Q4_K>();
+        route_dispatch<GGML_TYPE_Q6_K>();
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+            std::cout << "SKIP: no usable CUDA device\n";
+            return 77;
+        }
         run<GGML_TYPE_Q4_K>();
         run<GGML_TYPE_Q6_K>();
         products<GGML_TYPE_Q4_K>();
         products<GGML_TYPE_Q6_K>();
         moe_products<GGML_TYPE_Q4_K>();
         moe_products<GGML_TYPE_Q6_K>();
-        route_dispatch<GGML_TYPE_Q4_K>();
-        route_dispatch<GGML_TYPE_Q6_K>();
         moe_decode_up_route<GGML_TYPE_Q4_K>();
         moe_decode_up_route<GGML_TYPE_Q6_K>();
         std::cout << "OK cooperative Q4_K/Q6_K, full and partial warps\n";

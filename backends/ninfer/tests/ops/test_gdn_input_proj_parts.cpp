@@ -1,7 +1,8 @@
-// The GDN input projection's part form over BF16 and row-split parts: a tensor-parallel rank's q, k,
-// value and z rows, each its own device object of any of those formats. Oracle: each output row is
-// the FP64 product of its part's decoded row; the output is BF16. One column writes a part's rows in
-// place; wider calls reach rows inside the q/k/value plane through a copy.
+// The GDN input projection's part form over BF16 and row-split parts: a tensor-parallel rank's q,
+// k, value and z rows, each its own device object of any of those formats; and over GGUF parts
+// beside BF16 ones, as mixed-format GGUFs store them. Oracle: each output row is the FP64 product
+// of its part's decoded row; the output is BF16. One column writes a part's rows in place; wider
+// calls reach rows inside the q/k/value plane through a copy.
 
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -10,6 +11,7 @@
 #include "core/qtype.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ops/direct_bf16_weight.h"
+#include "ops/gguf_q8_0_weight.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -30,8 +32,8 @@ namespace qw  = test::quantized_weight;
 namespace bfw = test::direct_bf16_weight;
 
 constexpr test::ReductionCriterion kCriterion{1.0 / 256.0, 0.0, test::kBf16GrossRelativeFloor};
-// Ternary parts on the integer route quantise x to int8 per token and 64-k group: the A8 activation
-// allowance of the Linear suites.
+// GGUF parts, and ternary ones on the integer route, quantise x to int8 per token and 32- or 64-k
+// group: the A8 activation allowance of the Linear suites.
 constexpr test::ReductionCriterion kA8Criterion{0.04, 0.0, 0.06};
 constexpr std::int32_t kHidden = 2048;
 
@@ -51,6 +53,14 @@ struct Part {
             }
             device = DeviceBuffer(host.bits.size() * sizeof(std::uint16_t));
             device.copy_from_host(host.bits.data(), device.bytes);
+            part.weight = host.device_weight(device.p);
+            return;
+        }
+        if (qtype == QType::GGUF_Q8_0) {
+            const test::gguf_q8_0::HostWeight host(n, kHidden, seed);
+            logical = host.logical;
+            device  = DeviceBuffer(host.payload.size());
+            device.copy_from_host(host.payload.data(), device.bytes);
             part.weight = host.device_weight(device.p);
             return;
         }
@@ -79,8 +89,7 @@ struct PartSpec {
 
 // A rank's 4 key heads of 128 (q and k 512 rows), 12 value heads (1536 rows in two parts) and z
 // (two parts), through the parts' one policy.
-int run_parts(const char* title, std::span<const PartSpec> specs, ops::LinearPolicy policy,
-              const test::ReductionCriterion& criterion) {
+int run_parts(const char* title, std::span<const PartSpec> specs, ops::LinearPolicy policy) {
     std::vector<Part> parts;
     parts.reserve(specs.size());
     for (const PartSpec& spec : specs) {
@@ -157,20 +166,29 @@ int run_parts(const char* title, std::span<const PartSpec> specs, ops::LinearPol
                 std::cerr << label << ": workspace query/execution mismatch\n";
                 ++failures;
             }
-            const auto compare = [&](const DeviceBuffer& device, std::int32_t n,
-                                     const std::vector<double>& reference, const char* name) {
-                std::vector<std::uint16_t> bits(static_cast<std::size_t>(n) * t);
-                device.copy_to_host(bits.data(), bits.size() * sizeof(std::uint16_t));
-                std::vector<double> got(bits.size());
-                for (std::size_t i = 0; i < got.size(); ++i) {
-                    got[i] = test::bf16_to_f32(bits[i]);
+            std::vector<std::uint16_t> qkv_bits(static_cast<std::size_t>(kQkv) * t);
+            std::vector<std::uint16_t> z_bits(static_cast<std::size_t>(kZ) * t);
+            qkv_device.copy_to_host(qkv_bits.data(), qkv_bits.size() * sizeof(std::uint16_t));
+            z_device.copy_to_host(z_bits.data(), z_bits.size() * sizeof(std::uint16_t));
+            // Every part by its own format's criterion.
+            for (std::size_t p = 0; p < parts.size(); ++p) {
+                const auto& part      = parts[p].part;
+                const bool qkv_part   = part.output == 0;
+                const auto& bits      = qkv_part ? qkv_bits : z_bits;
+                const auto& reference = qkv_part ? qkv_reference : z_reference;
+                const std::size_t n   = qkv_part ? kQkv : kZ;
+                std::vector<double> got, want;
+                for (std::int32_t column = 0; column < t; ++column) {
+                    for (std::int32_t row = part.row; row < part.row + part.weight.n; ++row) {
+                        const std::size_t at = static_cast<std::size_t>(column) * n + row;
+                        got.push_back(test::bf16_to_f32(bits[at]));
+                        want.push_back(reference[at]);
+                    }
                 }
-                return test::verify_reduction(label + " " + name, got,
-                                              std::span<const double>(reference.data(), got.size()),
-                                              criterion);
-            };
-            failures += compare(qkv_device, kQkv, qkv_reference, "qkv");
-            failures += compare(z_device, kZ, z_reference, "z");
+                const bool a8 = is_gguf(part.weight.qtype) || policy != ops::LinearPolicy::A16Only;
+                failures += test::verify_reduction(label + " part " + std::to_string(p), got, want,
+                                                   a8 ? kA8Criterion : kCriterion);
+            }
         }
     }
     std::cout << (failures == 0 ? "OK " : "FAIL ") << title << '\n';
@@ -200,13 +218,24 @@ int main() {
                                                     {QType::T2_G128_FP16, 768, 43U, 0, 1792},
                                                     {QType::T2_G128_FP16, 768, 47U, 1, 0},
                                                     {QType::T2_G128_FP16, 768, 53U, 1, 768}}};
+        // GGUF q, k and value rows beside BF16 z rows, and the other way round; the blocks quantize
+        // x to int8 as llama.cpp does.
+        constexpr std::array<PartSpec, 3> kBlocksAndGate{{{QType::GGUF_Q8_0, 1024, 59U, 0, 0},
+                                                          {QType::GGUF_Q8_0, 1536, 61U, 0, 1024},
+                                                          {QType::BF16, 1536, 67U, 1, 0}}};
+        constexpr std::array<PartSpec, 4> kBlocksAndRows{{{QType::BF16, 512, 71U, 0, 0},
+                                                          {QType::GGUF_Q8_0, 512, 73U, 0, 512},
+                                                          {QType::BF16, 1536, 79U, 0, 1024},
+                                                          {QType::GGUF_Q8_0, 1536, 83U, 1, 0}}};
         int failures = 0;
-        failures += run_parts("gdn_input_proj native parts", kMixed, ops::LinearPolicy::A16Only,
-                              kCriterion);
-        failures += run_parts("gdn_input_proj ternary parts", kTernary, ops::LinearPolicy::A16Only,
-                              kCriterion);
-        failures += run_parts("gdn_input_proj ternary parts A8", kTernary,
-                              ops::LinearPolicy::AllowA8Int, kA8Criterion);
+        failures += run_parts("gdn_input_proj blocks beside a BF16 gate", kBlocksAndGate,
+                              ops::LinearPolicy::A16Only);
+        failures += run_parts("gdn_input_proj blocks beside BF16 rows", kBlocksAndRows,
+                              ops::LinearPolicy::A16Only);
+        failures += run_parts("gdn_input_proj native parts", kMixed, ops::LinearPolicy::A16Only);
+        failures += run_parts("gdn_input_proj ternary parts", kTernary, ops::LinearPolicy::A16Only);
+        failures +=
+            run_parts("gdn_input_proj ternary parts A8", kTernary, ops::LinearPolicy::AllowA8Int);
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "gdn_input_proj native parts: " << error.what() << '\n';

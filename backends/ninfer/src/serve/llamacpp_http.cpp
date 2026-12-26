@@ -150,7 +150,7 @@ void HttpServer::handle_tokenize(const httplib::Request& req, httplib::Response&
             tokens.push_back(token);
         }
     }
-    res.set_content(dump(OutJson{{"tokens", std::move(tokens)}}), "application/json");
+    res.set_content(dump(OutJson{{"tokens", std::move(tokens)}}), kJsonType);
 }
 
 void HttpServer::handle_detokenize(const httplib::Request& req, httplib::Response& res) const {
@@ -169,7 +169,7 @@ void HttpServer::handle_detokenize(const httplib::Request& req, httplib::Respons
                                    static_cast<ninfer::TokenId>(token.get<std::int64_t>()));
         }
     }
-    res.set_content(dump(OutJson{{"content", std::move(content)}}), "application/json");
+    res.set_content(dump(OutJson{{"content", std::move(content)}}), kJsonType);
 }
 
 void HttpServer::handle_apply_template(const httplib::Request& req, httplib::Response& res) const {
@@ -178,7 +178,7 @@ void HttpServer::handle_apply_template(const httplib::Request& req, httplib::Res
     const ModelRegistry::Lease lease = lease_host_model(request.model, req);
     const std::string prompt         = lease.service().render_prompt(
         request.generation, [&req] { return client_disconnected(req); });
-    res.set_content(dump(OutJson{{"prompt", prompt}}), "application/json");
+    res.set_content(dump(OutJson{{"prompt", prompt}}), kJsonType);
 }
 
 void HttpServer::handle_rerank(const httplib::Request& req, httplib::Response& res) {
@@ -304,8 +304,7 @@ void HttpServer::handle_rerank(const httplib::Request& req, httplib::Response& r
         write_openai_error(res, error);
         return;
     }
-    res.set_content(make_rerank_response(request, std::move(scores), prompt_tokens),
-                    "application/json");
+    res.set_content(make_rerank_response(request, std::move(scores), prompt_tokens), kJsonType);
 }
 
 void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Response& res,
@@ -419,7 +418,7 @@ void HttpServer::handle_text_completion(const httplib::Request& req, httplib::Re
         set_lora_header(res, service->options().steering, request.generation);
         prepare_sse_response(res);
         res.set_chunked_content_provider(
-            "text/event-stream",
+            kEventStreamType,
             [service, stream, encoder, lifecycle, return_progress,
              live_timings](std::size_t, httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {

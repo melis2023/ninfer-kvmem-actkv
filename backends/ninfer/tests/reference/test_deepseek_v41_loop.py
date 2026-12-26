@@ -70,3 +70,55 @@ def test_loopcd_extrapolates_from_its_reference_pass(tmp_path):
     assert np.array_equal(looped[runs[1]], looped[runs[2]])
     assert not np.allclose(looped[runs[1]], looped[runs[0]])
     assert not np.allclose(looped[runs[3]], looped[runs[4]])
+
+
+def test_horizon_gates_follow_the_passes_left(tmp_path):
+    _, first, _, _ = _release(tmp_path, _gguf_kv(**KV), ratios=RATIOS)
+    plain = deepseek_v41_loop.LoopExport(_loop_export(tmp_path / "plain", sha=False))
+    export = _loop_export(tmp_path / "export", sha=False, horizon=((1, 0), (1, 1), (2, 0)))
+    loop = deepseek_v41_loop.LoopExport(export)
+    for (p, t), stem in {(1, 2): "p1_r0", (1, 3): "p1_r1", (2, 3): "p2_r0", (1, 4): "p1_r1",
+                         (2, 4): "p2_r0", (3, 4): "p2_r0"}.items():
+        for field, i in (("gs", 0), ("gm", 1)):
+            want = plain.entries[min(p, 2)][i] + loop.horizon[f"{stem}.{field}"]
+            assert np.array_equal(loop.entry(p, t)[i], want), (p, t)
+    # A run's passes do not depend on the other runs of the call.
+    runs = [(2, 0.0, "prev"), (3, 0.0, "prev")]
+    together = _logits(first, export, runs)
+    for run in runs:
+        assert np.array_equal(together[run], _logits(first, export, [run])[run])
+
+
+def _halted(tmp_path, form):
+    """The runs (T, omega, "prev", tau) of an export with a halting head of `form`: logits and the
+    passes each token kept."""
+    _, first, _, _ = _release(tmp_path, _gguf_kv(**KV), ratios=RATIOS)
+    export = _loop_export(tmp_path / "export", sha=False, halt=form)
+    runs = [(1, 0.0, "prev", 0.0), (2, 0.4, "prev", 0.0), (3, 0.4, "prev", 0.0),
+            (3, 0.4, "prev", 1e-9), (3, 0.4, "prev", 1 - 1e-12), (3, 0.4, "prev", 0.5)]
+    depths: dict = {}
+    with GGUFShards(first) as gguf:
+        ctx = deepseek_v41.Context(gguf, None, IDS, 1)
+        out = deepseek_v41_loop.looped(ctx, deepseek_v41_loop.LoopExport(export), runs, depths)
+    return runs, out, depths
+
+
+def test_a_halted_token_keeps_the_pass_it_reached(tmp_path):
+    runs, out, depths = _halted(tmp_path, {})
+    # Every token halted after the first pass is the base model; none halted runs every pass.
+    assert np.array_equal(out[runs[3]], out[runs[0]])
+    assert np.array_equal(out[runs[4]], out[runs[2]])
+    depth = depths[runs[5]]
+    assert len(set(depth.tolist())) > 1, depth
+    # The first token, which no other precedes, keeps what a run of its passes gives.
+    whole = {1: runs[0], 2: runs[1], 3: runs[2]}[int(depth[0])]
+    assert np.allclose(out[runs[5]][0], out[whole][0], rtol=1e-12, atol=1e-12)
+
+
+def test_a_head_halts_from_its_first_pass_on(tmp_path):
+    runs, out, depths = _halted(tmp_path, {"stream_softmax": False, "min_depth": 2})
+    # Every token halted as early as the head allows keeps the second pass, with its LoopCD.
+    assert depths[runs[3]].tolist() == [2] * len(IDS)
+    assert np.allclose(out[runs[3]][0], out[runs[1]][0], rtol=1e-12, atol=1e-12)
+    assert np.array_equal(out[runs[4]], out[runs[2]])
+    assert set(depths[runs[5]].tolist()) == {2, 3}, depths[runs[5]]

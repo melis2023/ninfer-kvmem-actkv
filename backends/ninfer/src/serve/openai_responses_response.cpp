@@ -1,6 +1,7 @@
 #include "serve/openai_responses.h"
 
 #include "serve/generation_service.h"
+#include "serve/json_dump.h"
 #include "serve/openai_common.h"
 
 #include <algorithm>
@@ -90,12 +91,12 @@ Json reasoning_summary(const OpenAIResponsesCreateRequest& request) {
     return Json::array({Json{{"type", "summary_text"}, {"text", kReasoningSummaryPlaceholder}}});
 }
 
-// Mirror raw reasoning into the opaque field requested by Harness. This is deliberately not
-// encryption; replayed prompt and cache semantics continue to come only from reasoning_text.
+// Mirror raw reasoning into the opaque field that clients such as Codex keep instead of
+// reasoning_text (parse_reasoning_item reads it back). This is deliberately not encryption.
 void add_reasoning_encrypted_content(Json& item, const OpenAIResponsesCreateRequest& request,
                                      const std::string& reasoning) {
     if (request.include_reasoning_encrypted_content) {
-        item["encrypted_content"] = reasoning;
+        item["encrypted_content"] = std::string(kReasoningMirror) + reasoning;
     }
 }
 
@@ -280,7 +281,7 @@ BuiltOpenAIResponse build_response(const std::string& id, std::int64_t created_a
 }
 
 std::string sse(const Json& event) {
-    return "event: " + event.at("type").get<std::string>() + "\n" + "data: " + event.dump() +
+    return "event: " + event.at("type").get<std::string>() + "\n" + "data: " + dump_response(event) +
            "\n\n";
 }
 

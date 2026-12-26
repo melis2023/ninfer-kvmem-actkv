@@ -578,10 +578,9 @@ void HttpServer::handle_decisions(const httplib::Request& req, httplib::Response
         }
         const DecisionExecutionResult result = execute_decisions(
             request, conversation ? &*conversation : nullptr, lease, req, protocol);
-        res.set_content(
-            make_decision_response(request, result.answers, result.input_tokens,
-                                   result.output_tokens),
-            "application/json");
+        res.set_content(make_decision_response(request, result.answers, result.input_tokens,
+                                               result.output_tokens),
+                        kJsonType);
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
     } catch (const std::exception& exception) {

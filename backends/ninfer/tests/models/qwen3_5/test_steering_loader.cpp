@@ -426,6 +426,18 @@ int main() {
             [&] { (void)load({}, both, ninfer::ControlVectorLayers{.first = 2, .last = 2}); },
             "holds no layer", "a layer range that steers nothing was accepted");
     }
+    {
+        // Dimensions of one after the first pad the same direction.
+        const auto padded =
+            write(dir, "cv_padded",
+                  control_vector({f32("direction.1", {kHidden, 1, 1, 1}, ramp(0.0F, 1.0F))}));
+        const q::Steering steering = load({}, {{.path = padded.string()}});
+        bool same                  = steering.layer_vectors.size() == 4 * kHidden;
+        for (std::uint32_t index = 0; same && index < kHidden; ++index) {
+            same = steering.layer_vectors[kHidden + index] == static_cast<float>(index);
+        }
+        failures += check(same, "a direction padded with dimensions of one was not read");
+    }
     const auto expect_vector_rejected = [&](const Gguf& gguf, const std::string& name,
                                             const std::string& fragment,
                                             const std::string& message) {
@@ -442,6 +454,9 @@ int main() {
     failures += expect_vector_rejected(
         control_vector({f32("direction.1", {kHidden - 1}, std::vector<float>(kHidden - 1, 1.0F))}),
         "cv_width", "the model's residual", "a control vector of the wrong width was accepted");
+    failures += expect_vector_rejected(
+        control_vector({f32("direction.1", {kHidden, 2}, std::vector<float>(2 * kHidden, 1.0F))}),
+        "cv_rows", "one-dimensional", "a control vector of two rows was accepted");
     failures += expect_vector_rejected(
         control_vector({half("direction.1", {kHidden}, ramp(0.0F, 1.0F), kF16)}), "cv_f16",
         "F32 tensor", "an F16 control vector was accepted");

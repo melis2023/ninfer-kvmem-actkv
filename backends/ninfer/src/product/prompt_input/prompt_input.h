@@ -9,6 +9,9 @@
 namespace ninfer::product {
 
 [[nodiscard]] PromptInput prompt_from_text(std::string text, std::optional<bool> enable_thinking);
+
+// The conversation of a messages file (docs/cli.md#structured-messages), in the file's order except
+// that the results of parallel tool calls take the order of the calls, as on the HTTP endpoints.
 [[nodiscard]] PromptInput prompt_from_messages(const std::filesystem::path& path,
                                                std::optional<bool> enable_thinking,
                                                bool vision_enabled);

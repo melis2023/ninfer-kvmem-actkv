@@ -9,6 +9,7 @@
 #include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
+#include "ninfer/engine_options.h"
 #include "text/unicode.h"
 #include "text/structured_output.h"
 
@@ -230,9 +231,8 @@ FrontendResources resources(const std::string& chat_template = thinking_toggle_t
     FrontendResources result;
     result.chat_template_jinja  = chat_template;
     const nlohmann::json tokens = nlohmann::json::array(
-        {added(1, "helloST"), added(2, "OPtail"), added(5, "}STOPgarbage"),
-         added(3, "thought</thi"),
-         added(4, "nk>\n\nanswer"), added(6, "<eos>", true), added(7, "<0.0 seconds>"),
+        {added(1, "helloST"), added(2, "OPtail"), added(5, "}STOPgarbage"), added(3, "thought"),
+         added(4, "</think>\n\nanswer"), added(6, "<eos>", true), added(7, "<0.0 seconds>"),
          added(8, std::string(kThinkingControlGuidance)), added(30, "user\n"),
          added(31, "assistant\n"), added(32, "\n"), added(248045, "<|im_start|>", true),
          added(248046, "<|im_end|>", true), added(248053, "<|vision_start|>", true),
@@ -1129,6 +1129,101 @@ int test_developer_role_without_template_support() {
     return failures;
 }
 
+// A template may write its generation prompt only behind some roles. The assistant's turn opens
+// behind any last message with what the template writes behind a user message, except where the
+// template leaves the final answer open and where it never writes a generation prompt.
+int test_generation_prompt_behind_any_message() {
+    using enum ninfer::ChatRole;
+    const auto rendered = [](const std::string& prompt, std::string_view end, auto... turns) {
+        const std::vector<fi::ChatMessage> messages{turns...};
+        return fi::CompiledChatTemplate::resolve(
+                   "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}"
+                   "{% if not loop.last or m.role != 'assistant' or " +
+                   std::string(end) + " %}<|im_end|>\n{% endif %}{% endfor %}" + prompt)
+            .render(messages, {.enable_thinking = false});
+    };
+    const auto system = chat_message(System, "s"), user = chat_message(User, "q"),
+               answer = chat_message(Assistant, "a"), tool = chat_message(Tool, "t");
+    constexpr std::string_view kOpener = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    const std::string opener           = "<|im_start|>assistant\n{% if enable_thinking %}<think>\n"
+                                         "{% else %}<think>\n\n</think>\n\n{% endif %}";
+    const std::string after_user =
+        "{% if add_generation_prompt and messages[-1].role == 'user' %}" + opener + "{% endif %}";
+    const std::string always = "{% if add_generation_prompt %}" + opener + "{% endif %}";
+
+    int failures = 0;
+    for (const std::string& prompt : {after_user, always}) {
+        const auto instruction = rendered(prompt, "true", system);
+        failures += check(
+            instruction.text == "<|im_start|>system\ns<|im_end|>\n" + std::string(kOpener) &&
+                !instruction.starts_in_reasoning &&
+                instruction.message_boundaries.back() == instruction.text.size() - kOpener.size(),
+            "no turn opened behind an instruction");
+        const auto answered = rendered(prompt, "true", user, answer);
+        failures +=
+            check(answered.text == "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\na"
+                                   "<|im_end|>\n" +
+                                       std::string(kOpener) &&
+                      answered.message_boundaries.back() == answered.text.size() - kOpener.size(),
+                  "no turn opened behind an answer");
+    }
+    failures += check(rendered(after_user, "false", user, answer).text.ends_with("assistant\na"),
+                      "a turn opened behind an answer that the template leaves open");
+    failures += check(rendered(after_user, "true", user, answer, tool)
+                          .text.ends_with("<|im_start|>tool\nt<|im_end|>\n"),
+                      "a turn opened behind a tool result, whose model turn may be open");
+    failures += check(rendered("", "true", user, answer).text.ends_with("assistant\na<|im_end|>\n"),
+                      "a turn opened for a template without a generation prompt");
+    return failures;
+}
+
+// A template may leave a developer message out without raising, everywhere or only after the first
+// message; the instruction then renders as the system message in its place. What the template does
+// with the text of a role it prints is its own matter.
+int test_developer_role_left_out() {
+    const auto compiled = [](std::string_view printed) {
+        return fi::CompiledChatTemplate::resolve(
+            "{% for m in messages %}{% if " + std::string(printed) +
+            " %}<|im_start|>{{ m.role }}\n{{ m.content|replace('<x>', '') }}<|im_end|>\n"
+            "{% endif %}{% endfor %}");
+    };
+    constexpr std::string_view kKnown = "m.role in ('system', 'user', 'assistant')";
+    const auto nowhere                = compiled(kKnown);
+    const auto in_front =
+        compiled(std::string(kKnown) + " or (m.role == 'developer' and loop.first)");
+    const auto everywhere = compiled("true");
+    const auto text       = [](const fi::CompiledChatTemplate& chat,
+                         std::initializer_list<std::pair<ninfer::ChatRole, const char*>> turns) {
+        std::vector<fi::ChatMessage> messages;
+        for (const auto& [role, content] : turns) messages.push_back(chat_message(role, content));
+        return chat.render(messages, {.add_generation_prompt = false}).text;
+    };
+    using enum ninfer::ChatRole;
+    int failures = 0;
+    for (const auto* chat : {&nowhere, &in_front}) {
+        failures += check(
+            text(*chat, {{System, "s"}, {Developer, "d"}, {User, "q"}}) ==
+                    text(*chat, {{System, "s"}, {System, "d"}, {User, "q"}}) &&
+                text(*chat, {{User, "q"}, {Assistant, "a"}, {Developer, "d"}, {User, "r"}}) ==
+                    text(*chat, {{User, "q"}, {Assistant, "a"}, {System, "d"}, {User, "r"}}) &&
+                text(*chat, {{Developer, "d"}, {User, "q"}, {Developer, "e"}}) ==
+                    text(*chat, {{System, "d"}, {User, "q"}, {System, "e"}}),
+            "a developer message that the template leaves out did not render as a system one");
+    }
+    failures += check(text(nowhere, {{Developer, "d"}, {User, "q"}}) ==
+                              text(nowhere, {{System, "d"}, {User, "q"}}) &&
+                          text(in_front, {{Developer, "d"}, {User, "q"}})
+                              .starts_with("<|im_start|>developer\nd"),
+                      "a leading developer message changed its role where the template prints it");
+    failures += check(text(in_front, {{Developer, "d"}, {User, "q"}, {Developer, " "}}) ==
+                          text(in_front, {{Developer, "d"}, {User, "q"}}),
+                      "an empty developer message that the template leaves out counted as lost");
+    failures += check(text(everywhere, {{User, "q"}, {Developer, "<x>"}})
+                          .ends_with("<|im_start|>developer\n<|im_end|>\n"),
+                      "a developer message whose text the template removes changed its role");
+    return failures;
+}
+
 int test_repeated_special_tokens_scan_linearly() {
     constexpr std::string_view token = "<|image_pad|>";
     std::string text;
@@ -1869,6 +1964,108 @@ int test_template_file_execution() {
     return failures;
 }
 
+// An artifact that stores an official Qwen text renders with it everything the text accepts. The
+// conversations it refuses render with the maintained text in the binary. A template given by the
+// user, and any edit of an official text, keep their own refusals.
+int test_official_qwen_templates() {
+    using enum ninfer::ChatRole;
+    using Turns           = std::vector<ninfer::ChatMessage>;
+    const auto turn       = [](ninfer::ChatRole role, std::string text) {
+        ninfer::ChatMessage message;
+        message.role = role;
+        message.parts.push_back({.text = std::move(text)});
+        return message;
+    };
+    const auto call = [&](std::string text) {
+        ninfer::ChatMessage message = turn(Assistant, std::move(text));
+        message.reasoning_content   = "look first";
+        message.tool_calls          = {
+            {.id = "a", .name = "read", .arguments_json = R"({"path":"x","all":true})"},
+            {.id = "b", .name = "read", .arguments_json = R"({"path":"y","limit":null})"}};
+        return message;
+    };
+    const auto input = [](Turns turns, bool thinking = true) {
+        ninfer::PromptInput result;
+        result.messages                = std::move(turns);
+        result.options.enable_thinking = thinking;
+        result.options.tool_jsons      = {R"({"type":"function","function":{"name":"read"}})"};
+        return result;
+    };
+    const Turns turns = {turn(System, "policy"), turn(User, "question"), call("Reading."),
+                         turn(Tool, "X"),        turn(Tool, "Y"),        turn(Assistant, "answer")};
+    const auto with   = [&](std::initializer_list<ninfer::ChatMessage> more) {
+        Turns result = turns;
+        result.insert(result.end(), more);
+        return result;
+    };
+    auto prefill = input(turns, false);
+    prefill.options.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
+    // The two texts write the third and the last of these differently.
+    const std::vector<ninfer::PromptInput> accepted = {
+        input({turn(Developer, "policy"), turn(User, "question")}),
+        input(with({turn(User, "next")})),
+        input({turn(Tool, "X"), turn(User, "question")}),
+        input(with({turn(User, "next")}), false),
+        prefill,
+    };
+    const std::vector<ninfer::PromptInput> refused = {
+        input(with({turn(System, "reminder"), turn(User, "next")})),
+        input(with({turn(User, "next"), turn(Developer, "reminder")}), false),
+        input({turn(System, "policy"), turn(Developer, "more policy"), turn(User, "question")}),
+        input({turn(System, "policy"), call(""), turn(Tool, "X"), turn(Tool, "Y")}),
+    };
+
+    int failures = 0;
+    for (const auto& [release, revision, maintained] :
+         {std::tuple<const char*, const char*, const std::string&>{
+              "Qwen3.6", "qwen3_6_2026-04", thinking_toggle_template_source()},
+          {"Qwen3.6", "qwen3_6_2026-11", thinking_toggle_template_source()},
+          {"Qwen3.8", "qwen3_8_2026-08", reasoning_effort_template_source()},
+          {"Qwen3.8", "qwen3_8_2026-11", reasoning_effort_template_source()}}) {
+        const std::string path = std::string(NINFER_SOURCE_DIR "/tests/fixtures/qwen_official/") +
+                                 revision + ".jinja";
+        const std::string official = read_template_fixture(path.c_str());
+        std::vector<ninfer::Diagnostic> lines;
+        const ninfer::DiagnosticObserver observer{
+            [&](const ninfer::Diagnostic& line) { lines.push_back(line); }};
+        const auto frontend = [&](const std::string& stored, const std::string& given = {}) {
+            ninfer::models::qwen3_5::FrontendOptions options;
+            options.vision_enabled     = false;
+            options.max_context        = std::numeric_limits<std::uint32_t>::max();
+            options.chat_template_path = given;
+            options.diagnostics        = &observer;
+            return make_frontend(resources(stored), options);
+        };
+        const Frontend stored = frontend(official);
+        failures += check(lines.size() == 1 && lines[0].level == ninfer::DiagnosticLevel::Info &&
+                              lines[0].message.find(release) != std::string::npos,
+                          "the maintained text of an official one was not announced in one line");
+        const Frontend own    = frontend(maintained);
+        const Frontend given  = frontend("{{ messages[0].content }}", path);
+        const Frontend edited = frontend(official + "\n");
+        failures += check(lines.size() == 1, "another template announced a maintained text");
+
+        const auto tokens = [](const Frontend& frontend, const ninfer::PromptInput& prompt) {
+            return FrontendFactory::inspect(frontend.prepare(prompt)).token_ids;
+        };
+        for (const ninfer::PromptInput& prompt : accepted) {
+            failures += check(tokens(stored, prompt) == tokens(given, prompt),
+                              "an official text did not render a conversation that it accepts");
+        }
+        for (const ninfer::PromptInput& prompt : refused) {
+            failures += check(tokens(stored, prompt) == tokens(own, prompt) &&
+                                  stored.count_tokens(prompt) == tokens(own, prompt).size(),
+                              "a conversation that an official text refuses did not render with "
+                              "the maintained one");
+            for (const Frontend* chosen : {&given, &edited}) {
+                failures += check(throws_invalid_argument([&] { (void)chosen->prepare(prompt); }),
+                                  "the maintained text rendered for a template of the user's");
+            }
+        }
+    }
+    return failures;
+}
+
 int test_media_token_ids_come_from_tokenizer() {
     auto source    = resources();
     auto tokenizer = nlohmann::json::parse(source.tokenizer_json);
@@ -2285,6 +2482,28 @@ int test_image_resize_merged_token_limit() {
                               count == data.token_ids.size(),
                           message.c_str());
     }
+    return failures;
+}
+
+// A conversation whose images take more tokens than the context is counted, as a text is, though it
+// cannot run.
+int test_count_past_the_context() {
+    const auto images = [] {
+        auto input = image_text_input(block_ppm(256, 256, 127), {}, "a.ppm");
+        for (int i = 0; i < 3; ++i) {
+            input.messages.front().parts.push_back(input.messages.front().parts.front());
+        }
+        return input;
+    };
+    const auto wide   = make_frontend(resources());
+    const auto narrow = make_frontend(resources(), FrontendOptions{.max_context = 128});
+    int failures      = check(narrow.count_tokens(images()) == wide.count_tokens(images()),
+                              "images past the context were not counted");
+    bool refused      = false;
+    try {
+        (void)narrow.prepare(images());
+    } catch (const std::exception&) { refused = true; }
+    failures += check(refused, "images past the context were prepared");
     return failures;
 }
 
@@ -3326,6 +3545,57 @@ int test_structured_tool_output() {
     return failures;
 }
 
+// A call behind a backtick that the model left unpaired is the turn's call when the model ends its
+// turn after it. A caller's stop token or the output limit may have cut the closing backtick.
+int test_tool_call_behind_unpaired_backtick() {
+    const Frontend frontend = make_frontend(resources());
+    ninfer::PromptInput input;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "x"}}});
+    input.options.enable_thinking = false;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
+    const auto prompt         = frontend.prepare(std::move(input));
+    const ninfer::TokenId eos = frontend.default_stop_policy().token_ids.front();
+    const std::string call =
+        "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n"
+        "</tool_call>";
+    const std::string generated               = "Line 4 (`b), let's verify:" + call;
+    const std::vector<ninfer::TokenId> tokens = fixture_tokenizer().encode(generated);
+    const ninfer::TokenId callers_stop        = fixture_tokenizer().encode("Q").front();
+
+    int failures = 0;
+
+    struct End {
+        const char* name;
+        std::optional<ninfer::TokenId> token;
+        bool called;
+    };
+
+    for (const End& end :
+         {End{"the model's end", eos, true}, End{"a caller's stop token", callers_stop, false},
+          End{"the output limit", std::nullopt, false}}) {
+        ninfer::StopPolicy policy;
+        policy.token_ids.push_back(callers_stop);
+        auto session = frontend.make_output_session(
+            prompt, policy, ninfer::OutputOptions{.tool_name_max_length = 64});
+        std::vector<ninfer::TokenId> turn = tokens;
+        if (end.token) { turn.push_back(*end.token); }
+        (void)session.preview_model(turn, static_cast<std::uint32_t>(turn.size()),
+                                    ninfer::FinishReason::OutputLimit);
+        const std::string content =
+            channel_text(session.commit_preview(), ninfer::OutputChannel::Content);
+        const std::vector<ninfer::GeneratedToolCall> calls = session.take_tool_calls();
+        failures += check(
+            end.called ? calls.size() == 1 && calls.front().name == "bash" &&
+                             calls.front().arguments_json == R"({"command":"ls"})" &&
+                             content == "Line 4 (`b), let's verify:"
+                       : calls.empty() && content == generated,
+            (std::string("a call behind an unpaired backtick was misread at ") + end.name).c_str());
+    }
+    return failures;
+}
+
 // Structured output: the constraint's masks follow the committed output and each speculative
 // prefix, reasoning stays unconstrained until it closes, and the session refuses a token the
 // grammar forbids. The fixture tokenizer has one token per byte, so the oracle is the JSON syntax
@@ -3439,6 +3709,45 @@ int test_reasoning_close_requires_boundary(const Frontend& frontend,
         check(channel_text(close_output, ninfer::OutputChannel::Reasoning).empty() &&
                   channel_text(close_output, ninfer::OutputChannel::Content) == "real answer",
               "the real close did not open the content channel");
+    return failures;
+}
+
+// The model closes its reasoning with the `</think>` token. The same marker spelled by several
+// tokens is text it writes about the marker, also where a line break follows it: in the answer to
+// a question about chat templates, for one.
+int test_spelled_close_is_reasoning(const Frontend& frontend) {
+    int failures              = 0;
+    const std::string mention = "The template writes\n</think>\n\nbehind it.\n";
+    std::vector<ninfer::TokenId> tokens;
+    for (const char byte : mention) {
+        const auto one = fixture_tokens(std::string(1, byte));
+        tokens.insert(tokens.end(), one.begin(), one.end());
+    }
+    failures +=
+        check(std::find(tokens.begin(), tokens.end(), kFixtureThinkCloseToken) == tokens.end(),
+              "the spelled marker holds the close token");
+    const std::size_t thinking = tokens.size() + 1U;
+    tokens.push_back(kFixtureThinkCloseToken);
+    const auto answer = fixture_tokens("\n\nIt closes with </think>.");
+    tokens.insert(tokens.end(), answer.begin(), answer.end());
+    for (const std::size_t round : {tokens.size(), std::size_t{1}, std::size_t{5}}) {
+        auto session = frontend.make_output_session(thinking_prompt(frontend), {});
+        std::string reasoning;
+        std::string content;
+        for (std::size_t at = 0; at < tokens.size(); at += round) {
+            const std::span<const ninfer::TokenId> part =
+                std::span(tokens).subspan(at, std::min(round, tokens.size() - at));
+            (void)session.preview_model(part, 1'000, ninfer::FinishReason::OutputLimit);
+            const auto output = session.commit_preview();
+            reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
+            content += channel_text(output, ninfer::OutputChannel::Content);
+        }
+        failures += check(reasoning == mention && content.starts_with("It closes with "),
+                          "a spelled close marker before a line break ended the reasoning");
+        failures += check(session.reasoning_tokens() == thinking &&
+                              session.thinking_stats().model_thinking_tokens == thinking,
+                          "a spelled close marker ended the count of the thinking tokens");
+    }
     return failures;
 }
 
@@ -5786,6 +6095,101 @@ int test_qwen4_chat_template() {
     return failures;
 }
 
+// Raw output of a compact layout (Qwen4): its </think> token ends the count of the thinking tokens
+// as it does in decoded output, so a budget neither fires in the answer nor fails to close.
+int test_raw_compact_thinking_budget() {
+    ninfer::models::qwen3_5::FrontendOptions options;
+    options.architecture    = ninfer::models::Architecture::Qwen4Exp;
+    options.max_context     = 262144;
+    const Frontend frontend = make_frontend(resources(qwen4_template_source()), options);
+    ninfer::PromptInput input;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+    const auto prompt  = frontend.prepare(std::move(input));
+    const auto session = [&](std::uint32_t budget) {
+        return frontend.make_output_session(prompt, {}, ninfer::OutputOptions{.raw = true},
+                                            ninfer::ThinkingControlOptions{.budget = budget});
+    };
+    int failures      = 0;
+    auto closed       = session(3);
+    const auto answer = closed.preview_model(std::array<ninfer::TokenId, 6>{0, 248069, 0, 0, 0, 0},
+                                             20, ninfer::FinishReason::OutputLimit);
+    (void)closed.commit_preview();
+    failures += check(answer.accepted_tokens == 6 &&
+                          answer.continuation == ninfer::runtime::ContinuationAction::Decode &&
+                          closed.thinking_stats().model_thinking_tokens <= 2,
+                      "raw output counted the answer behind Qwen4's </think> as thinking");
+    auto open           = session(2);
+    const auto boundary = open.preview_model(std::array<ninfer::TokenId, 2>{0, 0}, 1000,
+                                             ninfer::FinishReason::OutputLimit);
+    (void)open.commit_preview();
+    const std::vector<ninfer::TokenId> control(open.pending_control_tokens().begin(),
+                                               open.pending_control_tokens().end());
+    failures +=
+        check(boundary.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl &&
+                  !control.empty() && control.back() == 248069,
+              "raw output of Qwen4 did not reach its thinking budget");
+    const auto applied = open.preview_control(control, 998);
+    (void)open.commit_preview();
+    failures += check(applied.accepted_tokens == control.size() && open.thinking_stats().applied,
+                      "raw output of Qwen4 did not close at its thinking budget");
+    return failures;
+}
+
+// Qwen4 stores <think> and </think> as special tokens. The prompt opens the reasoning, so either
+// marker in the answer is text.
+int test_qwen4_shown_reasoning_markers() {
+    auto source = resources(qwen4_template_source());
+    auto tokens = nlohmann::json::parse(source.tokenizer_json);
+    for (auto& token : tokens["added_tokens"]) {
+        if (token["id"] == 248068 || token["id"] == 248069) { token["special"] = true; }
+    }
+    auto config = nlohmann::json::parse(source.tokenizer_config_json);
+    config["added_tokens_decoder"]["248068"]["special"] = true;
+    config["added_tokens_decoder"]["248069"]["special"] = true;
+    source.tokenizer_json                               = tokens.dump();
+    source.tokenizer_config_json                        = config.dump();
+    FrontendOptions options;
+    options.architecture    = ninfer::models::Architecture::Qwen4Exp;
+    options.max_context     = 262144;
+    const Frontend frontend = make_frontend(source, options);
+    ninfer::PromptInput input;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Hi"}}});
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}})"};
+    const auto prompt       = frontend.prepare(std::move(input));
+    const std::string value = "{{ r }}: <think>a</think>";
+    const std::string text  = "Plan</think>The <think> tag and `</think>`.\n<tool_call>\n"
+                              "<function=write>\n<parameter=text>\n" +
+                              value + "\n</parameter>\n</function>\n</tool_call>";
+    int failures            = 0;
+    for (const bool streamed : {false, true}) {
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64});
+        std::vector<ninfer::TokenId> generated = fixture_tokenizer().encode(text);
+        generated.push_back(6);
+        std::string reasoning, content;
+        const std::size_t round = streamed ? 1 : generated.size();
+        for (std::size_t at = 0; at < generated.size(); at += round) {
+            (void)session.preview_model(std::span(generated).subspan(at, round), 4096,
+                                        ninfer::FinishReason::OutputLimit);
+            const PublishedOutput output = session.commit_preview();
+            reasoning += channel_text(output, ninfer::OutputChannel::Reasoning);
+            content += channel_text(output, ninfer::OutputChannel::Content);
+        }
+        const auto calls = session.take_tool_calls();
+        failures += check(prompt.summary().starts_in_reasoning && reasoning == "Plan" &&
+                              content == "The <think> tag and `</think>`." && calls.size() == 1 &&
+                              nlohmann::json::parse(calls[0].arguments_json) ==
+                                  nlohmann::json({{"text", value}}),
+                          ("Qwen4's shown markers: [" + reasoning + "] [" + content + "] " +
+                           (calls.empty() ? std::string("no call") : calls[0].arguments_json))
+                              .c_str());
+    }
+    return failures;
+}
+
 int test_qwen4_native_video_batches() {
     // The existing 40-frame, 8fps fixture exercises multiple temporal groups.
     // The two execution envelopes must produce identical model inputs and patch bytes.
@@ -6089,6 +6493,8 @@ int main() {
     failures += test_shared_vocabulary();
     failures += test_rendered_special_tokens();
     failures += test_developer_role_without_template_support();
+    failures += test_developer_role_left_out();
+    failures += test_generation_prompt_behind_any_message();
     failures += test_repeated_special_tokens_scan_linearly();
     failures += test_bounded_tokenizer_prefix();
     failures += test_context_capacity_guard();
@@ -6103,6 +6509,7 @@ int main() {
     failures += test_selected_template_recovery_boundary();
     failures += test_official_resource_guards();
     failures += test_template_file_execution();
+    failures += test_official_qwen_templates();
     failures += test_invalid_public_part_enums(frontend);
     failures += test_text_and_image_prepare(frontend);
     failures += test_prompt_graft();
@@ -6110,6 +6517,7 @@ int main() {
     failures += test_media_token_ids_come_from_tokenizer();
     failures += test_template_media_contract();
     failures += test_image_resize_merged_token_limit();
+    failures += test_count_past_the_context();
     failures += test_image_resize_rejection_policy();
     failures += test_explicit_leading_instruction_cache_boundary();
     failures += test_trimmed_source_cache_boundaries();
@@ -6130,6 +6538,7 @@ int main() {
     failures += test_raw_stop_token_record(frontend);
     failures += test_terminal_flush(frontend);
     failures += test_structured_tool_output();
+    failures += test_tool_call_behind_unpaired_backtick();
     failures += test_open_reasoning_tool_recovery();
     failures += test_forced_tool_call(frontend);
     failures += test_tool_marker_after_quoted_marker();
@@ -6138,6 +6547,7 @@ int main() {
     failures += test_reasoning_close_requires_boundary(frontend);
     failures += test_reasoning_close_requires_boundary(
         frontend, std::vector<std::string>{"<message", "<daily_persona"});
+    failures += test_spelled_close_is_reasoning(frontend);
     failures += test_reasoning_close_resolves_at_terminal(frontend);
     failures += test_thinking_tokens_without_budget(frontend);
     failures += test_thinking_budget_control(frontend);
@@ -6145,11 +6555,13 @@ int main() {
     failures += test_thinking_budget_ignores_quoted_close(frontend);
     failures += test_qwen4_chat_template();
     failures += test_qwen4_reasoning_close();
+    failures += test_qwen4_shown_reasoning_markers();
     failures += test_qwen4_native_video_batches();
     failures += test_held_close_accounting(frontend);
     failures += test_constrained_close_is_exact(frontend);
     failures += test_structured_thinking_control(frontend);
     failures += test_thinking_budget_message();
+    failures += test_raw_compact_thinking_budget();
     failures += test_thinking_budget_branches(frontend);
     failures += test_reasoning_loop_guard(frontend);
     failures += test_strict_call_ends_open_thinking(frontend);

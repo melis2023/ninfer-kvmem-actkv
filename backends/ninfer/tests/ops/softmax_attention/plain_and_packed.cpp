@@ -21,12 +21,12 @@ using namespace ninfer::test;
 
 namespace {
 
-// The registered profiles: D=64 (the Inkling 2 and DeepSeek-V4.1 towers), D=72 (the Qwen3.5 and
-// Gemma 4 towers), D=96 (Muse Glimmer's tower) and D=128 (Mistral 5's Pixtral tower), 16 heads,
-// scale 1/sqrt(D).
+// The registered profiles: D=64 (the Inkling 2, DeepSeek-V4.1 and small Qwen3.5 towers), D=72 (the
+// Qwen3.5 and Gemma 4 towers), D=96 (Muse Glimmer's tower) and D=128 (Mistral 5's Pixtral tower),
+// 16 heads or, in Qwen3.5-0.8B's tower, 12, scale 1/sqrt(D).
 constexpr int kHeads = 16;
 
-ops::AttentionHeadGeometry geometry_of(int dim) { return {dim, kHeads, kHeads}; }
+ops::AttentionHeadGeometry geometry_of(int dim, int heads = kHeads) { return {dim, heads, heads}; }
 
 float scale_of(int dim) {
     return dim == 64   ? 0.125F
@@ -41,8 +41,9 @@ constexpr ReductionCriterion kPackedAttentionBf16Criterion{
     .gross_relative_to_max_reference = kBf16GrossRelativeFloor,
 };
 
-std::size_t index_of(int dim, int token, int head, int d) {
-    return (static_cast<std::size_t>(token) * kHeads + static_cast<std::size_t>(head)) *
+std::size_t index_of(int dim, int heads, int token, int head, int d) {
+    return (static_cast<std::size_t>(token) * static_cast<std::size_t>(heads) +
+            static_cast<std::size_t>(head)) *
                static_cast<std::size_t>(dim) +
            static_cast<std::size_t>(d);
 }
@@ -53,9 +54,9 @@ std::vector<std::uint16_t> bf16_bits(const std::vector<float>& values) {
     return bits;
 }
 
-void packed_attention_oracle(int dim, const std::vector<float>& q, const std::vector<float>& k,
-                             const std::vector<float>& v, const std::vector<int>& cu_seqlens,
-                             std::vector<double>& out) {
+void packed_attention_oracle(int dim, int heads, const std::vector<float>& q,
+                             const std::vector<float>& k, const std::vector<float>& v,
+                             const std::vector<int>& cu_seqlens, std::vector<double>& out) {
     const double scale = 1.0 / std::sqrt(static_cast<double>(dim));
     out.assign(q.size(), 0.0);
 
@@ -63,19 +64,19 @@ void packed_attention_oracle(int dim, const std::vector<float>& q, const std::ve
         const int begin = cu_seqlens[segment];
         const int end   = cu_seqlens[segment + 1];
         naive_dense_softmax_attention(
-            geometry_of(dim), end - begin, end - begin, scale,
+            geometry_of(dim, heads), end - begin, end - begin, scale,
             [&](int d, int head, int token) {
-                return static_cast<double>(q[index_of(dim, begin + token, head, d)]);
+                return static_cast<double>(q[index_of(dim, heads, begin + token, head, d)]);
             },
             [&](int d, int head, int token) {
-                return static_cast<double>(k[index_of(dim, begin + token, head, d)]);
+                return static_cast<double>(k[index_of(dim, heads, begin + token, head, d)]);
             },
             [&](int d, int head, int token) {
-                return static_cast<double>(v[index_of(dim, begin + token, head, d)]);
+                return static_cast<double>(v[index_of(dim, heads, begin + token, head, d)]);
             },
             [](int, int) { return true; },
             [&](int d, int head, int token, double value) {
-                out[index_of(dim, begin + token, head, d)] = value;
+                out[index_of(dim, heads, begin + token, head, d)] = value;
             });
     }
 }
@@ -114,11 +115,11 @@ const char* entry_name(PublicEntry entry) {
 
 int run_case(int dim, const std::vector<int>& cu_seqlens, std::uint32_t seed,
              StorageProfile storage_profile, PublicEntry entry,
-             InputProfile input_profile = InputProfile::Random) {
-    const ops::AttentionHeadGeometry geometry = geometry_of(dim);
+             InputProfile input_profile = InputProfile::Random, int heads = kHeads) {
+    const ops::AttentionHeadGeometry geometry = geometry_of(dim, heads);
     const float scale                         = scale_of(dim);
     const int tokens                          = cu_seqlens.back();
-    const std::size_t token_plane             = static_cast<std::size_t>(kHeads) * dim;
+    const std::size_t token_plane             = static_cast<std::size_t>(heads) * dim;
     const std::size_t value_count = static_cast<std::size_t>(tokens) * token_plane;
     std::vector<float> q(value_count);
     std::vector<float> k(value_count);
@@ -142,7 +143,7 @@ int run_case(int dim, const std::vector<int>& cu_seqlens, std::uint32_t seed,
     round_to_bf16(v);
 
     std::vector<double> reference;
-    packed_attention_oracle(dim, q, k, v, cu_seqlens, reference);
+    packed_attention_oracle(dim, heads, q, k, v, cu_seqlens, reference);
 
     const auto q_expected = bf16_bits(q);
     const auto k_expected = bf16_bits(k);
@@ -161,9 +162,9 @@ int run_case(int dim, const std::vector<int>& cu_seqlens, std::uint32_t seed,
         q_storage = to_device(q_expected);
         k_storage = to_device(k_expected);
         v_storage = to_device(v_expected);
-        q_tensor  = Tensor(q_storage.p, DType::BF16, {dim, kHeads, tokens});
-        k_tensor  = Tensor(k_storage.p, DType::BF16, {dim, kHeads, tokens});
-        v_tensor  = Tensor(v_storage.p, DType::BF16, {dim, kHeads, tokens});
+        q_tensor  = Tensor(q_storage.p, DType::BF16, {dim, heads, tokens});
+        k_tensor  = Tensor(k_storage.p, DType::BF16, {dim, heads, tokens});
+        v_tensor  = Tensor(v_storage.p, DType::BF16, {dim, heads, tokens});
     } else {
         interleaved_expected.resize(value_count * 3);
         for (int token = 0; token < tokens; ++token) {
@@ -177,7 +178,7 @@ int run_case(int dim, const std::vector<int>& cu_seqlens, std::uint32_t seed,
                         interleaved_expected.data() + target + token_plane * 2);
         }
         interleaved_storage = to_device(interleaved_expected);
-        q_tensor            = Tensor(interleaved_storage.p, DType::BF16, {dim, kHeads, tokens});
+        q_tensor            = Tensor(interleaved_storage.p, DType::BF16, {dim, heads, tokens});
         q_tensor.nb[2]      = static_cast<std::int64_t>(token_plane * 3 * sizeof(std::uint16_t));
         k_tensor            = q_tensor;
         v_tensor            = q_tensor;
@@ -191,7 +192,7 @@ int run_case(int dim, const std::vector<int>& cu_seqlens, std::uint32_t seed,
     Tensor cu_tensor(d_cu_seqlens.p, DType::I32, {static_cast<std::int32_t>(cu_seqlens.size())});
     GuardedDeviceBuffer d_out(value_count * sizeof(std::uint16_t));
     d_out.fill(0x7f);
-    Tensor out_tensor(d_out.data(), DType::BF16, {dim, kHeads, tokens});
+    Tensor out_tensor(d_out.data(), DType::BF16, {dim, heads, tokens});
 
     const std::int32_t segments       = static_cast<std::int32_t>(cu_seqlens.size()) - 1;
     const std::size_t workspace_bytes = ops::packed_softmax_attention_workspace_capacity_bytes(
@@ -220,7 +221,7 @@ int run_case(int dim, const std::vector<int>& cu_seqlens, std::uint32_t seed,
     cuda_synchronize();
 
     const std::string label = "packed_softmax_attention D=" + std::to_string(dim) +
-                              " T=" + std::to_string(tokens) +
+                              " H=" + std::to_string(heads) + " T=" + std::to_string(tokens) +
                               " S=" + std::to_string(cu_seqlens.size() - 1) + " " +
                               storage_name(storage_profile) + " " + entry_name(entry);
     const std::string qualified_label =
@@ -296,6 +297,24 @@ int run_softmax_attention_plain_and_packed_tests() {
         run_case(128, {0, 1100}, 1610u, StorageProfile::Contiguous, PublicEntry::UniformSegments);
     failures +=
         run_case(64, {0, 1025}, 4097u, StorageProfile::InterleavedQkv, PublicEntry::UniformSegments);
+    // Qwen3.5-0.8B's tower: twelve heads, one image's patches and a clip's frames.
+    for (const auto entry : {PublicEntry::Plain, PublicEntry::CuSeqlensArena}) {
+        failures += run_case(64, {0, 1036}, 1036u, StorageProfile::InterleavedQkv, entry,
+                             InputProfile::Random, 12);
+    }
+    failures += run_case(64, {0, 252, 504, 700}, 700u, StorageProfile::InterleavedQkv,
+                         PublicEntry::CuSeqlensArena, InputProfile::SegmentIsolation, 12);
+    failures += run_case(64, {0, 260, 520}, 520u, StorageProfile::InterleavedQkv,
+                         PublicEntry::UniformSegments, InputProfile::Random, 12);
+    for (const ops::AttentionHeadGeometry refused :
+         {ops::AttentionHeadGeometry{64, 8, 8}, ops::AttentionHeadGeometry{64, 16, 12}}) {
+        try {
+            (void)ops::packed_softmax_attention_workspace_capacity_bytes(refused, 4, 4, 1, 1);
+            std::cerr << "packed_softmax_attention accepted " << refused.query_heads << " over "
+                      << refused.kv_heads << " heads\n";
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    }
     // Muse Glimmer's tower: a 54 x 36 grid of patches in window order, its 32 x 32 window, the
     // 22 x 32, 32 x 4 and 22 x 4 remainders as segments, then the whole grid in one; Q, K and V
     // interleaved.

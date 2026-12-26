@@ -305,16 +305,18 @@ def test_text_scalar_mapping_retains_native_precision(monkeypatch):
 
     class Source:
         tensors = shapes
+        kv = {}
 
         def read_direct(self, name):
             value = -1.123456 if name.endswith("ssm_a") else 1.0009765625 if "ple_conv1d" in name else 1.123456
             return np.full(shapes[name][0], value, dtype=np.float32)
 
-    def matrix(src, name, shape, *args):
+    def matrix(src, name, shape, *args, **_):
         return LogicalSource(shape, name, lambda a, b: torch.zeros(b - a)), False
 
     monkeypatch.setattr(q, "matrix_source", matrix)
-    monkeypatch.setattr(q, "hc_matrix_source", lambda src, name, shape: matrix(src, name, shape)[0])
+    monkeypatch.setattr(q, "hc_matrix_source",
+                        lambda src, name, shape, **_: matrix(src, name, shape)[0])
     fixture = Path(__file__).resolve().parents[1] / "fixtures" / "qwen4_exp" / "config.json"
     config = qwen4_exp.text_config(json.loads(fixture.read_text())) | {
         "num_hidden_layers": 2, "num_experts": 10,

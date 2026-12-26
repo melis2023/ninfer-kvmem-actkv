@@ -1,6 +1,7 @@
-// The two-parent LinearSwiGLU over BF16 and row-split parents: a tensor-parallel rank's rows of gate
-// and up, two device objects at a shape outside the tuned tables. Oracle: silu(G x) * (U x) in FP64
-// from the independently decoded weights; the output is rounded once to BF16.
+// The two-parent LinearSwiGLU over BF16 and row-split parents: a tensor-parallel rank's rows of
+// gate and up, two device objects at a shape outside the tuned tables. Oracle: silu(G x) * (U x) in
+// FP64 from the independently decoded weights; the output is rounded once to BF16. A BF16 parent
+// that holds both halves (gate rows, then up rows) gives the pair's bits.
 
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -9,6 +10,7 @@
 #include "core/qtype.h"
 #include "ninfer/ops/linear_swiglu.h"
 #include "ops/direct_bf16_weight.h"
+#include "ops/gguf_q8_0_weight.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -56,6 +58,15 @@ struct Parent {
             weight = host.device_weight(device.p);
             return;
         }
+        if (qtype == QType::GGUF_Q8_0) {
+            const test::gguf_q8_0::HostWeight host(n, k, seed);
+            logical = host.logical;
+            payload = host.payload;
+            device  = DeviceBuffer(payload.size());
+            device.copy_from_host(payload.data(), payload.size());
+            weight = host.device_weight(device.p);
+            return;
+        }
         const qw::PackedWeight host = qw::make_patterned_weight(
             qtype, n, k, seed, {qw::RowSplitScalePattern::Small, qw::RowSplitCodePattern::Hashed});
         for (std::int32_t row = 0; row < n; ++row) {
@@ -87,21 +98,45 @@ const char* format(QType qtype) {
         return "Q8";
     case QType::T2_G128_FP16:
         return "T2";
+    case QType::GGUF_Q8_0:
+        return "GGUF Q8_0";
     default:
         return "?";
     }
 }
 
+// `joined`: one BF16 parent of 2n rows, gate first, through the one-parent form.
 int run_pair(QType gate_qtype, QType up_qtype, std::int32_t n, std::int32_t k, std::uint32_t seed,
-             ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
-    const bool a8           = policy != ops::LinearPolicy::A16Only;
+             ops::LinearPolicy policy = ops::LinearPolicy::A16Only, bool joined = false) {
+    // GGUF blocks quantize x to int8 whatever the policy.
+    const bool a8 =
+        policy != ops::LinearPolicy::A16Only || is_gguf(gate_qtype) || is_gguf(up_qtype);
     const std::string label = std::string("LinearSwiGLU pair ") + format(gate_qtype) + "/" +
                               format(up_qtype) + " [" + std::to_string(n) + "," +
-                              std::to_string(k) + "]" + (a8 ? " A8" : "");
+                              std::to_string(k) + "]" + (a8 ? " A8" : "") +
+                              (joined ? " joined" : "");
     constexpr std::int32_t kWidths[] = {1, 2, 5, 9, 17, 33, 65, 129};
     constexpr std::int32_t kMaxT     = 129;
     const Parent gate(gate_qtype, n, k, seed);
     const Parent up(up_qtype, n, k, seed + 1);
+    DeviceBuffer both_device;
+    Weight both = gate.weight;
+    if (joined) {
+        std::vector<std::uint8_t> payload(gate.payload);
+        payload.insert(payload.end(), up.payload.begin(), up.payload.end());
+        both_device = DeviceBuffer(payload.size());
+        both_device.copy_from_host(payload.data(), payload.size());
+        both.payload       = both_device.p;
+        both.qdata         = both_device.p;
+        both.payload_bytes = payload.size();
+        both.n = both.shape[0] = both.padded_shape[0] = 2 * n;
+    }
+    const auto capacity_bytes = [&](std::int32_t first, std::int32_t last) {
+        return joined ? ops::linear_swiglu_workspace_capacity_bytes(gate_qtype, 2 * n, k, policy,
+                                                                    first, last)
+                      : ops::linear_swiglu_pair_workspace_capacity_bytes(gate_qtype, up_qtype, n, k,
+                                                                         policy, first, last);
+    };
 
     std::vector<std::uint16_t> x_bits(static_cast<std::size_t>(k) * kMaxT);
     for (std::size_t i = 0; i < x_bits.size(); ++i) {
@@ -126,9 +161,7 @@ int run_pair(QType gate_qtype, QType up_qtype, std::int32_t n, std::int32_t k, s
     DeviceBuffer x_device(x_bits.size() * sizeof(std::uint16_t));
     x_device.copy_from_host(x_bits.data(), x_device.bytes);
     DeviceBuffer out_device(static_cast<std::size_t>(n) * kMaxT * sizeof(std::uint16_t));
-    const std::size_t capacity = ops::linear_swiglu_pair_workspace_capacity_bytes(
-        gate_qtype, up_qtype, n, k, policy, 1, kMaxT);
-    WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
+    WorkspaceArena workspace(std::max<std::size_t>(capacity_bytes(1, kMaxT), 256));
 
     int failures = 0;
     for (const std::int32_t t : kWidths) {
@@ -141,8 +174,12 @@ int run_pair(QType gate_qtype, QType up_qtype, std::int32_t n, std::int32_t k, s
             workspace.reset_peak();
             DeviceContext context;
             const auto launch = [&] {
-                ops::linear_swiglu(x, gate.weight, up.weight, out, policy, workspace,
-                                   context.stream);
+                if (joined) {
+                    ops::linear_swiglu(x, both, out, policy, workspace, context.stream);
+                } else {
+                    ops::linear_swiglu(x, gate.weight, up.weight, out, policy, workspace,
+                                       context.stream);
+                }
             };
             test::cuda_check(cudaMemset(out_device.p, 0xff, out_device.bytes), "poison output");
             test::cuda_check(cudaDeviceSynchronize(), "finish setup");
@@ -156,9 +193,7 @@ int run_pair(QType gate_qtype, QType up_qtype, std::int32_t n, std::int32_t k, s
                 launch();
             }
             test::cuda_check(cudaStreamSynchronize(context.stream), "run pair");
-            const std::size_t exact = ops::linear_swiglu_pair_workspace_capacity_bytes(
-                gate_qtype, up_qtype, n, k, policy, t, t);
-            if (workspace.used() != 0 || workspace.peak_used() > exact) {
+            if (workspace.used() != 0 || workspace.peak_used() > capacity_bytes(t, t)) {
                 std::cerr << case_label << ": workspace query/execution mismatch\n";
                 ++failures;
             }
@@ -188,9 +223,17 @@ int main() {
                                   QType::Q6_G64_FP16, QType::Q8_G32_FP16, QType::T2_G128_FP16}) {
             failures += run_pair(qtype, qtype, 640, 5120, 701U);
         }
+        // One BF16 parent of both halves: Qwen3.5 0.8B's, and rows as wide as 4B's.
+        failures +=
+            run_pair(QType::BF16, QType::BF16, 3584, 1024, 743U, ops::LinearPolicy::A16Only, true);
+        failures +=
+            run_pair(QType::BF16, QType::BF16, 1536, 2560, 751U, ops::LinearPolicy::A16Only, true);
         // A recipe may store the two halves in different formats; and a small K.
         failures += run_pair(QType::Q4_G64_FP16, QType::Q8_G32_FP16, 384, 1536, 709U);
         failures += run_pair(QType::Q6_G64_FP16, QType::BF16, 384, 1536, 719U);
+        // A GGUF that keeps one of the halves in BF16.
+        failures += run_pair(QType::GGUF_Q8_0, QType::BF16, 640, 1024, 757U);
+        failures += run_pair(QType::BF16, QType::GGUF_Q8_0, 640, 1024, 761U);
         // Q4's one-column kernel at a row count that leaves its last block part empty.
         failures += run_pair(QType::Q4_G64_FP16, QType::Q4_G64_FP16, 330, 3072, 727U);
         // Ternary rows on the integer route: one launch for both inside the small-T band, the

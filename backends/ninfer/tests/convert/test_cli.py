@@ -13,22 +13,30 @@ from tools.convert.__main__ import _recipe_parts, usable_cpus
 
 def test_usable_cpus_caps_the_affinity_mask_by_the_cpu_quota(tmp_path):
     allowed = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-    assert usable_cpus(tmp_path) == allowed  # no cgroup files: the mask alone
+    process = tmp_path / "process"
+    process.write_text("0::/\n")
+    assert usable_cpus(tmp_path, process) == allowed  # no cgroup files: the mask alone
     (tmp_path / "cpu.max").write_text("max 100000\n")
-    assert usable_cpus(tmp_path) == allowed
+    assert usable_cpus(tmp_path, process) == allowed
     # A 7.65-CPU quota rounds down; a quota under one CPU still leaves one thread.
     (tmp_path / "cpu.max").write_text("765000 100000\n")
-    assert usable_cpus(tmp_path) == min(allowed, 7)
+    assert usable_cpus(tmp_path, process) == min(allowed, 7)
     (tmp_path / "cpu.max").write_text("50000 100000\n")
-    assert usable_cpus(tmp_path) == 1
+    assert usable_cpus(tmp_path, process) == 1
+    # The quota of a level between the root and the process's own cgroup.
+    (tmp_path / "cpu.max").write_text("max 100000\n")
+    (tmp_path / "box.scope" / "leaf").mkdir(parents=True)
+    (tmp_path / "box.scope" / "cpu.max").write_text("300000 100000\n")
+    process.write_text("0::/box.scope/leaf\n")
+    assert usable_cpus(tmp_path, process) == min(allowed, 3)
     # cgroup v1.
-    (tmp_path / "cpu.max").unlink()
-    (tmp_path / "cpu").mkdir()
-    (tmp_path / "cpu" / "cpu.cfs_quota_us").write_text("200000\n")
-    (tmp_path / "cpu" / "cpu.cfs_period_us").write_text("100000\n")
-    assert usable_cpus(tmp_path) == min(allowed, 2)
-    (tmp_path / "cpu" / "cpu.cfs_quota_us").write_text("-1\n")
-    assert usable_cpus(tmp_path) == allowed
+    process.write_text("4:memory:/x\n3:cpu,cpuacct:/grp\n")
+    (tmp_path / "cpu" / "grp").mkdir(parents=True)
+    (tmp_path / "cpu" / "grp" / "cpu.cfs_quota_us").write_text("200000\n")
+    (tmp_path / "cpu" / "grp" / "cpu.cfs_period_us").write_text("100000\n")
+    assert usable_cpus(tmp_path, process) == min(allowed, 2)
+    (tmp_path / "cpu" / "grp" / "cpu.cfs_quota_us").write_text("-1\n")
+    assert usable_cpus(tmp_path, process) == allowed
 
 
 def test_recipe_parts_keeps_path_colons():

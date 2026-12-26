@@ -185,6 +185,15 @@ int main() {
                       "an Engine without KV pages reports its device KV tokens");
     failures += check(values.at("ninfer:context_occupancy{pool=\"device_kv_tokens\"}") == 32768.0,
                       "a paged Engine's KV tokens follow its pages");
+    LoadSample pooled                      = sample;
+    pooled.stats.device_kv_occupied_tokens = 20000;
+    const auto both                        = samples(metrics.render(capacity, pooled));
+    failures +=
+        check(both.at("llamacpp:kv_cache_tokens") == 20000.0 &&
+                  both.at("llamacpp:kv_cache_usage_ratio") ==
+                      values.at("llamacpp:kv_cache_usage_ratio") &&
+                  both.at("ninfer:context_occupancy{pool=\"device_main_kv_pages\"}") == 512.0,
+              "an Engine that counts pages and tokens reports both");
 
     const auto empty = samples(ServeMetrics{}.render(LoadCapacity{}, LoadSample{}));
     failures += check(empty.at("llamacpp:predicted_tokens_seconds") == 0.0 &&

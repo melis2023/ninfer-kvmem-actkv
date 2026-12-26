@@ -604,7 +604,9 @@ Steering load_steering(const std::vector<LoraAdapterSource>& adapters,
             error.require(*layer < text.num_hidden_layers,
                           "tensor '" + tensor.name + "' names a layer past the model's " +
                               std::to_string(text.num_hidden_layers));
-            error.require(tensor.type == kGgmlF32 && tensor.dims == 1,
+            // A GGUF may pad its dimensions with ones: llama.cpp counts none past the last above
+            // one.
+            error.require(tensor.type == kGgmlF32 && elements(tensor) == tensor.ne[0],
                           "tensor '" + tensor.name + "' is not a one-dimensional F32 tensor");
             error.require(tensor.ne[0] == hidden, "tensor '" + tensor.name + "' has " +
                                                       std::to_string(tensor.ne[0]) +

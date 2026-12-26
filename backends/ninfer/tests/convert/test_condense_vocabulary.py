@@ -137,14 +137,22 @@ def test_the_resources_follow_the_gguf_ids(tmp_path, capsys):
 def test_text_tokenizes_to_the_same_tokens(tmp_path):
     tokenizers = pytest.importorskip("tokenizers")
     _condense(tmp_path)
-    original = tokenizers.Tokenizer.from_file(str(tmp_path / "original" / "tokenizer.json"))
-    condensed = tokenizers.Tokenizer.from_file(str(tmp_path / "out" / "tokenizer.json"))
+
+    def load(folder):
+        tokenizer = tokenizers.Tokenizer.from_file(str(tmp_path / folder / "tokenizer.json"))
+        # From 1.0 on, a tokenizer encodes once compiled.
+        return tokenizer.compile() if hasattr(tokenizer, "compile") else tokenizer
+
+    def tokens(tokenizer, text):
+        return [tokenizer.id_to_token(token) for token in tokenizer.encode(text).ids]
+
+    original, condensed = load("original"), load("out")
     for text in ("abc ab ab", "<|im_start|>abc<|im_end|>", "cab a"):
-        assert condensed.encode(text).tokens == original.encode(text).tokens
+        assert tokens(condensed, text) == tokens(original, text)
         assert condensed.decode(condensed.encode(text).ids, skip_special_tokens=False) == text
     # A pruned token's text falls back to the tokens it was merged from.
-    assert original.encode("de").tokens == ["de"]
-    assert condensed.encode("de").tokens == ["d", "e"]
+    assert tokens(original, "de") == ["de"]
+    assert tokens(condensed, "de") == ["d", "e"]
 
 
 def test_a_missing_special_token_or_configured_id_stops_the_tool(tmp_path):

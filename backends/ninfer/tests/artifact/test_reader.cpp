@@ -71,6 +71,41 @@ void file_set_and_bindings() {
             "selected parent deduplication or residency failed");
 }
 
+// An object in column tiles keeps no row together, so it binds only for a model whose products
+// read the tiles (Binder::read_column_tiles): any other would read other values as its rows.
+void column_tiles_binding() {
+    Fixture fixture;
+    fixture.payload.resize(1280 + 1088);
+    fixture.root["objects"][3] = {{"id", "tiles"},
+                                  {"kind", "tensor"},
+                                  {"shape", {64, 32}},
+                                  {"format", "gguf_mxfp4"},
+                                  {"layout", "column_tiles_m64_v1"},
+                                  {"offset", 1280},
+                                  {"bytes", 1088}};
+    fixture.root["files"][2]["payload_bytes"] = 1088;
+    fixture.root["bindings"]["tiles"]         = {{"object", "tiles"}};
+    fixture.write();
+    Reader reader(fixture.entry);
+    const ObjectHandle object = reader.find("tiles");
+    const ObjectSelection whole{.rows = {{0, 64}}, .columns = {{0, 32}}};
+    {
+        Binder binder(reader);
+        rejects([&] { (void)binder.parameter("tiles", {64, 32}); },
+                "a model that reads rows bound column tiles");
+        rejects([&] { (void)binder.select_device(object, whole, 0); },
+                "a model that reads rows selected column tiles");
+        (void)binder.parameter("matrix", {2, 130});
+    }
+    Binder binder(reader);
+    binder.read_column_tiles("tiles");
+    require(binder.parameter("tiles", {64, 32}).binding.parts[0].object == object &&
+                binder.geometry(binder.select_device(object, whole, 0)).layout ==
+                    QuantLayout::ColumnTiles,
+            "a model that reads column tiles could not bind them");
+    rejects([&] { binder.read_column_tiles("absent"); }, "an absent parameter took column tiles");
+}
+
 void geometry_and_views() {
     const std::array<std::uint16_t, 12> direct_words{
         0, 0x8000, 0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0, 0x40e0, 0x4100, 0x4110, 0x4120};
@@ -450,6 +485,9 @@ void overlays() {
     require(merged.artifact_id() != plain.artifact_id() &&
                 merged.artifact_id() == Reader(base.entry, layers).artifact_id(),
             "overlay identity is not distinct and deterministic");
+    require(merged.base_artifact_id() == plain.artifact_id() &&
+                plain.base_artifact_id() == plain.artifact_id(),
+            "an overlay changed the identity of its base artifact");
     require(merged.file_bytes() > plain.file_bytes(), "overlay file bytes not counted");
     require(!Reader(base.entry).directory().components.contains("loop") &&
                 !plain.directory().components.contains("loop"),
@@ -484,6 +522,7 @@ void overlays() {
 int main(int argc, char** argv) {
     try {
         file_set_and_bindings();
+        column_tiles_binding();
         geometry_and_views();
         concurrent_direct_reads();
         direct_reads_without_o_direct();

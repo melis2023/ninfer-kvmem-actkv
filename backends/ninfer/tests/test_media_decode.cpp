@@ -5,10 +5,12 @@
 #include "png_fixtures_generated.h"
 #endif
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -336,6 +338,81 @@ void test_listed_netpbm_formats() {
     }
 }
 
+// A clip cut without encoding it again stores the frames from the key frame before the cut and
+// hides them by its edit list: the displayed frames alone are counted and sampled.
+void test_trimmed_video() {
+    namespace decode                      = ninfer::media::decode;
+    const std::vector<std::uint8_t> bytes = read_fixture("trimmed.mp4");
+    for (const int wanted : {2, 64}) {
+        const decode::VideoInfo info =
+            decode::inspect_video(bytes, {}, 6.0, 1, wanted, decode::FrameSpacing::Floor);
+        const decode::Video video =
+            decode::decode_video(bytes, {}, 6.0, 1, wanted, decode::FrameSpacing::Floor);
+        const std::size_t count = wanted == 2 ? 2 : 3;
+        if (info.total_frames != 3 || video.total_frames != 3 || video.frames.size() != count ||
+            video.indices != info.indices || video.indices.size() != count) {
+            throw std::runtime_error("trimmed.mp4: decoded " + std::to_string(video.frames.size()) +
+                                     " of " + std::to_string(video.total_frames) + " frames");
+        }
+        for (std::size_t frame = 0; frame < count; ++frame) {
+            expect_pixel(video.frames[frame], 32, 24, clip_colors[3 + frame], lossy_tolerance,
+                         "trimmed.mp4 frame " + std::to_string(frame));
+        }
+    }
+    // Four frames are asked for at least and three are there.
+    if (decode::decode_video(bytes, {}, 2.0, 4, 16).frames.size() != 3) {
+        throw std::runtime_error("trimmed.mp4: a short clip must give every frame");
+    }
+}
+
+// The display matrix of an MP4 track turns and mirrors its frames as an Exif orientation does.
+void test_display_matrix() {
+    namespace decode                = ninfer::media::decode;
+    std::vector<std::uint8_t> bytes = read_fixture("quadrants.mp4");
+    constexpr std::array<std::uint8_t, 4> header{'t', 'k', 'h', 'd'};
+    const auto box = std::search(bytes.begin(), bytes.end(), header.begin(), header.end());
+    if (bytes.end() - box < 80) { throw std::runtime_error("quadrants.mp4 has no track header"); }
+    // {a, b, c, d}: a pixel at (x, y) is displayed at (x * a + y * c, x * b + y * d).
+    constexpr std::array<std::array<int, 4>, 8> matrices{{{1, 0, 0, 1},
+                                                          {-1, 0, 0, 1},
+                                                          {-1, 0, 0, -1},
+                                                          {1, 0, 0, -1},
+                                                          {0, 1, 1, 0},
+                                                          {0, 1, -1, 0},
+                                                          {0, -1, -1, 0},
+                                                          {0, -1, 1, 0}}};
+    for (std::size_t orientation = 1; orientation <= matrices.size(); ++orientation) {
+        const auto [a, b, c, d] = matrices[orientation - 1];
+        const std::array<std::int32_t, 9> matrix{a * 65536, b * 65536, 0, c * 65536, d * 65536,
+                                                 0,         0,         0, 1 << 30};
+        for (std::size_t i = 0; i < matrix.size(); ++i) {
+            for (std::size_t byte = 0; byte < 4; ++byte) {
+                box[static_cast<std::ptrdiff_t>(44 + 4 * i + byte)] = static_cast<std::uint8_t>(
+                    static_cast<std::uint32_t>(matrix[i]) >> (24 - 8 * byte));
+            }
+        }
+        const std::string what       = "matrix of orientation " + std::to_string(orientation);
+        const decode::Image image    = decode::decode_image(bytes, {});
+        const decode::ImageInfo info = decode::inspect_image(bytes, {});
+        const decode::Video video =
+            decode::decode_video(bytes, {}, 1.0, 1, 1, decode::FrameSpacing::Floor);
+        const bool swap = orientation >= 5;
+        if (image.width != (swap ? 48 : 64) || image.height != (swap ? 64 : 48) ||
+            info.width != image.width || info.height != image.height || video.frames.size() != 1 ||
+            video.frames[0].rgb != image.rgb) {
+            throw std::runtime_error(what + ": dimensions mismatch");
+        }
+        for (int quadrant = 0; quadrant < 4; ++quadrant) {
+            const int x = quadrant % 2 == 0 ? -1 : 1;
+            const int y = quadrant < 2 ? -1 : 1;
+            expect_pixel(image, image.width / 2 + (x * a + y * c) * image.width / 4,
+                         image.height / 2 + (x * b + y * d) * image.height / 4,
+                         quadrant_colors[static_cast<std::size_t>(quadrant)], lossy_tolerance,
+                         what);
+        }
+    }
+}
+
 // A container, a codec inside a listed container and an image format outside the list.
 void test_unlisted_formats_are_refused() {
     namespace decode = ninfer::media::decode;
@@ -347,7 +424,67 @@ void test_unlisted_formats_are_refused() {
     expect_invalid_media([&] { (void)decode::decode_image(tiff, {}); }, "pixels.tiff");
 }
 
+// A text that names other files is no media: an FFmpeg that knows playlists would open the picture
+// it names in the working directory.
+void test_playlists_are_refused() {
+    namespace decode                      = ninfer::media::decode;
+    const std::vector<std::uint8_t> image = read_fixture("pixels.png");
+    {
+        std::ofstream file("playlist-picture.png", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(image.data()), std::streamsize(image.size()));
+    }
+    for (const std::string_view text :
+         {"ffconcat version 1.0\nfile playlist-picture.png\n",
+          "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nplaylist-picture.png\n#EXT-X-ENDLIST\n",
+          "v=0\no=- 0 0 IN IP4 127.0.0.1\ns=x\nc=IN IP4 127.0.0.1\nt=0 0\n"
+          "m=video 50000 RTP/AVP 96\na=rtpmap:96 H264/90000\n"}) {
+        const std::vector<std::uint8_t> bytes(text.begin(), text.end());
+        expect_invalid_media([&] { (void)decode::decode_image(bytes, {}); }, text.substr(0, 8));
+        expect_invalid_media([&] { (void)decode::decode_video(bytes, {}, 6.0, 1, 64); },
+                             text.substr(0, 8));
+    }
+    std::remove("playlist-picture.png");
+}
+
 #endif // _WIN32
+
+#ifndef _WIN32
+
+// A transparent picture lies over white, as a page shows it: the color that a file stores under its
+// clear pixels, mostly black, is none of the picture.
+void test_transparent_pictures() {
+    // Black clear and half clear, one opaque color, and that color a quarter opaque; twice.
+    constexpr std::string_view rgba = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAYAAAB/"
+                                      "qH1jAAAAGElEQVR42mNkgICGExoB9QwMDI5MDGgAADtaAoTzmfwg"
+                                      "AAAAAElFTkSuQmCC";
+    constexpr std::string_view gray = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAQAAADVobXoAAAAFElEQVR42mNg"
+                                      "YGBoiPkf48DEAAUAHjgCej4VXlcAAAAA"
+                                      "SUVORK5CYII=";
+    constexpr std::string_view webp =
+        "UklGRiYAAABXRUJQVlA4TBkAAAAvA0AAEB8wKIM8UAIBQroz0gLAj1DaiP4HAA==";
+    // The clear color of a palette and the opaque one, four times.
+    constexpr std::string_view gif =
+        "R0lGODlhBAACAIEAAAAAAMgoUAAAAAAAACH5BAEAAAAALAAAAAAEAAIAAAgIAAEEEEgwQEAAOw==";
+    using Pixels = std::array<std::array<int, 3>, 4>;
+    const Pixels color{{{255, 255, 255}, {127, 127, 127}, {200, 40, 80}, {241, 201, 211}}};
+    const auto check = [](std::string_view encoded, const Pixels& pixels, std::string_view what) {
+        const auto image = ninfer::media::decode::decode_image(decode_base64(encoded), {});
+        if (image.width != 4 || image.height != 2) {
+            throw std::runtime_error(std::string(what) + ": dimensions mismatch");
+        }
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 4; ++x) { expect_pixel(image, x, y, pixels[x], 0, what); }
+        }
+    };
+    check(rgba, color, "transparent PNG");
+    check(webp, color, "transparent WebP");
+    check(gray, {{{255, 255, 255}, {127, 127, 127}, {92, 92, 92}, {214, 214, 214}}},
+          "transparent gray PNG");
+    check(gif, {{{255, 255, 255}, {200, 40, 80}, {255, 255, 255}, {200, 40, 80}}},
+          "transparent GIF");
+}
+
+#endif
 
 #if !defined(_WIN32) || defined(NINFER_MEDIA_NATIVE_PNG)
 // A TIFF block of one orientation entry, in either byte order.
@@ -678,10 +815,14 @@ int main() {
         test_library_log_routing();
 #ifndef _WIN32
         test_listed_video_formats();
+        test_trimmed_video();
+        test_display_matrix();
         test_listed_image_formats();
         test_listed_netpbm_formats();
+        test_transparent_pictures();
         test_exif_orientation(read_fixture("pixels.png"));
         test_unlisted_formats_are_refused();
+        test_playlists_are_refused();
 #endif
 #ifdef NINFER_MEDIA_NATIVE_PNG
         test_png_decoders();

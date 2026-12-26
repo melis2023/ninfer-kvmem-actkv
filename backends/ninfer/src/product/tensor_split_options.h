@@ -60,9 +60,10 @@ inline ExpertPlacement parse_expert_placement(std::string_view text) {
 }
 
 inline constexpr std::string_view kExpertPlacementHelp =
-    "  --expert-placement contiguous|hot  with --tensor-parallel over Gemma 4, Flint\n"
-    "                                or Inkling 2 device experts, which experts each\n"
-    "                                device holds: a run of consecutive experts\n"
+    "  --expert-placement contiguous|hot  with --tensor-parallel over Gemma 4, Flint,\n"
+    "                                Hy4-Flash, Inkling 2 or Mistral 5 device\n"
+    "                                experts, which experts each device holds: a run\n"
+    "                                of consecutive experts\n"
     "                                (default), or each layer's most routed on the\n"
     "                                first device, the next on the next, by\n"
     "                                --expert-profile, embedded v4 counts or the family\n"
@@ -96,12 +97,13 @@ inline TensorParallelPartials parse_tensor_parallel_partials(std::string_view te
 
 inline constexpr std::string_view kTensorParallelPartialsHelp =
     "  --tensor-parallel-prompt-partials fp32|bf16|int8\n"
-    "                                with --tensor-parallel on a Qwen3.5-core model or\n"
-    "                                Qwen3.8-Flash-Next, how a prompt chunk's partial\n"
-    "                                sums cross between the GPUs: bf16 moves half\n"
-    "                                their bytes and int8 (blocks of 32 values with a\n"
-    "                                scale) 9/32, but each rounds every device's\n"
-    "                                partial, so prompt outputs differ (default: fp32)\n";
+    "                                with --tensor-parallel on a Qwen3.5-core model,\n"
+    "                                Qwen3.8-Flash-Next or Muse Glimmer, how a prompt\n"
+    "                                chunk's partial sums cross between the GPUs: bf16\n"
+    "                                moves half their bytes and int8 (blocks of 32\n"
+    "                                values with a scale) 9/32, but each rounds every\n"
+    "                                device's partial, so prompt outputs differ\n"
+    "                                (default: fp32)\n";
 
 inline constexpr std::string_view kInvariantAttentionHelp =
     "  --invariant-attention         attention outputs independent of decode width,\n"

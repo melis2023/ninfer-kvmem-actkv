@@ -37,6 +37,15 @@ GGML_BLOCKS = {
     41: (128, 18),
     42: (64, 18),
     143: (128, 28),
+    144: (128, 34),
+    -144: (256, 58),
+    145: (128, 26),
+    146: (128, 30),
+    147: (128, 42),
+    148: (128, 50),
+    149: (128, 58),
+    64: (128, 40),
+    67: (512, 108),
 }
 
 
@@ -105,7 +114,7 @@ def test_output_projection_columns_read_the_grouped_value_heads():
 def test_q8_0_gdn_controls_round_to_bf16_in_grouped_head_order(tmp_path):
     # Underdog-Saluki-style exports store ssm_alpha/ssm_beta as Q8_0 blocks: their values reach the
     # Engine's BF16 operand, the exporter's tiled value heads back in the grouped order.
-    heads = gguf_blocks.GDN_VALUE_HEADS
+    heads = gguf_blocks.QWEN3_8_27B.gdn_value_heads
     path, blocks = _q8_0_file(tmp_path, heads, 64, 5, "blk.0.ssm_alpha.weight")
     with GGUFFile(path) as gguf:
         values = gguf_blocks.gdn_control_source(gguf, "blk.0.ssm_alpha.weight").rows(0, heads)
@@ -127,7 +136,7 @@ def _ssm_out(gguf, rows: int):
     return gguf_blocks.block_source(
         gguf,
         SSM_OUT,
-        (rows, gguf_blocks.GDN_VALUE_DIM),
+        (rows, gguf_blocks.QWEN3_8_27B.gdn_value_dim),
         lambda b, e: np.arange(b, e),
         gguf_blocks.tiled_input_columns(),
     )
@@ -175,9 +184,9 @@ def test_requantised_ssm_out_reads_the_grouped_activation_without_a_gather(tmp_p
     from tools.convert.methods import cast_direct, grouped_absmax
 
     rows = 8
-    path, blocks = _q8_0_file(tmp_path, rows, gguf_blocks.GDN_VALUE_DIM, 6, SSM_OUT)
+    path, blocks = _q8_0_file(tmp_path, rows, gguf_blocks.QWEN3_8_27B.gdn_value_dim, 6, SSM_OUT)
     tiled = _q8_0_values(blocks).astype(np.float64)
-    x = np.random.default_rng(7).standard_normal(gguf_blocks.GDN_VALUE_DIM)
+    x = np.random.default_rng(7).standard_normal(gguf_blocks.QWEN3_8_27B.gdn_value_dim)
     reference = tiled @ x[gguf_blocks.tiled_input_columns()]
     for format, method in (("fp32", cast_direct), ("q8_g32_fp16", grouped_absmax)):
         with GGUFFile(path) as gguf:
@@ -201,7 +210,7 @@ def test_imported_ssm_out_keeps_its_blocks_and_carries_the_gather(tmp_path):
     from tools.convert.methods import import_encoded
 
     rows = 4
-    path, blocks = _q8_0_file(tmp_path, rows, gguf_blocks.GDN_VALUE_DIM, 8, SSM_OUT)
+    path, blocks = _q8_0_file(tmp_path, rows, gguf_blocks.QWEN3_8_27B.gdn_value_dim, 8, SSM_OUT)
     with GGUFFile(path) as gguf:
         source = _ssm_out(gguf, rows)
         with _convert(tmp_path, source, lambda recipe: recipe.assign(
@@ -221,7 +230,7 @@ def test_a_parameter_sharing_gathered_rows_reads_through_their_gather(tmp_path):
     from tools.convert.recipe import Recipe
 
     rows = 4
-    path, _ = _q8_0_file(tmp_path, rows, gguf_blocks.GDN_VALUE_DIM, 9, SSM_OUT)
+    path, _ = _q8_0_file(tmp_path, rows, gguf_blocks.QWEN3_8_27B.gdn_value_dim, 9, SSM_OUT)
     shared = "text/layers/1/gdn/output"
     with GGUFFile(path) as gguf:
         source = _ssm_out(gguf, rows)
@@ -242,10 +251,10 @@ def test_a_gather_on_any_other_format_is_refused(tmp_path):
     from tools.convert.recipe import Recipe
 
     rows = 4
-    path, _ = _q8_0_file(tmp_path, rows, gguf_blocks.GDN_VALUE_DIM, 10, SSM_OUT)
+    path, _ = _q8_0_file(tmp_path, rows, gguf_blocks.QWEN3_8_27B.gdn_value_dim, 10, SSM_OUT)
     columns = AuxiliaryValue(
         "int32",
-        (gguf_blocks.GDN_VALUE_DIM,),
+        (gguf_blocks.QWEN3_8_27B.gdn_value_dim,),
         gguf_blocks.tiled_input_columns().astype("<i4").tobytes(),
     )
     with GGUFFile(path) as gguf:
@@ -277,7 +286,7 @@ def test_ssm_out_values_and_imatrix_importance_name_the_same_grouped_column(tmp_
     pytest.importorskip("gguf")
     from tests.convert.test_grouped_search import _write_imatrix
 
-    k = gguf_blocks.GDN_VALUE_DIM
+    k = gguf_blocks.QWEN3_8_27B.gdn_value_dim
     stored = np.arange(k)
     blocks = np.zeros((2, k // 32, 34), dtype=np.uint8)
     blocks[:, :, :2] = np.float16(1.0).reshape(1).view(np.uint8)
@@ -311,7 +320,7 @@ def _header(head_type: int, vocabulary: int = gguf_blocks.VOCABULARY):
                    else TYPE_Q8_0 if "blocks" in kinds else TYPE_IDS[kinds[0]])
         tensors[name] = TensorInfo(name, shape, type_id, offset)
         offset += tensors[name].nbytes
-    kv = gguf_blocks.EXPECTED_HEADER | {"qwen35.block_count": gguf_blocks.LAYERS}
+    kv = gguf_blocks.QWEN3_8_27B.header() | {"qwen35.block_count": gguf_blocks.QWEN3_8_27B.layers}
     return SimpleNamespace(path="header.gguf", kv=kv, tensors=tensors, truncated=lambda: False)
 
 
@@ -555,18 +564,88 @@ def test_an_mxfp4_scale_outside_binary16_is_refused(exponent):
         gguf_blocks.mxfp4_as_q8_0(blocks)
 
 
-def test_rotated_prismml_gguf_is_refused(tmp_path):
-    # PrismML's ternary GGUFs store Hadamard-rotated rows; only bonsai2_27b_ternary adds the
-    # signs that restore them.
-    path = tmp_path / "prism.gguf"
-    write_gguf(
-        path,
-        {"general.architecture": "qwen35", "prism.hadamard.version": 1},
-        [("w", (1, 32), TYPE_Q8_0, bytes(34))],
-    )
+def test_a_rotated_token_table_names_its_recipe():
+    # Ternary Bonsai also rotates the token table, whose rows bonsai2_27b_ternary restores.
+    gguf = _header(TYPE_Q8_0)
+    gguf.kv |= {"prism.hadamard.inverse_weight_names": ["token_embd.weight"]}
+    with pytest.raises(ValueError, match="bonsai2_27b_ternary"):
+        gguf_blocks.validate(gguf)
+
+
+def test_a_rotated_text_tower_rotates_every_projection():
+    # Loyal 6GB: 400 TQ1_0 matrices, the head and the token table in plain k-quant blocks, and a
+    # block count that includes an MTP block the file does not hold.
+    from dataclasses import replace
+
+    from tools.convert.rotated_gguf import HEADER
+    from tools.convert.sources.gguf import TYPE_BF16, TYPE_TQ1_0
+
+    gguf = _header(TYPE_Q8_0)
+    names = [name for name in gguf.tensors if name.startswith("blk.") and name.endswith((
+        "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight", "attn_q.weight", "attn_k.weight",
+        "attn_v.weight", "attn_output.weight", "attn_qkv.weight", "attn_gate.weight",
+        "ssm_out.weight"))]
+    assert len(names) == 400
+    for name in names:
+        gguf.tensors[name] = replace(gguf.tensors[name], type_id=TYPE_TQ1_0)
+    gguf.info = gguf.tensors.__getitem__
+    gguf.stored_type = lambda name: gguf.tensors[name].type_id
+    widths = [5120, 6144, 17408]
+    gguf.kv |= HEADER | {
+        "prism.hadamard.version": 1, "prism.hadamard.block_size": 1024,
+        "qwen35.block_count": gguf_blocks.QWEN3_8_27B.layers + 1, "qwen35.nextn_predict_layers": 1,
+        "prism.hadamard.sign_mode": "explicit-post", "prism.hadamard.weight_names": names,
+        "prism.hadamard.sign_widths": widths, "prism.hadamard.gdn_v_grouped": True,
+        "prism.hadamard.sign_values": [-1] * sum(widths)}
+    rotation = gguf_blocks.text_rotation(gguf)
+    assert sorted(rotation.signs) == sorted(rotation.folded) == widths
+    assert all(bool((signs == 1).all()) for signs in rotation.signs.values())
+    for change in ({"prism.hadamard.weight_names": names[1:]},
+                   {"prism.hadamard.weight_names": names + ["blk.0.ssm_alpha.weight"]},
+                   {"prism.hadamard.gdn_v_grouped": False}):
+        gguf.kv |= change
+        with pytest.raises(ValueError):
+            gguf_blocks.text_rotation(gguf)
+        gguf.kv |= {"prism.hadamard.weight_names": names, "prism.hadamard.gdn_v_grouped": True}
+    gguf.kv |= {"prism.hadamard.weight_names": names + ["output.weight"],
+                "prism.hadamard.sign_mode": "identity"}
+    assert "output.weight" in gguf_blocks.text_rotation(gguf).names
+    gate = gguf.tensors["blk.3.ffn_gate.weight"]
+    gguf.tensors["blk.3.ffn_gate.weight"] = replace(gate, type_id=TYPE_BF16)
+    with pytest.raises(ValueError, match="blk.3.ffn_up.weight of one type"):
+        gguf_blocks.text_rotation(gguf)
+    gguf.tensors["blk.3.ffn_gate.weight"] = gate
+    # With one value head a key head the tiled order is the grouped one (the 2B).
+    del gguf.kv["prism.hadamard.gdn_v_grouped"]
+    gguf_blocks.text_rotation(gguf, replace(gguf_blocks.QWEN3_8_27B, gdn_value_heads=16))
+
+
+def test_a_block_count_may_include_the_absent_mtp_block():
+    gguf = _header(TYPE_Q8_0)
+    gguf_blocks.validate(gguf)
+    gguf.kv |= {"qwen35.block_count": gguf_blocks.QWEN3_8_27B.layers + 1}
+    with pytest.raises(ValueError, match="65 blocks"):
+        gguf_blocks.validate(gguf)
+    gguf.kv |= {"qwen35.nextn_predict_layers": 1}
+    gguf_blocks.validate(gguf)
+
+
+def test_rotated_and_trellis_matrices_stay_with_the_recipes_that_read_them(tmp_path):
+    # Every family's recipe reads its matrices here; only a recipe that stores the signs may read a
+    # rotated one, and only routed experts have products of trellis blocks.
+    path = tmp_path / "gyro.gguf"
+    kv = {"general.architecture": "x", "prism.hadamard.weight_names": ["blk.0.ffn_up_exps.weight"]}
+    write_gguf(path, kv, [("blk.0.ffn_up_exps.weight", (2, 128), 144, bytes(68)),
+                          ("blk.0.ffn_down_exps.weight", (2, 128), 144, bytes(68)),
+                          ("blk.0.ffn_up.weight", (2, 128), 144, bytes(68))])
     with GGUFFile(path) as gguf:
-        with pytest.raises(ValueError, match="bonsai2_27b_ternary"):
-            gguf_blocks.validate(gguf)
+        gguf_blocks.matrix_source(gguf, "blk.0.ffn_down_exps.weight", (2, 128))
+        gguf_blocks.block_source(gguf, "blk.0.ffn_up_exps.weight", (2, 128), gguf_blocks.rows(),
+                                 rotated=True)
+        with pytest.raises(ValueError, match="Hadamard"):
+            gguf_blocks.matrix_source(gguf, "blk.0.ffn_up_exps.weight", (2, 128))
+        with pytest.raises(ValueError, match="outside the routed experts"):
+            gguf_blocks.matrix_source(gguf, "blk.0.ffn_up.weight", (2, 128))
 
 
 def test_nvfp4_blocks_keep_the_values_of_pair_packed_rows():
@@ -680,3 +759,279 @@ def test_q1_0_values_are_ggml_dequantization():
              for block in row for j in range(128)] for row in blocks]
     got = gguf_blocks.dequantize_blocks(41, blocks.reshape(3, -1)).numpy()
     assert np.array_equal(got, np.array(want, dtype=np.float32))
+
+
+def _small_model(root, *, value_heads: int, tied: bool, own_head: bool):
+    """A four-layer dense Qwen3.5 checkpoint's configuration and tokenizer, and a GGUF of it with an
+    MTP block, in llama.cpp's tensor order; returns the GGUF's matrices by name."""
+
+    import json
+
+    from safetensors.torch import save_file
+
+    hidden, inner, rows, heads, dim, keys, lanes = 256, 512, 128, 4, 64, 2, 32
+    config = {
+        "architectures": ["Qwen3_5ForCausalLM"], "hidden_size": hidden, "vocab_size": rows,
+        "num_hidden_layers": 4, "max_position_embeddings": 128, "num_attention_heads": heads,
+        "num_key_value_heads": 2, "head_dim": dim, "intermediate_size": inner,
+        "tie_word_embeddings": tied, "rope_parameters": {"mrope_section": [3, 3, 2]},
+        "linear_num_key_heads": keys, "linear_key_head_dim": lanes,
+        "linear_num_value_heads": value_heads, "linear_value_head_dim": lanes,
+        "linear_conv_kernel_dim": 4,
+    }
+    root.mkdir()
+    save_file({"unused": torch.zeros(1)}, root / "model.safetensors")
+    for name, value in {"config.json": config, "tokenizer_config.json": {}, "generation_config.json": {},
+                        "tokenizer.json": {"model": {"vocab": {str(i): i for i in range(100)}}}}.items():
+        (root / name).write_text(json.dumps(value))
+    (root / "chat_template.jinja").write_text("{{ messages }}")
+
+    values, channels = value_heads * lanes, (2 * keys + value_heads) * lanes
+    matrices = {"token_embd.weight": (rows, hidden)}
+    vectors = {"output_norm.weight": (hidden,)}
+    if own_head:
+        matrices["output.weight"] = (rows, hidden)
+    for block in range(5):
+        p = f"blk.{block}."
+        vectors |= {p + "attn_norm.weight": (hidden,), p + "post_attention_norm.weight": (hidden,)}
+        matrices |= {p + "ffn_gate.weight": (inner, hidden), p + "ffn_up.weight": (inner, hidden),
+                     p + "ffn_down.weight": (hidden, inner)}
+        if block >= 3:
+            matrices |= {p + "attn_q.weight": (2 * heads * dim, hidden), p + "attn_k.weight": (2 * dim, hidden),
+                         p + "attn_v.weight": (2 * dim, hidden), p + "attn_output.weight": (hidden, heads * dim)}
+            vectors |= {p + "attn_q_norm.weight": (dim,), p + "attn_k_norm.weight": (dim,)}
+        else:
+            matrices |= {p + "attn_qkv.weight": (channels, hidden), p + "attn_gate.weight": (values, hidden),
+                         p + "ssm_out.weight": (hidden, values), p + "ssm_alpha.weight": (value_heads, hidden),
+                         p + "ssm_beta.weight": (value_heads, hidden)}
+            vectors |= {p + "ssm_a": (value_heads,), p + "ssm_dt.bias": (value_heads,),
+                        p + "ssm_conv1d.weight": (channels, 4), p + "ssm_norm.weight": (lanes,)}
+    matrices["blk.4.nextn.eh_proj.weight"] = (hidden, 2 * hidden)
+    vectors |= {f"blk.4.nextn.{name}.weight": (hidden,) for name in ("enorm", "hnorm", "shared_head_norm")}
+
+    rng, stored, tensors = np.random.default_rng(17), {}, []
+    for name, (n, k) in matrices.items():
+        blocks = rng.integers(0, 256, size=(n, k // 32, 34), dtype=np.uint8)
+        blocks[..., :2] = rng.uniform(0.01, 0.02, size=(n, k // 32, 1)).astype("<f2").view(np.uint8)
+        stored[name] = blocks.reshape(n, -1)
+        tensors.append((name, (n, k), TYPE_Q8_0, blocks.tobytes()))
+    for name, shape in vectors.items():
+        stored[name] = -rng.uniform(1, 2, size=shape).astype("<f4")
+        tensors.append((name, shape, 0, stored[name].tobytes()))
+    p = "qwen35."
+    write_gguf(root / "model.gguf", {
+        "general.architecture": "qwen35", p + "embedding_length": hidden, p + "feed_forward_length": inner,
+        p + "attention.head_count": heads, p + "attention.head_count_kv": 2, p + "attention.key_length": dim,
+        p + "attention.value_length": dim, p + "ssm.conv_kernel": 4, p + "ssm.state_size": lanes,
+        p + "ssm.group_count": keys, p + "ssm.time_step_rank": value_heads, p + "ssm.inner_size": values,
+        p + "full_attention_interval": 4, p + "block_count": 5, p + "nextn_predict_layers": 1,
+        "tokenizer.ggml.tokens": [str(i) for i in range(rows)]}, tensors)
+    return stored
+
+
+def _convert_small(root):
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.qwen3_5 import build_model
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    with SafetensorsSource(root) as base, GGUFFile(root / "model.gguf") as gguf:
+        model = build_model(base, components=("text", "mtp"))
+        recipe = Recipe(model)
+        gguf_blocks.qwen3_8_27b_gguf(model, recipe, {"base": base, "gguf": gguf})
+        convert(model, recipe, root / "model.ninfer", device="cpu")
+    return Artifact(root / "model.ninfer")
+
+
+@pytest.mark.parametrize("value_heads, tied, own_head",
+                         [(4, False, True), (4, True, False), (2, True, False), (6, True, True)])
+def test_the_block_recipe_takes_its_sizes_from_the_model(tmp_path, value_heads, tied, own_head):
+    from tools.artifact.schema import binding_parts
+
+    stored = _small_model(tmp_path / "small", value_heads=value_heads, tied=tied, own_head=own_head)
+    with _convert_small(tmp_path / "small") as artifact:
+        def parts(name):
+            return binding_parts(artifact.directory.bindings[name], artifact.by_id)
+
+        def blocks(name):
+            rows = []
+            for part in parts(name):
+                obj = artifact.object(part[0])
+                assert obj.format == "gguf_q8_0"
+                raw = np.frombuffer(artifact.read_object(obj.id), np.uint8).reshape(obj.shape[0], -1)
+                rows.append(raw[part[1] // obj.shape[1]:part[2] // obj.shape[1]])
+            return np.concatenate(rows)
+
+        def direct(name):
+            obj = artifact.object(parts(name)[0][0])
+            return np.frombuffer(artifact.read_object(obj.id), "<f4" if obj.format == "fp32" else "<u2")
+
+        # llama.cpp stores the value heads as (r, k) for value head r of key head k.
+        order = [r * 2 + k for k in range(2) for r in range(value_heads // 2)]
+        rows = np.concatenate([np.arange(32) + 32 * head for head in order])
+        table, head = parts("text/token_embedding"), parts("text/output_head")
+        assert (table[0][0] == head[0][0]) == (not own_head)
+        assert np.array_equal(blocks("text/output_head"),
+                              stored["output.weight" if own_head else "token_embd.weight"])
+        assert np.array_equal(blocks("text/token_embedding"), stored["token_embd.weight"])
+        for layer in range(3):
+            g, n = f"blk.{layer}.", f"text/layers/{layer}/gdn/"
+            qkv = stored[g + "attn_qkv.weight"]
+            assert np.array_equal(blocks(n + "query"), qkv[:64])
+            assert np.array_equal(blocks(n + "key"), qkv[64:128])
+            assert np.array_equal(blocks(n + "value"), qkv[128:][rows])
+            assert np.array_equal(blocks(n + "z"), stored[g + "attn_gate.weight"][rows])
+            assert np.array_equal(blocks(n + "output"), stored[g + "ssm_out.weight"])
+            gather = _gather(artifact, n + "output")
+            if value_heads == 2:
+                assert gather is None
+            else:
+                assert np.array_equal(gather[rows], np.arange(len(rows)))
+            assert np.allclose(np.exp(direct(n + "a_log")), -stored[g + "ssm_a"][order])
+            assert np.array_equal(direct(n + "dt_bias"), stored[g + "ssm_dt.bias"][order])
+        for g, a in (("blk.3.", "text/layers/3/attention/"), ("blk.4.", "mtp/layers/0/attention/")):
+            joined = stored[g + "attn_q.weight"].reshape(4, 2, 64, -1)
+            assert np.array_equal(blocks(a + "query"), joined[:, 0].reshape(256, -1))
+            assert np.array_equal(blocks(a + "gate"), joined[:, 1].reshape(256, -1))
+            assert np.array_equal(blocks(a + "key"), stored[g + "attn_k.weight"])
+        assert np.array_equal(blocks("mtp/input_projection"), stored["blk.4.nextn.eh_proj.weight"])
+        uses = {(u["parameter"], u["input"]): u["activation_policy"] for u in artifact.directory.uses}
+        assert uses["text/output_head", "text/final_hidden"] == "AllowA8"
+        assert uses["text/output_head", "mtp/final_hidden"] == "AllowA8"
+
+
+def test_the_block_recipe_names_what_differs_from_the_model(tmp_path):
+    import json
+
+    _small_model(tmp_path / "small", value_heads=4, tied=False, own_head=False)
+    with pytest.raises(ValueError, match="output.weight is missing"):
+        _convert_small(tmp_path / "small")
+    path = tmp_path / "small/config.json"
+    config = json.loads(path.read_text())
+    for change, message in (({"intermediate_size": 768}, "feed_forward_length = 512, but the --model"),
+                            ({"num_hidden_layers": 8}, "5 blocks, expected 8"),
+                            ({"layer_types": ["full_attention"] * 4}, "every three"),
+                            ({"linear_key_head_dim": 16}, "equal GDN key and value")):
+        path.write_text(json.dumps(config | {"tie_word_embeddings": True} | change))
+        with pytest.raises(ValueError, match=message):
+            _convert_small(tmp_path / "small")
+
+
+def test_muse_trits_preserve_two_log_scales_and_all_subgroup_gains(tmp_path):
+    from tools.convert.sources.gguf import TYPE_TQ1_G
+
+    # Encode ordinary base-three integers. The first 48 bytes carry five
+    # digits each, the final four carry four, all most significant first.
+    rng = np.random.default_rng(413)
+    trits = rng.integers(0, 3, (6, 256), dtype=np.int32)
+    parts = []
+    for lo, hi, count in ((0, 160, 5), (160, 240, 5), (240, 256, 4)):
+        words = trits[:, lo:hi].reshape(6, count, -1)
+        code = sum(words[:, i] * 3 ** (count - i - 1) for i in range(count))
+        parts.append((code * 256 + 3**count - 1) // 3**count)
+    parts += [np.full((6, 4), 0xe4), np.array([[0, 255], [128, 104], [23, 45]] * 2)]
+    raw = np.concatenate(parts, axis=1).astype(np.uint8).reshape(3, 116)
+    path = tmp_path / "blocks.gguf"
+    write_gguf(path, {"general.architecture": "muse-glimmer"}, [("w", (3, 512), 144, raw.tobytes())])
+    with GGUFFile(path) as gguf:
+        assert gguf.info("w").type_id == TYPE_TQ1_G
+        rows = gguf_blocks.block_source(gguf, "w", (3, 512), lambda b, e: np.arange(b, e))
+        assert rows.read_encoded(0, 3).format == "gguf_tq1_g"
+        assert gguf.tensor_bytes("w").tobytes() == raw.tobytes()
+        expected = (trits - 1).astype(np.float32)
+        for i in range(256):
+            gain = np.float32((.62, .86, 1.12, 1.48)[i // 16 % 4])
+            scale = np.float32(2. ** ((parts[-1][:, i // 128] - 128) / 24))
+            expected[:, i] *= gain * scale
+        np.testing.assert_array_equal(rows.values().numpy(), expected.ravel())
+    write_gguf(path, {"general.architecture": "qwen35moe"}, [("w", (3, 512), 144, bytes(408))])
+    with GGUFFile(path) as gguf:
+        assert gguf.info("w").type_name == "TQ2_T"
+
+
+def _digit(byte: int, base: int, place: int, fraction: int = 0) -> int:
+    """Digit `place` of a byte that holds a fraction of 256 in base `base`."""
+
+    return (byte * base**place % 256) * base // 256
+
+
+def _trit(part_qs, part_qh, value: int) -> int:
+    """Digit 0 .. 2 of one value of a 128-value group, as the fork's ggml-common.h describes it."""
+
+    c, i, k = value // 32, value % 32 // 4, value % 4
+    if i <= 4:
+        return _digit(int(part_qs[4 * c + k]), 3, i)
+    if i <= 6:
+        return _digit(int(part_qs[16 + 2 * c + i - 5]), 3, k)
+    if k < 2:
+        return _digit(int(part_qs[16 + 2 * c + k]), 3, 4)
+    return _digit(int(part_qh[c // 2]), 3, 2 * (c % 2) + k - 2)
+
+
+def _trit_bytes(rng, shape: tuple[int, ...], digits: int) -> np.ndarray:
+    """Bytes a writer makes of `digits` base-3 digits: ceil(256 q / 3^digits)."""
+
+    q = rng.integers(0, 3**digits, size=shape)
+    return ((q * 256 + 3**digits - 1) // 3**digits).astype(np.uint8)
+
+
+def test_t3_2_and_p5_1_values_follow_the_fork_s_layout():
+    rng = np.random.default_rng(41)
+    t3 = np.concatenate([rng.integers(0, 256, size=(3, 4), dtype=np.uint8),
+                         _trit_bytes(rng, (3, 8), 4), _trit_bytes(rng, (3, 96), 5)], axis=1)
+    t3[0, 1] = 0
+    values = gguf_blocks.dequantize_t3_2(t3.reshape(1, -1)).reshape(3, 512)
+    for block in range(3):
+        for value in range(512):
+            s = value // 128
+            trit = _trit(t3[block, 12 + 24 * s:], t3[block, 4 + 2 * s:], value % 128)
+            code = int(t3[block, s])
+            scale = np.float32(2.0 ** ((code - 328) / 32)) if code else np.float32(0)
+            assert values[block, value] == np.float32(trit - 1) * scale
+
+    p5 = np.empty((3, 40), dtype=np.uint8)
+    codes = rng.integers(0, 5, size=(3, 4, 8, 4))  # chunk, digit row, lane
+    for block in range(3):
+        word = 0
+        for c in range(4):
+            for j in range(4):
+                u = [int(x) for x in codes[block, c, :, j]]
+                a, b = (-(-(25 * x + 5 * y + z) * 128 // 125) for x, y, z in (u[:3], u[3:6]))
+                pair = -(-(5 * u[6] + u[7]) * 32 // 25)
+                p5[block, 8 * c + j] = a << 1 | pair & 1
+                p5[block, 8 * c + 4 + j] = b << 1 | pair >> 1 & 1
+                word |= (pair >> 2) << (12 * c + 3 * j)
+        p5[block, 32:38] = np.frombuffer(word.to_bytes(6, "little"), dtype=np.uint8)
+    scales = np.array([0.5, -0.0123, 3.0], dtype="<f2")
+    p5[:, 38:] = scales.view(np.uint8).reshape(3, 2)
+    values = gguf_blocks.dequantize_p5_1(p5.reshape(1, -1)).reshape(3, 128)
+    want = (codes.reshape(3, 128) - 2).astype(np.float32) * scales.astype(np.float32)[:, None]
+    assert np.array_equal(values, want)
+
+
+@pytest.mark.parametrize("type_id,parts,size,presented", [(66, 3, 80, 6), (68, 4, 108, 8)])
+def test_types_of_27_and_81_levels_keep_their_values(tmp_path, type_id, parts, size, presented):
+    rng = np.random.default_rng(43)
+    rows, columns = 4, 256
+    blocks = np.zeros((rows * columns // 128, size), dtype=np.uint8)
+    scales = rng.uniform(-0.1, 0.1, size=len(blocks)).astype("<f2")
+    blocks[:, :2] = scales.view(np.uint8).reshape(-1, 2)
+    # (five-digit bytes, four-digit bytes) of each part, the most significant first.
+    layout = [(4, 2), (28, 52), (56, 54), (80, 104)][:parts]
+    want = np.zeros((len(blocks), 128), dtype=np.int64)
+    for qs, qh in layout:
+        blocks[:, qs:qs + 24] = _trit_bytes(rng, (len(blocks), 24), 5)
+        blocks[:, qh:qh + 2] = _trit_bytes(rng, (len(blocks), 2), 4)
+        want = want * 3 + np.array([[_trit(block[qs:], block[qh:], value) - 1 for value in range(128)]
+                                    for block in blocks])
+    path = tmp_path / "levels.gguf"
+    write_gguf(path, {"general.architecture": "qwen4moe"},
+               [("w", (rows, columns), type_id, blocks.tobytes())])
+    with GGUFFile(path) as gguf:
+        assert gguf.info("w").type_id == presented and gguf.stored_type("w") == type_id
+        stored = gguf.read_blocks("w")
+        values = gguf_blocks.dequantize_blocks(presented, stored).numpy().reshape(-1, 128)
+        assert np.array_equal(values, want.astype(np.float32) * scales.astype(np.float32)[:, None])
+        # A range inside a stored block reads as the same bytes of the whole.
+        assert np.array_equal(gguf.read_blocks("w", 1, 3), stored[1:3])

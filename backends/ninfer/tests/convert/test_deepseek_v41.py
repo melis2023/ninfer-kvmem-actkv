@@ -725,10 +725,11 @@ def test_an_edit_the_model_cannot_take_is_refused(tmp_path, entries, match):
         _convert(tmp_path, hf, first, table, edit=edit)
 
 
-def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
+def _stq_pack(tmp_path, config=None, expert_codebook="pair1", pair_major=False):
     """The drafter of a Sushi STQ pack (mtp.0): random trellis words and sign vectors of every
-    matrix, the trunk's beside SPEC1 metadata and the routed experts' beside PAIR1, BF16 vectors,
-    the release's config."""
+    matrix, the trunk's beside SPEC1 metadata and the routed experts' beside PAIR1 (their tiles in
+    pack order or, `pair_major`, by pairs of output tiles), BF16 vectors, the release's config.
+    The second result keeps every trellis in pack order."""
 
     from tools.convert.fetch_tensors import write_safetensors
 
@@ -748,9 +749,16 @@ def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
         lead = [] if count is None else [count]
         trellis = generator.integers(0, 1 << 16, size=lead + [k // 16, n // 16, words],
                                      dtype=np.uint16)
-        files[file][name + ".trellis"] = ({"dtype": "U16", "shape": list(trellis.shape)},
-                                          trellis.tobytes())
         stored[name + ".trellis"] = trellis
+        leaf = ".trellis"
+        if pair_major and file == "experts":
+            # sushi's tileMajor, tile by tile: pack tile (t, 2p + o) is tile (p, t, o).
+            leaf, tiles = ".trellis_pm", trellis
+            trellis = np.empty((count, n // 32, k // 16, 2, words), dtype=np.uint16)
+            for e, p, t, o in np.ndindex(trellis.shape[:4]):
+                trellis[e, p, t, o] = tiles[e, t, 2 * p + o]
+        files[file][name + leaf] = ({"dtype": "U16", "shape": list(trellis.shape)},
+                                    trellis.tobytes())
         for part, size in (("suh", k), ("svh", n)):
             signs = generator.choice([-1.0, 1.0], size=lead + [size]).astype(np.float16)
             files[file][f"{name}.{part}"] = ({"dtype": "F16", "shape": list(signs.shape)},
@@ -794,11 +802,12 @@ def _stq_pack(tmp_path, config=None, expert_codebook="pair1"):
     return pack, stored
 
 
-def test_the_stq_drafter_keeps_its_words(tmp_path):
+@pytest.mark.parametrize("pair_major", [False, True])
+def test_the_stq_drafter_keeps_its_words(tmp_path, pair_major):
     from tools.artifact.reader import Artifact
 
     hf, first, table, _ = _release(tmp_path)
-    pack, stored = _stq_pack(tmp_path)
+    pack, stored = _stq_pack(tmp_path, pair_major=pair_major)
     output = _convert(tmp_path, hf, first, table, ("text", "dspark"), pack)
     with Artifact(output) as artifact:
         directory = artifact.directory
@@ -814,7 +823,8 @@ def test_the_stq_drafter_keeps_its_words(tmp_path):
         for name, tensor in (("dspark/fc", "mtp.0.main_proj"),
                              ("dspark/layers/0/attention/output_a", "mtp.0.attn.wo_a"),
                              ("dspark/layers/0/moe/shared_down", "mtp.0.ffn.shared_experts.w2"),
-                             ("dspark/layers/0/moe/up", "mtp.0.mlp.switch_mlp.up_proj.g0")):
+                             ("dspark/layers/0/moe/up", "mtp.0.mlp.switch_mlp.up_proj.g0"),
+                             ("dspark/layers/0/moe/down", "mtp.0.mlp.switch_mlp.down_proj.g0")):
             for part in ("trellis", "suh", "svh"):
                 assert stored_bytes(f"{name}/{part}") == stored[f"{tensor}.{part}"].tobytes()
         assert artifact.by_id[bindings["dspark/fc/trellis"]["object"]].format == "uint16"
@@ -1218,8 +1228,12 @@ def _loop_values(shape, seed):
 
 
 def _loop_export(root, *, passes=3, core=(3, 4), coda=(4,), extra=None, control=False,
-                 groups=GROUPS, sha=True):
-    """A sushi export of an adapter over the tiny model: its loop.json, entry and adapters."""
+                 groups=GROUPS, sha=True, horizon=None, halt=None, delta_match=False,
+                 lora_round="trainer"):
+    """A sushi export of an adapter over the tiny model: its loop.json, entry and adapters;
+    `horizon` the (pass, passes left) its gates have values for, `halt` a halting head's form (the
+    fields of its halt_head.json, none for a head without the file)."""
+    import torch
     import hashlib
     from safetensors.torch import save_file
 
@@ -1231,6 +1245,10 @@ def _loop_export(root, *, passes=3, core=(3, 4), coda=(4,), extra=None, control=
         entry[f"entry.p{p}.gm"] = _loop_values((HC, h), p + 10)
         entry[f"entry.p{p}.a"] = _loop_values((2 * h, ENTRY_RANK), p + 20)
         entry[f"entry.p{p}.b"] = _loop_values((ENTRY_RANK, h), p + 30)
+    for p, left in horizon or ():
+        for i, field in enumerate(("gs", "gm")):
+            entry[f"entry.horizon.p{p}_r{left}.{field}"] = _loop_values(
+                (HC, 1), 40 + 10 * p + 2 * left + i)
     save_file(entry, root / "entry.safetensors")
 
     def digest(path):
@@ -1269,8 +1287,21 @@ def _loop_export(root, *, passes=3, core=(3, 4), coda=(4,), extra=None, control=
         adapters[region] = {"layers": layers, "targets": list(LOOP_TARGETS)}
     meta = {"format": "sushi-dsv41-loop-v1", "core": list(core), "coda": list(coda),
             "passes": passes, "entry_rank": ENTRY_RANK, "hidden": HIDDEN, "hc_mult": HC,
-            "lora_rank": LOOP_RANK, "lora_scale": 2.0, "lora_round": "trainer",
+            "lora_rank": LOOP_RANK, "lora_scale": 2.0, "lora_round": lora_round,
             "control": control, "adapters": adapters, "source": {"run": "tiny", "step": 1}}
+    if horizon is not None:
+        meta["horizon_cond"] = True
+    if delta_match:
+        meta["delta_rms_match"] = True
+    if halt is not None:
+        save_file({"w_halt": _loop_values((h,), 70).to(torch.bfloat16),
+                   "stream_w": _loop_values((HC,), 71).to(torch.bfloat16),
+                   "b_halt": torch.tensor([0.05], dtype=torch.bfloat16)},
+                  root / "halt_head.safetensors")
+        meta["halt_head"] = {"file": "halt_head.safetensors", "layer": core[1] - 1,
+                             "sha256": digest(root / "halt_head.safetensors")}
+        if halt:
+            (root / "halt_head.json").write_text(json.dumps(halt))
     if sha:
         meta["entry_sha256"] = digest(root / "entry.safetensors")
     (root / "loop.json").write_text(json.dumps(meta))
@@ -1337,6 +1368,54 @@ def test_the_loop_export_becomes_an_overlay_of_transposed_fp32_tensors(tmp_path)
             LOOP_RANK, GROUPS * O_RANK)
 
 
+def test_horizon_gates_and_the_halting_head_join_the_overlay(tmp_path):
+    from safetensors.torch import load_file
+
+    # Passes 1 and 2 of three with every count of passes left, then pass 2 alone.
+    export = _loop_export(tmp_path / "export", horizon=((1, 0), (1, 1), (2, 0)), halt={})
+    model, stack = _loop_overlay(tmp_path, export, passes=3, cd_omega=0.3)
+    with stack:
+        config = model.components["loop"]["config"]
+        assert (config["horizon"], config["halting"]) == (True, {"threshold": 0.5, "min_depth": 1})
+        assert all(p.direct_format == "fp32" for p in model.parameters.values())
+        values = {name: p.source.values().float().numpy() for name, p in model.parameters.items()}
+        entry = load_file(export / "entry.safetensors")
+        head = load_file(export / "halt_head.safetensors")
+        assert len(values) == 2 * 4 + 2 * 2 * (7 + GROUPS) + 2 * 2 + 3
+        for slot, lefts in ((0, (0, 1)), (1, (0,))):
+            for role, field in (("state_gate", "gs"), ("mix_gate", "gm")):
+                name = f"loop/entry/{slot}/{role}_remaining"
+                assert tuple(model.parameters[name].shape) == (len(lefts), HC * HIDDEN)
+                want = [entry[f"entry.horizon.p{slot + 1}_r{left}.{field}"].expand(HC, HIDDEN)
+                        for left in lefts]
+                assert np.array_equal(values[name], np.concatenate([w.reshape(-1) for w in want]))
+                # A range within a row reads the same values.
+                part = model.parameters[name].source.values(3, HIDDEN + 5).numpy()
+                assert np.array_equal(part, values[name][3:HIDDEN + 5])
+        assert np.array_equal(values["loop/halt/weight"], head["w_halt"].float().numpy())
+        weights = np.exp(head["stream_w"].double().numpy())
+        assert np.allclose(values["loop/halt/streams"], weights / weights.sum(), rtol=1e-7, atol=0)
+        assert np.array_equal(values["loop/halt/bias"], head["b_halt"].float().numpy())
+    # A head whose form halt_head.json gives: the stream weights as they are, from pass 2 on.
+    export = _loop_export(tmp_path / "raw", lora_round="sushi", halt={
+        "collapse": "learned", "stream_softmax": False, "unit_rms": True, "min_depth": 2,
+        "tau": 0.4})
+    model, stack = _loop_overlay(tmp_path, export)
+    with stack:
+        config = model.components["loop"]["config"]
+        assert config["halting"] == {"threshold": 0.4, "min_depth": 2} and "horizon" not in config
+        assert np.array_equal(model.parameters["loop/halt/streams"].source.values().numpy(),
+                              load_file(export / "halt_head.safetensors")["stream_w"].float())
+    # A count of passes left without a value reads the one for none left, a pass without any zeros.
+    export = _loop_export(tmp_path / "partial", horizon=((1, 0),))
+    model, stack = _loop_overlay(tmp_path, export)
+    with stack:
+        assert "halting" not in model.components["loop"]["config"]
+        first = model.parameters["loop/entry/0/state_gate_remaining"].source.values().numpy()
+        assert np.array_equal(first[:HC * HIDDEN], first[HC * HIDDEN:]) and first.any()
+        assert not model.parameters["loop/entry/1/mix_gate_remaining"].source.values().any()
+
+
 def test_the_loop_overlay_converts_into_an_artifact(tmp_path):
     from tools.artifact.codecs.direct import decode_direct
     from tools.artifact.reader import Artifact
@@ -1378,6 +1457,18 @@ def test_loop_exports_the_engine_cannot_run_are_refused(tmp_path):
     refused("start at an index source", core=(4, 5), coda=())
     refused("control export", control=True)
     refused("wo_a groups", groups=GROUPS + 1)
+    refused("delta_rms_match", delta_match=True)
+    refused("no entry.horizon tensor", horizon=())
+    refused("found \\['entry.horizon.p1_r2.gm'", horizon=((1, 0), (1, 2)))
+    refused("lora_round", lora_round="twice")
+    for form in ({"collapse": "mean"}, {"unit_rms": False}, {"stream_softmax": 1}, {"tau": 0},
+                 {"tau": 1.0}, {"min_depth": 0}, {"kind": "mlp"}):
+        refused("halt_head.json", halt=form)
+    root = _loop_export(tmp_path / "head", halt={})
+    (root / "halt_head.safetensors").unlink()
+    with pytest.raises(ValueError, match="the file is missing"):
+        _, stack = _loop_overlay(tmp_path, root)
+        stack.close()
     refused("without a parameter", extra={"core": {"blocks.3.attn.extra.lora_a": torch.zeros(2)}})
     root = _loop_export(tmp_path / "tampered")
     with (root / "entry.safetensors").open("r+b") as stream:

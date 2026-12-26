@@ -169,11 +169,12 @@ constexpr std::size_t kSlotBytes = (3U << 20) + 4096;
 // Every peer sends its input back and rank 0 keeps the replies side by side. Calls alternate between
 // the two slots and between one piece and four, eagerly, inside one capture that is replayed, and
 // eagerly again.
-int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged) {
+int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged,
+                          bool graph_waits = false) {
     int failures = 0;
     constexpr std::size_t large = ninfer::kLinkMinimumPipelinedBytes + 13;
     constexpr std::size_t sizes[] = {large, 4096, 4096, large, large};
-    ninfer::ExpertParallelExchange exchange(ctx, large, large, force_staged);
+    ninfer::ExpertParallelExchange exchange(ctx, large, large, force_staged, graph_waits);
     const auto root = ctx.rank(0).stream;
     std::vector<std::unique_ptr<DeviceBytes>> inputs, outputs;
     for (const std::size_t bytes : sizes) {
@@ -199,7 +200,7 @@ int check_expert_exchange(const ninfer::DeviceContext& ctx, bool force_staged) {
                                            cudaMemcpyDeviceToDevice, stream));
                 exchange.reply(rank, bytes, slot, stream);
             }
-            const auto replies = exchange.collect(bytes, slot, root);
+            const auto replies = exchange.collect(root);
             for (std::size_t peer = 0; peer < replies.size(); ++peer) {
                 CUDA_CHECK(cudaMemcpyAsync(
                     static_cast<std::byte*>(outputs[call]->get()) + peer * bytes,
@@ -295,11 +296,17 @@ int run() {
     // download.
     failures += check_expert_exchange(ctx, false);
     failures += check_expert_exchange(ctx, true);
-    if (count > 2) {
+    // Captured calls whose replies rank 0's stream receives, as in a graph that waits for a host
+    // service.
+    failures += check_expert_exchange(ctx, false, true);
+    failures += check_expert_exchange(ctx, true, true);
+    if (count > 1) {
         const int spread[4] = {0, 1, 2, 0};
-        for (const std::size_t ranks : {3U, 4U}) {
+        for (const std::size_t ranks : {2U, 3U, 4U}) {
+            if (ranks > 2 && count < 3) { continue; }
             ninfer::DeviceContext cards(std::span<const int>(spread, ranks));
             failures += check_expert_exchange(cards, false);
+            failures += check_expert_exchange(cards, false, true);
         }
         CUDA_CHECK(cudaSetDevice(ctx.rank(0).device)); // the last context left another card current
     }

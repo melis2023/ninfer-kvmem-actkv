@@ -81,11 +81,11 @@ void test_contiguous_decode() {
           "FP32 tensor was not copied");
 }
 
-// A small tower with the real head geometry: two 72-wide heads, a 2x2 merge.
-CpuVisionWeights tiny_tower(std::uint32_t seed) {
+// A small tower with a real head width: 72, or 64 as in the smaller Qwen3.5 towers, a 2x2 merge.
+CpuVisionWeights tiny_tower(std::uint32_t seed, int head_dim, int heads) {
     CpuVisionWeights w;
-    w.hidden        = 144;
-    w.heads         = 2;
+    w.hidden        = head_dim * heads;
+    w.heads         = heads;
     w.intermediate  = 96;
     w.patch_width   = 24;
     w.merge_unit    = 4;
@@ -183,7 +183,7 @@ double widen(std::uint16_t word) {
 std::vector<double> reference_encode(const CpuVisionWeights& w,
                                      const std::vector<std::uint16_t>& patches,
                                      const VisionItemControl& control) {
-    const int P = static_cast<int>(control.patch_count), H = w.hidden, D = 72;
+    const int P = static_cast<int>(control.patch_count), H = w.hidden, D = w.head_dim();
     const int heads = w.heads, S = control.segment_length,
               V        = static_cast<int>(control.merged_count);
     using Rows         = std::vector<std::vector<double>>;
@@ -238,15 +238,16 @@ std::vector<double> reference_encode(const CpuVisionWeights& w,
             k[p].assign(qkv.begin() + H, qkv.begin() + 2 * H);
             v[p].assign(qkv.begin() + 2 * H, qkv.end());
             for (int head = 0; head < heads; ++head) {
-                for (int i = 0; i < 36; ++i) {
-                    const int axis         = i / 18;
-                    const double frequency = std::pow(10000.0, -2.0 * (i % 18) / 36.0);
+                for (int i = 0; i < D / 2; ++i) {
+                    const int axis = i / (D / 4);
+                    const double frequency =
+                        std::pow(10000.0, -2.0 * (i % (D / 4)) / static_cast<double>(D / 2));
                     const double angle =
                         control.position_ids[static_cast<std::size_t>(axis) * P + p] * frequency;
                     for (auto* row : {&q[p], &k[p]}) {
-                        const double a = (*row)[head * D + i], b = (*row)[head * D + i + 36];
+                        const double a = (*row)[head * D + i], b = (*row)[head * D + i + D / 2];
                         (*row)[head * D + i]      = a * std::cos(angle) - b * std::sin(angle);
-                        (*row)[head * D + i + 36] = b * std::cos(angle) + a * std::sin(angle);
+                        (*row)[head * D + i + D / 2] = b * std::cos(angle) + a * std::sin(angle);
                     }
                 }
             }
@@ -262,7 +263,7 @@ std::vector<double> reference_encode(const CpuVisionWeights& w,
                     for (int d = 0; d < D; ++d) {
                         dot += q[p][head * D + d] * k[s0 + j][head * D + d];
                     }
-                    score[j] = dot / std::sqrt(72.0);
+                    score[j] = dot / std::sqrt(static_cast<double>(D));
                     top      = std::max(top, score[j]);
                 }
                 double sum = 0.0;
@@ -309,9 +310,9 @@ std::vector<double> reference_encode(const CpuVisionWeights& w,
     return out;
 }
 
-void test_encoder_matches_reference() {
+void test_encoder_matches_reference(int head_dim, int heads) {
     namespace exec             = ninfer::models::qwen3_5::execution;
-    const CpuVisionWeights w   = tiny_tower(3U);
+    const CpuVisionWeights w   = tiny_tower(3U, head_dim, heads);
     const VisionItemControl ct = two_frame_control();
     const auto patches         = patterned_patches(w, ct.patch_count);
     const auto single          = exec::encode_vision_on_cpu(w, patches, ct, 1);
@@ -372,7 +373,14 @@ int main() {
         test_decode_matches_reference(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 5, 48);
         test_decode_matches_reference(QType::NVFP4, QuantLayout::BlockScaleK16M128x4, 256, 128,
                                       {.weight_scale_divisor = 2.5F, .input_scale_divisor = 1.0F});
-        test_encoder_matches_reference();
+        test_encoder_matches_reference(72, 2);
+        test_encoder_matches_reference(64, 2);
+        test_encoder_matches_reference(64, 3);
+        bool refused = false;
+        try {
+            (void)tiny_tower(3U, 48, 2);
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "a tower with 48-wide heads was accepted");
     } catch (const std::exception& error) {
         ++failures;
         std::cerr << "FAIL: " << error.what() << '\n';
