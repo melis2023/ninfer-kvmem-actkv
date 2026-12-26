@@ -571,6 +571,15 @@ chunk runs a probe pass whose query rows select pages with Mean-K, then a second
 those older pages in front of the recent window, so its first logits and the decode state include
 the retrieved history. `--kvmem-prefill-window 0` restores full-prefix prompt attention.
 
+Once the prompt passes the window, windowed chunks also carry forward a bounded set of older pages
+that would otherwise leave the recent window: the `--kvmem-keep` structural pages (up to half the
+carry cap) and the hot pages from the latest probe (up to 96 pages, 6,144 tokens, by default).
+Every half window (16,384 tokens at the default window) a periodic probe pass scores the chunk's own
+rows and refreshes that carried set, so later chunks write their KV with the prompt's framing and
+retrieved history in view rather than the local window alone. `GLIMMER_PREFILL_CARRY_PAGES`
+overrides the carried page cap (0 disables carrying) and `GLIMMER_PREFILL_PROBE_INTERVAL` overrides
+the probe interval in tokens.
+
 The device window is set by `--kvmem-budget` plus `--kvmem-gen-reserve` (38,848 tokens
 for 36,834 + 2,048), not by `--max-context`: on a 16 GB card 512K and 256K launches
 both hold that device window and the same workspace (631 MiB), while 256K leaves about

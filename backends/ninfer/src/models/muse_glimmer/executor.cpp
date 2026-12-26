@@ -345,6 +345,13 @@ struct Executor::Impl {
     // Pages selected after the last prompt chunk's probe pass, attended by its second pass.
     std::vector<std::uint32_t> prefill_extra_pages;
     bool prefill_probe_pass = false;
+    // Windowed prefill quality: carry a bounded set of structural keep pages and the last
+    // probe's hot pages into every later chunk, refreshed by periodic probe passes during the
+    // prompt (the final chunk still uses the request's query rows as before).
+    std::vector<std::uint32_t> prefill_carry_pages;
+    std::uint32_t prefill_carry_cap = 96;
+    std::uint32_t prefill_probe_interval = 0;
+    std::uint32_t prefill_next_probe = 0;
     float* query_host = nullptr;
     float* sum_host = nullptr;
     std::vector<std::vector<float>> query_rows;
@@ -626,6 +633,23 @@ struct Executor::Impl {
                                      (std::size_t(mean_pages) + 8U) * 64;
             prefill_stage_slots =
                 std::min<std::size_t>(std::size_t(global_slots), round_up(want, 256));
+            // Pages carried into every windowed chunk beyond the recent window: structural keep
+            // pages first, then the top-scoring pages of the latest probe. A page is 64 tokens,
+            // so the default caps the extra attention at 6,144 tokens per chunk.
+            prefill_carry_cap = 96U;
+            if (const char* env = std::getenv("GLIMMER_PREFILL_CARRY_PAGES")) {
+                const unsigned long parsed = std::strtoul(env, nullptr, 10);
+                if (parsed <= 1024UL) { prefill_carry_cap = std::uint32_t(parsed); }
+            }
+            prefill_carry_cap = std::min<std::uint32_t>(prefill_carry_cap, std::uint32_t(mean_pages));
+            prefill_probe_interval = std::max<std::uint32_t>(
+                64U, ((options.kvmem_prefill_window + 1U) / 2U + 63U) / 64U * 64U);
+            if (const char* env = std::getenv("GLIMMER_PREFILL_PROBE_INTERVAL")) {
+                const unsigned long parsed = std::strtoul(env, nullptr, 10);
+                if (parsed >= 64UL && parsed <= (1UL << 24)) {
+                    prefill_probe_interval = std::uint32_t(parsed / 64UL * 64UL);
+                }
+            }
         }
         positions.assign(options.sequences, 0);
         lora_keys.resize(options.sequences);
@@ -1346,6 +1370,10 @@ struct Executor::Impl {
         statistics->clear();
         selector = std::make_unique<kvmem::KvMemStore>(selector_config);
         active_pages.clear();
+        prefill_carry_pages.clear();
+        prefill_extra_pages.clear();
+        prefill_probe_pass = false;
+        prefill_next_probe = 0;
         decode_route_full = false;
         tail_page = 0;
         registered_tokens = 0;
@@ -1544,6 +1572,68 @@ struct Executor::Impl {
             std::fprintf(stderr, "\n");
         }
         upload_routes();
+    }
+
+    // Windowed prefill quality: choose the bounded set of older pages carried into every later
+    // chunk. Structural keep pages go first (half the cap), then the probe's hot pages (sticky_pages
+    // is score-ranked); pages still inside the recent window are left to it. Pages outside the
+    // recent window at `frontier` may be needed by the next chunk's attention if they are global
+    // framing or the probe's best matches, so later chunks no longer write KV with only the local
+    // window and the first worksheet pages in view.
+    void update_prefill_carry(std::uint32_t frontier) {
+        prefill_carry_pages.clear();
+        if (!windowed_prefill || prefill_carry_cap == 0) { return; }
+        const std::uint32_t recent = options.kvmem_prefill_window;
+        // Pages that will have left the recent window by the next probe (and so may need to be
+        // carried into a later chunk): frontier + probe interval - window, in pages.
+        const std::uint64_t future_frontier =
+            std::uint64_t(frontier) + std::uint64_t(prefill_probe_interval);
+        const std::uint32_t limit_page =
+            future_frontier > recent ? std::uint32_t((future_frontier - recent) / 64U) : 0U;
+        if (limit_page == 0) { return; }
+        const std::uint32_t cap =
+            std::min<std::uint32_t>(prefill_carry_cap, std::uint32_t(mean_pages));
+        std::vector<std::uint32_t> out;
+        out.reserve(cap);
+        const auto add = [&](std::uint32_t page) {
+            if (page >= limit_page || out.size() >= cap) { return; }
+            if (std::find(out.begin(), out.end(), page) != out.end()) { return; }
+            out.push_back(page);
+        };
+        const std::uint32_t structural_cap = std::max<std::uint32_t>(1U, cap / 2U);
+        const auto add_list = [&](const std::vector<std::uint32_t>& source, bool newest) {
+            if (newest) {
+                for (auto it = source.rbegin();
+                     it != source.rend() && out.size() < structural_cap; ++it) {
+                    add(*it);
+                }
+            } else {
+                for (const std::uint32_t page : source) {
+                    if (out.size() >= structural_cap) { break; }
+                    add(page);
+                }
+            }
+        };
+        if (options.kvmem_keep) {
+            add_list(keep_sink_pages, false);
+            add_list(keep_system_pages, false);
+            add_list(keep_task_pages, true);
+            add_list(keep_brief_pages, false);
+            add_list(keep_tool_pages, false);
+        }
+        for (const std::uint32_t page : sticky_pages) {
+            if (out.size() >= cap) { break; }
+            add(page);
+        }
+        for (auto it = active_pages.rbegin(); it != active_pages.rend() && out.size() < cap; ++it) {
+            add(*it);
+        }
+        std::sort(out.begin(), out.end());
+        prefill_carry_pages = std::move(out);
+        if (std::getenv("GLIMMER_AUDIT_PAGES")) {
+            std::fprintf(stderr, "GLIMMER_PREFILL_CARRY frontier=%u pages=%zu limit=%u\n",
+                         frontier, prefill_carry_pages.size(), limit_page);
+        }
     }
 
     void flush_resident_tail(std::uint32_t end_pos) {
@@ -2674,17 +2764,25 @@ struct Executor::Impl {
                                                 .t          = t,
                                                 .logit_rows = int(logit_rows),
                                                 .state_at   = state_at}};
-        const bool double_pass =
-            windowed_prefill && logit_rows > 0 && branches.empty() && first > 0 &&
+        const bool window_tail =
+            windowed_prefill && branches.empty() && shared == 0 && first > 0 &&
             std::uint64_t(first) + std::uint64_t(t) > options.kvmem_prefill_window;
-        if (!double_pass) {
+        const bool final_probe = window_tail && logit_rows > 0;
+        const bool periodic_probe =
+            window_tail && !final_probe && logit_rows == 0 &&
+            (prefill_next_probe == 0 ||
+             std::uint64_t(first) + std::uint64_t(t) >= prefill_next_probe);
+        if (!final_probe && !periodic_probe) {
             pass(pieces, tokens, branches, shared);
             return;
         }
-        // The last prompt chunk first runs with the bounded window to obtain its query rows and
-        // select pages; its second pass also attends those selected older pages, so the first
-        // logits and the final query state see the retrieved distant context. Sliding layers keep
-        // their own ring: back it up across the probe pass and restore it before the real pass.
+        // The final prompt chunk runs a probe pass with the bounded window to obtain the request's
+        // query rows and select pages; its second pass attends those older pages so the first
+        // logits and decode state see the retrieved context. A periodic probe (every half window)
+        // does the same with the chunk's own rows and carries a bounded set of structural and hot
+        // pages into later chunks, so intermediate chunks no longer write KV with only the local
+        // window and the opening pages in view. Sliding layers keep their own ring: back it up
+        // across the probe pass and restore it before the real pass.
         const std::uint32_t saved_ring_floor = ring_floor[sequence];
         std::vector<std::uint8_t*> ring_src;
         std::vector<std::size_t> ring_bytes;
@@ -2714,15 +2812,37 @@ struct Executor::Impl {
             saved_query_sizes[i] = query_rows[i].size();
         }
         const std::vector<std::uint32_t> saved_query_counts = query_counts;
+        const std::uint32_t saved_query_begin = query_begin;
+        const std::uint32_t saved_query_count = query_count;
+        std::vector<std::vector<float>> saved_periodic_rows;
+        std::vector<std::uint32_t> saved_periodic_counts;
+        if (periodic_probe) {
+            saved_periodic_rows.swap(query_rows);
+            saved_periodic_counts.swap(query_counts);
+            query_rows.assign(13, {});
+            query_counts.assign(13, 0u);
+            query_begin = first;
+            query_count = std::uint32_t(t);
+        }
         prefill_probe_pass = true;
         pass(pieces, tokens, branches, shared);
         prefill_probe_pass = false;
-        // The probe pass's query captures and mean sums belong to the probe only; the real pass
-        // re-captures the same rows so the scorer sees one copy.
-        for (std::size_t i = 0; i < query_rows.size(); ++i) {
-            query_rows[i].resize(saved_query_sizes[i]);
+        if (periodic_probe) {
+            select_history(first + std::uint32_t(t));
+            update_prefill_carry(first + std::uint32_t(t));
+            query_rows.swap(saved_periodic_rows);
+            query_counts.swap(saved_periodic_counts);
+            query_begin = saved_query_begin;
+            query_count = saved_query_count;
+        } else {
+            // The probe pass's query captures and mean sums belong to the probe only; the real pass
+            // re-captures the same rows so the scorer sees one copy.
+            for (std::size_t i = 0; i < query_rows.size(); ++i) {
+                query_rows[i].resize(saved_query_sizes[i]);
+            }
+            query_counts = saved_query_counts;
         }
-        query_counts = saved_query_counts;
+        prefill_next_probe = first + std::uint32_t(t) + prefill_probe_interval;
         if (backup_bytes != 0) {
             for (std::size_t i = 0, off = 0; i < ring_src.size(); ++i) {
                 CUDA_CHECK(cudaMemcpyAsync(ring_src[i], ring_backup.data() + off, ring_bytes[i],
@@ -2924,29 +3044,37 @@ struct Executor::Impl {
                 // The last chunk's second pass also attends pages selected from its probe pass,
                 // placed before the recent window in the staging buffer.
                 std::vector<std::uint32_t> extra;
-                if (!prefill_extra_pages.empty()) {
-                    const std::uint32_t limit_page = std::uint32_t(history_start / 64);
-                    for (const std::uint32_t page : prefill_extra_pages) {
+                const std::uint32_t limit_page = std::uint32_t(history_start / 64);
+                const auto add_staged = [&](const std::vector<std::uint32_t>& pages) {
+                    for (const std::uint32_t page : pages) {
                         if (page < limit_page) { extra.push_back(page); }
                     }
-                    std::sort(extra.begin(), extra.end());
-                    extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+                };
+                if (!prefill_extra_pages.empty()) {
+                    // A probe chunk's second pass attends every page its selection picked.
+                    add_staged(prefill_extra_pages);
+                } else if (!prefill_carry_pages.empty()) {
+                    // Later chunks keep the structural and hot pages of the latest probe in view.
+                    add_staged(prefill_carry_pages);
                 }
                 // Keep the opening pages (BOS and the system preamble) in every staged window:
                 // filling the recent window alone drops the prompt's framing from each chunk's
                 // local attention and degrades the stored KV of facts deep in a long prompt.
                 // They are the earliest tokens, so the chronological stage order is preserved.
                 if (history_start > 0) {
-                    const std::uint32_t limit_page = std::uint32_t(history_start / 64);
+                    const std::uint32_t preamble_limit = std::uint32_t(history_start / 64);
                     constexpr std::uint32_t kPreamblePages = 4;
-                    for (std::uint32_t page = 0; page < std::min(kPreamblePages, limit_page);
+                    for (std::uint32_t page = 0; page < std::min(kPreamblePages, preamble_limit);
                          ++page) {
                         if (std::find(extra.begin(), extra.end(), page) == extra.end()) {
                             extra.push_back(page);
                         }
                     }
-                    std::sort(extra.begin(), extra.end());
-                    extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+                }
+                std::sort(extra.begin(), extra.end());
+                extra.erase(std::unique(extra.begin(), extra.end()), extra.end());
+                if (extra.size() > std::size_t(mean_pages + 8)) {
+                    extra.resize(std::size_t(mean_pages + 8));
                 }
                 const int S = int(extra.size()) * 64;
                 if (S + H + pc.t > int(prefill_stage_slots)) {
