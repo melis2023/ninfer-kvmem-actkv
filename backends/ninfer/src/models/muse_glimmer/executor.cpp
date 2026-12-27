@@ -669,7 +669,7 @@ struct Executor::Impl {
         ring         = int(round_up(config.sliding_window + verify_drafts + kRewindSlack, 16));
         prefill_ring = int(round_up(config.sliding_window + options.prefill_chunk, 256));
         global_slots = int(round_up(options.max_context + 1, 256));
-        windowed_prefill = mean_kv && kv.quantized() && options.kvmem_prefill_window > 0;
+        windowed_prefill = mean_kv && options.kvmem_prefill_window > 0;
         prefill_stage_slots = std::size_t(global_slots);
         if (windowed_prefill) {
             const std::size_t want = std::size_t(options.kvmem_prefill_window) +
@@ -3279,35 +3279,78 @@ struct Executor::Impl {
                 qa.slots       = nullptr;
                 qa.slot_offset = S - history_start;
                 kernels::qkv_post(qa, stream);
-                store_rows(p, stage_k, stage_v, stage_stride, S + H, pc.t, first, 0, nullptr, nullptr);
-                for (const auto& [plane, dst] :
-                     {std::pair{p.k_plane, stage_k}, std::pair{p.v_plane, stage_v}}) {
-                    kernels::KvLoadArgs load;
-                    load.src             = plane;
-                    load.sequence        = 0;
-                    load.heads           = kv_heads;
-                    load.dst             = dst;
-                    load.dst_head_stride = stage_stride;
-                    // Selected older pages at the front, followed by the recent window.
+                if (kv.quantized()) {
+                    store_rows(p, stage_k, stage_v, stage_stride, S + H, pc.t, first, 0, nullptr,
+                               nullptr);
+                    for (const auto& [plane, dst] :
+                         {std::pair{p.k_plane, stage_k}, std::pair{p.v_plane, stage_v}}) {
+                        kernels::KvLoadArgs load;
+                        load.src             = plane;
+                        load.sequence        = 0;
+                        load.heads           = kv_heads;
+                        load.dst             = dst;
+                        load.dst_head_stride = stage_stride;
+                        // Selected older pages at the front, followed by the recent window.
+                        for (std::size_t run = 0; run < extra.size();) {
+                            std::size_t end = run + 1;
+                            while (end < extra.size() && extra[end] == extra[end - 1] + 1) { ++end; }
+                            load.begin     = int(extra[run]) * 64;
+                            load.end       = int(extra[end - 1] + 1) * 64;
+                            load.dst_begin = int(run) * 64;
+                            kernels::kv_load(load, stream);
+                            run = end;
+                        }
+                        if (H > 0) {
+                            load.begin     = history_start;
+                            load.end       = first;
+                            load.dst_begin = S;
+                            kernels::kv_load(load, stream);
+                        }
+                        load.begin     = first;
+                        load.end       = first + pc.t;
+                        load.dst_begin = S + H;
+                        kernels::kv_load(load, stream);
+                    }
+                } else {
+                    // F16 host planes: stage the chunk into the host plane and load the
+                    // selected pages and recent window into the staging buffer.
+                    const auto store_pages = [&](const KvArea& host, const __half* stage) {
+                        CUDA_CHECK(cudaMemcpy2DAsync(
+                            static_cast<__half*>(host.host_owned.host) +
+                                std::size_t(first) * head_dim,
+                            std::size_t(p.head_stride) * sizeof(__half),
+                            stage + (std::size_t(S) + std::size_t(H)) * head_dim,
+                            std::size_t(stage_stride) * sizeof(__half),
+                            std::size_t(pc.t) * head_dim * sizeof(__half), kv_heads,
+                            cudaMemcpyDeviceToHost, stream));
+                    };
+                    const auto load_pages = [&](const KvArea& host, __half* stage, int begin,
+                                                 int count, int dst_begin) {
+                        if (count <= 0) { return; }
+                        CUDA_CHECK(cudaMemcpy2DAsync(
+                            stage + std::size_t(dst_begin) * head_dim,
+                            std::size_t(stage_stride) * sizeof(__half),
+                            static_cast<const __half*>(host.host_owned.host) +
+                                std::size_t(begin) * head_dim,
+                            std::size_t(p.head_stride) * sizeof(__half),
+                            std::size_t(count) * head_dim * sizeof(__half), kv_heads,
+                            cudaMemcpyHostToDevice, stream));
+                    };
+                    store_pages(p.k, stage_k);
+                    store_pages(p.v, stage_v);
                     for (std::size_t run = 0; run < extra.size();) {
                         std::size_t end = run + 1;
                         while (end < extra.size() && extra[end] == extra[end - 1] + 1) { ++end; }
-                        load.begin     = int(extra[run]) * 64;
-                        load.end       = int(extra[end - 1] + 1) * 64;
-                        load.dst_begin = int(run) * 64;
-                        kernels::kv_load(load, stream);
+                        const int begin = int(extra[run]) * 64;
+                        const int count = int(extra[end - 1] - extra[run] + 1) * 64;
+                        load_pages(p.k, stage_k, begin, count, int(run) * 64);
+                        load_pages(p.v, stage_v, begin, count, int(run) * 64);
                         run = end;
                     }
                     if (H > 0) {
-                        load.begin     = history_start;
-                        load.end       = first;
-                        load.dst_begin = S;
-                        kernels::kv_load(load, stream);
+                        load_pages(p.k, stage_k, history_start, H, S);
+                        load_pages(p.v, stage_v, history_start, H, S);
                     }
-                    load.begin     = first;
-                    load.end       = first + pc.t;
-                    load.dst_begin = S + H;
-                    kernels::kv_load(load, stream);
                 }
                 float* piece_q = q + std::int64_t(pc.row) * q_floats;
                 if (p.k_plane.rotated) {
