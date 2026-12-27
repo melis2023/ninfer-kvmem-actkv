@@ -553,6 +553,27 @@ void test_prompt_and_output() {
         }
     }
     {
+        // A tool message whose text runs into a block opener without `<` and an invoke without its
+        // name: the text stays content and the recipient names the call.
+        auto input = user_prompt("Weather in Paris?");
+        input.options.tool_jsons.push_back(kTool);
+        const auto tools = frontend.prepare(std::move(input));
+        for (const bool streamed : {false, true}) {
+            const Turn turn = generate(
+                frontend, tools,
+                joined({to("get_weather"), {kMessageId},
+                        bytes("Checking. atem:function_calls>\n"
+                              "<atem:invoke name<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+                              "</atem:invoke>\n</atem:function_calls>")}),
+                streamed);
+            expect(turn.content == "Checking. " && turn.calls.size() == 1 &&
+                       turn.calls[0].name == "get_weather" &&
+                       Json::parse(turn.calls[0].arguments_json) == Json({{"city", "Paris"}}),
+                   "malformed Muse call from a tool message: [" + turn.content + "] " +
+                       std::to_string(turn.calls.size()));
+        }
+    }
+    {
         // <|eom|> in a call's argument and in inline code is text when no other message follows it.
         auto input = user_prompt("Weather in Paris?");
         input.options.tool_jsons.push_back(kTool);
@@ -1043,8 +1064,10 @@ std::shared_ptr<const fi::ToolCallOutputContract> weather_contract(std::string_v
 
 // `ended`: the model ended the turn, not the output limit.
 fi::MuseToolCallDecoder::Terminal run(const std::string& text, std::string& streamed,
-                                      std::string_view forced = {}, bool ended = true) {
+                                      std::string_view forced = {}, bool ended = true,
+                                      std::string_view recipient = {}) {
     fi::MuseToolCallDecoder decoder(weather_contract(forced));
+    if (!recipient.empty()) { decoder.set_recipient(recipient); }
     for (const char byte : text) { streamed += decoder.feed(std::string(1, byte)); }
     auto terminal = decoder.finish(ended);
     streamed += terminal.content;
@@ -1126,6 +1149,51 @@ void test_tool_calls() {
                    Json::parse(terminal.tool_calls[0].arguments_json) ==
                        Json({{"city", "Oslo"}, {"days", 3}}),
                "a namespaced tool name");
+    }
+    {
+        // A broken invoke opener that repeats a proper invoke opener after its head: the proper
+        // one names the call.
+        std::string streamed;
+        const std::string nested =
+            "<atem:function_calls>\n<atem:invoke name<atem:invoke name=\"get_weather\">\n" +
+            city + "</atem:invoke>\n</atem:function_calls>";
+        const auto terminal = run(nested, streamed);
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls[0].name == "get_weather" &&
+                   Json::parse(terminal.tool_calls[0].arguments_json) == Json({{"city", "Oslo"}}) &&
+                   terminal.diagnostics.recovered,
+               "broken invoke head before a proper invoke: " + streamed);
+    }
+    {
+        // A broken invoke opener that lost its name: the call message's recipient names the tool.
+        std::string streamed;
+        const std::string unnamed =
+            "<atem:function_calls>\n<atem:invoke name<atem:parameter name=\"city\">Oslo"
+            "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        const auto terminal = run(unnamed, streamed, {}, true, "get_weather");
+        expect(streamed.empty() && terminal.tool_calls.size() == 1 &&
+                   terminal.tool_calls[0].name == "get_weather" &&
+                   Json::parse(terminal.tool_calls[0].arguments_json) == Json({{"city", "Oslo"}}) &&
+                   terminal.diagnostics.recovered,
+               "unnamed invoke takes the recipient: " + streamed);
+        // Without a recipient the written parameters identify the one declared tool.
+        streamed.clear();
+        const auto inferred = run(unnamed, streamed);
+        expect(streamed.empty() && inferred.tool_calls.size() == 1 &&
+                   inferred.tool_calls[0].name == "get_weather" &&
+                   Json::parse(inferred.tool_calls[0].arguments_json) == Json({{"city", "Oslo"}}),
+               "unnamed invoke inferred from parameters: " + streamed);
+        // The block opener that lost its `<`, with text before it.
+        streamed.clear();
+        const auto no_lt = run(
+            "Checking. atem:function_calls>\n"
+            "<atem:invoke name<atem:parameter name=\"city\">Oslo</atem:parameter>\n"
+            "</atem:invoke>\n</atem:function_calls>",
+            streamed, {}, true, "get_weather");
+        expect(streamed == "Checking. " && no_lt.tool_calls.size() == 1 &&
+                   no_lt.tool_calls[0].name == "get_weather" &&
+                   Json::parse(no_lt.tool_calls[0].arguments_json) == Json({{"city", "Oslo"}}),
+               "no-`<` block opener with unnamed invoke: " + streamed);
     }
     for (const std::string body :
          {std::string("<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo"),
