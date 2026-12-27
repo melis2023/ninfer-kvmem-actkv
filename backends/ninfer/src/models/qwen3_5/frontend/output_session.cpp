@@ -298,6 +298,13 @@ struct DecoderState {
     // text the output shows in place of a token's own.
     std::string muse_recipient;
     std::string muse_shown;
+    // Muse call-message recipients by content-stream offset, for the call decoder's recovery of an
+    // invoke opener that lost its name; an empty recipient marks a non-call message.
+    struct MuseRecipientMark {
+        std::uint64_t at = 0;
+        std::string recipient;
+    };
+    std::vector<MuseRecipientMark> muse_recipients;
     // Muse: the message that a quoted-looking <|eom|> ended, until what follows tells whether it
     // did (None otherwise).
     fi::MuseBlock muse_ended = fi::MuseBlock::None;
@@ -993,6 +1000,11 @@ std::string_view muse_bytes(const fi::MuseMarkers& markers, DecoderState& decode
         decoder.muse_header.clear();
         decoder.muse_recipient =
             decoder.muse_block == fi::MuseBlock::Call ? recipient : std::string();
+        if (tools != nullptr) {
+            decoder.muse_recipients.push_back(
+                {decoder.content_fed, decoder.muse_block == fi::MuseBlock::Call ? recipient
+                                                                                : std::string()});
+        }
         if (decoder.muse_block == fi::MuseBlock::Reasoning) {
             decoder.in_reasoning = true;
             return {};
@@ -1005,6 +1017,9 @@ std::string_view muse_bytes(const fi::MuseMarkers& markers, DecoderState& decode
         return {};
     }
     if (token == markers.eom || token == markers.eot) {
+        if (tools != nullptr && decoder.muse_block == fi::MuseBlock::Call) {
+            decoder.muse_recipients.push_back({decoder.content_fed, std::string()});
+        }
         begin_message(decoder, tools != nullptr);
         const std::string_view call = muse_message_end(decoder, tools);
         decoder.muse_block          = fi::MuseBlock::None;
@@ -1174,16 +1189,39 @@ public:
     template <typename Decoder>
     [[nodiscard]] std::string feed_messages(Decoder& decoder, std::string_view text) {
         std::string published;
+        constexpr bool has_recipient =
+            requires(Decoder& d, std::string_view value) { d.set_recipient(value); };
+        constexpr std::uint64_t kNever = ~std::uint64_t{0};
         auto start = state.message_starts.begin();
-        for (; start != state.message_starts.end() && *start < content_read + text.size();
-             ++start) {
-            const auto before = static_cast<std::size_t>(*start - content_read);
-            published += decoder.feed(text.substr(0, before));
-            published += decoder.begin_message();
-            text.remove_prefix(before);
-            content_read = *start;
+        auto mark  = state.muse_recipients.begin();
+        const std::uint64_t end = content_read + text.size();
+        for (;;) {
+            const std::uint64_t next_message =
+                start != state.message_starts.end() ? *start : kNever;
+            const std::uint64_t next_mark =
+                has_recipient && mark != state.muse_recipients.end() ? mark->at : kNever;
+            const std::uint64_t next = std::min(next_message, next_mark);
+            if (next >= end) { break; }
+            if (next > content_read) {
+                const std::size_t bytes = static_cast<std::size_t>(next - content_read);
+                published += decoder.feed(text.substr(0, bytes));
+                text.remove_prefix(bytes);
+                content_read += bytes;
+            }
+            if (next == next_message) {
+                published += decoder.begin_message();
+                ++start;
+            } else if constexpr (has_recipient) {
+                decoder.set_recipient(mark->recipient);
+                ++mark;
+            } else {
+                break;
+            }
         }
         state.message_starts.erase(state.message_starts.begin(), start);
+        if constexpr (has_recipient) {
+            state.muse_recipients.erase(state.muse_recipients.begin(), mark);
+        }
         content_read += text.size();
         return published += decoder.feed(text);
     }
@@ -1207,6 +1245,7 @@ public:
         }
         if (muse_tools && ended) { published += muse_tools->begin_message(); }
         state.message_starts.clear();
+        state.muse_recipients.clear();
         return published;
     }
 

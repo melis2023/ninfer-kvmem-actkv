@@ -139,6 +139,10 @@ public:
 
     explicit MuseToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract);
 
+    // The tool the current call message addresses (`to=NAME` in its header); a broken invoke
+    // opener that lacks its name takes this one.
+    void set_recipient(std::string_view recipient);
+
     [[nodiscard]] std::string feed(std::string_view text);
 
     // A message ended or another began: a call that is still open ended with it. Returns its text
@@ -159,6 +163,7 @@ private:
     void end_call(bool ended_by_model, std::string& content);
 
     std::shared_ptr<const ToolCallOutputContract> contract_;
+    std::string recipient_;
     CallText text_;
     std::string pending_;
     std::string region_;

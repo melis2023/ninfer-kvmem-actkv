@@ -205,7 +205,7 @@ private:
     MarkdownCodeTracker code_;  // of the content
     MarkdownCodeTracker shown_; // of the content with the held text behind it
     std::string_view opener_;   // the last one taken; empty for a call that the prompt opened
-    std::array<std::string_view, 2> tags_{}; // the family's openers
+    std::array<std::string_view, 4> tags_{}; // the family's openers
     // Where the last opener in `body` begins, or npos.
     [[nodiscard]] std::size_t last_opener(std::string_view body) const noexcept;
     bool in_code_ = false;

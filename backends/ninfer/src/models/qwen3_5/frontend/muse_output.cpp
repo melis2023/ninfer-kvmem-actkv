@@ -38,6 +38,13 @@ constexpr Tag kInvokeOpen{kMuseInvokeOpen, "<ateminvoke name=\""};
 constexpr Tag kInvokeClose{kMuseInvokeClose, "</ateminvoke>"};
 constexpr Tag kParameterOpen{kMuseParameterOpen, "<atemparameter name=\""};
 constexpr Tag kParameterClose{kMuseParameterClose, "</atemparameter>"};
+// The block opener without its leading `<`, a slip of the model (seen with a call body).
+constexpr std::string_view kCallsOpenNoLt     = "atem:function_calls>";
+constexpr std::string_view kCallsOpenNoLtSlip = "atemfunction_calls>";
+// The headings of a broken invoke opener the model may write before its parameters or before a
+// proper invoke opener of the same name.
+constexpr std::array<std::string_view, 4> kBrokenInvokeOpens{
+    "<atem:invoke name", "<ateminvoke name", "<atem:invoke", "<ateminvoke"};
 
 // The form of `tag` that `text` begins with, or empty.
 std::string_view tag_at(std::string_view text, const Tag& tag) {
@@ -315,17 +322,126 @@ std::string muse_unescape_attribute(std::string_view value) {
     return out;
 }
 
+// Parameter names this invoke body writes from `at` on, up to the invoke close.
+std::vector<std::string_view> parameter_names_of(std::string_view body, std::size_t at) {
+    std::vector<std::string_view> names;
+    constexpr std::array kOpens{kParameterOpen.text, kParameterOpen.slip};
+    constexpr std::array kCloses{kInvokeClose.text, kInvokeClose.slip};
+    while (at < body.size()) {
+        std::size_t open = std::string_view::npos;
+        std::string_view form;
+        for (const std::string_view candidate : kOpens) {
+            const std::size_t found = body.find(candidate, at);
+            if (found < open) { open = found; form = candidate; }
+        }
+        std::size_t close = std::string_view::npos;
+        for (const std::string_view candidate : kCloses) {
+            const std::size_t found = body.find(candidate, at);
+            if (found < close) { close = found; }
+        }
+        if (open == std::string_view::npos || (close != std::string_view::npos && close < open)) {
+            break;
+        }
+        const std::size_t begin = open + form.size();
+        const std::size_t end   = body.find("\">", begin);
+        if (end == std::string_view::npos) { break; }
+        names.push_back(body.substr(begin, end - begin));
+        at = end + 2;
+    }
+    return names;
+}
+
+// The one declared tool that declares every parameter this invoke writes and requires nothing
+// else, for an invoke opener that lost its name. Null when none or several fit.
+const ToolCallOutputContract::Tool*
+infer_tool_from_parameters(std::string_view body, std::size_t at,
+                           const ToolCallOutputContract& contract) {
+    const std::vector<std::string_view> names = parameter_names_of(body, at);
+    if (names.empty()) { return nullptr; }
+    const ToolCallOutputContract::Tool* best = nullptr;
+    std::size_t best_count                   = 0;
+    bool tie                                 = false;
+    for (const auto& tool : contract.tools) {
+        bool covers   = true;
+        std::size_t count = 0;
+        for (const std::string_view name : names) {
+            const auto found =
+                std::find_if(tool.parameters.begin(), tool.parameters.end(),
+                             [&](const auto& parameter) { return parameter.name == name; });
+            if (found == tool.parameters.end()) { covers = false; break; }
+            ++count;
+        }
+        if (!covers) { continue; }
+        bool required = true;
+        for (const auto& parameter : tool.parameters) {
+            if (parameter.required &&
+                std::find(names.begin(), names.end(), std::string_view(parameter.name)) ==
+                    names.end()) {
+                required = false;
+                break;
+            }
+        }
+        if (!required) { continue; }
+        if (count > best_count) {
+            best       = &tool;
+            best_count = count;
+            tie        = false;
+        } else if (count == best_count) {
+            tie = true;
+        }
+    }
+    return best != nullptr && !tie ? best : nullptr;
+}
+
 // One invoke at `at`, moving `at` past its close.
 static CallBlockState parse_invoke(std::string_view body, std::size_t& at, std::string_view forced,
+                                   std::string_view recipient,
                                    const ToolCallOutputContract& contract, CallReading reading,
                                    GeneratedToolCall& out, ToolCallParseDiagnostics& diagnostics) {
     std::string name;
-    if (!take_name(body, at, kInvokeOpen, name) ||
-        (!forced.empty() && declared_tool_name(name, contract) != forced)) {
+    bool repaired = false;
+    if (!take_name(body, at, kInvokeOpen, name)) {
+        // A broken invoke opener: `<atem:invoke name<atem:parameter...>` (its name left out; the
+        // call message's recipient or the parameters name the tool) or
+        // `<atem:invoke name<atem:invoke name="TOOL">` (a proper opener follows the broken head).
+        skip_space(body, at);
+        std::string_view broken;
+        for (const std::string_view candidate : kBrokenInvokeOpens) {
+            if (body.substr(at).starts_with(candidate)) { broken = candidate; break; }
+        }
+        if (broken.empty()) { return CallBlockState::Malformed; }
+        at += broken.size();
+        skip_space(body, at);
+        if (at < body.size() && body[at] == '>') {
+            ++at;
+            skip_space(body, at);
+        }
+        std::size_t nested = at;
+        if (take_name(body, nested, kInvokeOpen, name) && !name.empty()) {
+            at = nested;
+        } else {
+            name.clear();
+            if (!forced.empty()) {
+                const std::string_view declared = declared_tool_name(forced, contract);
+                if (declared_tool(declared, &contract) != nullptr) { name.assign(declared); }
+            }
+            if (name.empty() && !recipient.empty()) {
+                const std::string_view declared = declared_tool_name(recipient, contract);
+                if (declared_tool(declared, &contract) != nullptr) { name.assign(declared); }
+            }
+            if (name.empty()) {
+                if (const auto* inferred = infer_tool_from_parameters(body, at, contract)) {
+                    name = inferred->name;
+                }
+            }
+        }
+        if (name.empty()) { return CallBlockState::Malformed; }
+        repaired = true;
+    }
+    if (!forced.empty() && declared_tool_name(name, contract) != forced) {
         return CallBlockState::Malformed;
     }
     const auto* tool = declared_tool(name, &contract);
-    bool repaired    = false;
     bool json        = true; // no value is open to doubt (ends_without_tag)
     std::vector<std::string> keys;
     std::vector<std::pair<std::string_view, std::string_view>> arguments;
@@ -361,6 +477,7 @@ static CallBlockState parse_invoke(std::string_view body, std::size_t& at, std::
 }
 
 CallBlockState parse_muse_calls(std::string_view body, std::string_view forced,
+                                std::string_view recipient,
                                 const ToolCallOutputContract& contract, CallReading reading,
                                 std::vector<GeneratedToolCall>& out,
                                 ToolCallParseDiagnostics& diagnostics, std::size_t* cut_from) {
@@ -368,7 +485,7 @@ CallBlockState parse_muse_calls(std::string_view body, std::string_view forced,
                            [&](std::size_t& at, bool first, GeneratedToolCall& call,
                                ToolCallParseDiagnostics& counted) {
                                return parse_invoke(body, at, first ? forced : std::string_view{},
-                                                   contract, reading, call, counted);
+                                                   recipient, contract, reading, call, counted);
                            });
 }
 
@@ -382,6 +499,9 @@ std::string MuseToolCallDecoder::forced_invoke_head(std::string_view name) {
 
 MuseToolCallDecoder::MuseToolCallDecoder(std::shared_ptr<const ToolCallOutputContract> contract)
     : contract_(std::move(contract)) {
+    if (contract_ != nullptr && !contract_->forced_tool_name.empty()) {
+        recipient_ = contract_->forced_tool_name;
+    }
     if (contract_ == nullptr || contract_->forced_tool_name.empty()) { return; }
     // The generation prompt ends inside the forced call's invoke, after its name.
     region_                  = forced_invoke_head(contract_->forced_tool_name);
@@ -390,11 +510,16 @@ MuseToolCallDecoder::MuseToolCallDecoder(std::shared_ptr<const ToolCallOutputCon
     diagnostics_.marker_seen = true;
 }
 
+void MuseToolCallDecoder::set_recipient(std::string_view recipient) {
+    recipient_.assign(recipient);
+}
+
 CallBlockState MuseToolCallDecoder::read_block(std::string_view body, CallReading reading,
                                                std::size_t* cut_from) {
     const std::string_view forced =
         seeded_bytes_ != 0 ? std::string_view(contract_->forced_tool_name) : std::string_view{};
-    return parse_muse_calls(body, forced, *contract_, reading, calls_, diagnostics_, cut_from);
+    return parse_muse_calls(body, forced, recipient_, *contract_, reading, calls_, diagnostics_,
+                            cut_from);
 }
 
 std::string MuseToolCallDecoder::feed(std::string_view text) {
@@ -402,7 +527,8 @@ std::string MuseToolCallDecoder::feed(std::string_view text) {
     pending_.append(text);
     for (;;) {
         if (!in_call_) {
-            constexpr std::array opens{kCallsOpen.text, kCallsOpen.slip};
+            constexpr std::array opens{kCallsOpen.text, kCallsOpen.slip, kCallsOpenNoLt,
+                                       kCallsOpenNoLtSlip};
             if (text_.take_opener(pending_, opens, {published, calls_, diagnostics_}).empty()) {
                 return published;
             }
