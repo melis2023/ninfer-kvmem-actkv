@@ -269,6 +269,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
                             !options.nvfp4_w4a8_int;
     executor.kv_cache      = options.kv_cache;
     executor.kv_host_vmm   = options.muse_kv_host_vmm;
+    executor.kv_host_auto  = options.muse_kv_host_auto;
     executor.tensor_transport = options.tensor_parallel_transport;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.kv_host_bytes = options.kvmem.host_bytes;

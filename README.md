@@ -15,6 +15,18 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 #最新更新加入Muse-Glimmer-1.5-30B的支持，暂时需要自己编译
 
 
+## 最近更新（2026-12-27）
+
+- **Muse 全量 KV 驻留（`--muse-kv-resident off|host|auto`），可用于替代 KVMem 的 dense 注意力路径**：
+  - `off`：全部全注意力 KV 在显存；`host`（等同 `--kv-host-vmm`）：13 个全注意力层 KV 全放 pinned
+    Host VMM，39 个滑动窗口层仍在显存；`auto`：按剩余显存把尽量多的全注意力层 KV 留显存，其余层溢到
+    Host VMM，单序列运行，和 `--kvmem` 互斥。
+  - Host VMM 层的 decode 走双缓冲异步 DMA staging：后台 stream 把下一层前缀拷到设备 staging，
+    与当前层计算重叠；量化 KV 的 code 平面复用 prompt 路径的 `full_stage_k/v`，只额外分配小的
+    scale 平面（F16 KV 使用独立双缓冲 staging）。
+  - 配合 `--no-kvmem --kv-dtype int8`，16G 卡上可在 200K（DFlash2+lookup 4）及 512K（DFlash2+lookup 4，
+    全层 Host VMM）上下文运行全量 dense 注意力；decode 输出与全显存 KV、`--spec none` 的 greedy 结果一致。
+
 ## 最近更新（2026-12-26）
 
 - **2.1 版本（`ninfer-actkv-2.1`）· Muse KVMem 长上下文质量修复**：

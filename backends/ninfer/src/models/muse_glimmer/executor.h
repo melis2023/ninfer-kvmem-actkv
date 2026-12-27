@@ -117,6 +117,8 @@ struct ExecutorOptions {
     bool per_layer = false; // reserved: Layerwise recall is not yet ported
     // Host-VMM backed global KV; prompt/decode attention must use the executor's VRAM staging.
     bool kv_host_vmm = false;
+    // Keep as many full-attention KV layers in VRAM as fit, spilling only the rest to Host VMM.
+    bool kv_host_auto = false;
     // Prompt rows of the largest image and of a video's largest pair of frames (0: none); with
     // either, the model's vision tower encodes the prompts' media.
     std::uint32_t image_cells = 0;

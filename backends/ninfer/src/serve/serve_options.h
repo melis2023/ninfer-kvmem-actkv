@@ -117,7 +117,8 @@ struct ServeOptions {
     NgramTableOptions ngram_table;
     // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
     std::uint32_t kv_page_budget_mib = 0;
-    bool muse_kv_host_vmm = false; // Muse Glimmer: --kv-host-vmm
+    bool muse_kv_host_vmm = false; // Muse Glimmer: --kv-host-vmm (all full layers in Host VMM)
+    bool muse_kv_host_auto = false; // Muse Glimmer: --muse-kv-resident auto
     QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32; // Flash-Next: --qsa-indexer-dtype
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;

@@ -2706,6 +2706,26 @@ int main() {
         failures += check(resolve_prompt_semantics(request, defaults).lora->empty(),
                           "an empty lora list was refused on a server without adapters");
     }
+    {
+        const auto host =
+            parse({"ninfer-serve", "model.ninfer", "--muse-kv-resident", "host"});
+        failures += check(host.muse_kv_host_vmm && !host.muse_kv_host_auto,
+                          "--muse-kv-resident host did not select Host-VMM residency");
+        const auto automatic =
+            parse({"ninfer-serve", "model.ninfer", "--muse-kv-resident", "auto"});
+        failures += check(!automatic.muse_kv_host_vmm && automatic.muse_kv_host_auto,
+                          "--muse-kv-resident auto did not select automatic residency");
+        const auto off =
+            parse({"ninfer-serve", "model.ninfer", "--kv-host-vmm", "--muse-kv-resident",
+                   "off"});
+        failures += check(!off.muse_kv_host_vmm && !off.muse_kv_host_auto,
+                          "--muse-kv-resident off did not clear Host-VMM residency");
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--muse-kv-resident", "bogus"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "a malformed --muse-kv-resident value was accepted");
+    }
     failures += launch_configuration_tests();
 
     return failures == 0 ? 0 : 1;

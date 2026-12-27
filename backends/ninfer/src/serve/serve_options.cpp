@@ -427,6 +427,11 @@ std::string serve_usage_text(const char* argv0) {
             "                                pinned Host VMM; int8/fp8 planes are read\n"
             "                                directly by attention, bf16/fp16 uses VRAM staging\n"
             "                                (one sequence)\n"
+            "  --muse-kv-resident off|host|auto\n"
+            "                                Muse Glimmer: full-attention KV residency: off\n"
+            "                                (VRAM), host (same as --kv-host-vmm) or auto\n"
+            "                                (as many full layers in VRAM as fit, the rest in\n"
+            "                                Host VMM with double-buffered device staging)\n"
            "  --qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3\n"
            "                                Qwen4/Flash-Next: the indexer's pooled keys'\n"
            "                                format (bf16 halves their device memory, int8\n"
@@ -1059,6 +1064,24 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--kv-host-vmm") {
             options.muse_kv_host_vmm = true;
+            options.muse_kv_host_auto = false;
+            continue;
+        }
+        if (arg == "--muse-kv-resident") {
+            const std::string value = require_value("--muse-kv-resident");
+            if (value == "off") {
+                options.muse_kv_host_vmm = false;
+                options.muse_kv_host_auto = false;
+            } else if (value == "host") {
+                options.muse_kv_host_vmm = true;
+                options.muse_kv_host_auto = false;
+            } else if (value == "auto") {
+                options.muse_kv_host_vmm = false;
+                options.muse_kv_host_auto = true;
+            } else {
+                throw std::invalid_argument(
+                    "--muse-kv-resident must be off, host or auto");
+            }
             continue;
         }
         if (arg == "--kvmem-recall-strategy") {

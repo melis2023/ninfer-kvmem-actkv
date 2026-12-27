@@ -840,6 +840,9 @@ struct EngineOptions {
     // Muse Glimmer only: back global full-attention KV with pinned Host NUMA VMM and stage it
     // through device memory for attention. Sliding-window KV remains device-resident.
     bool muse_kv_host_vmm = false;
+    // Muse Glimmer only: keep as many full-attention KV layers in VRAM as fit beside the weights
+    // and reserve, spilling only the rest to Host VMM (--muse-kv-resident auto).
+    bool muse_kv_host_auto = false;
     // Qwen3.8-Flash-Next only: the indexer's pooled keys' format. BF16 halves their device memory,
     // INT8 and E4M3 take about a quarter (704 MiB at 524,288 positions for A3B become 352, 182 or
     // 176 MiB); the block selection follows the stored keys.

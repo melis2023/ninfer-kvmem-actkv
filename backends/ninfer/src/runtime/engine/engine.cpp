@@ -149,11 +149,15 @@ EngineOptions with_family_vision(EngineOptions options) {
 // KVMem B/R/Host budget path: its full-attention KV page pool uses the same fixed-address Host
 // granule tier, while the optional Host-VMM mode remains a separate direct-backing mode.
 EngineOptions with_family_kv_host_tier(EngineOptions options) {
-    if (options.muse_kv_host_vmm && !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
-        throw std::invalid_argument("--kv-host-vmm applies only to Muse Glimmer artifacts");
+    if ((options.muse_kv_host_vmm || options.muse_kv_host_auto) &&
+        !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+        throw std::invalid_argument(
+            "--kv-host-vmm and --muse-kv-resident apply only to Muse Glimmer artifacts");
     }
-    if (options.muse_kv_host_vmm && options.kv_page_budget_mib != 0) {
-        throw std::invalid_argument("--kv-host-vmm and --kv-page-budget are mutually exclusive");
+    if ((options.muse_kv_host_vmm || options.muse_kv_host_auto) &&
+        options.kv_page_budget_mib != 0) {
+        throw std::invalid_argument(
+            "--kv-host-vmm/--muse-kv-resident and --kv-page-budget are mutually exclusive");
     }
     if (runtime::is_muse_glimmer_artifact(options.artifact_path) && options.kvmem.disk_bytes != 0) {
         throw std::invalid_argument("Muse Glimmer KVMem does not support the Disk tier");
