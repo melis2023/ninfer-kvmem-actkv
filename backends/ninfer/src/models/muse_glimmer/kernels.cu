@@ -55,6 +55,63 @@ __global__ void stage_host_kv_kernel(HostKvStageArgs a) {
     for (; i < total_words; i += stride) { copy_word(i); }
 }
 
+__global__ void stage_host_planes_kernel(HostPlaneStageArgs a) {
+    const int plane = int(blockIdx.y);
+    const int head  = int(blockIdx.z);
+    if (plane >= a.planes || head >= a.heads) { return; }
+    std::int64_t start = 0, count = 0;
+    if (a.tail) {
+        const std::int64_t pos = a.positions[0];
+        if (a.bucket > 0) {
+            start = (pos / a.bucket) * a.bucket;
+            count = pos - start + a.rows;
+        } else {
+            start = pos;
+            count = a.rows;
+        }
+    } else {
+        count = a.positions[0];
+    }
+    if (start < 0 || count <= 0) { return; }
+    const int pos_bytes             = a.position_bytes[plane];
+    const std::int64_t row_bytes    = a.row_bytes[plane];
+    const std::int64_t start_bytes  = start * pos_bytes;
+    const std::int64_t bytes        = count * pos_bytes;
+    const std::uint8_t* src =
+        a.src[plane] + std::int64_t(head) * row_bytes + start_bytes;
+    std::uint8_t* dst =
+        a.dst[plane] + std::int64_t(head) * row_bytes + start_bytes;
+    const std::int64_t tid    = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t stride = std::int64_t(gridDim.x) * blockDim.x;
+    if ((pos_bytes & 15) == 0 && (row_bytes & 15) == 0 && (bytes & 15) == 0) {
+        const std::int64_t n = bytes / 16;
+        const auto* s        = reinterpret_cast<const uint4*>(src);
+        auto* d              = reinterpret_cast<uint4*>(dst);
+        std::int64_t i       = tid;
+        for (; i + 3 * stride < n; i += 4 * stride) {
+            d[i]              = s[i];
+            d[i + stride]     = s[i + stride];
+            d[i + 2 * stride] = s[i + 2 * stride];
+            d[i + 3 * stride] = s[i + 3 * stride];
+        }
+        for (; i < n; i += stride) { d[i] = s[i]; }
+    } else if ((pos_bytes & 3) == 0 && (row_bytes & 3) == 0 && (bytes & 3) == 0) {
+        const std::int64_t n = bytes / 4;
+        const auto* s        = reinterpret_cast<const std::uint32_t*>(src);
+        auto* d              = reinterpret_cast<std::uint32_t*>(dst);
+        std::int64_t i       = tid;
+        for (; i + 3 * stride < n; i += 4 * stride) {
+            d[i]              = s[i];
+            d[i + stride]     = s[i + stride];
+            d[i + 2 * stride] = s[i + 2 * stride];
+            d[i + 3 * stride] = s[i + 3 * stride];
+        }
+        for (; i < n; i += stride) { d[i] = s[i]; }
+    } else {
+        for (std::int64_t i = tid; i < bytes; i += stride) { dst[i] = src[i]; }
+    }
+}
+
 void check_launch(const char* what) {
     const cudaError_t status = cudaGetLastError();
     if (status != cudaSuccess) {
@@ -816,6 +873,23 @@ void stage_host_kv(const HostKvStageArgs& args, cudaStream_t stream) {
     const int blocks = std::max(1, std::min(256, int((words + 1023) / 1024)));
     stage_host_kv_kernel<<<blocks, 256, 0, stream>>>(args);
     check_launch("stage_host_kv");
+}
+
+void stage_host_planes(const HostPlaneStageArgs& args, cudaStream_t stream) {
+    if (args.positions == nullptr || args.planes <= 0 || args.planes > 4 || args.heads <= 0 ||
+        (args.tail && args.rows <= 0)) {
+        throw std::invalid_argument("muse_glimmer stage_host_planes: invalid staging arguments");
+    }
+    for (int plane = 0; plane < args.planes; ++plane) {
+        if (args.src[plane] == nullptr || args.dst[plane] == nullptr ||
+            args.row_bytes[plane] <= 0 || args.position_bytes[plane] <= 0) {
+            throw std::invalid_argument(
+                "muse_glimmer stage_host_planes: invalid staging plane");
+        }
+    }
+    const dim3 grid(args.tail ? 16U : 64U, unsigned(args.planes), unsigned(args.heads));
+    stage_host_planes_kernel<<<grid, 256, 0, stream>>>(args);
+    check_launch("stage_host_planes");
 }
 
 void embed(const TokenRows& table, const std::int32_t* ids, int tokens, float eps, float* h,

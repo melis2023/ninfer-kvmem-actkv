@@ -177,6 +177,26 @@ struct HostKvStageArgs {
 };
 void stage_host_kv(const HostKvStageArgs& args, cudaStream_t stream);
 
+// Copies a Host-VMM layer's quantized planes (codes and scales, K and V) or F16 planes between
+// its pinned host memory and device staging slot. A prefix call copies positions [0,
+// positions[0]); a tail call copies the positions starting at positions[0]. When `bucket` is
+// nonzero a tail call starts at that bucket's boundary below positions[0] and copies through
+// positions[0] + rows. The dynamic device-side extent lets one captured decode graph serve every
+// context position inside its bucket.
+struct HostPlaneStageArgs {
+    const std::uint8_t* src[4] = {};
+    std::uint8_t* dst[4] = {};
+    std::int64_t row_bytes[4] = {};
+    int position_bytes[4] = {};
+    int planes = 0, heads = 0, rows = 0;
+    // When nonzero, a tail call starts at the bucket boundary below positions[0] and copies the
+    // whole bucket prefix through positions[0] + rows.
+    int bucket = 0;
+    bool tail = false;
+    const std::int32_t* positions = nullptr;
+};
+void stage_host_planes(const HostPlaneStageArgs& args, cudaStream_t stream);
+
 [[nodiscard]] std::size_t decode_attention_workspace_floats(int batch, int query_heads,
                                                              int splits);
 void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream);

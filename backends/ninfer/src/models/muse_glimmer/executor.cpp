@@ -267,6 +267,10 @@ constexpr std::uint32_t kFlashVerifyKey     = 7000;
 // The positions a sequence can take back beyond a round's drafts: its rings hold this many past
 // the window (rewind_slack()).
 constexpr std::uint32_t kRewindSlack = 64;
+// Host-VMM decode staging copies the prefix in fixed blocks of this many positions, so a captured
+// CUDA Graph's prefix copy stays valid while the sequence moves inside one block; the newly
+// written tail rows are copied by a device-position kernel that needs no recapture.
+constexpr std::uint32_t kHostDmaBucketTokens = 1024;
 
 struct GraphEntry {
     DecodeGraphDefinition definition;
@@ -339,8 +343,16 @@ struct Executor::Impl {
     DeviceBuffer host_stage_extra; // quantized scale planes beside aliased code planes
     std::size_t host_staging_bytes = 0;
     cudaStream_t host_copy_stream = nullptr;
-    std::array<cudaEvent_t, 2> host_copy_ready{};
-    std::array<cudaEvent_t, 2> host_stage_done{};
+    // One ready/done event pair per Host-VMM full layer, so a captured decode graph can fork and
+    // join the copy stream at each layer without reusing one event for two nodes.
+    std::vector<cudaEvent_t> host_layer_ready;
+    std::vector<cudaEvent_t> host_layer_done;
+    cudaEvent_t host_fork_event = nullptr;
+    // Optional single staging buffer for prefill's side-stream prefix prefetch.
+    std::unique_ptr<HostKvStage> prefill_stage;
+    std::unique_ptr<DeviceBuffer> prefill_stage_buf;
+    cudaEvent_t prefill_stage_ready = nullptr;
+    cudaEvent_t prefill_stage_free  = nullptr;
     DeviceBuffer d_identity; // 0, 1, ...: a decode call's row r takes staging slot r
     // A sealed run's full blocks (kv.sealed()): their calls, and 0, kv_heads, 2 kv_heads, ...: the
     // slots that lay a call's staged keys and values out row by row.
@@ -460,6 +472,8 @@ struct Executor::Impl {
     int decode_splits_full = 1, decode_splits_sliding = 1;
     std::array<bool, 2> paired_rows{}; // 8 and 16 rows
     std::map<std::uint32_t, GraphEntry> graphs;
+    std::uint32_t graph_host_bucket = 0;
+    bool graph_host_bucket_valid   = false;
     std::vector<std::uint32_t> verify_widths; // rows per sequence of the last verify()
     // The DFlash2 drafter's ring and features (ExecutorOptions::dflash2): every pass stores its
     // taps of the rows it computes; a sequence's kept rows go into its lane. spine_tap_after[li]:
@@ -799,13 +813,99 @@ struct Executor::Impl {
         if (kv.sealed() && kv_heads > 0) {
             sealed = models::SealedSequences(kv.storage, geometry(), sequences, global_slots);
         }
+        const auto* ablation        = model.ablation() ? &*model.ablation() : nullptr;
+        const auto* ablation_config = model.ablation_config() ? &*model.ablation_config() : nullptr;
+        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            const LayerWeights& lw = rw.layers[i];
+            LayerPlan p;
+            p.full = config.full_attention[i];
+            if (kv_heads > 0) {
+                p.qkvg   = joint_projection(model, {lw.query, lw.key, lw.value, lw.gate});
+                p.output = projection(model, {lw.output});
+            }
+            p.gate_up = joint_projection(model, {lw.mlp_gate, lw.mlp_up}, !options.nvfp4_a4);
+            p.down    = projection(model, {lw.mlp_down}, !options.nvfp4_a4);
+            if (options.draft_gemv_order &&
+                (!options.dflash2 || options.sequences != 1 || model.ranks() != 1 ||
+                 options.nvfp4_int8 || kv.quantized() || kv.sealed() ||
+                 head.weight.qtype != QType::NVFP4 || !p.qkvg.nvfp4() ||
+                 p.output.weight.qtype != QType::NVFP4 || !p.gate_up.nvfp4() ||
+                 p.down.weight.qtype != QType::NVFP4)) {
+                throw std::invalid_argument(
+                    "--draft-gemv-order requires Muse DFlash2 with NVFP4 target weights, "
+                    "one GPU, one slot, unsealed F16 KV and W4A16 decode");
+            }
+            if (options.nvfp4_int8) {
+                if (kv_heads > 0) {
+                    for (auto& part : p.qkvg.parts) { route_nvfp4_int8(part); }
+                    route_nvfp4_int8(p.output);
+                }
+                for (auto& part : p.gate_up.parts) { route_nvfp4_int8(part); }
+                route_nvfp4_int8(p.down);
+            }
+            if (options.int4_int8) {
+                if (kv_heads > 0) {
+                    for (auto& part : p.qkvg.parts) { route_int4_int8(part); }
+                    route_int4_int8(p.output);
+                }
+                for (auto& part : p.gate_up.parts) { route_int4_int8(part); }
+                route_int4_int8(p.down);
+            }
+            if ((kv_heads > 0 && (p.qkvg.rows != qkvg_rows || p.output.weight.n != hidden)) ||
+                p.gate_up.rows != 2 * width || p.down.weight.n != hidden) {
+                throw std::invalid_argument("muse_glimmer: block " + std::to_string(i) +
+                                            "'s projections do not have the config's shapes");
+            }
+            p.input_norm          = fp32(model, lw.input_norm, hidden);
+            p.post_attention_norm = fp32(model, lw.post_attention_norm, hidden);
+            p.ffn_norm            = fp32(model, lw.ffn_norm, hidden);
+            p.post_ffn_norm       = fp32(model, lw.post_ffn_norm, hidden);
+            if (const auto& edit = options.lora) {
+                const auto directions = [&](Lora::Site site) {
+                    kernels::TailDirections args;
+                    args.vectors  = static_cast<const float*>(lora_vectors.p) +
+                                    std::size_t(site.first) * hidden;
+                    args.owners   = static_cast<const std::uint32_t*>(lora_owners.p) + site.first;
+                    args.scales   = static_cast<const float*>(lora_scales.p);
+                    args.count    = int(site.count);
+                    args.adapters = int(edit->factors.size());
+                    return args;
+                };
+                p.attention_lora = directions(edit->layers[i][0]);
+                p.mlp_lora       = directions(edit->layers[i][1]);
+            }
+            if (ablation != nullptr) {
+                p.attention_strength = ablation_config->attention_strength[i];
+                p.mlp_strength       = ablation_config->mlp_strength[i];
+                if (p.attention_strength != 0.0f) {
+                    p.attention_direction = fp32(model, rw.attention_ablation->at(i), hidden);
+                }
+                if (p.mlp_strength != 0.0f) {
+                    p.mlp_direction = fp32(model, rw.mlp_ablation->at(i), hidden);
+                }
+            }
+            p.slots       = p.full ? global_slots : ring;
+            p.ring        = p.full ? 0 : ring;
+            p.head_stride = std::int64_t(p.slots) * head_dim;
+            p.seq_stride  = p.head_stride * kv_heads;
+            layers.push_back(std::move(p));
+        }
+        plan_vision();
+        const int sms =
+            team != nullptr ? device.rank(rank).multiprocessor_count() : device.multiprocessor_count();
+        // Upper bounds: a step uses as many as its keys fill (a tile of 16 each), so the sliding
+        // window's 2049 keys take 16 splits of eight tiles and a long full-attention context fills
+        // a wave of the kernel.
+        decode_splits_full    = std::clamp(2 * sms / std::max(1, kv_heads), 1, 128);
+        decode_splits_sliding = 16;
+        workspace_bytes       = std::max(plan_workspace(), vision_peak());
         int device_full_layers = 0;
         int full_layer_count   = 0;
         {
             // The caches are sized up front for every sequence's whole context: refuse with the
             // numbers rather than fail inside an allocation. Counted here: what grows with the
-            // context or the sequences; the reserve covers the rest of the workspace, the CUDA
-            // graphs (some captured while serving) and a margin.
+            // context or the sequences; the reserve covers the workspace, the CUDA graphs (some
+            // captured while serving) and a margin.
             std::size_t needed = 0;
             const std::size_t f16_row = 2 * row_f16, full_row = full_row_bytes();
             // A rank past the KV heads holds no cache.
@@ -886,11 +986,16 @@ struct Executor::Impl {
                                                          DType::FP32, spine_options());
                 needed += dflash_shortlist_bytes;
             }
-            plan_vision();
             needed += media_io_bytes;
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            const std::size_t reserve = std::max(start_reserve(), vision_peak() + launch_reserve());
+            // The auto tier keeps a little extra device memory free beside the graph reserve:
+            // host-staged layers are cheap now, while a device running near its limit slows down
+            // under WDDM's memory management.
+            const std::size_t auto_slack =
+                options.kv_host_auto ? std::size_t(128) << 20 : std::size_t(0);
+            const std::size_t reserve = std::max(
+                start_reserve(), workspace_bytes + launch_reserve() + auto_slack);
             if (host_kv_requested && kv_heads > 0) {
                 if (options.kv_host_vmm) {
                     // All full-attention layers live in Host VMM; keep two device staging slots.
@@ -923,11 +1028,9 @@ struct Executor::Impl {
                         }
                     }
                 }
-            } else if (kv_heads > 0) {
-                device_full_layers = host_kv_requested ? 0 : full_layer_count;
-                if (!host_kv_requested) {
-                    needed += std::size_t(full_layer_count) * full_layer_bytes;
-                }
+            } else if (kv_heads > 0 && !pooled && !mean_kv) {
+                device_full_layers = full_layer_count;
+                needed += std::size_t(full_layer_count) * full_layer_bytes;
             }
             if (needed + reserve > free_bytes) {
                 throw InsufficientMemory(
@@ -956,86 +1059,36 @@ struct Executor::Impl {
                              static_cast<long long>(planned_host_bytes));
             }
         }
-        const auto* ablation        = model.ablation() ? &*model.ablation() : nullptr;
-        const auto* ablation_config = model.ablation_config() ? &*model.ablation_config() : nullptr;
-        int full_seen               = 0;
-        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
-            const LayerWeights& lw = rw.layers[i];
-            LayerPlan p;
-            p.full = config.full_attention[i];
+        // With --muse-kv-resident auto, spread the Host-VMM layers over the full-attention layers
+        // instead of putting them all at the end: the two staging slots can then stream prefixes
+        // through the whole decode, hidden under the VRAM layers' compute, rather than stalling
+        // behind a run of consecutive Host layers.
+        std::vector<bool> host_full(std::size_t(std::max(0, full_layer_count)), false);
+        if (host_kv_requested && kv_heads > 0 && full_layer_count > 0) {
+            const int host_layers = full_layer_count - device_full_layers;
+            if (host_layers >= full_layer_count) {
+                std::fill(host_full.begin(), host_full.end(), true);
+            } else if (host_layers > 0) {
+                host_full.assign(std::size_t(full_layer_count), true);
+                const int device_layers = full_layer_count - host_layers;
+                const int lead          = std::min(2, device_layers);
+                for (int i = 0; i < lead; ++i) { host_full[std::size_t(i)] = false; }
+                const int remaining_device = device_layers - lead;
+                const int span             = host_layers + remaining_device;
+                for (int k = 1; k <= remaining_device; ++k) {
+                    int at = lead + (k * span) / (remaining_device + 1);
+                    while (at < full_layer_count && !host_full[std::size_t(at)]) { ++at; }
+                    if (at < full_layer_count) { host_full[std::size_t(at)] = false; }
+                }
+            }
+        }
+        int full_seen = 0;
+        for (LayerPlan& p : layers) {
             if (p.full && kv_heads > 0) {
-                p.host_kv = host_kv_requested && full_seen >= device_full_layers;
+                p.host_kv = host_kv_requested && full_seen < full_layer_count &&
+                            host_full[std::size_t(full_seen)];
                 ++full_seen;
             }
-            if (kv_heads > 0) {
-                p.qkvg   = joint_projection(model, {lw.query, lw.key, lw.value, lw.gate});
-                p.output = projection(model, {lw.output});
-            }
-            p.gate_up = joint_projection(model, {lw.mlp_gate, lw.mlp_up}, !options.nvfp4_a4);
-            p.down    = projection(model, {lw.mlp_down}, !options.nvfp4_a4);
-            if (options.draft_gemv_order &&
-                (!options.dflash2 || options.sequences != 1 || model.ranks() != 1 ||
-                 options.nvfp4_int8 || kv.quantized() || kv.sealed() ||
-                 head.weight.qtype != QType::NVFP4 || !p.qkvg.nvfp4() ||
-                 p.output.weight.qtype != QType::NVFP4 || !p.gate_up.nvfp4() ||
-                 p.down.weight.qtype != QType::NVFP4)) {
-                throw std::invalid_argument(
-                    "--draft-gemv-order requires Muse DFlash2 with NVFP4 target weights, "
-                    "one GPU, one slot, unsealed F16 KV and W4A16 decode");
-            }
-            if (options.nvfp4_int8) {
-                if (kv_heads > 0) {
-                    for (auto& part : p.qkvg.parts) { route_nvfp4_int8(part); }
-                    route_nvfp4_int8(p.output);
-                }
-                for (auto& part : p.gate_up.parts) { route_nvfp4_int8(part); }
-                route_nvfp4_int8(p.down);
-            }
-            if (options.int4_int8) {
-                if (kv_heads > 0) {
-                    for (auto& part : p.qkvg.parts) { route_int4_int8(part); }
-                    route_int4_int8(p.output);
-                }
-                for (auto& part : p.gate_up.parts) { route_int4_int8(part); }
-                route_int4_int8(p.down);
-            }
-            if ((kv_heads > 0 && (p.qkvg.rows != qkvg_rows || p.output.weight.n != hidden)) ||
-                p.gate_up.rows != 2 * width || p.down.weight.n != hidden) {
-                throw std::invalid_argument("muse_glimmer: block " + std::to_string(i) +
-                                            "'s projections do not have the config's shapes");
-            }
-            p.input_norm          = fp32(model, lw.input_norm, hidden);
-            p.post_attention_norm = fp32(model, lw.post_attention_norm, hidden);
-            p.ffn_norm            = fp32(model, lw.ffn_norm, hidden);
-            p.post_ffn_norm       = fp32(model, lw.post_ffn_norm, hidden);
-            if (const auto& edit = options.lora) {
-                const auto directions = [&](Lora::Site site) {
-                    kernels::TailDirections args;
-                    args.vectors  = static_cast<const float*>(lora_vectors.p) +
-                                    std::size_t(site.first) * hidden;
-                    args.owners   = static_cast<const std::uint32_t*>(lora_owners.p) + site.first;
-                    args.scales   = static_cast<const float*>(lora_scales.p);
-                    args.count    = int(site.count);
-                    args.adapters = int(edit->factors.size());
-                    return args;
-                };
-                p.attention_lora = directions(edit->layers[i][0]);
-                p.mlp_lora       = directions(edit->layers[i][1]);
-            }
-            if (ablation != nullptr) {
-                p.attention_strength = ablation_config->attention_strength[i];
-                p.mlp_strength       = ablation_config->mlp_strength[i];
-                if (p.attention_strength != 0.0f) {
-                    p.attention_direction = fp32(model, rw.attention_ablation->at(i), hidden);
-                }
-                if (p.mlp_strength != 0.0f) {
-                    p.mlp_direction = fp32(model, rw.mlp_ablation->at(i), hidden);
-                }
-            }
-            p.slots       = p.full ? global_slots : ring;
-            p.ring        = p.full ? 0 : ring;
-            p.head_stride = std::int64_t(p.slots) * head_dim;
-            p.seq_stride  = p.head_stride * kv_heads;
             if (kv_heads == 0) {
                 // A rank past the KV heads: no cache, no checkpoint.
             } else if (p.full && kv.quantized()) {
@@ -1099,7 +1152,6 @@ struct Executor::Impl {
                     kv_bytes += p.checkpoint.back().bytes;
                 }
             }
-            layers.push_back(std::move(p));
         }
         host_kv_layers.clear();
         for (std::size_t li = 0; li < layers.size(); ++li) {
@@ -1222,12 +1274,18 @@ struct Executor::Impl {
                 }
             }
             CUDA_CHECK(cudaStreamCreateWithFlags(&host_copy_stream, cudaStreamNonBlocking));
-            for (int slot = 0; slot < 2; ++slot) {
-                CUDA_CHECK(cudaEventCreateWithFlags(&host_copy_ready[slot],
-                                                    cudaEventDisableTiming));
-                CUDA_CHECK(cudaEventCreateWithFlags(&host_stage_done[slot],
-                                                    cudaEventDisableTiming));
-                CUDA_CHECK(cudaEventRecord(host_stage_done[slot], stream));
+            host_layer_ready.assign(host_kv_layers.size(), nullptr);
+            host_layer_done.assign(host_kv_layers.size(), nullptr);
+            for (std::size_t h = 0; h < host_kv_layers.size(); ++h) {
+                CUDA_CHECK(
+                    cudaEventCreateWithFlags(&host_layer_ready[h], cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&host_layer_done[h], cudaEventDisableTiming));
+            }
+            CUDA_CHECK(cudaEventCreateWithFlags(&host_fork_event, cudaEventDisableTiming));
+            if (kv.quantized()) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&prefill_stage_ready, cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventCreateWithFlags(&prefill_stage_free, cudaEventDisableTiming));
+                CUDA_CHECK(cudaEventRecord(prefill_stage_free, stream));
             }
             const std::size_t per_layer =
                 std::size_t(global_slots) * full_row_bytes() * std::size_t(kv_heads);
@@ -1284,13 +1342,6 @@ struct Executor::Impl {
                 d_row_slots.copy_from_host(slots.data(), slots.size() * 4);
             }
         }
-        const int sms =
-            team != nullptr ? device.rank(rank).multiprocessor_count() : device.multiprocessor_count();
-        // Upper bounds: a step uses as many as its keys fill (a tile of 16 each), so the sliding
-        // window's 2049 keys take 16 splits of eight tiles and a long full-attention context fills
-        // a wave of the kernel.
-        decode_splits_full    = std::clamp(2 * sms / std::max(1, kv_heads), 1, 128);
-        decode_splits_sliding = 16;
         // Both KV heads on one device: pairs, unless the card's profile keeps single rows.
         if (team == nullptr && kv.key == KvCoding::Int8G64 && kv.value == KvCoding::Int8G64) {
             for (const int rows : {8, 16}) {
@@ -1309,7 +1360,6 @@ struct Executor::Impl {
         staged      = team != nullptr ? std::make_unique<CudaCompletionEvent>(device.rank(rank))
                                       : std::make_unique<CudaCompletionEvent>(device);
         if (root()) { logits_bf16 = DeviceBuffer(std::size_t(vocab) * kMaxLogitRows * 2); }
-        workspace_bytes = std::max(plan_workspace(), vision_peak());
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
@@ -1338,18 +1388,17 @@ struct Executor::Impl {
             CUDA_CHECK(cudaStreamDestroy(host_copy_stream));
             host_copy_stream = nullptr;
         }
-        for (cudaEvent_t& event : host_copy_ready) {
+        const auto destroy_event = [](cudaEvent_t& event) {
             if (event != nullptr) {
                 CUDA_CHECK(cudaEventDestroy(event));
                 event = nullptr;
             }
-        }
-        for (cudaEvent_t& event : host_stage_done) {
-            if (event != nullptr) {
-                CUDA_CHECK(cudaEventDestroy(event));
-                event = nullptr;
-            }
-        }
+        };
+        for (cudaEvent_t& event : host_layer_ready) { destroy_event(event); }
+        for (cudaEvent_t& event : host_layer_done) { destroy_event(event); }
+        destroy_event(host_fork_event);
+        destroy_event(prefill_stage_ready);
+        destroy_event(prefill_stage_free);
         if (pinned_query) { CUDA_CHECK(cudaFreeHost(pinned_query)); }
         if (sum_host) { CUDA_CHECK(cudaFreeHost(sum_host)); }
     }
@@ -3689,18 +3738,50 @@ struct Executor::Impl {
                 // every row up to the piece's end back into the staging as the planes hold them.
                 store_rows(p, full_k, full_v, p.head_stride, first, pc.t, first,
                            int(pc.sequence), nullptr, nullptr);
-                for (const auto& [plane, dst] :
-                     {std::pair{p.k_plane, full_k}, std::pair{p.v_plane, full_v}}) {
-                    if (!attends && !mean_kv) { break; }
-                    kernels::KvLoadArgs load;
-                    load.src             = plane;
-                    load.sequence        = int(pc.sequence);
-                    load.begin           = 0;
-                    load.end             = first + pc.t;
-                    load.heads           = kv_heads;
-                    load.dst             = const_cast<__half*>(dst);
-                    load.dst_head_stride = p.head_stride;
-                    kernels::kv_load(load, stream);
+                if (p.host_kv && prefill_stage != nullptr && !mean_kv &&
+                    pc.sequence == 0) {
+                    if (!attends) {
+                        CUDA_CHECK(cudaEventRecord(prefill_stage_free, stream));
+                    } else {
+                        // The prefix was prefetched on the copy stream; copy the new rows on
+                        // the main stream, then convert the whole piece from the device stage.
+                        copy_host_layer_range(p, *prefill_stage, first, pc.t, stream);
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, prefill_stage_ready, 0));
+                        for (const auto& [plane, dst] :
+                             {std::pair{prefill_stage->k_plane, full_k},
+                              std::pair{prefill_stage->v_plane, full_v}}) {
+                            kernels::KvLoadArgs load;
+                            load.src             = plane;
+                            load.sequence        = 0;
+                            load.begin           = 0;
+                            load.end             = first + pc.t;
+                            load.heads           = kv_heads;
+                            load.dst             = const_cast<__half*>(dst);
+                            load.dst_head_stride = p.head_stride;
+                            kernels::kv_load(load, stream);
+                        }
+                        CUDA_CHECK(cudaEventRecord(prefill_stage_free, stream));
+                        auto next = std::lower_bound(host_kv_layers.begin(),
+                                                     host_kv_layers.end(), li);
+                        if (next != host_kv_layers.end() && *next == li) { ++next; }
+                        if (next != host_kv_layers.end()) {
+                            prefetch_prefill_host_layer(*next, first);
+                        }
+                    }
+                } else {
+                    for (const auto& [plane, dst] :
+                         {std::pair{p.k_plane, full_k}, std::pair{p.v_plane, full_v}}) {
+                        if (!attends && !mean_kv) { break; }
+                        kernels::KvLoadArgs load;
+                        load.src             = plane;
+                        load.sequence        = int(pc.sequence);
+                        load.begin           = 0;
+                        load.end             = first + pc.t;
+                        load.heads           = kv_heads;
+                        load.dst             = const_cast<__half*>(dst);
+                        load.dst_head_stride = p.head_stride;
+                        kernels::kv_load(load, stream);
+                    }
                 }
             }
             float* piece_q = q + std::int64_t(pc.row) * q_floats;
@@ -3819,7 +3900,11 @@ struct Executor::Impl {
                     "Muse Glimmer --kv-host-vmm/--muse-kv-resident requires a single "
                     "non-branching prompt piece");
             }
-            const PassPiece& pc = pieces.front();
+            ensure_prefill_stage();
+            if (prefill_stage != nullptr) {
+                prefetch_prefill_host_layer(host_kv_layers.front(),
+                                            int(pieces.front().first));
+            }
         }
         for (const PassPiece& pc : pieces) {
             if (pc.first + std::uint32_t(pc.t) > options.max_context) {
@@ -4015,14 +4100,126 @@ struct Executor::Impl {
         }
     }
 
-    // Starts an asynchronous copy of a Host-VMM layer's committed prefix [0, count) into one
-    // staging slot on the host-copy stream. The caller waits on host_copy_ready[slot].
-    void prefetch_host_layer(std::size_t layer_index, int slot, int count) {
-        const LayerPlan& p     = layers[layer_index];
-        HostKvStage& stage     = *host_kv_stages[std::size_t(slot)];
-        CUDA_CHECK(cudaStreamWaitEvent(host_copy_stream, host_stage_done[std::size_t(slot)], 0));
+    kernels::HostPlaneStageArgs host_plane_args(const LayerPlan& p, HostKvStage& stage,
+                                                bool tail, int rows) const {
+        kernels::HostPlaneStageArgs a;
+        a.heads     = kv_heads;
+        a.rows      = rows;
+        a.bucket    = tail ? int(kHostDmaBucketTokens) : 0;
+        a.tail      = tail;
+        a.positions = static_cast<const std::int32_t*>(d_positions.p);
+        const auto add = [&](const void* src, void* dst, std::size_t row_bytes,
+                             std::size_t position_bytes) {
+            const int i        = a.planes++;
+            a.src[i]           = static_cast<const std::uint8_t*>(src);
+            a.dst[i]           = static_cast<std::uint8_t*>(dst);
+            a.row_bytes[i]     = std::int64_t(row_bytes);
+            a.position_bytes[i] = int(position_bytes);
+        };
+        if (kv.quantized()) {
+            add(p.k_codes.p, stage.k_codes, p.k_codes.row_bytes, p.k_codes.position_bytes);
+            add(p.k_scales.p, stage.k_scales, p.k_scales.row_bytes, p.k_scales.position_bytes);
+            add(p.v_codes.p, stage.v_codes, p.v_codes.row_bytes, p.v_codes.position_bytes);
+            add(p.v_scales.p, stage.v_scales, p.v_scales.row_bytes, p.v_scales.position_bytes);
+        } else {
+            add(p.k.p, stage.k, p.k.row_bytes, p.k.position_bytes);
+            add(p.v.p, stage.v, p.v.row_bytes, p.v.position_bytes);
+        }
+        return a;
+    }
+
+    // Starts an asynchronous copy of a Host-VMM layer's prefix [0, count) into one staging slot
+    // on the host-copy stream. `ordinal` is the layer's index in host_kv_layers; its slot is
+    // reused once the layer two before it has finished its attention.
+    void prefetch_host_layer(std::size_t ordinal, int count) {
+        const LayerPlan& p = layers[host_kv_layers[ordinal]];
+        HostKvStage& stage = *host_kv_stages[ordinal & 1];
+        if (ordinal >= 2) {
+            CUDA_CHECK(
+                cudaStreamWaitEvent(host_copy_stream, host_layer_done[ordinal - 2], 0));
+        }
         copy_host_layer_range(p, stage, 0, count, host_copy_stream);
-        CUDA_CHECK(cudaEventRecord(host_copy_ready[std::size_t(slot)], host_copy_stream));
+        CUDA_CHECK(cudaEventRecord(host_layer_ready[ordinal], host_copy_stream));
+    }
+
+    std::uint32_t host_graph_key(std::uint32_t key, int start_pos) const {
+        if (host_kv_layers.empty()) { return key; }
+        const std::uint32_t bucket =
+            std::uint32_t(std::max(start_pos, 0)) / kHostDmaBucketTokens;
+        return (key & 0xFFFFu) | ((bucket + 1u) << 16);
+    }
+
+    void prefetch_prefill_host_layer(std::size_t layer_index, int prefix_count) {
+        const LayerPlan& p = layers[layer_index];
+        CUDA_CHECK(cudaStreamWaitEvent(host_copy_stream, prefill_stage_free, 0));
+        copy_host_layer_range(p, *prefill_stage, 0, prefix_count, host_copy_stream);
+        CUDA_CHECK(cudaEventRecord(prefill_stage_ready, host_copy_stream));
+    }
+
+    // Allocates the optional single-layer prefill staging only while a prompt is being prefilled:
+    // it is freed before decode so the device keeps that memory free for CUDA graph instances.
+    void ensure_prefill_stage() {
+        if (prefill_stage != nullptr || host_copy_stream == nullptr || kv_heads <= 0 ||
+            !kv.quantized()) {
+            return;
+        }
+        const std::size_t slots = std::size_t(global_slots);
+        const std::size_t code_k = kv_code_bytes(kv.key);
+        const std::size_t scale_k = kv_scale_bytes(kv.key);
+        const std::size_t code_v = kv_code_bytes(kv.value);
+        const std::size_t scale_v = kv_scale_bytes(kv.value);
+        const std::size_t k_codes_bytes = std::size_t(kv_heads) * slots * code_k;
+        const std::size_t k_scales_bytes = std::size_t(kv_heads) * slots * scale_k;
+        const std::size_t v_codes_bytes = std::size_t(kv_heads) * slots * code_v;
+        const std::size_t v_scales_bytes = std::size_t(kv_heads) * slots * scale_v;
+        const std::size_t bytes =
+            k_codes_bytes + k_scales_bytes + v_codes_bytes + v_scales_bytes;
+        std::size_t free_bytes = 0, total_bytes = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+        constexpr std::size_t kPrefetchHeadroom = std::size_t(192) << 20;
+        if (free_bytes <= bytes + kPrefetchHeadroom) { return; }
+        prefill_stage_buf = std::make_unique<DeviceBuffer>(bytes);
+        auto stage        = std::make_unique<HostKvStage>();
+        auto* base        = static_cast<std::uint8_t*>(prefill_stage_buf->p);
+        std::size_t off   = 0;
+        stage->k_codes    = base;
+        off += k_codes_bytes;
+        stage->k_scales = base + off;
+        off += k_scales_bytes;
+        stage->v_codes = base + off;
+        off += v_codes_bytes;
+        stage->v_scales = base + off;
+        const auto make_view = [&](void* codes_p, void* scales_p, std::size_t code_bytes,
+                                   std::size_t scale_bytes, KvCoding coding, bool rotated) {
+            KvPlaneView view;
+            view.codes      = static_cast<std::uint8_t*>(codes_p);
+            view.scales     = static_cast<std::uint8_t*>(scales_p);
+            view.code_row   = std::int64_t(code_bytes);
+            view.scale_row  = std::int64_t(scale_bytes);
+            view.code_head  = std::int64_t(slots * code_bytes);
+            view.scale_head = std::int64_t(slots * scale_bytes);
+            view.code_seq   = view.code_head * kv_heads;
+            view.scale_seq  = view.scale_head * kv_heads;
+            view.coding     = coding;
+            view.rotated    = rotated;
+            return view;
+        };
+        stage->k_plane =
+            make_view(stage->k_codes, stage->k_scales, code_k, scale_k, kv.key, kv.rotated_keys);
+        stage->v_plane =
+            make_view(stage->v_codes, stage->v_scales, code_v, scale_v, kv.value, false);
+        prefill_stage = std::move(stage);
+        CUDA_CHECK(cudaEventRecord(prefill_stage_free, stream));
+        std::fprintf(stderr, "Muse Glimmer: prefill Host-VMM prefetch staging %.0f MiB\n",
+                     double(bytes) / 1048576.0);
+    }
+
+    void release_prefill_stage() {
+        if (prefill_stage == nullptr) { return; }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (host_copy_stream != nullptr) { CUDA_CHECK(cudaStreamSynchronize(host_copy_stream)); }
+        prefill_stage.reset();
+        prefill_stage_buf.reset();
     }
 
     // A decode call's gated attention over the F16 caches or the quantized planes.
@@ -4127,8 +4324,19 @@ struct Executor::Impl {
         const bool gemv_order = !keep && options.draft_gemv_order;
         const bool use_host_staging = !host_kv_layers.empty() && !tree && !mean_kv;
         const int host_start_pos = options.sequences == 1 ? int(positions[0]) : 0;
+        const std::uint32_t host_bucket =
+            std::uint32_t(std::max(host_start_pos, 0)) / kHostDmaBucketTokens;
+        const int host_prefix_count = int(host_bucket * kHostDmaBucketTokens);
         if (use_host_staging) {
-            prefetch_host_layer(host_kv_layers.front(), 0, host_start_pos);
+            // Order the copy stream after this call's main-stream work (also safe inside graph
+            // capture), then fill both staging slots with the first two Host layers' prefixes so
+            // the copies overlap the leading VRAM layers and later MLP work.
+            CUDA_CHECK(cudaEventRecord(host_fork_event, stream));
+            CUDA_CHECK(cudaStreamWaitEvent(host_copy_stream, host_fork_event, 0));
+            prefetch_host_layer(0, host_prefix_count);
+            if (host_kv_layers.size() > 1) {
+                prefetch_host_layer(1, host_prefix_count);
+            }
         }
         std::size_t host_ordinal = 0;
         workspace->reset();
@@ -4162,15 +4370,10 @@ struct Executor::Impl {
             const LayerPlan& p = layers[li];
             auto layer_scope   = workspace->scope();
             bool host_layer_stage = false;
-            int host_slot         = -1;
+            std::size_t host_layer_index = 0;
             if (use_host_staging && p.host_kv) {
                 host_layer_stage = true;
-                host_slot        = int(host_ordinal & 1);
-                const std::size_t next = host_ordinal + 1;
-                if (next < host_kv_layers.size()) {
-                    prefetch_host_layer(host_kv_layers[next], host_slot ^ 1, host_start_pos);
-                }
-                ++host_ordinal;
+                host_layer_index = host_ordinal++;
             }
             if (kv_heads == 0) { // a rank past the KV heads: the block's rest
                 block_rest(li, h, nullptr, b, x, mlp_x, final_f32);
@@ -4240,10 +4443,10 @@ struct Executor::Impl {
             }
             const HostKvStage* host_stage_ptr = nullptr;
             if (host_layer_stage) {
-                HostKvStage& hs = *host_kv_stages[std::size_t(host_slot)];
-                copy_host_layer_range(p, hs, host_start_pos, b, stream);
+                HostKvStage& hs = *host_kv_stages[host_layer_index & 1];
+                kernels::stage_host_planes(host_plane_args(p, hs, true, b), stream);
                 CUDA_CHECK(
-                    cudaStreamWaitEvent(stream, host_copy_ready[std::size_t(host_slot)], 0));
+                    cudaStreamWaitEvent(stream, host_layer_ready[host_layer_index], 0));
                 host_stage_ptr = &hs;
             }
             if (mean_kv && p.full && kv.quantized() && p.k_plane.rotated) {
@@ -4295,7 +4498,10 @@ struct Executor::Impl {
                               route_decode_slots, host_stage_ptr);
             }
             if (host_layer_stage) {
-                CUDA_CHECK(cudaEventRecord(host_stage_done[std::size_t(host_slot)], stream));
+                CUDA_CHECK(cudaEventRecord(host_layer_done[host_layer_index], stream));
+                if (host_layer_index + 2 < host_kv_layers.size()) {
+                    prefetch_host_layer(host_layer_index + 2, host_prefix_count);
+                }
             }
             block_rest(li, h, gated, b, x, mlp_x, final_f32, gemv_order);
             store_tap(spine ? spine_tap_after[li] : -1, h, 0, b);
@@ -4319,9 +4525,18 @@ struct Executor::Impl {
     // before the capture, then captured and replayed.
     template <typename Body>
     void run_graph(std::uint32_t key, Body&& body) {
-        if (!options.cuda_graphs || !host_kv_layers.empty()) {
+        if (!options.cuda_graphs) {
             body();
             return;
+        }
+        if (!host_kv_layers.empty()) {
+            const std::uint32_t bucket = key >> 16;
+            if (graph_host_bucket_valid && bucket != graph_host_bucket) {
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                graphs.clear();
+            }
+            graph_host_bucket       = bucket;
+            graph_host_bucket_valid = true;
         }
         GraphEntry& entry = graphs[key];
         if (!entry.warmed) {
@@ -4393,6 +4608,7 @@ struct Executor::Impl {
             pos[i] = std::int32_t(positions[sequences[i]]);
             seq[i] = std::int32_t(sequences[i]);
         }
+        release_prefill_stage();
         for (int i = 0; i < b; ++i) { back(sequences[i], positions[sequences[i]] + 1); }
         stage(tokens, pos, seq);
         if (mean_kv) {
@@ -4407,7 +4623,9 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemcpyAsync(d_compact_slot.p, &compact_slot, sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
         }
-        run_graph((mean_kv && decode_route_full ? kFlashDecodeKey : 0U) + std::uint32_t(b),
+        run_graph(host_graph_key(
+                      (mean_kv && decode_route_full ? kFlashDecodeKey : 0U) + std::uint32_t(b),
+                      pos[0]),
                   [&] { decode_body(b, true); });
         for (int i = 0; i < b; ++i) {
             const std::uint32_t at = positions[sequences[i]]++;
@@ -4457,12 +4675,14 @@ struct Executor::Impl {
                 seq[at] = std::int32_t(s);
             }
         }
+        release_prefill_stage();
         for (int j = 0; j < n; ++j) { back(sequences[j], positions[sequences[j]] + row_widths[j]); }
         if (tree) {
             std::array<std::int32_t, 32> logical{};
             for (int i = 0; i < rows; ++i) { logical[i] = pos.front() + tree->depth[i]; }
             stage(tokens, {logical.data(), tokens.size()}, seq, pos, {tree->mask.data(), tokens.size()});
-            run_graph(kTreeVerifyKey + std::uint32_t(rows), [&] { decode_body(rows, false, true, false, true); });
+            run_graph(host_graph_key(kTreeVerifyKey + std::uint32_t(rows), pos.front()),
+                      [&] { decode_body(rows, false, true, false, true); });
             verify_widths = std::move(row_widths);
             return;
         }
@@ -4493,7 +4713,8 @@ struct Executor::Impl {
         const auto key =
             flash_route ? (pair ? kFlashPairVerifyKey : kFlashVerifyKey)
                         : (pair ? kPairVerifyKey : (!one && kv.sealed() ? kSealedVerifyKey : kVerifyKey));
-        run_graph(key + std::uint32_t(rows), [&] { decode_body(rows, false, one, pair); });
+        run_graph(host_graph_key(key + std::uint32_t(rows), pos.front()),
+                  [&] { decode_body(rows, false, one, pair); });
         verify_widths = std::move(row_widths);
     }
 
