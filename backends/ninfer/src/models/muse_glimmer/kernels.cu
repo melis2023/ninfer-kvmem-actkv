@@ -861,8 +861,7 @@ void stage_host_kv(const HostKvStageArgs& args, cudaStream_t stream) {
     if (!args.k_src || !args.v_src || !args.k_dst || !args.v_dst ||
         (args.positions == nullptr && args.cells <= 0) ||
         (args.positions != nullptr && args.rows <= 0) || args.heads <= 0 || args.head_dim != 128 ||
-        args.src_slots <= 0 || args.dst_slots <= 0 ||
-        args.dst_slots < args.src_slots) {
+        args.src_slots <= 0 || args.dst_slots <= 0) {
         throw std::invalid_argument("muse_glimmer stage_host_kv: invalid staging parameters");
     }
     // Every CTA computes the small row-position maximum; the copy itself remains parallel and

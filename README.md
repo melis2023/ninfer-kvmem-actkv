@@ -17,16 +17,10 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 
 ## 最近更新（2026-12-27）
 
-- **Muse 全量 KV 驻留（`--muse-kv-resident off|host|auto`），可用于替代 KVMem 的 dense 注意力路径**：
-  - `off`??????? KV ????`host`??? `--kv-host-vmm`??13 ?????? KV ?? pinned
-    Host VMM?39 ???????????`auto`???????????????? KV ?????????
-    Host VMM ???????????/????????????? `--kvmem` ???
-  - Host VMM ?? decode ?????? DMA staging ? CUDA Graph?? stream ?????? stream ?
-    ??????? kernel ???????????? KV ? code ???? prompt ???
-    `full_stage_k/v`???????? scale ???F16 KV ??????? staging??
-  - ????????????? staging??? decode ?????? stream ???? Host ????
-  - 配合 `--no-kvmem --kv-dtype int8`，16G 卡上可在 200K（DFlash2+lookup 4）及 512K（DFlash2+lookup 4，
-    全层 Host VMM）上下文运行全量 dense 注意力；decode 输出与全显存 KV、`--spec none` 的 greedy 结果一致。
+- **Muse 全量 KV 驻留（`--muse-kv-resident off|host|auto`），支持 1,048,576（1M）上下文，替代 KVMem 的 dense 注意力路径**：
+  - `off`：全部 KV 留在显存（放得下时）；`host`（即 `--kv-host-vmm`）：13 个全注意力层（每 4 层一个）的 KV 全部放在 pinned Host VMM，39 个滑动窗口层留在显存；`auto`：优先把全注意力层 KV 留在显存，放不下时只把放不下的层溢出到 Host VMM，全部放得下时等同 `off`（不启用 KVMem）。
+  - Host VMM 层的 decode 按层异步 DMA staging + CUDA Graph：显存宽裕时 2 个 staging slot（双 stream 流水），只够 1 个 slot 时自动降为 1 个，0 个 slot 时 decode 直接读取 Host 映射的量化 KV；prompt 路径按实际显存自动选择 mask / F16 staging 容量（启动日志 `prompt cap`），不再随上下文线性分配约 2 GiB 的固定 prompt 缓冲；超出该容量的长 prompt 分块走 `decode_attention` 直接对量化 KV plane 做注意力（KV 仍正常写入，结果正确，速度约 0.4k tok/s）。
+  - 配合 `--no-kvmem --kv-dtype int8`，16G 卡（RTX 5060 Ti 16GB，Coder393 Q3-XXS + DFlash2 4 drafts + lookup 4 + vision 放 host 内存）实测：200K `auto` LongMemEval 19/20（两次 633.6s / 1157.8s，端到端耗时差异来自 200K 前缀缓存命中次数，单题 prefill/decode 速度持平）；**512K 与 1,048,576 上下文**在 `auto` 和 `host` 下均可正常加载并完成对话（1M 自动选择单 decode staging slot + 约 100K~250K prompt cap，启动后仍剩约 0.2~0.4 GiB 显存）；1M 下 8K 短 prompt 快路径 prefill ~1.15k tok/s、DFlash2 decode ~88 tok/s；decode 输出与全显存 KV、`--spec none` greedy 结果一致。
 
 ## 最近更新（2026-12-26）
 
@@ -50,6 +44,23 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 - 推荐启动命令与实测见下方 Muse 章节；`launch_35b.pyw` Muse 页面默认值、
   `launch_muse.profile.json`、`muse-200-393.bat`、`muse-200-gsq.bat` 已同步。
 
+
+# Muse-Glimmer-1.5-30B（16G-1M Host KV 推荐配置）
+
+```bat
+dist\ninfer-cuda13-win64-sm75-120a\infer-serve.exe ^
+  I:\model\ISTA-DASLab\Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF\Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Q3-XXS.ninfer ^
+  --host 127.0.0.1 --port 8080 --model-id muse-glimmer --lookup-ngram 4 ^
+  --muse-kv-resident auto --no-kvmem ^
+  --max-context 1048576 ^
+  --prefill-chunk 256 ^
+  --kv-dtype int8 ^
+  --vision --embedding-residency host --device-state-slots 0 ^
+  --spec dflash2 --draft-tokens 4 --draft-kv-dtype bf16 ^
+  --temperature 1.0 --top-p 0.95 --top-k 64 --min-p 0.0
+```
+
+- `--muse-kv-resident host` 强制全注意力层走 Host VMM；`auto` 会在显存宽裕时保留更多或全部全注意力层在显存。1M 下 `auto` 在 16G 卡上自动选择 1 个 decode staging slot 与约 100K~250K 的 prompt cap（随可用显存浮动）；prompt 超过 cap 的分块会走标量 `decode_attention`（约 0.4k tok/s，结果仍正确），1M 满载长 prompt 想保持 ~1k tok/s prefill 需要更大显存或关闭 DFlash2/vision 提高 cap。`muse-start.bat` 默认即为此 1M 配置。
 
 # Muse-Glimmer-1.5-30B（16G-512K KVMem 推荐配置）
 

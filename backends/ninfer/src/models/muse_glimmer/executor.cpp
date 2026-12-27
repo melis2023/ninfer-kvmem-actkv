@@ -342,6 +342,14 @@ struct Executor::Impl {
     std::vector<std::unique_ptr<DeviceBuffer>> host_stage_owned;
     DeviceBuffer host_stage_extra; // quantized scale planes beside aliased code planes
     std::size_t host_staging_bytes = 0;
+    // Prompt-path staging capacity (full-attention mask and F16 stage slots). Normally the whole
+    // context; for a long context on a small card a bounded capacity is kept and longer prompt
+    // pieces attend directly from the quantized planes.
+    std::size_t prompt_alloc_slots = 0;
+    bool bounded_prompt            = false;
+    // Host-VMM decode staging slots: 2 for overlapped transfer, 1 when only one full-context
+    // slot fits, 0 when decode reads the host planes directly.
+    int host_stage_count = 0;
     cudaStream_t host_copy_stream = nullptr;
     // One ready/done event pair per Host-VMM full layer, so a captured decode graph can fork and
     // join the copy stream at each layer without reusing one event for two nodes.
@@ -922,31 +930,6 @@ struct Executor::Impl {
             // One Host-VMM layer's device staging slot holds one sequence's whole layer cache.
             const std::size_t full_stage_bytes =
                 std::size_t(global_slots) * full_row * std::size_t(kv_heads);
-            // Two staging slots. A quantized KV's code planes alias the prompt pass's F16
-            // full_stage_k/v (unused while decoding); only its scale planes need extra memory.
-            std::size_t host_stage_bytes = 0;
-            if (kv_heads > 0) {
-                if (kv.quantized()) {
-                    const std::size_t stage_slots =
-                        windowed_prefill ? prefill_stage_slots : std::size_t(global_slots);
-                    const std::size_t stage_capacity =
-                        stage_slots * std::size_t(kv_heads) * row_f16;
-                    const std::size_t slots = std::size_t(global_slots);
-                    const std::size_t code_plane_k =
-                        std::size_t(kv_heads) * slots * kv_code_bytes(kv.key);
-                    const std::size_t code_plane_v =
-                        std::size_t(kv_heads) * slots * kv_code_bytes(kv.value);
-                    if (2 * code_plane_k <= stage_capacity && 2 * code_plane_v <= stage_capacity) {
-                        host_stage_bytes =
-                            2 * std::size_t(kv_heads) * slots *
-                            (kv_scale_bytes(kv.key) + kv_scale_bytes(kv.value));
-                    } else {
-                        host_stage_bytes = 2 * full_stage_bytes;
-                    }
-                } else {
-                    host_stage_bytes = 2 * full_stage_bytes;
-                }
-            }
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
                 const std::size_t heads  = std::size_t(kv_heads) * std::size_t(sequences);
                 const std::size_t copies = options.checkpoints ? 2 : 1;
@@ -971,16 +954,6 @@ struct Executor::Impl {
                 needed += std::size_t(13) * std::size_t(route_decode_slots) * 2 * kv_heads * row_f16;
             }
             needed += std::size_t(prefill_ring) * 2 * kv_heads * row_f16;
-            if (!kv.sealed() && kv_heads > 0) {
-                needed += windowed_prefill
-                              ? std::size_t(options.prefill_chunk) * prefill_stage_slots * 2
-                              : std::size_t(options.prefill_chunk) * global_slots * 2;
-            }
-            if (kv.quantized() || host_kv_requested || mean_kv) {
-                const std::size_t stage_slots =
-                    windowed_prefill ? prefill_stage_slots : std::size_t(global_slots);
-                needed += stage_slots * kv_heads * f16_row;
-            }
             if (options.dflash2 && root()) {
                 needed += dspine::Runtime::planned_bytes(*model.dflash2_config(), *model.dflash2(),
                                                          DType::FP32, spine_options());
@@ -996,24 +969,141 @@ struct Executor::Impl {
                 options.kv_host_auto ? std::size_t(128) << 20 : std::size_t(0);
             const std::size_t reserve = std::max(
                 start_reserve(), workspace_bytes + launch_reserve() + auto_slack);
-            if (host_kv_requested && kv_heads > 0) {
-                if (options.kv_host_vmm) {
-                    // All full-attention layers live in Host VMM; keep two device staging slots.
-                    device_full_layers = 0;
-                    needed += full_layer_count > 0 ? host_stage_bytes : 0;
-                } else {
-                    // --muse-kv-resident auto: keep every full layer in VRAM when they fit;
-                    // otherwise keep as many as fit beside the fixed caches and two staging
-                    // slots, and spill only the rest to Host VMM.
+            const std::size_t chunk_slots =
+                std::size_t(round_up(std::max<std::uint32_t>(options.prefill_chunk, 1U), 256));
+            const auto prompt_block_bytes = [&](std::size_t slots) -> std::size_t {
+                std::size_t bytes = 0;
+                if (!kv.sealed() && kv_heads > 0) {
+                    bytes += windowed_prefill
+                                 ? std::size_t(options.prefill_chunk) * prefill_stage_slots * 2
+                                 : std::size_t(options.prefill_chunk) * slots * 2;
+                }
+                if (kv_heads > 0 && (kv.quantized() || host_kv_requested || mean_kv)) {
+                    const std::size_t stage_slots = windowed_prefill ? prefill_stage_slots : slots;
+                    bytes += stage_slots * std::size_t(kv_heads) * f16_row;
+                }
+                return bytes;
+            };
+            const auto alias_codes_for = [&](std::size_t slots, int count) -> bool {
+                if (!kv.quantized() || kv_heads <= 0 || count <= 0 ||
+                    !(kv.quantized() || host_kv_requested || mean_kv)) {
+                    return false;
+                }
+                const std::size_t area = std::size_t(kv_heads) * slots * row_f16;
+                const std::size_t code_k = std::size_t(count) * std::size_t(kv_heads) *
+                                           std::size_t(global_slots) *
+                                           std::size_t(kv_code_bytes(kv.key));
+                const std::size_t code_v = std::size_t(count) * std::size_t(kv_heads) *
+                                           std::size_t(global_slots) *
+                                           std::size_t(kv_code_bytes(kv.value));
+                return code_k <= area && code_v <= area;
+            };
+            const auto host_stage_for = [&](std::size_t slots, int count) -> std::size_t {
+                if (count <= 0 || kv_heads <= 0) { return 0; }
+                if (kv.quantized() && alias_codes_for(slots, count)) {
+                    return std::size_t(count) * std::size_t(kv_heads) *
+                           std::size_t(global_slots) *
+                           std::size_t(kv_scale_bytes(kv.key) + kv_scale_bytes(kv.value));
+                }
+                return std::size_t(count) * full_stage_bytes;
+            };
+            const std::size_t global_prompt_slots =
+                windowed_prefill ? prefill_stage_slots : std::size_t(global_slots);
+            std::size_t chosen_slots   = global_prompt_slots;
+            std::size_t chosen_prompt  = 0;
+            std::size_t chosen_host    = 0;
+            int chosen_host_slots      = 0;
+            bool chosen_bounded        = false;
+            bool chosen                = false;
+            bool chosen_all_device     = false;
+            if (host_kv_requested && kv_heads > 0 && !windowed_prefill) {
+                const std::size_t full_prompt = prompt_block_bytes(std::size_t(global_slots));
+                if (options.kv_host_auto) {
                     const std::size_t all_device =
-                        needed + std::size_t(full_layer_count) * full_layer_bytes;
+                        needed + full_prompt + std::size_t(full_layer_count) * full_layer_bytes;
                     if (all_device + reserve <= free_bytes) {
+                        chosen_slots      = std::size_t(global_slots);
+                        chosen_prompt     = full_prompt;
+                        chosen_host_slots = 0;
+                        chosen_host       = 0;
+                        chosen_bounded    = false;
+                        chosen            = true;
+                        chosen_all_device = true;
                         device_full_layers = full_layer_count;
-                        needed             = all_device;
-                    } else {
-                        const std::size_t staging =
-                            full_layer_count > 0 ? host_stage_bytes : 0;
-                        const std::size_t fixed = needed + staging;
+                        needed            = all_device;
+                    }
+                }
+                if (!chosen) {
+                    // A full staged prompt with two or one staging slot.
+                    for (int hst = (full_layer_count > 0 ? 2 : 0); hst >= 0; --hst) {
+                        if (full_layer_count == 0 && hst != 0) { continue; }
+                        const std::size_t hb = host_stage_for(std::size_t(global_slots), hst);
+                        if (needed + full_prompt + hb + reserve <= free_bytes) {
+                            chosen_slots      = std::size_t(global_slots);
+                            chosen_prompt     = full_prompt;
+                            chosen_host_slots = hst;
+                            chosen_host       = hb;
+                            chosen_bounded    = false;
+                            chosen            = true;
+                            break;
+                        }
+                    }
+                }
+                if (!chosen) {
+                    // Not enough room for a full-context prompt mask and F16 stage: bound their
+                    // capacity and let longer prompt pieces attend the quantized planes directly.
+                    const std::size_t min_slots =
+                        std::min<std::size_t>(std::size_t(global_slots), chunk_slots);
+                    const int max_hst = full_layer_count > 0 ? 2 : 0;
+                    std::array<std::size_t, 3> max_caps{};
+                    const std::size_t top = std::size_t(global_slots) > 256
+                                                ? std::size_t(global_slots) - 256
+                                                : 0;
+                    for (int hst = 0; hst <= max_hst; ++hst) {
+                        for (std::size_t cap = top; cap >= min_slots; cap -= 256) {
+                            if (needed + prompt_block_bytes(cap) + host_stage_for(cap, hst) +
+                                    reserve <=
+                                free_bytes) {
+                                max_caps[std::size_t(hst)] = cap;
+                                break;
+                            }
+                            if (cap < min_slots + 256) { break; }
+                        }
+                    }
+                    int best_hst = -1;
+                    for (int hst = max_hst; hst >= 0; --hst) {
+                        if (max_caps[std::size_t(hst)] >= 65536) {
+                            best_hst = hst;
+                            break;
+                        }
+                    }
+                    if (best_hst < 0) {
+                        for (int hst = 0; hst <= max_hst; ++hst) {
+                            if (max_caps[std::size_t(hst)] == 0) { continue; }
+                            if (best_hst < 0 ||
+                                max_caps[std::size_t(hst)] >
+                                    max_caps[std::size_t(best_hst)] ||
+                                (max_caps[std::size_t(hst)] ==
+                                     max_caps[std::size_t(best_hst)] &&
+                                 hst > best_hst)) {
+                                best_hst = hst;
+                            }
+                        }
+                    }
+                    if (best_hst >= 0) {
+                        const std::size_t cap = max_caps[std::size_t(best_hst)];
+                        chosen_slots          = cap;
+                        chosen_prompt         = prompt_block_bytes(cap);
+                        chosen_host_slots     = best_hst;
+                        chosen_host           = host_stage_for(cap, best_hst);
+                        chosen_bounded        = true;
+                        chosen                = true;
+                    }
+                }
+                if (chosen && !chosen_all_device) {
+                    needed += chosen_prompt + chosen_host;
+                    if (!options.kv_host_vmm) {
+                        const std::size_t fixed = needed;
                         device_full_layers      = 0;
                         if (full_layer_bytes > 0 && fixed + reserve <= free_bytes) {
                             const std::size_t fit =
@@ -1023,15 +1113,25 @@ struct Executor::Impl {
                                 std::min<std::size_t>(fit, std::size_t(max_device)));
                         }
                         needed = fixed + std::size_t(device_full_layers) * full_layer_bytes;
-                        if (device_full_layers == full_layer_count) {
-                            needed -= staging;
-                        }
                     }
                 }
-            } else if (kv_heads > 0 && !pooled && !mean_kv) {
-                device_full_layers = full_layer_count;
-                needed += std::size_t(full_layer_count) * full_layer_bytes;
+            } else {
+                chosen_prompt = prompt_block_bytes(chosen_slots);
+                needed += chosen_prompt;
+                chosen = true;
+                if (kv_heads > 0 && !pooled && !mean_kv) {
+                    device_full_layers = full_layer_count;
+                    needed += std::size_t(full_layer_count) * full_layer_bytes;
+                }
             }
+            if (!chosen) {
+                chosen_slots  = global_prompt_slots;
+                chosen_prompt = prompt_block_bytes(chosen_slots);
+                needed += chosen_prompt;
+            }
+            prompt_alloc_slots = chosen_slots;
+            bounded_prompt = chosen_bounded;
+            host_stage_count = chosen_host_slots;
             if (needed + reserve > free_bytes) {
                 throw InsufficientMemory(
                     "Muse Glimmer: the KV cache, checkpoints, prompt buffers and drafter state of " +
@@ -1187,21 +1287,20 @@ struct Executor::Impl {
         }
         if (kv_heads > 0 &&
             (kv.quantized() || !host_kv_layers.empty() || mean_kv)) {
-            const std::size_t stage_slots =
-                windowed_prefill ? prefill_stage_slots : std::size_t(global_slots);
             for (KvArea* area : {&full_stage_k, &full_stage_v}) {
-                *area = KvArea(1, kv_heads, stage_slots * row_f16, row_f16);
+                *area = KvArea(1, kv_heads, prompt_alloc_slots * row_f16, row_f16);
             }
         }
         if (!host_kv_layers.empty() && kv_heads > 0) {
             const std::size_t slots = std::size_t(global_slots);
+            const int stage_slots   = host_stage_count;
             const auto add_owned = [&](std::size_t bytes) -> void* {
                 host_stage_owned.push_back(std::make_unique<DeviceBuffer>(bytes));
                 host_staging_bytes += bytes;
                 kv_bytes += bytes;
                 return host_stage_owned.back()->p;
             };
-            if (kv.quantized()) {
+            if (stage_slots > 0 && kv.quantized()) {
                 const std::size_t code_k = kv_code_bytes(kv.key);
                 const std::size_t scale_k = kv_scale_bytes(kv.key);
                 const std::size_t code_v = kv_code_bytes(kv.value);
@@ -1212,19 +1311,19 @@ struct Executor::Impl {
                     std::size_t(kv_heads) * slots * code_v;
                 const bool alias_codes =
                     full_stage_k.p != nullptr && full_stage_v.p != nullptr &&
-                    2 * code_plane_k <= full_stage_k.bytes &&
-                    2 * code_plane_v <= full_stage_v.bytes;
+                    std::size_t(stage_slots) * code_plane_k <= full_stage_k.bytes &&
+                    std::size_t(stage_slots) * code_plane_v <= full_stage_v.bytes;
                 const std::size_t scales_per_slot =
                     std::size_t(kv_heads) * slots * (scale_k + scale_v);
                 void* scale_base = nullptr;
                 if (alias_codes) {
-                    const std::size_t bytes = 2 * scales_per_slot;
+                    const std::size_t bytes = std::size_t(stage_slots) * scales_per_slot;
                     host_stage_extra = DeviceBuffer(bytes);
                     host_staging_bytes += bytes;
                     kv_bytes += bytes;
                     scale_base = host_stage_extra.p;
                 }
-                for (int slot = 0; slot < 2; ++slot) {
+                for (int slot = 0; slot < stage_slots; ++slot) {
                     auto stage = std::make_unique<HostKvStage>();
                     if (alias_codes) {
                         stage->k_codes = static_cast<std::uint8_t*>(full_stage_k.p) +
@@ -1263,39 +1362,45 @@ struct Executor::Impl {
                                                kv.value, false);
                     host_kv_stages.push_back(std::move(stage));
                 }
-            } else {
+            } else if (stage_slots > 0) {
                 const std::size_t plane_bytes =
                     std::size_t(kv_heads) * slots * row_f16;
-                for (int slot = 0; slot < 2; ++slot) {
+                for (int slot = 0; slot < stage_slots; ++slot) {
                     auto stage = std::make_unique<HostKvStage>();
                     stage->k = add_owned(plane_bytes);
                     stage->v = add_owned(plane_bytes);
                     host_kv_stages.push_back(std::move(stage));
                 }
             }
-            CUDA_CHECK(cudaStreamCreateWithFlags(&host_copy_stream, cudaStreamNonBlocking));
-            host_layer_ready.assign(host_kv_layers.size(), nullptr);
-            host_layer_done.assign(host_kv_layers.size(), nullptr);
-            for (std::size_t h = 0; h < host_kv_layers.size(); ++h) {
-                CUDA_CHECK(
-                    cudaEventCreateWithFlags(&host_layer_ready[h], cudaEventDisableTiming));
-                CUDA_CHECK(cudaEventCreateWithFlags(&host_layer_done[h], cudaEventDisableTiming));
-            }
-            CUDA_CHECK(cudaEventCreateWithFlags(&host_fork_event, cudaEventDisableTiming));
-            if (kv.quantized()) {
-                CUDA_CHECK(cudaEventCreateWithFlags(&prefill_stage_ready, cudaEventDisableTiming));
-                CUDA_CHECK(cudaEventCreateWithFlags(&prefill_stage_free, cudaEventDisableTiming));
-                CUDA_CHECK(cudaEventRecord(prefill_stage_free, stream));
+            if (stage_slots > 0) {
+                CUDA_CHECK(cudaStreamCreateWithFlags(&host_copy_stream, cudaStreamNonBlocking));
+                host_layer_ready.assign(host_kv_layers.size(), nullptr);
+                host_layer_done.assign(host_kv_layers.size(), nullptr);
+                for (std::size_t h = 0; h < host_kv_layers.size(); ++h) {
+                    CUDA_CHECK(
+                        cudaEventCreateWithFlags(&host_layer_ready[h], cudaEventDisableTiming));
+                    CUDA_CHECK(
+                        cudaEventCreateWithFlags(&host_layer_done[h], cudaEventDisableTiming));
+                }
+                CUDA_CHECK(cudaEventCreateWithFlags(&host_fork_event, cudaEventDisableTiming));
+                if (kv.quantized()) {
+                    CUDA_CHECK(
+                        cudaEventCreateWithFlags(&prefill_stage_ready, cudaEventDisableTiming));
+                    CUDA_CHECK(
+                        cudaEventCreateWithFlags(&prefill_stage_free, cudaEventDisableTiming));
+                    CUDA_CHECK(cudaEventRecord(prefill_stage_free, stream));
+                }
             }
             const std::size_t per_layer =
                 std::size_t(global_slots) * full_row_bytes() * std::size_t(kv_heads);
             std::fprintf(stderr,
                          "Muse Glimmer: KV residency: %zu/%d full layers in VRAM, %zu in Host VMM "
-                         "(host %.0f MiB, staging %.0f MiB)\n",
+                         "(host %.0f MiB, staging %.0f MiB, decode slots %d, prompt cap %zu)\n",
                          std::size_t(full_layer_count) - host_kv_layers.size(), full_layer_count,
                          host_kv_layers.size(),
                          double(host_kv_layers.size() * per_layer) / 1048576.0,
-                         double(host_staging_bytes) / 1048576.0);
+                         double(host_staging_bytes) / 1048576.0, stage_slots,
+                         prompt_alloc_slots);
         }
         if (kv_heads > 0) {
             const std::size_t staging = std::size_t(prefill_ring) * kv_heads * row_f16;
@@ -1305,14 +1410,9 @@ struct Executor::Impl {
             staging_v.fill(0);
             kv_bytes += 2 * staging;
             if (!kv.sealed()) {
-                if (windowed_prefill) {
-                    mask_full = KvArea(1, 1,
-                                       std::size_t(options.prefill_chunk) * prefill_stage_slots * 2,
-                                       std::size_t(options.prefill_chunk) * 2);
-                } else {
-                    mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
-                                       std::size_t(options.prefill_chunk) * 2);
-                }
+                mask_full = KvArea(1, 1,
+                                   std::size_t(options.prefill_chunk) * prompt_alloc_slots * 2,
+                                   std::size_t(options.prefill_chunk) * 2);
             }
             if (mean_kv) {
                 const std::size_t res_bytes =
@@ -2936,8 +3036,11 @@ struct Executor::Impl {
         }
         // Host-VMM KV uses full_stage_k/v (or code planes aliased into it) rather than another
         // context-sized workspace plane beside it.
-        add(kernels::decode_attention_workspace_floats(
-                decode_rows(), query_heads, std::max(decode_splits_full, decode_splits_sliding)) *
+        add(std::max(
+                kernels::decode_attention_workspace_floats(
+                    decode_rows(), query_heads,
+                    std::max(decode_splits_full, decode_splits_sliding)),
+                kernels::decode_attention_workspace_floats(int(t), query_heads, 1)) *
             4);
         if (mean_kv) { // a decode pass's route mask and flash-attention output rows
             add(std::size_t(decode_rows()) * std::size_t(route_decode_slots) * sizeof(__half));
@@ -3454,6 +3557,7 @@ struct Executor::Impl {
         const bool branching            = !branches.empty();
         const int q_floats              = query_heads * head_dim;
         const std::int64_t stage_stride = std::int64_t(prefill_ring) * head_dim;
+        const std::int64_t prompt_stride = std::int64_t(prompt_alloc_slots) * head_dim;
         const LayerPlan& p = layers[li];
         if (kv_heads == 0) {
             // A rank past the KV heads: the block's rest, where the attending ranks run it.
@@ -3476,6 +3580,7 @@ struct Executor::Impl {
         __nv_bfloat16* gated = nullptr;
         // A sealed block's staged rows.
         __half* sealed_rows = nullptr;
+        bool fallback_gated = false;
         if (attends) {
             gated = static_cast<__nv_bfloat16*>(
                 workspace->alloc_bytes(std::size_t(t) * q_floats * 2).data);
@@ -3653,6 +3758,8 @@ struct Executor::Impl {
             // that ends the piece goes back. A full block's keys and values land in the
             // sequence's cache, or a quantized one's in the F16 staging, from which they go into
             // its planes.
+            const bool full_fallback = p.full && !seals && !mean_kv &&
+                std::size_t(first) + std::size_t(pc.t) > prompt_alloc_slots;
             const std::int64_t seq_offset =
                 quantized ? 0 : std::int64_t(pc.sequence) * p.seq_stride;
             __half* full_k = quantized ? static_cast<__half*>(full_stage_k.p)
@@ -3700,9 +3807,14 @@ struct Executor::Impl {
                 qa.v_cache     = const_cast<__half*>(full_v);
                 qa.sequence    = 0;
                 qa.seq_stride  = 0;
-                qa.head_stride = p.head_stride;
+                if (quantized) {
+                    qa.head_stride = prompt_stride;
+                    if (full_fallback) { qa.slot_offset = -first; }
+                } else {
+                    qa.head_stride = p.head_stride;
+                }
             }
-            if (p.host_kv && !quantized) {
+            if (p.host_kv && !quantized && !full_fallback) {
                 // Stage the committed prefix before writing this prompt chunk; the just-written
                 // tail is staged separately below.
                 kernels::HostKvStageArgs prefix{.k_src = static_cast<const __half*>(p.k.p) + seq_offset,
@@ -3710,7 +3822,7 @@ struct Executor::Impl {
                                                 .k_dst = static_cast<__half*>(full_stage_k.p),
                                                 .v_dst = static_cast<__half*>(full_stage_v.p),
                                                 .src_slots = p.slots,
-                                                .dst_slots = global_slots,
+                                                .dst_slots = std::int64_t(prompt_alloc_slots),
                                                 .heads = kv_heads,
                                                 .head_dim = head_dim,
                                                 .from_cell = 0,
@@ -3718,13 +3830,13 @@ struct Executor::Impl {
                 kernels::stage_host_kv(prefix, stream);
             }
             kernels::qkv_post(qa, stream);
-            if (p.host_kv && !quantized) {
+            if (p.host_kv && !quantized && !full_fallback) {
                 kernels::HostKvStageArgs tail{.k_src = static_cast<const __half*>(p.k.p) + seq_offset,
                                                .v_src = static_cast<const __half*>(p.v.p) + seq_offset,
                                                .k_dst = static_cast<__half*>(full_stage_k.p),
                                                .v_dst = static_cast<__half*>(full_stage_v.p),
                                                .src_slots = p.slots,
-                                               .dst_slots = global_slots,
+                                               .dst_slots = std::int64_t(prompt_alloc_slots),
                                                .heads = kv_heads,
                                                .head_dim = head_dim,
                                                .from_cell = first,
@@ -3736,51 +3848,56 @@ struct Executor::Impl {
             if (quantized) {
                 // The piece's rows into the planes (slot = position, a branch pass's too), then
                 // every row up to the piece's end back into the staging as the planes hold them.
-                store_rows(p, full_k, full_v, p.head_stride, first, pc.t, first,
-                           int(pc.sequence), nullptr, nullptr);
-                if (p.host_kv && prefill_stage != nullptr && !mean_kv &&
-                    pc.sequence == 0) {
-                    if (!attends) {
-                        CUDA_CHECK(cudaEventRecord(prefill_stage_free, stream));
+                if (full_fallback) {
+                    store_rows(p, full_k, full_v, prompt_stride, 0, pc.t, first,
+                               int(pc.sequence), nullptr, nullptr);
+                } else {
+                    store_rows(p, full_k, full_v, prompt_stride, first, pc.t, first,
+                               int(pc.sequence), nullptr, nullptr);
+                    if (p.host_kv && prefill_stage != nullptr && !mean_kv &&
+                        pc.sequence == 0) {
+                        if (!attends) {
+                            CUDA_CHECK(cudaEventRecord(prefill_stage_free, stream));
+                        } else {
+                            // The prefix was prefetched on the copy stream; copy the new rows on
+                            // the main stream, then convert the whole piece from the device stage.
+                            copy_host_layer_range(p, *prefill_stage, first, pc.t, stream);
+                            CUDA_CHECK(cudaStreamWaitEvent(stream, prefill_stage_ready, 0));
+                            for (const auto& [plane, dst] :
+                                 {std::pair{prefill_stage->k_plane, full_k},
+                                  std::pair{prefill_stage->v_plane, full_v}}) {
+                                kernels::KvLoadArgs load;
+                                load.src             = plane;
+                                load.sequence        = 0;
+                                load.begin           = 0;
+                                load.end             = first + pc.t;
+                                load.heads           = kv_heads;
+                                load.dst             = const_cast<__half*>(dst);
+                                load.dst_head_stride = prompt_stride;
+                                kernels::kv_load(load, stream);
+                            }
+                            CUDA_CHECK(cudaEventRecord(prefill_stage_free, stream));
+                            auto next = std::lower_bound(host_kv_layers.begin(),
+                                                         host_kv_layers.end(), li);
+                            if (next != host_kv_layers.end() && *next == li) { ++next; }
+                            if (next != host_kv_layers.end()) {
+                                prefetch_prefill_host_layer(*next, first);
+                            }
+                        }
                     } else {
-                        // The prefix was prefetched on the copy stream; copy the new rows on
-                        // the main stream, then convert the whole piece from the device stage.
-                        copy_host_layer_range(p, *prefill_stage, first, pc.t, stream);
-                        CUDA_CHECK(cudaStreamWaitEvent(stream, prefill_stage_ready, 0));
                         for (const auto& [plane, dst] :
-                             {std::pair{prefill_stage->k_plane, full_k},
-                              std::pair{prefill_stage->v_plane, full_v}}) {
+                             {std::pair{p.k_plane, full_k}, std::pair{p.v_plane, full_v}}) {
+                            if (!attends && !mean_kv) { break; }
                             kernels::KvLoadArgs load;
                             load.src             = plane;
-                            load.sequence        = 0;
+                            load.sequence        = int(pc.sequence);
                             load.begin           = 0;
                             load.end             = first + pc.t;
                             load.heads           = kv_heads;
                             load.dst             = const_cast<__half*>(dst);
-                            load.dst_head_stride = p.head_stride;
+                            load.dst_head_stride = prompt_stride;
                             kernels::kv_load(load, stream);
                         }
-                        CUDA_CHECK(cudaEventRecord(prefill_stage_free, stream));
-                        auto next = std::lower_bound(host_kv_layers.begin(),
-                                                     host_kv_layers.end(), li);
-                        if (next != host_kv_layers.end() && *next == li) { ++next; }
-                        if (next != host_kv_layers.end()) {
-                            prefetch_prefill_host_layer(*next, first);
-                        }
-                    }
-                } else {
-                    for (const auto& [plane, dst] :
-                         {std::pair{p.k_plane, full_k}, std::pair{p.v_plane, full_v}}) {
-                        if (!attends && !mean_kv) { break; }
-                        kernels::KvLoadArgs load;
-                        load.src             = plane;
-                        load.sequence        = int(pc.sequence);
-                        load.begin           = 0;
-                        load.end             = first + pc.t;
-                        load.heads           = kv_heads;
-                        load.dst             = const_cast<__half*>(dst);
-                        load.dst_head_stride = p.head_stride;
-                        kernels::kv_load(load, stream);
                     }
                 }
             }
@@ -3824,6 +3941,40 @@ struct Executor::Impl {
                 }
             }
             if (!attends) { continue; }
+            if (full_fallback) {
+                kernels::DecodeAttentionArgs da;
+                da.q           = piece_q;
+                da.batch       = pc.t;
+                da.query_heads = query_heads;
+                da.kv_heads    = kv_heads;
+                da.seq_stride  = p.seq_stride;
+                da.head_stride = p.head_stride;
+                if (quantized) {
+                    da.k_plane = p.k_plane;
+                    da.v_plane = p.v_plane;
+                } else {
+                    da.k_cache = static_cast<const __half*>(p.k.p);
+                    da.v_cache = static_cast<const __half*>(p.v.p);
+                }
+                da.sequences = static_cast<const std::int32_t*>(d_sequences.p);
+                da.positions = d_pos + pc.row;
+                da.ring      = 0;
+                da.window    = 0;
+                da.splits    = 1;
+                da.scale     = 1.0f / std::sqrt(float(head_dim));
+                da.gate      = qkvg + std::int64_t(pc.row) * qkvg_rows +
+                          std::int64_t(query_heads + 2 * kv_heads) * head_dim;
+                da.gate_stride = qkvg_rows;
+                da.out         = gated + std::int64_t(pc.row) * q_floats;
+                da.partial     = static_cast<float*>(
+                    workspace
+                        ->alloc_bytes(
+                            kernels::decode_attention_workspace_floats(pc.t, query_heads, 1) * 4)
+                        .data);
+                kernels::decode_attention(da, stream);
+                fallback_gated = true;
+                continue;
+            }
             gguf::FlashAttentionArgs fa;
             fa.head_dim       = head_dim;
             fa.query_heads    = query_heads;
@@ -3834,7 +3985,10 @@ struct Executor::Impl {
             fa.k = p.full ? full_k : static_cast<const __half*>(staging_k.p);
             fa.v = p.full ? full_v : static_cast<const __half*>(staging_v.p);
             fa.row_bytes  = std::int64_t(head_dim) * 2;
-            fa.head_bytes = (p.full ? p.head_stride : stage_stride) * 2;
+            fa.head_bytes =
+                (p.full ? ((quantized || p.host_kv) ? prompt_stride : p.head_stride)
+                        : stage_stride) *
+                2;
             fa.slots      = p.full ? pc.full_slots : prefill_ring;
             fa.mask       = p.full ? mask_full + pc.mask_at
                                    : mask_ring + std::size_t(pc.row) * prefill_ring;
@@ -3862,16 +4016,18 @@ struct Executor::Impl {
             }
         }
         if (!attends) { return false; }
-        kernels::GateArgs g;
-        g.attn        = attn;
-        g.attn_bf16   = seals ? gated : nullptr;
-        g.qkvg        = qkvg;
-        g.qkvg_stride = qkvg_rows;
-        g.gate        = (query_heads + 2 * kv_heads) * head_dim;
-        g.width       = q_floats;
-        g.tokens      = t;
-        g.out         = gated;
-        kernels::gate(g, stream);
+        if (!fallback_gated) {
+            kernels::GateArgs g;
+            g.attn        = attn;
+            g.attn_bf16   = seals ? gated : nullptr;
+            g.qkvg        = qkvg;
+            g.qkvg_stride = qkvg_rows;
+            g.gate        = (query_heads + 2 * kv_heads) * head_dim;
+            g.width       = q_floats;
+            g.tokens      = t;
+            g.out         = gated;
+            kernels::gate(g, stream);
+        }
         block_rest(li, h, gated, t, x, mlp_x, final_f32);
         store_tap(spine ? spine_tap_after[li] : -1, h, tap_first, tap_rows);
         return true;
@@ -3894,7 +4050,7 @@ struct Executor::Impl {
                 "Muse Glimmer windowed prefill supports one non-branching piece");
         }
         const bool several   = pieces.size() > 1;
-        if (!host_kv_layers.empty()) {
+        if (!host_kv_layers.empty() || bounded_prompt) {
             if (pieces.size() != 1 || branching) {
                 throw std::invalid_argument(
                     "Muse Glimmer --kv-host-vmm/--muse-kv-resident requires a single "
@@ -3932,7 +4088,7 @@ struct Executor::Impl {
             }
         }
         std::vector<std::int32_t> row_sequences;
-        if (options.lora) {
+        if (bounded_prompt || options.lora) {
             row_sequences.resize(t);
             for (const PassPiece& pc : pieces) {
                 std::fill_n(row_sequences.begin() + pc.row, pc.t, std::int32_t(pc.sequence));
@@ -3963,22 +4119,27 @@ struct Executor::Impl {
         auto* mask_full     = static_cast<__half*>(this->mask_full.p);
         std::size_t mask_at = 0;
         int widest          = 0;
+        const bool full_masks =
+            !windowed_prefill && mask_full != nullptr &&
+            std::all_of(pieces.begin(), pieces.end(), [&](const PassPiece& pc) {
+                return pc.first + std::uint32_t(pc.t) <= prompt_alloc_slots;
+            });
         for (PassPiece& pc : pieces) {
             pc.full_slots = int(round_up(pc.first + std::uint32_t(pc.t), 256));
             pc.mask_at    = mask_at;
-            if (!windowed_prefill) {
+            if (full_masks) {
                 mask_at += std::size_t(pc.t) * std::size_t(pc.full_slots);
             }
             widest = std::max(widest, pc.t);
             kernels::build_mask(mask_ring + std::size_t(pc.row) * prefill_ring, pc.t, prefill_ring,
                                 int(pc.first), prefill_ring, window, stream, d_branch_starts,
                                 int(shared));
-            if (mask_full == nullptr || windowed_prefill) { continue; }
+            if (!full_masks) { continue; }
             kernels::build_mask(mask_full + pc.mask_at, pc.t, pc.full_slots, int(pc.first), 0, 0,
                                 stream, d_branch_starts, int(shared));
         }
         const Windows windows =
-            attention_windows(pieces, t, mask_ring, windowed_prefill ? nullptr : mask_full);
+            attention_windows(pieces, t, mask_ring, full_masks ? mask_full : nullptr);
         // Each block's normalized input rows; after the last block, the final-normed rows.
         auto* x = static_cast<__nv_bfloat16*>(
             workspace->alloc_bytes(std::size_t(t) * hidden * 2).data);
@@ -4130,13 +4291,14 @@ struct Executor::Impl {
 
     // Starts an asynchronous copy of a Host-VMM layer's prefix [0, count) into one staging slot
     // on the host-copy stream. `ordinal` is the layer's index in host_kv_layers; its slot is
-    // reused once the layer two before it has finished its attention.
+    // reused once the layer that last used it has finished its attention.
     void prefetch_host_layer(std::size_t ordinal, int count) {
-        const LayerPlan& p = layers[host_kv_layers[ordinal]];
-        HostKvStage& stage = *host_kv_stages[ordinal & 1];
-        if (ordinal >= 2) {
-            CUDA_CHECK(
-                cudaStreamWaitEvent(host_copy_stream, host_layer_done[ordinal - 2], 0));
+        const std::size_t slots = std::size_t(host_stage_count);
+        const LayerPlan& p      = layers[host_kv_layers[ordinal]];
+        HostKvStage& stage      = *host_kv_stages[ordinal % slots];
+        if (ordinal >= slots) {
+            CUDA_CHECK(cudaStreamWaitEvent(host_copy_stream, host_layer_done[ordinal - slots],
+                                           0));
         }
         copy_host_layer_range(p, stage, 0, count, host_copy_stream);
         CUDA_CHECK(cudaEventRecord(host_layer_ready[ordinal], host_copy_stream));
@@ -4159,8 +4321,8 @@ struct Executor::Impl {
     // Allocates the optional single-layer prefill staging only while a prompt is being prefilled:
     // it is freed before decode so the device keeps that memory free for CUDA graph instances.
     void ensure_prefill_stage() {
-        if (prefill_stage != nullptr || host_copy_stream == nullptr || kv_heads <= 0 ||
-            !kv.quantized()) {
+        if (prefill_stage != nullptr || bounded_prompt || host_copy_stream == nullptr ||
+            kv_heads <= 0 || !kv.quantized()) {
             return;
         }
         const std::size_t slots = std::size_t(global_slots);
@@ -4322,20 +4484,22 @@ struct Executor::Impl {
     // which a sealed block reads in one call over its pages.
     void decode_body(int b, bool keep, bool one = false, bool pair_rows = false, bool tree = false) {
         const bool gemv_order = !keep && options.draft_gemv_order;
-        const bool use_host_staging = !host_kv_layers.empty() && !tree && !mean_kv;
+        const bool use_host_staging = !host_kv_layers.empty() && !host_kv_stages.empty() &&
+                                      !tree && !mean_kv;
         const int host_start_pos = options.sequences == 1 ? int(positions[0]) : 0;
         const std::uint32_t host_bucket =
             std::uint32_t(std::max(host_start_pos, 0)) / kHostDmaBucketTokens;
         const int host_prefix_count = int(host_bucket * kHostDmaBucketTokens);
         if (use_host_staging) {
             // Order the copy stream after this call's main-stream work (also safe inside graph
-            // capture), then fill both staging slots with the first two Host layers' prefixes so
+            // capture), then fill every staging slot with the leading Host layers' prefixes so
             // the copies overlap the leading VRAM layers and later MLP work.
             CUDA_CHECK(cudaEventRecord(host_fork_event, stream));
             CUDA_CHECK(cudaStreamWaitEvent(host_copy_stream, host_fork_event, 0));
-            prefetch_host_layer(0, host_prefix_count);
-            if (host_kv_layers.size() > 1) {
-                prefetch_host_layer(1, host_prefix_count);
+            const std::size_t lookahead =
+                std::min<std::size_t>(std::size_t(host_stage_count), host_kv_layers.size());
+            for (std::size_t h = 0; h < lookahead; ++h) {
+                prefetch_host_layer(h, host_prefix_count);
             }
         }
         std::size_t host_ordinal = 0;
@@ -4443,7 +4607,7 @@ struct Executor::Impl {
             }
             const HostKvStage* host_stage_ptr = nullptr;
             if (host_layer_stage) {
-                HostKvStage& hs = *host_kv_stages[host_layer_index & 1];
+                HostKvStage& hs = *host_kv_stages[host_layer_index % std::size_t(host_stage_count)];
                 kernels::stage_host_planes(host_plane_args(p, hs, true, b), stream);
                 CUDA_CHECK(
                     cudaStreamWaitEvent(stream, host_layer_ready[host_layer_index], 0));
@@ -4499,8 +4663,10 @@ struct Executor::Impl {
             }
             if (host_layer_stage) {
                 CUDA_CHECK(cudaEventRecord(host_layer_done[host_layer_index], stream));
-                if (host_layer_index + 2 < host_kv_layers.size()) {
-                    prefetch_host_layer(host_layer_index + 2, host_prefix_count);
+                const std::size_t next_host =
+                    host_layer_index + std::size_t(host_stage_count);
+                if (next_host < host_kv_layers.size()) {
+                    prefetch_host_layer(next_host, host_prefix_count);
                 }
             }
             block_rest(li, h, gated, b, x, mlp_x, final_f32, gemv_order);
