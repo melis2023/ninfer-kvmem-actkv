@@ -28,7 +28,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 ## Qwen4 35B · 8G 配置
 
 8G 显存卡使用 KVMem + host 专家缓存；速度取自 `llm_speedtest` 64K prompt、`max_tokens 128`、
-并发 1（2026-12-21，MTP 3 drafts、q4 n-gram、rk8v4、KVMem 36834/2048），显存为整卡 used 峰值（含桌面基线）。
+并发 1（2026-12-21，MTP 3 drafts、q4 n-gram、rk8v4、KVMem 36864/2048），显存为整卡 used 峰值（含桌面基线）。
 
 ```bat
 dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe <model.ninfer> ^
@@ -38,7 +38,7 @@ dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe <model.ninfer> ^
   --embedding-residency host --device-state-slots 0 ^
   --kv-dtype rk8v4 ^
   --temperature 0.9 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
-  --host-kv-mib 4096 --kvmem-budget 36834 --kvmem-gen-reserve 2048 ^
+  --host-kv-mib 4096 --kvmem-budget 36864 --kvmem-gen-reserve 2048 ^
   --ngram-table I:\model\q4km\q4-ngram.ninfer --ngram-residency disk ^
   --spec mtp --draft-tokens 3 ^
   --vision --vision-residency overlay --vision-max-merged 16384
@@ -116,7 +116,7 @@ DFlash2 模型使用 `--spec dflash2 --draft-tokens 6`。
 dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe <muse.ninfer> ^
   --host 127.0.0.1 --port 8080 --model-id muse-glimmer ^
   --max-context 512000 --prefill-chunk 512 --kv-dtype int8 ^
-  --kvmem-budget 36834 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep ^
+  --kvmem-budget 36864 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep ^
   --vision --embedding-residency host --device-state-slots 0 ^
   --lookup-ngram 4 ^
   --spec dflash2 --draft-tokens 4 --draft-kv-dtype bf16 ^
@@ -159,7 +159,7 @@ Muse 模型链接：
 dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe I:\model\gsq\Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer ^
   --host 127.0.0.1 --port 18200 --model-id ninfer-27b ^
   --max-context 262144 --prefill-chunk 512 ^
-  --kvmem-budget 36834 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep ^
+  --kvmem-budget 36864 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep ^
   --device-state-slots 0 --kv-dtype rk8v4 ^
   --spec mtp --draft-tokens 3
 ```

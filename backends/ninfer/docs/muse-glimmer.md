@@ -43,8 +43,8 @@ is opt-in with `GLIMMER_DFLASH_SHORTLIST=1`):
 
 ```bash
 ninfer-serve "$model" --port 8080 \
-  --max-context 512000 --prefill-chunk 256 --kv-dtype int8 \
-  --kvmem-budget 36834 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep \
+  --max-context 512000 --prefill-chunk 512 --kv-dtype int8 \
+  --kvmem-budget 36864 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep \
   --embedding-residency host --device-state-slots 0 --vision \
   --spec dflash2 --draft-tokens 7 --draft-kv-dtype bf16
 ```
@@ -593,7 +593,7 @@ pages retrieved for the model's ongoing reasoning replace pages that were only r
 original prompt. `GLIMMER_DECODE_REFRESH=0` disables the refresh, and
 `GLIMMER_DECODE_PROBE_ROWS` sets the query-row count (8 to 256, default 64).
 
-The device window is set by `--kvmem-budget` plus `--kvmem-gen-reserve` (38,848 tokens
+The device window is set by `--kvmem-budget` plus `--kvmem-gen-reserve` (38,912 tokens
 for 36,834 + 2,048), not by `--max-context`: on a 16 GB card 512K and 256K launches
 both hold that device window and the same workspace (631 MiB), while 256K leaves about
 1.68 GiB more of the Host KV pages free (3,353 → 1,677 MiB).

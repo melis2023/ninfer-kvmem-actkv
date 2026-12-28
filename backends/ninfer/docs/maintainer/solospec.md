@@ -118,7 +118,7 @@ Builds and tests:
 - KVMem with SoloSpec: a serve run at `--kvmem-budget 512 --kvmem-gen-reserve 256`
   completed a 303-token prompt and 568 generated tokens (crossing the 768-token
   device window with page swaps) without error. With the 27B server configuration
-  `--kvmem-budget 36834 --kvmem-gen-reserve 2048` (resolved to a 38,848-token
+  `--kvmem-budget 36864 --kvmem-gen-reserve 2048` (resolved to a 38,912-token
   device window), both backends started and decoded on the same `rk8v4` artifact;
   `dflash2 --draft-tokens 4` measured 106.9 / 60.3 / 112.2 tok/s on the fib, sky
   and LRU prompts against SoloSpec's 67.2 / 20.8 / 59.0 tok/s with CUDA Graphs
@@ -130,7 +130,7 @@ Builds and tests:
   Fibonacci: 54.1 vs 53.1 tok/s bf16, 45.4 tok/s rk8v4; `CUDA Graph used` 20 MiB).
 
 KVMem transfer/decode fixes and the 119k-token DFlash2 comparison (same artifact,
-`--kvmem-budget 36834 --kvmem-gen-reserve 1024 --kvmem-host-mib 12288 --kvmem-keep`,
+`--kvmem-budget 36864 --kvmem-gen-reserve 1024 --kvmem-host-mib 12288 --kvmem-keep`,
 `--kv-dtype rk8v4 --spec dflash2 --draft-tokens 4 --ngram-draft-tokens 20`,
 greedy, no thinking; prompt `119,123` tokens, `512` output tokens):
 
