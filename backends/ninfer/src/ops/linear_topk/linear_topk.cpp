@@ -5,6 +5,7 @@
 #include "ops/common/device_tier.h"
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/linear/t5/t5_project.h"
 #include "ops/linear_topk/linear_topk_launch.h"
 #include "ops/linear_topk/linear_topk_workspace.h"
 
@@ -53,8 +54,9 @@ HeadProfile resolve_profile(QType qtype, std::int32_t head_rows, std::int32_t in
     if (head_rows == detail::kLinearTopKOptimizedRows && qtype == QType::Q4_G64_FP16) {
         return HeadProfile::Q4Optimized;
     }
-    if (qtype == QType::T2_G128_FP16 && (head_rows == detail::kLinearTopKFullRows ||
-                                         head_rows == detail::kLinearTopKOptimizedRows)) {
+    if ((qtype == QType::T2_G128_FP16 || qtype == QType::T5_G128_FP16) &&
+        (head_rows == detail::kLinearTopKFullRows ||
+         head_rows == detail::kLinearTopKOptimizedRows)) {
         return HeadProfile::T2;
     }
     if (is_gguf(qtype) && (head_rows == detail::kLinearTopKFullRows ||
@@ -155,7 +157,8 @@ void require_q4(const Weight& head) {
 
 void require_t2(const Weight& head, std::int32_t rows) {
     const bool common =
-        head.qtype == QType::T2_G128_FP16 && head.layout == QuantLayout::RowSplit &&
+        (head.qtype == QType::T2_G128_FP16 || head.qtype == QType::T5_G128_FP16) &&
+        head.layout == QuantLayout::RowSplit &&
         head.scale_dtype == DType::FP16 && head.group_size == 128 && head.group == 128 &&
         head.ndim == 2 && head.n == rows && head.k == detail::kLinearTopKHidden &&
         head.shape[0] == head.n && head.shape[1] == head.k && head.padded_shape[0] == head.n &&
@@ -173,14 +176,16 @@ void require_no_weight_overlap(const Weight& head, const Tensor& hidden,
             ? static_cast<std::size_t>(head.n) * (head.k / block.elements) * block.bytes
         : head.qtype == QType::Q4_G64_FP16  ? static_cast<std::size_t>(head.n) * head.k / 2
         : head.qtype == QType::T2_G128_FP16 ? static_cast<std::size_t>(head.n) * head.k / 4
-                                            : static_cast<std::size_t>(head.n) * head.k;
+        : head.qtype == QType::T5_G128_FP16
+            ? static_cast<std::size_t>(head.n) * (head.k / 128) * 26
+            : static_cast<std::size_t>(head.n) * head.k;
     const std::size_t scale_bytes =
         is_gguf(head.qtype) ? 0
         : head.qtype == QType::Q8_G32_FP16
             ? static_cast<std::size_t>(head.n) * (head.k / 32) * sizeof(std::uint16_t)
         : head.qtype == QType::Q4_G64_FP16
             ? static_cast<std::size_t>(head.n) * (head.k / 64) * sizeof(std::uint16_t)
-        : head.qtype == QType::T2_G128_FP16
+        : head.qtype == QType::T2_G128_FP16 || head.qtype == QType::T5_G128_FP16
             ? static_cast<std::size_t>(head.n) * (head.k / 128) * sizeof(std::uint16_t)
             : static_cast<std::size_t>(head.n) * sizeof(std::uint16_t);
     const Tensor* tensors[]{&hidden,
@@ -247,6 +252,13 @@ void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Ten
         else if (profile == HeadProfile::Fp8Full)
             detail::linear_topk_fp8_launch(x, head, detail::kLinearTopKFullValidRows, scratch,
                                            stream);
+        else if (head.qtype == QType::T5_G128_FP16) {
+            Tensor* outputs[]{&logits};
+            detail::t5_project(x, head, outputs, false, LinearPolicy::AllowA8, &workspace, stream);
+            detail::linear_topk_logits_launch(
+                logits, id_map != nullptr ? head.n : detail::kLinearTopKFullValidRows, id_map,
+                scratch, stream);
+        }
         else if (profile == HeadProfile::T2)
             detail::linear_topk_t2_launch(
                 x, head, id_map != nullptr ? head.n : detail::kLinearTopKFullValidRows, id_map,
@@ -284,6 +296,10 @@ std::size_t linear_topk_workspace_capacity_bytes(QType qtype, std::int32_t head_
         (void)layout.alloc(DType::BF16, {head_rows, columns}, 256);
         (void)detail::allocate_linear_topk_workspace(layout, head_rows, columns, plan.rows,
                                                      plan.tile, plan.block_k);
+        if (qtype == QType::T5_G128_FP16) {
+            (void)layout.alloc_bytes(
+                detail::t5_workspace_capacity_bytes(LinearPolicy::AllowA8, input_rows, columns));
+        }
         if (profile == HeadProfile::Gguf) {
             const detail::GgufShape shape{qtype, head_rows, input_rows};
             (void)layout.alloc_bytes(detail::gguf_project_workspace_bytes(

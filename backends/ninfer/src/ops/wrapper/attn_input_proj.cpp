@@ -11,6 +11,7 @@
 #include "ops/linear/sm70/sm70_project.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear/t2/t2_weight_view.h"
+#include "ops/linear/t5/t5_project.h"
 
 #include "ops/linear_swiglu/q4cublas/cublas_prefill_gate.h"
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
@@ -55,12 +56,17 @@ void require_matrix(const Tensor& tensor, std::int32_t rows, std::int32_t cols, 
 void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, const char* label) {
     const bool no_high   = weight.qhigh == nullptr && weight.high_plane_bytes == 0;
     const bool q4_planes = qtype != QType::Q4_G64_FP16 || no_high;
-    const bool t2_planes = qtype != QType::T2_G128_FP16 || no_high;
+    const bool t2_planes =
+        (qtype != QType::T2_G128_FP16 && qtype != QType::T5_G128_FP16) || no_high;
     const bool q5_planes =
         qtype != QType::Q5_G64_FP16 || (weight.qhigh != nullptr && weight.high_plane_bytes != 0);
-    const std::int32_t group = qtype == QType::T2_G128_FP16 ? 128 : 64;
-    // The panel layout is RowSplit's bytes permuted (sm_70 loads, read by its routes).
-    if (weight.qtype != qtype || !is_row_split(weight.layout) ||
+    const std::int32_t group =
+        (qtype == QType::T2_G128_FP16 || qtype == QType::T5_G128_FP16) ? 128 : 64;
+    // The panel layout is RowSplit's bytes permuted (sm_70 loads, read by its routes); T5 reads
+    // only the stored RowSplit layout.
+    const bool layout_ok = qtype == QType::T5_G128_FP16 ? weight.layout == QuantLayout::RowSplit
+                                                         : is_row_split(weight.layout);
+    if (weight.qtype != qtype || !layout_ok ||
         weight.scale_dtype != DType::FP16 ||
         weight.group_size != static_cast<std::uint32_t>(group) || weight.group != group ||
         !t2_planes || weight.ndim != 2 || weight.n != rows || weight.k != 5120 ||
@@ -296,6 +302,7 @@ std::size_t single_parent_route_bytes(QType parent_qtype, std::int32_t parent_ro
     case QType::Q5_G64_FP16:
     case QType::Q6_G64_FP16:
     case QType::T2_G128_FP16:
+    case QType::T5_G128_FP16:
     case QType::FP32:
     case QType::INT32:
         break;
@@ -348,9 +355,13 @@ void require_split_profile(const Tensor& x, const Weight& query_key_weight,
 bool t2_pair_project(const Tensor& x, const Weight& query_key_weight,
                      const Weight& gate_value_weight, Tensor& q, Tensor& gate, Tensor& k, Tensor& v,
                      LinearPolicy policy, WorkspaceArena* workspace, cudaStream_t stream) {
-    const bool qk = query_key_weight.qtype == QType::T2_G128_FP16;
-    if (qk != (gate_value_weight.qtype == QType::T2_G128_FP16)) {
-        throw std::invalid_argument("attn_input_proj: the two parents must share the T2 format");
+    const bool qk = query_key_weight.qtype == QType::T2_G128_FP16 ||
+                    query_key_weight.qtype == QType::T5_G128_FP16;
+    const bool gv = gate_value_weight.qtype == QType::T2_G128_FP16 ||
+                    gate_value_weight.qtype == QType::T5_G128_FP16;
+    if (qk != gv || (qk && query_key_weight.qtype != gate_value_weight.qtype)) {
+        throw std::invalid_argument(
+            "attn_input_proj: the two parents must share the T2 or T5 format");
     }
     if (!qk) { return false; }
     constexpr std::int32_t kQRows  = 6144;
@@ -361,8 +372,21 @@ bool t2_pair_project(const Tensor& x, const Weight& query_key_weight,
     require_matrix(gate, kQRows, cols, "gate");
     require_matrix(k, kKvRows, cols, "k");
     require_matrix(v, kKvRows, cols, "v");
-    require_rowsplit(query_key_weight, QType::T2_G128_FP16, kQRows + kKvRows, "query/key weight");
-    require_rowsplit(gate_value_weight, QType::T2_G128_FP16, kQRows + kKvRows, "gate/value weight");
+    require_rowsplit(query_key_weight, query_key_weight.qtype, kQRows + kKvRows,
+                     "query/key weight");
+    require_rowsplit(gate_value_weight, gate_value_weight.qtype, kQRows + kKvRows,
+                     "gate/value weight");
+    if (query_key_weight.qtype == QType::T5_G128_FP16) {
+        if (workspace == nullptr) {
+            throw std::invalid_argument(
+                "attn_input_proj: the T5 pair needs the workspace overload");
+        }
+        Tensor* first[]{&q, &k};
+        Tensor* second[]{&gate, &v};
+        detail::t5_project(x, query_key_weight, first, false, policy, workspace, stream);
+        detail::t5_project(x, gate_value_weight, second, false, policy, workspace, stream);
+        return true;
+    }
     if (workspace != nullptr && detail::sm70::covers(query_key_weight, cols, Product::Attention) &&
         detail::sm70::covers(gate_value_weight, cols, Product::Attention)) {
         sm70_split(x, query_key_weight, {&q, &k}, &gate_value_weight, {&gate, &v}, policy,
@@ -452,15 +476,16 @@ std::size_t split_route_bytes(QType query_key_qtype, std::int32_t query_key_rows
                               QType gate_value_qtype, std::int32_t gate_value_rows,
                               std::int32_t input_rows, LinearPolicy policy, std::int32_t min_tokens,
                               std::int32_t max_tokens) {
-    if (query_key_qtype == QType::T2_G128_FP16 || gate_value_qtype == QType::T2_G128_FP16) {
+    if (query_key_qtype == QType::T2_G128_FP16 || query_key_qtype == QType::T5_G128_FP16 ||
+        gate_value_qtype == QType::T2_G128_FP16 || gate_value_qtype == QType::T5_G128_FP16) {
         if (query_key_qtype != gate_value_qtype || query_key_rows != 7168 ||
             gate_value_rows != 7168 || input_rows != 5120) {
-            throw std::invalid_argument("attn_input_proj workspace: unregistered T2 pair");
+            throw std::invalid_argument("attn_input_proj workspace: unregistered T2/T5 pair");
         }
         std::size_t bytes = 0;
         for (const std::int32_t rows : {6144, 1024}) {
             bytes = std::max(bytes,
-                             linear_workspace_capacity_bytes(QType::T2_G128_FP16, rows, input_rows,
+                             linear_workspace_capacity_bytes(query_key_qtype, rows, input_rows,
                                                              policy, min_tokens, max_tokens));
         }
         return bytes;

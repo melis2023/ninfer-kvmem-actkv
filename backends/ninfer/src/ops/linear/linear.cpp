@@ -19,6 +19,7 @@
 #include "ops/linear/sm70/sm70_project.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear/t2/t2_dispatch.h"
+#include "ops/linear/t5/t5_project.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -166,6 +167,11 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         }
         detail::t2_dispatch(x, w, out, policy, stream);
         return;
+    case QType::T5_G128_FP16: {
+        Tensor* outputs[]{&out};
+        detail::t5_project(x, w, outputs, false, policy, workspace, stream);
+        return;
+    }
     case QType::BF16:
         detail::bf16_dispatch(x, w, out, policy, stream);
         return;
@@ -207,6 +213,11 @@ std::size_t linear_route_workspace_bytes(QType qtype, std::int32_t output_rows,
         (void)detail::select_t2_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_t2_launch(output_rows, input_rows, max_tokens, policy);
         return detail::t2_a8_workspace_bytes(output_rows, input_rows, policy, max_tokens);
+    case QType::T5_G128_FP16:
+        if (output_rows <= 0) {
+            throw std::invalid_argument("linear workspace: T5 rows must be positive");
+        }
+        return detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens);
     case QType::BF16:
         (void)detail::select_bf16_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_bf16_launch(output_rows, input_rows, max_tokens, policy);
@@ -388,6 +399,8 @@ LinearShareUnits linear_share_units(QType format) noexcept {
     switch (format) {
     case QType::T2_G128_FP16:
         return {32, detail::kT2RuntimeShapeK};
+    case QType::T5_G128_FP16:
+        return {1, 1024};
     case QType::FP8_E4M3FN_ROW_BF16:
         return detail::kFp8ShareUnits;
     case QType::FRACTIONAL_Q4_G256:

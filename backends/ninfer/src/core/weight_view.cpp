@@ -135,6 +135,13 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         case QType::T2_G128_FP16:
             out.group_size = 128;
             break;
+        case QType::T5_G128_FP16:
+            if (layout != QuantLayout::RowSplit || k % 128 != 0) {
+                throw std::invalid_argument("T5 requires RowSplit and whole 128-column groups");
+            }
+            out.group_size = 128;
+            code_per_group = 26;
+            break;
         default:
             throw std::invalid_argument("RowSplit requires a grouped integer format");
         }

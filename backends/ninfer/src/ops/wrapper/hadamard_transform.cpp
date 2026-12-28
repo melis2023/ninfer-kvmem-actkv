@@ -5,6 +5,7 @@
 
 #include "core/qtype.h"
 #include "ops/launcher/hadamard_transform.h"
+#include "ops/linear/t5/t5_project.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cmath>
@@ -270,15 +271,18 @@ void embedding_rotated(const Tensor& ids, const Weight& table, const Tensor& sig
     }
     const bool t2 = table.qtype == QType::T2_G128_FP16 && table.layout == QuantLayout::RowSplit &&
                     table.scales != nullptr && table.scale_dtype == DType::FP16;
+    const bool t5 = table.qtype == QType::T5_G128_FP16 && table.layout == QuantLayout::RowSplit;
     const bool ptq1 =
         table.qtype == QType::GGUF_PTQ1_0 && table.layout == QuantLayout::GgufBlocks;
-    if ((!t2 && !ptq1) || table.qdata == nullptr || table.k != width || table.n <= 0 ||
+    if ((!t2 && !t5 && !ptq1) || table.qdata == nullptr || table.k != width || table.n <= 0 ||
         !aligned4(table.qdata)) {
-        throw std::invalid_argument("embedding_rotated: table must be a row-split t2_g128_fp16 or "
-                                    "a gguf_ptq1_0 [vocab, K] weight");
+        throw std::invalid_argument("embedding_rotated: table must be a row-split t2_g128_fp16, "
+                                    "a row-split t5_g128_fp16 or a gguf_ptq1_0 [vocab, K] weight");
     }
     if (ids.ne[0] == 0) { return; }
-    if (t2) {
+    if (t5) {
+        detail::t5_embedding(ids, table, signs, out, stream);
+    } else if (t2) {
         detail::embedding_rotated_t2_launch(ids, table, signs, out, stream);
     } else {
         detail::embedding_rotated_ptq1_launch(ids, table, signs, out, stream);

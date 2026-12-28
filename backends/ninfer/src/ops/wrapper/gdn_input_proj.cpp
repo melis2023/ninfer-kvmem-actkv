@@ -15,6 +15,7 @@
 #include "ops/linear/sm70/sm70_project.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear/t2/t2_weight_view.h"
+#include "ops/linear/t5/t5_project.h"
 #include "ops/linear_swiglu/q4cublas/cublas_prefill_gate.h"
 #include "ops/linear_swiglu/q4cublas/w4_cublas_prefill.h"
 #include "ops/gdn_input_proj/fp8/fp8_gdn_conv_plan.h"
@@ -271,12 +272,17 @@ void require_record_capacity_domain(std::int32_t batch_size, std::int32_t min_wi
 void require_rowsplit(const Weight& weight, QType qtype, std::int32_t rows, const char* label) {
     const bool no_high   = weight.qhigh == nullptr && weight.high_plane_bytes == 0;
     const bool q4_planes = qtype != QType::Q4_G64_FP16 || no_high;
-    const bool t2_planes = qtype != QType::T2_G128_FP16 || no_high;
+    const bool t2_planes =
+        (qtype != QType::T2_G128_FP16 && qtype != QType::T5_G128_FP16) || no_high;
     const bool q5_planes =
         qtype != QType::Q5_G64_FP16 || (weight.qhigh != nullptr && weight.high_plane_bytes != 0);
-    const std::int32_t group = qtype == QType::T2_G128_FP16 ? 128 : 64;
-    // The panel layout is RowSplit's bytes permuted (sm_70 loads, read by its routes).
-    if (weight.qtype != qtype || !is_row_split(weight.layout) ||
+    const std::int32_t group =
+        (qtype == QType::T2_G128_FP16 || qtype == QType::T5_G128_FP16) ? 128 : 64;
+    // The panel layout is RowSplit's bytes permuted (sm_70 loads, read by its routes); T5 reads
+    // only the stored RowSplit layout.
+    const bool layout_ok = qtype == QType::T5_G128_FP16 ? weight.layout == QuantLayout::RowSplit
+                                                         : is_row_split(weight.layout);
+    if (weight.qtype != qtype || !layout_ok ||
         weight.scale_dtype != DType::FP16 ||
         weight.group_size != static_cast<std::uint32_t>(group) || weight.group != group ||
         !t2_planes || weight.ndim != 2 || weight.n != rows || weight.k != 5120 ||
@@ -915,9 +921,13 @@ void require_split_profile(const Tensor& x, const Weight& qk_weight, const Weigh
 }
 
 bool t2_two_parent(const Weight& qk_weight, const Weight& value_z_weight) {
-    const bool qk = qk_weight.qtype == QType::T2_G128_FP16;
-    if (qk != (value_z_weight.qtype == QType::T2_G128_FP16)) {
-        throw std::invalid_argument("gdn_input_proj: the two parents must share the T2 format");
+    const bool qk = qk_weight.qtype == QType::T2_G128_FP16 ||
+                    qk_weight.qtype == QType::T5_G128_FP16;
+    const bool vz = value_z_weight.qtype == QType::T2_G128_FP16 ||
+                    value_z_weight.qtype == QType::T5_G128_FP16;
+    if (qk != vz || (qk && qk_weight.qtype != value_z_weight.qtype)) {
+        throw std::invalid_argument(
+            "gdn_input_proj: the two parents must share the T2 or T5 format");
     }
     return qk;
 }
@@ -938,8 +948,17 @@ void t2_two_parent_project(const Tensor& x, const Weight& qk_weight, const Weigh
     require_matrix(x, 5120, cols, "x");
     require_matrix(qkv, kQkvRows, cols, "qkv");
     require_matrix(z, kZRows, cols, "z");
-    require_rowsplit(qk_weight, QType::T2_G128_FP16, kQkRows, "qk weight");
-    require_rowsplit(value_z_weight, QType::T2_G128_FP16, kValueRows + kZRows, "value/z weight");
+    require_rowsplit(qk_weight, qk_weight.qtype, kQkRows, "qk weight");
+    require_rowsplit(value_z_weight, value_z_weight.qtype, kValueRows + kZRows, "value/z weight");
+    if (qk_weight.qtype == QType::T5_G128_FP16) {
+        Tensor qk    = qkv.slice(0, 0, kQkRows);
+        Tensor value = qkv.slice(0, kQkRows, kValueRows);
+        Tensor* first[]{&qk};
+        Tensor* second[]{&value, &z};
+        detail::t5_project(x, qk_weight, first, false, policy, &workspace, stream);
+        detail::t5_project(x, value_z_weight, second, false, policy, &workspace, stream);
+        return;
+    }
     if (sm70_takes(x, qk_weight, &value_z_weight)) {
         sm70_project_gdn(x, qk_weight, &value_z_weight, qkv, z, policy, workspace, stream);
         return;
@@ -973,7 +992,11 @@ void t2_two_parent_project(const Tensor& x, const Weight& qk_weight, const Weigh
 // integer route's activation planes where it takes the width, otherwise the q/k and value planes of
 // the A16 route (whose T2 linears take no workspace).
 std::size_t t2_two_parent_projection_bytes(std::int32_t min_columns, std::int32_t max_columns,
-                                           LinearPolicy policy = LinearPolicy::A16Only) {
+                                           LinearPolicy policy = LinearPolicy::A16Only,
+                                           QType qtype = QType::T2_G128_FP16) {
+    if (qtype == QType::T5_G128_FP16) {
+        return detail::t5_workspace_capacity_bytes(policy, 5120, max_columns);
+    }
     // sm_70 projects both parents through its own routes at every width.
     if (detail::sm70::enabled()) {
         return sm70_projection_bytes(QType::T2_G128_FP16, QType::T2_G128_FP16, 12288, 5120,
@@ -1052,12 +1075,13 @@ std::size_t gdn_input_proj_split_workspace_capacity_bytes(
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument("gdn_input_proj workspace: invalid token interval");
     }
-    if (qk_qtype == QType::T2_G128_FP16 || value_z_qtype == QType::T2_G128_FP16) {
+    if (qk_qtype == QType::T2_G128_FP16 || qk_qtype == QType::T5_G128_FP16 ||
+        value_z_qtype == QType::T2_G128_FP16 || value_z_qtype == QType::T5_G128_FP16) {
         if (qk_qtype != value_z_qtype || qk_rows != 4096 || value_z_rows != 12288 ||
             input_rows != 5120) {
-            throw std::invalid_argument("gdn_input_proj workspace: unregistered T2 pair");
+            throw std::invalid_argument("gdn_input_proj workspace: unregistered T2/T5 pair");
         }
-        return t2_two_parent_projection_bytes(min_tokens, max_tokens, policy);
+        return t2_two_parent_projection_bytes(min_tokens, max_tokens, policy, qk_qtype);
     }
     const bool registered = qk_qtype == QType::Q4_G64_FP16 && qk_rows == 4096 &&
                             value_z_qtype == QType::Q5_G64_FP16 && value_z_rows == 12288 &&
@@ -1263,12 +1287,14 @@ std::size_t gdn_input_proj_split_conv_snapshot_workspace_capacity_bytes(QType qk
 std::size_t gdn_input_proj_split_conv_snapshot_workspace_capacity_bytes(
     QType qk_qtype, QType value_z_qtype, LinearPolicy policy, std::int32_t batch_size,
     std::int32_t min_width, std::int32_t max_width) {
-    if (qk_qtype == QType::T2_G128_FP16 && value_z_qtype == QType::T2_G128_FP16) {
+    if ((qk_qtype == QType::T2_G128_FP16 || qk_qtype == QType::T5_G128_FP16) &&
+        qk_qtype == value_z_qtype) {
         require_snapshot_capacity_domain(batch_size, min_width, max_width);
         const std::int32_t columns = std::max(batch_size, 1) * max_width;
         return composed_snapshot_capacity(
             2048 + 2048 + 6144, columns,
-            t2_two_parent_projection_bytes(std::max(batch_size, 1) * min_width, columns, policy));
+            t2_two_parent_projection_bytes(std::max(batch_size, 1) * min_width, columns, policy,
+                                           qk_qtype));
     }
     if (qk_qtype == QType::Q4_G64_FP16 && value_z_qtype == QType::Q5_G64_FP16) {
         return gdn_input_proj_conv_snapshot_workspace_capacity_bytes(2048, 2048, 6144, batch_size,
@@ -1289,10 +1315,12 @@ std::size_t gdn_input_proj_split_conv_record_workspace_capacity_bytes(QType qk_q
 std::size_t gdn_input_proj_split_conv_record_workspace_capacity_bytes(
     QType qk_qtype, QType value_z_qtype, LinearPolicy policy, std::int32_t batch_size,
     std::int32_t min_width, std::int32_t max_width) {
-    if (qk_qtype == QType::T2_G128_FP16 && value_z_qtype == QType::T2_G128_FP16) {
+    if ((qk_qtype == QType::T2_G128_FP16 || qk_qtype == QType::T5_G128_FP16) &&
+        qk_qtype == value_z_qtype) {
         require_record_capacity_domain(batch_size, min_width, max_width);
         return t2_two_parent_projection_bytes(std::max(batch_size, 1) * min_width,
-                                              std::max(batch_size, 1) * max_width, policy);
+                                              std::max(batch_size, 1) * max_width, policy,
+                                              qk_qtype);
     }
     if (qk_qtype == QType::Q4_G64_FP16 && value_z_qtype == QType::Q5_G64_FP16) {
         return gdn_input_proj_conv_record_workspace_capacity_bytes(2048, 2048, 6144, batch_size,
@@ -1388,9 +1416,9 @@ void gdn_input_proj_conv_snapshot(const Tensor& x, const Weight& qk_weight,
     constexpr std::int32_t kParentRows = kValueRows + kZRows;
     const ConvGeometry geometry        = require_snapshot_input(x, kHidden);
     const bool ternary                 = t2_two_parent(qk_weight, value_z_weight);
-    require_rowsplit(qk_weight, ternary ? QType::T2_G128_FP16 : QType::Q4_G64_FP16,
+    require_rowsplit(qk_weight, ternary ? qk_weight.qtype : QType::Q4_G64_FP16,
                      kQueryRows + kKeyRows, "qk weight");
-    require_rowsplit(value_z_weight, ternary ? QType::T2_G128_FP16 : QType::Q5_G64_FP16,
+    require_rowsplit(value_z_weight, ternary ? value_z_weight.qtype : QType::Q5_G64_FP16,
                      kParentRows, "value/z weight");
     require_snapshot_operands(conv_weight, conv_states, valid_columns, initial_state_slots,
                               snapshot_base_slots, kChannels, geometry);
@@ -1461,9 +1489,9 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& qk_weight,
     constexpr std::int32_t kParentRows = kValueRows + kZRows;
     const ConvGeometry geometry        = require_record_input(x, kHidden);
     const bool ternary                 = t2_two_parent(qk_weight, value_z_weight);
-    require_rowsplit(qk_weight, ternary ? QType::T2_G128_FP16 : QType::Q4_G64_FP16,
+    require_rowsplit(qk_weight, ternary ? qk_weight.qtype : QType::Q4_G64_FP16,
                      kQueryRows + kKeyRows, "qk weight");
-    require_rowsplit(value_z_weight, ternary ? QType::T2_G128_FP16 : QType::Q5_G64_FP16,
+    require_rowsplit(value_z_weight, ternary ? value_z_weight.qtype : QType::Q5_G64_FP16,
                      kParentRows, "value/z weight");
     require_record_operands(conv_weight, conv_states, valid_columns, initial_state_slots, kChannels,
                             geometry);

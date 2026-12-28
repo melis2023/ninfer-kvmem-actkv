@@ -237,9 +237,13 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
         first.weight.qtype == QType::Q4_G64_FP16 && second.weight.qtype == QType::Q5_G64_FP16;
     const bool t2 =
         first.weight.qtype == QType::T2_G128_FP16 && second.weight.qtype == QType::T2_G128_FP16;
-    require(q4_q5 || t2, "input projection: paired native form requires Q4 and Q5, or two T2");
-    return PairedProjectionWeights{first.weight, second.weight, LinearPolicy::A16Only,
-                                   common_signs(inputs)};
+    const bool t5 =
+        first.weight.qtype == QType::T5_G128_FP16 && second.weight.qtype == QType::T5_G128_FP16;
+    require(q4_q5 || t2 || t5,
+            "input projection: paired native form requires Q4 and Q5, two T2, or two T5");
+    // T5 has no A16 fallback: it runs its integer A8 route under the uses' common permission.
+    const auto pair_policy = t5 ? common_policy(inputs) : LinearPolicy::A16Only;
+    return PairedProjectionWeights{first.weight, second.weight, pair_policy, common_signs(inputs)};
 }
 
 } // namespace

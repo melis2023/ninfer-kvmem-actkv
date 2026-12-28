@@ -16,6 +16,7 @@
 #include "ops/linear/sm70/sm70_integer.h"
 #include "ops/linear/sm70/sm70_project.h"
 #include "ops/linear/t2/t2_a8.h"
+#include "ops/linear/t5/t5_project.h"
 #include "ops/linear_add/fp8/fp8_linear_add_plan.h"
 #include "ops/linear_add/nvfp4/nvfp4_linear_add_plan.h"
 #include "ops/linear_add/q4/q4_linear_add_dispatch.h"
@@ -153,6 +154,12 @@ std::size_t linear_add_route_workspace_bytes(QType qtype, std::int32_t output_ro
         const detail::GgufShape shape{qtype, output_rows, input_rows};
         return detail::gguf_project_workspace_bytes({&shape, 1}, min_tokens, max_tokens);
     }
+    if (qtype == QType::T5_G128_FP16) {
+        if (output_rows <= 0) {
+            throw std::invalid_argument("linear_add workspace: T5 rows must be positive");
+        }
+        return detail::t5_workspace_capacity_bytes(policy, input_rows, max_tokens);
+    }
     if (qtype == QType::T2_G128_FP16) {
         (void)linear_workspace_capacity_bytes(qtype, output_rows, input_rows, LinearPolicy::A16Only,
                                               min_tokens, max_tokens);
@@ -262,6 +269,12 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
         const detail::sm70::Destination residual{
             static_cast<__nv_bfloat16*>(residual_out.data), w.n, 0, 0, w.n, true};
         detail::sm70::project_for(activation, w, {&residual, 1}, stream);
+        return;
+    }
+
+    if (w.qtype == QType::T5_G128_FP16) {
+        Tensor* outputs[]{&residual_out};
+        detail::t5_project(x, w, outputs, true, policy, &ws, stream);
         return;
     }
 

@@ -44,6 +44,9 @@ bool stored_as(const artifact::Binder& binder, const artifact::ParameterReferenc
 
 bool keeps_permission(const artifact::Binder& binder, const artifact::ParameterReference& reference,
                       ops::LinearPolicy policy) {
+    if (ops::allows_a8(policy) && stored_as(binder, reference, QType::T5_G128_FP16)) {
+        return true; // Integer tensor cores; independent of FP8/FP4 architecture support.
+    }
     switch (policy) {
     case ops::LinearPolicy::AllowA4:
         return kNvfp4A4Built && stored_as(binder, reference, QType::NVFP4);
@@ -119,7 +122,14 @@ void apply_rank_policies(Bindings& bindings, std::span<const ops::DeviceTier> ra
         // A Blackwell rank keeps every permission the build and the artifact gave it.
         if (rank_tiers[weight.rank] == ops::DeviceTier::Blackwell) { continue; }
         // Elsewhere the FP8 A8 permission runs only with --ada-fp8 on an sm_89 rank, and the NVFP4
-        // A4 permission nowhere, as a 120a route.
+        // A4 permission nowhere, as a 120a route. A T5 matrix has no A16 fallback: its integer
+        // tensor cores run on every rank tier, so its permission is never dropped.
+        const auto& parts = weight.reference.binding.parts;
+        bool t5           = !parts.empty();
+        for (const auto& part : parts) {
+            t5 = t5 && bindings.binder.reader().geometry(part.object).format == QType::T5_G128_FP16;
+        }
+        if (t5) { continue; }
         const bool sm89_a8 =
             ada_fp8 && rank_ccs[weight.rank] == ops::kSm89ComputeCapability;
         for (WeightUse& use : weight.uses) {

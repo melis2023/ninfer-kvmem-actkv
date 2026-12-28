@@ -87,6 +87,9 @@ enum class QType : std::uint16_t {
     // low nibble of byte j, value j + 16 its high nibble.
     GGUF_Q4_1 = 41,
     GGUF_Q5_1 = 42,
+    // Exact ternary reordering of PTQ1 (JGamboa T5 packing): two 13-byte units plus one FP16
+    // scale per 128 columns, RowSplit only. Same values as the PTQ1 blocks, no requantization.
+    T5_G128_FP16 = 43,
 };
 
 [[nodiscard]] constexpr bool is_fractional_q4(QType q) {
