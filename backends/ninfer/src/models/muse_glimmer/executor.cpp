@@ -2452,6 +2452,14 @@ struct Executor::Impl {
     // context rows, which the head map adds without changing the selector shortlist map).
     void make_dflash_shortlist() {
         if (!options.dflash2 || !model.dflash2() || !model.dflash2_config()) { return; }
+        // Opt-in: the default restores the whole-head, whole-codebook drafting path and
+        // avoids the shortlist's ~66 MiB of device buffers (64.3 MiB of selector rows).
+        const char* shortlist = std::getenv("GLIMMER_DFLASH_SHORTLIST");
+        if (!shortlist || std::strcmp(shortlist, "1") != 0) {
+            std::fprintf(stderr, "Glimmer DFlash2 shortlist: off (default; set "
+                                 "GLIMMER_DFLASH_SHORTLIST=1 to enable)\n");
+            return;
+        }
         const QType qtype = head.weight.qtype;
         if (!is_gguf(qtype) || qtype == QType::GGUF_PTQ1_0) {
             std::fprintf(stderr, "Glimmer DFlash2 shortlist: off (the head is not a row-gatherable "
