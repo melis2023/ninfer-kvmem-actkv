@@ -1,5 +1,7 @@
 # KVMem + ActKV · ninfer 后端
 
+> 文档：[召回原理与 KVMem 机制](docs/kvmem-mechanism.md) · [400K LongMemEval STQ 召回测试（20/20）](docs/longmem-400k-stq.md)
+
 基于 [kvmem-llama.cpp](https://github.com/kvmem/kvmem-llama.cpp) 与 **ActKV**
 （[arXiv:2609.31395](https://arxiv.org/pdf/2609.31395)，中国科学技术大学提出）：
 
@@ -21,8 +23,8 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 ## 最近更新
 
 1. 同步 ninfer 上游至 2.1，完善 Qwen3.5 / Qwen4 / Muse-Glimmer-1.5-30B 等模型支持。
-2. 完善 KVMem / ActKV：长上下文分页、工具调用锚点保留、Muse 长上下文质量优化。
-3. 加入 Muse-Glimmer-1.5-30B 与 OrbitQuant STQ 支持（运行时与转换工具）。
+2. 完善 KVMem / ActKV（长上下文分页、工具调用锚点保留、Muse 长上下文质量优化）；新增 [召回原理与 KVMem 机制](docs/kvmem-mechanism.md) 与 [400K LongMemEval STQ 召回测试](docs/longmem-400k-stq.md)（20/20）。
+3. 同步上游 2026-12-28 STQ 提速（窄矩阵/长行 decode、MoE decode 合并发射、Qwen3.5/Qwen4 共享专家合并）与转换工具 STQ proposal head 支持。
 4. 补充 64K / 128K `llm_speedtest` 测速数据及 35B / Muse / 27B 推荐配置（见下）。
 
 ## Qwen4 35B · 8G 配置
@@ -87,7 +89,8 @@ MTP 对照将最后两行中的 spec 改为 `--spec mtp --draft-tokens 3`。
 ### 128K `llm_speedtest`
 
 条件：目标输入 131072 tokens（工具 warmup 校准后实际 prompt 131,072）、`max_tokens 128`、
-并发 1、`temperature 1.0`、`top_p 0.1`（2026-12-28，rk8v4、q4 n-gram、DFlash2 6 drafts / MTP 4 drafts）。
+并发 1、`temperature 1.0`、`top_p 0.1`（2026-12-28 STQ 提速构建，rk8v4、q4 n-gram、
+DFlash2 6 drafts / MTP 4 drafts；跑间波动约 ±5%）。
 
 ```bat
 dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe <model.ninfer> ^
@@ -103,8 +106,8 @@ DFlash2 模型使用 `--spec dflash2 --draft-tokens 6`。
 
 | 模型 | spec | prompt tokens | prefill tok/s | decode tok/s | 接受率 |
 |---|---|---:|---:|---:|---:|
-| UD-IQ4_XS-builtin | MTP 4 | 131,072 | 2.75k | 95.4 | 41.0%（64/156） |
-| Qwen4-35B-A3B-Agentic387-UD-IQ3_XXS-dflash2-gguf | DFlash2 6 | 131,072 | 3.26k | 122.8 | 24.2%（61/252） |
+| UD-IQ4_XS-builtin | MTP 4 | 131,072 | 2.69k | 94.6 | 41.0%（64/156） |
+| Qwen4-35B-A3B-Agentic387-UD-IQ3_XXS-dflash2-gguf | DFlash2 6 | 131,072 | 3.14k | 122.4 | 24.2%（61/252） |
 
 输出 128 tokens 包含约 64 个 thinking tokens（`llm_speedtest` 默认请求）。
 
@@ -144,10 +147,11 @@ Muse 模型链接：
 | 64K 召回（needle@8K，`XRAY-7391-QUARTZ`） | prompt 64,638，prefill 1,019.3 tok/s，recall ✅ |
 | 512K 召回（needle@360K，`XRAY-7391-QUARTZ`） | prompt 503,657，prefill 998.9 tok/s，recall ✅ |
 | 512K 启动（vision on） | 18.5s，free 262.7 MiB |
-| STQ 128K `llm_speedtest`（DFlash2 4 + lookup-ngram 4，2026-12-28） | prompt 131,072，prefill 1.27k tok/s，decode 53.8 tok/s，接受 70/134（52.2%），输出 128（含 62 thinking） |
-| STQ 400K LongMemEval（KVMem） | 20/20 |
+| STQ 32K spec（DFlash2 4 + lookup-ngram 4，2026-12-28） | prompt 30,186，prefill 1.72–1.76k tok/s，decode 155.7–160.2 tok/s，接受 444/450（98.7%），输出 510（答案通过） |
+| STQ 128K `llm_speedtest`（DFlash2 4 + lookup-ngram 4，2026-12-28） | prompt 131,072，prefill 1.31k tok/s，decode 55.3 tok/s，接受 70/134（52.2%），输出 128（含 62 thinking） |
+| STQ 400K LongMemEval（KVMem，[记录](docs/longmem-400k-stq.md)） | 20/20 |
 
-说明：Muse 窗口化 prefill（`--kvmem-prefill-window` 默认 32768，设 0 恢复全前缀精确 prefill）；
+说明：Muse 窗口化 prefill（`--kvmem-prefill-window` 默认跟随 `--kvmem-budget`，64 对齐；设 0 恢复全前缀精确 prefill）；
 `--max-context` 降低到 256K 不会缩小 KVMem 设备窗口（由 `--kvmem-budget + --kvmem-gen-reserve`
 决定），要省显存需调 budget/reserve、`--prefill-chunk` 或 `--vision`。
 
@@ -166,17 +170,19 @@ dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe I:\model\gsq\Qwen3.8-27B-GSQ
 
 带 DFlash2 的 27B 工件可将最后一行改为 `--spec dflash2 --draft-tokens 4`。
 
-128K `llm_speedtest`（2026-12-28，prompt 131,072、`max_tokens 128`、并发 1、temperature 1.0 / top_p 0.1）：
+128K `llm_speedtest`（2026-12-28 STQ 提速构建，prompt 131,072、`max_tokens 128`、并发 1、temperature 1.0 / top_p 0.1）：
 
 | spec | prompt tokens | prefill tok/s | decode tok/s | 接受率 |
 |---|---:|---:|---:|---:|
-| MTP 3 | 131,072 | 903.7 | 55.3 | 40.0%（54/135） |
+| MTP 3 | 131,072 | 878.8 | 53.5 | 40.0%（54/135） |
 
 历史召回结果：256K NIAH 33/33、256K 跨工具 `send_alert` 14/14、128K/256K 三针 3/3、
 LongMemEval 54/60（ActKV）、Agent 220K 30/30 逐轮工具召回。
 
 ## 文档
 
+- [docs/kvmem-mechanism.md](docs/kvmem-mechanism.md)：召回原理与 KVMem 机制
+- [docs/longmem-400k-stq.md](docs/longmem-400k-stq.md)：400K LongMemEval STQ 召回测试（20/20）
 - [docs/CHANGELOG.md](docs/CHANGELOG.md)：详细修改与基准记录
 - [docs/multi-backend.md](docs/multi-backend.md)：后端能力与启动说明
 - [docs/architecture.md](docs/architecture.md)：架构说明
