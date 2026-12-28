@@ -66,7 +66,7 @@ dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe <model.ninfer> ^
 ```bat
 dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe <model.ninfer> ^
   --host 127.0.0.1 --port 8080 --model-id ninfer-35b ^
-  --max-context 256000 --prefill-chunk 256 ^
+  --max-context 256000 --prefill-chunk 2048 ^
   --expert-residency host --expert-cache-mib auto ^
   --kv-dtype rk8v4 ^
   --temperature 0.9 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.3 ^
@@ -115,7 +115,7 @@ DFlash2 模型使用 `--spec dflash2 --draft-tokens 6`。
 ```bat
 dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe <muse.ninfer> ^
   --host 127.0.0.1 --port 8080 --model-id muse-glimmer ^
-  --max-context 512000 --prefill-chunk 256 --kv-dtype int8 ^
+  --max-context 512000 --prefill-chunk 2048 --kv-dtype int8 ^
   --kvmem-budget 36834 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep ^
   --vision --embedding-residency host --device-state-slots 0 ^
   --lookup-ngram 4 ^
@@ -158,7 +158,7 @@ Muse 模型链接：
 ```bat
 dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe I:\model\gsq\Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.ninfer ^
   --host 127.0.0.1 --port 18200 --model-id ninfer-27b ^
-  --max-context 262144 --prefill-chunk 256 ^
+  --max-context 262144 --prefill-chunk 2048 ^
   --kvmem-budget 36834 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep ^
   --device-state-slots 0 --kv-dtype rk8v4 ^
   --spec mtp --draft-tokens 3
