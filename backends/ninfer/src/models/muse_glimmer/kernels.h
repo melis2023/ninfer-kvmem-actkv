@@ -190,6 +190,10 @@ void mean_k_sum_blocks_stage(const __half* k, float* sums, int src_block_base, i
 // is at resident slot `slot0`, successive rows at successive slots.
 void mean_k_sum_blocks_slots(const __half* k, float* sums, int slot0, int first_block, int blocks,
                              int rows, int heads, std::int64_t stride, cudaStream_t stream);
+// Int8G64 compact route-plane variant of mean_k_sum_blocks_slots.
+void mean_k_sum_blocks_slots_quant(const KvPlaneView& k_plane, float* sums, int slot0,
+                                   int first_block, int blocks, int rows, int heads,
+                                   cudaStream_t stream);
 const int* mean_k_route(int* ids, const int* pos, int budget, int reserve, cudaStream_t stream);
 
 // Decode-time retrieval query capture. `ring_slots` > 0 writes each row to slot
@@ -233,6 +237,18 @@ struct GatherQuantKvArgs {
     int max_tokens = 0;
 };
 void gather_quant_kv(const GatherQuantKvArgs& args, cudaStream_t stream);
+
+// Copies selected 4-token route blocks between Int8G64 host planes and a compact Int8G64 route
+// plane without widening them to F16. The destination plane is indexed by the route slot.
+struct GatherRouteQuantArgs {
+    KvPlaneView k_src, v_src;
+    KvPlaneView k_dst, v_dst;
+    const int* route = nullptr;
+    const int* positions = nullptr;
+    int kv_heads = 0;
+    int max_tokens = 0;
+};
+void gather_route_quant(const GatherRouteQuantArgs& args, cudaStream_t stream);
 
 // Rotates newly decoded F16 K rows at the compact resident slots into the Hadamard basis used by a
 // rotated quantized key plane. `slots` holds one compact slot per row.

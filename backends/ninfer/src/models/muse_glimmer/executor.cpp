@@ -227,6 +227,9 @@ struct LayerPlan {
     // (models/sealed_sequences.h).
     KvArea k, v;
     DeviceBuffer res_k, res_v;
+    // Int8 KV route cache: compact quantized working set instead of the F16 res_k/res_v copy.
+    DeviceBuffer res_k_codes, res_k_scales, res_v_codes, res_v_scales;
+    KvPlaneView res_k_plane, res_v_plane;
     KvArea k_codes, k_scales, v_codes, v_scales;
     KvPlaneView k_plane, v_plane;
     DeviceBuffer edges;
@@ -328,6 +331,9 @@ struct Executor::Impl {
     std::unique_ptr<HostPlanes> host_planes;
     std::uint64_t host_kv_bytes = 0;
     bool mean_kv = false;
+    // Int8 KVMem keeps the device route cache as compact Int8G64 planes (codes+scales) instead of
+    // dequantizing selected pages into F16 buffers; F16 and other codings keep the F16 route.
+    bool route_quantized = false;
     int mean_pages = 0, generation_window = 0, gather_slots = 0, route_decode_slots = 0;
     std::int64_t gather_head_stride = 0;
     std::unique_ptr<kvmem::RawKvStore> statistics;
@@ -336,7 +342,13 @@ struct Executor::Impl {
     kvmem::RawKvStoreConfig statistics_config{};
     kvmem::KvMemStoreConfig selector_config{};
     std::vector<int> selected_ids;
-    DeviceBuffer mean_ids, sum_scratch, scorer_workspace, d_compact_slot, d_pos_scalar;
+    DeviceBuffer mean_ids, route_ids, sum_scratch, scorer_workspace, d_compact_slot, d_pos_scalar;
+    // Side stream for Host-to-device route/page prefetch: KVMem route gathers (per layer) and
+    // windowed-prefill page loads run here and are joined by per-layer events.
+    cudaStream_t route_stream = nullptr;
+    cudaEvent_t route_fork_event = nullptr;
+    std::vector<cudaEvent_t> route_layer_ready;
+    bool route_async_pending = false;
     // Decode-time re-retrieval: the full-attention Q rows of recent committed generation tokens
     // (a device ring, with a temporary buffer for verification rows copied in on commit).
     DeviceBuffer decode_q_ring, decode_q_temp;
@@ -512,6 +524,7 @@ struct Executor::Impl {
             throw std::invalid_argument("Muse Glimmer --kv-host-vmm currently supports one sequence");
         }
         mean_kv = options.kvmem_selected_tokens != 0;
+        route_quantized = mean_kv && kv.key == KvCoding::Int8G64 && kv.value == KvCoding::Int8G64;
         // Longer sealed calls publish completed pages before speculative commit.
         if (kv.sealed() && options.lookup_tokens > 63) {
             throw std::invalid_argument("Muse Glimmer with sealed KV accepts at most 63 lookup drafts");
@@ -558,6 +571,8 @@ struct Executor::Impl {
             selected_ids.assign(route_words(), 0);
             mean_ids = DeviceBuffer(selected_ids.size() * sizeof(int));
             mean_ids.fill(0);
+            route_ids = DeviceBuffer(selected_ids.size() * sizeof(int));
+            route_ids.fill(0);
             d_compact_slot = DeviceBuffer(std::size_t(verify_drafts + 1) * sizeof(int));
             d_compact_slot.fill(0);
             d_pos_scalar = DeviceBuffer(sizeof(int));
@@ -793,7 +808,12 @@ struct Executor::Impl {
                         std::to_string(planned_host_bytes >> 20) + " MiB, above --kvmem-host-mib " +
                         std::to_string(options.kv_host_bytes >> 20) + " MiB");
                 }
-                needed += std::size_t(13) * std::size_t(route_decode_slots) * 2 * kv_heads * row_f16;
+                const std::size_t route_layer_bytes =
+                    route_quantized
+                        ? 2 * std::size_t(kv_heads) * std::size_t(route_decode_slots) *
+                              std::size_t(kv_code_bytes(kv.key) + kv_scale_bytes(kv.key))
+                        : std::size_t(route_decode_slots) * 2 * std::size_t(kv_heads) * row_f16;
+                needed += std::size_t(13) * route_layer_bytes;
             }
             needed += std::size_t(prefill_ring) * 2 * kv_heads * row_f16;
             if (!kv.sealed() && kv_heads > 0) {
@@ -1036,15 +1056,55 @@ struct Executor::Impl {
                 }
             }
             if (mean_kv) {
-                const std::size_t res_bytes =
-                    std::size_t(route_decode_slots) * std::size_t(kv_heads) * row_f16;
-                for (LayerPlan& p : layers) {
-                    if (!p.full) continue;
-                    p.res_k = DeviceBuffer(res_bytes);
-                    p.res_v = DeviceBuffer(res_bytes);
-                    p.res_k.fill(0);
-                    p.res_v.fill(0);
-                    kv_bytes += 2 * res_bytes;
+                if (route_quantized) {
+                    const std::size_t codes_bytes =
+                        std::size_t(kv_heads) * std::size_t(route_decode_slots) *
+                        std::size_t(kv_code_bytes(kv.key));
+                    const std::size_t scales_bytes =
+                        std::size_t(kv_heads) * std::size_t(route_decode_slots) *
+                        std::size_t(kv_scale_bytes(kv.key));
+                    const auto make_view = [&](const DeviceBuffer& codes,
+                                               const DeviceBuffer& scales,
+                                               KvCoding coding, bool rotated) {
+                        KvPlaneView view;
+                        view.codes      = static_cast<std::uint8_t*>(codes.p);
+                        view.scales     = static_cast<std::uint8_t*>(scales.p);
+                        view.code_row   = std::int64_t(kv_code_bytes(coding));
+                        view.scale_row  = std::int64_t(kv_scale_bytes(coding));
+                        view.code_head  = std::int64_t(route_decode_slots) * view.code_row;
+                        view.scale_head = std::int64_t(route_decode_slots) * view.scale_row;
+                        view.code_seq   = view.code_head * kv_heads;
+                        view.scale_seq  = view.scale_head * kv_heads;
+                        view.coding     = coding;
+                        view.rotated    = rotated;
+                        return view;
+                    };
+                    for (LayerPlan& p : layers) {
+                        if (!p.full) continue;
+                        p.res_k_codes  = DeviceBuffer(codes_bytes);
+                        p.res_k_scales = DeviceBuffer(scales_bytes);
+                        p.res_v_codes  = DeviceBuffer(codes_bytes);
+                        p.res_v_scales = DeviceBuffer(scales_bytes);
+                        p.res_k_codes.fill(0);
+                        p.res_k_scales.fill(0);
+                        p.res_v_codes.fill(0);
+                        p.res_v_scales.fill(0);
+                        p.res_k_plane =
+                            make_view(p.res_k_codes, p.res_k_scales, kv.key, kv.rotated_keys);
+                        p.res_v_plane = make_view(p.res_v_codes, p.res_v_scales, kv.value, false);
+                        kv_bytes += 2 * (codes_bytes + scales_bytes);
+                    }
+                } else {
+                    const std::size_t res_bytes =
+                        std::size_t(route_decode_slots) * std::size_t(kv_heads) * row_f16;
+                    for (LayerPlan& p : layers) {
+                        if (!p.full) continue;
+                        p.res_k = DeviceBuffer(res_bytes);
+                        p.res_v = DeviceBuffer(res_bytes);
+                        p.res_k.fill(0);
+                        p.res_v.fill(0);
+                        kv_bytes += 2 * res_bytes;
+                    }
                 }
             }
         }
@@ -1112,8 +1172,26 @@ struct Executor::Impl {
 
     ~Impl() {
         ninfer::wait_for_stream(stream);
+        if (route_stream != nullptr) {
+            cudaStreamSynchronize(route_stream);
+            cudaStreamDestroy(route_stream);
+        }
+        for (const cudaEvent_t event : route_layer_ready) {
+            if (event != nullptr) { cudaEventDestroy(event); }
+        }
+        if (route_fork_event != nullptr) { cudaEventDestroy(route_fork_event); }
         if (pinned_query) { CUDA_CHECK(cudaFreeHost(pinned_query)); }
         if (sum_host) { CUDA_CHECK(cudaFreeHost(sum_host)); }
+    }
+
+    void ensure_route_sync() {
+        if (route_stream != nullptr) { return; }
+        CUDA_CHECK(cudaStreamCreateWithFlags(&route_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&route_fork_event, cudaEventDisableTiming));
+        route_layer_ready.assign(layers.size(), nullptr);
+        for (cudaEvent_t& event : route_layer_ready) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        }
     }
 
     void set_query_tokens(std::uint32_t begin, std::uint32_t count) {
@@ -1729,6 +1807,30 @@ struct Executor::Impl {
         const std::uint32_t slot0 = keep + resident_tail_start - base;
         for (LayerPlan& p : layers) {
             if (!p.full) { continue; }
+            if (route_quantized) {
+                const auto flush_plane = [&](const KvArea& host_codes, const KvArea& host_scales,
+                                             const KvPlaneView& route, int code_bytes,
+                                             int scale_bytes) {
+                    CUDA_CHECK(cudaMemcpy2DAsync(
+                        static_cast<std::uint8_t*>(host_codes.host_owned.host) +
+                            std::size_t(resident_tail_start) * code_bytes,
+                        host_codes.row_bytes,
+                        route.codes + std::size_t(slot0) * code_bytes, std::size_t(route.code_head),
+                        std::size_t(count) * code_bytes, kv_heads, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaMemcpy2DAsync(
+                        static_cast<std::uint8_t*>(host_scales.host_owned.host) +
+                            std::size_t(resident_tail_start) * scale_bytes,
+                        host_scales.row_bytes,
+                        route.scales + std::size_t(slot0) * scale_bytes,
+                        std::size_t(route.scale_head), std::size_t(count) * scale_bytes, kv_heads,
+                        cudaMemcpyDeviceToHost, stream));
+                };
+                flush_plane(p.k_codes, p.k_scales, p.res_k_plane, kv_code_bytes(kv.key),
+                            kv_scale_bytes(kv.key));
+                flush_plane(p.v_codes, p.v_scales, p.res_v_plane, kv_code_bytes(kv.value),
+                            kv_scale_bytes(kv.value));
+                continue;
+            }
             if (kv.quantized()) {
                 for (const auto& [plane, src] :
                      {std::pair{p.k_plane, static_cast<const __half*>(p.res_k.p)},
@@ -1788,11 +1890,20 @@ struct Executor::Impl {
             if (!p.full) { continue; }
             const std::size_t layer = li / 4;
             if (layer >= 13) { continue; }
-            kernels::mean_k_sum_blocks_slots(
-                static_cast<const __half*>(p.res_k.p),
-                static_cast<float*>(sum_scratch.p) +
-                    (layer * mean_stats_max_blocks + from) * width,
-                slot0, int(from), int(count), int(position), kv_heads, gather_head_stride, stream);
+            if (route_quantized) {
+                kernels::mean_k_sum_blocks_slots_quant(
+                    p.res_k_plane,
+                    static_cast<float*>(sum_scratch.p) +
+                        (layer * mean_stats_max_blocks + from) * width,
+                    slot0, int(from), int(count), int(position), kv_heads, stream);
+            } else {
+                kernels::mean_k_sum_blocks_slots(
+                    static_cast<const __half*>(p.res_k.p),
+                    static_cast<float*>(sum_scratch.p) +
+                        (layer * mean_stats_max_blocks + from) * width,
+                    slot0, int(from), int(count), int(position), kv_heads, gather_head_stride,
+                    stream);
+            }
             CUDA_CHECK(cudaGetLastError());
         }
         materialize_mean_stats(position);
@@ -1916,17 +2027,42 @@ struct Executor::Impl {
 
     void materialize_resident(std::uint32_t frontier) {
         if (!mean_kv || frontier == 0) return;
+        if (kv_heads == 0) {
+            resident_dirty = false;
+            route_async_pending = false;
+            return;
+        }
+        ensure_route_sync();
         resident_tail_start = frontier;
         int last = int(frontier - 1);
         CUDA_CHECK(cudaMemcpyAsync(d_pos_scalar.p, &last, sizeof(last), cudaMemcpyHostToDevice, stream));
         // The Legacy strategy uses one shared selection for all 13 global layers, so one route
-        // kernel fills the tail entries for every layer's gather.
-        const int* route = kernels::mean_k_route(
-            static_cast<int*>(mean_ids.p), static_cast<const int*>(d_pos_scalar.p),
-            mean_pages * 64, generation_window, stream);
-        for (LayerPlan& p : layers) {
-            if (!p.full) continue;
-            if (kv.quantized()) {
+        // kernel fills the tail entries for every layer's gather. Snapshot the route so the copy
+        // stream can gather while the main stream extends mean_ids for the current decode token.
+        kernels::mean_k_route(static_cast<int*>(mean_ids.p),
+                              static_cast<const int*>(d_pos_scalar.p), mean_pages * 64,
+                              generation_window, stream);
+        const std::size_t route_bytes = route_words() * sizeof(int);
+        CUDA_CHECK(cudaMemcpyAsync(route_ids.p, mean_ids.p, route_bytes, cudaMemcpyDeviceToDevice,
+                                   stream));
+        CUDA_CHECK(cudaEventRecord(route_fork_event, stream));
+        CUDA_CHECK(cudaStreamWaitEvent(route_stream, route_fork_event, 0));
+        const int* route = static_cast<const int*>(route_ids.p);
+        for (std::size_t li = 0; li < layers.size(); ++li) {
+            LayerPlan& p = layers[li];
+            if (!p.full) { continue; }
+            if (route_quantized) {
+                kernels::GatherRouteQuantArgs ga;
+                ga.k_src = p.k_plane;
+                ga.v_src = p.v_plane;
+                ga.k_dst = p.res_k_plane;
+                ga.v_dst = p.res_v_plane;
+                ga.route = route;
+                ga.positions = static_cast<const int*>(d_pos_scalar.p);
+                ga.kv_heads = kv_heads;
+                ga.max_tokens = gather_slots;
+                kernels::gather_route_quant(ga, route_stream);
+            } else if (kv.quantized()) {
                 kernels::GatherQuantKvArgs ga;
                 ga.k_plane = p.k_plane;
                 ga.v_plane = p.v_plane;
@@ -1937,23 +2073,25 @@ struct Executor::Impl {
                 ga.dst_head_stride = gather_head_stride;
                 ga.kv_heads = kv_heads;
                 ga.max_tokens = gather_slots;
-                kernels::gather_quant_kv(ga, stream);
-                continue;
+                kernels::gather_quant_kv(ga, route_stream);
+            } else {
+                kernels::GatherKvArgs ga;
+                ga.route = route;
+                ga.positions = static_cast<const int*>(d_pos_scalar.p);
+                ga.src_k = static_cast<const __half*>(p.k.p);
+                ga.src_v = static_cast<const __half*>(p.v.p);
+                ga.dst_k = static_cast<__half*>(p.res_k.p);
+                ga.dst_v = static_cast<__half*>(p.res_v.p);
+                ga.src_head_stride = p.head_stride;
+                ga.dst_head_stride = gather_head_stride;
+                ga.kv_heads = kv_heads;
+                ga.max_tokens = gather_slots;
+                kernels::gather_kv(ga, route_stream);
             }
-            kernels::GatherKvArgs ga;
-            ga.route = route;
-            ga.positions = static_cast<const int*>(d_pos_scalar.p);
-            ga.src_k = static_cast<const __half*>(p.k.p);
-            ga.src_v = static_cast<const __half*>(p.v.p);
-            ga.dst_k = static_cast<__half*>(p.res_k.p);
-            ga.dst_v = static_cast<__half*>(p.res_v.p);
-            ga.src_head_stride = p.head_stride;
-            ga.dst_head_stride = gather_head_stride;
-            ga.kv_heads = kv_heads;
-            ga.max_tokens = gather_slots;
-            kernels::gather_kv(ga, stream);
+            CUDA_CHECK(cudaEventRecord(route_layer_ready[li], route_stream));
         }
         resident_dirty = false;
+        route_async_pending = true;
     }
 
     // A prefix-reused sequence has KV rows but no Mean-K index. Rebuild the full-block K sums from
@@ -3270,6 +3408,14 @@ struct Executor::Impl {
                 if (S + H + pc.t > int(prefill_stage_slots)) {
                     throw std::logic_error("Muse Glimmer windowed prefill stage overflow");
                 }
+                const bool have_history = S + H > 0;
+                if (have_history) {
+                    // Historical pages live in the Host tier; load them on the side stream while
+                    // the main stream writes this chunk into the staging buffer and host planes.
+                    ensure_route_sync();
+                    CUDA_CHECK(cudaEventRecord(route_fork_event, stream));
+                    CUDA_CHECK(cudaStreamWaitEvent(route_stream, route_fork_event, 0));
+                }
                 qa.k_cache     = stage_k;
                 qa.v_cache     = stage_v;
                 qa.sequence    = 0;
@@ -3282,6 +3428,36 @@ struct Executor::Impl {
                 if (kv.quantized()) {
                     store_rows(p, stage_k, stage_v, stage_stride, S + H, pc.t, first, 0, nullptr,
                                nullptr);
+                    if (have_history) {
+                        for (const auto& [plane, dst] :
+                             {std::pair{p.k_plane, stage_k}, std::pair{p.v_plane, stage_v}}) {
+                            kernels::KvLoadArgs load;
+                            load.src             = plane;
+                            load.sequence        = 0;
+                            load.heads           = kv_heads;
+                            load.dst             = dst;
+                            load.dst_head_stride = stage_stride;
+                            // Selected older pages at the front, followed by the recent window.
+                            for (std::size_t run = 0; run < extra.size();) {
+                                std::size_t end = run + 1;
+                                while (end < extra.size() && extra[end] == extra[end - 1] + 1) {
+                                    ++end;
+                                }
+                                load.begin     = int(extra[run]) * 64;
+                                load.end       = int(extra[end - 1] + 1) * 64;
+                                load.dst_begin = int(run) * 64;
+                                kernels::kv_load(load, route_stream);
+                                run = end;
+                            }
+                            if (H > 0) {
+                                load.begin     = history_start;
+                                load.end       = first;
+                                load.dst_begin = S;
+                                kernels::kv_load(load, route_stream);
+                            }
+                        }
+                        CUDA_CHECK(cudaEventRecord(route_layer_ready[li], route_stream));
+                    }
                     for (const auto& [plane, dst] :
                          {std::pair{p.k_plane, stage_k}, std::pair{p.v_plane, stage_v}}) {
                         kernels::KvLoadArgs load;
@@ -3290,25 +3466,9 @@ struct Executor::Impl {
                         load.heads           = kv_heads;
                         load.dst             = dst;
                         load.dst_head_stride = stage_stride;
-                        // Selected older pages at the front, followed by the recent window.
-                        for (std::size_t run = 0; run < extra.size();) {
-                            std::size_t end = run + 1;
-                            while (end < extra.size() && extra[end] == extra[end - 1] + 1) { ++end; }
-                            load.begin     = int(extra[run]) * 64;
-                            load.end       = int(extra[end - 1] + 1) * 64;
-                            load.dst_begin = int(run) * 64;
-                            kernels::kv_load(load, stream);
-                            run = end;
-                        }
-                        if (H > 0) {
-                            load.begin     = history_start;
-                            load.end       = first;
-                            load.dst_begin = S;
-                            kernels::kv_load(load, stream);
-                        }
-                        load.begin     = first;
-                        load.end       = first + pc.t;
-                        load.dst_begin = S + H;
+                        load.begin           = first;
+                        load.end             = first + pc.t;
+                        load.dst_begin       = S + H;
                         kernels::kv_load(load, stream);
                     }
                 } else {
@@ -3325,7 +3485,7 @@ struct Executor::Impl {
                             cudaMemcpyDeviceToHost, stream));
                     };
                     const auto load_pages = [&](const KvArea& host, __half* stage, int begin,
-                                                 int count, int dst_begin) {
+                                                 int count, int dst_begin, cudaStream_t cs) {
                         if (count <= 0) { return; }
                         CUDA_CHECK(cudaMemcpy2DAsync(
                             stage + std::size_t(dst_begin) * head_dim,
@@ -3334,22 +3494,27 @@ struct Executor::Impl {
                                 std::size_t(begin) * head_dim,
                             std::size_t(p.head_stride) * sizeof(__half),
                             std::size_t(count) * head_dim * sizeof(__half), kv_heads,
-                            cudaMemcpyHostToDevice, stream));
+                            cudaMemcpyHostToDevice, cs));
                     };
                     store_pages(p.k, stage_k);
                     store_pages(p.v, stage_v);
-                    for (std::size_t run = 0; run < extra.size();) {
-                        std::size_t end = run + 1;
-                        while (end < extra.size() && extra[end] == extra[end - 1] + 1) { ++end; }
-                        const int begin = int(extra[run]) * 64;
-                        const int count = int(extra[end - 1] - extra[run] + 1) * 64;
-                        load_pages(p.k, stage_k, begin, count, int(run) * 64);
-                        load_pages(p.v, stage_v, begin, count, int(run) * 64);
-                        run = end;
-                    }
-                    if (H > 0) {
-                        load_pages(p.k, stage_k, history_start, H, S);
-                        load_pages(p.v, stage_v, history_start, H, S);
+                    if (have_history) {
+                        for (std::size_t run = 0; run < extra.size();) {
+                            std::size_t end = run + 1;
+                            while (end < extra.size() && extra[end] == extra[end - 1] + 1) {
+                                ++end;
+                            }
+                            const int begin = int(extra[run]) * 64;
+                            const int count = int(extra[end - 1] - extra[run] + 1) * 64;
+                            load_pages(p.k, stage_k, begin, count, int(run) * 64, route_stream);
+                            load_pages(p.v, stage_v, begin, count, int(run) * 64, route_stream);
+                            run = end;
+                        }
+                        if (H > 0) {
+                            load_pages(p.k, stage_k, history_start, H, S, route_stream);
+                            load_pages(p.v, stage_v, history_start, H, S, route_stream);
+                        }
+                        CUDA_CHECK(cudaEventRecord(route_layer_ready[li], route_stream));
                     }
                 }
                 float* piece_q = q + std::int64_t(pc.row) * q_floats;
@@ -3378,6 +3543,9 @@ struct Executor::Impl {
                         registered_tokens = full_tokens;
                     }
                     if (pc.logit_rows) { select_history(first + pc.t); }
+                }
+                if (have_history) {
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, route_layer_ready[li], 0));
                 }
                 if (attends) {
                     const int fa_slots = int(round_up(std::size_t(S + H + pc.t), 256));
@@ -3798,6 +3966,36 @@ struct Executor::Impl {
                        const __half* route_mask = nullptr, int route_slots = 0) {
         auto scope       = workspace->scope();
         const int splits = p.full ? decode_splits_full : decode_splits_sliding;
+        if (route_quantized && mean_kv && p.full && route != nullptr && !tree) {
+            // Int8 route cache: the selected pages and generated tail live in compact Int8G64
+            // planes indexed by route slot; attention decodes them directly.
+            kernels::DecodeAttentionArgs da;
+            da.q              = q;
+            da.k_plane        = p.res_k_plane;
+            da.v_plane        = p.res_v_plane;
+            da.sequences      = static_cast<const std::int32_t*>(d_sequences.p);
+            da.positions      = static_cast<const std::int32_t*>(d_positions.p);
+            da.batch          = b;
+            da.query_heads    = query_heads;
+            da.kv_heads       = kv_heads;
+            da.ring           = 0;
+            da.window         = window;
+            da.splits         = splits;
+            da.route          = route;
+            da.route_gathered = true;
+            da.pair_rows      = p.full && pair_rows;
+            da.scale          = 1.0f / std::sqrt(float(head_dim));
+            da.gate           = qkvg + (query_heads + 2 * kv_heads) * head_dim;
+            da.gate_stride    = qkvg_rows;
+            da.partial        = static_cast<float*>(
+                workspace
+                    ->alloc_bytes(kernels::decode_attention_workspace_floats(b, query_heads, splits) *
+                                  4)
+                    .data);
+            da.out = out;
+            kernels::decode_attention(da, stream);
+            return;
+        }
         if (mean_kv && p.full && route != nullptr && route_mask != nullptr && !tree) {
             // The gathered rows are a plain F16 cache: one masked flash-attention launch replaces
             // the scalar decode kernel for single rows and each verification round alike.
@@ -3907,7 +4105,7 @@ struct Executor::Impl {
                                             mean_pages * 64, generation_window, stream)
                     : nullptr;
         __half* route_mask = nullptr;
-        if (mean_kv && !tree && decode_route_full) {
+        if (mean_kv && !tree && decode_route_full && !route_quantized) {
             route_mask = static_cast<__half*>(
                 workspace->alloc_bytes(std::size_t(b) * std::size_t(route_decode_slots) *
                                        sizeof(__half))
@@ -3957,6 +4155,21 @@ struct Executor::Impl {
                 qa.ring        = 0;
                 qa.slots       = static_cast<const std::int32_t*>(seals ? d_row_slots.p
                                                                          : d_identity.p);
+            } else if (mean_kv && p.full && route_quantized) {
+                // Quantized route cache: encode the new rows from a small F16 buffer into the
+                // compact Int8G64 route planes at their compact slots.
+                auto* rows = static_cast<__half*>(
+                    workspace
+                        ->alloc_bytes(std::size_t(b) * 2 * kv_heads * head_dim * sizeof(__half))
+                        .data);
+                qa.k_cache     = rows;
+                qa.v_cache     = rows + std::int64_t(b) * kv_heads * head_dim;
+                qa.sequences   = nullptr;
+                qa.sequence    = 0;
+                qa.seq_stride  = 0;
+                qa.head_stride = std::int64_t(b) * head_dim;
+                qa.ring        = 0;
+                qa.slots       = static_cast<const std::int32_t*>(d_identity.p);
             } else if (mean_kv && p.full) {
                 qa.k_cache     = static_cast<__half*>(p.res_k.p);
                 qa.v_cache     = static_cast<__half*>(p.res_v.p);
@@ -3975,6 +4188,24 @@ struct Executor::Impl {
                 qa.slots       = tree ? static_cast<const std::int32_t*>(d_slots.p) : nullptr;
             }
             kernels::qkv_post(qa, stream);
+            if (mean_kv && p.full && route_quantized) {
+                for (const auto& [plane, src] :
+                     {std::pair{p.res_k_plane, qa.k_cache},
+                      std::pair{p.res_v_plane, qa.v_cache}}) {
+                    kernels::KvStoreArgs store;
+                    store.src             = src;
+                    store.src_head_stride = qa.head_stride;
+                    store.src_first       = 0;
+                    store.dst_slots       = static_cast<const std::int32_t*>(d_compact_slot.p);
+                    store.dst_first       = 0;
+                    store.sequences       = nullptr;
+                    store.sequence        = 0;
+                    store.rows            = b;
+                    store.heads           = kv_heads;
+                    store.dst             = plane;
+                    kernels::kv_store(store, stream);
+                }
+            }
             if (quantized) {
                 store_rows(p, qa.k_cache, qa.v_cache, qa.head_stride, 0, b, 0, 0,
                            static_cast<const std::int32_t*>(d_positions.p),
@@ -3983,7 +4214,7 @@ struct Executor::Impl {
                     ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream);
                 }
             }
-            if (mean_kv && p.full && kv.quantized() && p.k_plane.rotated) {
+            if (mean_kv && p.full && kv.quantized() && p.k_plane.rotated && !route_quantized) {
                 // The resident cache holds decoded F16 rows of the rotated quantized key plane.
                 kernels::rotate_k_rows(static_cast<__half*>(p.res_k.p),
                                        static_cast<const int*>(d_compact_slot.p), b, kv_heads,
@@ -4012,6 +4243,9 @@ struct Executor::Impl {
             }
             auto* gated = static_cast<__nv_bfloat16*>(
                 workspace->alloc_bytes(std::size_t(b) * q_floats * 2).data);
+            if (route_async_pending && p.full) {
+                CUDA_CHECK(cudaStreamWaitEvent(stream, route_layer_ready[li], 0));
+            }
             if (seals) {
                 auto call      = sealed_call(q, qa.k_cache, qa.v_cache, one ? b : 1, one ? 1 : b);
                 call.positions = static_cast<const std::int32_t*>(d_positions.p);
@@ -4034,6 +4268,7 @@ struct Executor::Impl {
             block_rest(li, h, gated, b, x, mlp_x, final_f32, gemv_order);
             store_tap(spine ? spine_tap_after[li] : -1, h, 0, b);
         }
+        route_async_pending = false;
         if (final_f32 != nullptr) { store_tap(spine_final_tap, final_f32, 0, b); }
         head_logits(x, b, 0, gemv_order);
         if (spine && keep) {
@@ -4141,8 +4376,12 @@ struct Executor::Impl {
             CUDA_CHECK(cudaMemcpyAsync(d_compact_slot.p, &compact_slot, sizeof(int),
                                        cudaMemcpyHostToDevice, stream));
         }
-        run_graph((mean_kv && decode_route_full ? kFlashDecodeKey : 0U) + std::uint32_t(b),
-                  [&] { decode_body(b, true); });
+        if (route_async_pending) {
+            decode_body(b, true);
+        } else {
+            run_graph((mean_kv && decode_route_full ? kFlashDecodeKey : 0U) + std::uint32_t(b),
+                      [&] { decode_body(b, true); });
+        }
         for (int i = 0; i < b; ++i) {
             const std::uint32_t at = positions[sequences[i]]++;
             seal_rows(sequences[i], at, at + 1);
@@ -4227,7 +4466,11 @@ struct Executor::Impl {
         const auto key =
             flash_route ? (pair ? kFlashPairVerifyKey : kFlashVerifyKey)
                         : (pair ? kPairVerifyKey : (!one && kv.sealed() ? kSealedVerifyKey : kVerifyKey));
-        run_graph(key + std::uint32_t(rows), [&] { decode_body(rows, false, one, pair); });
+        if (route_async_pending) {
+            decode_body(rows, false, one, pair);
+        } else {
+            run_graph(key + std::uint32_t(rows), [&] { decode_body(rows, false, one, pair); });
+        }
         verify_widths = std::move(row_widths);
     }
 

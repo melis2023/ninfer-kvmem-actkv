@@ -1249,6 +1249,83 @@ void gather_quant_kv(const GatherQuantKvArgs& args, cudaStream_t stream) {
     check_launch("gather_quant_kv");
 }
 
+__device__ __forceinline__ void gather_route_quant_row(const KvPlaneView& src,
+                                                       const KvPlaneView& dst, int head,
+                                                       int src_pos, int dst_pos, int c) {
+    const std::uint8_t* src_codes  = row_codes(src, 0, head, src_pos);
+    const std::uint8_t* src_scales = row_scales(src, 0, head, src_pos);
+    std::uint8_t* dst_codes  = const_cast<std::uint8_t*>(row_codes(dst, 0, head, dst_pos));
+    std::uint8_t* dst_scales = const_cast<std::uint8_t*>(row_scales(dst, 0, head, dst_pos));
+    if (c < 8) {
+        *reinterpret_cast<uint4*>(dst_codes + c * 16) =
+            *reinterpret_cast<const uint4*>(src_codes + c * 16);
+    }
+    if (c == 0) {
+        *reinterpret_cast<unsigned*>(dst_scales) = *reinterpret_cast<const unsigned*>(src_scales);
+    }
+}
+
+__global__ void gather_route_quant_kernel(GatherRouteQuantArgs a) {
+    ninfer::pdl::arch_enter_glue();
+    const int p_out = blockIdx.x * 16 + (threadIdx.x >> 3);
+    const int c     = threadIdx.x & 7;
+    const int head  = blockIdx.y;
+    const int n_all = a.route[0];
+    if (p_out >= n_all) { return; }
+    const int position = a.positions[0];
+    const int selected = n_all - (position % 4 + 1);
+    int src_pos = p_out;
+    if (selected < position - position % 4) {
+        src_pos = p_out < selected ? a.route[1 + p_out / 4] * 4 + p_out % 4
+                                   : position - position % 4 + (p_out - selected);
+    }
+    gather_route_quant_row(a.k_src, a.k_dst, head, src_pos, p_out, c);
+    gather_route_quant_row(a.v_src, a.v_dst, head, src_pos, p_out, c);
+}
+
+void gather_route_quant(const GatherRouteQuantArgs& args, cudaStream_t stream) {
+    if (args.max_tokens <= 0 || args.kv_heads <= 0) { return; }
+    if (args.k_src.coding != KvCoding::Int8G64 || args.v_src.coding != KvCoding::Int8G64 ||
+        args.k_dst.coding != KvCoding::Int8G64 || args.v_dst.coding != KvCoding::Int8G64) {
+        throw std::invalid_argument("muse_glimmer gather_route_quant needs Int8G64 planes");
+    }
+    const dim3 grid((args.max_tokens + 15) / 16, args.kv_heads, 1);
+    ninfer::pdl::launch_arch(grid, 128, 0, stream, gather_route_quant_kernel, args);
+    check_launch("gather_route_quant");
+}
+
+__global__ void sum64_quant_slots_kernel(KvPlaneView plane, float* sums, int slot0,
+                                         int first_block, int rows, int H) {
+    const int b           = first_block + int(blockIdx.x);
+    const int h           = int(blockIdx.y);
+    const int d           = int(threadIdx.x);
+    const int slot_block  = slot0 + int(blockIdx.x) * 64;
+    const int first_pos   = b * 64;
+    const int end         = min((b + 1) * 64, rows);
+    const int group       = d / 64;
+    float sum             = 0.0f;
+    for (int i = first_pos; i < end; ++i) {
+        const int slot = slot_block + (i - first_pos);
+        const std::int8_t code =
+            reinterpret_cast<const std::int8_t*>(row_codes(plane, 0, h, slot))[d];
+        const __half scale = reinterpret_cast<const __half*>(row_scales(plane, 0, h, slot))[group];
+        sum += float(code) * __half2float(scale);
+    }
+    sums[(std::size_t(blockIdx.x) * H + h) * 128 + d] = sum;
+}
+
+void mean_k_sum_blocks_slots_quant(const KvPlaneView& k_plane, float* sums, int slot0,
+                                   int first_block, int blocks, int rows, int heads,
+                                   cudaStream_t stream) {
+    if (blocks <= 0) { return; }
+    if (k_plane.coding != KvCoding::Int8G64) {
+        throw std::invalid_argument("mean_k_sum_blocks_slots_quant needs an Int8G64 plane");
+    }
+    sum64_quant_slots_kernel<<<dim3(blocks, heads), 128, 0, stream>>>(k_plane, sums, slot0,
+                                                                     first_block, rows, heads);
+    check_launch("mean_k_sum_blocks_slots_quant");
+}
+
 __global__ void rotate_k_rows_kernel(__half* k, const int* slots, int rows, int kv_heads,
                                      std::int64_t head_stride) {
     const int row  = blockIdx.x;
