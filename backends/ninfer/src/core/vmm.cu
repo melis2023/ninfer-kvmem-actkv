@@ -21,8 +21,11 @@ void check(CUresult result, const char* expression) {
 }
 
 void check_device_allocation(CUresult result, const char* expression) {
-    if (result == CUDA_ERROR_OUT_OF_MEMORY) {
-        throw DeviceMemoryExhausted(std::string(expression) + " failed: CUDA_ERROR_OUT_OF_MEMORY");
+    if (result == CUDA_ERROR_OUT_OF_MEMORY || result == CUDA_ERROR_NOT_READY) {
+        throw DeviceMemoryExhausted(std::string(expression) +
+                                    (result == CUDA_ERROR_NOT_READY
+                                         ? " failed: CUDA_ERROR_NOT_READY"
+                                         : " failed: CUDA_ERROR_OUT_OF_MEMORY"));
     }
     check(result, expression);
 }

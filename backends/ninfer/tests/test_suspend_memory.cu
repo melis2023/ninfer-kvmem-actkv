@@ -13,6 +13,7 @@
 #include "core/evictable_kv_pool.h"
 #include "core/evictable_weight_pool.h"
 #include "core/layout.h"
+#include "core/mapped_host_copy.h"
 #include "core/paged_kv_cache.h"
 #include "core/vmm.h"
 #include "cuda_availability.h"
@@ -242,13 +243,14 @@ void allocations_past_the_device_are_exhausted() {
         region_exhausted = true;
     }
     expect(region_exhausted, "a region past the device is DeviceMemoryExhausted");
-    bool buffer_exhausted = false;
-    try {
-        ninfer::DeviceBuffer buffer(past);
-    } catch (const ninfer::DeviceMemoryExhausted&) {
-        buffer_exhausted = true;
+    // WDDM backs a buffer past the device with host memory instead of refusing it.
+    if (!ninfer::serialized_copy_queue()) {
+        bool buffer_exhausted = false;
+        try {
+            ninfer::DeviceBuffer buffer(past);
+        } catch (const ninfer::DeviceMemoryExhausted&) { buffer_exhausted = true; }
+        expect(buffer_exhausted, "a buffer past the device is DeviceMemoryExhausted");
     }
-    expect(buffer_exhausted, "a buffer past the device is DeviceMemoryExhausted");
     expect(cudaGetLastError() == cudaSuccess, "a refusal leaves no last error behind");
     std::size_t free_after = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_after, &total));
