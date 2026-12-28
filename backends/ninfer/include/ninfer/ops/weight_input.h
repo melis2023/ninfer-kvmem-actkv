@@ -23,6 +23,8 @@ struct WeightInput {
     // INT32 [K] input gather of a GGUF matrix stored over permuted input columns (see
     // Weight::input_columns). Empty for every other matrix.
     Tensor input_columns{};
+    // The input basis of an STQ matrix (see Weight::rpbh). Empty for every other matrix.
+    RpbhInput rpbh{};
 };
 
 struct SingleProjectionWeight {

@@ -86,6 +86,8 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/kv_stream/kv_stream.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_route/moe_route.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/dense_rows.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/stq_decode.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/stq_rows.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_bf16.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/expert_sum.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_gguf.cu"
@@ -95,6 +97,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_native.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_expert_cpu.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/stq_expert_cpu.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/loop.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/silu_mul.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/steer_residual.cpp"
@@ -117,6 +120,8 @@ set_source_files_properties(
   PROPERTIES INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
 set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/moe_experts/gguf_expert_cpu.cpp"
   PROPERTIES COMPILE_OPTIONS "${gguf_cpu_no_contract}")
+set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/moe_experts/stq_expert_cpu.cpp"
+  PROPERTIES COMPILE_OPTIONS "${gguf_cpu_no_contract}")
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   set(cpu_expert_dir "${CMAKE_CURRENT_LIST_DIR}/moe_experts")
@@ -125,7 +130,8 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     "${cpu_expert_dir}/moe_expert_cpu_avx512.cpp"
     "${cpu_expert_dir}/gguf_expert_cpu_avx.cpp"
     "${cpu_expert_dir}/gguf_expert_cpu_avx2.cpp"
-    "${cpu_expert_dir}/gguf_expert_cpu_avx512_vnni.cpp")
+    "${cpu_expert_dir}/gguf_expert_cpu_avx512_vnni.cpp"
+    "${cpu_expert_dir}/stq_expert_cpu_avx2.cpp")
   # The GGUF rows' AVX-VNNI unit only where the compiler has the intrinsic (GCC 11, Clang 12).
   if(MSVC)
     set(gguf_cpu_avx_flags /arch:AVX)
@@ -162,6 +168,10 @@ int main() {
   set_source_files_properties("${cpu_expert_dir}/gguf_expert_cpu_avx.cpp"
     PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx_flags};${gguf_cpu_no_contract}" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
   set_source_files_properties("${cpu_expert_dir}/gguf_expert_cpu_avx2.cpp"
+    PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx2_flags}" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+  set_source_files_properties("${cpu_expert_dir}/stq_expert_cpu.cpp"
+    PROPERTIES COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
+  set_source_files_properties("${cpu_expert_dir}/stq_expert_cpu_avx2.cpp"
     PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx2_flags}" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)
   set_source_files_properties("${cpu_expert_dir}/gguf_expert_cpu_avx512_vnni.cpp"
     PROPERTIES COMPILE_OPTIONS "${gguf_cpu_avx512_vnni_flags}" COMPILE_DEFINITIONS NINFER_CPU_EXPERT_X86=1)

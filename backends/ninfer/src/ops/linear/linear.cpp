@@ -17,6 +17,7 @@
 #include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/linear/sm70/sm70_integer.h"
 #include "ops/linear/sm70/sm70_project.h"
+#include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear/t2/t2_dispatch.h"
 #include "ops/linear/t5/t5_project.h"
@@ -120,6 +121,13 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
                      const void* vector_input = nullptr) {
     if (is_fractional_q4(w.qtype)) {
         detail::fractional_q4(x, w, out, policy, workspace, stream);
+        return;
+    }
+    if (is_stq(w.qtype)) {
+        if (workspace == nullptr) {
+            throw std::invalid_argument("linear: an STQ weight needs the workspace overload");
+        }
+        detail::orbit_linear(x, w, out, *workspace, stream);
         return;
     }
     if (sm70_route(x, w, policy, workspace)) {
@@ -253,6 +261,7 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
                    ? detail::fractional_q4_int8_bytes(input_rows, max_tokens)
                    : 0;
     }
+    if (is_stq(qtype)) { return detail::orbit_workspace_bytes(0, input_rows, max_tokens); }
     if (is_gguf(qtype)) {
         const detail::GgufShape shape{qtype, output_rows, input_rows};
         return detail::gguf_project_workspace_bytes({&shape, 1}, min_tokens, max_tokens);
@@ -380,7 +389,7 @@ bool linear_writes_fp32(QType format) noexcept {
     case QType::FRACTIONAL_Q4_G256_MMA:
         return true;
     default:
-        return is_gguf(format);
+        return is_gguf(format) || is_stq(format);
     }
 }
 

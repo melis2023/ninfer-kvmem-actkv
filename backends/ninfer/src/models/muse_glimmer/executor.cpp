@@ -147,7 +147,8 @@ void route_int4_int8(ops::SingleProjectionWeight& w) {
 
 // The rows of several projections of one input, one part after the other: one part where they are
 // rows of one stored parent (the release's formats), a part per projection where each is a matrix
-// of its own (a GGUF's blocks, whose format differs from matrix to matrix).
+// of its own (a GGUF's blocks and STQ tiles, whose format differs from matrix to matrix, and what
+// stands beside them).
 struct JointProjection {
     std::vector<ops::SingleProjectionWeight> parts;
     int rows = 0;
@@ -160,10 +161,32 @@ struct JointProjection {
 JointProjection joint_projection(const Model& model, std::initializer_list<WeightId> ids,
                                  bool a16 = false) {
     JointProjection out;
-    const bool blocks = std::all_of(ids.begin(), ids.end(), [&](WeightId id) {
-        return is_gguf(contiguous_weight_region(model.weight(id).view).parent->geometry.format);
-    });
-    if (blocks) {
+    const auto stored = [&](WeightId id) {
+        return contiguous_weight_region(model.weight(id).view).parent->geometry.format;
+    };
+    const auto some = [&](bool (*format)(QType)) {
+        return std::any_of(ids.begin(), ids.end(), [&](WeightId id) { return format(stored(id)); });
+    };
+    if (some(is_stq)) {
+        // Neighbours of one width may be rows of one parent; a matrix of another format is one.
+        for (auto first = ids.begin(); first != ids.end();) {
+            if (!is_stq(stored(*first))) {
+                out.parts.push_back(projection(model, {*first++}, a16));
+                continue;
+            }
+            std::vector<ops::WeightInput> run{model.input(*first++)};
+            for (; first != ids.end(); ++first) {
+                run.push_back(model.input(*first));
+                if (stored(*first) != stored(*(first - 1)) || !ops::joins(run)) {
+                    run.pop_back();
+                    break;
+                }
+            }
+            out.parts.push_back(
+                ops::prepare_linear_weight(std::span<const ops::WeightInput>(run)));
+        }
+    } else if (std::all_of(ids.begin(), ids.end(),
+                           [&](WeightId id) { return is_gguf(stored(id)); })) {
         for (const WeightId id : ids) { out.parts.push_back(projection(model, {id}, a16)); }
     } else {
         out.parts.push_back(projection(model, ids, a16));
@@ -403,8 +426,8 @@ struct Executor::Impl {
     void* pinned_query = nullptr;
     std::size_t pinned_query_bytes = 0;
     kernels::TokenRows embedding;
-    std::optional<Weight>
-        gguf_table; // the token table in a GGUF's blocks, read in place of `embedding`
+    // The token table in a GGUF's blocks or in STQ tiles, read in place of `embedding`.
+    std::optional<Weight> block_table;
     ops::SingleProjectionWeight head;
     // DFlash2 draft vocabulary: the listed tokens' selector codebook rows and token -> row map
     // on the device. The target head and the whole codebooks stay where they are: the head on
@@ -729,16 +752,16 @@ struct Executor::Impl {
         const RankWeights& rw = model.rank_weights(rank);
         {
             // Rows gathered, never multiplied: the stored matrix itself, without an input use.
-            const Weight table = native_weight(model.weight(rw.token_embedding).view);
+            const Weight table = model.token_table(rw.token_embedding);
             const bool fractional = table.qtype == QType::FRACTIONAL_Q4_G256;
             const bool bf16       = table.qtype == QType::BF16;
             const bool nvfp4 = table.qtype == QType::NVFP4 && table.scales != nullptr &&
                                table.weight_scale_divisor > 0;
-            const bool blocks = table.layout == QuantLayout::GgufBlocks;
+            const bool blocks = table.layout == QuantLayout::GgufBlocks || is_stq(table.qtype);
             if (table.n != padded_vocab || table.k != hidden ||
                 !(fractional || bf16 || nvfp4 || blocks)) {
-                throw std::invalid_argument("muse_glimmer: expected NVFP4, fractional Q4, BF16 or "
-                                            "GGUF table [" +
+                throw std::invalid_argument("muse_glimmer: expected NVFP4, fractional Q4, BF16, STQ "
+                                            "or GGUF table [" +
                                             std::to_string(padded_vocab) + ", " +
                                             std::to_string(hidden) + "]");
             }
@@ -749,7 +772,7 @@ struct Executor::Impl {
             embedding.fractional = fractional;
             embedding.bf16            = bf16;
             if (nvfp4) { embedding.inverse_divisor = 1.0f / table.weight_scale_divisor; }
-            if (blocks) { gguf_table = table; }
+            if (blocks) { block_table = table; }
         }
         final_norm = fp32(model, rw.final_norm, hidden);
         if (root()) {
@@ -2731,8 +2754,8 @@ struct Executor::Impl {
         target.embed  = [this](const Tensor& ids, Tensor& rows, cudaStream_t on) {
             const auto* tokens = static_cast<const std::int32_t*>(ids.data);
             auto* raw          = static_cast<__nv_bfloat16*>(rows.data);
-            if (gguf_table) {
-                ops::detail::table_rows(*gguf_table, tokens, ids.ne[0], raw, hidden, on);
+            if (block_table) {
+                ops::detail::table_rows(*block_table, tokens, ids.ne[0], raw, hidden, on);
             } else {
                 kernels::embed(embedding, tokens, ids.ne[0], eps, nullptr, raw, on);
             }
@@ -2866,10 +2889,20 @@ struct Executor::Impl {
     [[nodiscard]] static std::size_t linear_bytes(const JointProjection& w, int columns) {
         if (w.parts.size() == 1) { return linear_bytes(w.parts.front(), columns); }
         std::vector<ops::detail::GgufShape> shapes;
+        std::size_t bytes = 0;
         for (const auto& part : w.parts) {
-            shapes.push_back({part.weight.qtype, part.weight.n, part.weight.k});
+            if (ops::detail::block_product_format(part.weight.qtype)) {
+                shapes.push_back({part.weight.qtype, part.weight.n, part.weight.k});
+            } else {
+                bytes = std::max(bytes,
+                                 round_up(std::size_t(part.weight.n) * columns * 4, kAlign) +
+                                     linear_bytes(part, columns));
+            }
         }
-        return ops::detail::gguf_project_workspace_bytes(shapes, 1, std::max(columns, 1));
+        return std::max(bytes, shapes.empty()
+                                   ? std::size_t(0)
+                                   : ops::detail::gguf_project_workspace_bytes(
+                                         shapes, 1, std::max(columns, 1)));
     }
 
     // A block projection's policy in a prompt pass under fast_prefill.
@@ -3068,8 +3101,8 @@ struct Executor::Impl {
     // The staged tokens' rows, normalized (the embedding's weightless norm), into FP32 h [T][H].
     void embed(int tokens, float* h) {
         const auto* ids = static_cast<const std::int32_t*>(d_tokens.p);
-        if (gguf_table) {
-            ops::detail::table_rows(*gguf_table, ids, tokens, h, hidden, stream);
+        if (block_table) {
+            ops::detail::table_rows(*block_table, ids, tokens, h, hidden, stream);
             kernels::rms_norm(h, nullptr, hidden, tokens, eps, nullptr, h, stream);
         } else {
             kernels::embed(embedding, ids, tokens, eps, h, nullptr, stream);
@@ -3091,21 +3124,34 @@ struct Executor::Impl {
     }
 
     // The same of a joint projection: its parts' rows one after the other, the activation quantized
-    // once for all of a GGUF's.
+    // once for all of a GGUF's or of the STQ ones. A part of a release's format beside STQ ones is
+    // a product of its own.
     void project(const __nv_bfloat16* x, const JointProjection& w, float* out, int t,
                  bool gemv_order = false) {
         if (w.parts.size() == 1) { return project(x, w.parts.front(), out, t, gemv_order); }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.parts.front().weight.k, t});
-        std::vector<ops::detail::GgufProduct> products(w.parts.size());
+        std::vector<ops::detail::GgufProduct> products;
         std::int32_t row = 0;
-        for (std::size_t i = 0; i < products.size(); ++i) {
-            products[i].weight   = &w.parts[i].weight;
-            products[i].row      = row;
-            products[i].f32      = out;
-            products[i].f32_rows = w.rows;
-            row += w.parts[i].weight.n;
+        for (const auto& part : w.parts) {
+            const std::int32_t n = part.weight.n;
+            if (ops::detail::block_product_format(part.weight.qtype)) {
+                ops::detail::GgufProduct& product = products.emplace_back();
+                product.weight                    = &part.weight;
+                product.row                       = row;
+                product.f32                       = out;
+                product.f32_rows                  = w.rows;
+            } else {
+                auto scope = workspace->scope();
+                auto* rows =
+                    static_cast<float*>(workspace->alloc_bytes(std::size_t(n) * t * 4).data);
+                project(x, part, rows, t, gemv_order);
+                CUDA_CHECK(cudaMemcpy2DAsync(out + row, std::size_t(w.rows) * 4, rows,
+                                             std::size_t(n) * 4, std::size_t(n) * 4, std::size_t(t),
+                                             cudaMemcpyDeviceToDevice, stream));
+            }
+            row += n;
         }
-        ops::detail::gguf_project(in, products, *workspace, stream);
+        if (!products.empty()) { ops::detail::gguf_project(in, products, *workspace, stream); }
     }
 
     // The attention sublayer's output y (FP32 [T][H]) into the residual: the ablation, the post

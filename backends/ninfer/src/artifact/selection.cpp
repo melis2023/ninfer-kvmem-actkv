@@ -66,6 +66,15 @@ Layout describe(const WeightGeometry& g) {
         out.planes.push_back({.offset       = g.scale_offset,
                               .stride       = g.scale_bytes_per_row,
                               .record_bytes = g.scale_bytes_per_row});
+    } else if (g.layout == QuantLayout::TrellisTiles) {
+        // The rotation of the input mixes its columns, so a piece holds whole rows only.
+        (void)units(out.columns);
+        out.row_unit = kTrellisTileRows;
+        out.planes.push_back(
+            {.offset = 0, .stride = g.code_bytes_per_row, .unit_bytes = g.code_bytes_per_row});
+        out.planes.push_back({.offset       = g.scale_offset,
+                              .stride       = g.scale_bytes_per_row,
+                              .record_bytes = g.scale_bytes_per_row});
     } else if (g.layout == QuantLayout::RowInterleaved) {
         (void)units(1);
         out.planes.push_back({.offset = 0, .stride = g.row_stride_bytes, .unit_bytes = 1});

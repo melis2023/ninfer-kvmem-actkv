@@ -10,6 +10,7 @@
 #include "models/qwen3_5/load/bindings.h"
 #include "ops/common/device_tier.h"
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <stdexcept>
@@ -199,12 +200,11 @@ Model::Model(TextConfig config, TextWeights weights, std::vector<BoundWeight> bo
 Model::~Model() = default;
 
 ops::WeightInput Model::input(WeightId id) const {
-    const auto& parameter = weight(id);
-    if (parameter.uses.size() != 1) {
-        throw std::invalid_argument(parameter.name + ": a weight input needs exactly one use");
-    }
-    const auto& use = parameter.uses.front();
-    return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
+    return qwen3_5::matrix_input(bound_, replicas_, id);
+}
+
+Weight Model::token_table(WeightId table) const {
+    return qwen3_5::token_table(bound_, replicas_, table, weights_.token_basis);
 }
 
 bool is_muse_glimmer(const artifact::Reader& reader) {
@@ -225,6 +225,17 @@ bool has_ablation(const artifact::Reader& reader) {
 
 bool has_gguf_text(const artifact::Reader& reader) {
     return is_muse_glimmer(reader) && stored_as_gguf(reader, "text/layers/0/mlp/down");
+}
+
+bool has_stq(const artifact::Reader& reader, std::string_view component) {
+    const auto& bindings = reader.directory().bindings;
+    return is_muse_glimmer(reader) &&
+           std::any_of(bindings.begin(), bindings.end(), [&](const auto& bound) {
+               const auto& [name, binding] = bound;
+               return name.starts_with(component) && name[component.size()] == '/' &&
+                      !binding.parts.empty() &&
+                      is_stq(reader.geometry(binding.parts.front().object).format);
+           });
 }
 
 bool has_packed_int4_text(const artifact::Reader& reader) {
@@ -253,6 +264,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw std::invalid_argument("Muse Glimmer runs on one device, or one rank a device "
                                     "(tensor parallelism)");
     }
+    if (ranks > 1 && (has_stq(reader, "text") || (options.dflash2 && has_stq(reader, "dflash2")))) {
+        throw artifact::ArtifactError(
+            "this artifact's STQ matrices run on one device: the rotation of their inputs mixes "
+            "all columns, which tensor parallelism divides");
+    }
     if (options.vision && !has_vision(reader)) {
         throw artifact::ArtifactError("the artifact has no Muse Glimmer vision tower (convert "
                                       "with --components text,vision)");
@@ -272,6 +288,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     weights.token_embedding =
         b.parameter("text/token_embedding", {rows, h}, {}, {},
                     options.host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
+    weights.token_basis     = b.table_basis("text/token_embedding", h);
     weights.output_head     = b.parameter("text/output_head", {rows, h}, {"text/final_hidden"});
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
     std::vector<TensorShare> shares{TensorShare{.kv_head_begin = 0,
@@ -477,6 +494,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
+    model->replicas_        = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->vision_config_   = std::move(vision_config);
     model->vision_          = std::move(vision);
     model->vision_overlay_  = model->vision_.has_value() && options.vision_overlay;

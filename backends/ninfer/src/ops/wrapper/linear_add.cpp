@@ -15,6 +15,7 @@
 #include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/linear/sm70/sm70_integer.h"
 #include "ops/linear/sm70/sm70_project.h"
+#include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear/t5/t5_project.h"
 #include "ops/linear_add/fp8/fp8_linear_add_plan.h"
@@ -221,6 +222,12 @@ std::size_t linear_add_workspace_capacity_bytes(QType qtype, std::int32_t output
                                                 std::int32_t input_rows, LinearPolicy policy,
                                                 std::int32_t min_tokens, std::int32_t max_tokens) {
     validate_policy(policy);
+    if (is_stq(qtype)) {
+        if (min_tokens <= 0 || max_tokens < min_tokens) {
+            throw std::invalid_argument("linear_add workspace: invalid token interval");
+        }
+        return detail::orbit_workspace_bytes(output_rows, input_rows, max_tokens);
+    }
     const auto routes = [&](std::int32_t lo, std::int32_t hi) {
         return linear_add_route_workspace_bytes(qtype, output_rows, input_rows, policy, lo, hi);
     };
@@ -248,6 +255,10 @@ void linear_add(const Tensor& x, const Weight& w, Tensor& residual_out, LinearPo
 
     if (is_gguf(w.qtype)) {
         detail::gguf_linear_add(x, w, residual_out, ws, stream, vector_input);
+        return;
+    }
+    if (is_stq(w.qtype)) {
+        detail::orbit_linear_add(x, w, residual_out, ws, stream);
         return;
     }
 

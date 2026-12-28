@@ -13,6 +13,7 @@
 #include "core/startup.h"
 #include "models/dflash2/drafter.h"
 #include "models/muse_glimmer/config.h"
+#include "models/qwen3_5/auxiliary_replicas.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/weights.h"
@@ -48,6 +49,7 @@ struct LayerWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
+    std::optional<qwen3_5::RpbhUse> token_basis; // of STQ rows
     std::vector<LayerWeights> layers;
 };
 
@@ -122,6 +124,8 @@ public:
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    // A rank's token table `table`, whose STQ rows leave the table's basis.
+    [[nodiscard]] Weight token_table(WeightId table) const;
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
@@ -174,6 +178,7 @@ private:
     TextConfig config_;
     TextWeights weights_;
     std::vector<BoundWeight> bound_;
+    qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases
     FrontendResources resources_;
     InstanceInfo info_;
     std::optional<VisionConfig> vision_config_;
@@ -195,6 +200,8 @@ private:
 [[nodiscard]] bool has_ablation(const artifact::Reader& reader);
 // Whether the text blocks keep a GGUF's blocks.
 [[nodiscard]] bool has_gguf_text(const artifact::Reader& reader);
+// Whether some matrix of `component` ("text", "dflash2") is STQ.
+[[nodiscard]] bool has_stq(const artifact::Reader& reader, std::string_view component);
 // Whether the text blocks keep packed INT4 in the tensor cores' order, which --int4-w4a8 multiplies.
 [[nodiscard]] bool has_packed_int4_text(const artifact::Reader& reader);
 

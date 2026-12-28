@@ -847,7 +847,8 @@ void read_ahead_projection(WeightSpans& spans, const ops::ProjectionWeights& pro
 WeightSpans layer_read_ahead(const BlockParameters& layer, const BlockParameters* next) {
     WeightSpans spans;
     if (const auto* dense = std::get_if<DenseParameters>(&layer.ffn);
-        dense != nullptr && !is_gguf(dense->gate_up.weight.qtype)) {
+        dense != nullptr && !is_gguf(dense->gate_up.weight.qtype) &&
+        !is_stq(dense->gate_up.weight.qtype)) {
         return spans;
     }
     std::visit([&](const auto& mixer) { spans.add_payload(mixer.output.weight); }, layer.mixer);
@@ -889,7 +890,7 @@ WeightSpans layer_read_ahead(const BlockParameters& layer, const BlockParameters
 Parameters::Parameters(const Model& source) : model(source) {
     const Prepare prepare(model);
     const auto& w        = model.weights();
-    text.token_embedding = native_weight(model.weight(w.text.token_embedding).view);
+    text.token_embedding    = model.token_table();
     text.output_head        = prepare.head(w.text.output_head_use, true);
     text.output_head_shares = prepare.head_shares(w.text.output_head_shares, true);
     if (text.token_embedding.qtype == QType::T2_G128_FP16 ||

@@ -5,6 +5,8 @@
 #include "core/qtype.h"
 #include "ninfer/ops/linear.h"
 #include "ops/linear/sm70/sm70_gemm.h"
+#include "ops/linear/stq/orbit_linear.h"
+#include "ops/linear/stq/orbit_rows.h"
 
 #include <cuda_runtime.h>
 
@@ -14,6 +16,34 @@
 #include <vector>
 
 namespace ninfer::ops::detail {
+
+bool block_product_format(QType format) noexcept {
+    return is_gguf(format) || format == QType::BF16 || is_stq(format);
+}
+
+std::int64_t row_bytes(const Weight& w) {
+    if (w.qtype == QType::BF16) { return std::int64_t(w.k) * 2; }
+    if (is_stq(w.qtype)) { return stq_row_bytes(w.qtype, w.k); }
+    const auto block = gguf_block_shape(w.qtype);
+    return std::int64_t(w.k / block.elements) * block.bytes;
+}
+
+Weight matrix_rows(const Weight& w, std::int32_t first, std::int32_t n) {
+    if (first < 0 || n <= 0 || first > w.n - n) {
+        throw std::invalid_argument("matrix rows: a range outside the matrix");
+    }
+    Weight out = w;
+    out.qdata  = static_cast<const std::byte*>(w.qdata) + std::int64_t(first) * row_bytes(w);
+    out.n      = n;
+    if (is_stq(w.qtype)) {
+        if (first % kTrellisTileRows != 0 || n % kTrellisTileRows != 0) {
+            throw std::invalid_argument("matrix rows: an STQ matrix divides at whole tiles");
+        }
+        out.scales = static_cast<const std::byte*>(w.scales) + std::int64_t(first) * 2;
+    }
+    return out;
+}
+
 namespace {
 
 // Rows the dequantize-and-GEMM route converts per pass for a type with no integer kernel.
@@ -21,12 +51,6 @@ constexpr std::size_t kDequantizedScratchBytes = std::size_t{16} << 20;
 // Up to this many columns such a type loops the vector kernel instead: those are decode and verify
 // batches, captured in graphs, where a cuBLAS call is best avoided.
 constexpr std::int32_t kDequantizedVectorColumns = 64;
-
-std::int64_t row_bytes(const Weight& w) {
-    if (w.qtype == QType::BF16) { return std::int64_t(w.k) * 2; }
-    const auto block = gguf_block_shape(w.qtype);
-    return std::int64_t(w.k / block.elements) * block.bytes;
-}
 
 // Whether a product of `rows` rows takes the integer matrix kernel. The kernel runs whole 128-row
 // tiles; a matrix of fewer or other rows (Qwen4-35B-A3B's Gated DeltaNet a and b projections, 32
@@ -144,16 +168,22 @@ void require_activation(const Tensor& x, const char* label) {
     }
 }
 
-// A GGUF matrix over whole blocks, or a row-major BF16 one.
+// A GGUF matrix over whole blocks, a row-major BF16 one, or STQ tiles.
 void require_matrix(const Weight& w, const char* label) {
-    if (w.qtype != QType::BF16) {
+    if (w.qtype != QType::BF16 && !is_stq(w.qtype)) {
         require_gguf(w, label);
         return;
     }
     if (w.qdata == nullptr || w.n <= 0 || w.k <= 0 || w.input_columns != nullptr ||
         w.output_rows != nullptr) {
         throw std::invalid_argument(std::string(label) +
-                                    ": expected a resident BF16 matrix without a gather");
+                                    ": expected a resident BF16 or STQ matrix without a gather");
+    }
+    if (is_stq(w.qtype) &&
+        (w.layout != QuantLayout::TrellisTiles || w.scales == nullptr || w.rpbh.permutation == nullptr ||
+         w.n % kTrellisTileRows != 0 || w.k % kTrellisTileRows != 0)) {
+        throw std::invalid_argument(std::string(label) +
+                                    ": expected an STQ matrix with its RPBH input basis");
     }
 }
 
@@ -289,6 +319,46 @@ void bf16_project(const Tensor& x, const GgufProduct& p, WorkspaceArena& workspa
     gguf::store_plane(static_cast<const float*>(plane.data), w.n, w.n, t, output(p, 0), stream);
 }
 
+// Workspace of stq_project for matrices of up to `rows` rows, 0 where every product is `whole`
+// (GgufShape). One FP32 plane serves a product, stq_project's own or orbit_project's.
+std::size_t stq_project_bytes(std::int32_t rows, std::int32_t k, std::int32_t max_tokens) {
+    if (rows == 0) { return orbit_workspace_bytes(0, k, max_tokens); }
+    WorkspaceLayoutBuilder layout;
+    (void)layout.alloc_bytes(std::size_t(rows) * std::min(max_tokens, kOrbitPlaneColumns) *
+                             sizeof(float));
+    (void)layout.alloc_bytes(orbit_workspace_bytes(0, k, max_tokens));
+    return std::max(layout.peak_bytes(1), orbit_workspace_bytes(rows, k, max_tokens));
+}
+
+// Consecutive products of STQ matrices, whose activation is turned and quantized once a basis. A
+// product with a gate goes through an FP32 plane that its epilogue stores.
+void stq_project(const Tensor& x, std::span<const GgufProduct> products, WorkspaceArena& workspace,
+                 cudaStream_t stream) {
+    const auto plain = [](const GgufProduct& p) { return p.epilogue != GgufEpilogue::GateProduct; };
+    for (std::size_t at = 0; at < products.size();) {
+        std::vector<OrbitProduct> together;
+        for (; at < products.size() && plain(products[at]); ++at) {
+            together.push_back({products[at].weight, output(products[at], 0)});
+        }
+        if (!together.empty()) {
+            orbit_project(x, together, workspace, stream);
+            continue;
+        }
+        const GgufProduct& p = products[at++];
+        const Weight& w      = *p.weight;
+        auto scope           = workspace.scope();
+        const auto columns   = std::min<std::int32_t>(x.ne[1], kOrbitPlaneColumns);
+        auto* plane          = static_cast<float*>(
+            workspace.alloc_bytes(std::size_t(w.n) * columns * sizeof(float)).data);
+        for (std::int32_t first = 0; first < x.ne[1]; first += columns) {
+            const auto n = std::min<std::int32_t>(x.ne[1] - first, columns);
+            Tensor rows(plane, DType::FP32, {w.n, n});
+            orbit_linear(x.slice(1, first, n), w, rows, workspace, stream);
+            gguf::store_plane(plane, w.n, w.n, n, output(p, first), stream);
+        }
+    }
+}
+
 // Whether the product's vector kernel at t columns reads the transposed activation (PTQ1_0's lane
 // kernel).
 bool transposed(const Weight& w, std::int32_t t) {
@@ -364,21 +434,23 @@ std::size_t gguf_project_workspace_bytes(std::span<const GgufShape> shapes,
     }
     const std::int32_t k = shapes.front().k;
     std::vector<GgufShape> blocks;
-    std::size_t bf16 = 0;
+    std::size_t others = 0;
     for (const GgufShape& shape : shapes) {
-        if (shape.qtype != QType::BF16) {
+        const bool stq = is_stq(shape.qtype);
+        if (shape.qtype != QType::BF16 && !stq) {
             blocks.push_back(shape);
             continue;
         }
         if (shape.rows <= 0 || shape.k != k || k <= 0) {
             throw std::invalid_argument("gguf workspace: unsupported product geometry");
         }
-        bf16 = std::max(bf16, bf16_project_bytes(shape.rows, k, min_tokens, max_tokens));
+        others = std::max(others, stq ? stq_project_bytes(shape.whole ? 0 : shape.rows, k, max_tokens)
+                                      : bf16_project_bytes(shape.rows, k, min_tokens, max_tokens));
     }
     if (blocks.size() != shapes.size()) {
         return blocks.empty()
-                   ? bf16
-                   : std::max(bf16, gguf_project_workspace_bytes(blocks, min_tokens, max_tokens));
+                   ? others
+                   : std::max(others, gguf_project_workspace_bytes(blocks, min_tokens, max_tokens));
     }
     std::vector<int> layouts;
     std::size_t rows = 0;
@@ -539,18 +611,28 @@ void gguf_project(const Tensor& x, std::span<const GgufProduct> products,
     require_activation(x, "gguf product");
     if (products.empty()) { return; }
     for (const auto& p : products) { require_product(x, p); }
-    const auto dense = [](const GgufProduct& p) { return p.weight->qtype == QType::BF16; };
-    if (std::any_of(products.begin(), products.end(), dense)) {
-        // In the caller's order, which a gate plane needs: each BF16 matrix alone, the GGUF ones
-        // between two of them together.
+    enum class Kind { Blocks, Bf16, Stq };
+    const auto kind = [](const GgufProduct& p) {
+        return p.weight->qtype == QType::BF16 ? Kind::Bf16
+               : is_stq(p.weight->qtype)      ? Kind::Stq
+                                              : Kind::Blocks;
+    };
+    if (std::any_of(products.begin(), products.end(),
+                    [&](const GgufProduct& p) { return kind(p) != Kind::Blocks; })) {
+        // In the caller's order, which a gate plane needs: each BF16 matrix alone, neighbours in
+        // GGUF blocks together, and so STQ ones.
         for (std::size_t at = 0; at < products.size();) {
-            if (dense(products[at])) {
-                bf16_project(x, products[at++], workspace, stream);
-                continue;
-            }
+            const Kind mine = kind(products[at]);
             std::size_t end = at + 1;
-            while (end < products.size() && !dense(products[end])) { ++end; }
-            gguf_project(x, products.subspan(at, end - at), workspace, stream, quantized_x);
+            while (mine != Kind::Bf16 && end < products.size() && kind(products[end]) == mine) {
+                ++end;
+            }
+            const auto run = products.subspan(at, end - at);
+            switch (mine) {
+            case Kind::Bf16: bf16_project(x, run.front(), workspace, stream); break;
+            case Kind::Stq: stq_project(x, run, workspace, stream); break;
+            case Kind::Blocks: gguf_project(x, run, workspace, stream, quantized_x); break;
+            }
             at = end;
         }
         return;
@@ -782,6 +864,10 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
     Weight up_rows;
     if (up == nullptr) {
         if (gate.n != 2 * rows) { throw std::invalid_argument("gguf swiglu: parent is not [gate; up]"); }
+        if (is_stq(gate.qtype)) {
+            orbit_swiglu(x, gate, out, workspace, stream, activation);
+            return;
+        }
         const QType type[] = {gate.qtype};
         if (gate.qtype != QType::BF16 &&
             (t <= gguf::vector_columns(gguf_type(gate.qtype)) ||
@@ -838,6 +924,10 @@ void gguf_embedding(const Weight& table, const Tensor& ids, Tensor& out, cudaStr
 void table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, float* out,
                 std::int64_t stride, cudaStream_t stream) {
     require_matrix(table, "gguf table");
+    if (is_stq(table.qtype)) {
+        orbit_table_rows(table, ids, n, out, stride, stream);
+        return;
+    }
     if (table.qtype == QType::BF16) {
         gguf::bf16_rows(static_cast<const __nv_bfloat16*>(table.qdata), table.k, ids, n, out,
                         stride, stream);
@@ -850,6 +940,10 @@ void table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, fl
 void table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, __nv_bfloat16* out,
                 std::int64_t stride, cudaStream_t stream) {
     require_matrix(table, "gguf table");
+    if (is_stq(table.qtype)) {
+        orbit_table_rows(table, ids, n, out, stride, stream);
+        return;
+    }
     if (table.qtype == QType::BF16) {
         gguf::bf16_rows(static_cast<const __nv_bfloat16*>(table.qdata), table.k, ids, n, out,
                         stride, stream);

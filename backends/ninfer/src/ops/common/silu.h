@@ -87,6 +87,32 @@ NINFER_SILU_HD float exp(float y) {
 
 namespace ninfer::ops {
 
+NINFER_SILU_HD float portable_div(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    return __fdiv_rn(a, b);
+#else
+    return a / b;
+#endif
+}
+
+// Cephes' odd polynomial below 0.625, 1 - 2 / (e^(2|x|) + 1) above.
+NINFER_SILU_HD float portable_tanh(float x) {
+    namespace s   = silu_detail;
+    const float a = x < 0.0F ? -x : x;
+    if (a != a) { return x; }
+    if (a < 0.625F) {
+        const float z = s::mul(x, x);
+        float p       = s::fma(-5.70498872745e-3F, z, 2.06390887954e-2F);
+        p             = s::fma(p, z, -5.37397155531e-2F);
+        p             = s::fma(p, z, 1.33314422036e-1F);
+        p             = s::fma(p, z, -3.33332819422e-1F);
+        return s::fma(s::mul(p, z), x, x);
+    }
+    // e^(2|x|) is +inf from |x| near 44.4, where the quotient is 0 and tanh 1.
+    const float y = s::add(1.0F, -portable_div(2.0F, s::add(s::exp(s::mul(2.0F, a)), 1.0F)));
+    return x < 0.0F ? -y : y;
+}
+
 NINFER_SILU_HD float portable_silu(float x) {
 #if defined(__CUDA_ARCH__)
     return __fdiv_rn(x, silu_detail::add(1.0F, silu_detail::exp(-x)));

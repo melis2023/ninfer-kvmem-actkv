@@ -34,6 +34,13 @@ void require_gguf(const Weight& w, const char* label);
 // Whether a GGUF family runs a matrix of this format: a GGUF block format or BF16.
 [[nodiscard]] bool gguf_or_bf16(QType format) noexcept;
 
+// Whether the GGUF product path runs a matrix of this format: a GGUF block format, BF16 or STQ.
+[[nodiscard]] bool block_product_format(QType format) noexcept;
+// Stored bytes of one row of `w`, in any of those formats, without an STQ row's norm.
+[[nodiscard]] std::int64_t row_bytes(const Weight& w);
+// Rows [first, first + n) of `w`, in any of those formats: of an STQ matrix, whole 16-row tiles.
+[[nodiscard]] Weight matrix_rows(const Weight& w, std::int32_t first, std::int32_t n);
+
 enum class GgufEpilogue {
     Store,       // out = W x
     Accumulate,  // out += W x
@@ -63,6 +70,8 @@ struct GgufShape {
     QType qtype       = QType::GGUF_Q8_0;
     std::int32_t rows = 0;
     std::int32_t k    = 0;
+    // The product stores every row of its output, unscaled: an STQ one then takes no FP32 plane.
+    bool whole = false;
 };
 
 // Transient bytes gguf_project needs for these products (one K) at every width in

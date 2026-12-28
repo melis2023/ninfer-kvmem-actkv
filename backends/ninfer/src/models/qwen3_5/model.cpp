@@ -19,6 +19,10 @@ Model::Model(Config config, LoadOptions options, ModelWeights weights,
 
 Model::~Model() = default;
 
+RpbhInput Model::rpbh_input(const WeightUse& use, std::size_t rank) const {
+    return use.rpbh ? replicas_.rpbh_input(bound_, *use.rpbh, rank) : RpbhInput{};
+}
+
 ops::WeightInput Model::input(WeightUseId id) const {
     const auto& parameter = weight(id.parameter);
     const auto& use       = parameter.uses.at(id.use_index);
@@ -30,6 +34,7 @@ ops::WeightInput Model::input(WeightUseId id) const {
     if (use.input_columns) {
         result.input_columns = replicas_.on_rank(bound_, *use.input_columns, parameter.rank);
     }
+    if (use.rpbh) { result.rpbh = rpbh_input(use, parameter.rank); }
     return result;
 }
 
@@ -58,6 +63,7 @@ ops::WeightInput Model::rotated_input(WeightUseId id) const {
     if (use.input_columns) {
         result.input_columns = replicas_.on_rank(bound_, *use.input_columns, parameter.rank);
     }
+    if (use.rpbh) { result.rpbh = rpbh_input(use, parameter.rank); }
     return result;
 }
 

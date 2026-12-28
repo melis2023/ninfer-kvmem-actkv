@@ -35,6 +35,8 @@ std::int32_t dimension(std::uint64_t n) {
 
 std::uint64_t word_bytes(QType format) {
     switch (format) {
+    case QType::INT8:
+        return 1;
     case QType::BF16:
     case QType::FP16:
     case QType::UINT16:
@@ -43,7 +45,8 @@ std::uint64_t word_bytes(QType format) {
     case QType::INT32:
         return 4;
     default:
-        throw std::invalid_argument("direct weight requires BF16, FP16, UINT16, FP32 or INT32");
+        throw std::invalid_argument(
+            "direct weight requires BF16, FP16, UINT16, FP32, INT32 or INT8");
     }
 }
 
@@ -55,6 +58,8 @@ DType direct_dtype(QType format) {
         return DType::FP32;
     case QType::INT32:
         return DType::I32;
+    case QType::INT8:
+        return DType::I8;
     case QType::FP16:
         return DType::FP16;
     default:
@@ -174,6 +179,20 @@ WeightGeometry weight_geometry(QType format, QuantLayout layout,
         out.code_bytes_per_row = mul(k / block.elements, block.bytes);
         out.code_bytes         = mul(n, out.code_bytes_per_row);
         out.scale_offset       = out.code_bytes;
+    } else if (layout == QuantLayout::TrellisTiles) {
+        // A row's share of its tiles is whole bytes: at 1.75 bits of two tiles, at 1.125 of four.
+        if (!is_stq(format) || n % kTrellisTileRows || k % kTrellisTileRows ||
+            mul(k, stq_rate(format)) % 128) {
+            throw std::invalid_argument(
+                "TrellisTiles requires STQ weights over whole 16 x 16 tiles, as many as give a row "
+                "whole bytes");
+        }
+        out.group_size = k;
+        // A row's share of the tiles of its 16 rows: whole tiles start on a multiple of 16 rows.
+        out.code_bytes_per_row  = mul(k, stq_rate(format)) / 128;
+        out.scale_bytes_per_row = 2;
+        out.code_bytes          = mul(n, out.code_bytes_per_row);
+        out.scale_offset        = aligned(out.code_bytes, 256);
     } else if (layout == QuantLayout::RowScale) {
         if (format != QType::FP8_E4M3FN_ROW_BF16) {
             throw std::invalid_argument("RowScale requires row-scaled FP8");
@@ -291,6 +310,10 @@ WeightRowPlanes weight_row_planes(const WeightRegion& region) {
     if (g.layout == QuantLayout::RowSplitPanel && out.row_begin % kRowSplitPanelRows) {
         throw std::invalid_argument("panel-major row slice must begin on a panel boundary");
     }
+    if (g.layout == QuantLayout::TrellisTiles &&
+        (out.row_begin % kTrellisTileRows || out.row_count % kTrellisTileRows)) {
+        throw std::invalid_argument("a row slice of trellis tiles takes whole 16-row tiles");
+    }
     out.code_row_bytes  = g.code_bytes_per_row;
     out.high_row_bytes  = g.high_bytes_per_row;
     out.scale_row_bytes = g.scale_bytes_per_row;
@@ -379,7 +402,7 @@ Weight native_weight(const WeightView& view, float input_divisor, bool expert_ba
         out.scale_nb[0]                = scale_bytes;
         out.scale_nb[1]                = static_cast<std::int64_t>(g.scale_bytes_per_row);
         out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.n;
-    } else if (g.layout == QuantLayout::RowScale) {
+    } else if (g.layout == QuantLayout::RowScale || g.layout == QuantLayout::TrellisTiles) {
         out.scale_dtype = DType::BF16;
         out.scale_ne[0] = out.n;
         out.scale_nb[0] = 2;

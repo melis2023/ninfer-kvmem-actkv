@@ -135,12 +135,24 @@ SingleProjectionWeight single(std::span<const WeightInput> inputs) {
                 "an input gather must be INT32 [K]");
         result.weight.input_columns = static_cast<const std::int32_t*>(columns.data);
     }
+    const RpbhInput& basis = inputs.front().rpbh;
+    for (const auto& input : inputs) {
+        require(input.rpbh == basis, "fused projection rows must share one RPBH input basis");
+    }
+    require(is_stq(result.weight.qtype) == (basis.permutation != nullptr),
+            "an STQ matrix requires an RPBH input basis, and no other matrix takes one");
+    result.weight.rpbh = basis;
     return result;
 }
 
 bool gguf_parent(const WeightInput& input) {
     return !input.weight.parts.empty() && input.weight.parts.front().parent != nullptr &&
            is_gguf(input.weight.parts.front().parent->geometry.format);
+}
+
+bool stq_parent(const WeightInput& input) {
+    return !input.weight.parts.empty() && input.weight.parts.front().parent != nullptr &&
+           is_stq(input.weight.parts.front().parent->geometry.format);
 }
 
 // The parts of an input projection, one per logical input: GGUF parts, merged where consecutive
@@ -151,16 +163,35 @@ PartProjectionWeights part_projection(std::span<const WeightInput> inputs,
                                       std::span<const std::int32_t> rows) {
     PartProjectionWeights result;
     const bool gguf = gguf_parent(inputs.front());
+    const bool stq  = stq_parent(inputs.front());
     for (std::size_t i = 0; i < inputs.size(); ++i) {
-        require(gguf_parent(inputs[i]) == gguf, "input projection: parts cannot mix formats");
+        require(gguf_parent(inputs[i]) == gguf && stq_parent(inputs[i]) == stq,
+                "input projection: parts cannot mix formats");
         auto part = single(inputs.subspan(i, 1));
-        if (!gguf) { result.policy = part.policy; }
+        if (!gguf && !stq) { result.policy = part.policy; }
         if (gguf && !result.parts.empty()) {
             auto& last = result.parts.back();
             const auto block = gguf_block_shape(last.weight.qtype);
             const std::int64_t row_bytes = std::int64_t(last.weight.k / block.elements) * block.bytes;
             const auto* end = static_cast<const std::byte*>(last.weight.qdata) + last.weight.n * row_bytes;
             if (part.weight.qtype == last.weight.qtype && part.weight.qdata == end &&
+                outputs[i] == last.output && rows[i] == last.row + last.weight.n) {
+                last.weight.n += part.weight.n;
+                last.weight.shape[0] = last.weight.padded_shape[0] = last.weight.n;
+                continue;
+            }
+        }
+        if (stq && !result.parts.empty()) {
+            auto& last       = result.parts.back();
+            const auto after = [&](const void* plane, std::int64_t row_bytes) {
+                return static_cast<const std::byte*>(plane) +
+                       std::int64_t(last.weight.n) * row_bytes;
+            };
+            const std::int64_t row = stq_row_bytes(last.weight.qtype, last.weight.k);
+            if (part.weight.qtype == last.weight.qtype &&
+                part.weight.rpbh == last.weight.rpbh &&
+                part.weight.qdata == after(last.weight.qdata, row) &&
+                part.weight.scales == after(last.weight.scales, 2) &&
                 outputs[i] == last.output && rows[i] == last.row + last.weight.n) {
                 last.weight.n += part.weight.n;
                 last.weight.shape[0] = last.weight.padded_shape[0] = last.weight.n;
@@ -206,8 +237,9 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
                               !joins(inputs.last<2>());
     const bool share = dense_share || attention_share || whole_pieces;
     require(dense || moe || share, "input projection: unsupported logical projection geometry");
-    if (std::any_of(inputs.begin(), inputs.end(), gguf_parent) || share) {
-        require(dense || share, "input projection: GGUF parts need the dense geometry");
+    if (std::any_of(inputs.begin(), inputs.end(), gguf_parent) ||
+        std::any_of(inputs.begin(), inputs.end(), stq_parent) || share) {
+        require(dense || share, "input projection: GGUF and STQ parts need the dense geometry");
         const auto q = static_cast<std::int32_t>(matrix(inputs[0])[0]);
         const auto k = static_cast<std::int32_t>(matrix(inputs[1])[0]);
         if (attention) {

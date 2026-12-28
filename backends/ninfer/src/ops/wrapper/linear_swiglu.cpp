@@ -13,6 +13,7 @@
 #include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/linear/sm70/sm70_integer.h"
 #include "ops/linear/sm70/sm70_project.h"
+#include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear/t5/t5_project.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
@@ -160,6 +161,13 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
                                                    std::int32_t min_tokens,
                                                    std::int32_t max_tokens) {
     validate_policy(policy);
+    if (is_stq(qtype)) {
+        if (min_tokens <= 0 || max_tokens < min_tokens || (gate_up_rows % 2) != 0) {
+            throw std::invalid_argument(
+                "linear_swiglu workspace: invalid profile or token interval");
+        }
+        return detail::orbit_workspace_bytes(gate_up_rows, input_rows, max_tokens);
+    }
     const auto routes = [&](std::int32_t lo, std::int32_t hi) {
         return linear_swiglu_route_workspace_bytes(qtype, gate_up_rows, input_rows, policy, lo, hi);
     };
@@ -191,6 +199,10 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
     if (is_gguf(gate_up_weight.qtype)) {
         detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream,
                             gguf::GateActivation::Silu, vector_input);
+        return;
+    }
+    if (is_stq(gate_up_weight.qtype)) {
+        detail::orbit_swiglu(x, gate_up_weight, out, ws, stream);
         return;
     }
     const bool large_shape = x.ne[0] == 5120 && out.ne[0] == 17408 && gate_up_weight.n == 34816 &&

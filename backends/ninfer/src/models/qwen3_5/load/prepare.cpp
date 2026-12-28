@@ -18,6 +18,12 @@
 #include <vector>
 
 namespace ninfer::models::qwen3_5::loading {
+// The auxiliaries of an STQ matrix's Use: the input basis of Weight::rpbh.
+constexpr std::string_view kRpbhPermutation    = "rpbh_permutation";
+constexpr std::string_view kRpbhSigns          = "rpbh_signs";
+constexpr std::string_view kActivationCodebook = "activation_codebook";
+constexpr std::string_view kActivationCodes    = "activation_codes";
+
 #if defined(NINFER_SM8X_COMPAT)
 namespace {
 
@@ -609,6 +615,10 @@ std::vector<bool> Bindings::row_ends(const std::string& name, const artifact::Sh
 void Bindings::add_uses(PendingWeight& pending, const std::string& name,
                         const std::vector<std::string>& inputs, bool whole_gathers,
                         bool whole_signs) {
+    const auto& parts = pending.reference.binding.parts;
+    const bool stq    = std::any_of(parts.begin(), parts.end(), [&](const auto& part) {
+        return is_stq(binder.reader().geometry(part.object).format);
+    });
     for (const auto& input : inputs) {
         const auto& use = binder.use(name, input);
         if (!use.activation_policy) {
@@ -622,7 +632,8 @@ void Bindings::add_uses(PendingWeight& pending, const std::string& name,
             break;
         case artifact::ActivationPolicy::AllowA8:
             result.policy = ops::LinearPolicy::AllowA8;
-            ++tally_.stored_a8;
+            // STQ's INT8 activations are part of the format: the build has nothing to demote.
+            if (!stq) { ++tally_.stored_a8; }
             break;
         case artifact::ActivationPolicy::AllowA4:
             result.policy = ops::LinearPolicy::AllowA4;
@@ -665,6 +676,16 @@ void Bindings::add_uses(PendingWeight& pending, const std::string& name,
                     input_columns(binding, pending.reference.shape[1], name + "@" + input);
                 continue;
             }
+            if (role == kRpbhPermutation || role == kRpbhSigns || role == kActivationCodebook ||
+                role == kActivationCodes) {
+                if (result.rpbh) { continue; }
+                if (pending.reference.shape.size() != 2) {
+                    throw artifact::ArtifactError(name + "@" + input +
+                                                  ": an RPBH input basis requires a matrix");
+                }
+                result.rpbh = rpbh(use, pending.reference.shape[1], name + "@" + input);
+                continue;
+            }
             if (role != "activation_input_divisor") {
                 throw artifact::ArtifactError(name + "@" + input + ": unknown auxiliary " + role);
             }
@@ -674,6 +695,16 @@ void Bindings::add_uses(PendingWeight& pending, const std::string& name,
                                               ": activation divisor must be positive finite FP32");
             }
             result.activation_input_divisor = value;
+        }
+        if (use.auxiliaries.contains("hadamard_signs") && result.rpbh) {
+            throw artifact::ArtifactError(name + "@" + input +
+                                          ": a matrix takes its input in one basis, Hadamard signs "
+                                          "or RPBH tables");
+        }
+        if (stq != result.rpbh.has_value()) {
+            throw artifact::ArtifactError(name + "@" + input +
+                                          ": an STQ matrix requires an RPBH input basis, and no "
+                                          "other matrix takes one");
         }
         pending.uses.push_back(std::move(result));
     }
@@ -732,6 +763,119 @@ WeightId Bindings::input_columns(const artifact::Binding& binding, std::uint64_t
     weights.push_back(std::move(pending));
     columns_.emplace(std::move(key), id);
     return id;
+}
+
+WeightId Bindings::rpbh_table(const artifact::Binding& binding, QType format,
+                              const std::string& use) {
+    if (binding.parts.size() != 1 ||
+        binding.elements != binder.reader().geometry(binding.parts.front().object).elements) {
+        throw artifact::ArtifactError(use + ": a table of an input basis is one whole object");
+    }
+    const auto object = binding.parts.front().object;
+    const std::pair key{std::string(artifact::object_id(binder.reader().directory().object(object))),
+                        format};
+    if (const auto found = tables_.find(key); found != tables_.end()) { return found->second; }
+    // Matrices that store equal tables of their own share the first one's: an input that several of
+    // them read is then turned and quantized once (RpbhInput's comparison).
+    const auto stored = binder.values(binding, format).data;
+    std::string content(reinterpret_cast<const char*>(stored.data()), stored.size());
+    for (const auto extent : binder.reader().geometry(object).shape) {
+        content += "|" + std::to_string(extent);
+    }
+    const auto [same, first] =
+        table_contents_.try_emplace({std::move(content), format}, WeightId{weights.size()});
+    if (!first) {
+        tables_.emplace(key, same->second);
+        return same->second;
+    }
+    PendingWeight pending;
+    pending.reference =
+        binder.binding("rpbh/" + std::to_string(tables_.size()), binding,
+                       binder.reader().geometry(object).shape, artifact::Residency::Device, format);
+    pending.source_objects.push_back(key.first);
+    const WeightId id{weights.size()};
+    weights.push_back(std::move(pending));
+    tables_.emplace(key, id);
+    return id;
+}
+
+std::optional<RpbhUse> Bindings::input_basis(const std::string& name, const std::string& input,
+                                             std::uint64_t width) {
+    const auto& use = binder.use(name, input);
+    if (!use.auxiliaries.contains(std::string(kRpbhPermutation))) { return std::nullopt; }
+    return rpbh(use, width, name + "@" + input);
+}
+
+std::optional<RpbhUse> Bindings::table_basis(const std::string& name, std::uint64_t width) {
+    if (!binder.reader().directory().uses.contains({name, "text/token_row"})) {
+        return std::nullopt;
+    }
+    return input_basis(name, "text/token_row", width);
+}
+
+RpbhUse Bindings::rpbh(const artifact::Use& stored, std::uint64_t width, const std::string& use) {
+    const auto refuse = [&](const std::string& what) {
+        throw artifact::ArtifactError(use + ": " + what);
+    };
+    const auto role = [&](std::string_view name) -> const artifact::Binding* {
+        const auto found = stored.auxiliaries.find(name);
+        return found == stored.auxiliaries.end() ? nullptr : &found->second;
+    };
+    const auto* permutation = role(kRpbhPermutation);
+    const auto* signs       = role(kRpbhSigns);
+    const auto* codebook    = role(kActivationCodebook);
+    const auto* codes       = role(kActivationCodes);
+    if (permutation == nullptr || signs == nullptr || (codebook == nullptr) != (codes == nullptr)) {
+        refuse("an RPBH input basis needs its permutation and signs, and a codebook its codes");
+    }
+    RpbhUse out;
+    out.permutation   = rpbh_table(*permutation, QType::INT32, use);
+    out.signs         = rpbh_table(*signs, QType::INT8, use);
+    const auto& shape = at(out.permutation).reference.shape;
+    if (shape.size() != 3 || at(out.signs).reference.shape != shape || shape[0] > 2 ||
+        shape[1] * shape[2] != width || (shape[2] & (shape[2] - 1)) != 0) {
+        refuse("RPBH tables must be [rounds, K / block, block], one or two rounds of blocks of a "
+               "power of two over the input's K columns");
+    }
+    out.rounds = static_cast<std::int32_t>(shape[0]);
+    out.block  = static_cast<std::int32_t>(shape[2]);
+    if (checked_rotations_.emplace(out.permutation.index, out.signs.index).second) {
+        const auto order = binder.values(*permutation, QType::INT32).integers();
+        for (std::uint64_t round = 0; round < shape[0]; ++round) {
+            std::vector<bool> seen(width, false);
+            for (std::uint64_t i = 0; i < width; ++i) {
+                const auto column = order[round * width + i];
+                if (column < 0 || std::uint64_t(column) >= width || seen[column]) {
+                    refuse("an RPBH round must permute [0, K)");
+                }
+                seen[column] = true;
+            }
+        }
+        const auto values = binder.values(*signs, QType::INT8).data;
+        if (!std::all_of(values.begin(), values.end(), [](std::byte value) {
+                return value == std::byte{0x01} || value == std::byte{0xFF};
+            })) {
+            refuse("RPBH signs must be 1 or -1");
+        }
+    }
+    if (codebook == nullptr) { return out; }
+    out.codebook      = rpbh_table(*codebook, QType::FP32, use);
+    out.codes         = rpbh_table(*codes, QType::INT8, use);
+    const auto levels = codes->elements;
+    const auto values = binder.values(*codebook, QType::FP32).floats();
+    if (levels < 4 || levels > 64 || (levels & (levels - 1)) != 0 || values.size() != levels + 1 ||
+        !std::all_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); }) ||
+        !std::is_sorted(values.begin(), values.end() - 2)) {
+        refuse("an activation codebook must be 4 to 64 levels, a power of two, as their ascending "
+               "boundaries, the scale of the codes and the norm's epsilon");
+    }
+    out.levels     = static_cast<std::int32_t>(levels);
+    out.code_scale = values[levels - 1];
+    out.eps        = values[levels];
+    if (out.code_scale <= 0 || out.eps < 0) {
+        refuse("an activation codebook's scale must be positive and its epsilon not negative");
+    }
+    return out;
 }
 
 WeightId Bindings::gather_piece(const artifact::Binding& gather,

@@ -14,8 +14,9 @@
 //
 // The attention and fc2 matrices are MXFP8: each decodes exactly to BF16 rows in the workspace,
 // which ops::linear multiplies; fc1 is NVFP4 and the patch projection, the adapter and the
-// projection BF16, which ops::linear multiplies as stored. The attention runs in the dense flash
-// Op (16 heads of 96, no score matrix), the windows as its segments.
+// projection BF16, which ops::linear multiplies as stored. Any of them may be STQ instead, whose
+// product is the format's own. The attention runs in the dense flash Op (16 heads of 96, no score
+// matrix), the windows as its segments.
 //
 // The block matrices are resident on the device, or (Model::vision_overlay) they stay in pinned
 // host memory and pass through a window of two device slots: block i's go to slot i % 2 on a copy
@@ -31,6 +32,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <optional>
 #include <vector>
 
 namespace ninfer::models::muse_glimmer {
@@ -73,8 +76,16 @@ private:
         std::int64_t code_row = 0, scale_row = 0;
         int n = 0, k = 0;
     };
+    // An attention or fc2 matrix: MXFP8 planes or STQ rows.
+    struct Matrix {
+        Mxfp8 words;
+        std::optional<Weight> stq;
+    };
+    // Matrices of one input whose products lie one after the other in a row of FP32 values: STQ
+    // ones as they are stored, or the BF16 rows that MXFP8 ones decode to, as one matrix.
+    using Stack = std::vector<Weight>;
     struct Layer {
-        Mxfp8 query, key, value, output, fc2;
+        Matrix query, key, value, output, fc2;
         ops::SingleProjectionWeight fc1;
         const float *norm1_weight = nullptr, *norm1_bias = nullptr, *norm2_weight = nullptr,
                     *norm2_bias = nullptr, *query_bias = nullptr, *key_bias = nullptr,
@@ -95,8 +106,12 @@ private:
     // out FP32 [tokens][w.n] = w x for BF16 rows x [tokens][w.k].
     void linear(const __nv_bfloat16* x, int tokens, const ops::SingleProjectionWeight& w,
                 float* out, WorkspaceArena& workspace, cudaStream_t stream) const;
-    // `rows` rows of an MXFP8 matrix from row `first` decoded into BF16 rows at `out`.
-    static void decode(const Mxfp8& w, __nv_bfloat16* out, cudaStream_t stream);
+    // `parts`, all of one format, as products read them; decoded rows lie in `workspace`.
+    static Stack stack(std::initializer_list<const Matrix*> parts, WorkspaceArena& workspace,
+                       cudaStream_t stream);
+    // out FP32 [tokens][rows of the stack] = its matrices x for BF16 rows x [tokens][k].
+    void product(const Stack& stack, const __nv_bfloat16* x, int tokens, float* out,
+                 WorkspaceArena& workspace, cudaStream_t stream) const;
     // The softmax attention of n rows, every head: q, k and v BF16 in `rotated` [n][3 hidden], the
     // result BF16 into `out` [n][hidden]. Each row attends the rows of its window (`bounds`, device
     // I32 [windows + 1], the windows' first rows and n), or all n rows when `bounds` is null.

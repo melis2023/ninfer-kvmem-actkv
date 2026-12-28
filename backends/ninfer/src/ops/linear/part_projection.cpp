@@ -6,6 +6,7 @@
 #include "ninfer/ops/linear.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/sm70/sm70_project.h"
+#include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/t2/t2_a8.h"
 
 #include <algorithm>
@@ -36,6 +37,12 @@ bool t2_integer_parts(const PartProjectionWeights& weights, std::int32_t columns
     return true;
 }
 
+// Every part an STQ matrix: the parts read one quantisation of x.
+bool stq_parts(const PartProjectionWeights& weights) {
+    return std::all_of(weights.parts.begin(), weights.parts.end(),
+                       [](const auto& part) { return is_stq(part.weight.qtype); });
+}
+
 } // namespace
 
 bool gguf_parts(const PartProjectionWeights& weights) {
@@ -44,7 +51,7 @@ bool gguf_parts(const PartProjectionWeights& weights) {
     for (const auto& part : weights.parts) {
         if (is_gguf(part.weight.qtype) != gguf || (!gguf && !linear_part(part.weight.qtype))) {
             throw std::invalid_argument("a part projection takes all GGUF parts, or all BF16, "
-                                        "row-split, FP8 and NVFP4 parts");
+                                        "row-split, FP8, NVFP4 and STQ parts");
         }
     }
     return gguf;
@@ -67,6 +74,19 @@ void project_parts(const Tensor& x, const PartProjectionWeights& weights,
             products.push_back(product);
         }
         gguf_project(x, products, workspace, stream, vector_input);
+        return;
+    }
+    if (stq_parts(weights)) {
+        std::vector<OrbitProduct> products;
+        products.reserve(weights.parts.size());
+        for (const auto& part : weights.parts) {
+            Tensor& out = *outputs[static_cast<std::size_t>(part.output)];
+            OrbitProduct product{&part.weight, {}};
+            product.out.bf16          = static_cast<__nv_bfloat16*>(out.data) + part.row;
+            product.out.column_stride = out.ne[0];
+            products.push_back(product);
+        }
+        orbit_project(x, products, workspace, stream);
         return;
     }
     const std::int32_t columns = x.ne[1];
@@ -108,6 +128,11 @@ std::size_t project_parts_workspace_bytes(const PartProjectionWeights& weights,
             shapes.push_back({part.weight.qtype, part.weight.n, part.weight.k});
         }
         return gguf_project_workspace_bytes(shapes, min_tokens, max_tokens);
+    }
+    if (stq_parts(weights)) {
+        std::int32_t rows = 0;
+        for (const auto& part : weights.parts) { rows = std::max(rows, part.weight.n); }
+        return orbit_workspace_bytes(rows, weights.parts.front().weight.k, max_tokens);
     }
     std::size_t widest = 0;
     for (const auto& part : weights.parts) {

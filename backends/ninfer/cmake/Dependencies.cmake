@@ -114,6 +114,15 @@ add_subdirectory(third_party/llama-jinja EXCLUDE_FROM_ALL)
 # Tokenizer-aware grammar compiler and matcher behind structured (JSON) output.
 add_subdirectory(third_party/xgrammar EXCLUDE_FROM_ALL)
 
+# OrbitQuant's STQ library: RPBH rotation, activation quantization and the product of STQ tiles
+# (src/ops/linear/stq/sources.cmake compiles it). The variable names another copy of the library.
+set(NINFER_ORBITQUANT_STQ_DIR "${PROJECT_SOURCE_DIR}/third_party/orbitquant_stq" CACHE PATH
+    "OrbitQuant's orbitquant_stq library")
+if(NOT EXISTS "${NINFER_ORBITQUANT_STQ_DIR}/include/orbitquant/rpbh_cuda.h")
+  message(FATAL_ERROR "NINFER_ORBITQUANT_STQ_DIR (${NINFER_ORBITQUANT_STQ_DIR}) holds no "
+    "orbitquant_stq library with the RPBH rotation (include/orbitquant/rpbh_cuda.h)")
+endif()
+
 if(NINFER_BUILD_PRODUCT_SUPPORT)
   # cpp-httplib serves the HTTP API and fetches media URLs; Mbed TLS (cmake/NinferMbedTLS.cmake) is
   # its TLS backend. Every target that includes the header sees the same backend, so its classes

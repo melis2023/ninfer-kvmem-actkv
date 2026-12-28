@@ -32,6 +32,18 @@ std::vector<std::int32_t> HostValues::integers() const {
     return out;
 }
 
+std::vector<float> HostValues::floats() const {
+    if (format != QType::FP32 || data.size() != checked_mul(elements, 4, "FP32 values")) {
+        throw ArtifactError("table requires FP32 values");
+    }
+    std::vector<float> out;
+    out.reserve(static_cast<std::size_t>(elements));
+    for (std::size_t i = 0; i < elements; ++i) {
+        out.push_back(std::bit_cast<float>(read_u32_le(data.data() + i * 4)));
+    }
+    return out;
+}
+
 Binder::Binder(const Reader& reader)
     : reader_(reader), demands_(reader.directory().objects.size()) {}
 
@@ -277,6 +289,8 @@ HostValues Binder::values(const Binding& binding, std::optional<QType> format) {
         word_bytes = 2;
     } else if (out.format == QType::FP32 || out.format == QType::INT32) {
         word_bytes = 4;
+    } else if (out.format == QType::INT8) {
+        word_bytes = 1;
     } else {
         throw ArtifactError("owning Host values require a direct numeric format");
     }
