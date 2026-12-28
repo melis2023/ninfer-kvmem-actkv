@@ -156,7 +156,7 @@ physical_page = block_table[position >> 6];
 | 子模块分支 | `dflash2-kvmem-fixes-20261018` |
 | 子模块 HEAD | `e5f51918` |
 | 主仓库 | `fcef427` |
-| 新增 patch | `docs/patches/0006-*`（671.9 KB）、`0007-*`（14.3 KB） |
+| 新增 patch | 旧子模块补丁 0006/0007（旧补丁目录已清理） |
 | 备份 | `I:\llama\_backup\...-20261022-141003-pre-sm75`（7.325 GB） |
 | 服务 | 运行中（18200），build `e5f51918` |
 | 测试 | 64K 正常；256K NIAH 与 LongMemEval 未在本次移植后重跑 |
