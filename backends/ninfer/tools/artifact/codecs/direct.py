@@ -1,4 +1,4 @@
-"""Exact BF16, FP32, INT32, FP16 and UINT16 words in contiguous little-endian layout."""
+"""Exact BF16, FP32, INT32, FP16, UINT16 and INT8 words in contiguous little-endian layout."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ _DIRECT_DTYPES = {
     "int32": torch.int32,
     "fp16": torch.float16,
     "uint16": torch.uint16,
+    "int8": torch.int8,
 }
 
 

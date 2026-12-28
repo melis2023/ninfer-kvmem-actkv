@@ -58,6 +58,22 @@ struct ExpertBank {
     std::vector<const void*> device; // device aliases for host entries, if distinct
     // Where the experts with a null `host` lie in the files; empty when the block holds them all.
     std::span<const ExpertLocation> located;
+    // Per-expert bytes where experts differ in width (STQ); empty for a uniform bank.
+    std::vector<std::int64_t> sizes;
+
+    [[nodiscard]] std::int64_t bytes_of(std::size_t expert) const {
+        return sizes.empty() ? expert_bytes : sizes[expert];
+    }
+
+    [[nodiscard]] std::int64_t slot_bytes() const {
+        std::int64_t out = 0;
+        if (sizes.empty()) {
+            out = expert_bytes;
+        } else {
+            for (const std::int64_t size : sizes) { out = size > out ? size : out; }
+        }
+        return out;
+    }
 };
 
 struct ExpertCacheLayer {

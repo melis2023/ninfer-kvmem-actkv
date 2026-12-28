@@ -24,11 +24,7 @@ Beside `text`:
   bilinear position table), its 2 x 2 merge and adapter, and the projection to the text width. Its
   attention and fc2 matrices keep the checkpoint's MXFP8 codes and E8M0 scales, fc1 its NVFP4
   words; the patch embedding, position table, adapter and projection stay BF16, norms and biases
-  FP32. The tower reads Hugging Face safetensors: download the release from
-  https://modelscope.cn/models/meta-models/Muse-Glimmer-1.5-30B/files and take
-  model-00012-of-00012.safetensors, the twelfth of twelve shards, which holds every vision tensor
-  (model.vision_tower.*, model.vision_adapter.*, model.vision_projection.*); a llama.cpp mmproj
-  GGUF is not a vision source. The release's processor_config.json is stored as is.
+  FP32. The release's processor_config.json is stored as is.
 - `dflash2`: the release's DFlash2 drafter (`--source dflash2=DIR`, the safetensors directory of
   meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant): five sliding-window layers over the anchor
   and its masks, with a dynamic grouped convolution around each branch, a context ring projected
@@ -87,7 +83,8 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 from .gguf_blocks import (FLOAT_WORDS, bf16_source, block_source, matrix_multiplier, nvfp4_words)
 from .methods import cast_direct, import_encoded, mxfp8_absmax, nvfp4_absmax
 from .resources import token_domain
-from .sources.gguf import TYPE_BF16, GGUFFile
+from .rotated_gguf import HADAMARD_BLOCKS
+from .sources.gguf import TYPE_BF16, TYPE_F16, TYPE_F32, TYPE_TQ1_G, GGUFFile
 from .sources.logical import EncodedRows, LogicalSource, array_source
 from .sources.nvfp4 import Nvfp4Matrix
 from .sources.safetensors import SafetensorsSource, tensor_source
@@ -451,7 +448,55 @@ def gguf_values(gguf: GGUFFile, tensor: str, shape: tuple[int, ...]) -> LogicalS
                         .reshape(shape), tensor)
 
 
-def validate_gguf(gguf: GGUFFile, config: dict) -> None:
+def _scaled_hadamard(gguf: GGUFFile, layers: int, taken: set[str]) -> int:
+    """Check the complete scaled projection layout before discarding its implicit FWHT matrices."""
+    if not any(t.type_id == TYPE_TQ1_G or name.endswith((".in_scale", ".out_scale", ".hadamard"))
+               for name, t in gguf.tensors.items()):
+        return 0
+    transforms = ["token_embd", "output"] + [f"blk.{i}.attn_q" for i in range(layers)]
+    block = gguf.info("token_embd.hadamard").shape[0]
+    if block not in HADAMARD_BLOCKS:
+        raise ValueError(f"unsupported Hadamard block {block}")
+    # llama.cpp's FWHT takes the order from the tensor and computes 1/sqrt(order).
+    # Verify every entry at the tensor's precision. Arbitrary dense rotations are not FWHTs.
+    sylvester = np.ones((1, 1), dtype=np.int8)
+    while len(sylvester) < block:
+        sylvester = np.block([[sylvester, sylvester], [sylvester, -sylvester]])
+    expected = sylvester / np.sqrt(block)
+    for name in transforms:
+        key = name + ".hadamard"
+        info = gguf.info(key)
+        if (info.type_id not in (TYPE_F16, TYPE_F32) or info.shape != (block, block) or
+                not np.array_equal(gguf.read_direct(key), expected.astype(FLOAT_WORDS[info.type_id]))):
+            raise ValueError(f"{key}: expected a normalized Sylvester matrix of order {block}")
+        taken.add(key)
+    matrices = ["token_embd", "output"] + [
+        f"blk.{i}.{name}" for i in range(layers) for name in GGUF_MATRICES]
+    for matrix in matrices:
+        w = gguf.info(matrix + ".weight")
+        if w.type_name not in ("TQ1_G", "Q8_0", "Q4_0", "Q4_1") or w.shape[-1] % block:
+            raise ValueError(f"{matrix}: unsupported scaled Hadamard matrix {w.type_name} {w.shape}")
+        if matrix in ("token_embd", "output") and w.type_id == TYPE_TQ1_G:
+            raise ValueError(f"{matrix}: ternary vocabulary tables are not supported")
+        taken.add(matrix + ".in_scale")
+        if w.type_id == TYPE_TQ1_G:
+            taken.add(matrix + ".out_scale")
+    return block
+
+
+def _channel_scale(gguf: GGUFFile, key: str, size: int, select: RowMap | None = None):
+    info = gguf.info(key)
+    if info.type_id not in FLOAT_WORDS or info.shape != (size,):
+        raise ValueError(f"{key}: expected {size} floating-point channel scales")
+    value = gguf.read_direct(key)
+    if not np.isfinite(value).all():
+        raise ValueError(f"{key}: nonfinite channel scale")
+    if select is not None:
+        value = value[select(0, size)]
+    return array_source(torch.from_numpy(value.copy()), key)
+
+
+def validate_gguf(gguf: GGUFFile, config: dict) -> int:
     """The GGUF's metadata against the release's config, its query and key norms against the
     constants llama.cpp's exporter writes for them, and no tensor the recipe would leave out."""
 
@@ -492,9 +537,11 @@ def validate_gguf(gguf: GGUFFile, config: dict) -> None:
     taken |= {name.removesuffix(".weight") + factor for name in taken
               for factor in (".scale", ".input_scale")
               if matrix_multiplier(gguf, name) is not None}
+    block = _scaled_hadamard(gguf, config["num_hidden_layers"], taken)
     left = sorted(set(gguf.tensors) - taken - {"rope_freqs.weight"})
     if left:
         raise ValueError(f"{gguf.path}: unexpected tensors {left[:4]}")
+    return block
 
 
 # llama.cpp's names of a block's matrices and norms, and the release's.
@@ -736,7 +783,9 @@ def build_model(base: SafetensorsSource, *, vision: bool = False,
     if gguf is not None:
         if fractional:
             raise ValueError("a Muse Glimmer GGUF converts beside Meta's NVFP4 directory")
-        validate_gguf(gguf, config)
+        block = validate_gguf(gguf, config)
+        if block:
+            config["scaled_hadamard_block"] = block
     if fractional and vision:
         raise ValueError("The Muse Glimmer INT4 vision tower uses separate affine and INT8 weights")
     h, vocab, rows = config["hidden_size"], config["vocab_size"], config["padded_vocab_size"]
@@ -795,6 +844,13 @@ def build_model(base: SafetensorsSource, *, vision: bool = False,
             source = gguf_matrix(gguf, names[prefix], shape, select=select, rows=padded)
             fmt = "bf16" if source.read_encoded is None else source.read_encoded(0, 1).format
             add(name, (padded or shape[0], shape[1]), source, inputs, "text", fmt)
+            if block:
+                key = names[prefix].removesuffix(".weight")
+                add(name + "/in_scale", (shape[1],),
+                    _channel_scale(gguf, key + ".in_scale", shape[1]), (), "text", "fp32")
+                if fmt == "gguf_tq1_g":
+                    add(name + "/out_scale", (shape[0],),
+                        _channel_scale(gguf, key + ".out_scale", shape[0], select), (), "text", "fp32")
 
         def text_gain(name, tensor, shape, centered):
             add(name, shape, gguf_gain(gguf, names[tensor], shape), (), "text", "fp32")
@@ -971,7 +1027,9 @@ def _assign(model, recipe, stored: str, *, quantize: bool = False):
             # NVFP4 activations need the release's calibrated input scale.
             a4 = (fmt == "nvfp4" and name.startswith("text/layers/") and "/mlp/" in name and
                   parameter.source.input_divisor is not None)
-            policy = "AllowA8" if fmt.startswith("gguf_") else "AllowA4" if a4 else "A16Only"
+            scaled = model.config.get("scaled_hadamard_block") and name.startswith("text/")
+            policy = ("AllowA8" if fmt.startswith("gguf_") and not scaled else
+                      "AllowA4" if a4 else "A16Only")
             method = (import_encoded if parameter.source.read_encoded is not None else
                       {"nvfp4": nvfp4_absmax, "mxfp8": mxfp8_absmax}[fmt])
             recipe.assign(name, format=fmt, method=method, source=parameter.source,

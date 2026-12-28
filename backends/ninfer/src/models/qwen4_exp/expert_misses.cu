@@ -425,7 +425,7 @@ struct ExpertMisses::Impl {
                 throw std::invalid_argument("expert misses: invalid layer");
             }
             std::uint64_t bytes = 0;
-            for (const auto& p : layer.projections) { bytes += aligned(std::uint64_t(p.expert_bytes)); }
+            for (const auto& p : layer.projections) { bytes += aligned(std::uint64_t(p.slot_bytes())); }
             largest                = std::max(largest, bytes + kTail);
             largest_file           = std::max(largest_file, bytes);
             widest                 = std::max<std::uint64_t>(widest, layer.experts);
@@ -660,12 +660,13 @@ struct ExpertMisses::Impl {
     // read_files() brings its bytes; their place.
     std::byte* fetch(const MissLayer::Projection& projection, std::int32_t expert,
                      std::byte* file_staging, std::uint64_t& file_used) {
-        if (file_used + std::uint64_t(projection.expert_bytes) > file_half_bytes) {
+        const auto bytes = std::uint64_t(projection.bytes_of(expert));
+        if (file_used + bytes > file_half_bytes) {
             throw std::runtime_error("expert misses: file staging exhausted");
         }
         std::byte* const at = file_staging + file_used;
         reader->plan(projection.located[std::size_t(expert)], at, file_reads);
-        file_used += aligned(std::uint64_t(projection.expert_bytes));
+        file_used += aligned(bytes);
         return at;
     }
 
@@ -741,6 +742,7 @@ struct ExpertMisses::Impl {
     // copy-engine copy, or with `kernel` a segment of the request's next copy kernel launch.
     void queue_copy(Rank& rank, bool kernel, void* target, const void* source, std::uint64_t bytes,
                     cudaMemcpyKind kind) {
+        if (bytes == 0) { return; } // the up bank of STQ experts
         if (!kernel) {
             if (source != nullptr) {
                 CUDA_CHECK(cudaMemcpyAsync(target, source, std::size_t(bytes), kind, rank.copies));
@@ -1102,7 +1104,7 @@ struct ExpertMisses::Impl {
 
     static double expert_megabytes(const MissLayer& layer) {
         double bytes = 0;
-        for (const auto& p : layer.projections) { bytes += double(p.expert_bytes); }
+        for (const auto& p : layer.projections) { bytes += double(p.slot_bytes()); }
         return bytes / 1e6;
     }
 
@@ -1119,7 +1121,7 @@ struct ExpertMisses::Impl {
     // zeros after its down that the matrix kernel reads past a down row's end.
     static std::uint64_t staged_size(const MissLayer& layer) {
         std::uint64_t need = kTail;
-        for (const auto& p : layer.projections) { need += aligned(std::uint64_t(p.expert_bytes)); }
+        for (const auto& p : layer.projections) { need += aligned(std::uint64_t(p.slot_bytes())); }
         return need;
     }
 
@@ -1172,16 +1174,17 @@ struct ExpertMisses::Impl {
                                                static_cast<const void**>(t[2])};
         };
         for (int k = 0; k < 3; ++k) {
-            const auto& p = layer.projections[std::size_t(k)];
+            const auto& p     = layer.projections[std::size_t(k)];
+            const auto matrix = std::uint64_t(p.bytes_of(e));
             if (pinned) {
-                queue_copy(rank, kernel, slot[std::size_t(k)], pinned_source(p, e, kernel),
-                           std::uint64_t(p.expert_bytes), cudaMemcpyHostToDevice);
+                queue_copy(rank, kernel, slot[std::size_t(k)], pinned_source(p, e, kernel), matrix,
+                           cudaMemcpyHostToDevice);
             } else {
-                file_copies.push_back({slot[std::size_t(k)], fetch(p, e, file_staging, file_used),
-                                       std::uint64_t(p.expert_bytes)});
+                file_copies.push_back(
+                    {slot[std::size_t(k)], fetch(p, e, file_staging, file_used), matrix});
             }
             tables[std::size_t(k) * kMaxExperts + std::size_t(e)] = slot[std::size_t(k)];
-            bytes += std::uint64_t(p.expert_bytes);
+            bytes += matrix;
         }
         if (!pinned || stream) { file_admissions.push_back(e); }
         const auto own = tables_of(layer_index);
@@ -1203,25 +1206,23 @@ struct ExpertMisses::Impl {
                       const void** tables, std::uint64_t& bytes) {
         std::uint64_t offset = 0;
         for (int k = 0; k < 3; ++k) {
-            const auto& p  = layer.projections[std::size_t(k)];
-            std::byte* at  = target + offset;
+            const auto& p     = layer.projections[std::size_t(k)];
+            const auto matrix = std::uint64_t(p.bytes_of(e));
+            std::byte* at     = target + offset;
             if (const void* pinned = pinned_source(p, e, kernel)) {
-                queue_copy(rank, kernel, at, pinned, std::uint64_t(p.expert_bytes),
-                           cudaMemcpyHostToDevice);
+                queue_copy(rank, kernel, at, pinned, matrix, cudaMemcpyHostToDevice);
             } else if (!rank.window || cpu_source(p, e) != nullptr ||
                        !fetch_direct(rank, kernel, p, e, at)) {
                 // A request that filled the window reads the rest of its experts into the file
                 // staging, and one the locked block holds is copied there.
-                file_copies.push_back({at, fetch(p, e, file_staging, file_used),
-                                       std::uint64_t(p.expert_bytes)});
+                file_copies.push_back({at, fetch(p, e, file_staging, file_used), matrix});
             }
             if (k == 2) {
-                queue_copy(rank, kernel, at + p.expert_bytes, nullptr, kTail,
-                           cudaMemcpyHostToDevice);
+                queue_copy(rank, kernel, at + matrix, nullptr, kTail, cudaMemcpyHostToDevice);
             }
             tables[std::size_t(k) * kMaxExperts + std::size_t(e)] = at;
-            offset += aligned(std::uint64_t(p.expert_bytes));
-            bytes += std::uint64_t(p.expert_bytes);
+            offset += aligned(matrix);
+            bytes += matrix;
         }
     }
 

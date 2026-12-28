@@ -199,6 +199,10 @@ DenseWeights bind_dense_share(Bindings& b, std::uint64_t h, std::uint64_t interm
 MoeWeights bind_moe_share(Bindings& b, const TextConfig& config, const std::string& prefix,
                           std::size_t rank, const TensorShare& share) {
     const auto& moe = std::get<MoeConfig>(config.ffn);
+    if (b.binder.contains(prefix + "moe/experts/0/gate_up")) {
+        throw std::invalid_argument("--tensor-parallel does not divide the STQ experts of this "
+                                    "family");
+    }
     const auto p    = prefix + "moe/";
     const std::vector<std::string> input{prefix + "ffn_input"};
     const auto h      = config.hidden_size;
@@ -294,8 +298,27 @@ MoeWeights bind_moe(Bindings& b, const TextConfig& config, const std::string& pr
                            : b.expert_residency == ExpertResidency::Disk
                                ? artifact::Residency::Values
                                : artifact::Residency::Device;
+    const bool stq = b.binder.contains(p + "experts/0/gate_up");
+    if (stq) {
+        if (residency != artifact::Residency::Device) {
+            throw std::invalid_argument(p + ": STQ experts of this family stay on the GPU "
+                                            "(--expert-residency device)");
+        }
+        out.input_basis  = b.input_basis(p + "experts/0/gate_up", input, h);
+        out.middle_basis = b.input_basis(p + "experts/0/down", p + "experts/0/product", ir);
+        if (!out.input_basis || !out.middle_basis) {
+            throw artifact::ArtifactError(p + "experts/0: STQ experts need the RPBH tables of their "
+                                              "inputs in the Uses of expert 0");
+        }
+    }
     for (std::uint32_t e = 0; e < moe.num_experts; ++e) {
         const auto ep = p + "experts/" + std::to_string(e) + "/";
+        if (stq) {
+            const WeightId gate_up = b.parameter(ep + "gate_up", {2 * ir, h}, {}, {}, residency);
+            out.experts.push_back(
+                {gate_up, gate_up, b.parameter(ep + "down", {h, ir}, {}, {}, residency)});
+            continue;
+        }
         out.experts.push_back({b.parameter(ep + "gate", {ir, h}, {input}, {}, residency),
                                b.parameter(ep + "up", {ir, h}, {input}, {}, residency),
                                b.parameter(ep + "down", {h, ir}, {ep + "product"}, {}, residency)});
@@ -378,7 +401,10 @@ std::vector<WeightId> layer_weights(const BlockWeights& block) {
                                gdn.output});
     }
     const auto add_dense = [&](const DenseWeights& dense) {
-        out.insert(out.end(), {dense.gate, dense.up, dense.down});
+        out.push_back(dense.gate);
+        // An STQ expert's gate and up are one matrix.
+        if (dense.up != dense.gate) { out.push_back(dense.up); }
+        out.push_back(dense.down);
     };
     if (const auto* dense = std::get_if<DenseWeights>(&block.ffn)) {
         add_dense(*dense);
@@ -856,6 +882,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
         "text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {},
         options.embedding_residency == EmbeddingResidency::Host ? artifact::Residency::Mapped
                                                                 : artifact::Residency::Device);
+    out.token_basis = b.table_basis("text/token_embedding", config.hidden_size);
     std::vector<std::string> head_inputs{"text/final_hidden"};
     // A standalone DSpine drafter reads the head through the target's own use of it.
     if (options.speculative != SpeculativeBackend::None && !options.proposal_enabled() &&

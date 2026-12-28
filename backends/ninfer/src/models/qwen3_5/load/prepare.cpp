@@ -77,6 +77,12 @@ constexpr bool kFp8A8Sm89Built = true;
 constexpr bool kFp8A8Sm89Built = false;
 #endif
 
+[[noreturn]] void refuse_rpbh_columns(const std::string& name, const std::string& input) {
+    throw std::invalid_argument(name + "@" + input +
+                                ": an RPBH rotation mixes all columns of its input, so devices "
+                                "cannot divide them (tensor parallelism)");
+}
+
 // Only the GGUF linears read their input through a gather (Weight::input_columns): every other
 // format stores its columns in the logical order and has no route that applies one.
 void require_gguf_gather(const artifact::Binder& binder, const std::string& name,
@@ -222,6 +228,9 @@ WeightId Bindings::piece(const std::string& name, const artifact::Shape& shape,
             if (role == "input_columns") {
                 require_gguf_gather(binder, name, input);
                 gather = binding;
+            }
+            if (role == kRpbhPermutation && piece.cut == ParameterPiece::Cut::Columns) {
+                refuse_rpbh_columns(name, input);
             }
         }
     }
@@ -465,7 +474,8 @@ std::vector<WeightId> Bindings::joint_piece(std::span<const JointPart> parts, st
         if (!rows_cut) {
             for (const auto& input : part.inputs) {
                 for (const auto& [role, binding] : binder.use(part.name, input).auxiliaries) {
-                    if (role == "hadamard_signs" || role == "input_columns") {
+                    if (role == "hadamard_signs" || role == "input_columns" ||
+                        role == kRpbhPermutation) {
                         throw std::invalid_argument(part.name + "@" + input +
                                                     ": a joint column piece cannot cut a rotated "
                                                     "or gathered input");
@@ -543,6 +553,7 @@ std::vector<bool> Bindings::column_ends(const std::string& name, const artifact:
                 gather = binding;
             }
             if (role == "hadamard_signs") { unit = std::lcm<std::uint64_t>(unit, 1024); }
+            if (role == kRpbhPermutation) { refuse_rpbh_columns(name, input); }
         }
     }
     std::vector<bool> out(columns + 1, false);

@@ -1,4 +1,4 @@
-"""Interpret the current compressed-tensors FP8/NVFP4 fields and scale semantics.
+"""Interpret the current compressed-tensors FP8/NVFP4 fields and scale semantics, and OrbitQuant's.
 
 The matrix resolver also accepts direct tensors. Resolution remains lazy so a
 recipe can replace an unused checkpoint source before its weights are inspected.
@@ -14,6 +14,7 @@ from tools.artifact.codecs.fp8_row import validate_fp8_row_words
 
 from .logical import EncodedRows, LogicalSource
 from .nvfp4 import Nvfp4Matrix
+from .orbitquant import TILES, stq_format, stq_matrix_source
 from .safetensors import SafetensorsSource, tensor_source
 
 
@@ -89,6 +90,11 @@ def matrix_source(
     def resolve() -> LogicalSource:
         nonlocal resolved
         if resolved is None:
+            if store.has(prefix + TILES):
+                resolved = stq_matrix_source(
+                    store, prefix, shape, format or stq_format(store, prefix, shape)
+                )
+                return resolved
             if store.has(prefix + ".weight_scale_inv"):
                 if format is not None:
                     raise ValueError(f"{name}: block FP8 supports decoded values, not encoded row import")

@@ -73,6 +73,22 @@ struct MissLayer {
         // Empty keeps the existing behavior for cudaHostAlloc buffers and test fixtures.
         std::vector<const void*> device;
         std::span<const ExpertLocation> located; // disk experts: where each expert's bytes are
+        // Per-expert bytes where experts differ in width (STQ); empty for a uniform bank.
+        std::vector<std::int64_t> sizes;
+
+        [[nodiscard]] std::int64_t bytes_of(std::int32_t expert) const {
+            return sizes.empty() ? expert_bytes : sizes[std::size_t(expert)];
+        }
+
+        [[nodiscard]] std::int64_t slot_bytes() const {
+            std::int64_t out = 0;
+            if (sizes.empty()) {
+                out = expert_bytes;
+            } else {
+                for (const std::int64_t size : sizes) { out = size > out ? size : out; }
+            }
+            return out;
+        }
     };
     std::array<Projection, 3> projections;   // gate, up, down
     std::vector<float> expert_scales;        // optional FP32 [experts, 3], ordinary MoE products

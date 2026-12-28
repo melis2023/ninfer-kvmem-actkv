@@ -24,10 +24,16 @@ and an output head reduction):
 
 `HF_DIR` holds the release's `config.json`, `tokenizer.json`, `tokenizer_config.json`,
 `chat_template.jinja` and `generation_config.json` (no weights are read from it).
+
+`--source experts=FOLDER` takes the routed experts from OrbitQuant's calibration of the same model
+(`sources/orbitquant.py`, `ExpertPack`) in place of the GGUF's: STQ rows of 1 to 8 bits, of one
+width or of several in a layer, imported as stored. It needs the `orbitquant` package for the tables
+of the experts' input basis.
 """
 
 from __future__ import annotations
 
+from functools import cache
 import json
 import re
 import struct
@@ -38,11 +44,16 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import assign_matrix, expert_gate_up, fp32_source, matrix_source, table_digest
-from .methods import cast_direct, import_encoded
+from .gguf_blocks import (assign_matrix, expert_gate_up, fp32_source, matrix_source, refuse_rotated,
+                          table_digest, table_source as gguf_table_source,
+                          with_stored_experts)
+from .hy4_flash_dfly2 import add_dfly2, assign_dfly2, dfly2_config
+from .methods import cast_direct
+from .orbitquant import input_basis
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
 from .sources.logical import LogicalSource
+from .sources.orbitquant import ExpertPack
 from .ternary import rows
 
 ARCHITECTURES = ("HYV4FlashForConditionalGeneration", "HYV4FlashForCausalLM")
@@ -335,6 +346,7 @@ def _load_resources(root: Path, vocab: int, overrides: dict):
 
 
 def _matrix(gguf: Hy4GGUFShards, tensor: str, shape: tuple[int, int]) -> LogicalSource:
+    refuse_rotated(gguf.kv, tensor)
     return matrix_source(gguf.file(tensor), tensor, shape)
 
 
@@ -365,25 +377,56 @@ def _resolve_table_file(gguf: Hy4GGUFShards | None, engram: GGUFFile | None) -> 
 
 
 def table_source(table: GGUFFile, total_rows: int, head_dim: int) -> LogicalSource:
-    """The Engram table's rows as the GGUF stores them: ggml blocks, or BF16."""
+    """The Engram table's rows as the GGUF stores them: ggml blocks, BF16, or FP8 codes."""
 
-    return matrix_source(table, TABLE_TENSOR, (total_rows, head_dim))
+    return gguf_table_source(table, TABLE_TENSOR, (total_rows, head_dim))
+
+
+def _engram_config(config: dict, constants: dict) -> dict:
+    """The n-gram hash as the text component carries it."""
+    return {
+        "layers": constants["layers"],
+        "layer_rows": constants["layer_rows"],
+        "total_rows": constants["total_rows"],
+        "ngram_size": config["engram_max_ngram_size"],
+        "heads": config["engram_heads_per_ngram"],
+        "head_dim": config["engram_head_dim"],
+        "pad_id": constants["pad_id"],
+        "multipliers": constants["multipliers"],
+        "primes": constants["primes"],
+        "offsets": constants["offsets"],
+    }
 
 
 def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram"),
-                engram: GGUFFile | None = None, resource_overrides=None):
-    """Build Hy4-Flash's logical Model for `text`, `engram`, or `text,engram`."""
+                engram: GGUFFile | None = None, resource_overrides=None,
+                experts: ExpertPack | None = None, orbitquant=None, dfly2=None):
+    """Build Hy4-Flash's logical Model for `text`, `engram`, or `text,engram`, with `dfly2` beside
+    `text` its draft model from `dfly2` (hy4_flash_dfly2.DraftLayers). `experts` replaces the
+    GGUF's routed experts with OrbitQuant's STQ rows of the same model's; `orbitquant` holds every
+    tensor of the model in place of a GGUF (hy4_flash_orbitquant.OrbitQuantFolder)."""
 
     from .model import Model, Parameter
 
     selected = tuple(components)
-    if len(set(selected)) != len(selected) or set(selected) not in ({"text", "engram"}, {"text"}, {"engram"}):
-        raise ValueError("Hy4-Flash converts --components text,engram, text, or engram")
-    if "text" in selected and gguf is None:
+    if len(set(selected)) != len(selected) or set(selected) not in (
+            {"text", "engram"}, {"text"}, {"engram"}, {"text", "dfly2", "engram"}, {"text", "dfly2"}):
+        raise ValueError("Hy4-Flash converts --components text,engram, text, or engram, and dfly2 "
+                         "beside text")
+    if ("dfly2" in selected) != (dfly2 is not None):
+        raise ValueError("Hy4-Flash's draft model needs --components with dfly2 and "
+                         "--source dfly2=DRAFT.safetensors")
+    if "text" in selected and gguf is None and orbitquant is None:
         raise ValueError("--components with text requires --source gguf=SHARD1.gguf")
 
     config = text_config(base.config)
+    if gguf is not None:
+        config = with_stored_experts(config, gguf, P + "expert_count", "n_routed_experts",
+                                     "num_experts_per_tok")
     constants = validate(gguf, config) if gguf is not None else {}
+    if orbitquant is not None:
+        constants = orbitquant.engram_constants(base.config, config)
+        experts = orbitquant.experts
     has_engram = bool(config["engram_layer_ids"])
 
     comp_records: dict = {}
@@ -391,7 +434,12 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
     token_count = None
     special_ids = None
 
-    if has_engram:
+    if has_engram and orbitquant is not None:
+        comp_records["engram"] = {"config": {
+            "architectures": [TABLE_ARCHITECTURE], "model_type": "hy4_flash_engram",
+            **orbitquant.table(constants).config()}}
+        config["engram"] = _engram_config(config, constants)
+    elif has_engram:
         table_file = _resolve_table_file(gguf, engram)
         total_rows = constants["total_rows"] if constants else int(table_file.info(TABLE_TENSOR).shape[0])
         head_dim = config["engram_head_dim"]
@@ -408,18 +456,7 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
         }
         comp_records["engram"] = {"config": engram_cfg}
         if constants:
-            config["engram"] = {
-                "layers": constants["layers"],
-                "layer_rows": constants["layer_rows"],
-                "total_rows": total_rows,
-                "ngram_size": config["engram_max_ngram_size"],
-                "heads": config["engram_heads_per_ngram"],
-                "head_dim": head_dim,
-                "pad_id": constants["pad_id"],
-                "multipliers": constants["multipliers"],
-                "primes": constants["primes"],
-                "offsets": constants["offsets"],
-            }
+            config["engram"] = _engram_config(config, constants)
 
     if "text" in selected:
         refs, payloads, token_count, special_ids = _load_resources(
@@ -430,11 +467,18 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
             refs["engram_token_map"] = map_obj
             resources[map_obj] = np.ascontiguousarray(constants["token_map"], dtype="<i4").tobytes()
         comp_records["text"] = {"config": config, "resources": refs}
+    if dfly2 is not None:
+        comp_records["dfly2"] = {"config": dfly2_config(base.config, config), "target": "text"}
 
     model = Model(comp_records, resources=resources, token_count=token_count,
                   special_token_ids=special_ids)
 
-    if has_engram and "engram" in selected:
+    if has_engram and "engram" in selected and orbitquant is not None:
+        steps = orbitquant.table(constants)
+        for name in steps.TENSORS:
+            source = steps.source(name)
+            model.add(Parameter(f"engram/{name}", source.shape, source))
+    elif has_engram and "engram" in selected:
         table_file = _resolve_table_file(gguf, engram)
         total_rows = comp_records["engram"]["config"]["rows"]
         head_dim = config["engram_head_dim"]
@@ -444,7 +488,6 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
     if "text" not in selected:
         return model
 
-    assert gguf is not None
     h = config["hidden_size"]
     vocab = config["vocab_size"]
     hc = config["hc_mult"]
@@ -460,17 +503,19 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
     engram_set = set(config["engram_layer_ids"])
 
     def matrix(name: str, tensor: str | None, shape: tuple[int, int], inputs=(), source=None):
-        if source is not None:
-            model.add(Parameter(name, shape, source, inputs=tuple(inputs)))
-        else:
-            src = _matrix(gguf, tensor, shape)
-            model.add(Parameter(name, shape, src, inputs=tuple(inputs)))
+        if source is None:
+            source = (_matrix(gguf, tensor, shape) if orbitquant is None
+                      else orbitquant.matrix(tensor, shape))
+        model.add(Parameter(name, shape, source, inputs=tuple(inputs)))
 
     def vector(name: str, tensor: str, shape: tuple[int, ...]):
-        model.add(Parameter(name, shape, fp32_source(gguf.file(tensor), tensor, shape),
-                            direct_format="fp32"))
+        source = (fp32_source(gguf.file(tensor), tensor, shape) if orbitquant is None
+                  else orbitquant.vector(tensor, shape))
+        model.add(Parameter(name, shape, source, direct_format="fp32"))
 
-    matrix("text/token_embedding", "token_embd.weight", (vocab, h))
+    # STQ rows of the token table lie in the basis of its (hidden) columns, which their Use names.
+    matrix("text/token_embedding", "token_embd.weight", (vocab, h),
+           () if orbitquant is None else ("text/token_row",))
     matrix("text/output_head", "output.weight", (vocab, h), ("text/final_hidden",))
     vector("text/final_norm", "output_norm.weight", (h,))
     vector("text/hc_head_fn", "output_hc_fn.weight", (hc, hc * h))
@@ -502,8 +547,12 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
         matrix(a + "q_b", g + "attn_q_b.weight", (n_head * qk_dim, q_lora), (a + "q_a_out",))
         matrix(a + "kv_a_mqa", g + "attn_kv_a_mqa.weight", (kv_lora + qk_rope, h), (p + "attn_input",))
         vector(a + "kv_a_norm", g + "attn_kv_a_norm.weight", (kv_lora,))
-        matrix(a + "k_b", g + "attn_k_b.weight", (n_head * kv_lora, qk_nope))
-        matrix(a + "v_b", g + "attn_v_b.weight", (n_head * v_dim, kv_lora))
+        if orbitquant is None:
+            matrix(a + "k_b", g + "attn_k_b.weight", (n_head * kv_lora, qk_nope))
+            matrix(a + "v_b", g + "attn_v_b.weight", (n_head * v_dim, kv_lora))
+        else:  # the checkpoint's own: a head's key rows, then its value rows
+            matrix(a + "kv_b", g + "attn_kv_b.weight", (n_head * (qk_nope + v_dim), kv_lora),
+                   (a + "kv_latent",))
         matrix(a + "gate", g + "attn_gate.weight", (n_head * v_dim, h), (p + "attn_input",))
         matrix(a + "output", g + "attn_output.weight", (h, n_head * v_dim), (a + "gated_out",))
         vector(a + "sinks", g + "attn_sinks.weight", (n_head,))
@@ -542,30 +591,62 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
             s = w * config["n_shared_experts"]
             m = p + "moe/"
             vector(m + "router", g + "ffn_gate_inp.weight", (e, h))
-            if gguf.has(g + "exp_probs_b.bias"):
+            if orbitquant is not None or gguf.has(g + "exp_probs_b.bias"):
                 vector(m + "router_bias", g + "exp_probs_b.bias", (e,))
             matrix(m + "routed_down", g + "ffn_routed_down.weight", (lat, h), (m + "input",))
             matrix(m + "routed_up", g + "ffn_routed_up.weight", (h, lat), (m + "routed_out",))
-            for name, rows, source in expert_banks(gguf, i, e, w, lat):
-                matrix(m + name, None, (e * rows, lat), (m + "routed_in",), source)
-            matrix(m + "down", g + "ffn_down_exps.weight", (e * lat, w), (m + "product",))
+            if experts is not None:
+                matrix(m + "gate_up", None, (e * 2 * w, lat), (m + "routed_in",),
+                       experts.matrix(i, "gate_up", (e * 2 * w, lat)))
+                matrix(m + "down", None, (e * lat, w), (m + "product",),
+                       experts.matrix(i, "down", (e * lat, w)))
+            else:
+                for name, rows, source in expert_banks(gguf, i, e, w, lat):
+                    matrix(m + name, None, (e * rows, lat), (m + "routed_in",), source)
+                matrix(m + "down", g + "ffn_down_exps.weight", (e * lat, w), (m + "product",))
             matrix(m + "shared_gate", g + "ffn_gate_shexp.weight", (s, h), (m + "input",))
             matrix(m + "shared_up", g + "ffn_up_shexp.weight", (s, h), (m + "input",))
             matrix(m + "shared_down", g + "ffn_down_shexp.weight", (h, s), (m + "shared_product",))
 
+    if dfly2 is not None:
+        add_dfly2(model, dfly2, orbitquant)
     return model
 
 
 def hy4_flash_gguf(model, recipe, sources):
-    """Every matrix keeps its GGUF blocks (or BF16 if stored unquantized); vectors are FP32."""
+    """Every matrix keeps its GGUF blocks (or BF16 if stored unquantized); vectors are FP32. With the
+    source `experts` the routed experts are OrbitQuant's STQ rows, as stored, and their Uses carry the
+    tables that take an input into the rows' basis. The draft model is stored as its source has it."""
 
     if "text" in model.components:
         if model.components["text"]["config"].get("architectures") != [CANONICAL_ARCHITECTURE]:
             raise ValueError("the hy4_flash_gguf recipe requires a Hy4-Flash model")
+    experts = sources.get("experts") if "text" in model.components else None
+
+    @cache
+    def basis(width):
+        tables = input_basis(experts.basis_config(), width)
+        permutation, signs = tables["rpbh_permutation"], tables["rpbh_signs"]
+        rounds, _, block = signs.shape
+        experts.check_basis(rounds, block, permutation.data, signs.data)
+        return tables
+
+    if "dfly2" in model.components:
+        assign_dfly2(model, recipe, sources["dfly2"], None)
     formats = {}
     for name, parameter in model.parameters.items():
+        if name.startswith("dfly2/"):
+            continue
         if parameter.direct_format == "fp32" and not parameter.projection:
             recipe.assign(name, format="fp32", method=cast_direct, source=parameter.source)
+            continue
+        if experts is not None and name.endswith(("/moe/gate_up", "/moe/down")):
+            _, _, layer, _, bank = name.split("/")
+            recipe.scatter(name, [(rows.format, rows.source, rows.runs())
+                                  for rows in experts.bank(int(layer), bank, parameter.shape)])
+            recipe.assign(name, activation_policy="AllowA8")
+            for input_name in parameter.inputs:
+                recipe.use(name, input_name, auxiliaries=basis(parameter.shape[1]))
             continue
         formats[name] = assign_matrix(recipe, name, parameter.source,
                                       "AllowA8" if parameter.projection else None)

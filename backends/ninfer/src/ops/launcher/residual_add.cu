@@ -23,6 +23,14 @@ void residual_add_launch(const Tensor& y, Tensor& x, cudaStream_t stream) {
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    if (y.dtype == DType::FP32) {
+        const auto grid = static_cast<int>(
+            std::min<std::int64_t>(kMaxGrid, div_up(n, std::int64_t(kBlock))));
+        residual_add_f32_to_bf16_kernel<<<grid, kBlock, 0, stream>>>(
+            static_cast<const float*>(y.data), static_cast<__nv_bfloat16*>(x.data), n);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const auto y_addr      = reinterpret_cast<std::uintptr_t>(y.data);
     const auto x_addr      = reinterpret_cast<std::uintptr_t>(x.data);
     if (((y_addr | x_addr) & (alignof(Bf16x8Pack) - 1)) == 0 && (n % 8) == 0) {

@@ -196,7 +196,7 @@ Use `--resume` to skip completed JSON reports in an existing `--output-dir`, and
 for a minimal script/runner check. `--no-build` uses the binary supplied by `--bench` without
 building it.
 
-Each raw report must be `ninfer_bench_report` schema v16. The flattened summary and schema-v5 matrix
+Each raw report must be `ninfer_bench_report` schema v18. The flattened summary and schema-v5 matrix
 manifest carry native facts from the report: architecture, public name, actual formats, prefill signature, artifact,
 load/read/upload/staging values, Engine memory arenas including the non-additive Vision layout
 inside the unified workspace and CUDA Graph allowance, per-test planned logical and
@@ -306,6 +306,10 @@ python3 tools/bench/run_chat_decode.py \
 The prompt file is one JSON object per line with a `prompt` string; the RTX 3090 chat measurements
 used the eight thinking-off prompts of syv-ai/qwen38-27b-rtx3090's `bench/prompts_real.jsonl`, which
 is that project's file and is not vendored here.
+
+The server drafts with `--spec mtp --draft-tokens 3 --lm-head-draft`. For a model of another family
+give its options after `--`, which replace these: `-- --spec dflash2 --draft-tokens 7`, or `--` alone
+for the server's own choice.
 
 ## Concurrent serving benchmark
 

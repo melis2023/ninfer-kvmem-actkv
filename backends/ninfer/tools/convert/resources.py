@@ -111,6 +111,27 @@ def _normalize_qwen_split(tokenizer: dict) -> bool:
     return True
 
 
+def _restore_ignore_merges(tokenizer: dict) -> bool:
+    """Restore Qwen4's `model.ignore_merges` where a re-saved tokenizer.json lacks it.
+
+    Qwen4's vocabulary equals Qwen3.8's, but the release sets the flag: a word that the
+    vocabulary holds whole is that token, also where no merge makes it (201 tokens, mostly
+    Chinese words). Libraries older than the flag drop it on saving, and its absence reads as
+    false, which is right for Qwen3.5-3.8. Qwen4 is told by its special <think> token. Returns
+    True if the flag was set.
+    """
+    model = tokenizer.get("model")
+    if not isinstance(model, dict) or model.get("ignore_merges") is not None:
+        return False
+    if not any(
+        token.get("content") == "<think>" and token.get("special") is True
+        for token in tokenizer.get("added_tokens", [])
+    ):
+        return False
+    model["ignore_merges"] = True
+    return True
+
+
 def _normalize_added_decoder(tokenizer: dict, config: dict) -> bool:
     """Ensure tokenizer_config.json carries an added_tokens_decoder object.
 
@@ -160,6 +181,26 @@ def _normalize_prefix_semantics(config: dict) -> bool:
     return changed
 
 
+def _stop_tokens(model_dir: Path, tokenizer: dict, tokenizer_config: dict) -> dict:
+    """The generation_config.json of a release without one, as Qwen3.5-9B and smaller are: the
+    tokenizer's eos_token, which ends a chat turn, and the model config's eos_token_id, which ends a
+    text. The larger Qwen3.5 releases list the same two."""
+
+    ids = []
+    name = tokenizer_config.get("eos_token")
+    name = name.get("content") if isinstance(name, dict) else name
+    ids += [token["id"] for token in tokenizer.get("added_tokens", []) if token["content"] == name]
+    config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+    for part in (config.get("text_config"), config):
+        value = part.get("eos_token_id") if isinstance(part, dict) else None
+        ids += value if isinstance(value, list) else [] if value is None else [value]
+    ids = list(dict.fromkeys(ids))
+    if not ids or any(type(index) is not int for index in ids):
+        raise ValueError(f"{model_dir}: generation_config.json is missing, and neither the "
+                         "tokenizer's eos_token nor the config's eos_token_id names a stop token")
+    return {"eos_token_id": ids}
+
+
 def load_resources(
     model_dir: Path,
     *,
@@ -183,6 +224,10 @@ def load_resources(
         references[component] = {}
         for role in names:
             path = Path(overrides[role]) if role in overrides else model_dir / role
+            object_id = f"resource/{component}/{role}"
+            if role == "generation_config.json" and role not in overrides and not path.exists():
+                references[component][role] = object_id
+                continue
             data = path.read_bytes()
             if not data:
                 raise ValueError(f"{path}: resource is empty")
@@ -205,17 +250,22 @@ def load_resources(
                             raise ValueError(
                                 f"{path}: {field} differs from Vision config"
                             )
-            object_id = f"resource/{component}/{role}"
             references[component][role] = object_id
             payloads[object_id] = data
     tokenizer_json = parsed["tokenizer.json"]
     tokenizer_config = parsed["tokenizer_config.json"]
+    tokenizer_changed = False
     if _normalize_qwen_split(tokenizer_json):
-        payloads["resource/text/tokenizer.json"] = _dump_json(tokenizer_json)
         print(
             "normalized tokenizer.json split pattern to the standard Qwen pattern",
             flush=True,
         )
+        tokenizer_changed = True
+    if _restore_ignore_merges(tokenizer_json):
+        print("set tokenizer.json model.ignore_merges, which Qwen4's release has", flush=True)
+        tokenizer_changed = True
+    if tokenizer_changed:
+        payloads["resource/text/tokenizer.json"] = _dump_json(tokenizer_json)
     config_changed = False
     if _normalize_added_decoder(tokenizer_json, tokenizer_config):
         print(
@@ -234,4 +284,9 @@ def load_resources(
     if config_changed:
         payloads["resource/text/tokenizer_config.json"] = _dump_json(tokenizer_config)
     count, special = token_domain(tokenizer_json, tokenizer_config, vocab_size)
+    if "generation_config.json" not in parsed:
+        stops = _stop_tokens(model_dir, tokenizer_json, tokenizer_config)
+        print(f"no generation_config.json: stop tokens {stops['eos_token_id']} from the tokenizer's "
+              "eos_token and the config's eos_token_id", flush=True)
+        payloads["resource/text/generation_config.json"] = _dump_json(stops)
     return references, payloads, count, special

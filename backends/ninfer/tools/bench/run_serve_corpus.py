@@ -795,7 +795,9 @@ def server_command(
         spec.kv_dtype,
         "--no-prefix-reuse",
     ]
-    if spec.speculative_backend != "none":
+    if spec.speculative_backend == "none":
+        command.extend(["--spec", "none"])
+    else:
         command.extend(
             [
                 "--spec",

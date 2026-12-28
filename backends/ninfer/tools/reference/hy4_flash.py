@@ -196,6 +196,9 @@ def forward(gguf: Hy4GGUFShards, tokens: list[int], *, engram: GGUFFile | None =
     stream = np.repeat(emb[:, None, :], hc, axis=1)
 
     traces = {}
+    # What a draft model reads of the sparse layers (hy4_flash_dfly2.py): the cached latents and
+    # rotated keys, and the positions each token's indexer chose.
+    cached = {}
     for il in range(n_layer):
         g = f"blk.{il}."
         if il in ple_layers:
@@ -281,6 +284,8 @@ def forward(gguf: Hy4GGUFShards, tokens: list[int], *, engram: GGUFFile | None =
         else:
             vis_list = None
 
+        if vis_list is not None:
+            cached[il] = {"latents": kv_cmpr, "keys": k_pe, "visible": vis_list}
         sinks = vec(g + "attn_sinks.weight").reshape(nh)
         scale = 1.0 / math.sqrt(float(qk_dim))
         o_lat = np.zeros((nt, nh, kv_lora), dtype=np.float64)
@@ -335,7 +340,7 @@ def forward(gguf: Hy4GGUFShards, tokens: list[int], *, engram: GGUFFile | None =
         stream = ihc_post(ffn_out, res, post_f)
         traces[f"layer_{il}"] = stream.copy()
 
-    result = {"stream": stream, "traces": traces}
+    result = {"stream": stream, "traces": traces, "cached": cached}
     if layers_limit is None:
         head_in = ihc_head(
             stream, vec("output_hc_fn.weight").reshape(hc, hc * h),
@@ -344,6 +349,7 @@ def forward(gguf: Hy4GGUFShards, tokens: list[int], *, engram: GGUFFile | None =
             hc_eps, rms_eps)
         head_in = rms(head_in, rms_eps, vec("output_norm.weight").reshape(h))
         logits = head_in @ mat("output.weight").T
+        result["head_in"] = head_in
         result["logits"] = logits
     return result
 

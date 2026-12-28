@@ -50,7 +50,8 @@ _ARCHITECTURES = _EXP_ARCHITECTURES + _DENSE_ARCHITECTURES
 # The MoE fields a dense config must not carry (null or absent).
 _MOE_FIELDS = ("num_experts", "num_experts_per_tok", "moe_intermediate_size",
                "shared_expert_intermediate_size", "decoder_sparse_step", "mlp_only_layers",
-               "latent_moe", "expert_output_scales")
+               "latent_moe", "expert_output_scales", "expert_rotation", "expert_rotation_block",
+               "shared_expert_rotation")
 _PLE_FIELDS = ("ple_embed_dim", "ngram_size", "heads_per_ngram", "ngram_vocab_size_base",
                "make_ngram_vocab_size_divisible_by", "ple_conv_kernel_size")
 
@@ -172,12 +173,18 @@ def text_config(source: dict) -> dict:
         raise ValueError("text.tie_word_embeddings must be boolean")
     result["tie_word_embeddings"] = tied
     flags = (("fp32_direct", False), ("norm_unit_offset", True), ("hc_prefill_inject", False),
-             ("gdn_a_is_log", True)) + ((("expert_output_scales", False),) if not dense else ())
+             ("gdn_a_is_log", True)) + ((("expert_output_scales", False),
+                                         ("expert_rotation", False),
+                                         ("shared_expert_rotation", False)) if not dense else ())
     for key, default in flags:
         if key in raw:
             if type(raw[key]) is not bool:
                 raise ValueError(f"text.{key} must be boolean")
             result[key] = raw[key]
+    if raw.get("expert_rotation_block") is not None:
+        if raw["expert_rotation_block"] not in (128, 512) or not result.get("expert_rotation"):
+            raise ValueError("text.expert_rotation_block must be 128 or 512 with expert_rotation")
+        result["expert_rotation_block"] = raw["expert_rotation_block"]
     result["gdn_gate_silu"] = gate == "silu"
     result["rms_norm_eps"] = _f32(raw.get("rms_norm_eps", 1e-6), "text.rms_norm_eps")
     result["eos_token_id"] = _nonnegative(raw.get("eos_token_id"), "text.eos_token_id")
@@ -754,6 +761,16 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
                     raise ValueError(f"{name}: the recipe must supply stored expert scales")
                 model.add(Parameter(name, shape, LogicalSource(shape, name, unavailable), None,
                                     (), "fp32", residency="text"))
+            if config.get("expert_rotation", False):
+                from .model import Parameter
+                from .sources.logical import LogicalSource
+                for role, width in (("input_signs", h),
+                                    ("middle_signs", config["moe_intermediate_size"])):
+                    name = p + "moe/" + role
+                    def unavailable(begin, end, name=name):
+                        raise ValueError(f"{name}: the recipe must supply the rotation's signs")
+                    model.add(Parameter(name, (width,), LogicalSource((width,), name, unavailable),
+                                        None, (), "fp32", residency="text"))
         if i in config["ple_layers"]:
             _ple(builder, p, sp, base, config)
     if "vision" in selected:

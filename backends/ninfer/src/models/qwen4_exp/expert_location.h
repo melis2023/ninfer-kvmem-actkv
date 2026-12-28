@@ -29,6 +29,7 @@ struct ExpertLocation {
     QType format           = QType::GGUF_Q8_0;
     std::int64_t row_bytes = 0;
     std::int32_t rows      = 0;
+    std::uint64_t norms    = 0; // of STQ rows: their norms' place in `bytes`, behind the tiles
     const std::byte* pinned_device = nullptr; // alias used when the GPU reads pinned bytes
     // A host expert's bytes in the locked block (MaterializedArtifact::locked_bytes), ordinary host
     // memory: the CPU reads them in place and readers copy them instead of reading the runs. Null

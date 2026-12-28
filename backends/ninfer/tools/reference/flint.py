@@ -26,9 +26,25 @@ from pathlib import Path
 
 import numpy as np
 
+from tools.convert.gguf_blocks import matrix_multiplier
 from tools.convert.sources.gguf import GGUFFile
 
 from .gemma4 import Weights, rms, target_nll
+
+
+class Matrices(Weights):
+    """The GGUF's matrices, an NVFP4 one with its factor or, a bank, with each expert's."""
+
+    def matrix(self, name: str, first: int = 0, last: int | None = None) -> np.ndarray:
+        rows = super().matrix(name, first, last)
+        factors = matrix_multiplier(self.gguf, name)
+        if factors is None:
+            return rows
+        if factors.size == 1:
+            return rows * float(factors[0])
+        per_expert = self.gguf.info(name).shape[1]
+        expert = np.arange(first, first + rows.shape[0]) // per_expert
+        return rows * factors.astype(np.float64)[expert][:, None]
 
 
 def silu(x: np.ndarray) -> np.ndarray:
@@ -55,7 +71,7 @@ def attention(q: np.ndarray, k: np.ndarray, v: np.ndarray, sinks: np.ndarray, ma
 def forward(gguf: GGUFFile, ids: list[int], layers: int | None = None) -> dict[str, np.ndarray]:
     kv = gguf.kv
     f = "flint."
-    w = Weights(gguf)
+    w = Matrices(gguf)
     heads = int(kv[f + "attention.head_count"])
     d = int(kv[f + "attention.key_length"])
     sliding = kv[f + "attention.sliding_window_pattern"]

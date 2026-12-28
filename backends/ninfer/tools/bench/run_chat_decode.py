@@ -16,6 +16,10 @@ usage:
   python tools/bench/run_chat_decode.py --model MODEL.ninfer --prompts PROMPTS.jsonl \
       --out DIR --arm name=/path/to/ninfer-serve [--arm name=/path/to/other[;drop=--flag,...][;add=--flag value ...][;env=K=V,K2=V2]]
 
+  Server options after `--` replace the defaults for drafting (--spec mtp --draft-tokens N
+  --lm-head-draft), for models that draft another way or not at all:
+      ... --arm new=/path/to/ninfer-serve -- --spec dflash2 --draft-tokens 7
+
   Arms may share one binary and differ only by environment (e.g. env=NINFER_LM_HEAD_Q4=1) --
   useful for env-gated quality trades, where the interleaving above is what makes the A/B valid.
 
@@ -86,9 +90,14 @@ def wait_ready(proc, port, timeout=180.0):
     raise TimeoutError("server health timeout")
 
 
-def chat(port, prompt, seed, args):
+def served_model(port):
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=30) as response:
+        return json.load(response)["data"][0]["id"]
+
+
+def chat(port, model, prompt, seed, args):
     body = {
-        "model": "qwen3.8-27b",
+        "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": args.max_tokens,
         "reasoning_effort": args.reasoning_effort,
@@ -113,9 +122,9 @@ def run_arm(name, server, drop, add, env, prompts, args, rep):
     command = [server, args.model, "--host", "127.0.0.1", "--port", str(args.port),
                "--max-context", str(args.max_context), "--kv-capacity", str(args.kv_capacity),
                "--max-concurrency", str(args.concurrency), "--prefill-chunk", "1024",
-               "--kv-dtype", args.kv_dtype, "--spec", "mtp", "--draft-tokens",
-               str(args.draft_tokens), "--lm-head-draft", "--no-prefix-reuse",
-               "--request-log-jsonl", str(log)]
+               "--kv-dtype", args.kv_dtype, "--no-prefix-reuse", "--request-log-jsonl", str(log)]
+    command += (args.server_options if args.server_options is not None else
+                ["--spec", "mtp", "--draft-tokens", str(args.draft_tokens), "--lm-head-draft"])
     if args.temperature == 0:
         command.append("--greedy")
     command = drop_flags(command, drop) + add
@@ -125,14 +134,15 @@ def run_arm(name, server, drop, add, env, prompts, args, rep):
         proc = subprocess.Popen(command, stdout=so, stderr=se, env=proc_env)
         try:
             wait_ready(proc, args.port)
-            chat(args.port, "Say hi.", 1, args)  # warm the first-request paths outside the measurement
+            model = served_model(args.port)
+            chat(args.port, model, "Say hi.", 1, args)  # warm the first-request paths outside the measurement
             started = time.monotonic()
             if args.concurrency == 1:
-                responses = [chat(args.port, p, 1000 + i, args) for i, p in enumerate(prompts)]
+                responses = [chat(args.port, model, p, 1000 + i, args) for i, p in enumerate(prompts)]
             else:
                 with ThreadPoolExecutor(args.concurrency) as pool:
                     responses = list(pool.map(
-                        lambda item: chat(args.port, item[1], 1000 + item[0], args),
+                        lambda item: chat(args.port, model, item[1], 1000 + item[0], args),
                         enumerate(prompts)))
             wall = time.monotonic() - started
         finally:
@@ -179,7 +189,12 @@ def main():
     parser.add_argument("--kv-capacity", type=int, default=0,
                         help="0 selects max-context for C1 and twice that above")
     parser.add_argument("--port", type=int, default=8094)
-    args = parser.parse_args()
+    own, options = sys.argv[1:], None
+    if "--" in own:
+        split = own.index("--")
+        own, options = own[:split], own[split + 1:]
+    args = parser.parse_args(own)
+    args.server_options = options
     if args.kv_capacity == 0:
         args.kv_capacity = args.max_context if args.concurrency == 1 else 2 * args.max_context
 

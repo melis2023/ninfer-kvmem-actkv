@@ -1,9 +1,11 @@
 #pragma once
 
+#include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "models/qwen3_5/model.h"
 #include "models/weight_read_ahead.h"
 #include "ninfer/ops/loop.h"
+#include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <algorithm>
@@ -15,6 +17,10 @@
 #include <stdexcept>
 #include <variant>
 #include <vector>
+
+namespace ninfer::models {
+struct StqExpertPlan; // models/stq_experts.h
+}
 
 namespace ninfer::models::qwen3_5::execution {
 
@@ -60,8 +66,24 @@ struct MoeShareParameters {
     ops::SparseMoeShare share;
 };
 
-using FfnParameters =
-    std::variant<DenseParameters, ops::SparseMoeWeights, StreamedMoeParameters, MoeShareParameters>;
+// A layer whose routed experts are STQ matrices, resident on its device
+// (ops::moe_experts_gguf); its shared expert is a dense FFN of any format.
+struct StqMoeParameters {
+    Tensor router, shared_gate; // BF16 [hidden, experts] and [hidden]
+    DenseParameters shared;
+    std::shared_ptr<const StqExpertPlan> experts;
+    std::shared_ptr<const DeviceBuffer> gate_up, down; // every expert's tiles
+    QType format             = QType::BF16;            // of expert 0
+    std::int32_t top         = 8;
+    std::int32_t trained_top = 0; // the routes that weights are normalized by, 0: `top`
+
+    [[nodiscard]] std::int32_t hidden() const { return router.ne[0]; }
+    [[nodiscard]] std::int32_t count() const { return router.ne[1]; }
+    [[nodiscard]] ops::GgufMoeWeights banks() const;
+};
+
+using FfnParameters = std::variant<DenseParameters, ops::SparseMoeWeights, StreamedMoeParameters,
+                                   MoeShareParameters, StqMoeParameters>;
 
 struct AttentionParameters {
     ops::ProjectionWeights projection;

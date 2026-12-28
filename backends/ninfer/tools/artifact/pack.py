@@ -9,7 +9,13 @@ from pathlib import Path
 
 from . import v4
 from .cli import add_artifact_version
-from .layouts import align_up, row_scale_geometry
+from .layouts import (
+    COLUMN_TILE_ROWS,
+    COLUMN_TILES_M64_V1,
+    GGUF_BLOCKS_V1,
+    align_up,
+    row_scale_geometry,
+)
 from .reader import Artifact
 from .schema import (
     ArtifactError,
@@ -198,6 +204,49 @@ def _replacements(directory, objects, resources):
     return replaced
 
 
+def _down_experts(directory, by_id, layout):
+    """The objects of Mistral 5 Nano's w2 experts (4096 columns), which the engine reads in either
+    layout, that are not in `layout` yet."""
+    model = directory.components.get("text", {}).get("config", {}).get("architectures")
+    found = [
+        by_id[oid]
+        for name, binding in directory.bindings.items()
+        if re.fullmatch(r"(text|mtp)/layers/\d+/experts/w2", name)
+        for oid, _, _ in binding_parts(binding, by_id)
+    ]
+    if (
+        model != ["Mistral5ForCausalLM"]
+        or not found
+        or any(obj.format != "gguf_mxfp4" or obj.shape[1:] != (4096,) for obj in found)
+    ):
+        raise ArtifactError("only Mistral 5 Nano's experts have a layout to choose")
+    chosen = {obj.id for obj in found if obj.layout != layout.name}
+    if not chosen:
+        raise ArtifactError(f"the experts are in {layout.name} already")
+    return chosen
+
+
+def _relayout(chunks, obj, layout):
+    """The bytes of `obj` in `layout`, one of gguf_blocks_v1 and column_tiles_m64_v1, from the
+    other's, some tiles at a time."""
+    from .codecs.column_tiles import decode_column_tiles, encode_column_tiles
+
+    convert = encode_column_tiles if layout is COLUMN_TILES_M64_V1 else decode_column_tiles
+    rows, columns = obj.shape
+    tile = obj.bytes // rows * COLUMN_TILE_ROWS
+    held = bytearray()
+    for chunk in chunks:
+        held += chunk
+        if whole := len(held) // tile:
+            yield convert(bytes(held[: whole * tile]), (whole * COLUMN_TILE_ROWS, columns))
+            del held[: whole * tile]
+    if held:
+        raise ArtifactError(f"{obj.id}: incomplete tile")
+
+
+EXPERT_LAYOUTS = {"tiles": COLUMN_TILES_M64_V1, "rows": GGUF_BLOCKS_V1}
+
+
 def repack(
     source,
     output,
@@ -209,16 +258,23 @@ def repack(
     order=None,
     max_file_bytes=None,
     resources=None,
+    expert_layout=None,
 ):
     """Rewrite `source` into `output`. `resources` maps `[COMPONENT/]ROLE` to new bytes for that
-    resource, for example `{"chat_template.jinja": b"..."}`; every other object is copied as stored.
+    resource, for example `{"chat_template.jinja": b"..."}`. `expert_layout` ("tiles" or "rows")
+    stores Mistral 5 Nano's w2 experts in column_tiles_m64_v1 or gguf_blocks_v1. Every other object
+    is copied as stored.
     """
     with Artifact(source) as a:
         d = a.directory
         replaced = _replacements(d, a.objects, resources or {})
+        layout = EXPERT_LAYOUTS[expert_layout] if expert_layout else None
+        moved = _down_experts(d, a.by_id, layout) if layout else set()
         specs = [
             ResourceSpec(obj.id, len(replaced[obj.id]), obj.encoding)
             if obj.id in replaced
+            else TensorSpec(obj.id, obj.shape, obj.format, layout.name)
+            if obj.id in moved
             else _spec(obj)
             for obj in a.objects
         ]
@@ -277,9 +333,11 @@ def repack(
                     writer.write_object(obj.id, replaced[obj.id])
                     continue
                 chunks = a.iter_object(obj.id)
-                writer.write_object(
-                    obj.id, _digest(a, i, chunks) if a.hashes else chunks
-                )
+                if a.hashes:
+                    chunks = _digest(a, i, chunks)
+                if obj.id in moved:
+                    chunks = _relayout(chunks, obj, layout)
+                writer.write_object(obj.id, chunks)
 
 
 def main():
@@ -296,6 +354,12 @@ def main():
     p.add_argument("--profile", type=Path)
     p.add_argument("--order", type=Path)
     p.add_argument("--max-file-bytes", type=int)
+    p.add_argument(
+        "--expert-layout",
+        choices=sorted(EXPERT_LAYOUTS),
+        help="Mistral 5 Nano: store the experts' w2 in column tiles, whose products read only the "
+        "columns with inputs other than zero, or in rows, which releases before 2026-12-24.3 need",
+    )
     p.add_argument(
         "--resource",
         action="append",
@@ -323,6 +387,7 @@ def main():
             order=json.loads(args.order.read_bytes()) if args.order else None,
             max_file_bytes=args.max_file_bytes,
             resources=_resource_args(args.resource),
+            expert_layout=args.expert_layout,
         )
 
 

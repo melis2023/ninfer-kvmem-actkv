@@ -244,6 +244,18 @@ def qwen3_8_flash_next(model, recipe, sources):
         configure_ngram(model, recipe, sources["ngram"])
 
 
+def qwen3_8_flash_next_hc8(model, recipe, sources):
+    """qwen3_8_flash_next with the hyper-connection matrices as GGUF Q8_0 rows (HC8), half their BF16
+    bytes, as the model's GGUF conversions store them."""
+    from .methods import import_encoded
+
+    qwen3_8_flash_next(model, recipe, sources)
+    for name, parameter in model.parameters.items():
+        if _hyper_connection_matrix(name, parameter):
+            recipe.assign(name, format="gguf_q8_0", method=import_encoded,
+                          source=_q8_0_source(parameter))
+
+
 def qwen3_8_flash_next_q8(model, recipe, sources):
     """qwen3_8_flash_next with every routed and shared expert (text and MTP) as GGUF Q8_0 banks
     (8.5 bits a weight) in place of its Q4/Q5 and Q8 rows. GGUF banks take every expert placement:
@@ -636,6 +648,7 @@ def loop_adapter(model, recipe, sources):
 RECIPES = {
     "loop_adapter": loop_adapter,
     "qwen3_8_flash_next": qwen3_8_flash_next,
+    "qwen3_8_flash_next_hc8": qwen3_8_flash_next_hc8,
     "qwen3_8_flash_next_q8": qwen3_8_flash_next_q8,
     "qwen3_8_flash_next_nvfp4": qwen3_8_flash_next_nvfp4,
     "qwen3_8_flash_next_nvfp4_hc8": qwen3_8_flash_next_nvfp4_hc8,

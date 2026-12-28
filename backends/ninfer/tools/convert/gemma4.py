@@ -45,7 +45,7 @@ import numpy as np
 import torch
 
 
-from .gguf_blocks import assign_matrix, matrix_source
+from .gguf_blocks import assign_matrix, matrix_source, with_stored_experts
 from .methods import cast_direct, grouped_absmax
 from .resources import token_domain
 from .sources.gguf import GGUFFile
@@ -464,6 +464,9 @@ def build_model(base, gguf: GGUFFile, *, mtp: GGUFFile | None = None,
     from .model import Model, Parameter
 
     config = text_config(base.config)
+    if "num_experts" in config:
+        config = with_stored_experts(config, gguf, "gemma4.expert_count", "num_experts",
+                                     "top_k_experts")
     h, vocab = config["hidden_size"], config["vocab_size"]
     references, payloads, count, special, edit = _load_resources(
         base.root, vocab, dict(resource_overrides or {}), vision is not None)

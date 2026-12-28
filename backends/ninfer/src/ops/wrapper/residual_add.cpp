@@ -30,8 +30,9 @@ std::int64_t numel_allow_zero(const Tensor& t) {
 } // namespace
 
 void residual_add(const Tensor& y, Tensor& x, cudaStream_t stream) {
-    if (y.dtype != x.dtype || (x.dtype != DType::BF16 && x.dtype != DType::FP32)) {
-        throw std::invalid_argument("residual_add: y/x must have the same BF16 or FP32 dtype");
+    if ((x.dtype != DType::BF16 && x.dtype != DType::FP32) ||
+        (y.dtype != x.dtype && y.dtype != DType::FP32)) {
+        throw std::invalid_argument("residual_add: x must be BF16 or FP32, and y of x's type or FP32");
     }
     for (int d = 0; d < 4; ++d) {
         if (y.ne[d] != x.ne[d]) {

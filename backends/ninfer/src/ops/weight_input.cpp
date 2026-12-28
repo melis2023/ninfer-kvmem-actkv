@@ -237,9 +237,14 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
                               !joins(inputs.last<2>());
     const bool share = dense_share || attention_share || whole_pieces;
     require(dense || moe || share, "input projection: unsupported logical projection geometry");
-    if (std::any_of(inputs.begin(), inputs.end(), gguf_parent) ||
-        std::any_of(inputs.begin(), inputs.end(), stq_parent) || share) {
-        require(dense || share, "input projection: GGUF and STQ parts need the dense geometry");
+    const bool any_stq  = std::any_of(inputs.begin(), inputs.end(), stq_parent);
+    const bool any_gguf = std::any_of(inputs.begin(), inputs.end(), gguf_parent);
+    if (any_stq || any_gguf || share) {
+        // STQ input projections run through orbit linear for MoE models too; GGUF parts keep
+        // the dense/shared geometry.
+        if (!any_stq || any_gguf) {
+            require(dense || share, "input projection: GGUF parts need the dense geometry");
+        }
         const auto q = static_cast<std::int32_t>(matrix(inputs[0])[0]);
         const auto k = static_cast<std::int32_t>(matrix(inputs[1])[0]);
         if (attention) {

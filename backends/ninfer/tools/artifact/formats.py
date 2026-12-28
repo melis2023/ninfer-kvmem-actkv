@@ -85,8 +85,55 @@ class CodedBf16Format(RowBlockFormat):
     """
 
 
+@dataclass(frozen=True, slots=True)
+class TrellisFormat:
+    """OrbitQuant's STQ weights: 16 x 16 tiles of `rate` bits per 16 weights and a BF16 norm per row.
+
+    A tile is a circular bit stream whose windows hash to weights of unit variance; a row's weights
+    are those times its norm over sqrt(K), in the basis its Use's RPBH tables name.
+    """
+
+    name: str
+    rate: int
+
+    def row_bytes(self, k: int) -> int:
+        """The share of a row of k values in the tiles of its 16 rows."""
+        return k * self.rate // 128
+
+
+@dataclass(frozen=True, slots=True)
+class CodeRowFormat:
+    """Rows of codes of `rate` bits per four weights with FP16 scales, as Fermion Research stores them.
+
+    With a `group_size`, a code of rate / 4 bits stands for one of the 2 ** (rate / 4) centroids of
+    the normal distribution (NF_CENTROIDS, ascending) and every `group_size` columns have a scale;
+    the first code takes the lowest bits of the first byte. Without one, a row is whole trellises of
+    576 weights, each a circular bit stream of 144 steps, the first bit the highest of the first
+    byte: the 16 bits that end with a step's last bit, hashed, select four signed codes of a table
+    that the parameter's Use names, and the row has one scale.
+    """
+
+    name: str
+    rate: int
+    group_size: int | None = None
+
+    def row_bytes(self, k: int) -> int:
+        return k * self.rate // 32
+
+    def scales(self, k: int) -> int:
+        """The FP16 words of a row of k values."""
+        return 1 if self.group_size is None else k // self.group_size
+
+
 NumericFormat: TypeAlias = (
-    DirectFormat | QuantFormat | Nvfp4Format | Fp8RowFormat | GgufFormat | RowBlockFormat
+    DirectFormat
+    | QuantFormat
+    | Nvfp4Format
+    | Fp8RowFormat
+    | GgufFormat
+    | RowBlockFormat
+    | TrellisFormat
+    | CodeRowFormat
 )
 
 
@@ -97,6 +144,8 @@ INT32 = DirectFormat("int32", 4)
 # words, which the engine decodes itself).
 FP16 = DirectFormat("fp16", 2)
 UINT16 = DirectFormat("uint16", 2)
+# Signed bytes: the signs of an RPBH rotation and the codes of an activation codebook.
+INT8 = DirectFormat("int8", 1)
 
 Q2_G64_FP16 = QuantFormat("q2_g64_fp16", 2, 64, -1, 2, code_bias=1)
 Q4_G64_FP16 = QuantFormat("q4_g64_fp16", 4, 64, -8, 7)
@@ -143,18 +192,43 @@ GGUF_NVFP4 = GgufFormat("gguf_nvfp4", 40, 64, 36)
 # byte i, 80 + 8 t + i digit t of byte 16 + i, 120 + 2 t + h digit t of byte 24 + h; digit t of byte
 # q is ((q * 3^t) mod 256) * 3 >> 8.
 GGUF_PTQ1_0 = GgufFormat("gguf_ptq1_0", 143, 128, 28)
+# Two forks use GGUF id 144. The reader maps the dense TQ1_G dialect to a distinct
+# internal key. Only the format name, never this key, appears in a NInfer object.
+GGUF_TQ1_G = GgufFormat("gguf_tq1_g", -144, 256, 58)
 # One bit over {-1, +1} * d, 128 per block: the binary16 d, then value j at bit j % 8 of byte j / 8.
 GGUF_Q1_0 = GgufFormat("gguf_q1_0", 41, 128, 18)
 # Unsigned codes c standing for c * d + m, 32 per block: the binary16 d and m, (Q5_1: the word of fifth
 # bits,) then value j < 16 in the low nibble of byte j and value j + 16 in its high nibble.
 GGUF_Q4_1 = GgufFormat("gguf_q4_1", 3, 32, 20)
 GGUF_Q5_1 = GgufFormat("gguf_q5_1", 7, 32, 24)
+# Agention's trellis types (https://gitlab.com/agentionai-group/llama.cpp): 128 values of one binary16 d,
+# then a circular bit stream whose steps select points of a fixed codebook.
+GGUF_TQ2_T = GgufFormat("gguf_tq2_t", 144, 128, 34)
+GGUF_TQK6 = GgufFormat("gguf_tqk6", 145, 128, 26)
+GGUF_TQK7 = GgufFormat("gguf_tqk7", 146, 128, 30)
+GGUF_TQP5 = GgufFormat("gguf_tqp5", 147, 128, 42)
+GGUF_TQP6 = GgufFormat("gguf_tqp6", 148, 128, 50)
+GGUF_TQP7 = GgufFormat("gguf_tqp7", 149, 128, 58)
+# TernaryNet's routed-expert types (its llama.cpp fork, branch qwen4). T3_2: 512 values {-1, 0, 1} in
+# four groups of 128, each times one entry of a fixed FP32 grid: four grid codes, 4 x 2 bytes of four
+# base-3 digits, 4 x 24 bytes of five. P5_1: 128 values {-2 .. 2} times one binary16 d: 38 code bytes,
+# then d. The experts of one bank mix the two; the engine tells them apart expert by expert.
+GGUF_T3_2 = GgufFormat("gguf_t3_2", 67, 512, 108)
+GGUF_P5_1 = GgufFormat("gguf_p5_1", 64, 128, 40)
 BF16_C12_G256 = CodedBf16Format("bf16_c12_g256", 256, 400)
 BF16_C12_G320 = CodedBf16Format("bf16_c12_g320", 320, 496)
+NF3_G128_FP16 = CodeRowFormat("nf3_g128_fp16", 12, 128)
+NF4_G128_FP16 = CodeRowFormat("nf4_g128_fp16", 16, 128)
+NF5_G64_FP16 = CodeRowFormat("nf5_g64_fp16", 20, 64)
+TCQ1_ROW_FP16 = CodeRowFormat("tcq1_row_fp16", 4)
+TCQ1_25_ROW_FP16 = CodeRowFormat("tcq1_25_row_fp16", 5)
+TCQ1_5_ROW_FP16 = CodeRowFormat("tcq1_5_row_fp16", 6)
+TCQ1_75_ROW_FP16 = CodeRowFormat("tcq1_75_row_fp16", 7)
+TCQ2_ROW_FP16 = CodeRowFormat("tcq2_row_fp16", 8)
 
 
 DIRECT_FORMATS = MappingProxyType(
-    {item.name: item for item in (BF16, FP32, INT32, FP16, UINT16)}
+    {item.name: item for item in (BF16, FP32, INT32, FP16, UINT16, INT8)}
 )
 QUANT_FORMATS = MappingProxyType(
     {
@@ -199,9 +273,18 @@ GGUF_FORMATS = MappingProxyType(
             GGUF_MXFP4,
             GGUF_NVFP4,
             GGUF_PTQ1_0,
+            GGUF_TQ1_G,
             GGUF_Q1_0,
             GGUF_Q4_1,
             GGUF_Q5_1,
+            GGUF_TQ2_T,
+            GGUF_TQK6,
+            GGUF_TQK7,
+            GGUF_TQP5,
+            GGUF_TQP6,
+            GGUF_TQP7,
+            GGUF_T3_2,
+            GGUF_P5_1,
         )
     }
 )
@@ -218,6 +301,28 @@ ROW_BLOCK_FORMATS = MappingProxyType({
     FRACTIONAL_Q4_G256_MMA.name: FRACTIONAL_Q4_G256_MMA,
     FRACTIONAL_Q4_G256.name: FRACTIONAL_Q4_G256,
 })
+# Every STQ width: 1 to 8 bits in steps of 1/8, its point written as "_".
+TRELLIS_FORMATS = MappingProxyType(
+    {item.name: item for item in (
+        TrellisFormat(f"stq{rate / 16:g}_row_bf16".replace(".", "_"), rate)
+        for rate in range(16, 129, 2))}
+)
+# The columns of one trellis of the tcq*_row_fp16 formats.
+TCQ_COLUMNS = 576
+CODE_ROW_FORMATS = MappingProxyType(
+    {item.name: item for item in (NF3_G128_FP16, NF4_G128_FP16, NF5_G64_FP16, TCQ1_ROW_FP16,
+                                  TCQ1_25_ROW_FP16, TCQ1_5_ROW_FP16, TCQ1_75_ROW_FP16,
+                                  TCQ2_ROW_FP16)}
+)
+# The positive centroids of the nf formats by bits, FP32, ascending; the negative ones mirror them.
+NF_CENTROIDS = MappingProxyType(
+    {
+        3: (0.2450942, 0.7560053, 1.3439093, 2.1519456),
+        4: (0.128395, 0.3880483, 0.6567591, 0.9423405, 1.2562312, 1.6180464, 2.0690172, 2.7325895),
+        5: (0.0659805, 0.1983227, 0.3318240, 0.4673115, 0.6057003, 0.7480425, 0.8955948, 1.0499164,
+            1.2130193, 1.3876137, 1.5775354, 1.7885486, 2.0300245, 2.3189867, 2.6922829, 3.2617583),
+    }
+)
 NUMERIC_FORMATS = MappingProxyType(
     {
         **DIRECT_FORMATS,
@@ -226,6 +331,8 @@ NUMERIC_FORMATS = MappingProxyType(
         **FP8_ROW_FORMATS,
         **GGUF_FORMATS,
         **ROW_BLOCK_FORMATS,
+        **TRELLIS_FORMATS,
+        **CODE_ROW_FORMATS,
     }
 )
 
@@ -304,6 +411,7 @@ __all__ = [
     "INT32",
     "FP16",
     "UINT16",
+    "INT8",
     "Q2_G64_FP16",
     "Q4_G64_FP16",
     "Q5_G64_FP16",
@@ -319,6 +427,8 @@ __all__ = [
     "GGUF_FORMATS",
     "CODED_BF16_FORMATS",
     "ROW_BLOCK_FORMATS",
+    "TRELLIS_FORMATS",
+    "TrellisFormat",
     "RowBlockFormat",
     "FRACTIONAL_Q4_G256",
     "FRACTIONAL_Q4_G256_MMA",

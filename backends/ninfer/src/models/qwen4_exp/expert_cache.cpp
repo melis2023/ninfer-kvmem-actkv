@@ -88,8 +88,8 @@ struct ExpertCache::Layer {
 
     [[nodiscard]] std::uint64_t offset(int k) const {
         return k == 0   ? 0
-               : k == 1 ? aligned(banks.gate.expert_bytes)
-                        : aligned(banks.gate.expert_bytes) + aligned(banks.up.expert_bytes);
+               : k == 1 ? aligned(banks.gate.slot_bytes())
+                        : aligned(banks.gate.slot_bytes()) + aligned(banks.up.slot_bytes());
     }
 
     [[nodiscard]] std::size_t experts() const { return slot_of.size(); }
@@ -176,8 +176,8 @@ ExpertCache::ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> la
                          ExpertTierOptions tier, ExpertFiles* files)
     : device_(device), files_(files) {
     const auto slot_bytes_of = [](const ExpertCacheLayer& banks) {
-        return aligned(banks.gate.expert_bytes) + aligned(banks.up.expert_bytes) +
-               aligned(banks.down.expert_bytes + kTail);
+        return aligned(banks.gate.slot_bytes()) + aligned(banks.up.slot_bytes()) +
+               aligned(banks.down.slot_bytes() + kTail);
     };
     if (profile != nullptr && profile->size() != layers.size()) {
         throw std::invalid_argument("expert cache: the profile describes other layers");
@@ -324,7 +324,7 @@ bool ExpertCache::copy_in(const Layer& layer, std::int32_t expert, std::int32_t 
         const ExpertBank& bank = layer.bank(k);
         std::byte* target      = layer.slot_base(slot) + layer.offset(k);
         if (pinned) {
-            CUDA_CHECK(cudaMemcpyAsync(target, bank.host[e], std::size_t(bank.expert_bytes),
+            CUDA_CHECK(cudaMemcpyAsync(target, bank.host[e], std::size_t(bank.bytes_of(e)),
                                        cudaMemcpyHostToDevice, stream));
         } else {
             items.push_back({&bank.located[e], target});
@@ -528,7 +528,7 @@ void ExpertCache::adapt() {
                 after_draft[rank] = true;
             }
             for (int k = 0; k < 3; ++k) {
-                stats_.copied_bytes += std::uint64_t(layer.bank(k).expert_bytes);
+                stats_.copied_bytes += std::uint64_t(layer.bank(k).bytes_of(copy.expert));
             }
             ++stats_.admitted;
             if (!copy_in(layer, copy.expert, copy.slot, side_[rank], located[rank].items)) {
@@ -584,7 +584,7 @@ void ExpertCache::seed(const std::vector<std::vector<std::uint64_t>>& counts) {
             layer.free_slots.pop_back();
             (void)copy_in(layer, expert, slot, layer.banks.stream, items);
             for (int k = 0; k < 3; ++k) {
-                stats_.copied_bytes += std::uint64_t(layer.bank(k).expert_bytes);
+                stats_.copied_bytes += std::uint64_t(layer.bank(k).bytes_of(expert));
             }
             layer.slot_of[std::size_t(expert)] = slot;
             layer.expert_of[std::size_t(slot)] = expert;
@@ -910,7 +910,7 @@ void ExpertCache::refill(std::size_t index, std::uint32_t first, std::uint32_t e
         layer.pending[std::size_t(expert)] = 1;
         tier_->set(index, expert, ExpertTier::State::Pending);
         for (int k = 0; k < 3; ++k) {
-            stats_.copied_bytes += std::uint64_t(layer.bank(k).expert_bytes);
+            stats_.copied_bytes += std::uint64_t(layer.bank(k).bytes_of(expert));
         }
         ++stats_.admitted;
         if (!copy_in(layer, expert, std::int32_t(slot), side_[rank], items)) {

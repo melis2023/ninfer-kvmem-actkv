@@ -63,7 +63,8 @@ import torch
 
 from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 
-from .gguf_blocks import GGML_MXFP4, dequantize_blocks, matrix_source, mxfp4_as_q8_0
+from .gguf_blocks import (GGML_MXFP4, dequantize_blocks, matrix_source, mxfp4_as_q8_0,
+                          with_stored_experts)
 from .methods import cast_direct, grouped_absmax, import_encoded
 from .resources import _dump_json, token_domain
 from .sources.gguf import TYPE_BF16, GGUFFile
@@ -566,10 +567,15 @@ def dflash2_config(source: dict, config: dict) -> dict:
     if source.get("architectures") != ["DFlash2DraftModel"] or source.get("model_type") != "qwen3":
         raise ValueError("--source dflash2 must be a DFlash2DraftModel (qwen3) directory")
     for key, expected in (("hidden_act", "silu"), ("attention_bias", False),
-                          ("is_causal", False), ("hidden_size", config["hidden_size"]),
-                          ("vocab_size", config["vocab_size"])):
+                          ("is_causal", False), ("hidden_size", config["hidden_size"])):
         if source.get(key) != expected:
             raise ValueError(f"dflash2.{key} is {source.get(key)!r}, expected {expected!r}")
+    # The drafter's codebooks have Inkling 2 Mini's rows, padding included. A model stored without
+    # the padding, Neutrino-2, takes the rows of its tokens.
+    vocab, stored = config["vocab_size"], source.get("vocab_size")
+    if stored != vocab and not (type(stored) is int and stored > vocab
+                                and vocab == config["unpadded_vocab_size"]):
+        raise ValueError(f"dflash2.vocab_size is {stored!r}, expected {vocab!r}")
     total = len(visits(config))
     if source.get("num_target_layers") != total:
         raise ValueError(f"dflash2.num_target_layers is {source.get('num_target_layers')!r}, the "
@@ -580,6 +586,7 @@ def dflash2_config(source: dict, config: dict) -> dict:
         out[key] = _int(source.get(key), f"dflash2.{key}")
     if source.get("layer_types") != ["sliding_attention"] * out["num_hidden_layers"]:
         raise ValueError("dflash2.layer_types: every layer must slide (the release's)")
+    out["vocab_size"] = vocab
     out["rms_norm_eps"] = _real(source.get("rms_norm_eps"), "dflash2.rms_norm_eps")
     rope = source.get("rope_parameters") or {}
     if rope.get("rope_type", "default") != "default":
@@ -630,11 +637,13 @@ def _dflash2(model, store: SafetensorsSource, drafter: dict) -> None:
     taps, conv = len(drafter["target_layer_ids"]), drafter["conv_kernel_size"]
     coefficients = 2 * conv * (h // drafter["conv_group_size"])
 
-    def add(name, tensor, shape, inputs=()):
+    def add(name, tensor, shape, inputs=(), rows=None):
         info = store.describe(tensor)
         if info.dtype != "BF16":
             raise ValueError(f"{tensor}: stored {info.dtype}, expected BF16")
-        model.add(Parameter(name, shape, tensor_source(store, tensor, shape),
+        model.add(Parameter(name, shape,
+                            tensor_source(store, tensor, shape,
+                                          source_shape=(rows or shape[0], *shape[1:])),
                             inputs=tuple(inputs), residency="dflash2"))
 
     n = "dflash2/"
@@ -644,7 +653,10 @@ def _dflash2(model, store: SafetensorsSource, drafter: dict) -> None:
     add(n + "candidate_selector/hidden_projection", "candidate_selector.hidden_projection.weight",
         (rank, h), (n + "final_hidden",))
     for role in ("predecessor_codebook", "successor_codebook"):
-        add(n + "candidate_selector/" + role, "candidate_selector." + role, (vocab, rank))
+        # Its first rows where the drafter's vocabulary is padded and the model's is not.
+        tensor = "candidate_selector." + role
+        add(n + "candidate_selector/" + role, tensor, (vocab, rank),
+            rows=max(vocab, store.describe(tensor).shape[0]))
     for i in range(drafter["num_hidden_layers"]):
         g, p = f"layers.{i}.", f"{n}layers/{i}/"
         a = p + "attention/"
@@ -675,6 +687,9 @@ def build_model(base, gguf: GGUFFile, *, vision: GGUFFile | None = None,
     from .model import Model, Parameter
 
     config = text_config(base.config)
+    arch = gguf.kv.get("general.architecture")
+    config = with_stored_experts(config, gguf, f"{arch}.expert_count", "n_routed_experts",
+                                 "num_experts_per_tok")
     validate(gguf, config)
     config = gguf_reals(gguf, config)
     h, vocab = config["hidden_size"], config["vocab_size"]
@@ -684,23 +699,8 @@ def build_model(base, gguf: GGUFFile, *, vision: GGUFFile | None = None,
         raise ValueError(f"the tokenizer has {count} tokens, the config's unpadded vocabulary "
                          f"{config['unpadded_vocab_size']}")
     records = {"text": {"config": config, "resources": references}}
-    if vision is not None:
-        vc = vision_config(vision, base.config, config)
-        tokenizer = json.loads(payloads["resource/text/tokenizer.json"])
-        ids = {t["content"]: t["id"] for t in tokenizer.get("added_tokens", [])}
-        if IMAGE_TOKEN not in ids:
-            raise ValueError(f"the tokenizer lacks the image token {IMAGE_TOKEN}")
-        vc["image_token_id"] = ids[IMAGE_TOKEN]
-        records["vision"] = {"config": vc, "target": "text",
-                             "resources": {"processor_config.json":
-                                           "resource/vision/processor_config.json"}}
-        payloads["resource/vision/processor_config.json"] = _dump_json(
-            processor_config(vc, ids[IMAGE_TOKEN]))
-    if dspark is not None:
-        records["dspark"] = {"config": dspark_config(base.config, config, dspark),
-                             "target": "text"}
-    if dflash2 is not None:
-        records["dflash2"] = {"config": dflash2_config(dflash2.config, config), "target": "text"}
+    records |= extra_records(base.config, config, payloads, vision=vision, dspark=dspark,
+                             dflash2=dflash2)
     model = Model(records, resources=payloads, token_count=count, special_token_ids=special)
 
     def matrix(name, tensor, shape, inputs=(), file=gguf):
@@ -772,13 +772,49 @@ def build_model(base, gguf: GGUFFile, *, vision: GGUFFile | None = None,
                 vector(c + "down", stem + "down.weight", (r, 2 * h))
                 vector(c + "gain", stem + "gain.weight", (h, r))
                 vector(c + "forget", stem + "forget.weight", (h, r))
-    if vision is not None:
-        _vision(model, vision, records["vision"]["config"], config)
-    if dspark is not None:
-        _dspark(model, dspark, records["dspark"]["config"], config, gguf)
-    if dflash2 is not None:
-        _dflash2(model, dflash2, records["dflash2"]["config"])
+    norm = model.parameters["text/embedding_norm"].source.values(0, h)
+    add_extras(model, config, norm, vision=vision, dspark=dspark, dflash2=dflash2)
     return model
+
+
+def extra_records(release: dict, config: dict, payloads: dict, *, vision: GGUFFile | None,
+                  dspark: GGUFFile | None, dflash2: SafetensorsSource | None) -> dict:
+    """The components beside the text model of `config`: `release` is Inkling 2 Mini's config.json,
+    and `payloads`, which holds the tokenizer, gets the tower's processor config."""
+
+    records = {}
+    if vision is not None:
+        vc = vision_config(vision, release, config)
+        tokenizer = json.loads(payloads["resource/text/tokenizer.json"])
+        ids = {t["content"]: t["id"] for t in tokenizer.get("added_tokens", [])}
+        if IMAGE_TOKEN not in ids:
+            raise ValueError(f"the tokenizer lacks the image token {IMAGE_TOKEN}")
+        vc["image_token_id"] = ids[IMAGE_TOKEN]
+        records["vision"] = {"config": vc, "target": "text",
+                             "resources": {"processor_config.json":
+                                           "resource/vision/processor_config.json"}}
+        payloads["resource/vision/processor_config.json"] = _dump_json(
+            processor_config(vc, ids[IMAGE_TOKEN]))
+    if dspark is not None:
+        records["dspark"] = {"config": dspark_config(release, config, dspark), "target": "text"}
+    if dflash2 is not None:
+        records["dflash2"] = {"config": dflash2_config(dflash2.config, config), "target": "text"}
+    return records
+
+
+def add_extras(model, config: dict, embedding_norm: torch.Tensor, *, vision: GGUFFile | None,
+               dspark: GGUFFile | None, dflash2: SafetensorsSource | None,
+               norm_tolerance: float = 0.0) -> None:
+    """The parameters of the components `extra_records` names; `embedding_norm` is the text model's,
+    the DSpark drafter's within `norm_tolerance` of each value."""
+
+    if vision is not None:
+        _vision(model, vision, model.components["vision"]["config"], config)
+    if dspark is not None:
+        _dspark(model, dspark, model.components["dspark"]["config"], config, embedding_norm,
+                norm_tolerance)
+    if dflash2 is not None:
+        _dflash2(model, dflash2, model.components["dflash2"]["config"])
 
 
 def _vision(model, vision: GGUFFile, vc: dict, config: dict) -> None:
@@ -836,7 +872,8 @@ def _vision(model, vision: GGUFFile, vc: dict, config: dict) -> None:
           ("vision/projector_hidden",))
 
 
-def _dspark(model, dspark: GGUFFile, drafter: dict, config: dict, gguf: GGUFFile) -> None:
+def _dspark(model, dspark: GGUFFile, drafter: dict, config: dict,
+            embedding_norm: torch.Tensor, norm_tolerance: float = 0.0) -> None:
     """llama.cpp's drafter GGUF: the matrices as stored (Q8_0 in Unsloth's), the vectors FP32, the
     weights of the feature mixes FP32 (llama.cpp's softmax of the release's fusion weights, a row
     per mix), and the recurrent head's Markov embedding and output BF16 as stored (a source BF16
@@ -877,8 +914,9 @@ def _dspark(model, dspark: GGUFFile, drafter: dict, config: dict, gguf: GGUFFile
     model.add(Parameter("dspark/mask_embedding", (h,), array_source(masks[0].clone(),
                                                                      "mask_embd.weight"),
                         direct_format="fp32"))
-    target_norm = _direct(gguf, "token_embd_norm.weight", (h,)).values(0, h)
-    if not torch.equal(values("token_embd_norm.weight", (h,)), target_norm):
+    # The drafter reads tokens through the model's norm.
+    if not torch.allclose(values("token_embd_norm.weight", (h,)), embedding_norm,
+                          rtol=norm_tolerance, atol=0):
         raise ValueError(f"{dspark.path}: the drafter's embedding norm is not the model's")
     vector("dspark/context_norm", "markov_ctx_norm.weight", (h,))
     vector("dspark/final_norm", "output_norm.weight", (h,))
@@ -920,49 +958,61 @@ def inkling2_gguf(model, recipe, sources):
 
     if model.config.get("architectures") != [TEXT_ARCHITECTURE]:
         raise ValueError("the inkling2_gguf recipe requires an Inkling 2 model")
-    formats = {}
-    for name, parameter in model.parameters.items():
-        if name.startswith("dflash2/"):
-            if parameter.projection and not name.endswith(DFLASH2_BF16):
-                recipe.assign(name, format=DFLASH2_Q8, method=grouped_absmax,
-                              source=parameter.source)
-            elif parameter.projection:
-                recipe.assign(name, format="bf16", method=cast_direct, source=parameter.source,
-                              activation_policy="A16Only")
-            else:
-                recipe.assign(name, format="bf16", method=cast_direct, source=parameter.source)
-            continue
-        # A BF16 matrix (the tower's, or a text matrix the GGUF stores in BF16) keeps its words and
-        # multiplies BF16 inputs.
-        if parameter.projection and parameter.source.read_encoded is None:
-            formats[name] = "bf16"
-            recipe.assign(name, format="bf16", method=cast_direct, source=parameter.source,
-                          activation_policy="A16Only")
-            continue
-        if parameter.source.read_encoded is None:
-            recipe.assign(name, format=parameter.direct_format, method=cast_direct,
-                          source=parameter.source)
-            continue
-        fmt = formats[name] = parameter.source.read_encoded(0, 1).format
-        # The tower decodes its blocks to BF16 rows and keeps its inputs BF16; MXFP8 experts take
-        # BF16 inputs directly.
-        policy = "A16Only" if (name.startswith("vision/") or fmt == "mxfp8") else "AllowA8"
-        recipe.assign(name, format=fmt, method=import_encoded, source=parameter.source,
-                      **({"activation_policy": policy} if parameter.projection else {}))
-
-    def group(names):
-        if len({formats[name] for name in names}) == 1:
-            recipe.group(names)
-
+    formats = {name: assign_stored(recipe, name, parameter)
+               for name, parameter in model.parameters.items()}
     for i in range(model.config["num_hidden_layers"]):
         a = f"text/layers/{i}/attention/"
-        group([a + "query", a + "gate", a + "relative"])
-    if "dspark" in model.components:
-        for b in range(model.components["dspark"]["config"]["num_hidden_layers"]):
-            p = f"dspark/layers/{b}/"
-            group([p + "attention/query", p + "attention/key", p + "attention/value"])
-            group([p + "attention/context_key", p + "attention/context_value"])
-            group([p + "mlp/gate", p + "mlp/up"])
+        _group(recipe, formats, [a + "query", a + "gate", a + "relative"])
+    group_drafter(model, recipe, formats)
+
+
+def assign_stored(recipe, name: str, parameter) -> str | None:
+    """One parameter by the rules of inkling2_gguf; returns the format of a matrix that can share a
+    parent with others."""
+
+    if name.startswith("dflash2/"):
+        if parameter.projection and not name.endswith(DFLASH2_BF16):
+            recipe.assign(name, format=DFLASH2_Q8, method=grouped_absmax, source=parameter.source)
+        elif parameter.projection:
+            recipe.assign(name, format="bf16", method=cast_direct, source=parameter.source,
+                          activation_policy="A16Only")
+        else:
+            recipe.assign(name, format="bf16", method=cast_direct, source=parameter.source)
+        return None
+    # A BF16 matrix (the tower's, or a text matrix the GGUF stores in BF16) keeps its words and
+    # multiplies BF16 inputs.
+    if parameter.projection and parameter.source.read_encoded is None:
+        recipe.assign(name, format="bf16", method=cast_direct, source=parameter.source,
+                      activation_policy="A16Only")
+        return "bf16"
+    if parameter.source.read_encoded is None:
+        recipe.assign(name, format=parameter.direct_format, method=cast_direct,
+                      source=parameter.source)
+        return None
+    stored = parameter.source.read_encoded(0, 1).format
+    # The tower decodes its blocks to BF16 rows and keeps its inputs BF16; MXFP8 experts take
+    # BF16 inputs directly.
+    policy = "A16Only" if (name.startswith("vision/") or stored == "mxfp8") else "AllowA8"
+    recipe.assign(name, format=stored, method=import_encoded, source=parameter.source,
+                  **({"activation_policy": policy} if parameter.projection else {}))
+    return stored
+
+
+def _group(recipe, formats: dict, names: list[str]) -> None:
+    if len({formats[name] for name in names}) == 1:
+        recipe.group(names)
+
+
+def group_drafter(model, recipe, formats: dict) -> None:
+    """The DSpark drafter's matrices that read one input and have one format share a parent."""
+
+    if "dspark" not in model.components:
+        return
+    for b in range(model.components["dspark"]["config"]["num_hidden_layers"]):
+        p = f"dspark/layers/{b}/"
+        _group(recipe, formats, [p + "attention/query", p + "attention/key", p + "attention/value"])
+        _group(recipe, formats, [p + "attention/context_key", p + "attention/context_value"])
+        _group(recipe, formats, [p + "mlp/gate", p + "mlp/up"])
 
 
 RECIPES = {"inkling2_gguf": inkling2_gguf}

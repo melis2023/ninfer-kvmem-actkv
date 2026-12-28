@@ -77,7 +77,9 @@ class Memory:
 class Corpus:
     def __init__(self, tokenizer_path, files):
         from tokenizers import Tokenizer
-        self.tokenizer = Tokenizer.from_file(tokenizer_path)
+        tokenizer = Tokenizer.from_file(tokenizer_path)
+        # From tokenizers 1.0 on, a tokenizer encodes once compiled.
+        self.tokenizer = tokenizer.compile() if hasattr(tokenizer, "compile") else tokenizer
         text = "\n\n".join(open(path, encoding="utf-8").read() for path in files)
         self.ids = self.tokenizer.encode(text, add_special_tokens=False).ids
 

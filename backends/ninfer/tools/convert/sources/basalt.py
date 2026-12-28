@@ -240,6 +240,12 @@ class BasaltGGUF(GGUFFile):
         self.tensors[info.name] = info
         self.locations[info.name] = (section, offset)
 
+    def stored_type(self, name):
+        return self.info(name).type_id
+
+    def stored_bytes(self, name, byte_begin, byte_end):
+        return self.tensor_bytes(name, byte_begin, byte_end)
+
     def tensor_bytes(self, name, byte_begin=0, byte_end=None):
         info = self.info(name)
         end = info.nbytes if byte_end is None else byte_end

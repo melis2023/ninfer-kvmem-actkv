@@ -167,8 +167,9 @@ def translate(config, artifact, *, has_mtp, model_index=0, expert_bytes=None,
     if vision == "off":
         out["vision"] = False
     elif vision in ("dynamic", "cpu"):
-        issue("vision", vision, "Flash-Next currently requires resident Vision; choose --set vision=true "
-              "to accept that VRAM cost, or --set vision=false explicitly.", ("vision",))
+        issue("vision", vision, "Flash-Next encodes on the GPU, its tower resident or, with "
+              "--vision-residency overlay, in pinned host memory; choose --set vision=true or "
+              "--set vision=false.", ("vision",))
     else:
         issue("vision", vision, "A separate encoder GPU has no identical NInfer placement.", ("vision",))
     ple = take("ple-io", "direct")

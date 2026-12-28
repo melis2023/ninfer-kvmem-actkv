@@ -237,9 +237,13 @@ def sign_vectors(gguf: GGUFFile) -> dict[int, torch.Tensor]:
     return out
 
 
-def sign_auxiliary(signs: torch.Tensor) -> AuxiliaryValue:
+def sign_auxiliary(signs: torch.Tensor, block: int = HADAMARD_BLOCK) -> AuxiliaryValue:
+    """The `hadamard_signs` auxiliary: `[K]` for blocks of 1,024, `[K / block, block]` for others."""
+
     words = signs.to(torch.bfloat16).contiguous().view(torch.int16).numpy()
-    return AuxiliaryValue("bf16", (int(signs.numel()),), words.astype("<i2").tobytes())
+    k = int(signs.numel())
+    shape = (k,) if block == HADAMARD_BLOCK else (k // block, block)
+    return AuxiliaryValue("bf16", shape, words.astype("<i2").tobytes())
 
 
 def tiled_to_grouped_permutation(
@@ -350,7 +354,7 @@ def ptq1_source(
 
     from .gguf_blocks import block_source
 
-    return block_source(gguf, tensor, shape, select)
+    return block_source(gguf, tensor, shape, select, rotated=True)
 
 
 def control_source(gguf: GGUFFile, tensor: str) -> LogicalSource:

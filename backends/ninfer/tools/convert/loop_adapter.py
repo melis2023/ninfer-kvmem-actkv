@@ -39,7 +39,15 @@ projection `.a` [2 hidden, rank], `.b` [rank, hidden]) and the low-rank updates 
 coda layers in `core/` and `coda/` (`adapter.safetensors` and `adapter_config.json`, kforge's
 `exl3-mlx-deepseek-short-text-v1-wide1`: `blocks.L.<module>.lora_a` [inputs, rank] and `.lora_b`
 [rank, outputs], the grouped output projection's per group `wo_a.g<g>`). The vLLM plugin of the
-release (`vllm_loop/dsv41_loop`, `math_ops.py`) reads the same files.
+release (`vllm_loop/dsv41_loop`, `math_ops.py`) reads the same files. The adapters of
+DeepSeek-V4.1-Flash-1214 add two parts to the layout: with `horizon_cond` (0xMagnus's) the entry's
+gates take a value per stream for the passes left (`entry.horizon.p<q>_r<left>.gs`, `.gm` [hc, 1]),
+and `halt_head.safetensors` holds a per-token halting head after the core's last block (`w_halt`
+[hidden], `stream_w` [hc], `b_halt` [1]), whose form `halt_head.json` changes from the loader's
+defaults (`read_halt_head`; sliderforthewin's). `lora_round` names the BF16 rounding the trainer
+gave each updated projection: once after the sum (`trainer`), or of the projection and the update
+apart and again of their sum (`sushi`, which Sushi's own kernels do). The vLLM plugin reads neither
+and rounds as its products do; NInfer adds the FP32 update as docs/looped-deepseek.md says.
 """
 
 from __future__ import annotations
@@ -577,6 +585,18 @@ DSV41_TARGETS = {
 
 
 @dataclass(frozen=True)
+class HaltHead:
+    """A per-token halting head after the core's last block: its store (`w_halt` [hidden],
+    `stream_w` [streams], `b_halt` [1]), whether the streams collapse by the softmax of `stream_w`
+    or by its values, the probability from which a token halts and the passes it runs at least."""
+
+    store: object
+    softmax: bool = True
+    threshold: float = 0.5
+    min_depth: int = 1
+
+
+@dataclass(frozen=True)
 class StreamAdapter:
     """A DeepSeek-V4.1 loop export: the core [core[0], core[1]) and the coda layers that take
     low-rank updates, the trained passes (entries 1 .. passes - 1), the entry's rank over each
@@ -596,6 +616,18 @@ class StreamAdapter:
     targets: tuple[str, ...]
     groups: int
     source: dict
+    # Whether the gates take a value for the passes left, and the halting head, if any.
+    horizon: bool = False
+    halt: HaltHead | None = None
+
+    def horizon_keys(self, q: int) -> list[str | None]:
+        """Per count of passes left after pass q, 0 .. trained_passes - 1 - q, the stem of its
+        `.gs` and `.gm`: the release's plugin reads the values for 0 passes left where a count has
+        none, and adds nothing where that is absent too."""
+        names = set(self.entry.weight_map)
+        found = [f"entry.horizon.p{q}_r{left}" for left in range(self.trained_passes - q)]
+        last = found[0] if found[0] + ".gs" in names else None
+        return [stem if stem + ".gs" in names else last for stem in found]
 
     def lora_store(self, layer: int):
         return self.lora["core" if self.core[0] <= layer < self.core[1] else "coda"]
@@ -609,6 +641,51 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def read_halt_head(root: Path, meta: dict, open_store, core, hidden: int,
+                   streams: int) -> HaltHead | None:
+    """The halting head beside the export, or None. The published ones are linear: the streams
+    collapsed by learned weights, over their RMS. `halt_head.json`, where the export has one,
+    changes the defaults of the release's loader (math_ops.py load_halt_head): the weights through
+    softmax, a threshold of 0.5 (`threshold`, or `tau`) from the first pass on (`min_depth` 1)."""
+    path = root / "halt_head.safetensors"
+    record = meta.get("halt_head")
+    if not path.is_file():
+        if record:
+            raise ValueError(f"{path}: loop.json names a halting head and the file is missing")
+        return None
+    record = record or {}
+    if record.get("layer", core[1] - 1) != core[1] - 1:
+        raise ValueError("a halting head reads the output of the core's last block")
+    if record.get("sha256") not in (None, _sha256(path)):
+        raise ValueError(f"{path}: its SHA-256 differs from loop.json halt_head")
+    form_path = root / "halt_head.json"
+    form = json.loads(form_path.read_text()) if form_path.is_file() else {}
+    known = {"collapse", "stream_softmax", "unit_rms", "threshold", "tau", "min_depth"}
+    if not isinstance(form, dict) or set(form) - known:
+        raise ValueError(f"{form_path}: expected an object of {sorted(known)}")
+    if form.get("collapse", "learned") != "learned" or form.get("unit_rms", True) is not True:
+        raise ValueError(f"{form_path}: the engine runs a head over the streams' learned weights "
+                         "and the collapsed state's RMS")
+    softmax = form.get("stream_softmax", True)
+    if type(softmax) is not bool:
+        raise ValueError(f"{form_path}: stream_softmax must be a boolean")
+    threshold = _real(form.get("threshold", form.get("tau", 0.5)), "halt_head.json threshold")
+    if not 0 < threshold < 1:
+        raise ValueError(f"{form_path}: the threshold must lie between 0 and 1")
+    min_depth = _int(form.get("min_depth", 1), "halt_head.json min_depth")
+    store = open_store(path)
+    shapes = {"w_halt": (hidden,), "stream_w": (streams,), "b_halt": (1,)}
+    if set(store.weight_map) != set(shapes):
+        raise ValueError(f"{path}: expected exactly {sorted(shapes)}, found "
+                         f"{sorted(store.weight_map)[:6]}")
+    for name, shape in shapes.items():
+        info = store.describe(name)
+        if tuple(info.shape) != shape or info.dtype not in ("BF16", "F32"):
+            raise ValueError(f"{name}: expected BF16 or F32 {shape}, found {info.dtype} "
+                             f"{tuple(info.shape)}")
+    return HaltHead(store=store, softmax=softmax, threshold=threshold, min_depth=min_depth)
+
+
 def read_stream_adapter(root, open_store) -> StreamAdapter:
     """The export in directory `root`, its safetensors opened with `open_store(path)` (a
     SafetensorsSource). Every file's digest that loop.json and the adapter configs record must
@@ -620,9 +697,10 @@ def read_stream_adapter(root, open_store) -> StreamAdapter:
     if meta.get("control"):
         raise ValueError("a control export runs its adapters at one pass; the engine runs the "
                          "looped adapter")
-    if meta.get("lora_round", "trainer") != "trainer":
-        raise ValueError("loop.json lora_round must be trainer (the delta added to the "
-                         "projection's sum before it rounds)")
+    if meta.get("lora_round", "trainer") not in ("trainer", "sushi"):
+        raise ValueError("loop.json lora_round must be trainer or sushi")
+    if meta.get("delta_rms_match"):
+        raise ValueError("loop.json delta_rms_match: an RMS-matched entry delta is not implemented")
     core = meta.get("core")
     if (not isinstance(core, list) or len(core) != 2
             or any(type(v) is not int or v < 0 for v in core) or core[0] >= core[1]):
@@ -645,6 +723,23 @@ def read_stream_adapter(root, open_store) -> StreamAdapter:
     entry = open_store(entry_path)
     names = set(entry.weight_map)
     expected = {f"entry.p{q}.{f}" for q in range(1, passes) for f in ("gs", "gm", "a", "b")}
+    horizon = meta.get("horizon_cond", False)
+    if type(horizon) is not bool:
+        raise ValueError("loop.json horizon_cond must be a boolean")
+    if horizon:
+        stems = {f"entry.horizon.p{q}_r{left}" for q in range(1, passes)
+                 for left in range(passes - q)}
+        stored = {name.rpartition(".")[0] for name in names - expected} & stems
+        if not stored:
+            raise ValueError(f"{entry_path}: horizon_cond is set and no entry.horizon tensor is "
+                             "stored")
+        expected |= {f"{stem}.{f}" for stem in stored for f in ("gs", "gm")}
+        for name in sorted(names & expected - {f"entry.p{q}.{f}" for q in range(1, passes)
+                                               for f in ("gs", "gm", "a", "b")}):
+            info = entry.describe(name)
+            if tuple(info.shape) != (streams, 1) or info.dtype != "F32":
+                raise ValueError(f"{name}: expected F32 {(streams, 1)}, found {info.dtype} "
+                                 f"{tuple(info.shape)}")
     if names != expected:
         raise ValueError(f"{entry_path}: expected exactly entry.p<q>.{{gs,gm,a,b}} for q = 1.."
                          f"{passes - 1}, found {sorted(names - expected)[:4] or 'fewer'}")
@@ -655,6 +750,7 @@ def read_stream_adapter(root, open_store) -> StreamAdapter:
             if tuple(info.shape) != shape or info.dtype != "F32":
                 raise ValueError(f"entry.p{q}.{field}: expected F32 {shape}, found "
                                  f"{info.dtype} {tuple(info.shape)}")
+    halt = read_halt_head(root, meta, open_store, core, hidden, streams)
     adapters = meta.get("adapters") or {}
     lora, targets, groups, alpha = {}, None, 0, None
     for region, layers in (("core", list(range(*core))), ("coda", coda)):
@@ -696,7 +792,7 @@ def read_stream_adapter(root, open_store) -> StreamAdapter:
         root=root, entry=entry, lora=lora, core=(core[0], core[1]), coda=tuple(coda),
         trained_passes=passes, hidden=hidden, streams=streams, entry_rank=entry_rank,
         lora_rank=rank, lora_alpha=alpha, targets=targets, groups=groups,
-        source=dict(meta.get("source") or {}))
+        source=dict(meta.get("source") or {}), horizon=horizon, halt=halt)
     for name, rank_value in (("entry_rank", entry_rank), ("lora_rank", rank)):
         if rank_value % 4 or rank_value > 128:
             raise ValueError(f"loop adapter {name} must be a multiple of four up to 128")
