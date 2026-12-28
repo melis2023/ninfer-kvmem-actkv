@@ -7,13 +7,16 @@ Every round is a real observation-reasoning-action loop:
               -> fetch_document (full body, contains the sealed value)
               -> record_finding (action)
 
-The archive result set is deliberately large (105 entries) and only one entry per
-round holds the sealed value; its snippet withholds the value, so the model must
-locate the right document, fetch it, and record it. Observations dominate the
-context, which is the workload ActKV is designed for.
+The archive result set is deliberately large (SEARCH_RESULTS entries) and only one
+entry per round holds the sealed value; its snippet withholds the value, so the
+model must locate the right document, fetch it, and record it. Observations
+dominate the context, which is the workload ActKV is designed for.
 
-Budget: 30 rounds x ~8k tokens of observations lands near 245k, leaving room for
-a six-batch final recall sweep over the same 30 codes.
+Budget: 30 rounds, adaptively sized to keep the session near the 256K context
+(262144 tokens) with about 32k tokens reserved for the final recall sweep. The
+per-round result count starts at SEARCH_RESULTS and is adjusted each round from
+the server's reported prompt tokens; the final sweep shrinks the result set to
+FINAL_SWEEP_RESULTS so it fits inside the reserve.
 
 Usage:
     python agent_256k_toolrecall.py --dry-run
@@ -32,8 +35,12 @@ import urllib.request
 
 ENDPOINT = "http://127.0.0.1:18200/v1/chat/completions"
 MODEL = "ninfer-27b"
+MAX_CONTEXT = 262144
+CONTEXT_RESERVE = 32000
+TARGET_FILL = MAX_CONTEXT - CONTEXT_RESERVE
+FINAL_SWEEP_RESULTS = 20
 ROUNDS = 30
-SEARCH_RESULTS = 100
+SEARCH_RESULTS = 180
 MAX_HOPS = 10
 
 SYSTEM_PROMPT = """你是「审衡」，企业审计与运维助理，服务于一家跨区域物流集团的内控团队。
@@ -59,7 +66,7 @@ TOOLS = [
                         "whose snippet says 'sealed value withheld' is the one to fetch."),
         "parameters": {"type": "object", "properties": {
             "query": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 120}},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 400}},
             "required": ["query"]}}},
     {"type": "function", "function": {
         "name": "fetch_document",
@@ -136,10 +143,15 @@ def ask(messages, tools=None, max_tokens=512, effort="none") -> dict:
     return post_checked(payload)
 
 
+def context_tokens(resp: dict) -> int:
+    usage = resp.get("usage") or {}
+    return int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+
+
 def run_tool(name: str, args: dict) -> dict:
     if name == "search_archive":
         query = str(args.get("query") or "").strip().lower()
-        limit = min(int(args.get("limit") or SEARCH_RESULTS), SEARCH_RESULTS)
+        limit = max(1, int(SEARCH_RESULTS))
         hits = []
         for doc_id, doc in ARCHIVE.items():
             if query and query not in doc["text"].lower() and query not in doc_id.lower():
@@ -219,7 +231,8 @@ def noise_entry(round_index: int, i: int) -> str:
             f"throughput figures and routine staffing notes for the period.")
 
 
-def build_round(idx: int):
+def build_round(idx: int, search_results: int | None = None):
+    n_results = SEARCH_RESULTS if search_results is None else search_results
     code = f"N{idx + 1:02d}"
     value = f"{code}-{(idx * 7919 + 104729) % 1000000:06d}"
     clean = f"ARC-{idx + 1:02d}"
@@ -233,7 +246,7 @@ def build_round(idx: int):
                  f"Reviewed by internal control; retention class R3."),
         "snippet": f"compliance entry for batch {code}; sealed value withheld; doc_id={sealed_id}",
     }
-    for i in range(SEARCH_RESULTS):
+    for i in range(n_results):
         doc_id = f"{clean}-{i:03d}"
         ARCHIVE[doc_id] = {
             "text": noise_entry(idx, i),
@@ -243,6 +256,7 @@ def build_round(idx: int):
 
 
 def main() -> int:
+    global SEARCH_RESULTS
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--rounds", type=int, default=ROUNDS)
@@ -250,9 +264,9 @@ def main() -> int:
     rounds = args.rounds
 
     if args.dry_run:
-        approx = rounds * (SEARCH_RESULTS * 75 + 400) + 5000
+        approx = rounds * (SEARCH_RESULTS * 35 + 600) + 20000
         print(f"rounds={rounds} search_results={SEARCH_RESULTS} "
-              f"approx_prompt_tokens={approx}")
+              f"approx_prompt_tokens={approx} target_fill={TARGET_FILL}")
         return 0
 
     metrics: dict = {"rounds": rounds, "writes": [], "final_recall": [], "results": {}}
@@ -261,8 +275,14 @@ def main() -> int:
     total_tools = 0
     tool_ok = 0
     tool_bad = 0
+    search_results = SEARCH_RESULTS
+    prev_ctx = 0
+    ctx = 0
+    deltas: list[float] = []
 
     for r in range(rounds):
+        used_results = search_results
+        SEARCH_RESULTS = used_results
         code, value, sealed_id = build_round(r)
         planted.append((code, value, sealed_id))
         messages.append({"role": "user", "content": (
@@ -273,6 +293,18 @@ def main() -> int:
         resp, ev, ntools, _ = converse(messages, max_tokens=700)
         dt = time.time() - t0
         total_tools += ntools
+        ctx = context_tokens(resp)
+        if r > 0 and ctx > prev_ctx:
+            deltas.append(float(ctx - prev_ctx))
+        remaining = rounds - r - 1
+        if remaining > 0 and deltas:
+            recent = sum(deltas[-3:]) / len(deltas[-3:])
+            remaining_budget = max(TARGET_FILL - ctx, 0)
+            target_delta = remaining_budget / remaining
+            if recent > 0:
+                search_results = max(20, min(600, int(round(
+                    used_results * target_delta / recent))))
+        prev_ctx = ctx
 
         blob = (resp["choices"][0]["message"].get("content") or "") + " " + " ".join(ev)
         ok = re.search(re.escape(value), blob) is not None
@@ -283,13 +315,17 @@ def main() -> int:
                                   "prompt_n": tim.get("prompt_n"),
                                   "prefill_tps": tim.get("prompt_per_second"),
                                   "decode_tps": tim.get("predicted_per_second"),
-                                  "wall_s": round(dt, 2), "tools": ntools})
+                                  "wall_s": round(dt, 2), "tools": ntools,
+                                  "ctx_tokens": ctx, "search_results": used_results})
         print(f"round {r+1:2d}/{rounds} {code}: {'OK  ' if ok else 'MISS'} | "
               f"tools {ntools} | prompt {tim.get('prompt_n')} | "
-              f"prefill {tim.get('prompt_per_second', 0):6.1f} | {dt:5.1f}s")
+              f"prefill {tim.get('prompt_per_second', 0):6.1f} | {dt:5.1f}s | "
+              f"ctx {ctx} | results {used_results}")
         sys.stdout.flush()
 
+    SEARCH_RESULTS = FINAL_SWEEP_RESULTS
     print(f"\n=== final recall: {len(planted)} codes ===")
+    print(f"final sweep starts at ctx {ctx} with {SEARCH_RESULTS} results/search")
     batch_size = 5
     final_hits: list[tuple[str, str, bool]] = []
     start = 0
@@ -305,6 +341,8 @@ def main() -> int:
             print(f"  context full at batch {start // batch_size + 1}: {e}")
             messages.pop()
             if batch_size == 1:
+                for code, value, _ in planted[start:]:
+                    final_hits.append((code, value, False))
                 break
             batch_size = max(1, batch_size // 2)
             continue

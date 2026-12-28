@@ -12,9 +12,10 @@ A stricter sibling of ``niah33_262k.py``. The differences are deliberate:
   but scoring only credits a ``value`` that actually reached an outbound tool
   argument.
 
-Budget: 15 rounds x 380 filler lines. The system prompt plus tool schemas cost
-roughly 4-5k tokens per request, so the filler is reduced from the 435 used by
-the simple test to keep the session near ~240k and leave room for tool traffic.
+Budget: 15 rounds, adaptively sized to keep the session near the 256K context
+(262144 tokens) with about 24k tokens reserved for the final recall sweep,
+cross-tool pass and retries. Filler lines start at FILLER_LINES and are adjusted
+after each round from the server's reported prompt tokens.
 
 Usage:
     python niah33_262k_real.py --dry-run
@@ -33,7 +34,10 @@ import urllib.request
 
 ENDPOINT = "http://127.0.0.1:18200/v1/chat/completions"
 MODEL = "ninfer-27b"
-FILLER_LINES = 160
+MAX_CONTEXT = 262144
+CONTEXT_RESERVE = 24000
+TARGET_FILL = MAX_CONTEXT - CONTEXT_RESERVE
+FILLER_LINES = 180
 ROUNDS = 15
 NEEDLE_PLAN = [3, 3, 3] + [2] * 12
 TOTAL_NEEDLES = sum(NEEDLE_PLAN)
@@ -209,6 +213,11 @@ def ask(messages, tools=None, max_tokens=512, effort="none") -> dict:
     return post_checked(payload)
 
 
+def context_tokens(resp: dict) -> int:
+    usage = resp.get("usage") or {}
+    return int(usage.get("prompt_tokens") or 0) + int(usage.get("completion_tokens") or 0)
+
+
 def run_tool(name: str, args: dict) -> dict:
     if name == "search_archive":
         query = str(args.get("query") or "").strip()
@@ -326,16 +335,17 @@ def archive_doc(round_index: int, i: int, needle: tuple[str, str] | None) -> dic
             "text": text, "snippet": snippet}
 
 
-def build_round(idx: int, first: int):
+def build_round(idx: int, first: int, filler_lines: int | None = None):
+    n_lines = FILLER_LINES if filler_lines is None else filler_lines
     needles = []
     for k in range(NEEDLE_PLAN[idx]):
         code = f"N{first + k:02d}"
         value = f"{code}-{(idx * 7919 + k * 104729) % 1000000:06d}"
         needles.append((code, value))
-    positions = {round((k + 1) * (FILLER_LINES / (len(needles) + 1))): needles[k]
+    positions = {round((k + 1) * (n_lines / (len(needles) + 1))): needles[k]
                  for k in range(len(needles))}
     docs = []
-    for i in range(FILLER_LINES):
+    for i in range(n_lines):
         docs.append(archive_doc(idx, i, positions.get(i)))
     ARCHIVE.extend(docs)
     body = "\n".join(doc["text"] for doc in docs)
@@ -383,7 +393,7 @@ def main() -> int:
             cursor += NEEDLE_PLAN[r]
         approx = ROUNDS * FILLER_LINES * 91 + 6000
         print(f"rounds={ROUNDS} needles={total} filler={FILLER_LINES} "
-              f"approx_prompt_tokens={approx}")
+              f"approx_prompt_tokens={approx} target_fill={TARGET_FILL}")
         print(f"system_prompt_chars={len(SYSTEM_PROMPT)} tools={len(TOOLS)}")
         return 0
 
@@ -393,21 +403,37 @@ def main() -> int:
     immediate: list[tuple[str, str, bool]] = []
     cursor = 1
     total_tools = 0
+    filler_lines = FILLER_LINES
+    tokens_per_line: float | None = None
+    last_tool_overhead = 1000.0
+    prev_ctx = 0
 
     for r in range(ROUNDS):
-        body, needles = build_round(r, cursor)
+        if r > 0 and tokens_per_line:
+            remaining = ROUNDS - r
+            remaining_budget = max(TARGET_FILL - prev_ctx, 0)
+            per_round = remaining_budget / remaining
+            want = (per_round - last_tool_overhead) / tokens_per_line
+            filler_lines = max(40, min(400, int(want)))
+        body, needles = build_round(r, cursor, filler_lines)
         cursor += len(needles)
         messages.append({"role": "user", "content": body})
         t0 = time.time()
         resp, _, wtools, _ = converse(messages, max_tokens=32)
         wt = time.time() - t0
         total_tools += wtools
+        write_ctx = context_tokens(resp)
+        write_delta = write_ctx - prev_ctx
+        if write_delta > 100:
+            tokens_per_line = max(1.0, (write_delta - 60) / max(filler_lines, 1))
         tim = resp.get("timings") or {}
         metrics["writes"].append({"round": r + 1, "prompt_n": tim.get("prompt_n"),
                                   "prefill_tps": tim.get("prompt_per_second"),
-                                  "wall_s": round(wt, 2), "needles": len(needles)})
+                                  "wall_s": round(wt, 2), "needles": len(needles),
+                                  "filler_lines": filler_lines, "ctx_tokens": write_ctx})
         print(f"round {r+1:2d}/{ROUNDS} write : +{tim.get('prompt_n')} tok | "
-              f"prefill {tim.get('prompt_per_second', 0):6.1f} tok/s | {wt:5.1f}s")
+              f"prefill {tim.get('prompt_per_second', 0):6.1f} tok/s | {wt:5.1f}s | "
+              f"ctx {write_ctx} | filler {filler_lines}")
         sys.stdout.flush()
 
         codes = ", ".join(c for c, _ in needles)
@@ -418,6 +444,9 @@ def main() -> int:
         t0 = time.time()
         presp, pev, ptools, pdt = converse(messages, max_tokens=900)
         total_tools += ptools
+        probe_ctx = context_tokens(presp)
+        last_tool_overhead = max(0.0, probe_ctx - write_ctx)
+        prev_ctx = probe_ctx
         pt = presp.get("timings") or {}
         blob = (presp["choices"][0]["message"].get("content") or "") + " " + " ".join(pev)
         hits = 0
@@ -428,11 +457,12 @@ def main() -> int:
         metrics["same_turn"].append({"round": r + 1, "recall": f"{hits}/{len(needles)}",
                                      "prefill_tps": pt.get("prompt_per_second"),
                                      "decode_tps": pt.get("predicted_per_second"),
-                                     "wall_s": round(pdt, 2), "tools": ptools})
+                                     "wall_s": round(pdt, 2), "tools": ptools,
+                                     "ctx_tokens": probe_ctx})
         print(f"round {r+1:2d}/{ROUNDS} probe : prefill "
               f"{pt.get('prompt_per_second', 0):6.1f} tok/s | decode "
               f"{pt.get('predicted_per_second', 0):5.1f} tok/s | "
-              f"{pdt:5.1f}s | recall {hits}/{len(needles)} | tools {ptools}")
+              f"{pdt:5.1f}s | recall {hits}/{len(needles)} | tools {ptools} | ctx {probe_ctx}")
         sys.stdout.flush()
 
     all_codes = [(c, v) for c, v, _ in immediate]
