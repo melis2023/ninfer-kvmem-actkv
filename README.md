@@ -126,10 +126,14 @@ dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe <muse.ninfer> ^
 模型：
 
 - OrbitQuant STQ：`I:\model\Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-ninferall-v4.ninfer`
+  - https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-NInfer-all
+  - 4bit 版：https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all
+- Ora 3.1bpw：`I:\model\Muse-Glimmer-1.5-30B-Ora-3.1bpw.ninfer`
+  - https://huggingface.co/oracomputing/Muse-Glimmer-1.5-30B-Ora-GGUF
 - GSQ-RCO：`Muse-Glimmer-1.5-30B-Coder393-EfficientThink-Q3-XXS.ninfer`
-- 模型地址：https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF ，
-  https://modelscope.cn/models/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF ，
-  https://modelscope.cn/models/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink
+  - https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF
+  - https://modelscope.cn/models/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF
+  - https://modelscope.cn/models/Merkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink
 
 | 测试 | 结果 |
 |---|---|
