@@ -997,6 +997,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     bool draft_width_explicit = false;
     bool spec_explicit                = false;
     bool kv_dtype_explicit            = false;
+    bool kvmem_prefill_window_explicit = false;
     bool vision_max_merged_explicit   = false;
     std::optional<std::size_t> kv_headroom_mib;
     kvmem::CliOptions kvmem_memory;
@@ -1099,6 +1100,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--kvmem-prefill-window") {
             options.kvmem.prefill_window_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value(arg.c_str()), "kvmem-prefill-window"));
+            kvmem_prefill_window_explicit = true;
             continue;
         }
         if (arg == "--kvmem-query-source") {
@@ -2354,6 +2356,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     options.kvmem.disk_path         = std::filesystem::u8path(kvmem_memory.payload_disk_dir);
     options.kvmem.sink_tokens       = kvmem_memory.sink_tokens;
     options.kvmem.recent_tokens     = kvmem_memory.recent_tokens;
+    if (kvmem_memory.enabled && !kvmem_prefill_window_explicit) {
+        // Default the prompt window to the selected-history budget (both page-aligned), so a
+        // larger budget does not leave prefill attention with a smaller window than decode.
+        options.kvmem.prefill_window_tokens = kvmem_memory.budget;
+    }
     options.kvmem.retained_sessions = kvmem_memory.sessions;
     options.kvmem.lrfu              = kvmem_memory.lrfu;
     options.kvmem.lrfu_lambda       = kvmem_memory.lrfu_lambda;
