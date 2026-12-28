@@ -112,7 +112,9 @@ struct StqExpertInput {
                                               const RpbhInput& basis, void* workspace,
                                               cudaStream_t stream);
 
-// `rows` rows an expert over k values, both whole tiles.
+// `rows` rows an expert over k values, both whole tiles. A routing of `active` alone gives the
+// expert of each of max_active == pairs pairs, -1 for none: no grouping, for pairs of which no two
+// share an expert.
 void stq_expert_rows(const StqExpertBank& bank, int rows, int k, const RpbhInput& basis,
                      const gguf::MoeRouting& routing, int max_active, int pairs,
                      const StqExpertInput& x, int x_div, void* out, StqRowsOut form,

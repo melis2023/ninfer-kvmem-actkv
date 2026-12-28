@@ -2,9 +2,11 @@
 
 // A layer's routed experts in OrbitQuant's STQ, for the families that keep an FP32 row for every
 // routed pair (ExpertBankFormats): the [gate; up] rows of a call's pairs, then, from the family's
-// activation of them, the down rows. An expert may take a width of its own. A pair's rows have the
+// activation of them, the down rows. A decode call runs all three in a few launches
+// (ops/moe_experts/stq_products.h). An expert may take a width of its own. A pair's rows have the
 // same bits in every call (ops/moe_experts/stq_rows.h).
 
+#include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -12,6 +14,7 @@
 #include "models/qwen3_5/weights.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/moe_experts/stq_products.h"
 #include "ops/moe_experts/stq_rows.h"
 
 #include <cuda_bf16.h>
@@ -59,8 +62,24 @@ public:
         int max_active = 0, pairs = 0;
     };
 
-    // Bytes of `scratch` below, 256-byte aligned, for a call of `tokens` tokens and `pairs` pairs.
-    [[nodiscard]] static std::size_t scratch_bytes(int hidden, int width, int tokens, int pairs);
+    // A call of a few tokens whose products and activation run together, over the same table and
+    // without a routing.
+    struct DecodeCall {
+        const void* const* tables = nullptr;
+        int experts = 0, width = 0, hidden = 0, tokens = 0, top_k = 0;
+        ops::StqActivation activation;
+    };
+
+    // Whether a call of `tokens` tokens is one (ops::stq_products_supported).
+    [[nodiscard]] bool decodes(int hidden, int width, int tokens, int top_k) const;
+    // The pairs' rows or their sum over x [tokens][hidden]. Takes scratch_bytes from `space`.
+    void decode(const DecodeCall& call, const __nv_bfloat16* x, const ops::StqProductPairs& pairs,
+                const ops::StqProductOut& out, WorkspaceArena& space, cudaStream_t stream) const;
+
+    // Bytes of `scratch` below, 256-byte aligned, for a call of `tokens` tokens and `pairs` pairs
+    // over tables of `experts` experts.
+    [[nodiscard]] static std::size_t scratch_bytes(int hidden, int width, int tokens, int pairs,
+                                                   int experts);
 
     // out [pairs][2 * width] <- the [gate; up] rows over x [pairs / top_k][hidden].
     void gate_up_rows(const Call& call, const __nv_bfloat16* x, int top_k, float* out,
@@ -70,6 +89,8 @@ public:
                    cudaStream_t stream) const;
 
 private:
+    [[nodiscard]] ops::StqProductBanks decode_banks(const DecodeCall& call) const;
+
     ops::StqExpertWidths gate_up_, down_;
     RpbhInput gate_up_basis_, down_basis_;
 };

@@ -14,6 +14,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/stq_linear.cu"
   "${CMAKE_CURRENT_LIST_DIR}/orbit_linear.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/orbit_long_block.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/orbit_long_rows.cu"
   "${CMAKE_CURRENT_LIST_DIR}/orbit_rows.cu"
   "${CMAKE_CURRENT_LIST_DIR}/orbit_vector.cu"
 )

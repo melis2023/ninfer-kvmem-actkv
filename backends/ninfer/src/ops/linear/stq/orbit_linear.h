@@ -12,10 +12,10 @@
 // The library picks the kernel and the shape of its blocks from the call and the card: integer dot
 // products for one column, INT8 tensor cores for more from compute capability 7.5 on, on Volta its
 // FP16 ones above 32 columns where they are faster, and dot products elsewhere. A rotation whose
-// column does not fit the shared memory of a block runs in parts, one whose Hadamard block does not
-// fit in the kernels of orbit_long_block.h. The library multiplies matrices of 2, 3, 4 and 5 bits;
-// those of the other widths run in the kernels of the STQ experts
-// (ops::stq_matrix_rows), whose arithmetic is the same.
+// column does not fit the shared memory of a block runs in parts, a few long columns in those of
+// orbit_long_rows.h, one whose Hadamard block does not fit in the kernels of orbit_long_block.h.
+// The library multiplies matrices of 2, 3, 4 and 5 bits; those of the other widths run in the
+// kernels of the STQ experts (ops::stq_matrix_rows), whose arithmetic is the same.
 
 #include "core/arena.h"
 #include "core/tensor.h"
@@ -55,9 +55,11 @@ struct OrbitProduct {
 [[nodiscard]] float orbit_factor(QType format, std::int32_t k, float code_scale);
 
 // `columns` BF16 columns of x [columns, K] in the basis: INT8 codes [columns, K] and one FP32 scale
-// a column. `rotated` holds BF16 [columns, K] between two rounds and may be null for one.
+// a column. `rotated` holds BF16 [columns, K] between two rounds and may be null for one. `turned`
+// has orbit_parts_bytes(K, columns) for calls that share out a long column's parts, or is null.
 void orbit_quantize(const void* x, const RpbhInput& basis, std::int32_t k, std::int32_t columns,
-                    void* rotated, std::int8_t* codes, float* scales, cudaStream_t stream);
+                    void* rotated, std::int8_t* codes, float* scales, cudaStream_t stream,
+                    void* turned = nullptr);
 
 // Every product against one BF16 activation [K,T], quantized once for consecutive weights of one
 // input basis.

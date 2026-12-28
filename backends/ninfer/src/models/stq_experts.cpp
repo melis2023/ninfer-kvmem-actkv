@@ -31,11 +31,52 @@ StqExperts::StqExperts(std::span<const QType> gate_up, std::span<const QType> do
     }
 }
 
-std::size_t StqExperts::scratch_bytes(int hidden, int width, int tokens, int pairs) {
+std::size_t StqExperts::scratch_bytes(int hidden, int width, int tokens, int pairs, int experts) {
     RpbhInput widest; // two rounds need the most
-    widest.rounds = 2;
-    return std::max(ops::stq_expert_input_bytes(tokens, hidden, widest),
-                    ops::stq_expert_input_bytes(pairs, width, widest));
+    widest.rounds    = 2;
+    const int narrow = std::min(tokens, ops::kStqProductTokens);
+    return std::max({ops::stq_expert_input_bytes(tokens, hidden, widest),
+                     ops::stq_expert_input_bytes(pairs, width, widest),
+                     ops::stq_expert_input_bytes(narrow, hidden, widest) +
+                         ops::stq_products_bytes(hidden, width, narrow, pairs / tokens, experts)});
+}
+
+ops::StqProductBanks StqExperts::decode_banks(const DecodeCall& call) const {
+    const auto e = std::ptrdiff_t(call.experts);
+    ops::StqProductBanks out;
+    out.first      = {call.tables + 2 * e, call.tables, &gate_up_};
+    out.down       = {call.tables + 3 * e, call.tables + e, &down_};
+    out.input      = gate_up_basis_;
+    out.middle     = down_basis_;
+    out.activation = call.activation;
+    out.hidden     = call.hidden;
+    out.width      = call.width;
+    out.top        = call.top_k;
+    out.experts    = call.experts;
+    return out;
+}
+
+bool StqExperts::decodes(int hidden, int width, int tokens, int top_k) const {
+    DecodeCall call;
+    call.width  = width;
+    call.hidden = hidden;
+    call.top_k  = top_k;
+    return ops::stq_products_supported(decode_banks(call), tokens);
+}
+
+void StqExperts::decode(const DecodeCall& call, const __nv_bfloat16* x,
+                        const ops::StqProductPairs& pairs, const ops::StqProductOut& out,
+                        WorkspaceArena& space, cudaStream_t stream) const {
+    auto scope       = space.scope();
+    const auto banks = decode_banks(call);
+    void* const own =
+        space.alloc_bytes(ops::stq_expert_input_bytes(call.tokens, call.hidden, banks.input)).data;
+    void* const products = space
+                               .alloc_bytes(ops::stq_products_bytes(
+                                   call.hidden, call.width, call.tokens, call.top_k, call.experts))
+                               .data;
+    const auto input = ops::stq_expert_input(x, call.tokens, call.hidden, banks.input, own, stream);
+    ops::stq_products(banks, call.tokens, input, pairs, out, products, stream);
 }
 
 void StqExperts::gate_up_rows(const Call& call, const __nv_bfloat16* x, int top_k, float* out,

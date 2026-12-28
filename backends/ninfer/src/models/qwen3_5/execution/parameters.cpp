@@ -397,9 +397,14 @@ public:
         WeightUse input, middle;
         input.rpbh  = moe.input_basis;
         middle.rpbh = moe.middle_basis;
-        out.experts = std::make_shared<const StqExpertPlan>(
+        const auto plan = std::make_shared<StqExpertPlan>(
             banks[0], banks[1], model_.rpbh_input(input, router.rank),
             model_.rpbh_input(middle, router.rank));
+        if (out.shared.up && is_stq(out.shared.gate_up.weight.qtype) &&
+            is_stq(out.shared.up->weight.qtype) && is_stq(out.shared.down.weight.qtype)) {
+            plan->share(out.shared.gate_up.weight, out.shared.up->weight, out.shared.down.weight);
+        }
+        out.experts = plan;
         return out;
     }
 

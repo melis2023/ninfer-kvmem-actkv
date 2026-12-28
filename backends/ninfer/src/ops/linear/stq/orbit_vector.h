@@ -9,8 +9,8 @@
 // cache (weight_read_ahead). The library's blocks of up to four bands fill the registers of a whole
 // multiprocessor: beside the reads they wait for a second round (an 8,192 x 2,048 matrix of 5 bits:
 // 14.3 us, in these blocks 9.0).
-// The kernels are made of the library's parts (orbitquant/stq_product.cuh), so the bits are its
-// own.
+// The tiles are decoded by narrow_tiles.cuh; the sums are integers, so the bits are those of the
+// library's products.
 
 #include "core/weight.h"
 #include "ops/linear/stq/orbit_linear.h"

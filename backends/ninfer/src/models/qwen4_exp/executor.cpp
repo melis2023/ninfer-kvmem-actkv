@@ -984,6 +984,14 @@ struct LayerPlan {
     [[nodiscard]] bool own_shared() const noexcept {
         return shared_projections || (loop && loop->shared_updates());
     }
+
+    // Whether a call of `tokens` tokens runs the STQ shared expert in its routed experts' launches,
+    // with the bits of the projections.
+    [[nodiscard]] bool fused_shared(std::int32_t tokens) const {
+        return shared_projections && moe.stq && !(loop && loop->shared_updates()) &&
+               ops::moe_experts_gguf_decode_supported(moe.banks(), tokens) &&
+               ops::moe_experts_stq_shared_supported(moe.banks());
+    }
 };
 
 // One plane of a sparse-attention layer's paged KV, [leading, 64, heads, pages]: device memory,
@@ -3162,11 +3170,21 @@ struct Executor::Impl {
                 make_stq_table(model, lw.moe.gate, lw.moe.located_gate, pinned, gate_up);
             plan.moe.up   = make_empty_table(plan.moe.gate);
             plan.moe.down = make_stq_table(model, lw.moe.down, lw.moe.located_down, pinned, down);
-            plan.moe.stq  = std::make_shared<const StqExpertPlan>(
+            const auto stq = std::make_shared<StqExpertPlan>(
                 gate_up, down, model.rpbh_input(*lw.moe.input_basis, rank),
                 model.rpbh_input(*lw.moe.middle_basis, rank));
+            plan.moe.stq             = stq;
             plan.moe.device_resident = !pinned;
             plan_shared_expert(plan, lw.moe);
+            const SharedExpertPlan& shared = *plan.shared_expert;
+            const std::array rows{&shared.gate, &shared.up, &shared.down};
+            if (std::all_of(rows.begin(), rows.end(), [](const Projection* p) {
+                    return p->pieces.size() == 1 && is_stq(p->pieces.front().weight.weight.qtype);
+                })) {
+                stq->share(shared.gate.pieces.front().weight.weight,
+                           shared.up.pieces.front().weight.weight,
+                           shared.down.pieces.front().weight.weight);
+            }
             return plan;
         }
         // The native MoE detection reads the first gate expert's format. An expert bank's binding
@@ -8562,7 +8580,7 @@ struct Executor::Impl {
             return;
         }
         run_routed(plan, rank, t, index);
-        if (!plan.own_shared()) { return; }
+        if (!plan.own_shared() || plan.fused_shared(t)) { return; }
         const auto h = static_cast<std::int32_t>(config.hidden_size);
         Tensor y(rank.y, DType::FP32, {h, t});
         add_shared_expert(plan, rank, Tensor(rank.mixed, DType::BF16, {h, t}),
@@ -8581,7 +8599,8 @@ struct Executor::Impl {
         Tensor ids(route_records[index], DType::I32, {top, t});
         Tensor weights(rank.route_weights, DType::FP32, {top, t});
         Tensor shared(rank.route_shared, DType::FP32, {t});
-        const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
+        const Tensor* const with_shared =
+            plan.own_shared() && !plan.fused_shared(t) ? nullptr : &shared;
         // The experts' layer: the stored layer of a visit, the MTP block's after the text's.
         const std::size_t layer = expert_of(index);
         // A decode-form call prepares its inputs and sum on the side stream before the routing,

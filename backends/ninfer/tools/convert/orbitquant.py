@@ -39,7 +39,7 @@ import torch
 from tools.artifact.formats import TRELLIS_FORMATS
 from tools.artifact.layouts import TRELLIS_TILE_ROWS
 
-from .methods import AuxiliaryValue, fp8_row_maxabs, import_encoded
+from .methods import AuxiliaryValue, PreparedMethod, PrepareRequest, fp8_row_maxabs, import_encoded
 from .model import Parameter
 from .official_recipes import FP8, _optional
 from .sources.logical import LogicalSource, select_rows
@@ -126,6 +126,63 @@ def input_basis(config, width: int) -> dict[str, AuxiliaryValue]:
     return result
 
 
+def _rotated(rows: torch.Tensor, permutation: torch.Tensor, signs: torch.Tensor) -> torch.Tensor:
+    """FP32 weight rows in the basis of `input_basis`'s tables, a round after another."""
+    rounds, blocks, block = permutation.shape
+    hadamard = torch.ones(1, 1, device=rows.device)
+    while len(hadamard) < block:
+        hadamard = torch.cat((torch.cat((hadamard, hadamard), 1), torch.cat((hadamard, -hadamard), 1)))
+    hadamard = hadamard / block**0.5
+    for index in range(rounds):
+        turned = rows[:, permutation[index].reshape(-1)] * signs[index].reshape(-1)
+        rows = (turned.reshape(-1, blocks, block) @ hadamard).reshape(rows.shape)
+    return rows
+
+
+def stq_absmax(request: PrepareRequest) -> PreparedMethod:
+    """STQ tiles of real rows in the basis that the parameter's Uses name, by OrbitQuant's search and
+    without a calibration: each row takes the norm that fits its codes best."""
+    try:
+        from orbitquant.codebooks.stq import decode_stq
+        from orbitquant.trellis import encode_stq
+    except ImportError as error:
+        raise ValueError("STQ rows are encoded with OrbitQuant's search: pip install orbitquant") from error
+    form = TRELLIS_FORMATS.get(request.target.format)
+    n, k = request.target.shape
+    if form is None or len(request.inputs) != 1 or n % TRELLIS_TILE_ROWS or k % TRELLIS_TILE_ROWS:
+        raise ValueError("stq_absmax takes one matrix of whole 16 x 16 tiles")
+    tables = [
+        tuple(request.auxiliary_overrides[(*use, role)] for role in ("rpbh_permutation", "rpbh_signs"))
+        for use in request.inputs[0].uses
+    ]
+    if not tables or any(item != tables[0] for item in tables):
+        raise ValueError(f"{request.target.id}: the Uses of STQ rows name one input basis")
+    permutation, signs = (
+        torch.from_numpy(np.frombuffer(item.data, dtype).reshape(item.shape).copy()).to(request.device)
+        for item, dtype in zip(tables[0], ("<i4", "i1"))
+    )
+    bits = form.rate / 16
+    bits = int(bits) if bits == int(bits) else bits
+    row_bytes = form.row_bytes(k)
+    chunk = max(TRELLIS_TILE_ROWS, request.rows_per_chunk // TRELLIS_TILE_ROWS * TRELLIS_TILE_ROWS)
+
+    def produce(output):
+        for begin in range(0, n, chunk):
+            end = min(n, begin + chunk)
+            rows = request.values(begin * k, end * k).reshape(end - begin, k)
+            rows = _rotated(rows.to(request.device, torch.float32), permutation.long(), signs)
+            scale = rows.norm(dim=1).clamp_min(1e-10) * k**-0.5
+            tiles = encode_stq(rows / scale[:, None], bits=bits)
+            codes = decode_stq(tiles, bits=bits, out_features=end - begin, in_features=k).to(torch.float32)
+            energy = (codes * codes).sum(1)
+            fit = (codes * rows).sum(1) / energy.clamp_min(1e-10)
+            norms = (torch.where(fit > 0, fit, scale) * k**0.5).to(torch.bfloat16)
+            output.note_error(rows.cpu(), (codes * norms.float()[:, None] * k**-0.5).cpu())
+            output.write_codes(begin, tiles.reshape(end - begin, row_bytes).cpu(), norms.cpu())
+
+    return request.job(produce=produce)
+
+
 # The token table of every family; Mistral 5 keeps the release's name.
 TOKEN_TABLES = ("text/token_embedding", "text/tok_embeddings/weight")
 
@@ -210,7 +267,8 @@ def add_orbitquant(recipe, folder) -> None:
             if len(run) > 1 and set(run) <= placed:
                 groups.append((run, None))
     recipe.explicit_groups = groups
-    # A head of at most six bits a weight drafts too, without the copy that a wider one needs.
+    # A whole head of at most six bits a weight drafts too, without the copy that a wider one needs.
+    # The rows of the most frequent tokens (--proposal) are a copy that pays: proposal.py.
     if "text/output/weight" in placed and "proposal/head" in model.parameters:
         recipe.remove(["proposal/head"])
         del model.components["text"]["proposal"]

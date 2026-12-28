@@ -3,6 +3,7 @@
 #include "core/layout.h"
 #include "core/qtype.h"
 #include "ops/linear/stq/orbit_long_block.h"
+#include "ops/linear/stq/orbit_long_rows.h"
 #include "ops/linear/stq/orbit_vector.h"
 #include "ops/moe_experts/stq_rows.h"
 
@@ -51,7 +52,8 @@ struct Buffers {
     std::int8_t* codes = nullptr; // [columns, K]
     float* scales      = nullptr; // [columns]
     void* rotated      = nullptr; // BF16 [kOrbitPlaneColumns, K] between two rotations
-    void* interleaved  = nullptr; // the library's own workspace
+    void* turned       = nullptr; // orbit_quantize_parts' own workspace
+    void* interleaved  = nullptr; // the library's
     float* plane       = nullptr; // FP32 [kOrbitPlaneColumns, rows]
 };
 
@@ -63,6 +65,7 @@ Buffers allocate(Allocate&& bytes, std::int32_t rows, std::int32_t k, std::int32
     out.codes       = static_cast<std::int8_t*>(bytes(columns * std::size_t(k)));
     out.scales      = static_cast<float*>(bytes(columns * sizeof(float)));
     out.rotated     = bytes(part * std::size_t(k) * sizeof(std::uint16_t));
+    out.turned      = bytes(orbit_parts_bytes(k, std::int32_t(part)));
     out.interleaved = bytes(orbit::cuda::product_workspace_bytes(std::int64_t(columns), k));
     out.plane       = static_cast<float*>(bytes(part * std::size_t(rows) * sizeof(float)));
     return out;
@@ -120,7 +123,8 @@ float orbit_factor(QType format, std::int32_t k, float code_scale) {
 }
 
 void orbit_quantize(const void* x, const RpbhInput& basis, std::int32_t k, std::int32_t columns,
-                    void* rotated, std::int8_t* codes, float* scales, cudaStream_t stream) {
+                    void* rotated, std::int8_t* codes, float* scales, cudaStream_t stream,
+                    void* turned) {
     if (basis.block > kOrbitLongPart && !orbit::cuda::rotation_supported(k, basis.block)) {
         const auto* column = static_cast<const __nv_bfloat16*>(x);
         require(basis.rounds <= 2, "a long Hadamard block takes one or two rounds");
@@ -137,6 +141,10 @@ void orbit_quantize(const void* x, const RpbhInput& basis, std::int32_t k, std::
                             rotated, stream);
         x = rotated;
     }
+    if (orbit_quantize_parts(static_cast<const __nv_bfloat16*>(x), basis, k, columns, turned, codes,
+                             scales, stream)) {
+        return;
+    }
     const orbit::cuda::ActivationTables codebook{basis.boundaries, basis.codes, basis.levels,
                                                  basis.eps};
     orbit::cuda::quantize_activations(
@@ -152,7 +160,8 @@ void quantize(const std::uint16_t* x, const RpbhInput& basis, std::int32_t k, st
     for (std::int32_t first = 0; first < columns; first += kOrbitPlaneColumns) {
         orbit_quantize(x + std::int64_t(first) * k, basis, k,
                        std::min(kOrbitPlaneColumns, columns - first), buffers.rotated,
-                       buffers.codes + std::int64_t(first) * k, buffers.scales + first, stream);
+                       buffers.codes + std::int64_t(first) * k, buffers.scales + first, stream,
+                       buffers.turned);
     }
 }
 

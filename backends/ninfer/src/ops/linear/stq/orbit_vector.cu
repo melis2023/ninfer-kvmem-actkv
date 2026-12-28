@@ -5,6 +5,7 @@
 #include "core/qtype.h"
 #include "ninfer/ops/moe_expert_prefetch.h"
 #include "ops/common/device_tier.h"
+#include "ops/linear/stq/narrow_tiles.cuh"
 
 #include <orbitquant/stq.h>
 // The header also defines two kernels that are no templates: the library's unit has them.
@@ -23,14 +24,52 @@ namespace {
 
 namespace orbit = orbitquant::stq;
 
-// The library's activations with this unit's launch bounds: two blocks of 512 threads or three of
-// 256 beside others of any kernel.
-template <class Rows, int kBands>
-struct Shared : Rows {
-    using Rows::Rows;
-    static constexpr int kBlocks = kBands == 1 ? 2 : 3;
+constexpr int kGroup = orbit::cuda::kGroupTiles;
 
-    __host__ __device__ static constexpr int threads(int) { return kBands == 1 ? 512 : 256; }
+// The library's OneRow and FewRows with this unit's launch bounds, two blocks of 512 threads or
+// three of 256 beside others of any kernel, and with a place that moves by whole groups of tiles.
+template <int kBands>
+struct Bounds {
+    static constexpr int kBlocks = kBands == 1 ? 2 : 3, kThreads = kBands == 1 ? 512 : 256;
+};
+
+struct OneRow : orbit::cuda::OneRow {
+    const std::uint32_t* at;
+
+    __device__ __forceinline__ OneRow(const void* x, const orbit::cuda::Tiles& tiles, int rows,
+                                      int lane, int group)
+        : orbit::cuda::OneRow(x, tiles, 0, rows, lane), at(words + group * kGroup * 4) {}
+
+    __device__ __forceinline__ void load() {
+#pragma unroll
+        for (int i = 0; i < kGroup; ++i) { values[i] = make_uint2(at[4 * i], at[4 * i + 2]); }
+    }
+
+    __device__ __forceinline__ void move(int groups) { at += groups * kGroup * 4; }
+
+    // The group of the row's end, some of whose tiles are not there.
+    __device__ __forceinline__ void load_end(int group) { orbit::cuda::OneRow::load(group); }
+};
+
+struct FewRows : orbit::cuda::FewRows {
+    const std::uint32_t* at;
+
+    __device__ __forceinline__ FewRows(const void* x, const orbit::cuda::Tiles& tiles, int rows,
+                                       int lane, int group)
+        : orbit::cuda::FewRows(x, tiles, 0, rows, lane), at(words + (group * kGroup + quad) * 4) {}
+
+    __device__ __forceinline__ void load() {
+        const uint4 v     = *reinterpret_cast<const uint4*>(at);
+        std::uint32_t w[] = {__byte_perm(v.x, v.z, 0x5410), __byte_perm(v.x, v.z, 0x7632),
+                             __byte_perm(v.y, v.w, 0x5410), __byte_perm(v.y, v.w, 0x7632)};
+        swap_words(w[0], w[2], w[1], w[3], 2);
+        swap_words(w[0], w[1], w[2], w[3], 1);
+        values = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+
+    __device__ __forceinline__ void move(int groups) { at += groups * kGroup * 4; }
+
+    __device__ __forceinline__ void load_end(int group) { orbit::cuda::FewRows::load(group); }
 };
 
 constexpr int kTogether  = 6;   // matrices of a launch
@@ -56,9 +95,9 @@ struct Call {
 // The library's tiles_kernel over the bands of several matrices: a block takes kBands of the one
 // whose blocks hold it, its warps share out the groups of tiles.
 template <int kBits, int kBands, class Inputs>
-__global__ void __launch_bounds__(Inputs::threads(kBands), Inputs::kBlocks)
+__global__ void __launch_bounds__(Bounds<kBands>::kThreads, Bounds<kBands>::kBlocks)
     matrices_kernel(const void* __restrict__ x, Call c) {
-    constexpr int kSums = Inputs::kSums, kLanes = Inputs::kLanes, kGroup = orbit::cuda::kGroupTiles;
+    constexpr int kSums = Inputs::kSums, kLanes = Inputs::kLanes;
     constexpr int kWords = orbit::format(kBits).tile_words(), kCount = kBands * kSums * kLanes;
     ninfer::pdl::arch_enter();
     __shared__ int total[kBands * kSums][kLanes];
@@ -71,32 +110,51 @@ __global__ void __launch_bounds__(Inputs::threads(kBands), Inputs::kBlocks)
     for (int i = thread; i < kCount; i += int(blockDim.x)) { total[i / kLanes][i % kLanes] = 0; }
     __syncthreads();
 
-    using Decoder = orbit::cuda::Decoder<kBits, Inputs::warp_window(kBits)>;
+    using Window = NarrowWindow<kBits, Inputs::warp_window(kBits)>;
+    const Window window(lane);
     const orbit::cuda::Tiles tiles{own.tiles, std::int64_t(c.across) * kWords, kWords, own.bands,
                                    c.across};
-    const auto window = Decoder::window(lane, tiles);
-    const int groups = (c.across + kGroup - 1) / kGroup, last = c.across - 1;
-    Inputs inputs(x, tiles, 0, c.columns, lane);
-    const std::uint32_t* bands[kBands];
+    const int groups = (c.across + kGroup - 1) / kGroup, whole = c.across / kGroup;
+    Inputs inputs(x, tiles, c.columns, lane, warp);
+    TileCursor<kBits, Window> cursors[kBands];
 #pragma unroll
-    for (int b = 0; b < kBands; ++b) { bands[b] = tiles.at(min(first + b, own.bands - 1), 0); }
+    for (int b = 0; b < kBands; ++b) {
+        cursors[b] = {window, tiles.at(min(first + b, own.bands - 1), 0) +
+                                  std::int64_t(warp) * kGroup * kWords};
+    }
     int sums[kBands][kSums] = {};
-    for (int g = warp; g < groups; g += warps) {
-        // The words of the tiles, and then in their place the codes.
-        uint2 codes[kBands][kGroup];
-#pragma unroll
-        for (int i = 0; i < kGroup; ++i) {
-            const std::int64_t column = std::int64_t(min(g * kGroup + i, last)) * kWords;
-#pragma unroll
-            for (int b = 0; b < kBands; ++b) { codes[b][i] = window.words(bands[b] + column); }
-        }
-        inputs.load(g); // the inputs past the last tile are zero
+    // The words of a group's tiles, and then in their place the codes.
+    uint2 codes[kBands][kGroup];
+    const auto multiply = [&] {
 #pragma unroll
         for (int b = 0; b < kBands; ++b) {
 #pragma unroll
             for (int i = 0; i < kGroup; ++i) { codes[b][i] = window.codes(codes[b][i]); }
             inputs.multiply(sums[b], codes[b]);
         }
+    };
+    int g = warp;
+    for (; g < whole; g += warps) {
+#pragma unroll
+        for (int i = 0; i < kGroup; ++i) {
+#pragma unroll
+            for (int b = 0; b < kBands; ++b) { codes[b][i] = cursors[b].words(window, i); }
+        }
+        inputs.load();
+#pragma unroll
+        for (int b = 0; b < kBands; ++b) { cursors[b].move(warps * kGroup); }
+        inputs.move(warps);
+        multiply();
+    }
+    if (g < groups) { // the inputs past the last tile are zero
+#pragma unroll
+        for (int i = 0; i < kGroup; ++i) {
+            const int column = min(i, c.across - 1 - g * kGroup) * kWords;
+#pragma unroll
+            for (int b = 0; b < kBands; ++b) { codes[b][i] = cursors[b].words_at(window, column); }
+        }
+        inputs.load_end(g);
+        multiply();
     }
 #pragma unroll
     for (int i = 0; i < kBands * kSums; ++i) {
@@ -179,9 +237,8 @@ void launch(Call& c, const void* x, const Card& card, cudaStream_t stream) {
         blocks += (c.matrix[i].bands + each - 1) / each;
     }
     pdl::launch_arch(dim3(unsigned(blocks)), unsigned(warps * 32), 0, stream,
-                     pairs ? matrices_kernel<kBits, 2, Shared<Rows, 2>>
-                           : matrices_kernel<kBits, 1, Shared<Rows, 1>>,
-                     x, c);
+                     pairs ? matrices_kernel<kBits, 2, Rows> : matrices_kernel<kBits, 1, Rows>, x,
+                     c);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -213,9 +270,9 @@ bool orbit_vector_products(std::span<const OrbitVectorProduct> products, const s
         }
         const auto run = [&]<int kBits>() {
             if (columns == 1) {
-                launch<kBits, orbit::cuda::OneRow>(c, codes, card, stream);
+                launch<kBits, OneRow>(c, codes, card, stream);
             } else {
-                launch<kBits, orbit::cuda::FewRows>(c, codes, card, stream);
+                launch<kBits, FewRows>(c, codes, card, stream);
             }
         };
         switch (bits) {

@@ -139,7 +139,7 @@ std::size_t stq_moe_workspace_bytes(const StqMoeParameters& p, std::int32_t firs
 }
 
 // residual += the routed experts' weighted sum + sigmoid(shared_gate . h) * the shared expert of h,
-// summed in FP32 and rounded to BF16 once.
+// summed in FP32 and rounded to BF16 once. A decode call computes both in the same launches.
 void stq_moe_ffn(const Tensor& hidden, const StqMoeParameters& p, Tensor& residual,
                  WorkspaceArena& workspace, cudaStream_t stream) {
     const auto columns = hidden.ne[1];
@@ -152,11 +152,15 @@ void stq_moe_ffn(const Tensor& hidden, const StqMoeParameters& p, Tensor& residu
         ops::moe_route(hidden, p.router, p.shared_gate, workspace, ids, weights, score, stream,
                        nullptr, {}, nullptr, false, p.trained_top);
     }
+    const ops::GgufMoeWeights banks = p.banks();
+    const bool joined               = ops::moe_experts_gguf_decode_supported(banks, columns) &&
+                        ops::moe_experts_stq_shared_supported(banks);
     {
         auto call = workspace.scope();
-        ops::moe_experts_gguf(hidden, ids, weights, nullptr, p.banks(), workspace, sum, stream);
+        ops::moe_experts_gguf(hidden, ids, weights, joined ? &score : nullptr, banks, workspace,
+                              sum, stream);
     }
-    {
+    if (!joined) {
         auto call         = workspace.scope();
         const auto& gu    = p.shared.gate_up;
         const auto& down  = p.shared.down;

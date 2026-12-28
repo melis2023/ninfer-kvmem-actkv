@@ -8,8 +8,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from tools.artifact.formats import TRELLIS_FORMATS
+
 from .methods import import_encoded
 from .model import Parameter
+from .orbitquant import stq_absmax
 from .recipe import Recipe
 from .sources.logical import array_source, gather_source
 
@@ -156,6 +159,11 @@ def add_proposal(
                 )
 
 
+# A shortlist beside an STQ head: drafts at 3 bits a weight are accepted as often as those of the
+# whole 5-bit head, and a step reads a third of its bytes.
+STQ_DRAFT_FORMAT = "stq3_row_bf16"
+
+
 def add_official_proposal(
     recipe: Recipe, *, ranking=DEFAULT_RANKING, rows=131072, include="auto"
 ) -> None:
@@ -163,6 +171,21 @@ def add_official_proposal(
     # ternary checkpoint's head), the base checkpoint's head otherwise.
     base = recipe.model.parameters["text/output_head"].source
     selections = recipe.selections["text/output_head"]
+    if len(selections) == 1 and selections[0].format in TRELLIS_FORMATS:
+        # A tile spans sixteen neighbours, so the head's own rows cannot be gathered: the original
+        # rows are encoded anew, in the basis of the head's inputs and no wider than the head.
+        draft = min((selections[0].format, STQ_DRAFT_FORMAT), key=lambda f: TRELLIS_FORMATS[f].rate)
+        add_proposal(recipe, ranking=ranking, rows=rows, source=base, include=include)
+        recipe.assign("proposal/head", format=draft, layout="auto", method=stq_absmax)
+        for name in recipe.model.parameters["proposal/head"].inputs:
+            recipe.use(
+                "proposal/head", name, activation_policy="AllowA8",
+                auxiliaries={
+                    role: recipe.auxiliary_overrides["text/output_head", name, role]
+                    for role in ("rpbh_permutation", "rpbh_signs")
+                },
+            )
+        return
     if len(selections) == 1 and selections[0].source is not base:
         add_proposal(recipe, ranking=ranking, rows=rows, include=include)
         return
