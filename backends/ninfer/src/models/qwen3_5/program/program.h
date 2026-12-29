@@ -1122,6 +1122,15 @@ public:
     // True while the sequence's next media item is still encoding in a concurrent overlay Vision
     // window; the Engine gives that lane no prefill unit until it completes.
     [[nodiscard]] bool vision_pending(SequenceHandle sequence) const noexcept;
+    // KVMem storage hooks: the Engine polls these on the concrete Program, so the pimpl wrapper
+    // must forward them to ProgramImpl for decode page mapping and Host/disk tier maintenance.
+    [[nodiscard]] bool memory_pending(SequenceHandle sequence) const noexcept;
+    [[nodiscard]] bool prepare_decode_memory(SequenceHandle sequence);
+    [[nodiscard]] std::uint32_t memory_control_chunk() const noexcept;
+    [[nodiscard]] bool prepare_control_memory(SequenceHandle sequence, std::uint32_t tokens);
+    [[nodiscard]] bool cancel_memory_ready(SequenceHandle sequence) noexcept;
+    [[nodiscard]] bool memory_maintenance_pending() const noexcept;
+    [[nodiscard]] bool progress_memory_storage();
     // Replaces the sampling of an active sequence from its next round; the grammar mask and the
     // penalty counts carry over.
     void update_sampling(SequenceHandle sequence, const ResolvedSamplingParameters& sampling);

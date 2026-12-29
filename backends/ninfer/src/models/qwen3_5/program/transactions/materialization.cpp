@@ -352,12 +352,15 @@ ProgramImpl::reserve_materialization(AdmissionCandidate&& plan, PreparedPromptDa
             .base                  = prefill_base,
             .cursor                = prefill_base,
             .disk_restore_frontier = request_plan.disk_restore_frontier,
+            .memory_restore_frontier   = request_plan.memory_restore_frontier,
+            .memory_restore_generation = request_plan.memory_restore_generation,
             .prompt_tokens      = prompt_tokens,
             .initial_mtp_extent = initial_mtp_extent,
             .drafter_frontier   = drafter_frontier,
             .elapsed_seconds    = 0.0,
             .prepare_mtp        = request_plan.prepare_mtp,
             .reuse              = request_plan.reuse,
+            .reported_reuse_path = request_plan.summary.prefix_reuse_path,
             .mtp_bridge         = request_plan.mtp_bridge,
         };
         request.prefill.emplace(std::move(prefill));

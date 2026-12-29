@@ -472,6 +472,32 @@ bool Program::vision_pending(SequenceHandle sequence) const noexcept {
     return impl_->vision_pending(sequence);
 }
 
+bool Program::memory_pending(SequenceHandle sequence) const noexcept {
+    return impl_->memory_pending(sequence);
+}
+
+bool Program::prepare_decode_memory(SequenceHandle sequence) {
+    return impl_->prepare_decode_memory(sequence);
+}
+
+std::uint32_t Program::memory_control_chunk() const noexcept {
+    return impl_->memory_control_chunk();
+}
+
+bool Program::prepare_control_memory(SequenceHandle sequence, std::uint32_t tokens) {
+    return impl_->prepare_control_memory(sequence, tokens);
+}
+
+bool Program::cancel_memory_ready(SequenceHandle sequence) noexcept {
+    return impl_->cancel_memory_ready(sequence);
+}
+
+bool Program::memory_maintenance_pending() const noexcept {
+    return impl_->memory_maintenance_pending();
+}
+
+bool Program::progress_memory_storage() { return impl_->progress_memory_storage(); }
+
 void Program::update_sampling(SequenceHandle sequence, const ResolvedSamplingParameters& sampling) {
     impl_->update_sampling(sequence, sampling);
 }

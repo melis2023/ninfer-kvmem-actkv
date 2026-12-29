@@ -642,6 +642,20 @@ inline qwen3_5::TokenSpan bounded_memory_query(const PreparedPromptData& prompt,
     return {bounded.begin, bounded.end - bounded.begin};
 }
 
+// Neighbour smoothing: a fact split across a 64-token page boundary selects both adjacent
+// pages instead of only the side carrying the higher mean score.
+inline void smooth_page_scores(std::vector<double>& scores) {
+    if (scores.size() < 2) { return; }
+    std::vector<double> smoothed(scores.size());
+    for (std::size_t i = 0; i < scores.size(); ++i) {
+        double s = scores[i];
+        if (i > 0) { s = std::max(s, scores[i - 1]); }
+        if (i + 1 < scores.size()) { s = std::max(s, scores[i + 1]); }
+        smoothed[i] = s;
+    }
+    scores.swap(smoothed);
+}
+
 struct KvmemWindowState {
     std::vector<TokenId> history_input;
     ResidentPrefixIdentity history_input_identity;
@@ -661,6 +675,9 @@ struct KvmemWindowState {
     std::vector<std::uint32_t> keep_task_pages;
     std::vector<std::uint32_t> keep_brief_pages;
     std::vector<std::uint32_t> keep_sink_pages;
+    // Pages matched by the current query's token bigrams (hybrid lexical recall), ranked by
+    // IDF-weighted bigram matches and their neighbourhoods. Recomputed for each prompt.
+    std::vector<std::uint32_t> lexical_pages;
     std::vector<KvmemHostRecord> archive;
     std::vector<std::uint64_t> host_versions;
     kvmem::MemoryStamp stamp;
@@ -2349,6 +2366,7 @@ private:
     void read_memory_candidates();
     [[nodiscard]] std::vector<std::uint32_t> memory_image_pages(const PreparedPromptData& prompt) const;
     void retain_prompt_spans(SequenceState& sequence, const PreparedPromptData& prompt) noexcept;
+    void choose_lexical_pages(SequenceState& sequence, const PreparedPromptData& prompt) noexcept;
 
     [[nodiscard]] std::uint32_t compact_position(const SequenceState& sequence,
                                                 std::uint32_t logical) const {

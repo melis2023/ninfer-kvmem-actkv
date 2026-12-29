@@ -378,7 +378,9 @@ void ProgramImpl::score_memory_query(SequenceState& sequence,
         throw;
     }
     if (prefix) state.statistics->restore_mean_checkpoint(frontier, previous);
-    state.selector->set_retrieval_scores(scores);
+    std::vector<double> selection_scores = scores;
+    smooth_page_scores(selection_scores);
+    state.selector->set_retrieval_scores(selection_scores);
     if (kvmem_options.verify_transfers) {
         std::fprintf(stderr, "KVMEM_QUERY scorer=%s agg=%s lrfu=%d graph_alpha=%.6g rows=%u blocks=%zu\n",
             kvmem_options.query_meanq_cosine ? "meanq-cosine" : "page-softmax",

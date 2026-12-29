@@ -798,6 +798,7 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
             // chunk. Doing this at materialization is too early (the continuation slot is still
             // unbound).
             retain_prompt_spans(sequence, staged.prompt);
+            choose_lexical_pages(sequence, staged.prompt);
         }
 
         if (staged.disk_restore_frontier != 0) {
@@ -1626,20 +1627,11 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     (!split_frontier || memory_frontier < *split_frontier)) {
                     split_frontier = memory_frontier;
                 }
-                // Rewrite execution frontiers split prefill for the Legacy catalog's rewrite
-                // checkpoints and execution provenance. The hybrid cache captures nothing there:
-                // it keys resume points by content and splits only at its own exact taps, so
-                // each split would be a whole extra pass over the model for nothing.
-                const auto& rewrite_frontiers = staged.prompt.identity.rewrite_execution_frontiers;
-                const auto rewrite_split =
-                    hybrid_lane != nullptr && hybrid_lane->active
-                        ? rewrite_frontiers.end()
-                        : std::upper_bound(rewrite_frontiers.begin(), rewrite_frontiers.end(),
-                                           staged.cursor);
-                if (rewrite_split != rewrite_frontiers.end() &&
-                    (!split_frontier || *rewrite_split < *split_frontier)) {
-                    split_frontier = *rewrite_split;
-                }
+                // Rewrite execution frontiers do not split prefill chunks. A prompt's capture
+                // frontiers (including its rewrite checkpoint) already split where a checkpoint
+                // is taken, and the frontiers stay part of the prefix identity/digests; splitting
+                // at every assistant header only costs extra passes over the model. Chunk borders
+                // do not change attention or recurrent state.
                 if (staged.drafter_frontier && *staged.drafter_frontier > staged.cursor &&
                     *staged.drafter_frontier < staged.prompt_tokens &&
                     (!split_frontier || *staged.drafter_frontier < *split_frontier)) {
@@ -2160,24 +2152,13 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
             return std::nullopt;
         }
         const HybridLaneState* hybrid_lane = hybrid_ ? &hybrid_lanes_[lane] : nullptr;
-        if (hybrid_lane != nullptr && hybrid_lane->active) {
-            if (hybrid_lane->publish) {
-                for (std::size_t tap = hybrid_lane->next_tap; tap < hybrid_lane->taps.size();
-                     ++tap) {
-                    const runtime::prefix_cache::PlannedTap& planned = hybrid_lane->taps[tap];
-                    if (planned.placement == runtime::prefix_cache::TapPlacement::Exact &&
-                        planned.position > staged.cursor &&
-                        planned.position < staged.prompt_tokens) {
-                        return std::nullopt;
-                    }
+        if (hybrid_lane != nullptr && hybrid_lane->active && hybrid_lane->publish) {
+            for (std::size_t tap = hybrid_lane->next_tap; tap < hybrid_lane->taps.size(); ++tap) {
+                const runtime::prefix_cache::PlannedTap& planned = hybrid_lane->taps[tap];
+                if (planned.placement == runtime::prefix_cache::TapPlacement::Exact &&
+                    planned.position > staged.cursor && planned.position < staged.prompt_tokens) {
+                    return std::nullopt;
                 }
-            }
-        } else {
-            const auto& rewrite_frontiers = staged.prompt.identity.rewrite_execution_frontiers;
-            const auto rewrite_split =
-                std::upper_bound(rewrite_frontiers.begin(), rewrite_frontiers.end(), staged.cursor);
-            if (rewrite_split != rewrite_frontiers.end() && *rewrite_split < staged.prompt_tokens) {
-                return std::nullopt;
             }
         }
     }

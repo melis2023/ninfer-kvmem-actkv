@@ -2,10 +2,13 @@
 #include "models/qwen3_5/program/context.h"
 #include "models/qwen3_5/program/context_work.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
 #include "kvmem/graph_recall.hpp"
 #include "kvmem/query_policy.hpp"
@@ -692,6 +695,237 @@ void ProgramImpl::retain_prompt_spans(SequenceState& sequence,
     }
 }
 
+// Hybrid lexical recall: pages holding a token bigram of the user's question are kept as
+// mandatory pages beside the attention-scored ones. A short question carries too few query
+// rows for page-softmax alone to surface a distant page whose text matches it, while exact
+// token n-grams in the history make that page visible without changing the question.
+// KVMEM_LEXICAL_PAGES=0 disables it.
+void ProgramImpl::choose_lexical_pages(SequenceState& sequence,
+                                       const PreparedPromptData& prompt) noexcept {
+    try {
+        auto& window = sequence.window;
+        window.lexical_pages.clear();
+        if (!kvmem_window_tokens || prompt.token_ids.empty()) { return; }
+        if (const char* env = std::getenv("KVMEM_LEXICAL_PAGES")) {
+            if (env[0] == '0') { return; }
+        }
+        const auto& tokens = prompt.token_ids;
+        const std::size_t total = tokens.size();
+        const auto query = memory_query_span(prompt);
+        const std::size_t qb = std::min<std::size_t>(query.begin, total);
+        const std::size_t qe = std::min<std::size_t>(qb + query.count, total);
+        if (qe <= qb) { return; }
+        const std::uint32_t budget =
+            static_cast<std::uint32_t>(kvmem_options.selected_tokens / page_tokens);
+        const std::uint32_t pages = kv_pages_for_tokens(static_cast<std::uint32_t>(qb));
+        if (budget == 0 || pages <= budget) { return; }
+        const std::uint32_t blocks = static_cast<std::uint32_t>(qb / page_tokens);
+        if (blocks == 0) { return; }
+        const auto token_id = [&](std::size_t i) {
+            return static_cast<std::uint32_t>(tokens[i]);
+        };
+        const auto bigram_key = [](std::uint32_t a, std::uint32_t b) {
+            return (std::uint64_t(a) << 32) | std::uint64_t(b);
+        };
+        struct Term {
+            std::uint32_t df = 0;
+            double weight = 0.0;
+        };
+        std::unordered_map<std::uint64_t, std::uint32_t> term_of;
+        std::vector<Term> terms;
+        const auto add_term = [&](std::uint64_t key) {
+            if (term_of.find(key) != term_of.end()) { return; }
+            term_of.emplace(key, std::uint32_t(terms.size()));
+            terms.push_back(Term{0, 0.0});
+        };
+        for (std::size_t i = qb; i + 1 < qe; ++i) {
+            add_term(bigram_key(token_id(i), token_id(i + 1)));
+        }
+        if (terms.empty()) { return; }
+        std::vector<std::vector<std::uint32_t>> hits(blocks);
+        for (std::uint32_t b = 0; b < blocks; ++b) {
+            const std::size_t begin = std::size_t(b) * page_tokens;
+            const std::size_t end = begin + page_tokens;
+            std::vector<std::uint32_t> matched;
+            for (std::size_t i = begin; i + 1 < end; ++i) {
+                const auto g = term_of.find(bigram_key(token_id(i), token_id(i + 1)));
+                if (g != term_of.end()) { matched.push_back(g->second); }
+            }
+            if (matched.empty()) { continue; }
+            std::sort(matched.begin(), matched.end());
+            matched.erase(std::unique(matched.begin(), matched.end()), matched.end());
+            for (const auto t : matched) { ++terms[t].df; }
+            hits[b] = std::move(matched);
+        }
+        // Ignore phrases present in more than a few pages (dates and boilerplate): a bracketed
+        // current date in the question must not crowd out the distinctive content phrase.
+        const std::uint32_t df_limit = std::max<std::uint32_t>(4U, blocks / 512U);
+        for (auto& t : terms) {
+            t.weight = t.df > df_limit
+                           ? 0.0
+                           : std::log((double(blocks) + 1.0) / (double(t.df) + 1.0));
+        }
+        // A page is ranked by its three strongest matching bigrams: a boilerplate date header
+        // that matches many weak bigrams cannot drown the one phrase the question shares with
+        // the page that holds the answer.
+        std::vector<double> score(blocks, 0.0);
+        double best = 0.0;
+        for (std::uint32_t b = 0; b < blocks; ++b) {
+            double top[3] = {0.0, 0.0, 0.0};
+            for (const auto t : hits[b]) {
+                const double w = terms[t].weight;
+                if (w > top[0]) { top[2] = top[1]; top[1] = top[0]; top[0] = w; }
+                else if (w > top[1]) { top[2] = top[1]; top[1] = w; }
+                else if (w > top[2]) { top[2] = w; }
+            }
+            score[b] = top[0] + top[1] + top[2];
+            best = std::max(best, score[b]);
+        }
+        const std::uint32_t sink = std::min<std::uint32_t>(kvmem_options.sink_blocks(), pages);
+        const std::uint32_t recent =
+            std::min<std::uint32_t>(kvmem_options.recent_blocks(), pages - sink);
+        const std::uint32_t recent_begin = pages - recent;
+        const std::uint32_t cap =
+            std::min<std::uint32_t>(96U, std::max<std::uint32_t>(16U, budget / 6U));
+        std::vector<std::uint8_t> used(blocks, 0);
+        const auto add_page = [&](std::uint32_t p) {
+            if (p >= blocks || p < sink || p >= recent_begin || used[p] ||
+                window.lexical_pages.size() >= cap) {
+                return;
+            }
+            used[p] = 1;
+            window.lexical_pages.push_back(p);
+        };
+        if (best > 0.0) {
+            std::vector<std::uint32_t> hits_ranked;
+            for (std::uint32_t b = 0; b < blocks; ++b) {
+                if (b < sink || b >= recent_begin || !(score[b] > 0.0)) { continue; }
+                hits_ranked.push_back(b);
+            }
+            std::sort(hits_ranked.begin(), hits_ranked.end(), [&](std::uint32_t a, std::uint32_t b) {
+                return score[a] != score[b] ? score[a] > score[b] : a < b;
+            });
+            if (hits_ranked.size() > 24) { hits_ranked.resize(24); }
+            // Keep the matching pages themselves first, then give the best few hits their whole
+            // session-width neighbourhood before spending what is left on the other hits.
+            for (const std::uint32_t p : hits_ranked) { add_page(p); }
+            const std::size_t wide_hits = std::min<std::size_t>(hits_ranked.size(), 2);
+            for (std::size_t hi = 0; hi < wide_hits && window.lexical_pages.size() < cap; ++hi) {
+                const std::uint32_t p = hits_ranked[hi];
+                for (std::uint32_t dist = 1; dist <= 17 && window.lexical_pages.size() < cap; ++dist) {
+                    if (p >= dist) { add_page(p - dist); }
+                    if (p + dist < blocks) { add_page(p + dist); }
+                }
+            }
+            const std::size_t expanded_hits = std::min<std::size_t>(hits_ranked.size(), 8);
+            for (std::size_t hi = wide_hits;
+                 hi < expanded_hits && window.lexical_pages.size() < cap; ++hi) {
+                const std::uint32_t p = hits_ranked[hi];
+                for (std::uint32_t dist = 1; dist <= 6 && window.lexical_pages.size() < cap; ++dist) {
+                    if (p >= dist) { add_page(p - dist); }
+                    if (p + dist < blocks) { add_page(p + dist); }
+                }
+            }
+            for (std::uint32_t dist = 1; dist <= 6 && window.lexical_pages.size() < cap; ++dist) {
+                for (std::size_t hi = expanded_hits; hi < hits_ranked.size(); ++hi) {
+                    if (window.lexical_pages.size() >= cap) { break; }
+                    const std::uint32_t p = hits_ranked[hi];
+                    if (p >= dist) { add_page(p - dist); }
+                    if (p + dist < blocks) { add_page(p + dist); }
+                }
+            }
+        }
+        // Rare unigram fallback: a short question can miss the answer page through bigrams alone
+        // while a rare content word still identifies it ("What degree did I graduate with?" versus
+        // "a degree in Business Administration"). Only tokens occurring in a few history pages
+        // qualify; their pages and immediate neighbours join the lexical set in a small supplement.
+        {
+            std::unordered_map<std::uint32_t, std::uint32_t> query_index;
+            for (std::size_t i = qb; i < qe; ++i) {
+                const auto id = token_id(i);
+                if (query_index.find(id) == query_index.end()) {
+                    query_index.emplace(id, std::uint32_t(query_index.size()));
+                }
+            }
+            std::vector<std::uint32_t> df(query_index.size(), 0);
+            for (std::uint32_t b = 0; b < blocks; ++b) {
+                const std::size_t begin = std::size_t(b) * page_tokens;
+                const std::size_t end = begin + page_tokens;
+                std::vector<std::uint32_t> matched;
+                for (std::size_t i = begin; i < end; ++i) {
+                    const auto g = query_index.find(token_id(i));
+                    if (g != query_index.end()) { matched.push_back(g->second); }
+                }
+                if (matched.empty()) { continue; }
+                std::sort(matched.begin(), matched.end());
+                matched.erase(std::unique(matched.begin(), matched.end()), matched.end());
+                for (const auto idx : matched) { ++df[idx]; }
+            }
+            const std::uint32_t rare_df_limit =
+                std::max<std::uint32_t>(6U, blocks / 1024U);
+            std::vector<double> weight(query_index.size(), 0.0);
+            bool any_rare = false;
+            for (std::size_t i = 0; i < df.size(); ++i) {
+                if (df[i] > 0 && df[i] <= rare_df_limit) {
+                    weight[i] = std::log((double(blocks) + 1.0) / (double(df[i]) + 1.0));
+                    any_rare = true;
+                }
+            }
+            if (any_rare) {
+                std::vector<std::pair<double, std::uint32_t>> rare_hits;
+                for (std::uint32_t b = 0; b < blocks; ++b) {
+                    if (b < sink || b >= recent_begin) { continue; }
+                    const std::size_t begin = std::size_t(b) * page_tokens;
+                    const std::size_t end = begin + page_tokens;
+                    std::vector<std::uint32_t> matched;
+                    for (std::size_t i = begin; i < end; ++i) {
+                        const auto g = query_index.find(token_id(i));
+                        if (g != query_index.end()) { matched.push_back(g->second); }
+                    }
+                    if (matched.empty()) { continue; }
+                    std::sort(matched.begin(), matched.end());
+                    matched.erase(std::unique(matched.begin(), matched.end()), matched.end());
+                    double s = 0.0;
+                    for (const auto idx : matched) { s += weight[idx]; }
+                    if (s > 0.0) { rare_hits.emplace_back(s, b); }
+                }
+                std::sort(rare_hits.begin(), rare_hits.end(), [](const auto& a, const auto& b) {
+                    return a.first != b.first ? a.first > b.first : a.second < b.second;
+                });
+                const std::size_t rare_cap = window.lexical_pages.size() + 32U;
+                std::vector<std::uint8_t> rare_used(blocks, 0);
+                const auto add_rare = [&](std::uint32_t p) {
+                    if (p >= blocks || p < sink || p >= recent_begin || rare_used[p] ||
+                        window.lexical_pages.size() >= rare_cap ||
+                        std::find(window.lexical_pages.begin(), window.lexical_pages.end(), p) !=
+                            window.lexical_pages.end()) {
+                        return;
+                    }
+                    rare_used[p] = 1;
+                    window.lexical_pages.push_back(p);
+                };
+                const std::size_t matched_pages = std::min<std::size_t>(rare_hits.size(), 24);
+                for (std::size_t i = 0; i < matched_pages; ++i) {
+                    add_rare(rare_hits[i].second);
+                }
+                for (std::size_t i = 0; i < matched_pages && window.lexical_pages.size() < rare_cap;
+                     ++i) {
+                    const auto p = rare_hits[i].second;
+                    if (p >= 1) { add_rare(p - 1); }
+                    if (p + 1 < blocks) { add_rare(p + 1); }
+                }
+            }
+        }
+        if (const char* audit = std::getenv("KVMEM_AUDIT_PAGES");
+            audit && audit[0] == '1' && !window.lexical_pages.empty()) {
+            std::fprintf(stderr, "KVMEM_LEXICAL pages=%zu best=%.3f first=%u blocks=%u\n",
+                         window.lexical_pages.size(), best, window.lexical_pages.front(), blocks);
+        }
+    } catch (...) {
+        sequence.window.lexical_pages.clear();
+    }
+}
+
 bool ProgramImpl::prepare_memory_append(SequenceState& sequence, std::uint32_t begin,
                                        std::uint32_t end, bool allow_pending) {
     if (!memory_io || begin == end) return true;
@@ -879,6 +1113,21 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
         }
         std::sort(mandatory.begin(), mandatory.end());
         mandatory.erase(std::unique(mandatory.begin(), mandatory.end()), mandatory.end());
+        // Hybrid lexical recall joins the mandatory set after the structural pins, within
+        // the selection budget: sink/recent and keep pages always come first.
+        if (!state.lexical_pages.empty()) {
+            for (const auto page : state.lexical_pages) {
+                if (mandatory.size() >= keep) { break; }
+                if (page >= count) { continue; }
+                const auto id = static_cast<std::uint64_t>(page);
+                if (std::find(mandatory.begin(), mandatory.end(), id) != mandatory.end()) {
+                    continue;
+                }
+                mandatory.push_back(id);
+            }
+            std::sort(mandatory.begin(), mandatory.end());
+            mandatory.erase(std::unique(mandatory.begin(), mandatory.end()), mandatory.end());
+        }
         std::vector<std::uint64_t> selected;
         const bool query_complete = state.query_tokens != 0 &&
             (state.query_replayed || begin >= state.query_end) &&
@@ -953,6 +1202,7 @@ bool ProgramImpl::prepare_window(SequenceState& sequence, std::uint32_t begin, s
                         scores, frame, state.graph, kvmem_options.graph_alpha);
                 }
             }
+            smooth_page_scores(scores);
             state.selector->set_retrieval_scores(scores);
             if (kvmem_options.verify_transfers) {
                 std::vector<std::uint32_t> order(scores.size());
@@ -1365,6 +1615,26 @@ bool ProgramImpl::rewind_memory_query(SequenceState& sequence) {
         add_keep(window.keep_task_pages, true);
         add_keep(window.keep_brief_pages, false);
     }
+    // Hybrid lexical recall joins the mandatory set after the fixed sink/recent pages and
+    // structural pins, within the selection budget.
+    if (!window.lexical_pages.empty()) {
+        const std::uint32_t keep_pages = static_cast<std::uint32_t>(
+            kvmem_options.selected_tokens / page_tokens);
+        const std::uint32_t page_count = static_cast<std::uint32_t>(frontier / page_tokens);
+        for (const auto id : window.lexical_pages) {
+            if (window.query_required.size() >= keep_pages) { break; }
+            if (id >= page_count) { continue; }
+            if (std::find(window.query_required.begin(), window.query_required.end(), id) !=
+                window.query_required.end()) {
+                continue;
+            }
+            window.query_required.push_back(id);
+        }
+        std::sort(window.query_required.begin(), window.query_required.end());
+        window.query_required.erase(
+            std::unique(window.query_required.begin(), window.query_required.end()),
+            window.query_required.end());
+    }
     score_memory_query(sequence, window.query_required, &checkpoint);
     std::vector<std::uint32_t> candidates;
     std::vector<double> scores;
@@ -1719,6 +1989,9 @@ bool ProgramImpl::restore_memory_history(SequenceState& sequence, RequestControl
     window.query_replay_active = false;
     window.query_selected.clear();
     window.query_required.clear();
+    // Lexical pages belong to the current prompt's query; the caller recomputes them with
+    // retain_prompt_spans/choose_lexical_pages right after this restore.
+    window.lexical_pages.clear();
     window.query_probe_swaps = window.swaps;
     const auto query = staged.prompt.memory_query.value_or(qwen3_5::TokenSpan{});
     window.query_begin = static_cast<std::uint32_t>(query.begin);
