@@ -26,6 +26,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 2. 完善 KVMem / ActKV（长上下文分页、工具调用锚点保留、Muse 长上下文质量优化）；新增 [召回原理与 KVMem 机制](docs/kvmem-mechanism.md) 与 [400K LongMemEval STQ 召回测试](docs/longmem-400k-stq.md)（20/20）。
 3. 同步上游 2026-12-28 STQ 提速（窄矩阵/长行 decode、MoE decode 合并发射、Qwen3.5/Qwen4 共享专家合并）与转换工具 STQ proposal head 支持。
 4. 补充 64K / 128K `llm_speedtest` 测速数据及 35B / Muse / 27B 推荐配置（见下）。
+5. 修复bonsai 27b模型无法加载的问题。
 
 ## Qwen4 35B · 8G 配置
 
@@ -35,7 +36,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 ```bat
 dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe <model.ninfer> ^
   --host 127.0.0.1 --port 8080 --model-id ninfer-35b ^
-  --max-context 256000 --prefill-chunk 2048 ^
+  --max-context 256000 --prefill-chunk 256 ^
   --expert-residency host --expert-cache-mib 1400 ^
   --embedding-residency host --device-state-slots 0 ^
   --kv-dtype rk8v4 ^
