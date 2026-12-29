@@ -27,6 +27,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 3. 同步上游 2026-12-28 STQ 提速（窄矩阵/长行 decode、MoE decode 合并发射、Qwen3.5/Qwen4 共享专家合并）与转换工具 STQ proposal head 支持。
 4. 补充 64K / 128K `llm_speedtest` 测速数据及 35B / Muse / 27B 推荐配置（见下）。
 5. 修复bonsai 27b模型无法加载的问题。
+6. Qwen3.5 / 27B KVMem 召回增强（lexical bigram + 稀有 unigram 选页与邻页平滑）、修复 KVMem 恢复字段与钩子转发、合并 Legacy prefill 消息边界碎片；256K LongMemEval（2-entry）20/20。
 
 ## Qwen4 35B · 8G 配置
 
@@ -165,7 +166,7 @@ dist\ninfer-cuda13-win64-sm75-120a\ninfer-serve.exe I:\model\gsq\Qwen3.8-27B-GSQ
   --host 127.0.0.1 --port 18200 --model-id ninfer-27b ^
   --max-context 262144 --prefill-chunk 512 ^
   --kvmem-budget 36864 --kvmem-gen-reserve 2048 --kvmem-host-mib 12288 --kvmem-keep ^
-  --device-state-slots 0 --kv-dtype rk8v4 ^
+  --device-state-slots 0 --kv-dtype int8 ^
   --spec mtp --draft-tokens 3
 ```
 
