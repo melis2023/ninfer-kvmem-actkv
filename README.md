@@ -28,6 +28,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 4. 补充 64K / 128K `llm_speedtest` 测速数据及 35B / Muse / 27B 推荐配置（见下）。
 5. 修复bonsai 27b模型无法加载的问题。
 6. Qwen3.5 / 27B KVMem 召回增强（lexical bigram + 稀有 unigram 选页与邻页平滑）、修复 KVMem 恢复字段与钩子转发、合并 Legacy prefill 消息边界碎片；256K LongMemEval（2-entry）20/20。
+7. 支持 STQ（OrbitQuant）模型：Muse-Glimmer-1.5-30B OrbitQuant STQ [3.3bit](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-NInfer-all) / [4bit](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all)；400K LongMemEval STQ 20/20。
 
 ## Qwen4 35B · 8G 配置
 
