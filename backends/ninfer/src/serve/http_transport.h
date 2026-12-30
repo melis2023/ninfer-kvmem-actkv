@@ -55,17 +55,24 @@ public:
     static constexpr std::string_view kHeartbeatAnthropic =
         ": keep-alive\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n";
 
+    // `heartbeat_enabled = false` keeps the liveness checks of poll() but never writes the
+    // comment. A stream that declares tools is silent while a long tool call's arguments are
+    // buffered until the call closes; a client that reads comment heartbeats as proof of a live but
+    // stalled model (WorkBuddy cancels after 30 s of heartbeats without a visible delta) would
+    // abort a healthy request.
     explicit SseTransport(httplib::DataSink& sink, std::atomic<bool>& cancelled,
                           Clock::duration heartbeat_interval = kHeartbeatInterval,
                           Clock::time_point now              = Clock::now(),
-                          std::string_view heartbeat         = kHeartbeatComment);
+                          std::string_view heartbeat         = kHeartbeatComment,
+                          bool heartbeat_enabled             = true);
 
     void write(std::string_view item, Clock::time_point now = Clock::now());
     void write(const std::vector<std::string>& items, Clock::time_point now = Clock::now());
 
     // Called by the Engine wait loop. Besides observing an already-closed socket, a quiet stream
     // periodically writes an SSE comment so TCP_USER_TIMEOUT has traffic with which to detect an
-    // unacknowledged peer. A failed probe marks the request for cancellation.
+    // unacknowledged peer. A failed probe marks the request for cancellation. A transport with
+    // heartbeats disabled only observes the socket.
     [[nodiscard]] bool poll(Clock::time_point now = Clock::now());
 
 private:
@@ -76,6 +83,7 @@ private:
     Clock::duration heartbeat_interval_;
     std::string_view heartbeat_;
     Clock::time_point last_write_;
+    bool heartbeat_enabled_ = true;
 };
 
 template <class Render>

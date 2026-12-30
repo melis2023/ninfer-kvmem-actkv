@@ -160,6 +160,27 @@ int test_sse_transport() {
                           pings[0].starts_with(SseTransport::kHeartbeatComment) &&
                           pings[0].ends_with("event: ping\ndata: {\"type\":\"ping\"}\n\n"),
                       "the Anthropic heartbeat did not carry the comment and a ping event");
+
+    std::vector<std::string> quiet_writes;
+    bool quiet_writable = true;
+    httplib::DataSink quiet_sink;
+    quiet_sink.write = [&](const char* data, std::size_t size) {
+        quiet_writes.emplace_back(data, size);
+        return true;
+    };
+    quiet_sink.is_writable = [&] { return quiet_writable; };
+    std::atomic<bool> quiet_cancelled{false};
+    SseTransport quiet(quiet_sink, quiet_cancelled, 5s, start, SseTransport::kHeartbeatComment,
+                       false);
+    failures += check(!quiet.poll(start + 60s) && quiet_writes.empty() && !quiet_cancelled,
+                      "a heartbeat-disabled SSE transport emitted a comment while quiet");
+    quiet.write("data: delta\n\n", start + 61s);
+    failures += check(quiet_writes.size() == 1 && !quiet.poll(start + 120s) &&
+                          quiet_writes.size() == 1,
+                      "a heartbeat-disabled SSE transport lost output or emitted a heartbeat");
+    quiet_writable = false;
+    failures += check(quiet.poll(start + 121s) && quiet_cancelled,
+                      "a heartbeat-disabled SSE transport stopped observing a closed peer");
     return failures;
 }
 

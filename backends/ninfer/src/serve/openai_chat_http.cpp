@@ -118,6 +118,12 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     try {
         const bool return_progress   = request.return_progress;
         const bool timings_per_token = request.timings_per_token;
+        // A declared tool call streams its arguments only when the whole call closes, so its long
+        // parameters leave the stream without a delta for tens of seconds. Keep the stream silent
+        // then: a comment heartbeat tells clients such as WorkBuddy that the connection is alive
+        // while the model is stalled, and WorkBuddy cancels the healthy request after 30 s of
+        // heartbeats without visible output (MODEL_STREAM_STALLED).
+        const bool tool_heartbeat_quiet = !request.generation.uses_tools();
         auto stream                  = std::make_shared<HttpGenerationStream>(std::move(prepared));
         auto encoder = std::make_shared<OpenAIChatStream>(identity, request.include_usage,
                                                           timings_per_token, return_progress,
@@ -128,13 +134,15 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             kEventStreamType,
-            [this, service, stream, encoder, lifecycle, return_progress,
-             timings_per_token](std::size_t, httplib::DataSink& sink) -> bool {
+            [this, service, stream, encoder, lifecycle, return_progress, timings_per_token,
+             tool_heartbeat_quiet](std::size_t, httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
                     return true;
                 }
-                SseTransport transport(sink, stream->cancelled);
+                SseTransport transport(sink, stream->cancelled, SseTransport::kHeartbeatInterval,
+                                       SseTransport::Clock::now(), SseTransport::kHeartbeatComment,
+                                       tool_heartbeat_quiet);
                 const auto send_error = [&](const ApiError& error) {
                     try {
                         render_and_write(transport, [&] { return sse_error_event(error); });
