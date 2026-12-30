@@ -168,14 +168,11 @@ std::string graph_bar(double rate, double peak, std::string_view colour) {
     return out;
 }
 
-std::string graph_sparkline(const std::vector<double>& history, double peak) {
-    constexpr std::size_t width = ConsoleStatsSnapshot::kThroughputHistory;
-    std::string out(kDim);
-    if (history.size() < width) { out.append(width - history.size(), ' '); }
-    const std::size_t start = history.size() > width ? history.size() - width : 0;
-    for (std::size_t index = start; index < history.size(); ++index) {
-        const double value = history[index];
-        std::size_t level  = 0;
+std::string graph_sparkline(const std::vector<double>& history, double peak,
+                            std::string_view colour) {
+    std::string out(colour);
+    for (const double value : history) {
+        std::size_t level = 0;
         if (peak > 0.0 && value > 0.0) {
             level = static_cast<std::size_t>(
                 std::lround(std::clamp(value / peak, 0.0, 1.0) * 7.0));
@@ -197,13 +194,14 @@ void append_graph_metric(std::vector<std::string>& lines, std::string_view label
     row.append(" ");
     row.append(graph_bar(rate, peak, colour));
     row.append("  ");
-    row.append(graph_rate(rate));
+    row.append(rate > 0.0 ? product::format_pretty_rate(rate, "tok")
+                          : std::string("0 tok/s"));
     row.append("  ");
     row.append(product::format_pretty_count(tokens));
     row.append(" tok  max ");
     row.append(graph_rate(peak));
     lines.push_back(std::move(row));
-    lines.push_back("   " + graph_sparkline(history, peak));
+    lines.push_back("   " + graph_sparkline(history, peak, colour));
 }
 
 } // namespace
