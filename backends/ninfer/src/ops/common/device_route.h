@@ -34,6 +34,7 @@ struct DeviceRouteBand {
 struct DeviceRouteProfile {
     std::string hardware_class;
     std::int32_t multiprocessors = 0;
+    std::int32_t memory_bus_bits = 0; // 0: not recorded, any width
     std::string origin;
     std::map<std::string, std::vector<DeviceRouteBand>, std::less<>> routes;
 };

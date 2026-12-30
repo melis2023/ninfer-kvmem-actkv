@@ -5,8 +5,10 @@
 
 #include "calibration/device_calibration.h"
 #include "calibration/route_catalog.h"
+#include "calibration/route_environment.h"
 #include "core/device_launch.h"
 #include "core/io_priority.h"
+#include "ops/common/device_tier.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
 #include "runtime/engine/context_cache/context_cost.h"
@@ -118,22 +120,28 @@ int main(int argc, char** argv) {
         if (!arguments.quiet) {
             options.log = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
         }
+        const auto tier = ninfer::ops::device_tier(device);
+        const int compute_capability = properties.major * 10 + properties.minor;
+        const auto env = ninfer::calibration::route_environment(tier, compute_capability, properties);
         ninfer::runtime::DeviceProfileEntry entry =
             ninfer::runtime::calibrated_device_profile_entry(
                 ninfer::calibration::calibrate_device_routes(options),
-                ninfer::calibration::calibration_route_catalog_digest(
-                    ninfer::ops::device_tier(device), properties.major * 10 + properties.minor));
+                ninfer::calibration::calibration_route_catalog_digest(tier, compute_capability), env);
         entry.profile.hardware_class = ninfer::runtime::context_cost_hardware_class(
             properties.name, properties.major, properties.minor);
+        entry.profile.multiprocessors = properties.multiProcessorCount;
+        entry.profile.memory_bus_bits = properties.memoryBusWidth;
         entry.profile.origin = std::string("ninfer-calibrate on ") + properties.name;
         const std::filesystem::path path =
             out.empty() ? ninfer::runtime::default_device_profile_path() : out;
         const ninfer::runtime::DeviceProfileEntry stored =
-            ninfer::runtime::upsert_device_route_profile_atomic(path, entry);
-        std::fprintf(stderr, "stored %zu measured keys for %s (%d SMs, route catalog %s) in %s\n",
+            ninfer::runtime::upsert_device_route_profile_atomic(path, entry, env);
+        std::fprintf(stderr,
+                     "stored %zu measured keys for %s (%d SMs, %d-bit memory bus, route catalog %s) "
+                     "in %s\n",
                      stored.profile.routes.size(), stored.profile.hardware_class.c_str(),
-                     stored.profile.multiprocessors, stored.calibration->route_catalog.c_str(),
-                     path.string().c_str());
+                     stored.profile.multiprocessors, stored.profile.memory_bus_bits,
+                     stored.calibration->route_catalog.c_str(), path.string().c_str());
         if (print) {
             std::fputs(ninfer::runtime::serialize_device_route_profiles({stored}).c_str(), stdout);
         }

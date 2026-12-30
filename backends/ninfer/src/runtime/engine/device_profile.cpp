@@ -5,19 +5,27 @@
 #include <cuda_runtime_api.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cerrno>
+#include <fcntl.h>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
 
 #if defined(_WIN32)
+#include <io.h>
 #include <process.h>
+#include <sys/locking.h>
+#include <sys/stat.h>
 #else
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -27,8 +35,8 @@ namespace {
 using Json = nlohmann::ordered_json;
 
 constexpr std::string_view kSchema = "ninfer.device-route-profiles";
-// 2: per-key layering over the compiled table and the "calibration" provenance block.
-constexpr int kSchemaVersion = 2;
+// Shared templates and UUID-bound local measurements.
+constexpr int kSchemaVersion = 3;
 
 int process_id() noexcept {
 #if defined(_WIN32)
@@ -37,6 +45,45 @@ int process_id() noexcept {
     return static_cast<int>(getpid());
 #endif
 }
+
+// The data file is replaced on every successful save. Lock a stable sibling inode
+// across the entire read/merge/rename, so two simultaneous first starts keep both GPUs.
+class ProfileWriteLock {
+public:
+    explicit ProfileWriteLock(std::filesystem::path path) {
+        path += ".lock";
+#if defined(_WIN32)
+        fd_ = _wopen(path.c_str(), _O_CREAT | _O_RDWR | _O_BINARY | _O_NOINHERIT,
+                     _S_IREAD | _S_IWRITE);
+        if (fd_ >= 0 && _locking(fd_, _LK_LOCK, 1) == 0) { return; }
+#else
+        fd_ = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ >= 0 && ::flock(fd_, LOCK_EX) == 0) { return; }
+#endif
+        const int error = errno;
+        close_file();
+        throw std::system_error(error, std::generic_category(), "lock " + path.string());
+    }
+    ProfileWriteLock(const ProfileWriteLock&) = delete;
+    ProfileWriteLock& operator=(const ProfileWriteLock&) = delete;
+    ~ProfileWriteLock() {
+#if defined(_WIN32)
+        (void)_locking(fd_, _LK_UNLCK, 1);
+#endif
+        close_file();
+    }
+
+private:
+    void close_file() noexcept {
+        if (fd_ < 0) { return; }
+#if defined(_WIN32)
+        (void)_close(fd_);
+#else
+        (void)::close(fd_);
+#endif
+    }
+    int fd_ = -1;
+};
 
 [[noreturn]] void fail(std::string_view source, const std::string& message) {
     throw std::invalid_argument(std::string(source) + ": " + message);
@@ -51,6 +98,7 @@ DeviceProfileEntry parse_device(const Json& entry, std::string_view source) {
     profile.hardware_class = entry.at("hardware_class").get<std::string>();
     if (profile.hardware_class.empty()) { fail(source, "hardware_class is empty"); }
     profile.multiprocessors = entry.value("multiprocessors", 0);
+    profile.memory_bus_bits = entry.value("memory_bus_bits", 0);
     profile.origin          = entry.value("origin", std::string(source));
     if (entry.contains("calibration")) {
         const Json& block = entry.at("calibration");
@@ -65,6 +113,12 @@ DeviceProfileEntry parse_device(const Json& entry, std::string_view source) {
         calibration.cuda_driver   = block.value("cuda_driver", 0);
         calibration.cuda_runtime  = block.value("cuda_runtime", 0);
         calibration.date          = block.value("date", std::string());
+        calibration.uuid = block.at("uuid").get<std::string>();
+        if (calibration.uuid.empty()) { fail(source, "empty device UUID"); }
+        for (const auto& [key, stamp] : block.at("stamps").items()) {
+            calibration.stamps[key] = {stamp.at("revision").get<std::string>(),
+                                       stamp.at("rates").get<std::vector<double>>()};
+        }
         parsed_entry.calibration  = std::move(calibration);
     }
     const Json& routes      = entry.at("routes");
@@ -101,12 +155,21 @@ Json device_json(const DeviceProfileEntry& entry) {
     Json device{{"hardware_class", profile.hardware_class},
                 {"multiprocessors", profile.multiprocessors},
                 {"origin", profile.origin}};
+    if (profile.memory_bus_bits != 0) { device["memory_bus_bits"] = profile.memory_bus_bits; }
     if (entry.calibration) {
         device["calibration"] = Json{{"route_catalog", entry.calibration->route_catalog},
                                      {"ninfer_build", entry.calibration->ninfer_build},
                                      {"cuda_driver", entry.calibration->cuda_driver},
                                      {"cuda_runtime", entry.calibration->cuda_runtime},
-                                     {"date", entry.calibration->date}};
+                                     {"date", entry.calibration->date},
+                                     {"uuid", entry.calibration->uuid}};
+        Json stamps = Json::object();
+        for (const auto& [key, stamp] : entry.calibration->stamps) {
+            if (profile.routes.contains(key)) {
+                stamps[key] = Json{{"revision", stamp.revision}, {"rates", stamp.rates}};
+            }
+        }
+        device["calibration"]["stamps"] = std::move(stamps);
     }
     device["routes"] = std::move(routes);
     return device;
@@ -118,15 +181,24 @@ std::string read_file(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 }
 
+// The entry of the card's own bus width, else the first that records none; for a card that reports
+// no width, the first that records none, else the first.
 const DeviceProfileEntry* find_in(const std::vector<DeviceProfileEntry>& entries,
-                                  std::string_view hardware_class, int multiprocessors) {
+                                  std::string_view hardware_class, int multiprocessors,
+                                  int memory_bus_bits) {
+    const DeviceProfileEntry* any = nullptr;
     for (const DeviceProfileEntry& entry : entries) {
-        if (entry.profile.hardware_class == hardware_class &&
-            (entry.profile.multiprocessors == 0 || entry.profile.multiprocessors == multiprocessors)) {
-            return &entry;
+        const ops::DeviceRouteProfile& profile = entry.profile;
+        if (profile.hardware_class != hardware_class ||
+            (profile.multiprocessors != 0 && profile.multiprocessors != multiprocessors)) {
+            continue;
+        }
+        if (profile.memory_bus_bits == memory_bus_bits) { return &entry; }
+        if (any == nullptr && (memory_bus_bits == 0 || profile.memory_bus_bits == 0)) {
+            any = &entry;
         }
     }
-    return nullptr;
+    return any;
 }
 
 // A ninfer.device-route-profiles document of another schema_version than this build's.
@@ -150,10 +222,7 @@ std::string utc_now_iso8601() {
     return text;
 }
 
-} // namespace
-
-std::vector<DeviceProfileEntry> parse_device_route_profiles(std::string_view json,
-                                                            std::string_view source_name) {
+Json parse_document(std::string_view json, std::string_view source_name) {
     Json document;
     try {
         document = Json::parse(json.begin(), json.end());
@@ -175,11 +244,38 @@ std::vector<DeviceProfileEntry> parse_device_route_profiles(std::string_view jso
     if (!document.contains("devices") || !document.at("devices").is_array()) {
         fail(source_name, "devices must be an array");
     }
+    return document;
+}
+
+std::vector<DeviceProfileEntry> expand_profiles(const Json& document, std::string_view source_name,
+                                                 std::string_view hardware_class = {}) {
     std::vector<DeviceProfileEntry> entries;
     for (const Json& entry : document.at("devices")) {
-        entries.push_back(parse_device(entry, source_name));
+        if (!hardware_class.empty()) {
+            const auto& name = entry.at("hardware_class").get_ref<const std::string&>();
+            if (std::string_view(name) != hardware_class) { continue; }
+        }
+        if (!entry.contains("template")) {
+            entries.push_back(parse_device(entry, source_name));
+            continue;
+        }
+        auto parsed = entry;
+        Json routes = document.at("templates").at(entry.at("template").get<std::string>());
+        if (!routes.is_object() || !entry.at("routes").is_object()) {
+            fail(source_name, "expected route objects");
+        }
+        routes.merge_patch(entry.at("routes"));
+        parsed["routes"] = std::move(routes);
+        entries.push_back(parse_device(parsed, source_name));
     }
     return entries;
+}
+
+} // namespace
+
+std::vector<DeviceProfileEntry> parse_device_route_profiles(std::string_view json,
+                                                            std::string_view source_name) {
+    return expand_profiles(parse_document(json, source_name), source_name);
 }
 
 std::string serialize_device_route_profiles(const std::vector<DeviceProfileEntry>& entries) {
@@ -209,17 +305,18 @@ std::filesystem::path default_device_profile_path() {
 }
 
 DeviceProfileEntry calibrated_device_profile_entry(ops::DeviceRouteProfile measured,
-                                                   std::string route_catalog) {
+                                                   std::string route_catalog,
+                                                   const calibration::RouteEnvironment& env) {
     DeviceProfileEntry entry;
     entry.profile = std::move(measured);
     DeviceProfileCalibration calibration;
     calibration.route_catalog = std::move(route_catalog);
     calibration.ninfer_build  = std::string(ninfer_build_id());
-    if (cudaDriverGetVersion(&calibration.cuda_driver) != cudaSuccess) {
-        calibration.cuda_driver = 0;
-    }
-    if (cudaRuntimeGetVersion(&calibration.cuda_runtime) != cudaSuccess) {
-        calibration.cuda_runtime = 0;
+    calibration.cuda_driver = env.driver;
+    calibration.cuda_runtime = env.runtime;
+    calibration.uuid = env.uuid;
+    for (const auto& [key, bands] : entry.profile.routes) {
+        calibration.stamps[key] = env.stamp(key);
     }
     calibration.date  = utc_now_iso8601();
     entry.calibration = std::move(calibration);
@@ -231,6 +328,7 @@ ops::DeviceRouteProfile layer_device_route_profiles(const ops::DeviceRouteProfil
     ops::DeviceRouteProfile layered = lower;
     layered.hardware_class          = upper.hardware_class;
     layered.multiprocessors         = upper.multiprocessors;
+    layered.memory_bus_bits         = upper.memory_bus_bits;
     layered.origin                  = upper.origin + " over " + lower.origin;
     for (const auto& [key, bands] : upper.routes) {
         const auto found = layered.routes.find(key);
@@ -254,55 +352,92 @@ ops::DeviceRouteProfile layer_device_route_profiles(const ops::DeviceRouteProfil
     return layered;
 }
 
-std::optional<ops::DeviceRouteProfile> compiled_device_route_profile(std::string_view hardware_class,
-                                                                     int multiprocessors) {
-    static const std::vector<DeviceProfileEntry> compiled =
-        parse_device_route_profiles(compiled_device_route_profiles_json(), "compiled device profiles");
-    if (const DeviceProfileEntry* found = find_in(compiled, hardware_class, multiprocessors)) {
+std::optional<ops::DeviceRouteProfile>
+compiled_device_route_profile(std::string_view hardware_class, int multiprocessors,
+                              int memory_bus_bits) {
+    // Keep the shared templates compressed. A single-card process expands one class only.
+    constexpr auto source = "compiled device profiles";
+    static const Json document = parse_document(compiled_device_route_profiles_json(), source);
+    const auto compiled = expand_profiles(document, source, hardware_class);
+    if (const DeviceProfileEntry* found =
+            find_in(compiled, hardware_class, multiprocessors, memory_bus_bits)) {
         return found->profile;
     }
     return std::nullopt;
 }
 
-std::optional<ops::DeviceRouteProfile> find_device_route_profile(
-    std::string_view hardware_class, int multiprocessors, const std::filesystem::path& path,
-    std::string_view route_catalog, const std::function<void(const std::string&)>& log) {
-    const auto note = [&](const std::string& line) {
-        if (log) { log(line); }
-    };
-    std::optional<ops::DeviceRouteProfile> measured;
-    std::error_code error;
-    if (!path.empty() && std::filesystem::exists(path, error)) {
-        std::vector<DeviceProfileEntry> entries;
-        try {
-            entries = parse_device_route_profiles(read_file(path), path.string());
-        } catch (const std::exception& failure) {
-            note(std::string("device profile file skipped: ") + failure.what());
-        }
-        if (const DeviceProfileEntry* found = find_in(entries, hardware_class, multiprocessors)) {
-            if (!found->calibration) {
-                note(path.string() + ": the entry for " + std::string(hardware_class) +
-                     " records no route catalog and is ignored; recalibrate (ninfer-calibrate, or "
-                     "--device-profile calibrate)");
-            } else if (found->calibration->route_catalog != route_catalog) {
-                note(path.string() + ": the entry for " + std::string(hardware_class) +
-                     " was calibrated against route catalog " + found->calibration->route_catalog +
-                     " (build " + found->calibration->ninfer_build + "), this build's is " +
-                     std::string(route_catalog) +
-                     "; it is ignored. Recalibrate (ninfer-calibrate, or --device-profile calibrate)");
-            } else {
-                measured = found->profile;
-            }
+ops::DeviceRouteProfile
+diagnostic_device_route_profile(std::string_view hardware_class, int multiprocessors,
+                                int memory_bus_bits, const std::filesystem::path& path) {
+    auto entries = parse_device_route_profiles(read_file(path), path.string());
+    for (auto& entry : entries) {
+        if (!entry.calibration && entry.profile.hardware_class == hardware_class &&
+            entry.profile.multiprocessors == multiprocessors &&
+            entry.profile.memory_bus_bits == memory_bus_bits) {
+            return std::move(entry.profile);
         }
     }
-    std::optional<ops::DeviceRouteProfile> compiled =
-        compiled_device_route_profile(hardware_class, multiprocessors);
-    if (measured && compiled) { return layer_device_route_profiles(*measured, *compiled); }
-    return measured ? measured : compiled;
+    throw std::invalid_argument("no diagnostic routes for this GPU in " + path.string());
+}
+
+std::optional<ops::DeviceRouteProfile>
+local_device_route_profile(std::string_view hardware_class, int multiprocessors, int memory_bus_bits,
+                           const std::filesystem::path& path, const calibration::RouteEnvironment& env,
+                           const std::function<void(const std::string&)>& log) {
+    std::error_code error;
+    if (path.empty() || env.uuid.empty() || !std::filesystem::exists(path, error)) {
+        return std::nullopt;
+    }
+    try {
+        auto entries = parse_device_route_profiles(read_file(path), path.string());
+        std::erase_if(entries, [&](const auto& entry) {
+            return !entry.calibration || entry.calibration->uuid != env.uuid ||
+                   entry.calibration->cuda_driver != env.driver ||
+                   entry.calibration->cuda_runtime != env.runtime;
+        });
+        const auto* part = find_in(entries, hardware_class, multiprocessors, memory_bus_bits);
+        if (!part) { return std::nullopt; }
+        auto profile = part->profile;
+        profile.routes.clear();
+        // One incompatible family must not hide another family's still usable measurements.
+        // Ties go to the last writer. Count a stale key only when no variant can supply it.
+        std::map<std::string, std::optional<double>> best;
+        for (const auto& entry : entries) {
+            if (entry.profile.hardware_class != hardware_class ||
+                entry.profile.multiprocessors != part->profile.multiprocessors ||
+                entry.profile.memory_bus_bits != part->profile.memory_bus_bits) { continue; }
+            const auto& stamps = entry.calibration->stamps;
+            for (const auto& [key, bands] : entry.profile.routes) {
+                auto& score = best[key];
+                const auto it = stamps.find(key);
+                if (it == stamps.end()) { continue; }
+                const auto distance = env.distance(key, it->second);
+                if (distance && (!score || *distance <= *score)) {
+                    score = distance;
+                    profile.routes.insert_or_assign(key, bands);
+                }
+            }
+        }
+        const auto removed = best.size() - profile.routes.size();
+        if (removed && log) {
+            log("Recalibrate stale device routes: " + std::to_string(removed) + " keys skipped");
+        }
+        if (!profile.routes.empty()) { return profile; }
+    } catch (const std::exception& failure) {
+        if (log) { log(std::string("device profile file skipped: ") + failure.what()); }
+    }
+    return std::nullopt;
 }
 
 DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::path& path,
-                                                      const DeviceProfileEntry& entry) {
+                                                      const DeviceProfileEntry& entry,
+                                                      const calibration::RouteEnvironment& env) {
+    if (!entry.calibration || entry.calibration->uuid.empty() || entry.calibration->uuid != env.uuid ||
+        entry.calibration->cuda_driver != env.driver || entry.calibration->cuda_runtime != env.runtime) {
+        throw std::invalid_argument("cannot store a local calibration without a matching device environment");
+    }
+    if (!path.parent_path().empty()) { std::filesystem::create_directories(path.parent_path()); }
+    const ProfileWriteLock lock(path);
     std::vector<DeviceProfileEntry> entries;
     std::error_code error;
     if (std::filesystem::exists(path, error)) {
@@ -314,25 +449,46 @@ DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::pat
         }
     }
     const ops::DeviceRouteProfile& profile = entry.profile;
-    DeviceProfileEntry stored              = entry;
-    bool replaced                          = false;
-    for (DeviceProfileEntry& existing : entries) {
-        if (existing.profile.hardware_class != profile.hardware_class ||
-            existing.profile.multiprocessors != profile.multiprocessors) {
+    // Compare the entire existing group with the live environment, even when the new
+    // model measures disjoint keys. A partial write cannot erase another configuration.
+    auto existing = entries.end();
+    double best = std::numeric_limits<double>::infinity();
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        const auto& c = it->calibration;
+        if (!c || c->uuid != env.uuid || c->cuda_driver != env.driver ||
+            c->cuda_runtime != env.runtime || it->profile.hardware_class != profile.hardware_class ||
+            it->profile.multiprocessors != profile.multiprocessors ||
+            (it->profile.memory_bus_bits && it->profile.memory_bus_bits != profile.memory_bus_bits)) {
             continue;
         }
-        if (!replaced && existing.calibration && entry.calibration &&
-            existing.calibration->route_catalog == entry.calibration->route_catalog) {
-            for (const auto& [key, bands] : existing.profile.routes) {
-                stored.profile.routes.try_emplace(key, bands);
+        double score = 0;
+        const bool compatible = std::ranges::all_of(it->profile.routes, [&](const auto& item) {
+            const auto stamp = c->stamps.find(item.first);
+            if (stamp == c->stamps.end()) { return false; }
+            const auto distance = env.distance(item.first, stamp->second);
+            if (!distance) { return false; }
+            score = std::max(score, *distance);
+            return true;
+        });
+        if (!compatible) { continue; }
+        // Prefer exact bus geometry to an entry which did not record the width.
+        if (it->profile.memory_bus_bits != profile.memory_bus_bits) { score += 2; }
+        if (score <= best) {
+            best = score;
+            existing = it;
+        }
+    }
+    DeviceProfileEntry stored = entry;
+    if (existing != entries.end()) {
+        for (const auto& [key, bands] : existing->profile.routes) {
+            if (stored.profile.routes.try_emplace(key, bands).second) {
+                stored.calibration->stamps[key] = existing->calibration->stamps.at(key);
             }
         }
-        existing = stored;
-        replaced = true;
+        entries.erase(existing);
     }
-    if (!replaced) { entries.push_back(stored); }
+    entries.push_back(stored);
     const std::string serialized = serialize_device_route_profiles(entries);
-    if (!path.parent_path().empty()) { std::filesystem::create_directories(path.parent_path()); }
     std::filesystem::path temporary = path;
     temporary += ".tmp." + std::to_string(process_id()) + "." +
                  std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -342,7 +498,12 @@ DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::pat
         output.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
         if (!output) { throw std::runtime_error("failed to write device profiles: " + temporary.string()); }
     }
-    std::filesystem::rename(temporary, path);
+    std::filesystem::rename(temporary, path, error);
+    if (error) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        throw std::filesystem::filesystem_error("replace device profile", path, error);
+    }
     return stored;
 }
 

@@ -45,7 +45,7 @@ add_library(ninfer_runtime_support STATIC
   prefix_cache/tap_planner.cpp
 )
 ninfer_internal_includes(ninfer_runtime_support)
-target_link_libraries(ninfer_runtime_support PUBLIC ninfer_core ninfer_ops PRIVATE ninfer::json)
+target_link_libraries(ninfer_runtime_support PUBLIC ninfer_core ninfer_ops ninfer_calibration PRIVATE ninfer::json)
 # Calibrated device profiles record the build id (engine/device_profile_build_id.cpp).
 ninfer_stamp_build_id(ninfer_runtime_support)
 

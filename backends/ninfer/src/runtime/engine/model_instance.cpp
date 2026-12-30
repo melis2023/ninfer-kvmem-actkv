@@ -659,20 +659,35 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
     const std::filesystem::path path = options.device_profile_path.empty()
                                            ? default_device_profile_path()
                                            : options.device_profile_path;
-    const std::string& route_catalog = calibration::calibration_route_catalog_digest(
-        ops::device_tier(device), props.major * 10 + props.minor);
+    const int compute_capability = props.major * 10 + props.minor;
+    const int memory_bus_bits    = props.memoryBusWidth;
+    const auto tier              = ops::device_tier(device);
+    const std::string& route_catalog =
+        calibration::calibration_route_catalog_digest(tier, compute_capability);
+    const calibration::RouteEnvironment env =
+        calibration::route_environment(tier, compute_capability, props);
     std::optional<ops::DeviceRouteProfile> profile;
+    const auto compiled =
+        compiled_device_route_profile(hardware_class, multiprocessors, memory_bus_bits);
     if (!calibrate) {
         try {
-            profile = find_device_route_profile(
-                hardware_class, multiprocessors, path, route_catalog, [&](const std::string& line) {
+            auto measured = local_device_route_profile(
+                hardware_class, multiprocessors, memory_bus_bits, path, env,
+                [&](const std::string& line) {
                     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning, "%s",
                                        line.c_str());
                 });
+            if (measured) {
+                profile = compiled ? layer_device_route_profiles(*measured, *compiled)
+                                   : std::move(measured);
+            } else if (compiled) {
+                profile = compiled;
+            }
         } catch (const std::exception& error) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
                                "device profile %s ignored: %s", path.string().c_str(),
                                error.what());
+            if (compiled) { profile = compiled; }
         }
     }
     if (!profile) {
@@ -685,11 +700,13 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
         ops::install_device_route_profile(device, nullptr);
         calibration::CalibrationOptions calibration_options;
         DeviceProfileEntry entry = calibrated_device_profile_entry(
-            calibration::calibrate_device_routes(calibration_options), route_catalog);
+            calibration::calibrate_device_routes(calibration_options), route_catalog, env);
         CUDA_CHECK(cudaSetDevice(previous));
         entry.profile.hardware_class = hardware_class;
+        entry.profile.multiprocessors = multiprocessors;
+        entry.profile.memory_bus_bits = memory_bus_bits;
         try {
-            entry = upsert_device_route_profile_atomic(path, entry);
+            entry = upsert_device_route_profile_atomic(path, entry, env);
         } catch (const std::exception& error) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
                                "device profile not saved to %s: %s", path.string().c_str(),
@@ -697,8 +714,9 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
         }
         // Keys calibration does not measure (the unified/* switches of the other formats) keep
         // the compiled table's routes.
-        const auto compiled = compiled_device_route_profile(hardware_class, multiprocessors);
-        profile = compiled ? layer_device_route_profiles(entry.profile, *compiled) : entry.profile;
+        const auto builtin =
+            compiled_device_route_profile(hardware_class, multiprocessors, memory_bus_bits);
+        profile = builtin ? layer_device_route_profiles(entry.profile, *builtin) : entry.profile;
     }
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                        "device profile %s: %zu routed keys (%s)", hardware_class.c_str(),
