@@ -894,8 +894,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                critical or off\n"
            "  --log-colours on|off          colour the console log's levels and statistics\n"
            "                                (default: levels on a console, statistics off)\n"
-           "  --log-stats-panel on|off      pin session statistics beneath the console log on\n"
-           "                                an interactive terminal (default off)\n"
+           "  --log-stats-panel on|off|graph\n"
+           "                                pin session statistics beneath the console log on\n"
+           "                                an interactive terminal; graph adds live prefill/\n"
+           "                                decode bars and sparklines (default off)\n"
            "\n"
            "NOTES\n"
            "  Sampler defaults come from the loaded model and the resolved thinking mode;\n"
@@ -1263,10 +1265,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             const std::string_view value = require_value("--log-stats-panel");
             if (value == "on") {
                 options.log_stats_panel = true;
+                options.log_stats_graph = false;
+            } else if (value == "graph") {
+                options.log_stats_panel = true;
+                options.log_stats_graph = true;
             } else if (value == "off") {
                 options.log_stats_panel = false;
+                options.log_stats_graph = false;
             } else {
-                throw std::invalid_argument("--log-stats-panel accepts on or off");
+                throw std::invalid_argument("--log-stats-panel accepts on, off or graph");
             }
             continue;
         }

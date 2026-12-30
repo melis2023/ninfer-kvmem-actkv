@@ -376,7 +376,8 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
                      options_.request_log_keep),
       decision_budget_(options_.decision_max_cot_share, options_.decision_cot_window) {
     if (options_.log_stats_panel && panel != nullptr && panel->enabled()) {
-        console_stats_ = std::make_unique<ConsoleStatsPanel>(std::move(panel));
+        console_stats_ =
+            std::make_unique<ConsoleStatsPanel>(std::move(panel), options_.log_stats_graph);
     }
     // cpp-httplib is thread-per-connection: a worker is held for a connection's whole
     // life, including the idle keep-alive window between requests. Sizing the pool to the
@@ -499,6 +500,7 @@ void HttpServer::run_stats_reporter() {
             }
             if (!tail && console_stats_ && (public_model_id_.empty() || id == public_model_id_)) {
                 console_stats_->runtime(current);
+                if (options_.log_stats_graph) { console_stats_->throughput(report); }
             }
             found->second = Previous{&service, current, now};
         });

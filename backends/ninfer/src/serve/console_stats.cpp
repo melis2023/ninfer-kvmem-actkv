@@ -5,7 +5,9 @@
 #include "product/speculative_options.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <string_view>
 #include <utility>
@@ -107,6 +109,103 @@ std::string render_row(std::string_view label, const ConsoleStatsTotals& totals,
     return row;
 }
 
+// Live throughput graphs: block bars and sparklines in the style of a Linux terminal monitor.
+constexpr std::string_view kGraphFull    = "\xe2\x96\x88"; // █
+constexpr std::string_view kGraphShade   = "\xe2\x96\x91"; // ░
+constexpr std::string_view kGraphPre     = "\x1b[36m";     // cyan
+constexpr std::string_view kGraphDec     = "\x1b[32m";     // green
+constexpr std::size_t kGraphBarWidth     = 28;
+constexpr std::array<std::string_view, 8> kGraphEighths = {
+    "\xe2\x96\x8f", "\xe2\x96\x8e", "\xe2\x96\x8d", "\xe2\x96\x8c",
+    "\xe2\x96\x8b", "\xe2\x96\x8a", "\xe2\x96\x89", "\xe2\x96\x88",
+}; // ▏▎▍▌▋▊▉█
+constexpr std::array<std::string_view, 8> kGraphSpark = {
+    "\xe2\x96\x81", "\xe2\x96\x82", "\xe2\x96\x83", "\xe2\x96\x84",
+    "\xe2\x96\x85", "\xe2\x96\x86", "\xe2\x96\x87", "\xe2\x96\x88",
+}; // ▁▂▃▄▅▆▇█
+
+std::string repeated_symbol(std::string_view symbol, std::size_t count) {
+    std::string out;
+    out.reserve(symbol.size() * count);
+    for (std::size_t index = 0; index < count; ++index) { out.append(symbol); }
+    return out;
+}
+
+double graph_peak(double rate, const std::vector<double>& history) {
+    double peak = std::max(rate, 0.0);
+    for (const double value : history) { peak = std::max(peak, value); }
+    return peak;
+}
+
+std::string graph_rate(double rate) {
+    return rate > 0.0 ? product::format_pretty_rate(rate, "tok") : std::string(kNone);
+}
+
+std::string graph_bar(double rate, double peak, std::string_view colour) {
+    if (!(peak > 0.0) || !(rate > 0.0)) {
+        return std::string(kDim) + repeated_symbol(kGraphShade, kGraphBarWidth) +
+               std::string(kReset);
+    }
+    const double ratio    = std::clamp(rate / peak, 0.0, 1.0);
+    const double cells    = ratio * static_cast<double>(kGraphBarWidth);
+    const std::size_t full = std::min(kGraphBarWidth, static_cast<std::size_t>(cells));
+    const std::size_t eighths =
+        full < kGraphBarWidth
+            ? std::min<std::size_t>(
+                  7, static_cast<std::size_t>(
+                         std::lround((cells - static_cast<double>(full)) * 8.0)))
+            : 0;
+    std::string out(colour);
+    out.append(repeated_symbol(kGraphFull, full));
+    if (eighths != 0) { out.append(kGraphEighths[eighths - 1]); }
+    out.append(kReset);
+    const std::size_t used = full + (eighths != 0 ? 1 : 0);
+    if (used < kGraphBarWidth) {
+        out.append(kDim);
+        out.append(repeated_symbol(kGraphShade, kGraphBarWidth - used));
+        out.append(kReset);
+    }
+    return out;
+}
+
+std::string graph_sparkline(const std::vector<double>& history, double peak) {
+    constexpr std::size_t width = ConsoleStatsSnapshot::kThroughputHistory;
+    std::string out(kDim);
+    if (history.size() < width) { out.append(width - history.size(), ' '); }
+    const std::size_t start = history.size() > width ? history.size() - width : 0;
+    for (std::size_t index = start; index < history.size(); ++index) {
+        const double value = history[index];
+        std::size_t level  = 0;
+        if (peak > 0.0 && value > 0.0) {
+            level = static_cast<std::size_t>(
+                std::lround(std::clamp(value / peak, 0.0, 1.0) * 7.0));
+        }
+        out.append(kGraphSpark[std::min<std::size_t>(level, 7)]);
+    }
+    out.append(kReset);
+    return out;
+}
+
+void append_graph_metric(std::vector<std::string>& lines, std::string_view label, double rate,
+                         std::uint64_t tokens, std::string_view colour,
+                         const std::vector<double>& history) {
+    const double peak = graph_peak(rate, history);
+    std::string row    = " ";
+    row.append(colour);
+    row.append(label);
+    row.append(kReset);
+    row.append(" ");
+    row.append(graph_bar(rate, peak, colour));
+    row.append("  ");
+    row.append(graph_rate(rate));
+    row.append("  ");
+    row.append(product::format_pretty_count(tokens));
+    row.append(" tok  max ");
+    row.append(graph_rate(peak));
+    lines.push_back(std::move(row));
+    lines.push_back("   " + graph_sparkline(history, peak));
+}
+
 } // namespace
 
 ConsoleRequestSample make_console_request_sample(const GenerationOutcome& outcome) {
@@ -201,8 +300,16 @@ std::vector<std::string> render_console_stats_panel(const ConsoleStatsSnapshot& 
     if (show_archive) { append_right(headings, "archive", kArchiveWidth); }
 
     std::vector<std::string> lines;
-    lines.reserve(4);
+    lines.reserve(8);
     lines.push_back(std::string(kBold) + title + std::string(kReset));
+    if (snapshot.graph) {
+        append_graph_metric(lines, "PRE", snapshot.last_prefill_rate,
+                            snapshot.last_prefill_tokens, kGraphPre,
+                            snapshot.prefill_history);
+        append_graph_metric(lines, "DEC", snapshot.last_decode_rate,
+                            snapshot.last_decode_tokens, kGraphDec,
+                            snapshot.decode_history);
+    }
     lines.push_back(std::string(kDim) + headings + std::string(kReset));
     lines.push_back(render_row("session", snapshot.session, show_archive));
     // Until the session outgrows the window, the recent row would repeat the session row.
@@ -213,9 +320,10 @@ std::vector<std::string> render_console_stats_panel(const ConsoleStatsSnapshot& 
     return lines;
 }
 
-ConsoleStatsPanel::ConsoleStatsPanel(std::shared_ptr<product::TerminalPanel> panel)
-    : panel_(std::move(panel)) {
+ConsoleStatsPanel::ConsoleStatsPanel(std::shared_ptr<product::TerminalPanel> panel, bool graph)
+    : panel_(std::move(panel)), graph_(graph) {
     state_.recent_window = kRecentRequests;
+    state_.graph         = graph_;
 }
 
 void ConsoleStatsPanel::request_done(const GenerationOutcome& outcome) {
@@ -263,6 +371,35 @@ void ConsoleStatsPanel::runtime(const ninfer::RuntimeStats& current) {
     publish_locked();
 }
 
+void ConsoleStatsPanel::throughput(const ThroughputReport& report) {
+    const double interval = report.interval_seconds;
+    const double prefill_rate =
+        interval > 0.0
+            ? static_cast<double>(report.computed_prefill_tokens) / interval
+            : 0.0;
+    const double decode_rate =
+        interval > 0.0
+            ? static_cast<double>(report.committed_decode_tokens) / interval
+            : 0.0;
+    std::lock_guard lock(mutex_);
+    state_.interval_seconds    = interval;
+    state_.last_prefill_tokens = report.computed_prefill_tokens;
+    state_.last_decode_tokens  = report.committed_decode_tokens;
+    state_.last_prefill_rate   = prefill_rate;
+    state_.last_decode_rate    = decode_rate;
+    state_.running             = report.current.running_requests;
+    state_.waiting             = report.current.waiting_requests;
+    const auto push = [](std::vector<double>& history, double value) {
+        history.push_back(value);
+        if (history.size() > ConsoleStatsSnapshot::kThroughputHistory) {
+            history.erase(history.begin());
+        }
+    };
+    push(state_.prefill_history, prefill_rate);
+    push(state_.decode_history, decode_rate);
+    publish_locked();
+}
+
 void ConsoleStatsPanel::show() {
     std::lock_guard lock(mutex_);
     publish_locked();
@@ -275,6 +412,7 @@ ConsoleStatsSnapshot ConsoleStatsPanel::snapshot() const {
 
 void ConsoleStatsPanel::publish_locked() {
     // Publishing under the statistics lock keeps concurrent updates from drawing out of order.
+    state_.graph = graph_;
     panel_->update(render_console_stats_panel(state_));
 }
 

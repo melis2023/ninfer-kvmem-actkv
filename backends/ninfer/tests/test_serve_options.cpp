@@ -1101,10 +1101,16 @@ int main() {
                       "--pending-timeout-ms did not reach serving options");
     failures += check(configured.log_stats_interval_ms == 0,
                       "--log-stats-interval-ms did not disable periodic reporting");
-    failures += check(!configured.log_stats_panel &&
+    failures += check(!configured.log_stats_panel && !configured.log_stats_graph &&
                           !parse({"ninfer-serve", "model.ninfer"}).log_stats_panel &&
                           parse({"ninfer-serve", "model.ninfer", "--log-stats-panel", "on"})
-                              .log_stats_panel,
+                                  .log_stats_panel &&
+                          !parse({"ninfer-serve", "model.ninfer", "--log-stats-panel", "on"})
+                               .log_stats_graph &&
+                          parse({"ninfer-serve", "model.ninfer", "--log-stats-panel", "graph"})
+                                  .log_stats_panel &&
+                          parse({"ninfer-serve", "model.ninfer", "--log-stats-panel", "graph"})
+                              .log_stats_graph,
                       "--log-stats-panel did not reach serving options or is not off by default");
     bool invalid_panel_rejected = false;
     try {

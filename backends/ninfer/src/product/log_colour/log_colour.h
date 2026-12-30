@@ -143,8 +143,11 @@ inline constexpr std::size_t kFamilySize        = kPalette.size() / kColorableFa
         DWORD mode          = 0;
         if (handle == INVALID_HANDLE_VALUE || handle == 0) { return false; }
         if (::GetConsoleMode(handle, &mode) == 0) { return false; }
-        if ((mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0) { return true; } // already on
-        return ::SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+        const bool enabled =
+            (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 ||
+            ::SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+        if (enabled) { (void)::SetConsoleOutputCP(CP_UTF8); } // UTF-8 block graphs in the panel
+        return enabled;
     }();
     return done;
 #else

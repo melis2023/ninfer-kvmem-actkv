@@ -174,9 +174,9 @@ Aggregate throughput report interval; `0` disables it.
 
 #### `--log-stats-panel`
 
-`--log-stats-panel on|off` · **Default** off
+`--log-stats-panel on|off|graph` · **Default** off
 
-Pin the session statistics panel beneath the console log on an interactive terminal.
+Pin the session statistics panel beneath the console log on an interactive terminal. `graph` adds live prefill and decode throughput bars and sparklines above the table, drawn with terminal block characters and updated every `--log-stats-interval-ms`.
 
 #### `--log-level`
 
@@ -1489,11 +1489,14 @@ are `debug`. A terminal may use one transient line during startup, but Serve thr
 persistent record. Redirected stderr contains no terminal control
 sequences.
 
-With `--log-stats-panel on`, on an interactive terminal that accepts VT cursor control and at `info`
-verbosity or more, Serve pins a session statistics panel beneath the scrolling records.
-Records scroll above it and remain in the scrollback; the panel is redrawn after each record and
-left on screen as ordinary output at exit. It has one row over every completed request and, once
-more than ten have completed, one over the last ten:
+With `--log-stats-panel on` or `--log-stats-panel graph`, on an interactive terminal that accepts VT
+cursor control and at `info` verbosity or more, Serve pins a session statistics panel beneath the
+scrolling records. Records scroll above it and remain in the scrollback; the panel is redrawn after
+each record and left on screen as ordinary output at exit. With `graph`, the panel first shows two
+live throughput graphs (the last 56 stats intervals): a `PRE` prefill bar and a `DEC` decode bar,
+each with a `█`/`░`-style block bar, the current rate and token count, the recent peak, and a
+`▁▂▃▄▅▆▇█` sparkline history, in cyan and green. The table follows beneath them. It has one row
+over every completed request and, once more than ten have completed, one over the last ten:
 
 | Column | Aggregate |
 |---|---|

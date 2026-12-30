@@ -146,6 +146,50 @@ int main() {
     failures += check(rolled_lines.size() == 4 && contains(rolled_lines[3], "last 10"),
                       "a session beyond the window shows the recent row");
 
+    ThroughputReport report;
+    report.interval_seconds               = 5.0;
+    report.computed_prefill_tokens        = 512;
+    report.committed_decode_tokens        = 64;
+    report.current.running_requests       = 1;
+    report.current.waiting_requests       = 0;
+    panel.throughput(report);
+    const ConsoleStatsSnapshot live = panel.snapshot();
+    failures += check(std::abs(live.last_prefill_rate - 102.4) < 1e-12 &&
+                          std::abs(live.last_decode_rate - 12.8) < 1e-12 &&
+                          live.prefill_history.size() == 1,
+                      "throughput must record live prefill and decode rates");
+
+    ConsoleStatsSnapshot graph = rolled;
+    graph.graph                = true;
+    graph.completed            = 2;
+    graph.recent_window        = 10;
+    graph.last_prefill_tokens  = 512;
+    graph.last_decode_tokens   = 64;
+    graph.last_prefill_rate    = 102.4;
+    graph.last_decode_rate     = 12.8;
+    graph.prefill_history      = {102.4, 0.0, 102.4};
+    graph.decode_history       = {12.8, 6.4, 12.8};
+    const std::vector<std::string> graph_lines = render_console_stats_panel(graph);
+    failures += check(graph_lines.size() == 7,
+                      "graph mode adds PRE and DEC bar and sparkline rows");
+    if (graph_lines.size() == 7) {
+        failures += check(contains(graph_lines[1], "PRE") &&
+                              contains(graph_lines[1], "\xe2\x96\x88") &&
+                              contains(graph_lines[1], "tok/s") &&
+                              contains(graph_lines[1], "512 tok"),
+                          "PRE graph row must carry label, block bar, rate and token count");
+        failures += check(contains(graph_lines[3], "DEC") &&
+                              contains(graph_lines[3], "\xe2\x96\x88"),
+                          "DEC graph row must carry label and block bar");
+        failures += check(contains(graph_lines[2], "\xe2\x96\x81") &&
+                              contains(graph_lines[2], "\xe2\x96\x88"),
+                          "PRE sparkline must use low and high block symbols");
+        for (const std::string& line : graph_lines) {
+            failures += check(ninfer::product::terminal_display_width(line) <= 86,
+                              "graph panel rows must fit a half-width console");
+        }
+    }
+
     // Terminal fitting counts visible columns only and never splits an escape sequence.
     using ninfer::product::fit_terminal_line;
     using ninfer::product::terminal_display_width;

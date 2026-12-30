@@ -55,6 +55,8 @@ struct ConsoleStatsTotals {
 };
 
 struct ConsoleStatsSnapshot {
+    static constexpr std::size_t kThroughputHistory = 56;
+
     std::uint64_t completed = 0;
     std::uint64_t failed    = 0;
     std::uint64_t cancelled = 0;
@@ -66,6 +68,15 @@ struct ConsoleStatsSnapshot {
     SpeculativeBackend speculative_backend = SpeculativeBackend::None;
     ConsoleStatsTotals session;
     ConsoleStatsTotals recent;
+    // Live throughput graph (`--log-stats-panel graph`): one sample per stats interval.
+    bool graph                    = false;
+    double interval_seconds       = 0.0;
+    std::uint64_t last_prefill_tokens = 0;
+    std::uint64_t last_decode_tokens  = 0;
+    double last_prefill_rate      = 0.0;
+    double last_decode_rate       = 0.0;
+    std::vector<double> prefill_history;
+    std::vector<double> decode_history;
 };
 
 // Pure rendering of the panel rows; the terminal fits them to its width.
@@ -76,12 +87,13 @@ class ConsoleStatsPanel {
 public:
     static constexpr std::size_t kRecentRequests = 10;
 
-    explicit ConsoleStatsPanel(std::shared_ptr<product::TerminalPanel> panel);
+    explicit ConsoleStatsPanel(std::shared_ptr<product::TerminalPanel> panel, bool graph = false);
 
     void request_done(const GenerationOutcome& outcome);
     void request_failure(const RequestFailure& failure);
     void request_rejected(const RequestFailure& failure);
     void runtime(const ninfer::RuntimeStats& current);
+    void throughput(const ThroughputReport& report);
     void show();
 
     [[nodiscard]] ConsoleStatsSnapshot snapshot() const;
@@ -90,6 +102,7 @@ private:
     void publish_locked();
 
     std::shared_ptr<product::TerminalPanel> panel_;
+    bool graph_ = false;
     mutable std::mutex mutex_;
     ConsoleStatsSnapshot state_;
     std::deque<ConsoleRequestSample> recent_;
