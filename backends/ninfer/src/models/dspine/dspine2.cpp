@@ -14,7 +14,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -104,6 +107,9 @@ struct DSpine2Runtime::Plan {
         ops::SingleProjectionWeight read_gate, read_down, read_up, router, write_proj;
         ops::SingleProjectionWeight prefix_q, prefix_k, prefix_v, adj_v, gate_q, gate_e, ctx_mod;
         ops::SingleProjectionWeight steer_e, steer_out;
+        // The eight hop operands joined into two projections when their format is grouped RowSplit.
+        ops::SingleProjectionWeight q_planes, e_planes;
+        bool has_planes = false;
         Tensor read_norm, gate_bias, rec_bias;
         Tensor emb_norm, state_norm;
         float beta = 1.0F, write_scale = 1.0F;
@@ -111,6 +117,10 @@ struct DSpine2Runtime::Plan {
 
     struct Tail {
         ops::SingleProjectionWeight gate, up, down, pfx_q, pfx_k, pfx_v, pfx_o;
+        // The pfx_q / pfx_k / pfx_v rows joined into one matrix when all three share a
+        // grouped RowSplit format (one projection and no q/k/v copies per tail step).
+        ops::SingleProjectionWeight pfx_qkv;
+        bool has_pfx_qkv = false;
         Tensor h_norm, embed_norm, lm_norm, pfx_norm;
     };
 
@@ -120,6 +130,8 @@ struct DSpine2Runtime::Plan {
     ops::SingleProjectionWeight innov_down, innov_up;
     Tensor innov_norm, spine_norm;
     std::vector<DeviceBuffer> folded;
+    std::vector<DeviceBuffer> plane_storage;
+    DeviceBuffer pfx_qkv_storage;
     // The QSP bridge's shared tables.
     Tensor cluster_token_ids, cluster_is_novel, core_ids;
     // Entry.
@@ -261,20 +273,109 @@ DSpine2Runtime::Plan::Plan(const Model& model) {
 
         hv.write_scale = write_scales[hop];
     }
-    // Round each scaled matrix before its dot products, as in the BF16 checkpoint path.
+    const auto q4_weight = [&](const void* codes, const void* scales, int n, int k) {
+        Weight q4;
+        q4.payload          = codes;
+        q4.payload_bytes    = std::size_t(n) * (k / 2) + std::size_t(n) * (k / 64) * 2;
+        q4.high_plane_bytes = 0;
+        q4.qtype            = QType::Q4_G64_FP16;
+        q4.layout           = QuantLayout::RowSplit;
+        q4.ndim             = 2;
+        q4.n                = q4.shape[0] = q4.padded_shape[0] = n;
+        q4.k                = q4.shape[1] = k;
+        q4.padded_shape[1]  = k;
+        q4.qdata            = codes;
+        q4.scales           = scales;
+        q4.group_size       = 64;
+        q4.group            = 64;
+        q4.scale_dtype      = DType::FP16;
+        q4.scale_ne[0]      = k / 64;
+        q4.scale_ne[1]      = n;
+        q4.scale_nb[0]      = 2;
+        q4.scale_nb[1]      = (k / 64) * 2;
+        q4.scale_nb[2] = q4.scale_nb[3] = q4.scale_nb[1] * n;
+        return q4;
+    };
+    // Round each scaled matrix before its dot products, as in the BF16 checkpoint path; the
+    // folded BF16 matrix is quantized to Q4_G64 (RowSplit) on the spot to halve its traffic.
     const auto fold = [&](ops::SingleProjectionWeight& op, const Tensor& scale, int hop = -1) {
         const auto& m = op.weight;
         Tensor src(const_cast<void*>(m.qdata), DType::BF16, {m.k, m.n});
-        folded.emplace_back(src.bytes());
-        Tensor out(folded.back().p, DType::BF16, {m.k, m.n});
+        DeviceBuffer tmp(src.bytes());
+        Tensor out(tmp.p, DType::BF16, {m.k, m.n});
         detail::fold_weight(src, scale, hop, out);
-        op.weight = rows_weight(out);
+        if (m.k % 128 == 0) {
+            const int n = m.n, k = m.k;
+            DeviceBuffer codes(std::size_t(n) * (k / 2));
+            DeviceBuffer scales(std::size_t(n) * (k / 64) * 2);
+            detail::quantize_q4_g64(out.data, codes.p, scales.p, n, k, nullptr);
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+            op.weight = q4_weight(codes.p, scales.p, n, k);
+            folded.push_back(std::move(codes));
+            folded.push_back(std::move(scales));
+        } else {
+            folded.push_back(std::move(tmp));
+            op.weight = rows_weight(out);
+        }
     };
     fold(mtp_eh, mtp_gate);
     for (auto& layer : layers) fold(layer.ctx_inject_proj, layer.ctx_inject_gate);
     for (int i = 0; i < 4; ++i) {
         fold(hops[i].read_up, t("bridge.read_res_scales"), i);
         fold(hops[i].steer_out, t("bridge.steer_scales"), i);
+    }
+    // Join a hop's eight operands into two projections (one for the hidden input, one for the
+    // embedding input) when they share a grouped RowSplit format.
+    const auto join_planes = [&](std::initializer_list<const Weight*> ws,
+                                 ops::SingleProjectionWeight& out) -> bool {
+        const Weight* first = *ws.begin();
+        const bool q4 = first->layout == QuantLayout::RowSplit &&
+                        first->qtype == QType::Q4_G64_FP16;
+        const bool q8 = first->layout == QuantLayout::RowSplit &&
+                        first->qtype == QType::Q8_G32_FP16;
+        if ((!q4 && !q8) || first->n != 512) { return false; }
+        for (const Weight* w : ws) {
+            if (w->layout != first->layout || w->qtype != first->qtype || w->n != 512 ||
+                w->k != first->k) {
+                return false;
+            }
+        }
+        const std::size_t n = 512, m = ws.size(), k = std::size_t(first->k);
+        const std::size_t code_row  = q4 ? k / 2 : k;
+        const std::size_t scale_row = q4 ? (k / 64) * 2 : (k / 32) * 2;
+        const std::size_t codes_bytes = m * n * code_row;
+        DeviceBuffer buf(codes_bytes + m * n * scale_row);
+        auto* base = static_cast<std::byte*>(buf.p);
+        std::size_t i = 0;
+        for (const Weight* w : ws) {
+            CUDA_CHECK(cudaMemcpyAsync(base + i * n * code_row, w->qdata, n * code_row,
+                                       cudaMemcpyDeviceToDevice, nullptr));
+            CUDA_CHECK(cudaMemcpyAsync(base + codes_bytes + i * n * scale_row, w->scales,
+                                       n * scale_row, cudaMemcpyDeviceToDevice, nullptr));
+            ++i;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        Weight joined        = *first;
+        joined.payload       = base;
+        joined.payload_bytes = buf.bytes;
+        joined.qdata         = base;
+        joined.scales        = base + codes_bytes;
+        joined.n = joined.shape[0] = joined.padded_shape[0] = static_cast<int>(m * n);
+        joined.scale_ne[1]   = joined.n;
+        joined.scale_nb[2] = joined.scale_nb[3] = joined.scale_nb[1] * joined.n;
+        out                  = ops::SingleProjectionWeight{};
+        out.weight           = joined;
+        out.policy           = ops::LinearPolicy::A16Only;
+        plane_storage.push_back(std::move(buf));
+        return true;
+    };
+    for (auto& hv : hops) {
+        const bool qa = join_planes(
+            {&hv.prefix_q.weight, &hv.gate_q.weight, &hv.ctx_mod.weight}, hv.q_planes);
+        const bool ea = join_planes({&hv.prefix_k.weight, &hv.prefix_v.weight, &hv.adj_v.weight,
+                                     &hv.gate_e.weight, &hv.steer_e.weight},
+                                    hv.e_planes);
+        hv.has_planes = qa && ea;
     }
     innov_down = w("bridge.innov_down.weight");
     innov_up   = w("bridge.innov_up.weight");
@@ -292,6 +393,49 @@ DSpine2Runtime::Plan::Plan(const Model& model) {
     tail.embed_norm = t("tail_corrector.embed_norm.weight");
     tail.lm_norm    = t("tail_corrector.lm_norm.weight");
     tail.pfx_norm   = t("tail_corrector.pfx_norm.weight");
+    {
+        const auto& w0 = tail.pfx_q.weight;
+        const auto& w1 = tail.pfx_k.weight;
+        const auto& w2 = tail.pfx_v.weight;
+        const bool rowsplit_q4 = w0.layout == QuantLayout::RowSplit &&
+                                 w0.qtype == QType::Q4_G64_FP16 &&
+                                 w1.qtype == w0.qtype && w2.qtype == w0.qtype;
+        const bool rowsplit_q8 = w0.layout == QuantLayout::RowSplit &&
+                                 w0.qtype == QType::Q8_G32_FP16 &&
+                                 w1.qtype == w0.qtype && w2.qtype == w0.qtype;
+        if ((rowsplit_q4 || rowsplit_q8) && w1.layout == w0.layout && w2.layout == w0.layout &&
+            w0.n == w1.n && w1.n == w2.n && w0.k == w1.k && w1.k == w2.k) {
+            const std::size_t n = std::size_t(w0.n), k = std::size_t(w0.k);
+            const std::size_t code_row = rowsplit_q4 ? k / 2 : k;
+            const std::size_t scale_row = rowsplit_q4 ? (k / 64) * 2 : (k / 32) * 2;
+            const std::size_t codes_bytes = 3 * n * code_row;
+            const std::size_t scales_bytes = 3 * n * scale_row;
+            pfx_qkv_storage = DeviceBuffer(codes_bytes + scales_bytes);
+            auto* base = static_cast<std::byte*>(pfx_qkv_storage.p);
+            const Weight* ws[3] = {&w0, &w1, &w2};
+            for (int i = 0; i < 3; ++i) {
+                CUDA_CHECK(cudaMemcpyAsync(base + std::size_t(i) * n * code_row, ws[i]->qdata,
+                                           n * code_row, cudaMemcpyDeviceToDevice, nullptr));
+                CUDA_CHECK(cudaMemcpyAsync(base + codes_bytes + std::size_t(i) * n * scale_row,
+                                           ws[i]->scales, n * scale_row,
+                                           cudaMemcpyDeviceToDevice, nullptr));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+            Weight joined = w0;
+            joined.payload       = base;
+            joined.payload_bytes = codes_bytes + scales_bytes;
+            joined.qdata         = base;
+            joined.scales        = base + codes_bytes;
+            joined.n = joined.shape[0] = joined.padded_shape[0] =
+                static_cast<std::int32_t>(3 * n);
+            joined.scale_ne[1] = static_cast<std::int32_t>(3 * n);
+            joined.scale_nb[2] = joined.scale_nb[3] =
+                joined.scale_nb[1] * static_cast<std::int64_t>(3 * n);
+            tail.pfx_qkv        = tail.pfx_q;
+            tail.pfx_qkv.weight = joined;
+            tail.has_pfx_qkv    = true;
+        }
+    }
     // The query/key normalization and scaling weights, and the RoPE frequencies.
     std::array<float, 32> freq{};
     for (int i = 0; i < 32; ++i) {
@@ -363,11 +507,15 @@ void DSpine2Runtime::bind(DSpine2Target target) {
     target_         = std::move(target);
     require(target_.hidden == c.hidden_size && target_.vocab == c.vocab_size,
             "the target's hidden width and vocabulary");
-    require(target_.embed != nullptr && target_.lm_head != nullptr,
+    require(target_.embed != nullptr &&
+                (target_.lm_head != nullptr ||
+                 target_.head_q8.qdata != nullptr || target_.head_q4.qdata != nullptr),
             "the target's token rows and head rows");
     require(target_.domain >= 16 && std::uint32_t(target_.domain) <= target_.vocab,
             "the candidates' vocabulary");
-    require(target_.requests == 1 && target_.qsa_layers == 5 && target_.embed_rows &&
+    require(target_.requests == 1 && target_.qsa_layers == 5 &&
+                (target_.embed_rows != nullptr || target_.embed_q8.qdata != nullptr ||
+                 target_.embed_q4.qdata != nullptr) &&
                 target_.selections.data,
             "expected five QSA layers on a single sequence");
     for (int i = 0; i < 2; ++i) {
@@ -381,8 +529,10 @@ void DSpine2Runtime::bind(DSpine2Target target) {
 DSpine2Runtime::~DSpine2Runtime() = default;
 
 std::size_t DSpine2Runtime::derived_bytes() const noexcept {
-    std::size_t bytes = plan_->aux_norms_storage.bytes + plan_->derived_storage.bytes;
+    std::size_t bytes = plan_->aux_norms_storage.bytes + plan_->derived_storage.bytes +
+                        plan_->pfx_qkv_storage.bytes;
     for (const auto& buffer : plan_->folded) { bytes += buffer.bytes; }
+    for (const auto& buffer : plan_->plane_storage) { bytes += buffer.bytes; }
     return bytes;
 }
 
@@ -413,7 +563,26 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
             "the proposal's geometry");
     nvtx::ScopedRange range(nvtx::Name::DFlashProposal, nvtx::Category::DFlash,
                             static_cast<std::uint64_t>(b));
+    const bool head_is_q4  = target_.head_q4.qdata != nullptr;
+    const bool head_is_q8  = !head_is_q4 && target_.head_q8.qdata != nullptr;
+    const bool embed_is_q4 = target_.embed_q4.qdata != nullptr;
+    const bool embed_is_q8 = !embed_is_q4 && target_.embed_q8.qdata != nullptr;
     auto scope = work.scope();
+    static const bool trace = std::getenv("NINFER_DSPINE_TRACE") != nullptr;
+    auto trace_last = std::chrono::steady_clock::now();
+    const auto tick = [&](const char* stage) {
+        if (!trace) { return; }
+        cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &capturing) == cudaSuccess &&
+            capturing != cudaStreamCaptureStatusNone) {
+            return;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto now = std::chrono::steady_clock::now();
+        std::fprintf(stderr, "[dspine-stage] %-8s %6.2f ms\n", stage,
+                     std::chrono::duration<double, std::milli>(now - trace_last).count());
+        trace_last = now;
+    };
 
     // 1. The entry: the previous round's state and the anchor's token row.
     Tensor valid       = work.alloc(DType::U8, {b});
@@ -421,6 +590,7 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
     Tensor aux_rows    = work.alloc(DType::BF16, {5 * h, b});
     detail::entry_stage(call.lanes, call.frontiers, target_.h_prev, target_.aux_prev, h_prev_rows,
                         aux_rows, valid, static_cast<std::int32_t>(target_.requests), stream);
+    tick("e0");
     Tensor taps6 = work.alloc(DType::BF16, {6 * h, b});
     CUDA_CHECK(cudaMemcpyAsync(taps6.data, aux_rows.data, aux_rows.bytes(),
                                cudaMemcpyDeviceToDevice, stream));
@@ -428,17 +598,21 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
                                h_prev_rows.bytes(), cudaMemcpyDeviceToDevice, stream));
     Tensor e = work.alloc(DType::BF16, {h, b});
     ops::embedding(call.anchors, *target_.embed, e, stream);
+    tick("e1");
     Tensor aux_cat = work.alloc(DType::BF16, {5 * h, b});
     detail::aux5_rmsnorm(aux_rows.view({h, 5, b}), valid, p.aux_norms, eps, aux_cat, stream);
+    tick("e2");
     Tensor aux_lat = work.alloc(DType::BF16, {512, b});
     project(p.aux_down, aux_cat, aux_lat, work, stream);
     detail::silu_inplace(aux_lat, stream);
+    tick("e3");
     {
         auto branch = work.scope();
         Tensor up   = work.alloc(DType::BF16, {h, b});
         project(p.aux_up, aux_lat, up, work, stream);
         ops::residual_add(up, h_prev_rows, stream);
     }
+    tick("EA");
     // The dual normalization and the packed entry projections.
     Tensor mtp_cat = work.alloc(DType::BF16, {2 * h, b});
     Tensor si_cat  = work.alloc(DType::BF16, {2 * h, b});
@@ -456,8 +630,10 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
         project(p.si_down, si_cat, si_lat, work, stream);
         detail::silu_inplace(si_lat, stream);
     }
+    tick("e4");
     Tensor tail_delta = work.alloc(DType::BF16, {6 * h, b});
     detail::slot_bmm(si_lat.view({512, 6, b}), p.si_up, tail_delta, stream);
+    tick("EB");
     Tensor base_ctx = work.alloc(DType::BF16, {h, b});
     project(p.context_proj, taps6, base_ctx, work, stream);
     Tensor probs = work.alloc(DType::FP32, {6, 5});
@@ -473,12 +649,14 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
         project(p.layers[std::size_t(tap)].ctx_inject_proj, ctx5_n.slice(1, tap * b, b),
                 ctx_delta[std::size_t(tap)], work, stream);
     }
+    tick("EC");
     // The block's first hidden and normalized rows.
     Tensor h_rows  = work.alloc(DType::BF16, {h, 7, b});
     Tensor hn_rows = work.alloc(DType::BF16, {h, 7, b});
     detail::slot_init_assemble(e, mtp_delta, tail_delta, p.si_embed, anc_rms, valid, ctx_delta[0],
                                p.layers.front().input_norm, eps, h_rows, hn_rows, stream);
 
+    tick("entry");
     // 2. The five-layer backbone: QSA reader, CLSM GDN reader, dense SwiGLU, QSP bridge hop.
     const std::int32_t rows = 7 * b;
     Tensor state            = h_rows.view({h, rows});
@@ -492,6 +670,12 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
         const Plan::Layer& l  = p.layers[std::size_t(li)];
         const bool last       = li == 4;
         const bool has_bridge = c.enable_qsp_bridge && !last;
+        const auto sub_tick = [&](const char* tag) {
+            if (!trace) { return; }
+            char sub[16];
+            std::snprintf(sub, sizeof(sub), "L%d%s", li, tag);
+            tick(sub);
+        };
         // 2A. The attention branch's dynamic convolution.
         Tensor ak = work.alloc(DType::BF16, {512, rows});
         project(l.attn_conv_proj, normed, ak, work, stream);
@@ -509,6 +693,7 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
                            hn_conv_blocks, hq_blocks, hkv_blocks, stream);
         const Tensor& q_source  = has_steer ? hq : hn_conv;
         const Tensor& kv_source = has_steer ? hkv : hn_conv;
+        sub_tick("A");
         // 2B. The QSA reader over the target's selected pages.
         require(target_.qsa[std::size_t(li)].k_pages.data != nullptr,
                 "the target's QSA pages of drafter layer " + std::to_string(li));
@@ -527,6 +712,7 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
         detail::qsa_qkv_exact_prep(qkv_q, k_buf, v_buf, call.frontiers, p.inv_freq,
                                    p.q_norm_1p[std::size_t(li)], p.q_scale_1p[std::size_t(li)],
                                    p.k_norm_1p[std::size_t(li)], q_grp, k_blk, v_blk, eps, stream);
+        sub_tick("B1");
         constexpr std::int32_t kSplit = 16;
         Tensor o_part                 = work.alloc(DType::FP32, {b * 2 * kSplit, 56, 256});
         Tensor lse_part               = work.alloc(DType::FP32, {b * 2 * kSplit, 56});
@@ -545,12 +731,14 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
                                  static_cast<std::int32_t>(target_.requests), call.lanes,
                                   qsa.page_tokens, qsa.kv_heads, o_part, lse_part, kSplit, stream);
         }
+        sub_tick("B2");
         Tensor ao_heads  = work.alloc(DType::BF16, {4096, rows});
         Tensor qsa_stats = work.alloc(DType::FP32, {32, rows});
         detail::qsa_combine_blk7_sink_gate(q_grp, k_blk, v_blk, qkv_q, o_part, lse_part, l.sink,
                                            ao_heads, qsa_stats, kSplit, b, 2, 8, 8192, stream);
         Tensor ao = work.alloc(DType::BF16, {h, rows});
         project(l.o_proj, ao_heads, ao, work, stream);
+        sub_tick("B");
         // 2C. The CLSM GDN reader (a layer with a GDN), or the reader's output adaptor.
         if (l.has_gdn) {
             const auto& gd = target_.gdn[l.bnd_index];
@@ -600,8 +788,10 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
             Tensor gdn_out = work.alloc(DType::BF16, {v_dim, rows});
             detail::gdn_state_wy7(q_hv, k_hv, v_hv, g_buf, beta_buf, z_buf, gd.recurrent,
                                   call.lanes, valid, l.gdn.norm, gdn_out, 0, wy, stream);
+            sub_tick("C1");
             Tensor go = work.alloc(DType::BF16, {h, rows});
             project(l.gdn.out_proj, gdn_out, go, work, stream);
+            sub_tick("C2");
             // The context adaptor of the reader's output.
             Tensor adapt = work.alloc(DType::BF16, {256, rows});
             project(l.o_adapt_down, ao, adapt, work, stream);
@@ -626,10 +816,12 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
             project(l.o_adapt_up, adapt, adapt_up, work, stream);
             ops::residual_add(adapt_up, ao, stream);
         }
+        sub_tick("C");
         // 2D. The attention convolution's finish, residual and post-attention norm.
         detail::conv2_finish(ao.view({h, 7, b}), ak_blocks, l.attn_conv_base, state_blocks,
                              Tensor{}, false, l.post_norm, true, eps, state_blocks, normed_blocks,
                              stream);
+        sub_tick("D");
         // 2E. The MLP branch's dynamic convolution and dense SwiGLU.
         Tensor mk = work.alloc(DType::BF16, {512, rows});
         project(l.mlp_conv_proj, normed, mk, work, stream);
@@ -638,12 +830,14 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
         Tensor hn_conv2_blocks = hn_conv2.view({h, 7, b});
         detail::conv2_prep(normed_blocks, mk_blocks, l.mlp_conv_base, Tensor{}, false,
                            hn_conv2_blocks, hn_conv2_blocks, hn_conv2_blocks, stream);
+        sub_tick("E1");
         Tensor gate = work.alloc(DType::BF16, {6144, rows});
         Tensor up   = work.alloc(DType::BF16, {6144, rows});
         project(l.mlp_gate, hn_conv2, gate, work, stream);
         project(l.mlp_up, hn_conv2, up, work, stream);
         Tensor act = work.alloc(DType::BF16, {6144, rows});
         ops::silu_mul(gate, up, act, stream);
+        sub_tick("E2");
         Tensor mo = work.alloc(DType::BF16, {h, rows});
         project(l.mlp_down, act, mo, work, stream);
         if (has_bridge) {
@@ -660,6 +854,7 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
                                  Tensor{}, false, p.final_norm, true, eps, state_blocks,
                                  normed_blocks, stream);
         }
+        sub_tick("E");
         // 2F. The QSP bridge hop into the next layer.
         if (has_bridge) {
             const Plan::Hop& hv      = p.hops[std::size_t(li)];
@@ -678,10 +873,20 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
             Tensor hq_up = work.alloc(DType::BF16, {h, cols6});
             project(hv.read_up, read_act, hq_up, work, stream);
             ops::residual_add(hq_up, hq_n, stream);
+            sub_tick("F0");
             Tensor h_q = hq_n;
             // The core and dynamic cluster logits, the joint softmax and the predicted rows.
             Tensor core_logits = work.alloc(DType::FP32, {8192, cols6});
-            detail::gather_dot_2d(h_q, *target_.lm_head, p.core_ids, core_logits, stream);
+            if (head_is_q4) {
+                detail::gather_dot_2d_q4(h_q, target_.head_q4.qdata, target_.head_q4.scales,
+                                         target_.head_q4.n, p.core_ids, core_logits, stream);
+            } else if (head_is_q8) {
+                detail::gather_dot_2d_q8(h_q, target_.head_q8.qdata, target_.head_q8.scales,
+                                         target_.head_q8.n, p.core_ids, core_logits, stream);
+            } else {
+                detail::gather_dot_2d(h_q, *target_.lm_head, p.core_ids, core_logits, stream);
+            }
+            sub_tick("G1");
             Tensor router = work.alloc(DType::BF16, {1024, cols6});
             project(hv.router, h_q, router, work, stream);
             Tensor top_c = work.alloc(DType::I32, {2, cols6});
@@ -691,43 +896,86 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
             detail::dyn_cluster_ids(top_c, p.cluster_token_ids, p.cluster_is_novel, dyn_ids,
                                     dyn_nov, stream);
             Tensor dyn_logits = work.alloc(DType::FP32, {512, cols6});
-            detail::gather_dot_2d_masked(h_q, *target_.lm_head, dyn_ids, dyn_nov, -1.0e9F,
-                                         dyn_logits, stream);
+            if (head_is_q4) {
+                detail::gather_dot_2d_q4_masked(h_q, target_.head_q4.qdata, target_.head_q4.scales,
+                                                target_.head_q4.n, dyn_ids, dyn_nov, -1.0e9F,
+                                                dyn_logits, stream);
+            } else if (head_is_q8) {
+                detail::gather_dot_2d_q8_masked(h_q, target_.head_q8.qdata, target_.head_q8.scales,
+                                                target_.head_q8.n, dyn_ids, dyn_nov, -1.0e9F,
+                                                dyn_logits, stream);
+            } else {
+                detail::gather_dot_2d_masked(h_q, *target_.lm_head, dyn_ids, dyn_nov, -1.0e9F,
+                                             dyn_logits, stream);
+            }
             Tensor p_core = work.alloc(DType::BF16, {8192, cols6});
             Tensor p_dyn  = work.alloc(DType::BF16, {512, cols6});
             detail::qsp_core_dyn_softmax(core_logits, dyn_logits, hv.beta, p_core, p_dyn, stream);
+            sub_tick("G2");
             Tensor e_pred = work.alloc(DType::BF16, {h, cols6});
+            Tensor wg_scratch = work.alloc(DType::FP32, {32, cols6, h});
             CUDA_CHECK(cudaMemsetAsync(e_pred.data, 0, e_pred.bytes(), stream));
-            detail::weighted_gather_acc(p_core, *target_.embed_rows, p.core_ids, e_pred, stream);
-            detail::weighted_gather_acc(p_dyn, *target_.embed_rows, dyn_ids, e_pred, stream);
+            if (embed_is_q4) {
+                detail::weighted_gather_acc_q4(p_core, target_.embed_q4.qdata,
+                                               target_.embed_q4.scales, p.core_ids, e_pred,
+                                               wg_scratch, false, stream);
+                detail::weighted_gather_acc_q4(p_dyn, target_.embed_q4.qdata,
+                                               target_.embed_q4.scales, dyn_ids, e_pred,
+                                               wg_scratch, true, stream);
+            } else if (embed_is_q8) {
+                detail::weighted_gather_acc_q8(p_core, target_.embed_q8.qdata,
+                                               target_.embed_q8.scales, p.core_ids, e_pred,
+                                               wg_scratch, false, stream);
+                detail::weighted_gather_acc_q8(p_dyn, target_.embed_q8.qdata,
+                                               target_.embed_q8.scales, dyn_ids, e_pred,
+                                               wg_scratch, true, stream);
+            } else {
+                detail::weighted_gather_acc(p_core, *target_.embed_rows, p.core_ids, e_pred,
+                                            wg_scratch, false, stream);
+                detail::weighted_gather_acc(p_dyn, *target_.embed_rows, dyn_ids, e_pred,
+                                            wg_scratch, true, stream);
+            }
+            sub_tick("G3");
             Tensor e_in = work.alloc(DType::BF16, {h, 7, b});
             detail::assemble_anchor_columns(e.view({h, b}), e_pred, e_in, stream);
             e_in_last = e_in;
+            sub_tick("F1");
             // The spine's operands, one projection a plane.
             Tensor en7 = work.alloc(DType::BF16, {h, rows});
             ops::rmsnorm(e_in.view({h, rows}), hv.emb_norm, eps, false, en7, stream);
             Tensor hn7 = work.alloc(DType::BF16, {h, rows});
             ops::rmsnorm(state, hv.state_norm, eps, false, hn7, stream);
-            const auto plane_out = [&](const ops::SingleProjectionWeight& weight, const Tensor& x) {
-                Tensor out = work.alloc(DType::BF16, {512, rows});
-                project(weight, x, out, work, stream);
-                return out;
-            };
-            const Tensor pfx_q   = plane_out(hv.prefix_q, hn7);
-            const Tensor gate_q  = plane_out(hv.gate_q, hn7);
-            const Tensor ctx     = plane_out(hv.ctx_mod, hn7);
-            const Tensor pfx_k   = plane_out(hv.prefix_k, en7);
-            const Tensor pfx_v   = plane_out(hv.prefix_v, en7);
-            const Tensor adj     = plane_out(hv.adj_v, en7);
-            const Tensor gate_e  = plane_out(hv.gate_e, en7);
-            const Tensor steer_e = plane_out(hv.steer_e, en7);
             Tensor u_next        = work.alloc(DType::FP32, {512, 7, b});
             Tensor u_mod         = work.alloc(DType::BF16, {512, 7, b});
             Tensor steer_in      = work.alloc(DType::BF16, {1024, 7, b});
-            detail::qsp_spine7(pfx_q, gate_q, ctx, pfx_k, pfx_v, adj, gate_e, steer_e, p.qsp_alibi,
-                               hv.gate_bias, hv.rec_bias, u_spine, u_next, u_mod, &steer_in, li > 0,
-                               stream);
+            if (hv.has_planes) {
+                Tensor q_planes = work.alloc(DType::BF16, {3 * 512, rows});
+                project(hv.q_planes, hn7, q_planes, work, stream);
+                Tensor e_planes = work.alloc(DType::BF16, {5 * 512, rows});
+                project(hv.e_planes, en7, e_planes, work, stream);
+                detail::qsp_spine7_planes(q_planes, e_planes, p.qsp_alibi, hv.gate_bias, hv.rec_bias,
+                                          u_spine, u_next, u_mod, &steer_in, li > 0, stream);
+            } else {
+                const auto plane_out = [&](const ops::SingleProjectionWeight& weight,
+                                           const Tensor& x) {
+                    Tensor out = work.alloc(DType::BF16, {512, rows});
+                    project(weight, x, out, work, stream);
+                    return out;
+                };
+                const Tensor pfx_q   = plane_out(hv.prefix_q, hn7);
+                const Tensor gate_q  = plane_out(hv.gate_q, hn7);
+                const Tensor ctx     = plane_out(hv.ctx_mod, hn7);
+                const Tensor pfx_k   = plane_out(hv.prefix_k, en7);
+                const Tensor pfx_v   = plane_out(hv.prefix_v, en7);
+                const Tensor adj     = plane_out(hv.adj_v, en7);
+                const Tensor gate_e  = plane_out(hv.gate_e, en7);
+                const Tensor steer_e = plane_out(hv.steer_e, en7);
+                detail::qsp_spine7(pfx_q, gate_q, ctx, pfx_k, pfx_v, adj, gate_e, steer_e,
+                                   p.qsp_alibi, hv.gate_bias, hv.rec_bias, u_spine, u_next, u_mod,
+                                   &steer_in, li > 0, stream);
+            }
             u_spine      = u_next;
+            sub_tick("F2");
             Tensor wproj = work.alloc(DType::BF16, {h, rows});
             project(hv.write_proj, u_mod.view({512, rows}), wproj, work, stream);
             detail::qsp_write_back(state, wproj, ctx_delta[std::size_t(li + 1)], valid,
@@ -737,16 +985,27 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
             project(hv.steer_out, steer_in.view({1024, rows}), steer, work, stream);
 
             q_steer = steer;
+            sub_tick("F3");
+        }
+        {
+            char name[16];
+            std::snprintf(name, sizeof(name), "layer%d", li);
+            tick(name);
         }
     }
     // 3. The pass-1 head and its top-k shortlist.
-    const Weight head_weight = rows_weight(*target_.lm_head);
+    const Weight head_weight =
+        (head_is_q4 || head_is_q8) ? Weight{} : rows_weight(*target_.lm_head);
+    const Weight& pass1_weight =
+        head_is_q4 ? target_.head_q4 : (head_is_q8 ? target_.head_q8 : head_weight);
     Tensor p1_logits = work.alloc(DType::BF16, {static_cast<std::int32_t>(target_.vocab), rows});
-    ops::linear(normed, head_weight, p1_logits, ops::LinearPolicy::A16Only, work, stream);
+    ops::linear(normed, pass1_weight, p1_logits, ops::LinearPolicy::A16Only, work, stream);
+    tick("p1gemv");
     const std::int32_t k_cand = 1024;
     Tensor p1_ids             = work.alloc(DType::I32, {k_cand, rows});
     Tensor partial            = work.alloc(DType::I64, {243 * 8, rows});
     detail::fast_vocab_topk(p1_logits, p1_ids, partial, target_.domain, stream);
+    tick("pass1");
     // 4. The Causal Tail Corrector's seven-step walk: the block's own pfx attention per step,
     // the target head over its 1024 candidates, and the next step's token.
     const std::int32_t tail_heads = 16;
@@ -771,10 +1030,19 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
         Tensor e_rows = work.alloc(DType::BF16, {h, b});
         ops::embedding(cur_tok, *target_.embed, e_rows, stream);
         Tensor w_rows = work.alloc(DType::BF16, {h, b});
-        ops::embedding(cur_tok, head_weight, w_rows, stream);
+        if (head_is_q4) {
+            detail::embedding_q4_g64(cur_tok, target_.head_q4.qdata, target_.head_q4.scales,
+                                     target_.head_q4.n, h, w_rows, stream);
+        } else if (head_is_q8) {
+            detail::embedding_q8_g32(cur_tok, target_.head_q8.qdata, target_.head_q8.scales,
+                                     target_.head_q8.n, h, w_rows, stream);
+        } else {
+            ops::embedding(cur_tok, head_weight, w_rows, stream);
+        }
         Tensor innovation = work.alloc(DType::BF16, {2560, b});
         detail::innovation(e_rows, e_in_last, u_spine, step, p.innov_norm, p.spine_norm, innovation,
                            stream);
+        tick("t1");
         Tensor latent = work.alloc(DType::BF16, {384, b});
         project(p.innov_down, innovation, latent, work, stream);
         detail::silu_inplace(latent, stream);
@@ -784,35 +1052,45 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
         Tensor cat = work.alloc(DType::BF16, {3 * h, b});
         detail::tail_norm_cat(h_col, e_rows, w_rows, p.tail.h_norm, p.tail.embed_norm,
                               p.tail.lm_norm, eps, cat, stream);
+        tick("t2");
         Tensor gate = work.alloc(DType::BF16, {2048, b});
         project(p.tail.gate, cat, gate, work, stream);
         Tensor up = work.alloc(DType::BF16, {2048, b});
         project(p.tail.up, cat, up, work, stream);
         Tensor sw = work.alloc(DType::BF16, {2048, b});
         ops::silu_mul(gate, up, sw, stream);
+        tick("t3");
         Tensor sw_delta = work.alloc(DType::BF16, {h, b});
         project(p.tail.down, sw, sw_delta, work, stream);
         Tensor m_buf = work.alloc(DType::BF16, {h, b});
         Tensor mn    = work.alloc(DType::BF16, {h, b});
         detail::add_and_rmsnorm(h_col, sw_delta, p.tail.pfx_norm, eps, m_buf, mn, stream);
-        Tensor q     = work.alloc(DType::BF16, {h, b});
-        Tensor k_row = work.alloc(DType::BF16, {h, b});
-        Tensor v_row = work.alloc(DType::BF16, {h, b});
-        project(p.tail.pfx_q, mn, q, work, stream);
-        project(p.tail.pfx_k, mn, k_row, work, stream);
-        project(p.tail.pfx_v, mn, v_row, work, stream);
-        Tensor qkv                    = work.alloc(DType::BF16, {3 * h, b});
-        const std::size_t plane_bytes = std::size_t(h) * std::size_t(b) * 2;
-        CUDA_CHECK(
-            cudaMemcpyAsync(qkv.data, q.data, plane_bytes, cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(qkv.data) + plane_bytes, k_row.data,
-                                   plane_bytes, cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(qkv.data) + 2 * plane_bytes, v_row.data,
-                                   plane_bytes, cudaMemcpyDeviceToDevice, stream));
+        tick("t4");
+        Tensor qkv = work.alloc(DType::BF16, {3 * h, b});
+        if (p.tail.has_pfx_qkv) {
+            project(p.tail.pfx_qkv, mn, qkv, work, stream);
+        } else {
+            Tensor q     = work.alloc(DType::BF16, {h, b});
+            Tensor k_row = work.alloc(DType::BF16, {h, b});
+            Tensor v_row = work.alloc(DType::BF16, {h, b});
+            project(p.tail.pfx_q, mn, q, work, stream);
+            project(p.tail.pfx_k, mn, k_row, work, stream);
+            project(p.tail.pfx_v, mn, v_row, work, stream);
+            const std::size_t plane_bytes = std::size_t(h) * std::size_t(b) * 2;
+            CUDA_CHECK(
+                cudaMemcpyAsync(qkv.data, q.data, plane_bytes, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(qkv.data) + plane_bytes, k_row.data,
+                                       plane_bytes, cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(qkv.data) + 2 * plane_bytes,
+                                       v_row.data, plane_bytes, cudaMemcpyDeviceToDevice, stream));
+        }
+        tick("t5");
         Tensor ao = work.alloc(DType::BF16, {h, b});
         detail::pfx7_kv_store_and_attn(qkv, k_plane, v_plane, p.tail_alibi, ao, step, stream);
+        tick("t6");
         Tensor pfx_delta = work.alloc(DType::BF16, {h, b});
         project(p.tail.pfx_o, ao, pfx_delta, work, stream);
+        tick("t7");
         // The step's candidate rows, gathered from the pass-1 shortlist.
         Tensor cand_ids = work.alloc(DType::I32, {k_cand, b});
         CUDA_CHECK(cudaMemcpy2DAsync(cand_ids.data, std::size_t(k_cand) * 4,
@@ -821,23 +1099,36 @@ void DSpine2Runtime::propose(const DSpine2ProposalCall& call, WorkspaceArena& wo
                                      std::size_t(k_cand) * 7 * 4, std::size_t(k_cand) * 4,
                                      std::size_t(b), cudaMemcpyDeviceToDevice, stream));
         Tensor cand = work.alloc(DType::FP32, {k_cand, b});
-        ops::residual_add(pfx_delta, m_buf, stream);
-        detail::gather_dot_2d(m_buf, *target_.lm_head, cand_ids, cand, stream);
-
+        if (head_is_q4) {
+            detail::gather_dot_2d_q4_add(m_buf, pfx_delta, target_.head_q4.qdata,
+                                         target_.head_q4.scales, target_.head_q4.n, cand_ids,
+                                         cand, stream);
+        } else {
+            ops::residual_add(pfx_delta, m_buf, stream);
+            if (head_is_q8) {
+                detail::gather_dot_2d_q8(m_buf, target_.head_q8.qdata, target_.head_q8.scales,
+                                         target_.head_q8.n, cand_ids, cand, stream);
+            } else {
+                detail::gather_dot_2d(m_buf, *target_.lm_head, cand_ids, cand, stream);
+            }
+        }
+        tick("t8");
         Tensor probs = work.alloc(DType::FP32, {k_cand, b});
-        Tensor next  = work.alloc(DType::I32, {b});
         detail::cand_topk_topp_sample(cand, cand_ids, temps, top_ks, top_ps, min_ps, greedy,
-                                      call.configs, call.frontiers, step, probs, next,
+                                      call.configs, call.frontiers, step, probs, cur_tok,
                                       static_cast<float*>(call.confidence.data) + step, stream);
         CUDA_CHECK(
-            cudaMemcpyAsync(cur_tok.data, next.data, b * 4, cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(
             cudaMemcpyAsync(static_cast<std::int32_t*>(call.drafts.data) + std::size_t(step) * b,
-                            next.data, std::size_t(b) * 4, cudaMemcpyDeviceToDevice, stream));
+                            cur_tok.data, std::size_t(b) * 4, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(static_cast<int*>(call.candidates.data) + step * k_cand,
                                    cand_ids.data, k_cand * 4, cudaMemcpyDeviceToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(call.proposal_q.data) + step * k_cand,
                                    probs.data, k_cand * 4, cudaMemcpyDeviceToDevice, stream));
+        {
+            char name[16];
+            std::snprintf(name, sizeof(name), "tail%d", step);
+            tick(name);
+        }
     }
 }
 

@@ -1,4 +1,7 @@
 #include "models/qwen4_exp/executor.h"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include "models/qwen4_exp/verification.h"
 #include "models/qwen4_exp/expert_budget.h"
 #include "models/qwen4_exp/streamed_kv_policy.h"
@@ -30,6 +33,7 @@
 #include "models/qwen4_exp/draft_mentions.h"
 #include "models/dspine/drafter.h"
 #include "models/dspine/dspine2.h"
+#include "models/dspine/dspine2_kernels.h"
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_draft_prefetch.h"
 #include "models/expert_profile.h"
@@ -1595,6 +1599,8 @@ struct Executor::Impl {
     // DSpine2's per-request state: the entry state, the GDN boundary rows and the QSA selection.
     DeviceBuffer dspine2_state, dspine2_head_storage, dspine2_embed_storage;
     DeviceBuffer dspine2_selections;
+    DeviceBuffer dspine2_head_q4_codes, dspine2_head_q4_scales;
+    DeviceBuffer dspine2_embed_q4_codes, dspine2_embed_q4_scales;
     Tensor dspine2_lm_head, dspine2_embed_rows;
     std::vector<std::int32_t> tap_of;
     // Whether the drafter's features are the next visit's attention read of a tapped layer's
@@ -5703,6 +5709,66 @@ struct Executor::Impl {
         dspine2_embed_rows = plain_rows(embedding_table, dspine2_embed_storage);
         target.lm_head    = &dspine2_lm_head;
         target.embed_rows = &dspine2_embed_rows;
+        // Q4_G64_FP16 RowSplit copies of the head and token rows: a quarter of the BF16 bytes,
+        // and the 1 GiB BF16 copies are released so the expert cache regains the space.
+        const auto make_q4_weight = [&](DeviceBuffer& codes, DeviceBuffer& scales_buf,
+                                        const int n) {
+            Weight q4;
+            const int groups    = hidden / 64;
+            q4.payload          = codes.p;
+            q4.payload_bytes    = codes.bytes + scales_buf.bytes;
+            q4.high_plane_bytes = 0;
+            q4.qtype            = QType::Q4_G64_FP16;
+            q4.layout           = QuantLayout::RowSplit;
+            q4.ndim             = 2;
+            q4.n                = q4.shape[0] = q4.padded_shape[0] = n;
+            q4.k                = q4.shape[1] = hidden;
+            q4.padded_shape[1]  = hidden;
+            q4.qdata            = codes.p;
+            q4.qhigh            = nullptr;
+            q4.scales           = scales_buf.p;
+            q4.group_size       = 64;
+            q4.group            = 64;
+            q4.scale_dtype      = DType::FP16;
+            q4.scale_ne[0]      = groups;
+            q4.scale_ne[1]      = n;
+            q4.scale_nb[0]      = 2;
+            q4.scale_nb[1]      = static_cast<std::int64_t>(groups) * 2;
+            q4.scale_nb[2] = q4.scale_nb[3] = q4.scale_nb[1] * n;
+            q4.weight_scale_divisor = 0.0F;
+            q4.input_scale_divisor  = 0.0F;
+            return q4;
+        };
+        {
+            const int vocab_n         = static_cast<int>(config.vocab_size);
+            const int groups          = hidden / 64;
+            const cudaStream_t stream = ranks[head_rank].stream;
+            dspine2_head_q4_codes  = DeviceBuffer(std::size_t(vocab_n) * std::size_t(hidden / 2));
+            dspine2_head_q4_scales = DeviceBuffer(std::size_t(vocab_n) * std::size_t(groups) * 2);
+            dspine::detail::quantize_q4_g64(dspine2_lm_head.data, dspine2_head_q4_codes.p,
+                                            dspine2_head_q4_scales.p, vocab_n, hidden, stream);
+            dspine2_embed_q4_codes  = DeviceBuffer(std::size_t(vocab_n) * std::size_t(hidden / 2));
+            dspine2_embed_q4_scales = DeviceBuffer(std::size_t(vocab_n) * std::size_t(groups) * 2);
+            dspine::detail::quantize_q4_g64(dspine2_embed_rows.data, dspine2_embed_q4_codes.p,
+                                            dspine2_embed_q4_scales.p, vocab_n, hidden, stream);
+            CUDA_CHECK(ninfer::wait_for_stream(stream));
+            memory.ranks[head_rank].state_bytes += dspine2_head_q4_codes.bytes +
+                                                   dspine2_head_q4_scales.bytes +
+                                                   dspine2_embed_q4_codes.bytes +
+                                                   dspine2_embed_q4_scales.bytes;
+            target.head_q4  = make_q4_weight(dspine2_head_q4_codes, dspine2_head_q4_scales, vocab_n);
+            target.embed_q4 = make_q4_weight(dspine2_embed_q4_codes, dspine2_embed_q4_scales, vocab_n);
+        }
+        if (dspine2_head_storage.p != nullptr) {
+            memory.ranks[head_rank].state_bytes -= dspine2_head_storage.bytes;
+            dspine2_head_storage = DeviceBuffer();
+            target.lm_head       = nullptr;
+        }
+        if (dspine2_embed_storage.p != nullptr) {
+            memory.ranks[head_rank].state_bytes -= dspine2_embed_storage.bytes;
+            dspine2_embed_storage = DeviceBuffer();
+            target.embed_rows     = nullptr;
+        }
         // The QSA reader's pages: one plane pair a drafter layer, of its target QSA layer.
         dspine2_selections = DeviceBuffer(std::size_t(feature_columns) * 5 * 512 * sizeof(int));
         dspine2_selections.fill(0);
@@ -12103,9 +12169,13 @@ struct Executor::Impl {
     // run of a shape is eager, so every lazy initialization of its ops happens outside a capture,
     // and the second captures it. Its operands are the staged planes and the ring lanes they name,
     // so one graph serves every sequence.
-    template <class Body> void dflash2_replay(PassGraphs& shape, const Body& body) {
+    template <class Body> void dflash2_replay(PassGraphs& shape, const Body& body,
+                                              bool draft_graphs = false) {
         RankState& rank = ranks[model.head_rank()];
-        if (!options.cuda_graphs || shape.eager || (shape.graphs.empty() && shape.runs++ == 0)) {
+        static const bool dspine_trace_env = std::getenv("NINFER_DSPINE_TRACE") != nullptr;
+        const bool trace_eager = drafter.dspine2() != nullptr && dspine_trace_env;
+        if (trace_eager || (!options.cuda_graphs && !draft_graphs) || shape.eager ||
+            (shape.graphs.empty() && shape.runs++ == 0)) {
             body();
             return;
         }
@@ -12267,17 +12337,22 @@ struct Executor::Impl {
             .confidence    = Tensor(io.confidence, DType::FP32, {ki, n}),
             .coupled       = coupled};
         const auto body = [&] { drafter->propose(call, *rank.workspace, rank.stream); };
+        static const bool dspine_trace = std::getenv("NINFER_DSPINE_TRACE") != nullptr;
+        static const bool draft_trace  = std::getenv("NINFER_DRAFT_TRACE") != nullptr;
+        const auto propose_started = std::chrono::steady_clock::now();
+        const bool draft_graphs = drafter.dspine2() != nullptr && !dspine_trace;
         if (b == 1) {
             dflash2_replay(
-                (coupled ? dflash2_coupled_proposals : dflash2_proposals).at(std::size_t(w)), body);
+                (coupled ? dflash2_coupled_proposals : dflash2_proposals).at(std::size_t(w)), body,
+                draft_graphs);
         } else if (const auto batched = batch_proposals.find({b, w});
                    batched != batch_proposals.end()) {
             if (coupled) {
                 const auto [entry, fresh] = coupled_batch_proposals.try_emplace(batched->first);
                 if (fresh) { entry->second.eager = batched->second.eager; }
-                dflash2_replay(entry->second, body);
+                dflash2_replay(entry->second, body, draft_graphs);
             } else {
-                dflash2_replay(batched->second, body);
+                dflash2_replay(batched->second, body, draft_graphs);
             }
         } else {
             body();
@@ -12291,6 +12366,13 @@ struct Executor::Impl {
         // The expert cache takes the last verification's routes while the device drafts.
         settle_routes();
         CUDA_CHECK(ninfer::wait_for_stream(rank.stream));
+        if ((dspine_trace && drafter.dspine2()) || draft_trace) {
+            const auto propose_done = std::chrono::steady_clock::now();
+            std::fprintf(stderr, "[%s] k=%zu propose+readback %.2f ms\n",
+                         drafter.dspine2() ? "dspine-trace" : "draft-trace", k,
+                         std::chrono::duration<double, std::milli>(
+                             propose_done - propose_started).count());
+        }
         draft_probabilities.assign(confidences, confidences + kk * b);
         const std::size_t stride = options.draft_tokens;
         for (std::size_t j = 0; j < b; ++j) {
@@ -13069,7 +13151,7 @@ struct Executor::Impl {
     // Whether the next drafts of a lone sequence may follow its verification (follow()): the MTP
     // block or the masked drafter in CUDA Graphs on one device that holds every expert.
     [[nodiscard]] bool follows() const {
-        return !drafter.dspine2() && !model.dmtp() && (mtp || options.dflash2 || options.dspine) && options.follow_drafts &&
+        return !model.dmtp() && (mtp || options.dflash2 || options.dspine) && options.follow_drafts &&
                options.cuda_graphs && device.size() == 1 && !cache && !stream && !hybrid && !misses;
     }
 
@@ -13208,8 +13290,10 @@ struct Executor::Impl {
                           .ids        = words(io.ids, k + 1),
                           .positions  = words(io.positions, k + 1),
                           .drafts     = words(f.step_ids + FollowPlanes::kMasked, k),
-                          .candidates = Tensor(io.candidates, DType::I32, {16, k, 1}),
-                          .proposal_q = Tensor(io.q, DType::FP32, {16, k, 1}),
+                          .candidates = Tensor(io.candidates, DType::I32,
+                                               {drafter.dspine2() ? 1024 : 16, k, 1}),
+                          .proposal_q = Tensor(io.q, DType::FP32,
+                                               {drafter.dspine2() ? 1024 : 16, k, 1}),
                           .confidence = Tensor(f.logprobs, DType::FP32, {k, 1}),
                           .coupled    = coupled},
                          *rank.workspace, rank.stream);

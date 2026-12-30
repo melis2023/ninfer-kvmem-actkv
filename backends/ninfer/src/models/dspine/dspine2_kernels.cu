@@ -1,10 +1,11 @@
-// The DSpine2 drafter's private kernels (models/dspine/dspine2_kernels.h): the entry and slot
+﻿// The DSpine2 drafter's private kernels (models/dspine/dspine2_kernels.h): the entry and slot
 // initialization of the reference Qwen4DSpine2DraftModel forward, transcribed stage by stage.
 #include "models/dspine/dspine2_kernels.h"
 
 #include "ops/kernel/sampling_device.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cub/block/block_radix_sort.cuh>
 
 #include <cstdint>
@@ -246,6 +247,58 @@ __global__ void qsp_core_dyn_softmax_kernel(const float* __restrict__ core,
     __shared__ float shared_max, shared_sum;
     const int row     = blockIdx.x;
     const float scale = beta;
+    if (core_k == 8192 && dyn_k == 512) {
+        // One expf per element: keep the scaled logits in registers through the max and sum passes.
+        float vc[32];
+        float vd[2] = {0.0F, 0.0F};
+        float m     = -3.402823466e+38F;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const int k = static_cast<int>(threadIdx.x) + i * kThreads;
+            vc[i] = core[k + 8192 * row] * scale;
+            m     = fmaxf(m, vc[i]);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int k = static_cast<int>(threadIdx.x) + i * kThreads;
+            if (k < 512) {
+                vd[i] = dyn[k + 512 * row] * scale;
+                m     = fmaxf(m, vd[i]);
+            }
+        }
+        m = block_max(m, partials);
+        if (threadIdx.x == 0) { shared_max = m; }
+        __syncthreads();
+        float sum = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            vc[i] = expf(vc[i] - shared_max);
+            sum += vc[i];
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int k = static_cast<int>(threadIdx.x) + i * kThreads;
+            if (k < 512) {
+                vd[i] = expf(vd[i] - shared_max);
+                sum += vd[i];
+            }
+        }
+        sum = block_sum(sum, partials);
+        if (threadIdx.x == 0) { shared_sum = sum; }
+        __syncthreads();
+        const float inv = 1.0F / shared_sum;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const int k = static_cast<int>(threadIdx.x) + i * kThreads;
+            p_core[k + 8192 * row] = round_bf16(vc[i] * inv);
+        }
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int k = static_cast<int>(threadIdx.x) + i * kThreads;
+            if (k < 512) { p_dyn[k + 512 * row] = round_bf16(vd[i] * inv); }
+        }
+        return;
+    }
     float m           = -3.402823466e+38F;
     for (int k = threadIdx.x; k < core_k; k += kThreads) {
         m = fmaxf(m, core[k + core_k * row] * scale);
@@ -915,15 +968,609 @@ void clsm_latent(const Tensor& stats, const Tensor& down, const Tensor& bias, co
         static_cast<Bf16*>(lat.data), rows);
 }
 
+__device__ __forceinline__ float2 bf16x2_to_float2(std::uint32_t raw) {
+    const __nv_bfloat162 pair = *reinterpret_cast<const __nv_bfloat162*>(&raw);
+    return __bfloat1622float2(pair);
+}
+
+__device__ __forceinline__ void unpack8(const uint4 raw, float* out) {
+    const float2 a = bf16x2_to_float2(raw.x);
+    const float2 b = bf16x2_to_float2(raw.y);
+    const float2 c = bf16x2_to_float2(raw.z);
+    const float2 d = bf16x2_to_float2(raw.w);
+    out[0] = a.x; out[1] = a.y; out[2] = b.x; out[3] = b.y;
+    out[4] = c.x; out[5] = c.y; out[6] = d.x; out[7] = d.y;
+}
+
+// One block per candidate over every query row: the candidate's weight row is read once even
+// when the rows share it (the bridge's six queries over the 8192 core tokens), or each row reads
+// its own row (the dynamic cluster's 512 rows carry one candidate id per row). 128-bit loads
+// (eight BF16 values) keep each thread at one vector per width tile.
+template <int Rows, bool SharedIds>
+__global__ void gather_dot_rows_kernel(const Bf16* __restrict__ x, const Bf16* __restrict__ w,
+                                       const void* __restrict__ ids, bool ids64,
+                                       const std::uint8_t* __restrict__ mask,
+                                       float* __restrict__ out, int width, int candidates,
+                                       bool has_mask, float neg_fill, bool round_out) {
+    __shared__ float warp_sums[kWarps][Rows];
+    const int cand = blockIdx.x;
+    auto id_at = [&](int r) -> int {
+        const std::int64_t at =
+            cand + (SharedIds ? 0 : static_cast<std::int64_t>(candidates) * r);
+        return ids64 ? static_cast<int>(static_cast<const std::int64_t*>(ids)[at])
+                     : static_cast<int>(static_cast<const std::int32_t*>(ids)[at]);
+    };
+    float acc[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) { acc[r] = 0.0F; }
+    if constexpr (SharedIds) {
+        const Bf16* wrow =
+            w + static_cast<std::int64_t>(width) * min(max(id_at(0), 0), 248319);
+        for (int d = static_cast<int>(threadIdx.x) * 8; d < width; d += kThreads * 8) {
+            float wf[8];
+            unpack8(*reinterpret_cast<const uint4*>(wrow + d), wf);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                float xf[8];
+                unpack8(*reinterpret_cast<const uint4*>(
+                            x + d + static_cast<std::int64_t>(width) * r),
+                        xf);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc[r] = fmaf(xf[k], wf[k], acc[r]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const Bf16* wrow =
+                w + static_cast<std::int64_t>(width) * min(max(id_at(r), 0), 248319);
+            for (int d = static_cast<int>(threadIdx.x) * 8; d < width; d += kThreads * 8) {
+                float wf[8], xf[8];
+                unpack8(*reinterpret_cast<const uint4*>(wrow + d), wf);
+                unpack8(*reinterpret_cast<const uint4*>(
+                            x + d + static_cast<std::int64_t>(width) * r),
+                        xf);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc[r] = fmaf(xf[k], wf[k], acc[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        acc[r] = warp_sum(acc[r]);
+        if ((threadIdx.x & 31) == 0) { warp_sums[threadIdx.x >> 5][r] = acc[r]; }
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            float v = threadIdx.x < kWarps ? warp_sums[threadIdx.x][r] : 0.0F;
+            v       = warp_sum(v);
+            if (threadIdx.x == 0) {
+                const int at        = cand + candidates * r;
+                const bool masked   = has_mask && mask[at] == 0;
+                out[at] = masked ? neg_fill : (round_out ? float(round_bf16(v)) : v);
+            }
+        }
+    }
+}
+
+template <int Rows, bool SharedIds>
+void launch_gather_rows(const Tensor& x, const Tensor& w, const Tensor& ids,
+                        const std::uint8_t* mask, Tensor& out, bool has_mask, float neg_fill,
+                        cudaStream_t stream) {
+    const int width      = x.ne[0];
+    const int candidates = out.ne[0];
+    gather_dot_rows_kernel<Rows, SharedIds><<<candidates, kThreads, 0, stream>>>(
+        static_cast<const Bf16*>(x.data), static_cast<const Bf16*>(w.data), ids.data,
+        ids.dtype == DType::I64, mask, static_cast<float*>(out.data), width, candidates, has_mask,
+        neg_fill, candidates == 8192);
+}
+
+namespace {
+__global__ void quantize_q8_g32_kernel(const Bf16* __restrict__ w, std::int8_t* __restrict__ codes,
+                                       __half* __restrict__ scales, long long rows, int k) {
+    const int groups          = k / 32;
+    const int warps_per_block = static_cast<int>(blockDim.x) / 32;
+    const long long blocks_per_row = (groups + warps_per_block - 1) / warps_per_block;
+    const long long row            = blockIdx.x / blocks_per_row;
+    if (row >= rows) { return; }
+    const int group = static_cast<int>(blockIdx.x % blocks_per_row) * warps_per_block +
+                      static_cast<int>(threadIdx.x >> 5);
+    if (group >= groups) { return; }
+    const int lane  = static_cast<int>(threadIdx.x & 31);
+    const float v   = float(w[row * k + group * 32 + lane]);
+    float amax      = fabsf(v);
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const __half hs    = __float2half_rn(amax / 127.0F);
+    const float scale  = __half2float(hs);
+    int q              = scale > 0.0F ? __float2int_rn(v / scale) : 0;
+    q                  = max(-127, min(127, q));
+    codes[row * k + group * 32 + lane] = static_cast<std::int8_t>(q);
+    if (lane == 0) { scales[row * groups + group] = hs; }
+}
+} // namespace
+
+void quantize_q8_g32(const void* w, void* codes, void* scales, long long rows, int k,
+                     cudaStream_t stream) {
+    const int groups = k / 32;
+    constexpr int kWarpsPerBlock = 8;
+    const long long blocks = rows * ((groups + kWarpsPerBlock - 1) / kWarpsPerBlock);
+    quantize_q8_g32_kernel<<<static_cast<unsigned>(blocks), kWarpsPerBlock * 32, 0, stream>>>(
+        static_cast<const Bf16*>(w), static_cast<std::int8_t*>(codes),
+        static_cast<__half*>(scales), rows, k);
+}
+
+namespace {
+__global__ void quantize_q4_g64_kernel(const Bf16* __restrict__ w, std::uint8_t* __restrict__ codes,
+                                       __half* __restrict__ scales, long long rows, int k) {
+    const int groups          = k / 64;
+    const int warps_per_block = static_cast<int>(blockDim.x) / 32;
+    const long long blocks_per_row = (groups + warps_per_block - 1) / warps_per_block;
+    const long long row            = blockIdx.x / blocks_per_row;
+    if (row >= rows) { return; }
+    const int group = static_cast<int>(blockIdx.x % blocks_per_row) * warps_per_block +
+                      static_cast<int>(threadIdx.x >> 5);
+    if (group >= groups) { return; }
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int base = group * 64 + lane * 2;
+    const float v0 = float(w[row * k + base]);
+    const float v1 = float(w[row * k + base + 1]);
+    float amax     = fmaxf(fabsf(v0), fabsf(v1));
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const __half hs   = __float2half_rn(amax / 7.0F);
+    const float scale = __half2float(hs);
+    int q0            = scale > 0.0F ? __float2int_rn(v0 / scale) : 0;
+    int q1            = scale > 0.0F ? __float2int_rn(v1 / scale) : 0;
+    q0                = max(-8, min(7, q0));
+    q1                = max(-8, min(7, q1));
+    codes[row * (k / 2) + group * 32 + lane] =
+        static_cast<std::uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+    if (lane == 0) { scales[row * groups + group] = hs; }
+}
+} // namespace
+
+void quantize_q4_g64(const void* w, void* codes, void* scales, long long rows, int k,
+                     cudaStream_t stream) {
+    const int groups = k / 64;
+    constexpr int kWarpsPerBlock = 8;
+    const long long blocks = rows * ((groups + kWarpsPerBlock - 1) / kWarpsPerBlock);
+    quantize_q4_g64_kernel<<<static_cast<unsigned>(blocks), kWarpsPerBlock * 32, 0, stream>>>(
+        static_cast<const Bf16*>(w), static_cast<std::uint8_t*>(codes),
+        static_cast<__half*>(scales), rows, k);
+}
+
+// Q8_G32_FP16 head rows (codes [n, k] int8, scales [n, k / 32] FP16): same gather-dot over the
+// target head's vocabulary with half the weight bytes and no BF16 head copy.
+template <int Rows, bool SharedIds>
+__global__ void gather_dot_q8_rows_kernel(const Bf16* __restrict__ x,
+                                          const std::int8_t* __restrict__ codes,
+                                          const __half* __restrict__ scales,
+                                          const void* __restrict__ ids, bool ids64,
+                                          const std::uint8_t* __restrict__ mask,
+                                          float* __restrict__ out, int width, int candidates,
+                                          bool has_mask, float neg_fill, bool round_out) {
+    __shared__ float warp_sums[kWarps][Rows];
+    const int cand   = blockIdx.x;
+    const int groups = width / 32;
+    auto id_at = [&](int r) -> int {
+        const std::int64_t at =
+            cand + (SharedIds ? 0 : static_cast<std::int64_t>(candidates) * r);
+        return ids64 ? static_cast<int>(static_cast<const std::int64_t*>(ids)[at])
+                     : static_cast<int>(static_cast<const std::int32_t*>(ids)[at]);
+    };
+    auto unpack_q8 = [&](const std::int8_t* row, const __half* srow, int d, float* wf) {
+        const float sc = __half2float(srow[d >> 5]);
+        const std::uint64_t q8 = *reinterpret_cast<const std::uint64_t*>(row + d);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            wf[i] = static_cast<float>(static_cast<std::int8_t>(q8 >> (8 * i))) * sc;
+        }
+    };
+    float acc[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) { acc[r] = 0.0F; }
+    if constexpr (SharedIds) {
+        const int id = min(max(id_at(0), 0), 248319);
+        const std::int8_t* crow = codes + static_cast<std::int64_t>(width) * id;
+        const __half* srow      = scales + static_cast<std::int64_t>(groups) * id;
+        for (int d = static_cast<int>(threadIdx.x) * 8; d < width; d += kThreads * 8) {
+            float wf[8];
+            unpack_q8(crow, srow, d, wf);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                float xf[8];
+                unpack8(*reinterpret_cast<const uint4*>(
+                            x + d + static_cast<std::int64_t>(width) * r),
+                        xf);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc[r] = fmaf(xf[k], wf[k], acc[r]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const int id = min(max(id_at(r), 0), 248319);
+            const std::int8_t* crow = codes + static_cast<std::int64_t>(width) * id;
+            const __half* srow      = scales + static_cast<std::int64_t>(groups) * id;
+            for (int d = static_cast<int>(threadIdx.x) * 8; d < width; d += kThreads * 8) {
+                float wf[8], xf[8];
+                unpack_q8(crow, srow, d, wf);
+                unpack8(*reinterpret_cast<const uint4*>(
+                            x + d + static_cast<std::int64_t>(width) * r),
+                        xf);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc[r] = fmaf(xf[k], wf[k], acc[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        acc[r] = warp_sum(acc[r]);
+        if ((threadIdx.x & 31) == 0) { warp_sums[threadIdx.x >> 5][r] = acc[r]; }
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            float v = threadIdx.x < kWarps ? warp_sums[threadIdx.x][r] : 0.0F;
+            v       = warp_sum(v);
+            if (threadIdx.x == 0) {
+                const int at      = cand + candidates * r;
+                const bool masked = has_mask && mask[at] == 0;
+                out[at] = masked ? neg_fill : (round_out ? float(round_bf16(v)) : v);
+            }
+        }
+    }
+}
+
+void gather_dot_2d_q8(const Tensor& x, const void* codes, const void* scales, int n,
+                      const Tensor& ids, Tensor& out, cudaStream_t stream) {
+    (void)n;
+    const int width      = x.ne[0];
+    const int rows       = x.ne[1];
+    const int candidates = out.ne[0];
+    const bool ids64     = ids.dtype == DType::I64;
+    const bool round_out = candidates == 8192;
+    if (width % 8 != 0) { throw std::invalid_argument("gather_dot_2d_q8 needs width % 8 == 0"); }
+    if (rows == 6 && candidates == 8192) {
+        gather_dot_q8_rows_kernel<6, true><<<candidates, kThreads, 0, stream>>>(
+            static_cast<const Bf16*>(x.data), static_cast<const std::int8_t*>(codes),
+            static_cast<const __half*>(scales), ids.data, ids64, nullptr,
+            static_cast<float*>(out.data), width, candidates, false, 0.0F, round_out);
+    } else if (rows == 1) {
+        gather_dot_q8_rows_kernel<1, true><<<candidates, kThreads, 0, stream>>>(
+            static_cast<const Bf16*>(x.data), static_cast<const std::int8_t*>(codes),
+            static_cast<const __half*>(scales), ids.data, ids64, nullptr,
+            static_cast<float*>(out.data), width, candidates, false, 0.0F, round_out);
+    } else {
+        throw std::invalid_argument("gather_dot_2d_q8: unsupported rows");
+    }
+}
+
+namespace {
+__global__ void embedding_q8_g32_kernel(const std::int32_t* __restrict__ ids,
+                                        const std::int8_t* __restrict__ codes,
+                                        const __half* __restrict__ scales, Bf16* __restrict__ out,
+                                        int hidden, int groups, int batch) {
+    const int bi = blockIdx.x;
+    const int id = min(max(ids[bi], 0), 248319);
+    const std::int8_t* crow = codes + static_cast<std::int64_t>(hidden) * id;
+    const __half* srow      = scales + static_cast<std::int64_t>(groups) * id;
+    for (int d = static_cast<int>(threadIdx.x); d < hidden; d += kThreads) {
+        const float v = static_cast<float>(crow[d]) * __half2float(srow[d >> 5]);
+        out[d + hidden * bi] = round_bf16(v);
+    }
+}
+} // namespace
+
+void embedding_q8_g32(const Tensor& ids, const void* codes, const void* scales, int n, int hidden,
+                      Tensor& out, cudaStream_t stream) {
+    (void)n;
+    const int batch = ids.ne[0];
+    embedding_q8_g32_kernel<<<batch, kThreads, 0, stream>>>(
+        static_cast<const std::int32_t*>(ids.data), static_cast<const std::int8_t*>(codes),
+        static_cast<const __half*>(scales), static_cast<Bf16*>(out.data), hidden, hidden / 32,
+        batch);
+}
+
+namespace {
+__device__ __forceinline__ void unpack_q4_8(const std::uint8_t* row, const __half* srow, int d,
+                                            float* wf) {
+    const float sc = __half2float(srow[d >> 6]);
+    const std::uint32_t word = *reinterpret_cast<const std::uint32_t*>(row + (d >> 1));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int nibble = static_cast<int>((word >> (4 * i)) & 0x0Fu);
+        wf[i]            = static_cast<float>((nibble ^ 8) - 8) * sc;
+    }
+}
+
+template <int Rows, bool SharedIds>
+__global__ void gather_dot_q4_rows_kernel(const Bf16* __restrict__ x,
+                                          const std::uint8_t* __restrict__ codes,
+                                          const __half* __restrict__ scales,
+                                          const void* __restrict__ ids, bool ids64,
+                                          const std::uint8_t* __restrict__ mask,
+                                          float* __restrict__ out, int width, int candidates,
+                                          bool has_mask, float neg_fill, bool round_out) {
+    __shared__ float warp_sums[kWarps][Rows];
+    const int cand   = blockIdx.x;
+    const int groups = width / 64;
+    auto id_at = [&](int r) -> int {
+        const std::int64_t at =
+            cand + (SharedIds ? 0 : static_cast<std::int64_t>(candidates) * r);
+        return ids64 ? static_cast<int>(static_cast<const std::int64_t*>(ids)[at])
+                     : static_cast<int>(static_cast<const std::int32_t*>(ids)[at]);
+    };
+    float acc[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) { acc[r] = 0.0F; }
+    if constexpr (SharedIds) {
+        const int id            = min(max(id_at(0), 0), 248319);
+        const std::uint8_t* row = codes + static_cast<std::int64_t>(width / 2) * id;
+        const __half* srow      = scales + static_cast<std::int64_t>(groups) * id;
+        for (int d = static_cast<int>(threadIdx.x) * 8; d < width; d += kThreads * 8) {
+            float wf[8];
+            unpack_q4_8(row, srow, d, wf);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                float xf[8];
+                unpack8(*reinterpret_cast<const uint4*>(
+                            x + d + static_cast<std::int64_t>(width) * r),
+                        xf);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc[r] = fmaf(xf[k], wf[k], acc[r]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const int id            = min(max(id_at(r), 0), 248319);
+            const std::uint8_t* row = codes + static_cast<std::int64_t>(width / 2) * id;
+            const __half* srow      = scales + static_cast<std::int64_t>(groups) * id;
+            for (int d = static_cast<int>(threadIdx.x) * 8; d < width; d += kThreads * 8) {
+                float wf[8], xf[8];
+                unpack_q4_8(row, srow, d, wf);
+                unpack8(*reinterpret_cast<const uint4*>(
+                            x + d + static_cast<std::int64_t>(width) * r),
+                        xf);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc[r] = fmaf(xf[k], wf[k], acc[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        acc[r] = warp_sum(acc[r]);
+        if ((threadIdx.x & 31) == 0) { warp_sums[threadIdx.x >> 5][r] = acc[r]; }
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            float v = threadIdx.x < kWarps ? warp_sums[threadIdx.x][r] : 0.0F;
+            v       = warp_sum(v);
+            if (threadIdx.x == 0) {
+                const int at      = cand + candidates * r;
+                const bool masked = has_mask && mask[at] == 0;
+                out[at] = masked ? neg_fill : (round_out ? float(round_bf16(v)) : v);
+            }
+        }
+    }
+}
+
+__global__ void embedding_q4_g64_kernel(const std::int32_t* __restrict__ ids,
+                                        const std::uint8_t* __restrict__ codes,
+                                        const __half* __restrict__ scales, Bf16* __restrict__ out,
+                                        int hidden, int groups, int batch) {
+    const int bi = blockIdx.x;
+    const int id = min(max(ids[bi], 0), 248319);
+    const std::uint8_t* crow = codes + static_cast<std::int64_t>(hidden / 2) * id;
+    const __half* srow       = scales + static_cast<std::int64_t>(groups) * id;
+    for (int d = static_cast<int>(threadIdx.x) * 2; d < hidden; d += kThreads * 2) {
+        const std::uint8_t packed = crow[d >> 1];
+        const float sc            = __half2float(srow[d >> 6]);
+        const int q0              = ((packed & 0x0Fu) ^ 8u) - 8;
+        const int q1              = (((packed >> 4) & 0x0Fu) ^ 8u) - 8;
+        out[d + hidden * bi]          = round_bf16(static_cast<float>(q0) * sc);
+        out[d + 1 + hidden * bi]      = round_bf16(static_cast<float>(q1) * sc);
+    }
+}
+} // namespace
+
+void embedding_q4_g64(const Tensor& ids, const void* codes, const void* scales, int n, int hidden,
+                      Tensor& out, cudaStream_t stream) {
+    (void)n;
+    const int batch = ids.ne[0];
+    embedding_q4_g64_kernel<<<batch, kThreads, 0, stream>>>(
+        static_cast<const std::int32_t*>(ids.data), static_cast<const std::uint8_t*>(codes),
+        static_cast<const __half*>(scales), static_cast<Bf16*>(out.data), hidden, hidden / 64,
+        batch);
+}
+
+namespace {
+// One warp per candidate: the 32 lanes sweep a row in 8-element vectors, so no block barrier is
+// needed and every candidate's six (or one) dot products reduce inside its warp.
+template <int Rows, bool SharedIds>
+__global__ void gather_q4_warp_kernel(const Bf16* __restrict__ x, const Bf16* __restrict__ add,
+                                      const std::uint8_t* __restrict__ codes,
+                                      const __half* __restrict__ scales,
+                                      const void* __restrict__ ids, bool ids64,
+                                      const std::uint8_t* __restrict__ mask,
+                                      float* __restrict__ out, int width, int candidates,
+                                      bool has_mask, float neg_fill, bool round_out) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int cand = warp;
+    if (cand >= candidates) { return; }
+    auto id_at = [&](int r) -> int {
+        const std::int64_t at =
+            cand + (SharedIds ? 0 : static_cast<std::int64_t>(candidates) * r);
+        return ids64 ? static_cast<int>(static_cast<const std::int64_t*>(ids)[at])
+                     : static_cast<int>(static_cast<const std::int32_t*>(ids)[at]);
+    };
+    float acc[Rows];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) { acc[r] = 0.0F; }
+    if constexpr (SharedIds) {
+        const int id            = min(max(id_at(0), 0), 248319);
+        const std::uint8_t* row = codes + static_cast<std::int64_t>(width / 2) * id;
+        const __half* srow      = scales + static_cast<std::int64_t>(width / 64) * id;
+        for (int d = lane * 8; d < width; d += 32 * 8) {
+            float wf[8];
+            unpack_q4_8(row, srow, d, wf);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                float xf[8];
+                unpack8(*reinterpret_cast<const uint4*>(
+                            x + d + static_cast<std::int64_t>(width) * r),
+                        xf);
+                if (add != nullptr) {
+                    float af[8];
+                    unpack8(*reinterpret_cast<const uint4*>(
+                                add + d + static_cast<std::int64_t>(width) * r),
+                            af);
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) xf[k] += af[k];
+                }
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc[r] = fmaf(xf[k], wf[k], acc[r]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const int id            = min(max(id_at(r), 0), 248319);
+            const std::uint8_t* row = codes + static_cast<std::int64_t>(width / 2) * id;
+            const __half* srow      = scales + static_cast<std::int64_t>(width / 64) * id;
+            for (int d = lane * 8; d < width; d += 32 * 8) {
+                float wf[8], xf[8];
+                unpack_q4_8(row, srow, d, wf);
+                unpack8(*reinterpret_cast<const uint4*>(
+                            x + d + static_cast<std::int64_t>(width) * r),
+                        xf);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc[r] = fmaf(xf[k], wf[k], acc[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        for (int off = 16; off > 0; off >>= 1) acc[r] += __shfl_down_sync(0xffffffffu, acc[r], off);
+        if (lane == 0) {
+            const int at      = cand + candidates * r;
+            const bool masked = has_mask && mask[at] == 0;
+            out[at] = masked ? neg_fill : (round_out ? float(round_bf16(acc[r])) : acc[r]);
+        }
+    }
+}
+} // namespace
+
+void gather_dot_2d_q4(const Tensor& x, const void* codes, const void* scales, int n,
+                      const Tensor& ids, Tensor& out, cudaStream_t stream) {
+    (void)n;
+    const int width      = x.ne[0];
+    const int rows       = x.ne[1];
+    const int candidates = out.ne[0];
+    const bool ids64     = ids.dtype == DType::I64;
+    const bool round_out = candidates == 8192;
+    const unsigned blocks = static_cast<unsigned>((candidates + 7) / 8);
+    if (width % 8 != 0) { throw std::invalid_argument("gather_dot_2d_q4 needs width % 8 == 0"); }
+    if (rows == 6 && candidates == 8192) {
+        gather_q4_warp_kernel<6, true><<<blocks, kThreads, 0, stream>>>(
+            static_cast<const Bf16*>(x.data), nullptr, static_cast<const std::uint8_t*>(codes),
+            static_cast<const __half*>(scales), ids.data, ids64, nullptr,
+            static_cast<float*>(out.data), width, candidates, false, 0.0F, round_out);
+    } else if (rows == 1) {
+        gather_q4_warp_kernel<1, true><<<blocks, kThreads, 0, stream>>>(
+            static_cast<const Bf16*>(x.data), nullptr, static_cast<const std::uint8_t*>(codes),
+            static_cast<const __half*>(scales), ids.data, ids64, nullptr,
+            static_cast<float*>(out.data), width, candidates, false, 0.0F, round_out);
+    } else {
+        throw std::invalid_argument("gather_dot_2d_q4: unsupported rows");
+    }
+}
+
+void gather_dot_2d_q4_add(const Tensor& x, const Tensor& add, const void* codes,
+                          const void* scales, int n, const Tensor& ids, Tensor& out,
+                          cudaStream_t stream) {
+    (void)n;
+    const int width      = x.ne[0];
+    const int candidates = out.ne[0];
+    if (width % 8 != 0 || x.ne[1] != 1 || out.ne[1] != 1) {
+        throw std::invalid_argument("gather_dot_2d_q4_add expects one row and width % 8 == 0");
+    }
+    const unsigned blocks = static_cast<unsigned>((candidates + 7) / 8);
+    gather_q4_warp_kernel<1, true><<<blocks, kThreads, 0, stream>>>(
+        static_cast<const Bf16*>(x.data), static_cast<const Bf16*>(add.data),
+        static_cast<const std::uint8_t*>(codes), static_cast<const __half*>(scales), ids.data,
+        ids.dtype == DType::I64, nullptr, static_cast<float*>(out.data), width, candidates, false,
+        0.0F, false);
+}
+
+void gather_dot_2d_q4_masked(const Tensor& x, const void* codes, const void* scales, int n,
+                             const Tensor& ids, const Tensor& mask, float neg_fill, Tensor& out,
+                             cudaStream_t stream) {
+    (void)n;
+    const int width      = x.ne[0];
+    const int rows       = x.ne[1];
+    const int candidates = out.ne[0];
+    const bool ids64     = ids.dtype == DType::I64;
+    if (width % 8 != 0) {
+        throw std::invalid_argument("gather_dot_2d_q4_masked needs width % 8 == 0");
+    }
+    if (rows == 6 && candidates == 512) {
+        const unsigned blocks = static_cast<unsigned>((candidates + 7) / 8);
+        gather_q4_warp_kernel<6, false><<<blocks, kThreads, 0, stream>>>(
+            static_cast<const Bf16*>(x.data), nullptr, static_cast<const std::uint8_t*>(codes),
+            static_cast<const __half*>(scales), ids.data, ids64,
+            static_cast<const std::uint8_t*>(mask.data), static_cast<float*>(out.data), width,
+            candidates, true, neg_fill, false);
+    } else {
+        throw std::invalid_argument("gather_dot_2d_q4_masked: unsupported rows");
+    }
+}
+
+void gather_dot_2d_q8_masked(const Tensor& x, const void* codes, const void* scales, int n,
+                             const Tensor& ids, const Tensor& mask, float neg_fill, Tensor& out,
+                             cudaStream_t stream) {
+    (void)n;
+    const int width      = x.ne[0];
+    const int rows       = x.ne[1];
+    const int candidates = out.ne[0];
+    const bool ids64     = ids.dtype == DType::I64;
+    if (width % 8 != 0) { throw std::invalid_argument("gather_dot_2d_q8_masked needs width % 8 == 0"); }
+    if (rows == 6 && candidates == 512) {
+        gather_dot_q8_rows_kernel<6, false><<<candidates, kThreads, 0, stream>>>(
+            static_cast<const Bf16*>(x.data), static_cast<const std::int8_t*>(codes),
+            static_cast<const __half*>(scales), ids.data, ids64,
+            static_cast<const std::uint8_t*>(mask.data), static_cast<float*>(out.data), width,
+            candidates, true, neg_fill, false);
+    } else {
+        throw std::invalid_argument("gather_dot_2d_q8_masked: unsupported rows");
+    }
+}
+
 void gather_dot_2d(const Tensor& x, const Tensor& w, const Tensor& ids, Tensor& out,
                    cudaStream_t stream) {
     const int width      = x.ne[0];
     const int rows       = x.ne[1];
     const int candidates = out.ne[0];
-    gather_dot_2d_kernel<<<dim3(candidates, rows), kThreads, 0, stream>>>(
-        static_cast<const Bf16*>(x.data), static_cast<const Bf16*>(w.data), ids.data,
-        ids.dtype == DType::I64, nullptr, static_cast<float*>(out.data), width, rows, candidates,
-        false, 0.0F);
+    if (rows == 6 && candidates == 8192) {
+        launch_gather_rows<6, true>(x, w, ids, nullptr, out, false, 0.0F, stream);
+    } else if (rows == 1 && width % 8 == 0) {
+        launch_gather_rows<1, true>(x, w, ids, nullptr, out, false, 0.0F, stream);
+    } else {
+        gather_dot_2d_kernel<<<dim3(candidates, rows), kThreads, 0, stream>>>(
+            static_cast<const Bf16*>(x.data), static_cast<const Bf16*>(w.data), ids.data,
+            ids.dtype == DType::I64, nullptr, static_cast<float*>(out.data), width, rows,
+            candidates, false, 0.0F);
+    }
 }
 
 void qsp_core_dyn_softmax(const Tensor& core, const Tensor& dyn, float beta, Tensor& p_core,
@@ -934,23 +1581,444 @@ void qsp_core_dyn_softmax(const Tensor& core, const Tensor& dyn, float beta, Ten
         static_cast<Bf16*>(p_core.data), static_cast<Bf16*>(p_dyn.data), core.ne[0], dyn.ne[0]);
 }
 
+// Split over the token axis so the core's six rows share one read of each embedding row: the
+// original kernel walked all 8192 rows once per row (six times the bandwidth for the same result).
+// Each thread accumulates four consecutive hidden elements from an 8-byte (4 x BF16) load.
+template <int Rows>
+__global__ void weighted_gather_acc_split_kernel(const Bf16* __restrict__ p,
+                                                 const Bf16* __restrict__ embed,
+                                                 const std::int32_t* __restrict__ ids,
+                                                 float* __restrict__ partial, int hidden, int k,
+                                                 int chunk) {
+    const int d     = (blockIdx.x * kThreads + threadIdx.x) * 4;
+    const int split = blockIdx.y;
+    if (d >= hidden) { return; }
+    float acc[Rows][4];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[r][j] = 0.0F;
+    }
+    const int begin = split * chunk;
+    const int end   = min(k, begin + chunk);
+    if (k == 8192) {
+        for (int i = begin; i < end; ++i) {
+            const int id = min(max(ids[i], 0), 248319);
+            const uint2 raw =
+                *reinterpret_cast<const uint2*>(embed + d + hidden * id);
+            const float2 a = bf16x2_to_float2(raw.x);
+            const float2 b = bf16x2_to_float2(raw.y);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const float pv = float(p[i + k * r]);
+                acc[r][0] = fmaf(pv, a.x, acc[r][0]);
+                acc[r][1] = fmaf(pv, a.y, acc[r][1]);
+                acc[r][2] = fmaf(pv, b.x, acc[r][2]);
+                acc[r][3] = fmaf(pv, b.y, acc[r][3]);
+            }
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            for (int i = begin; i < end; ++i) {
+                const int id = min(max(ids[i + k * r], 0), 248319);
+                const uint2 raw =
+                    *reinterpret_cast<const uint2*>(embed + d + hidden * id);
+                const float2 a = bf16x2_to_float2(raw.x);
+                const float2 b = bf16x2_to_float2(raw.y);
+                const float pv = float(p[i + k * r]);
+                acc[r][0] = fmaf(pv, a.x, acc[r][0]);
+                acc[r][1] = fmaf(pv, a.y, acc[r][1]);
+                acc[r][2] = fmaf(pv, b.x, acc[r][2]);
+                acc[r][3] = fmaf(pv, b.y, acc[r][3]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        float* dst = partial + (split * Rows + r) * hidden + d;
+        dst[0] = acc[r][0]; dst[1] = acc[r][1]; dst[2] = acc[r][2]; dst[3] = acc[r][3];
+    }
+}
+
+// The dynamic cluster's 512 candidates carry one id per row, so one block covers a row's
+// four-element hidden tile and one token split (blockIdx.z selects the row): 6 x splits blocks
+// instead of one block walking all six rows in sequence.
+__global__ void weighted_gather_acc_dyn_kernel(const Bf16* __restrict__ p,
+                                               const Bf16* __restrict__ embed,
+                                               const std::int32_t* __restrict__ ids,
+                                               float* __restrict__ partial, int hidden, int k,
+                                               int chunk, int rows) {
+    const int d     = (blockIdx.x * kThreads + threadIdx.x) * 4;
+    const int split = blockIdx.y;
+    const int row   = blockIdx.z;
+    if (d >= hidden) { return; }
+    float acc0 = 0.0F, acc1 = 0.0F, acc2 = 0.0F, acc3 = 0.0F;
+    const int begin = split * chunk;
+    const int end   = min(k, begin + chunk);
+    for (int i = begin; i < end; ++i) {
+        const int id = min(max(ids[i + k * row], 0), 248319);
+        const uint2 raw = *reinterpret_cast<const uint2*>(embed + d + hidden * id);
+        const float2 a  = bf16x2_to_float2(raw.x);
+        const float2 b  = bf16x2_to_float2(raw.y);
+        const float pv  = float(p[i + k * row]);
+        acc0            = fmaf(pv, a.x, acc0);
+        acc1            = fmaf(pv, a.y, acc1);
+        acc2            = fmaf(pv, b.x, acc2);
+        acc3            = fmaf(pv, b.y, acc3);
+    }
+    float* dst = partial + (split * rows + row) * hidden + d;
+    dst[0] = acc0; dst[1] = acc1; dst[2] = acc2; dst[3] = acc3;
+}
+
+__global__ void weighted_gather_acc_finalize_kernel(const float* __restrict__ partial,
+                                                    Bf16* __restrict__ out, int rows, int hidden,
+                                                    int splits, bool accumulate) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * hidden) { return; }
+    const int row = idx / hidden;
+    const int d   = idx % hidden;
+    float s       = accumulate ? float(out[idx]) : 0.0F;
+    for (int sp = 0; sp < splits; ++sp) s += partial[(sp * rows + row) * hidden + d];
+    out[idx] = round_bf16(s);
+}
+
 void weighted_gather_acc(const Tensor& p, const Tensor& embed, const Tensor& ids, Tensor& out,
-                         cudaStream_t stream) {
+                         Tensor& scratch, bool accumulate, cudaStream_t stream) {
     const int hidden = out.ne[0];
     const int rows   = out.ne[1];
     const int k      = p.ne[0];
+    if (rows == 6 && (k == 8192 || k == 512) && hidden % 4 == 0) {
+        const int splits = k == 8192 ? 32 : 8;
+        const int chunk  = (k + splits - 1) / splits;
+        const int tiles  = (hidden + kThreads * 4 - 1) / (kThreads * 4);
+        if (k == 8192) {
+            const dim3 grid(tiles, splits);
+            weighted_gather_acc_split_kernel<6><<<grid, kThreads, 0, stream>>>(
+                static_cast<const Bf16*>(p.data), static_cast<const Bf16*>(embed.data),
+                static_cast<const std::int32_t*>(ids.data), static_cast<float*>(scratch.data),
+                hidden, k, chunk);
+        } else {
+            const dim3 grid(tiles, splits, rows);
+            weighted_gather_acc_dyn_kernel<<<grid, kThreads, 0, stream>>>(
+                static_cast<const Bf16*>(p.data), static_cast<const Bf16*>(embed.data),
+                static_cast<const std::int32_t*>(ids.data), static_cast<float*>(scratch.data),
+                hidden, k, chunk, rows);
+        }
+        const int total = rows * hidden;
+        weighted_gather_acc_finalize_kernel<<<(total + kThreads - 1) / kThreads, kThreads, 0,
+                                              stream>>>(
+            static_cast<const float*>(scratch.data), static_cast<Bf16*>(out.data), rows, hidden,
+            splits, accumulate);
+        return;
+    }
     weighted_gather_acc_kernel<<<dim3(rows, (hidden + kThreads - 1) / kThreads), kThreads, 0,
                                  stream>>>(
         static_cast<const Bf16*>(p.data), static_cast<const Bf16*>(embed.data),
         static_cast<const std::int32_t*>(ids.data), static_cast<Bf16*>(out.data), hidden, k);
 }
 
+namespace {
+__device__ __forceinline__ void unpack_i8x4(const std::int32_t q4, const float sc, float* v) {
+    v[0] = static_cast<float>(static_cast<std::int8_t>(q4 & 0xff)) * sc;
+    v[1] = static_cast<float>(static_cast<std::int8_t>((q4 >> 8) & 0xff)) * sc;
+    v[2] = static_cast<float>(static_cast<std::int8_t>((q4 >> 16) & 0xff)) * sc;
+    v[3] = static_cast<float>(static_cast<std::int8_t>((q4 >> 24) & 0xff)) * sc;
+}
+
+template <int Rows>
+__global__ void weighted_gather_acc_q8_core_kernel(const Bf16* __restrict__ p,
+                                                   const std::int8_t* __restrict__ codes,
+                                                   const __half* __restrict__ scales,
+                                                   const std::int32_t* __restrict__ ids,
+                                                   float* __restrict__ partial, int hidden, int k,
+                                                   int chunk) {
+    const int d     = (blockIdx.x * kThreads + threadIdx.x) * 4;
+    const int split = blockIdx.y;
+    if (d >= hidden) { return; }
+    const int groups = hidden / 32;
+    float acc[Rows][4];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[r][j] = 0.0F;
+    }
+    const int begin = split * chunk;
+    const int end   = min(k, begin + chunk);
+    for (int i = begin; i < end; ++i) {
+        const int id        = min(max(ids[i], 0), 248319);
+        const std::int32_t q4 =
+            *reinterpret_cast<const std::int32_t*>(codes + static_cast<std::int64_t>(hidden) * id + d);
+        const float sc = __half2float(scales[static_cast<std::int64_t>(groups) * id + (d >> 5)]);
+        float v[4];
+        unpack_i8x4(q4, sc, v);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const float pv = float(p[i + k * r]);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[r][j] = fmaf(pv, v[j], acc[r][j]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        float* dst = partial + (split * Rows + r) * hidden + d;
+        dst[0] = acc[r][0]; dst[1] = acc[r][1]; dst[2] = acc[r][2]; dst[3] = acc[r][3];
+    }
+}
+
+__global__ void weighted_gather_acc_q8_dyn_kernel(const Bf16* __restrict__ p,
+                                                  const std::int8_t* __restrict__ codes,
+                                                  const __half* __restrict__ scales,
+                                                  const std::int32_t* __restrict__ ids,
+                                                  float* __restrict__ partial, int hidden, int k,
+                                                  int chunk, int rows) {
+    const int d     = (blockIdx.x * kThreads + threadIdx.x) * 4;
+    const int split = blockIdx.y;
+    const int row   = blockIdx.z;
+    if (d >= hidden) { return; }
+    const int groups = hidden / 32;
+    float acc0 = 0.0F, acc1 = 0.0F, acc2 = 0.0F, acc3 = 0.0F;
+    const int begin = split * chunk;
+    const int end   = min(k, begin + chunk);
+    for (int i = begin; i < end; ++i) {
+        const int at        = i + k * row;
+        const int id        = min(max(ids[at], 0), 248319);
+        const std::int32_t q4 =
+            *reinterpret_cast<const std::int32_t*>(codes + static_cast<std::int64_t>(hidden) * id + d);
+        const float sc = __half2float(scales[static_cast<std::int64_t>(groups) * id + (d >> 5)]);
+        float v[4];
+        unpack_i8x4(q4, sc, v);
+        const float pv = float(p[at]);
+        acc0           = fmaf(pv, v[0], acc0);
+        acc1           = fmaf(pv, v[1], acc1);
+        acc2           = fmaf(pv, v[2], acc2);
+        acc3           = fmaf(pv, v[3], acc3);
+    }
+    float* dst = partial + (split * rows + row) * hidden + d;
+    dst[0] = acc0; dst[1] = acc1; dst[2] = acc2; dst[3] = acc3;
+}
+} // namespace
+
+void weighted_gather_acc_q8(const Tensor& p, const void* codes, const void* scales,
+                            const Tensor& ids, Tensor& out, Tensor& scratch, bool accumulate,
+                            cudaStream_t stream) {
+    const int hidden = out.ne[0];
+    const int rows   = out.ne[1];
+    const int k      = p.ne[0];
+    if (rows != 6 || (k != 8192 && k != 512) || hidden % 4 != 0) {
+        throw std::invalid_argument("weighted_gather_acc_q8: unsupported geometry");
+    }
+    const int splits = k == 8192 ? 32 : 8;
+    const int chunk  = (k + splits - 1) / splits;
+    const int tiles  = (hidden + kThreads * 4 - 1) / (kThreads * 4);
+    if (k == 8192) {
+        const dim3 grid(tiles, splits);
+        weighted_gather_acc_q8_core_kernel<6><<<grid, kThreads, 0, stream>>>(
+            static_cast<const Bf16*>(p.data), static_cast<const std::int8_t*>(codes),
+            static_cast<const __half*>(scales), static_cast<const std::int32_t*>(ids.data),
+            static_cast<float*>(scratch.data), hidden, k, chunk);
+    } else {
+        const dim3 grid(tiles, splits, rows);
+        weighted_gather_acc_q8_dyn_kernel<<<grid, kThreads, 0, stream>>>(
+            static_cast<const Bf16*>(p.data), static_cast<const std::int8_t*>(codes),
+            static_cast<const __half*>(scales), static_cast<const std::int32_t*>(ids.data),
+            static_cast<float*>(scratch.data), hidden, k, chunk, rows);
+    }
+    const int total = rows * hidden;
+    weighted_gather_acc_finalize_kernel<<<(total + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        static_cast<const float*>(scratch.data), static_cast<Bf16*>(out.data), rows, hidden,
+        splits, accumulate);
+}
+
+namespace {
+__device__ __forceinline__ void unpack_q4x4(const std::uint16_t packed, const float sc,
+                                            float* v) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int nibble = static_cast<int>((packed >> (4 * i)) & 0x0Fu);
+        v[i]             = static_cast<float>((nibble ^ 8) - 8) * sc;
+    }
+}
+
+template <int Rows>
+__global__ void weighted_gather_acc_q4_core_kernel(const Bf16* __restrict__ p,
+                                                   const std::uint8_t* __restrict__ codes,
+                                                   const __half* __restrict__ scales,
+                                                   const std::int32_t* __restrict__ ids,
+                                                   float* __restrict__ partial, int hidden, int k,
+                                                   int chunk) {
+    extern __shared__ float sp[];
+    const int d     = (blockIdx.x * kThreads + threadIdx.x) * 4;
+    const int split = blockIdx.y;
+    const int begin = split * chunk;
+    const int end   = min(k, begin + chunk);
+    for (int idx = static_cast<int>(threadIdx.x); idx < Rows * chunk; idx += kThreads) {
+        const int r = idx / chunk;
+        const int i = idx - r * chunk;
+        sp[idx]     = begin + i < k ? float(p[begin + i + k * r]) : 0.0F;
+    }
+    __syncthreads();
+    if (d >= hidden) { return; }
+    const int groups = hidden / 64;
+    float acc[Rows][4];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[r][j] = 0.0F;
+    }
+    for (int i = begin; i < end; ++i) {
+        const int id               = min(max(ids[i], 0), 248319);
+        const std::uint16_t packed = *reinterpret_cast<const std::uint16_t*>(
+            codes + static_cast<std::int64_t>(hidden / 2) * id + (d >> 1));
+        const float sc = __half2float(scales[static_cast<std::int64_t>(groups) * id + (d >> 6)]);
+        float v[4];
+        unpack_q4x4(packed, sc, v);
+        const int li = i - begin;
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const float pv = sp[r * chunk + li];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[r][j] = fmaf(pv, v[j], acc[r][j]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        float* dst = partial + (split * Rows + r) * hidden + d;
+        dst[0] = acc[r][0]; dst[1] = acc[r][1]; dst[2] = acc[r][2]; dst[3] = acc[r][3];
+    }
+}
+
+__global__ void weighted_gather_acc_q4_dyn_kernel(const Bf16* __restrict__ p,
+                                                  const std::uint8_t* __restrict__ codes,
+                                                  const __half* __restrict__ scales,
+                                                  const std::int32_t* __restrict__ ids,
+                                                  float* __restrict__ partial, int hidden, int k,
+                                                  int chunk, int rows) {
+    extern __shared__ float sp[];
+    const int d     = (blockIdx.x * kThreads + threadIdx.x) * 4;
+    const int split = blockIdx.y;
+    const int row   = blockIdx.z;
+    const int begin = split * chunk;
+    const int end   = min(k, begin + chunk);
+    for (int idx = static_cast<int>(threadIdx.x); idx < chunk; idx += kThreads) {
+        sp[idx] = begin + idx < k ? float(p[begin + idx + k * row]) : 0.0F;
+    }
+    __syncthreads();
+    if (d >= hidden) { return; }
+    const int groups = hidden / 64;
+    float acc0 = 0.0F, acc1 = 0.0F, acc2 = 0.0F, acc3 = 0.0F;
+    for (int i = begin; i < end; ++i) {
+        const int at               = i + k * row;
+        const int id               = min(max(ids[at], 0), 248319);
+        const std::uint16_t packed = *reinterpret_cast<const std::uint16_t*>(
+            codes + static_cast<std::int64_t>(hidden / 2) * id + (d >> 1));
+        const float sc = __half2float(scales[static_cast<std::int64_t>(groups) * id + (d >> 6)]);
+        float v[4];
+        unpack_q4x4(packed, sc, v);
+        const float pv = sp[i - begin];
+        acc0           = fmaf(pv, v[0], acc0);
+        acc1           = fmaf(pv, v[1], acc1);
+        acc2           = fmaf(pv, v[2], acc2);
+        acc3           = fmaf(pv, v[3], acc3);
+    }
+    float* dst = partial + (split * rows + row) * hidden + d;
+    dst[0] = acc0; dst[1] = acc1; dst[2] = acc2; dst[3] = acc3;
+}
+} // namespace
+
+void weighted_gather_acc_q4(const Tensor& p, const void* codes, const void* scales,
+                            const Tensor& ids, Tensor& out, Tensor& scratch, bool accumulate,
+                            cudaStream_t stream) {
+    const int hidden = out.ne[0];
+    const int rows   = out.ne[1];
+    const int k      = p.ne[0];
+    if (rows != 6 || (k != 8192 && k != 512) || hidden % 4 != 0) {
+        throw std::invalid_argument("weighted_gather_acc_q4: unsupported geometry");
+    }
+    const int splits = k == 8192 ? 32 : 8;
+    const int chunk  = (k + splits - 1) / splits;
+    const int tiles  = (hidden + kThreads * 4 - 1) / (kThreads * 4);
+    if (k == 8192) {
+        const dim3 grid(tiles, splits);
+        const std::size_t sp_bytes = std::size_t(rows) * chunk * sizeof(float);
+        weighted_gather_acc_q4_core_kernel<6><<<grid, kThreads, sp_bytes, stream>>>(
+            static_cast<const Bf16*>(p.data), static_cast<const std::uint8_t*>(codes),
+            static_cast<const __half*>(scales), static_cast<const std::int32_t*>(ids.data),
+            static_cast<float*>(scratch.data), hidden, k, chunk);
+    } else {
+        const dim3 grid(tiles, splits, rows);
+        const std::size_t sp_bytes = std::size_t(chunk) * sizeof(float);
+        weighted_gather_acc_q4_dyn_kernel<<<grid, kThreads, sp_bytes, stream>>>(
+            static_cast<const Bf16*>(p.data), static_cast<const std::uint8_t*>(codes),
+            static_cast<const __half*>(scales), static_cast<const std::int32_t*>(ids.data),
+            static_cast<float*>(scratch.data), hidden, k, chunk, rows);
+    }
+    const int total = rows * hidden;
+    weighted_gather_acc_finalize_kernel<<<(total + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        static_cast<const float*>(scratch.data), static_cast<Bf16*>(out.data), rows, hidden,
+        splits, accumulate);
+}
+
+namespace {
+// The first shortlist pass: each block scans 1,024 consecutive vocabulary rows (four adjacent
+// values a thread, coalesced) and emits its top eight keys by eight block-wide maxima. The keys
+// are (ordered score << 32) | ~token, the same order the radix sort below uses.
+__global__ void shortlist_first(const Bf16* __restrict__ logits, int domain, int tiles,
+                                unsigned long long* __restrict__ partial) {
+    __shared__ unsigned long long warp_best[kWarps];
+    __shared__ unsigned long long block_best;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int base = static_cast<int>(blockIdx.x) * 1024;
+    unsigned long long mine[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int v  = base + tid * 4 + i;
+        mine[i]      = 0ULL;
+        if (v < domain) {
+            const float score = float(logits[blockIdx.y * 248320 + v]);
+            const unsigned bits = __float_as_uint(score == 0.0F ? 0.0F : score);
+            const unsigned ordered = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+            mine[i] = (static_cast<unsigned long long>(ordered) << 32) | ~static_cast<unsigned>(v);
+        }
+    }
+#pragma unroll
+    for (int round = 0; round < 8; ++round) {
+        unsigned long long best = mine[0];
+#pragma unroll
+        for (int i = 1; i < 4; ++i) best = max(best, mine[i]);
+        for (int off = 16; off > 0; off >>= 1) {
+            const unsigned long long other = __shfl_xor_sync(0xffffffffu, best, off);
+            if (other > best) best = other;
+        }
+        if ((tid & 31) == 0) warp_best[tid >> 5] = best;
+        __syncthreads();
+        if (tid < 32) {
+            unsigned long long v = tid < kWarps ? warp_best[tid] : 0ULL;
+            for (int off = 16; off > 0; off >>= 1) {
+                const unsigned long long other = __shfl_xor_sync(0xffffffffu, v, off);
+                if (other > v) v = other;
+            }
+            if (tid == 0) block_best = v;
+        }
+        __syncthreads();
+        const unsigned long long top = block_best;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            if (mine[i] == top) mine[i] = 0ULL;
+        }
+        if (tid == 0) {
+            partial[blockIdx.y * tiles * 8 + blockIdx.x * 8 + round] = top;
+        }
+    }
+}
+} // namespace
+
 void fast_vocab_topk(const Tensor& logits, Tensor& ids, Tensor& scratch, int domain,
                      cudaStream_t stream) {
     constexpr int tiles = (248320 + 1023) / 1024;
     auto* partial       = static_cast<unsigned long long*>(scratch.data);
-    shortlist<4, true><<<dim3(tiles, logits.ne[1]), 256, 0, stream>>>(
-        static_cast<const Bf16*>(logits.data), domain, tiles, partial, nullptr);
+    shortlist_first<<<dim3(tiles, logits.ne[1]), 256, 0, stream>>>(
+        static_cast<const Bf16*>(logits.data), domain, tiles, partial);
     shortlist<8, false><<<dim3(1, logits.ne[1]), 256, 0, stream>>>(nullptr, domain, tiles, partial,
                                                                    static_cast<int*>(ids.data));
 }
@@ -1047,10 +2115,18 @@ void gather_dot_2d_masked(const Tensor& x, const Tensor& w, const Tensor& ids, c
     const int width      = x.ne[0];
     const int rows       = x.ne[1];
     const int candidates = out.ne[0];
-    gather_dot_2d_kernel<<<dim3(candidates, rows), kThreads, 0, stream>>>(
-        static_cast<const Bf16*>(x.data), static_cast<const Bf16*>(w.data), ids.data,
-        ids.dtype == DType::I64, static_cast<const std::uint8_t*>(mask.data),
-        static_cast<float*>(out.data), width, rows, candidates, true, neg_fill);
+    if (rows == 6 && candidates == 512 && width % 8 == 0) {
+        launch_gather_rows<6, false>(x, w, ids, static_cast<const std::uint8_t*>(mask.data), out,
+                                     true, neg_fill, stream);
+    } else if (rows == 1 && width % 8 == 0) {
+        launch_gather_rows<1, true>(x, w, ids, static_cast<const std::uint8_t*>(mask.data), out,
+                                    true, neg_fill, stream);
+    } else {
+        gather_dot_2d_kernel<<<dim3(candidates, rows), kThreads, 0, stream>>>(
+            static_cast<const Bf16*>(x.data), static_cast<const Bf16*>(w.data), ids.data,
+            ids.dtype == DType::I64, static_cast<const std::uint8_t*>(mask.data),
+            static_cast<float*>(out.data), width, rows, candidates, true, neg_fill);
+    }
 }
 
 void topk2(const Tensor& logits, Tensor& out, cudaStream_t stream) {

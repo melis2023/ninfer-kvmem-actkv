@@ -33,9 +33,15 @@ struct DSpine2Target {
     // and its head as BF16 [hidden, vocab].
     const Weight* embed   = nullptr;
     const Tensor* lm_head = nullptr;
+    // Optional quantized RowSplit copies of the head rows: Q4_G64_FP16 or Q8_G32_FP16.
+    Weight head_q8{};
+    Weight head_q4{};
     // The token rows as a plain BF16 matrix [hidden, vocab] for gather kernels (the QSP's
     // weighted gather reads them; `embed` serves ops::embedding).
     const Tensor* embed_rows = nullptr;
+    // Optional quantized RowSplit copies of the token rows for the bridge's weighted gathers.
+    Weight embed_q8{};
+    Weight embed_q4{};
 
     // The QSA reader's source per drafter layer: its target QSA layer's per-token KV pages
     // [head_dim, page_tokens, kv_heads, pages] and the sequence's page table.

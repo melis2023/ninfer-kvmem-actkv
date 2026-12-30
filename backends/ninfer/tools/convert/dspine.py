@@ -16,6 +16,7 @@ rows are those of the stored sender table: sender_table[v] = BF16(BF16(sqrt(C) *
 from __future__ import annotations
 
 from math import sqrt
+import re
 
 import torch
 
@@ -331,4 +332,114 @@ def _share_context(model, recipe) -> None:
             recipe.share(prefix + "context_" + role, prefix + role)
 
 
-RECIPES = {"dspine_bf16": dspine_bf16, "dspine_q8": dspine_q8}
+DSPINE2_ARCHITECTURES = ("Qwen4DSpine2DraftModel",)
+DSPINE2_COMPONENT = "dspine2"
+# The DSpine2 matrices that go through ops::linear and are not folded into BF16 at load. The
+# bridge tables, norms, the folded matrices (mtp_slot0.eh_proj, ctx_inject_proj, read_up and
+# steer_out_projs) and the raw tensor weights stay in their source formats.
+_DSPINE2_Q8_NAMES = re.compile(
+    r"(?:"
+    r"layers\.\d+\.(?:attn_conv|mlp_conv)\.kernel_projection\.weight"
+    r"|layers\.\d+\.qsa_reader\.(?:q_proj|k_proj|v_proj|o_proj|o_adapt_down|o_adapt_up)\.weight"
+    r"|layers\.\d+\.mlp\.(?:gate_proj|up_proj|down_proj)\.weight"
+    r"|layers\.\d+\.gdn_reader\.(?:q_proj|in_proj_z|out_proj|kv_proj|in_proj_a|in_proj_b)\.weight"
+    r"|layers\.\d+\.clsm_gate\.(?:h_down|gate_up)\.weight"
+    r"|aux_fusion\.(?:down|up)\.weight"
+    r"|slot_init\.down\.weight"
+    r"|context_proj\.weight"
+    r"|tail_corrector\.(?:gate_proj|up_proj|down_proj|pfx_q|pfx_k|pfx_v|pfx_o)\.weight"
+    r"|bridge\.(?:pfx_q|pfx_k|pfx_v|adj_v|gate_q|gate_e)\.weight"
+    r"|bridge\.(?:ctx_mods|steer_e_projs|cluster_routers|write_projs|read_gate|read_down)\.\d+\.weight"
+    r"|bridge\.innov_(?:down|up)\.weight"
+    r")$"
+)
+
+
+def is_dspine2(config: dict) -> bool:
+    """Whether a checkpoint config describes a DSpine2 drafter."""
+    return (config.get("architectures") or [None])[0] in DSPINE2_ARCHITECTURES
+
+
+def dspine2_config(raw: dict) -> dict:
+    """The `dspine2` component's config: the geometry the runtime stages read."""
+    _require(is_dspine2(raw), "expected Qwen4DSpine2DraftModel")
+    second = raw.get("dspine2_config")
+    _require(isinstance(second, dict) and second.get("version") == 2,
+             "dspine2_config.version must be 2")
+    label = "dspine2"
+    result = {"architectures": ["DSpine2DraftModel"], "model_type": "qwen3"}
+    for key in ("hidden_size", "intermediate_size", "num_attention_heads",
+                "num_key_value_heads", "head_dim", "num_hidden_layers",
+                "max_position_embeddings", "vocab_size", "block_size", "num_proposals"):
+        result[key] = _positive(raw.get(key), label + "." + key)
+    result["rms_norm_eps"] = _f32(raw.get("rms_norm_eps", 1e-6), label + ".rms_norm_eps")
+    rope = _rope_source(raw, label)
+    result["rope_parameters"] = {
+        "rope_theta": _f32(rope.get("rope_theta", raw.get("rope_theta", 10_000_000)),
+                          label + ".rope_theta")}
+    result["dspine2_config"] = second
+    result["dflash_config"] = raw.get("dflash_config") or {}
+    return result
+
+
+def build_dspine2(store: SafetensorsSource) -> Model:
+    """The DSpine2 drafter's logical parameters, one per stored tensor."""
+    from .model import Parameter
+
+    config = dspine2_config(store.config)
+    model = Model({DSPINE2_COMPONENT: {"config": config}})
+    formats = {"BF16": "bf16", "F32": "fp32", "F16": "fp16"}
+    for name in sorted(store.weight_map):
+        info = store.describe(name)
+        fmt = formats.get(info.dtype)
+        if fmt is None:
+            # Integer and boolean planes travel as int32 words.
+            def read(begin: int, end: int, source=name) -> torch.Tensor:
+                return store.read_flat(source, begin, end).to(torch.int32)
+
+            source = LogicalSource(tuple(info.shape), f"{store.path}:{name}", read)
+            fmt = "int32"
+        else:
+            source = tensor_source(store, name, tuple(info.shape))
+        model.add(Parameter(name=f"{DSPINE2_COMPONENT}/{name}", shape=tuple(info.shape),
+                            source=source, direct_format=fmt, residency="text"))
+    return model
+
+
+def dspine2_bf16(model, recipe, sources) -> None:
+    """Every DSpine2 weight as the checkpoint stores it."""
+    return None
+
+
+def _dspine2_quant(model, recipe, fmt: str, group: int) -> None:
+    matched = 0
+    for name, parameter in model.parameters.items():
+        if not name.startswith(DSPINE2_COMPONENT + "/"):
+            continue
+        key = name[len(DSPINE2_COMPONENT) + 1:]
+        if not _DSPINE2_Q8_NAMES.match(key):
+            continue
+        if len(parameter.shape) != 2 or parameter.shape[-1] % group:
+            raise ValueError(
+                f"{name}: {fmt} needs a 2-D matrix with its input width a multiple of {group}")
+        recipe.assign(name, format=fmt, method=grouped_absmax)
+        matched += 1
+    if matched == 0:
+        raise ValueError(f"dspine2 {fmt} matched no projection matrices")
+
+
+def dspine2_q8(model, recipe, sources) -> None:
+    """The DSpine2 projection matrices in Q8 (groups of 32, FP16 scales); tables, norms, raw
+    tensor weights and the matrices folded at load stay BF16/FP32/INT32."""
+    _dspine2_quant(model, recipe, "q8_g32_fp16", 32)
+
+
+def dspine2_q4(model, recipe, sources) -> None:
+    """The DSpine2 projection matrices in Q4 (groups of 64, FP16 scales); tables, norms, raw
+    tensor weights and the matrices folded at load stay BF16/FP32/INT32."""
+    _dspine2_quant(model, recipe, "q4_g64_fp16", 64)
+
+
+RECIPES = {"dspine_bf16": dspine_bf16, "dspine_q8": dspine_q8,
+           "dspine2_bf16": dspine2_bf16, "dspine2_q8": dspine2_q8,
+           "dspine2_q4": dspine2_q4}

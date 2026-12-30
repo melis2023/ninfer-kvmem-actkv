@@ -130,9 +130,11 @@ Model::DSpine2Operands bind_dspine2(Bindings& b, const Config&) {
             throw std::invalid_argument(name + ": expected one direct object");
         }
         const auto& geometry = reader.geometry(entry.second.parts.front().object);
-        if (geometry.format != QType::BF16 && geometry.format != QType::FP32 &&
+        if (geometry.format != QType::BF16 && geometry.format != QType::Q8_G32_FP16 &&
+            geometry.format != QType::Q4_G64_FP16 && geometry.format != QType::FP32 &&
             geometry.format != QType::INT32) {
-            throw std::invalid_argument(name + ": a DSpine2 parameter must be BF16, FP32 or INT32");
+            throw std::invalid_argument(
+                name + ": a DSpine2 parameter must be BF16, Q8, Q4, FP32 or INT32");
         }
         (void)b.direct(name, geometry.shape, geometry.format);
     }
@@ -197,23 +199,48 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& path, DeviceConte
                                      .retained_reader = materialize.suspendable ? reader : nullptr});
     model->bound_      = qwen3_5::loading::resolve_weights(std::move(pending), model->backing_);
     if (second) {
-        // DSpine2: every parameter under its checkpoint name; 2-D BF16 matrices prepared for
-        // ops::linear. The runtime stages that read them live in the dspine2 drafter.
+        // DSpine2: every parameter under its checkpoint name; 2-D BF16 or Q8 matrices prepared
+        // for ops::linear. Q8 projections save about half the drafter's weight traffic on the
+        // proposal paths; the folded matrices stay BF16 because the loader rounds them itself.
+        // The runtime stages that read the tensors live in the dspine2 drafter.
         Model::DSpine2Operands& out = *second;
         for (const BoundWeight& bound : model->bound_) {
             std::string key = bound.name;
             constexpr std::string_view prefix = "dspine2/";
             if (key.rfind(prefix, 0) == 0) { key.erase(0, prefix.size()); }
-            const bool matrix =
-                bound.view.shape.size() == 2 && !bound.view.parts.empty() &&
-                bound.view.parts.front().parent != nullptr &&
-                bound.view.parts.front().parent->geometry.format == QType::BF16;
+            const QType stored =
+                bound.view.parts.empty() || bound.view.parts.front().parent == nullptr
+                    ? QType::BF16
+                    : bound.view.parts.front().parent->geometry.format;
+            const bool quantum_weight = stored == QType::Q8_G32_FP16 ||
+                                        stored == QType::Q4_G64_FP16;
+            const bool quantized = quantum_weight;
+            if (quantized) {
+                const bool folded =
+                    key == "mtp_slot0.eh_proj.weight" ||
+                    (key.rfind("layers.", 0) == 0 && key.size() > 23 &&
+                     key.compare(key.size() - 23, 23, ".ctx_inject_proj.weight") == 0) ||
+                    (key.rfind("bridge.read_up.", 0) == 0 &&
+                     key.compare(key.size() - 7, 7, ".weight") == 0) ||
+                    (key.rfind("bridge.steer_out_projs.", 0) == 0 &&
+                     key.compare(key.size() - 7, 7, ".weight") == 0);
+                if (folded) {
+                    throw std::invalid_argument("DSpine2: a folded matrix must stay BF16: " + key);
+                }
+            }
+            const bool matrix = bound.view.shape.size() == 2 && !bound.view.parts.empty() &&
+                                bound.view.parts.front().parent != nullptr &&
+                                (stored == QType::BF16 || quantized);
+            if (quantized && !matrix) {
+                throw std::invalid_argument(
+                    "DSpine2: a Q8/Q4 weight must be a 2-D matrix: " + key);
+            }
             if (matrix) {
                 out.linear.emplace(
                     key, ops::prepare_linear_weight(
                              ops::WeightInput{bound.view, ops::LinearPolicy::A16Only, std::nullopt}));
             }
-            out.tensors.emplace(std::move(key), dspine2_tensor(bound));
+            if (!quantized) { out.tensors.emplace(std::move(key), dspine2_tensor(bound)); }
         }
         model->dspine2_operands_ = std::move(*second);
     } else {

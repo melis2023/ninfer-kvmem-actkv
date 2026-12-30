@@ -46,11 +46,55 @@ void clsm_latent(const Tensor& stats, const Tensor& down, const Tensor& bias, co
 void gather_dot_2d(const Tensor& x, const Tensor& w, const Tensor& ids, Tensor& out,
                    cudaStream_t stream);
 
+// The same gather-dot against Q8_G32_FP16 head rows (codes [n, k] int8, scales [n, k / 32] FP16).
+void gather_dot_2d_q8(const Tensor& x, const void* codes, const void* scales, int n,
+                      const Tensor& ids, Tensor& out, cudaStream_t stream);
+
+void gather_dot_2d_q8_masked(const Tensor& x, const void* codes, const void* scales, int n,
+                             const Tensor& ids, const Tensor& mask, float neg_fill, Tensor& out,
+                             cudaStream_t stream);
+
+// Embedding rows from Q8_G32_FP16 codes/scales: out [hidden, batch] BF16.
+void embedding_q8_g32(const Tensor& ids, const void* codes, const void* scales, int n, int hidden,
+                      Tensor& out, cudaStream_t stream);
+
+// Quantizes a row-major BF16 matrix [rows, k] to Q8_G32_FP16 RowSplit planes (int8 codes
+// [rows, k], FP16 scales [rows, k / 32]). k must be a multiple of 32.
+void quantize_q8_g32(const void* w, void* codes, void* scales, long long rows, int k,
+                     cudaStream_t stream);
+
+// Q4_G64_FP16 RowSplit planes: packed nibble codes [rows, k / 2], FP16 scales [rows, k / 64].
+void quantize_q4_g64(const void* w, void* codes, void* scales, long long rows, int k,
+                     cudaStream_t stream);
+
+void gather_dot_2d_q4(const Tensor& x, const void* codes, const void* scales, int n,
+                      const Tensor& ids, Tensor& out, cudaStream_t stream);
+
+void gather_dot_2d_q4_masked(const Tensor& x, const void* codes, const void* scales, int n,
+                             const Tensor& ids, const Tensor& mask, float neg_fill, Tensor& out,
+                             cudaStream_t stream);
+
+// Tail step: gather-dot of (x + add) against Q4 rows (one query row).
+void gather_dot_2d_q4_add(const Tensor& x, const Tensor& add, const void* codes,
+                          const void* scales, int n, const Tensor& ids, Tensor& out,
+                          cudaStream_t stream);
+
+void embedding_q4_g64(const Tensor& ids, const void* codes, const void* scales, int n, int hidden,
+                      Tensor& out, cudaStream_t stream);
+
+void weighted_gather_acc_q4(const Tensor& p, const void* codes, const void* scales,
+                            const Tensor& ids, Tensor& out, Tensor& scratch, bool accumulate,
+                            cudaStream_t stream);
+
 void qsp_core_dyn_softmax(const Tensor& core, const Tensor& dyn, float beta, Tensor& p_core,
                           Tensor& p_dyn, cudaStream_t stream);
 
 void weighted_gather_acc(const Tensor& p, const Tensor& embed, const Tensor& ids, Tensor& out,
-                         cudaStream_t stream);
+                         Tensor& scratch, bool accumulate, cudaStream_t stream);
+
+void weighted_gather_acc_q8(const Tensor& p, const void* codes, const void* scales,
+                            const Tensor& ids, Tensor& out, Tensor& scratch, bool accumulate,
+                            cudaStream_t stream);
 
 void fast_vocab_topk(const Tensor& logits, Tensor& ids, Tensor& scratch, int domain,
                      cudaStream_t stream);
@@ -153,5 +197,12 @@ void qsp_spine7(const Tensor& pfx_q, const Tensor& gate_q, const Tensor& ctx, co
                 const Tensor& alibi, const Tensor& gate_bias, const Tensor& rec_bias,
                 const Tensor& u_prev, Tensor& u_next, Tensor& u_mod, Tensor* steer_in,
                 bool has_uprev, cudaStream_t stream);
+
+// The same hop from joined projections: q_planes {3 * 512, 7} = (prefix_q, gate_q, ctx) and
+// e_planes {5 * 512, 7} = (prefix_k, prefix_v, adj, gate_e, steer_e), one sequence.
+void qsp_spine7_planes(const Tensor& q_planes, const Tensor& e_planes, const Tensor& alibi,
+                       const Tensor& gate_bias, const Tensor& rec_bias, const Tensor& u_prev,
+                       Tensor& u_next, Tensor& u_mod, Tensor* steer_in, bool has_uprev,
+                       cudaStream_t stream);
 
 } // namespace ninfer::models::dspine::detail
