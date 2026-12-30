@@ -29,6 +29,7 @@ QQ 交流群：**1040777853**。本项目仅供研究学习，稳定使用请前
 5. 修复bonsai 27b模型无法加载的问题。
 6. Qwen3.5 / 27B KVMem 召回增强（lexical bigram + 稀有 unigram 选页与邻页平滑）、修复 KVMem 恢复字段与钩子转发、合并 Legacy prefill 消息边界碎片；256K LongMemEval（2-entry）20/20。
 7. 支持 STQ（OrbitQuant）模型：Muse-Glimmer-1.5-30B OrbitQuant STQ [3.3bit](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-NInfer-all) / [4bit](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all)；400K LongMemEval STQ 20/20。
+8. 修复客户端长工具调用时误报 `ModelStreamStalledError`：OpenAI Chat 带工具调用的流式请求在等待工具参数期间不再发送 `: keep-alive` SSE 注释心跳（保留连接存活检测）；同步上游 schema v3 设备路由表，新增 `--log-stats-panel graph` 终端实时吞吐图形面板。
 
 ## Qwen4 35B · 8G 配置
 
