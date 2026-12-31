@@ -3036,10 +3036,11 @@ struct Executor::Impl {
         const dspine::Config& c = model.dspine()->config();
         if (c.version == 2 && (device.size() != 1 || options.sequences != 1 ||
             (options.kv_cache != KvCacheStorage::BFloat16 &&
-             options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64) || options.gdn_state_fp16 ||
+             options.kv_cache != KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 &&
+             options.kv_cache != KvCacheStorage::Int8Group64) || options.gdn_state_fp16 ||
             config.visits() != 40 || config.head_dim != 256 || config.num_key_value_heads != 2 ||
             config.indexer_block_budget() != 512)) {
-            throw std::invalid_argument("DSpine2 b8 requires Qwen4-35B, one GPU, one sequence, FP32 GDN and BF16 or rk8v4 KV");
+            throw std::invalid_argument("DSpine2 b8 requires Qwen4-35B, one GPU, one sequence, FP32 GDN and BF16, int8 or rk8v4 KV");
         }
         RankBinding bind(device, model.head_rank());
         dflash2_head = make_projection(
