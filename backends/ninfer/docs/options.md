@@ -24,9 +24,9 @@ Past the model's native window, YaRN at factor `--max-context` / native instead 
 
 #### `--rope-yarn-factor`
 
-`--rope-yarn-factor F` · **Default** `1` (as `--rope-yarn` decides)
+`--rope-yarn-factor F` · **Default** `1` (as `--rope-yarn` decides, or the factor of a model released with YaRN)
 
-YaRN at a fixed factor in `[1,4]` for every position whatever `--max-context` is; it grows neither the default context nor the KV pool.
+YaRN at a fixed factor in `[1,4]` for every position whatever `--max-context` is; it grows neither the default context nor the KV pool. A model whose own configuration scales its rotation ([Agnes-3.1-Pro](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#agnes-31-pro), factor 4) carries that factor in its artifact and runs with it unless this option names another one above `1`.
 
 #### `--rope-scaling-factor`
 
@@ -252,6 +252,12 @@ Host or disk experts: fill the expert cache from counts recorded for the same ar
 `--expert-profile-out PATH` · **Default** none
 
 Host or disk experts: record expert counts for this artifact after requests.
+
+#### `--expert-map`
+
+`--expert-map FILE` · **Default** none
+
+Host or disk experts: count every expert's routes in `FILE` while serving, for a viewer in another process ([expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html)).
 
 #### `--expert-mirror`
 

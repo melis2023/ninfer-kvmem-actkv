@@ -25,7 +25,6 @@ namespace ninfer {
 namespace {
 
 constexpr std::size_t kAlignment   = 4096;
-constexpr std::size_t kTrailerSize = 128;
 
 constexpr std::size_t round_up(std::size_t value, std::size_t alignment) noexcept {
     return (value + alignment - 1) / alignment * alignment;
@@ -88,7 +87,14 @@ std::uint32_t DiskKVStore::crc32(std::span<const std::byte> data) noexcept {
 }
 
 std::size_t DiskKVStore::slot_pitch() const noexcept {
-    return round_up(kSlotHeaderSize + options_.slot_size, kAlignment);
+    return slot_pitch(options_.slot_size);
+}
+
+std::size_t DiskKVStore::slot_pitch(std::size_t payload) {
+    if (payload > std::numeric_limits<std::size_t>::max() - kSlotHeaderSize - kAlignment) {
+        throw std::invalid_argument("disk KV page is too large");
+    }
+    return round_up(kSlotHeaderSize + payload, kAlignment);
 }
 
 std::size_t DiskKVStore::payload_offset(std::uint32_t slot) const noexcept {

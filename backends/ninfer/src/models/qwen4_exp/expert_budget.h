@@ -13,13 +13,15 @@ namespace ninfer::models::qwen4_exp {
 struct ExpertMemoryRoom {
     std::uint64_t cuda_free;
     std::optional<LocalVideoMemory> local;
+    std::uint64_t held = 0; // by this thread's vmm::GranuleExchange
 
-    [[nodiscard]] std::uint64_t available() const { return budgeted_free_bytes(cuda_free, local); }
+    [[nodiscard]] std::uint64_t available() const {
+        return budgeted_free_bytes(cuda_free, local, held);
+    }
 
     [[nodiscard]] std::uint64_t deficit(std::uint64_t keep) const {
-        const auto debt = local && local->usage_bytes > local->budget_bytes
-                              ? local->usage_bytes - local->budget_bytes
-                              : 0;
+        const auto used = local ? local->usage_bytes - std::min(local->usage_bytes, held) : 0;
+        const auto debt = local && used > local->budget_bytes ? used - local->budget_bytes : 0;
         return debt + (keep - std::min(available(), keep));
     }
 };

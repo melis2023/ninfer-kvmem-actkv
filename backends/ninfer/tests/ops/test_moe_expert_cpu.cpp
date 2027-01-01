@@ -1,6 +1,7 @@
 // Complete CPU SwiGLU against FP64 from independently decoded physical weight bytes, at
 // Qwen3.8-Flash-Next's expert geometry (hidden 2560, width 640) and Qwen4-35B-A3B's (2048, 512).
 #include "core/qtype.h"
+#include "largest_error.h"
 #include "ninfer/ops/moe_expert_cpu.h"
 
 #include <algorithm>
@@ -177,7 +178,8 @@ void run_case(QType gate_type, QType up_type, QType down_type, bool panel) {
                     const double reference = expected[(i / H) % 3][i % H];
                     const double delta = actual[i] - reference;
                     error += delta * delta; norm += reference * reference;
-                    largest = std::max(largest, std::abs(delta)); peak = std::max(peak, std::abs(reference));
+                    ninfer::test::keep_largest(largest, std::abs(delta));
+                    peak = std::max(peak, std::abs(reference));
                     if ((i / H) % 3 == 2) { require(actual[i] == 0, "zero CPU activation changed"); }
                 }
                 const double relative = std::sqrt(error / std::max(norm, 1e-30));

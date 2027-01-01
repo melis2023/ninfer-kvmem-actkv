@@ -62,9 +62,9 @@ Past the model's native window, YaRN at factor `--max-context` / native instead 
 
 #### `--rope-yarn-factor`
 
-`--rope-yarn-factor F` · **Default** `1` (as `--rope-yarn` decides)
+`--rope-yarn-factor F` · **Default** `1` (as `--rope-yarn` decides, or the factor of a model released with YaRN)
 
-YaRN at a fixed factor in `[1,4]` for every position whatever `--max-context` is, as Qwen documents one factor per deployment; it grows neither the default context nor the KV pool, and long-context extrapolation is not a quality guarantee.
+YaRN at a fixed factor in `[1,4]` for every position whatever `--max-context` is, as Qwen documents one factor per deployment; it grows neither the default context nor the KV pool, and long-context extrapolation is not a quality guarantee. A model whose own configuration scales its rotation ([Agnes-3.1-Pro](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#agnes-31-pro), factor 4) carries that factor in its artifact and runs with it unless this option names another one above `1`.
 
 #### `--rope-scaling-factor`
 
@@ -371,6 +371,12 @@ Host or disk experts: fill the expert cache from counts recorded for the same ar
 
 Host or disk experts: record expert counts for this artifact after requests.
 
+#### `--expert-map`
+
+`--expert-map FILE` · **Default** none
+
+Host or disk experts: count every expert's routes in `FILE` while serving, for a viewer in another process ([expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html)).
+
 #### `--expert-mirror`
 
 `--expert-mirror DIR` · **Default** none
@@ -554,7 +560,7 @@ Qwen4 and Flash-Next: positions of each sparse-attention layer's KV a sequence k
 
 `--kv-page-budget N` · **Default** `0` (separate caches)
 
-[Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool) in MiB for the context-sized KV of every sequence: Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash and Inkling 2 map their caches' pages from it as requests grow, and Flash-Next and Qwen4 size their shared context store with it. One whole sequence of `--max-context` positions must fit; Flash-Next and Qwen4 also need two or more sequences on one GPU. Requests wait for pages in the admission queue, and idle prefixes give theirs back. Qwen3.5-family models size their paged KV with [`--kv-capacity`](#--kv-capacity) instead.
+[Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool) in MiB for the context-sized KV of every sequence: Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash and Inkling 2 map their caches' pages from it as requests grow, and Flash-Next and Qwen4 size their shared context store with it. One whole sequence of `--max-context` positions must fit; Flash-Next and Qwen4 also need two or more sequences, and over several GPUs count the pages of all of them together. Requests wait for pages in the admission queue, and idle prefixes give theirs back. Qwen3.5-family models size their paged KV with [`--kv-capacity`](#--kv-capacity) instead.
 
 ### Loop adapters
 
@@ -866,6 +872,12 @@ A JSON object of WebUI settings, reported as `/props` `ui_settings` ([WebUI](htt
 **Default** off
 
 Enforce response formats (JSON, JSON Schema, regex, choice, GBNF) and strict tool arguments (see [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)).
+
+#### `--strict-tools`
+
+`--strict-tools off|unset|all` · **Default** off
+
+Treat tools as strict that do not ask for it: `unset` those whose definition has no `strict`, `all` also those with `strict: false`, which some clients send on every tool; needs `--structured-output` (see [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)).
 
 #### `--banned-script`
 

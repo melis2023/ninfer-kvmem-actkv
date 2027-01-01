@@ -37,10 +37,47 @@ def test_layer_types_as_transformers_saves_or_derives_them():
     text["layer_types"] = ["indexed_attention" if k == "full_attention" else k
                            for k in text["layer_types"]]
     assert text_config(source) == expected
+    # Agnes-3.1-Flash renames both mixers, the MTP block's too.
+    source["architectures"] = ["AgnesMoeForConditionalGeneration"]
+    names = {"indexed_attention": "agnes_global_attention",
+             "linear_attention": "agnes_delta_attention"}
+    text["model_type"] = "agnes_moe_text"
+    text["layer_types"] = [names[k] for k in text["layer_types"]]
+    assert text_config(source) == expected
+    text["mtp"]["layer_types"] = ["agnes_global_attention"]
+    assert mtp_config(source) == mtp_config(_checkpoint())
+    text["mtp"]["layer_types"] = ["agnes_delta_attention"]
+    with pytest.raises(ValueError, match="text.mtp.layer_types"):
+        mtp_config(source)
+    # Agnes-3.1-Pro is Flash-Next under the same mixers' names.
+    source["architectures"] = ["AgnesProForConditionalGeneration"]
+    text["model_type"] = "agnes_pro_text"
+    assert text_config(source) == expected
     # Without the list, it derives the blocks from full_attention_interval.
     del text["layer_types"]
     text["full_attention_interval"] = 4
     assert text_config(source) == expected
+
+
+def test_the_checkpoints_own_yarn_scales_the_rotation():
+    # Agnes-3.1-Pro: 1,000,000 positions by YaRN at factor 4 over a native window of 262,144.
+    expected = text_config(_checkpoint())
+    assert "yarn_factor" not in expected["rope_parameters"]
+    source = _checkpoint()
+    text = source["text_config"]
+    text["max_position_embeddings"] = 1_000_000
+    text["rope_parameters"] |= {"rope_type": "yarn", "factor": 4.0,
+                                "original_max_position_embeddings": 262_144}
+    expected["max_position_embeddings"] = 262_144
+    expected["rope_parameters"]["yarn_factor"] = 4.0
+    assert text_config(source) == expected
+    # The Engine's YaRN has fixed betas, its own attention factor and at most factor 4.
+    for field in ({"beta_fast": 16}, {"attention_factor": 1.0}, {"factor": 8.0}, {"factor": 1.0},
+                  {"rope_type": "longrope"}):
+        refused = deepcopy(source)
+        refused["text_config"]["rope_parameters"] |= field
+        with pytest.raises(ValueError, match="text.rope_parameters"):
+            text_config(refused)
 
 
 @pytest.mark.parametrize("gate, silu", [("sigmoid", False), ("silu", True), (None, True),
@@ -328,6 +365,16 @@ def test_build_model_adds_the_qwen3_5_vision_tower(tmp_path):
         assert model.parameters["vision/layers/1/attention/query"].shape == (16, 16)
         with pytest.raises(ValueError, match="vision, mtp and loop optional beside text"):
             build_model(source, components=("ngram", "vision"))
+        # Agnes-3.1-Pro keeps the video processor's settings in processor_config.json alone.
+        settings = root / "video_preprocessor_config.json"
+        video = json.loads(settings.read_text()) | {"fps": 2}
+        settings.unlink()
+        with pytest.raises(FileNotFoundError, match="video_preprocessor_config.json is missing"):
+            build_model(source, components=("text", "vision", "ngram"))
+        (root / "processor_config.json").write_text(json.dumps({"video_processor": video}))
+        model = build_model(source, components=("text", "vision", "ngram"))
+        stored = model.components["vision"]["resources"]["video_preprocessor_config.json"]
+        assert json.loads(model.resources[stored]) == video
 
 
 def test_build_model_adds_the_mtp_block(tmp_path):

@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -57,6 +58,8 @@ struct ExecutorOptions {
     float expert_route_bias          = 0.0F;
     bool expert_route_bias_prompts   = false;
     ExpertDiskReads expert_disk{};
+    // --expert-map (ExpertDeliveryOptions::map).
+    std::filesystem::path expert_map;
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
     QType engram_format = QType::GGUF_Q4_0;
     qwen4_exp::NgramReadOptions engram_read;

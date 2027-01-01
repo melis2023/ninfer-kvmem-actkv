@@ -34,6 +34,9 @@ inline constexpr const char* kHybridExpertHelp =
     "  --expert-profile FILE         fill the expert cache from recorded counts (default:\n"
     "                                embedded v4 counts, then the family profile if available)\n"
     "  --expert-profile-out FILE     record expert counts for this artifact after requests\n"
+    "  --expert-map FILE             count every expert's routes in FILE while serving, for a\n"
+    "                                viewer that maps it (FILE.1 and so on for further\n"
+    "                                devices)\n"
     "  --expert-mirror DIR           disk experts: DIR on a second drive holds copies of the\n"
     "                                artifact's files; reads alternate by 1 MiB stripe\n"
     "  --expert-host-mib N           host experts: pin at most N MiB of them; the rest are\n"
@@ -141,6 +144,10 @@ bool parse_hybrid_expert_option(std::string_view option, HybridExpertOptions& ou
         } else {
             throw std::invalid_argument("--expert-misses takes staged or mapped");
         }
+    } else if (option == "--expert-map") {
+        const std::string path(value());
+        if (path.empty()) { throw std::invalid_argument("--expert-map takes a file path"); }
+        out.map = path;
     } else if (option == "--expert-mirror") {
         const std::string path(value());
         if (path.empty()) { throw std::invalid_argument("--expert-mirror takes a directory"); }

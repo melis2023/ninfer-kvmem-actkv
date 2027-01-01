@@ -16,6 +16,7 @@
 #include "../real_test_env.h"
 #include "../shared_prompt_check.h"
 #include "../wide_decode_check.h"
+#include "largest_error.h"
 #include "real_load.h"
 
 #include <algorithm>
@@ -116,7 +117,9 @@ Trace trace(models::muse_glimmer::Executor& e) {
     constexpr std::uint32_t kRow = kDrafts + 1;
     const auto gap = [](const std::vector<float>& x, const std::vector<float>& y) {
         float most = 0;
-        for (std::size_t v = 0; v < x.size(); ++v) { most = std::max(most, std::fabs(x[v] - y[v])); }
+        for (std::size_t v = 0; v < x.size(); ++v) {
+            ninfer::test::keep_largest(most, std::fabs(x[v] - y[v]));
+        }
         return most;
     };
     e.verify(two, std::span(next).first(2 * kRow));
@@ -130,13 +133,14 @@ Trace trace(models::muse_glimmer::Executor& e) {
         for (std::uint32_t r = 0; r < kRow; ++r) {
             const auto& row = shared[j * kRow + r];
             test::shared_expect(argmax(row) == argmax(alone[r]), "a shared round's greedy token");
-            apart = std::max(apart, gap(row, alone[r]));
-            if (j == 0) { rounding = std::max(rounding, gap(wide[r], alone[r])); }
+            ninfer::test::keep_largest(apart, gap(row, alone[r]));
+            if (j == 0) { ninfer::test::keep_largest(rounding, gap(wide[r], alone[r])); }
         }
     }
     std::cout << "a shared round's logits lie within " << apart << " of each sequence's alone, a "
               << "wider round's of one sequence within " << rounding << '\n';
-    test::shared_expect(apart <= 2 * rounding, "a shared round's logits");
+    test::shared_expect(std::isfinite(rounding) && apart <= 2 * rounding,
+                        "a shared round's logits");
     e.verify(two, std::span(next).first(2 * kRow));
     const std::array<std::uint32_t, 2> both{3, 1};
     e.commit(two, both);

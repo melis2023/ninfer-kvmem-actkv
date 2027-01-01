@@ -201,6 +201,20 @@ def _stop_tokens(model_dir: Path, tokenizer: dict, tokenizer_config: dict) -> di
     return {"eos_token_id": ids}
 
 
+def _processor_settings(model_dir: Path, role: str) -> bytes:
+    """An image or video processor's settings from processor_config.json, where a folder that
+    transformers 5 saved keeps both (Agnes-3.1-Pro has no video_preprocessor_config.json)."""
+
+    part = {"preprocessor_config.json": "image_processor",
+            "video_preprocessor_config.json": "video_processor"}[role]
+    path = model_dir / "processor_config.json"
+    settings = json.loads(path.read_text(encoding="utf-8")).get(part) if path.exists() else None
+    if not isinstance(settings, dict):
+        raise FileNotFoundError(f"{model_dir}: {role} is missing, and processor_config.json has no "
+                                f"{part}")
+    return json.dumps(settings, indent=2, ensure_ascii=False).encode("utf-8")
+
+
 def load_resources(
     model_dir: Path,
     *,
@@ -228,7 +242,9 @@ def load_resources(
             if role == "generation_config.json" and role not in overrides and not path.exists():
                 references[component][role] = object_id
                 continue
-            data = path.read_bytes()
+            data = _processor_settings(model_dir, role) if (
+                component == "vision" and role not in overrides and not path.exists()
+            ) else path.read_bytes()
             if not data:
                 raise ValueError(f"{path}: resource is empty")
             text = data.decode("utf-8")

@@ -127,7 +127,7 @@ int run_case(const std::vector<int>& devices, std::int64_t rows, TensorParallelP
         if (partials == TensorParallelPartials::Int8) {
             want = whole[0][i];
             // Half a code of each partial's 32-value block, whose largest magnitude is below 3.
-            wrong += std::abs(want - exact) > float(ranks) * 3.01F / 254.0F;
+            wrong += !(std::abs(want - exact) <= float(ranks) * 3.01F / 254.0F);
         }
         differs += want != exact;
         for (std::size_t r = 0; r < ranks; ++r) {

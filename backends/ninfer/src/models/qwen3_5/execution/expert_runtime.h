@@ -33,12 +33,13 @@ struct NativeExpertCpu {
 class NativeExpertRuntime {
 public:
     // `device_waits`: the Program captures CUDA Graphs, whose replays wait on the device for the
-    // deliveries (ExpertDeliveryOptions::device_waits).
+    // deliveries (ExpertDeliveryOptions::device_waits). `map`: ExpertDeliveryOptions::map.
     NativeExpertRuntime(const Model& model, DeviceContext& device,
                         std::span<const std::uint64_t> keep_free_by_rank,
                         std::optional<std::uint64_t> cache_bytes = {},
                         NativeExpertProfile profile = {}, NativeExpertCpu cpu = {},
-                        const ExpertDiskReads& disk = {}, bool device_waits = true);
+                        const ExpertDiskReads& disk = {}, bool device_waits = true,
+                        const std::filesystem::path& map = {});
     ~NativeExpertRuntime();
     NativeExpertRuntime(const NativeExpertRuntime&) = delete;
     NativeExpertRuntime& operator=(const NativeExpertRuntime&) = delete;

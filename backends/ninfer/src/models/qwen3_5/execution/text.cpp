@@ -4053,9 +4053,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         pass.len     = len;
         pass.parted  = overlapped && pass.vision.control == nullptr;
         pass.is_last = finalize_at_end && (t0 + len == T);
-        // In-pass taps: a text chunk on one device whose columns hold every frontier, in order.
+        // The actual chunk must contain every reserved frontier, in order.
         gdn_live_taps_ = 0;
-        if (gdn_tap_count_ != 0 && multimodal == nullptr &&
+        if (gdn_tap_count_ != 0 &&
             !(stage_runtime_ != nullptr && stage_runtime_->tensor_parallel)) {
             std::int64_t previous = 0;
             bool inside           = true;

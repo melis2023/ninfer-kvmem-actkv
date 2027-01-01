@@ -2,6 +2,8 @@
 
 #include <immintrin.h>
 
+#include <cstring>
+
 namespace ninfer::ops::gguf_cpu_detail {
 namespace {
 
@@ -15,9 +17,9 @@ inline __m128i partials(__m128i w, __m128i a) {
 }
 
 inline std::array<std::int32_t, 2> dots(const std::int8_t* w, const std::int8_t* a,
-                                       bool q2, int slice) {
+                                       CodeOrder order, int slice) {
     __m128i lo, hi;
-    if (q2) {
+    if (order == CodeOrder::Q2Lanes) {
         // Transpose the four eight-byte columns of this half of the Q2_0 block.
         a += 8 * (slice % 2);
         const auto column = [a](int i) {
@@ -27,6 +29,14 @@ inline std::array<std::int32_t, 2> dots(const std::int8_t* w, const std::int8_t*
         const auto cd = _mm_unpacklo_epi8(column(2), column(3));
         lo = _mm_unpacklo_epi16(ab, cd);
         hi = _mm_unpackhi_epi16(ab, cd);
+    } else if (order == CodeOrder::SliceDwords) {
+        const auto dwords = [a = a + 4 * (slice % 8)](int i) {
+            std::int32_t v[4];
+            for (int n = 0; n < 4; ++n) { std::memcpy(v + n, a + 32 * (i + n), 4); }
+            return _mm_loadu_si128(reinterpret_cast<const __m128i*>(v));
+        };
+        lo = dwords(0);
+        hi = dwords(4);
     } else {
         lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
         hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + 16));

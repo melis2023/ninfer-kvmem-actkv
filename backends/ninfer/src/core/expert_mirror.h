@@ -29,4 +29,9 @@ inline constexpr std::uint64_t kExpertMirrorStripe = 1ULL << 20;
 expert_mirror_files(std::span<const std::filesystem::path> files,
                     const std::filesystem::path& directory);
 
+// The files that experts are read from: `files`, then their mirror copies.
+[[nodiscard]] std::vector<std::filesystem::path>
+expert_read_files(std::span<const std::filesystem::path> files,
+                  const std::filesystem::path& directory);
+
 } // namespace ninfer

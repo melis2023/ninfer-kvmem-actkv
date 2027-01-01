@@ -29,6 +29,7 @@
 //    ggml's quantization of the rows it leaves, F16 sums finite.
 
 #include "core/device_buffer.h"
+#include "largest_error.h"
 #include "models/flint/kernels.h"
 
 #include <cuda_bf16.h>
@@ -278,7 +279,7 @@ void qkv(bool rotate, int ring, const std::vector<int>& positions, std::mt19937&
             for (int i = 0; i < kD; ++i) {
                 const double e   = expect(row + h * kD, q_norm, positions[token], i);
                 const double got = q[(std::size_t(token) * hq + h) * kD + i];
-                worst_q          = std::max(worst_q, std::fabs(got - e) / (std::fabs(e) + 1e-2));
+                ninfer::test::keep_largest(worst_q, std::fabs(got - e) / (std::fabs(e) + 1e-2));
             }
         }
         const int slot = ring != 0 ? at_slot[token] % ring : at_slot[token];
@@ -286,7 +287,8 @@ void qkv(bool rotate, int ring, const std::vector<int>& positions, std::mt19937&
             const std::size_t at = seq[token] * seq_stride + h * head_stride + std::size_t(slot) * kD;
             for (int i = 0; i < kD; ++i) {
                 const double e = expect(row + (hq + h) * kD, k_norm, positions[token], i);
-                worst_k = std::max(worst_k, std::fabs(__half2float(kk[at + i]) - e) / (std::fabs(e) + 1e-1));
+                ninfer::test::keep_largest(worst_k, std::fabs(__half2float(kk[at + i]) - e) /
+                                                        (std::fabs(e) + 1e-1));
                 const float v = row[(hq + hkv + h) * kD + i];
                 wrong_v += __half2float(vv[at + i]) != __half2float(__float2half(v)) ? 1 : 0;
             }
@@ -754,8 +756,9 @@ void swiglu(std::mt19937& rng) {
         for (int r = 0; r < width; ++r) {
             const double g = x[std::size_t(p) * 2 * width + r];
             const double e = g / (1.0 + std::exp(-g)) * x[std::size_t(p) * 2 * width + width + r];
-            worst = std::max(worst, std::fabs(__bfloat162float(got[std::size_t(p) * width + r]) - e) /
-                                        (std::fabs(e) + 1e-2));
+            ninfer::test::keep_largest(
+                worst, std::fabs(__bfloat162float(got[std::size_t(p) * width + r]) - e) /
+                           (std::fabs(e) + 1e-2));
         }
     }
     report(worst < 8e-3, "swiglu_rows worst " + std::to_string(worst));

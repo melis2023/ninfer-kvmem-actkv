@@ -10,9 +10,12 @@
 
 namespace ninfer::ops {
 
+// 2^x with a denormal result flushed to zero. Its callers add it to values near one or multiply
+// finite ones by it, where 2^-126 is lost in any case; keeping it costs a comparison and two
+// products more.
 __device__ __forceinline__ float exp2_approx(float x) {
     float y;
-    asm("ex2.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
     return y;
 }
 
@@ -24,6 +27,24 @@ __device__ __forceinline__ float log2_approx(float x) {
 
 inline constexpr float kLog2e = 1.4426950408889634f;
 inline constexpr float kLn2   = 0.6931471805599453f;
+
+// __expf, with a denormal result flushed to zero as above.
+__device__ __forceinline__ float exp_approx(float x) { return exp2_approx(x * kLog2e); }
+
+// 1 / y correctly rounded for y in [1, 2^126]: the steps of a division, without the range check
+// before them and the subroutine it calls for the other values.
+__device__ __forceinline__ float reciprocal_from_one(float y) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(y));
+    return fmaf(r, fmaf(-r, y, 1.0f), r);
+}
+
+// 1 / (1 + __expf(-x)), the same bits down to x = -87.3; a smaller x keeps that gate of 2^-126,
+// and a NaN stays one.
+__device__ __forceinline__ float sigmoid_approx(float x) {
+    const float power = -x * kLog2e;
+    return reciprocal_from_one(1.0f + exp2_approx(power > 126.0f ? 126.0f : power));
+}
 
 #if defined(NINFER_SFU_SIGMOID_SILU) && NINFER_SFU_SIGMOID_SILU
 // sigmoid and silu on the special function unit (the NINFER_SFU_SIGMOID_SILU build option):

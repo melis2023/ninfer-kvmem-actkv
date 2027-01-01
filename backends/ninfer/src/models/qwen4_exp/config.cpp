@@ -141,10 +141,11 @@ TextConfig parse_text_config(const Json& value) {
     out.indexer_compress_ratio = integer(value, "indexer_compress_ratio");
     out.indexer_budget         = integer(value, "indexer_budget");
     const auto& rope           = value.at("rope_parameters");
-    artifact::require_members(rope, {"rope_theta", "partial_rotary_factor", "mrope_section"}, {},
-                              "Qwen4Exp RoPE");
+    artifact::require_members(rope, {"rope_theta", "partial_rotary_factor", "mrope_section"},
+                              {"yarn_factor"}, "Qwen4Exp RoPE");
     out.rope_theta            = positive_float(rope, "rope_theta");
     out.partial_rotary_factor = positive_float(rope, "partial_rotary_factor");
+    if (rope.contains("yarn_factor")) { out.yarn_factor = positive_float(rope, "yarn_factor"); }
     const auto& sections      = rope.at("mrope_section");
     if (!sections.is_array() || sections.size() != 3) {
         throw ArtifactError("mrope_section must hold three sections");

@@ -1,4 +1,5 @@
-// The socket the Engine's threads move to (core/gpu_socket.h), read from fabricated sysfs trees:
+// The socket the Engine's threads move to and its NUMA nodes (core/gpu_socket.h), read from
+// fabricated sysfs trees:
 // two sockets with SMT siblings, a socket of two nodes, hypervisors that give every CPU a package
 // of its own, GPUs on different sockets, and the masks that leave the thread where it is.
 
@@ -43,6 +44,7 @@ void make_host(const fs::path& root, const std::vector<int>& packages,
         write(system / "cpu" / ("cpu" + std::to_string(cpu)) / "topology/physical_package_id",
               std::to_string(packages[cpu]));
     }
+    if (!nodes.empty()) { write(system / "node/online", "0-" + std::to_string(nodes.size() - 1)); }
     for (std::size_t n = 0; n < nodes.size(); ++n) {
         write(system / "node" / ("node" + std::to_string(n)) / "cpulist", nodes[n]);
     }
@@ -99,6 +101,13 @@ void cases(const fs::path& root) {
     const auto whole = socket(four, {"0000:01:00.0"}, first(8));
     check(whole && whole->node == 2 && whole->cpus == Cpus({4, 5, 6, 7}),
           "a socket of two nodes counts whole");
+    using Nodes = std::vector<Cpus>;
+    check(ninfer::cpus_by_node(four.string(), whole->cpus) == Nodes({{4, 5}, {6, 7}}),
+          "a thread's CPUs by node, without the nodes it may not use");
+    check(ninfer::cpus_by_node(two.string(), Cpus({1, 5, 6})) == Nodes({{1, 5}, {6}}),
+          "a node counts with the CPUs the thread may use");
+    check(ninfer::cpus_by_node((root / "none").string(), first(4)).empty(),
+          "a kernel without nodes names none");
 
     // A virtual machine whose every CPU is a package of its own.
     const fs::path vm = root / "vm";
@@ -125,6 +134,24 @@ void scope_returns_the_cpus() {
           "a scope stays within the thread's CPUs");
     check(CPU_EQUAL(&before, &after), "a scope gives the thread's CPUs back");
 }
+
+void turns_return_the_cpus() {
+    cpu_set_t before, inside, after;
+    sched_getaffinity(0, sizeof before, &before);
+    {
+        ninfer::NodeTurns nodes;
+        for (int turn = 0; turn < 3; ++turn) {
+            nodes.next();
+            sched_getaffinity(0, sizeof inside, &inside);
+            cpu_set_t both;
+            CPU_AND(&both, &before, &inside);
+            check(CPU_COUNT(&inside) > 0 && CPU_EQUAL(&both, &inside),
+                  "a turn stays within the thread's CPUs");
+        }
+    }
+    sched_getaffinity(0, sizeof after, &after);
+    check(CPU_EQUAL(&before, &after), "the turns give the thread's CPUs back");
+}
 #    endif
 #endif
 
@@ -140,6 +167,7 @@ int run_gpu_socket_test() {
         cases(root);
 #    if defined(__linux__)
         scope_returns_the_cpus();
+        turns_return_the_cpus();
 #    endif
     } catch (const std::exception& error) {
         std::cerr << "unexpected exception: " << error.what() << '\n';

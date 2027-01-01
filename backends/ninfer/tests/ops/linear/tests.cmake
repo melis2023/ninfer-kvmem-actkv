@@ -87,6 +87,12 @@ ninfer_add_op_test(ninfer_linear_gguf_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf.cpp"
   LIBRARIES ninfer_ops)
 
+ninfer_add_test(ninfer_puli_tq1_g_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_tq1_g.cpp"
+  LIBRARIES ninfer_ops)
+set_tests_properties(ninfer_puli_tq1_g_test PROPERTIES SKIP_RETURN_CODE 77)
+ninfer_op_oracle_options(ninfer_puli_tq1_g_test)
+
 ninfer_add_op_test(ninfer_linear_gguf_moe_iq1m_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_moe_iq1m.cpp"
   LIBRARIES ninfer_ops)

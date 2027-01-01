@@ -1,5 +1,6 @@
 // Public Engine parity across Gemma's device, pinned host and disk expert delivery.
 // Requires NINFER_GEMMA4_ARTIFACT and NINFER_GEMMA4_TOKENS (JSON token IDs with BOS).
+#include "largest_error.h"
 #include "ninfer/engine.h"
 #include "runtime/engine/worker_fault.h"
 
@@ -496,7 +497,8 @@ int main(int argc, char** argv) {
             }
             for (std::size_t i = 0; i < result.scores.size(); ++i) {
                 score_differences += result.scores[i] != baseline.scores[i];
-                score_max_abs = std::max(score_max_abs, std::abs(double(result.scores[i]) - baseline.scores[i]));
+                ninfer::test::keep_largest(score_max_abs,
+                                           std::abs(double(result.scores[i]) - baseline.scores[i]));
             }
             std::cout << nlohmann::json{{"kind", "placement-parity"}, {"scenario", scenario.name},
                 {"graphs", scenario.graphs}, {"mtp", scenario.mtp},

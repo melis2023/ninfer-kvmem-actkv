@@ -19,6 +19,9 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// The bytes this process holds in PinnedHostBuffers and HostMemoryRegistrations now.
+[[nodiscard]] std::uint64_t pinned_host_bytes() noexcept;
+
 class PinnedHostBuffer {
 public:
     explicit PinnedHostBuffer(std::size_t size_bytes);

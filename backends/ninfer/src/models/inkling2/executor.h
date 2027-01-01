@@ -44,6 +44,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -136,6 +137,8 @@ struct ExecutorOptions {
     bool expert_route_bias_prompts  = false;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads expert_disk{};
+    // --expert-map (ExpertDeliveryOptions::map).
+    std::filesystem::path expert_map;
 };
 
 struct ExecutorMemory {

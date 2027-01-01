@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/host_memory.h"
 #include "core/pinned_memory.h"
 
 #include <cstddef>
@@ -13,6 +14,10 @@
 #include <vector>
 
 namespace ninfer {
+
+namespace vmm {
+class HostBlock;
+}
 
 // Whether the IOMMU translates the DMA of the PCI device at `device`, a /sys/bus/pci/devices entry:
 // its group's type is DMA or DMA-FQ. False without an IOMMU group and in identity (passthrough)
@@ -63,6 +68,16 @@ public:
     // nobody has filled the pages yet.
     [[nodiscard]] static std::unique_ptr<HostPages> allocate_mapped(std::size_t bytes);
 
+    // A new pinned block: the driver's own host memory (vmm::HostBlock), or where that is missing
+    // pages whose first touch writes directly, registered after it. 64 MiB took 12 ms to touch on
+    // eight threads of an EPYC 7742 (39 ms where pin() reads each page before it writes it), and
+    // the registration held the launches of other threads for 8 ms more.
+    [[nodiscard]] static std::unique_ptr<HostPages> allocate_pinned(std::size_t bytes);
+
+    // Whether allocate_pinned() holds no launch up, so that a cache can grow while requests run.
+    // Elsewhere a cache pins at startup. Asked with a device's context active.
+    [[nodiscard]] static bool pins_beside_work();
+
     // Faults in the pages nobody wrote yet, on several threads, keeping what writers put there,
     // then locks and registers them; transfers may treat the block as pinned from then on.
     // `device_mapped` also maps the block into the device address space (see
@@ -81,10 +96,8 @@ public:
                            bool device_mapped = false, std::size_t refusal_headroom = 0,
                            std::size_t floor = 0);
 
-    // Keeps the pages of an unpinned block in physical memory where the host allows, so they are
-    // never paged out: on Linux under RLIMIT_MEMLOCK, raised to its hard limit, and on Windows
-    // within a process working set raised by the block's size. True when every page is locked;
-    // the pages stay usable either way.
+    // Keeps the pages of an unpinned block in physical memory where the host allows
+    // (HostMemoryLock). True when every page is locked; the pages stay usable either way.
     [[nodiscard]] bool lock() noexcept;
 
     [[nodiscard]] std::byte* data() const noexcept { return data_; }
@@ -97,6 +110,7 @@ public:
     [[nodiscard]] std::size_t registration_begin(std::size_t offset) const;
 
 private:
+    HostPages(std::unique_ptr<vmm::HostBlock> block, std::size_t bytes);
     void register_block(bool device_mapped);
     struct RegistrationRange { std::size_t begin, end; };
     [[nodiscard]] const RegistrationRange& range_at(std::size_t offset) const;
@@ -105,6 +119,8 @@ private:
     std::size_t bytes_ = 0;
     std::size_t mapping_bytes_ = 0; // the reservation, which size() may end before
     std::vector<std::unique_ptr<HostMemoryRegistration>> registrations_;
+    std::unique_ptr<vmm::HostBlock> block_; // owns data_ where the driver made it
+    HostMemoryLock lock_; // after the destructor has freed the pages
 };
 
 } // namespace ninfer

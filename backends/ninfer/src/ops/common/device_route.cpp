@@ -90,7 +90,9 @@ std::string_view device_route_schedule(std::string_view key, std::int32_t width)
     const auto entry = profile->routes.find(key);
     if (entry == profile->routes.end()) { return {}; }
     for (const DeviceRouteBand& band : entry->second) {
-        if (width <= band.last) { return band.schedule; }
+        if (width <= band.last) {
+            return band.schedule == "builtin" ? std::string_view{} : std::string_view(band.schedule);
+        }
     }
     return {};
 }
@@ -105,8 +107,11 @@ bool device_route_measured(std::string_view key, std::int32_t width) {
         installed_pointers()[static_cast<std::size_t>(device)].load(std::memory_order_acquire);
     if (profile == nullptr) { return false; }
     const auto entry = profile->routes.find(key);
-    return entry != profile->routes.end() && !entry->second.empty() &&
-           width <= entry->second.back().last;
+    if (entry == profile->routes.end()) { return false; }
+    for (const auto& band : entry->second) {
+        if (width <= band.last) { return band.schedule != "builtin"; }
+    }
+    return false;
 }
 
 DeviceRouteForce::DeviceRouteForce(std::string key, std::string schedule) {

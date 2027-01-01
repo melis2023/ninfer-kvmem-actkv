@@ -3287,6 +3287,12 @@ private:
                 control_progress = true;
                 continue;
             }
+            if (head_inspection->readiness == Readiness::WaitingForIO) {
+                // A background read can complete even on an idle engine. Leave
+                // the head queued, run active lanes and poll at the next boundary.
+                request_admission_check();
+                return AdmissionProgress::None;
+            }
             if (head_inspection->readiness == Readiness::PermanentlyInfeasible) {
                 (void)remove_pending_error(
                     head, std::make_exception_ptr(RequestError(

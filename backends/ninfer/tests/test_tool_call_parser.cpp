@@ -1983,6 +1983,88 @@ int test_constrained_tool_envelope() {
     return failures;
 }
 
+// PromptOptions::strict_tools: a tool that does not say whether it is strict is, where its schema
+// has a grammar, and under All one that says it is not; what its schema leaves open stays open.
+int test_tools_strict_by_default() {
+    const auto tool = [](std::string name, std::string_view parameters, std::string_view strict) {
+        return R"({"type":"function","function":{"name":")" + name + "\"," + std::string(strict) +
+               R"("parameters":)" + std::string(parameters) + "}}";
+    };
+    const std::string_view plan =
+        R"({"type":"object","properties":{"plan":{"type":"array","items":{"type":"string"}},"read":{"type":"boolean"},"extra":{"type":"object"},"meta":{"type":"object","properties":{}},"rest":{"type":"array"}},"additionalProperties":false})";
+    const std::vector<std::string> tools{
+        tool("notes", plan, ""), tool("free", plan, R"("strict":false,)"),
+        tool("bare", R"({"type":"object"})", ""), tool("empty", "{}", ""),
+        tool("none", R"({"type":"object","properties":{}})", ""),
+        // A lookahead has no grammar, and uniqueItems no enforcement.
+        tool("ahead", R"({"type":"object","properties":{"a":{"type":"string","pattern":"^(?!x).*$"}}})",
+             ""),
+        tool("unique",
+             R"({"type":"object","properties":{"a":{"type":"array","items":{"type":"string"},"uniqueItems":true}}})",
+             "")};
+    const auto build = [&](ninfer::StrictTools strict_tools) {
+        return fi::build_tool_call_output_contract(
+            std::span<const std::string>(tools.data(), tools.size()), true, {}, strict_tools);
+    };
+    int failures = check(!fi::has_strict_tools(*build(ninfer::StrictTools::Declared)),
+                         "tools became strict without the option");
+    const auto strict_names = [](const auto& made) {
+        std::string names;
+        for (const auto& declared : made.tools) {
+            if (declared.strict) { names += declared.name + ' '; }
+        }
+        return names;
+    };
+    const auto contract      = build(ninfer::StrictTools::Unset);
+    const std::string strict = strict_names(*contract);
+    failures += check(strict == "notes none " && !fi::declares_strict_tools(*contract),
+                      "the option made the wrong tools strict: " + strict);
+    const auto every            = build(ninfer::StrictTools::All);
+    const std::string overruled = strict_names(*every);
+    failures += check(overruled == "notes free none " && !fi::declares_strict_tools(*every),
+                      "All made the wrong tools strict: " + overruled);
+    for (const auto& declared : every->tools) {
+        if (declared.name == "free") {
+            failures += check(declared.schema_json == contract->tools.front().schema_json,
+                              "a tool with strict: false got another schema than one without it");
+        }
+    }
+
+    std::vector<std::string> vocab(257);
+    for (int i = 0; i < 256; ++i) { vocab[i] = std::string(1, static_cast<char>(i)); }
+    ninfer::text::StructuredCompiler compiler(vocab, {256});
+    const auto grammar = compiler.compile_format(fi::tool_call_text_format(*contract));
+    const auto accepts = [&](std::string_view name, std::string_view parameter,
+                             std::string_view value) {
+        auto trial = grammar->fork();
+        std::vector<ninfer::TokenId> tokens;
+        for (const unsigned char ch :
+             "<tool_call>\n<function=" + std::string(name) + ">\n<parameter=" +
+                 std::string(parameter) + ">\n" + std::string(value) +
+                 "\n</parameter>\n</function>\n</tool_call>") {
+            tokens.push_back(ch);
+        }
+        tokens.push_back(256);
+        try {
+            trial->accept(tokens);
+            return true;
+        } catch (const std::logic_error&) { return false; }
+    };
+    failures += check(accepts("notes", "plan", R"(["[ ] A", "[ ] B"])") &&
+                          !accepts("notes", "plan", R"(["[ ] A", [ ] B"])") &&
+                          !accepts("notes", "plan", R"([{"text": "A"}])") &&
+                          !accepts("notes", "read", R"(false")") && accepts("notes", "read", "false"),
+                      "a tool without strict escaped its schema");
+    failures += check(accepts("notes", "extra", R"({"k": [1, {"n": null}]})") &&
+                          accepts("notes", "meta", R"({"k": 1})") &&
+                          accepts("notes", "rest", R"([1, "a"])"),
+                      "the option closed a value that the schema leaves open");
+    failures += check(accepts("free", "read", R"(false")") && accepts("ahead", "a", "xyz") &&
+                          accepts("unique", "a", R"(["a", "a"])"),
+                      "a tool that is not strict was constrained");
+    return failures;
+}
+
 // A strict tool's arguments follow its parameters' schema, with or without a final format; the
 // text around calls stays free and a non-strict tool keeps its free values.
 int test_strict_tool_arguments() {
@@ -2864,6 +2946,7 @@ int main() {
     failures += test_duplicate_parameter_keeps_last_value();
     failures += test_constrained_tool_envelope();
     failures += test_strict_tool_arguments();
+    failures += test_tools_strict_by_default();
     failures += test_strict_references_of_every_dialect();
     failures += test_basic_legacy_parsing();
     failures += test_forced_call_decoder();

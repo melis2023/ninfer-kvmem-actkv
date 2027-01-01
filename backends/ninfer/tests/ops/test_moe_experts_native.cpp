@@ -5,6 +5,7 @@
 #include "core/device_launch.h"
 #include "core/qtype.h"
 #include "core/weight_view.h"
+#include "largest_error.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ops/op_tester.h"
 
@@ -341,7 +342,8 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                 require(std::isfinite(actual[j]), "native expert output is not finite");
                 const double delta = actual[j] - expected[j];
                 error += delta * delta; norm += expected[j] * expected[j];
-                largest = std::max(largest, std::abs(delta)); peak = std::max(peak, std::abs(expected[j]));
+                ninfer::test::keep_largest(largest, std::abs(delta));
+                peak = std::max(peak, std::abs(expected[j]));
                 if ((j / H) % 3 == 2) { require(actual[j] == 0, "zero activation changed during native expert arithmetic"); }
             }
             const double relative = std::sqrt(error / std::max(norm, 1e-30));
@@ -387,7 +389,7 @@ void run(QType gu, QType d, bool panel, bool mixed = false) {
                         require(std::isfinite(value), "partitioned native nonfinite output");
                         const double delta = value - reference;
                         part_error += delta * delta; part_norm += reference * reference;
-                        part_largest = std::max(part_largest, std::abs(delta));
+                        ninfer::test::keep_largest(part_largest, std::abs(delta));
                         part_peak = std::max(part_peak, std::abs(reference));
                     }
                     const double part_relative = std::sqrt(part_error / std::max(part_norm, 1e-30));
@@ -497,7 +499,7 @@ void run_e4m3() {
             require(std::isfinite(actual[j]), "E4M3 native expert output is not finite");
             const double delta = actual[j] - expected[j];
             error += delta * delta; norm += expected[j] * expected[j];
-            largest = std::max(largest, std::abs(delta));
+            ninfer::test::keep_largest(largest, std::abs(delta));
             peak    = std::max(peak, std::abs(expected[j]));
         }
         const double relative = std::sqrt(error / std::max(norm, 1e-30));
@@ -575,7 +577,7 @@ void run_e4m3_a16() {
             require(std::isfinite(actual[j2]), "E4M3 a16-fallback expert output is not finite");
             const double delta = actual[j2] - expected[j2];
             error += delta * delta; norm += expected[j2] * expected[j2];
-            largest = std::max(largest, std::abs(delta));
+            ninfer::test::keep_largest(largest, std::abs(delta));
             peak    = std::max(peak, std::abs(expected[j2]));
         }
         const double relative = std::sqrt(error / std::max(norm, 1e-30));

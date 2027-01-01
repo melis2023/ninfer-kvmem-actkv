@@ -99,6 +99,33 @@ void yarn() {
     }
 }
 
+// A checkpoint whose own configuration scales its rotation.
+void checkpoint_yarn() {
+    for (const auto* family :
+         {&ninfer::runtime::kQwen35RopeScaling, &ninfer::runtime::kQwen4ExpRopeScaling}) {
+        const std::string name(family->family);
+        const auto factor = [&](const ninfer::EngineOptions& given, float own) {
+            const auto plan = ninfer::runtime::resolve_rope_scaling(given, 262144, *family, own);
+            expect(plan.summary.type == ninfer::RopeScalingType::Yarn &&
+                       plan.summary.factor == plan.yarn.factor &&
+                       plan.yarn.native_context == 262144,
+                   name + ": a checkpoint's YaRN is reported");
+            return plan.yarn.factor;
+        };
+        expect(factor(options(8192), 4.0F) == 4.0F, name + ": the checkpoint's factor by default");
+        expect(factor(options(524288, true), 4.0F) == 4.0F,
+               name + ": --rope-yarn keeps a larger checkpoint factor");
+        expect(near(factor(options(589824, true), 2.0F), 2.25),
+               name + ": --rope-yarn reaches past the checkpoint's factor");
+        expect(factor(options(8192, false, 3.0F), 4.0F) == 3.0F,
+               name + ": --rope-yarn-factor wins over the checkpoint's");
+    }
+    const auto interpolated = ninfer::runtime::resolve_rope_scaling(
+        options(1048576, false, 1.0F, 8.0F), 262144, ninfer::runtime::kQwen35RopeScaling, 4.0F);
+    expect(interpolated.yarn.factor == 1.0F && interpolated.yarn.interpolation_factor == 8.0F,
+           "Qwen3.5: interpolation replaces the checkpoint's YaRN");
+}
+
 void interpolation() {
     // Qwen3.5 takes it, at the native window by default or at the given threshold.
     const auto at_native = ninfer::runtime::resolve_rope_scaling(
@@ -145,6 +172,7 @@ void unknown_window() {
 int main() {
     unscaled();
     yarn();
+    checkpoint_yarn();
     interpolation();
     unknown_window();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " rope scaling\n";

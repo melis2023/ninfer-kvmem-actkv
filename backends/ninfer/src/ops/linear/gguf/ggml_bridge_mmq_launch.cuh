@@ -23,6 +23,6 @@ template <ggml_type type, typename Dst = float, bool accumulate = false>
 void matrix_product_impl(const void* weight, std::int64_t row_bytes, int rows, int k,
                          const void* activation, int columns, Dst* out,
                          std::int64_t out_column_stride, void* fixup, cudaStream_t stream,
-                         bool tail, float* partial = nullptr);
+                         bool tail, float* partial = nullptr, const float* column_scales = nullptr);
 
 } // namespace ninfer::ops::gguf::detail

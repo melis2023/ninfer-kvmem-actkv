@@ -611,10 +611,10 @@ the indexer needs over half the free memory or the [streamed prompt budget](http
 exceeds it. With device experts, the [indexer](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#streamed-sparse-attention-kv)
 scores large calls in spans even with explicit `--kv-resident` or fully resident KV.
 
-With several sequences on one GPU, the engine shares what does not fit beside the rest, loads
-again and logs a warning. Outputs are unchanged.
+With several sequences, the engine shares what does not fit beside the rest, loads again and logs a
+warning. Outputs are unchanged.
 
-- One streamed pool a layer that the sequences share, each with its own table of the blocks it
+- On one GPU, one streamed pool a layer that the sequences share, each with its own table of the blocks it
   holds there, where every sequence's own pool does not fit beside the snapshots. The startup line
   then reads `(N positions a layer, shared by the sequences)`, and a single busy sequence may keep
   up to N positions resident.
@@ -623,7 +623,9 @@ again and logs a warning. Outputs are unchanged.
   sequence's `--max-context` fewer at a time until it fits, and the warning names its positions. A
   request then holds the pages of its prompt, output and drafts while it runs, and waits in the
   queue while they are not free; idle sequences give theirs back, their state going to the context
-  cache first.
+  cache first. Over several GPUs each one keeps its part of every page. On two RTX 3060 12 GB with
+  GSQ-RCO IQ2_S, INT8 KV, `--tensor-parallel` and `--spec mtp`, two sequences of 262,144 positions
+  start this way.
 
 Drafts the engine chose itself (no `--spec`) are dropped first where they do not fit, and the
 context store is shared only where the sequences' own positions do not fit without them; with

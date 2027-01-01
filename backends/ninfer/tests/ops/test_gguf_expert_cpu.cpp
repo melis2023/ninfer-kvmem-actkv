@@ -17,6 +17,7 @@
 #define GGML_COMMON_IMPL_CPP
 #include "core/qtype.h"
 #include "ggml-common.h"
+#include "largest_error.h"
 #include "ops/ternary_blocks.h"
 
 #include <algorithm>
@@ -821,7 +822,7 @@ void check(const Matrix& m, int tokens, std::mt19937& rng) {
             error += (double(y[i]) - oracle[i]) * (double(y[i]) - oracle[i]);
             norm += oracle[i] * oracle[i];
             peak  = std::max(peak, std::abs(oracle[i]));
-            worst = std::max(worst, std::abs(double(y[i]) - oracle[i]));
+            ninfer::test::keep_largest(worst, std::abs(double(y[i]) - oracle[i]));
         }
         const double relative = std::sqrt(error / norm);
         std::cout << gguf_cpu_backend_name(backend) << " format " << int(m.format) << " "
@@ -906,7 +907,7 @@ void check_silu(std::mt19937& rng) {
             require(got == 0 && std::signbit(got), "SiLU past e^-x's range");
             continue;
         }
-        worst = std::max(worst, ulps(got, exact));
+        ninfer::test::keep_largest(worst, ulps(got, exact));
     }
     std::cout << "silu: " << x.size() << " values, worst " << worst << " ulp\n";
     require(worst <= 4, "SiLU strays from FP64");
@@ -945,7 +946,7 @@ void check_silu(std::mt19937& rng) {
         }
         if (std::abs(exact) < 1e-30) { continue; }
         const double bound = 4 * std::abs(2 * u) + 8;
-        gelu_worst = std::max(gelu_worst, ulps(got, exact) / bound);
+        ninfer::test::keep_largest(gelu_worst, ulps(got, exact) / bound);
     }
     std::cout << "gelu_tanh: worst " << gelu_worst << " of the bound\n";
     require(gelu_worst <= 1, "GELU strays from FP64");

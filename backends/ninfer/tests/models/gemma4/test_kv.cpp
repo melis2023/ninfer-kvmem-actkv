@@ -9,6 +9,7 @@
 #include "../../ops/kv_cache_e8_root_host.h"
 #include "../../ops/kv_cache_lloyd4_oracle.h"
 #include "core/device_buffer.h"
+#include "largest_error.h"
 #include "models/gemma4/kernels.h"
 #include "models/gemma4/kv_format.h"
 
@@ -310,7 +311,8 @@ void run(const Case& c, std::mt19937& rng) {
                     const auto x = decoded(int(pi), s, h, pos);
                     for (int i = 0; i < d; ++i) {
                         const double g = __half2float(got[(std::size_t(h) * n + pos) * d + i]);
-                        worst = std::max(worst, std::abs(g - x[i]) / (1.0 + std::abs(x[i])));
+                        ninfer::test::keep_largest(worst,
+                                                   std::abs(g - x[i]) / (1.0 + std::abs(x[i])));
                     }
                 }
             }
@@ -347,7 +349,7 @@ void run(const Case& c, std::mt19937& rng) {
                 const auto x = scratch.row(sc, ss, 0, h, r);
                 for (int i = 0; i < d; ++i) {
                     const double g = __half2float(got[(std::size_t(h) * 64 + r) * d + i]);
-                    worst = std::max(worst, std::abs(g - x[i]) / (1.0 + std::abs(x[i])));
+                    ninfer::test::keep_largest(worst, std::abs(g - x[i]) / (1.0 + std::abs(x[i])));
                 }
             }
         }

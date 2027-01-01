@@ -24,6 +24,7 @@
 #include "core/device_buffer.h"
 #include "core/expert_delivery.h"
 #include "core/qtype.h"
+#include "largest_error.h"
 #include "models/hy4_flash/cpu_experts.h"
 #include "models/hy4_flash/kernels.h"
 #include "ninfer/ops/ngram_rows.h"
@@ -70,7 +71,7 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<double>& b) {
     require(a.size() == b.size(), "size mismatch in max_abs_diff");
     double worst = 0.0;
     for (std::size_t i = 0; i < a.size(); ++i) {
-        worst = std::max(worst, std::abs(double(a[i]) - b[i]));
+        ninfer::test::keep_largest(worst, std::abs(double(a[i]) - b[i]));
     }
     return float(worst);
 }
@@ -600,8 +601,8 @@ void test_decode_attention(bool sliding, std::mt19937& rng, cudaStream_t stream)
             d_out.copy_to_host(out.data(), out.size() * 2);
             double worst = 0.0;
             for (std::size_t i = 0; i < out.size(); ++i) {
-                const double apart = std::abs(double(__bfloat162float(out[i])) - want[i]);
-                worst              = apart <= worst ? worst : apart; // a NaN stays
+                ninfer::test::keep_largest(worst,
+                                           std::abs(double(__bfloat162float(out[i])) - want[i]));
             }
             const std::string what = std::string("mla_attention ") +
                                      (sliding ? "sliding" : "sparse") + ", " +

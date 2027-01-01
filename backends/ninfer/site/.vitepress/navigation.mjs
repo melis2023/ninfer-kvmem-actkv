@@ -56,6 +56,7 @@ export const sidebar = [
     ['Request scheduling', 'scheduling'],
     ['Context cache', 'context-cache'],
     ['Logs and timing', 'request-logs'],
+    ['Expert map', 'expert-map'],
     ['Monitor and watchdog', '/tools/monitor/']
   ]),
   group('Model families', [

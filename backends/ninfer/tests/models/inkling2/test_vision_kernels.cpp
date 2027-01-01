@@ -16,6 +16,7 @@
 // a step where the FP32 arithmetic lands on the other side of a rounding boundary. Values that only
 // move and round (merge) must match bit for bit.
 
+#include "largest_error.h"
 #include "models/inkling2/vision_kernels.h"
 
 #include <cuda_bf16.h>
@@ -127,7 +128,7 @@ struct Tally {
 struct Relative {
     double worst = 0.0;
     void add(double got, double want) {
-        worst = std::max(worst, std::fabs(got - want) / (std::fabs(want) + 1.0));
+        ninfer::test::keep_largest(worst, std::fabs(got - want) / (std::fabs(want) + 1.0));
     }
 };
 
@@ -267,7 +268,7 @@ void residual(int rows, std::mt19937& rng) {
         const double bound = std::ldexp(std::fabs(h0[k]) + 2.0 * std::fabs(add) +
                                             std::fabs(double(bias[c]) * scale[c]) + 1e-30,
                                         -23);
-        worst = std::max(worst, std::fabs(got[k] - want) / bound);
+        ninfer::test::keep_largest(worst, std::fabs(got[k] - want) / bound);
     }
     report(worst <= 2.0, "residual " + std::to_string(rows) + " rows: " + num(worst) +
                              " of the FP32 bound");

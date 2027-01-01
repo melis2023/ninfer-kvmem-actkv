@@ -1,15 +1,20 @@
 #pragma once
 
-// Products of GGUF block matrices (QType::GGUF_*, QuantLayout::GgufBlocks). Every product quantizes
-// its activation to ggml's q8_1 exactly as llama.cpp does -- that is the format's arithmetic, so it
-// happens whatever the Use's policy says -- and accumulates in FP32: ggml's vector kernel through
-// eight columns (PTQ1_0's own kernels through gguf::vector_columns), its integer tensor-core kernel
-// above.
+// The products of a model whose matrices keep a format each: ggml's blocks, BF16 or OrbitQuant's STQ
+// tiles. gguf_project, gguf_linear, gguf_linear_add, gguf_swiglu, gguf_embedding and table_rows take
+// any mix of them (block_product_format), so a family that multiplies through them runs all three.
 //
-// A mixed-format GGUF keeps some matrices in BF16 (or F16, stored as BF16). gguf_project, gguf_linear,
-// gguf_linear_add, gguf_swiglu, gguf_embedding and table_rows take those too: a BF16 matrix multiplies
-// the BF16 activation as ops::linear does, unquantized. The functions that take only a quantized
-// activation (gguf_vector_project) do not.
+// - A GGUF product quantizes its activation to ggml's q8_1 exactly as llama.cpp does -- that is the
+//   format's arithmetic, so it happens whatever the Use's policy says -- and accumulates in FP32:
+//   ggml's vector kernel through eight columns (PTQ1_0's own kernels through gguf::vector_columns),
+//   its integer tensor-core kernel above. Scaled Hadamard projections (required for TQ1_G) have
+//   their own FP32 path in scaled_hadamard.h.
+// - A BF16 matrix (a mixed-format GGUF's, F16 stored as BF16) multiplies the BF16 activation as
+//   ops::linear does, unquantized.
+// - An STQ matrix turns the BF16 activation into its basis (Weight::rpbh) and quantizes it to INT8
+//   (stq/orbit_linear.h); consecutive STQ products of one basis share that.
+//
+// The functions that take only a q8_1 activation (gguf_vector_project) run GGUF matrices alone.
 
 #include "core/arena.h"
 #include "core/graph_branch.h"
@@ -27,14 +32,12 @@
 namespace ninfer::ops::detail {
 
 [[nodiscard]] gguf::GgmlType gguf_type(QType format);
+[[nodiscard]] bool gguf_or_bf16(QType format) noexcept;
 
 // Throws unless `w` is a resident GGUF matrix over whole blocks.
 void require_gguf(const Weight& w, const char* label);
 
-// Whether a GGUF family runs a matrix of this format: a GGUF block format or BF16.
-[[nodiscard]] bool gguf_or_bf16(QType format) noexcept;
-
-// Whether the GGUF product path runs a matrix of this format: a GGUF block format, BF16 or STQ.
+// Whether gguf_project runs a matrix of this format: a GGUF block format, BF16 or STQ.
 [[nodiscard]] bool block_product_format(QType format) noexcept;
 // Stored bytes of one row of `w`, in any of those formats, without an STQ row's norm.
 [[nodiscard]] std::int64_t row_bytes(const Weight& w);
@@ -47,7 +50,7 @@ enum class GgufEpilogue {
     GateProduct, // out = silu(gate) * (W x), gate an FP32 plane of the same rows
 };
 
-// One GGUF matrix and where its rows land: rows [row, row + weight->n) of `out` (BF16 [R,T]) or,
+// One matrix and where its rows land: rows [row, row + weight->n) of `out` (BF16 [R,T]) or,
 // with `f32`, of an FP32 plane with `f32_rows` rows per column.
 struct GgufProduct {
     const Weight* weight  = nullptr;
@@ -83,7 +86,9 @@ struct GgufShape {
 // Within a scope on the calling thread, a gguf_project or gguf_swiglu of more than
 // gguf::vector_columns and at most gguf::kWideVectorColumns columns takes the vector kernel's wide
 // form, which gives every column the bits of a call of that column alone (a decode step), in place of
-// the matrix kernel: an exact verification of many drafts. Every block type but PTQ1_0.
+// the matrix kernel: an exact verification of many drafts. Every block type but PTQ1_0. A Q6 weight
+// of a shape with a table takes a form of its one-column route there (linear_columns_alone), and a
+// Q8 weight the rows kernel.
 class GgufColumnsAlone {
 public:
     explicit GgufColumnsAlone(bool on);
@@ -96,6 +101,9 @@ private:
 };
 [[nodiscard]] bool gguf_columns_alone();
 
+// A matrix with a multiplier of its own (Weight::multiplier) multiplies its sums by it before the
+// epilogue, here and in the functions below that take a Weight.
+//
 // Runs every product against one BF16 activation x [K,T], quantizing x once per activation layout
 // (and once more per distinct input gather). A caller that already holds x's vector activation
 // (gguf::quantize_vector_activation of x without a gather, transposed where
@@ -150,8 +158,8 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
 // Gather of token-table rows: out[:, i] = W[ids[i], :] as BF16.
 void gguf_embedding(const Weight& table, const Tensor& ids, Tensor& out, cudaStream_t stream);
 
-// Rows ids[0, n) of a GGUF or BF16 table, `stride` values apart: every value exact in FP32, or in
-// BF16.
+// Rows ids[0, n) of a table in any format of block_product_format, `stride` values apart: a GGUF or
+// BF16 table's values exact in FP32, an STQ one's turned back out of its basis, or either in BF16.
 void table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, float* out,
                 std::int64_t stride, cudaStream_t stream);
 void table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, __nv_bfloat16* out,

@@ -27,6 +27,7 @@
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "models/muse_glimmer/kernels.h"
 #include "models/muse_glimmer/kv_format.h"
 #include "ninfer/ops/linear.h"
@@ -344,7 +345,7 @@ void fractional_int8_case() {
                 power += dot * scale * dot * scale;
                 same &= bf(rounded[at]) == bf(__float2bfloat16(actual[at]));
             }
-            worst = std::max(worst, std::sqrt(error / power));
+            ninfer::test::keep_largest(worst, std::sqrt(error / power));
         }
         report(same && worst < 2e-6, "fractional Q4 INT8 N=" + std::to_string(n) +
                                          " K=" + std::to_string(k) + " T=" + std::to_string(t) +
@@ -392,7 +393,7 @@ void embed_case(bool exact, std::mt19937& rng) {
         const double inv = 1.0 / std::sqrt(sq / k + 1e-5);
         for (int j = 0; j < k; ++j) {
             const std::size_t at = std::size_t(i) * k + j;
-            worst_h              = std::max(worst_h, std::fabs(h[at] - e[j] * inv));
+            ninfer::test::keep_largest(worst_h, std::fabs(h[at] - e[j] * inv));
             const bool ok        = exact ? bf(raw[at]) == e[j] : near_bf16(bf(raw[at]), e[j]);
             wrong_raw += ok ? 0 : 1;
         }
@@ -428,7 +429,8 @@ void bf16_embed_case(std::mt19937& rng) {
         for (int j = 0; j < k; ++j) { sq += double(bf(ref[j])) * bf(ref[j]); }
         const double inv = 1.0 / std::sqrt(sq / k + 1e-5);
         for (int j = 0; j < k; ++j) {
-            worst = std::max(worst, std::fabs(h[std::size_t(i) * k + j] - bf(ref[j]) * inv));
+            ninfer::test::keep_largest(worst,
+                                       std::fabs(h[std::size_t(i) * k + j] - bf(ref[j]) * inv));
         }
     }
     report(exact && worst < 2e-5, "embed BF16 table h max err " + num(worst));
@@ -457,7 +459,7 @@ void norm_case(bool gain, std::mt19937& rng) {
         for (int j = 0; j < kHidden; ++j) {
             const std::size_t at = std::size_t(i) * kHidden + j;
             const double want    = x[at] * inv * (gain ? w[j] : 1.0);
-            worst                = std::max(worst, std::fabs(f[at] - want) / (std::fabs(want) + 1.0));
+            ninfer::test::keep_largest(worst, std::fabs(f[at] - want) / (std::fabs(want) + 1.0));
             wrong += near_bf16(bf(out[at]), want) ? 0 : 1;
         }
     }
@@ -543,9 +545,10 @@ void tail_case(bool ablate, std::mt19937& rng, bool lora = false) {
         const double next_inv = 1.0 / std::sqrt(hq / kHidden + 1e-5);
         for (int j = 0; j < kHidden; ++j) {
             const std::size_t at = std::size_t(i) * kHidden + j;
-            worst_h = std::max(worst_h, std::fabs(got_h[at] - hh[j]) / (std::fabs(hh[j]) + 1.0));
+            ninfer::test::keep_largest(worst_h,
+                                       std::fabs(got_h[at] - hh[j]) / (std::fabs(hh[j]) + 1.0));
             const double want = hh[j] * next_inv * next[j];
-            worst_f           = std::max(worst_f, std::fabs(f[at] - want) / (std::fabs(want) + 1.0));
+            ninfer::test::keep_largest(worst_f, std::fabs(f[at] - want) / (std::fabs(want) + 1.0));
             wrong += near_bf16(bf(out[at]), want) ? 0 : 1;
         }
     }
@@ -626,7 +629,7 @@ void qkv_case(bool rotate, int ring, const std::vector<int>& positions, std::mt1
             for (int i = 0; i < kD; ++i) {
                 const double e   = expect(row + h * kD, kQScale, positions[token], i);
                 const double got = q[(std::size_t(token) * kQuery + h) * kD + i];
-                worst_q          = std::max(worst_q, std::fabs(got - e) / (std::fabs(e) + 4e-2));
+                ninfer::test::keep_largest(worst_q, std::fabs(got - e) / (std::fabs(e) + 4e-2));
             }
         }
         const int slot = ring != 0 ? at_slot[token] % ring : at_slot[token];
@@ -634,7 +637,8 @@ void qkv_case(bool rotate, int ring, const std::vector<int>& positions, std::mt1
             const std::size_t at = seq[token] * seq_stride + h * head_stride + std::size_t(slot) * kD;
             for (int i = 0; i < kD; ++i) {
                 const double e = expect(row + (kQuery + h) * kD, 1.0, positions[token], i);
-                worst_k = std::max(worst_k, std::fabs(__half2float(kk[at + i]) - e) / (std::fabs(e) + 1e-1));
+                ninfer::test::keep_largest(worst_k, std::fabs(__half2float(kk[at + i]) - e) /
+                                                        (std::fabs(e) + 1e-1));
                 const float v = row[(kQuery + kKv + h) * kD + i];
                 wrong_v += __half2float(vv[at + i]) != __half2float(__float2half(v)) ? 1 : 0;
             }

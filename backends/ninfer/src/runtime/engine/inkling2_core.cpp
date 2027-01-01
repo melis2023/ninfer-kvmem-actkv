@@ -336,6 +336,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
+    executor.expert_map         = hybrid.map;
     // An image of `budget` cells has 2 x 2 patches each.
     executor.vision_max_patches = 4 * vision_budget;
     // The full-attention blocks carry no rotation and the sliding ones never rotate a distance past

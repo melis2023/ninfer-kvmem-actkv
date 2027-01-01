@@ -1,9 +1,11 @@
+#include "expert_map_file.h"
 #include "models/qwen4_exp/hybrid_experts.h"
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
+#include "largest_error.h"
 #include "ops/op_tester.h"
 
 #include <array>
@@ -140,12 +142,16 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
     }
     const auto slot = gate.bytes() + up.bytes() + down.bytes(); // all planes are 256-byte multiples
     std::atomic<bool> stall{false}, entered{false}, cancelled{false};
+    const auto map_path = ninfer::test::expert_map_path();
+    ExpertMaps maps(map_path, std::vector<ExpertMaps::Layer>{{0, std::size_t(E)}});
+    std::vector<std::uint64_t> routed(E); // by expert, every observed call's
     HybridExperts hybrid(device, {layer}, 17, cached * slot,
                           {.dma_share = share, .cpu_threads = 3, .adaptive_cache = adaptive}, [&] {
         if (!stall.load()) { return; }
         entered.store(true);
         while (!cancelled.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
     }, mapped);
+    hybrid.map_routes(&maps);
     require(hybrid.cache_bytes(0) == cached * slot, "hybrid cache ignored its byte budget");
     if (grown) {
         // The new slots take the most routed experts the cache lacks; the products below read them.
@@ -231,13 +237,16 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
             if (direct && tokens == 1 && repeat == 0) {
                 require(hybrid.stats().hits == 4, "initial cache ignored the routing profile");
             }
-            expected_routes += TOP * tokens * ((repeat && tokens == 1) ? 2 : 1);
+            const int calls = (repeat && tokens == 1) ? 2 : 1;
+            expected_routes += TOP * tokens * calls;
+            for (const auto e : ids) { routed[e] += calls; }
             dy.copy_to_host(actual.data(), dy.bytes);
             double error = 0, norm = 0, peak = 0, max_error = 0;
             for (std::size_t i = 0; i < actual.size(); ++i) {
                 const double delta = actual[i] - expected[i];
                 error += delta * delta; norm += expected[i] * expected[i];
-                peak = std::max(peak, std::abs(expected[i])); max_error = std::max(max_error, std::abs(delta));
+                peak = std::max(peak, std::abs(expected[i]));
+                ninfer::test::keep_largest(max_error, std::abs(delta));
             }
             const double relative = std::sqrt(error / norm), gross = max_error / peak;
             require(std::isfinite(relative) && relative < (a8 ? 0.04 : 0.001), "hybrid FP64 relative error");
@@ -280,6 +289,17 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
     require(hybrid.stats().routes == expected_routes, "hybrid route accounting differs");
     require(hybrid.stats().routes == hybrid.stats().hits + hybrid.stats().cpu_routes + hybrid.stats().dma_routes,
             "hybrid route partition does not cover every routed expert");
+    const ninfer::test::ExpertMapFile map(map_path);
+    const auto served = map.sums();
+    require(served[0] == hybrid.stats().hits &&
+                served[1] == hybrid.stats().dma_routes + hybrid.stats().cpu_routes &&
+                map.routes() == hybrid.stats().routes && served[2] == hybrid.stats().cpu_routes,
+            "the expert map's sums differ from the hybrid's counts");
+    for (int e = 0; e < E; ++e) {
+        const auto by = map.of(0, e);
+        require(by[0] + by[1] == routed[e] && by[2] <= by[1],
+                "the expert map counts an expert's routes wrong");
+    }
     require((share < 1) == (hybrid.stats().cpu_routes > 0), "hybrid did not execute its selected CPU share");
     require(hybrid.stats().dma_routes > 0, "hybrid did not stream uncached prefill experts");
     if (cached) { require(hybrid.stats().hits > 0, "hybrid never read its resident cache"); }

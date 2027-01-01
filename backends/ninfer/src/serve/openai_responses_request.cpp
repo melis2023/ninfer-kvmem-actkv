@@ -836,7 +836,7 @@ parse_function_tool(const Json& item, std::optional<std::string> wire_namespace,
     parsed.canonical                    = {{"type", "function"},
                                            {"name", identity.name},
                                            {"parameters", parameters},
-                                           {"strict", parsed.definition.strict}};
+                                           {"strict", parsed.definition.strict.value_or(false)}};
     if (!function_description.empty()) {
         parsed.canonical["description"] = std::move(function_description);
     }

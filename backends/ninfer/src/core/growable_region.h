@@ -88,6 +88,9 @@ public:
         // Back every mapped granule with pinned Host NUMA memory from the outset. Intended for
         // long-lived KV arrays that are explicitly staged into device memory before attention.
         bool host_vmm = false;
+        // The size of a granule, a multiple of the device's: larger ones map faster, but come from
+        // the device and go back to it, past any exchange. 0 is the device's own.
+        std::size_t granule = 0;
     };
 
     GrowableRegion() noexcept = default;
@@ -102,6 +105,7 @@ public:
     [[nodiscard]] void* data() const noexcept { return reinterpret_cast<void*>(base_); }
     [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
     [[nodiscard]] std::size_t granule() const noexcept { return granule_; }
+    [[nodiscard]] int device() const noexcept { return options_.device; }
     [[nodiscard]] std::size_t mapped_bytes() const noexcept { return mapped_ * granule_; }
     [[nodiscard]] explicit operator bool() const noexcept { return base_ != 0; }
 

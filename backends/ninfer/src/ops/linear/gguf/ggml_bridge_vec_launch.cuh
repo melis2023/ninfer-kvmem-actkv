@@ -8,9 +8,29 @@
 
 #include "../../common/silu.h"
 
+#include <array>
+#include <atomic>
 #include <cstring>
 
 namespace ninfer::ops::gguf::detail {
+
+// One cache per kernel specialization. A block's register and shared memory limits belong
+// to the active card, including when a single thread switches between tensor-parallel ranks.
+class VectorOccupancy {
+    std::array<std::atomic<int>, kMaxBridgeDevices> resident_{};
+
+public:
+    int blocks_per_sm(const DeviceFacts& device, const void* kernel, int threads) {
+        auto& slot = resident_[device.ordinal];
+        if (const int known = slot.load(std::memory_order_relaxed)) return known;
+        int blocks = 0;
+        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, 0),
+              "vector occupancy");
+        blocks = blocks > 0 ? blocks : 1;
+        slot.store(blocks, std::memory_order_relaxed);
+        return blocks;
+    }
+};
 
 // An NVFP4 scale byte as ggml-quants.c's ggml_ue4m3_to_fp32 decodes it: half the UE4M3 value (the
 // E2M1 table kvalues_mxfp4 holds doubled values), 0 and 0x7F standing for zero. The converters
@@ -42,7 +62,15 @@ struct VecStore {
     const float* gate;
     std::int64_t gate_column_stride;
     int activation; // GateActivation of the gate product and of a fused [gate; up] product
+    // Multiplies every sum: the products of kMultiplied types and store_plane_kernel read it.
+    float scale = 1.0f;
 };
+
+// Whether the kernels of `type` apply a matrix's or an expert's own multipliers (VecStore::scale,
+// MoeVecArgs::scales, MoeDecodeUpArgs::scales): NVFP4 matrices alone carry them, and the other
+// formats' kernels hold no code for them.
+template <ggml_type type>
+inline constexpr bool kMultiplied = type == GGML_TYPE_NVFP4;
 
 struct VecArgs {
     const std::uint8_t* weight;
@@ -55,6 +83,9 @@ struct VecArgs {
     // Set by the launch: the launch is a programmatic dependent (core/pdl_arch.cuh), whose blocks
     // read their first rows' weight into L2 before they wait.
     bool prefetch = false;
+    // -1 uses the ordinary route. An exact-width trial can override it
+    // for a single dense product. The device never consults this field.
+    std::int8_t schedule = -1;
     // Set by a launch of more than 8 columns (vec_rows' wide form, ggml_bridge_vec.cuh): the
     // product's columns.
     int columns = 0;
@@ -86,6 +117,9 @@ struct MoeVecArgs {
     const float* weights;
     const float* gate;
     int activation; // GateActivation of `gate` and of the fused form
+    // FP32 [experts][3] by expert id when given, kMultiplied types and the fused form only: the gate
+    // and up sums are multiplied by entries 0 and 1.
+    const float* scales;
 };
 
 template <ggml_type type>
@@ -96,6 +130,8 @@ template <ggml_type type>
 void moe_decode_down_launch(const MoeDecodeDownArgs& args, int chunk, cudaStream_t stream);
 template <ggml_type type>
 void moe_decode_prep_launch(const MoeDecodePrepArgs& args, cudaStream_t stream);
+template <ggml_type type>
+bool moe_decode_wide_fits(int width);
 
 // Whether slice_dequantize serves the type (every type but IQ1_M and PTQ1_0).
 template <ggml_type type>

@@ -443,7 +443,63 @@ private:
     std::size_t parts_left_ = 100000;
 };
 
-Contract::Tool compile_tool_contract(const Json& definition) {
+// Strict mode closes an object whose schema has no additionalProperties and an array whose schema
+// has no items. In a schema that was not written for it, a value whose schema declares nothing of
+// its contents stays open, as JSON Schema has it. Empty `properties` declare nothing, except the
+// parameters' own (`parameters`): such a tool takes none.
+void keep_open_values_open(Json& schema, bool parameters = false) {
+    if (!schema.is_object()) { return; }
+    for (const char* key : {"properties", "$defs", "definitions"}) {
+        const auto parts = schema.find(key);
+        if (parts == schema.end() || !parts->is_object()) { continue; }
+        for (auto& [name, part] : parts->items()) { keep_open_values_open(part); }
+    }
+    for (const char* key : {"anyOf", "oneOf", "allOf", "prefixItems"}) {
+        const auto parts = schema.find(key);
+        if (parts == schema.end() || !parts->is_array()) { continue; }
+        for (Json& part : *parts) { keep_open_values_open(part); }
+    }
+    for (const char* key : {"items", "additionalProperties"}) {
+        if (const auto part = schema.find(key); part != schema.end()) {
+            keep_open_values_open(*part);
+        }
+    }
+    const auto type  = schema.find("type");
+    const auto takes = [&](const char* name) {
+        return type != schema.end() &&
+               (*type == name ||
+                (type->is_array() && std::ranges::find(*type, Json(name)) != type->end()));
+    };
+    const bool object = takes("object"), array = takes("array");
+    const auto declared = schema.find("properties");
+    if (object && !schema.contains("additionalProperties") &&
+        (declared == schema.end() ||
+         (!parameters && declared->is_object() && declared->empty()))) {
+        schema["additionalProperties"] = true;
+    }
+    if (array && !schema.contains("items") && !schema.contains("prefixItems")) {
+        schema["items"] = Json::object();
+    }
+}
+
+// Makes a tool strict that does not say whether it is. It stays as declared where its schema
+// declares no parameters or has no grammar.
+void make_strict(Contract::Tool& tool, const Json& parameters) {
+    constexpr std::array declaring{"properties", "additionalProperties", "$ref",
+                                   "anyOf",      "oneOf",                "allOf"};
+    if (std::ranges::none_of(declaring, [&](const char* key) { return parameters.contains(key); })) {
+        return;
+    }
+    Json schema = parameters;
+    keep_open_values_open(schema, /*parameters=*/true);
+    tool.schema_json = schema.dump();
+    try {
+        tool.strict = text::has_strict_grammar(strict_tool_parameters_schema(tool));
+    } catch (const std::invalid_argument&) {}
+    if (!tool.strict) { tool.schema_json.clear(); }
+}
+
+Contract::Tool compile_tool_contract(const Json& definition, StrictTools strict_tools) {
     Contract::Tool contract;
     if (!definition.is_object()) { return contract; }
     const auto function = definition.find("function");
@@ -454,13 +510,19 @@ Contract::Tool compile_tool_contract(const Json& definition) {
 
     const auto strict = function->find("strict");
     const auto schema = function->find("parameters");
-    contract.strict   = strict != function->end() && strict->is_boolean() && strict->get<bool>();
+    const bool says   = strict != function->end() && strict->is_boolean();
+    contract.strict   = says && strict->get<bool>();
+    contract.declared_strict = contract.strict;
     if (contract.strict) {
         contract.schema_json = schema != function->end() && schema->is_object()
                                    ? schema->dump()
                                    : std::string(R"({"type":"object","properties":{}})");
     }
     if (schema == function->end() || !schema->is_object()) { return contract; }
+    if (!contract.strict && (strict_tools == StrictTools::All ||
+                             (strict_tools == StrictTools::Unset && !says))) {
+        make_strict(contract, *schema);
+    }
     Parameters parameters = SchemaReader(*schema).parameters();
     const auto required    = schema->find("required");
     const auto is_required = [&](const std::string& name) {
@@ -503,8 +565,8 @@ bool same_contract(const Contract::Tool& lhs, const Contract::Tool& rhs) {
     return true;
 }
 
-void append_tool_contract(Contract& contracts, const Json& definition) {
-    Contract::Tool compiled = compile_tool_contract(definition);
+void append_tool_contract(Contract& contracts, const Json& definition, StrictTools strict_tools) {
+    Contract::Tool compiled = compile_tool_contract(definition, strict_tools);
     if (compiled.name.empty()) { return; }
     const auto existing =
         std::find_if(contracts.tools.begin(), contracts.tools.end(),
@@ -517,6 +579,7 @@ void append_tool_contract(Contract& contracts, const Json& definition) {
     if (!same_contract(*existing, compiled)) {
         existing->parameters.clear();
         existing->unambiguous = false;
+        existing->strict      = existing->declared_strict;
         return;
     }
     for (std::size_t i = 0; i < compiled.parameters.size(); ++i) {
@@ -1738,7 +1801,7 @@ const ToolCallOutputContract::Tool* declared_tool(std::string_view name,
 
 std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,
-                                std::string_view forced_tool_name) {
+                                std::string_view forced_tool_name, StrictTools strict_tools) {
     if (!enabled) { return {}; }
     auto contract                    = std::make_shared<ToolCallOutputContract>();
     contract->enforce_declared_names = true;
@@ -1746,7 +1809,9 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
     contract->tools.reserve(tool_jsons.size());
     for (const std::string& tool_json : tool_jsons) {
         const Json definition = Json::parse(tool_json, nullptr, false);
-        if (!definition.is_discarded()) { append_tool_contract(*contract, definition); }
+        if (!definition.is_discarded()) {
+            append_tool_contract(*contract, definition, strict_tools);
+        }
     }
     return contract;
 }
@@ -2035,6 +2100,11 @@ std::string structured_tool_call_format(const ToolCallOutputContract& contract) 
         elements.push_back(Json{{"type", "star"}, {"content", call}});
     }
     return Json{{"type", "sequence"}, {"elements", std::move(elements)}}.dump();
+}
+
+bool declares_strict_tools(const ToolCallOutputContract& contract) noexcept {
+    return std::any_of(contract.tools.begin(), contract.tools.end(),
+                       [](const auto& tool) { return tool.declared_strict; });
 }
 
 bool has_strict_tools(const ToolCallOutputContract& contract) noexcept {

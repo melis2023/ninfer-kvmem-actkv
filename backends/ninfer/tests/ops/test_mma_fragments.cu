@@ -9,6 +9,7 @@
 // instruction exists (Ada sm_89 and Blackwell, which mma.cuh reaches through its block-scale form)
 // and is skipped elsewhere; its operands are finite-only, since e4m3fn has no infinity and its
 // top two encodings are NaN.
+#include "largest_error.h"
 #include "ops/common/mma.cuh"
 #include "ops/common/mma_u8s8.cuh"
 #include "ops/op_tester.h"
@@ -362,7 +363,7 @@ int check_case(const Case& test, int tiles, std::mt19937& rng) {
                 const double bound = unit * magnitude +
                                      (test.kind == Kind::f16_f16acc ? std::ldexp(1.0, -24) : 1e-38);
                 const double error = std::fabs(got - expected);
-                if (magnitude > 0.0) { worst = std::fmax(worst, error / magnitude); }
+                if (magnitude > 0.0) { ninfer::test::keep_largest(worst, error / magnitude); }
                 if (error > bound && ++failures <= 8) {
                     std::cerr << test.name << " tile " << tile << " (" << row << "," << col
                               << "): " << got << " expected " << expected << " |error| " << error

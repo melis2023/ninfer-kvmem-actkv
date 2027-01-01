@@ -46,9 +46,10 @@ void install_device_route_profile(std::shared_ptr<const DeviceRouteProfile> prof
 
 // device_route_schedule(), the schedule the current device's profile names for a key and width, is
 // declared in ops/common/device_route_lookup.h.
-// Whether device_route_schedule() answers for `key` at `width` from a measurement: a band of the
-// current device's profile reaches the width, or a DeviceRouteForce names the key.
-[[nodiscard]] bool device_route_measured(std::string_view key, std::int32_t width);
+// Whether device_route_schedule() answers `schedule` for `key` at some width of first..last, which
+// a workspace plan asks of the widths it covers.
+[[nodiscard]] bool device_route_takes(std::string_view key, std::string_view schedule,
+                                      std::int32_t first, std::int32_t last);
 
 // Calibration times candidate schedules with the compiled routes bypassed: while a scope is alive,
 // device_route_schedule() answers `schedule` for `key` whatever the installed profile says.

@@ -15,6 +15,7 @@
 #include "core/expert_route_bias.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "models/deepseek_v41/kernels.h"
 #include "models/flint/kernels.h"
 #include "models/gemma4/kernels.h"
@@ -176,9 +177,9 @@ void compare(Tally& tally, const std::vector<int>& ids, const std::vector<float>
     }
     for (int k = 0; k < top_k; ++k) {
         const double want = biased.weights[k];
-        tally.weight_error =
-            std::max(tally.weight_error, std::abs(double(weights[t * top_k + k]) - want) /
-                                             std::max(std::abs(want), 1e-6));
+        ninfer::test::keep_largest(tally.weight_error,
+                                   std::abs(double(weights[t * top_k + k]) - want) /
+                                       std::max(std::abs(want), 1e-6));
     }
 }
 void report_tally(const Tally& tally, int tokens, const std::string& what,

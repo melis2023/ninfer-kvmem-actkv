@@ -130,6 +130,7 @@ struct TextConfig {
     float rope_theta                     = 0;
     float partial_rotary_factor          = 0;
     std::array<std::uint32_t, 3> mrope_section{};
+    float yarn_factor = 1; // the checkpoint's own YaRN, over max_position_embeddings
     std::uint32_t indexer_n_heads        = 0;
     std::uint32_t indexer_head_dim       = 0;
     std::uint32_t indexer_compress_ratio = 0;

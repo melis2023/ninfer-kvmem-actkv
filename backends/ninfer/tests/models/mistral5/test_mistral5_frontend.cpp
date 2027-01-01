@@ -1045,6 +1045,26 @@ void test_call_grammars() {
                "a tool without strict takes any arguments");
     }
     {
+        // PromptOptions::strict_tools: a tool without strict is strict too, but not where two
+        // definitions of its name disagree.
+        const auto constrained = [&](std::vector<std::string> tools) {
+            auto input                 = weather_prompt(std::move(tools));
+            input.options.strict_tools = ninfer::StrictTools::Unset;
+            return frontend.make_output_session(frontend.prepare(std::move(input)), {}, {}, {}, {})
+                .grammar_state();
+        };
+        const std::string unsaid =
+            R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"],"additionalProperties":false}}})";
+        const std::string other =
+            R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"town":{"type":"string"}}}}})";
+        const auto grammar = constrained({unsaid});
+        expect(grammar != nullptr && admits(grammar, bytes("Hi"), kEos) &&
+                   !admits(grammar, after(R"({")"), kSpecials + 'z') &&
+                   !admits(grammar, after(R"({"city":"Oslo","days":)"), kSpecials + '"'),
+               "strict_tools: arguments under the schema");
+        expect(constrained({unsaid, other}) == nullptr, "strict_tools: ambiguous tools stay free");
+    }
+    {
         // A forced strict call starts in its arguments.
         const auto grammar =
             frontend

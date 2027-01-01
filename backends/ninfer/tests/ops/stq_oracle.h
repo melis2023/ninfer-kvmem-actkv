@@ -8,6 +8,7 @@
 
 #include "core/weight.h"
 #include "core/weight_view.h"
+#include "largest_error.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -181,7 +182,7 @@ inline int transform_definition(std::mt19937& rng) {
             sum += x[std::size_t(b.permutation[from])] * b.signs[from] *
                    ((std::popcount((i % 32) & j) & 1) ? -1.0 : 1.0);
         }
-        worst = std::max(worst, std::fabs(sum / std::sqrt(32.0) - fast[i]));
+        ninfer::test::keep_largest(worst, std::fabs(sum / std::sqrt(32.0) - fast[i]));
     }
     if (worst < 1e-12) { return 0; }
     std::cerr << "the oracle's Hadamard transform misses its definition by " << worst << '\n';

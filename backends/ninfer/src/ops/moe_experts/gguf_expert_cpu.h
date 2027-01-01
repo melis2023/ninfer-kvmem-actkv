@@ -1,9 +1,11 @@
 #pragma once
 
 // Host-resident GGUF routed experts computed on the CPU, from the same stored blocks the GPU reads:
-// Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
-// IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4. The Program splits a layer's missing experts between
-// copies to the GPU and these products; it owns the threads, the activations and the weighted merge.
+// Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M,
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, NVFP4, Agention's trellis types and TernaryNet's
+// T3_2 and P5_1 (each expert in its own of the two). The Program splits a layer's missing experts
+// between copies to the GPU and these products; it owns the threads, the activations and the
+// weighted merge.
 //
 // Arithmetic: the GPU's decode products (ggml_bridge_vec.cuh), bit for bit. The activation is
 // quantized as ggml's q8_1, the GPU's way: per 32 values d = amax / 127, codes round(v / d) (halves
@@ -24,8 +26,8 @@
 // ... are added in turn to the partial sum of lane s mod 32, and the 32 partial sums meet as in a
 // warp's butterfly (lane l with l + 16, then + 8, + 4, + 2, + 1). The middle
 // silu(gate . x) * (up . x) (or gelu_tanh) uses ops/common/silu.h and is rounded to BF16 before it
-// is quantized for the down product, as the GPU stores it. These translation units build without floating-point
-// contraction, so no step fuses unless written as a fused multiply-add.
+// is quantized for the down product, as the GPU stores it. These translation units build without
+// floating-point contraction, so no step fuses unless written as a fused multiply-add.
 
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -37,11 +39,13 @@
 
 namespace ninfer::ops {
 
-// AVX2 (with FMA and F16C) takes its integer dots by vpmaddubsw and vpmaddwd; AvxVnni and
-// Avx512Vnni run the same AVX2 code with one vpdpbusd per dot instead, from AVX-VNNI or from
-// AVX512-VNNI with AVX512VL on 256-bit vectors, and the middles of AVX2; the formats whose VNNI
-// rows measured no faster run AVX2's rows (gguf_cpu_rows_backend). Automatic takes the first of
-// AvxVnni, Avx512Vnni, Avx2, Avx and Scalar that the CPU (and this build) has; all give the same bits.
+// AVX2 (with FMA and F16C) takes its integer dots by vpmaddubsw and vpmaddwd; AvxVnni runs the same
+// code with one vpdpbusd per dot instead. Avx512Vnni has rows of its own on 512-bit vectors for the
+// K-quants, the i-quants, Q4_0, Q4_1 and IQ4_NL (AVX512BW, AVX512DQ, AVX512VL and AVX512-VNNI) and
+// AvxVnni's code for the other formats. Both take the middles of AVX2, and AVX2's rows for the
+// formats whose own rows measured no faster (gguf_cpu_rows_backend). Automatic takes the first of
+// Avx512Vnni, AvxVnni, Avx2, Avx and Scalar that the CPU (and this build) has; all give the same
+// bits.
 enum class GgufCpuBackend { Automatic, Scalar, Avx, Avx2, AvxVnni, Avx512Vnni };
 [[nodiscard]] bool gguf_cpu_backend_available(GgufCpuBackend backend) noexcept;
 [[nodiscard]] const char* gguf_cpu_backend_name(GgufCpuBackend backend) noexcept;
@@ -91,7 +95,7 @@ public:
     [[nodiscard]] int k() const noexcept { return k_; }
     [[nodiscard]] QType format() const noexcept { return format_; }
     [[nodiscard]] const std::int8_t* codes(int token) const noexcept {
-        return codes_.data() + std::size_t(token) * k_;
+        return codes_.data() + std::size_t(token) * stride_;
     }
     // One scale per 32 values: q8_1's d, rounded to binary16.
     [[nodiscard]] const float* scales(int token) const noexcept {
@@ -116,6 +120,7 @@ public:
 private:
     void quantize_group(int token, int group, const float* values);
     int capacity_ = 0, k_ = 0, groups_ = 0, tokens_ = 0;
+    int stride_   = 0; // the codes of a token: k in whole repeats of any order
     QType format_ = QType::GGUF_Q2_0;
     std::vector<std::int8_t> codes_;
     std::vector<float> scales_, value_sums_;
@@ -128,6 +133,9 @@ void gguf_cpu_rows(const GgufCpuMatrix& w, const GgufCpuActivation& x, int row_b
 // out[i] = BF16(silu(gate[i]) * up[i]) for i < count, as the GPU's up kernels store the middle.
 void gguf_cpu_swiglu_bf16(const float* gate, const float* up, std::size_t count, std::uint16_t* out,
                           GgufCpuBackend backend);
+// values = the rotation of k BF16 values, whole blocks of 128 or 512, as the GPU computes it
+// (ops/moe_experts/expert_rotation.h): the middle of GgufMoeWeights::middle_signs' experts.
+void gguf_cpu_rotate_bf16(std::uint16_t* values, const float* signs, int k, int block = 128);
 // out[i] = BF16(gelu_tanh(gate[i]) * up[i]), Gemma 4's middle.
 void gguf_cpu_geglu_bf16(const float* gate, const float* up, std::size_t count, std::uint16_t* out,
                          GgufCpuBackend backend);
@@ -160,6 +168,28 @@ void clamped_swiglu_avx2(const float*, const float*, std::size_t, float, float, 
 // block, position L * 16 + i holds value 4 * i + L, so a lane's first 8 positions belong to the
 // block's first 32-value slice and its last 8 to the second.
 inline int q2_lane_position(int j) noexcept { return (j % 4) * 16 + j / 4; }
+// The order of an activation's codes: that of its values; Q2_0's lanes; or, for T3_2 and P5_1, the
+// dwords of eight 32-value slices side by side: value 4 i + n of slice s stands at 32 i + 4 s + n of
+// its 256 values.
+enum class CodeOrder { Values, Q2Lanes, SliceDwords };
+inline CodeOrder code_order(QType format) noexcept {
+    return format == QType::GGUF_Q2_0 ? CodeOrder::Q2Lanes
+           : format == QType::GGUF_T3_2 || format == QType::GGUF_P5_1 ? CodeOrder::SliceDwords
+                                                                      : CodeOrder::Values;
+}
+// The values that one repeat of an order covers. k holds whole ones of Q2_0's; the slices past k in
+// the last repeat of SliceDwords have zero codes.
+inline int code_order_values(CodeOrder order) noexcept {
+    return order == CodeOrder::Q2Lanes ? 64 : order == CodeOrder::SliceDwords ? 256 : 32;
+}
+// Where the code of value j stands.
+inline int code_position(CodeOrder order, int j) noexcept {
+    switch (order) {
+    case CodeOrder::Q2Lanes: return j / 64 * 64 + q2_lane_position(j % 64);
+    case CodeOrder::SliceDwords: return j / 256 * 256 + 32 * (j % 32 / 4) + 4 * (j / 32 % 8) + j % 4;
+    default: return j;
+    }
+}
 float half_to_float(std::uint16_t bits) noexcept;
 // Half the value of an NVFP4 scale byte (UE4M3, bit 7 ignored, 0x7F zero), as ggml-quants.c
 // decodes it.

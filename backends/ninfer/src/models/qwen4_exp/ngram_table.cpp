@@ -409,10 +409,8 @@ public:
 
     ~Memory() {
 #ifdef _WIN32
-        if (locked_) VirtualUnlock(data_, bytes_);
         VirtualFree(data_, 0, MEM_RELEASE);
 #else
-        if (locked_) ::munlock(data_, bytes_);
         ::munmap(data_, bytes_);
 #endif
     }
@@ -425,30 +423,22 @@ public:
     [[nodiscard]] std::uint64_t bytes() const noexcept { return bytes_; }
 
     void lock() {
+        lock_ = HostMemoryLock(data_, bytes_);
+        if (lock_.locked()) { return; }
 #ifdef _WIN32
-        // VirtualLock keeps pages in the working set, whose minimum must make room for them.
-        const HANDLE process = GetCurrentProcess();
-        SIZE_T minimum = 0, maximum = 0;
-        if (!GetProcessWorkingSetSize(process, &minimum, &maximum) ||
-            !SetProcessWorkingSetSize(process, minimum + bytes_, maximum + bytes_) ||
-            !VirtualLock(data_, bytes_)) {
-            throw std::runtime_error("n-gram table: cannot lock " + mib(bytes_) +
-                                     " in RAM (error " + std::to_string(GetLastError()) + ")");
-        }
+        throw std::runtime_error("n-gram table: cannot lock " + mib(bytes_) + " in RAM (error " +
+                                 std::to_string(lock_.error()) + ")");
 #else
-        if (::mlock(data_, bytes_) != 0) {
-            throw std::runtime_error("n-gram table: cannot lock " + mib(bytes_) +
-                                     " in RAM: " + error_text(errno) +
-                                     " (the memlock limit, ulimit -l, or CAP_IPC_LOCK)");
-        }
+        throw std::runtime_error("n-gram table: cannot lock " + mib(bytes_) +
+                                 " in RAM: " + error_text(static_cast<int>(lock_.error())) +
+                                 " (the memlock limit, ulimit -l, or CAP_IPC_LOCK)");
 #endif
-        locked_ = true;
     }
 
 private:
     std::uint8_t* data_ = nullptr;
     std::uint64_t bytes_;
-    bool locked_ = false;
+    HostMemoryLock lock_; // after the destructor has freed the pages
 };
 
 // Four-way CLOCK sets. The allocation includes tags, reference bits, hands, and row bytes;

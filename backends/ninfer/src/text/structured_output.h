@@ -19,6 +19,10 @@ public:
 // Reject unsupported constraints instead of letting a compiler silently weaken a schema.
 void validate_structured_output(const StructuredOutputOptions& options);
 
+// Whether a strict grammar can be made of a JSON Schema that validate_structured_output accepts: a
+// pattern may use a form of regular expression that no grammar has.
+[[nodiscard]] bool has_strict_grammar(const std::string& schema);
+
 // Model-owned framing around the final response. The formats are XGrammar structural-tag
 // descriptors (e.g. a model's native tool-call serialization), not a user API.
 struct StructuredOutputEnvelope {

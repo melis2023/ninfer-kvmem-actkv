@@ -1,4 +1,5 @@
 #include "core/cpu_spin_pool.h"
+#include "core/host_memory.h"
 #include "runtime/engine/host_memory.h"
 
 #include <filesystem>
@@ -6,6 +7,15 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -205,8 +215,61 @@ int check_zfs_cache() {
     return failures;
 }
 
+#if defined(_WIN32) || defined(__linux__)
+// What the system holds back for this process's locked pages: on Windows the working set's
+// minimum, whether or not pages use it.
+std::uint64_t locked_room() {
+#if defined(_WIN32)
+    SIZE_T minimum = 0, maximum = 0;
+    return GetProcessWorkingSetSize(GetCurrentProcess(), &minimum, &maximum) ? minimum : 0;
+#else
+    std::ifstream status("/proc/self/status");
+    std::string field;
+    while (status >> field) {
+        std::uint64_t kib = 0;
+        if (field == "VmLck:" && status >> kib) { return kib * 1024; }
+    }
+    return 0;
+#endif
+}
+
+// #1722: a router's process loads and unloads models, so every freed block gives back what its lock
+// took, or the later models find less memory to pin.
+int check_memory_lock() {
+    constexpr std::size_t bytes = 4 * kMiB;
+    const std::uint64_t before  = locked_room();
+    int failures                = 0;
+    for (int round = 0; round < 3; ++round) {
+        ninfer::HostMemoryLock lock;
+#if defined(_WIN32)
+        void* const data = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (data == nullptr) { return check(false, "no memory to lock"); }
+#else
+        void* const data =
+            mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (data == MAP_FAILED) { return check(false, "no memory to lock"); }
+#endif
+        lock = ninfer::HostMemoryLock(data, bytes);
+        if (lock.locked()) {
+            failures += check(locked_room() >= before + bytes, "a locked block took no room");
+        } else {
+            failures += check(lock.error() != 0, "a refused lock gave no reason");
+        }
+#if defined(_WIN32)
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, bytes);
+#endif
+    }
+    failures += check(locked_room() == before, "freed blocks kept their locks' room");
+    return failures;
+}
+#else
+int check_memory_lock() { return 0; }
+#endif
+
 int main() {
-    const int failures = check_cgroup_probe() + check_cpu_quota() + check_budget() +
+    const int failures = check_memory_lock() + check_cgroup_probe() + check_cpu_quota() + check_budget() +
                          check_registration_budget() + check_zfs_cache();
     if (failures == 0) { std::cout << "host memory tests passed\n"; }
     return failures == 0 ? 0 : 1;

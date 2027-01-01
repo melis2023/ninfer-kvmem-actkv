@@ -261,6 +261,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.expert_route_bias         = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_disk               = {hybrid.mirror, hybrid.direct};
+    executor.expert_map                = hybrid.map;
     if (engram_src) {
         executor.engram_table  = engram_src->layout;
         executor.engram_format = engram_src->row_format;

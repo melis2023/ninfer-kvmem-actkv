@@ -16,6 +16,7 @@
 #include <numeric>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -66,11 +67,95 @@ void costs_are_measured_then_scaled() {
     for (int round = 0; round < 8; ++round) { costs.observe(1, 5, round < 2 ? 0.150 : 0.040); }
     require(std::abs(costs.cost(1, 5) - 0.040F) < 1e-6F,
             "the rounds that prepare a width's graph entered its cost");
-    costs.requests_changed();
-    for (int round = 0; round < 3; ++round) { costs.observe(1, 3, 0.015); }
+    costs.requests_changed(true);
+    for (int round = 0; round < 4; ++round) { costs.observe(1, 3, 0.015); }
     require(std::abs(costs.cost(1, 5) - 0.020F) < 1e-6F,
             "a shorter context's rounds did not rescale the other widths");
     require(costs.cost(2, 3) == shape_three, "batch sizes are measured separately");
+}
+
+// Every request's first rounds take longer than its later ones, or sometimes a round is cut short:
+// the widths that do not run keep their place beside the one that does, however many requests come.
+void costs_do_not_drift_over_requests() {
+    for (const double first : {1.3, 0.8}) {
+        MtpRoundCostModel costs;
+        const auto run = [&](std::uint32_t window, double seconds) {
+            for (int round = 0; round < 40; ++round) {
+                costs.observe(1, window, seconds * (round < 4 ? first : 1.0));
+            }
+        };
+        run(3, 0.030);
+        run(5, 0.040);
+        for (int request = 0; request < 5'000; ++request) {
+            costs.requests_changed(true);
+            run(3, 0.030 * (request % 2 == 0 ? 1.0 : 4.0)); // short and long contexts
+        }
+        const float ratio = costs.cost(1, 5) / costs.cost(1, 3);
+        require(std::abs(ratio - 4.0F / 3.0F) < 0.1F, "a width that did not run lost its price");
+        // The widths no rounds have timed lie on the line through those that have.
+        require(std::abs(costs.cost(1, 1) / costs.cost(1, 3) - 2.0F / 3.0F) < 0.1F &&
+                    std::abs(costs.cost(1, 7) / costs.cost(1, 3) - 5.0F / 3.0F) < 0.1F,
+                "an untimed width is not priced from the timed ones");
+        // The shape follows the rounds again once both widths run.
+        for (int request = 0; request < 40; ++request) {
+            costs.requests_changed(true);
+            run(3, 0.030);
+            run(5, 0.030);
+        }
+        costs.requests_changed(true);
+        run(3, 0.030);
+        require(std::abs(costs.cost(1, 5) / costs.cost(1, 3) - 1.0F) < 0.05F,
+                "the prices did not follow new round times");
+    }
+}
+
+// A request's first round takes twice as long, whichever width it has: the widths keep their ratio.
+void slow_first_rounds_price_no_width() {
+    MtpRoundCostModel costs;
+    const auto seconds = [](std::uint32_t window) { return 0.0077 + 0.0023 * window; };
+    for (const std::uint32_t window : {1U, 3U}) { costs.seed(1, window, seconds(window)); }
+    for (int request = 0; request < 50; ++request) {
+        costs.requests_changed(true);
+        const std::array<std::uint32_t, 2> order = {request % 5 == 0 ? 1U : 3U,
+                                                    request % 5 == 0 ? 3U : 1U};
+        for (std::size_t half = 0; half < order.size(); ++half) {
+            for (int round = 0; round < 6; ++round) {
+                costs.observe(1, order[half],
+                              seconds(order[half]) * (half == 0 && round == 0 ? 2.0 : 1.0));
+            }
+        }
+        const float ratio = costs.cost(1, 3) / costs.cost(1, 1);
+        require(std::abs(ratio - seconds(3) / seconds(1)) < 0.01, "a first round moved the prices");
+    }
+}
+
+// Without startup times one draft is compared with three inside the first requests, also where a
+// long reply came first and every later one ends after two or three rounds: requests whose drafts
+// survive then run three.
+void short_replies_learn_what_a_draft_costs() {
+    for (const bool long_first : {false, true}) {
+        MtpAdaptiveBatchController controller;
+        controller.reset(6);
+        const std::array<std::uint32_t, 1> available{6};
+        std::uint32_t rounds = 0;
+        for (std::uint64_t request = 1; request <= 200; ++request) {
+            MtpAdaptiveSignal signal;
+            const std::array<const MtpAdaptiveSignal*, 1> signals{&signal};
+            const double context = request % 2 == 0 ? 1.0 : 3.0;
+            bool first           = true;
+            for (std::uint32_t left = long_first && request == 1 ? 400U : 8U; left != 0;) {
+                const std::array<std::uint32_t, 1> room{left};
+                const std::uint32_t window = controller.select(signals, available, room, request);
+                controller.observe_execution(1, window,
+                                             context * (0.010 + 0.0005 * window) *
+                                                 (std::exchange(first, false) ? 1.5 : 1.0));
+                signal.observe(window, window);
+                left -= std::min(left, window + 1U);
+                rounds += request > 100 ? 1U : 0U;
+            }
+        }
+        require(rounds == 200, "short replies stayed at one draft");
+    }
 }
 
 struct Simulation {
@@ -944,6 +1029,9 @@ int main() {
     try {
         survival_follows_acceptance();
         costs_are_measured_then_scaled();
+        costs_do_not_drift_over_requests();
+        slow_first_rounds_price_no_width();
+        short_replies_learn_what_a_draft_costs();
         the_controller_widens_and_narrows();
         startup_times_price_the_widths();
         an_avoided_width_does_not_block_a_wider_one();

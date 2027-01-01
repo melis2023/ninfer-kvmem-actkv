@@ -87,6 +87,17 @@ enum class QType : std::uint16_t {
     // low nibble of byte j, value j + 16 its high nibble.
     GGUF_Q4_1 = 41,
     GGUF_Q5_1 = 42,
+    // Agention's trellis types (routed experts only), TernaryNet's T3_2/P5_1 and Loyal Puli's TQ1_G.
+    // Values avoid the local T5/STQ/INT8 additions below.
+    GGUF_TQ2_T = 44,
+    GGUF_TQK6  = 45,
+    GGUF_TQK7  = 46,
+    GGUF_TQP5  = 47,
+    GGUF_TQP6  = 48,
+    GGUF_TQP7  = 53,
+    GGUF_TQ1_G = 54,
+    GGUF_T3_2  = 55,
+    GGUF_P5_1  = 59,
     // Exact ternary reordering of PTQ1 (JGamboa T5 packing): two 13-byte units plus one FP16
     // scale per 128 columns, RowSplit only. Same values as the PTQ1 blocks, no requantization.
     T5_G128_FP16 = 43,
@@ -167,11 +178,24 @@ inline constexpr int kStqMinRate = 16, kStqMaxRate = 128;
     return q == QType::FRACTIONAL_Q4_G256 || q == QType::FRACTIONAL_Q4_G256_MMA;
 }
 
+// Agention's trellis types, whose expert rows multiply a rotated input.
+[[nodiscard]] constexpr bool is_gguf_trellis(QType format) {
+    return (format >= QType::GGUF_TQ2_T && format <= QType::GGUF_TQP6) ||
+           format == QType::GGUF_TQP7;
+}
+
+// The formats of routed experts alone.
+[[nodiscard]] constexpr bool is_gguf_expert_only(QType format) {
+    return is_gguf_trellis(format) || format == QType::GGUF_T3_2 || format == QType::GGUF_P5_1;
+}
+
 [[nodiscard]] constexpr bool is_gguf(QType format) {
     return (format >= QType::GGUF_Q8_0 && format <= QType::GGUF_Q2_0) ||
            format == QType::GGUF_MXFP4 || format == QType::GGUF_NVFP4 ||
            format == QType::GGUF_PTQ1_0 ||
-           (format >= QType::GGUF_Q1_0 && format <= QType::GGUF_Q5_1);
+           (format >= QType::GGUF_Q1_0 && format <= QType::GGUF_Q5_1) ||
+           is_gguf_trellis(format) || format == QType::GGUF_TQ1_G ||
+           format == QType::GGUF_T3_2 || format == QType::GGUF_P5_1;
 }
 
 struct GgufBlockShape {
@@ -209,6 +233,15 @@ struct GgufBlockShape {
     case QType::GGUF_Q1_0: return {128, 18};
     case QType::GGUF_Q4_1: return {32, 20};
     case QType::GGUF_Q5_1: return {32, 24};
+    case QType::GGUF_TQ1_G: return {256, 58};
+    case QType::GGUF_TQ2_T: return {128, 34};
+    case QType::GGUF_TQK6: return {128, 26};
+    case QType::GGUF_TQK7: return {128, 30};
+    case QType::GGUF_TQP5: return {128, 42};
+    case QType::GGUF_TQP6: return {128, 50};
+    case QType::GGUF_TQP7: return {128, 58};
+    case QType::GGUF_T3_2: return {512, 108};
+    case QType::GGUF_P5_1: return {128, 40};
     default: return {};
     }
 }

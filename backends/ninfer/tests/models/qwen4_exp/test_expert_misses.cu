@@ -40,6 +40,7 @@
 // kReadAheadMissTokens tokens with the copy kernel and wider narrow calls with the copy engine:
 // calls of both kinds follow one another on one service, eager and replayed.
 
+#include "expert_map_file.h"
 #include "models/qwen4_exp/expert_demand.h"
 #include "models/qwen4_exp/expert_misses.h"
 #include "models/qwen4_exp/expert_stream.h"
@@ -72,6 +73,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -399,7 +401,9 @@ struct WideFixture {
     std::filesystem::path mirror;
     std::array<std::vector<ExpertLocation>, 3> locations;
     DeviceBuffer gate_table, ids, input;
-    // With `slots`: an expert cache that admits the misses, and its tables.
+    // With `slots`: an expert cache that admits the misses, its tables and its map.
+    std::filesystem::path map_path;
+    std::unique_ptr<ExpertMaps> maps;
     std::array<DeviceBuffer, 3> tables;
     std::unique_ptr<ExpertFiles> files;
     std::unique_ptr<ExpertCache> cache;
@@ -470,6 +474,7 @@ struct WideFixture {
         options.disk.direct      = disk.direct ? ExpertDirect::On : ExpertDirect::Off;
         options.disk.host_window = disk.direct;
         options.copy_kernel      = copy_kernel;
+        options.map              = maps.get();
         std::vector<MissLayer> layers;
         layers.push_back(std::move(layer));
         misses =
@@ -515,6 +520,10 @@ struct WideFixture {
         cache = std::make_unique<ExpertCache>(device, std::move(layers),
                                               std::vector<std::uint64_t>{slots * slot_bytes},
                                               nullptr, false, ExpertTierOptions{}, files.get());
+        map_path = test::expert_map_path();
+        maps     = std::make_unique<ExpertMaps>(map_path,
+                                                std::vector<ExpertMaps::Layer>{{0, kExperts}});
+        cache->map_routes(maps.get());
         cache->hand_over(0);
         layer.gate_table = static_cast<const void* const*>(tables[0].p);
         layer.resident   = cache->storage(0);
@@ -524,6 +533,7 @@ struct WideFixture {
     ~WideFixture() {
         misses.reset();
         cache.reset();
+        maps.reset();
         files.reset();
         std::error_code error;
         for (const auto& path : paths) { std::filesystem::remove(path, error); }
@@ -820,6 +830,21 @@ void cached_calls(DeviceContext& device, cudaStream_t stream, double cpu_share, 
     expect(again.staged + again.mapped + again.computed == std::uint64_t(kTop - expected),
            label + ": cached experts are not missing");
     (void)entries("the second call");
+    // Token 0 routes experts 0..kTop - 1 once a call: the CPU's pairs enter the map directly.
+    const std::uint64_t total = f.misses->stats().cpu_pairs;
+    {
+        const test::ExpertMapFile map(f.map_path);
+        std::uint64_t computed = 0;
+        for (int e = 0; e < kExperts; ++e) {
+            const std::uint64_t pairs = map.of(0, std::size_t(e))[2];
+            expect(pairs <= (e < kTop ? 2ULL : 0ULL),
+                   label + ": the CPU's pairs in the map name experts it was given");
+            computed += pairs;
+        }
+        expect(computed == first.computed + again.computed && computed == total &&
+                   map.sums()[2] == total,
+               label + ": the CPU's pairs in the map add up to its count");
+    }
 
     // A wide call: the free slots left take its most used experts, the rest go round by round.
     const int tokens = WideFixture::kTokens;
@@ -856,6 +881,211 @@ void cached_calls(DeviceContext& device, cudaStream_t stream, double cpu_share, 
     held = entries("after the wide call");
     expect(std::count(held.begin(), held.end(), true) == std::min(int(slots), kExperts),
            label + ": a wide call's misses fill the free slots");
+    const std::uint64_t all = f.misses->stats().cpu_pairs;
+    expect(test::ExpertMapFile(f.map_path).sums()[2] == all,
+           label + ": a wide call's CPU pairs in the map add up to its count");
+}
+
+// Two host-resident layers (layer 0 text with admission, layer 1 MTP without) sharing an expert
+// map: tests warm-up subtraction, a two-chunk long prompt whose cache observes only the last chunk,
+// a decode call, and replayed MTP draft graphs whose cache observes nothing. Across all of them,
+// the map's Cached, Cached + Missed and Cpu sums match /stats (hits, routes and cpu_routes), with
+// CPU pairs attributed to the exact layer and experts that ran.
+void host_map_scenarios(DeviceContext& device, cudaStream_t stream, const std::string& label,
+                        std::optional<bool> copy_kernel) {
+    constexpr int kLayers = 2;
+    const int tokens      = WideFixture::kTokens;
+    const std::array<int, 3> rows = {kWidth, kWidth, kHidden}, ks = {kHidden, kHidden, kWidth};
+    std::array<std::unique_ptr<PinnedHostBuffer>, 3> matrices;
+    std::array<std::int64_t, 3> bytes{};
+    std::uint64_t slot_bytes = 256;
+    for (std::size_t p = 0; p < 3; ++p) {
+        const std::int64_t row_bytes = std::int64_t(ks[p] / 32) * 34;
+        bytes[p]                     = row_bytes * rows[p];
+        matrices[p]                  = std::make_unique<PinnedHostBuffer>(std::size_t(bytes[p]));
+        std::memset(matrices[p]->data(), 0, matrices[p]->size());
+        slot_bytes += (std::uint64_t(bytes[p]) + 255) / 256 * 256;
+    }
+    std::array<DeviceBuffer, kLayers * 3> tables;
+    std::vector<ExpertCacheLayer> cache_layers;
+    std::vector<MissLayer> miss_layers;
+    for (int l = 0; l < kLayers; ++l) {
+        std::array<ExpertBank, 3> banks;
+        MissLayer mlayer;
+        mlayer.rank    = 0;
+        mlayer.experts = kExperts;
+        mlayer.top     = kTop;
+        for (std::size_t p = 0; p < 3; ++p) {
+            const std::size_t ti = std::size_t(l) * 3 + p;
+            std::vector<const void*> ptrs(kExperts, matrices[p]->data());
+            tables[ti] = DeviceBuffer(kExperts * sizeof(void*));
+            tables[ti].copy_from_host(ptrs.data(), ptrs.size() * sizeof(void*));
+            banks[p] = {.expert_bytes = bytes[p],
+                        .host         = ptrs,
+                        .table        = tables[ti].p,
+                        .device       = ptrs};
+            auto& proj        = mlayer.projections[p];
+            proj.format       = QType::GGUF_Q8_0;
+            proj.row_bytes    = std::int64_t(ks[p] / 32) * 34;
+            proj.rows         = rows[p];
+            proj.k            = ks[p];
+            proj.expert_bytes = bytes[p];
+            proj.host         = ptrs;
+        }
+        cache_layers.push_back({.rank   = 0,
+                                .stream = stream,
+                                .gate   = banks[0],
+                                .up     = banks[1],
+                                .down   = banks[2]});
+        mlayer.gate_table = static_cast<const void* const*>(tables[std::size_t(l) * 3].p);
+        mlayer.admit      = l == 0;
+        miss_layers.push_back(std::move(mlayer));
+    }
+    const auto map_path = test::expert_map_path();
+    ExpertMaps maps(map_path, std::vector<ExpertMaps::Layer>(kLayers, {0, kExperts}));
+    ExpertCache cache(device, std::move(cache_layers),
+                      std::vector<std::uint64_t>{std::uint64_t(kLayers) * 4 * slot_bytes}, nullptr,
+                      true);
+    cache.map_routes(&maps);
+    cache.hand_over(0);
+    for (int l = 0; l < kLayers; ++l) {
+        miss_layers[std::size_t(l)].resident = cache.storage(std::size_t(l));
+    }
+    MissOptions options;
+    options.token_capacity = std::uint32_t(tokens);
+    options.cpu_share      = 0.5;
+    options.cpu_threads    = 2;
+    options.staging_bytes  = 0;
+    options.copy_kernel    = copy_kernel;
+    options.map            = &maps;
+    ExpertMisses misses(device, std::move(miss_layers), std::vector<std::filesystem::path>{},
+                        options, &cache);
+
+    std::vector<std::int32_t> wide_routes(std::size_t(kTop) * std::size_t(tokens));
+    for (int j = 0; j < tokens; ++j) {
+        for (int i = 0; i < kTop; ++i) {
+            wide_routes[std::size_t(j * kTop + i)] = WideFixture::route(true, j, i);
+        }
+    }
+    // Layer 1 (MTP draft) routes the top kTop experts (kExperts - kTop .. kExperts - 1).
+    const int draft_first = kExperts - kTop;
+    std::vector<std::int32_t> draft_routes(static_cast<std::size_t>(kTop));
+    for (int i = 0; i < kTop; ++i) { draft_routes[std::size_t(i)] = draft_first + i; }
+    DeviceBuffer wide_ids(wide_routes.size() * 4), draft_ids(draft_routes.size() * 4);
+    wide_ids.copy_from_host(wide_routes.data(), wide_ids.bytes);
+    draft_ids.copy_from_host(draft_routes.data(), draft_ids.bytes);
+    DeviceBuffer input(std::size_t(kHidden) * 2 * std::size_t(tokens));
+    input.fill(0);
+
+    const Tensor wide_t(wide_ids.p, DType::I32, {kTop, tokens});
+    const Tensor wide_m(input.p, DType::BF16, {kHidden, tokens});
+    const Tensor one_t(wide_ids.p, DType::I32, {kTop, 1});
+    const Tensor draft_t(draft_ids.p, DType::I32, {kTop, 1});
+    const Tensor one_m(input.p, DType::BF16, {kHidden, 1});
+
+    // Warm-up on both layers, then reset the map and snapshot the baseline as Executor::warm_up().
+    for (int l = 0; l < kLayers; ++l) {
+        (void)misses.begin(std::size_t(l), l == 0 ? one_t : draft_t, one_m, 1,
+                           ops::GgufMoeWeights{}, stream);
+        Watchdog guard(label + ": warm-up");
+        misses.await(std::size_t(l), stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    const std::uint64_t warmed_cpu = misses.stats().cpu_pairs;
+    const auto warmed_cache        = cache.stats();
+    expect(warmed_cpu > 0, label + ": warm-up computed CPU pairs");
+    maps.reset();
+    {
+        const test::ExpertMapFile reset_map(map_path);
+        const auto sums = reset_map.sums();
+        expect(sums[0] == 0 && sums[1] == 0 && sums[2] == 0, label + ": reset zeroes the map");
+    }
+
+    // Long prompt (2 wide chunks on layer 0): only the last chunk's lookups are observed by the
+    // cache, while both chunks' CPU pairs enter the map and /stats.
+    (void)misses.begin(0, wide_t, wide_m, tokens, ops::GgufMoeWeights{}, stream);
+    {
+        Watchdog guard(label + ": prompt chunk 0");
+        (void)misses.stage_wide(0, stream, [](const Tensor&) {});
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    const std::uint64_t chunk0_cpu = misses.stats().cpu_pairs - warmed_cpu;
+    expect(chunk0_cpu > 0, label + ": prompt chunk 0 ran CPU pairs");
+    expect(test::ExpertMapFile(map_path).sums()[2] == chunk0_cpu,
+           label + ": prompt chunk 0 CPU pairs entered the map before observe");
+
+    (void)misses.begin(0, wide_t, wide_m, tokens, ops::GgufMoeWeights{}, stream);
+    {
+        Watchdog guard(label + ": prompt chunk 1");
+        (void)misses.stage_wide(0, stream, [](const Tensor&) {});
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    cache.observe(0, wide_routes, false);
+
+    // One decode call on layer 0 so layer 0 exercises Cached hits, Missed misses and narrow Cpu.
+    (void)misses.begin(0, one_t, one_m, 1, ops::GgufMoeWeights{}, stream);
+    {
+        Watchdog guard(label + ": decode step");
+        misses.await(0, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    cache.observe(0, std::span(wide_routes).first(std::size_t(kTop)), true);
+    {
+        const test::ExpertMapFile map(map_path);
+        const auto cs         = cache.stats();
+        const auto cpu_total  = misses.stats().cpu_pairs - warmed_cpu;
+        expect(cpu_total > chunk0_cpu, label + ": both prompt chunks contributed CPU pairs");
+        expect(map.sums()[0] == cs.hits - warmed_cache.hits &&
+                   map.routes() == cs.routes - warmed_cache.routes && map.sums()[2] == cpu_total,
+               label + ": long prompt + decode map totals match /stats");
+        std::uint64_t l1_any = 0;
+        for (int e = 0; e < kExperts; ++e) {
+            const auto c = map.of(1, std::size_t(e));
+            l1_any += c[0] + c[1] + c[2];
+        }
+        expect(l1_any == 0, label + ": layer 1 stays zero before drafts run");
+    }
+
+    // Replayed MTP draft CUDA Graph on layer 1 (4 replays, no cache.observe on layer 1):
+    // layer 1 gets zero lookup rows and exact CPU pair attribution.
+    cudaGraph_t graph    = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    (void)misses.begin(1, draft_t, one_m, 1, ops::GgufMoeWeights{}, stream);
+    misses.await(1, stream);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, 0));
+    constexpr std::uint64_t kDraftReplays = 4;
+    for (std::uint64_t r = 0; r < kDraftReplays; ++r) {
+        misses.keep_alive();
+        CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        Watchdog guard(label + ": MTP draft replay");
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(exec));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    misses.raise_failure();
+
+    const test::ExpertMapFile map(map_path);
+    const auto cs        = cache.stats();
+    const auto cpu_total = misses.stats().cpu_pairs - warmed_cpu;
+    std::uint64_t l1_cached = 0, l1_missed = 0, l1_cpu = 0;
+    for (int e = 0; e < kExperts; ++e) {
+        const auto c = map.of(1, std::size_t(e));
+        l1_cached += c[0];
+        l1_missed += c[1];
+        l1_cpu += c[2];
+        if (e < draft_first) {
+            expect(c[2] == 0, label + ": unrouted MTP experts have zero CPU pairs");
+        }
+    }
+    expect(l1_cached == 0 && l1_missed == 0,
+           label + ": replayed MTP drafts add no cache lookup rows");
+    expect(l1_cpu == kDraftReplays * std::uint64_t(kTop / 2),
+           label + ": replayed MTP drafts attribute exact CPU pairs to layer 1");
+    expect(map.sums()[0] == cs.hits - warmed_cache.hits &&
+               map.routes() == cs.routes - warmed_cache.routes && map.sums()[2] == cpu_total,
+           label + ": host map totals match /stats after long prompt and MTP draft replays");
 }
 
 // A read that fails: the error surfaces, its experts stay out of the cache with null entries, and
@@ -898,11 +1128,14 @@ struct StreamFixture {
     std::array<std::vector<ExpertLocation>, kLayers * 3> located;
     std::array<DeviceBuffer, kLayers * 3> tables;
     std::array<std::int64_t, kLayers * 3> bytes{};
+    std::filesystem::path map_path = test::expert_map_path();
+    ExpertMaps maps{map_path, std::vector<ExpertMaps::Layer>(kLayers, {0, kExperts})};
     std::unique_ptr<ExpertStream> stream;
     std::unique_ptr<ExpertMisses> misses;
     int slots = kTop + 2;
 
-    StreamFixture(DeviceContext& device, WideFixture& fixture, std::optional<bool> copy_kernel)
+    StreamFixture(DeviceContext& device, WideFixture& fixture, std::optional<bool> copy_kernel,
+                  double cpu_share = 0.0)
         : f(fixture) {
         const auto aligned = [](std::uint64_t v) { return (v + 255) / 256 * 256; };
         std::vector<ExpertStreamLayer> stream_layers;
@@ -912,7 +1145,8 @@ struct StreamFixture {
             layer.rank    = 0;
             layer.experts = kExperts;
             layer.top     = kTop;
-            const std::array<int, 3> rows = {kWidth, kWidth, l == 0 ? kHidden : kHidden / 2};
+            const std::array<int, 3> rows = {
+                kWidth, kWidth, (l == 0 || cpu_share > 0.0) ? kHidden : kHidden / 2};
             const std::array<int, 3> ks   = {kHidden, kHidden, kWidth};
             for (std::size_t p = 0; p < 3; ++p) {
                 const std::size_t i     = std::size_t(l) * 3 + p;
@@ -956,11 +1190,28 @@ struct StreamFixture {
         }
         MissOptions options;
         options.token_capacity = WideFixture::kTokens;
+        options.cpu_share      = cpu_share;
         options.cpu_threads    = 2;
         options.staging_bytes  = 0;
         options.copy_kernel    = copy_kernel;
+        options.map            = &maps;
+        stream->map_routes(&maps);
         misses = std::make_unique<ExpertMisses>(device, std::move(layers), f.paths, options,
                                                 nullptr, stream.get());
+    }
+
+    // The map has every lookup that the stream's statistics have and every CPU pair that the
+    // misses counted (less any warm-up baseline).
+    void check_map(const std::string& label, std::uint64_t warmed_routes = 0,
+                   std::uint64_t warmed_hits = 0, std::uint64_t warmed_cpu = 0) const {
+        misses->count_routes();
+        const test::ExpertMapFile map(map_path);
+        const auto stats = stream->stats();
+        const auto cpu   = misses->stats().cpu_pairs;
+        expect(map.routes() == stats.routes - warmed_routes &&
+                   map.sums()[0] == stats.hits - warmed_hits &&
+                   map.sums()[2] == cpu - warmed_cpu,
+               label + ": the map's sums match the stream's and CPU's counts");
     }
 
     ~StreamFixture() {
@@ -1037,6 +1288,45 @@ int count(const std::array<bool, kExperts>& held) {
     return int(std::count(held.begin(), held.end(), true));
 }
 
+// Replayed, a call without CPU products waits for its copies alone: who served its misses is in the
+// map by then. The two layers take the slots from each other, so each replay misses. A service that
+// counts too late fails this only when it is slow between the two.
+void stream_replays(StreamFixture& s, cudaStream_t stream, const std::string& label) {
+    std::array<cudaGraph_t, 2> graphs{};
+    std::array<cudaGraphExec_t, 2> execs{};
+    for (std::size_t l = 0; l < 2; ++l) {
+        const Tensor ids(s.f.ids.p, DType::I32, {kTop, 1});
+        const Tensor m(s.f.input.p, DType::BF16, {kHidden, 1});
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        (void)s.misses->begin(l, ids, m, 1, ops::GgufMoeWeights{}, stream);
+        s.misses->await(l, stream);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graphs[l]));
+        CUDA_CHECK(cudaGraphInstantiate(&execs[l], graphs[l], 0));
+    }
+    constexpr std::uint64_t kPasses = 32;
+    const auto before = s.misses->stats().requests;
+    for (std::uint64_t pass = 0; pass < kPasses; ++pass) {
+        s.misses->keep_alive();
+        CUDA_CHECK(cudaGraphLaunch(execs[pass % 2], stream));
+        {
+            Watchdog guard(label + ": a replayed call");
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        s.check_map(label + ", replay " + std::to_string(pass));
+    }
+    s.misses->raise_failure();
+    // The service counts a request after it lets the device go on.
+    const auto deadline = Clock::now() + 5s;
+    while (s.misses->stats().requests < before + kPasses && Clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    expect(s.misses->stats().requests == before + kPasses, label + ": every replay misses experts");
+    for (std::size_t l = 0; l < 2; ++l) {
+        CUDA_CHECK(cudaGraphExecDestroy(execs[l]));
+        CUDA_CHECK(cudaGraphDestroy(graphs[l]));
+    }
+}
+
 void stream_calls(DeviceContext& device, cudaStream_t stream, const std::string& label,
                   std::optional<bool> copy_kernel) {
     WideFixture f(device, 0.0, false, {.disk = true, .pinned = true}, copy_kernel);
@@ -1072,6 +1362,87 @@ void stream_calls(DeviceContext& device, cudaStream_t stream, const std::string&
     expect(std::all_of(held[0].begin() + 1, held[0].begin() + kTop + 1, [](bool h) { return h; }),
            label + ": layer 0 holds the call's experts");
     expect(count(held[0]) + count(held[1]) == s.slots, label + ": every slot holds one expert");
+    s.check_map(label + ", eager calls");
+    stream_replays(s, stream, label);
+}
+
+// Disk experts with a CPU share: multi-token narrow calls (eager and graph-replayed) count
+// distinct per-call expert lookups in Cached/Missed while counting token-level CPU pairs in Cpu,
+// so Cpu exceeds Missed on multi-token calls while all three sums match /stats after warm-up.
+void stream_cpu_calls(DeviceContext& device, cudaStream_t stream, const std::string& label,
+                      std::optional<bool> copy_kernel) {
+    WideFixture f(device, 0.5, false, {.disk = true, .pinned = false}, copy_kernel);
+    StreamFixture s(device, f, copy_kernel, 0.5);
+    constexpr int kMulti = 4; // narrow (<= kNarrowMissTokens), multiple pairs per expert
+    std::vector<std::int32_t> multi(std::size_t(kTop) * kMulti);
+    for (std::size_t i = 0; i < multi.size(); ++i) { multi[i] = std::int32_t(i % kTop); }
+    DeviceBuffer multi_ids(multi.size() * 4);
+    multi_ids.copy_from_host(multi.data(), multi_ids.bytes);
+    const Tensor ids(multi_ids.p, DType::I32, {kTop, kMulti});
+    const Tensor m(f.input.p, DType::BF16, {kHidden, kMulti});
+
+    // Warm-up on layer 0, then reset the map and snapshot baseline stats.
+    (void)s.call(0, 0, stream, label + ", warm-up");
+    s.misses->count_routes();
+    const auto warmed_stream        = s.stream->stats();
+    const std::uint64_t warmed_cpu  = s.misses->stats().cpu_pairs;
+    expect(warmed_cpu > 0, label + ": warm-up computed disk CPU pairs");
+    s.maps.reset();
+
+    // Eager multi-token calls on layer 1 (cold) and layer 0 (partially evicted).
+    for (int l : {1, 0}) {
+        (void)s.misses->begin(std::size_t(l), ids, m, kMulti, ops::GgufMoeWeights{}, stream);
+        Watchdog guard(label + ": eager multi-token call");
+        s.misses->await(std::size_t(l), stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    s.misses->raise_failure();
+    s.check_map(label + ", eager multi-token", warmed_stream.routes, warmed_stream.hits,
+                warmed_cpu);
+    {
+        const auto sums = test::ExpertMapFile(s.map_path).sums();
+        expect(sums[2] > sums[1],
+               label + ": multi-token disk CPU pairs exceed per-call distinct expert misses");
+    }
+
+    // Graph-replayed multi-token calls alternating layers 0 and 1.
+    std::array<cudaGraph_t, 2> graphs{};
+    std::array<cudaGraphExec_t, 2> execs{};
+    for (std::size_t l = 0; l < 2; ++l) {
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        (void)s.misses->begin(l, ids, m, kMulti, ops::GgufMoeWeights{}, stream);
+        s.misses->await(l, stream);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graphs[l]));
+        CUDA_CHECK(cudaGraphInstantiate(&execs[l], graphs[l], 0));
+    }
+    for (int pass = 0; pass < 8; ++pass) {
+        s.misses->keep_alive();
+        CUDA_CHECK(cudaGraphLaunch(execs[std::size_t(pass % 2)], stream));
+        Watchdog guard(label + ": replayed multi-token call");
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    for (std::size_t l = 0; l < 2; ++l) {
+        CUDA_CHECK(cudaGraphExecDestroy(execs[l]));
+        CUDA_CHECK(cudaGraphDestroy(graphs[l]));
+    }
+    s.misses->raise_failure();
+    s.check_map(label + ", replayed multi-token", warmed_stream.routes, warmed_stream.hits,
+                warmed_cpu);
+    const test::ExpertMapFile map(s.map_path);
+    for (int l = 0; l < 2; ++l) {
+        std::uint64_t l_cached = 0, l_missed = 0, l_cpu = 0;
+        for (int e = 0; e < kExperts; ++e) {
+            const auto c = map.of(std::size_t(l), std::size_t(e));
+            l_cached += c[0];
+            l_missed += c[1];
+            l_cpu += c[2];
+        }
+        expect(l_cached > 0 && l_missed > 0 && l_cpu > 0,
+               label + ": both disk layers record hits, misses and CPU pairs");
+    }
+    const auto sums = map.sums();
+    expect(sums[2] > sums[1],
+           label + ": replayed disk CPU token pairs exceed per-call distinct expert misses");
 }
 
 // A read that fails beside the stream: the error surfaces, and after publish() an entry names a
@@ -1092,12 +1463,31 @@ void stream_failed_read(DeviceContext& device, cudaStream_t stream, const std::s
         s.misses->raise_failure();
     } catch (const std::exception&) { failed = true; }
     expect(failed, label + ": a failed read surfaces");
+    s.check_map(label + ", after a failed read");
     s.stream->publish();
     const auto held = s.entries(label + ", after publish()");
     for (int e = 0; e < kExperts; ++e) {
         if (f.locations[0][std::size_t(e)].pinned != nullptr) { continue; }
         expect(!held[0][std::size_t(e)], label + ": an expert whose read failed has no slot");
     }
+    // A wide call's reads fail on the caller's thread. The service's failure, which the wait above
+    // may have left, is not its.
+    try {
+        s.misses->raise_failure();
+    } catch (const std::exception&) {}
+    const int tokens = WideFixture::kTokens;
+    const Tensor ids(f.ids.p, DType::I32, {kTop, tokens});
+    const Tensor m(f.input.p, DType::BF16, {kHidden, tokens});
+    const auto routes = s.stream->stats().routes;
+    failed            = false;
+    (void)s.misses->begin(1, ids, m, tokens, ops::GgufMoeWeights{}, stream);
+    try {
+        Watchdog guard(label + ": a wide call whose read fails");
+        (void)s.misses->stage_wide(1, stream, [](const Tensor&) {});
+    } catch (const std::exception&) { failed = true; }
+    expect(failed, label + ": a wide call's failed read surfaces");
+    expect(s.stream->stats().routes > routes, label + ": the failed wide call's routes count");
+    s.check_map(label + ", after a wide call's failed read");
 }
 
 #ifdef __linux__
@@ -1217,7 +1607,9 @@ int run() {
             }
         }
         failed_read(device, stream, copy + ", a failed read", copy_kernel);
+        host_map_scenarios(device, stream, copy + ", host map", copy_kernel);
         stream_calls(device, stream, copy + ", the disk stream", copy_kernel);
+        stream_cpu_calls(device, stream, copy + ", the disk stream with CPU share", copy_kernel);
         stream_failed_read(device, stream, copy + ", the disk stream, a failed read", copy_kernel);
     }
     // A service beside the weight read-ahead: the copy kernel up to kReadAheadMissTokens tokens,
@@ -1254,7 +1646,9 @@ int run() {
     }
     wide_call(device, stream, 0.0, true, "A3B, disk, wide with few-pair experts",
               DiskMode{true, false, false}, true);
+    host_map_scenarios(device, stream, "A3B, host map", true);
     stream_calls(device, stream, "A3B, the disk stream", true);
+    stream_cpu_calls(device, stream, "A3B, the disk stream with CPU share", true);
     // TernaryNet's banks: the down matrices of two formats and sizes.
     WideFixture::kTernary = true;
     for (const double share : {0.0, 0.5}) {

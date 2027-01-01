@@ -43,6 +43,7 @@
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
 #include "ggml-common.h"
+#include "largest_error.h"
 #include "ops/ternary_blocks.h"
 
 #include <cuda_bf16.h>
@@ -572,7 +573,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 const double d = double(y[i]) - oracle[i];
                 num += d * d;
                 den += oracle[i] * oracle[i];
-                worst = std::max(worst, std::abs(d));
+                ninfer::test::keep_largest(worst, std::abs(d));
                 scale = std::max(scale, std::abs(oracle[i]));
             }
             const double rms = std::sqrt(num / std::max(den, 1e-30)),
@@ -622,7 +623,7 @@ int run_case(const Case& c, std::uint32_t seed) {
                 const double d = double(routed[i]) - routed_oracle[i];
                 num += d * d;
                 den += routed_oracle[i] * routed_oracle[i];
-                worst = std::max(worst, std::abs(d));
+                ninfer::test::keep_largest(worst, std::abs(d));
                 scale = std::max(scale, std::abs(routed_oracle[i]));
             }
             const double rms = std::sqrt(num / std::max(den, 1e-30)),
@@ -824,7 +825,8 @@ int run_case(const Case& c, std::uint32_t seed) {
                 d_y.copy_to_host(combined.data(), combined.size() * 4);
                 double worst = 0, scale = 0;
                 for (std::size_t i = 0; i < got.size(); ++i) {
-                    worst = std::max(worst, std::abs(double(combined[i]) - double(got[i])));
+                    ninfer::test::keep_largest(worst,
+                                               std::abs(double(combined[i]) - double(got[i])));
                     scale = std::max(scale, std::abs(double(got[i])));
                 }
                 const bool close = std::isfinite(worst) && worst <= 1e-4 * scale;

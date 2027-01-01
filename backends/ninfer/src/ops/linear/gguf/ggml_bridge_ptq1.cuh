@@ -637,14 +637,6 @@ __launch_bounds__(kWarps * 32) __global__ void jobs_kernel(VecJobs p, Groups gro
     rows<T, false>(job, b - first, last - first, group);
 }
 
-template <class Kernel>
-int resident_blocks(Kernel kernel) {
-    int blocks = 0;
-    check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, kWarps * 32, 0),
-          "ptq1 vector occupancy");
-    return std::max(blocks, 1);
-}
-
 [[nodiscard]] inline int launch_blocks(int rows, bool fused, int group) {
     const int per_block = kWarps * (32 / group);
     return (row_sets(rows, fused) + per_block - 1) / per_block;
@@ -652,9 +644,12 @@ int resident_blocks(Kernel kernel) {
 
 template <bool Fused, int Group>
 void launch_staged_group(const VecArgs& args, cudaStream_t stream) {
-    static const int resident = resident_blocks(staged_kernel<Fused, Group>);
+    static VectorOccupancy occupancy;
+    const auto& device = device_facts();
+    const int resident = occupancy.blocks_per_sm(
+        device, reinterpret_cast<const void*>(&staged_kernel<Fused, Group>), kWarps * 32);
     const int blocks =
-        std::min(launch_blocks(args.rows, Fused, Group), resident * device_facts().sm_count);
+        std::min(launch_blocks(args.rows, Fused, Group), resident * device.sm_count);
     VecArgs a  = args;
     a.prefetch = false;
     ninfer::pdl::launch_arch(blocks, kWarps * 32, 0, stream, staged_kernel<Fused, Group>, a);
@@ -665,7 +660,7 @@ template <int T, bool Fused>
 void launch(const VecArgs& args, cudaStream_t stream) {
     const int group = group_lanes(args.k, row_sets(args.rows, Fused));
     if constexpr (T == 1) {
-        if (use_staged(T)) {
+        if (args.schedule >= 0 ? args.schedule == 1 : use_staged(T)) {
             switch (group) {
             case 8: return launch_staged_group<Fused, 8>(args, stream);
             case 16: return launch_staged_group<Fused, 16>(args, stream);
@@ -673,9 +668,12 @@ void launch(const VecArgs& args, cudaStream_t stream) {
             }
         }
     }
-    static const int resident = resident_blocks(kernel<T, Fused>);
+    static VectorOccupancy occupancy;
+    const auto& device = device_facts();
+    const int resident = occupancy.blocks_per_sm(
+        device, reinterpret_cast<const void*>(&kernel<T, Fused>), kWarps * 32);
     const int blocks =
-        std::min(launch_blocks(args.rows, Fused, group), resident * device_facts().sm_count);
+        std::min(launch_blocks(args.rows, Fused, group), resident * device.sm_count);
     VecArgs a  = args;
     a.prefetch = ninfer::pdl::arch_dependent(stream);
     ninfer::pdl::launch_arch(blocks, kWarps * 32, 0, stream, kernel<T, Fused>, a, group);
@@ -684,13 +682,16 @@ void launch(const VecArgs& args, cudaStream_t stream) {
 
 template <int T>
 void jobs_launch(const VecJobs& args, cudaStream_t stream) {
-    static const int resident = resident_blocks(jobs_kernel<T>);
+    static VectorOccupancy occupancy;
+    const auto& device = device_facts();
+    const int resident = occupancy.blocks_per_sm(
+        device, reinterpret_cast<const void*>(&jobs_kernel<T>), kWarps * 32);
     int group[kMaxVecJobs]    = {};
     for (int i = 0; i < args.count; ++i) {
         group[i] = group_lanes(args.job[i].k, row_sets(args.job[i].rows, false));
     }
-    const int budget    = kJobsBlocksPerSm * device_facts().sm_count;
-    const int cap       = resident * device_facts().sm_count;
+    const int budget    = kJobsBlocksPerSm * device.sm_count;
+    const int cap       = resident * device.sm_count;
     const bool prefetch = ninfer::pdl::arch_dependent(stream);
     for (int begin = 0; begin < args.count;) {
         int end    = begin + 1;

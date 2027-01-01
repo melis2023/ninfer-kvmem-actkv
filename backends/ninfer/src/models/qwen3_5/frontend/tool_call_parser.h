@@ -63,9 +63,11 @@ struct ToolCallOutputContract {
         bool unambiguous = true;
         // Its schema requires a parameter, so a call without arguments is not a whole one.
         bool requires_arguments = false;
-        // Declared `strict: true`: its arguments are generated under its parameters' JSON Schema
-        // (schema_json) rather than as free text.
+        // Declared `strict: true`, or made strict by PromptOptions::strict_tools: its arguments
+        // are generated under its parameters' JSON Schema (schema_json) rather than as free text.
         bool strict = false;
+        // The definition says `strict: true` itself, so its arguments must follow its schema.
+        bool declared_strict = false;
         std::string schema_json;
     };
 
@@ -270,7 +272,8 @@ private:
 
 [[nodiscard]] std::shared_ptr<const ToolCallOutputContract>
 build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool enabled,
-                                std::string_view forced_tool_name = {});
+                                std::string_view forced_tool_name = {},
+                                StrictTools strict_tools          = StrictTools::Declared);
 
 // The declared tool a generated name means. Models trained on namespaced functions write
 // `functions.bash`, `bash.bash` or `bash.exec` for a declared `bash`: a name no tool declares is the
@@ -438,6 +441,8 @@ forced_tool(const ToolCallOutputContract& contract);
 [[nodiscard]] std::string structured_tool_call_format(const ToolCallOutputContract& contract);
 
 [[nodiscard]] bool has_strict_tools(const ToolCallOutputContract& contract) noexcept;
+// Whether a definition says `strict: true` itself.
+[[nodiscard]] bool declares_strict_tools(const ToolCallOutputContract& contract) noexcept;
 
 // A strict tool's parameters' JSON Schema, normalized, under which its arguments are generated. A
 // schema strict arguments cannot honor (unsupported, not an object, or uniqueItems, which only the

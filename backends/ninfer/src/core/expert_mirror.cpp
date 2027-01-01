@@ -55,4 +55,12 @@ std::vector<std::filesystem::path> expert_mirror_files(std::span<const std::file
     return out;
 }
 
+std::vector<std::filesystem::path> expert_read_files(std::span<const std::filesystem::path> files,
+                                                     const std::filesystem::path& directory) {
+    std::vector<std::filesystem::path> all(files.begin(), files.end());
+    const auto copies = expert_mirror_files(files, directory);
+    all.insert(all.end(), copies.begin(), copies.end());
+    return all;
+}
+
 } // namespace ninfer

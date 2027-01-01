@@ -34,6 +34,8 @@ struct ResolvedPromptSemantics {
     // Off under --no-structured-output-instruction: a response format adds no instruction to the
     // prompt.
     bool structured_output_instruction = true;
+    // The tools that are strict without asking for it (--strict-tools).
+    ninfer::StrictTools strict_tools = ninfer::StrictTools::Declared;
 };
 
 ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& req,

@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace ninfer {
@@ -104,6 +105,13 @@ void note_device_use(int device) noexcept;
 // while it is unset; zero turns the watches off. Throws std::invalid_argument when the variable is
 // not a whole number of seconds.
 [[nodiscard]] std::chrono::milliseconds device_stall_limit();
+
+// How long a kernel waits for a word the host writes before it traps (HostAnswerWait,
+// core/device_poll.cuh), in nanoseconds; 0: without an end. Half as long again as
+// device_stall_limit(), so the watches above end a live process first, and 0 where they are off.
+// Only for WDDM (Windows, WSL2): a native Linux driver stops a dead process's kernels itself, and
+// there a stopped process may stand still inside a wait for any time.
+[[nodiscard]] std::uint64_t host_answer_limit_ns();
 
 // Keep CUDA device `device` probed while one or more holders hold it. `holder` is any address
 // unique to the holder while it holds (a DeviceContext rank holds under its stream);

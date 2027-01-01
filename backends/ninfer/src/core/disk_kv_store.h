@@ -119,6 +119,8 @@ public:
     void flush_index();
 
     static constexpr std::size_t kSlotHeaderSize = 48;
+    static constexpr std::size_t kTrailerSize = 128;
+    [[nodiscard]] static std::size_t slot_pitch(std::size_t payload);
     // CRC-32 with the reflected 0xEDB88320 polynomial (zlib's), computed slicing-by-8.
     [[nodiscard]] static std::uint32_t crc32(std::span<const std::byte> data) noexcept;
 

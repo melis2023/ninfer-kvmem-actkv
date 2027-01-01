@@ -1309,7 +1309,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
                                                         options.hybrid_experts.cpu_threads},
             ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
-            options.cuda_graph_mode == CudaGraphMode::On);
+            options.cuda_graph_mode == CudaGraphMode::On, options.hybrid_experts.map);
         experts->set_route_bias(options.hybrid_experts.route_bias,
                                 options.hybrid_experts.route_bias_prompts);
         if (const std::string cpu = experts->cpu_description(); !cpu.empty()) {
@@ -1350,6 +1350,10 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s",
                            routes.c_str());
     }
+    const auto& text_config = instance->model->config().text;
+    const auto rope         = runtime::resolve_rope_scaling(
+        options, text_config.max_position_embeddings, runtime::kQwen35RopeScaling,
+        text_config.rope_parameters ? text_config.rope_parameters->yarn_factor : 1.0F);
     LoadSummary::PrefixCacheRestore restore;
     if (resolved.context_cache.enabled && resolved.context_cache.mode == ContextCacheMode::Hybrid) {
         instance->program->set_hybrid_cost(hybrid_cache_cost(context_cost.model));
@@ -1426,7 +1430,6 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     // Static /v1/models metadata: the model identity and dimension facts come from the loaded
     // model; the parameters, weight bytes, and weights profile are pure functions of the
     // artifact's tensor inventory.
-    const auto& text_config = instance->model->config().text;
     ModelMetadata metadata;
     metadata.model_id       = summary.model_name;
     metadata.vocab_size     = text_config.vocab_size;

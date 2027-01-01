@@ -35,7 +35,7 @@ they do not infer request behavior from process-global counter deltas.
 
 | Event | Contents |
 |---|---|
-| `server_start` | build version, artifact path, architecture, public name, actual formats and prefill signature; resolved Engine and context-cache capacities and switches, the rotation past the native window the Engine resolved (`engine.rope`: type `none` or `yarn`, factor, native window; Qwen3.8-Flash-Next reports it, the other families `null`), n-gram drafting options, thinking/non-thinking sampler defaults plus process overrides, thinking-history and thinking-budget defaults, Device arenas, the optional non-additive Vision layout inside the unified workspace, Host State/KV capacity and occupancy, KV sizing ledger, CUDA Graph allowance and measured cost, CUDA/GPU environment, redacted argv, and `arguments`: the redacted options the server runs with, its `--config` files merged under the command line ([launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files)) |
+| `server_start` | build version, artifact path, architecture, public name, actual formats and prefill signature; resolved Engine and context-cache capacities and switches, the rotation past the native window the Engine resolved (`engine.rope`: `type` `none`, `yarn` or `interpolation`, `factor`, `native_context`), n-gram drafting options, thinking/non-thinking sampler defaults plus process overrides, thinking-history and thinking-budget defaults, Device arenas, the optional non-additive Vision layout inside the unified workspace, Host State/KV capacity and occupancy, KV sizing ledger, CUDA Graph allowance and measured cost, CUDA/GPU environment, redacted argv, and `arguments`: the redacted options the server runs with, its `--config` files merged under the command line ([launch configuration files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files)) |
 | `request_start` | protocol, resolved sampler and seed, requested reasoning effort, actual initial thinking mode and optional budget, Responses semantic-change flag, output budget, stream/message/tool shape, the number of distinct banned words (`bad_word_count`) |
 | `request_rejected` | parsed request shape, requested reasoning effort, media-item count, `phase: "prepare"`, and the exact HTTP status/type/code/parameter/message for a synchronous preparation rejection |
 | `request_done` | finish reason, prompt/completion/cache/computed-prefill tokens, prefix reuse path, tool-call parse diagnostics, request-owned materialization cost/search diagnostics, thinking-budget application counters, reasoning-loop guard firing, answer-now closes, banned-word rewinds (`bad_words_rewinds`, `bad_words_dropped_tokens`, `bad_words_rewind_seconds`), [parks](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#parking) (`kv_parks`), unrounded request-stage seconds, per-request Engine Host exposure, and complete speculative-decoding counters including n-gram and draft-archive counters |
@@ -86,8 +86,8 @@ environment variable `NINFER_MAT_DEBUG` set, admission also writes its raw input
 `[candgen]` line for each catalogued checkpoint it did or did not turn into a candidate, and
 `[mat-debug]` lines for each identity cost, fast selection, assessed target and denied search step,
 the last with the gain and economic bound behind the denial.
-`cached_prefix_tokens` and `restored_host_bytes` describe a hybrid prefix-cache admission and are `0`
-with the checkpoint catalog. `cached_prefix_tokens` is the longest prompt prefix held as cached KV
+`cached_prefix_tokens` and `restored_host_bytes` describe a hybrid prefix-cache admission.
+`cached_prefix_tokens` is the longest prompt prefix held as cached KV
 blocks, whether or not it was reusable: reuse also needs a state snapshot inside it, so a gap to
 `prefix_cache_hit_tokens` is prefix lost to snapshot placement. `restored_host_bytes` is what the
 admission copied back from the Host tier; those copies overlap the request's first prefill pass, so
@@ -101,7 +101,8 @@ counts once in `duplicate_parameters_repaired` for each repeat instead of demoti
 `forced_call_closed` reports a forced call whose closing tag (`</tool_call>`, or `<tool_call|>` for
 Gemma 4) the decoder supplied. When the strict
 pass rejects a region, `recovered` reports that a recovery pass still produced calls from it (with
-`recovered_call_count` the calls only that pass kept), `malformed_call_reported` that an unreadable
+`recovered_call_count` the calls only that pass kept, those read without some of their closing tags
+or brackets included), `malformed_call_reported` that an unreadable
 call became a call to the reserved error tool, and `trailing_content_dropped` that text after the
 last call was dropped. `recovered_from_reasoning` is true when the structured calls came from a
 turn that ended inside its unclosed thinking. Fallback reasons are `none`, `malformed_structure`,
@@ -139,11 +140,21 @@ with the card full); the startup log warns when the second exceeds the first.
 `ngram_archive_bytes` and `ngram_session_bytes` (`--ngram-archive-mib`, `0` keeps drafting
 request-local, and `--ngram-session-mib`), and `ngram_native_sessions`. Its `context_cache` object
 records the resolved capacities and the `rolling_retention`, `release_diverged_checkpoints`,
-`thorough_admission_search`, `recency_eviction`, `value_aware_demote`, `kv_lease_growth`,
-`automatic_long_anchors`, `branch_anchors`, `endpoint_anchors` and `long_anchor_min_spacing_tokens` settings, the
-cache `mode` (`legacy` or `hybrid`), the
+`recency_eviction`, `value_aware_demote`, `kv_lease_growth`,
+`endpoint_anchors` and `long_anchor_min_spacing_tokens` settings, the
+cache `mode` (`hybrid` for the prefix tree
+or `images` for the whole-image executors), the
 `host_cache_budget_bytes`, and with the hybrid prefix cache a `hybrid` object with the resolved
 snapshot slots, taps per request, tap ladder and minimum gap and whether the Host tier persists.
+In tree mode `max_private_continuations` reports the number of public session slots,
+which defaults to the lane count. Without an explicit limit the tree can retain other
+histories for prefix matching. A null `max_shared_prefixes` means that storage alone
+limits the shared checkpoints. Zero disables them.
+With separate host limits, `host_state_slots` reports the image count limit and
+`host_kv_capacity_bytes` reports the requested byte limit. A null count lets the
+whole-image store use all available pages. The tree includes state padding in its total.
+A null `max_long_anchors_per_continuation` lets the cache choose its history budget.
+A null `long_anchor_min_spacing_tokens` leaves message placement automatic.
 
 `request_done.engine_timing` separates FIFO `queue_wait_seconds`, blocking
 `device_wait_exposed_seconds`, and five mutually exclusive Host-active exposure phases under
@@ -200,20 +211,27 @@ before its last chunk), whose anchors were published as a continuation without a
 feasible: unlike `captures.aborted` it has no other trace, so it is the counter for silent retention
 loss. `occupancy.device_main_kv_lease_pages` and `device_backend_kv_lease_pages` are the part of
 `device_main_kv_pages` and `device_backend_kv_pages` that active requests hold as reservation but
-have not yet written. `occupancy.device_kv_tokens` is the device KV's tokens of an Engine without KV
-pages (0 where pages count it).
+have not yet written. `occupancy.device_kv_tokens` is the device KV's tokens in the families other
+than the Qwen3.5-core models (0 there, where pages count it).
 
 With the hybrid prefix cache, `context_cache.hybrid` is present once the cache has inserted a
 block or holds a snapshot. `device_blocks` (Device-resident 64-token KV blocks), `evictable_blocks`
 (those Device eviction may drop now), `tree_blocks` (blocks on the Device or Host), `snapshots`,
 `host_capacity_bytes` and `host_used_bytes` are end-of-interval gauges; the rest are interval
-deltas. `snapshot_hits` counts admissions that resumed from a snapshot and `reused_tokens` the
+deltas. The host byte gauges include both state images and KV. In the occupancy
+fields, `host_kv_bytes` counts only blocks and tails. `host_state_slots` counts images.
+`host_pinned_bytes`, in every family, is the memory the cache holds pinned: what its entries occupy
+and what is free for more.
+`snapshot_hits` counts admissions that resumed from a snapshot and `reused_tokens` the
 prompt tokens they reused. `blocks_inserted` counts new tree blocks, `blocks_reattached` blocks whose
 existing tree entry took a request's Device pages, and `blocks_duplicate` committed blocks the tree
 already held on the Device, whose pages were released. `taps_created` and `taps_skipped` count
 planned prefill snapshots published and dropped, and `endpoints_created` end-of-answer snapshots.
 `host_image_writes`, `host_block_writes`, `host_image_restores`, `host_block_restores`,
-`host_write_bytes` and `host_restore_bytes` count Host-tier write-through and restores.
+`host_write_bytes` and `host_restore_bytes` count Host-tier write-through and restores, and
+`host_copies_refused` the writes and restores left undone because the driver had no memory for the
+copy (Windows and WSL2 with a full GPU). `host_pin_waits` counts the times a copy waited for the
+Host tier to grow.
 `evicted_blocks` counts Device block evictions, `host_snapshot_evictions` snapshots evicted from the
 Host tier, `host_dead_reclaims` Host slabs reclaimed from KV that no snapshot can reach, and
 `unbacked_node_losses` Device evictions of blocks with no Host copy, which remove them and the

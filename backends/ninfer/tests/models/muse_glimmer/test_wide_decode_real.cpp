@@ -10,6 +10,7 @@
 #include "../real_test_env.h"
 #include "../wide_decode_check.h"
 #include "../shared_prompt_check.h"
+#include "largest_error.h"
 #include "real_load.h"
 
 #include <algorithm>
@@ -186,8 +187,8 @@ int main() {
                         break;
                     }
                     ++same;
-                    apart = std::max(apart,
-                                     std::fabs(together.second[at] - alone.second[15 * round + i]));
+                    ninfer::test::keep_largest(
+                        apart, std::fabs(together.second[at] - alone.second[15 * round + i]));
                 }
             }
         }

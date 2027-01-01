@@ -55,6 +55,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -124,6 +125,8 @@ struct ExecutorOptions {
     bool expert_route_bias_prompts = false;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads expert_disk{};
+    // --expert-map (ExpertDeliveryOptions::map).
+    std::filesystem::path expert_map;
     // Drafts with the model's DSpine drafter (Model::dspine(), draft_tokens of them at most). When
     // it taps a decoder block, every prompt row runs every block (no prefill tail).
     bool dspine = false;

@@ -34,7 +34,6 @@
 #include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/engine/slot_spill_guard.h"
 #include "core/snapshot_file.h"
-#include "core/sealed_kv.h"
 
 #include <algorithm>
 #include <atomic>
@@ -208,6 +207,12 @@ EngineOptions with_expert_options(EngineOptions options) {
     }
     if (hybrid.locked_bytes && options.expert_residency != ExpertResidency::Host) {
         throw std::invalid_argument("--expert-locked-mib requires --expert-residency host");
+    }
+    if (!hybrid.map.empty()) {
+        if (options.expert_residency == ExpertResidency::Device) {
+            throw std::invalid_argument("--expert-map requires host or disk experts "
+                                        "(--expert-residency host|disk)");
+        }
     }
     return options;
 }
@@ -712,6 +717,7 @@ EngineOptions prepared_engine_options(EngineOptions options) {
         cache.disk_kv_restore        = false;
         cache.disk_kv_directstorage  = false;
         options.hybrid_experts.record_profile.clear();
+        options.hybrid_experts.map.clear();
         options.slot_auto_save.enabled = false;
     }
     return runtime::normalize_engine_options(with_family_speculation(with_family_context_cache(
@@ -1048,11 +1054,6 @@ public:
             throw std::invalid_argument(
                 "--kv-page-budget pools the KV of the families with a core of their own; "
                 "Qwen3.5-family models size their paged KV with --kv-capacity");
-        }
-        if (options.kv_page_budget_mib && kv_storage_sealed(options.kv_cache) &&
-            !runtime::is_inkling2_artifact(options.artifact_path)) {
-            throw std::invalid_argument(
-                "--kv-page-budget: a sealed KV cache keeps pages of its own (--kv-dtype)");
         }
         if (options.qsa_indexer_dtype != QsaIndexerDtype::Fp32 &&
             !runtime::is_qwen4_exp_artifact(options.artifact_path)) {

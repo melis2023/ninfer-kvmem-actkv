@@ -121,8 +121,9 @@ struct ToolDefinition {
     std::string name;
     std::string description;
     std::string input_schema_json;
-    // Arguments are generated under input_schema_json (needs --structured-output).
-    bool strict = false;
+    // Arguments are generated under input_schema_json (needs --structured-output). Unset where the
+    // client says nothing, which --strict-tools reads as true.
+    std::optional<bool> strict;
     std::optional<std::string> input_examples_json;
     std::optional<CacheBoundary> cache_boundary_after;
 };

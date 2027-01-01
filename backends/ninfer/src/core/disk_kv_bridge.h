@@ -61,8 +61,9 @@ public:
         std::size_t main_page_stride    = 0;
         std::size_t backend_page_stride = 0; // zero disables the family
         std::size_t state_page_stride   = 0; // zero disables the family
-        // Total budget, split 65/25/10 across main/backend/state (85/15 without a backend).
+        // Total budget for complete main/backend bundles and state images, including padding.
         std::size_t capacity_bytes = 0;
+        std::size_t bundles_per_image = 1;
         bool verify_crc            = true;
         // Restore consecutive pages through DirectStorage (Windows builds with
         // NINFER_DIRECTSTORAGE); a failed batch falls back to mapped reads.
@@ -106,10 +107,14 @@ public:
     [[nodiscard]] bool restore_page(const DiskKVIdentity& id, DiskKVKind kind,
                                     std::span<std::byte> destination) const;
 
+    static constexpr std::size_t kReaders = 8;
     // Reads consecutive pages into `destination` (ids.size() strides) with several readers: cold
     // reads scale with the number in flight. False as soon as any page is missing or corrupt.
     [[nodiscard]] bool restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind kind,
                                      std::span<std::byte> destination) const;
+
+    [[nodiscard]] bool restore_scattered(std::span<const DiskKVIdentity> ids, DiskKVKind kind,
+                                         std::span<std::byte* const> destinations) const;
 
     // Drops a page that is indexed but unreadable, so later probes stop selecting it.
     bool drop_page(const DiskKVIdentity& id, DiskKVKind kind);
@@ -159,7 +164,7 @@ private:
     // Reads a batch through DirectStorage; false leaves the caller to the mapped path.
     [[nodiscard]] bool restore_pages_direct(const Family& target,
                                             std::span<const DiskKVIdentity> ids,
-                                            std::span<std::byte> destination) const;
+                                            std::span<std::byte* const> destinations) const;
 
     Options options_;
     Family families_[3];

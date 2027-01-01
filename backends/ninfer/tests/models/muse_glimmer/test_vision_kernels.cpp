@@ -10,6 +10,7 @@
 //    2 x 2 pooling; overlay.
 
 #include "core/device_buffer.h"
+#include "largest_error.h"
 #include "models/muse_glimmer/vision_kernels.h"
 
 #include <cuda_bf16.h>
@@ -206,8 +207,8 @@ void embed_case(int grid_h, int grid_w, std::mt19937& rng) {
         const double inv = 1.0 / std::sqrt(var / kHidden + double(kEps));
         for (int c = 0; c < kHidden; ++c) {
             const double want = (v[c] - mean) * inv * w[c] + b[c];
-            worst = std::max(worst, std::fabs(got[std::size_t(r) * kHidden + c] - want) /
-                                        (std::fabs(want) + 1.0));
+            ninfer::test::keep_largest(worst, std::fabs(got[std::size_t(r) * kHidden + c] - want) /
+                                                  (std::fabs(want) + 1.0));
         }
     }
     report(worst < 2e-5, "embed grid " + std::to_string(grid_h) + "x" + std::to_string(grid_w) +
@@ -245,7 +246,8 @@ void layer_norm_case(bool scatter, bool in_place, std::mt19937& rng) {
         for (int c = 0; c < kHidden; ++c) {
             const double want = (x[std::size_t(r) * kHidden + c] - mean) * inv * w[c] + b[c];
             const std::size_t at = std::size_t(to[r]) * kHidden + c;
-            worst   = std::max(worst, std::fabs(got32[at] - want) / (std::fabs(want) + 1.0));
+            ninfer::test::keep_largest(worst,
+                                       std::fabs(got32[at] - want) / (std::fabs(want) + 1.0));
             rounded = rounded && near_bf16(bf(got16[at]), want, 1e-5);
         }
     }
@@ -316,7 +318,7 @@ void residual_case(std::mt19937& rng) {
     double worst = 0;
     for (std::size_t i = 0; i < got.size(); ++i) {
         const double want = double(h[i]) + double(y[i]) + double(b[i % kHidden]);
-        worst = std::max(worst, std::fabs(got[i] - want) / (std::fabs(want) + 1.0));
+        ninfer::test::keep_largest(worst, std::fabs(got[i] - want) / (std::fabs(want) + 1.0));
     }
     report(worst < 1e-6, "residual worst " + num(worst));
 }

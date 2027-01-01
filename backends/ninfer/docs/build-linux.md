@@ -34,6 +34,9 @@ Configure refuses the CUDA releases that are known to compile NInfer's kernels w
   ([#255](https://github.com/iamwavecut/ninfer-all/issues/255); llama.cpp sees the same,
   [ggml-org/llama.cpp#21255](https://github.com/ggml-org/llama.cpp/issues/21255)).
 
+For `120a` prefer CUDA 13.3 or newer. Compilers before 13.2 lack the instructions that widen FP8 and
+FP4 pairs on Blackwell, and the FP8 and NVFP4 kernels then widen them in software, to the same values.
+
 The 13.2 finding was measured on 2026-11-08 with master e38464e9b. `ninfer_linear_gguf_test`
 compares every GGUF format's products with an FP64 oracle. On an RTX 5060 Ti (driver 580.95.05)
 the `120a` build of 13.2.0 fails IQ1_S, IQ2_S and IQ3_S at every tested width from 9 to 257
@@ -94,7 +97,7 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
 ```
 
 The API is available at `http://127.0.0.1:8080/v1`. `docker build --build-arg ARCHS=86 -t ninfer .`
-builds a separate Ubuntu image from source with the `sm_86` build alone; the [README](https://iamwavecut.github.io/ninfer-all/docs/docker.html)
+builds a separate Ubuntu image from source with the `sm_86` build alone; the [Docker guide](https://iamwavecut.github.io/ninfer-all/docs/docker.html)
 covers the container's commands, volumes and compose file, and the [launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html)
 the command for each published artifact.
 
@@ -154,6 +157,7 @@ build-sm86/apps/ninfer
 build-sm86/apps/ninfer-serve
 build-sm86/apps/ninfer-calibrate
 build-sm86/apps/ninfer-perplexity
+build-sm86/apps/ninfer-ngram-profile
 ```
 
 ## Turing (sm_75)
@@ -188,8 +192,7 @@ forms of those instructions and Turing shapes of the kernels that do not fit
   `NINFER_LINEAR_ROUTES=unified` is refused.
 
 Device route profiles of the TITAN RTX and the other Turing cards the
-[card table](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#turing-75-build-75) marks are built in; another Turing part calibrates at first
-start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)). What runs and how fast is in the
+[card table](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#turing-75-build-75) marks are built in; other Turing parts run startup probes (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)). What runs and how fast is in the
 [TITAN RTX measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html).
 
 ## Cards of several architectures in one pipeline
@@ -299,8 +302,8 @@ On a 16 GB card the official Qwen3.8-27B artifact loads with `--embedding-q4 --l
 Q8 embedding and output head stored as Q4 while loading, 14.7 GiB of weights). What else fits is in
 the [measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/tesla-v100-2026-10.html#models-on-a-16-gb-card).
 
-The V100-SXM2-16GB and V100-SXM2-32GB device route profiles are built in; another V100 part
-calibrates at first start, in about nine seconds (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+The device route profiles of the V100 cards that the [card tables](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) mark are built in;
+other V100 parts run startup probes (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 
 ## Pascal (sm_60, sm_61)
 
@@ -348,30 +351,32 @@ tensor cores or >48 KiB shared memory:
   Mixing Pascal (`sm_60`/`sm_61`, CUDA 12 only) with Blackwell (`sm_120a`, CUDA 13 only) in one
   process is refused by the launcher because no single CUDA toolkit compiles both targets.
 
-The GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles are built in (55 routed keys
-each); other Pascal cards calibrate once at first start (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+The GTX 1070 (151 W), GTX 1080 (180 W), GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles
+are built in; other Pascal cards run startup probes (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 `sm_61` is verified end-to-end on GTX 1080 Ti and 2× Tesla P40; `sm_60` (Tesla P100) is
 compile-verified only because no `sm_60` host with a CUDA 12.8-compatible driver was available.
 
 ## Build options
 
-Every setting below differs from its default; a default build runs the tested routes. Pass them to the
-CMake configure command as `-DNAME=VALUE`.
+Pass these options to CMake as `-DNAME=VALUE`. By default, local builds and Linux CI allow four
+threads per CUDA assembler (ptxas). Build jobs and GPU architectures can run several assemblers
+at once. If memory is tight, reduce the number of build jobs or set `-DNINFER_PTXAS_SPLIT_COMPILE=1`.
 
 | option | effect |
 |---|---|
 | `NINFER_SFU_SIGMOID_SILU=ON` | sigmoid and SiLU evaluate `ex2.approx` and a correctly rounded reciprocal on the SFU instead of `expf` and a divide |
 | `NINFER_SFU_SOFTPLUS=ON` | the GDN decay gate's softplus runs on the SFU as well, switching to a log1p series where e^x is below 1/16 |
 | `NINFER_BF16_RESIDUAL_ADD=ON` | BF16 linear projections are added onto the residual in bf16 instead of fp32 |
-| `NINFER_NVCC_SPLIT_COMPILE=N` | nvcc optimizes one translation unit on N threads (`--split-compile`); `0` is every core, which a parallel ninja multiplies by its job count |
+| `NINFER_NVCC_SPLIT_COMPILE=N` | Set this option to let nvcc split optimization across N threads. This disables the automatic ptxas setting. Leave `NINFER_PTXAS_SPLIT_COMPILE` empty. `0` uses all cores. |
+| `NINFER_PTXAS_SPLIT_COMPILE=N` | Set the thread limit per assembler (`-Xptxas=--split-compile=N`). An empty value selects four threads unless nvcc splits optimization. `1` disables the option. `0` uses all cores. Set only one of the two split options. |
 | `NINFER_CUDA_PTX=OFF` | leaves PTX out of the objects, as the release packages do: the build runs only on cards that its listed architectures cover, and the driver compiles nothing for others |
 | `NINFER_PTXAS_VERBOSE=ON` | ptxas reports each kernel's registers and local-memory spills |
 | `NINFER_CUDA_LINEINFO=ON` | nvcc records each kernel's source lines (`-lineinfo`), so `compute-sanitizer` reports name the file and line and Nsight Compute shows the source beside the SASS; the machine code stays the same, and the kernel images grow about 3.5 times, so the packages grow and their modules load more slowly |
 | `NINFER_WEBUI_DIR=PATH` | compiles the WebUI in that directory (an `index.html` or `index.html.gz` at its root) into the server |
 | `NINFER_SM120_NATIVE=ON` | on a `120a` build, compiles upstream's native routes instead of the `mma.sync` path (every `120a` build compiles the FP8 A8 and NVFP4 W4A4 units) |
-| `NINFER_PDL=ON` | on a `120a` build of the `mma.sync` path, launches the Qwen3.5-core decode-graph kernels as programmatic dependents, so a kernel stages its weights while the one before it finishes (the native routes always do; Gemma 4, Flint, Inkling 2 and the Flash-Next family do on every sm_90+ card without the option) |
+| `NINFER_PDL=ON` | on a `120a` build of the `mma.sync` path, launches the Qwen3.5-core decode-graph kernels as programmatic dependents, so a kernel stages its weights while the one before it finishes (the native routes always do; Gemma 4, Flint, Inkling 2, Muse Glimmer and the Flash-Next family do on every sm_90+ card without the option) |
 | `NINFER_TMA_STAGING=ON` | passes the NVFP4 TMA descriptors through device memory with a capturable staging kernel, as Windows builds must, so that path can be tested on Linux (`120a`) |
-| `NINFER_MULTICALL=ON` | Linux: links `ninfer`, `ninfer-serve`, `ninfer-calibrate` and `ninfer-perplexity` into one executable, `apps/ninfer-multicall`, with the four names as symlinks to it, so the kernel image (about 0.5 GB per architecture) is there once instead of four times; the container image is built this way |
+| `NINFER_MULTICALL=ON` | Linux: links `ninfer`, `ninfer-serve`, `ninfer-calibrate`, `ninfer-perplexity` and `ninfer-ngram-profile` into one executable, `apps/ninfer-multicall`, with the five names as symlinks to it, so the kernel image (about 0.5 GB per architecture) is there once instead of five times; an image built from the source `Dockerfile` uses it |
 | `NINFER_MEDIA_SOURCES_DIR=PATH` | reads the release archives `cmake/MediaSources.cmake` pins (FFmpeg and dav1d on Linux, Mbed TLS everywhere) from that directory instead of `third_party/media-sources` (`scripts/fetch-media-sources.sh PATH` fills it) |
 | `NINFER_MEDIA_NATIVE_PNG=ON` | decodes PNG images natively instead of through FFmpeg, as Windows builds do by default, so that decoder can be tested on Linux |
 | `NINFER_DIRECTSTORAGE=ON` | Windows: fetches the DirectStorage 1.3 runtime and offers `--disk-kv-directstorage` for disk-tier restores |
@@ -391,7 +396,6 @@ At run time, `NINFER_CUDA_SYNC=spin|blocking|yield|auto` selects the CUDA synchr
 `scripts/` holds the download script, the launcher and the packager, each with a Windows twin.
 The download script saves models under `scripts/models` by default and checks their size and
 SHA-256. Select a key from the [catalog](https://iamwavecut.github.io/ninfer-all/docs/models.html). The script also downloads each required table or base model.
-In a checkout, the Bash downloader saves files in `scripts/models/` by default.
 Set `NINFER_MODEL_DIR` to use the same `models/` directory as direct launches with `--config`.
 
 ```bash
@@ -418,8 +422,8 @@ Set `NINFER_SERVER` to select another executable. Profiles and the measurements 
 [launcher profiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html).
 
 Install `zstd` to package a Linux build.
-`scripts/package-release.sh` creates split Linux `tar.zst` volumes. `scripts/package-release.ps1`
-creates Windows 7-Zip volumes. Names contain the platform, CUDA minor version, architecture list
+`scripts/package-release.sh` creates Linux `.tar.zst` archives. `scripts/package-release.ps1`
+creates Windows 7-Zip archives. Only split archives have numbered suffixes. Names contain the platform, CUDA minor version, architecture list
 and source commit; `BUILD-INFO.json` records the version. `build.sh --package` and `build.ps1 -Package`
 run the packagers after a build. The Native release workflow builds Debian 13 and Windows packages
 with CUDA 12.9.2 and 13.4.3. See [cutting a release](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html).

@@ -1,5 +1,6 @@
 #include "core/growable_region.h"
 
+#include "core/device_buffer.h"
 #include "core/device_launch.h"
 #include "core/pinned_memory.h"
 
@@ -56,6 +57,12 @@ GrowableRegion::GrowableRegion(std::size_t bytes, Options options) : options_(st
     if (granule_ == 0) {
         throw std::invalid_argument("a growable region requires CUDA virtual memory management "
                                     "on device " + std::to_string(options_.device));
+    }
+    if (options_.granule != 0) {
+        if (options_.granule % granule_ != 0) {
+            throw std::invalid_argument("a growable region's granule splits a device granule");
+        }
+        granule_ = options_.granule;
     }
     if (options_.pool != nullptr &&
         (options_.pool->device() != options_.device || options_.pool->granule() != granule_)) {
@@ -163,9 +170,15 @@ bool GrowableRegion::map_granule(std::size_t index, cudaStream_t stream) {
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id   = options_.device;
     CUmemGenericAllocationHandle handle{};
-    const CUresult created = cuMemCreate(&handle, granule_, &prop, 0);
-    if (created == CUDA_ERROR_OUT_OF_MEMORY) { return false; }
-    NINFER_CU_CHECK(created);
+    if (options_.granule != 0) {
+        try {
+            handle = vmm::create(granule_, options_.device);
+        } catch (const DeviceMemoryExhausted&) { return false; }
+    } else {
+        const CUresult created = cuMemCreate(&handle, granule_, &prop, 0);
+        if (created == CUDA_ERROR_OUT_OF_MEMORY) { return false; }
+        NINFER_CU_CHECK(created);
+    }
     try {
         vmm::map(base_ + index * granule_, granule_, handle, access_);
     } catch (...) {

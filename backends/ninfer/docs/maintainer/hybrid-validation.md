@@ -273,7 +273,7 @@ Host pools (`host_state_slots`, `host_kv_capacity_bytes`) are zero in Hybrid mod
 
 | risk | mitigation |
 |---|---|
-| Exact taps cost one prefill split each | Only semantic boundaries are exact (explicit, generation opener, structural); the prompt tail and ladder are flexible and cost no split. The proximity rule leaves one exact tap per chat request, and none after an endpoint resume. The pass takes exact taps inside a text chunk (§7.2); vision chunks, tensor parallelism and DFlash/DFlash2 still split at them. |
+| Exact taps cost one prefill split each | Only semantic boundaries are exact (explicit, generation opener, structural); the prompt tail and ladder are flexible and cost no split. The proximity rule leaves one exact tap per chat request, and none after an endpoint resume. The pass takes exact taps inside text and multimodal chunks (§7.2). Tensor parallelism and masked drafters still split at them. |
 | Snapshots crowd KV out of host memory | GDSF weighs bytes against recompute seconds on the same scale for both. Dead-KV sweep runs first. |
 | Write-through competes with decode | Copy engines only, batched when a lane releases its blocks; decode rounds/s were unchanged with prefetch and write-through active. Write-through can be throttled when decode is active without changing correctness. |
 | Unbacked device eviction deletes subtrees | Only happens with no or full host cache. Backed entries are always preferred. |

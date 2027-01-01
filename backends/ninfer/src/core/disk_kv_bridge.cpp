@@ -34,26 +34,42 @@ DiskKVBridge::DiskKVBridge(Options options) : options_(std::move(options)) {
         throw std::runtime_error(options_.base_path +
                                  ": cannot create the disk KV directory: " + error.message());
     }
-    const bool backend              = options_.backend_page_stride != 0;
-    const std::size_t main_share    = backend ? 65 : 85;
-    const std::size_t backend_share = backend ? 25 : 0;
-    const std::size_t state_share   = 100 - main_share - backend_share;
-    const auto open                 = [&](DiskKVKind kind, std::size_t stride, std::size_t share) {
-        Family& target           = family(kind);
-        target.stride            = stride;
-        const std::size_t budget = options_.capacity_bytes / 100 * share;
-        if (stride == 0 || budget < stride) { return; }
+    // One backend page accompanies each main page. Balance the number of
+    // complete bundles against images by their physical footprints. Give
+    // unused image space to bundles, including on very small budgets.
+    const auto pitch = [](std::size_t stride) {
+        return stride ? DiskKVStore::slot_pitch(stride) : std::size_t{0};
+    };
+    const auto main = pitch(options_.main_page_stride);
+    const auto backend = pitch(options_.backend_page_stride);
+    const auto state = pitch(options_.state_page_stride);
+    const auto trailers = DiskKVStore::kTrailerSize * (1U + (backend != 0) + (state != 0));
+    const auto budget = options_.capacity_bytes - std::min(options_.capacity_bytes, trailers);
+    if (main > budget || backend > budget - main || state > budget - main - backend) {
+        throw std::invalid_argument("disk KV budget cannot hold a complete checkpoint");
+    }
+    const auto bundle = main + backend;
+    // Price one normal checkpoint span, with at least one usable
+    // checkpoint even if a full span exceeds the budget.
+    const auto span = std::clamp(options_.bundles_per_image, std::size_t{1},
+                                 (budget - state) / bundle);
+    const auto states = state ? budget / (bundle * span + state) : 0U;
+    const auto pages = (budget - states * state) / bundle;
+    const auto open = [&](DiskKVKind kind, std::size_t stride, std::size_t count) {
+        Family& target = family(kind);
+        target.stride = stride;
+        if (!stride) { return; }
         DiskKVStore::Options store;
         store.path                = options_.base_path + "/diskkv_" + family_name(kind);
         store.slot_size           = stride;
-        store.capacity_bytes      = budget;
+        store.capacity_bytes      = count * pitch(stride);
         store.verify_crc          = options_.verify_crc;
         store.defer_index_updates = true;
         target.store              = std::make_unique<DiskKVStore>(std::move(store));
     };
-    open(DiskKVKind::MainKV, options_.main_page_stride, main_share);
-    open(DiskKVKind::BackendKV, options_.backend_page_stride, backend_share);
-    open(DiskKVKind::StateImage, options_.state_page_stride, state_share);
+    open(DiskKVKind::MainKV, options_.main_page_stride, pages);
+    open(DiskKVKind::BackendKV, options_.backend_page_stride, pages);
+    open(DiskKVKind::StateImage, options_.state_page_stride, states);
     if (family(DiskKVKind::MainKV).store == nullptr) {
         throw std::invalid_argument("disk KV budget does not hold one main KV page");
     }
@@ -248,7 +264,7 @@ bool DiskKVBridge::restore_page(const DiskKVIdentity& id, DiskKVKind kind,
 }
 
 bool DiskKVBridge::restore_pages_direct(const Family& target, std::span<const DiskKVIdentity> ids,
-                                        std::span<std::byte> destination) const {
+                                        std::span<std::byte* const> destinations) const {
     std::vector<DiskKVStore::ReadClaim> claims;
     claims.reserve(ids.size());
     std::vector<FileRangeRead> reads;
@@ -259,7 +275,7 @@ bool DiskKVBridge::restore_pages_direct(const Family& target, std::span<const Di
         claims.push_back(*claim);
         reads.push_back(FileRangeRead{
             .offset      = claim->offset,
-            .destination = destination.subspan(index * target.stride, target.stride)});
+            .destination = std::span<std::byte>(destinations[index], target.stride)});
     }
     bool intact = claims.size() == ids.size() && direct_reader_->read(target.store->path(), reads);
     for (std::size_t index = 0; index < claims.size(); ++index) {
@@ -277,21 +293,32 @@ bool DiskKVBridge::restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind
     if (target.store == nullptr || destination.size() != ids.size() * target.stride) {
         return false;
     }
+    std::vector<std::byte*> pages;
+    pages.reserve(ids.size());
+    for (std::size_t n = 0; n < ids.size(); ++n) {
+        pages.push_back(destination.data() + n * target.stride);
+    }
+    return restore_scattered(ids, kind, pages);
+}
+
+bool DiskKVBridge::restore_scattered(std::span<const DiskKVIdentity> ids, DiskKVKind kind,
+                                     std::span<std::byte* const> destinations) const {
+    const Family& target = family(kind);
+    if (!target.store || destinations.size() != ids.size()) { return false; }
     if (direct_reader_ != nullptr && !ids.empty() &&
-        restore_pages_direct(target, ids, destination)) {
+        restore_pages_direct(target, ids, destinations)) {
         std::lock_guard lock(stats_mutex_);
         stats_.restores += ids.size();
-        stats_.restore_bytes += destination.size();
+        stats_.restore_bytes += ids.size() * target.stride;
         return true;
     }
-    constexpr std::size_t kReaders = 8;
     std::atomic<std::size_t> next{0};
     std::atomic<bool> intact{true};
     const auto read = [&] {
         for (std::size_t index = next.fetch_add(1); index < ids.size() && intact.load();
              index = next.fetch_add(1)) {
             if (!target.store->read_page(ids[index],
-                                         destination.subspan(index * target.stride, target.stride))) {
+                                         std::span<std::byte>(destinations[index], target.stride))) {
                 intact.store(false);
             }
         }
@@ -305,7 +332,7 @@ bool DiskKVBridge::restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind
     std::lock_guard lock(stats_mutex_);
     if (intact.load()) {
         stats_.restores += ids.size();
-        stats_.restore_bytes += destination.size();
+        stats_.restore_bytes += ids.size() * target.stride;
     } else {
         ++stats_.restore_misses;
     }

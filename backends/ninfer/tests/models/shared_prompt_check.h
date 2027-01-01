@@ -20,6 +20,7 @@
 
 #include "core/device_launch.h"
 #include "core/tensor.h"
+#include "largest_error.h"
 #include "wide_decode_check.h"
 
 #include <cuda_bf16.h>
@@ -199,7 +200,7 @@ int shared_prompt_check(Executor& executor, std::int32_t domain, std::uint32_t h
     const auto distance = [&](const std::vector<float>& a, const std::vector<float>& b) {
         double worst = 0;
         for (std::int32_t v = 0; v < domain; ++v) {
-            worst = std::max(worst, double(std::fabs(a[v] - b[v])));
+            ninfer::test::keep_largest(worst, double(std::fabs(a[v] - b[v])));
         }
         return worst;
     };
@@ -225,6 +226,8 @@ int shared_prompt_check(Executor& executor, std::int32_t domain, std::uint32_t h
             for (std::uint32_t o = 0; o < kPieces; ++o) {
                 if (o != s) { margin = std::min(margin, distance(rows[s], reference[o]) - own); }
             }
+            shared_expect(std::isfinite(own),
+                          what + ", piece " + std::to_string(s) + ": the logits are finite");
             astray += margin > 0 ? 0 : 1;
             std::cout << what << ", piece " << s << ": difference from alone " << own
                       << ", nearer its own than any other by " << margin << ", argmax "
@@ -247,7 +250,8 @@ int shared_prompt_check(Executor& executor, std::int32_t domain, std::uint32_t h
             for (std::uint32_t i = 0; i < draft_k; ++i) {
                 const std::size_t at = std::size_t(s) * draft_k + i;
                 agree += d.tokens[at] == alone_drafts.tokens[at] ? 1 : 0;
-                worst = std::max(worst, double(std::fabs(d.confidence[at] - alone_drafts.confidence[at])));
+                ninfer::test::keep_largest(
+                    worst, double(std::fabs(d.confidence[at] - alone_drafts.confidence[at])));
             }
             std::cout << what << ", piece " << s << ": " << agree << " of " << draft_k
                       << " drafts as alone, confidence within " << worst << '\n';

@@ -354,15 +354,17 @@ An image is the paged KV and pooled keys
 of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26 KiB a position in
 BF16 KV; a conversation's images keep the pages of its earlier tokens once
 ([Shared pages](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#shared-pages)).
-[Concurrent prefix reuse](#concurrent-prefix-reuse) shows the cost of growing the reserve.
-The store reuses pinned 8 MiB pages. On native Linux, it pins a reserve for two images of a
-whole context at startup. When several requests can reuse prefixes, the reserve grows in the
-background to two images per active reusable request. The target follows the largest such group
-seen so far and stays within a quarter of the host cache budget. A thread replenishes the reserve
-one page at a time while requests run. A request pins its own pages only if the free pages run out.
-After 50 ms without work, the engine pins more pages in 64 MiB chunks up to the full budget.
-A request that arrives during a chunk waits for it (about 32 ms,
-[measured](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#media-conversations-on-one-rtx-4090)). Under WDDM, including WSL2, only images pin
+The store reuses pinned 8 MiB pages. On native Linux it pins a reserve at startup: two images of a
+whole context, within a quarter of the budget. A thread pins the reserve back when the
+free pages fall short of half of it, or of the images that the running requests can store. After
+50 ms without work it adds what the images took since the last pause: at least the reserve, at most
+a quarter of the budget. So the store holds
+the largest total its images have reached and what the next requests need, within the budget. A
+request waits for pages only if the free ones run out. [Concurrent prefix
+reuse](#concurrent-prefix-reuse) measured pages prepared for each running request.
+`ninfer:context_occupancy{pool="host_pinned_bytes"}` shows what the store holds. A driver without
+memory that it can add beside the GPU's work ([context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html))
+has the whole budget pinned at startup. Under WDDM, including WSL2, only images pin
 pages, leaving 1 GiB of shared GPU memory for later pins
 ([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)). Pinning while a request waits is slow where the
 experts and the page cache fill the host's memory: on an RTX 4090 host with IQ3_S host experts,
@@ -370,7 +372,7 @@ pinning the two images of a 32K-token prompt held a short prompt after it for 2.
 in pageable memory for them 1.8 s; into the pages pinned at startup they copy in 15 ms, and the
 short prompt's first token came 0.45 s after it arrived (2.9 s before). Pinning the startup
 pages (2 GiB with the default 8 GiB budget) adds about 2 s to startup. The other families pin
-their whole store at startup and never pin while a request waits. A prompt that continues a kept prefix further than any free
+the same way on native Linux, and their whole store at startup under WDDM. A prompt that continues a kept prefix further than any free
 sequence resumes from its image, copied back into a sequence. `--host-kv-mib` (or `--host-cache-mib`) is the budget, 8 GiB by
 default; past it the least recently used images go to the disk tier with `--disk-kv-path DIR`
 (`--disk-kv-gib`, 64 by default), one file each under a directory per artifact, KV format, MTP

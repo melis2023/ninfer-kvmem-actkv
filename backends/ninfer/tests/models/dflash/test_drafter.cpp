@@ -7,6 +7,7 @@
 //    nothing, 0 after a non-finite first score); fill_bf16.
 
 #include "core/device_buffer.h"
+#include "largest_error.h"
 #include "models/dflash/config.h"
 #include "models/dflash/drafter.h"
 #include "models/dflash/kernels.h"
@@ -139,7 +140,7 @@ void kernels(std::mt19937& rng) {
     double worst = 0;
     for (std::size_t i = 0; i < x.size(); ++i) {
         const double ideal = 30.0 * std::tanh(double(x[i]) / 30.0);
-        worst              = std::max(worst, std::abs(double(capped[i]) - ideal));
+        ninfer::test::keep_largest(worst, std::abs(double(capped[i]) - ideal));
     }
     expect(worst <= 1e-5, "softcap within 1e-5 of FP64 (" + std::to_string(worst) + ")");
     // best_candidate: descending scores per column, a -inf tail in column 1, a NaN first score in

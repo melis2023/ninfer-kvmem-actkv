@@ -5,6 +5,7 @@
 // drafter's matrices: one item of up to eight rows (FP32 and BF16 outputs, products split over
 // input tiles), the grouped output projection's groups as items, routed experts as one-row items
 // addressed through an id list. The codebooks' known vectors come from sushi's own tests.
+#include "largest_error.h"
 #include "ops/linear/stq/stq_linear.h"
 #include "ops/op_tester.h"
 
@@ -273,7 +274,7 @@ int run_case(const std::string& label, std::mt19937& rng, const MatrixSet& s, in
             const double error = std::fabs(double(got[q * n + o]) - ref);
             // FP32 sums of k products; a BF16 output adds its own rounding of the value.
             const double bound = 2e-5 * rms + (bf16_out ? std::ldexp(std::fabs(ref), -8) : 0.0);
-            worst = std::max(worst, error / bound);
+            ninfer::test::keep_largest(worst, error / bound);
         }
     }
     std::cout << label << ": rms " << rms << ", worst error " << worst << " of its bound\n";

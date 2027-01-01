@@ -1585,6 +1585,12 @@ public:
                           : fi::ToolCallSyntax::Qwen;
     }
 
+    // Gemma 4, Flint and Hy4-Flash write calls in markup that has no grammar for a schema's
+    // arguments here.
+    [[nodiscard]] bool markup_without_strict_calls() const noexcept {
+        return gemma || hy4 || (flint && !mistral5);
+    }
+
     // The graft a request names, or null for none.
     [[nodiscard]] const PromptGraft* find_graft(const std::string& name) const {
         if (name.empty()) { return nullptr; }
@@ -1947,7 +1953,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         tool_meta.push_back(std::move(meta));
     }
     const auto tool_call_output = fi::build_tool_call_output_contract(
-        options.tool_jsons, !options.tool_jsons.empty(), options.forced_tool_name);
+        options.tool_jsons, !options.tool_jsons.empty(), options.forced_tool_name,
+        impl_->markup_without_strict_calls() ? StrictTools::Declared : options.strict_tools);
     const std::optional<std::uint32_t> leading_boundary =
         leading_instruction_boundary(message_roles);
     std::vector<PromptCacheMarker> rendered_markers = cache_hints.markers;
@@ -2565,7 +2572,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     const auto& tools       = prompt.data_->tool_call_output;
     const bool strict_tools = tools && fi::has_strict_tools(*tools);
     const bool flint_syntax = impl_->flint && !impl_->mistral5;
-    if (strict_tools && (impl_->gemma || flint_syntax || impl_->hy4)) {
+    if (strict_tools && impl_->markup_without_strict_calls()) {
         throw std::invalid_argument("strict tool arguments need Qwen's, DeepSeek's, Inkling's, "
                                     "Mistral 5's or Muse Glimmer's tool-call syntax, which " +
                                     std::string(impl_->gemma   ? "Gemma 4"
@@ -2578,7 +2585,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
                                     "DeepSeek's, Inkling's, Mistral 5's or Muse Glimmer's "
                                     "tool-call syntax, which Flint does not use");
     }
-    if (structured.kind != StructuredOutputKind::None || strict_tools) {
+    const auto constrain = [&] {
         if (structured.kind != StructuredOutputKind::None &&
             (!caller_stop.token_ids.empty() || !caller_stop.strings.empty() ||
              !caller_stop.include_model_defaults || output.raw || output.preserve_special_tokens ||
@@ -2709,6 +2716,19 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             const auto format = impl_->deepseek ? fi::deepseek_tool_call_text_format(*tools)
                                                 : fi::tool_call_text_format(*tools);
             grammar = compiler.compile_format(format, envelope);
+        }
+    };
+    if (structured.kind != StructuredOutputKind::None || strict_tools) {
+        try {
+            constrain();
+        } catch (const std::invalid_argument&) {
+            // Only PromptOptions::strict_tools made these tools strict: without a grammar of them
+            // all, the calls are as free as they are without the option.
+            if (structured.kind != StructuredOutputKind::None ||
+                fi::declares_strict_tools(*tools)) {
+                throw;
+            }
+            reasoning_call = {};
         }
     }
     // The tokens as text: a special token has none, and separates the text around it.

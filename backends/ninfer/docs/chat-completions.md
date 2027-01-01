@@ -66,7 +66,7 @@ The endpoint supports:
   advisory narrowing;
 - `function.strict:true`, enforced with `--structured-output` and advisory without it (see
   [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)), and `parallel_tool_calls:false`, honored by keeping
-  the first call;
+  the first call; `--strict-tools unset` treats a tool without `strict` as strict, `all` also one with `false`;
 - assistant tool-call history, tool-result messages, and legacy function-call history;
 - the top-level `reasoning_effort` field, where the `default` and `auto` aliases resolve to the
   server-configured level;

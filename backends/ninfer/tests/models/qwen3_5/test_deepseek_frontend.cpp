@@ -1031,6 +1031,37 @@ void test_prompt_and_output() {
                "strict call output: [" + turn.content + "]");
     }
     {
+        // PromptOptions::strict_tools: a tool without strict is strict too. A request whose tools
+        // have no grammar together, here two definitions of one name, runs as without the option,
+        // unless a tool asks to be strict itself.
+        std::string unsaid = strict;
+        unsaid.erase(unsaid.find("\"strict\":true,"), std::string("\"strict\":true,").size());
+        const auto constrained = [&](std::vector<std::string> tools) {
+            auto input                    = user_prompt("Weather in Paris?");
+            input.options.enable_thinking = false;
+            input.options.strict_tools    = ninfer::StrictTools::Unset;
+            input.options.tool_jsons      = std::move(tools);
+            return frontend.make_output_session(frontend.prepare(std::move(input)), {}, {}, {}, {})
+                .grammar_state();
+        };
+        const auto twice = [](std::string_view type) {
+            return R"({"type":"function","function":{"name":"twice","parameters":{"type":"object","properties":{"a":{"type":")" +
+                   std::string(type) + R"("}}}}})";
+        };
+        const auto grammar     = constrained({unsaid});
+        const std::string head = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n";
+        expect(grammar != nullptr && admits(*grammar, head + days, 'f') &&
+                   !admits(*grammar, head + days, 't'),
+               "strict_tools: arguments under the schema");
+        expect(constrained({unsaid, twice("string"), twice("integer")}) == nullptr,
+               "strict_tools: tools without a grammar stay free");
+        bool refused = false;
+        try {
+            (void)constrained({strict, twice("string"), twice("integer")});
+        } catch (const std::invalid_argument&) { refused = true; }
+        expect(refused, "strict_tools: a tool that asks to be strict is not left free");
+    }
+    {
         // A calls block opened in unfinished thinking ends the thinking there, under strict tools
         // and beside a response format: the block is constrained and then the turn can end.
         for (const bool json : {false, true}) {

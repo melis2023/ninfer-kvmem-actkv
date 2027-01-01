@@ -7,6 +7,7 @@
 #include "mmq_limits.h"
 #include "../../../core/device_shared_memory.h"
 #include "../../common/device_route_lookup.h"
+#include "../../common/ptxas_schedule.h"
 
 #include <algorithm>
 #include <climits>
@@ -194,17 +195,24 @@ std::size_t matrix_fixup_bytes_impl(int rows, int columns, int k) {
     return split ? std::max(bytes(split), bytes(columns - split)) : bytes(columns);
 }
 
-template <ggml_type type, int J, typename Dst, bool accumulate, int async = 0>
+// Whether products in column tiles of J have kernels for activations that hold one scale per 128
+// values (matrix_shares_scales); the other kernels read them as any activation.
+template <ggml_type type, int J>
+inline constexpr bool kSharedScaleTiles = J == 128 && ggml_cuda_mmq_shares_scales(type);
+
+template <ggml_type type, int J, typename Dst, bool accumulate, int async = 0, bool shared = false,
+          class Schedule = void>
 void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_row_blocks, int rows,
                    int k, const int* activation, int activation_columns, int columns, Dst* out,
-                   std::int64_t out_column_stride, float* fixup, cudaStream_t stream, float* partial) {
+                   std::int64_t out_column_stride, float* fixup, cudaStream_t stream, float* partial,
+                   const float* y_scale) {
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     const std::int64_t work = matrix_work_blocks(launch.row_tiles, launch.column_tiles, k / qk);
     if (launch.shared > 48 * 1024) {
-        raise_dynamic_shared_memory(mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async>,
+        raise_dynamic_shared_memory(mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async, shared, Schedule>,
                                     static_cast<int>(launch.shared));
         if constexpr (!std::is_same_v<Dst, float>) {
-            raise_dynamic_shared_memory(mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async>,
+            raise_dynamic_shared_memory(mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async, shared, Schedule>,
                                         static_cast<int>(launch.shared));
         }
     }
@@ -214,9 +222,9 @@ void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_ro
     const dim3 block_dims(WARP_SIZE, launch.threads / WARP_SIZE, 1);
     const int stride        = static_cast<int>(out_column_stride);
     if (!launch.stream_k) {
-        mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async>
+        mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async, shared, Schedule>
             <<<dim3(launch.row_tiles, launch.column_tiles, 1), block_dims, launch.shared, stream>>>(
-                weight, activation, nullptr, nullptr, out, nullptr, nullptr, blocks_fd, rows,
+                weight, activation, nullptr, nullptr, out, nullptr, y_scale, blocks_fd, rows,
                 columns, stride_row_blocks, activation_columns, stride, one_fd, one_fd, 0, 0, 0,
                 one_fd, one_fd, 0, 0, 0, ntx_fd, partial, rows);
         check(cudaGetLastError(), "matrix product launch");
@@ -232,15 +240,15 @@ void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_ro
         partials_only = launch.fixup && segment < k / qk;
     }
     if (partials_only) {
-        mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async>
+        mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async, shared, Schedule>
             <<<dim3(launch.blocks, 1, 1), block_dims, launch.shared, stream>>>(
-            weight, activation, nullptr, nullptr, partial, fixup, nullptr,
+            weight, activation, nullptr, nullptr, partial, fixup, y_scale,
             blocks_fd, rows, columns, stride_row_blocks, activation_columns, rows, one_fd, one_fd,
             0, 0, 0, one_fd, one_fd, 0, 0, 0, ntx_fd);
     } else {
-        mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async>
+        mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async, shared, Schedule>
             <<<dim3(launch.blocks, 1, 1), block_dims, launch.shared, stream>>>(
-            weight, activation, nullptr, nullptr, out, launch.fixup ? fixup : nullptr, nullptr,
+            weight, activation, nullptr, nullptr, out, launch.fixup ? fixup : nullptr, y_scale,
             blocks_fd, rows, columns, stride_row_blocks, activation_columns, stride, one_fd, one_fd,
             0, 0, 0, one_fd, one_fd, 0, 0, 0, ntx_fd, partial, rows);
     }
@@ -259,7 +267,7 @@ template <ggml_type type, typename Dst, bool accumulate>
 void matrix_product_impl(const void* weight, std::int64_t row_bytes, int rows, int k,
                          const void* activation, int columns, Dst* out,
                          std::int64_t out_column_stride, void* fixup, cudaStream_t stream,
-                         bool tail, float* partial) {
+                         bool tail, float* partial, const float* column_scales) {
     constexpr int kBlockWords = sizeof(block_q8_1_mmq) / sizeof(int);
     constexpr int qk          = ggml_cuda_type_traits<type>::qk;
     constexpr int block_bytes = ggml_cuda_type_traits<type>::bs;
@@ -275,29 +283,43 @@ void matrix_product_impl(const void* weight, std::int64_t row_bytes, int rows, i
     const auto* x             = static_cast<const char*>(weight);
     auto* f                   = static_cast<float*>(fixup);
     const int stride_row      = static_cast<int>(row_bytes / block_bytes);
+    const bool shared_scales  = matrix_shares_scales(static_cast<GgmlType>(type), columns);
     const auto run = [&](auto tile, const MatrixLaunch& launch, int first, int count) {
+        constexpr int J  = decltype(tile)::value;
         const int* y     = static_cast<const int*>(activation) + std::int64_t(first) * kBlockWords;
         Dst* part        = out + first * out_column_stride;
         float* part_fp32 = partial != nullptr ? partial + std::int64_t(first) * rows : nullptr;
-        constexpr int J  = decltype(tile)::value;
-        if constexpr (async_matrix_built<type>()) {
-            constexpr int word = ggml_cuda_mmq_async_word(type);
-            if (launch.async == word) {
-                launch_matrix<type, J, Dst, accumulate, word>(launch, x, stride_row, rows, k, y,
-                                                              columns, count, part,
-                                                              out_column_stride, f, stream,
-                                                              part_fp32);
-                return;
+        const auto start = [&](auto copy, auto shared) {
+            const auto go = [&](auto schedule) {
+                launch_matrix<type, J, Dst, accumulate, decltype(copy)::value,
+                              decltype(shared)::value, typename decltype(schedule)::type>(
+                    launch, x, stride_row, rows, k, y, columns, count, part, out_column_stride, f,
+                    stream, part_fp32, column_scales != nullptr ? column_scales + first : nullptr);
+            };
+            if constexpr (ggml_cuda_mmq_two_schedules(type, J)) {
+                if (device_facts().cc >= GGML_CUDA_CC_AMPERE) {
+                    return go(std::type_identity<cutlass_schedule>{});
+                }
             }
-            if (launch.async == 4) {
-                launch_matrix<type, J, Dst, accumulate, 4>(launch, x, stride_row, rows, k, y,
-                                                           columns, count, part, out_column_stride,
-                                                           f, stream, part_fp32);
-                return;
+            go(std::type_identity<void>{});
+        };
+        // The rows that copy 4 bytes at a time have no shared-scale form of the asynchronous loop.
+        const auto choose = [&](auto shared) {
+            if constexpr (async_matrix_built<type>()) {
+                constexpr int word = ggml_cuda_mmq_async_word(type);
+                if (launch.async == word) {
+                    return start(std::integral_constant<int, word>{}, shared);
+                }
+                if constexpr (!decltype(shared)::value) {
+                    if (launch.async == 4) { return start(std::integral_constant<int, 4>{}, shared); }
+                }
             }
+            start(std::integral_constant<int, 0>{}, shared);
+        };
+        if constexpr (kSharedScaleTiles<type, J>) {
+            if (shared_scales) { return choose(std::true_type{}); }
         }
-        launch_matrix<type, J, Dst, accumulate>(launch, x, stride_row, rows, k, y, columns, count,
-                                                part, out_column_stride, f, stream, part_fp32);
+        choose(std::false_type{});
     };
     const auto product = [&](int first, int count) {
         const MatrixLaunch launch = select_matrix_launch<type>(rows, count, copy, k);
@@ -575,13 +597,13 @@ void moe_matrix_product_impl(const void* const* experts, std::int64_t row_bytes,
     template std::size_t ninfer::ops::gguf::detail::matrix_fixup_bytes_impl<TYPE>(int, int, int);       \
     template void ninfer::ops::gguf::detail::matrix_product_impl<TYPE>(                            \
         const void*, std::int64_t, int, int, const void*, int, float*, std::int64_t, void*,        \
-        cudaStream_t, bool, float*);                                                              \
+        cudaStream_t, bool, float*, const float*);                                                \
     template void ninfer::ops::gguf::detail::matrix_product_impl<TYPE, __nv_bfloat16, false>(    \
         const void*, std::int64_t, int, int, const void*, int, __nv_bfloat16*, std::int64_t, void*, \
-        cudaStream_t, bool, float*);                                                              \
+        cudaStream_t, bool, float*, const float*);                                                \
     template void ninfer::ops::gguf::detail::matrix_product_impl<TYPE, __nv_bfloat16, true>(     \
         const void*, std::int64_t, int, int, const void*, int, __nv_bfloat16*, std::int64_t, void*, \
-        cudaStream_t, bool, float*)
+        cudaStream_t, bool, float*, const float*)
 
 #define NINFER_GGUF_MATRIX_INSTANCE(TYPE)                                                          \
     NINFER_GGUF_DENSE_MATRIX_INSTANCE(TYPE);                                                       \

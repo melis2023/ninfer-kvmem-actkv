@@ -6,7 +6,8 @@
 // the next N prefill units throw after the Program has executed them, so each recovery releases a
 // lane that holds live KV pages and state. The injected failure is an invariant failure
 // (std::logic_error), which the worker recovers from under EngineOptions::recover_invariant_failures
-// and latches on otherwise. Disarmed, the cost is one relaxed atomic load per prefill unit.
+// and latches on otherwise. The Qwen4 core throws it at a request's admission, before the request
+// holds a slot. Disarmed, the cost is one relaxed atomic load per prefill unit or admission.
 
 #include <atomic>
 #include <cstdint>

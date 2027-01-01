@@ -16,6 +16,7 @@
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 
@@ -110,7 +111,7 @@ double silu(double x) { return x / (1.0 + std::exp(-x)); }
 double worst(const std::vector<__nv_bfloat16>& got, const std::vector<double>& want) {
     double most = 0, scale = 1e-30;
     for (std::size_t i = 0; i < want.size(); ++i) {
-        most  = std::max(most, std::abs(double(__bfloat162float(got[i])) - want[i]));
+        ninfer::test::keep_largest(most, std::abs(double(__bfloat162float(got[i])) - want[i]));
         scale = std::max(scale, std::abs(want[i]));
     }
     return std::isfinite(most) ? most / scale : 1.0;
@@ -179,7 +180,7 @@ void dense(int k, int t, std::mt19937& rng) {
         same_f32              = same_f32 && got[i] == v;
         same_bf16             = same_bf16 && std::memcmp(&r, &stored[i], 2) == 0;
         largest               = std::max(largest, double(std::fabs(v)));
-        difference            = std::max(difference, std::abs(double(got[i]) - v));
+        ninfer::test::keep_largest(difference, std::abs(double(got[i]) - v));
         want_bf16[i]          = v;
         want_sum[i]    = double(__bfloat162float(start[i])) + v;
         want_gated[i]  = silu(v) * double(s_up[i]) * 2.0 * m;

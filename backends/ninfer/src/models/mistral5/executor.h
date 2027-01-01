@@ -11,6 +11,7 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <span>
 
@@ -44,6 +45,8 @@ struct Options {
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads{}; // 0: pool_cpu_count()
     ExpertDiskReads disk{};
+    // --expert-map (ExpertDeliveryOptions::map).
+    std::filesystem::path expert_map;
     // Expert parallelism over every device of the context (--tensor-parallel, host or disk
     // experts): each device serves a contiguous share of every layer's routed experts from a
     // delivery and cache of its own, the shares in proportion to `expert_split` or, when it is

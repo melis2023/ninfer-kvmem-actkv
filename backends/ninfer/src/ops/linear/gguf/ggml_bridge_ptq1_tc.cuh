@@ -781,7 +781,7 @@ void launch_staged(const VecJobs& args, int columns, cudaStream_t stream) {
 
 template <int NT>
 void launch_form(const VecJobs& args, int columns, bool fused, cudaStream_t stream) {
-    if (use_staged(columns)) {
+    if (args.job[0].schedule >= 0 ? args.job[0].schedule == 1 : use_staged(columns)) {
         if (fused) { return launch_staged<NT, true>(args, columns, stream); }
         if constexpr (NT == 1) {
             int total_t2 = 0;

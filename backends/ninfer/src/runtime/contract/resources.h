@@ -112,6 +112,7 @@ struct ContextOperationCounts {
 enum class Readiness : std::uint8_t {
     Ready,
     NeedsTransfer,
+    WaitingForIO,
     TemporarilyBlocked,
     PermanentlyInfeasible,
 };

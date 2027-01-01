@@ -363,7 +363,7 @@ int verify_fp32_partial_writer() {
         std::uint32_t raw = static_cast<std::uint32_t>(narrow_host[i]) << 16;
         float narrow_value = 0.0F;
         std::memcpy(&narrow_value, &raw, sizeof narrow_value);
-        if (std::fabs(wide_host[i] - narrow_value) > 0.01F * (1.0F + std::fabs(wide_host[i]))) {
+        if (!(std::fabs(wide_host[i] - narrow_value) <= 0.01F * (1.0F + std::fabs(wide_host[i])))) {
             ++diverged;
         }
     }

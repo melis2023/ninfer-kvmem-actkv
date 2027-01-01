@@ -725,6 +725,7 @@ struct Core {
                 expert_residents(m.storage_stats().device_bytes(0), kv_fixed, memory.workspace_bytes);
             transport.elastic = growing;
             transport.disk          = options.disk;
+            transport.map           = options.expert_map;
             transport.device_waits  = options.cuda_graphs;
             const float dma_share   = options.expert_dma_share.value_or(0.F);
             if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {

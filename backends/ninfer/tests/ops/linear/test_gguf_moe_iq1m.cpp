@@ -11,6 +11,7 @@
 // errors side by side. Off sm_70 only: there the experts take the FP16 route, which has no IQ1_M.
 
 #include "core/device_buffer.h"
+#include "largest_error.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_bf16.h>
@@ -106,7 +107,7 @@ Error compare(const std::vector<double>& got, const std::vector<double>& want) {
         const double e = got[i] - want[i];
         num += e * e;
         den += want[i] * want[i];
-        worst = std::max(worst, std::fabs(e));
+        ninfer::test::keep_largest(worst, std::fabs(e));
     }
     const double rms = std::sqrt(den / double(want.size()));
     return {std::sqrt(num / den), worst / rms};

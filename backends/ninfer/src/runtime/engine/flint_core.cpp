@@ -206,6 +206,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.expert_route_bias  = hybrid.route_bias;
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
+    executor.expert_map         = hybrid.map;
     executor.kv_cache           = options.kv_cache;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     // The full-attention blocks carry no rotation and the sliding ones never rotate a distance past

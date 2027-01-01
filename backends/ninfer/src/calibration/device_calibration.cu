@@ -1437,8 +1437,8 @@ void calibrate_gguf_moe_vector(ops::DeviceRouteProfile& profile, Timer& timer,
                 ops::gguf::moe_vector_swiglu(
                     format.first == QType::GGUF_Q4_K ? ops::gguf::GgmlType::Q4_K
                                                       : ops::gguf::GgmlType::Q6_K,
-                    gate_table, up_table, routing, experts, per_token, activation.p, columns,
-                    static_cast<__nv_bfloat16*>(fused_output.p), chunk, stream);
+                    gate_table, up_table, routing, experts, per_token, per_token, activation.p,
+                    columns, static_cast<__nv_bfloat16*>(fused_output.p), chunk, stream);
             },
             [&](std::int32_t) {
                 return std::pair<const void*, std::size_t>{fused_output.p,
@@ -1643,7 +1643,8 @@ void calibrate_gguf_moe_columns(ops::DeviceRouteProfile& profile, Timer& timer,
         auto* first = static_cast<__nv_bfloat16*>(fused ? fused_output.p : output.p);
         if (fused) {
             ops::gguf::moe_vector_swiglu(format.ggml, gate_table, up_table, call.routing, pairs,
-                                         per_token, call.x.p, chunk, first, chunk, stream);
+                                         per_token, per_token, call.x.p, chunk, first, chunk,
+                                         stream);
         } else {
             ops::gguf::MoeOutput rows{};
             rows.bf16 = first;

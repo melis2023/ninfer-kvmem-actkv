@@ -220,6 +220,15 @@ servers commonly do and runs the tool non-strict; Responses and Anthropic Messag
 HTTP 400 `strict_tools_not_supported`, unless `--unconstrained-response-format` lets it run
 non-strict.
 
+Many agents never send `strict`, and some send `strict: false` on every tool. Beside
+`--structured-output`, `--strict-tools unset` treats a tool without the flag as strict, and
+`--strict-tools all` also one with `strict: false`. In such a tool's schema an object that declares
+no properties and an array that declares no items take any contents, where a tool marked
+`strict: true` admits only empty ones. A tool stays free where its schema declares no parameters or
+uses a keyword or pattern the grammar does not cover, and every tool does in Gemma 4, Hy4-Flash and
+Flint. Every request with tools then runs under a grammar, which adds the CPU's mask work to each of
+its decode rounds.
+
 Custom stops and assistant-prefill continuation are rejected with a response format. Public C++
 callers select `ExecutionOptions::structured_output` and use default stops and decoded text
 output.

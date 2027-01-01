@@ -251,7 +251,7 @@ public:
 
     // Exact prefix-cache taps inside the next chunk, in frontier order, without splitting the
     // pass: each Gated DeltaNet layer runs its convolution and recurrence up to each frontier into
-    // that tap's slot and continues from there. A text chunk on one device whose columns hold
+    // that tap's slot and continues from there. A chunk without tensor parallelism that holds
     // every frontier takes them all; otherwise it takes none (PrefillChunkResult::tapped).
     void set_gdn_taps(std::span<const GdnTap> taps) {
         if (taps.size() > kMaximumGdnTaps) {

@@ -458,6 +458,19 @@ int run() {
     require(parse_text_config(slice).ple_layers == std::vector<std::uint32_t>{0},
             "slice retains PLE at local block zero");
 
+    // Agnes-3.1-Pro: 56 blocks, its rotation scaled by YaRN at factor 4 over the native window.
+    require(config.yarn_factor == 1.0F, "a checkpoint without scaling");
+    Json pro                 = fixture();
+    pro["num_hidden_layers"] = 56;
+    for (int i = 48; i < 56; ++i) {
+        pro["layer_types"].push_back(i % 4 == 3 ? "full_attention" : "linear_attention");
+    }
+    pro["rope_parameters"]["yarn_factor"] = 4.0;
+    const auto scaled                     = parse_text_config(pro);
+    require(scaled.yarn_factor == 4.0F && scaled.num_hidden_layers == 56 &&
+                scaled.max_position_embeddings == config.max_position_embeddings,
+            "a checkpoint's own YaRN");
+
     // A Qwen4 MoE without PLE (transformers' empty ple_layer_ids): no PLE or n-gram field.
     Json plain          = fixture();
     plain["ple_layers"] = Json::array();
@@ -486,6 +499,8 @@ int run() {
     expect_refusal([](Json& c) { c["eos_token_id"] = 248320; }, "EOS past the vocabulary");
     expect_refusal([](Json& c) { c["rope_parameters"]["mrope_section"] = Json::array({11, 11, 11}); },
                    "MRoPE sections past the rotary width");
+    expect_refusal([](Json& c) { c["rope_parameters"]["yarn_factor"] = 0.0; },
+                   "a YaRN factor of 0");
 
     // Edge0's latent MoE (tools/convert/qwen4_exp.py latent_moe_config): absent for Flash-Next's
     // own experts; widths in whole 256-value steps, one to sixteen groups, both flags boolean.

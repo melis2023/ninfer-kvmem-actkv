@@ -24,6 +24,7 @@
 #include "core/arena.h"
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/linear_policy.h"
@@ -738,7 +739,7 @@ int run_nvfp4_scales() {
         const double off = std::log(double(scales[j])) - (expected[j] - mean);
         sum[kind] += off;
         ++count[kind];
-        worst = std::max(worst, std::fabs(off));
+        ninfer::test::keep_largest(worst, std::fabs(off));
     }
     int failures = !(worst < 0.4);
     for (int kind = 0; kind < 4; ++kind) { failures += !(std::fabs(sum[kind] / count[kind]) < 0.03); }

@@ -20,6 +20,9 @@ without requantization:
   (47.0 GB) and UD-IQ3_XXS (54.8 GB) were converted and run. Of its other sizes, UD-IQ1_M was not
   converted; UD-Q4_K_XL and the larger ones, some with Q5_1 tensors, were not run.
 
+[Agnes-3.1-Pro](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#agnes-31-pro) is the same architecture in 56 blocks.
+It converts from its checkpoint and runs with the options on this page.
+
 Each GSQ-RCO release is two GGUF shards: the model, and the 28.8 GB n-gram table of the model's
 per-layer embedding (PLE), byte for byte the same in every release, the Coder build's included. The
 table shard of Unsloth's UD-IQ2_XS release holds the same rows (the same SHA-256 of the rows). A NInfer
@@ -303,6 +306,7 @@ the same options, and the Docker image's `serve` command takes them with the fil
 | `--expert-cache-adaptive` | replace cold cached native experts between calls; off by default because it changes the CPU/GPU arithmetic partition |
 | `--expert-profile PATH` | fill the expert cache at startup from counts recorded for the same artifact (`--expert-profile-out`); The default uses embedded v4 counts, then the built-in profile that matches the family and bank widths. Without the MTP block (no drafts, DFlash2, perplexity) the text layers' counts of a profile recorded with it |
 | `--expert-profile-out PATH` | record every layer's expert routes after requests, for a later `--expert-profile` |
+| `--expert-map FILE` | host or disk experts: count every expert's routes in `FILE` for a viewer ([expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html)); GGUF host experts refuse it with `--expert-cache-mib 0` |
 | `--expert-mirror DIR` | disk experts: copies of the artifact's files on a second drive; reads alternate between the drives by 1 MiB stripe of the file offset ([disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html)) |
 | `--expert-direct auto\|on\|off` | disk experts on Linux: the NVMe drive writes the experts straight into device memory through NInfer's kernel modules; `auto` (default) when they are loaded and a self-test read passes, `on` fails startup otherwise ([disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html)) |
 | `--ngram-table PATH` | the table artifact to read the n-gram rows from; required for a model stored without its table. Any table of the model's hash constants, row count and row width, in any row format ([another table of the same shape](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#another-table-of-the-same-shape)); the smaller tables only when disk space is short ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)) |

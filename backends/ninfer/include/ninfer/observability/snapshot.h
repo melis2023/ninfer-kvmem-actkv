@@ -187,6 +187,8 @@ struct RuntimeStats {
     std::uint32_t device_main_kv_lease_pages           = 0;
     std::uint32_t device_backend_kv_lease_pages        = 0;
     std::size_t host_kv_occupied_bytes                 = 0;
+    // Host memory the context cache holds pinned: what its entries occupy and what is free for more.
+    std::size_t host_cache_pinned_bytes                = 0;
     std::uint64_t pressure_private_owners_degraded     = 0;
     std::uint64_t pressure_private_owners_demoted      = 0;
     std::uint64_t pressure_private_owners_evicted      = 0;
@@ -219,6 +221,7 @@ struct RuntimeStats {
     std::uint64_t hybrid_host_image_writes       = 0;
     std::uint64_t hybrid_host_block_writes       = 0;
     std::uint64_t hybrid_host_copies_refused     = 0;
+    std::uint64_t hybrid_host_pin_waits          = 0;
     std::uint64_t hybrid_host_image_restores     = 0;
     std::uint64_t hybrid_host_block_restores     = 0;
     std::uint64_t hybrid_host_write_bytes        = 0;

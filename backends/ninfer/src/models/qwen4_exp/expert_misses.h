@@ -40,6 +40,7 @@
 #include "core/weight.h"
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/expert_location.h"
+#include "models/qwen4_exp/expert_maps.h"
 #include "ninfer/ops/moe_experts.h"
 
 #include <array>
@@ -73,25 +74,18 @@ struct MissLayer {
         // Empty keeps the existing behavior for cudaHostAlloc buffers and test fixtures.
         std::vector<const void*> device;
         std::span<const ExpertLocation> located; // disk experts: where each expert's bytes are
-        // Per-expert bytes where experts differ in width (STQ); empty for a uniform bank.
-        std::vector<std::int64_t> sizes;
+        // The down matrices with longer rows; `host` and `device` hold plain addresses.
+        P51Experts p51;
 
         [[nodiscard]] std::int64_t bytes_of(std::int32_t expert) const {
-            return sizes.empty() ? expert_bytes : sizes[std::size_t(expert)];
-        }
-
-        [[nodiscard]] std::int64_t slot_bytes() const {
-            std::int64_t out = 0;
-            if (sizes.empty()) {
-                out = expert_bytes;
-            } else {
-                for (const std::int64_t size : sizes) { out = size > out ? size : out; }
-            }
-            return out;
+            return p51.bytes_of(std::size_t(expert), expert_bytes);
         }
     };
     std::array<Projection, 3> projections;   // gate, up, down
     std::vector<float> expert_scales;        // optional FP32 [experts, 3], ordinary MoE products
+    // Rotated experts (ops::GgufMoeWeights::middle_signs), whose begin() is given the rotated input.
+    std::vector<float> middle_signs;
+    std::int32_t rotation_block   = 128;
     const void* const* gate_table = nullptr; // the device table the cached stage reads
     // Device memory holding this layer's cached experts (ExpertCache::storage): a gate entry
     // inside any of its blocks is resident.
@@ -136,7 +130,7 @@ struct MissOptions {
     // Instead of a fixed share, each request gives the CPU the experts that make its copies and
     // its CPU products end soonest, by times fitted to the earlier requests.
     bool cpu_balance             = false;
-    std::uint32_t cpu_threads    = 0;    // 0: one per physical core (pool_cpu_count())
+    std::uint32_t cpu_threads    = 0; // 0: pool_cpu_count(), of disk experts file_pool_place()
     // Device staging per rank, two halves. Disk experts also take pinned file staging of two
     // halves, each the larger of a device half and a narrow call's every missing expert.
     std::uint64_t staging_bytes = 128ULL << 20;
@@ -153,13 +147,16 @@ struct MissOptions {
     // copies queue behind one another (serialized_copy_queue), the service's copy-engine copies
     // would wait behind the copies a graph queued after a replayed layer's wait for them, and under
     // WDDM a copy kernel the service launched beside that wait never ran either (#357). Unset:
-    // NINFER_MISS_COPY_KERNEL=0|1 for A/B runs and diagnosis, else serialized_copy_queue() or
+    // NINFER_MISS_COPY_KERNEL=0|1 for A/B runs and diagnosis, else constrained_expert_copies() or
     // `read_ahead` (copy_kernel_default). Wide calls copy with the copy engine.
     std::optional<bool> copy_kernel;
     // The graphs of narrow calls up to kReadAheadMissTokens tokens read weights ahead on a lane
     // beside their wait for the service (the executor's weight read-ahead). Where nothing else
     // asks for the copy kernel, it then serves those calls only.
     bool read_ahead = false;
+    // For the expert map: every CPU-computed pair is counted in `map` (Served::Cpu) where it runs,
+    // separately from the cache/stream lookup counts. Must outlive ExpertMisses.
+    ExpertMaps* map = nullptr;
 };
 
 struct MissStats {

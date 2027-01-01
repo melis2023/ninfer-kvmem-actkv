@@ -41,9 +41,11 @@ inline constexpr int kQuantizeThreads = 128;
 inline constexpr int kSm70Threads     = 256;
 
 // Values i0 .. i0 + 3 of column `column` into the activation; every lane of the warp takes part.
+// With `shared` a block's 128 values, which one warp holds, take one scale (matrix_shares_scales).
 template <int Layout>
 __device__ __forceinline__ void quantize_values(float4 xi, std::int64_t i0, int column,
-                                                Block* __restrict__ y, int columns) {
+                                                Block* __restrict__ y, int columns,
+                                                bool shared = false) {
     constexpr int vals_per_scale = Layout == kD2S6 ? 64 : 32;
     constexpr int vals_per_sum   = Layout == kD2S6 ? 16 : 32;
 
@@ -57,6 +59,12 @@ __device__ __forceinline__ void quantize_values(float4 xi, std::int64_t i0, int 
 #pragma unroll
     for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1) {
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, 32));
+    }
+    if (shared) {
+#pragma unroll
+        for (int offset = 16; offset > vals_per_scale / 8; offset >>= 1) {
+            amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, 32));
+        }
     }
     float sum = 0.0f;
     if (Layout != kD4) {

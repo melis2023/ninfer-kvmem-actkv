@@ -5,6 +5,9 @@ Use the [GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-compar
 
 ![CUDA 12.9 covers Pascal through Ada. CUDA 13.4 covers Turing through consumer Blackwell.](assets/cuda-architectures.svg)
 
+See [calibration reports for the RTX 3090 and RTX 4060 Laptop GPU](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#gpu-calibration-under-load)
+for clock and power readings under load.
+
 ## Architectures
 
 A build targets one architecture (`CMAKE_CUDA_ARCHITECTURES`), or several for a layer pipeline across
@@ -133,7 +136,7 @@ means the card calibrates once at its first start.
 | ⬜ | RTX 4080 Laptop GPU | 12 GB | GeForce laptop | ✓ | |
 | ✅ | RTX 6000 Ada | 48 GB | Workstation | ✓ | Inkling 2 Mini |
 | ⬜ | RTX 5880 Ada | 48 GB | Workstation | ✓ | |
-| ⬜ | RTX 5000 Ada | 32 GB | Workstation | ✓ | |
+| ✅ | RTX 5000 Ada | 32 GB | Workstation | ✓ | [Agnes-3.1-Pro](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#agnes-31-pro) (experts in host memory) |
 | ⬜ | RTX 4500 Ada | 24 GB | Workstation | ✓ | |
 | ✅ | RTX 4000 Ada | 20 GB | Workstation | ✓ | Inkling 2 Mini |
 | ⬜ | RTX 4000 SFF Ada | 20 GB | Workstation | | |
@@ -223,7 +226,8 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | ✅ | GTX 1080 Ti | 11 GB | GeForce | ✓ | Ternary Bonsai 2 27B (`rk4v4` and `int8`, with and without MTP). Gemma 4 26B with an RTX 4060 in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4060-and-gtx-1080-ti-gemma-4) |
 | ⬜ | GTX 1080 | 8 GB | GeForce | | |
 | ⬜ | GTX 1070 Ti | 8 GB | GeForce | | |
-| ⬜ | GTX 1070 | 8 GB | GeForce | | |
+| ✅ | GTX 1070 | 8 GB | GeForce | ✓ | [Qwen3.5 4B](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#qwen35-9b-4b-2b-and-08b) UD-Q4_K_XL |
+| ✅ | P102-100 | 5 or 10 GB | Mining | | Qwen4-35B-A3B GSQ-RCO IQ3_XXS Uncensored on Linux in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#p102-100-qwen4-35b-a3b) |
 | ⬜ | TITAN Xp / TITAN X (Pascal) | 12 GB | GeForce | | |
 | ⬜ | Quadro P6000 | 24 GB | Workstation | | |
 | ⬜ | Quadro P5000 | 16 GB | Workstation | | |

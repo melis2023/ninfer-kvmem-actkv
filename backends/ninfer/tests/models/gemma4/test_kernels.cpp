@@ -21,6 +21,7 @@
 //    middles, for a down type of each schedule and NVFP4 (its 4-bit activations on Blackwell).
 
 #include "core/device_buffer.h"
+#include "largest_error.h"
 #include "models/gemma4/kernels.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ninfer/ops/rope.h"
@@ -235,7 +236,7 @@ double rel_error(const std::vector<float>& got, const std::vector<double>& want)
     double ss = 0, worst = 0;
     for (std::size_t i = 0; i < want.size(); ++i) {
         ss += want[i] * want[i];
-        worst = std::max(worst, std::abs(double(got[i]) - want[i]));
+        ninfer::test::keep_largest(worst, std::abs(double(got[i]) - want[i]));
     }
     return worst / std::sqrt(ss / double(want.size()));
 }
@@ -271,10 +272,12 @@ int q8_wrong(const std::vector<std::int8_t>& qs, const std::vector<half2>& ds,
             amax = std::max(amax, std::abs(want[b * 32 + j]));
             s += want[b * 32 + j];
         }
-        if (std::abs(d - amax / 127) > amax / 127 * 1e-3 + 1e-30) { ++wrong; }
-        if (std::abs(sum - s) > amax * 32 * 1e-3 + 1e-6) { ++wrong; }
+        if (!(std::abs(d - amax / 127) <= amax / 127 * 1e-3 + 1e-30)) { ++wrong; }
+        if (!(std::abs(sum - s) <= amax * 32 * 1e-3 + 1e-6)) { ++wrong; }
         for (int j = 0; j < 32; ++j) {
-            if (std::abs(qs[b * 32 + j] * d - want[b * 32 + j]) > 0.51 * d + amax * 1e-3) { ++wrong; }
+            if (!(std::abs(qs[b * 32 + j] * d - want[b * 32 + j]) <= 0.51 * d + amax * 1e-3)) {
+                ++wrong;
+            }
         }
     }
     return wrong;
@@ -799,8 +802,8 @@ void qkv(int head_dim, float q_scale, const std::vector<int>& positions, std::mt
                 }
                 const double e0 = (n0 * c - n1 * s) * q_scale, e1 = (n1 * c + n0 * s) * q_scale;
                 const float* got = q.data() + (std::size_t(token) * hq + h) * d;
-                worst = std::max({worst, std::fabs(got[i] - e0) / (std::fabs(e0) + 1e-2),
-                                  std::fabs(got[i + d / 2] - e1) / (std::fabs(e1) + 1e-2)});
+                ninfer::test::keep_largest(worst, std::fabs(got[i] - e0) / (std::fabs(e0) + 1e-2),
+                                           std::fabs(got[i + d / 2] - e1) / (std::fabs(e1) + 1e-2));
             }
         }
         // The stored value of the token's position: its K row (has_v false) RMS-normalized without
@@ -812,7 +815,7 @@ void qkv(int head_dim, float q_scale, const std::vector<int>& positions, std::mt
         for (int i = 0; i < d; ++i) {
             const float kept = __half2float(v[std::size_t(at_slot[token]) * d + i]);
             const double e   = kr[i] * kinv;
-            if (std::fabs(kept - e) > 1e-3 * (std::fabs(e) + 1e-3)) {
+            if (!(std::fabs(kept - e) <= 1e-3 * (std::fabs(e) + 1e-3))) {
                 expect(false, label + ": value row of slot " + std::to_string(at_slot[token]) +
                                   " at " + std::to_string(i) + ": " + std::to_string(kept) +
                                   " for " + std::to_string(e));
@@ -882,9 +885,9 @@ void branch_keys(std::mt19937& rng) {
                 const double n0 = double(__half2float(v[at + i])) * k_norm[i];
                 const double n1 = double(__half2float(v[at + i + d / 2])) * k_norm[i + d / 2];
                 const double e0 = n0 * c - n1 * s, e1 = n1 * c + n0 * s;
-                worst = std::max(
-                    {worst, std::fabs(__half2float(got[at + i]) - e0) / (std::fabs(e0) + 1e-1),
-                     std::fabs(__half2float(got[at + i + d / 2]) - e1) / (std::fabs(e1) + 1e-1)});
+                ninfer::test::keep_largest(
+                    worst, std::fabs(__half2float(got[at + i]) - e0) / (std::fabs(e0) + 1e-1),
+                    std::fabs(__half2float(got[at + i + d / 2]) - e1) / (std::fabs(e1) + 1e-1));
             }
         }
     }

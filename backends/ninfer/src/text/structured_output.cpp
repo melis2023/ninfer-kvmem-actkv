@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace ninfer::text {
@@ -299,6 +300,26 @@ void validate_structured_output(const StructuredOutputOptions& options) {
     } else if (!options.choices.empty()) {
         throw std::invalid_argument("choices require Choice mode");
     }
+}
+
+bool has_strict_grammar(const std::string& schema) {
+    // A client sends the same tools with every request, and a conversion takes about half a
+    // millisecond.
+    constexpr std::size_t kKept = 1024;
+    static std::mutex mutex;
+    static std::unordered_map<std::string, bool> known;
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = known.find(schema); found != known.end()) { return found->second; }
+    }
+    bool converts = true;
+    try {
+        (void)xgrammar::Grammar::FromJSONSchema(schema);
+    } catch (const std::exception&) { converts = false; }
+    std::lock_guard lock(mutex);
+    if (known.size() >= kKept) { known.clear(); }
+    known.emplace(schema, converts);
+    return converts;
 }
 
 struct GrammarState::Impl {

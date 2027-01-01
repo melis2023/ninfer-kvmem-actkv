@@ -1628,6 +1628,70 @@ bool same_logprobs(const ninfer::GenerationResult& a, const ninfer::GenerationRe
     return true;
 }
 
+// Two sequences that share one context store over several devices (--kv-page-budget), divided by KV
+// heads or by layers, give the tokens and log probabilities of a context each: two prompts at once,
+// of which the store holds both, and two that wait for each other's pages.
+void shared_context_devices_test(const char* artifact) {
+    auto base = options(artifact);
+    if (base.devices.size() < 2) { return; }
+    base.max_context     = 4096;
+    base.max_concurrency = 2;
+    base.kv_capacity     = ninfer::KvCapacityPolicy::explicit_capacity(2 * 4096);
+    base.kv_cache        = ninfer::KvCacheStorage::Int8Group64;
+    auto r               = request(24);
+    r.execution.logprobs = true;
+    for (const bool divided : {true, false}) {
+        base.tensor_parallel = divided;
+        std::vector<ninfer::GenerationResult> own;
+        // One context of INT8 rows takes 45 to 55 MiB.
+        for (const std::uint32_t budget : {0U, 64U}) {
+            auto o               = base;
+            o.kv_page_budget_mib = budget;
+            std::vector<ninfer::GenerationResult> results;
+            try {
+                ninfer::Engine engine(o);
+                check(budget == 0 || engine.memory_summary().kv_capacity < 2 * 4096,
+                      "the budget holds fewer positions than two contexts");
+                for (const std::size_t length : {std::size_t(1500), std::size_t(3000)}) {
+                    auto first  = engine.submit(engine.prepare_tokens(tokens(length, 31)), r);
+                    auto second = engine.submit(engine.prepare_tokens(tokens(length + 200, 32)), r);
+                    results.push_back(first.wait());
+                    results.push_back(second.wait());
+                }
+            } catch (const std::invalid_argument& error) {
+                check(divided && budget == 0,
+                      std::string("a shared context over several devices: ") + error.what());
+                break;
+            }
+            if (budget == 0) {
+                own = std::move(results);
+                continue;
+            }
+            for (std::size_t i = 0; i < own.size(); ++i) {
+                check(same_logprobs(results[i], own[i]),
+                      std::string(divided ? "tensor-parallel" : "staged") +
+                          " sequences that share a context answer as with their own, prompt " +
+                          std::to_string(i));
+            }
+        }
+        if (own.empty()) { continue; }
+        // A store far smaller than the sequences' warm-up would take together.
+        auto many               = base;
+        many.max_concurrency    = 16;
+        many.kv_capacity        = ninfer::KvCapacityPolicy::explicit_capacity(16 * 4096);
+        many.kv_page_budget_mib = 64;
+        try {
+            ninfer::Engine engine(many);
+            const auto result = engine.generate(engine.prepare_tokens(tokens(1500, 31)), r);
+            check(same_logprobs(result, own.front()),
+                  "sixteen sequences start over a store of one context");
+        } catch (const std::invalid_argument& error) {
+            check(false, std::string("sixteen sequences over a store of one context: ") +
+                             error.what());
+        }
+    }
+}
+
 // Pipeline stages run prompt chunks overlapped: the first stage takes the next chunk while the
 // later stages still run the ones before it, with or without the MTP block's catch-up, whose token
 // embeddings cross from the first device to the last. Over two stages and over every listed device
@@ -2072,6 +2136,44 @@ void video_recovery_test(const char* artifact, const char* path) {
               << " failures=" << failures << '\n';
 }
 
+// A request that fails at its admission, before it holds a slot, ends like the running ones: its
+// caller gets the Engine's error, and the Engine refuses the next request.
+void admission_failure_test(const char* artifact) {
+    auto o = options(artifact);
+    ninfer::Engine engine(o);
+    CancelAfterTokens observer;
+    std::atomic<bool> running{false};
+    const auto ends_with_error = [](std::future<ninfer::GenerationResult>& result) {
+        if (result.wait_for(std::chrono::seconds(60)) != std::future_status::ready) {
+            // The handle waits for a terminal that never comes, so nothing here could unwind.
+            std::cerr << "FAIL: a request never ended after a failed admission\n";
+            std::_Exit(1);
+        }
+        try {
+            (void)result.get();
+        } catch (const std::exception&) { return true; }
+        return false;
+    };
+    auto long_request = request(2048);
+    auto peer_handle  = engine.submit(engine.prepare(prompt()), long_request,
+                                      ninfer::OutputConsumerMode::Streaming, {.live_timings = true});
+    auto peer = std::async(std::launch::async, [&] {
+        return peer_handle.wait(&observer, ninfer::CancellationView([&] {
+            running = observer.generated >= 3;
+            return false;
+        }));
+    });
+    while (!running && peer.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) {}
+    check(running, "the first request decodes before the second arrives");
+    ninfer::runtime::arm_worker_failures(1);
+    auto incoming_handle = engine.submit(engine.prepare(prompt()), request());
+    auto incoming = std::async(std::launch::async, [&] { return incoming_handle.wait(); });
+    check(ends_with_error(incoming), "the request that failed its admission ends with an error");
+    check(ends_with_error(peer), "the running request ends with the Engine's error");
+    ninfer::runtime::arm_worker_failures(0);
+    check(!engine.is_available(), "the Engine stops serving after a worker failure");
+}
+
 int run_test() {
     std::cout << std::unitbuf;
     const char* artifact = std::getenv("NINFER_FLASH_NEXT_ARTIFACT");
@@ -2218,6 +2320,12 @@ int run_test() {
     if (const char* parallel_only = std::getenv("NINFER_FLASH_NEXT_TENSOR_PARALLEL_ONLY");
         parallel_only && std::string_view(parallel_only) == "1") {
         tensor_parallel_test(artifact);
+        shared_context_devices_test(artifact);
+        return failures ? 1 : 0;
+    }
+    if (const char* admission_only = std::getenv("NINFER_FLASH_NEXT_ADMISSION_ONLY");
+        admission_only && std::string_view(admission_only) == "1") {
+        admission_failure_test(artifact);
         return failures ? 1 : 0;
     }
     auto requests = cases();
@@ -2364,6 +2472,8 @@ int run_test() {
     warm_prefix_test(artifact);
     shared_prefix_test(artifact);
     tensor_parallel_test(artifact);
+    shared_context_devices_test(artifact);
+    admission_failure_test(artifact);
     std::cout << "ENGINE_QUALIFICATION target_differences=" << target_differences
               << " batch_differences=" << batch_differences << " failures=" << failures << '\n';
     return failures ? 1 : 0;

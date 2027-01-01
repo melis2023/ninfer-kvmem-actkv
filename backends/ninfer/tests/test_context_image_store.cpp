@@ -4,6 +4,9 @@
 // lies. Images here are byte patterns of a fake executor; the families' probes check real state.
 
 #include "core/host_copy.h"
+#include "core/host_page_feeder.h"
+#include "core/mapped_host_copy.h"
+#include "core/vmm.h"
 #include "cuda_availability.h"
 #include "ninfer/request.h"
 #include "runtime/engine/context_image_store.h"
@@ -17,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <optional>
 #include <random>
@@ -236,24 +240,87 @@ void check_retention(const std::filesystem::path& root) {
     }
 }
 
-void check_pin_ahead() {
-    // Startup pins the reserve (4 pages); the idle worker pins the rest of a 21-page budget, eight
-    // pages and then what is left, and stored images take those pages without pinning more.
-    Store store;
-    configure(store, 21, {}, false);
-    check(store.host_pinned() == 4 * kPage, "startup pins the reserve");
-    int chunks = 0;
-    while (store.pins_ahead() && chunks < 10) {
-        store.pin_ahead();
-        ++chunks;
+void check_pinned_block() {
+    // The CPU and every device read and write one pinned block, across the parts of its memory.
+    int devices = 0;
+    check(cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0, "a device answers");
+    constexpr std::size_t kBytes = 3 * kPage / 2;
+    std::vector<void*> memory(static_cast<std::size_t>(devices));
+    for (int device = 0; device < devices; ++device) {
+        check(cudaSetDevice(device) == cudaSuccess &&
+                  cudaMalloc(&memory[static_cast<std::size_t>(device)], kBytes) == cudaSuccess,
+              "device memory for the pinned block's copies");
     }
-    check(chunks == 3 && store.host_pinned() == 21 * kPage, "idle pinning fills the budget");
-    const auto a = prompt(100), b = prompt(200);
-    (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
-    (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
-    check(store.host_used() == 8 * kPage && store.host_pinned() == 21 * kPage &&
-              !store.pins_ahead(),
-          "stored images take the pinned pages");
+    // Drivers of CUDA 13 make the memory that holds no launch up; the caches grow in it.
+    int driver = 0;
+    check(cudaDriverGetVersion(&driver) == cudaSuccess, "the driver has a version");
+    const bool beside = ninfer::HostPages::pins_beside_work();
+    std::cout << "pinned blocks: " << (beside ? "the driver's" : "registered") << '\n';
+    check(beside == (ninfer::vmm::HostBlock::create(kBytes) != nullptr) &&
+              (beside || driver < 13000 || ninfer::serialized_copy_queue() ||
+               !ninfer::vmm::supported(0)),
+          "a current driver makes the pinned blocks");
+    const auto block = ninfer::HostPages::allocate_pinned(2 * kBytes);
+    const std::span<std::byte> bytes(block->data(), block->size());
+    check(bytes.size() == 2 * kBytes &&
+              std::ranges::all_of(bytes, [](std::byte value) { return value == std::byte{0}; }),
+          "a new pinned block is zeroed");
+    for (int device = 0; device < devices; ++device) {
+        for (std::size_t i = 0; i < kBytes; ++i) {
+            bytes[i] = static_cast<std::byte>(i * 31 + i / 4096 + static_cast<std::size_t>(device));
+        }
+        std::ranges::fill(bytes.subspan(kBytes), std::byte{0});
+        void* const there = memory[static_cast<std::size_t>(device)];
+        cudaStream_t stream{};
+        check(cudaSetDevice(device) == cudaSuccess && cudaStreamCreate(&stream) == cudaSuccess &&
+                  cudaMemcpyAsync(there, bytes.data(), kBytes, cudaMemcpyHostToDevice, stream) ==
+                      cudaSuccess &&
+                  cudaMemcpyAsync(bytes.data() + kBytes, there, kBytes, cudaMemcpyDeviceToHost,
+                                  stream) == cudaSuccess &&
+                  cudaStreamSynchronize(stream) == cudaSuccess,
+              "a device copies the pinned block both ways");
+        check(std::ranges::equal(bytes.first(kBytes), bytes.subspan(kBytes)),
+              "the copies return the bytes");
+        (void)cudaStreamDestroy(stream);
+        (void)cudaFree(there);
+    }
+    check(cudaSetDevice(0) == cudaSuccess, "cudaSetDevice");
+}
+
+void check_feeder() {
+    // Blocks arrive in the order asked, zeroed and pinned; a refusal forgets those asked after it.
+    const auto bind = [] {
+        if (cudaSetDevice(0) != cudaSuccess) { throw std::runtime_error("cudaSetDevice"); }
+    };
+    ninfer::HostPageFeeder feeder(bind);
+    for (const std::size_t pages : {1, 3, 2}) { feeder.ask(pages * kPage); }
+    auto blocks = feeder.take(4 * kPage);
+    check(blocks.size() >= 2 && blocks[0]->size() == kPage && blocks[1]->size() == 3 * kPage,
+          "the feeder waits for the bytes the owner needs");
+    for (auto& block : feeder.take(feeder.outstanding())) { blocks.push_back(std::move(block)); }
+    check(blocks.size() == 3 && blocks[2]->size() == 2 * kPage && feeder.outstanding() == 0,
+          "every block arrives once, in order");
+    unsigned flags = 0;
+    check(cudaHostGetFlags(&flags, blocks[2]->data()) == cudaSuccess &&
+              blocks[2]->data()[2 * kPage - 1] == std::byte{0},
+          "a block is pinned and zeroed");
+    {
+        std::promise<void> asked;
+        ninfer::HostPageFeeder short_of_memory([&, ready = asked.get_future().share()] {
+            bind();
+            ready.wait();
+        });
+        short_of_memory.ask(std::size_t{1} << 60);
+        short_of_memory.ask(kPage);
+        asked.set_value();
+        check(short_of_memory.take(kPage).empty() && short_of_memory.refused() &&
+                  !short_of_memory.refused() && short_of_memory.outstanding() == 0,
+              "a refused block ends the wait and forgets the blocks after it");
+    }
+    feeder.ask(kPage);
+    feeder.cancel();
+    (void)feeder.take();
+    check(feeder.outstanding() == 0, "a cancelled block leaves nothing outstanding");
 }
 
 void check_pin_behind() {
@@ -267,7 +334,9 @@ void check_pin_behind() {
         Store store;
         configure(store, 10, {}, false);
         store.pin_behind(bind);
+        check(!store.wants_restock(), "a store without images has its reserve");
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        check(store.host_held() == 8 * kPage && store.wants_restock(), "the reserve is asked for");
         store.settle_pins();
         check(store.host_used() == 4 * kPage && store.host_pinned() == 8 * kPage,
               "the store's thread pins the reserve back");
@@ -284,15 +353,66 @@ void check_pin_behind() {
     {
         Store store;
         configure(store, 10, {}, false);
-        store.grow_reserve(8 * kPage);
-        check(store.host_pinned() == 4 * kPage, "the reserve does not grow without a pin thread");
+        store.prepare_pages(8 * kPage);
+        check(store.host_pinned() == 4 * kPage, "no page is pinned ahead without a pin thread");
         store.pin_behind(bind);
-        store.grow_reserve(7 * kPage);
+        store.prepare_pages(7 * kPage);
         store.settle_pins();
-        check(store.host_pinned() == 7 * kPage, "a busier engine can request more free pages");
-        store.grow_reserve(12 * kPage);
+        check(store.host_pinned() == 7 * kPage, "the pages asked for come beside the free ones");
+        store.prepare_pages(12 * kPage);
         store.settle_pins();
-        check(store.host_pinned() == 10 * kPage, "reserve growth stays within the host budget");
+        check(store.host_pinned() == 10 * kPage, "the pages asked for stay within the host budget");
+    }
+    {
+        // The images take the pages asked for them; the reserve comes back once less than half
+        // of it is left.
+        Store store;
+        configure(store, 21, {}, false);
+        store.pin_behind(bind);
+        store.prepare_pages(8 * kPage);
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        check(store.host_held() == 8 * kPage, "pages asked for two images are not asked for again");
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        store.settle_pins();
+        check(store.host_used() == 8 * kPage && store.host_pinned() == 12 * kPage,
+              "the store holds its images' pages and the reserve");
+    }
+    {
+        // A host without memory for more: the store keeps its pages and evicts within them.
+        Store store;
+        configure(store, 10, {}, false);
+        store.pin_behind([] { throw std::runtime_error("no memory"); });
+        for (const auto& [tokens, value] : {std::pair{&a, 1}, {&b, 2}, {&c, 3}}) {
+            (void)store.put(*tokens, {}, PrefixReusePath::PrivateEndpoint,
+                            static_cast<std::uint32_t>(tokens->size()), own(),
+                            save(static_cast<std::uint32_t>(tokens->size()), value));
+            store.restock();
+            store.settle_pins();
+        }
+        check(store.enabled() && store.host_used() == 4 * kPage &&
+                  store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
+                  loads(store, c, 300, 3),
+              "a refused store works within the pages it holds");
+    }
+    {
+        // The pinned pages follow the images' largest total: the budget's other pages stay the
+        // host's, and images that take given back pages pin nothing.
+        Store store;
+        configure(store, 21, {}, false);
+        store.pin_behind(bind);
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        store.restock();
+        store.settle_pins();
+        check(store.host_used() == 8 * kPage && store.host_pinned() == 13 * kPage,
+              "a pause adds pages for images like the last ones, a quarter of the budget at most");
+        store.drop_if([](const auto&) { return true; });
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        store.restock();
+        store.settle_pins();
+        check(store.host_pinned() == 13 * kPage && loads(store, b, 200, 2),
+              "later images take the pages of those the store let go");
     }
     {
         // Gone while its thread pins: the store stops and joins it.
@@ -300,6 +420,7 @@ void check_pin_behind() {
         configure(store, 10, {}, false);
         store.pin_behind(bind);
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        store.restock();
     }
     {
         // Shared GPU memory loses its room after startup: the thread is asked for nothing, and
@@ -318,9 +439,10 @@ void check_pin_behind() {
         store.pin_behind(bind);
         segment = kKept + 4 * kPage;
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        store.restock();
         store.settle_pins();
         check(store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
-                  !store.pins_ahead() && loads(store, a, 100, 1),
+                  loads(store, a, 100, 1),
               "without room the store's thread pins nothing and the budget shrinks");
     }
 }
@@ -392,7 +514,7 @@ void check_refused_copies(const std::filesystem::path& root) {
               "a refused save stores nothing");
         check(!store.index(b, {}) && store.host_used() == 4 * kPage &&
                   store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
-                  !store.pins_ahead() && notices == std::vector<std::uint64_t>{4 * kPage},
+                  notices == std::vector<std::uint64_t>{4 * kPage},
               "its pages are unpinned, and the budget keeps what the other images hold");
         check(store.index(a, {}).has_value(), "the other images stay");
         check(store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3)) &&
@@ -445,42 +567,19 @@ void check_pinnable_room() {
         return store.pin_reserve();
     };
     {
-        // Room for six pages: the reserve pins, the budget keeps two pages past it, idle pinning
-        // stops there, and two images share six pages.
+        // Room for six pages: the reserve pins four, the budget keeps two past it, and an image of
+        // four pages goes when the next one needs its place.
         Store store;
         segment                 = kKept + 6 * kPage;
         const std::uint64_t cut = configure_with_room(store, 21);
-        int chunks              = 0;
-        while (store.pins_ahead() && chunks < 10) {
-            store.pin_ahead();
-            ++chunks;
-        }
         check(cut == 15 * kPage && store.host_budget() == 6 * kPage,
               "the budget keeps what shared GPU memory has room for");
-        check(chunks == 1 && store.host_pinned() == 6 * kPage, "idle pinning stops at the room");
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
         check(store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(),
                         save(200, 2)).has_value() &&
                   !store.index(a, {}).has_value() && loads(store, b, 200, 2) &&
-                  store.host_pinned() == 6 * kPage,
-              "images share the pages that pinned");
-    }
-    {
-        // The room goes after startup: idle pinning pins nothing more, and the budget shrinks to
-        // the reserve, which an image then takes.
-        Store store;
-        segment = kKept + 64 * kPage;
-        check(configure_with_room(store, 21) == 0 && store.host_budget() == 21 * kPage,
-              "a budget with room keeps all of it");
-        segment = kKept + 4 * kPage;
-        store.pin_ahead();
-        check(store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
-                  !store.pins_ahead(),
-              "idle pinning without room shrinks the budget to the pinned pages");
-        check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(),
-                        save(100, 1)).has_value() &&
-                  loads(store, a, 100, 1),
-              "an image takes the pinned pages");
+                  store.host_pinned() == 4 * kPage,
+              "the second image takes the pages of the first");
     }
     {
         // Room for three pages: the reserve pins three, and a four-page image does not fit.
@@ -1024,7 +1123,8 @@ int main() {
         check_steps();
         check_host_budget();
         check_retention(root);
-        check_pin_ahead();
+        check_pinned_block();
+        check_feeder();
         check_pin_behind();
         check_pinnable_room();
         check_refused_queue();

@@ -1727,20 +1727,23 @@ int main() {
     // an option that needs several falls away where the copy has one.
     const ServeOptions copies =
         parse({"ninfer-serve", "model.ninfer", "--copies", "0,1;2", "--tensor-parallel",
-               "--max-concurrency", "4", "--prefix-cache-file", "cache.bin", "--port", "9000"});
+               "--max-concurrency", "4", "--prefix-cache-file", "cache.bin", "--port", "9000",
+               "--expert-map", "experts.map"});
     failures += check(copies.copies == std::vector<std::string>{"0,1", "2"} && copies.port == 9000,
                       "--copies did not reach serving options");
     const ServeOptions copied_pair = copy_options(copies, 0);
     failures +=
         check(copied_pair.devices == std::vector<int>{0, 1} && copied_pair.tensor_parallel &&
                   copied_pair.copies.empty() && copied_pair.max_concurrency == 4 &&
-                  copied_pair.context_cache.hybrid.persistent_file.filename() == "cache.bin",
+                  copied_pair.context_cache.hybrid.persistent_file.filename() == "cache.bin" &&
+                  copied_pair.hybrid_experts.map == "experts.map",
               "the first copy did not take its devices and the server's options");
     const ServeOptions copied_single = copy_options(copies, 1);
     failures += check(
         copied_single.devices == std::vector<int>{2} && !copied_single.tensor_parallel &&
             copied_single.max_concurrency == 4 &&
-            copied_single.context_cache.hybrid.persistent_file.filename() == "cache.bin.copy2",
+            copied_single.context_cache.hybrid.persistent_file.filename() == "cache.bin.copy2" &&
+            copied_single.hybrid_experts.map == "experts.map.copy2",
         "a copy on one device kept an option that needs several, or the first one's file");
     for (const char* value : {"0", "0;", "0;0", "0,1;1", "0;a", ";1", ""}) {
         bool refused = false;
@@ -1998,6 +2001,7 @@ int main() {
                                         "--spec",
                                         "--stage-layers",
                                         "--stats-port",
+                                        "--strict-tools",
                                         "--structured-output",
                                         "--temperature",
                                         "--thinking-answer-reserve",
@@ -2559,6 +2563,28 @@ int main() {
                                       "--no-structured-output-instruction"})
                                    .structured_output_instruction,
                           "--no-structured-output-instruction was not an on-by-default switch");
+        bool strict_without_grammar_rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--strict-tools", "all"});
+        } catch (const std::invalid_argument&) { strict_without_grammar_rejected = true; }
+        bool unknown_strictness_rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--structured-output", "--strict-tools",
+                         "some"});
+        } catch (const std::invalid_argument&) { unknown_strictness_rejected = true; }
+        const auto strictness = [&](const char* mode) {
+            return parse({"ninfer-serve", "model.ninfer", "--structured-output", "--strict-tools",
+                          mode})
+                .strict_tools;
+        };
+        failures += check(strict_without_grammar_rejected && unknown_strictness_rejected &&
+                              strictness("unset") == ninfer::StrictTools::Unset &&
+                              strictness("all") == ninfer::StrictTools::All &&
+                              strictness("off") == ninfer::StrictTools::Declared &&
+                              parse({"ninfer-serve", "model.ninfer", "--structured-output"})
+                                      .strict_tools == ninfer::StrictTools::Declared,
+                          "--strict-tools is off by default, takes off, unset or all, and needs "
+                          "--structured-output");
         const ServeOptions headroom = parse({"ninfer-serve", "model.ninfer", "--kv-capacity",
                                              "auto", "--vram-headroom-mib", "512"});
         failures += check(headroom.kv_capacity.mode == ninfer::KvCapacityMode::Automatic &&

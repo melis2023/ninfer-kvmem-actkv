@@ -154,7 +154,9 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout>
+// NInfer: `shared` reads an activation whose 128-value blocks each hold one scale (ggml_cuda_mmq_shares_scales): a
+// half's products add up over its 128 values before that scale multiplies them once.
+template <ggml_type type, int J, bool fallback, mmq_q8_1_ds_layout ds_layout, bool shared = false>
 static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
     const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -263,6 +265,8 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
         if (j0 > j_max) { break; } // NInfer: the tile holds columns 0 .. j_max
+        float half_sum[shared ? ntx : 1][tile_C::ne] = {{0.0f}};
+        int   half_int[shared ? ntx : 1][tile_C::ne] = {{0}};
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
             tile_B B;
@@ -270,6 +274,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
             load_generic(B, y_qs + j0*MMQ_TILE_Y_K + k01, MMQ_TILE_Y_K); // faster than load_ldmatrix
 
+            if (!shared)
 #pragma unroll
             for (int l = 0; l < tile_C::ne/2; ++l) {
                 const int j = j0 + tile_C::get_j(l);
@@ -288,7 +293,29 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l/2][k01/QI8_0]*dB[l%2];
+                    if constexpr (!shared) {
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA[n][l/2][k01/QI8_0]*dB[l%2];
+                    } else if constexpr (type == GGML_TYPE_PTQ1_0) {
+                        half_int[n][l] += C.x[l];
+                    } else {
+                        half_sum[n][l] += C.x[l]*dA[n][l/2][k01/QI8_0];
+                    }
+                }
+            }
+        }
+        if constexpr (shared) {
+            float dB[tile_C::ne/2];
+#pragma unroll
+            for (int l = 0; l < tile_C::ne/2; ++l) {
+                const int j = j0 + tile_C::get_j(l);
+                dB[l] = ds_layout == MMQ_Q8_1_DS_LAYOUT_D4 ? y_df[j*MMQ_TILE_Y_K] : __low2float(y_ds[j*MMQ_TILE_Y_K]);
+            }
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    if constexpr (type == GGML_TYPE_PTQ1_0) { half_sum[n][l] = half_int[n][l]*dA[n][l/2][0]; }
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += half_sum[n][l]*dB[l%2];
                 }
             }
         }
@@ -330,7 +357,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
+template <ggml_type type, int J, bool fallback, bool shared = false> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
@@ -429,6 +456,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
         if (j0 > j_max) { break; } // NInfer: the tile holds columns 0 .. j_max
+        float half_sum[shared ? ntx : 1][tile_C::ne] = {{0.0f}};
+        float dB[tile_C::ne/2];
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_1) {
             tile_B   B;
@@ -441,6 +470,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 const int j = j0 + tile_C::get_j(l);
 
                 dsB[l] = __half22float2(y_dm[j*MMQ_TILE_Y_K + k01/QI8_1]);
+                if (k01 == 0) { dB[l] = dsB[l].x; }
             }
 
 #pragma unroll
@@ -450,8 +480,21 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l/2][k01/QI8_1].x*dsB[l%2].x*C.x[l];
+                    if constexpr (shared) {
+                        half_sum[n][l] += dmA[n][l/2][k01/QI8_1].x*C.x[l];
+                    } else {
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l/2][k01/QI8_1].x*dsB[l%2].x*C.x[l];
+                    }
                     sum[(j0/tile_C::J + n)*tile_C::ne + l] += dmA[n][l/2][k01/QI8_1].y*dsB[l%2].y;
+                }
+            }
+        }
+        if constexpr (shared) {
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += half_sum[n][l]*dB[l%2];
                 }
             }
         }
@@ -496,7 +539,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 }
 
 // Used for Q3_K, IQ2_S, and IQ2_XS:
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma(
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8, bool shared = false> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
@@ -569,6 +612,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_
 
     tile_A  A[ntx][8];
     float  dA[ntx][tile_C::ne/2][8];
+    int    fA[ntx][tile_C::ne/2][8]; // shared: the integer factors, and the block's scale / 8 in dA[n][l][0]
 
 #pragma unroll
     for (int n = 0; n < ntx; ++n) {
@@ -587,7 +631,13 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_
             for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 4) {
                 const int k0 = k00 + k01;
 
-                dA[n][l][k01/4] = x_df[i*sram_stride + k0/4];
+                if constexpr (shared) {
+                    const int word  = __float_as_int(x_df[i*sram_stride + k0/4]);
+                    fA[n][l][k01/4] = short(word);
+                    if (k01 == 0) { dA[n][l][0] = ggml_cuda_mmq_half(uint32_t(word) >> 16)/8; }
+                } else {
+                    dA[n][l][k01/4] = x_df[i*sram_stride + k0/4];
+                }
             }
         }
     }
@@ -595,6 +645,8 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
         if (j0 > j_max) { break; } // NInfer: the tile holds columns 0 .. j_max
+        int   half_sum[shared ? ntx : 1][tile_C::ne] = {{0}};
+        float dB_half[tile_C::ne/2];
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QR3_K*VDR_Q3_K_Q8_1_MMQ) {
             tile_B B[2];
@@ -609,6 +661,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_
                 const int j = j0 + tile_C::get_j(l);
 
                 dB[l] = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+                if (k01 == 0) { dB_half[l] = dB[l]; }
             }
 
 #pragma unroll
@@ -619,7 +672,20 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += dB[l%2]*(C[0].x[l]*dA[n][l/2][k01/4 + 0] + C[1].x[l]*dA[n][l/2][k01/4 + 1]);
+                    if constexpr (shared) {
+                        half_sum[n][l] += C[0].x[l]*fA[n][l/2][k01/4 + 0] + C[1].x[l]*fA[n][l/2][k01/4 + 1];
+                    } else {
+                        sum[(j0/tile_C::J + n)*tile_C::ne + l] += dB[l%2]*(C[0].x[l]*dA[n][l/2][k01/4 + 0] + C[1].x[l]*dA[n][l/2][k01/4 + 1]);
+                    }
+                }
+            }
+        }
+        if constexpr (shared) {
+#pragma unroll
+            for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                for (int l = 0; l < tile_C::ne; ++l) {
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += float(half_sum[n][l])*(dA[n][l/2][0]*dB_half[l%2]);
                 }
             }
         }
@@ -1038,7 +1104,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
-template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_mma(
+template <ggml_type type, int J, bool fallback, bool shared = false> static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q6_K_q8_1_mma(
         const int * __restrict__ x, const int * __restrict__ y, float * __restrict__ sum, const int k00, const int j_max) {
 #if defined(AMD_MFMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
     constexpr data_layout input_layout = get_input_data_layout();
@@ -1121,8 +1187,17 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
             const int k0 = k00 + k01;
 
-            load_ldmatrix(A[n][k01/4 + 0], x_qs + (i0 + n*tile_A::I)*sram_stride + (k0 + 0),         sram_stride);
-            load_ldmatrix(A[n][k01/4 + 1], x_qs + (i0 + n*tile_A::I)*sram_stride + (k0 + tile_A::J), sram_stride);
+            if constexpr (ggml_cuda_mmq_q6_K_lean(J)) { // NInfer: one ldmatrix.x4 loads both fragments.
+                tile<16, 8, int> A_wide;
+                load_ldmatrix(A_wide, x_qs + (i0 + n*tile_A::I)*sram_stride + k0, sram_stride);
+                A[n][k01/4 + 0].x[0] = A_wide.x[0];
+                A[n][k01/4 + 0].x[1] = A_wide.x[1];
+                A[n][k01/4 + 1].x[0] = A_wide.x[2];
+                A[n][k01/4 + 1].x[1] = A_wide.x[3];
+            } else {
+                load_ldmatrix(A[n][k01/4 + 0], x_qs + (i0 + n*tile_A::I)*sram_stride + (k0 + 0),         sram_stride);
+                load_ldmatrix(A[n][k01/4 + 1], x_qs + (i0 + n*tile_A::I)*sram_stride + (k0 + tile_A::J), sram_stride);
+            }
         }
 
 #pragma unroll
@@ -1154,7 +1229,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
         if (j0 > j_max) { break; } // NInfer: the tile holds columns 0 .. j_max
-        float tmp[ntx][tile_C::ne] = {{0.0f}};
+        std::conditional_t<shared, int, float> tmp[ntx][tile_C::ne] = {{0}};
+        float dB_half[tile_C::ne/2];
 
 #pragma unroll
         for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += 8) {
@@ -1170,6 +1246,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
                 const int j = j0 + tile_C::get_j(l);
 
                 dB[l] = y_df[j*MMQ_TILE_Y_K + k01/QI8_1];
+                if (k01 == 0) { dB_half[l] = dB[l]; }
             }
 
 #pragma unroll
@@ -1180,7 +1257,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 #pragma unroll
                 for (int l = 0; l < tile_C::ne; ++l) {
-                    tmp[n][l] += (C[0].x[l]*scA[n][l/2][k01/4 + 0] + C[1].x[l]*scA[n][l/2][k01/4 + 1])*dB[l%2];
+                    if constexpr (shared) {
+                        tmp[n][l] += C[0].x[l]*scA[n][l/2][k01/4 + 0] + C[1].x[l]*scA[n][l/2][k01/4 + 1];
+                    } else {
+                        tmp[n][l] += (C[0].x[l]*scA[n][l/2][k01/4 + 0] + C[1].x[l]*scA[n][l/2][k01/4 + 1])*dB[l%2];
+                    }
                 }
             }
         }
@@ -1189,7 +1270,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         for (int n = 0; n < ntx; ++n) {
 #pragma unroll
             for (int l = 0; l < tile_C::ne; ++l) {
-                sum[(j0/tile_C::J + n)*tile_C::ne + l] += tmp[n][l]*dA[n][l/2];
+                if constexpr (shared) {
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += tmp[n][l]*(dA[n][l/2]*dB_half[l%2]);
+                } else {
+                    sum[(j0/tile_C::J + n)*tile_C::ne + l] += tmp[n][l]*dA[n][l/2];
+                }
             }
         }
     }

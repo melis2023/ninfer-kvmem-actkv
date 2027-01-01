@@ -2,6 +2,7 @@
 
 #include "core/host_memory.h"
 #include "core/pinned_memory.h"
+#include "core/vmm.h"
 #include "core/zero_pages.h"
 
 #include <cuda_runtime.h>
@@ -30,7 +31,6 @@
 #else
 #    include <sched.h>
 #    include <sys/mman.h>
-#    include <sys/resource.h>
 #    include <unistd.h>
 #endif
 
@@ -227,13 +227,25 @@ std::optional<std::uint64_t> free_huge_page_bytes() {
 #endif
 }
 
-HostPages::HostPages(std::size_t bytes) {
+namespace {
+
+void require_available(std::size_t bytes) {
     if (bytes == 0) { throw std::invalid_argument("HostPages size must be nonzero"); }
     if (const auto available = available_host_memory_bytes(); available && bytes > *available) {
         throw std::runtime_error("failed to pin " + mib(bytes) +
                                  " MiB of host memory: the host has " +
                                  std::to_string(*available >> 20) + " MiB available");
     }
+}
+
+} // namespace
+
+HostPages::HostPages(std::unique_ptr<vmm::HostBlock> block, std::size_t bytes)
+    : ranges_{{0, bytes}}, data_(block->data()), bytes_(bytes), mapping_bytes_(bytes),
+      block_(std::move(block)) {}
+
+HostPages::HostPages(std::size_t bytes) {
+    require_available(bytes);
 #ifdef _WIN32
     void* mapping = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
     if (mapping == nullptr) {
@@ -268,7 +280,7 @@ HostPages::HostPages(std::size_t bytes) {
 
 HostPages::~HostPages() {
     registrations_.clear();
-    if (data_ == nullptr) { return; }
+    if (data_ == nullptr || block_) { return; }
 #ifdef _WIN32
     (void)VirtualFree(data_, 0, MEM_RELEASE);
 #else
@@ -284,8 +296,21 @@ std::unique_ptr<HostPages> HostPages::allocate_mapped(std::size_t bytes) {
     return pages;
 }
 
+std::unique_ptr<HostPages> HostPages::allocate_pinned(std::size_t bytes) {
+    require_available(bytes);
+    if (auto block = vmm::HostBlock::create(bytes)) {
+        return std::unique_ptr<HostPages>(new HostPages(std::move(block), bytes));
+    }
+    auto pages = std::make_unique<HostPages>(bytes);
+    touch_pages(pages->data_, 0, bytes, Contents::Fresh);
+    pages->register_block(false);
+    return pages;
+}
+
+bool HostPages::pins_beside_work() { return vmm::HostBlock::available(); }
+
 void HostPages::pin(bool device_mapped) {
-    if (!registrations_.empty()) { return; }
+    if (!ranges_.empty()) { return; }
     touch_pages(data_, 0, bytes_, Contents::Preserve);
     register_block(device_mapped);
 }
@@ -305,7 +330,7 @@ void HostPages::register_block(bool device_mapped) {
 std::size_t HostPages::pin_prefix(std::span<const std::size_t> ends, std::size_t limit,
                                   bool device_mapped, std::size_t refusal_headroom,
                                   std::size_t floor) {
-    if (!registrations_.empty()) { throw std::logic_error("HostPages: the block is pinned"); }
+    if (!ranges_.empty()) { throw std::logic_error("HostPages: the block is pinned"); }
     // Two registrations may not share a page, so each part but the block's last ends on one.
     const std::size_t page = page_bytes();
     ranges_.reserve(ends.size());
@@ -359,28 +384,8 @@ std::size_t HostPages::pin_prefix(std::span<const std::size_t> ends, std::size_t
 }
 
 bool HostPages::lock() noexcept {
-    if (data_ == nullptr || bytes_ == 0) { return false; }
-#ifdef _WIN32
-    // VirtualLock holds at most the working set's minimum, less a few pages.
-    const HANDLE process = GetCurrentProcess();
-    SIZE_T minimum = 0, maximum = 0;
-    if (!GetProcessWorkingSetSize(process, &minimum, &maximum)) { return false; }
-    constexpr SIZE_T kSlack = SIZE_T{64} << 20;
-    if (!SetProcessWorkingSetSize(process, minimum + bytes_ + kSlack, maximum + bytes_ + kSlack)) {
-        return false;
-    }
-    if (VirtualLock(data_, bytes_)) { return true; }
-    (void)SetProcessWorkingSetSize(process, minimum, maximum);
-    return false;
-#else
-    rlimit limit{};
-    if (getrlimit(RLIMIT_MEMLOCK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
-        limit.rlim_cur < limit.rlim_max) {
-        limit.rlim_cur = limit.rlim_max;
-        (void)setrlimit(RLIMIT_MEMLOCK, &limit);
-    }
-    return mlock(data_, bytes_) == 0;
-#endif
+    lock_ = HostMemoryLock(data_, bytes_);
+    return lock_.locked();
 }
 
 const HostPages::RegistrationRange& HostPages::range_at(std::size_t offset) const {

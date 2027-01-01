@@ -737,6 +737,7 @@ struct Executor::Impl {
             dopts.top_k         = cfg.top_k_experts;
             dopts.cache_bytes   = options.expert_cache_bytes;
             dopts.disk          = options.expert_disk;
+            dopts.map           = options.expert_map;
             if (any_cpu && (!options.expert_dma_share || *options.expert_dma_share < 1.0F)) {
                 cpu_experts = std::make_unique<CpuExperts>(
                     std::move(cpu_layers), int(cfg.expert_latent_size), int(cfg.moe_intermediate),

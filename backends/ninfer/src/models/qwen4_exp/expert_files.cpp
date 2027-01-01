@@ -13,17 +13,19 @@ namespace ninfer::models::qwen4_exp {
 namespace {
 
 constexpr std::size_t kHalf = 64ULL << 20;
-// Reads in flight at once, and the bytes of one: an NVMe drive reaches its bandwidth only with
-// several requests queued, and a page cache's copies only on several threads.
-constexpr std::size_t kThreads = 8;
-#ifdef _WIN32
-// An A3B IQ4 projection (544 or 576 KiB) fits in a single overlapped read.
-constexpr std::size_t kPiece = 1ULL << 20;
-#else
-constexpr std::size_t kPiece = 512ULL << 10;
-#endif
+
+std::span<std::uint8_t> bytes_at(std::byte* at, std::size_t bytes) {
+    return {reinterpret_cast<std::uint8_t*>(at), bytes};
+}
 
 } // namespace
+
+#ifdef _WIN32
+// An A3B IQ4 projection (544 or 576 KiB) fits in a single overlapped read of a wide call.
+const std::size_t ExpertReader::kPiece = 1ULL << 20;
+#else
+const std::size_t ExpertReader::kPiece = 512ULL << 10;
+#endif
 
 ExpertReader::ExpertReader(std::span<const std::filesystem::path> files,
                            const std::filesystem::path& mirror)
@@ -32,17 +34,14 @@ ExpertReader::ExpertReader(std::span<const std::filesystem::path> files,
         using artifact::InputFile;
         files_.push_back(std::make_unique<InputFile>(path, InputFile::Access::Random));
     };
-    for (const auto& path : files) { open(path); }
-    for (const auto& path : expert_mirror_files(files, mirror)) {
-        open(path);
-        mirrored_ = true;
-    }
+    for (const auto& path : expert_read_files(files, mirror)) { open(path); }
+    mirrored_ = files_.size() > originals_;
 }
 
 ExpertFiles::ExpertFiles(DeviceContext& device, std::span<const std::filesystem::path> files,
                          const std::filesystem::path& mirror)
     : device_(device), reader_(files, mirror), rings_(device.size()),
-      pool_(kThreads, "expert files") {
+      pool_(expert_read_files(files, mirror)) {
     for (std::size_t rank = 0; rank < rings_.size(); ++rank) {
         RankBinding bind(device_, rank);
         Ring& ring  = rings_[rank];
@@ -67,12 +66,13 @@ ExpertFiles::~ExpertFiles() {
 }
 
 void ExpertReader::plan(const ExpertLocation& location, std::byte* out,
-                        std::vector<Read>& reads) const {
+                        std::vector<FileRead>& reads, std::size_t piece) const {
     if (location.locked != nullptr) {
         for (std::uint64_t at = 0; at < location.bytes;) {
             const std::size_t bytes =
-                std::size_t(std::min<std::uint64_t>(kPiece, location.bytes - at));
-            reads.push_back({0, 0, out + at, bytes, location.locked + at});
+                std::size_t(std::min<std::uint64_t>(piece, location.bytes - at));
+            reads.push_back({0, 0, bytes_at(out + at, bytes),
+                             reinterpret_cast<const std::uint8_t*>(location.locked + at)});
             at += bytes;
         }
         return;
@@ -81,21 +81,21 @@ void ExpertReader::plan(const ExpertLocation& location, std::byte* out,
         const std::size_t file =
             run.file + (mirrored_ && expert_mirror_copy(run.offset) == 1 ? originals_ : 0);
         for (std::uint64_t at = 0; at < run.bytes;) {
-            const std::size_t bytes = std::size_t(std::min<std::uint64_t>(kPiece, run.bytes - at));
-            reads.push_back({file, run.offset + at, out, bytes});
+            const std::size_t bytes = std::size_t(std::min<std::uint64_t>(piece, run.bytes - at));
+            reads.push_back({file, run.offset + at, bytes_at(out, bytes)});
             out += bytes;
             at += bytes;
         }
     }
 }
 
-void ExpertReader::run(const Read& read) const {
+void ExpertReader::run(const FileRead& read) const {
     if (read.source != nullptr) {
-        stream_copy(read.out, read.source, read.bytes);
+        stream_copy(read.destination.data(), read.source, read.destination.size());
         return;
     }
     try {
-        files_.at(read.file)->read_exact(read.offset, {read.out, read.bytes});
+        files_.at(read.file)->read_exact(read.offset, std::as_writable_bytes(read.destination));
     } catch (const artifact::ArtifactError& error) { throw FileReadError(error.what()); }
 }
 
@@ -130,7 +130,7 @@ void ExpertFiles::copy(std::size_t rank, std::span<const Item> items, cudaStream
             const std::size_t bytes = std::size_t(item.location->bytes);
             if (bytes > kHalf) { throw std::logic_error("expert files: an expert exceeds the ring"); }
             if (used + bytes > kHalf) { break; }
-            reader_.plan(*item.location, base + used, reads_);
+            reader_.plan(*item.location, base + used, reads_, kHalf); // the pool splits them
             // Neighbours in device memory make one copy.
             if (!copies.empty() && copies.back().target + copies.back().bytes == item.target) {
                 copies.back().bytes += bytes;
@@ -140,7 +140,7 @@ void ExpertFiles::copy(std::size_t rank, std::span<const Item> items, cudaStream
             used += bytes;
         }
         try {
-            pool_.run(reads_.size(), [this](std::size_t i) { reader_.run(reads_[i]); });
+            pool_.read(reads_);
         } catch (...) {
             // The caller gives the targets away: the copies queued so far leave them first.
             (void)ninfer::wait_for_stream(own.stream);

@@ -32,6 +32,14 @@
 //   NINFER_KV_POOL_CONTEXT      --max-context, 8192 by default
 //   NINFER_KV_POOL_TOKENS       each reply's output limit, 96 by default
 //   NINFER_KV_POOL_KV           a --kv-dtype name (the family's default without one)
+//   NINFER_KV_POOL_FILL         sentences before each question, none by default: long prompts, as
+//                               the sealed formats need (sk4v4, sk4v2, sk2v2)
+//   NINFER_KV_POOL_SPEC         mtp | dflash2 | dspark: the artifact's drafter, none by default
+//   NINFER_KV_POOL_DRAFTS       its drafts a round, 4 by default
+//   NINFER_KV_POOL_BATCH_DRAFTS  the most of them in a round of several requests
+//                               (--batch-draft-tokens). Muse Glimmer needs 0: it divides such a round
+//                               by measured times, so the replies of a group differ between two runs
+//                               with separate caches too. The requests alone draft as before.
 //   NINFER_KV_POOL_EXPERTS      host | disk: where the routed experts stay
 //   NINFER_KV_POOL_TENSOR_SPLIT  --tensor-split weights for visible devices starting at zero
 //   NINFER_KV_POOL_NGRAM_TABLE  a table artifact, or off: without the table
@@ -68,11 +76,21 @@ ninfer::KvCacheStorage kv_named(std::string_view name) {
         {"rk4v4", ninfer::KvCacheStorage::RotatedLloyd4KeyInt4Value},
         {"rk4v4-e8", ninfer::KvCacheStorage::RotatedInt4KeyInt4ValueE8},
         {"rk2v4-e8", ninfer::KvCacheStorage::RotatedE8RootKeyInt4Value},
+        {"sk4v4", ninfer::KvCacheStorage::SealedK4V4},
+        {"sk4v2", ninfer::KvCacheStorage::SealedK4V2},
+        {"sk2v2", ninfer::KvCacheStorage::SealedK2V2},
     };
     for (const auto& [known, storage] : kNames) {
         if (name == known) { return storage; }
     }
     throw std::invalid_argument("NINFER_KV_POOL_KV: unknown --kv-dtype " + std::string(name));
+}
+
+ninfer::SpeculativeBackend drafter_named(std::string_view name) {
+    if (name == "mtp") { return ninfer::SpeculativeBackend::Mtp; }
+    if (name == "dflash2") { return ninfer::SpeculativeBackend::DFlash2; }
+    if (name == "dspark") { return ninfer::SpeculativeBackend::DSpark; }
+    throw std::invalid_argument("NINFER_KV_POOL_SPEC: unknown drafter " + std::string(name));
 }
 
 ninfer::EngineOptions engine_options(const char* artifact, std::uint32_t concurrency,
@@ -87,6 +105,15 @@ ninfer::EngineOptions engine_options(const char* artifact, std::uint32_t concurr
     options.context_cache.enabled = true;
     options.speculative.automatic = false;
     options.kv_page_budget_mib    = budget_mib;
+    // The Engines compared run the same kernels: routes measured at startup can differ.
+    options.device_profile = "off";
+    if (const auto drafter = variable("NINFER_KV_POOL_SPEC"); !drafter.empty()) {
+        options.speculative.backend      = drafter_named(drafter);
+        options.speculative.draft_tokens = number("NINFER_KV_POOL_DRAFTS", 4);
+        if (!variable("NINFER_KV_POOL_BATCH_DRAFTS").empty()) {
+            options.speculative.batch_draft_tokens = {number("NINFER_KV_POOL_BATCH_DRAFTS", 0)};
+        }
+    }
     // Without NINFER_KV_POOL_KV the family's own default, as without --kv-dtype.
     options.kv_cache_automatic = true;
     if (const auto kv = variable("NINFER_KV_POOL_KV"); !kv.empty()) {
@@ -111,7 +138,17 @@ ninfer::EngineOptions engine_options(const char* artifact, std::uint32_t concurr
     return options;
 }
 
-ninfer::PromptInput conversation(std::string text) {
+ninfer::PromptInput conversation(const std::string& question) {
+    // Numbers of each question's own: a prompt that began like another would resume from its pass.
+    std::uint32_t keys = 2'166'136'261U;
+    for (const char c : question) { keys = (keys ^ static_cast<unsigned char>(c)) * 16'777'619U; }
+    std::string text;
+    for (std::uint32_t i = 0; i < number("NINFER_KV_POOL_FILL", 0); ++i) {
+        text += "Crate " + std::to_string(i) + " holds " +
+                std::to_string((keys + i * 37U) % 9973U) +
+                " brass keys and stands beside the north door. ";
+    }
+    text += question;
     ninfer::PromptInput input;
     input.messages.push_back(ninfer::ChatMessage{
         .role  = ninfer::ChatRole::User,

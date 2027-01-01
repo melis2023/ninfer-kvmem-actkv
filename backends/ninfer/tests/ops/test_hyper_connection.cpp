@@ -478,7 +478,7 @@ int run_expand(int tokens, bool with_streams, std::uint32_t seed) {
         // One FP32 rounding of an exact sum of two widened BF16 values.
         for (std::size_t i = 0; i < got.size(); ++i) {
             const double error = std::abs(double(got[i]) - want[i]);
-            if (error > std::abs(want[i]) * 6.0e-8 + 1e-30) {
+            if (!(error <= std::abs(want[i]) * 6.0e-8 + 1e-30)) {
                 std::cerr << label << ": element " << i << " got " << got[i] << " want " << want[i]
                           << "\n";
                 ++failures;

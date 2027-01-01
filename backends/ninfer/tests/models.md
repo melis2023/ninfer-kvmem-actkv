@@ -365,11 +365,21 @@ back; and eight requests at once all finish (the test prints how many tokens agr
 requests alone, with no criterion: the batches differ). `NINFER_KV_POOL_ARTIFACT` names the
 artifact, and the test is skipped without it; `NINFER_KV_POOL_CONTEXT` sets `--max-context` (8192),
 `NINFER_KV_POOL_TOKENS` each reply's limit (96), `NINFER_KV_POOL_KV` a `--kv-dtype` name,
-`NINFER_KV_POOL_EXPERTS` `host` or `disk`, and `NINFER_KV_POOL_NGRAM_TABLE` a table or `off`:
+`NINFER_KV_POOL_FILL` the sentences before each question (none; about 15 tokens each),
+`NINFER_KV_POOL_SPEC` `mtp`, `dflash2` or `dspark` with `NINFER_KV_POOL_DRAFTS` drafts a round (4),
+`NINFER_KV_POOL_BATCH_DRAFTS` the most of them in a round of several requests (0 for Muse Glimmer,
+which divides such rounds by measured times, so a group's replies differ between two runs),
+`NINFER_KV_POOL_EXPERTS` `host` or `disk`, and `NINFER_KV_POOL_NGRAM_TABLE` a table or `off`. The
+sealed formats need prompts and replies of several pages of 64 tokens. The Engines run compiled
+routes alone (`--device-profile off`), since routes measured at startup can differ between them:
 
 ```bash
 NINFER_KV_POOL_ARTIFACT=$PWD/out/muse-glimmer.ninfer ctest --test-dir build \
   -R ninfer_engine_kv_page_pool_real_test --output-on-failure
+NINFER_KV_POOL_ARTIFACT=$PWD/out/muse-glimmer.ninfer NINFER_KV_POOL_KV=sk4v4 \
+  NINFER_KV_POOL_FILL=60 NINFER_KV_POOL_TOKENS=400 NINFER_KV_POOL_SPEC=dflash2 \
+  NINFER_KV_POOL_BATCH_DRAFTS=0 \
+  ctest --test-dir build -R ninfer_engine_kv_page_pool_real_test --output-on-failure
 ```
 
 For Mistral 5 Nano with the experts on two GPUs, set

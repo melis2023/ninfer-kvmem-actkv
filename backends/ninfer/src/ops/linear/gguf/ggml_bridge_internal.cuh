@@ -9,6 +9,8 @@
 
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/mmq.cuh"
+#include "ggml-cuda/ternary.cuh"
+#include "ggml-cuda/tq.cuh"
 #include "ggml-cuda/vecdotq.cuh"
 
 #include <cstddef>
@@ -18,7 +20,10 @@
 
 namespace ninfer::ops::gguf::detail {
 
+inline constexpr int kMaxBridgeDevices = 16;
+
 struct DeviceFacts {
+    int ordinal    = 0;
     int cc         = 0; // ggml's compute capability: 100 * major + 10 * minor
     int sm_count   = 0;
     std::size_t shared_per_block_optin = 0;

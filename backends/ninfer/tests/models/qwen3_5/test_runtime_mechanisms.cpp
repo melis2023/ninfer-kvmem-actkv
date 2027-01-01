@@ -3,6 +3,7 @@
 #include "models/qwen3_5/program/speculative/mtp_alignment.h"
 #include "models/qwen3_5/program/round_buffers.h"
 #include "models/qwen3_5/program/vision_control.h"
+#include "models/qwen3_5/program/vision_prefill.h"
 #include "models/qwen3_5/program/vision_wave_plan.h"
 
 #include "models/qwen3_5/program/prefix_identity.h"
@@ -407,6 +408,21 @@ void test_mtp_alignment() {
     expect(final_visual.source_begin == 2 &&
                final_visual.destination_columns == std::vector<std::int32_t>({2}),
            "final shifted visual overlap excludes generated-token column");
+}
+
+void test_vision_chunk_end() {
+    using q36::detail::vision_chunk_end;
+    const std::array<q36::detail::VisionUseSpan, 3> uses{{{16, 48}, {77, 93}, {142, 175}}};
+    expect(vision_chunk_end(uses, 0, 200, {}) == 77 &&
+               vision_chunk_end(uses, 24, 200, {}) == 77 &&
+               vision_chunk_end(uses, 48, 200, {}) == 142 &&
+               vision_chunk_end(uses, 93, 200, {}) == 200,
+           "the tap window must end before a second media item");
+    expect(vision_chunk_end(uses, 0, 200, {0, 32}) == 64 &&
+               vision_chunk_end(uses, 40, 200, {32, 64}) == 77 &&
+               vision_chunk_end(uses, 64, 200, {32, 64}) == 96 &&
+               vision_chunk_end(uses, 64, 89, {32, 64}) == 89,
+           "the tap window lost the piece origin or crossed a shorter prefill boundary");
 }
 
 void test_vision_control() {
@@ -840,6 +856,7 @@ int main() {
     test_decoder_layout();
     test_round_layout();
     test_mtp_alignment();
+    test_vision_chunk_end();
     test_vision_control();
     test_vision_wave_plan();
     test_prefix_identity();

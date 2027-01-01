@@ -371,6 +371,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.expert_route_bias_prompts = hybrid.route_bias_prompts;
     executor.record_expert_profile     = !hybrid.record_profile.empty();
     executor.expert_disk        = {hybrid.mirror, hybrid.direct};
+    executor.expert_map         = hybrid.map;
     // Expert parallelism: every device serves a share of the routed experts from host memory or
     // the files over its own bus; without --tensor-split the executor sizes the shares by each
     // device's room for its expert cache and its bus speed.

@@ -129,7 +129,7 @@ std::string render_tool_definition(const ToolDefinition& tool) {
     if (tool.input_examples_json) {
         function["input_examples"] = Json::parse(*tool.input_examples_json);
     }
-    function["strict"] = tool.strict;
+    if (tool.strict) { function["strict"] = *tool.strict; }
     return Json{{"type", "function"}, {"function", std::move(function)}}.dump();
 }
 
@@ -223,6 +223,7 @@ ResolvedPromptSemantics resolve_prompt_semantics(const GenerationRequest& reques
         .chat_template_kwargs_json   = kwargs.dump(),
     };
     result.structured_output_instruction = server.structured_output_instruction;
+    result.strict_tools                  = server.strict_tools;
     // The server's default effort yields to everything the request decides: its own thinking
     // switch, a forced call, and an assistant prefill.
     std::optional<RequestedReasoningEffort> applied = effort;
@@ -404,7 +405,10 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
             });
         }
     }
-    if (request.uses_tools()) { input.options.forced_tool_name = request.tool_choice.forced_name; }
+    if (request.uses_tools()) {
+        input.options.forced_tool_name = request.tool_choice.forced_name;
+        input.options.strict_tools     = semantics.strict_tools;
+    }
     input.context_cache.allow_engine_automatic_shared_prefixes =
         request.allow_engine_automatic_shared_prefixes;
     if (request.private_cache_boundary_at_prompt_end && !input.messages.empty()) {

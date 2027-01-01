@@ -320,6 +320,7 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
     options.staging_bytes = 4096; // exercise repeated DMA half reuse inside one blob
     options.direct_bytes  = 4096;
     options.suspendable = true;
+    options.map         = path / "expert-map";
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
     failures.fill();
@@ -343,7 +344,12 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
     for (int i = 0; i < kPairs; ++i) { routes[i] = i % 5; }
     ids.copy_from_host(routes.data(), ids.bytes);
     pass(); // load all kernels before a captured GPU wait can run
+    // As a family's start does: the warm-up's calls leave the map, which then agrees with the
+    // requests' counts.
     delivery.drain();
+    delivery.prime(nullptr);
+    const auto warm_up = delivery.stats();
+    std::vector<std::uint64_t> expected(kExperts, 0);
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t executable = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(device.stream, cudaStreamCaptureModeThreadLocal));
@@ -362,6 +368,7 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
                 routes[p] = iteration % 3 == 0 ? p % 5 : (p + iteration) % kExperts;
             }
         }
+        for (const auto e : routes) { expected[std::size_t(e)] += iteration == 7 ? 2 : 1; }
         ids.copy_from_host(routes.data(), ids.bytes);
         CUDA_CHECK(cudaGraphLaunch(executable, device.stream));
         delivery.drain();
@@ -896,6 +903,7 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
     options.cpu.product_bytes = kPairs * 4;
     options.cpu.share = share;
     options.cpu.threads = 2;
+    options.map         = path / "expert-map";
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     // A profile of layer 0's experts 0..2 seeds the cache.
     std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts, 0));
@@ -907,10 +915,14 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
     visited.fill();
     cpu_pairs.fill();
     std::vector<std::int32_t> routes(kPairs);
+    std::vector<std::uint64_t> expected(kExperts, 0);
     std::uint64_t seeded_hits = 0;
     for (int iteration = 0; iteration < 8; ++iteration) {
         // Narrow calls of six experts or wide calls of ten, one shifted each time.
-        for (int p = 0; p < kPairs; ++p) { routes[p] = (iteration + p % routed) % kExperts; }
+        for (int p = 0; p < kPairs; ++p) {
+            routes[p] = (iteration + p % routed) % kExperts;
+            ++expected[std::size_t(routes[p])];
+        }
         ids.copy_from_host(routes.data(), ids.bytes);
         for (int l = 0; l < kLayers; ++l) {
             const auto before = delivery.stats();
@@ -949,7 +961,8 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
     const bool ok = !bad && !echo.bad && echo.calls != 0 && computed == stats.cpu_pairs &&
                     stats.cpu_experts != 0 && seeded_hits == 3 &&
                     (wide ? stats.prefetched_layers == 0 : share < 1 || stats.hits > 6) &&
-                    delivery.cpu_description().find("2 ") == 0;
+                    delivery.cpu_description().find("2 ") == 0 &&
+                    map_matches(options.map, stats, expected);
     std::printf(
         "%s cpu share %.1f %s bad=%llu echo_bad=%llu cpu_experts=%llu cpu_pairs=%llu hits=%llu "
         "seeded_hits=%llu prefetched=%llu %s\n",

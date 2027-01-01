@@ -16,6 +16,7 @@
 #include "artifact/reader.h"
 #include "core/device.h"
 #include "core/pinned_memory.h"
+#include "largest_error.h"
 #include "models/gemma4/executor.h"
 #include "models/gemma4/model.h"
 
@@ -231,7 +232,7 @@ int main() {
         const std::vector<float> decoded = host_logits(executor, 1);
         const float* v = verified.data() + i * vocab;
         for (std::size_t t = 0; t < std::size_t(domain); ++t) {
-            worst = std::max(worst, double(std::fabs(v[t] - decoded[t])));
+            ninfer::test::keep_largest(worst, double(std::fabs(v[t] - decoded[t])));
             equal += v[t] == decoded[t];
         }
         expect(argmax(v, domain) == argmax(decoded.data(), domain),

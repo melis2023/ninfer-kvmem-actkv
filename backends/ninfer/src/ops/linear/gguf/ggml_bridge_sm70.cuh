@@ -65,7 +65,6 @@ __launch_bounds__(32 * kWarps) __global__
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     using D                 = vec::Decoder<type>;
     constexpr int kTable    = D::kTableWords > 0 ? D::kTableWords : 4;
-    constexpr int kPerBlock = D::kBlockElems / 32;
     constexpr int kSlices   = kStep / 32;
     __shared__ __align__(16) __half stage[J * kStride];
     __shared__ __align__(16) std::uint32_t table[kTable];
@@ -89,9 +88,9 @@ __launch_bounds__(32 * kWarps) __global__
     // The quad pair's first row: rows are whole warps, so a warp is wholly in or out.
     const int base    = int(blockIdx.x) * kRows + (tid >> 5) * 32 + ((lane >> 2) & 3) * 8;
     const bool active = base < rows;
+    const auto* weights = static_cast<const std::uint8_t*>(experts[expert]);
     const std::uint8_t* weight =
-        static_cast<const std::uint8_t*>(experts[expert]) +
-        std::int64_t(active ? base + (lane & 3) + 4 * h : 0) * row_bytes;
+        weights + vec::row_offset<D>(weights, active ? base + (lane & 3) + 4 * h : 0, row_bytes, k);
     const int column = (lane & 3) + 4 * h; // the B column of each group of 8
     float acc[J / 8][8];
 #pragma unroll
@@ -116,8 +115,7 @@ __launch_bounds__(32 * kWarps) __global__
         const int end = min(slices, (step + 1) * kSlices);
         for (int s = step * kSlices; s < end; ++s) {
             vec::Slice d;
-            D::decode(weight + std::int64_t(s / kPerBlock) * D::kBlockBytes, s % kPerBlock, table,
-                      d);
+            D::decode(weight + vec::block_offset<D>(s), vec::slice_place<D>(s), table, d);
             unsigned a[8][2];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {

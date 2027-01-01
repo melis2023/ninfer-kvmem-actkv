@@ -52,6 +52,7 @@
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "models/inkling2/config.h"
 #include "models/inkling2/cpu_experts.h"
 #include "models/inkling2/kernels.h"
@@ -1551,7 +1552,8 @@ void situ_case(std::mt19937& rng) {
             const double exact = gate_cap * std::tanh(double(g) / gate_cap) * sigmoid(g) * up_cap *
                                  std::tanh(double(u) / up_cap);
             const double ulp = std::max(std::abs(exact), 1e-30) * std::ldexp(1.0, -8);
-            worst = std::max(worst, std::abs(double(__bfloat162float(dev)) - exact) / ulp);
+            ninfer::test::keep_largest(worst,
+                                       std::abs(double(__bfloat162float(dev)) - exact) / ulp);
         }
     }
     report(differ == 0 && worst <= 1.01, "situ_rows: " + std::to_string(differ) +
@@ -1832,7 +1834,10 @@ void elementwise_case(std::mt19937& rng) {
     std::size_t far = 0, wrong = 0;
     for (std::int64_t i = 0; i < n; ++i) {
         const double want = 30.0 * std::tanh(double(x[i]) / 30.0);
-        if (std::abs(__bfloat162float(gc[i]) - want) > std::abs(want) * std::ldexp(1.0, -8) + 1e-30) { ++far; }
+        if (!(std::abs(__bfloat162float(gc[i]) - want) <=
+              std::abs(want) * std::ldexp(1.0, -8) + 1e-30)) {
+            ++far;
+        }
         const bf16 h = __float2bfloat16(x[i]);
         wrong += std::memcmp(&h, &gp[i], 2) != 0 ? 1 : 0;
     }

@@ -394,15 +394,17 @@ The text conversation's first turn (6,383 tokens, nothing reused, the same answe
 builds) took 1.60-1.63 s in `d6a658b8a` and 2.57-2.77 s in the later two. The earlier conversations'
 images had taken the host pages pinned at startup (about 1.9 GB here), so storing the next images
 pinned more pages while the request waited; run before the media conversation, it took 1.72-1.89 s
-in all three (one start each). The store pins pages only until it holds its budget (8 GiB by
-default) and reuses them after; `d6a658b8a` stored no media images. No request left the Engine the
-50 ms of idle time after which it pins free pages back on native Linux. Windows and WSL2 pin
-pages on demand to leave shared GPU memory available for inference.
+in all three (one start each). The store pinned pages only until it held its budget (8 GiB by
+default) and reused them after; `d6a658b8a` stored no media images. No request left the Engine the
+50 ms of idle time after which these builds pinned free pages back on native Linux. Later builds pin
+in the background, and the store holds what its images need
+([context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html)). Windows and WSL2
+pin pages on demand to leave shared GPU memory available for inference.
 
 Another RTX 4090 (450 W) host with an EPYC 9334 ran the same chat on 2026-11-08 against
-`e38464e9b` and this build, which pins free pages back while it is idle, with the client pausing
-before each request after the first; three starts of each build, interleaved, the server on the
-GPU's NUMA node (`taskset`). Prompt times as the server reports them, `e38464e9b` / this build:
+`e38464e9b` and the next build, which pinned free pages back while it was idle, with the client
+pausing before each request after the first; three starts of each build, interleaved, the server on
+the GPU's NUMA node (`taskset`). Prompt times as the server reports them, `e38464e9b` / that build:
 
 | Client pause | 0 | 0.1 s | 3 s |
 |---|---:|---:|---:|
@@ -417,9 +419,9 @@ the first request after startup (1.61-1.62 s in both builds, two starts with the
 first). With 0.1 s pauses about one chunk was pinned before the next request came, and a short turn
 that came during a chunk waited for it, up to 30 ms. Without pauses both builds took the same times.
 A 64 MiB chunk pinned in 32 ms on this host (median of 24, at most 35 ms; 128 MiB took 61 ms). Both
-builds gave the same answers in every turn. This build decoded at 0.999-1.008 of `e38464e9b`'s rate
+builds gave the same answers in every turn. The later build decoded at 0.999-1.008 of `e38464e9b`'s rate
 a turn without pauses, 0.986-0.998 with 0.1 s pauses and 0.980-1.023 with 3 s pauses (geomeans
-1.003, 0.992 and 0.999); it pins nothing while a request runs.
+1.003, 0.992 and 0.999); it pinned nothing while a request ran.
 
 With `--spec mtp --draft-tokens 3` the media requests draft. They decoded the four answers at 135.7,
 178.5, 118.6 and 163.7 tok/s, against 70.9, 88.4, 87.6 and 99.2 with `--spec none`, the same tokens

@@ -1,6 +1,7 @@
 #include "core/device_launch.h"
 #include "core/device.h"
 #include "core/decode_graph.h"
+#include "largest_error.h"
 #include "ninfer/ops/rope.h"
 #include "ops/op_tester.h"
 
@@ -104,7 +105,8 @@ int run_frequency_case(const char* label, int dim, int pairs, float theta, float
         const double plain     = std::pow(static_cast<double>(theta), -2.0 * pair / dim);
         const double expected  = yarn_frequency(geometry, pair, plain);
         const double tolerance = 2e-7 * expected;
-        if (std::fabs(static_cast<double>(got.inverse_frequency[pair]) - expected) > tolerance) {
+        if (!(std::fabs(static_cast<double>(got.inverse_frequency[pair]) - expected) <=
+              tolerance)) {
             std::cerr << "FAIL " << label << ": pair " << pair << " frequency "
                       << got.inverse_frequency[pair] << " != " << expected << '\n';
             ++failures;
@@ -292,7 +294,7 @@ int verify_rope_profile(const std::string& label, const std::vector<double>& got
                 if (required_pair_rtol > case_required_pair_rtol) {
                     case_required_pair_rtol = required_pair_rtol;
                 }
-                case_max_abs = std::max(case_max_abs, abs_error);
+                ninfer::test::keep_largest(case_max_abs, abs_error);
                 if (abs_error > kRopePointwisePairRtol * pair_norm) {
                     ++violations;
                     if (violations == 1) {

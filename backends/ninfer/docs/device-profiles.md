@@ -60,11 +60,16 @@ Up to three layers answer, per route key:
    runs on them; its route catalog lacks the keys a Turing build never selects.
 3. **The compiled route** of each operation, for a key neither names.
 
-For a key both the file and the built-in table name, the file's bands answer up to their last width
-and the built-in bands past it. A key the file does not name keeps its built-in bands, so calibrating
-an RTX 3090, 4090 or 5090 replaces the keys calibration measures and keeps every other built-in key
-(the `unified/*` switches calibration does not measure, below). A key calibration measured and found
-the compiled route best is stored with an empty schedule, which overrides a built-in choice for it.
+Calibration uses the built-in schedule for the current GPU, operation and width as its reference.
+If the table has no applicable choice, the reference is the operation's compiled route.
+A local override must beat that reference in both confirmation passes. The compiled route
+can compete against a named built-in choice. An empty schedule records its win.
+
+A tie leaves no local override. A new measurement also retires an earlier local choice for the
+same widths in a compatible environment. Other widths and keys keep their previous choices.
+A gap between two local overrides uses `builtin` to follow the current built-in schedule.
+If no candidate wins on a fresh setup, the utility creates no profile entry.
+An automatic startup check can test a width again when the cache has no override for it.
 
 A GPU with neither a file entry nor a built-in one is calibrated once when the engine starts, before
 the weights are loaded. For the built-in table this took 88 to 288 seconds on Ampere, Ada and

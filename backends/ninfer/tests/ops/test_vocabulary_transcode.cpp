@@ -142,7 +142,7 @@ int check_group_errors(const Codec& codec, const qw::PackedWeight& source,
             }
             rtn_error += (w - rtn) * (w - rtn);
         }
-        if (error > rtn_error * (1.0 + 1e-5) + 1e-12) {
+        if (!(error <= rtn_error * (1.0 + 1e-5) + 1e-12)) {
             if (failures++ < 3) {
                 std::cerr << label << " row " << row << " group " << group << ": error " << error
                           << " worse than absmax/qmax rounding " << rtn_error << '\n';

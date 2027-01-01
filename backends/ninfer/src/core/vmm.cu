@@ -2,12 +2,23 @@
 
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/gpu_socket.h"
+#include "core/mapped_host_copy.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
+#include <vector>
+
+#ifdef __linux__
+#    include <sys/random.h>
+#endif
 
 namespace ninfer {
 namespace vmm {
@@ -61,6 +72,36 @@ std::size_t align_up(std::size_t value, std::size_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
 
+using Clock = std::chrono::steady_clock;
+
+// The driver changes address maps one call at a time, so a change of a device's map waits while
+// another thread makes host memory: up to 71 ms beside 64 MiB pieces (RTX 4090, EPYC 7742). Host
+// blocks therefore come in small pieces, each once the devices' changes have been over for a while.
+std::atomic<int> device_changes{0};
+std::atomic<Clock::rep> last_device_change{0};
+
+class DeviceChange {
+public:
+    DeviceChange() noexcept { ++device_changes; }
+    ~DeviceChange() {
+        last_device_change = Clock::now().time_since_epoch().count();
+        --device_changes;
+    }
+    DeviceChange(const DeviceChange&)            = delete;
+    DeviceChange& operator=(const DeviceChange&) = delete;
+};
+
+void let_device_changes_pass() {
+    constexpr auto kQuiet    = std::chrono::milliseconds(2);
+    constexpr auto kPatience = std::chrono::milliseconds(100);
+    const auto start         = Clock::now();
+    for (auto now = start; now - start < kPatience; now = Clock::now()) {
+        const Clock::time_point last{Clock::duration(last_device_change.load())};
+        if (device_changes == 0 && now - last >= kQuiet) { return; }
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+}
+
 } // namespace
 
 std::size_t granularity(int device) {
@@ -77,25 +118,218 @@ std::size_t granularity(int device) {
 CUmemGenericAllocationHandle create(std::size_t bytes, int device) {
     const CUmemAllocationProp prop = allocation_properties(device);
     CUmemGenericAllocationHandle handle{};
+    const DeviceChange change;
     check_device_allocation(cuMemCreate(&handle, bytes, &prop, 0), "cuMemCreate");
     return handle;
 }
 
 namespace {
 
-CUmemAllocationProp host_allocation_properties() {
+// The calling thread's innermost exchange.
+thread_local GranuleExchange* exchange = nullptr;
+
+} // namespace
+
+GranuleExchange::GranuleExchange(int device) : GranuleExchange(std::span(&device, 1)) {}
+
+GranuleExchange::GranuleExchange(std::span<const int> devices) : outer_(exchange) {
+    for (const int device : devices) {
+        if (of(device) == nullptr) { shares_.push_back({device, granularity(device), {}}); }
+    }
+    exchange = this;
+}
+
+GranuleExchange::~GranuleExchange() {
+    exchange = outer_;
+    for (const Share& share : shares_) {
+        for (const auto handle : share.held) { (void)cuMemRelease(handle); }
+    }
+}
+
+GranuleExchange::Share* GranuleExchange::of(int device) noexcept {
+    for (GranuleExchange* at = exchange; at != nullptr; at = at->outer_) {
+        for (Share& share : at->shares_) {
+            if (share.device == device) { return &share; }
+        }
+    }
+    return nullptr;
+}
+
+std::uint64_t GranuleExchange::held_bytes(int device) noexcept {
+    const Share* const share = of(device);
+    return share == nullptr ? 0 : share->held.size() * share->granule;
+}
+
+void GranuleExchange::flush(int device, std::uint64_t bytes) noexcept {
+    Share* const share = of(device);
+    if (share == nullptr) { return; }
+    for (std::uint64_t given = 0; given < bytes && !share->held.empty(); given += share->granule) {
+        (void)cuMemRelease(share->held.back());
+        share->held.pop_back();
+    }
+}
+
+CUmemGenericAllocationHandle create_granule(std::size_t granule, int device) {
+    if (GranuleExchange::Share* const share = GranuleExchange::of(device);
+        share != nullptr && !share->held.empty()) {
+        const auto handle = share->held.back();
+        share->held.pop_back();
+        return handle;
+    }
+    return create(granule, device);
+}
+
+void release_granule(CUmemGenericAllocationHandle handle, int device) noexcept {
+    if (GranuleExchange::Share* const share = GranuleExchange::of(device)) {
+        try {
+            share->held.push_back(handle);
+            return;
+        } catch (const std::bad_alloc&) {} // the device takes it
+    }
+    (void)cuMemRelease(handle);
+}
+
+namespace {
+
+CUmemAllocationProp host_properties(const CUmemLocation& location) {
     CUmemAllocationProp prop{};
-    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.location.type = CU_MEM_LOCATION_TYPE_HOST;
-    prop.location.id   = 0;
+    prop.type     = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location = location;
     return prop;
+}
+
+// Whether the CPU can write at `address`: a system call reports a page that it cannot, where a
+// store would end the process.
+bool cpu_writes(std::byte* address) noexcept {
+#ifdef __linux__
+    if (getrandom(address, 1, GRND_NONBLOCK) != 1) { return false; }
+    *address = std::byte{0};
+    return true;
+#else
+    (void)address;
+    return false;
+#endif
+}
+
+// Read and write access for the devices with an active context, which serve this process.
+std::vector<CUmemAccessDesc> active_devices() {
+    std::vector<CUmemAccessDesc> access;
+    int count = 0;
+    if (cuDeviceGetCount(&count) != CUDA_SUCCESS) { return access; }
+    for (int device = 0; device < count; ++device) {
+        CUdevice handle = 0;
+        unsigned flags  = 0;
+        int active      = 0;
+        if (cuDeviceGet(&handle, device) != CUDA_SUCCESS ||
+            cuDevicePrimaryCtxGetState(handle, &flags, &active) != CUDA_SUCCESS || active == 0) {
+            continue;
+        }
+        CUmemAccessDesc desc{};
+        desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        desc.location.id   = device;
+        desc.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        access.push_back(desc);
+    }
+    return access;
 }
 
 } // namespace
 
+std::optional<CUmemLocation> HostBlock::location() {
+    static std::mutex mutex;
+    static bool tried = false;
+    static std::optional<CUmemLocation> found;
+    const std::lock_guard lock(mutex);
+    if (tried || serialized_copy_queue()) { return found; }
+    ensure_driver_initialized();
+    // Access is for the devices in use: before the first one is, nothing can be tried.
+    const std::vector<CUmemAccessDesc> devices = active_devices();
+    if (devices.empty()) { return found; }
+    tried = true;
+    if (!std::ranges::all_of(devices, [](const CUmemAccessDesc& device) {
+            return supported(device.location.id);
+        })) {
+        return found;
+    }
+    // The host as a whole, and for the drivers that refuse it (CUDA 12) its NUMA node nearest
+    // the first device.
+    CUmemLocation host{}, node{};
+    host.type       = CU_MEM_LOCATION_TYPE_HOST;
+    node.type       = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+    CUdevice device = 0;
+    if (cuDeviceGet(&device, devices.front().location.id) != CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&node.id, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device) != CUDA_SUCCESS ||
+        node.id < 0) {
+        node.id = 0;
+    }
+    for (const CUmemLocation& location : {host, node}) {
+        if (create_at(location, 1)) {
+            found = location;
+            break;
+        }
+    }
+    return found;
+}
+
+bool HostBlock::available() { return location().has_value(); }
+
+std::unique_ptr<HostBlock> HostBlock::create(std::size_t bytes) {
+    const auto where = location();
+    return bytes != 0 && where ? create_at(*where, bytes) : nullptr;
+}
+
+std::unique_ptr<HostBlock> HostBlock::create_at(const CUmemLocation& location, std::size_t bytes) {
+    const CUmemAllocationProp prop      = host_properties(location);
+    std::vector<CUmemAccessDesc> access = active_devices();
+    std::size_t granule                 = 0;
+    if (cuMemGetAllocationGranularity(&granule, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+            CUDA_SUCCESS ||
+        granule == 0) {
+        return nullptr;
+    }
+    CUmemAccessDesc cpu{};
+    cpu.location = location;
+    cpu.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    access.push_back(cpu);
+
+    constexpr std::size_t kPieceBytes = std::size_t{8} << 20;
+    const std::size_t piece_bytes     = align_up(kPieceBytes, granule);
+    std::unique_ptr<HostBlock> block(new HostBlock);
+    block->bytes_ = align_up(bytes, granule);
+    block->pieces_.reserve((block->bytes_ + piece_bytes - 1) / piece_bytes);
+    if (cuMemAddressReserve(&block->base_, block->bytes_, 0, 0, 0) != CUDA_SUCCESS) {
+        block->base_ = 0;
+        return nullptr;
+    }
+    NodeTurns nodes;
+    while (block->mapped_ != block->bytes_) {
+        const std::size_t size = std::min(piece_bytes, block->bytes_ - block->mapped_);
+        const CUdeviceptr at   = block->base_ + block->mapped_;
+        let_device_changes_pass();
+        nodes.next();
+        CUmemGenericAllocationHandle piece{};
+        if (cuMemCreate(&piece, size, &prop, 0) != CUDA_SUCCESS) { return nullptr; }
+        block->pieces_.push_back(piece);
+        if (cuMemMap(at, size, 0, piece, 0) != CUDA_SUCCESS) { return nullptr; }
+        block->mapped_ += size;
+        const DeviceWaitScope waiting("a change of memory access");
+        if (cuMemSetAccess(at, size, access.data(), access.size()) != CUDA_SUCCESS) {
+            return nullptr;
+        }
+    }
+    return cpu_writes(block->data()) ? std::move(block) : nullptr;
+}
+
+HostBlock::~HostBlock() {
+    if (mapped_ != 0) { (void)vmm::unmap(base_, mapped_); }
+    for (const auto piece : pieces_) { (void)cuMemRelease(piece); }
+    if (base_ != 0) { (void)cuMemAddressFree(base_, bytes_); }
+}
+
 std::size_t host_granularity(int device) {
-    if (!supported(device)) { return 0; }
-    const CUmemAllocationProp prop = host_allocation_properties();
+    const auto where = HostBlock::location();
+    if (!supported(device) || !where) { return 0; }
+    const CUmemAllocationProp prop = host_properties(*where);
     std::size_t value              = 0;
     if (cuMemGetAllocationGranularity(&value, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
         CUDA_SUCCESS) {
@@ -105,7 +339,9 @@ std::size_t host_granularity(int device) {
 }
 
 CUmemGenericAllocationHandle create_host(std::size_t bytes) {
-    const CUmemAllocationProp prop = host_allocation_properties();
+    const auto where = HostBlock::location();
+    if (!where) { throw std::runtime_error("the driver maps no host memory"); }
+    const CUmemAllocationProp prop = host_properties(*where);
     CUmemGenericAllocationHandle handle{};
     NINFER_CU_CHECK(cuMemCreate(&handle, bytes, &prop, 0));
     return handle;
@@ -119,17 +355,23 @@ void set_access(CUdeviceptr va, std::size_t bytes, std::span<const int> devices)
         access[index].flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     }
     const DeviceWaitScope waiting("a change of memory access");
-    NINFER_CU_CHECK(cuMemSetAccess(va, bytes, access.data(), access.size()));
+    const DeviceChange change;
+    check_device_allocation(cuMemSetAccess(va, bytes, access.data(), access.size()),
+                            "cuMemSetAccess");
 }
 
 CUresult unmap(CUdeviceptr va, std::size_t bytes) noexcept {
     const DeviceWaitScope waiting("an unmap");
+    const DeviceChange change;
     return cuMemUnmap(va, bytes);
 }
 
 void map(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHandle handle,
          std::span<const int> devices) {
-    NINFER_CU_CHECK(cuMemMap(va, bytes, 0, handle, 0));
+    {
+        const DeviceChange change;
+        check_device_allocation(cuMemMap(va, bytes, 0, handle, 0), "cuMemMap");
+    }
     try {
         set_access(va, bytes, devices);
     } catch (...) {

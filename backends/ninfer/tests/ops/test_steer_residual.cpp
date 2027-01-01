@@ -1,4 +1,5 @@
 #include "core/device_buffer.h"
+#include "largest_error.h"
 #include "ninfer/ops/steer_residual.h"
 #include "ops/op_tester.h"
 
@@ -188,8 +189,8 @@ int run_case(const Case& c) {
             const bool touched = active(t) && c.step != Step::Embedding;
             const double error = std::abs(double(got_measures[t * count + e]) - reference);
             const double limit = touched ? 1e-5 * magnitude + 1e-6 : 0.0;
-            worst              = std::max(worst, limit == 0.0 ? error : error / limit);
-            if (error > limit) {
+            ninfer::test::keep_largest(worst, limit == 0.0 ? error : error / limit);
+            if (!(error <= limit)) {
                 std::cerr << c.label << ": measure (" << e << ", " << t << ") is "
                           << got_measures[t * count + e] << ", expected " << reference << '\n';
                 ++failures;
@@ -244,7 +245,7 @@ int run_round_trip() {
     int failures = 0;
     for (std::int32_t e = 0; e < count; ++e) {
         // Two BF16 roundings of values up to about 5, projected on a unit direction.
-        if (std::abs(after[e] - before[e]) > 0.05) {
+        if (!(std::abs(after[e] - before[e]) <= 0.05)) {
             std::cerr << "steer_residual round trip: direction " << e << " moved from " << before[e]
                       << " to " << after[e] << '\n';
             ++failures;

@@ -1,6 +1,7 @@
 // Real-artifact scenarios for the hybrid prefix cache (docs/maintainer/hybrid-prefix-cache-spec.md
 // §13.3). Requires NINFER_TEST_ARTIFACT; NINFER_HYBRID_REAL_SCENARIO selects one scenario.
 
+#include "largest_error.h"
 #include "ninfer/engine.h"
 
 #include <algorithm>
@@ -505,6 +506,7 @@ int exercise_turns(const char* artifact, std::size_t host_bytes) {
         hybrid_options(artifact, ninfer::SpeculativeBackend::None, 8192, host_bytes, 0);
     options.context_cache.hybrid.device_snapshot_slots.reset();
     ninfer::Engine engine(std::move(options));
+    const std::uint64_t pinned_at_start = engine.runtime_stats().host_cache_pinned_bytes;
 
     std::string system = "You are a careful assistant for a small engineering team.";
     for (int sentence = 0; sentence < 60; ++sentence) {
@@ -553,6 +555,15 @@ int exercise_turns(const char* artifact, std::size_t host_bytes) {
     if (stats.hybrid_taps_created == 0 || stats.hybrid_snapshot_hits < 2) {
         std::cerr << "turns: taps=" << stats.hybrid_taps_created
                   << " hits=" << stats.hybrid_snapshot_hits << '\n';
+        ++failures;
+    }
+    // The Host tier has memory for all it holds, and grows from its start's part of the budget.
+    if (stats.host_cache_pinned_bytes <
+            std::max<std::uint64_t>(pinned_at_start, stats.host_kv_occupied_bytes) ||
+        stats.host_cache_pinned_bytes > host_bytes) {
+        std::cerr << "turns: pinned " << pinned_at_start << " bytes at the start and "
+                  << stats.host_cache_pinned_bytes << " for " << stats.host_kv_occupied_bytes
+                  << " of " << host_bytes << '\n';
         ++failures;
     }
     return failures;
@@ -1045,7 +1056,8 @@ int exercise_shared_prefill(const char* artifact, ninfer::SpeculativeBackend bac
         bool shaped   = a.logprob.readout.size() == read.execution.readout_tokens.size() &&
                       b.logprob.readout.size() == a.logprob.readout.size();
         for (std::size_t k = 0; shaped && k < a.logprob.readout.size(); ++k) {
-            worst = std::max(worst, std::fabs(a.logprob.readout[k] - b.logprob.readout[k]));
+            ninfer::test::keep_largest(worst,
+                                       std::fabs(a.logprob.readout[k] - b.logprob.readout[k]));
         }
         std::cerr << name << ": read " << index << " token " << b.logprob.id << " reused "
                   << b.reused << ", largest log probability change " << worst << '\n';
@@ -1077,9 +1089,8 @@ std::vector<std::uint8_t> gradient_ppm(int size, int phase) {
 // Vision identity: the same image and text resume at the generation opener, while identical text
 // tokens with a different image cannot reuse anything from the image onwards (its blocks carry the
 // image's content key) and never resume inside the image's span.
-int exercise_vision(const char* artifact) {
-    ninfer::EngineOptions options =
-        hybrid_options(artifact, ninfer::SpeculativeBackend::None, 8192, 1ULL << 30, 0);
+int exercise_vision(const char* artifact, ninfer::SpeculativeBackend backend) {
+    ninfer::EngineOptions options = hybrid_options(artifact, backend, 8192, 1ULL << 30, 0);
     options.context_cache.hybrid.device_snapshot_slots.reset();
     options.enable_vision = true;
     ninfer::Engine engine(std::move(options));
@@ -1113,8 +1124,12 @@ int exercise_vision(const char* artifact) {
     const ninfer::GenerationResult other =
         engine.generate(engine.prepare(prompt(second_image, "Describe the image.")), greedy(4));
 
+    std::cout << "vision: initial, repeated and changed image prefill in ms "
+              << first.timings.prefill_seconds * 1000 << ' ' << same.timings.prefill_seconds * 1000
+              << ' ' << other.timings.prefill_seconds * 1000 << '\n';
     int failures = 0;
-    if (same.reused_prompt_tokens + 64U < first.prompt.prompt_tokens) {
+    if (same.reused_prompt_tokens + 64U < first.prompt.prompt_tokens ||
+        same.generated_token_ids != first.generated_token_ids) {
         std::cerr << "vision: the same image and text reused " << same.reused_prompt_tokens
                   << " of " << first.prompt.prompt_tokens << " tokens\n";
         ++failures;
@@ -1158,7 +1173,7 @@ int exercise_vision(const char* artifact) {
         const ninfer::TokenLogprob& b       = warm.content_logprobs.at(0);
         float worst = a.readout.size() == 5 && b.readout.size() == 5 ? 0.0F : INFINITY;
         for (std::size_t k = 0; worst != INFINITY && k < a.readout.size(); ++k) {
-            worst = std::max(worst, std::fabs(a.readout[k] - b.readout[k]));
+            ninfer::test::keep_largest(worst, std::fabs(a.readout[k] - b.readout[k]));
         }
         std::cout << "vision: the next turn reused " << warm.reused_prompt_tokens << " of "
                   << warm.prompt.prompt_tokens << " tokens, largest log probability change " << worst
@@ -1171,6 +1186,42 @@ int exercise_vision(const char* artifact) {
                       << ") without it\n";
             ++failures;
         }
+    }
+
+    // A pass ends before its second image. An identical request can skip
+    // both images. A change to the second one must invalidate its rows.
+    engine.clear_context_cache();
+    std::string compare = "Describe both images.";
+    for (int rule = 0; rule < 8; ++rule) {
+        compare += " Check " + std::to_string(rule) + ": compare shapes, colours and layout.";
+    }
+    const auto two_images = [&](const std::vector<std::uint8_t>& last) {
+        auto input   = prompt(first_image, "First image.");
+        auto second  = prompt(last, compare.c_str());
+        auto& parts  = input.messages.back().parts;
+        for (auto& part : second.messages.back().parts) { parts.push_back(std::move(part)); }
+        return engine.prepare(input);
+    };
+    auto both               = two_images(second_image);
+    const auto image_tokens = both.preparation_stats().vision_tokens / 2;
+    const auto before       = engine.runtime_stats().hybrid_taps_created;
+    const auto pair         = engine.generate(std::move(both), greedy(4));
+    const auto taps         = engine.runtime_stats().hybrid_taps_created - before;
+    const auto repeated     = engine.generate(two_images(second_image), greedy(4));
+    const auto changed      = engine.generate(two_images(first_image), greedy(4));
+    engine.clear_context_cache();
+    const auto reference = engine.generate(two_images(first_image), greedy(4));
+    std::cout << "vision: two images, taps " << taps << ", reused " << repeated.reused_prompt_tokens
+              << " of " << pair.prompt.prompt_tokens << ", changed second image reused "
+              << changed.reused_prompt_tokens << '\n';
+    if (!image_tokens || !taps || repeated.reused_prompt_tokens + 64U < pair.prompt.prompt_tokens ||
+        changed.reused_prompt_tokens + image_tokens > pair.prompt.prompt_tokens ||
+        changed.prompt.prompt_tokens != pair.prompt.prompt_tokens ||
+        pair.generated_token_ids.empty() || changed.generated_token_ids.empty() ||
+        repeated.generated_token_ids != pair.generated_token_ids ||
+        changed.generated_token_ids != reference.generated_token_ids) {
+        std::cerr << "vision: two-image reuse or output differs from fresh prefill\n";
+        ++failures;
     }
 
     // A media item shorter than a block: a single-frame clip after a paragraph of the user's text,
@@ -1254,6 +1305,7 @@ int main() {
                                                           "turns",
                                                           "turns-device-only",
                                                           "vision",
+                                                          "vision-mtp",
                                                           "persist",
                                                           "turns-protocol",
                                                           "coalesce",

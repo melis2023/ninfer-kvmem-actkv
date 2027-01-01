@@ -820,7 +820,7 @@ int test_tools_and_effective_subset() {
     failures += check(
         ordered_prompt.options.tool_jsons.size() == 1 &&
             ordered_prompt.options.tool_jsons.front() ==
-                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}},"strict":false}})",
+                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}})",
         "OpenAI Responses changed tool-schema member order before PromptInput");
     return failures;
 }
@@ -1012,7 +1012,7 @@ int test_explicit_rejections() {
     Json value     = base;
     value["tools"] = Json::array({Json{{"type", "function"}, {"name", "f"}, {"strict", true}}});
     const auto strict = parse_openai_responses_create_request(value, limits());
-    failures += check(strict.prompt.generation.tools.at(0).strict,
+    failures += check(strict.prompt.generation.tools.at(0).strict == true,
                       "a strict function lost its strict flag");
     failures +=
         check(api_code([&] {

@@ -766,6 +766,9 @@ std::string format_server_start_json(
         {"api_key_configured", !options.api_key.empty()},
         {"cors_enabled", options.enable_cors},
         {"unconstrained_response_format", options.unconstrained_response_format},
+        {"strict_tools", options.strict_tools == ninfer::StrictTools::All     ? "all"
+                         : options.strict_tools == ninfer::StrictTools::Unset ? "unset"
+                                                                              : "off"},
         {"structured_output_instruction", options.structured_output_instruction},
         {"assistant_prefill", options.assistant_prefill},
         {"derive_session_keys", options.derive_session_keys},
@@ -1251,6 +1254,7 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                            {"device_backend_kv_lease_pages", current.device_backend_kv_lease_pages},
                            {"device_kv_tokens", current.device_kv_occupied_tokens},
                            {"host_kv_bytes", current.host_kv_occupied_bytes},
+                           {"host_pinned_bytes", current.host_cache_pinned_bytes},
                            {"shared_active_references", current.shared_active_references}}},
         {"actual_transfer_seconds", monotonic_delta(previous.actual_context_transfer_seconds,
                                                     current.actual_context_transfer_seconds)}};
@@ -1278,6 +1282,7 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                  {"host_image_writes", delta(&RuntimeStats::hybrid_host_image_writes)},
                  {"host_block_writes", delta(&RuntimeStats::hybrid_host_block_writes)},
                  {"host_copies_refused", delta(&RuntimeStats::hybrid_host_copies_refused)},
+                 {"host_pin_waits", delta(&RuntimeStats::hybrid_host_pin_waits)},
                  {"host_image_restores", delta(&RuntimeStats::hybrid_host_image_restores)},
                  {"host_block_restores", delta(&RuntimeStats::hybrid_host_block_restores)},
                  {"host_write_bytes", delta(&RuntimeStats::hybrid_host_write_bytes)},

@@ -1,4 +1,5 @@
 #include "core/qtype.h"
+#include "largest_error.h"
 #include "models/qwen3_5/execution/vision_cpu.h"
 #include "models/qwen3_5/load/vision_cpu.h"
 #include "ops/quantized_weight.h"
@@ -50,8 +51,8 @@ void test_decode_matches_reference(QType format, QuantLayout layout, std::int32_
         for (std::int32_t column = 0; column < k; ++column) {
             const double expected = qw::logical_weight_fp64(packed, row, column);
             const double actual   = decoded[static_cast<std::size_t>(row) * k + column];
-            worst =
-                std::max(worst, std::abs(actual - expected) / std::max(1e-30, std::abs(expected)));
+            ninfer::test::keep_largest(worst, std::abs(actual - expected) /
+                                                  std::max(1e-30, std::abs(expected)));
         }
     }
     check(worst <= 1e-6, name + ": decode differs from the reference by " + std::to_string(worst));
@@ -323,7 +324,7 @@ void test_encoder_matches_reference(int head_dim, int heads) {
     double scale = 0.0, worst = 0.0;
     for (double value : expected) { scale = std::max(scale, std::abs(value)); }
     for (std::size_t i = 0; i < std::min(single.size(), expected.size()); ++i) {
-        worst = std::max(worst, std::abs(widen(single[i]) - expected[i]));
+        ninfer::test::keep_largest(worst, std::abs(widen(single[i]) - expected[i]));
     }
     check(worst <= 1e-2 * scale, "the encode differs from the FP64 reference by " +
                                      std::to_string(worst) + " of " + std::to_string(scale));

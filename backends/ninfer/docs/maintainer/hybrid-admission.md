@@ -115,7 +115,7 @@ struct Snapshot {
   Hybrid mode. Active admission still requires `M ≥ max(L, C)`.
 - **Device state pool**: `C` active slots plus `D = device_snapshot_slots` snapshot slots in the
   existing slot-indexed layout (`ssm_states [128,128,Hv,C+D]` per layer, and so on). Snapshot slots
-  are also the staging destination for taps (§7.4). Default `D = C + 2`, with or without a Host
+  are also the staging destination for taps (§7.4). Default `D = min(C, 8) + 2`, with or without a Host
   tier: one resident snapshot per live conversation, one staging slot, and one more for a shared
   prefix or another conversation. A Host tier smaller than the conversations it serves cannot
   stand in for the last one, since their images take the slabs their blocks need: in the replay of
@@ -130,15 +130,38 @@ struct Snapshot {
   (`runtime/engine/kv_capacity.cpp`, from the per-slot bytes on the target's capacity curve) keeps
   the largest `D ≥ 1` that fits, the plan is built again with it, and startup logs the change. A
   given `D` is kept; a capacity that does not fit beside it fails naming `--device-snapshot-slots`.
-- **HostSlabPool**: one pinned allocation of `host_cache_bytes`, divided into slabs. A slab holds
+- When you set `--device-state-slots` or `--device-snapshot-slots` below the lane count,
+  idle lanes can lend their images to the cache. The index reserves entries for these images
+  without allocating more states. With zero spare images, only idle lanes can retain a
+  checkpoint on the GPU. Admission pins the matching image until
+  activation commits. A cancellation before commit releases the pin. At commit the lane
+  can take ownership of the frozen image and resume in place. An unrelated request can
+  reclaim an unpinned idle image. For a tap, the cache can release a device image that has
+  a complete host copy. Without a staging image, a tap can copy the state to host memory
+  only at a committed frontier. The lane waits for the transfer before it writes again.
+- **HostSlabPool**: pinned memory of at most `host_cache_bytes`, divided into slabs. A slab holds
   one block bundle: the Main page packed with its Host page layout, then the backend page at the
   next 4 KiB boundary; `slab_bytes` is that record rounded up to 4 KiB. A snapshot image uses
   `image_slabs = ceil(image_bytes / slab_bytes)` slabs, not necessarily contiguous (the image's
   packed byte `o` lives in slab `o / slab_bytes`), and a snapshot with a tail one slab more. The
   free list is an index stack, O(1). There is no fragmentation and no geometry check: capacity is
   `free_slabs`. A nonzero budget smaller than one snapshot plus one block is rejected at startup.
-  The pool is pinned in chunks of at most 4 GiB of whole slabs (one very large pinned allocation can
-  fail or stall under WDDM); a slab never crosses chunks. A strided copy run joins consecutive
+  The pool is pinned in chunks of whole slabs; a slab never crosses chunks. On native Linux a chunk
+  is 64 MiB. Startup pins 512 MiB, and a thread (`HostPageFeeder`) pins the chunks after it, from
+  `cuMemCreate` where the driver gives the CPU such memory: it holds no launch up, where
+  `cudaHostRegister` held them for 8 to 28 ms a chunk (`HostPages::allocate_pinned`). Changes of the
+  devices' memory maps do wait for it (71 ms beside 64 MiB allocations), so each chunk comes in 8 MiB
+  pieces that let them pass first (2 ms at most). The
+  pool asks for them ahead of the copies: at admission for the blocks, taps and endpoint that the
+  active lanes can write, and at each `poll()` for 512 MiB beyond the slabs in use. Allocation takes
+  the lowest free slab, so the slabs in use and the next ones lie in the pinned part. A copy that
+  finds it short waits for the thread (`host_pin_waits`). When the host refuses a chunk, or it would
+  leave the host less than 1 GiB of available memory, the index
+  gives up the slabs without memory, separate image and KV capacities keep their shares of the
+  rest, and it evicts within that. An import or a load of a saved tree has memory for all its
+  entries before it takes the first; a disk read waits for its slabs while the lanes go on. Under
+  WDDM, and with drivers that make no such memory (535), startup pins the whole
+  budget, in chunks of at most 4 GiB (one very large pinned allocation can fail or stall there). A strided copy run joins consecutive
   pages only while their slab records share a chunk and advance by one pitch no larger than the
   device's maximum copy pitch. Any two records form a candidate run, so records in different
   chunks, or gigabytes apart in one, must be split explicitly. A 52 GB Host tier otherwise produced
@@ -180,9 +203,10 @@ directory, or `--host-cache-mib 0`, so an unusable location fails before any cac
   slab bytes, so the loader chooses before it reads any slab. A Host tier
   that holds the whole file restores all of it. A smaller one restores whole snapshots, greedily
   by the GDSF density of §9.3 without its time-dependent base — (1 + hits) × the prefill a
-  restore saves from the root, per byte of image, tail and anchor path — each with the path
-  blocks it needs and no others, and reads only those slabs (`plan_host_restore`); the startup
-  log then warns `prefix cache partly restored` with the kept and saved counts and the Host tier
+  restore saves from the root, per additional byte of image, tail and anchor path. The loader
+  recalculates the cost after each selection so that siblings share the cost of their common
+  blocks. It reads only the slabs for those snapshots and their paths (`plan_host_restore`).
+  The startup log then warns `prefix cache partly restored` with the kept and saved counts and the Host tier
   the file needs. A tier that holds none of the snapshots restores nothing, since a restore keeps
   only the blocks its snapshots resume through; the log then warns `prefix cache not restored`
   with the tier the file needs, and that the save at shutdown replaces the file. Entries are rebuilt Host-only, parents before children, without evicting
@@ -200,13 +224,14 @@ directory, or `--host-cache-mib 0`, so an unusable location fails before any cac
 
 `PrefixCache::match(prompt)` runs on the worker:
 
-1. Walk from the root. For block `b < floor((n-1)/64)`, find the child by `block_hashes[b]`,
+1. Walk from the root. For block `b < floor(n/64)`, find the child by `block_hashes[b]`,
    then compare tokens and extra exactly. Stop at the first miss. This gives the matched path
    `N_0..N_{k-1}`, `k` full blocks.
 2. Collect candidate snapshots: every snapshot anchored on the matched path (walk each node's
-   list) whose tail tokens equal `prompt[64·(anchor.depth+1) .. F)`, with **`F ≤ n − 1`**. At
-   least one prompt token is always prefilled, so logits, continuation hidden and MTP/DFlash
-   bridges come from the normal path. No full-hit path exists.
+   list) whose tail tokens equal `prompt[64·(anchor.depth+1) .. F)`, with `F < n`. For
+   ordinary generation, also accept `F = n` if a completed prefill saved the final hidden
+   state. Wait for all restore streams before sampling from that state. MTP bridges from
+   the final prompt position. Imported images and interior taps cannot certify this hit.
 3. Frontiers inside a media item's token span are not valid resume points, and neither are
    frontiers past the item inside the block it begins in (`media_exclusion`). A block's key
    carries every item that begins before the block's end, while a snapshot's tail is compared as
@@ -220,19 +245,25 @@ compares: tens of microseconds.
 
 ### 6.2 Choice
 
-Candidates: root, the deepest valid snapshot `s*`, and the deepest valid snapshot whose image and
-path are fully device resident, `s_dev`. At most three. For each:
+Compare every feasible snapshot on the matching path with replay. Replay starts
+at the root or at a pinned graft. A graft excludes snapshots before its frontier.
+For each candidate, estimate the time to finish the prompt.
 
 ```text
 cost(s) = restore_seconds(s) + prefill_seconds(base=F_s, tokens=n-F_s)
-restore_seconds = (host_path_bytes + host_image_bytes + host_tail_bytes) / measured_h2d_bw
-                  + per_batch_latency
+restore_seconds = (landing_bytes + host_path_bytes + host_image_bytes + host_tail_bytes)
+                  / measured_h2d_bw + per_batch_latency
 ```
+
+`landing_bytes` is what other restores still copy ahead of `s` on the one restore stream: all of
+them where `s` needs copies of its own, else up to the last one that copies a part of `s` (§6.3).
 
 `prefill_seconds` is the existing calibrated machine model (`context_cost.cpp`: linear tokens
 plus `B·S + S(S+1)/2` attention pairs, keyed by `prefill_signature`). Pick the minimum. Ties
-favour fewer transferred bytes. This is O(1) and deterministic, and the cost model only ranks
-feasible choices.
+favour replay, then fewer transferred bytes. The index counts unpinned resident
+blocks as it visits the path. Each snapshot adds its own evictable tail.
+Ranking takes one pass over the matches and uses the same page counts for each
+pool. After a restore finishes, match and rank again with the current residency.
 
 ### 6.3 Capacity
 
@@ -245,8 +276,9 @@ need_state_slot = 1 active slot (a lane implies a free active slot)
 ```
 
 The request is admissible with `s` iff `need_pages(s) ≤ available_pages`, where evictable pages
-exclude pages pinned by this admission's own path. If not, try the next cheaper-to-materialise
-candidate: `s_dev`, then root.
+exclude pages pinned by this admission's own path. If replay does not fit, a
+snapshot can still fit by sharing pages with another lane. If no candidate fits,
+wait for resources.
 
 - Root infeasible because active entitlements hold the pages: `TemporarilyBlocked`.
 - Root infeasible even on an empty cache: `PermanentlyInfeasible`.
@@ -268,8 +300,14 @@ pages (active-request preemption, a product change).
 
 Every unpinned Device-resident cache entry (node or snapshot tail) owns its page bundle
 exclusively, so evicting one returns exactly one page to each pool and the arithmetic is exact.
-Exact-frontier tap tails are copied into their own pages for this reason (§7.4). Candidates with a
-block another admission is still filling are skipped.
+Exact-frontier tap tails are copied into their own pages for this reason (§7.4).
+
+A candidate whose blocks or tail another restore is still copying is priced with those copies
+(§6.2). Where it stays the best choice, the quote first looks for a lane that computes more of this
+prompt (`hybrid_await_sibling`), whose next pass then does not wait for the copies, and otherwise
+waits for the batches up to the last one it needs (`settle_restores`) and matches again. A request
+behind the blocked head cannot be admitted, so where its quote would wait it reports
+`TemporarilyBlocked` instead.
 
 Neither a tap's tail copy nor the tail an admission pins while it copies it is part of any
 entitlement. The derived output budget (`Engine::concurrent_output_budget`, the serving default
@@ -324,6 +362,8 @@ the order a forward pass reads it, recording an event after each part:
 MTP bridge reads the backend pages and hidden) and hands the lane a ticket for the per-layer
 events. The lane's first prefill pass waits for each layer's event just before that layer
 (`TextContext::run_layers`), so it computes the early layers while later ones are still arriving;
+with several GPUs the waits, and the fence before a restore or a Host write, cover every rank's
+compute stream, because one stream copies every rank's share;
 later passes are stream-ordered behind it. The chunk function itself looks the events up by
 ticket (`PrefillContext::take_layer_ready`) just before its pass, because `poll()` retires a
 landed batch and recycles its events, and program code between chunks polls: a batch already
@@ -333,8 +373,8 @@ stream wait for the whole batch, because the state slot it returns may still be 
 The index keeps the batch's nodes and tail `Filling`, and the batch keeps them and its snapshot
 pinned, until `poll()` (every admission quote, and the block publication after each KV commit)
 or `drain()` sees the last event. So no eviction,
-dead-KV reclaim or Host write can free a slab or page a copy still reads or writes. Other admissions
-skip `Filling` candidates for that short window.
+dead-KV reclaim or Host write can free a slab or page a copy still reads or writes. Another
+admission that would resume from them waits for the batch (§6.3).
 
 Consequences:
 
@@ -369,11 +409,11 @@ so its restore can happen during the wait instead.
   a transfer, and never runs beside an open admission or another prefetch. Active leases may evict
   the prefetched blocks like any cache.
 - One batch is about 550 MB for 27B INT8 KV (about 20 ms of PCIe). The Engine retries for the same
-  head only while the last attempt copied blocks or the spare room grew, because matching walks
-  the whole prompt path.
-- A quote whose candidates cross a landing prefetch waits for it (`settle_prefetch`) instead of
-  skipping those candidates for a shallower source. A lane's own restore batches are never waited
-  for synchronously (§6.5).
+  head only while the last attempt copied blocks or met a restore in flight, or the spare room
+  grew, because matching walks the whole prompt path.
+- A quote that would resume over a landing prefetch waits for it as for any restore (§6.3). The
+  prefetch itself waits for nothing: while an admission's restore holds a part of the best source,
+  it copies nothing and the Engine tries again.
 
 In the production log about 57 % of the restored bytes could have been copied this way. The rest
 did not fit beside the active sequences while the head waited.
@@ -399,6 +439,32 @@ Candidates, in priority order:
 | 3 | end of tools, end of the leading System/Developer block | exact | compaction and new sessions sharing the preamble |
 | 4 | `n − 1` ("prompt tail") | flexible | regenerate / retry of the same prompt |
 | 5 | geometric ladder: for k = 0,1,…, `n − G·2^k` (G = `tap_ladder_tokens`), snapped back to a message boundary within the minimum gap | flexible | edits deep in history. Spacing grows with distance, so there are about log2(n/G) taps |
+
+Each admitted reusable prompt can record one observed split. The bounded history
+keeps only a position, a prefix fingerprint and a decaying vote. It has no reference
+to any snapshot or page. The vote halves after 128 eligible admissions. A match for
+planning alone cannot renew it. The next traversal can capture a state that was
+too expensive or impossible to retain on the first pass. The restore path still
+compares tokens and execution identity.
+
+When all new prompt tokens stay in the private tail of a resumed block, a spare
+tap can save the final state after sampling. A completed block could refer to a
+copy from a different prefill schedule. Keep the newly computed tail and its
+state together. This costs one state image and a private tail. It adds no chunk boundary. A repeat can then
+use the entire prompt and sample again with the current request's settings.
+Disposable prompts, branch reads and prompt scoring cannot create this tap.
+
+With a host pool, a free device slot at admission and a spare tap, the planner
+can add a checkpoint at a chunk end inside a long first gap. It keeps the other checkpoints in place. This costs
+one more state image and shares the existing full blocks. If a peer waits for
+a later point during prefill, the planner drops the optional point before it
+issues the copy. If an edit precedes a short
+last message and the split does not pay, the start of that message can take the
+place of the nearby opener. The number of available taps does not change.
+If another request needs that prefix during prefill, a tap in the final partial
+block cannot serve it yet. The waiting request can move a nearby automatic
+tap to the last complete block. Explicit boundaries stay in place.
+
 
 - **Exact** taps snapshot the state at `p` itself. The prefill pass takes up to four of them
   inside a chunk (§7.2); elsewhere a tap splits the chunk at `p` (one more forward pass). Semantic
@@ -448,17 +514,23 @@ Candidates, in priority order:
 Tap placement is a function of the prompt, so it is deterministic. Endpoint snapshots are exact
 (§7.7).
 
-Exact taps that the pass cannot take are the only prefill splits in Hybrid mode. The chat template's rewrite execution
-frontiers (after each assistant header, after `<think>`, after the reasoning close) split Legacy
-prefill for its rewrite checkpoints and execution provenance. Hybrid captures nothing there, so a
-Hybrid lane ignores them. Each split is a whole extra pass over the model. A short chat turn used
-to prefill as four passes (reuse point, opener, `<think>`, reasoning close). Now it takes one, with
-its exact taps inside the pass, or two with a tap the pass cannot take.
+An exact tap can split prefill if the pass cannot take it. The chat template's rewrite
+frontiers do not require extra passes.
 
 ### 7.2 In-pass exact taps
 
-A text prefill chunk on one device takes up to four exact taps strictly inside it without ending
-the pass at them (`TextContext::set_gdn_taps`):
+A prefill chunk can save up to four exact checkpoints inside the pass
+(`TextContext::set_gdn_taps`). Text, image and video requests use the same path.
+Before reserving a slot, the scheduler applies the media encoder's limit of one
+item per pass. If a second item would enter the chunk, the chunk ends before
+that item, at a whole piece boundary where possible. Checkpoints inside an
+excluded media span remain ineligible.
+
+When the generation opener and the end of a media prompt share a private
+page, the cache can also save the final state and hidden vector. This uses
+one more checkpoint within the tap limit. A retry can sample directly from
+that state. It avoids running the opener again in a separate pass. The
+earlier checkpoint still serves a turn with a different opener.
 
 - Before the chunk, each tap reserves a staging snapshot slot (as a chunk-boundary tap does, §7.4);
   a tap without a free slot, inside an exclusion or at most at the lane's last capture ends the
@@ -469,14 +541,12 @@ the pass at them (`TextContext::set_gdn_taps`):
   the pass split at the tap would, so the tapped convolution history and recurrent state equal
   that pass's. The attention layers, the MLPs and the KV writes run over the whole chunk.
 - The final norm's column `p − 1` is copied into the slot's continuation hidden.
-- After the chunk the taps are published as pending taps (§7.4); a chunk that did not take them
-  (its length or a vision span did not hold them all) releases the slots, and the tap splits the
-  next chunk.
+- After the chunk, the program publishes the pending taps (§7.4). It releases
+  unused reservations if the executor stops early.
 
-Vision chunks, tensor parallelism (whose GDN heads are divided over the ranks) and a masked
-drafter (DFlash, DFlash2: its context ring in the image would have to end at the tap too) split
-the chunk at the tap. MTP needs nothing: tap snapshots carry no MTP state, and a resume runs the
-MTP bridge from the resumed frontier.
+Tensor parallelism divides GDN heads across ranks. A masked drafter needs its
+context ring to end at the checkpoint. Both paths still split the chunk at an
+exact tap. MTP uses the bridge from the resumed frontier.
 
 ### 7.4 Tap publication
 
@@ -566,13 +636,10 @@ nothing the state has read).
   destination), through the pinned ingress that a terminal row's append uses, so the host waits
   for it. A row whose image is a pending fork keeps nothing. A round without drafts keeps its
   image only when the context already ends at the frontier (after a prompt).
-- The checkpoint catalog keeps the same state in a Device StateImage of the lane's own, outside
-  the catalog's slots (`models::stop_hold_slots`, one for each concurrent request;
-  `ContextCacheOptions::stop_hold_images`, dropped at startup when the KV capacity does not fit
-  beside them). The terminal commit copies it back over the lane's image and cuts the ledger, the
-  prefix identity and the KV extents to its frontier, so Finish catalogs an ordinary endpoint
-  there. A checkpoint of the sequence past that frontier, or an image the sequence shares, keeps
-  the turn as it ended.
+- With zero snapshot slots the tree can use the separate stop reserve below.
+  At Finish it copies the held state to the retiring lane and keeps the existing KV page
+  up to the matching position. It does not shorten a shared page or publish the hidden
+  text after that position. The reserve is limited to eight images, even with more lanes.
 
 `Disabled` requests (Serve warmup, `--no-prefix-reuse`) never insert nodes or snapshots.
 Their pages are freed at terminal.

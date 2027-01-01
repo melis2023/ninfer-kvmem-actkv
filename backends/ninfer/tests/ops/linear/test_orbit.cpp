@@ -10,6 +10,7 @@
 // last bands among them, keeps the oracle short; every column is compared.
 #include "core/arena.h"
 #include "core/weight_view.h"
+#include "largest_error.h"
 #include "ninfer/ops/attn_input_proj.h"
 #include "ninfer/ops/gdn_input_proj.h"
 #include "ninfer/ops/linear.h"

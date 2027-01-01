@@ -11,6 +11,7 @@
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
@@ -254,7 +255,7 @@ Error compare(const std::vector<float>& got, const std::vector<double>& want) {
         const double d = double(got[i]) - want[i];
         num += d * d;
         den += want[i] * want[i];
-        worst = std::max(worst, std::abs(d));
+        ninfer::test::keep_largest(worst, std::abs(d));
         scale = std::max(scale, std::abs(want[i]));
     }
     // Outputs below the floor are zeros: a SwiGLU whose gates are all near -70 keeps about 1e-30, which

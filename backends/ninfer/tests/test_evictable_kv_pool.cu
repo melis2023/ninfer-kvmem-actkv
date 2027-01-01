@@ -434,7 +434,9 @@ int main() {
         // A KV host tier: granules 2 and 3 of the prefix are pinned host memory that the device
         // writes and reads at their home addresses. They are never lent or released, stay host
         // memory across a suspend, and add nothing to the device's use.
-        {
+        const bool host_tier = ninfer::vmm::host_granularity(device.device) != 0;
+        if (!host_tier) { std::cout << "SKIP: the driver maps no host memory for a KV tier\n"; }
+        if (host_tier) {
             std::size_t free_before = 0;
             std::size_t total       = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_before, &total));

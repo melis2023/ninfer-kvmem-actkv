@@ -18,6 +18,7 @@
 // whose entries carry the longer ones' mark. All of it holds with direct reads (through the host
 // window), with a drive mirror (the first file's experts lie in its second stripe, which the mirror
 // serves), and with both.
+#include "expert_map_file.h"
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
@@ -219,6 +220,37 @@ int run(int devices, bool direct, bool mirror) {
         stream.prepare(2, std::vector<std::int32_t>{0, 1, 2, 3, 4}, SpanCall::None);
     } catch (const std::runtime_error&) { refused = true; }
     require(refused, "a call that needs more experts than its own slots is refused");
+    {
+        // The map: each need where the statistics count it (Cached / Missed), including a call
+        // whose experts left before it was counted (`missing` decides); CPU pairs are counted
+        // separately by ExpertMisses.
+        const auto map_path = test::expert_map_path();
+        ExpertMaps maps(map_path, std::vector<ExpertMaps::Layer>(3, {0, kExperts}));
+        ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
+        fresh.map_routes(&maps);
+        using Counts = std::array<std::uint64_t, 3>;
+        using Ids    = std::vector<std::int32_t>;
+        fresh.prepare(0, Ids{3, 7, 3}, SpanCall::None);
+        fresh.prepare(0, Ids{3}, SpanCall::None);
+        fresh.observe(0, Ids{3, 9, 9, 12}, 2);
+        require(test::ExpertMapFile(map_path).of(0, 9) == Counts{0, 1, 0} &&
+                    test::ExpertMapFile(map_path).of(0, 12) == Counts{0, 1, 0},
+                "a served call's misses enter the map immediately");
+        fresh.observe(1, Ids{5}, 1);
+        fresh.observe(1, Ids{6}, 0); // resident when it ran, though no slot holds it now
+        fresh.prepare(1, Ids{6}, SpanCall::None);
+        fresh.observe(1, Ids{6, 8}, 1);
+        device.synchronize();
+        const test::ExpertMapFile map(map_path);
+        require(map.of(0, 3) == Counts{2, 1, 0} && map.of(0, 7) == Counts{0, 1, 0} &&
+                    map.of(0, 9) == Counts{0, 1, 0} && map.of(0, 12) == Counts{0, 1, 0} &&
+                    map.of(1, 5) == Counts{0, 1, 0} && map.of(1, 6) == Counts{2, 1, 0} &&
+                    map.of(1, 8) == Counts{0, 1, 0} && map.header.calls == 7,
+                "the map counts each need as a cache hit or miss");
+        require(map.sums()[0] == fresh.stats().hits && map.routes() == fresh.stats().routes &&
+                    map.sums()[2] == 0,
+                "the map's sums are the stream's");
+    }
     {
         // A wide prompt can contain repeats, masked routes and experts from other ranks.
         ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
@@ -456,6 +488,9 @@ int run(int devices, bool direct, bool mirror) {
         std::iota(every.begin(), every.end(), 0);
         check(0, every, "layer 0 fills half the pool", SpanCall::Inner);
         check(1, {0, 1, 2, 3}, "layer 1 holds four", SpanCall::Inner);
+        const auto map_path = test::expert_map_path();
+        ExpertMaps maps(map_path, std::vector<ExpertMaps::Layer>(3, {0, kExperts}));
+        wide.map_routes(&maps);
         const auto before = wide.stats();
         require(cudaEventRecord(after, nullptr) == cudaSuccess, "the calls before the prefetch");
         require(!wide.prefetched(1), "calls alone prefetch no layer");
@@ -468,6 +503,14 @@ int run(int devices, bool direct, bool mirror) {
         require(wide.stats().routes - before.routes == kExperts &&
                     wide.stats().hits - before.hits == 4,
                 "the prefetch counts the layer's experts and the four it held");
+        {
+            using Counts = std::array<std::uint64_t, 3>;
+            const test::ExpertMapFile map(map_path);
+            require(map.sums() == Counts{4, kExperts - 4, 0} && map.of(1, 3) == Counts{1, 0, 0} &&
+                        map.of(1, 4) == Counts{0, 1, 0},
+                    "the map counts the prefetch as the statistics do");
+        }
+        wide.map_routes(nullptr);
         const auto resident = wide.stats();
         require(wide.prefetch(0, 1, copies, after, ready) &&
                     cudaEventSynchronize(ready) == cudaSuccess &&

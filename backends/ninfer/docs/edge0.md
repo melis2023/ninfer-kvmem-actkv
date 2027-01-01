@@ -26,11 +26,11 @@ IQ4_NL down experts, where the card's profile takes them; Q3_K experts keep thei
 values are those of the synchronous loop.
 
 Every folder also holds the skeleton as a llama.cpp GGUF (6.0 GB), the n-gram table in FP8
-(`ple-fp8.gguf`, 51.2 GB, the same in all four), the MTP block and the publisher's tokenizer. The
-folders hold no Vision tower: `edge0-strata` reads pictures with the base model's, the
+(`ple-fp8.gguf`, 51.2 GB, the same in all four), the MTP block, the publisher's tokenizer and the base
+model's Vision tower (`mmproj-BF16.gguf`, 0.9 GB, the same bytes as
 `mmproj-Qwen3.8-Flash-Next-BF16.gguf` of
-[ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF),
-and the NInfer artifacts carry that tower. The models are under the Edge0 Community Model License
+[ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF)),
+which the NInfer artifacts carry too. The models are under the Edge0 Community Model License
 1.0 and the Qwen license of the base model; a converted artifact is a conversion under those
 licenses.
 
@@ -52,7 +52,9 @@ the Vision tower `preprocessor_config.json` and `video_preprocessor_config.json`
 [Qwen/Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next); the converter refuses a
 folder whose vocabulary or merges differ from them. `--source pack=FOLDER` names the release folder,
 which supplies the skeleton, the experts, the n-gram table and the MTP block; `--source vision=FILE`
-names the Vision tower's mmproj.
+names the Vision tower's mmproj, the folder's `mmproj-BF16.gguf`. `--resource` stores NInfer's
+[maintained chat template](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#resources-files-and-inspection),
+which accepts system messages after the first turn.
 
 ```bash
 # The n-gram table once, as an artifact of its own that every Edge0 model names by digest, with a
@@ -65,9 +67,10 @@ python3.11 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
 # Each model without the table, with its MTP block and the base model's Vision tower.
 python3.11 -m tools.convert --model /path/to/Qwen3.8-Flash-Next \
   --recipe edge0_pack --source pack=/path/to/Edge0-120B-q3k \
-  --source vision=/path/to/mmproj-Qwen3.8-Flash-Next-BF16.gguf \
+  --source vision=/path/to/Edge0-120B-q3k/mmproj-BF16.gguf \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
   --components text,vision,mtp --device cpu --name Edge0-120B-q3k \
-  --out models/Edge0-120B-q3k-ninfer-v3.ninfer
+  --out models/Edge0-120B-q3k-ninferall-v4.ninfer
 ```
 
 `edge0_pack` stores the encoder and decoder build the release's launcher selects;
@@ -91,7 +94,7 @@ To change the number of routed experts per token, see
 [experimental MoE routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing).
 
 ```bash
-M=models/Edge0-120B-q3k-ninfer-v3.ninfer
+M=models/Edge0-120B-q3k-ninferall-v4.ninfer
 T=models/Edge0-ngram-table-FP8-ninfer-v3.ninfer
 
 # One GPU with room for every expert (Edge0-120B-q3k on a 48 GB card).
@@ -107,7 +110,7 @@ T=models/Edge0-ngram-table-FP8-ninfer-v3.ninfer
 ./build/apps/ninfer-serve $M --ngram-table $T --expert-residency disk --max-context 32768
 
 # Several GPUs dividing every layer: each GPU holds whole groups with their encoder, decoder and
-# experts (Linux).
+# experts.
 ./build/apps/ninfer-serve models/Edge0-145B-q3k-ninfer-v3.ninfer --ngram-table $T \
   --devices 0,1 --tensor-parallel --max-context 32768
 ```
@@ -131,7 +134,7 @@ for byte ([the n-gram rows](https://iamwavecut.github.io/ninfer-all/docs/flash-t
 same rows. With `ram-hot`, Flash-Next Q2_0 bound to the FP8 table scores the first 40 KB of
 WikiText (9,234 tokens) at perplexity 2.531971, as with `disk`. Flash-Next's 26.92 GiB IQ4_NL table, the same table at lower precision, works in its
 place (`--ngram-table`, [another table of the same shape](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#another-table-of-the-same-shape))
-at 0.6% to 1.2% higher perplexity ([measurements](#with-flash-nexts-table)). It is not recommended:
+at 0.3% to 0.9% higher perplexity ([measurements](#with-flash-nexts-table)). It is not recommended:
 use it only when disk space is short.
 
 What differs from Flash-Next:
@@ -145,8 +148,8 @@ What differs from Flash-Next:
   device experts, as for Flash-Next.
 - **Host and disk experts** keep the CPU share: CPU threads compute their share of a call's missing
   experts from the GPU's quantized latent inputs, bit for bit as the GPU's vector kernel would, and
-  the GPU runs the encoder and decoder of every token. Host experts' misses reach the device by the
-  copy engine in every call (by the copy kernel under WDDM, as for Flash-Next); a call reads no
+  the GPU runs the encoder and decoder of every token. Host experts' misses follow the
+  [Flash-Next copy policy](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit). A call reads no
   weights ahead beside them, and their devices create no lanes
   ([weight read-ahead](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#weight-read-ahead)): with the copy kernel and the lanes in
   calls of one token, Edge0-120B-q3k's MTP rounds ran at 156.4 tok/s on an RTX 5090 against 165.7.
@@ -160,8 +163,11 @@ What differs from Flash-Next:
   releases share the router), not from Flash-Next's: a layer's 64 most routed experts in the two
   profiles have a third in common on average. `--expert-profile` replaces it with counts recorded
   by `--expert-profile-out`. Disk experts fill their cache as the layers route, as for Flash-Next.
-- **Drafting**: MTP also by default with device experts and one request at a time
-  ([below](#drafting)). The releases have no DFlash2 drafter.
+  The [expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html) counts what
+  Flash-Next's does.
+- **Drafting**: MTP also by default with device experts and one request at a time, and with disk
+  experts on a card with at least 40 GiB of memory ([below](#drafting)). The releases have no DFlash2
+  drafter.
 
 `edge0-strata` applies the decoder to each routed expert's quantized output before the router
 weights add them; NInfer applies it once per routed group to the weighted sum of that group's
@@ -177,8 +183,10 @@ drafter has run on a latent MoE yet. Without `--spec`, an Edge0 model drafts thr
 with `--draft-min-p 0.5` with host experts, as Flash-Next does, and also with device experts when
 the engine serves one request at a time (`--max-concurrency 1`, the default): each layer's chain of
 group encoders, latent experts and decoders makes a token's step cost enough that the verification
-pays on prose as well ([measurements](#mtp)). With disk experts, or device experts and several
-requests, it decodes without drafts unless `--spec mtp` asks for them.
+pays on prose as well ([measurements](#mtp)). With disk experts it drafts for one request on a single
+GPU with at least 40 GiB of memory ([measurements](#mtp-with-disk-experts)). With disk experts on a
+smaller card, or device or disk experts and several requests, it decodes without drafts unless
+`--spec mtp` asks for them.
 
 ## Measurements
 
@@ -188,17 +196,79 @@ One A40 (48 GB, 300 W, driver 595.91.07) in a RunPod container with a 7.65-CPU q
 6342 and 50 GB of RAM, the CUDA 12.8 `sm_86` build, November 12-13, 2026. Disk experts read the
 container's disk through the page cache. Each configuration ran once.
 
+The published Edge0-120B files hold the group encoders and decoders that Edge0 released on November
+16, 2026 (`latent_dense_q4.bin`, SHA-256 `9ec1974b…`). The next two sections and the Edge0-120B rows of
+the two perplexity tables measure them. Every other Edge0-120B measurement in these guides ran a
+conversion of the first `latent_dense_q4.bin` (`4824fb68…`), whose matrices have the same shapes and
+formats and other values, so its perplexity, texts and kept drafts differ.
+
+### Speed by card
+
+Edge0-120B-q3k with the FP8 table on disk in the page cache, release
+[2026-12-28.8](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.8), December 28, 2026, under the
+[published method](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds): one greedy
+request at a time with the release's defaults. Input and output lengths head the decode columns:
+
+| Card | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX 5090 | RAM | 31,726 MiB | 0.25 s | 1.06 s | 8.44 s | 7,700 | 7,600 | 211 | 215 | 198 | 206 |
+| RTX 5090 | disk | 31,726 MiB | 0.26 s | 1.64 s | 10.9 s | 5,000 | 5,900 | 116 | 123 | 125 | 114 |
+
+The host has a Ryzen 9 7950X, 124 GB of RAM and PCIe 5.0 x16; it ran nothing else, and the card kept
+its default 600 W and unlocked clocks. With experts in RAM the MTP block drafts three tokens a
+round; with disk experts a card of less than 40 GiB decodes without drafts by default, so the gap of
+the disk row comes from both. RAM and disk experts gave the same answers. The other cards were not
+measured with this method. The command of the RAM row:
+
+```bash
+ninfer-serve Edge0-120B-q3k-ninferall-v4.ninfer \
+  --ngram-table Edge0-ngram-table-FP8-ninfer-v3.ninfer \
+  --expert-residency host --max-context 65536 --max-concurrency 1
+```
+
+### First token and decode after 4,096 and 64,000 tokens
+
+The published Edge0-120B files, NInfer-all 2026-12-24.3, `ninfer-serve` with a 65,536-token context,
+one greedy request at a time, 256 new tokens, the FP8 table, one run a row, December 24, 2026. One
+GeForce RTX 4090 (24 GB, 500 W, PCIe 4.0 x16) in a container with 30.7 CPUs of an AMD EPYC 7B13 and
+513 GB of RAM. Host experts draft with MTP by default; the last column ran with `--spec none`:
+
+| Release | Experts | Input tokens | First token | MTP, tok/s | Without drafts, tok/s |
+|---|---|---:|---:|---:|---:|
+| Edge0-120B-NVFP4 | host | 4,096 | 1.3 s | 108.3 | 65.5 |
+| Edge0-120B-NVFP4 | host | 64,000 | 11.9 s | 103.1 | 67.1 |
+| Edge0-120B-q3k | host | 4,096 | 1.0 s | 119.6 | 71.0 |
+| Edge0-120B-q3k | host | 64,000 | 12.1 s | 116.9 | 72.5 |
+
+The same files with their experts on disk, one GeForce RTX 5090 (32 GB, 600 W, PCIe 5.0 x16, 259 GB of
+RAM, Linux, driver 620.70.06), NInfer-all 2026-12-24.5, prompts of 30 to 40 tokens for code and prose and
+of about 4,096 and 64,000, one server a row, December 24, 2026. A cold row drops the model from the page
+cache before each request; the others give the share of the file that the cache held. A card of 32 GB
+decodes without drafts by default, and MTP here ran with three drafts and the floor 0.5:
+
+| Release | File in RAM | Drafts | Code, tok/s | Prose | 4K | 64K | First token, 4K | First token, 64K |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| Edge0-120B-q3k | cold | none | 65.7 | 85.1 | 104.5 | 90.8 | 2.2 s | 14.2 s |
+| | all | none | 100.0 | 108.6 | 109.7 | 88.6 | 1.1 s | 11.6 s |
+| | all | MTP | 99.6 | 95.4 | 162.9 | 93.6 | 1.3 s | 12.0 s |
+| Edge0-120B-NVFP4 | cold | none | 57.0 | 80.1 | 84.4 | 76.1 | 2.6 s | 12.3 s |
+| | 76% | none | 101.0 | 112.8 | 109.6 | 87.3 | 0.9 s | 9.1 s |
+| | 79% | MTP | 87.8 | 93.0 | 133.8 | 88.6 | 1.1 s | 9.1 s |
+
+Every answer is the same in all rows of a release. The drive's speed was not measured, so the cold rows
+hold for that host alone.
+
 ### Perplexity
 
-The first 40 KB of `wikitext/00.txt` in `perplexity-1m` (9,234 tokens), INT8 KV. Every placement
-that fits gives the same value:
+The first 40 KB of `wikitext/00.txt` in `perplexity-1m` (9,234 tokens), INT8 KV, Edge0-145B on the
+A40 and Edge0-120B on the GeForce RTX 4090. Every placement that fits gives the same value:
 
 | Release | Device experts | Host experts | Disk experts |
 |---|---:|---:|---:|
 | Edge0-145B-NVFP4 | does not fit | 3.067910 | 3.067910 |
 | Edge0-145B-q3k | does not fit | 3.127031 | 3.127031 |
-| Edge0-120B-NVFP4 | 4.795757 | 4.795757 | 4.795757 |
-| Edge0-120B-q3k | 4.964565 | 4.964565 | 4.964565 |
+| Edge0-120B-NVFP4 | not measured | 4.232069 | 4.232069 |
+| Edge0-120B-q3k | not measured | 4.301064 | 4.301064 |
 
 On a card that runs the 120a code the NVFP4 releases' latent experts take NVFP4 activations in calls
 of more than eight tokens ([NVFP4 activations](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)). On an RTX 5090 (the `cuda13.4`
@@ -206,7 +276,8 @@ build, December 1, 2026), Edge0-120B-NVFP4 with host experts, the FP8 table and 
 same text at 4.745058, against 4.794105 with `--nvfp4-w4a8-int`'s `q8_1` activations, and
 prefilled a 12K-token prompt at 6.95k instead of 6.85-6.86k tokens/s (one run each).
 
-Edge0-120B-q3k with device experts by `--kv-dtype`: `bf16` and `bf16p` 4.925191, `rk4v4` 4.952749,
+Edge0-120B-q3k with the first encoders and decoders and device experts by `--kv-dtype`: `bf16`
+and `bf16p` 4.925191, `rk4v4` 4.952749,
 `fp8` 4.953239, `int8` 4.964565, `k8v4` 4.966284, `nvfp4` 4.970178, `rk8v4` 4.994503. Two
 tensor-parallel ranks on the one card (`--devices 0,0 --tensor-parallel`, each with whole groups
 holding half of a layer's 512 experts) score 4.998407 with INT8 KV and 4.977586 with BF16 KV, 0.7%
@@ -221,11 +292,11 @@ The same text and KV with Flash-Next's IQ4_NL table in place of the FP8 table:
 |---|---|---:|---:|---:|
 | Edge0-145B-NVFP4 | disk | 3.067910 | 3.094717 | +0.87% |
 | Edge0-145B-q3k | disk | 3.127031 | 3.145938 | +0.60% |
-| Edge0-120B-NVFP4 | device | 4.795757 | 4.850954 | +1.15% |
-| Edge0-120B-q3k | device | 4.964565 | 5.017691 | +1.07% |
+| Edge0-120B-NVFP4 | host | 4.232069 | 4.251957 | +0.47% |
+| Edge0-120B-q3k | host | 4.301064 | 4.312284 | +0.26% |
 
-The IQ4_NL column comes from conversions of each release that named the IQ4_NL table; the published
-Edge0-120B-q3k with `--ngram-table` and the IQ4_NL table gives the same 5.017691. The greedy sky
+Edge0-145B's IQ4_NL values come from conversions that named the IQ4_NL table, Edge0-120B's from the
+published files on the GeForce RTX 4090 with the table on `--ngram-table`. The greedy sky
 answers change the wording of their last sentence and stay correct; `image_chart` answers the same.
 Edge0-120B-q3k decoded the sky answer without drafts at 54.1, 55.1 and 55.1 tokens per second with
 the FP8 table and 54.2, 55.0 and 55.1 with the IQ4_NL table, alternating on one pod. The IQ4_NL
@@ -273,6 +344,30 @@ second:
 Eight requests at once through `ninfer-serve` (160 tokens each, about 850 in all) decoded 131.9 and
 148.1 tokens per second in all without drafts and 111.3 and 129.5 with MTP, so the engine drafts by
 default with device experts only for one request at a time.
+
+### MTP with disk experts
+
+One greedy request, 256 tokens after each prompt, without the n-gram table, MTP with three drafts and
+the floor 0.5, December 24, 2026. The last two prompts are documents of 4,097 and 32,026 tokens. The
+ratio is the geometric mean over the prompts and, in brackets, the lowest of them. Every answer is the
+same with and without drafts.
+
+| Decode tok/s | | Code | English | Chinese | Proof | JSON | 4K | 32K | Ratio |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 145B-NVFP4, A40 | without drafts | 25.5 | 32.2 | 33.7 | 34.9 | 38.8 | 40.8 | 39.9 | |
+| | MTP | 37.9 | 45.2 | 40.0 | 56.2 | 77.0 | 74.4 | 57.1 | 1.54 (1.19) |
+| 120B-q3k, A40 | without drafts | 26.4 | 36.0 | 37.6 | 39.3 | 45.9 | 53.7 | 52.4 | |
+| | MTP | 34.1 | 45.0 | 43.7 | 58.1 | 79.5 | 76.6 | 74.5 | 1.38 (1.16) |
+| 120B-q3k, RTX 5090 | without drafts | 100.2 | 109.6 | 110.2 | 114.0 | 112.2 | 111.8 | 101.7 | |
+| | MTP | 88.8 | 92.5 | 88.0 | 125.4 | 174.0 | 152.3 | 122.3 | 1.08 (0.80) |
+| 120B-q3k, Tesla V100 32 GB | without drafts | 15.0 | 19.9 | 21.3 | 23.2 | 27.7 | 34.0 | 26.6 | |
+| | MTP | 14.6 | 19.0 | 17.7 | 25.1 | 40.4 | 36.9 | 27.9 | 1.05 (0.83) |
+
+The A40 (48 GB) had 50 GB of RAM, less than either file, and each of its rows is one run. The hosts of
+the two 32 GB cards held the file in the page cache, and their rows are the mean of two runs in the
+order without, with, with, without. There MTP lost 3% to 20% on code and prose, so a card of 32 GB
+decodes without drafts by default; `--spec mtp --draft-tokens 3 --draft-min-p 0.5` turns them on for
+JSON, proofs and long documents.
 
 ### Vision
 

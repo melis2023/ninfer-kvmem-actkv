@@ -1,5 +1,6 @@
 #include "core/arena.h"
 #include "core/paged_kv_view.h"
+#include "largest_error.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/sigmoid_mul.h"
 #include "ninfer/ops/softmax_attention.h"
@@ -3583,7 +3584,7 @@ int report_quantization_quality(KvCacheStorage storage, std::uint32_t seed) {
         sum_abs += std::abs(error);
         sum_sq += error * error;
         reference_sq += bf16_output[i] * bf16_output[i];
-        maximum_error = std::max(maximum_error, std::abs(error));
+        ninfer::test::keep_largest(maximum_error, std::abs(error));
     }
     const double count         = static_cast<double>(quantized_output.size());
     const double mae           = sum_abs / count;

@@ -5,17 +5,15 @@
 #include "core/expert_direct.h"
 #include "core/expert_mirror.h"
 #include "core/file_read_error.h"
+#include "core/file_read_pool.h"
 #include "core/growable_region.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
-#include "core/read_pool.h"
-#include "core/stream_copy.h"
 #include "core/weight.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
-#include <limits>
 #include <map>
 #include <mutex>
 #include <numeric>
@@ -24,33 +22,19 @@
 #include <string>
 #include <utility>
 
-#ifdef _WIN32
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
-#else
-#    include <cerrno>
-#    include <fcntl.h>
-#    include <sys/stat.h>
-#    include <unistd.h>
-#endif
-
 namespace ninfer::models::qwen4_exp {
 namespace {
 
 constexpr std::uint64_t kAlign = 256;
 // Two halves of the page-locked ring: one fills from the files while the other's copies run.
 constexpr std::size_t kStagingHalf = 128ULL << 20;
-// Reads in flight at once: an NVMe drive reaches its bandwidth only with several requests queued.
-constexpr std::size_t kReadThreads = 8;
 // Zero bytes after every slot's down matrix. The expert matrix kernel reads whole 256-value K steps
 // past a 640-value down row's end and decodes what follows as the down's blocks: another format's
 // bytes there (the next slot's gate, or a larger down an earlier layer left) can hold a non-finite
 // scale, which times the activation's zero padding is NaN.
 constexpr std::uint64_t kTail = 256;
 // A route's weight in its expert's share of the layer's routes.
-constexpr float kRouteWeight = 1.0F / 256.0F;
+constexpr float kRouteWeight = 1.0F / 1024.0F;
 // The blocks a pool borrows at most: a span's stack and its expert groups' workspace.
 constexpr std::size_t kLoans = 2;
 
@@ -82,83 +66,6 @@ Weight fp8_expert_weight(const ExpertLocation& location, std::byte* target) {
     out.scales      = target + location.bytes;
     return out;
 }
-
-// A read-only file read at explicit offsets, through the page cache.
-class File {
-public:
-    explicit File(const std::filesystem::path& path) {
-#ifdef _WIN32
-        handle_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-        if (handle_ == INVALID_HANDLE_VALUE) {
-            throw std::runtime_error("expert stream: cannot open " + path.string());
-        }
-#else
-        descriptor_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (descriptor_ < 0) {
-            throw std::runtime_error("expert stream: cannot open " + path.string() + ": " +
-                                     std::strerror(errno));
-        }
-#    if defined(POSIX_FADV_RANDOM)
-        (void)::posix_fadvise(descriptor_, 0, 0, POSIX_FADV_RANDOM);
-#    endif
-#endif
-    }
-
-    ~File() {
-#ifdef _WIN32
-        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
-#else
-        if (descriptor_ >= 0) ::close(descriptor_);
-#endif
-    }
-
-    File(const File&)            = delete;
-    File& operator=(const File&) = delete;
-
-    void read(std::uint64_t offset, std::byte* destination, std::size_t bytes) const {
-        while (bytes > 0) {
-#ifdef _WIN32
-            OVERLAPPED position{};
-            position.Offset     = static_cast<DWORD>(offset & 0xffffffffULL);
-            position.OffsetHigh = static_cast<DWORD>(offset >> 32U);
-            const DWORD request = static_cast<DWORD>(
-                std::min<std::size_t>(bytes, std::numeric_limits<DWORD>::max() / 2));
-            DWORD done = 0;
-            if (!ReadFile(handle_, destination, request, &done, &position) || done == 0) {
-                throw FileReadError("expert stream: read failed");
-            }
-#else
-            const ssize_t done =
-                ::pread(descriptor_, destination, bytes, static_cast<off_t>(offset));
-            if (done < 0 && errno == EINTR) continue;
-            if (done <= 0) {
-                throw FileReadError(std::string("expert stream: read failed: ") +
-                                    (done < 0 ? std::strerror(errno) : "end of file"));
-            }
-#endif
-            destination += done;
-            offset += static_cast<std::uint64_t>(done);
-            bytes -= static_cast<std::size_t>(done);
-        }
-    }
-
-private:
-#ifdef _WIN32
-    HANDLE handle_ = INVALID_HANDLE_VALUE;
-#else
-    int descriptor_ = -1;
-#endif
-};
-
-// One read of a staged batch.
-struct Read {
-    const File* file       = nullptr;
-    std::uint64_t offset   = 0;
-    std::byte* destination = nullptr;
-    std::size_t bytes      = 0;
-    const std::byte* source = nullptr; // ExpertLocation::locked: copied from there, not read
-};
 
 struct Slot {
     std::int32_t layer  = -1;
@@ -202,10 +109,10 @@ struct Pool {
 } // namespace
 
 struct ExpertStream::Impl {
-    // A layer's resident with the smallest share of its routes that the running call can spare.
+    // A layer's resident of the lowest score that the running call can spare.
     struct Coldest {
         std::int32_t expert = -1; // none
-        float share         = 0.0F;
+        float score         = 0.0F;
         std::size_t held    = 0; // the layer's residents
         bool known          = false;
     };
@@ -214,10 +121,23 @@ struct ExpertStream::Impl {
         ExpertStreamLayer spec;
         std::size_t pool = 0;
         std::vector<std::int32_t> slot_of;
+        std::size_t fixed_count = 0; // ExpertStreamLayer::fixed
         // Each expert's share of the layer's routes, averaged over its calls: a route weighs
-        // 1/256, a token of 8 about 3 %, and a call half at most, so that a prompt's end counts
-        // more than its start and the steps after it soon count more than the prompt.
+        // kRouteWeight and a call half at most, so that a prompt's end counts more than its start.
+        // The share over the calls since the layer last routed to the expert, plus one, is the
+        // expert's score (core/expert_tier.h), so the steps after a prompt soon count more than it.
         std::vector<float> share;
+        std::vector<std::uint32_t> last; // the call that last routed to each expert
+        std::vector<float> cost;         // of a miss on each, by where its bytes lie
+        std::uint32_t calls = 0;
+
+        [[nodiscard]] float weight(std::size_t expert) const {
+            return share[expert] * cost[expert];
+        }
+
+        [[nodiscard]] float score(std::size_t expert) const {
+            return weight(expert) / float(calls - last[expert] + 1);
+        }
         // As the calls of other layers found it, until the layer's shares or residents change.
         Coldest coldest;
         // A row-scaled FP8 bank materializes the native kernel's Weight operands in the layer
@@ -234,12 +154,53 @@ struct ExpertStream::Impl {
         bool stale           = false;
         // ExpertStream::prefetched().
         bool whole = false;
+
+        [[nodiscard]] bool fixed(std::size_t expert) const {
+            return fixed_count != 0 && spec.fixed[0][expert] != nullptr;
+        }
+
+        // The experts that slots can hold.
+        [[nodiscard]] std::size_t movable() const { return slot_of.size() - fixed_count; }
+
+        // The addresses of the fixed experts' gate entries.
+        [[nodiscard]] std::pair<std::uintptr_t, std::uintptr_t> fixed_gates() const {
+            std::pair<std::uintptr_t, std::uintptr_t> out{};
+            for (const void* const entry : spec.fixed[0]) {
+                const auto at = reinterpret_cast<std::uintptr_t>(entry);
+                if (at == 0) { continue; }
+                out = out.second == 0
+                          ? std::pair{at, at + 1}
+                          : std::pair{std::min(out.first, at), std::max(out.second, at + 1)};
+            }
+            return out;
+        }
+
+        // The mirror of a layer whose slots hold no expert.
+        void clear_mirror() {
+            for (std::size_t k = 0; k < mirror.size(); ++k) {
+                std::fill(mirror[k].begin(), mirror[k].end(), std::byte{0});
+                if (fixed_count != 0) {
+                    std::memcpy(mirror[k].data(), spec.fixed[k].data(), mirror[k].size());
+                }
+            }
+        }
+
+        // The table entry of `expert`'s projection `k` at `at`: that of a P5_1 matrix in a T3_2
+        // bank carries its mark.
+        [[nodiscard]] const void* entry(int k, std::size_t expert, const std::byte* at) const {
+            const auto mark = spec.experts[std::size_t(k)][expert].format == QType::GGUF_P5_1
+                                  ? ops::kGgufP51Expert
+                                  : std::uintptr_t{0};
+            return reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(at) | mark);
+        }
     };
 
     DeviceContext& device;
     // The misses' service thread admits while the engine's thread may call anything else.
     mutable std::mutex mutex;
-    std::vector<std::unique_ptr<File>> files, mirror_files; // the artifact's, a drive mirror's
+    std::size_t originals = 0; // the artifact's files; a drive mirror's follow them
+    bool mirrored         = false;
+    FileReadPool reads;
     std::vector<Layer> layers;
     std::vector<Pool> pools;
     std::unique_ptr<PinnedHostBuffer> staging;
@@ -253,7 +214,6 @@ struct ExpertStream::Impl {
     std::uint64_t call       = 0;
     bool grew                = false;
     ExpertStreamStats stats;
-    ReadPool reads{kReadThreads - 1, "expert stream"}; // the caller reads too
 
     // One layer at a time. Reuse its routing scratch across calls.
     std::vector<std::int32_t> needed, missing;
@@ -267,22 +227,20 @@ struct ExpertStream::Impl {
         std::size_t bytes       = 0;
     };
 
-    std::vector<Read> batch_reads;
+    std::vector<FileRead> batch_reads;
     std::vector<Copy> batch_copies;
     // Direct reads (core/expert_direct.h): a window per rank that serves layers, by rank, in place
     // of the host staging (its halves at the same offsets); the batch's reads, by window file (the
     // artifact's files, then a drive mirror's).
     std::vector<std::unique_ptr<DirectExpertWindow>> windows;
     std::vector<DirectRead> direct_batch;
+    ExpertMaps* maps = nullptr;
 
     Impl(DeviceContext& d, const std::vector<std::filesystem::path>& paths,
          std::vector<ExpertStreamLayer> specs, std::span<const std::uint64_t> bytes_by_rank,
          bool grows, const ExpertDiskReads& disk)
-        : device(d) {
-        for (const auto& path : paths) { files.push_back(std::make_unique<File>(path)); }
-        for (const auto& path : expert_mirror_files(paths, disk.mirror)) {
-            mirror_files.push_back(std::make_unique<File>(path));
-        }
+        : device(d), originals(paths.size()), mirrored(!disk.mirror.empty()),
+          reads(expert_read_files(paths, disk.mirror)) {
         for (auto& spec : specs) {
             Layer layer;
             const std::size_t experts = spec.experts[0].size();
@@ -305,12 +263,26 @@ struct ExpertStream::Impl {
             missing.reserve(experts);
             layer.slot_of.assign(experts, -1);
             layer.share.assign(experts, 0.0F);
-            for (auto& mirror : layer.mirror) {
-                mirror.assign(experts * layer.entry_size, std::byte{0});
+            layer.last.assign(experts, 0);
+            layer.cost.assign(experts, 1.0F);
+            for (const auto& bank : spec.experts) {
+                for (std::size_t e = 0; e < experts; ++e) {
+                    layer.cost[e] = std::max(layer.cost[e], bank[e].miss_cost());
+                }
+            }
+            for (std::size_t k = 0; k < 3; ++k) {
+                layer.mirror[k].resize(experts * layer.entry_size);
+                if (!spec.fixed[k].empty() && (layer.fp8 || spec.fixed[k].size() != experts)) {
+                    throw std::invalid_argument("expert stream: a fixed expert without its entry");
+                }
             }
             layer.table_staging =
                 std::make_unique<PinnedHostBuffer>(3 * experts * layer.entry_size);
             layer.spec          = std::move(spec);
+            const auto& gates   = layer.spec.fixed[0];
+            layer.fixed_count =
+                gates.size() - std::size_t(std::count(gates.begin(), gates.end(), nullptr));
+            layer.clear_mirror();
             layers.push_back(std::move(layer));
         }
         std::map<std::size_t, std::vector<std::size_t>> on_rank;
@@ -380,9 +352,7 @@ struct ExpertStream::Impl {
             }
         }
         if (disk.direct != ExpertDirect::Off && !on_rank.empty() && !locked) {
-            std::vector<std::filesystem::path> all = paths;
-            const auto mirror                      = expert_mirror_files(paths, disk.mirror);
-            all.insert(all.end(), mirror.begin(), mirror.end());
+            const auto all = expert_read_files(paths, disk.mirror);
             windows.resize(device.size());
             for (const auto& [rank, members] : on_rank) {
                 RankBinding bind(device, rank);
@@ -407,7 +377,7 @@ struct ExpertStream::Impl {
 
     // The most experts one call of layer `i` routes to.
     [[nodiscard]] std::uint64_t call_slots(std::size_t i) const {
-        const std::size_t experts = layers[i].slot_of.size();
+        const std::size_t experts = layers[i].movable();
         const std::size_t widest  = layers[i].spec.widest_call;
         return widest == 0 ? experts : std::min(widest, experts);
     }
@@ -419,7 +389,9 @@ struct ExpertStream::Impl {
         std::array<std::uint64_t, 3> sizes{};
         for (const std::size_t i : members) {
             for (int k = 0; k < 3; ++k) {
-                for (const auto& location : layers[i].spec.experts[k]) {
+                for (std::size_t e = 0; e < layers[i].slot_of.size(); ++e) {
+                    if (layers[i].fixed(e)) { continue; }
+                    const ExpertLocation& location = layers[i].spec.experts[k][e];
                     // Row-scaled FP8 keeps the BF16 scales immediately after the codes.
                     sizes[k] = std::max(sizes[k], location.bytes + location.scale_bytes);
                 }
@@ -478,7 +450,7 @@ struct ExpertStream::Impl {
             if (pool.own || pool.slots.empty()) { continue; }
             std::size_t experts = 0;
             for (const Layer& layer : layers) {
-                if (layer.pool == p) { experts += layer.slot_of.size(); }
+                if (layer.pool == p) { experts += layer.movable(); }
             }
             const std::size_t fixed = pool.slots.size() - pool.lent_count;
             if (experts <= fixed) { continue; }
@@ -494,7 +466,7 @@ struct ExpertStream::Impl {
         const std::size_t fixed = pool.storage.bytes / pool.slot_bytes;
         std::size_t experts     = 0;
         for (const Layer& layer : layers) {
-            if (&pools[layer.pool] == &pool) { experts += layer.slot_of.size(); }
+            if (&pools[layer.pool] == &pool) { experts += layer.movable(); }
         }
         const std::size_t before = pool.slots.size();
         const std::size_t count =
@@ -698,7 +670,7 @@ struct ExpertStream::Impl {
         }
         for (Layer& layer : layers) {
             std::fill(layer.slot_of.begin(), layer.slot_of.end(), -1);
-            for (auto& mirror : layer.mirror) { std::fill(mirror.begin(), mirror.end(), std::byte{0}); }
+            layer.clear_mirror();
             layer.stale = true;
             layer.whole = false;
         }
@@ -707,20 +679,22 @@ struct ExpertStream::Impl {
         batch_copies.clear();
     }
 
+    // The file a run is read from: the artifact's, or its copy on the other drive.
+    [[nodiscard]] std::size_t file_of(const ExpertLocation::Run& run) const {
+        return run.file + (mirrored && expert_mirror_copy(run.offset) == 1 ? originals : 0);
+    }
+
+    static std::span<std::uint8_t> bytes_at(std::byte* at, std::uint64_t bytes) {
+        return {reinterpret_cast<std::uint8_t*>(at), static_cast<std::size_t>(bytes)};
+    }
+
     // Reads the staged batch in parallel and queues its copies on `stream`.
     void flush(cudaStream_t stream) {
         try {
             if (!windows.empty()) {
                 if (!direct_batch.empty()) { windows.at(half_rank[half])->read(direct_batch); }
             } else {
-                reads.run(batch_reads.size(), [&](std::size_t i) {
-                    const Read& read = batch_reads[i];
-                    if (read.source != nullptr) {
-                        stream_copy(read.destination, read.source, read.bytes);
-                    } else {
-                        read.file->read(read.offset, read.destination, read.bytes);
-                    }
-                });
+                reads.read(batch_reads);
             }
         } catch (const FileReadError&) {
             forget_residents();
@@ -828,16 +802,18 @@ struct ExpertStream::Impl {
             const std::int32_t slot = layer.slot_of[id];
             if (slot < 0) { continue; }
             ++out.held;
-            if (pool.slots[slot].call != call && (out.expert < 0 || layer.share[id] < out.share)) {
+            if (pool.slots[slot].call == call) { continue; }
+            const float score = layer.score(id);
+            if (out.expert < 0 || score < out.score) {
                 out.expert = static_cast<std::int32_t>(id);
-                out.share  = layer.share[id];
+                out.score  = score;
             }
         }
         return out;
     }
 
-    // The slot a miss of layer `index` takes: an empty one, or that of the expert with the smallest
-    // share of its layer's routes. A span runs the layers in order and each of them routes to
+    // The slot a miss of layer `index` takes: an empty one, or that of the expert of the lowest
+    // score. A span runs the layers in order and each of them routes to
     // nearly all its experts, so there the layers that already ran give theirs first, beginning
     // with what they hold beyond three quarters of an equal part of the pool, and then those still
     // to run, the last one first. None when the running call holds every slot.
@@ -848,7 +824,7 @@ struct ExpertStream::Impl {
             return slot;
         }
         const std::size_t part = pool.live() * 3 / (4 * pool.members.size());
-        // The smallest pair wins: whose turn it is, then the expert's share or the layer's place.
+        // The smallest pair wins: whose turn it is, then the expert's score or the layer's place.
         std::pair<int, float> least{3, 0.0F};
         Layer* from         = nullptr;
         std::int32_t expert = -1;
@@ -862,7 +838,7 @@ struct ExpertStream::Impl {
             }
             const Coldest& coldest = m == index ? own : layer.coldest;
             if (coldest.expert < 0) { continue; }
-            std::pair<int, float> key{0, coldest.share};
+            std::pair<int, float> key{0, coldest.score};
             if (span != SpanCall::None) {
                 if (m > index) {
                     key = {2, -static_cast<float>(m)};
@@ -893,8 +869,11 @@ struct ExpertStream::Impl {
             for (float& share : layer.share) {
                 share = std::max(share * (1.0F - weight * routes) - 1e-20F, 0.0F);
             }
+            ++layer.calls;
             for (const std::int32_t id : ids) {
-                if (id >= 0 && id < experts) { layer.share[id] += weight; }
+                if (id < 0 || id >= experts) { continue; }
+                layer.share[id] += weight;
+                layer.last[id] = layer.calls;
             }
         }
         layer.coldest.known = false;
@@ -927,6 +906,15 @@ struct ExpertStream::Impl {
             std::sort(needed.begin(), needed.end());
             needed.erase(std::unique(needed.begin(), needed.end()), needed.end());
         }
+        if (layer.fixed_count != 0) {
+            const auto held = std::erase_if(needed, [&](std::int32_t e) {
+                const bool fixed = layer.fixed(std::size_t(e));
+                if (fixed) { map(index, e, ExpertMap::Served::Cached); }
+                return fixed;
+            });
+            stats.routes += held;
+            stats.hits += held;
+        }
         if (needed.size() > pool.live()) {
             throw std::runtime_error("expert stream: one layer routes to " +
                                      std::to_string(needed.size()) +
@@ -943,7 +931,9 @@ struct ExpertStream::Impl {
             } else {
                 missing.push_back(expert);
             }
+            map(index, expert, slot >= 0 ? ExpertMap::Served::Cached : ExpertMap::Served::Missed);
         }
+        if (maps != nullptr) { maps->end_call(index); }
         if (missing.empty()) { return; }
         load_missing(index, span, layer.spec.stream);
     }
@@ -955,7 +945,7 @@ struct ExpertStream::Impl {
         Pool& pool   = pools.at(layer.pool);
         Layer& kept            = layers.at(keep);
         const bool keeps       = keep != index && kept.pool == layer.pool;
-        const std::size_t need = layer.slot_of.size() + (keeps ? kept.slot_of.size() : 0);
+        const std::size_t need = layer.movable() + (keeps ? kept.movable() : 0);
         if (layer.fp8 || pool.live() < need) { return false; }
         ++call;
         if (keeps) {
@@ -969,6 +959,12 @@ struct ExpertStream::Impl {
         for (std::size_t e = 0; e < layer.slot_of.size(); ++e) {
             ++stats.routes;
             const std::int32_t slot = layer.slot_of[e];
+            map(index, std::int32_t(e),
+                layer.fixed(e) || slot >= 0 ? ExpertMap::Served::Cached : ExpertMap::Served::Missed);
+            if (layer.fixed(e)) {
+                ++stats.hits;
+                continue;
+            }
             if (slot >= 0) {
                 ++stats.hits;
                 pool.slots[std::size_t(slot)].call = call;
@@ -976,6 +972,7 @@ struct ExpertStream::Impl {
                 missing.push_back(static_cast<std::int32_t>(e));
             }
         }
+        if (maps != nullptr) { maps->end_call(index); }
         layer.coldest.known = false;
         RankBinding bind(device, layer.spec.rank);
         if (!missing.empty()) {
@@ -1028,10 +1025,7 @@ struct ExpertStream::Impl {
                         if (run.bytes == 0) { continue; }
                         const std::uint64_t window_at = stage_direct(
                             direct_cover(run.offset, run.bytes), layer.spec.rank, stream);
-                        const bool mirrored =
-                            !mirror_files.empty() && expert_mirror_copy(run.offset) == 1;
-                        direct_batch.push_back({run.file + (mirrored ? files.size() : 0),
-                                                run.offset, run.bytes, window_at});
+                        direct_batch.push_back({file_of(run), run.offset, run.bytes, window_at});
                         batch_copies.push_back({target + at,
                                                 window.data() + window_at + direct_lead(run.offset),
                                                 static_cast<std::size_t>(run.bytes)});
@@ -1042,10 +1036,7 @@ struct ExpertStream::Impl {
                         if (run.bytes == 0) { continue; }
                         const std::uint64_t window_at = stage_direct(
                             direct_cover(run.offset, run.bytes), layer.spec.rank, stream);
-                        const bool mirrored =
-                            !mirror_files.empty() && expert_mirror_copy(run.offset) == 1;
-                        direct_batch.push_back({run.file + (mirrored ? files.size() : 0),
-                                                run.offset, run.bytes, window_at});
+                        direct_batch.push_back({file_of(run), run.offset, run.bytes, window_at});
                         batch_copies.push_back({target + scale_at,
                                                 window.data() + window_at + direct_lead(run.offset),
                                                 static_cast<std::size_t>(run.bytes)});
@@ -1061,24 +1052,19 @@ struct ExpertStream::Impl {
                         if (location.scale_bytes != 0 && !location.locked_scales) {
                             throw std::invalid_argument("expert stream: missing locked FP8 scales");
                         }
-                        batch_reads.push_back({nullptr, 0, buffer,
-                                               static_cast<std::size_t>(location.bytes),
-                                               location.locked});
+                        batch_reads.push_back(
+                            {0, 0, bytes_at(buffer, location.bytes),
+                             reinterpret_cast<const std::uint8_t*>(location.locked)});
                         if (location.scale_bytes != 0) {
                             batch_reads.push_back(
-                                {nullptr, 0, buffer + location.bytes,
-                                 static_cast<std::size_t>(location.scale_bytes),
-                                 location.locked_scales});
+                                {0, 0, bytes_at(buffer + location.bytes, location.scale_bytes),
+                                 reinterpret_cast<const std::uint8_t*>(location.locked_scales)});
                         }
                     }
                     for (const auto& run : location.runs) {
                         if (run.bytes == 0 || location.locked != nullptr) { continue; }
-                        const auto& copies =
-                            mirror_files.empty() || expert_mirror_copy(run.offset) == 0
-                                ? files
-                                : mirror_files;
-                        batch_reads.push_back({copies.at(run.file).get(), run.offset, buffer + at,
-                                               static_cast<std::size_t>(run.bytes)});
+                        batch_reads.push_back(
+                            {file_of(run), run.offset, bytes_at(buffer + at, run.bytes)});
                         at += run.bytes;
                     }
                     // The BF16 scale plane follows the codes in the staging buffer, so the one copy
@@ -1086,13 +1072,8 @@ struct ExpertStream::Impl {
                     std::uint64_t scale_at = location.bytes;
                     for (const auto& run : location.scale_runs) {
                         if (run.bytes == 0 || location.locked != nullptr) { continue; }
-                        const auto& copies =
-                            mirror_files.empty() || expert_mirror_copy(run.offset) == 0
-                                ? files
-                                : mirror_files;
-                        batch_reads.push_back({copies.at(run.file).get(), run.offset,
-                                               buffer + scale_at,
-                                               static_cast<std::size_t>(run.bytes)});
+                        batch_reads.push_back(
+                            {file_of(run), run.offset, bytes_at(buffer + scale_at, run.bytes)});
                         scale_at += run.bytes;
                     }
                     batch_copies.push_back({target, buffer, region});
@@ -1114,7 +1095,7 @@ struct ExpertStream::Impl {
                     std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(Weight),
                                 &operand, sizeof(Weight));
                 } else {
-                    const void* entry = target;
+                    const void* entry = layer.entry(k, std::size_t(expert), target);
                     std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(void*),
                                 &entry, sizeof(void*));
                 }
@@ -1140,8 +1121,8 @@ struct ExpertStream::Impl {
         Pool& pool   = pools.at(layer.pool);
         const std::size_t experts = layer.slot_of.size();
         if (layer.fp8 || expert < 0 || std::size_t(expert) >= experts ||
-            layer.slot_of[std::size_t(expert)] >= 0 || in_use.size() < experts ||
-            pool.live() == 0) {
+            layer.slot_of[std::size_t(expert)] >= 0 || layer.fixed(std::size_t(expert)) ||
+            in_use.size() < experts || pool.live() == 0) {
             return false;
         }
         // The call's resident experts are protected as prepare() protects a call's; its routes
@@ -1167,7 +1148,7 @@ struct ExpertStream::Impl {
         for (int k = 0; k < 3; ++k) {
             std::byte* target = base + pool.offset[k];
             out.slot[std::size_t(k)] = target;
-            const void* entry = target;
+            const void* entry        = layer.entry(k, std::size_t(expert), target);
             std::memcpy(layer.mirror[k].data() + std::size_t(expert) * sizeof(void*), &entry,
                         sizeof(void*));
         }
@@ -1200,6 +1181,20 @@ struct ExpertStream::Impl {
         stats.routes += needed.size();
         stats.hits += needed.size() - missed;
         stats.served += missed;
+        if (maps == nullptr) { return; }
+        // Which were missing: a call's admissions follow its count, but a call without any may be
+        // counted once its experts have left their slots (reclaim()), so `missing` decides.
+        std::partition(needed.begin(), needed.end(), [&](std::int32_t e) {
+            return layer.slot_of[std::size_t(e)] < 0 && !layer.fixed(std::size_t(e));
+        });
+        const auto held = needed.begin() + std::ptrdiff_t(missed);
+        for (auto e = needed.begin(); e != held; ++e) { map(index, *e, ExpertMap::Served::Missed); }
+        for (auto e = held; e != needed.end(); ++e) { map(index, *e, ExpertMap::Served::Cached); }
+        maps->end_call(index);
+    }
+
+    void map(std::size_t index, std::int32_t expert, ExpertMap::Served by) const {
+        if (maps != nullptr) { maps->add(index, std::size_t(expert), by, 1); }
     }
 
     void revoke(std::size_t index, std::span<const std::int32_t> experts) {
@@ -1241,6 +1236,13 @@ bool ExpertStream::admit(std::size_t layer, std::int32_t expert,
     return impl_->admit(layer, expert, in_use, out);
 }
 
+void ExpertStream::counts(std::size_t layer, std::span<const std::int32_t> experts,
+                          std::span<float> out) const {
+    std::lock_guard lock(impl_->mutex);
+    const auto& own = impl_->layers.at(layer);
+    for (const std::int32_t e : experts) { out[std::size_t(e)] = own.weight(std::size_t(e)); }
+}
+
 bool ExpertStream::prefetch(std::size_t layer, std::size_t keep, cudaStream_t copies,
                             cudaEvent_t after, cudaEvent_t ready) {
     std::lock_guard lock(impl_->mutex);
@@ -1266,6 +1268,11 @@ void ExpertStream::observe(std::size_t layer, std::span<const std::int32_t> ids,
                            std::uint32_t missing) {
     std::lock_guard lock(impl_->mutex);
     impl_->observe(layer, ids, missing);
+}
+
+void ExpertStream::map_routes(ExpertMaps* maps) {
+    std::lock_guard lock(impl_->mutex);
+    impl_->maps = maps;
 }
 
 void ExpertStream::publish() {
@@ -1315,7 +1322,7 @@ ExpertStream::Ranges ExpertStream::storage(std::size_t layer) const {
         const auto begin = reinterpret_cast<std::uintptr_t>(pool.elastic.data());
         further          = {begin, begin + pool.elastic.bytes()};
     }
-    return {range(pool.storage), further, lent(0), lent(1)};
+    return {range(pool.storage), further, lent(0), lent(1), impl_->layers.at(layer).fixed_gates()};
 }
 
 std::vector<std::uint64_t> ExpertStream::grow(std::span<const std::uint64_t> bytes_by_rank) {

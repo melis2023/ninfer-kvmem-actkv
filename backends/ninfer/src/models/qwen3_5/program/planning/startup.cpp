@@ -2313,9 +2313,10 @@ std::uint32_t vision_item_token_bound(std::uint32_t capacity, const models::Load
 // takes YaRN and linear position interpolation alike, for its text and MTP layers.
 ops::RopeYarn planned_rope_yarn(const execution::Parameters& parameters,
                                 const EngineOptions& options) {
-    return runtime::resolve_rope_scaling(options,
-                                         parameters.model.config().text.max_position_embeddings,
-                                         runtime::kQwen35RopeScaling)
+    const auto& text = parameters.model.config().text;
+    return runtime::resolve_rope_scaling(
+               options, text.max_position_embeddings, runtime::kQwen35RopeScaling,
+               text.rope_parameters ? text.rope_parameters->yarn_factor : 1.0F)
         .yarn;
 }
 

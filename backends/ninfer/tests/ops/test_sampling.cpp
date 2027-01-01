@@ -9,6 +9,7 @@
 #include "core/device_buffer.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "largest_error.h"
 #include "ninfer/ops/sampling.h"
 #include "ops/op_tester.h"
 #include "ninfer/request.h"
@@ -391,7 +392,7 @@ int verify_distribution(const char* label, const std::vector<int>& samples,
                       << " oracle=" << probability << " gap=" << gap << " limit=" << limit << '\n';
             return 1;
         }
-        if (sigma > 0.0) { max_standardized_gap = std::max(max_standardized_gap, gap / sigma); }
+        if (sigma > 0.0) { ninfer::test::keep_largest(max_standardized_gap, gap / sigma); }
     }
     std::cout << "    " << label << " FP64 distribution match (max z=" << max_standardized_gap
               << ")\n";

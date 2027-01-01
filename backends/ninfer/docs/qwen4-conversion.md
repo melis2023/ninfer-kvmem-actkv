@@ -20,9 +20,9 @@ constants, they must equal those the config derives.
 
 ```bash
 hf download Qwen/Qwen4-35B-A3B --local-dir models/Qwen4-35B-A3B \
-  --include '*.json' 'tokenizer-compat/*'
+  --include '*.json' --include 'tokenizer-compat/*'
 hf download unsloth/Qwen4-35B-A3B-GGUF --local-dir models/Qwen4-35B-A3B-GGUF \
-  --include 'UD-Q4_K_M/*' mmproj-BF16.gguf
+  --include 'UD-Q4_K_M/*' --include mmproj-BF16.gguf
 hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
   --local-dir models/Qwen4-35B-A3B-GSQ-RCO-GGUF
 
@@ -63,10 +63,11 @@ then names, and `--source vision=` Unsloth's `mmproj-BF16.gguf` or the repositor
 `mmproj-Qwen4-35B-A3B-BF16.gguf`. The Q2_K_XL, Q3_K_XXS and Q3_K_XL builds were not converted,
 and IQ3_XXS only as [IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#gsq-rco-iq3_xxs-uncensored).
 
-A fine-tune without PLE converts the same way and needs no table: gr0010's
-[Qwen4-35B-A3B-TableFree](https://huggingface.co/gr0010/Qwen4-35B-A3B-TableFree) with `--model` its
-release files, `--components text,mtp --proposal` and `--source gguf=` its
-`wolle-one-checkpoint-Q3_K_XL.gguf` (a 15,060 MiB artifact; the startup line reads `n-gram table
+A fine-tune without PLE converts the same way and needs no table: wolledotai's
+[Qwen4-35B-A3B-TableFree](https://huggingface.co/wolledotai/Qwen4-35B-A3B-TableFree) with `--model` its
+release files, `--components text,mtp --proposal` and `--source gguf=` the
+`wolle-one-checkpoint-Q3_K_XL.gguf` of its
+[GGUF repository](https://huggingface.co/wolledotai/Qwen4-35B-A3B-TableFree-GGUF) (a 15,060 MiB artifact; the startup line reads `n-gram table
 not used (no PLE layers)`). On an RTX 4090 (450 W, driver 595.112.07, 2026-12-12), INT8 KV, a
 context of 262,144, greedy, 384 tokens, two runs each, the automatic drafting decoded a code prompt
 at 346.3 and 351.1 tok/s, an explanation at 345.9 and 345.7 and a short story at 295.5 and 294.0,
@@ -79,6 +80,149 @@ for UD-IQ4_XS with the BF16 table: 6.273 against 5.735 on the Chinese reference,
 7.842 on the English long form, 6.666 against 6.553 on the English reference and 1.681 against
 1.656 on code. The weights' formats differ (Q3_K_XL against IQ4_XS), so these numbers mix the
 fine-tune with its quantization.
+
+### Agnes-3.1-Flash
+
+[Agnes-3.1-Flash](https://huggingface.co/Agnes-AI/Agnes-3.1-Flash) (Apache-2.0) has the architecture
+of Qwen4-35B-A3B in 48 blocks instead of 40, with the same Vision tower and MTP block. The converter
+takes its configuration names (`AgnesMoeForConditionalGeneration`), and the commands on this page
+apply with its files. Its GGUFs hold the model and the n-gram table in one file:
+
+```bash
+hf download Agnes-AI/Agnes-3.1-Flash --local-dir models/Agnes-3.1-Flash \
+  --include '*.json' --include 'tokenizer-compat/*'
+hf download Preyazz/Agnes-3.1-Flash-GGUF --local-dir models/Agnes-3.1-Flash-GGUF \
+  --include Agnes-3.1-Flash-IQ4_XS.gguf --include mmproj-Agnes-3.1-Flash-BF16.gguf
+
+python3 -m tools.convert --model models/Agnes-3.1-Flash \
+  --recipe qwen3_8_flash_next_gguf --components text,vision,mtp \
+  --source gguf=models/Agnes-3.1-Flash-GGUF/Agnes-3.1-Flash-IQ4_XS.gguf \
+  --source ngram=models/Agnes-3.1-Flash-GGUF/Agnes-3.1-Flash-IQ4_XS.gguf \
+  --source vision=models/Agnes-3.1-Flash-GGUF/mmproj-Agnes-3.1-Flash-BF16.gguf \
+  --device cpu --rows-per-chunk 65536 \
+  --name agnes-3.1-flash --proposal --out models/Agnes-3.1-Flash-IQ4_XS-ninfer-v3.ninfer
+```
+
+- The artifact takes 23.6 GiB. A 24 GB card needs `--expert-residency host`.
+- The release's n-gram table is Qwen4-35B-A3B's, so its [published tables](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)
+  serve as `--ngram-table`.
+- Blocks 16 to 27 are one group of four blocks stored three times. The artifact stores and loads
+  each copy.
+- The chat template puts Agnes's own system message before the request's. Reasoning efforts are
+  `low`, `medium` and `xhigh`, the default.
+
+The artifact answered questions in English and Russian, called a tool, described an image and found
+a phrase in a 24,510-token prompt on an RTX 3090 with host experts. Its perplexity and its decoded
+text have not been compared with the release's own code.
+
+### Agnes-3.1-Pro
+
+[Agnes-3.1-Pro](https://huggingface.co/Agnes-AI/Agnes-3.1-Pro) (Qwen Community License 1.0) has the
+architecture of [Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)
+in 56 blocks instead of 48. The converter takes its configuration names
+(`AgnesProForConditionalGeneration`), and Flash-Next's guide applies to its artifacts.
+
+```bash
+hf download Agnes-AI/Agnes-3.1-Pro --local-dir models/Agnes-3.1-Pro \
+  --include '*.json' --include '*.jinja' --include '*.safetensors'
+
+python3 -m tools.convert --model models/Agnes-3.1-Pro \
+  --recipe qwen3_8_flash_next --components text,ngram,vision \
+  --source ngram=models/Agnes-3.1-Pro --device cpu --rows-per-chunk 65536 \
+  --name agnes-3.1-pro --proposal --out models/Agnes-3.1-Pro-Q4-ninfer-v3.ninfer
+```
+
+- The checkpoint is 396 GB and the artifact 140.2 GB, 51.8 GB of it the n-gram table in FP8. The
+  conversion took 58 minutes on 30 CPU threads of an EPYC 7J13.
+- The release has no weights for the MTP block that its configuration names, so the artifact has no
+  `mtp` component. `--lookup-ngram` drafts by context lookup.
+- The configuration sets YaRN at factor 4, and the engine runs it at every position without an
+  option. `--rope-yarn-factor` sets another factor above 1.
+- Blocks 20 to 31 are one group of four blocks stored three times. The artifact stores and loads
+  each copy.
+- With `--expert-residency host` the engine serves one request at a time with this recipe's experts.
+  `qwen3_8_flash_next_q8` stores them in 8 bits for disk residency and tensor parallelism. It was not
+  run on this checkpoint.
+- The n-gram table is Flash-Next's: 31 of the 33 files that hold it have the same SHA-256. Flash-Next's
+  [published tables](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html) therefore serve as `--ngram-table`, and `--components text,vision`
+  leaves the rows out of the artifact.
+- The chat template puts Agnes's own system message before the request's. Reasoning efforts are
+  `low`, `medium` and `xhigh`, the default.
+
+On an RTX 5000 Ada (32 GB, 250 W) with `--expert-residency host` the artifact answered questions in
+English and Russian, called a tool and used its result, described an image, and found a phrase in
+prompts of 58,223 and 294,295 tokens, the second one past the original window. It also answered with
+Flash-Next's published IQ4_NL table. It decoded
+13.8 tokens per second and read those prompts at 447 and 395 (1 January 2027, one run each). The
+routed experts take 81 GB of pinned RAM. Its perplexity and its decoded text have not been
+compared with the release's own code.
+
+### From TernaryNet's GGUFs
+
+[TernaryNet/T-Qwen4-35B-A3B-GGUF](https://huggingface.co/TernaryNet/T-Qwen4-35B-A3B-GGUF) stores the routed experts
+in ternary blocks, and its more frequent ones in blocks of five levels
+([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)), of matrices rotated on their input side as
+[Gyro's](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs) are, here each 512 consecutive values
+together. The same recipe converts them:
+
+```bash
+hf download TernaryNet/T-Qwen4-35B-A3B-GGUF --local-dir models/T-Qwen4-35B-A3B-GGUF \
+  --include 'T-Qwen4-35B-A3B-8.9GB-*' --include mmproj-T-Qwen4-35B-A3B-BF16.gguf
+
+python3 -m tools.convert --model models/Qwen4-35B-A3B \
+  --recipe qwen3_8_flash_next_gguf --components text,vision,mtp \
+  --source gguf=models/T-Qwen4-35B-A3B-GGUF/T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf \
+  --source ngram=models/T-Qwen4-35B-A3B-GGUF/T-Qwen4-35B-A3B-8.9GB-00002-of-00002.gguf \
+  --source vision=models/T-Qwen4-35B-A3B-GGUF/mmproj-T-Qwen4-35B-A3B-BF16.gguf \
+  --device cpu --rows-per-chunk 65536 \
+  --name t-qwen4-35b-a3b --proposal --out models/T-Qwen4-35B-A3B-8.9GB-ninfer-v3.ninfer
+```
+
+That artifact is 11.8 GB. Its n-gram table is the repository's second shard: the table command above
+with `--source ngram=` that shard writes it, 21.8 GB in Q8_0.
+
+- The routed experts keep their blocks. A layer's two stacks (`_exps` and `_exps_hi`, which its maps
+  place) become one bank of `gguf_t3_2` and `gguf_p5_1` matrices in the order of the expert numbers.
+- The matrices of 27 and 81 levels become Q5_0 and Q8_0 with the same values: a block repeats its one
+  scale for each 32 values. The output head's two tiers become one Q8_0 matrix in the order of the
+  tokens.
+- The rotated hyper-connection matrices return to the plain basis and are quantized to Q8_0 by
+  ggml's reference rounding.
+- The other rotated matrices (attention, Gated DeltaNet and the shared expert) keep their basis. The
+  engine rotates their inputs, 1,024 values together for the mixers and 512 for the shared expert.
+
+These files run on one GPU, or in pipeline stages over several (`--devices`). With
+`--expert-residency host` the experts go to pinned host memory (6.7 GB of the 8.9 GB file), and with
+`disk` they stay in the artifact's file. Those whose gate and up matrices are in blocks of five
+levels, 753 of 10,240, live in device memory in both cases (0.7 GB): a slot of the device cache holds
+a ternary gate and up beside a down matrix of either kind. The engine refuses the files with
+`--tensor-parallel` or a loop adapter.
+
+One request, greedy, 256 tokens after prompts of 4,068 and 64,019 tokens, `--max-context 70000`, the
+IQ4_NL n-gram table (2026-12-25); beside it TernaryNet's llama.cpp (tag `t-qwen4-v1.1-7e92780`,
+`llama-bench` with flash attention, prompts of 4,096 and 64,000 tokens) on the same cards and file:
+
+| Card | Program | Prompt, tok/s | Decode, tok/s |
+|---|---|---:|---:|
+| RTX 3090, 350 W | NInfer, the default drafts | 6,680 / 6,290 | 261.5 / 265.8 |
+| | NInfer, `--spec none` | 6,770 / 6,490 | 170.0 / 177.3 |
+| | TernaryNet's llama.cpp | 3,725 / 3,439 | 188.3 / 166.4 |
+| RTX 5070 Ti, 300 W | NInfer, the default drafts | 8,660 / 8,050 | 280.6 / 272.2 |
+| | NInfer, `--spec none` | 8,690 / 8,610 | 208.0 / 213.0 |
+| RTX 3060, 170 W | NInfer | 2,410 / 2,150 | 88.8 / 91.4 |
+| | NInfer, `--expert-residency host` | 2,220 / 2,050 | 115.2 / 112.5 |
+| | NInfer, `--expert-residency disk` | 2,280 / 2,420 | 77.2 / 76.3 |
+| | TernaryNet's llama.cpp | 1,727 / 1,474 | 106.1 / 93.3 |
+
+Without drafts NInfer decodes this file slower than TernaryNet's program after 4,068 tokens, by 10%
+on the RTX 3090 and by 16% on the RTX 3060. After 64,019 tokens it is 7% faster on the first and 2%
+slower on the second. NInfer's own UD-IQ1_S artifact, which has no rotations, decodes 202.4 tok/s
+without drafts on the RTX 3090. On the RTX 3060 this context leaves no room for the drafting state
+beside the experts, so the default runs without drafts there. With the experts in host memory it
+drafts (80.6 and 82.4 tok/s with `--spec none`).
+
+Perplexity over the first 40 KB of WikiText in windows of 4,096 tokens agrees with that program: a mean
+window NLL of 1.9011 against its 1.8987. Two RTX 3060 as pipeline stages gave the same text as one.
 
 ### From the safetensors checkpoint
 
@@ -98,14 +242,14 @@ n-gram table's 160,003,584 rows hold 128 values each (130 bytes as FP8 rows, 20.
 # Text, MTP block and the n-gram table in one file, experts as GGUF Q8_0 banks:
 python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next_q8 \
   --components text,mtp,ngram --source ngram=models/Qwen4-35B-A3B \
-  --out models/qwen4-35b-a3b-q8-ninfer-v3.ninfer
+  --out models/qwen4-35b-a3b-q8-ninferall-v4.ninfer
 ```
 
 ```bash
 # The same with the release's Vision tower; the file is self-contained.
 python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next_q8 \
   --components text,mtp,ngram,vision --source ngram=models/Qwen4-35B-A3B \
-  --out models/qwen4-35b-a3b-q8-vision-ninfer-v3.ninfer
+  --out models/qwen4-35b-a3b-q8-vision-ninferall-v4.ninfer
 ```
 
 `--components text` writes the model without its table, and `--components ngram` the table
@@ -120,6 +264,24 @@ file; leave `ngram` out to write the model without it. The Vision tower is the r
 (`model.visual.*`, 335 BF16 tensors): `out_hidden_size` 2048 equals the text `hidden_size`, so
 `--components vision` passes the converter's check, and Flash-Next's 2560-wide mmproj is not
 needed.
+
+### From OrbitQuant
+
+The matrices of an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration take the place of the recipe's
+([names and layout of the folder](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#stq-matrices-from-an-orbitquant-calibration)).
+`qwen3_8_flash_next_hc8` keeps the hyper-connection matrices in Q8_0 and other small matrices in BF16. The published files took their
+MTP block from [fussraider's tuned head](https://huggingface.co/fussraider/Qwen4-35B-A3B-MTP-Tuned), and `attach_dflash2.py` added the drafter.
+`--proposal` gives the drafts [131,072 rows of the head in 3 bits](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#start-with-an-official-recipe):
+
+```bash
+python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next_hc8 --device cuda \
+  --source orbitquant=/path/to/Qwen4-35B-A3B-orbitquant --source mtp=/path/to/tuned-mtp.safetensors \
+  --source ngram=models/Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+  --components text,vision,mtp --proposal --name Qwen4-35B-A3B-OrbitQuant-STQ-3bit --out base.ninfer
+python3.11 -m scripts.pods.attach_dflash2 --base base.ninfer --matrix-format q4_0 \
+  --safetensors models/Qwen4-35B-A3B-NVFP4-DFlash2/model.safetensors --config models/Qwen4-35B-A3B-NVFP4-DFlash2/config.json \
+  --source repo=prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2 --output models/Qwen4-35B-A3B-OrbitQuant-STQ-3bit-ninferall-v4.ninfer
+```
 
 ### From a ModelOpt NVFP4 checkpoint
 

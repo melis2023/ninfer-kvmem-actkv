@@ -47,11 +47,31 @@ constexpr int kStride  = kHeadDim + 8; // 528-byte rows put ldmatrix's rows on d
 constexpr int kPStride = kKeys + 8;
 constexpr int kPParts  = 3;
 
-struct SplitLayout {
+template <bool Overlay>
+struct SplitLayout;
+
+template <>
+struct SplitLayout<false> {
     __nv_bfloat16 keys[kKeys][kStride];
     __nv_bfloat16 values[kKeys][kStride];
     __nv_bfloat16 queries[kRows][kStride];
     __nv_bfloat16 probs[kPParts][kRows][kPStride];
+    float maxima[kWarps][kRows];
+    float sums[kWarps][kRows];
+};
+
+template <>
+struct SplitLayout<true> {
+    // keys and queries are dead after QK finishes; overlaying values on keys and probs on queries
+    // cuts dynamic SMEM from 82.0 KiB to 42.25 KiB, admitting 2 CTAs/SM on 100 KiB SMs.
+    union {
+        __nv_bfloat16 keys[kKeys][kStride];
+        __nv_bfloat16 values[kKeys][kStride];
+    };
+    union {
+        __nv_bfloat16 queries[kRows][kStride];
+        __nv_bfloat16 probs[kPParts][kRows][kPStride];
+    };
     float maxima[kWarps][kRows];
     float sums[kWarps][kRows];
 };
@@ -66,8 +86,8 @@ __device__ __forceinline__ unsigned bf16_pair(float a, float b) {
 }
 
 // The loops stay rolled: unrolled into 15 KB of code the kernel ran slower on an RTX 5090.
-template <int Group, int Shift>
-__global__ void __launch_bounds__(kThreads, 2)
+template <int Group, int Shift, bool Overlay>
+__global__ void __launch_bounds__(kThreads, Overlay ? 2 : 1)
     split_attention_kernel(const __nv_bfloat16* q, const std::int32_t* first,
                            const std::int32_t* selected, const std::int32_t* counts,
                            const __nv_bfloat16* k_pages, const __nv_bfloat16* v_pages,
@@ -75,7 +95,7 @@ __global__ void __launch_bounds__(kThreads, 2)
                            int kv_heads) {
     static_assert(Group <= kRows);
     extern __shared__ __align__(16) unsigned char split_shared[];
-    auto& m = *reinterpret_cast<SplitLayout*>(split_shared);
+    auto& m = *reinterpret_cast<SplitLayout<Overlay>*>(split_shared);
     pdl::arch_enter();
     first              = pdl::arch_coherent(first);
     selected           = pdl::arch_coherent(selected);
@@ -105,20 +125,59 @@ __global__ void __launch_bounds__(kThreads, 2)
     const int start1  = index + 4 < 4 * count ? blocks[1] * 4 : own;
     const int page0   = index < total ? block_table[start0 >> Shift] : 0;
     const int page1   = index + 4 < total ? block_table[start1 >> Shift] : 0;
+    uint4 v_reg[8];
+    if constexpr (Overlay) {
+        // Commit keys cp.async first so K arrives for QK without delay, then stage values into 32
+        // free registers (v_reg[8]) in parallel with K's flight + QK (keeps 42.25 KiB SMEM for 2
+        // CTAs/SM while avoiding a deferred V DRAM round-trip on smaller block counts).
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const bool live = index + j < total;
+            const int p     = (j < 4 ? start0 : start1) + (j & 3);
+            const std::int64_t page_head =
+                static_cast<std::int64_t>(j < 4 ? page0 : page1) * kv_heads + kv_head;
+            const std::int64_t offset = live ? ((page_head << Shift) + (p & ((1 << Shift) - 1))) *
+                                                    kHeadDim + 8 * lane
+                                             : 0;
+            const int row = 8 * warp + j;
+            cp_async_zfill<16, Cache::cg>(&m.keys[row][8 * lane], k_pages + offset, live ? 16 : 0);
+        }
+        cp_commit();
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const bool live = index + j < total;
+            const int p     = (j < 4 ? start0 : start1) + (j & 3);
+            const std::int64_t page_head =
+                static_cast<std::int64_t>(j < 4 ? page0 : page1) * kv_heads + kv_head;
+            const std::int64_t offset = live ? ((page_head << Shift) + (p & ((1 << Shift) - 1))) *
+                                                    kHeadDim + 8 * lane
+                                             : 0;
+            if (live) {
+                asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];"
+                             : "=r"(v_reg[j].x), "=r"(v_reg[j].y), "=r"(v_reg[j].z),
+                               "=r"(v_reg[j].w)
+                             : "l"(v_pages + offset));
+            } else {
+                v_reg[j] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    } else {
 #pragma unroll 1
-    for (int j = 0; j < 8; ++j) {
-        const bool live = index + j < total; // else its probability is zero; so is its value row
-        const int p     = (j < 4 ? start0 : start1) + (j & 3);
-        const std::int64_t page_head =
-            static_cast<std::int64_t>(j < 4 ? page0 : page1) * kv_heads + kv_head;
-        const std::int64_t offset = live ? ((page_head << Shift) + (p & ((1 << Shift) - 1))) *
-                                                kHeadDim + 8 * lane
-                                         : 0;
-        const int row = 8 * warp + j;
-        cp_async_zfill<16, Cache::cg>(&m.keys[row][8 * lane], k_pages + offset, live ? 16 : 0);
-        cp_async_zfill<16, Cache::cg>(&m.values[row][8 * lane], v_pages + offset, live ? 16 : 0);
+        for (int j = 0; j < 8; ++j) {
+            const bool live = index + j < total;
+            const int p     = (j < 4 ? start0 : start1) + (j & 3);
+            const std::int64_t page_head =
+                static_cast<std::int64_t>(j < 4 ? page0 : page1) * kv_heads + kv_head;
+            const std::int64_t offset = live ? ((page_head << Shift) + (p & ((1 << Shift) - 1))) *
+                                                    kHeadDim + 8 * lane
+                                             : 0;
+            const int row = 8 * warp + j;
+            cp_async_zfill<16, Cache::cg>(&m.keys[row][8 * lane], k_pages + offset, live ? 16 : 0);
+            cp_async_zfill<16, Cache::cg>(&m.values[row][8 * lane], v_pages + offset,
+                                          live ? 16 : 0);
+        }
+        cp_commit();
     }
-    cp_commit();
     cp_wait<0>();
     __syncthreads();
 
@@ -157,6 +216,14 @@ __global__ void __launch_bounds__(kThreads, 2)
         m.maxima[warp][g + 8] = row_max[1];
     }
     __syncthreads();
+    if constexpr (Overlay) {
+        // All warps have finished reading keys and queries; commit register-staged values into the
+        // overlaid values buffer (8x STS.128, zero DRAM wait).
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            *reinterpret_cast<uint4*>(&m.values[8 * warp + j][8 * lane]) = v_reg[j];
+        }
+    }
 #pragma unroll 1
     for (int w = 0; w < kWarps; ++w) {
         row_max[0] = fmaxf(row_max[0], m.maxima[w][g]);
@@ -360,25 +427,46 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("sparse attention: ") + message); }
 }
 
-template <int Group, int Shift>
-void launch_partials(const SplitAttention& call, cudaStream_t stream) {
+template <int Group, int Shift, bool Overlay>
+void launch_partials_mode(const SplitAttention& call, int device, cudaStream_t stream) {
     constexpr int kDevices = 64;
     static std::array<std::once_flag, kDevices> opted;
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    require(device >= 0 && device < kDevices, "device index out of range");
     std::call_once(opted[static_cast<std::size_t>(device)], [] {
-        CUDA_CHECK(cudaFuncSetAttribute(split_attention_kernel<Group, Shift>,
+        CUDA_CHECK(cudaFuncSetAttribute(split_attention_kernel<Group, Shift, Overlay>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(sizeof(SplitLayout))));
+                                        static_cast<int>(sizeof(SplitLayout<Overlay>))));
     });
-    pdl::launch_arch(dim3(call.tokens, call.kv_heads, kSplits), dim3(kThreads), sizeof(SplitLayout),
-                     stream, split_attention_kernel<Group, Shift>,
+    pdl::launch_arch(dim3(call.tokens, call.kv_heads, kSplits), dim3(kThreads),
+                     sizeof(SplitLayout<Overlay>), stream,
+                     split_attention_kernel<Group, Shift, Overlay>,
                      static_cast<const __nv_bfloat16*>(call.q), call.first, call.selected,
                      call.counts, static_cast<const __nv_bfloat16*>(call.k_pages),
                      static_cast<const __nv_bfloat16*>(call.v_pages), call.block_table, call.scale,
                      call.partial, call.kv_heads);
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <int Group, int Shift>
+void launch_partials(const SplitAttention& call, cudaStream_t stream) {
+    constexpr int kDevices = 64;
+    static std::array<int, kDevices> sm_counts{};
+    static std::array<std::once_flag, kDevices> sm_once;
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    require(device >= 0 && device < kDevices, "device index out of range");
+    std::call_once(sm_once[static_cast<std::size_t>(device)], [&] {
+        int count = 0;
+        CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
+        sm_counts[static_cast<std::size_t>(device)] = count;
+    });
+    // Only overlay KV/QP shared memory for 2 CTAs/SM when the grid exceeds the SM count; smaller
+    // grids already run at <= 1 CTA/SM and keep the un-overlaid 82 KiB layout unchanged.
+    const int grid_ctas = call.tokens * call.kv_heads * kSplits;
+    if (grid_ctas > sm_counts[static_cast<std::size_t>(device)]) {
+        launch_partials_mode<Group, Shift, true>(call, device, stream);
+    } else {
+        launch_partials_mode<Group, Shift, false>(call, device, stream);
+    }
 }
 
 template <int Group>

@@ -12,7 +12,7 @@ from math import isqrt
 from pathlib import Path
 from typing import Mapping
 
-from .config_fields import _f32, _fixed, _positive, _rope_source
+from .config_fields import _f32, _fixed, _positive, _rope_source, _yarn_window
 from .loop_adapter import Adapter, Writer as LoopWriter, read_adapter
 from .loop_adapter import write_entry as write_loop_entry, write_lora as write_loop_lora
 from .loop_adapter import write_mixer as write_loop_mixer
@@ -80,7 +80,7 @@ def text_config(source: dict, *, mtp: bool) -> dict:
             result[key] = _positive(raw.get(key), "text." + key)
         if result["num_attention_heads"] % result["num_key_value_heads"]:
             raise ValueError("text attention heads must be divisible by KV heads")
-        rope = _rope_source(raw, "text")
+        rope = _rope_source(raw, "text", yarn=True)
         _fixed(rope, "mrope_interleaved", True, "text.rope_parameters")
         factor = _f32(
             rope.get("partial_rotary_factor", raw.get("partial_rotary_factor", 0.25)),
@@ -114,6 +114,10 @@ def text_config(source: dict, *, mtp: bool) -> dict:
             "partial_rotary_factor": factor,
             "mrope_section": list(sections),
         }
+        result["max_position_embeddings"], yarn = _yarn_window(
+            rope, result["max_position_embeddings"], "text.rope_parameters")
+        if yarn is not None:
+            result["rope_parameters"]["yarn_factor"] = yarn
     if "linear_attention" in layers:
         _fixed(raw, "mamba_ssm_dtype", "float32", "text")
         for key in (

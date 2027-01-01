@@ -827,8 +827,7 @@ PinnedLayout lay_out_pinned_block(const Reader& reader, const MaterializationPla
     const auto available          = available_host_memory_bytes();
     const auto pinnable = options.files_after_bytes
                               ? std::nullopt
-                              : weight_registration_room(pinnable_host_memory_bytes(device),
-                                                         device.device_ids());
+                              : pinnable_host_memory_bytes(device);
     const std::uint64_t pinnable_limit =
         !pinnable                          ? kNone
         : *pinnable > kPinnedHeadroomBytes ? *pinnable - kPinnedHeadroomBytes
@@ -1362,7 +1361,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                 message += ", WDDM local usage " + std::to_string(local->usage_bytes >> 20) +
                            " MiB, budget " + std::to_string(local->budget_bytes >> 20) + " MiB";
             }
-            if (const auto room = pinnable_host_memory_bytes(rank.props.luid)) {
+            if (const auto room = pinnable_host_memory_bytes(device)) {
                 message += ", estimated pin room " + std::to_string(*room >> 20) + " MiB";
             }
         }
@@ -1404,8 +1403,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         // current adapter budget too, without overriding an explicit host cap. A part dropped
         // here stays in the files, like one the driver refuses, but needs no second reserve.
         if (!options.files_after_bytes) {
-            if (const auto room = weight_registration_room(pinnable_host_memory_bytes(device),
-                                                           device.device_ids())) {
+            if (const auto room = pinnable_host_memory_bytes(device)) {
                 const auto end = pinnable_prefix_bytes(pinned_layout.part_ends,
                                                        pinned_layout.required_end != 0, *room,
                                                        kPinnedHeadroomBytes);

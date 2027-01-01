@@ -134,10 +134,12 @@ int check_sealed_page(const std::string& label, const std::uint8_t* edge, const 
             widest = std::max(widest, std::abs(mean[d]));
         }
         const double scale = sealed::bf16(page + layout.mean_scales_at(), block);
-        if (std::abs(scale - widest / 7.0) > widest / 7.0 * 0x1p-7) { fail("mean scale"); }
+        if (!(std::abs(scale - widest / 7.0) <= widest / 7.0 * 0x1p-7)) { fail("mean scale"); }
         for (std::size_t d = 0; d < dim; ++d) {
             const double taken = sealed::mean_of(page, values, layout, block, static_cast<int>(d));
-            if (std::abs(mean[d] - taken) > 0.5001 * scale + widest * 0x1p-7) { fail("mean code"); }
+            if (!(std::abs(mean[d] - taken) <= 0.5001 * scale + widest * 0x1p-7)) {
+                fail("mean code");
+            }
             for (int t = 0; t < 16; ++t) {
                 const std::size_t i = (block * 16 + t) * dim + d;
                 residual[i]         = rows[i] - taken;
@@ -151,7 +153,7 @@ int check_sealed_page(const std::string& label, const std::uint8_t* edge, const 
         const double want =
             std::sqrt(squares / layout.dim) * (layout.bits == 4 ? sealed::kStep4 : sealed::kStep2);
         const double got = sealed::bf16(page + layout.row_scales_at(), sealed::scale_index(t));
-        if (std::abs(want - got) > want * 0x1p-7) { fail("row scale"); }
+        if (!(std::abs(want - got) <= want * 0x1p-7)) { fail("row scale"); }
     }
     const int pair = layout.bits == 4 ? 1 : 2;
     double error   = 0.0;

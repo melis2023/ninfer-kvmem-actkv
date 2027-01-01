@@ -11,6 +11,9 @@
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/file_read_error.h"
+#include "core/host_copy.h"
+#include "core/host_pages.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -451,6 +454,7 @@ struct SequenceCore<Instance>::Impl {
             cache_save     = cache.hybrid.persistent_save;
             restore_prefix_cache(store, cache_file, cache_identity, diagnostics);
             stats.host_kv_occupied_bytes = store.host_used();
+            stats.host_cache_pinned_bytes = store.host_held();
         }
         if constexpr (requires { Instance::kvmem_session_history; }) {
             if (options.kvmem.selected_tokens != 0 && reuse_prefixes) {
@@ -825,6 +829,7 @@ struct SequenceCore<Instance>::Impl {
         });
         std::lock_guard lock(stats_mutex);
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_held();
     }
 
     // A clean stop: what the sequences hold goes to the store, the store to the prefix cache file,
@@ -1225,6 +1230,7 @@ struct SequenceCore<Instance>::Impl {
         stats.state_h2d_count += 1;
         stats.state_h2d_bytes += *bytes;
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_held();
         return true;
     }
 
@@ -1382,7 +1388,13 @@ struct SequenceCore<Instance>::Impl {
             }
             try {
                 begin(request, *best);
-            } catch (...) { fail(request, std::current_exception()); }
+            } catch (...) {
+                const std::exception_ptr error = std::current_exception();
+                // An error of the round ends every request that holds a slot and clears its
+                // sequence: this one's too, however far it came.
+                if (!request_error(error)) { slots[*best].request = request; }
+                fail(request, error);
+            }
         }
     }
 

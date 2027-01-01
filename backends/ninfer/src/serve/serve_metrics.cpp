@@ -145,8 +145,8 @@ void append_context_cache(std::string& out, const ninfer::RuntimeStats& stats, b
     const char* occupancy = "ninfer:context_occupancy";
     append_family(out, occupancy, "gauge",
                   "Context-cache occupancy by pool: state slots, KV pages and KV tokens on the "
-                  "Device, state slots and KV bytes on the Host. An Engine without KV pages has "
-                  "only the KV tokens and the Host KV bytes.");
+                  "Device, state slots, KV bytes and pinned bytes on the Host. An Engine without "
+                  "KV pages has only the KV tokens, the Host KV bytes and the pinned bytes.");
     if (paged) {
         append_sample(out, occupancy, "pool=\"device_state_slots\"",
                       stats.device_state_occupied_slots);
@@ -160,6 +160,8 @@ void append_context_cache(std::string& out, const ninfer::RuntimeStats& stats, b
     append_value(out, occupancy, "pool=\"device_kv_tokens\"", kv_tokens);
     append_sample(out, occupancy, "pool=\"host_kv_bytes\"",
                   static_cast<std::uint64_t>(stats.host_kv_occupied_bytes));
+    append_sample(out, occupancy, "pool=\"host_pinned_bytes\"",
+                  static_cast<std::uint64_t>(stats.host_cache_pinned_bytes));
 }
 
 } // namespace

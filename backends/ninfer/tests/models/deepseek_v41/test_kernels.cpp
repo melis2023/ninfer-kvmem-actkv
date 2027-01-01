@@ -54,6 +54,7 @@
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "models/deepseek_v41/cpu_experts.h"
 #include "models/deepseek_v41/engram.h"
 #include "models/deepseek_v41/kernels.h"
@@ -1861,7 +1862,8 @@ void drafter(std::mt19937& rng) {
         double worst_score = 0.0;
         int top = 0;
         for (int v = 0; v < domain; ++v) {
-            worst_score = std::max(worst_score, std::fabs(row[v] - value(logits.data(), 4242, v)));
+            ninfer::test::keep_largest(worst_score,
+                                       std::fabs(row[v] - value(logits.data(), 4242, v)));
             if (row[v] > row[top]) { top = v; }
         }
         bool untouched = true;

@@ -1,4 +1,5 @@
 #include "guarded_main.h"
+#include "largest_error.h"
 #include "ninfer/engine.h"
 #include "runtime/engine/worker_fault.h"
 
@@ -80,7 +81,7 @@ void compare_scores(const std::vector<float>& baseline, const std::vector<float>
         require(std::isfinite(baseline[i]) && std::isfinite(candidate[i]),
                 "native streaming score is nonfinite");
         baseline_nll -= baseline[i]; candidate_nll -= candidate[i];
-        max_abs = std::max(max_abs, std::abs(double(baseline[i]) - candidate[i]));
+        ninfer::test::keep_largest(max_abs, std::abs(double(baseline[i]) - candidate[i]));
     }
     const double mean_delta = (candidate_nll - baseline_nll) / baseline.size();
     std::cout << label << " score targets=" << baseline.size() << " baseline_nll="
@@ -382,7 +383,7 @@ int run() {
             const auto disk = score(artifact, ExpertResidency::Disk, targets);
             double max_delta = 0, sum_delta = 0;
             for (std::size_t i = 0; i < targets; ++i) {
-                max_delta = std::max(max_delta, std::abs(double(resident[i]) - host[i]));
+                ninfer::test::keep_largest(max_delta, std::abs(double(resident[i]) - host[i]));
                 sum_delta += double(resident[i]) - host[i];
                 if (i < 8 || std::abs(double(resident[i]) - host[i]) > 1) {
                     std::cout << "score sample " << i << " resident=" << resident[i]

@@ -235,7 +235,7 @@ std::optional<GenerationRequest> drop_unavailable_constraints(const GenerationRe
     }
     const bool strict_tools =
         request.uses_tools() && std::any_of(request.tools.begin(), request.tools.end(),
-                                            [](const ToolDefinition& tool) { return tool.strict; });
+                                            [](const ToolDefinition& tool) { return tool.strict == true; });
     if (strict_tools) {
         if (!request.strict_tools_advisory && !unconstrained_response_format) {
             throw ApiException(ApiError{

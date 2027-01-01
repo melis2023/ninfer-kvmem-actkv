@@ -1,5 +1,6 @@
 #include "core/mapped_host_copy.h"
 
+#include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
 #include "core/device_poll.cuh"
@@ -11,11 +12,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <stdexcept>
-
-#ifndef _WIN32
-#include <unistd.h>
-#endif
 
 namespace ninfer {
 namespace {
@@ -43,10 +41,8 @@ struct CopySegment {
 constexpr int kCopyThreads = 256;
 // A block takes eight 16-byte words a thread of a pass over the widest segment.
 constexpr std::uint64_t kCopyBlockBytes = std::uint64_t(kCopyThreads) * 16 * 8;
-// A launch's blocks, except a wide call's (wide_blocks). On an RTX 4090 (PCIe 4.0 x16) 32 blocks at the greatest priority copied
-// pinned host memory at 26.1-26.3 GB/s beside kernels that kept every SM busy, the copy engine's
-// rate, and slowed those kernels by at most 1%; a row of 8 blocks for each of 512 segments slowed
-// them by 191%.
+// A launch's blocks. On an RTX 4090 (PCIe 4.0 x16) 32 blocks at the greatest priority copied pinned
+// host memory at 26.1-26.3 GB/s beside kernels that kept every SM busy, the copy engine's rate.
 constexpr std::uint64_t kCopyGridBlocks = 32;
 
 template <class Word>
@@ -83,36 +79,27 @@ __device__ void copy_segment(const CopySegment segment, std::uint64_t first, std
     for (std::uint64_t i = head + words * word + first; i < bytes; i += stride) { byte_at(i); }
 }
 
-// The grid's rows stride over the `count` segments.
-__global__ void __launch_bounds__(kCopyThreads)
-    copy_segments_kernel(const CopySegment* segments, unsigned count) {
-    const std::uint64_t first  = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::uint64_t stride = std::uint64_t(gridDim.x) * blockDim.x;
-    for (unsigned s = blockIdx.y; s < count; s += gridDim.y) {
-        copy_segment(segments[s], first, stride);
-    }
-}
-
 // A published list (SegmentCopies::publish): the host writes count and widest, then the request.
 // Each block of the launch that copies it writes when it ended, then that request in `done`; block
-// 0 also when it began.
+// 0 also when it began. The wait before that launch writes the request of an empty list in `empty`.
 struct PublishedList {
-    std::uint32_t request = 0;
-    std::uint32_t count   = 0;
-    std::uint64_t widest  = 0;
-    std::uint64_t started = 0;                // %globaltimer, nanoseconds
-    std::uint32_t zero    = 0;                // a request that is always 0 (the warm-up launch)
+    std::uint64_t request                = 0;
+    std::uint64_t widest                 = 0;
+    std::uint64_t started                = 0; // %globaltimer, nanoseconds
+    std::uint64_t empty                  = 0;
     std::uint64_t ended[kCopyGridBlocks] = {};
-    std::uint32_t done[kCopyGridBlocks]  = {};
+    std::uint64_t done[kCopyGridBlocks]  = {};
+    std::uint32_t count                  = 0;
+    std::uint32_t zero                   = 0; // a word that is always 0 (the warm-up launch)
 };
 
 // What wait_published_kernel saw published, for the copy kernel after it on the stream: in device
-// memory, so that the copy kernel's blocks read no host word before they copy. Request 0: nothing
-// to copy.
+// memory, so that the copy kernel's blocks read no host word before they copy. Count 0: nothing to
+// copy.
 struct PublishedHeader {
-    std::uint32_t request = 0;
-    std::uint32_t count   = 0;
+    std::uint64_t request = 0;
     std::uint64_t widest  = 0;
+    std::uint32_t count   = 0;
 };
 
 __device__ __forceinline__ std::uint64_t global_nanoseconds() {
@@ -121,42 +108,49 @@ __device__ __forceinline__ std::uint64_t global_nanoseconds() {
     return now;
 }
 
-// Waits until request `*request` (0: none) is published, and hands the copy kernel its request,
-// count and widest segment (request 0 for an empty list): one thread, so that neither its blocks
-// nor its reads of the host's words take from the kernels beside it.
-__global__ void wait_published_kernel(PublishedList* list, const std::uint32_t* request,
-                                      PublishedHeader* header) {
-    const std::uint32_t wanted = *static_cast<const volatile std::uint32_t*>(request);
-    if (wanted == 0) {
-        header->request = 0;
+// Waits until request `*word * stride + index` (none where the word is 0) is published, and hands
+// the copy kernel its request, count and widest segment: one thread, so that neither its blocks nor
+// its reads of the host's words take from the kernels beside it.
+__global__ void wait_published_kernel(PublishedList* list, const std::uint32_t* word,
+                                      std::uint32_t stride, std::uint32_t index,
+                                      PublishedHeader* header, std::uint64_t limit_ns) {
+    const std::uint32_t asked = *static_cast<const volatile std::uint32_t*>(word);
+    if (asked == 0) {
+        header->count = 0;
         return;
     }
-    cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system> published(list->request);
-    while (published.load(cuda::memory_order_acquire) != wanted) { core::device_poll_pause(256); }
+    const std::uint64_t wanted = std::uint64_t(asked) * stride + index;
+    cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system> published(list->request);
+    core::HostAnswerWait wait(limit_ns);
+    while (published.load(cuda::memory_order_acquire) != wanted) { wait.pause(256); }
     const std::uint32_t count = list->count;
-    header->request           = count == 0 ? 0 : wanted;
+    header->request           = wanted;
     header->count             = count;
     header->widest            = list->widest;
+    if (count == 0) {
+        cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>(list->empty)
+            .store(wanted, cuda::memory_order_release);
+    }
 }
 
 // Copies the segments of the request that wait_published_kernel saw published (`header`): the
-// grid's blocks form as many rows of the widest segment's columns as the list fills, as a
-// SegmentCopies launch does. The blocks read no host word before they copy: on an RTX 5090, while
-// a kernel beside them read Qwen4-35B-A3B's host experts, a launch that read its request, count and
-// widest from the host took 15-19 us with nothing to copy.
+// grid's blocks form as many rows of the widest segment's columns as the list fills. The blocks
+// read no host word before they copy: on an RTX 5090, while a kernel beside them read
+// Qwen4-35B-A3B's host experts, a launch that read its request, count and widest from the host took
+// 15-19 us with nothing to copy.
 __global__ void __launch_bounds__(kCopyThreads)
     copy_published_kernel(const CopySegment* segments, PublishedList* list,
                           const PublishedHeader* header) {
-    __shared__ std::uint32_t wanted, count;
-    __shared__ std::uint64_t widest;
+    __shared__ std::uint64_t wanted, widest;
+    __shared__ std::uint32_t count;
     if (threadIdx.x == 0) {
         wanted = header->request;
         count  = header->count;
         widest = header->widest;
-        if (wanted != 0 && blockIdx.x == 0) { list->started = global_nanoseconds(); }
+        if (count != 0 && blockIdx.x == 0) { list->started = global_nanoseconds(); }
     }
     __syncthreads();
-    if (wanted == 0) { return; }
+    if (count == 0) { return; }
     const std::uint64_t blocks = gridDim.x;
     const std::uint64_t spans  = (widest + kCopyBlockBytes - 1) / kCopyBlockBytes;
     const std::uint64_t columns = spans < 1 ? 1 : spans > blocks ? blocks : spans;
@@ -173,25 +167,30 @@ __global__ void __launch_bounds__(kCopyThreads)
     __syncthreads();
     if (threadIdx.x == 0) {
         list->ended[blockIdx.x] = global_nanoseconds();
-        cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>(list->done[blockIdx.x])
+        cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>(list->done[blockIdx.x])
             .store(wanted, cuda::memory_order_release);
     }
 }
 
 } // namespace
 
-bool serialized_copy_queue() noexcept {
-#ifdef _WIN32
-    return true;
-#else
-    // WSL2 reaches the GPU through the dxgkrnl device; a native Linux driver has no such node.
-    static const bool wsl = ::access("/dev/dxg", F_OK) == 0;
-    return wsl;
-#endif
+void copy_from_mapped(void* destination, const void* source, std::size_t bytes,
+                      cudaStream_t stream) {
+    if (bytes == 0) { return; }
+    const auto blocks = static_cast<unsigned>(std::min((bytes - 1) / kThreads + 1, kMaximumBlocks));
+    copy_mapped_bytes<<<blocks, kThreads, 0, stream>>>(
+        static_cast<unsigned char*>(destination), static_cast<const unsigned char*>(source), bytes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void load_mapped_copy() {
+    cudaFuncAttributes attributes;
+    CUDA_CHECK(cudaFuncGetAttributes(&attributes, copy_mapped_bytes));
 }
 
 MappedHostBuffer::MappedHostBuffer(std::size_t bytes) : size_(bytes) {
     if (bytes == 0) { throw std::invalid_argument("MappedHostBuffer size must be nonzero"); }
+    load_mapped_copy();
     CUDA_CHECK(cudaHostAlloc(&data_, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
 }
 
@@ -206,94 +205,74 @@ void MappedHostBuffer::copy_to_device(void* destination, std::size_t bytes,
     if (destination == nullptr) { throw std::invalid_argument("mapped host copy has no target"); }
     void* source = nullptr;
     CUDA_CHECK(cudaHostGetDevicePointer(&source, data_, 0));
-    const auto blocks =
-        static_cast<unsigned>(std::min((bytes - 1) / kThreads + 1, kMaximumBlocks));
-    copy_mapped_bytes<<<blocks, kThreads, 0, stream>>>(
-        static_cast<unsigned char*>(destination), static_cast<const unsigned char*>(source), bytes);
-    CUDA_CHECK(cudaGetLastError());
+    copy_from_mapped(destination, source, bytes, stream);
 }
 
-bool copy_kernel_default(bool device_waits, bool branches) {
+bool constrained_expert_copies(int compute_capability) noexcept {
+    // Before Ampere CUDA exposes no separate copy connection limit. Even with the default
+    // connections a replay stalled during decode on Turing. Keep the exchange in the graph
+    // so the service cannot wait for a copy queued behind the device's wait for the service.
+    if (compute_capability < 80 || serialized_copy_queue()) { return true; }
+    // A reduced connection limit can also put the two streams on one queue.
+    const auto reduced = [](const char* name) {
+        const char* value = std::getenv(name);
+        if (value == nullptr) { return false; }
+        char* end = nullptr;
+        const long count = std::strtol(value, &end, 10);
+        return *end == '\0' && count > 0 && count < 8;
+    };
+    return reduced("CUDA_DEVICE_MAX_CONNECTIONS") || reduced("CUDA_DEVICE_MAX_COPY_CONNECTIONS");
+}
+
+bool constrained_expert_copies(const DeviceContext& device) {
+    for (std::size_t i = 0; i < device.size(); ++i) {
+        if (constrained_expert_copies(device.rank(i).compute_capability())) { return true; }
+    }
+    return false;
+}
+
+bool copy_kernel_default(bool device_waits, bool constrained, bool branches) {
     const char* value = std::getenv("NINFER_MISS_COPY_KERNEL");
     if (value != nullptr && (value[0] == '0' || value[0] == '1') && value[1] == '\0') {
         return value[0] == '1';
     }
-    return device_waits && (branches || serialized_copy_queue());
+    return device_waits && (branches || constrained);
 }
 
-cudaStream_t create_copy_stream(bool kernel) {
+cudaStream_t create_copy_stream() {
     int least    = 0;
     int greatest = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
     cudaStream_t stream = nullptr;
-    CUDA_CHECK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking,
-                                            kernel ? greatest : least));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&stream, cudaStreamNonBlocking, least));
     return stream;
 }
 
 SegmentCopies::SegmentCopies(cudaStream_t stream, std::size_t capacity)
-    : stream_(stream), capacity_(capacity),
+    : capacity_(capacity),
       segments_(std::make_unique<PinnedHostBuffer>(capacity * sizeof(CopySegment))),
       published_(std::make_unique<PinnedHostBuffer>(sizeof(PublishedList))),
       header_(std::make_unique<DeviceBuffer>(sizeof(PublishedHeader))) {
     if (capacity == 0) { throw std::invalid_argument("SegmentCopies capacity must be nonzero"); }
     ::new (published_->data()) PublishedList();
     header_->fill(0);
-    int device = 0, processors = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    CUDA_CHECK(cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device));
-    wide_blocks_ = std::uint32_t(std::max(4, processors / 8));
-    copy_segments_kernel<<<1, kCopyThreads, 0, stream_>>>(
-        static_cast<const CopySegment*>(segments_->data()), 0);
     // Every kernel loads now: a lazy load while a graph waits on the device could wait for it.
-    launch_published(stream_, &static_cast<PublishedList*>(published_->data())->zero);
-    CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(ninfer::wait_for_stream(stream_));
+    launch_published(stream, &static_cast<PublishedList*>(published_->data())->zero);
+    CUDA_CHECK(ninfer::wait_for_stream(stream));
 }
 
 SegmentCopies::~SegmentCopies() = default;
 
 void SegmentCopies::queue(void* target, const void* source, std::uint64_t bytes) {
     if (bytes == 0) { return; }
-    if (count_ == capacity_) { drain(); }
+    if (count_ == capacity_) { throw std::length_error("SegmentCopies: the list is full"); }
     static_cast<CopySegment*>(segments_->data())[count_++] = CopySegment{
         static_cast<std::byte*>(target), static_cast<const std::byte*>(source), bytes};
     widest_ = std::max(widest_, bytes);
 }
 
-void SegmentCopies::launch(bool wide) {
-    const std::size_t count = count_ - launched_;
-    if (count == 0) { return; }
-    const std::uint64_t blocks = wide ? wide_blocks_ : kCopyGridBlocks;
-    // Columns for the widest segment, rows for the rest of the grid.
-    const auto columns = std::clamp<std::uint64_t>(
-        (widest_ + kCopyBlockBytes - 1) / kCopyBlockBytes, 1, blocks);
-    const auto rows = std::clamp<std::uint64_t>(blocks / columns, 1, count);
-    copy_segments_kernel<<<dim3(unsigned(columns), unsigned(rows)), kCopyThreads, 0, stream_>>>(
-        static_cast<const CopySegment*>(segments_->data()) + launched_, unsigned(count));
-    CUDA_CHECK(cudaGetLastError());
-    launched_ = count_;
-    widest_   = 0;
-}
-
-void SegmentCopies::drain() {
-    launch();
-    CUDA_CHECK(ninfer::wait_for_stream(stream_));
-    restart();
-}
-
-void SegmentCopies::restart() noexcept { count_ = launched_ = 0; }
-
-void SegmentCopies::restart_if_idle() {
-    if (count_ == 0 || launched_ != count_) { return; }
-    const cudaError_t status = cudaStreamQuery(stream_);
-    if (status == cudaErrorNotReady) { return; }
-    CUDA_CHECK(status);
-    restart();
-}
-
-void SegmentCopies::discard() noexcept {
-    count_  = launched_;
+void SegmentCopies::restart() noexcept {
+    count_  = 0;
     widest_ = 0;
 }
 
@@ -301,34 +280,45 @@ std::size_t SegmentCopies::pinned_bytes() const noexcept {
     return segments_->size() + published_->size();
 }
 
-void SegmentCopies::publish(std::uint32_t request) noexcept {
+void SegmentCopies::publish(std::uint64_t request) noexcept {
     auto* list   = static_cast<PublishedList*>(published_->data());
     list->count  = std::uint32_t(count_);
     list->widest = widest_;
-    launched_    = count_;
-    widest_      = 0;
-    cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>(list->request)
+    cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>(list->request)
         .store(request, cuda::memory_order_release);
 }
 
-void SegmentCopies::launch_published(cudaStream_t stream, const std::uint32_t* request) const {
+void SegmentCopies::launch_published(cudaStream_t stream, const std::uint32_t* word,
+                                     std::uint32_t stride, std::uint32_t index) const {
     auto* list = static_cast<PublishedList*>(published_->data());
     auto* header = static_cast<PublishedHeader*>(header_->p);
-    wait_published_kernel<<<1, 1, 0, stream>>>(list, request, header);
+    wait_published_kernel<<<1, 1, 0, stream>>>(list, word, stride, index, header,
+                                               host_answer_limit_ns());
     copy_published_kernel<<<unsigned(kCopyGridBlocks), kCopyThreads, 0, stream>>>(
         static_cast<const CopySegment*>(segments_->data()), list, header);
     CUDA_CHECK(cudaGetLastError());
 }
 
+bool SegmentCopies::taken(std::uint64_t request) const noexcept {
+    auto* list         = static_cast<PublishedList*>(published_->data());
+    const auto written = [request](std::uint64_t& word) {
+        return cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>(word).load(
+                   cuda::memory_order_acquire) == request;
+    };
+    // The published count: the list may already be filling again.
+    if (list->count == 0) { return written(list->empty); }
+    return std::all_of(std::begin(list->done), std::end(list->done), written);
+}
+
 double SegmentCopies::published_microseconds() const noexcept {
     auto* list = static_cast<PublishedList*>(published_->data());
-    const std::uint32_t request =
-        cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>(list->request)
+    const std::uint64_t request =
+        cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>(list->request)
             .load(cuda::memory_order_relaxed);
     std::uint64_t ended = 0;
     for (std::size_t b = 0; b < kCopyGridBlocks; ++b) {
-        const std::uint32_t done =
-            cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system>(list->done[b])
+        const std::uint64_t done =
+            cuda::atomic_ref<std::uint64_t, cuda::thread_scope_system>(list->done[b])
                 .load(cuda::memory_order_acquire);
         if (request == 0 || done != request) { return -1; }
         ended = std::max(ended, list->ended[b]);

@@ -411,6 +411,15 @@ gguf::GgmlType gguf_type(QType format) {
     case QType::GGUF_Q1_0: return gguf::GgmlType::Q1_0;
     case QType::GGUF_Q4_1: return gguf::GgmlType::Q4_1;
     case QType::GGUF_Q5_1: return gguf::GgmlType::Q5_1;
+    case QType::GGUF_TQ2_T: return gguf::GgmlType::TQ2_T;
+    case QType::GGUF_TQK6: return gguf::GgmlType::TQK6;
+    case QType::GGUF_TQK7: return gguf::GgmlType::TQK7;
+    case QType::GGUF_TQP5: return gguf::GgmlType::TQP5;
+    case QType::GGUF_TQP6: return gguf::GgmlType::TQP6;
+    case QType::GGUF_TQP7: return gguf::GgmlType::TQP7;
+    case QType::GGUF_T3_2:
+        return gguf::GgmlType::T3_2;
+    case QType::GGUF_TQ1_G: return gguf::GgmlType::TQ1_G;
     default: break;
     }
     throw std::invalid_argument("gguf: not a GGUF block format");

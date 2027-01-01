@@ -786,7 +786,7 @@ int test_tools() {
     body["tools"] = Json::array({function_tool("weather", true)});
     const OpenAIChatRequest strict_tools = parse(body);
     failures += check(
-        strict_tools.generation.tools.size() == 1 && strict_tools.generation.tools[0].strict &&
+        strict_tools.generation.tools.size() == 1 && strict_tools.generation.tools[0].strict == true &&
             prompt(strict_tools.generation).options.tool_jsons[0].find("\"strict\":true") !=
                 std::string::npos,
         "a strict tool did not reach the prompt as strict");
@@ -795,6 +795,28 @@ int test_tools() {
     failures += check(advisory && prompt(*advisory).options.tool_jsons[0].find(
                                       "\"strict\":false") != std::string::npos,
                       "a strict tool was refused instead of advisory without grammar masks");
+    {
+        // --strict-tools reaches the prompt beside tools only, and a tool without the flag stays
+        // apart from one that says false, which `all` covers.
+        ServeOptions server;
+        server.strict_tools = ninfer::StrictTools::All;
+        const auto made     = [&](const Json& request) {
+            const GenerationRequest generation = parse(request).generation;
+            return to_prompt_input(generation, resolve_prompt_semantics(generation, server), {});
+        };
+        Json unsaid = body;
+        unsaid["tools"][0]["function"].erase("strict");
+        const auto strict_by_default = made(unsaid);
+        failures += check(strict_by_default.options.strict_tools == ninfer::StrictTools::All &&
+                              strict_by_default.options.tool_jsons[0].find("strict") ==
+                                  std::string::npos &&
+                              prompt(parse(unsaid).generation).options.strict_tools ==
+                                  ninfer::StrictTools::Declared,
+                          "--strict-tools did not reach a tool without strict");
+        unsaid["tool_choice"] = "none";
+        failures += check(made(unsaid).options.strict_tools == ninfer::StrictTools::Declared,
+                          "--strict-tools reached a request without tools");
+    }
     body["tools"] = Json::array({Json{{"type", "custom"},
                                       {"custom",
                                        Json{{"name", "shell"},
@@ -883,7 +905,7 @@ int test_tools() {
     failures += check(
         ordered_prompt.options.tool_jsons.size() == 1 &&
             ordered_prompt.options.tool_jsons.front() ==
-                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}},"strict":false}})",
+                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}})",
         "OpenAI Chat changed tool-schema member order before PromptInput");
     return failures;
 }

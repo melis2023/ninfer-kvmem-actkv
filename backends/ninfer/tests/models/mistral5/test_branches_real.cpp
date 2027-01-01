@@ -13,6 +13,7 @@
 #include "core/device.h"
 #include "models/mistral5/executor.h"
 #include "../real_test_env.h"
+#include "largest_error.h"
 #include "real_load.h"
 
 #include <cuda_bf16.h>
@@ -62,7 +63,7 @@ double largest_difference(const std::vector<float>& a, const std::vector<float>&
                           std::int32_t domain) {
     double worst = 0;
     for (std::int32_t i = 0; i < domain; ++i) {
-        worst = std::max(worst, double(std::fabs(a[std::size_t(i)] - b[std::size_t(i)])));
+        ninfer::test::keep_largest(worst, double(std::fabs(a[std::size_t(i)] - b[std::size_t(i)])));
     }
     return worst;
 }

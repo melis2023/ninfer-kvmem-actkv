@@ -66,12 +66,13 @@ AttentionConfig attention(const Json& value) {
 }
 
 RopeConfig rope(const Json& value, std::uint32_t head_dim) {
-    require_members(value, {"rope_theta", "partial_rotary_factor", "mrope_section"}, {},
-                    "text RoPE");
+    require_members(value, {"rope_theta", "partial_rotary_factor", "mrope_section"},
+                    {"yarn_factor"}, "text RoPE");
     RopeConfig out;
     out.rope_theta            = positive_float(value, "rope_theta");
     out.partial_rotary_factor = positive_float(value, "partial_rotary_factor");
     if (out.partial_rotary_factor > 1) { throw ArtifactError("partial_rotary_factor exceeds one"); }
+    if (value.contains("yarn_factor")) { out.yarn_factor = positive_float(value, "yarn_factor"); }
     out.rotary_dim = static_cast<std::uint32_t>(double(head_dim) * out.partial_rotary_factor);
     if (!out.rotary_dim || out.rotary_dim % 2) {
         throw ArtifactError("rotary dimension must be positive and even");

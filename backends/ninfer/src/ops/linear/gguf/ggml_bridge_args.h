@@ -26,6 +26,13 @@ struct MoeTable {
     bool a4 = false;
 };
 
+// Whether a dense matrix product of `columns` columns with weights of `type` takes an activation
+// with one scale per 128 values (set_matrix_shared_scales) on the current device: more than 64
+// columns (narrower tiles gain nothing), the integer tensor cores of Turing and newer, every block
+// type but Q2_K, IQ1_M, MXFP4 and NVFP4. Products share an activation where this and their
+// matrix_activation_layout() agree.
+[[nodiscard]] bool matrix_shares_scales(GgmlType type, int columns);
+
 enum class Epilogue : int {
     Store,       // out = y
     Accumulate,  // out = out + y
@@ -64,16 +71,32 @@ struct MoeRouting {
 struct MoeDecodeRecord {
     // The slot's expert and the id set it came from (0: ids_a, 1: ids_b), with that expert's
     // pairs in ascending order and their tokens; n == 0 when the slot is negative in its set or
-    // repeats an earlier slot's expert.
-    std::int32_t expert = -1, n = 0, source = 0, reserved = 0;
+    // repeats an earlier slot's expert. A wide call (MoeDecodePlace) lists its records without
+    // gaps, an expert's pairs in records of eight, `first` the pairs of the records before.
+    std::int32_t expert = -1, n = 0, source = 0, first = 0;
     std::int32_t pairs[8] = {}, columns[8] = {};
 };
+
+// A wide call's pairs in the order of its records, pair `first + j` of a record at that place: the
+// pair, and expert << 8 | j << 4 | n of its record. Places past the last pair hold pair -1.
+struct MoeDecodePlace {
+    std::int32_t pair, entry;
+};
+
+// The most tokens of a wide call.
+inline constexpr int kMoeDecodeWideTokens = 32;
 struct MoeDecodePrepArgs {
     const __nv_bfloat16* m = nullptr; // BF16 [tokens][k]
     int k = 2560, tokens   = 0;
     const std::int32_t* ids = nullptr; // [slots], the first stage's set (ids_a); none at 0 slots
     int slots = 0, per_token = 10;
     MoeDecodeRecord* records = nullptr; // [slots]
+    // When given, the call is a wide one of up to kMoeDecodeWideTokens tokens.
+    MoeDecodePlace* places = nullptr; // [slots]
+    // A wide call's shared expert, when given: every token's pair with expert 0, in records of
+    // eight, as a call of one expert a token lists them.
+    MoeDecodeRecord* shared_records = nullptr; // [(tokens + 7) / 8]
+    MoeDecodePlace* shared_places   = nullptr; // [tokens]
     // The inputs as `type`'s up kernel reads them: q8_1 values [tokens][k], (d, sum) and the
     // integer sum of every 32 values [tokens][k / 32].
     std::int8_t* qs          = nullptr;
@@ -110,6 +133,8 @@ struct MoeDecodeUpArgs {
     half2* middle_ds               = nullptr;
     int* middle_qsum               = nullptr;
     bool middle_transposed         = false;
+    // The quantized middles go to their pairs' places (MoeDecodePlace) in place of their pairs.
+    bool middle_places             = false;
     unsigned int* group_done       = nullptr;
     // Scanning `ids` or grouped, a block row also lists its slot in `write_records` as
     // `record_source`: the first stage (0) every slot, the second (1) the slots it serves.
@@ -147,6 +172,10 @@ struct MoeDecodeDownArgs {
     // FP32 [experts][3] by expert id when given, NVFP4 matrices only: a down sum is multiplied by
     // entry 2 before its weight.
     const float* scales = nullptr;
+    // A wide call's places, by which `qs`, `ds` and `qsum` hold its quantized middles. A block
+    // takes the records that begin in `part` places at a time (moe_decode_down sets it).
+    const MoeDecodePlace* places = nullptr;
+    int part                     = 0;
 };
 
 } // namespace ninfer::ops::gguf

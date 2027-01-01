@@ -1,4 +1,5 @@
 #include "core/disk_kv_bridge.h"
+#include "models/qwen3_5/program/storage/disk_branch_read.h"
 
 #include <algorithm>
 #include <chrono>
@@ -76,6 +77,68 @@ int main() {
         const auto root = std::filesystem::temp_directory_path() /
                           ("ninfer_disk_kv_bridge_" + std::to_string(std::random_device{}()));
         std::filesystem::remove_all(root);
+        for (const auto backend : {std::size_t{0}, kBackend}) {
+            auto geometry = options(root / (backend ? "paired" : "text"));
+            geometry.backend_page_stride = backend;
+            geometry.bundles_per_image = 16;
+            DiskKVBridge bridge(geometry);
+            const auto main = bridge.slot_count(DiskKVKind::MainKV);
+            const auto other = bridge.slot_count(DiskKVKind::BackendKV);
+            const auto images = bridge.slot_count(DiskKVKind::StateImage);
+            const auto bytes = [](std::size_t count, std::size_t stride) {
+                return count ? count * ninfer::DiskKVStore::slot_pitch(stride) +
+                               ninfer::DiskKVStore::kTrailerSize : 0U;
+            };
+            const auto used = bytes(main, kMain) + bytes(other, backend) + bytes(images, kState);
+            check(main && other == (backend ? main : 0U) && used <= geometry.capacity_bytes &&
+                      images > 0 && main >= images * geometry.bundles_per_image &&
+                      main < (images + 1U) * geometry.bundles_per_image + kState / kMain + 1U &&
+                      geometry.capacity_bytes - used < ninfer::DiskKVStore::slot_pitch(kMain) +
+                          (backend ? ninfer::DiskKVStore::slot_pitch(backend) : 0U),
+                  "the budget must fit complete page bundles and use the image geometry");
+        }
+        {
+            using Read = ninfer::models::qwen3_5::detail::DiskBranchRead;
+            DiskKVBridge bridge(options(root / "fallback"));
+            const auto deadline = Read::Clock::now() + std::chrono::seconds(10);
+            const auto main = page(kMain, 5);
+            const auto backend = page(kBackend, 6);
+            const auto state = page(kState, 7);
+            const auto short_key = id(101, 64);
+            const auto long_key = id(102, 128);
+            for (const auto& key : {short_key, long_key}) {
+                check(bridge.spill_page_sync(key, DiskKVKind::MainKV, main) &&
+                          bridge.spill_page_sync(key, DiskKVKind::StateImage, state),
+                      "cannot prepare disk fallback");
+            }
+            check(bridge.spill_page_sync(short_key, DiskKVKind::BackendKV, backend),
+                  "cannot prepare shorter backend path");
+            Read read;
+            read.main = kMain;
+            read.backend = kBackend;
+            read.image_bytes = kState;
+            std::vector<std::byte> first(kMain + kBackend), second(first.size()), image(kState);
+            read.pages = {first.data(), second.data()};
+            read.backend_offset = kMain;
+            read.image = image.data();
+            read.expires = deadline;
+            read.keys = {{}, short_key, long_key};
+            read.candidates = {{long_key, deadline}, {short_key, deadline}};
+            read.run(bridge);
+            check(read.frontier == 64 && read.complete == 1 &&
+                      std::memcmp(read.pages[0], main.data(), kMain) == 0 &&
+                      std::memcmp(read.pages[0] + kMain, backend.data(), kBackend) == 0 &&
+                      std::memcmp(read.image, state.data(), kState) == 0,
+                  "missing backend page must fall back to a complete shorter checkpoint");
+            std::stop_source stop;
+            stop.request_stop();
+            read.next = 0;
+            read.run(bridge, stop.get_token());
+            check(read.frontier == 0 && read.next == 0, "a cancelled request started a disk read");
+            read.expires = Read::Clock::now();
+            read.run(bridge);
+            check(read.frontier == 0 && read.next == 0, "an expired read published a checkpoint");
+        }
         const auto main_page  = page(kMain, 1);
         const auto state_page = page(kState, 2);
         const auto tail_page  = page(kMain, 3);

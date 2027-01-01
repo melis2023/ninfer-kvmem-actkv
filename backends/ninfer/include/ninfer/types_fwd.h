@@ -72,6 +72,7 @@ enum class QsaIndexerDtype : std::uint8_t;
 struct EngineOptions;
 
 // ninfer/request.h
+enum class StrictTools : std::uint8_t;
 enum class SamplingMode : std::uint8_t;
 struct SamplingPreset;
 struct ModelSamplingDefaults;

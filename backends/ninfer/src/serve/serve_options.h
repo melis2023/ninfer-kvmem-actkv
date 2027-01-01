@@ -280,6 +280,9 @@ struct ServeOptions {
     // --unconstrained-response-format: without structured_output, generate a JSON or JSON Schema
     // request unconstrained instead of refusing it, for clients that always send a format.
     bool unconstrained_response_format = false;
+    // --strict-tools: the tools whose arguments stay under their schema without asking for it, for
+    // clients that never send `strict` or send false on every tool; needs structured_output.
+    ninfer::StrictTools strict_tools = ninfer::StrictTools::Declared;
     // --no-structured-output-instruction: a request with a response format keeps its messages as
     // sent, without the leading format instruction; the token grammar alone enforces the format.
     bool structured_output_instruction = true;

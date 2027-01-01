@@ -3,7 +3,9 @@
 #include "core/peer_preflight.h"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
+#include <cstddef>
 #include <fstream>
 #include <set>
 #include <utility>
@@ -144,6 +146,42 @@ GpuSocketScope::GpuSocketScope(int device) {
 GpuSocketScope::~GpuSocketScope() {
 #ifdef __linux__
     if (!previous_.empty()) { (void)move_thread(previous_); }
+#endif
+}
+
+std::vector<std::vector<int>> cpus_by_node(std::string_view sysfs_root,
+                                           std::span<const int> allowed) {
+    const std::string nodes = std::string(sysfs_root) + "/devices/system/node/";
+    std::vector<std::vector<int>> out;
+    for (const int node : read_cpu_list(nodes + "online")) {
+        std::vector<int> cpus = read_cpu_list(nodes + "node" + std::to_string(node) + "/cpulist");
+        std::erase_if(cpus, [&](int cpu) {
+            return std::ranges::find(allowed, cpu) == allowed.end();
+        });
+        if (!cpus.empty()) { out.push_back(std::move(cpus)); }
+    }
+    return out;
+}
+
+NodeTurns::NodeTurns() {
+#ifdef __linux__
+    previous_ = thread_cpus();
+    nodes_    = cpus_by_node("/sys", previous_);
+    if (nodes_.size() < 2) { nodes_.clear(); }
+#endif
+}
+
+NodeTurns::~NodeTurns() {
+#ifdef __linux__
+    if (!nodes_.empty()) { (void)move_thread(previous_); }
+#endif
+}
+
+void NodeTurns::next() {
+#ifdef __linux__
+    // Small blocks go around the nodes too.
+    static std::atomic<std::size_t> turn{0};
+    if (!nodes_.empty()) { (void)move_thread(nodes_[turn++ % nodes_.size()]); }
 #endif
 }
 

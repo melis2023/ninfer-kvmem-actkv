@@ -6,7 +6,8 @@
 
 #include <cuda_fp8.h>
 
-#if defined(NINFER_SM86_SERVES_SM89) && !defined(NINFER_SM89_IMAGE) && defined(__CUDA_ARCH__) &&    \
+#if defined(NINFER_SM86_SERVES_SM89) && !defined(NINFER_SM89_IMAGE) && defined(__CUDA_ARCH__) &&   \
     __CUDA_ARCH__ == 860
-#    error "Add this unit to its target's ninfer_cuda_fp8_units() pattern (cmake/NinferTargets.cmake)"
+#    error                                                                                         \
+        "Add this unit to its target's ninfer_cuda_fp8_units() pattern (cmake/NinferTargets.cmake)"
 #endif

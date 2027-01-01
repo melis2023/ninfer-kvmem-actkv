@@ -375,11 +375,13 @@ int run_tests() {
         const auto hybrid = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
             "--expert-residency", "host", "--expert-dma-share", share,
             "--expert-cpu-threads", "8", "--expert-cache-adaptive",
-            "--expert-profile", "routes.json", "--expert-profile-out", "recorded.json"});
+            "--expert-profile", "routes.json", "--expert-profile-out", "recorded.json",
+            "--expert-map", "experts.map"});
         failures += check(hybrid.hybrid_experts.dma_share == std::stof(share) &&
             hybrid.hybrid_experts.cpu_threads == 8 && hybrid.hybrid_experts.adaptive_cache &&
             hybrid.hybrid_experts.routing_profile == "routes.json" &&
-            hybrid.hybrid_experts.record_profile == "recorded.json",
+            hybrid.hybrid_experts.record_profile == "recorded.json" &&
+            hybrid.hybrid_experts.map == "experts.map",
             "CLI did not preserve the native hybrid configuration");
     }
     {

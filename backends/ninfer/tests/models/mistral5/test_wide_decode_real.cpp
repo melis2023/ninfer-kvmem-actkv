@@ -6,6 +6,7 @@
 #include "models/mistral5/executor.h"
 #include "../real_test_env.h"
 #include "../wide_decode_check.h"
+#include "largest_error.h"
 #include "real_load.h"
 
 #include <algorithm>
@@ -150,7 +151,7 @@ int main() {
                 for (std::size_t j = 0; j < steps; ++j) {
                     const std::size_t at = (round * count + i) * steps + j;
                     same += together.first[at] == alone.first[round * steps + j];
-                    apart = std::max(
+                    ninfer::test::keep_largest(
                         apart, std::fabs(together.second[at] - alone.second[round * steps + j]));
                 }
             }

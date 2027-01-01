@@ -4,12 +4,15 @@ if(NINFER_WINDOWS_KERNEL_DLL)
   add_library(ninfer_device_tier OBJECT "${CMAKE_CURRENT_LIST_DIR}/common/device_tier.cu")
   ninfer_internal_includes(ninfer_device_tier)
   ninfer_cuda_archive(ninfer_device_tier)
-  add_library(ninfer_device_route OBJECT "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp")
+  add_library(ninfer_device_route OBJECT
+    "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/common/bf16_lt.cpp")
   ninfer_internal_includes(ninfer_device_route)
-  target_link_libraries(ninfer_device_route PRIVATE ${NINFER_CUDART_TARGET})
+  target_link_libraries(ninfer_device_route PRIVATE ${NINFER_CUDART_TARGET} ${NINFER_CUBLAS_TARGET})
 else()
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/common/bf16_lt.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/common/device_tier.cu")
 endif()
 
@@ -73,6 +76,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/scalar.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/scatter.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/wrapper/sigmoid_mul.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/rotation/hadamard_mix.cu"
   "${CMAKE_CURRENT_LIST_DIR}/hyper_connection/hyper_connection.cu"
   "${CMAKE_CURRENT_LIST_DIR}/hyper_connection/coded_read.cu"
   "${CMAKE_CURRENT_LIST_DIR}/hyper_connection/prompt_read.cu"
@@ -92,6 +96,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_bf16.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/expert_sum.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_gguf.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/moe_experts/expert_rotation.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_experts_nvfp4_tc.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_latent_gguf.cu"
   "${CMAKE_CURRENT_LIST_DIR}/moe_experts/moe_expert_prefetch.cu"

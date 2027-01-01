@@ -11,6 +11,7 @@
 #include "ninfer/engine_options.h"
 #include "ninfer/observability/snapshot.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -36,9 +37,13 @@ struct RopeScalingPlan {
 
 inline constexpr std::uint32_t kRopePositionExtension = 4;
 
+// `checkpoint_factor`: the YaRN factor of a model whose own configuration scales its rotation
+// (Agnes-3.1-Pro). It applies at every length, unless --rope-yarn-factor names another one,
+// --rope-yarn's window needs a larger one, or --rope-scaling-factor interpolates instead.
 inline RopeScalingPlan resolve_rope_scaling(const EngineOptions& options,
                                             std::uint32_t native_context,
-                                            const RopeScalingSupport& support) {
+                                            const RopeScalingSupport& support,
+                                            float checkpoint_factor = 1.0F) {
     if (native_context == 0) {
         throw std::invalid_argument("the model's native window is unknown");
     }
@@ -60,11 +65,12 @@ inline RopeScalingPlan resolve_rope_scaling(const EngineOptions& options,
         plan.summary.native_context       = threshold;
         return plan;
     }
-    float factor = 1.0F;
+    float factor = checkpoint_factor;
     if (options.rope_yarn_factor > 1.0F) {
         factor = options.rope_yarn_factor;
     } else if (options.rope_yarn && options.max_context > native_context) {
-        factor = static_cast<float>(options.max_context) / static_cast<float>(native_context);
+        factor = std::max(factor, static_cast<float>(options.max_context) /
+                                      static_cast<float>(native_context));
     }
     if (factor > static_cast<float>(kRopePositionExtension)) {
         throw std::invalid_argument(

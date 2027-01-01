@@ -19,7 +19,7 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
 - **The weights stay the GGUF's blocks.** Every matrix keeps its ggml format (UD-Q4_K_XL mixes Q8_0,
   Q6_K, Q5_K, Q4_K, IQ4_XS and IQ3_S), imported row for row without requantization and multiplied by
   the GGUF kernels: vector kernels for up to eight tokens and, for host or disk experts the device
-  cache does not hold entirely, for decode and verification calls of 9 to 64 while the CPU computes
+  cache does not hold entirely, for decode and verification calls and short prompts of 9 to 64 while the CPU computes
   a share of the misses (the default), otherwise where they are no slower ([GGUF
   products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)), integer matrix kernels for prompt chunks and other
   wider calls, the expert products over the routed experts only. The router, norms and sinks are
@@ -30,7 +30,9 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   eight warps are the eight query heads of a KV head reading each key tile once, merged with the
   sinks in a second pass. The sliding blocks keep a ring of 768 positions per sequence in F16, the
   full-attention blocks every position, in F16 or in a quantized `--kv-dtype` format
-  ([below](#kv-cache)).
+  ([below](#kv-cache)). Full and sliding layers use the same fixed F16 prompt buffers in stream order.
+  The larger of the two spans determines their size. A full buffer that grows with the
+  context keeps separate storage because the window needs all its slots from the first chunk.
 - **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2048
   tokens (1024 or 512 on a card without room for them), prefix reuse across turns and requests
   with host-memory images ([below](#prefix-reuse)), branched reads for
@@ -40,7 +42,9 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   (`ninfer-perplexity`), and the model's GLM-4.7 tool calls
   (`<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>`) returned as
   OpenAI tool calls, each value read by its declared parameter type. A forced `tool_choice` ends
-  the generation prompt with `<tool_call>NAME`, so the model continues with the arguments.
+  the generation prompt with `<tool_call>NAME`, and `<arg_key>` where the function requires a
+  parameter, so the model continues with the arguments; a reply that makes another function of the
+  name returns as text.
 - **Dependent launches.** On sm_90 and newer cards the decode graph launches each kernel as a
   programmatic dependent of the one before it
   ([programmatic dependent launch](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html#programmatic-dependent-launch)).
@@ -108,9 +112,10 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   `--lookup-draft-tokens`, 7 by default and at most): the occurrence the sequence was already
   copying while it still matches, for 64 tokens past an edit the nearest occurrence of its last four
   tokens within 64 positions of that copy, else the newest, and the target verifies the proposal in
-  one pass of decode rows; the output is the one plain decoding gives. Serving one request at a time
-  (`--max-concurrency 1`) without `--spec`, Flint drafts with `--lookup-ngram 8`; `--spec none` turns
-  it off. A [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html)
+  one pass of decode rows; the output is the one plain decoding gives. Several requests share a pass of
+  at most eight rows ([how the Engine divides them](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)). Without `--spec`
+  Flint drafts with `--lookup-ngram 8` on servers of up to eight slots
+  ([speeds](#drafts-with-several-slots)); `--spec none` turns it off. A [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html)
   drafter trained for Flint drafts with `--spec dspine --draft-model PATH --draft-tokens N` (1 to
   7); none is published yet.
 - **Expert residency.** The routed experts stay on the GPU, in pinned host memory or in the
@@ -120,9 +125,8 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
 Not built for this family: `--kv-dtype bf16p` (its packing keeps BF16 values, and the cache holds
 F16 ones; [KV cache](#kv-cache)), MTP, DFlash and n-gram copy drafts, rotation scaling (`--rope-yarn`, `--rope-scaling-factor`: the
 full-attention blocks have no rotation to scale), strict tool arguments and structured output beside
-tools (Flint's tool markup has no grammar here), images and video (Flint reads text only), pipeline
-stages, and of the context cache the shared paged KV pool, whose options the server refuses at
-startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Several
+tools (Flint's tool markup has no grammar here), images and video (Flint reads text only), and pipeline
+stages. Several
 GPUs divide the routed experts instead (`--devices 0,1 --tensor-parallel`, experts on the devices;
 [expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
 
@@ -161,8 +165,12 @@ in Q5_K, IQ4_XS, Q6_K or Q8_0, block by block as the GGUF chose them.
 Other GGUFs of the model convert the same way in any block type, BF16 included
 ([formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats)). bartowski's IQ2_XXS stores the gate and up rows of 11 blocks'
 routed experts and of 23 blocks' shared ones in different types; the artifact then keeps them as
-matrices of their own (12,034,598,656 bytes). Recursive's NVFP4 GGUF multiplies each matrix's, and
-each expert's, products by a stored factor, which the recipe does not carry, so it is refused.
+matrices of their own (12,034,598,656 bytes). Recursive's own NVFP4 GGUF stores beside each matrix,
+and beside each expert's three, a factor that its products are multiplied by. The artifact
+(22,917,917,440 bytes) keeps the matrices' factors in the text config (`matrix_multipliers`) and the
+experts' as an FP32 `moe/expert_scales` row of gate, up and down factors, which the kernels, the CPU
+share and expert parallelism apply. A GGUF with fewer experts per block than the release (a pruned
+one, up to 256) converts with its own count.
 
 ## Running
 
@@ -296,9 +304,10 @@ keeps instead of prefilling those tokens again:
 - **From host memory.** Before another request takes a sequence, what it held goes to an image in
   pinned host memory: the rings (53 MiB) and the full-attention keys and values up to its length
   (28 KiB per token in F16, less in a [quantized format](#kv-cache)). A prompt on any sequence resumes from the longest image it starts with.
-  `--host-kv-mib` (or `--host-cache-mib`) sets the store, 8 GiB by default, pinned at startup in
-  8 MiB pages; the least recently used images go first, and a conversation's prefixes shorter than
-  1,024 tokens are not kept.
+  `--host-kv-mib` (or `--host-cache-mib`) sets the store, 8 GiB by default, in 8 MiB pages that
+  are pinned ahead of the images that need them, the first images' before the first request;
+  the least recently used images go first, and a conversation's prefixes shorter than 1,024 tokens
+  are not kept.
 - **Shared prefixes.** A prompt chunk also ends where the frontend marks a prefix other requests
   share (the end of the leading system messages, of the tool declarations, a declared cache
   boundary), and the state there goes to an image too when saving it and copying it back take less
@@ -330,6 +339,8 @@ the checkpoint at the last user turn whatever ended the reply.
 
 ## Measurements
 
+For the current release in its default settings, see [Flint on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#flint).
+
 `ninfer_bench` against llama.cpp b11804's `llama-bench` on the same UD-Q4_K_XL GGUF (flash
 attention on, F16 KV), one sequence, three repetitions each. NInfer's prompts are Flint-tokenized
 source code, llama-bench's its own tokens; the experts a prompt reaches depend on its tokens. Decode
@@ -360,6 +371,22 @@ repetitions, the first having spread ±22%.
 | RTX 4090 | 500 W | Ryzen 9 7950X | 13.4 | `89` |
 | RTX 3090 | 370 W | Threadripper PRO 3955WX | 12.8 | `86` |
 
+Recursive's NVFP4 build beside UD-Q4_K_XL on an RTX 4090 (450 W, driver 620.73, CUDA 13.4),
+December 23, 2026: one greedy request through `ninfer`, F16 KV but for the row marked INT8, 256
+tokens after a prompt of Wikipedia text, one run a cell; the first token is the prompt over its
+rate. The builds write different texts. NVFP4 is 22.9 GB, so its experts fit a 24 GB card beside a
+short context, or beside 65,536 tokens with `--kv-dtype int8 --prefill-chunk 1024`; UD-Q4_K_XL's do
+not.
+
+| Build | Experts | Prompt | First token | Prefill | Decode |
+|---|---|---:|---:|---:|---:|
+| UD-Q4_K_XL | host | 4,064 | 0.23 s | 17,300 tok/s | 202.1 tok/s |
+| NVFP4 | host | 4,064 | 0.23 s | 17,400 tok/s | 262.4 tok/s |
+| NVFP4 | device, `--max-context 8192` | 4,064 | 0.25 s | 16,300 tok/s | 367.2 tok/s |
+| UD-Q4_K_XL | host | 63,974 | 6.1 s | 10,500 tok/s | 143.0 tok/s |
+| NVFP4 | host | 63,974 | 6.2 s | 10,400 tok/s | 171.6 tok/s |
+| NVFP4 | device, INT8 KV | 63,974 | 8.6 s | 7,450 tok/s | 210.1 tok/s |
+
 - **Context lookup.** `--lookup-ngram 4` at three drafts a round through `ninfer-serve` on the RTX
   5090, a greedy rewrite of a six-function Python module with type hints and docstrings (1,024 tokens, reasoning first):
   335.0 → 377.7 tok/s (1.13x), 164 of 255 proposed tokens accepted. The output equals plain
@@ -383,6 +410,41 @@ repetitions, the first having spread ±22%.
   questions in one pass; reading them after it took 162, 195 and 299 ms (short state) and 2.24,
   2.27 and 2.44 s (long one).
 
+### Drafts with several slots
+
+Requests that decode together share a verification of at most eight rows: before every round the
+Engine gives each request the copied tokens that commit the most tokens a second
+([how it weighs them](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)),
+and a request whose lookup found nothing reads its next token beside them.
+
+A server of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends
+prompt after prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines
+back with one change. UD-Q4_K_XL, a context of 4,096 tokens, December 25, 2026. Two RTX 3090 (400 W)
+with `--tensor-parallel` and the experts on the GPUs, the mean of two runs:
+
+| Text | 1 client | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Chat | 150 / 149 | 271 / 271 | 369 / 370 | 459 / 459 | 700 / 702 |
+| Code | 150 / 151 | 270 / 272 | 369 / 371 | 460 / 461 | 705 / 708 |
+| Edits | 147 / 531 | 268 / 596 | 370 / 633 | 465 / 652 | 704 / 707 |
+
+One RTX PRO 4000 Blackwell with the experts in pinned host memory (`--expert-residency host`), the
+mean of two runs:
+
+| Text | 1 client | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Chat | 165 / 165 | 263 / 262 | 338 / 337 | 404 / 402 | 558 / 559 |
+| Code | 165 / 166 | 266 / 266 | 343 / 342 | 410 / 408 | 573 / 568 |
+| Edits | 165 / 470 | 272 / 514 | 371 / 529 | 439 / 542 | 607 / 615 |
+
+The same card with the experts in the artifact's file (`--expert-residency disk`, a cache of 17.4 GiB
+on the GPU), one run:
+
+| Text | 1 client | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Chat | 145 / 146 | 217 / 215 | 265 / 278 | 327 / 334 | 467 / 493 |
+| Edits | 157 / 444 | 252 / 481 | 334 / 465 | 385 / 506 | 592 / 593 |
+
 ## Numerical checks
 
 - **Kernels.** `ninfer_flint_kernels_test` qualifies the executor's own kernels against FP64
@@ -397,6 +459,12 @@ repetitions, the first having spread ±22%.
   score alike: 15.270 against llama.cpp's 15.195 (+0.49%); per window the mean NLL differs by
   -0.012 to +0.022 nats. On 40 KB, device, host and disk experts give the same perplexity,
   19.560887.
+- **Recursive's NVFP4 GGUF.** On 100 KB of WikiText over ten 2,048-token windows (RTX 4090, 1,024
+  tokens scored in each) the mean NLL is 2.8409 against llama.cpp's 2.8358 on the same file. Device,
+  host and disk experts give the same perplexity to the last digit, and the same greedy answer comes
+  from device experts, host experts with the GPU alone or with a 0.3 CPU share, disk experts and two
+  tensor-parallel ranks. `ninfer_linear_gguf_multiplier_test` checks the factors on the vector,
+  matrix, SwiGLU and grouped expert kernels.
 - **Branched reads and sequences.** `ninfer_flint_branches_real_test` (with
   `NINFER_FLINT_ARTIFACT`; `NINFER_FLINT_EXPERTS=host` or `disk` on a 24 GB card) checks that a
   branch alone reads bit for bit as a plain chunk of its tokens; that beside another branch, first
@@ -474,19 +542,24 @@ rounds and the growing KV):
 - **Prompt spans.** A longer prompt runs up to eight chunks block by block, as on
   [Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency), so each block's missing experts cross the bus once a span;
   the outputs equal chunk-by-chunk. A span of 16,384 tokens keeps 192 MiB of rows between blocks.
+- **Short prompts.** With the experts in RAM a prompt step of up to 64 tokens shares its misses with
+  the CPU as a decode call does, as on [Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency). On an RTX 3090 (370 W, PCIe 4.0
+  x16) a prompt of 16 tokens answered after 30 ms instead of 43 and one of 64
+  after 55 instead of 117; with `--expert-cache-mib 3072` after 93 and 211 instead of 238 and 486
+  (medians of four texts, one request, December 27, 2026; "instead" is release 2026-12-26.21).
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode
   routes most, filled at startup from a routing profile (`--expert-profile`, else the built-in
   Flint profile recorded on coding, chat and reasoning requests). `0` keeps the banks only. A
   slot takes the room of its layer's largest expert, from 1.6 to 2.5 MiB with the layer's formats,
   and each layer gets about as many slots: on a 24 GB card the 19.3 GiB cache holds 10,564 of the
   12,032 routed experts.
-- **CPU share.** Of a decode or verification call's misses, CPU threads compute a share from the
-  stored blocks while the GPU copies and runs the rest (`--expert-dma-share`, `auto` by default;
+- **CPU share.** Of the misses of a decode or verification call or a short prompt, CPU threads
+  compute a share from the stored blocks while the GPU copies and runs the rest (`--expert-dma-share`, `auto` by default;
   `--expert-cpu-threads`). The CPU computes SwiGLU over the [gate; up] rows, the BF16 middle
   quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
-  fixed-point sums, so outputs do not depend on the split. A decode or verification call of 9 to 64
-  tokens has a CPU share when its experts take the vector kernels ([GGUF
-  products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix kernel and every prompt chunk use the GPU.
+  fixed-point sums, so outputs do not depend on the split. A call of 9 to 64 tokens (decode,
+  verification or a short prompt) has a CPU share when its experts take the vector kernels ([GGUF
+  products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix kernel and every wider prompt chunk use the GPU.
 - **Disk reads.** `--expert-mirror` spreads disk experts' reads over a second drive and
   `--expert-direct` lets the drive write them into device memory
   ([disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html)).

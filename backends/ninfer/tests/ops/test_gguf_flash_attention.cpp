@@ -12,6 +12,7 @@
 // its tile's window, the window's blocks wrapping around the ring).
 
 #include "core/device_buffer.h"
+#include "largest_error.h"
 #include "ops/linear/gguf/ggml_fattn.h"
 
 #include <cuda_fp16.h>
@@ -205,8 +206,8 @@ int run(int head_dim, int kv_heads, int tokens, int base, std::mt19937& rng,
             }
             const double relative  = std::sqrt(err2 / std::max(ref2, 1e-30));
             const double pointwise = point / std::max(ref_max, 1e-30);
-            worst_relative         = std::max(worst_relative, relative);
-            worst_point            = std::max(worst_point, pointwise);
+            ninfer::test::keep_largest(worst_relative, relative);
+            ninfer::test::keep_largest(worst_point, pointwise);
             if (!(relative <= kRowRelative && pointwise <= kPointwise)) { ++failures; }
         }
     }
@@ -276,7 +277,7 @@ int repeated(int d, int kv_heads, int slots, int rows) {
         const double expected = __half2float(value(int(i % d)));
         const double relative = std::abs(got[i] / expected - 1);
         if (!std::isfinite(relative)) { return 1; }
-        worst = std::max(worst, relative);
+        ninfer::test::keep_largest(worst, relative);
     }
     std::cout << "Repeated values D=" << d << " slots=" << slots << " worst=" << worst << '\n';
     // The mean of equal values is the value: only the last rounding to half may remain, one unit.

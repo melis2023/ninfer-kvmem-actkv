@@ -11,7 +11,8 @@ NativeExpertRuntime::NativeExpertRuntime(const Model& model, DeviceContext& devi
                                          std::span<const std::uint64_t> keep_free_by_rank,
                                          std::optional<std::uint64_t> cache_bytes,
                                          NativeExpertProfile profile, NativeExpertCpu cpu,
-                                         const ExpertDiskReads& disk, bool device_waits)
+                                         const ExpertDiskReads& disk, bool device_waits,
+                                         const std::filesystem::path& map)
     : profile_(std::move(profile)) {
     const auto& source = model.expert_sources();
     if (profile_.counts && profile_.counts->size() != source.layers.size()) {
@@ -54,6 +55,7 @@ NativeExpertRuntime::NativeExpertRuntime(const Model& model, DeviceContext& devi
         options.keep_free_bytes = expert_add(keep_free_by_rank[rank], 512ULL << 20);
         options.elastic = elastic_;
         options.disk            = disk;
+        options.map             = map;
         options.device_waits    = device_waits;
         options.residents       = expert_residents(model.storage_stats().device_bytes(rank));
         const bool computes = std::any_of(cpu_layers[rank].begin(), cpu_layers[rank].end(),

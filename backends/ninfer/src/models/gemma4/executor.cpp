@@ -901,6 +901,7 @@ struct Executor::Impl {
             transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
             transport.elastic = growing;
             transport.disk            = options.expert_disk;
+            transport.map             = options.expert_map;
             transport.device_waits    = options.cuda_graphs;
             const float dma_share = options.expert_dma_share.value_or(0.0F);
             if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
@@ -1843,7 +1844,7 @@ struct Executor::Impl {
             gguf::MoeOutput out;
             out.weighted = fixed;
             out.weights  = weights;
-            gguf::moe_vector_swiglu(p.gate_up_type, gate, up, routing, max_active, k, act, t,
+            gguf::moe_vector_swiglu(p.gate_up_type, gate, up, routing, max_active, k, k, act, t,
                                     middle, chunk, on, gguf::GateActivation::GeluTanh);
             // Every pair's middle is quantized; another rank's pairs are never read.
             gguf::quantize_vector_activation(middle, width, pairs, nullptr, act2, on);
@@ -2381,7 +2382,7 @@ struct Executor::Impl {
                     gguf::moe_grouped_down(grouped_call, stream);
                     return;
                 }
-                gguf::moe_vector_swiglu(p.gate_up_type, gate, up, part, max_active, k, act, t,
+                gguf::moe_vector_swiglu(p.gate_up_type, gate, up, part, max_active, k, k, act, t,
                                         middle, chunk, stream, gguf::GateActivation::GeluTanh);
                 gguf::quantize_vector_activation(middle, width, pairs, nullptr, middle_q, stream);
                 gguf::moe_vector_product(p.down_type, down, part, max_active, 1, k, middle_q, pairs,

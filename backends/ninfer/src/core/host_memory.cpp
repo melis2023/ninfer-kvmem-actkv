@@ -1,8 +1,11 @@
 #include "core/host_memory.h"
 
+#include "core/cgroup.h"
 #include "core/device.h"
+#include "core/pinned_memory.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -22,13 +25,18 @@
 
 #if defined(__linux__)
 #include <fcntl.h>
+#include <linux/magic.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #include <cstring>
 #endif
 
 namespace ninfer {
+std::uint64_t pinned_host_bytes() noexcept { return 0; }
 namespace {
 
 std::optional<std::uint64_t> read_u64_file(const std::filesystem::path& path) {
@@ -74,57 +82,12 @@ std::optional<std::uint64_t> measure_under(const std::filesystem::path& dir, boo
     return *limit > charged ? *limit - charged : 0;
 }
 
-std::vector<std::string> path_components(std::string path) {
-    if (const auto deleted = path.find(" (deleted)"); deleted != std::string::npos) {
-        path.erase(deleted);
-    }
-    std::vector<std::string> parts;
-    std::string part;
-    std::istringstream stream(path);
-    while (std::getline(stream, part, '/')) {
-        if (!part.empty()) { parts.push_back(part); }
-    }
-    return parts;
-}
-
-// The tightest value over `base/<path>` and every ancestor up to `base`.
-std::optional<std::uint64_t> tightest(const std::filesystem::path& base,
-                                      const std::vector<std::string>& parts, bool v2,
-                                      CgroupMeasure measure) {
-    std::optional<std::uint64_t> best;
-    for (std::size_t depth = parts.size() + 1; depth-- > 0;) {
-        std::filesystem::path dir = base;
-        for (std::size_t index = 0; index < depth; ++index) { dir /= parts[index]; }
-        if (const auto value = measure_under(dir, v2, measure)) {
-            best = best ? std::min(*best, *value) : *value;
-        }
-    }
-    return best;
-}
-
-std::optional<std::uint64_t> cgroup_tightest(const std::filesystem::path& cgroup_root,
+std::optional<std::uint64_t> memory_tightest(const std::filesystem::path& cgroup_root,
                                              std::string_view proc_self_cgroup,
                                              CgroupMeasure measure) {
-    std::optional<std::uint64_t> best;
-    const auto take = [&](std::optional<std::uint64_t> value) {
-        if (value) { best = best ? std::min(*best, *value) : *value; }
-    };
-    std::istringstream lines{std::string(proc_self_cgroup)};
-    std::string line;
-    while (std::getline(lines, line)) {
-        // "<hierarchy>:<controllers>:<path>"; the path may itself contain colons.
-        const std::size_t first  = line.find(':');
-        const std::size_t second = first == std::string::npos ? first : line.find(':', first + 1);
-        if (second == std::string::npos) { continue; }
-        const std::string controllers        = line.substr(first + 1, second - first - 1);
-        const std::vector<std::string> parts = path_components(line.substr(second + 1));
-        if (line.compare(0, first, "0") == 0 && controllers.empty()) {
-            take(tightest(cgroup_root, parts, true, measure));
-        } else if ((',' + controllers + ',').find(",memory,") != std::string::npos) {
-            take(tightest(cgroup_root / "memory", parts, false, measure));
-        }
-    }
-    return best;
+    return cgroup_tightest(
+        cgroup_root, proc_self_cgroup, "memory",
+        [&](const std::filesystem::path& dir, bool v2) { return measure_under(dir, v2, measure); });
 }
 
 #if defined(__linux__)
@@ -140,12 +103,15 @@ std::optional<std::uint64_t> meminfo_bytes(std::string_view wanted) {
     return std::nullopt;
 }
 
-std::string proc_self_cgroup() {
-    std::ifstream self("/proc/self/cgroup");
+// Empty for a file that does not exist.
+std::string file_text(const char* path) {
+    std::ifstream file(path);
     std::ostringstream text;
-    text << self.rdbuf();
+    text << file.rdbuf();
     return text.str();
 }
+
+std::string proc_self_cgroup() { return file_text("/proc/self/cgroup"); }
 
 // WSL2's /dev/dxg answers the D3DKMT calls DXGI makes on Windows. The layouts and request codes
 // are those of include/uapi/misc/d3dkmthk.h in Microsoft's WSL2-Linux-Kernel, unchanged from 5.10
@@ -240,12 +206,6 @@ std::optional<DxgSegmentUsage> wsl_segment_usage(const void* luid, std::uint32_t
     return matched ? matched : tightest_adapter;
 }
 
-std::optional<std::uint64_t> wsl_pinnable_bytes(const void* luid) {
-    if (const auto sample = wsl_segment_usage(luid, kDxgSegmentGroupNonLocal, true)) {
-        return sample->budget > sample->usage ? sample->budget - sample->usage : 0ULL;
-    }
-    return std::nullopt;
-}
 #endif
 
 #if defined(_WIN32)
@@ -317,12 +277,98 @@ std::optional<DxgiSegmentUsage> dxgi_segment_usage(const void* luid,
 
 std::optional<std::uint64_t> cgroup_remaining_bytes(const std::filesystem::path& cgroup_root,
                                                     std::string_view proc_self_cgroup) {
-    return cgroup_tightest(cgroup_root, proc_self_cgroup, CgroupMeasure::Remaining);
+    return memory_tightest(cgroup_root, proc_self_cgroup, CgroupMeasure::Remaining);
 }
 
 std::optional<std::uint64_t> cgroup_limit_bytes(const std::filesystem::path& cgroup_root,
                                                 std::string_view proc_self_cgroup) {
-    return cgroup_tightest(cgroup_root, proc_self_cgroup, CgroupMeasure::Limit);
+    return memory_tightest(cgroup_root, proc_self_cgroup, CgroupMeasure::Limit);
+}
+
+std::uint64_t zfs_cache_reclaimable_bytes(std::string_view arcstats) {
+    // Two header lines, then `name type value` a line.
+    std::istringstream lines{std::string(arcstats)};
+    std::string line;
+    std::uint64_t size = 0, floor = 0;
+    while (std::getline(lines, line)) {
+        std::istringstream fields(line);
+        std::string name;
+        std::uint64_t type = 0, value = 0;
+        if (!(fields >> name >> type >> value)) { continue; }
+        if (name == "size") { size = value; }
+        if (name == "c_min") { floor = value; }
+    }
+    return size > floor ? size - floor : 0;
+}
+
+bool on_procfs([[maybe_unused]] const char* path) noexcept {
+#if defined(__linux__)
+    struct statfs file{};
+    return ::statfs(path, &file) == 0 && file.f_type == PROC_SUPER_MAGIC;
+#else
+    return false;
+#endif
+}
+
+#if defined(_WIN32)
+namespace {
+
+// VirtualLock holds at most the working set's minimum, less a few pages.
+constexpr SIZE_T kWorkingSetSlack = SIZE_T{64} << 20;
+
+// Reading the limits and setting them are two calls.
+std::mutex& working_set_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+// 0, or the error of the refusal. `working_set_mutex()` is held.
+DWORD move_working_set(SIZE_T bytes, bool up) noexcept {
+    const HANDLE process = GetCurrentProcess();
+    SIZE_T minimum = 0, maximum = 0;
+    if (!GetProcessWorkingSetSize(process, &minimum, &maximum)) { return GetLastError(); }
+    if (!up && (minimum <= bytes || maximum <= bytes)) { return ERROR_INVALID_PARAMETER; }
+    minimum = up ? minimum + bytes : minimum - bytes;
+    maximum = up ? maximum + bytes : maximum - bytes;
+    return SetProcessWorkingSetSize(process, minimum, maximum) ? 0 : GetLastError();
+}
+
+} // namespace
+#endif
+
+HostMemoryLock::HostMemoryLock(void* data, std::size_t bytes) noexcept {
+    if (data == nullptr || bytes == 0) { return; }
+#if defined(_WIN32)
+    const std::lock_guard lock(working_set_mutex());
+    error_ = move_working_set(bytes + kWorkingSetSlack, true);
+    if (error_ != 0) { return; }
+    if (!VirtualLock(data, bytes)) {
+        error_ = GetLastError();
+        (void)move_working_set(bytes + kWorkingSetSlack, false);
+        return;
+    }
+    bytes_ = bytes;
+#elif defined(__linux__)
+    rlimit limit{};
+    if (getrlimit(RLIMIT_MEMLOCK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
+        limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = limit.rlim_max;
+        (void)setrlimit(RLIMIT_MEMLOCK, &limit);
+    }
+    if (::mlock(data, bytes) == 0) {
+        bytes_ = bytes;
+    } else {
+        error_ = static_cast<unsigned long>(errno);
+    }
+#endif
+}
+
+HostMemoryLock::~HostMemoryLock() {
+#if defined(_WIN32)
+    if (bytes_ == 0) { return; }
+    const std::lock_guard lock(working_set_mutex());
+    (void)move_working_set(bytes_ + kWorkingSetSlack, false);
+#endif
 }
 
 std::optional<std::uint64_t> available_host_memory_bytes() noexcept {
@@ -333,7 +379,10 @@ std::optional<std::uint64_t> available_host_memory_bytes() noexcept {
         if (!GlobalMemoryStatusEx(&status)) { return std::nullopt; }
         return static_cast<std::uint64_t>(status.ullAvailPhys);
 #elif defined(__linux__)
-        const std::optional<std::uint64_t> system = meminfo_bytes("MemAvailable:");
+        std::optional<std::uint64_t> system = meminfo_bytes("MemAvailable:");
+        if (system && on_procfs("/proc/meminfo")) {
+            *system += zfs_cache_reclaimable_bytes(file_text("/proc/spl/kstat/zfs/arcstats"));
+        }
         const std::optional<std::uint64_t> cgroup =
             cgroup_remaining_bytes("/sys/fs/cgroup", proc_self_cgroup());
         if (system && cgroup) { return std::min(*system, *cgroup); }
@@ -344,36 +393,82 @@ std::optional<std::uint64_t> available_host_memory_bytes() noexcept {
     } catch (...) { return std::nullopt; }
 }
 
-std::optional<std::uint64_t> pinnable_host_memory_bytes(const void* luid) noexcept {
+std::optional<SharedVideoMemory> shared_video_memory_bytes(const void* luid) noexcept {
 #if defined(_WIN32)
     try {
         if (const auto sample = dxgi_segment_usage(luid, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)) {
-            return sample->budget > sample->usage ? sample->budget - sample->usage : 0ULL;
+            return SharedVideoMemory{.usage_bytes = sample->usage, .budget_bytes = sample->budget};
         }
         MEMORYSTATUSEX status{};
         status.dwLength = sizeof(status);
         if (!GlobalMemoryStatusEx(&status)) { return std::nullopt; }
         const std::uint64_t half = status.ullTotalPhys / 2;
-        return half > (8ULL << 30) ? half - (8ULL << 30) : 0;
+        return SharedVideoMemory{.usage_bytes  = 0,
+                                 .budget_bytes = half > (8ULL << 30) ? half - (8ULL << 30) : 0};
     } catch (...) { return std::nullopt; }
 #elif defined(__linux__)
     // WSL2 (/dev/dxg) charges a GPU's page-locked memory to the same WDDM segment, about half of
     // Windows' memory, whatever memory the guest has; without a budget from the driver the pins
     // stop at the first part the host refuses.
-    return wsl_pinnable_bytes(luid);
+    if (const auto sample = wsl_segment_usage(luid, kDxgSegmentGroupNonLocal, true)) {
+        return SharedVideoMemory{.usage_bytes = sample->usage, .budget_bytes = sample->budget};
+    }
+    return std::nullopt;
 #else
     (void)luid;
     return std::nullopt;
 #endif
 }
 
-std::optional<std::uint64_t> pinnable_host_memory_bytes(const DeviceContext& device) noexcept {
-    std::optional<std::uint64_t> out;
+namespace {
+
+// The first rank of every GPU of `device`.
+std::vector<const RankContext*> distinct_gpus(const DeviceContext& device) {
+    std::vector<const RankContext*> out;
     for (std::size_t rank = 0; rank < device.size(); ++rank) {
-        if (const auto room = pinnable_host_memory_bytes(device.rank(rank).props.luid)) {
-            out = out ? std::min(*out, *room) : *room;
+        const RankContext& context = device.rank(rank);
+        if (std::ranges::none_of(out, [&](const RankContext* seen) {
+                return seen->device == context.device;
+            })) {
+            out.push_back(&context);
         }
     }
+    return out;
+}
+
+} // namespace
+
+std::optional<std::uint64_t> pinnable_host_memory_bytes(const DeviceContext& device) noexcept {
+    try {
+        std::vector<SharedVideoMemory> adapters;
+        for (const RankContext* gpu : distinct_gpus(device)) {
+            if (const auto shared = shared_video_memory_bytes(gpu->props.luid)) {
+                adapters.push_back(*shared);
+            }
+        }
+        if (adapters.empty()) { return std::nullopt; }
+        return shared_pin_room(adapters, pinned_host_bytes());
+    } catch (...) { return std::nullopt; }
+}
+
+std::string video_memory_report(const DeviceContext& device) {
+    std::string out;
+    const auto mib = [](std::uint64_t bytes) { return std::to_string(bytes >> 20U); };
+    for (const RankContext* gpu : distinct_gpus(device)) {
+        const auto local  = local_video_memory_bytes(gpu->props.luid);
+        const auto shared = shared_video_memory_bytes(gpu->props.luid);
+        if (!local && !shared) { continue; }
+        out += (out.empty() ? "CUDA device " : "; CUDA device ") + std::to_string(gpu->device) + ":";
+        if (local) {
+            out += " dedicated " + mib(local->usage_bytes) + " of " + mib(local->budget_bytes) +
+                   " MiB";
+        }
+        if (shared) {
+            out += std::string(local ? "," : "") + " shared " + mib(shared->usage_bytes) + " of " +
+                   mib(shared->budget_bytes) + " MiB";
+        }
+    }
+    if (!out.empty()) { out += "; " + mib(pinned_host_bytes()) + " MiB pinned for all of them"; }
     return out;
 }
 

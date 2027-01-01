@@ -316,6 +316,17 @@ void test_hy4_grammars() {
         } catch (const std::invalid_argument&) { refused = true; }
         require(refused, "strict tools are refused for Hy4's call markup");
     }
+    // PromptOptions::strict_tools asks for strict calls only where the markup can hold them.
+    ninfer::PromptInput lenient;
+    lenient.messages.push_back(
+        {.role  = ninfer::ChatRole::User,
+         .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Weather?"}}});
+    lenient.options.strict_tools = ninfer::StrictTools::All;
+    lenient.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})");
+    require(frontend.make_output_session(frontend.prepare(std::move(lenient)), {}, {}, {}, {})
+                    .grammar_state() == nullptr,
+            "strict_tools constrained Hy4's call markup");
 }
 
 void test_engram_hasher() {

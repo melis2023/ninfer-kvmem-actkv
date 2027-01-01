@@ -11,6 +11,7 @@
 // a step where the FP32 arithmetic lands on the other side of a rounding boundary. Values that
 // only move (unfold, the span's learned rows) must match bit for bit.
 
+#include "largest_error.h"
 #include "models/deepseek_v41/vision_kernels.h"
 
 #include <cuda_bf16.h>
@@ -150,7 +151,8 @@ void residual(int patches, bool replace, bool with_bias, std::mt19937& rng) {
             sum += v * v;
             // Two FP32 additions, each within half a unit of its sum's last place.
             const double bound = std::ldexp(std::fabs(x[row + i]) + std::fabs(b) + std::fabs(h), -23);
-            worst_h = std::max(worst_h, std::fabs(got_h[row + i] - v) / std::max(bound, 1e-30));
+            ninfer::test::keep_largest(worst_h,
+                                       std::fabs(got_h[row + i] - v) / std::max(bound, 1e-30));
         }
         const double scale = 1.0 / std::sqrt(sum / kHidden + eps);
         for (int i = 0; i < kHidden; ++i) {

@@ -102,7 +102,7 @@ count, because clients leave it out of the next turn.
   the first copy, report another with `?model=NAME@2`. The request counters of `/metrics` count all
   copies.
 - `/health` stays `ok` while one copy serves. Requests go around a copy whose Engine failed.
-- `--prefix-cache-file` and `--disk-kv-path` get the suffix `.copy2`, `.copy3` for the copies after
+- `--prefix-cache-file`, `--disk-kv-path` and `--expert-map` get the suffix `.copy2`, `.copy3` for the copies after
   the first, so each keeps its own file.
 - Every copy holds its whole share in host memory too: an n-gram table with `--ngram-residency
   ram`, host experts and `--host-kv-mib` count once per copy.

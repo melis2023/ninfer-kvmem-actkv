@@ -590,9 +590,38 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
     }
 }
 
+// NInfer: match the two accumulator elements to the same query columns as
+// the half2 rescaling in flash_attn_ext_f16_iter.
+template<int cols_per_warp>
+static __device__ __forceinline__ float2 ninfer_vkq_pair(const float *values, int l) {
+#if defined(TURING_MMA_AVAILABLE)
+    if constexpr (cols_per_warp == 8) {
+        return make_float2(values[0], values[get_cols_per_thread() - 1]);
+    }
+    const int col = l % 2;
+#else // Volta
+    const int col = (threadIdx.x / 2) % 2;
+#endif
+    return make_float2(values[col], values[col]);
+}
+
+// NInfer: whether the np warps that share a wide tile's query columns divide the channels of V
+// between them. Each of them otherwise takes a part of the keys and sums every channel, which on
+// Volta, whose warps always have 32 columns, takes DV float registers of a thread. With the
+// channels divided, each warp runs its part over all keys, for the same count of matrix products,
+// with the maxima and the weights of the other warps' keys from shared memory.
+template<int np, bool V_is_K_view, bool wide>
+static constexpr __device__ bool ninfer_split_channels() {
+#if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+    return false;
+#else // Volta
+    return wide && np > 1 && !V_is_K_view;
+#endif // defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
+}
+
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps,
     bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool last_iter, bool oob_check,
-    typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ>
+    typename T_A_KQ, typename T_B_KQ, typename T_C_KQ, typename T_A_VKQ, typename T_B_VKQ, typename T_C_VKQ, bool wide>
 static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         const float2 * const __restrict__ Q_f2,
         const half2  * const __restrict__ K_h2,
@@ -615,6 +644,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         half         * const __restrict__ tile_mask,
         T_B_KQ       * const __restrict__ Q_B,
         T_C_VKQ      * const __restrict__ VKQ_C,
+        float2       * const __restrict__ running,
         float        * const __restrict__ KQ_max,
         float        * const __restrict__ KQ_rowsum,
         const int jt,
@@ -637,6 +667,10 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     constexpr bool swz = ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols1, ncols2);
     constexpr int stride_tile_K = ggml_cuda_fattn_mma_get_stride_tile(nbatch_K2, swz);
     constexpr int stride_tile_V = V_is_K_view ? stride_tile_K : ggml_cuda_fattn_mma_get_stride_tile(nbatch_V2, swz);
+
+    constexpr bool ninfer_split = ninfer_split_channels<np, V_is_K_view, wide>();
+    // The warps' maxima, a value for each column of a thread, and after them the weights.
+    float * ninfer_shared = (float *) (tile_mask + ncols1*(nbatch_fa + 8));
 
     const int k_VKQ_0 = kb0 * nbatch_fa;
 #if defined(TURING_MMA_AVAILABLE)
@@ -894,6 +928,24 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
 
+        if constexpr (ninfer_split) {
+            // The weights of all the group's keys go into one sum, so they need one maximum. The
+            // threads of the same number in the group's warps hold the same columns.
+#pragma unroll
+            for (int col = 0; col < cols_per_thread; ++col) {
+                ninfer_shared[(threadIdx.y*cols_per_thread + col)*warp_size + threadIdx.x] = KQ_max_new[col];
+            }
+            __syncthreads();
+#pragma unroll
+            for (int ip = 0; ip < np; ++ip) {
+                const int warp = threadIdx.y - threadIdx.y % np + ip;
+#pragma unroll
+                for (int col = 0; col < cols_per_thread; ++col) {
+                    KQ_max_new[col] = fmaxf(KQ_max_new[col], ninfer_shared[(warp*cols_per_thread + col)*warp_size + threadIdx.x]);
+                }
+            }
+        }
+
         static_assert(nbatch_fa % (np*T_C_KQ::J) == 0, "bad loop size");
 #pragma unroll
         for (int k0 = 0; k0 < nbatch_fa; k0 += np*T_C_KQ::J) {
@@ -915,8 +967,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
     }
 
+    float KQ_max_scale[cols_per_thread];
     {
-        float KQ_max_scale[cols_per_thread];
 #pragma unroll
         for (int col = 0; col < cols_per_thread; ++col) {
             const float KQ_max_diff = KQ_max[col] - KQ_max_new[col];
@@ -929,6 +981,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             KQ_rowsum[col] = KQ_max_scale[col]*KQ_rowsum[col] + KQ_rowsum_add[col];
         }
 
+        if constexpr (!wide) {
 #if defined(TURING_MMA_AVAILABLE)
         if constexpr (cols_per_warp == 8) {
             const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale[0], KQ_max_scale[cols_per_thread - 1]);
@@ -983,6 +1036,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
             }
         }
 #endif // defined(TURING_MMA_AVAILABLE)
+        }
     }
 
     // Convert KQ C tiles into B tiles for VKQ calculation:
@@ -996,6 +1050,20 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
     } else {
         for (int k = 0; k < nbatch_fa/(np*2*T_B_VKQ::J); ++k) {
             B[k] = get_half2(KQ_C[k]);
+        }
+    }
+
+    // The weights of key block k*np + ip come from warp ip of the group.
+    constexpr int ninfer_blocks = nbatch_fa/(np*2*T_B_VKQ::J);
+    half2 * ninfer_weights = (half2 *) (ninfer_shared + nwarps*cols_per_thread*warp_size);
+    T_B_VKQ ninfer_B[ninfer_split ? np*ninfer_blocks : 1];
+    if constexpr (ninfer_split) {
+#pragma unroll
+        for (int k = 0; k < ninfer_blocks; ++k) {
+#pragma unroll
+            for (int l = 0; l < T_B_VKQ::ne; ++l) {
+                ninfer_weights[((threadIdx.y*ninfer_blocks + k)*T_B_VKQ::ne + l)*warp_size + threadIdx.x] = B[k].x[l];
+            }
         }
     }
 
@@ -1037,6 +1105,19 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
         const half2 * tile_V_i = !V_is_K_view || i0_stop > 2*nbatch_K2 ? tile_V : tile_V + i0_start/2;
 
+        if constexpr (ninfer_split) {
+            if (i0_start == 0) { // Behind the barrier after the first load of V.
+#pragma unroll
+                for (int k = 0; k < np*ninfer_blocks; ++k) {
+                    const int warp = threadIdx.y - threadIdx.y % np + k % np;
+#pragma unroll
+                    for (int l = 0; l < T_B_VKQ::ne; ++l) {
+                        ninfer_B[k].x[l] = ninfer_weights[((warp*ninfer_blocks + k/np)*T_B_VKQ::ne + l)*warp_size + threadIdx.x];
+                    }
+                }
+            }
+        }
+
 #if defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 #pragma unroll
         for (int i_VKQ_0 = i0_start; i_VKQ_0 < i0_stop; i_VKQ_0 += T_A_VKQ::I) {
@@ -1063,6 +1144,35 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
         }
 #else // Volta
         constexpr int i0_stride = 2*T_C_VKQ::J;
+        if constexpr (ninfer_split) {
+            constexpr int own = 2*nbatch_V2/np; // Channels of this load that each warp takes.
+            static_assert(2*nbatch_V2 % np == 0 && own % i0_stride == 0, "bad channel split");
+            const half2 * tile_V_own = tile_V_i + (threadIdx.y % np)*(own/2);
+            // Half the keys of the tile at a time go into a half sum.
+            constexpr int keys = np*ninfer_blocks/2;
+            static_assert(keys > 0 && np*ninfer_blocks % keys == 0, "bad key split");
+#pragma unroll
+            for (int i0 = 0; i0 < own; i0 += i0_stride) {
+#pragma unroll
+                for (int k0 = 0; k0 < np*ninfer_blocks; k0 += keys) {
+                    T_C_VKQ part;
+#pragma unroll
+                    for (int k = k0; k < k0 + keys; ++k) {
+                        T_A_VKQ A;
+                        load_ldmatrix(A, tile_V_own + k*T_A_VKQ::I*stride_tile_V + i0/2, stride_tile_V);
+                        mma(part, ninfer_B[k], A);
+                    }
+#pragma unroll
+                    for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                        const float2 add = __half22float2(part.x[l]);
+                        float2 & sum = running[((i0_start/np + i0)/i0_stride)*T_C_VKQ::ne + l];
+                        const float2 scale2 = k0 == 0 ? ninfer_vkq_pair<cols_per_warp>(KQ_max_scale, l) : make_float2(1.0f, 1.0f);
+                        sum.x = fmaf(sum.x, scale2.x, add.x);
+                        sum.y = fmaf(sum.y, scale2.y, add.y);
+                    }
+                }
+            }
+        } else {
 #pragma unroll
         for (int i_VKQ_0 = i0_start; i_VKQ_0 < i0_stop; i_VKQ_0 += i0_stride) {
             static_assert(nbatch_fa % (np*T_A_VKQ::I) == 0, "bad loop size");
@@ -1077,10 +1187,28 @@ static __device__ __forceinline__ void flash_attn_ext_f16_iter(
                 mma(VKQ_C[i_VKQ_0/i0_stride], B[k00/(np*T_A_VKQ::I)], A);
             }
         }
+        }
 #endif // defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 
         if constexpr (nstages <= 1) {
             __syncthreads(); // Only needed if tile_K == tile_V.
+        }
+    }
+    // NInfer: keep the unnormalized numerator across tiles in float. A long run
+    // of similar keys can overflow half before the division by the softmax mass.
+    if constexpr (wide && !ninfer_split) {
+        constexpr int tiles = cols_per_warp == 8 ? DV/T_C_VKQ::I : DV/(2*T_C_VKQ::J);
+#pragma unroll
+        for (int i = 0; i < tiles; ++i) {
+#pragma unroll
+            for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                const float2 part = __half22float2(VKQ_C[i].x[l]);
+                float2 & sum = running[i*T_C_VKQ::ne + l];
+                const float2 scale2 = ninfer_vkq_pair<cols_per_warp>(KQ_max_scale, l);
+                sum.x = fmaf(sum.x, scale2.x, part.x);
+                sum.y = fmaf(sum.y, scale2.y, part.y);
+                VKQ_C[i].x[l] = __float2half2_rn(0.0f);
+            }
         }
     }
 #else
@@ -1208,7 +1336,7 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 };
 #endif // defined(TURING_MMA_AVAILABLE)
 
-template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup>
+template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, bool wide>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 * const __restrict__ Q_f2,
         const half2  * const __restrict__ K_h2,
@@ -1241,12 +1369,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int ncols = ncols1 * ncols2;
-    using     T_A_KQ    = typename mma_tile_sizes<DKQ, ncols>::T_A_KQ;
-    using     T_B_KQ    = typename mma_tile_sizes<DKQ, ncols>::T_B_KQ;
-    using     T_C_KQ    = typename mma_tile_sizes<DKQ, ncols>::T_C_KQ;
-    using     T_A_VKQ   = typename mma_tile_sizes<DKQ, ncols>::T_A_VKQ;
-    using     T_B_VKQ   = typename mma_tile_sizes<DKQ, ncols>::T_B_VKQ;
-    using     T_C_VKQ   = typename mma_tile_sizes<DKQ, ncols>::T_C_VKQ;
+    // NInfer: the float numerators of a wide tile at DV == 512 would take 256 registers of a thread
+    // with 16 columns a warp. With the 8 columns of the 32-column tile they take half and fit, for
+    // the same count of matrix products.
+    constexpr bool ninfer_thin = wide && DV > 256 && ncols == 64 && nwarps >= 8;
+    using ninfer_tiles = mma_tile_sizes<DKQ, ninfer_thin ? 32 : ncols>;
+    using     T_A_KQ    = typename ninfer_tiles::T_A_KQ;
+    using     T_B_KQ    = typename ninfer_tiles::T_B_KQ;
+    using     T_C_KQ    = typename ninfer_tiles::T_C_KQ;
+    using     T_A_VKQ   = typename ninfer_tiles::T_A_VKQ;
+    using     T_B_VKQ   = typename ninfer_tiles::T_B_VKQ;
+    using     T_C_VKQ   = typename ninfer_tiles::T_C_VKQ;
 
     constexpr int  cols_per_warp   = T_B_KQ::I;
     constexpr int  cols_per_thread = get_cols_per_thread();
@@ -1289,6 +1422,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     T_C_VKQ VKQ_C[                                     DV/(2*T_C_VKQ::J)];
 #endif // defined(TURING_MMA_AVAILABLE)
 
+    constexpr bool ninfer_split = ninfer_split_channels<np, V_is_K_view, wide>();
+    float2 running[wide ? sizeof(VKQ_C)/sizeof(half2)/(ninfer_split ? np : 1) : 1] = {};
     float KQ_rowsum[cols_per_thread] = {0.0f};
     float KQ_max[cols_per_thread];
 #pragma unroll
@@ -1382,18 +1517,18 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             constexpr int  k_VKQ_sup = nbatch_fa;
             flash_attn_ext_f16_iter
                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
-                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
+                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, wide>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C, running,
                  KQ_max, KQ_rowsum, jt, block(kb0), block(kb0 + 1), k_VKQ_sup, span);
         }
         constexpr bool last_iter = true;
         const     int  k_VKQ_sup = ne11 - block(kb0)*nbatch_fa;
         flash_attn_ext_f16_iter
             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
-              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
+              T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, wide>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C, running,
              KQ_max, KQ_rowsum, jt, block(kb0), block(kb0), k_VKQ_sup, span);
     } else {
         constexpr bool oob_check = false;
@@ -1402,18 +1537,18 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             constexpr int  k_VKQ_sup = nbatch_fa;
             flash_attn_ext_f16_iter
                 <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
-                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
+                 T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, wide>
                 (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+                 ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C, running,
                  KQ_max, KQ_rowsum, jt, block(kb0), block(kb0 + 1), k_VKQ_sup, span);
         }
         constexpr bool last_iter = true;
         constexpr int  k_VKQ_sup = nbatch_fa;
         flash_attn_ext_f16_iter
             <DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, last_iter, oob_check,
-             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ>
+             T_A_KQ, T_B_KQ, T_C_KQ, T_A_VKQ, T_B_VKQ, T_C_VKQ, wide>
             (Q_f2, K_h2, V_h2, mask_h, indices, dstk, dstk_fixup, scale, slope, logit_softcap,
-             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C,
+             ne01, ne02, stride_K, stride_V, stride_mask, tile_Q, tile_K, tile_V, tile_mask, Q_B, VKQ_C, running,
              KQ_max, KQ_rowsum, jt, block(kb0), block(kb0), k_VKQ_sup, span);
     }
 
@@ -1448,6 +1583,76 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             for (int offset = offset_first; offset >= offset_last; offset >>= 1) {
                 KQ_rowsum[col] += __shfl_xor_sync(0xFFFFFFFF, KQ_rowsum[col], offset, warp_size);
             }
+        }
+    }
+
+    if constexpr (ninfer_split) {
+        // NInfer: each warp's channels hold the sums over all the group's keys, and so take the mass
+        // of all of them. The first barrier shows the masses to the other warps. The second keeps them
+        // until every warp has read them, since the combination below writes over their place.
+        float * ninfer_shared = (float *) (tile_mask + ncols1*(nbatch_fa + 8));
+#pragma unroll
+        for (int col = 0; col < cols_per_thread; ++col) {
+            ninfer_shared[(threadIdx.y*cols_per_thread + col)*warp_size + threadIdx.x] = KQ_rowsum[col];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int col = 0; col < cols_per_thread; ++col) {
+            float mass = 0.0f;
+#pragma unroll
+            for (int ip = 0; ip < np; ++ip) {
+                const int warp = threadIdx.y - threadIdx.y % np + ip;
+                mass += ninfer_shared[(warp*cols_per_thread + col)*warp_size + threadIdx.x];
+            }
+            KQ_rowsum[col] = mass;
+        }
+        __syncthreads();
+    }
+
+    if constexpr (wide) {
+        // NInfer: rebase each partial softmax before the half2 shared-memory
+        // exchange. Shift its maximum by log(mass) and divide both sums by
+        // mass. Empty parts and rows with mass below one need no adjustment.
+        float inverse[cols_per_thread];
+#pragma unroll
+        for (int col = 0; col < cols_per_thread; ++col) {
+            const float mass = fmaxf(1.0f, KQ_rowsum[col]);
+            inverse[col] = 1.0f / mass;
+            KQ_max[col] += logf(mass);
+            KQ_rowsum[col] *= inverse[col];
+        }
+        if constexpr (ninfer_split) {
+            // The group's first warp hands over the mass, and each warp its channels beside zeros,
+            // so that the combination's sums over the warps leave every value as it is.
+            constexpr int load = nbatch_V2/T_C_VKQ::J; // Tiles of a load of V.
+            constexpr int own  = load/np;
+            const int ip = threadIdx.y % np;
+#pragma unroll
+            for (int i = 0; i < int(sizeof(VKQ_C)/sizeof(T_C_VKQ)); ++i) {
+                const bool mine = (i % load)/own == ip;
+#pragma unroll
+                for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                    const float2 sum = running[((i/load)*own + i % own)*T_C_VKQ::ne + l];
+                    const float2 inv = ninfer_vkq_pair<cols_per_warp>(inverse, l);
+                    VKQ_C[i].x[l] = mine ? __floats2half2_rn(sum.x * inv.x, sum.y * inv.y) : make_half2(0.0f, 0.0f);
+                }
+            }
+            if (ip != 0) {
+#pragma unroll
+                for (int col = 0; col < cols_per_thread; ++col) {
+                    KQ_rowsum[col] = 0.0f;
+                }
+            }
+        } else {
+#pragma unroll
+        for (int i = 0; i < int(sizeof(VKQ_C)/sizeof(T_C_VKQ)); ++i) {
+#pragma unroll
+            for (int l = 0; l < T_C_VKQ::ne; ++l) {
+                const float2 sum = running[i*T_C_VKQ::ne + l];
+                const float2 inv = ninfer_vkq_pair<cols_per_warp>(inverse, l);
+                VKQ_C[i].x[l] = __floats2half2_rn(sum.x * inv.x, sum.y * inv.y);
+            }
+        }
         }
     }
 
@@ -1822,7 +2027,7 @@ static constexpr __host__ __device__ bool ggml_cuda_flash_attn_ext_mma_f16_may_u
            (DKQ == 256 && DV == 256 && ncols1 == 8 && ncols2 == 8);
 }
 
-template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse>
+template<int DKQ, int DV, int ncols1, int ncols2, bool use_logit_softcap, bool V_is_K_view, bool use_sparse, bool wide = false>
 __launch_bounds__(ggml_cuda_fattn_mma_get_nthreads(DKQ, DV, ncols1*ncols2), ggml_cuda_fattn_mma_get_occupancy(DKQ, DV, ncols1*ncols2))
 static __global__ void flash_attn_ext_f16(
         const char * Q_ptr,
@@ -1971,12 +2176,12 @@ static __global__ void flash_attn_ext_f16(
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         if (kb0_start == 0) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, wide>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, kb_shift, span);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
-            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup>
+            flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, wide>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, kb_shift, span);
         }
@@ -2023,7 +2228,7 @@ static __global__ void flash_attn_ext_f16(
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
-    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup>
+    flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup, wide>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, stride_Q1, stride_Q2, stride_K, stride_V, stride_mask, jt, zt_gqa, kb0_start, kb0_stop, kb_shift, span);
 #else

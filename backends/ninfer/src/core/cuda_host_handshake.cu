@@ -41,19 +41,19 @@ __global__ void publish_request(DeviceMailbox mailbox, std::uint32_t tag, std::u
     handshake::publish(mailbox, tag, width, flags);
 }
 
-__global__ void wait_phase(DeviceMailbox mailbox, bool complete) {
+__global__ void wait_phase(DeviceMailbox mailbox, bool complete, std::uint64_t limit_ns) {
     const auto sequence = *mailbox.sequence;
     auto& phase         = complete ? mailbox.box->completed : mailbox.box->prepared;
-    while (Atomic(phase).load(cuda::memory_order_acquire) != sequence) {
-        core::device_poll_pause(256);
-    }
+    core::HostAnswerWait wait(limit_ns);
+    while (Atomic(phase).load(cuda::memory_order_acquire) != sequence) { wait.pause(256); }
 }
 
-__global__ void retire_request(DeviceMailbox mailbox) {
+__global__ void retire_request(DeviceMailbox mailbox, std::uint64_t limit_ns) {
     const auto sequence = *mailbox.sequence;
     Atomic(mailbox.box->retired).store(sequence, cuda::memory_order_release);
+    core::HostAnswerWait wait(limit_ns);
     while (Atomic(mailbox.box->released).load(cuda::memory_order_acquire) != sequence) {
-        core::device_poll_pause(256);
+        wait.pause(256);
     }
 }
 } // namespace
@@ -122,7 +122,7 @@ void CudaHostHandshake::wait_prepared(cudaStream_t stream) {
         wait_host(*static_cast<Mailbox*>(host_), false);
         return;
     }
-    wait_phase<<<1, 1, 0, stream>>>(device(), false);
+    wait_phase<<<1, 1, 0, stream>>>(device(), false, host_answer_limit_ns());
     CUDA_CHECK(cudaGetLastError());
 }
 void CudaHostHandshake::wait_completed(cudaStream_t stream) {
@@ -130,12 +130,12 @@ void CudaHostHandshake::wait_completed(cudaStream_t stream) {
         wait_host(*static_cast<Mailbox*>(host_), true);
         return;
     }
-    wait_phase<<<1, 1, 0, stream>>>(device(), true);
+    wait_phase<<<1, 1, 0, stream>>>(device(), true, host_answer_limit_ns());
     CUDA_CHECK(cudaGetLastError());
 }
 void CudaHostHandshake::retire(cudaStream_t stream) {
     const bool captured = capturing(stream);
-    retire_request<<<1, 1, 0, stream>>>(device());
+    retire_request<<<1, 1, 0, stream>>>(device(), host_answer_limit_ns());
     CUDA_CHECK(cudaGetLastError());
     // No eager GPU wait may remain when the caller first launches another layer's kernels.
     if (!captured) { CUDA_CHECK(ninfer::wait_for_stream(stream)); }

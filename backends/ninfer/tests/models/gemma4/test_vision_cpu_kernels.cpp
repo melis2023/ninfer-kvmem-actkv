@@ -6,6 +6,7 @@
 //    column width from one vector's to past a vector multiple;
 //  - geglu over gates through tanh's saturation.
 
+#include "largest_error.h"
 #include "models/gemma4/vision_cpu_kernels.h"
 
 #include <algorithm>
@@ -59,7 +60,7 @@ void test_gemm(const cv::Kernels& kernels, std::mt19937& rng) {
                     want += product;
                     scale += std::abs(product);
                 }
-                worst = std::max(worst, std::abs(got - want) / scale);
+                ninfer::test::keep_largest(worst, std::abs(got - want) / scale);
             }
         }
         kept &= std::all_of(y.end() - 9, y.end(), [](float v) { return v == 7.0F; });
@@ -97,9 +98,10 @@ void test_softmax(const cv::Kernels& kernels, std::mt19937& rng) {
                 const double error = std::abs(s[r * stride + c] - want);
                 sum += want;
                 // Relative where FP32 represents the value, absolute below that.
-                worst = std::max(worst, (want > 1e-30 ? error / want : error) / allowance);
+                ninfer::test::keep_largest(worst,
+                                           (want > 1e-30 ? error / want : error) / allowance);
             }
-            worst = std::max(worst, std::abs(sums[c] - sum) / sum / allowance);
+            ninfer::test::keep_largest(worst, std::abs(sums[c] - sum) / sum / allowance);
         }
         expect(worst <= 1.0, std::string(kernels.name) + " softmax_columns over " +
                                  std::to_string(cols) + " columns: error " + std::to_string(worst) +
@@ -120,7 +122,8 @@ void test_geglu(const cv::Kernels& kernels, std::mt19937& rng) {
     for (std::size_t i = 0; i < count; ++i) {
         const double x    = g[i];
         const double want = 0.5 * x * (1.0 + std::tanh(0.7978845608028654 * (x + 0.044715 * x * x * x))) * u[i];
-        worst = std::max(worst, std::abs(out[i] - want) / (0.5 * std::abs(x * u[i]) + 1e-30));
+        ninfer::test::keep_largest(worst,
+                                   std::abs(out[i] - want) / (0.5 * std::abs(x * u[i]) + 1e-30));
     }
     expect(worst <= 1e-6, std::string(kernels.name) + " geglu: error " + std::to_string(worst));
 }

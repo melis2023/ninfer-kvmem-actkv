@@ -18,6 +18,7 @@
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
@@ -406,7 +407,7 @@ int run_case(const Case& c, std::uint32_t seed, int kTopK = 10) {
                 const double d = double(got[i]) - oracle[i];
                 num += d * d;
                 den += oracle[i] * oracle[i];
-                worst = std::max(worst, std::abs(d));
+                ninfer::test::keep_largest(worst, std::abs(d));
                 scale = std::max(scale, std::abs(oracle[i]));
             }
             const double rms = std::sqrt(num / std::max(den, 1e-30)), max = worst / std::max(scale, 1e-30);

@@ -20,6 +20,9 @@ attaches Jason Titus's loop adapter, which runs layers 12-27 three times a token
 | [Qwen4 execution](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html) | Trace weight transfers, attention kernels and streamed KV across GPUs. |
 | [Qwen4 drafting](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html) | Compare MTP, DMTP and DFlash2 at the same workload. |
 
+[Agnes-3.1-Flash](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#agnes-31-flash) is the same architecture in 48 blocks. It converts
+with the same recipe and runs with the options on this page.
+
 Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Qwen4-35B-A3B-OpenUncensored-LoRA-NInfer-all) with an unedited Qwen4-35B-A3B base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
 
 ## Published artifacts
@@ -298,6 +301,8 @@ tower (`--vision`, resident on the device or, with host or disk experts or a con
 device memory ([Vision residency](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#vision-residency)), streamed from pinned
 host memory as [Flash-Next's](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#sequences-kv-and-the-context-cache) is; `cpu` is
 refused for this family; video is not checked on this model). Tensor parallelism needs GGUF expert banks.
+The [expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html) counts what Flash-Next's
+does.
 
 The routed experts of an [NVFP4 conversion](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#from-a-modelopt-nvfp4-checkpoint) on the device, or
 divided over the devices of `--tensor-parallel`, run a decode or verification call of up to eight

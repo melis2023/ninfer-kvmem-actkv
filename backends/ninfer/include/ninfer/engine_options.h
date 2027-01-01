@@ -597,6 +597,10 @@ struct HybridExpertOptions {
     bool adaptive_cache = false;
     std::filesystem::path routing_profile; // initial per-layer expert counts for this artifact
     std::filesystem::path record_profile; // write accumulated counts at request boundaries
+    // Host or disk experts: a file that counts every expert's routes as they run, by who served them
+    // (the cache, the GPU after a miss, the CPU), for a viewer in another process to map
+    // (docs/expert-map.md). One per device. Empty: none.
+    std::filesystem::path map;
     // Disk experts: a directory on a second drive holding byte-identical copies of the artifact's
     // files (by file name). A read goes to one of the two copies by the 1 MiB stripe of its offset,
     // so both drives serve a call's misses. Empty: the artifact's files only.

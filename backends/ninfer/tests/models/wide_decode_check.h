@@ -11,6 +11,7 @@
 
 #include "core/device_launch.h"
 #include "core/tensor.h"
+#include "largest_error.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -115,7 +116,7 @@ int wide_decode_check(Executor& executor, std::uint32_t sequences, std::int32_t 
     const auto distance = [&](const std::vector<float>& a, const std::vector<float>& b) {
         double worst = 0;
         for (std::int32_t v = 0; v < domain; ++v) {
-            worst = std::max(worst, double(std::fabs(a[v] - b[v])));
+            ninfer::test::keep_largest(worst, double(std::fabs(a[v] - b[v])));
         }
         return worst;
     };
@@ -127,8 +128,8 @@ int wide_decode_check(Executor& executor, std::uint32_t sequences, std::int32_t 
     for (std::uint32_t s = 0; s < 8; ++s) {
         const double own_vector = distance(vector[s], wide[s]);
         const double own_prompt = distance(prompt[s], wide[s]);
-        vector_worst = std::max(vector_worst, own_vector);
-        prompt_worst = std::max(prompt_worst, own_prompt);
+        ninfer::test::keep_largest(vector_worst, own_vector);
+        ninfer::test::keep_largest(prompt_worst, own_prompt);
         between      = std::max(between, distance(prompt[s], vector[s]));
         for (std::uint32_t o = 0; o < 8; ++o) {
             if (o == s) { continue; }
@@ -143,7 +144,7 @@ int wide_decode_check(Executor& executor, std::uint32_t sequences, std::int32_t 
     double nine_worst = 0, nine_margin = 1e30;
     for (std::size_t i = 0; i < nine.size(); ++i) {
         const double own = distance(part[i], wide[nine[i]]);
-        nine_worst       = std::max(nine_worst, own);
+        ninfer::test::keep_largest(nine_worst, own);
         for (const std::uint32_t o : nine) {
             if (o != nine[i]) {
                 nine_margin = std::min(nine_margin, distance(part[i], wide[o]) - own);
@@ -160,6 +161,9 @@ int wide_decode_check(Executor& executor, std::uint32_t sequences, std::int32_t 
     // The routes round differently (their spreads on these random tokens reach a few logits, and
     // random tokens give every sequence similar logits); a row that read another sequence lies
     // nearer that sequence's.
+    wide_expect(std::isfinite(vector_worst) && std::isfinite(prompt_worst) &&
+                    std::isfinite(nine_worst),
+                "every route's logits are finite");
     const double spread = 2 * std::max(between, vector_worst);
     wide_expect(prompt_worst <= spread,
                 "the wide rows lie within twice the vector route's spread of the prompt route");

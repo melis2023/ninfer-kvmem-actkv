@@ -11,6 +11,7 @@
 
 #include "ninfer/ops/gated_delta_net.h"
 #include "core/arena.h"
+#include "largest_error.h"
 #include "ops/op_tester.h"
 #include "ops/small_t_oracle.h"
 
@@ -140,7 +141,7 @@ int main(int argc, char** argv) {
                 den += a * a;
             }
             err[call] = std::sqrt(num / std::max(den, 1e-30));
-            worst     = std::max(worst, err[call]);
+            ninfer::test::keep_largest(worst, err[call]);
         }
         const auto mean = [&](int begin, int end) {
             double sum = 0.0;

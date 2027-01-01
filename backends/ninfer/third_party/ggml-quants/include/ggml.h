@@ -430,9 +430,21 @@ extern "C" {
         GGML_TYPE_NVFP4   = 40, // NVFP4 (4 blocks, E4M3 scale)
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
+        // NInfer: TernaryNet's routed-expert types (its llama.cpp fork), at their GGUF type ids.
+        GGML_TYPE_P5_1    = 64,
+        GGML_TYPE_T3_2    = 67,
         // NInfer: PrismML's ternary PTQ1_0 (ggml-org/llama.cpp#29672), at its GGUF type id.
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
-        GGML_TYPE_COUNT   = 144,
+        // NInfer: Agention's trellis types (its llama.cpp fork), at their GGUF type ids.
+        GGML_TYPE_TQ2_T   = 144,
+        GGML_TYPE_TQK6    = 145,
+        GGML_TYPE_TQK7    = 146,
+        GGML_TYPE_TQP5    = 147,
+        GGML_TYPE_TQP6    = 148,
+        GGML_TYPE_TQP7    = 149,
+        // NInfer: Loyal Puli's TQ1_G (internal bridge id 150; GGUF file id 144 on muse-glimmer).
+        GGML_TYPE_TQ1_G   = 150,
+        GGML_TYPE_COUNT   = 151,
     };
 
     // [TAG_GGML_PREC]

@@ -35,6 +35,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -100,6 +101,8 @@ struct ExecutorOptions {
     bool expert_route_bias_prompts = false;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads expert_disk{};
+    // --expert-map (ExpertDeliveryOptions::map).
+    std::filesystem::path expert_map;
     // --gumbel-sampling: draft() may take samplers, whose rows' assistant then draws its drafts.
     bool sampled_drafts = false;
     // The model's masked block drafter, its standalone DSpine drafter (Model::dspine()) or its

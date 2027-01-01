@@ -449,6 +449,13 @@ struct LoraScale {
     float scale      = 0.0F;
 };
 
+// Which tools' arguments a strict grammar holds to their schema.
+enum class StrictTools : std::uint8_t {
+    Declared, // those whose definition says `strict: true`
+    Unset,    // and those whose definition does not say
+    All,      // and those that say `strict: false`
+};
+
 struct PromptOptions {
     PromptContinuationMode continuation = PromptContinuationMode::NewAssistantTurn;
     std::optional<bool> enable_thinking;
@@ -460,6 +467,10 @@ struct PromptOptions {
     // OpenAI-shaped function definitions in declaration order. `function.strict` configures the
     // output contract and is not rendered into the prompt.
     std::vector<std::string> tool_jsons;
+    // Beyond Declared, a definition that does not say `strict: true` is strict where its schema has
+    // a grammar and the model's call markup can hold one. An open value of its schema (an object
+    // without properties, an array without items) stays open.
+    StrictTools strict_tools = StrictTools::Declared;
     // Function the caller selected. Its call opener is appended to the generation prompt, so the
     // answer can only continue inside that call. Requires a new assistant turn with thinking off.
     std::string forced_tool_name;

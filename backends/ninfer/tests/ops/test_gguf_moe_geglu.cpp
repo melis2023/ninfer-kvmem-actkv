@@ -17,6 +17,7 @@
 #include "core/device_buffer.h"
 #include "core/expert_delivery.h"
 #include "core/pinned_memory.h"
+#include "largest_error.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/linear/gguf/ggml_bridge.h"
 
@@ -123,7 +124,7 @@ Error compare(const std::vector<float>& got, const std::vector<double>& want) {
         const double d = double(got[i]) - want[i];
         num += d * d;
         den += want[i] * want[i];
-        worst = std::max(worst, std::abs(d));
+        ninfer::test::keep_largest(worst, std::abs(d));
         scale = std::max(scale, std::abs(want[i]));
     }
     return {std::sqrt(num / std::max(den, 1e-30)), worst / std::max(scale, 1e-30)};

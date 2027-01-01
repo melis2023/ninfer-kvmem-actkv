@@ -513,13 +513,13 @@ int test_tools() {
     body["tools"]                  = Json::array({ordinary_tool(true)});
     const GenerationRequest strict = parse(body).generation;
     const Json strict_rendered     = Json::parse(prompt(strict).options.tool_jsons.at(0));
-    failures += check(strict.tools.at(0).strict && strict_rendered["function"]["strict"] == true,
+    failures += check(strict.tools.at(0).strict == true && strict_rendered["function"]["strict"] == true,
                       "a strict tool did not reach the prompt as strict");
     failures += check(api_code([&] { (void)drop_unavailable_constraints(strict, false, false); }) ==
                           "strict_tools_not_supported",
                       "a strict tool ran unenforced on a server without grammar masks");
     const auto unenforced = drop_unavailable_constraints(strict, false, true);
-    failures += check(unenforced && !unenforced->tools.at(0).strict,
+    failures += check(unenforced && unenforced->tools.at(0).strict == false,
                       "--unconstrained-response-format did not drop the strict flag");
     {
         Json banned_body         = body;
@@ -609,7 +609,7 @@ int test_prompt_object_order() {
                      [](const ChatTurn& turn) { return turn.role == ninfer::ChatRole::Assistant; });
     const ninfer::PromptInput translated = prompt(request);
     const std::string expected_tool =
-        R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"object","properties":{"yankee":{"type":"integer"},"bravo":{"type":"boolean"}}}}},"strict":false}})";
+        R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"object","properties":{"yankee":{"type":"integer"},"bravo":{"type":"boolean"}}}}}}})";
     int failures = check(assistant != request.messages.end() && assistant->tool_calls.size() == 1 &&
                              assistant->tool_calls.front().arguments_json == original &&
                              translated.options.tool_jsons.size() == 1 &&

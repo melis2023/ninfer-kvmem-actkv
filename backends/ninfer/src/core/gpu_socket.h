@@ -54,4 +54,27 @@ private:
     std::vector<int> previous_; // the CPUs to return to; empty where the thread did not move
 };
 
+// The CPUs of `allowed` by NUMA node, for each node that has any of them.
+[[nodiscard]] std::vector<std::vector<int>> cpus_by_node(std::string_view sysfs_root,
+                                                         std::span<const int> allowed);
+
+// Runs the calling thread on the NUMA nodes of its CPUs in turn for a scope. The driver takes the
+// host memory it allocates (cuMemCreate) from the node of the thread that asks, and one node of a
+// divided socket has a share of its memory channels: eight threads filled 512 MiB of one node of an
+// EPYC 7742 with four a socket in 33 ms, and 512 MiB spread over the four in 21 ms.
+class NodeTurns {
+public:
+    NodeTurns();
+    ~NodeTurns();
+    // Moves the thread to the next node; nothing where its CPUs are of one node.
+    void next();
+
+    NodeTurns(const NodeTurns&)            = delete;
+    NodeTurns& operator=(const NodeTurns&) = delete;
+
+private:
+    std::vector<int> previous_;
+    std::vector<std::vector<int>> nodes_; // empty where they are of one node
+};
+
 } // namespace ninfer

@@ -280,10 +280,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                          options.hybrid_experts.adaptive_cache ||
                          options.hybrid_experts.route_bias != 0 ||
                          !options.hybrid_experts.routing_profile.empty() ||
-                         !options.hybrid_experts.record_profile.empty())) {
+                         !options.hybrid_experts.record_profile.empty() ||
+                         !options.hybrid_experts.map.empty())) {
         throw std::invalid_argument("dense Qwen4 has no routed experts: the expert cache, CPU "
-                                    "share, miss, route bias and profile options apply to MoE "
-                                    "models");
+                                    "share, miss, route bias, profile and map options apply to "
+                                    "MoE models");
     }
     const SpeculativeOptions& speculative = options.speculative;
     if (speculative.backend == SpeculativeBackend::DFlash ||
@@ -591,7 +592,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // reaches every rotation this model makes (sparse attention, its indexer, the MTP block);
     // linear position interpolation is refused.
     const runtime::RopeScalingPlan rope = runtime::resolve_rope_scaling(
-        options, text.max_position_embeddings, runtime::kQwen4ExpRopeScaling);
+        options, text.max_position_embeddings, runtime::kQwen4ExpRopeScaling, text.yarn_factor);
     executor.rope_yarn       = rope.yarn;
     executor.gdn_state_fp16  = options.gdn_state_fp16;
     // A chunk also holds a verification of every speculative row at once.
@@ -640,17 +641,18 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // Where the sequences' state does not fit the device or the pinned host memory beside the
     // rest, the Engine gives up what costs a request least first:
     // - Their snapshots go to pinned host memory (below).
-    // - One streamed-KV pool a layer that the sequences share replaces one each (ExecutorOptions::
-    //   kv_resident_shared): a pool of the same slots serves several busy sequences with fewer
-    //   blocks each.
+    // - On one device, one streamed-KV pool a layer that the sequences share replaces one each
+    //   (ExecutorOptions::kv_resident_shared): a pool of the same slots serves several busy
+    //   sequences with fewer blocks each.
     // - The sequences share one store of the context of fewer of them (ExecutorOptions::
     //   context_capacity), one sequence's max_context fewer at a time, down to one: a request
     //   then holds the pages of its prompt, output and drafts while it runs, and waits in the
     //   queue while they are not free.
-    // The last two build the executor again, on one device. Where it all fits, nothing changes.
+    // The last two build the executor again. Over several devices each one keeps its KV heads' or
+    // its layers' share of every page. Where it all fits, nothing changes.
     // The context is not shared with an automatic concurrency, which already picks the sequences
-    // that fit, nor with drafts the Engine chose itself (no --spec), which it first drops where
-    // they do not fit (Engine::Impl::construct).
+    // that fit. Where a device is short, drafts the Engine chose itself (no --spec) give way first:
+    // Engine::Impl::construct loads again without them. It does not where pinned memory is short.
     const bool may_share = executor.sequences > 1 && device.size() == 1 &&
                            (executor.kv_resident != 0 || executor.kv_resident_when_short);
     const auto share_pool = [&](const char* why) {
@@ -667,7 +669,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     const bool chosen_drafts =
         options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
     const bool may_pool = executor.sequences > 1 && !options.max_concurrency_auto &&
-                          device.size() == 1 && !chosen_drafts && !options.kv_page_budget_mib;
+                          !options.kv_page_budget_mib;
     const std::uint32_t context_positions =
         (executor.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
     std::uint32_t pooled = executor.sequences;
@@ -688,21 +690,23 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                     std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
                 return;
             } catch (const DeviceMemoryExhausted& error) {
-                if (!share_pool(error.what()) && !pool_fewer(error.what())) { throw; }
+                if (!share_pool(error.what()) && (chosen_drafts || !pool_fewer(error.what()))) {
+                    throw;
+                }
             } catch (const HostMemoryExhausted& error) {
                 if (!pool_fewer(error.what())) { throw; }
             }
         }
     };
-    // --kv-page-budget: the shared context store holds the pages that many bytes keep (on the device,
-    // or a streamed layer's pinned host copies). A store of one sequence's max_context measures a
-    // page; where the budget keeps every sequence's own context, there is no store.
+    // --kv-page-budget: the shared context store holds the pages that many bytes keep (on the
+    // devices together, or a streamed layer's pinned host copies). A store of one sequence's
+    // max_context measures a page; where the budget keeps every sequence's own context, there is no
+    // store.
     const std::uint64_t page_budget = std::uint64_t(options.kv_page_budget_mib) << 20;
     if (page_budget != 0) {
-        if (executor.sequences < 2 || device.size() != 1) {
+        if (executor.sequences < 2) {
             throw std::invalid_argument("--kv-page-budget: " + family +
-                                        " shares its context store among two or more sequences "
-                                        "on one device");
+                                        " shares its context store among two or more sequences");
         }
         executor.context_capacity = context_positions;
     }
@@ -836,7 +840,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                 break;
             }
             if ((instance->executor->memory().streamed_kv && share_pool(what)) ||
-                pool_fewer(what)) {
+                (!chosen_drafts && pool_fewer(what))) {
                 build_executor();
                 instance->executor->warm_up();
                 continue;
@@ -1405,9 +1409,8 @@ struct Qwen4ExpCore::Impl {
     // the page cache fill the host's memory (1.1 s for the image of a 32K-token prompt on an RTX
     // 4090 host, while the next prompt waited; pageable memory faulted in as slowly, and huge
     // pages took minutes), so later images reuse the pages of those the store let go. On native
-    // Linux, startup pins a reserve, a thread of the store pins it back a page at a time as images
-    // take it, and the idle worker pins more a chunk at a time, up to the budget. The worker waits
-    // a grace period before pinning so an immediate request can run.
+    // Linux, startup pins a reserve, and a thread of the store pins what images need past it and,
+    // in pauses, the pages they took.
     // On Windows and WSL2, only images pin pages and the store keeps room in shared GPU memory
     // for the process's later pins.
     using Store = ContextImageStore<models::qwen4_exp::SequenceImage, FlashNextImageHeader>;
@@ -1549,8 +1552,6 @@ struct Qwen4ExpCore::Impl {
         }
         sample_workspace                 = std::make_unique<WorkspaceArena>(workspace);
         const ContextCacheOptions& cache = options.context_cache;
-        // WDDM charges pinned host memory to each adapter. Leave unused image pages unpinned
-        // there so startup, warm-up and the first request can use that memory.
         const bool pin_images_ahead = !serialized_copy_queue();
         if (reuse_prefixes) {
             // An automatic budget is sized here, once the experts are pinned.
@@ -1589,6 +1590,7 @@ struct Qwen4ExpCore::Impl {
             cache_save     = cache.hybrid.persistent_save;
             restore_prefix_cache(store, cache_file, cache_identity, diagnostics);
             stats.host_kv_occupied_bytes = store.host_used();
+            stats.host_cache_pinned_bytes = store.host_held();
         }
         i.executor->set_span_progress(
             [this](std::uint32_t done, std::uint32_t layers) { count_span(done, layers); });
@@ -1775,7 +1777,8 @@ struct Qwen4ExpCore::Impl {
                 if (!ready() && pin_images_ahead && store.pins_ahead() &&
                     !queue_cv.wait_for(lock, kPinAheadGrace, ready)) {
                     lock.unlock();
-                    store.pin_ahead();
+                    store.restock();
+                    publish_stats();
                     continue;
                 }
                 queue_cv.wait(lock, ready);
@@ -1912,6 +1915,7 @@ struct Qwen4ExpCore::Impl {
         });
         std::lock_guard lock(stats_mutex);
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_held();
     }
 
     // A clean stop: what the sequences hold goes to the store, the store to the prefix cache file,
@@ -2108,9 +2112,10 @@ struct Qwen4ExpCore::Impl {
 
     // The disk tier's directory for this model and execution profile: an image holds the KV in its
     // storage format and the drafter's state (the MTP block's, or the DFlash2 or DSpine ring
-    // lane's) only when it runs. Verify width changes reductions; disabling PLE changes every layer's
-    // recurrent/KV state; a loop adapter (in the artifact identity, an overlay's included) changes
-    // them with its passes and LoopCD-Hidden's weight and reference. Each needs its own store.
+    // lane's) only when it runs. Verify width changes reductions; disabling PLE changes every
+    // layer's recurrent/KV state; a loop adapter (in the artifact identity, an overlay's included)
+    // changes them with its passes and LoopCD-Hidden's weight and reference; YaRN rotates the keys
+    // by its factor. Each needs its own store.
     [[nodiscard]] std::string profile_name(const EngineOptions& options) const {
         std::string id;
         for (const std::byte b : instance.model->info().artifact_id) {
@@ -2129,6 +2134,10 @@ struct Qwen4ExpCore::Impl {
                (options.context_cache.host_cache_sharing.value() ? "blocks-" : "") + id + loop +
                "-kv" + std::to_string(static_cast<int>(options.kv_cache)) +
                (options.gdn_state_fp16 ? "-gdn16" : "") +
+               (instance.executor->options().rope_yarn.active()
+                    ? "-yarn" + std::to_string(std::bit_cast<std::uint32_t>(
+                                    instance.executor->options().rope_yarn.factor))
+                    : std::string()) +
                (options.qsa_indexer_dtype == QsaIndexerDtype::Fp32
                     ? std::string()
                     : std::string("-indexer-") +
@@ -2186,6 +2195,7 @@ struct Qwen4ExpCore::Impl {
         stats.state_d2h_count += 1;
         stats.state_d2h_bytes += *bytes;
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_held();
     }
 
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
@@ -2226,6 +2236,7 @@ struct Qwen4ExpCore::Impl {
         stats.state_h2d_count += 1;
         stats.state_h2d_bytes += copied;
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_held();
         return true;
     }
 
@@ -2384,7 +2395,13 @@ struct Qwen4ExpCore::Impl {
             }
             try {
                 begin(request, *best);
-            } catch (...) { fail(request, std::current_exception()); }
+            } catch (...) {
+                const std::exception_ptr error = std::current_exception();
+                // An error of the round ends every request that holds a slot and clears its
+                // sequence: this one's too, however far it came.
+                if (!request_error(error)) { slots[*best].request = request; }
+                fail(request, error);
+            }
         }
     }
 
@@ -2478,6 +2495,7 @@ struct Qwen4ExpCore::Impl {
         executor.set_loop_cd(s, !r.loop_cd_off);
         executor.mention(r.prompt_tokens);
         executor.set_lora(s, r.lora_scales, r.lora_key);
+        consume_armed_worker_failure();
         slot.request     = request;
         slot.hold_tokens = 0;
         slot.last_used   = ++use_clock;
